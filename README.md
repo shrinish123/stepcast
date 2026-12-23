@@ -27,6 +27,35 @@ Chrome tab ──► stepcast extension ──native messaging──► stepcast
   (auth headers, cookies, password and token fields, tokens in URLs and console
   text) before anything is written to disk, then builds the report.
 
+## Install (from source)
+
+```sh
+cargo install --path .
+stepcast install          # registers the native host with Chrome, Edge, Brave, Chromium
+```
+
+Then load the extension: open `chrome://extensions`, turn on Developer mode,
+click "Load unpacked" and choose the `extension/` folder. Do this in every
+profile you want to record from.
+
+## Use
+
+From the extension: click the stepcast icon, then **Record this tab**, and
+**Stop and build report** when you're done.
+
+From a terminal or an AI agent:
+
+```sh
+stepcast start --match localhost:3000   # record the tab whose URL contains this
+stepcast mark "Submitted the signup form"
+stepcast stop                           # prints the report path
+stepcast open                           # opens the latest report
+stepcast list                           # all sessions
+```
+
+Sessions are saved in `~/.stepcast/sessions/<id>/` (`report.html`,
+`events.jsonl`, `shots/`). Set `STEPCAST_HOME` to use another folder.
+
 ## Development
 
 ```sh
