@@ -1,0 +1,141 @@
+[
+  {
+    "method": "Network.requestWillBeSent",
+    "params": {
+      "requestId": "1000.1",
+      "loaderId": "L1",
+      "documentURL": "https://app.test/reset-password?token=SECRET_01&lang=KEEP_lang",
+      "request": {
+        "url": "https://api.test/v1/login?api_key=SECRET_02&page=KEEP_page",
+        "urlFragment": "#access_token=SECRET_03",
+        "method": "POST",
+        "headers": {
+          "Accept": "application/json",
+          "Authorization": "Bearer SECRET_04abcdef",
+          "Content-Type": "application/json",
+          "Referer": "https://app.test/reset-password?token=SECRET_01",
+          "X-Api-Key": "SECRET_05abcdef",
+          "X-Request-Id": "KEEP_reqid"
+        },
+        "postData": "{\"email\":\"KEEP_email\",\"password\":\"SECRET_06\",\"profile\":{\"tokens\":{\"refresh\":\"SECRET_07\"}},\"max_tokens\":1024}",
+        "hasPostData": true,
+        "mixedContentType": "none",
+        "initialPriority": "VeryHigh",
+        "referrerPolicy": "strict-origin-when-cross-origin"
+      },
+      "timestamp": 1001.5,
+      "wallTime": 1798062486.7,
+      "initiator": {
+        "type": "script",
+        "url": "https://app.test/static/app.js?v=KEEP_v&sig=SECRET_08",
+        "stack": {
+          "callFrames": [
+            {"functionName": "login", "scriptId": "9", "url": "https://app.test/reset-password?token=SECRET_01", "lineNumber": 10, "columnNumber": 4}
+          ]
+        }
+      },
+      "redirectHasExtraInfo": false,
+      "type": "Fetch",
+      "frameId": "F1",
+      "hasUserGesture": true
+    }
+  },
+  {
+    "method": "Network.requestWillBeSent",
+    "params": {
+      "requestId": "1000.2",
+      "documentURL": "https://app.test/",
+      "request": {
+        "url": "https://auth.test/callback?state=KEEP_state",
+        "method": "GET",
+        "headers": {"Cookie": "sid=SECRET_09; theme=SECRET_10"}
+      },
+      "redirectResponse": {
+        "url": "https://auth.test/authorize",
+        "status": 302,
+        "headers": {
+          "Location": "https://app.test/cb?code=SECRET_11&state=KEEP_state#id_token=SECRET_12",
+          "Set-Cookie": "auth=SECRET_13; Path=/; HttpOnly\nlang=SECRET_14; Path=/"
+        },
+        "headersText": "HTTP/1.1 302 Found\r\nSet-Cookie: auth=SECRET_13",
+        "mimeType": "text/html"
+      },
+      "type": "Document"
+    }
+  },
+  {
+    "method": "Network.responseReceived",
+    "params": {
+      "requestId": "1000.1",
+      "type": "Fetch",
+      "response": {
+        "url": "https://api.test/v1/login?api_key=SECRET_02",
+        "status": 200,
+        "statusText": "KEEP_ok",
+        "headers": {"content-type": "application/json", "set-cookie": "session=SECRET_15"},
+        "requestHeaders": {"cookie": "sid=SECRET_09"},
+        "mimeType": "application/json",
+        "securityDetails": {"protocol": "TLS 1.3"}
+      }
+    }
+  },
+  {
+    "method": "Network.requestWillBeSentExtraInfo",
+    "params": {
+      "requestId": "1000.1",
+      "associatedCookies": [{"blockedReasons": [], "cookie": {"name": "KEEP_sid", "value": "SECRET_16", "domain": "app.test"}}],
+      "headers": {"Cookie": "sid=SECRET_16", ":path": "/v1/login?api_key=SECRET_02"}
+    }
+  },
+  {
+    "method": "Runtime.consoleAPICalled",
+    "params": {
+      "type": "log",
+      "args": [
+        {"type": "string", "value": "logged in, token Bearer SECRET_17abcdef"},
+        {"type": "object", "className": "Object", "description": "Object", "preview": {
+          "type": "object", "overflow": false, "properties": [
+            {"name": "email", "type": "string", "value": "KEEP_preview"},
+            {"name": "password", "type": "string", "value": "SECRET_18"},
+            {"name": "apiKey", "type": "string", "value": "SECRET_19"}
+          ]}}
+      ],
+      "executionContextId": 1,
+      "timestamp": 1798062486761.5,
+      "stackTrace": {"callFrames": [{"functionName": "f", "url": "https://app.test/?token=SECRET_01", "lineNumber": 1, "columnNumber": 1}]}
+    }
+  },
+  {
+    "method": "Runtime.exceptionThrown",
+    "params": {
+      "timestamp": 1798062486800.1,
+      "exceptionDetails": {
+        "exceptionId": 1,
+        "text": "Uncaught",
+        "url": "https://app.test/cb?code=SECRET_11",
+        "lineNumber": 3,
+        "columnNumber": 9,
+        "exception": {"type": "object", "className": "Error", "description": "Error: request to https://api.test/me?access_token=SECRET_20 failed (KEEP_err)"}
+      }
+    }
+  },
+  {
+    "method": "Log.entryAdded",
+    "params": {
+      "entry": {"source": "network", "level": "error", "text": "Failed to load resource: the server responded with a status of 401 (KEEP_401)",
+        "timestamp": 1798062486900.2, "url": "https://api.test/me?access_token=SECRET_20", "networkRequestId": "1000.3"}
+    }
+  },
+  {
+    "method": "Page.frameNavigated",
+    "params": {
+      "frame": {"id": "F1", "loaderId": "L2", "url": "https://app.test/cb", "urlFragment": "#access_token=SECRET_21&expires_in=KEEP_3600",
+        "domainAndRegistry": "app.test", "securityOrigin": "https://app.test", "mimeType": "text/html"},
+      "type": "Navigation"
+    }
+  },
+  {
+    "method": "Page.navigatedWithinDocument",
+    "params": {"frameId": "F1", "url": "https://app.test/#/settings?token=SECRET_22&tab=KEEP_tab", "navigationType": "fragment"}
+  }
+]
