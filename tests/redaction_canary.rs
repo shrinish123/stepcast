@@ -46,6 +46,10 @@ fn no_planted_secret_survives_and_ordinary_values_do() {
         );
     }
     assert!(
+        output.contains("Basic authentication required. Invalid token provided."),
+        "prose must stay readable"
+    );
+    assert!(
         output.contains(r#"\"max_tokens\":1024"#),
         "counters must stay readable (the body is a JSON string, so its quotes are escaped)"
     );

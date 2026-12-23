@@ -3,26 +3,37 @@
 
 use super::Redactor;
 use super::rules::{self, KeyContext};
+use regex::Regex;
 use serde_json::Value;
+use std::sync::LazyLock;
+
+static PART_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)(?:^|;)\s*name="([^"]*)""#).expect("part name pattern is valid"));
 
 impl Redactor {
     /// Redacts a request body: JSON, form-encoded, multipart, or plain text.
+    ///
+    /// The shape of the body wins over a generic `Content-Type`: `fetch` with a
+    /// string body sends JSON as `text/plain`, so anything that parses as JSON
+    /// is treated as JSON.
     pub fn redact_body(&mut self, body: &str, content_type: Option<&str>) -> String {
         let content_type = content_type.unwrap_or("").to_ascii_lowercase();
         let trimmed = body.trim();
 
-        if content_type.contains("json") || (content_type.is_empty() && trimmed.starts_with(['{', '['])) {
+        if trimmed.starts_with(['{', '[']) {
             if let Ok(mut value) = serde_json::from_str::<Value>(trimmed) {
                 self.redact_json(&mut value);
                 return value.to_string();
             }
         }
-        if content_type.contains("multipart/form-data") || (content_type.is_empty() && is_multipart(trimmed))
-        {
-            return self.redact_multipart(body);
+        if content_type.contains("multipart/form-data") || is_multipart(trimmed) {
+            return self.redact_multipart(body, boundary_param(&content_type, body).as_deref());
         }
         let looks_like_form = trimmed.contains('=') && !trimmed.chars().any(char::is_whitespace);
-        if content_type.contains("x-www-form-urlencoded") || (content_type.is_empty() && looks_like_form) {
+        if content_type.contains("x-www-form-urlencoded")
+            || (looks_like_form && !content_type.contains("json"))
+        {
+            // Form bodies are compared trimmed: a trailing newline carries nothing.
             return self.redact_query(trimmed);
         }
         self.redact_text(body)
@@ -31,17 +42,17 @@ impl Redactor {
     /// Masks the values of sensitive fields in a `multipart/form-data` body.
     /// Each part has headers (`Content-Disposition: form-data; name="password"`),
     /// a blank line, then its value, up to the next boundary line.
-    fn redact_multipart(&mut self, body: &str) -> String {
-        let Some(boundary) = body.lines().next().map(str::trim).filter(|l| l.starts_with("--")) else {
+    fn redact_multipart(&mut self, body: &str, boundary: Option<&str>) -> String {
+        let Some(boundary) = boundary else {
             return self.redact_text(body);
         };
-        let boundary = boundary.to_string();
+        let delimiter = format!("--{boundary}");
         let mut out = String::with_capacity(body.len());
         let mut in_headers = false;
         let mut field: Option<String> = None;
         for line in body.split_inclusive('\n') {
             let content = line.trim_end_matches(['\r', '\n']);
-            if content.starts_with(&boundary) {
+            if content.starts_with(&delimiter) {
                 in_headers = true;
                 field = None;
                 out.push_str(line);
@@ -68,17 +79,37 @@ impl Redactor {
 }
 
 fn is_multipart(body: &str) -> bool {
-    body.starts_with("--") && body.contains("Content-Disposition: form-data")
+    body.contains("Content-Disposition: form-data")
 }
 
-/// The `name` of a `Content-Disposition: form-data; name="…"` header line.
-fn disposition_name(line: &str) -> Option<String> {
-    if !line.to_ascii_lowercase().starts_with("content-disposition:") {
-        return None;
+/// The boundary from `multipart/form-data; boundary=…`, or else the first
+/// line of the body that starts with `--`.
+fn boundary_param(content_type: &str, body: &str) -> Option<String> {
+    if let Some(start) = content_type.find("boundary=") {
+        let value = content_type[start + "boundary=".len()..]
+            .split(';')
+            .next()?
+            .trim()
+            .trim_matches('"');
+        if !value.is_empty() {
+            return Some(value.to_string());
+        }
     }
-    let start = line.find("name=\"")? + "name=\"".len();
-    let end = line[start..].find('"')? + start;
-    Some(line[start..end].to_string())
+    body.lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("--") && line.len() > 2)
+        .map(|line| line[2..].to_string())
+}
+
+/// The `name` of a `Content-Disposition: form-data; name="…"` header line,
+/// ignoring `filename="…"`.
+fn disposition_name(line: &str) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    let rest = lower.strip_prefix("content-disposition:")?;
+    let offset = line.len() - rest.len();
+    PART_NAME
+        .captures(&line[offset..])
+        .map(|caps| caps[1].to_string())
 }
 
 #[cfg(test)]
@@ -128,6 +159,31 @@ mod tests {
         );
         assert!(!out.contains("SECRET_GQL"), "{out}");
         assert!(out.contains("a@b.c"));
+    }
+
+    #[test]
+    fn json_sent_as_text_plain() {
+        let mut r = Redactor::new();
+        let out = r.redact_body(
+            r#"{"card_number":"4111111111111111","cvv":"123","otp":"123456","pin":"9999","session":"SECRET"}"#,
+            Some("text/plain;charset=UTF-8"),
+        );
+        assert_eq!(
+            out,
+            r#"{"card_number":"[redacted]","cvv":"[redacted]","otp":"[redacted]","pin":"[redacted]","session":"[redacted]"}"#
+        );
+        assert_eq!(
+            r.redact_body("user=a&otp=123456&code=SECRET", Some("text/plain")),
+            "user=a&otp=[redacted]&code=[redacted]"
+        );
+    }
+
+    #[test]
+    fn multipart_with_preamble_and_filename_first() {
+        let mut r = Redactor::new();
+        let body = "\r\n--b\r\nContent-Disposition: form-data; filename=\"x\"; name=\"password\"\r\n\r\nSECRET_MP\r\n--b--\r\n";
+        let out = r.redact_body(body, Some("multipart/form-data; boundary=b"));
+        assert!(!out.contains("SECRET_MP"), "{out}");
     }
 
     #[test]

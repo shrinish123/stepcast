@@ -14,15 +14,28 @@ static PATH_PARAM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r";([^=;/?#]+)=([^;/?#]*)").expect("path parameter pattern is valid"));
 
 const SCHEMES: [&str; 4] = ["http://", "https://", "ws://", "wss://"];
+/// Schemes whose URLs carry no query secrets worth parsing, only opaque data.
+const OPAQUE_SCHEMES: [&str; 3] = ["data:", "blob:", "javascript:"];
+
+/// Absolute web URLs, paths, and anything with a query or fragment
+/// (relative `cb?code=…`, app links `myapp://callback#access_token=…`).
+pub(super) fn looks_like_url(value: &str) -> bool {
+    let lower = value.get(..12).unwrap_or(value).to_ascii_lowercase();
+    !value.contains(char::is_whitespace)
+        && (SCHEMES.iter().any(|s| lower.starts_with(s))
+            || value.starts_with('/')
+            || value.contains(['?', '#']))
+}
 
 impl Redactor {
-    /// Redacts an absolute http(s)/ws(s) URL or a relative one (`/cb?code=…`).
-    /// Other schemes (`data:`, `blob:`, `chrome:`) are returned unchanged.
+    /// Redacts a URL: query and fragment parameters, a password in the
+    /// authority, sensitive path parameters, and token shapes or remembered
+    /// secrets anywhere in it. Absolute, relative (`/cb`, `cb?x`, `../cb?x`) and
+    /// app-scheme (`myapp://cb#…`) URLs are all handled; `data:` and `blob:`
+    /// URLs are returned unchanged.
     pub fn redact_url(&mut self, url: &str) -> String {
-        let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
-        let absolute = SCHEMES.iter().any(|s| lower.starts_with(s));
-        let relative = url.starts_with('/') || url.starts_with('?') || url.starts_with('#');
-        if !absolute && !relative {
+        let lower = url.get(..12).unwrap_or(url).to_ascii_lowercase();
+        if OPAQUE_SCHEMES.iter().any(|s| lower.starts_with(s)) {
             return url.to_string();
         }
         let (before_fragment, fragment) = match url.split_once('#') {
@@ -33,11 +46,15 @@ impl Redactor {
             Some((base, query)) => (base, Some(query)),
             None => (before_fragment, None),
         };
-        let mut out = if absolute {
+        let mut out = if base.contains("://") {
             self.redact_authority_and_path(base)
         } else {
             self.redact_path_params(base)
         };
+        // Tokens in the path or user name: magic links, webhook URLs, `ghp_…@github.com`.
+        let (masked, hits) = self.memory.mask_in(&out, MASK);
+        self.count += hits;
+        out = self.mask_token_shapes(&masked);
         if let Some(query) = query {
             out.push('?');
             out.push_str(&self.redact_query(query));
@@ -57,6 +74,12 @@ impl Redactor {
             None => ("", fragment),
         };
         let body = if let Some((route, query)) = body.split_once('?') {
+            // `#/cb?token=…` (hash router) or `#access_token=…?x=1`.
+            let route = if route.contains('=') {
+                self.redact_query(route)
+            } else {
+                route.to_string()
+            };
             format!("{route}?{}", self.redact_query(query))
         } else if body.contains('=') {
             self.redact_query(body)

@@ -16,15 +16,14 @@ pub enum KeyContext {
 
 /// Lowercases a key and drops separators: `api-Key`, `api_key` and `apiKey` all become `apikey`.
 fn normalize(name: &str) -> String {
-    let decoded = percent_decode(name);
-    decoded
+    percent_decode(name)
         .chars()
         .filter(|c| !matches!(c, '-' | '_' | '.' | ' '))
         .flat_map(char::to_lowercase)
         .collect()
 }
 
-/// Keys that look sensitive but hold counts, types or paging cursors.
+/// Keys that look sensitive but hold counts, types, flags or paging cursors.
 fn is_harmless(key: &str) -> bool {
     const EXACT: [&str; 8] = [
         "tokentype",
@@ -36,15 +35,39 @@ fn is_harmless(key: &str) -> bool {
         "hastoken",
         "haspassword",
     ];
-    // LLM usage counters: max_tokens, input_tokens, completion_tokens, ...
-    let token_counter = key.len() > "tokens".len() && key.ends_with("tokens");
-    EXACT.contains(&key) || token_counter || key.ends_with("length") || key.ends_with("method")
+    // LLM usage counters.
+    const TOKEN_COUNTERS: [&str; 8] = [
+        "maxtokens",
+        "inputtokens",
+        "outputtokens",
+        "completiontokens",
+        "prompttokens",
+        "totaltokens",
+        "cachedtokens",
+        "reasoningtokens",
+    ];
+    EXACT.contains(&key)
+        || TOKEN_COUNTERS.iter().any(|counter| key.ends_with(counter))
+        || key.ends_with("length")
+        || key.ends_with("method")
 }
 
-/// Keys in JSON, form bodies and URLs whose values are secrets.
+/// Keys in JSON, form bodies and URLs whose values are secrets. Form keys
+/// such as `card[cvc]` are also checked by their last bracketed part.
 pub fn is_sensitive_key(name: &str, context: KeyContext) -> bool {
+    let bracketed = name
+        .strip_suffix(']')
+        .and_then(|n| n.rsplit_once('['))
+        .map(|(_, inner)| inner);
+    if bracketed.is_some_and(|inner| is_sensitive_key(inner, context)) {
+        return true;
+    }
+    is_sensitive_normalized(&normalize(name), context)
+}
+
+fn is_sensitive_normalized(key: &str, context: KeyContext) -> bool {
     // Substrings that mark a secret wherever they appear in the key.
-    const CONTAINS: [&str; 17] = [
+    const CONTAINS: [&str; 24] = [
         "password",
         "passwd",
         "passphrase",
@@ -54,85 +77,106 @@ pub fn is_sensitive_key(name: &str, context: KeyContext) -> bool {
         "apikey",
         "accesskey",
         "privatekey",
+        "sessionkey",
+        "authkey",
         "cardnumber",
+        "ccnumber",
+        "cccsc",
+        "cccvc",
         "securitycode",
         "sessionid",
         "signature",
         "credential",
+        "verifier",
         "jwt",
         "samlresponse",
         "samlrequest",
+        "onetimecode",
     ];
     // Words that are secrets only as the whole key.
-    const EXACT: [&str; 13] = [
+    const EXACT: [&str; 18] = [
         "pass",
         "pwd",
         "auth",
         "authorization",
         "otp",
+        "totp",
+        "mfa",
         "cvv",
         "cvc",
+        "csc",
         "ssn",
         "pin",
         "session",
+        "sid",
+        "phpsessid",
         "ticket",
         "relaystate",
         "clientassertion",
     ];
     // Words that are secrets as the whole key in a URL, but ordinary words in data.
     const URL_ONLY: [&str; 4] = ["key", "code", "sig", "oauthverifier"];
-    // One-time codes: otp_code, mfa_code, verification_code ... but not country_code.
-    const CODE_PREFIXES: [&str; 11] = [
+    // One-time codes: otp_code, verification_code, twoFactorCode ... but not country_code.
+    const CODE_PREFIXES: [&str; 14] = [
         "otp",
         "mfa",
         "2fa",
         "sms",
         "auth",
+        "authorization",
         "verification",
         "totp",
         "reset",
         "recovery",
         "backup",
         "confirmation",
+        "twofactor",
+        "login",
     ];
-
-    let key = normalize(name);
-    if is_harmless(&key) {
+    if is_harmless(key) {
         return false;
     }
     CONTAINS.iter().any(|part| key.contains(part))
-        || EXACT.contains(&key.as_str())
-        || (context == KeyContext::Url && URL_ONLY.contains(&key.as_str()))
+        || EXACT.contains(&key)
+        || (context == KeyContext::Url && URL_ONLY.contains(&key))
         || key
             .strip_suffix("code")
             .is_some_and(|prefix| CODE_PREFIXES.contains(&prefix))
 }
 
-/// Secrets that are usually digits, so numeric values under these keys are masked too.
-pub fn is_numeric_secret(name: &str) -> bool {
-    let key = normalize(name);
-    ["pin", "cvv", "cvc", "otp", "securitycode", "passcode"].contains(&key.as_str())
-        || key.ends_with("code") && is_sensitive_key(name, KeyContext::Data)
-}
-
 /// HTTP headers that carry credentials or session state.
 pub fn is_sensitive_header(name: &str) -> bool {
-    const EXACT: [&str; 4] = ["authorization", "proxy-authorization", "cookie", "set-cookie"];
-    let lower = name.to_ascii_lowercase();
-    if EXACT.contains(&lower.as_str()) {
+    const EXACT: [&str; 5] = [
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-auth",
+    ];
+    // Header names that only look like keys.
+    const HARMLESS: [&str; 3] = ["secwebsocketkey", "idempotencykey", "xidempotencykey"];
+    if EXACT.contains(&name.to_ascii_lowercase().as_str()) {
         return true;
     }
     let key = normalize(name);
+    if HARMLESS.contains(&key.as_str()) {
+        return false;
+    }
     // X-Api-Key, X-Auth-Key, Ocp-Apim-Subscription-Key, X-Signature, Cf-Access-Jwt-Assertion ...
     ["key", "signature", "jwt", "assertion", "session"]
         .iter()
         .any(|suffix| key.ends_with(suffix))
-        || is_sensitive_key(name, KeyContext::Data)
+        || is_sensitive_normalized(&key, KeyContext::Data)
 }
 
-/// Headers whose value is a URL, which can carry secrets in its query or fragment.
+/// Headers whose scheme is kept when the value is masked (`Bearer [redacted]`).
+pub fn keeps_auth_scheme(name: &str) -> bool {
+    ["authorization", "proxy-authorization"].contains(&name.to_ascii_lowercase().as_str())
+}
+
+/// Headers whose value is a URL or path: `Referer`, `Location`, and HTTP/2's `:path`.
 pub fn is_url_header(name: &str) -> bool {
-    ["referer", "location", "content-location", "refresh", "origin"]
+    ["referer", "location", "content-location", "origin", ":path"]
         .contains(&name.to_ascii_lowercase().as_str())
 }
 
@@ -141,29 +185,54 @@ pub fn is_cookie_header(name: &str) -> bool {
     ["cookie", "set-cookie"].contains(&name.to_ascii_lowercase().as_str())
 }
 
-/// Token shapes found in free text, header values and query values. The first
-/// capture group is the part replaced, so a scheme such as `Bearer ` is kept.
-pub static TOKEN_SHAPES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    [
+/// A token shape found in free text, header values and URLs. The first capture
+/// group is the part replaced, so a scheme such as `Bearer ` is kept.
+pub struct TokenShape {
+    pub pattern: Regex,
+    /// Also require the captured value to look like a token, so prose such as
+    /// "Basic authentication required" is left alone.
+    pub needs_token_like_value: bool,
+}
+
+pub static TOKEN_SHAPES: LazyLock<Vec<TokenShape>> = LazyLock::new(|| {
+    let shape = |pattern: &str, needs_token_like_value| TokenShape {
+        pattern: Regex::new(pattern).expect("token pattern is valid"),
+        needs_token_like_value,
+    };
+    vec![
         // Authorization schemes: Bearer <token>, Basic <base64>, Token <token>
-        r"(?i)\b(?:bearer|basic|token)\s+([a-z0-9._~+/=-]{8,})",
+        shape(
+            r"\b(?:Bearer|bearer|BEARER|Basic|Token)\s+([A-Za-z0-9._~+/=-]{8,})",
+            true,
+        ),
         // JSON Web Tokens
-        r"\b(eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,})",
-        // Prefixed API keys: Stripe, GitHub, Slack, GitLab, npm, SendGrid
-        r"\b((?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abpers]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{30,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,})",
-        // AWS access key IDs and Google API keys
-        r"\b(AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})\b",
+        shape(
+            r"\b(eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,})",
+            false,
+        ),
+        // Prefixed API keys: OpenAI, Anthropic, Stripe, GitHub, Slack, GitLab, npm,
+        // SendGrid, Hugging Face, Shopify
+        shape(
+            r"\b(sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abpers]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{30,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{30,}|shp(?:at|ss|ca|pa)_[A-Fa-f0-9]{32})",
+            false,
+        ),
+        // AWS access key IDs (long-term and STS) and Google API keys
+        shape(r"\b((?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})\b", false),
+        // PEM private keys
+        shape(
+            r"(-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----)",
+            false,
+        ),
     ]
-    .iter()
-    .map(|p| Regex::new(p).expect("token pattern is valid"))
-    .collect()
 });
 
-/// `password=...` or `"token": "..."` inside free text, such as a GraphQL query
-/// or a console message. The capture group is the value.
+/// `password=...`, `auth_token: "..."` or `"otp": "..."` inside free text,
+/// such as a GraphQL query or a console message. Group 1 is the key; the value
+/// is group 2 (double-quoted), 3 (single-quoted) or 4 (bare). The key is then
+/// checked with [`is_sensitive_key`].
 pub static KEY_VALUE_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\b(?:password|passwd|pass|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret)["']?\s*[:=]\s*["']?([^\s"',;&)}\]]{3,})"#,
+        r#"(?i)([a-z0-9_.\[\]-]*(?:pass|pwd|secret|token|key|otp|pin|auth|session|sid|signature|credential|verifier|cvv|cvc|code)[a-z0-9_\]]*)["']?\s*[:=]\s*(?:"([^"]*)"|'([^']*)'|([^\s,&)}"']+))"#,
     )
     .expect("key-value pattern is valid")
 });
@@ -210,17 +279,33 @@ mod tests {
             "pass",
             "passphrase",
             "accessToken",
+            "refreshTokens",
+            "authTokens",
             "api-key",
             "api%5Fkey",
             "otp",
+            "totp",
+            "mfa",
             "mfa_code",
             "verification_code",
+            "one_time_code",
+            "twoFactorCode",
+            "authorization_code",
+            "code_verifier",
             "cardNumber",
+            "cc-number",
+            "cc-csc",
             "security_code",
+            "card[cvc]",
+            "user[pin]",
             "jwt",
             "SAMLResponse",
             "client_secret",
             "credentials",
+            "sessionKey",
+            "authKey",
+            "PHPSESSID",
+            "sid",
         ] {
             assert!(is_sensitive_key(k, KeyContext::Data), "{k}");
         }
@@ -232,10 +317,12 @@ mod tests {
             "email",
             "postcode",
             "country_code",
+            "status_code",
             "author",
             "keyboard",
             "max_tokens",
             "input_tokens",
+            "completion_tokens",
             "token_type",
             "nextPageToken",
             "hasPassword",
@@ -261,6 +348,7 @@ mod tests {
             "Authorization",
             "cookie",
             "Set-Cookie",
+            "X-Auth",
             "X-Auth-Token",
             "X-Api-Key",
             "X-Auth-Key",
@@ -271,7 +359,15 @@ mod tests {
         ] {
             assert!(is_sensitive_header(h), "{h}");
         }
-        for h in ["Accept", "Content-Type", "User-Agent", "Referer", "X-Request-Id"] {
+        for h in [
+            "Accept",
+            "Content-Type",
+            "User-Agent",
+            "Referer",
+            "X-Request-Id",
+            "Sec-WebSocket-Key",
+            "Idempotency-Key",
+        ] {
             assert!(!is_sensitive_header(h), "{h}");
         }
     }

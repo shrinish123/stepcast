@@ -1,33 +1,33 @@
 //! Redaction, applied before any recorded event is written to disk.
 //!
 //! Secrets are found in three ways:
-//! - by name: header names, and keys in JSON, form bodies and URLs ([`rules`]);
-//! - by shape: bearer tokens, JWTs and prefixed API keys in free text and values;
-//! - by value: a value masked by name or shape (8 characters or more) is
-//!   remembered and masked wherever it appears again in the session, such as an
-//!   auth header value that later shows up in a console message.
+//! - by name: header names, and keys in JSON, form bodies, URLs and
+//!   `key=value` text ([`rules`]);
+//! - by shape: bearer tokens, JWTs, prefixed API keys and private keys in free
+//!   text, header values and URLs;
+//! - by value: a token-like value masked by name or shape is remembered and
+//!   masked wherever it appears again later in the session, in text, values
+//!   and URLs ([`memory`]).
 //!
 //! Event types the redactor does not know are dropped rather than kept
 //! ([`Verdict::Drop`]), so adding a new event to the recorder needs a matching
-//! redaction rule here.
+//! rule in [`cdp`].
 //!
 //! Conventions: methods that take `&str` return the redacted copy; methods that
 //! take `&mut Value` redact in place.
 
 mod body;
 mod cdp;
+mod memory;
 pub(crate) mod rules;
 mod url;
 
+use memory::SecretMemory;
 use rules::KeyContext;
 use serde_json::Value;
 
 /// The text that replaces every redacted value.
 pub const MASK: &str = "[redacted]";
-
-/// Values shorter than this are not remembered for the by-value pass, so
-/// short masked values like `1234` do not wipe unrelated text.
-const MIN_REMEMBERED_LEN: usize = 8;
 
 /// Whether a recorded event is kept (after redaction) or dropped.
 #[must_use]
@@ -41,7 +41,7 @@ pub enum Verdict {
 #[derive(Debug, Default)]
 pub struct Redactor {
     count: usize,
-    remembered: Vec<String>,
+    memory: SecretMemory,
 }
 
 impl Redactor {
@@ -51,58 +51,58 @@ impl Redactor {
     }
 
     /// How many values have been masked so far. A value masked in several
-    /// places counts once per place.
+    /// places counts once per place, so this is approximate.
     pub fn count(&self) -> usize {
         self.count
     }
 
-    /// Records one masked value and returns the mask.
+    /// Masks one secret, remembering it for the by-value pass, and returns the mask.
     fn mask(&mut self, secret: &str) -> String {
-        self.count += 1;
-        let secret = secret.trim();
-        if secret.len() >= MIN_REMEMBERED_LEN
-            && secret != MASK
-            && !self.remembered.iter().any(|s| s == secret)
-        {
-            self.remembered.push(secret.to_string());
-        }
-        MASK.to_string()
+        self.memory.remember(secret);
+        self.mask_only(secret)
     }
 
-    fn is_remembered(&self, value: &str) -> bool {
-        self.remembered.iter().any(|s| s == value.trim())
+    /// Masks a value without remembering it, for values that are rarely reused
+    /// elsewhere and churn a lot (most cookies).
+    fn mask_only(&mut self, _value: &str) -> String {
+        self.count += 1;
+        MASK.to_string()
     }
 
     /// Redacts free text: remembered secrets, URLs inside the text, token shapes
     /// and `key=value` pairs with sensitive key names.
     pub fn redact_text(&mut self, text: &str) -> String {
-        let mut out = text.to_string();
-        for secret in self.remembered.clone() {
-            let hits = out.matches(secret.as_str()).count();
-            if hits > 0 {
-                self.count += hits;
-                out = out.replace(secret.as_str(), MASK);
-            }
-        }
+        let (mut out, hits) = self.memory.mask_in(text, MASK);
+        self.count += hits;
         if rules::URL_IN_TEXT.is_match(&out) {
             out = rules::URL_IN_TEXT
                 .replace_all(&out, |caps: &regex::Captures| self.redact_url(&caps[0]))
                 .into_owned();
         }
-        for pattern in rules::TOKEN_SHAPES.iter() {
-            out = self.mask_capture(pattern, &out);
-        }
-        self.mask_capture(&rules::KEY_VALUE_IN_TEXT, &out)
+        out = self.mask_token_shapes(&out);
+        self.mask_key_values(&out)
     }
 
-    /// Replaces the first capture group of each match, keeping the rest.
-    fn mask_capture(&mut self, pattern: &regex::Regex, text: &str) -> String {
+    /// Masks token shapes (bearer tokens, JWTs, API keys) and remembered values,
+    /// without the URL and `key=value` passes. Used on URLs themselves.
+    fn mask_token_shapes(&mut self, text: &str) -> String {
+        let mut out = text.to_string();
+        for shape in rules::TOKEN_SHAPES.iter() {
+            out = self.mask_matches(&shape.pattern, &out, |value| {
+                !shape.needs_token_like_value || memory::looks_like_token(value) || value.contains('=')
+            });
+        }
+        out
+    }
+
+    /// Replaces the first capture group of each match that `accept` agrees with.
+    fn mask_matches(&mut self, pattern: &regex::Regex, text: &str, accept: impl Fn(&str) -> bool) -> String {
         let mut out = String::with_capacity(text.len());
         let mut last = 0;
         for caps in pattern.captures_iter(text) {
             let Some(secret) = caps.get(1) else { continue };
-            if secret.as_str().starts_with('[') {
-                continue; // already masked
+            if text[secret.start()..].starts_with(MASK) || !accept(secret.as_str()) {
+                continue;
             }
             out.push_str(&text[last..secret.start()]);
             out.push_str(&self.mask(secret.as_str()));
@@ -115,17 +115,45 @@ impl Redactor {
         out
     }
 
+    /// `password=...`, `auth_token: "..."`, `"otp": "..."` in free text.
+    fn mask_key_values(&mut self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0;
+        for caps in rules::KEY_VALUE_IN_TEXT.captures_iter(text) {
+            let key = &caps[1];
+            let Some(value) = caps.get(2).or_else(|| caps.get(3)).or_else(|| caps.get(4)) else {
+                continue;
+            };
+            let masked_already = text[value.start()..].starts_with(MASK);
+            if value.as_str().is_empty() || masked_already || !rules::is_sensitive_key(key, KeyContext::Data)
+            {
+                continue;
+            }
+            out.push_str(&text[last..value.start()]);
+            out.push_str(&self.mask(value.as_str()));
+            last = value.end();
+        }
+        if last == 0 {
+            return text.to_string();
+        }
+        out.push_str(&text[last..]);
+        out
+    }
+
     /// Whether a value looks like a token, whatever key it is stored under.
     fn looks_like_token(&self, value: &str) -> bool {
-        self.is_remembered(value) || rules::TOKEN_SHAPES.iter().any(|p| p.is_match(value))
+        self.memory.contains(value)
+            || rules::TOKEN_SHAPES
+                .iter()
+                .any(|shape| !shape.needs_token_like_value && shape.pattern.is_match(value))
     }
 
     /// Redacts a header map (`{"Authorization": "..."}`) in place.
     ///
-    /// Credential headers keep their scheme (`Bearer [redacted]`), cookies keep
+    /// `Authorization` keeps its scheme (`Bearer [redacted]`), cookies keep
     /// their names (`sid=[redacted]; theme=[redacted]`), URL headers such as
-    /// `Referer` and `Location` get URL redaction, and every other value is
-    /// scanned for token shapes.
+    /// `Referer`, `Location` and `:path` get URL redaction, and every other
+    /// value is scanned as free text.
     pub fn redact_headers(&mut self, headers: &mut Value) {
         let Value::Object(map) = headers else { return };
         for (name, value) in map.iter_mut() {
@@ -135,8 +163,10 @@ impl Redactor {
             }
             *text = if rules::is_cookie_header(name) {
                 self.redact_cookies(name, text)
-            } else if rules::is_sensitive_header(name) {
+            } else if rules::keeps_auth_scheme(name) {
                 self.redact_credential(text)
+            } else if rules::is_sensitive_header(name) {
+                self.mask(text)
             } else if rules::is_url_header(name) {
                 self.redact_url(text)
             } else {
@@ -157,8 +187,10 @@ impl Redactor {
         }
     }
 
-    /// Masks every cookie value, keeping cookie names and `Set-Cookie` attributes.
-    /// Chrome joins several `Set-Cookie` headers with newlines.
+    /// Masks every cookie value, keeping cookie names and `Set-Cookie`
+    /// attributes. Chrome joins several `Set-Cookie` headers with newlines.
+    /// Values of cookies with sensitive names (session, sid, token) are also
+    /// remembered for the by-value pass.
     fn redact_cookies(&mut self, header: &str, value: &str) -> String {
         let set_cookie = header.eq_ignore_ascii_case("set-cookie");
         value
@@ -166,16 +198,25 @@ impl Redactor {
             .map(|line| {
                 line.split(';')
                     .enumerate()
-                    .map(|(i, part)| match part.split_once('=') {
+                    .map(|(i, part)| {
                         // In Set-Cookie only the first pair is the cookie; the rest are attributes.
-                        Some((name, secret)) if !set_cookie || i == 0 => {
-                            if secret.trim().is_empty() {
-                                part.to_string()
-                            } else {
-                                format!("{name}={}", self.mask(secret))
+                        let is_cookie = !set_cookie || i == 0;
+                        match part.split_once('=') {
+                            Some((name, secret)) if is_cookie && !secret.trim().is_empty() => {
+                                let mask = if rules::is_sensitive_key(name.trim(), KeyContext::Data) {
+                                    self.mask(secret)
+                                } else {
+                                    self.mask_only(secret)
+                                };
+                                format!("{name}={mask}")
                             }
+                            // A cookie without a name is all value.
+                            None if is_cookie && !part.trim().is_empty() => {
+                                let leading = &part[..part.len() - part.trim_start().len()];
+                                format!("{leading}{}", self.mask(part.trim()))
+                            }
+                            _ => part.to_string(),
                         }
-                        _ => part.to_string(),
                     })
                     .collect::<Vec<_>>()
                     .join(";")
@@ -185,28 +226,24 @@ impl Redactor {
     }
 
     /// Redacts a JSON value in place: values under sensitive keys, URLs in
-    /// URL-valued fields, and token shapes in every string.
+    /// URL-valued fields, and secrets in every string.
     pub fn redact_json(&mut self, value: &mut Value) {
         match value {
             Value::Object(map) => {
                 // Console objects arrive as Chrome property previews:
                 // {"name": "password", "type": "string", "value": "hunter2"}.
-                let named_secret = map
+                let preview_of_secret = map
                     .get("name")
                     .and_then(Value::as_str)
-                    .filter(|name| rules::is_sensitive_key(name, KeyContext::Data))
-                    .map(str::to_string);
+                    .is_some_and(|name| rules::is_sensitive_key(name, KeyContext::Data));
                 for (key, child) in map.iter_mut() {
-                    if let Some(name) = named_secret.as_deref().filter(|_| key == "value") {
-                        self.mask_all(name, child);
-                    } else if rules::is_sensitive_key(key, KeyContext::Data) {
-                        self.mask_all(key, child);
-                    } else if is_url_key(key) && child.is_string() {
-                        if let Value::String(url) = child {
-                            *url = self.redact_url(url);
+                    let secret_value = preview_of_secret && key == "value";
+                    match child {
+                        _ if secret_value || rules::is_sensitive_key(key, KeyContext::Data) => {
+                            self.mask_all(child)
                         }
-                    } else {
-                        self.redact_json(child);
+                        Value::String(text) if is_url_key(key) => *text = self.redact_url_or_text(text),
+                        _ => self.redact_json(child),
                     }
                 }
             }
@@ -216,17 +253,28 @@ impl Redactor {
         }
     }
 
-    /// Masks every string under a sensitive key, at any depth. Numbers are
-    /// masked only for keys that usually hold numeric secrets (PINs, codes).
-    fn mask_all(&mut self, key: &str, value: &mut Value) {
+    /// A field named like a URL may still hold something else, such as a curl command.
+    fn redact_url_or_text(&mut self, value: &str) -> String {
+        if url::looks_like_url(value) {
+            self.redact_url(value)
+        } else {
+            self.redact_text(value)
+        }
+    }
+
+    /// Masks every string and number under a sensitive key, at any depth.
+    /// Booleans and nulls say nothing secret and are kept.
+    fn mask_all(&mut self, value: &mut Value) {
         match value {
+            // Already redacted by a field-specific rule, such as "Bearer [redacted]".
+            Value::String(text) if text.contains(MASK) => {}
             Value::String(text) if !text.is_empty() => *text = self.mask(text),
-            Value::Number(n) if rules::is_numeric_secret(key) => {
+            Value::Number(n) => {
                 let n = n.to_string();
                 *value = Value::String(self.mask(&n));
             }
-            Value::Object(map) => map.values_mut().for_each(|child| self.mask_all(key, child)),
-            Value::Array(items) => items.iter_mut().for_each(|child| self.mask_all(key, child)),
+            Value::Object(map) => map.values_mut().for_each(|child| self.mask_all(child)),
+            Value::Array(items) => items.iter_mut().for_each(|child| self.mask_all(child)),
             _ => {}
         }
     }
@@ -237,10 +285,10 @@ impl Redactor {
     }
 }
 
-/// Keys whose string values are URLs: `url`, `documentURL`, `initiatorUrl`, `href`, ...
+/// Keys whose string values are URLs: `url`, `documentURL`, `redirectUri`, `href`, ...
 fn is_url_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    key.ends_with("url") || key.ends_with("uri") || key == "href" || key == "referrer"
+    let lower = key.to_ascii_lowercase();
+    lower.ends_with("url") || lower.ends_with("uri") || lower == "href" || lower == "referrer"
 }
 
 #[cfg(test)]
@@ -269,11 +317,14 @@ mod tests {
     }
 
     #[test]
-    fn json_masks_numeric_secrets_only_for_numeric_keys() {
+    fn json_masks_numbers_under_sensitive_keys() {
         let mut r = Redactor::new();
-        let mut v = json!({"pin": 1234, "password": 99, "otp_code": 456789});
+        let mut v = json!({"pin": 1234, "password": 12345678, "otp_code": 456789, "remember": true});
         r.redact_json(&mut v);
-        assert_eq!(v, json!({"pin": MASK, "password": 99, "otp_code": MASK}));
+        assert_eq!(
+            v,
+            json!({"pin": MASK, "password": MASK, "otp_code": MASK, "remember": true})
+        );
     }
 
     #[test]
@@ -291,22 +342,53 @@ mod tests {
     #[test]
     fn url_fields_inside_json() {
         let mut r = Redactor::new();
-        let mut v = json!({"documentURL": "https://app.test/reset?token=SECRET_DOC", "initiator": {"url": "https://app.test/?jwt=x"}});
+        let mut v = json!({
+            "documentURL": "https://app.test/reset?token=SECRET_DOC",
+            "initiator": {"url": "https://app.test/?jwt=x"},
+            "redirectUrl": "reset?token=SECRET_REL",
+            "curl": "curl -H 'Authorization: Bearer SECRET_CURL1234'"
+        });
         r.redact_json(&mut v);
-        assert!(!v.to_string().contains("SECRET_DOC"));
+        assert!(!v.to_string().contains("SECRET"), "{v}");
         assert_eq!(v["initiator"]["url"], "https://app.test/?jwt=[redacted]");
     }
 
     #[test]
-    fn text_tokens_urls_and_key_values() {
+    fn text_masks_secrets_and_keeps_prose() {
         let mut r = Redactor::new();
         let out = r.redact_text(
             "auth Bearer SECRET_BEARER1 and Basic dXNlcjpTRUNSRVQ= then fetch https://api.test/x?token=SECRET_URL password=SECRET_PW",
         );
         assert!(!out.contains("SECRET"), "{out}");
         assert!(!out.contains("dXNlcjpTRUNSRVQ"), "{out}");
-        assert!(out.contains("Bearer [redacted]"), "{out}");
-        assert!(out.contains("https://api.test/x?token=[redacted]"), "{out}");
+        assert!(out.starts_with("auth Bearer [redacted] and Basic [redacted] then fetch https://api.test/x?token=[redacted] password=[redacted]"), "{out}");
+    }
+
+    #[test]
+    fn prose_is_not_redacted_or_remembered() {
+        let mut r = Redactor::new();
+        let prose = "Basic authentication required. Invalid token provided. token: undefined";
+        assert_eq!(
+            r.redact_text(prose),
+            "Basic authentication required. Invalid token provided. token: [redacted]"
+        );
+        assert_eq!(
+            r.redact_text("authentication failed for user"),
+            "authentication failed for user"
+        );
+        assert_eq!(r.redact_text("value was undefined"), "value was undefined");
+    }
+
+    #[test]
+    fn key_values_in_text() {
+        let mut r = Redactor::new();
+        let out = r.redact_text(
+            r#"auth_token=S1 csrf_token: "S2" newPassword=abc;def&next=1 user_password: 'ab cdefgh' otp=123456 status code: 404"#,
+        );
+        assert_eq!(
+            out,
+            r#"auth_token=[redacted] csrf_token: "[redacted]" newPassword=[redacted]&next=1 user_password: '[redacted]' otp=[redacted] status code: 404"#
+        );
     }
 
     #[test]
@@ -319,11 +401,26 @@ mod tests {
     #[test]
     fn remembered_values_are_masked_elsewhere() {
         let mut r = Redactor::new();
-        let mut h = json!({"X-Api-Key": "k-1234567890"});
+        let mut h = json!({"X-Api-Key": "k-1234567890abc"});
         r.redact_headers(&mut h);
         assert_eq!(
-            r.redact_text("calling with k-1234567890"),
+            r.redact_text("calling with k-1234567890abc"),
             "calling with [redacted]"
+        );
+        assert_eq!(
+            r.redact_url("https://a.test/api/k-1234567890abc/info"),
+            "https://a.test/api/[redacted]/info"
+        );
+    }
+
+    #[test]
+    fn ordinary_cookie_values_are_not_remembered() {
+        let mut r = Redactor::new();
+        let mut h = json!({"Cookie": "consent=accepted-all-2026; theme=dark-mode-v2"});
+        r.redact_headers(&mut h);
+        assert_eq!(
+            r.redact_text("consent accepted-all-2026"),
+            "consent accepted-all-2026"
         );
     }
 
@@ -332,10 +429,13 @@ mod tests {
         let mut r = Redactor::new();
         let mut h = json!({
             "Authorization": "Bearer SECRET_AUTH",
-            "Cookie": "sid=SECRET_SID; theme=dark",
+            "Cookie": "sid=SECRET_SID; theme=dark; SECRET_NAMELESS",
             "Set-Cookie": "sid=SECRET_NEW; Path=/; HttpOnly\nlang=en; Path=/",
             "Referer": "https://app.test/reset?token=SECRET_REF",
             "Location": "https://app.test/cb?code=SECRET_CODE#id_token=SECRET_LOC",
+            ":path": "/cb?code=SECRET_PATH&state=1",
+            "Refresh": "5; url=https://a.test/?token=SECRET_REFRESH",
+            "X-Api-Key": "abc defghijk",
             "X-Custom": "Bearer SECRET_CUSTOM1",
             "Accept": "application/json",
             "X-Empty-Token": ""
@@ -343,12 +443,35 @@ mod tests {
         r.redact_headers(&mut h);
         assert!(!h.to_string().contains("SECRET"), "{h}");
         assert_eq!(h["Authorization"], "Bearer [redacted]");
-        assert_eq!(h["Cookie"], "sid=[redacted]; theme=[redacted]");
+        assert_eq!(h["Cookie"], "sid=[redacted]; theme=[redacted]; [redacted]");
         assert_eq!(
             h["Set-Cookie"],
             "sid=[redacted]; Path=/; HttpOnly\nlang=[redacted]; Path=/"
         );
+        assert_eq!(h[":path"], "/cb?code=[redacted]&state=1");
+        assert_eq!(h["X-Api-Key"], MASK);
         assert_eq!(h["Accept"], "application/json");
         assert_eq!(h["X-Empty-Token"], "");
+    }
+
+    #[test]
+    fn token_shapes() {
+        let mut r = Redactor::new();
+        for secret in [
+            "sk-proj-abcdefghijklmnopqrstuvwx",
+            "sk-ant-api03-abcdefghijklmnopqrstu",
+            "ASIAABCDEFGHIJKLMNOP",
+            "hf_abcdefghijklmnopqrstuvwxyzABCDEF",
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----",
+        ] {
+            let out = r.redact_text(&format!("key is {secret} ok"));
+            assert_eq!(out, "key is [redacted] ok", "{secret}");
+        }
+    }
+
+    #[test]
+    fn already_masked_check_is_exact() {
+        let mut r = Redactor::new();
+        assert_eq!(r.redact_text("password=[hunter2]"), "password=[redacted]");
     }
 }

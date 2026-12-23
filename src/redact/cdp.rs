@@ -39,13 +39,15 @@ pub(super) fn redact(r: &mut Redactor, method: &str, params: &mut Value) -> Verd
             if let Some(headers) = params.get_mut("headers") {
                 r.redact_headers(headers);
             }
-            if let Some(Value::Array(blocked)) = params.get_mut("blockedCookies") {
-                for entry in blocked.iter_mut().filter_map(Value::as_object_mut) {
-                    if let Some(Value::String(line)) = entry.get_mut("cookieLine") {
-                        *line = r.redact_cookies("set-cookie", line);
-                    }
-                    if let Some(cookie) = object(entry, "cookie") {
-                        cookie_value(r, cookie);
+            for key in ["blockedCookies", "exemptedCookies"] {
+                if let Some(Value::Array(entries)) = params.get_mut(key) {
+                    for entry in entries.iter_mut().filter_map(Value::as_object_mut) {
+                        if let Some(Value::String(line)) = entry.get_mut("cookieLine") {
+                            *line = r.redact_cookies("set-cookie", line);
+                        }
+                        if let Some(cookie) = object(entry, "cookie") {
+                            cookie_value(r, cookie);
+                        }
                     }
                 }
             }
@@ -65,13 +67,16 @@ pub(super) fn redact(r: &mut Redactor, method: &str, params: &mut Value) -> Verd
             }
         }
         "Page.navigatedWithinDocument" => url_field(r, params, "url"),
-        // Console arguments, exception details and log entries are free-form.
-        "Runtime.consoleAPICalled" | "Runtime.exceptionThrown" | "Log.entryAdded" => {
-            for value in params.values_mut() {
-                r.redact_json(value);
-            }
-        }
+        // Console arguments, exception details and log entries are free-form;
+        // the general pass below covers them.
+        "Runtime.consoleAPICalled" | "Runtime.exceptionThrown" | "Log.entryAdded" => {}
         _ => return Verdict::Drop,
+    }
+    // A general pass over every field, so fields the rules above don't name
+    // (new Chrome fields, frame.name, ...) are still scanned. Values already
+    // redacted above are left as they are.
+    for value in params.values_mut() {
+        r.redact_json(value);
     }
     Verdict::Keep
 }
@@ -239,6 +244,26 @@ mod tests {
         assert!(!sent.to_string().contains("SECRET"), "{sent}");
         assert!(!received.to_string().contains("SECRET"), "{received}");
         assert_eq!(sent["associatedCookies"][0]["cookie"]["name"], "sid");
+    }
+
+    #[test]
+    fn unnamed_fields_of_known_events_are_scanned() {
+        let mut r = Redactor::new();
+        let mut received = json!({"requestId": "1", "headers": {},
+            "exemptedCookies": [{"cookieLine": "sid=SECRET_X; Path=/", "cookie": {"name": "sid", "value": "SECRET_X"}}]});
+        let _ = r.redact_cdp_event("Network.responseReceivedExtraInfo", &mut received);
+        let mut nav = json!({"frame": {"id": "1", "url": "https://x.test/", "name": "token=SECRET_NAME"}});
+        let _ = r.redact_cdp_event("Page.frameNavigated", &mut nav);
+        assert!(!received.to_string().contains("SECRET"), "{received}");
+        assert!(!nav.to_string().contains("SECRET"), "{nav}");
+    }
+
+    #[test]
+    fn authorization_keeps_its_scheme_through_the_general_pass() {
+        let mut r = Redactor::new();
+        let mut p = json!({"request": {"url": "https://x.test/", "headers": {"Authorization": "Bearer abcdefghijkl"}}});
+        let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut p);
+        assert_eq!(p["request"]["headers"]["Authorization"], "Bearer [redacted]");
     }
 
     #[test]
