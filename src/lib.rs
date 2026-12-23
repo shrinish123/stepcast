@@ -4,4 +4,7 @@
 //! tested on its own.
 
 pub mod cli;
+pub mod host;
+pub mod paths;
+pub mod protocol;
 pub mod redact;

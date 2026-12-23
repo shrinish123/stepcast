@@ -1,0 +1,205 @@
+//! Messages exchanged between the extension, the native host and the CLI,
+//! and the records stored for each session.
+//!
+//! Every message is a JSON object with a `type` field.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Milliseconds since the Unix epoch, as reported by the browser.
+pub type Millis = f64;
+
+/// Sent by the extension to the native host.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum FromExtension {
+    Hello {
+        version: String,
+    },
+    Error {
+        error: String,
+    },
+    SessionStart {
+        session: String,
+        t: Millis,
+        url: String,
+        #[serde(default)]
+        title: String,
+    },
+    /// A Chrome DevTools Protocol event from the recorded tab.
+    Cdp {
+        session: String,
+        t: Millis,
+        method: String,
+        params: Value,
+    },
+    /// A click, input or submit seen in the page.
+    Step {
+        session: String,
+        t: Millis,
+        kind: StepKind,
+        #[serde(default)]
+        element: Element,
+        url: String,
+        #[serde(default)]
+        value: Option<String>,
+    },
+    /// A note added by a person or an agent with `stepcast mark`.
+    Mark {
+        session: String,
+        t: Millis,
+        text: String,
+    },
+    /// A JPEG screenshot, base64-encoded.
+    Shot {
+        session: String,
+        t: Millis,
+        label: String,
+        data: String,
+    },
+    SessionEnd {
+        session: String,
+        t: Millis,
+        #[serde(default)]
+        reason: String,
+    },
+}
+
+/// Sent by the native host to the extension.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum ToExtension {
+    /// Record the first tab whose URL contains `url_match`, or the active tab.
+    Start {
+        #[serde(rename = "match", skip_serializing_if = "Option::is_none")]
+        url_match: Option<String>,
+    },
+    Stop,
+    Mark {
+        text: String,
+    },
+    /// A report was written for a finished session.
+    Report {
+        session: String,
+        path: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StepKind {
+    Click,
+    Input,
+    Submit,
+}
+
+/// What the page told us about the element a step acted on.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Element {
+    pub tag: String,
+    pub role: String,
+    /// Accessible name: aria-label, label text, button text or placeholder.
+    pub name: String,
+    pub testid: String,
+    pub id: String,
+    pub input_type: String,
+    pub placeholder: String,
+}
+
+/// One line of a session's `events.jsonl`, written after redaction.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum Record {
+    SessionStart {
+        t: Millis,
+        url: String,
+        title: String,
+    },
+    Cdp {
+        t: Millis,
+        method: String,
+        params: Value,
+    },
+    Step {
+        t: Millis,
+        kind: StepKind,
+        element: Element,
+        url: String,
+        value: Option<String>,
+    },
+    Mark {
+        t: Millis,
+        text: String,
+    },
+    /// A screenshot saved next to the events file.
+    Shot {
+        t: Millis,
+        label: String,
+        file: String,
+    },
+    SessionEnd {
+        t: Millis,
+        reason: String,
+    },
+}
+
+/// A request from the CLI to the native host, one JSON line per connection.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum ControlRequest {
+    Start {
+        #[serde(rename = "match", skip_serializing_if = "Option::is_none")]
+        url_match: Option<String>,
+    },
+    Mark {
+        text: String,
+    },
+    /// Stop recording; the reply comes once the report is written.
+    Stop,
+}
+
+/// The native host's one-line reply to a [`ControlRequest`].
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum ControlResponse {
+    Ok,
+    Report { path: String },
+    Error { message: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn extension_messages_parse() {
+        let msg: FromExtension = serde_json::from_value(json!({
+            "type": "step", "session": "s1", "t": 1.0, "kind": "click",
+            "element": {"tag": "button", "role": "button", "name": "Create", "inputType": ""},
+            "url": "https://x.test"
+        }))
+        .unwrap();
+        let FromExtension::Step {
+            kind, element, value, ..
+        } = msg
+        else {
+            panic!("not a step")
+        };
+        assert_eq!(kind, StepKind::Click);
+        assert_eq!(element.name, "Create");
+        assert_eq!(value, None);
+    }
+
+    #[test]
+    fn start_command_uses_match_key() {
+        let json = serde_json::to_value(ToExtension::Start {
+            url_match: Some("smartui".into()),
+        })
+        .unwrap();
+        assert_eq!(json, json!({"type": "start", "match": "smartui"}));
+        let json = serde_json::to_value(ToExtension::Stop).unwrap();
+        assert_eq!(json, json!({"type": "stop"}));
+    }
+}
