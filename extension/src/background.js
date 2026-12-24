@@ -4,6 +4,7 @@
 import * as messages from './messages.js';
 import { NativeHost } from './native-host.js';
 import { Recorder } from './recorder.js';
+import { OFFSCREEN_URL } from './video-format.js';
 
 export const host = new NativeHost({
   onMessage: (message) => onHostMessage(message),
@@ -27,13 +28,17 @@ export async function onHostMessage(raw) {
   try {
     switch (message.type) {
       case 'start':
-        await recorder.start(await findTab(message.match), request);
+        // Off unless the agent asked: a video is not redacted.
+        await recorder.start(await findTab(message.match), request, { video: message.video });
         break;
       case 'stop':
         await stop();
         break;
       case 'mark':
         recorder.mark(message.text);
+        break;
+      case 'video-stop':
+        await recorder.stopVideo(message.session, message.reason);
         break;
       case 'report':
         await chrome.storage.local.remove('reportFailed');
@@ -104,7 +109,7 @@ export async function onPopupMessage(message) {
     }
     case 'start':
       try {
-        await recorder.start(await chrome.tabs.get(message.tabId));
+        await recorder.start(await chrome.tabs.get(message.tabId), null, { video: message.video === true });
         return { ok: true };
       } catch (error) {
         return { ok: false, error: messages.errorText(error) };
@@ -122,7 +127,7 @@ async function recordedTabs() {
   const tabs = await Promise.all(
     recorder.recordedTabIds.map((id) =>
       chrome.tabs.get(id).then(
-        (tab) => ({ id: tab.id, title: tab.title ?? '', url: tab.url ?? '' }),
+        (tab) => ({ id: tab.id, title: tab.title ?? '', url: tab.url ?? '', video: recorder.hasVideo(tab.id) }),
         () => null,
       ),
     ),
@@ -138,6 +143,13 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     else recorder.onFrameLoaded(tabId);
     // A listener in a tab that is not recorded (its disarm never reached it) disarms itself.
     reply({ recording: recorder.sessions.has(tabId) });
+    return false;
+  }
+  // Pieces of video from the offscreen document. Answered at once, so the
+  // document's send settles and it sends the next piece.
+  if (message?.stepcast === 'video' && !sender.tab && sender.url === chrome.runtime.getURL(OFFSCREEN_URL)) {
+    recorder.onVideoMessage(message);
+    reply({ ok: true });
     return false;
   }
   if (typeof message?.popup === 'string' && !sender.tab) {

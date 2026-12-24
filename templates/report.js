@@ -112,4 +112,95 @@
   });
   window.addEventListener('hashchange', reveal);
   reveal();
+
+  // The video beside the steps. A step's time, or a click on its row, shows
+  // that moment, and the step on screen is marked while the video plays.
+  const video = document.getElementById('session-video');
+  if (video) {
+    // When the video's first frame was recorded, in ms after the recording started.
+    const offset = Number(video.dataset.offset) || 0;
+    const rows = Array.from(document.querySelectorAll('.timeline li[data-at]'));
+    const times = rows.map((row) => Number(row.dataset.at));
+
+    // The recorder writes no length into the file, so the browser learns it
+    // only once it has read to the end. A seek far past the end makes it
+    // look; a seek asked for meanwhile waits for that.
+    let measuring = false;
+    let wanted = null;
+    const measure = () => {
+      if (video.duration === Infinity && !measuring) {
+        measuring = true;
+        video.currentTime = 1e101;
+      }
+    };
+    video.addEventListener('loadedmetadata', measure);
+    // A long page may finish parsing after the video has loaded.
+    if (video.readyState >= HTMLMediaElement.HAVE_METADATA) {
+      measure();
+    }
+    const seek = (at) => {
+      const time = Math.max(0, (at - offset) / 1000);
+      if (measuring) {
+        wanted = time;
+      } else {
+        video.currentTime = time;
+      }
+    };
+
+    // The last step at or before the moment on screen.
+    const shownAt = () => {
+      const now = offset + video.currentTime * 1000;
+      let low = 0;
+      let high = times.length;
+      while (low < high) {
+        const middle = (low + high) >> 1;
+        if (times[middle] <= now) {
+          low = middle + 1;
+        } else {
+          high = middle;
+        }
+      }
+      return rows[low - 1] ?? null;
+    };
+    let current = null;
+    const mark = () => {
+      const row = measuring ? null : shownAt();
+      if (row === current) {
+        return;
+      }
+      current?.classList.remove('current');
+      current?.removeAttribute('aria-current');
+      current = row;
+      current?.classList.add('current');
+      current?.setAttribute('aria-current', 'step');
+    };
+    video.addEventListener('seeked', () => {
+      if (measuring) {
+        measuring = false;
+        video.currentTime = wanted ?? 0;
+        wanted = null;
+      }
+      mark();
+    });
+    video.addEventListener('timeupdate', mark);
+
+    document.querySelector('.timeline')?.addEventListener('click', (event) => {
+      const row = event.target.closest('li[data-at]');
+      // Links and the screenshot buttons do their own thing.
+      if (!row || (event.target.closest('a, button') && !event.target.closest('.seek'))) {
+        return;
+      }
+      seek(Number(row.dataset.at));
+    });
+
+    // A video played from beside the report that is not there. On a large
+    // report the error can fire before this script runs, so check it too.
+    // (Not networkState: it reads NO_SOURCE before a present file starts
+    // loading.)
+    const showMissing = () => {
+      document.querySelector('.video-missing')?.removeAttribute('hidden');
+    };
+    video.addEventListener('error', showMissing);
+    if (video.error) showMissing();
+  }
 })();
