@@ -287,5 +287,136 @@
       "executionContextId": 1,
       "timestamp": 1798062487000.0
     }
+  },
+  {
+    "method": "Network.requestWillBeSent",
+    "params": {
+      "requestId": "1000.7",
+      "documentURL": "https://app.test/login?next=%2Freset%3Ftoken%3DSECRET_29&lang=KEEP_lang2",
+      "request": {
+        "url": "https://app.test/session",
+        "method": "POST",
+        "headers": {
+          "Content-Type": "multipart/form-data; boundary=----WebKitFormBoundaryAbC123xYz"
+        },
+        "postData": "------WebKitFormBoundaryAbC123xYz\r\nContent-Disposition: form-data; name=\"email\"\r\n\r\nKEEP_mpemail\r\n------WebKitFormBoundaryAbC123xYz\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nSECRET_28\r\n------WebKitFormBoundaryAbC123xYz--\r\n",
+        "hasPostData": true,
+        "trustTokenParams": {
+          "operation": "KEEP_Redemption",
+          "refreshPolicy": "KEEP_UseCached",
+          "issuers": [
+            "https://issuer.test"
+          ]
+        }
+      },
+      "type": "Fetch"
+    }
+  },
+  {
+    "method": "Network.requestWillBeSent",
+    "params": {
+      "requestId": "1000.8",
+      "documentURL": "https://app.test/",
+      "request": {
+        "url": "https://api.test/v1/signup",
+        "method": "POST",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "postData": "{\"email\":\"KEEP_signup\",\"password\":\"SECRET_pw\"}"
+      },
+      "type": "Fetch"
+    }
+  },
+  {
+    "method": "Network.responseReceived",
+    "params": {
+      "requestId": "1000.8",
+      "type": "Fetch",
+      "response": {
+        "url": "https://api.test/v1/signup",
+        "status": 401,
+        "statusText": "Unauthorized",
+        "headers": {
+          "access-control-allow-credentials": "true",
+          "access-control-allow-origin": "https://app.test",
+          "www-authenticate": "Bearer realm=\"KEEP_realm\", error=\"invalid_token\"",
+          "content-type": "application/json"
+        },
+        "mimeType": "application/json"
+      }
+    }
+  },
+  {
+    "method": "Runtime.consoleAPICalled",
+    "params": {
+      "type": "log",
+      "args": [
+        {
+          "type": "string",
+          "value": "retrying with Authorization: Basic SECRET_30 (KEEP_retry)"
+        },
+        {
+          "type": "string",
+          "value": "debug signup KEEP_dbg SECRET_pw"
+        },
+        {
+          "type": "string",
+          "value": "connect ECONNREFUSED postgres://KEEP_dbuser:SECRET_31@db:5432/app"
+        },
+        {
+          "type": "string",
+          "value": "request body {\\\"password\\\":\\\"SECRET_32\\\",\\\"note\\\":\\\"KEEP_esc\\\"}"
+        },
+        {
+          "type": "string",
+          "value": "Invalid password: must be 8 characters"
+        },
+        {
+          "type": "object",
+          "subtype": "map",
+          "className": "Map",
+          "description": "Map(2)",
+          "preview": {
+            "type": "object",
+            "subtype": "map",
+            "overflow": false,
+            "properties": [],
+            "entries": [
+              {
+                "key": {
+                  "type": "string",
+                  "description": "password",
+                  "overflow": false,
+                  "properties": []
+                },
+                "value": {
+                  "type": "string",
+                  "description": "SECRET_33",
+                  "overflow": false,
+                  "properties": []
+                }
+              },
+              {
+                "key": {
+                  "type": "string",
+                  "description": "theme",
+                  "overflow": false,
+                  "properties": []
+                },
+                "value": {
+                  "type": "string",
+                  "description": "KEEP_dark",
+                  "overflow": false,
+                  "properties": []
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "executionContextId": 1,
+      "timestamp": 1798062487100.0
+    }
   }
 ]

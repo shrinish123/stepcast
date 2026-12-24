@@ -27,3 +27,27 @@ fn large_body_after_many_remembered_secrets() {
         "redacting a 40k-field body took {elapsed:?}"
     );
 }
+
+#[test]
+#[ignore = "timing test; run in release mode"]
+fn new_secrets_on_every_event_past_the_cap() {
+    // A long session that meets a new token on every request: the memory fills,
+    // forgets its oldest values, and must not rebuild its whole automaton each time.
+    let mut redactor = Redactor::new();
+    let started = Instant::now();
+    for i in 0..5000 {
+        let mut headers = json!({"Authorization": format!("Bearer tok-{i:08}-abcdefXYZ")});
+        redactor.redact_headers(&mut headers);
+        let _ = redactor.redact_url(&format!(
+            "https://bucket.test/img{i}.png?X-Amz-Signature=deadbeef{i:08}cafebabe"
+        ));
+        let _ = redactor.redact_text("fetch finished, rendering the dashboard for user 42");
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed.as_secs_f64() < 1.0,
+        "5000 events with a new secret each took {elapsed:?}"
+    );
+    let reused = redactor.redact_text("retry with tok-00004999-abcdefXYZ");
+    assert_eq!(reused, "retry with [redacted]");
+}

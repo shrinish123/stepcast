@@ -53,4 +53,11 @@ fn no_planted_secret_survives_and_ordinary_values_do() {
         output.contains(r#"\"max_tokens\":1024"#),
         "counters must stay readable (the body is a JSON string, so its quotes are escaped)"
     );
+    for kept in [
+        "Invalid password: must be 8 characters",
+        r#""access-control-allow-credentials":"true""#,
+        "Authorization: Basic [redacted]",
+    ] {
+        assert!(output.contains(kept), "{kept} must stay readable\n{output}");
+    }
 }

@@ -5,17 +5,23 @@
 //! Works on the text rather than through a URL parser so the rest of the URL
 //! is kept exactly as recorded.
 
+use super::memory::Recall;
 use super::rules::{self, KeyContext};
 use super::{MASK, Redactor};
 use regex::Regex;
+use serde_json::Value;
 use std::sync::LazyLock;
 
 static PATH_PARAM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r";([^=;/?#]+)=([^;/?#]*)").expect("path parameter pattern is valid"));
 
 const SCHEMES: [&str; 4] = ["http://", "https://", "ws://", "wss://"];
-/// Schemes whose URLs carry no query secrets worth parsing, only opaque data.
+/// Schemes whose URLs have no query to parse. Their text is still scanned,
+/// except for `blob:` URLs and base64 `data:` URLs, which hold no secrets
+/// worth the cost of scanning megabytes of encoded bytes.
 const OPAQUE_SCHEMES: [&str; 3] = ["data:", "blob:", "javascript:"];
+/// How many layers of encoded values (`?next=%2Fcb%3Fnext%3D…`) are opened.
+const MAX_NESTING: u8 = 4;
 
 /// Absolute web URLs, paths, and anything with a query or fragment
 /// (relative `cb?code=…`, app links `myapp://callback#access_token=…`).
@@ -31,12 +37,12 @@ impl Redactor {
     /// Redacts a URL: query and fragment parameters, a password in the
     /// authority, sensitive path parameters, and token shapes or remembered
     /// secrets anywhere in it. Absolute, relative (`/cb`, `cb?x`, `../cb?x`) and
-    /// app-scheme (`myapp://cb#…`) URLs are all handled; `data:` and `blob:`
-    /// URLs are returned unchanged.
+    /// app-scheme (`myapp://cb#…`) URLs are all handled; `data:` and
+    /// `javascript:` URLs are scanned as text.
     pub fn redact_url(&mut self, url: &str) -> String {
         let lower = url.get(..12).unwrap_or(url).to_ascii_lowercase();
         if OPAQUE_SCHEMES.iter().any(|s| lower.starts_with(s)) {
-            return url.to_string();
+            return self.redact_opaque_url(url);
         }
         let (before_fragment, fragment) = match url.split_once('#') {
             Some((before, fragment)) => (before, Some(fragment)),
@@ -66,6 +72,17 @@ impl Redactor {
         out
     }
 
+    /// `data:text/html,…?token=…` and `javascript:` URLs are scanned as text.
+    fn redact_opaque_url(&mut self, url: &str) -> String {
+        let header = url.split(',').next().unwrap_or(url);
+        let base64_data = header.to_ascii_lowercase().ends_with(";base64");
+        if url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("blob:")) || base64_data {
+            url.to_string()
+        } else {
+            self.redact_text(url)
+        }
+    }
+
     /// Redacts a URL fragment, with or without its leading `#`:
     /// `access_token=…&state=1` and hash-router `/cb?token=…` both work.
     pub fn redact_fragment(&mut self, fragment: &str) -> String {
@@ -90,8 +107,9 @@ impl Redactor {
     }
 
     /// Masks sensitive values in an `a=1&b=2` string (query strings, fragments and
-    /// form bodies). A value is masked when its key is sensitive or the value
-    /// itself looks like a token. A stray `?` inside the string also separates pairs.
+    /// form bodies). A value is masked when its key is sensitive, the value
+    /// itself looks like a token, or it is an encoded URL, query or JSON with a
+    /// secret inside. A stray `?` inside the string also separates pairs.
     pub fn redact_query(&mut self, query: &str) -> String {
         query
             .split_inclusive(['&', '?'])
@@ -114,10 +132,37 @@ impl Redactor {
         }
         let decoded = rules::percent_decode(value);
         if rules::is_sensitive_key(key, KeyContext::Url) || self.looks_like_token(&decoded) {
-            format!("{key}={}", self.mask(&decoded))
+            format!("{key}={}", self.mask_key(key, &decoded))
+        } else if value.contains('%') && self.holds_nested_secret(&decoded) {
+            // The secret inside is remembered on its own; the whole value is masked.
+            format!("{key}={}", self.mask_only(&decoded))
         } else {
             pair.to_string()
         }
+    }
+
+    /// Whether a decoded value that is itself a URL, query string or JSON
+    /// (`?next=%2Freset%3Ftoken%3D…`, `payload=%7B%22password%22…`) has a
+    /// secret inside. Secrets found are remembered but not counted.
+    fn holds_nested_secret(&mut self, decoded: &str) -> bool {
+        if self.nesting >= MAX_NESTING {
+            return false;
+        }
+        let before = self.count;
+        self.nesting += 1;
+        if decoded.trim_start().starts_with(['{', '[']) {
+            if let Ok(mut json) = serde_json::from_str::<Value>(decoded) {
+                self.redact_json(&mut json);
+            }
+        } else if looks_like_url(decoded) || decoded.contains("://") {
+            let _ = self.redact_url(decoded);
+        } else if decoded.contains('=') {
+            let _ = self.redact_query(decoded);
+        }
+        self.nesting -= 1;
+        let found = self.count > before;
+        self.count = before;
+        found
     }
 
     /// `scheme://user:password@host/path;params` with the password and
@@ -132,8 +177,12 @@ impl Redactor {
         };
         let authority = match authority.rsplit_once('@') {
             Some((userinfo, host)) => match userinfo.split_once(':') {
-                Some((user, password)) if !password.is_empty() => {
-                    format!("{user}:{}@{host}", self.mask(&rules::percent_decode(password)))
+                Some((user, password)) if !password.is_empty() && password != MASK => {
+                    let password = rules::percent_decode(password);
+                    format!(
+                        "{user}:{}@{host}",
+                        self.mask_as(&password, Recall::IfPasswordLike)
+                    )
                 }
                 _ => authority.to_string(),
             },
@@ -149,8 +198,8 @@ impl Redactor {
         PATH_PARAM
             .replace_all(path, |caps: &regex::Captures| {
                 let (key, value) = (&caps[1], &caps[2]);
-                if !value.is_empty() && rules::is_sensitive_key(key, KeyContext::Url) {
-                    format!(";{key}={}", self.mask(value))
+                if !value.is_empty() && value != MASK && rules::is_sensitive_key(key, KeyContext::Url) {
+                    format!(";{key}={}", self.mask_key(key, value))
                 } else {
                     caps[0].to_string()
                 }
@@ -236,7 +285,14 @@ mod tests {
     #[test]
     fn relative_and_other_schemes() {
         assert_eq!(redact("/cb?code=SECRET"), "/cb?code=[redacted]");
-        assert_eq!(redact("data:text/plain;token=abc"), "data:text/plain;token=abc");
+        assert_eq!(
+            redact("data:text/plain;token=abc"),
+            "data:text/plain;token=[redacted]"
+        );
+        assert_eq!(
+            redact("data:image/png;base64,dG9rZW49YWJj"),
+            "data:image/png;base64,dG9rZW49YWJj"
+        );
         assert_eq!(
             redact("blob:https://x.test/1?token=a"),
             "blob:https://x.test/1?token=a"
@@ -250,5 +306,49 @@ mod tests {
             r.redact_fragment("#access_token=SECRET"),
             "#access_token=[redacted]"
         );
+    }
+
+    #[test]
+    fn encoded_urls_inside_query_values() {
+        assert_eq!(
+            redact("https://a.test/login?next=%2Freset%3Ftoken%3DSECRET_NEXT&lang=en"),
+            "https://a.test/login?next=[redacted]&lang=en"
+        );
+        assert_eq!(
+            redact("https://a.test/login?redirect=https%3A%2F%2Fb.test%2Fcb%3Faccess_token%3DSECRET_RD"),
+            "https://a.test/login?redirect=[redacted]"
+        );
+        assert_eq!(
+            redact("https://a.test/login?next=%2Fdashboard%3Ftab%3D2"),
+            "https://a.test/login?next=%2Fdashboard%3Ftab%3D2"
+        );
+    }
+
+    #[test]
+    fn nested_secrets_are_remembered_once_and_counted_once() {
+        let mut r = Redactor::new();
+        let out = r.redact_url("https://a.test/?next=%2Fcb%3Ftoken%3Dabc123def456ghi");
+        assert_eq!(out, "https://a.test/?next=[redacted]");
+        assert_eq!(r.count(), 1);
+        assert_eq!(r.redact_text("then abc123def456ghi"), "then [redacted]");
+    }
+
+    #[test]
+    fn already_masked_parts_are_not_counted_again() {
+        let mut r = Redactor::new();
+        for url in [
+            "https://u:[redacted]@a.test/a;jsessionid=[redacted]?token=[redacted]",
+            "https://a.test/a;jsessionid=[redacted]",
+        ] {
+            assert_eq!(r.redact_url(url), url);
+        }
+        assert_eq!(r.count(), 0);
+    }
+
+    #[test]
+    fn userinfo_passwords_are_remembered_like_passwords() {
+        let mut r = Redactor::new();
+        let _ = r.redact_url("https://sam:hunter2@x.test/");
+        assert_eq!(r.redact_text("pw hunter2"), "pw [redacted]");
     }
 }

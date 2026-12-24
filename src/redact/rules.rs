@@ -1,6 +1,7 @@
 //! What counts as sensitive. Kept apart from the redaction walk so the rules
 //! are easy to read, extend and test.
 
+use super::memory::Recall;
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -23,9 +24,10 @@ fn normalize(name: &str) -> String {
         .collect()
 }
 
-/// Keys that look sensitive but hold counts, types, flags or paging cursors.
+/// Keys that look sensitive but hold counts, types, flags, paging cursors or
+/// ordinary words (`tokenizer`, `secretary`, `signatureAlgorithm`).
 fn is_harmless(key: &str) -> bool {
-    const EXACT: [&str; 8] = [
+    const EXACT: [&str; 9] = [
         "tokentype",
         "tokencount",
         "pagetoken",
@@ -34,6 +36,8 @@ fn is_harmless(key: &str) -> bool {
         "previouspagetoken",
         "hastoken",
         "haspassword",
+        // Chrome's Private State Token parameters: operation, refresh policy, issuers.
+        "trusttokenparams",
     ];
     // LLM usage counters.
     const TOKEN_COUNTERS: [&str; 8] = [
@@ -46,10 +50,14 @@ fn is_harmless(key: &str) -> bool {
         "cachedtokens",
         "reasoningtokens",
     ];
+    // Words that contain a secret-looking part: tokenizer, tokenization, secretary.
+    const WORDS: [&str; 2] = ["tokeniz", "secretar"];
     EXACT.contains(&key)
         || TOKEN_COUNTERS.iter().any(|counter| key.ends_with(counter))
+        || WORDS.iter().any(|word| key.contains(word))
         || key.ends_with("length")
         || key.ends_with("method")
+        || key.ends_with("algorithm")
 }
 
 /// Keys in JSON, form bodies and URLs whose values are secrets. Form keys
@@ -138,10 +146,111 @@ fn is_sensitive_normalized(key: &str, context: KeyContext) -> bool {
     }
     CONTAINS.iter().any(|part| key.contains(part))
         || EXACT.contains(&key)
+        // Session cookies: _myapp_session, laravel_session, connect.sid, JSESSIONID.
+        || key.ends_with("session")
+        || key.ends_with("sid")
         || (context == KeyContext::Url && URL_ONLY.contains(&key))
         || key
             .strip_suffix("code")
             .is_some_and(|prefix| CODE_PREFIXES.contains(&prefix))
+}
+
+/// How a value masked under `name` is remembered for the by-value pass.
+/// Request signatures are single-use and never remembered; values under
+/// password-like keys are remembered even when short.
+pub fn recall_for(name: &str) -> Recall {
+    const PASSWORD_LIKE: [&str; 4] = ["password", "passwd", "passphrase", "secret"];
+    let key = normalize(name);
+    if key.contains("signature") || key == "sig" {
+        Recall::Never
+    } else if PASSWORD_LIKE.iter().any(|part| key.contains(part)) || key == "pwd" {
+        Recall::IfPasswordLike
+    } else {
+        Recall::IfTokenLike
+    }
+}
+
+/// Keys whose numbers are counts, not secrets: `tokens: 1500`, `refreshTokens: 3`.
+pub fn is_counter_key(name: &str) -> bool {
+    normalize(name).ends_with("tokens")
+}
+
+/// Keys whose values start with an auth scheme: `Authorization: Basic …`.
+pub fn is_authorization_key(name: &str) -> bool {
+    let key = normalize(name);
+    key.ends_with("authorization") || key == "auth"
+}
+
+/// HTTP auth schemes, as written before a credential in free text.
+pub fn is_auth_scheme(word: &str) -> bool {
+    const SCHEMES: [&str; 11] = [
+        "bearer",
+        "basic",
+        "token",
+        "digest",
+        "negotiate",
+        "ntlm",
+        "bot",
+        "hawk",
+        "dpop",
+        "apikey",
+        "aws4-hmac-sha256",
+    ];
+    SCHEMES.iter().any(|scheme| word.eq_ignore_ascii_case(scheme))
+}
+
+/// A word that could be an auth scheme in a header value (`Bearer`, `Custom-Scheme`).
+pub fn is_scheme_word(word: &str) -> bool {
+    (1..=20).contains(&word.len())
+        && word.starts_with(|c: char| c.is_ascii_alphabetic())
+        && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// Ordinary words that follow a key in error messages, such as `must` in
+/// "Invalid password: must be 8 characters". They are not the value.
+pub fn is_prose_word(value: &str) -> bool {
+    const WORDS: [&str; 24] = [
+        "must",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "should",
+        "required",
+        "missing",
+        "invalid",
+        "incorrect",
+        "expired",
+        "not",
+        "cannot",
+        "too",
+        "does",
+        "did",
+        "has",
+        "have",
+        "needs",
+        "mismatch",
+        "wrong",
+        "failed",
+        "contains",
+    ];
+    WORDS.iter().any(|word| value.eq_ignore_ascii_case(word))
+}
+
+/// Whether the word after an auth scheme is a credential rather than prose:
+/// `Bearer abc123…` or `Basic dXNlcjpwYXNz`, but not `Basic authentication` or
+/// a challenge parameter such as `Bearer realm=example.com`.
+pub fn looks_like_credential(value: &str) -> bool {
+    let digits = value.chars().any(|c| c.is_ascii_digit());
+    let symbols = value
+        .chars()
+        .any(|c| matches!(c, '-' | '_' | '.' | '~' | '+' | '/'));
+    let padded = value.ends_with('=');
+    let inner_upper = value.chars().skip(1).any(|c| c.is_ascii_uppercase());
+    let lower = value.chars().any(|c| c.is_ascii_lowercase());
+    let parameter = value.trim_end_matches('=').contains('=');
+    !parameter && (digits || symbols || padded || (inner_upper && lower))
 }
 
 /// HTTP headers that carry credentials or session state.
@@ -159,19 +268,34 @@ pub fn is_sensitive_header(name: &str) -> bool {
         return true;
     }
     let key = normalize(name);
-    if HARMLESS.contains(&key.as_str()) {
+    if HARMLESS.contains(&key.as_str()) || lists_header_names(name) {
         return false;
     }
-    // X-Api-Key, X-Auth-Key, Ocp-Apim-Subscription-Key, X-Signature, Cf-Access-Jwt-Assertion ...
-    ["key", "signature", "jwt", "assertion", "session"]
+    // X-Api-Key, X-Auth-Key, Ocp-Apim-Subscription-Key, X-Signature, Cf-Access-Jwt-Assertion, X-Custom-Auth ...
+    ["key", "signature", "jwt", "assertion", "session", "auth"]
         .iter()
         .any(|suffix| key.ends_with(suffix))
         || is_sensitive_normalized(&key, KeyContext::Data)
 }
 
-/// Headers whose scheme is kept when the value is masked (`Bearer [redacted]`).
+/// CORS and `Allow` headers name headers and methods, or say `true`:
+/// `Access-Control-Allow-Credentials`, `Access-Control-Allow-Headers: Authorization`.
+fn lists_header_names(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("access-control-") || lower.starts_with("allow") || lower.contains("-allow-")
+}
+
+/// Headers whose scheme is kept when the value is masked (`Bearer [redacted]`):
+/// `Authorization`, `Proxy-Authorization`, `X-Custom-Auth`.
 pub fn keeps_auth_scheme(name: &str) -> bool {
-    ["authorization", "proxy-authorization"].contains(&name.to_ascii_lowercase().as_str())
+    let key = normalize(name);
+    key.ends_with("authorization") || key.ends_with("auth")
+}
+
+/// Auth challenges (`WWW-Authenticate: Bearer realm="api"`) name a scheme and
+/// its parameters, never a credential.
+pub fn is_challenge_header(name: &str) -> bool {
+    ["www-authenticate", "proxy-authenticate"].contains(&name.to_ascii_lowercase().as_str())
 }
 
 /// Headers whose value is a URL or path: `Referer`, `Location`, and HTTP/2's `:path`.
@@ -211,35 +335,37 @@ pub static TOKEN_SHAPES: LazyLock<Vec<TokenShape>> = LazyLock::new(|| {
             false,
         ),
         // Prefixed API keys: OpenAI, Anthropic, Stripe, GitHub, Slack, GitLab, npm,
-        // SendGrid, Hugging Face, Shopify
+        // SendGrid, Hugging Face, Shopify, Google OAuth access tokens
         shape(
-            r"\b(sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abpers]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{30,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{30,}|shp(?:at|ss|ca|pa)_[A-Fa-f0-9]{32})",
+            r"\b(sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|ya29\.[A-Za-z0-9_-]{20,}|(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abpers]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{30,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{30,}|shp(?:at|ss|ca|pa)_[A-Fa-f0-9]{32})",
             false,
         ),
         // AWS access key IDs (long-term and STS) and Google API keys
         shape(r"\b((?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})\b", false),
-        // PEM private keys
+        // PEM private keys; a key cut off before its END line is masked to the end of the text
         shape(
-            r"(-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----)",
+            r"(-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z))",
             false,
         ),
     ]
 });
 
-/// `password=...`, `auth_token: "..."` or `"otp": "..."` inside free text,
-/// such as a GraphQL query or a console message. Group 1 is the key; the value
-/// is group 2 (double-quoted), 3 (single-quoted) or 4 (bare). The key is then
+/// `password=...`, `auth_token: "..."`, `"otp": "..."` or escaped JSON
+/// (`{\"password\":\"...\"}`) inside free text, such as a GraphQL query or a
+/// console message. Group 1 is the key; the value is group 2 (double-quoted),
+/// 3 (single-quoted), 4 (escaped double-quoted) or 5 (bare). The key is then
 /// checked with [`is_sensitive_key`].
 pub static KEY_VALUE_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)([a-z0-9_.\[\]-]*(?:pass|pwd|secret|token|key|otp|pin|auth|session|sid|signature|credential|verifier|cvv|cvc|code)[a-z0-9_\]]*)["']?\s*[:=]\s*(?:"([^"]*)"|'([^']*)'|([^\s,&)}"']+))"#,
+        r#"(?i)([a-z0-9_.\[\]-]*(?:pass|pwd|secret|token|key|otp|pin|auth|session|sid|signature|credential|verifier|cvv|cvc|code)[a-z0-9_\]]*)\\?["']?\s*[:=]\s*(?:"([^"]*)"|'([^']*)'|\\"([^"\\]*)\\"|([^\s,&)}"']+))"#,
     )
     .expect("key-value pattern is valid")
 });
 
-/// URLs inside free text.
+/// URLs inside free text, of any scheme: web URLs, and connection strings such
+/// as `postgres://user:password@host` or `s3://key:secret@bucket`.
 pub static URL_IN_TEXT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"\b(?:https?|wss?)://[^\s"'<>`]+"#).expect("url pattern is valid"));
+    LazyLock::new(|| Regex::new(r#"\b[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>`]+"#).expect("url pattern is valid"));
 
 /// Decodes `%XX` escapes and `+`; invalid escapes are kept as they are.
 pub fn percent_decode(text: &str) -> String {
@@ -306,6 +432,10 @@ mod tests {
             "authKey",
             "PHPSESSID",
             "sid",
+            "_myapp_session",
+            "laravel_session",
+            "connect.sid",
+            "JSESSIONID",
         ] {
             assert!(is_sensitive_key(k, KeyContext::Data), "{k}");
         }
@@ -330,6 +460,12 @@ mod tests {
             "oauth_signature_method",
             "key",
             "code",
+            "tokenizer",
+            "tokenization",
+            "secretary",
+            "signatureAlgorithm",
+            "trustTokenParams",
+            "sessionStorage",
         ] {
             assert!(!is_sensitive_key(k, KeyContext::Data), "{k}");
         }
@@ -356,6 +492,7 @@ mod tests {
             "X-Signature",
             "Cf-Access-Jwt-Assertion",
             "x-session-id",
+            "X-Custom-Auth",
         ] {
             assert!(is_sensitive_header(h), "{h}");
         }
@@ -367,6 +504,9 @@ mod tests {
             "X-Request-Id",
             "Sec-WebSocket-Key",
             "Idempotency-Key",
+            "Access-Control-Allow-Credentials",
+            "Access-Control-Allow-Headers",
+            "Access-Control-Expose-Headers",
         ] {
             assert!(!is_sensitive_header(h), "{h}");
         }
@@ -377,5 +517,30 @@ mod tests {
         assert_eq!(percent_decode("api%5Fkey"), "api_key");
         assert_eq!(percent_decode("a+b%2"), "a b%2");
         assert_eq!(percent_decode("100%"), "100%");
+    }
+
+    #[test]
+    fn recall_by_key() {
+        assert_eq!(recall_for("X-Amz-Signature"), Recall::Never);
+        assert_eq!(recall_for("sig"), Recall::Never);
+        assert_eq!(recall_for("new_password"), Recall::IfPasswordLike);
+        assert_eq!(recall_for("client_secret"), Recall::IfPasswordLike);
+        assert_eq!(recall_for("pwd"), Recall::IfPasswordLike);
+        assert_eq!(recall_for("access_token"), Recall::IfTokenLike);
+    }
+
+    #[test]
+    fn credentials_after_a_scheme() {
+        for credential in ["dXNlcjpwYXNz", "abc123defg", "dXNlcjpTRUNSRVQ=", "a.b.c-d_e"] {
+            assert!(looks_like_credential(credential), "{credential}");
+        }
+        for prose in [
+            "authentication",
+            "Authentication",
+            "realm=example.com",
+            "validation",
+        ] {
+            assert!(!looks_like_credential(prose), "{prose}");
+        }
     }
 }

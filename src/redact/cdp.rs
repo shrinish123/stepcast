@@ -2,15 +2,29 @@
 //! event types stepcast may store: each one names the fields where it keeps
 //! secrets, and any event not listed here is dropped.
 
-use super::{Redactor, Verdict};
+use super::{MASK, Redactor, Verdict};
 use base64::Engine;
 use serde_json::{Map, Value};
 
 pub(super) fn redact(r: &mut Redactor, method: &str, params: &mut Value) -> Verdict {
-    let Some(params) = params.as_object_mut() else {
+    let Some(fields) = params.as_object_mut() else {
         return Verdict::Drop;
     };
-    match method {
+    let Some(handled) = apply_rules(r, method, fields) else {
+        return Verdict::Drop;
+    };
+    general_pass(r, params, handled);
+    Verdict::Keep
+}
+
+/// Redacts the fields an event is known to keep secrets in. Returns the JSON
+/// pointers of the fields it redacted, or `None` for an unknown event.
+fn apply_rules(
+    r: &mut Redactor,
+    method: &str,
+    params: &mut Map<String, Value>,
+) -> Option<&'static [&'static str]> {
+    let handled: &[&str] = match method {
         "Network.requestWillBeSent" => {
             if let Some(request) = object(params, "request") {
                 request_fields(r, request);
@@ -23,17 +37,30 @@ pub(super) fn redact(r: &mut Redactor, method: &str, params: &mut Value) -> Verd
                 // Initiator URLs and stack frames point at the page that made the request.
                 r.redact_json(initiator);
             }
+            &[
+                "/request/url",
+                "/request/urlFragment",
+                "/request/headers",
+                "/request/postData",
+                "/redirectResponse/url",
+                "/redirectResponse/headers",
+                "/redirectResponse/requestHeaders",
+                "/documentURL",
+                "/initiator",
+            ]
         }
         "Network.requestWillBeSentExtraInfo" => {
             if let Some(headers) = params.get_mut("headers") {
                 r.redact_headers(headers);
             }
             cookie_list(r, params, "associatedCookies");
+            &["/headers"]
         }
         "Network.responseReceived" => {
             if let Some(response) = object(params, "response") {
                 response_fields(r, response);
             }
+            &["/response/url", "/response/headers", "/response/requestHeaders"]
         }
         "Network.responseReceivedExtraInfo" => {
             if let Some(headers) = params.get_mut("headers") {
@@ -52,12 +79,14 @@ pub(super) fn redact(r: &mut Redactor, method: &str, params: &mut Value) -> Verd
                 }
             }
             params.remove("headersText");
+            &["/headers"]
         }
         "Network.loadingFinished"
         | "Network.loadingFailed"
         | "Page.loadEventFired"
         | "Page.domContentEventFired" => {
             // Timing and error codes only.
+            &[]
         }
         "Page.frameNavigated" => {
             if let Some(frame) = object(params, "frame") {
@@ -65,20 +94,36 @@ pub(super) fn redact(r: &mut Redactor, method: &str, params: &mut Value) -> Verd
                 url_field(r, frame, "unreachableUrl");
                 fragment_field(r, frame, "urlFragment");
             }
+            &["/frame/url", "/frame/unreachableUrl", "/frame/urlFragment"]
         }
-        "Page.navigatedWithinDocument" => url_field(r, params, "url"),
+        "Page.navigatedWithinDocument" => {
+            url_field(r, params, "url");
+            &["/url"]
+        }
         // Console arguments, exception details and log entries are free-form;
-        // the general pass below covers them.
-        "Runtime.consoleAPICalled" | "Runtime.exceptionThrown" | "Log.entryAdded" => {}
-        _ => return Verdict::Drop,
+        // the general pass covers them.
+        "Runtime.consoleAPICalled" | "Runtime.exceptionThrown" | "Log.entryAdded" => &[],
+        _ => return None,
+    };
+    Some(handled)
+}
+
+/// A pass over every field the rules did not handle, so fields they don't
+/// name (new Chrome fields, `frame.name`, ...) are still scanned. Handled
+/// fields are set aside first: scanning them again would count their masks
+/// twice and could undo a field-specific rule, such as the header rules that
+/// keep `WWW-Authenticate` and `Access-Control-Allow-Credentials`.
+fn general_pass(r: &mut Redactor, params: &mut Value, handled: &[&str]) {
+    let set_aside: Vec<(&str, Value)> = handled
+        .iter()
+        .filter_map(|pointer| Some((*pointer, params.pointer_mut(pointer)?.take())))
+        .collect();
+    r.redact_json(params);
+    for (pointer, value) in set_aside {
+        if let Some(slot) = params.pointer_mut(pointer) {
+            *slot = value;
+        }
     }
-    // A general pass over every field, so fields the rules above don't name
-    // (new Chrome fields, frame.name, ...) are still scanned. Values already
-    // redacted above are left as they are.
-    for value in params.values_mut() {
-        r.redact_json(value);
-    }
-    Verdict::Keep
 }
 
 fn object<'a>(parent: &'a mut Map<String, Value>, key: &str) -> Option<&'a mut Map<String, Value>> {
@@ -141,9 +186,14 @@ fn cookie_list(r: &mut Redactor, params: &mut Map<String, Value>, key: &str) {
 }
 
 fn cookie_value(r: &mut Redactor, cookie: &mut Map<String, Value>) {
+    let name = cookie
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     if let Some(Value::String(value)) = cookie.get_mut("value") {
-        if !value.is_empty() {
-            *value = r.mask(value);
+        if !value.is_empty() && value != MASK {
+            *value = r.mask_key(&name, value);
         }
     }
 }
@@ -318,5 +368,51 @@ mod tests {
             let mut p = json!({"token": "x"});
             assert_eq!(r.redact_cdp_event(method, &mut p), Verdict::Drop, "{method}");
         }
+    }
+
+    #[test]
+    fn handled_fields_are_not_scanned_twice() {
+        let mut r = Redactor::new();
+        let mut p = json!({"request": {
+            "url": "https://x.test/a;jsessionid=SECRET_J?token=SECRET_T",
+            "headers": {"Authorization": "Bearer abcdefghijkl1", "Cookie": "sid=SECRET_C"},
+            "postData": "{\"password\":\"SECRET_B\"}",
+            "trustTokenParams": {"operation": "Redemption", "refreshPolicy": "UseCached",
+                "issuers": ["https://issuer.example"]}
+        }, "documentURL": "https://u:SECRET_U@x.test/"});
+        let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut p);
+        assert!(!p.to_string().contains("SECRET"), "{p}");
+        assert_eq!(r.count(), 6, "one per secret: {p}");
+        assert_eq!(p["request"]["trustTokenParams"]["operation"], "Redemption");
+        assert_eq!(
+            p["request"]["trustTokenParams"]["issuers"][0],
+            "https://issuer.example"
+        );
+    }
+
+    #[test]
+    fn header_exemptions_survive_the_general_pass() {
+        let mut r = Redactor::new();
+        let mut p = json!({"response": {"url": "https://x.test/", "headers": {
+            "Access-Control-Allow-Credentials": "true",
+            "WWW-Authenticate": "Bearer realm=\"api\"",
+            "Set-Cookie": "sid=SECRET_S; Path=/"
+        }}});
+        let _ = r.redact_cdp_event("Network.responseReceived", &mut p);
+        let headers = &p["response"]["headers"];
+        assert_eq!(headers["Access-Control-Allow-Credentials"], "true");
+        assert_eq!(headers["WWW-Authenticate"], "Bearer realm=\"api\"");
+        assert_eq!(headers["Set-Cookie"], "sid=[redacted]; Path=/");
+    }
+
+    #[test]
+    fn console_map_entry_of_a_password() {
+        let mut r = Redactor::new();
+        let mut p = json!({"type": "log", "args": [{"type": "object", "subtype": "map", "preview": {
+            "type": "object", "subtype": "map", "overflow": false, "properties": [],
+            "entries": [{"key": {"type": "string", "description": "password", "overflow": false, "properties": []},
+                "value": {"type": "string", "description": "hunter2", "overflow": false, "properties": []}}]}}]});
+        let _ = r.redact_cdp_event("Runtime.consoleAPICalled", &mut p);
+        assert!(!p.to_string().contains("hunter2"), "{p}");
     }
 }
