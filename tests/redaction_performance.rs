@@ -1,6 +1,10 @@
-//! Performance guard for the by-value pass. A long session remembers many
+//! Performance guards for the by-value pass. A long session remembers many
 //! secrets; redacting a large body afterwards must stay fast. Run with
 //! `cargo test --release -- --ignored`.
+//!
+//! The limits leave about five times the time these take on a loaded
+//! machine, so they fail on a lost optimisation (an automaton rebuilt per
+//! lookup, matches collected without bound), not on a busy CI runner.
 
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -72,4 +76,29 @@ fn long_tokens_and_large_secret_values() {
         elapsed.as_secs_f64() < 2.0,
         "3000 events with long secrets took {elapsed:?}"
     );
+}
+
+#[test]
+#[ignore = "timing test; run in release mode"]
+fn remembered_values_in_long_runs_of_one_character() {
+    // Remembered values made of one repeated character, and megabytes of that
+    // character: every position ends a candidate match, so the by-value pass
+    // must reject them cheaply and bound its work rather than collect them all.
+    for values in [1, 32] {
+        let mut redactor = Redactor::new();
+        for k in 0..values {
+            let mut v = json!({"token": "0".repeat(12 + k)});
+            redactor.redact_json(&mut v);
+        }
+        let text = format!("{} then retry {}", "0".repeat(5_000_000), "0".repeat(12));
+        let started = Instant::now();
+        let out = redactor.redact_text(&text);
+        let elapsed = started.elapsed();
+        assert!(out.ends_with(" then retry [redacted]"), "{values} values");
+        // Before the budget, 32 values took over 8 s and 2.6 GB here.
+        assert!(
+            elapsed.as_secs_f64() < 2.0,
+            "{values} values and 5 MB of zeros took {elapsed:?}"
+        );
+    }
 }

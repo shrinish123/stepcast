@@ -3,21 +3,31 @@
 //! What is remembered depends on where a value was found ([`Recall`]): values
 //! under password-like keys are remembered from six characters, other values
 //! only when they look like a token, so ordinary words such as "undefined" or
-//! "authentication" never become masks. A remembered value is masked only as a
-//! whole token, never inside a longer one.
+//! "authentication" never become masks. URLs, timestamps, paths and short
+//! plain words are never remembered, whatever their key. A remembered value is
+//! masked only as a whole token, never inside a longer one.
 //!
 //! At most [`MAX_ENTRIES`] values are kept; the oldest are forgotten first.
 //! Values longer than [`MAX_VALUE_LEN`] are not kept: they are rarely repeated
 //! verbatim.
 //!
 //! Values are found with Aho-Corasick automatons in two tiers: the newest
-//! values sit in a small automaton that is cheap to rebuild after every
-//! insert, and are moved into the large one in batches, so a long session that
-//! keeps meeting new secrets does not rebuild the large automaton each time.
-//! The automatons hold only the last [`INDEXED_SUFFIX`] bytes of each value,
-//! and a match is confirmed against the whole value, so long tokens do not
-//! make them costly to build. Suffixes rather than prefixes, because tokens of
-//! one kind often share a prefix (a JWT header, `sk_live_`) but end randomly.
+//! values sit in a small tier, searched value by value while that is cheaper
+//! than building its automaton (a few short lookups between inserts) and
+//! through the automaton otherwise, and are moved into the large tier in
+//! batches, so a long session that keeps meeting new secrets
+//! does not rebuild the large automaton each time. The automatons hold only
+//! the last [`INDEXED_SUFFIX`] bytes of each value, and a match is confirmed
+//! against the whole value, so long tokens do not make them costly to build.
+//! Suffixes rather than prefixes, because tokens of one kind often share a
+//! prefix (a JWT header, `sk_live_`) but end randomly.
+//!
+//! The work per text is bounded: every candidate match costs one unit of a
+//! budget of [`BUDGET_PER_BYTE`] units per byte. Ordinary text spends almost
+//! nothing; pathological text (megabytes of one repeated character that many
+//! remembered values also consist of) can exhaust it, and then the rest is
+//! checked by looking up each whitespace- or punctuation-delimited run whole,
+//! which is linear but misses values with spaces or brackets inside.
 
 use aho_corasick::{AhoCorasick, AhoCorasickKind};
 use std::collections::{HashSet, VecDeque};
@@ -27,14 +37,30 @@ use std::ops::Range;
 const MIN_TOKEN_LEN: usize = 12;
 /// Values under password-like keys shorter than this are never remembered.
 const MIN_PASSWORD_LEN: usize = 6;
+/// Plain words of letters only, up to this long, are not remembered even
+/// under password-like keys: `manual`, `strong` and `default` would otherwise
+/// mask ordinary text everywhere.
+const MAX_PLAIN_WORD_LEN: usize = 8;
 /// At most this many values are remembered per session.
 const MAX_ENTRIES: usize = 1024;
 /// Longer values are not remembered. Large JSON Web Tokens are still found by shape.
 const MAX_VALUE_LEN: usize = 4096;
-/// How many new values wait in the small automaton before a batch moves to the large one.
+/// How many new values wait in the small tier before a batch moves to the large one.
 const RECENT_BATCH: usize = 64;
 /// How many trailing bytes of each value the automatons hold.
 const INDEXED_SUFFIX: usize = 64;
+/// Candidate matches examined per byte of text before the scan falls back to
+/// whole-run lookups.
+const BUDGET_PER_BYTE: usize = 2;
+/// Candidate matches every text may examine, however short.
+const BUDGET_BASE: usize = 4096;
+/// The small tier is searched value by value, without building an automaton,
+/// until the searches since its last change have cost about this much (values
+/// times text bytes): a few lookups between inserts stay cheap, and many
+/// lookups in a row pay for one build.
+const DIRECT_SEARCH_WORK: usize = 1 << 16;
+/// What one value costs a direct search at least, however short the text.
+const DIRECT_SEARCH_MIN_COST: usize = 64;
 
 /// Placeholders and words that sit in password fields without being passwords.
 const NOT_PASSWORDS: [&str; 16] = [
@@ -76,7 +102,7 @@ pub struct SecretMemory {
     known: HashSet<String>,
     /// Older values, oldest first, in the large automaton.
     settled: Tier,
-    /// The newest values, in the small automaton.
+    /// The newest values, in the small tier.
     recent: Tier,
 }
 
@@ -84,10 +110,11 @@ impl Default for SecretMemory {
     fn default() -> Self {
         Self {
             known: HashSet::new(),
-            // Searched often and rebuilt rarely: let the crate pick the fastest search.
-            settled: Tier::new(None),
-            // Rebuilt after every insert: cheap to build and still quick to search.
-            recent: Tier::new(Some(AhoCorasickKind::ContiguousNFA)),
+            // Searched often and rebuilt rarely: always through its automaton.
+            settled: Tier::new(AhoCorasickKind::ContiguousNFA, 0),
+            // Changed on every insert: short texts are searched value by value,
+            // and the automaton is built only for long ones.
+            recent: Tier::new(AhoCorasickKind::ContiguousNFA, DIRECT_SEARCH_WORK),
         }
     }
 }
@@ -96,47 +123,105 @@ impl Default for SecretMemory {
 #[derive(Debug)]
 struct Tier {
     values: VecDeque<String>,
-    kind: Option<AhoCorasickKind>,
+    kind: AhoCorasickKind,
     matcher: Option<AhoCorasick>,
+    /// How much direct searching is allowed between changes (0: never).
+    direct_search_work: usize,
+    /// How much of it is left since the last change.
+    direct_search_left: usize,
+}
+
+/// What a search found, and whether it looked at the whole text.
+#[derive(Default)]
+struct Found {
+    spans: Vec<Range<usize>>,
+    /// The budget ran out before the whole text was searched.
+    exhausted: bool,
 }
 
 impl Tier {
-    fn new(kind: Option<AhoCorasickKind>) -> Self {
+    fn new(kind: AhoCorasickKind, direct_search_work: usize) -> Self {
         Self {
             values: VecDeque::new(),
             kind,
             matcher: None,
+            direct_search_work,
+            direct_search_left: direct_search_work,
         }
     }
 
     fn push(&mut self, value: String) {
         self.values.push_back(value);
-        self.matcher = None;
+        self.invalidate();
     }
 
-    /// Every place a value occurs in `text`, overlaps included.
-    fn matches(&mut self, text: &str) -> Vec<Range<usize>> {
-        if self.values.is_empty() {
-            return Vec::new();
+    /// Drops the automaton after a change; it is rebuilt when next needed.
+    fn invalidate(&mut self) {
+        self.matcher = None;
+        self.direct_search_left = self.direct_search_work;
+    }
+
+    /// Adds every whole-token place a value occurs in `text` to `found`,
+    /// overlaps included, spending one unit of `budget` per candidate.
+    fn search(&mut self, text: &str, budget: &mut usize, found: &mut Found) {
+        if self.values.is_empty() || found.exhausted {
+            return;
+        }
+        let direct_cost = self
+            .values
+            .len()
+            .saturating_mul(text.len().max(DIRECT_SEARCH_MIN_COST));
+        if self.matcher.is_none() && direct_cost <= self.direct_search_left {
+            self.direct_search_left -= direct_cost;
+            return self.search_directly(text, budget, found);
         }
         let (values, kind) = (&self.values, self.kind);
         let matcher = self.matcher.get_or_insert_with(|| {
             AhoCorasick::builder()
-                .kind(kind)
+                .kind(Some(kind))
                 .build(values.iter().map(|value| indexed_suffix(value)))
                 .expect("remembered values form a valid automaton")
         });
         // Pattern IDs follow the order of `values`; a suffix match counts only
-        // when the whole value comes before it.
-        matcher
-            .find_overlapping_iter(text)
-            .filter_map(|m| {
-                let value = &values[m.pattern().as_usize()];
-                text[..m.end()]
-                    .ends_with(value.as_str())
-                    .then(|| m.end() - value.len()..m.end())
-            })
-            .collect()
+        // when the whole value comes before it and stands as a whole token.
+        for m in matcher.find_overlapping_iter(text) {
+            if *budget == 0 {
+                found.exhausted = true;
+                return;
+            }
+            *budget -= 1;
+            let value = &values[m.pattern().as_usize()];
+            let Some(start) = m.end().checked_sub(value.len()) else {
+                continue;
+            };
+            // The cheap boundary checks first; the comparison only for values
+            // longer than the indexed suffix.
+            if is_whole_token(text.as_bytes(), start, m.end())
+                && (value.len() <= INDEXED_SUFFIX || text.get(start..m.end()) == Some(value.as_str()))
+            {
+                found.spans.push(start..m.end());
+            }
+        }
+    }
+
+    /// The same search, value by value, for short texts.
+    fn search_directly(&self, text: &str, budget: &mut usize, found: &mut Found) {
+        for value in self.values.iter().filter(|value| value.len() <= text.len()) {
+            let mut from = 0;
+            while let Some(offset) = text[from..].find(value.as_str()) {
+                if *budget == 0 {
+                    found.exhausted = true;
+                    return;
+                }
+                *budget -= 1;
+                let start = from + offset;
+                if is_whole_token(text.as_bytes(), start, start + value.len()) {
+                    found.spans.push(start..start + value.len());
+                }
+                // Search again from the next character, so overlaps are found.
+                from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
     }
 }
 
@@ -153,14 +238,14 @@ impl SecretMemory {
     /// Remembers `value` if `recall` allows it. Returns whether it was added.
     pub fn remember(&mut self, value: &str, recall: Recall) -> bool {
         let value = value.trim();
-        if value.len() > MAX_VALUE_LEN {
+        if value.len() > MAX_VALUE_LEN || is_ordinary_value(value) {
             return false;
         }
         let worth_remembering = match recall {
             Recall::Never => false,
-            Recall::IfOpaque => looks_opaque(value),
-            Recall::IfTokenLike => looks_like_token(value),
-            Recall::IfPasswordLike => looks_like_token(value) || looks_like_password(value),
+            Recall::IfOpaque => is_opaque_token(value),
+            Recall::IfTokenLike => is_token_like(value),
+            Recall::IfPasswordLike => is_token_like(value) || is_password_like(value),
         };
         if !worth_remembering || self.known.contains(value) {
             return false;
@@ -177,13 +262,13 @@ impl SecretMemory {
     /// values beyond the cap. The large automaton is rebuilt on its next use.
     fn settle_recent(&mut self) {
         self.settled.values.extend(self.recent.values.drain(..));
-        self.recent.matcher = None;
+        self.recent.invalidate();
         while self.settled.values.len() > MAX_ENTRIES - RECENT_BATCH {
             if let Some(oldest) = self.settled.values.pop_front() {
                 self.known.remove(&oldest);
             }
         }
-        self.settled.matcher = None;
+        self.settled.invalidate();
     }
 
     pub fn contains(&self, value: &str) -> bool {
@@ -196,9 +281,17 @@ impl SecretMemory {
         if self.known.is_empty() {
             return (text.to_string(), 0);
         }
-        let mut found: Vec<Range<usize>> = self.settled.matches(text);
-        found.extend(self.recent.matches(text));
-        found.retain(|span| is_whole_token(text, span));
+        let mut budget = text
+            .len()
+            .saturating_mul(BUDGET_PER_BYTE)
+            .saturating_add(BUDGET_BASE);
+        let mut found = Found::default();
+        self.settled.search(text, &mut budget, &mut found);
+        self.recent.search(text, &mut budget, &mut found);
+        if found.exhausted {
+            self.find_whole_runs(text, &mut found.spans);
+        }
+        let mut found = found.spans;
         if found.is_empty() {
             return (text.to_string(), 0);
         }
@@ -220,30 +313,58 @@ impl SecretMemory {
         (out, hits)
     }
 
+    /// The fallback once the budget is spent: every run of characters between
+    /// whitespace, quotes, brackets and separators is looked up whole, and so
+    /// is what follows its first `=` (`token=abc…`).
+    fn find_whole_runs(&self, text: &str, found: &mut Vec<Range<usize>>) {
+        let is_delimiter = |c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '&' | '\\'
+                )
+        };
+        let mut run_start = None;
+        for (i, c) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
+            if !is_delimiter(c) {
+                run_start.get_or_insert(i);
+                continue;
+            }
+            let Some(start) = run_start.take() else { continue };
+            let run = text[start..i].trim_end_matches(['.', ':', '!', '?']);
+            if self.known.contains(run) {
+                found.push(start..start + run.len());
+            } else if let Some((key, value)) = run.split_once('=') {
+                if self.known.contains(value) {
+                    let value_start = start + key.len() + 1;
+                    found.push(value_start..value_start + value.len());
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.known.len()
     }
 }
 
-/// Characters that continue a token: a match next to one is part of a longer value.
-fn is_token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+/// Bytes that continue a token: a match next to one is part of a longer value.
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
-/// Whether `span` is a whole token in `text`, not the middle of a longer one
-/// (`123456789012` inside `9123456789012345`). A preceding `%22` or `\"`
-/// escape counts as a boundary.
-fn is_whole_token(text: &str, span: &Range<usize>) -> bool {
-    let value = &text[span.clone()];
-    let starts_token = value.chars().next().is_some_and(is_token_char);
-    let ends_token = value.chars().next_back().is_some_and(is_token_char);
-    let before = text[..span.start].chars().next_back();
-    let after = text[span.end..].chars().next();
-    let open_before =
-        !starts_token || !before.is_some_and(is_token_char) || follows_escape(text.as_bytes(), span.start);
-    let open_after = !ends_token || !after.is_some_and(is_token_char);
-    open_before && open_after
+/// Whether `text[start..end]` is a whole token, not the middle of a longer
+/// one (`123456789012` inside `9123456789012345`). A preceding `%22` or `\"`
+/// escape counts as a boundary. The byte after the match is checked first: in
+/// a long run of token characters that rejects every match but the last.
+fn is_whole_token(text: &[u8], start: usize, end: usize) -> bool {
+    let ends_token = is_token_byte(text[end - 1]);
+    if ends_token && text.get(end).is_some_and(|&b| is_token_byte(b)) {
+        return false;
+    }
+    let starts_token = is_token_byte(text[start]);
+    !starts_token || start == 0 || !is_token_byte(text[start - 1]) || follows_escape(text, start)
 }
 
 /// Whether the bytes just before `at` are a `%XX` or `\x` escape.
@@ -256,10 +377,22 @@ fn follows_escape(bytes: &[u8], at: usize) -> bool {
     percent || backslash
 }
 
+/// Values never worth remembering, whatever key they were under: URLs,
+/// timestamps (`2026-12-24T10:00:00Z`) and absolute paths. Masking them
+/// everywhere would hide ordinary navigation and timing.
+fn is_ordinary_value(value: &str) -> bool {
+    let b = value.as_bytes();
+    let digits = |range: Range<usize>| b.get(range).is_some_and(|d| d.iter().all(u8::is_ascii_digit));
+    let date =
+        digits(0..4) && b.get(4) == Some(&b'-') && digits(5..7) && b.get(7) == Some(&b'-') && digits(8..10);
+    let path = value.starts_with('/') && value[1..].contains('/');
+    value.contains("://") || date || path
+}
+
 /// Long, no whitespace, and not a plain word: it must contain a digit, or
 /// letters with symbols such as `-`, `_`, `.`, `/`, `+` or `=` and either mixed
 /// case or 20 characters or more.
-pub fn looks_like_token(value: &str) -> bool {
+pub fn is_token_like(value: &str) -> bool {
     if value.len() < MIN_TOKEN_LEN || value.chars().any(char::is_whitespace) {
         return false;
     }
@@ -275,22 +408,24 @@ pub fn looks_like_token(value: &str) -> bool {
 
 /// A token that is random-looking rather than a timestamp, number, email,
 /// URL or path: letters and digits, and no `:`, `@` or leading `/`.
-pub fn looks_opaque(value: &str) -> bool {
-    looks_like_token(value)
+pub fn is_opaque_token(value: &str) -> bool {
+    is_token_like(value)
         && value.chars().any(|c| c.is_ascii_alphabetic())
         && value.chars().any(|c| c.is_ascii_digit())
         && !value.contains([':', '@'])
         && !value.starts_with('/')
 }
 
-/// Six characters or more, not a placeholder, and not one repeated character
-/// (`********`).
-fn looks_like_password(value: &str) -> bool {
+/// Six characters or more, not a placeholder, not one repeated character
+/// (`********`), and not a short plain word (`manual`, `strong`).
+fn is_password_like(value: &str) -> bool {
     let mut chars = value.chars();
     let first = chars.next();
     let repeated = chars.all(|c| Some(c) == first);
+    let plain_word = value.len() <= MAX_PLAIN_WORD_LEN && value.chars().all(|c| c.is_ascii_alphabetic());
     value.chars().count() >= MIN_PASSWORD_LEN
         && !repeated
+        && !plain_word
         && !NOT_PASSWORDS.iter().any(|word| value.eq_ignore_ascii_case(word))
 }
 
@@ -324,6 +459,7 @@ mod tests {
         let mut memory = SecretMemory::default();
         assert!(memory.remember("hunter2", Recall::IfPasswordLike));
         assert!(memory.remember("correct horse", Recall::IfPasswordLike));
+        assert!(memory.remember("sunshine1", Recall::IfPasswordLike));
         for placeholder in ["undefined", "Password", "[redacted]", "********", "abc12"] {
             assert!(
                 !memory.remember(placeholder, Recall::IfPasswordLike),
@@ -331,6 +467,24 @@ mod tests {
             );
         }
         assert!(!memory.remember("hunter3", Recall::IfTokenLike));
+    }
+
+    #[test]
+    fn urls_timestamps_paths_and_plain_words_are_never_remembered() {
+        let mut memory = SecretMemory::default();
+        for recall in [Recall::IfTokenLike, Recall::IfPasswordLike] {
+            for ordinary in [
+                "https://auth.example.com/oauth/token",
+                "2026-12-24T10:00:00.000Z",
+                "2026-12-24 10:00:00",
+                "/Users/sam/projects/app",
+                "manual",
+                "strong",
+                "Default",
+            ] {
+                assert!(!memory.remember(ordinary, recall), "{ordinary}");
+            }
+        }
     }
 
     #[test]
@@ -355,9 +509,15 @@ mod tests {
         let (first, second) = (format!("first-{suffix}"), format!("second-ü-{suffix}"));
         memory.remember(&first, Recall::IfTokenLike);
         memory.remember(&second, Recall::IfTokenLike);
-        let (out, hits) = memory.mask_in(&format!("a {second} b {first} c third-{suffix}"), "[m]");
-        assert_eq!(out, format!("a [m] b [m] c third-{suffix}"));
-        assert_eq!(hits, 2);
+        let text = format!("a {second} b {first} c third-{suffix}");
+        // Through the automaton as well as directly.
+        for direct_search_work in [DIRECT_SEARCH_WORK, 0] {
+            memory.recent.direct_search_work = direct_search_work;
+            memory.recent.invalidate();
+            let (out, hits) = memory.mask_in(&text, "[m]");
+            assert_eq!(out, format!("a [m] b [m] c third-{suffix}"));
+            assert_eq!(hits, 2);
+        }
     }
 
     #[test]
@@ -401,14 +561,18 @@ mod tests {
         let mut memory = SecretMemory::default();
         memory.remember("123456789012", Recall::IfTokenLike);
         memory.remember("hunter2", Recall::IfPasswordLike);
-        let (out, hits) = memory.mask_in("id 9123456789012345 and xhunter2 and hunter2x", "[m]");
-        assert_eq!(out, "id 9123456789012345 and xhunter2 and hunter2x");
-        assert_eq!(hits, 0);
-        let (out, _) = memory.mask_in(
-            "user 123456789012, p=hunter2; \"hunter2\" %22hunter2%22 \\\"hunter2\\\"",
-            "[m]",
-        );
-        assert_eq!(out, "user [m], p=[m]; \"[m]\" %22[m]%22 \\\"[m]\\\"");
+        for direct_search_work in [DIRECT_SEARCH_WORK, 0] {
+            memory.recent.direct_search_work = direct_search_work;
+            memory.recent.invalidate();
+            let (out, hits) = memory.mask_in("id 9123456789012345 and xhunter2 and hunter2x", "[m]");
+            assert_eq!(out, "id 9123456789012345 and xhunter2 and hunter2x");
+            assert_eq!(hits, 0);
+            let (out, _) = memory.mask_in(
+                "user 123456789012, p=hunter2; \"hunter2\" %22hunter2%22 \\\"hunter2\\\"",
+                "[m]",
+            );
+            assert_eq!(out, "user [m], p=[m]; \"[m]\" %22[m]%22 \\\"[m]\\\"");
+        }
     }
 
     #[test]
@@ -442,5 +606,25 @@ mod tests {
             "took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn runs_of_one_character_spend_a_bounded_budget() {
+        let mut memory = SecretMemory::default();
+        // 32 values that every position of a run of zeros ends.
+        for len in 12..44 {
+            memory.remember(&"0".repeat(len), Recall::IfTokenLike);
+        }
+        memory.remember("tok3n-in-the-tail", Recall::IfTokenLike);
+        let text = format!(
+            "{} then tok3n-in-the-tail and {}",
+            "0".repeat(200_000),
+            "0".repeat(20)
+        );
+        let (out, hits) = memory.mask_in(&text, "[m]");
+        // The run is longer than every value, so nothing in it is a whole token;
+        // the fallback still finds what comes after it.
+        assert!(out.ends_with(" then [m] and [m]"), "{}", &out[out.len() - 40..]);
+        assert_eq!(hits, 2);
     }
 }

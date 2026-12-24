@@ -1,38 +1,46 @@
 //! Redaction, applied before any recorded event is written to disk.
 //!
 //! Secrets are found in three ways:
-//! - by name: header names, and keys in JSON, form bodies, URLs and
-//!   `key=value` text ([`rules`]);
+//! - by name: header names, and keys in JSON, form bodies, URLs, XML and
+//!   `key=value` text ([`rules`], which also states the policy);
 //! - by shape: bearer tokens, JWTs, prefixed API keys and private keys in free
 //!   text, header values and URLs;
 //! - by value: a value masked by name or shape is remembered and masked
 //!   wherever it appears again later in the session, in text, values and URLs
 //!   ([`memory`]).
 //!
-//! Event types the redactor does not know are dropped rather than kept
-//! ([`Verdict::Drop`]), so adding a new event to the recorder needs a matching
-//! rule in [`cdp`].
+//! Where each kind of input goes: [`url`] for URLs, [`body`] for request
+//! bodies, [`text`] for free text, [`cookies`] for cookie headers and
+//! strings, and the JSON and header walks here. Event types the redactor does
+//! not know are dropped rather than kept ([`Verdict::Drop`]), so adding a new
+//! event to the recorder needs a matching rule in [`cdp`].
 //!
 //! Conventions: methods that take `&str` return the redacted copy; methods that
 //! take `&mut Value` redact in place.
 //!
-//! Known limitation: a JSON body in which something was masked is written back
-//! through `serde_json`, so integers wider than 64 bits lose precision there.
-//! Bodies with nothing to mask are returned exactly as recorded.
+//! Known limitation: JSON in which something was masked (a body, or text that
+//! is JSON) is written back through `serde_json`, so integers wider than 64
+//! bits lose precision and whitespace is not kept there. JSON with nothing to
+//! mask is returned exactly as recorded.
 
 mod body;
 mod cdp;
+mod cookies;
 mod memory;
 pub(crate) mod rules;
+mod text;
 mod url;
 
 use memory::{Recall, SecretMemory};
 use rules::KeyContext;
-use serde_json::Value;
-use std::ops::Range;
+use serde_json::{Map, Value};
 
 /// The text that replaces every redacted value.
 pub const MASK: &str = "[redacted]";
+
+/// How many layers of encoded or embedded values (`?next=%2Fcb%3Fnext%3D…`,
+/// JSON in a string in JSON) are opened.
+const MAX_NESTING: u8 = 4;
 
 /// Whether a recorded event is kept (after redaction) or dropped.
 #[must_use]
@@ -96,101 +104,13 @@ impl Redactor {
         MASK.to_string()
     }
 
-    /// Redacts free text: remembered secrets, URLs inside the text, token shapes
-    /// and `key=value` pairs with sensitive key names.
-    pub fn redact_text(&mut self, text: &str) -> String {
-        let (mut out, hits) = self.memory.mask_in(text, MASK);
-        self.count += hits;
-        if rules::URL_IN_TEXT.is_match(&out) {
-            out = rules::URL_IN_TEXT
-                .replace_all(&out, |caps: &regex::Captures| {
-                    // A `data://` or `javascript://` URL is redacted as text, by the
-                    // passes below; redacting it as a URL would come back here.
-                    if url::has_opaque_scheme(&caps[0]) {
-                        caps[0].to_string()
-                    } else {
-                        self.redact_url(&caps[0])
-                    }
-                })
-                .into_owned();
-        }
-        out = self.mask_token_shapes(&out);
-        self.mask_key_values(&out)
-    }
-
-    /// Masks token shapes (bearer tokens, JWTs, API keys), without the URL and
-    /// `key=value` passes. Used on URLs themselves.
-    fn mask_token_shapes(&mut self, text: &str) -> String {
-        let mut out = text.to_string();
-        for shape in rules::TOKEN_SHAPES.iter() {
-            out = self.mask_matches(&shape.pattern, &out, |value| {
-                !shape.needs_token_like_value || rules::looks_like_credential(value)
-            });
-        }
-        out
-    }
-
-    /// Replaces the first capture group of each match that `accept` agrees with.
-    fn mask_matches(&mut self, pattern: &regex::Regex, text: &str, accept: impl Fn(&str) -> bool) -> String {
-        let mut out = String::with_capacity(text.len());
-        let mut last = 0;
-        for caps in pattern.captures_iter(text) {
-            let Some(secret) = caps.get(1) else { continue };
-            if secret.as_str() == MASK || !accept(secret.as_str()) {
-                continue;
-            }
-            out.push_str(&text[last..secret.start()]);
-            out.push_str(&self.mask(secret.as_str()));
-            last = secret.end();
-        }
-        if last == 0 {
-            return text.to_string();
-        }
-        out.push_str(&text[last..]);
-        out
-    }
-
-    /// `password=...`, `auth_token: "..."`, `"otp": "..."` and
-    /// `Authorization: Basic ...` in free text.
-    fn mask_key_values(&mut self, text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
-        let mut last = 0;
-        for caps in rules::KEY_VALUE_IN_TEXT.captures_iter(text) {
-            let key = &caps[1];
-            let Some(value) = (2..=5).find_map(|group| caps.get(group)) else {
-                continue;
-            };
-            // A GraphQL variable definition, `($password: String!)`, names a type
-            // (unlike a shell or PHP assignment, `$password = "…"`).
-            let key_span = caps.get(1).map_or(0..0, |m| m.range());
-            if text[..key_span.start].ends_with('$') && text[key_span.end..value.start()].contains(':') {
-                continue;
-            }
-            let bare = caps.get(5).is_some();
-            let Some(span) = secret_span(text, key, value.range(), bare) else {
-                continue;
-            };
-            // A credential after `Authorization: Basic` can run past the next match.
-            if span.start < last {
-                continue;
-            }
-            out.push_str(&text[last..span.start]);
-            out.push_str(&self.mask_key(key, &text[span.clone()]));
-            last = span.end;
-        }
-        if last == 0 {
-            return text.to_string();
-        }
-        out.push_str(&text[last..]);
-        out
-    }
-
-    /// Whether a value looks like a token, whatever key it is stored under.
-    fn looks_like_token(&self, value: &str) -> bool {
+    /// Whether a value is a remembered secret or has a token shape, whatever
+    /// key it is stored under.
+    fn is_known_or_token_shaped(&self, value: &str) -> bool {
         self.memory.contains(value)
             || rules::TOKEN_SHAPES
                 .iter()
-                .any(|shape| !shape.needs_token_like_value && shape.pattern.is_match(value))
+                .any(|shape| !shape.needs_token_like_value && !shape.secrets(value).is_empty())
     }
 
     /// Redacts a header map (`{"Authorization": "..."}`) in place.
@@ -234,87 +154,82 @@ impl Redactor {
         }
     }
 
-    /// Masks every cookie value, keeping cookie names and `Set-Cookie`
-    /// attributes. Chrome joins several `Set-Cookie` headers with newlines.
-    /// Values of cookies with sensitive names (session, sid, token) are also
-    /// remembered for the by-value pass.
-    fn redact_cookies(&mut self, header: &str, value: &str) -> String {
-        let set_cookie = header.eq_ignore_ascii_case("set-cookie");
-        value
-            .split('\n')
-            .map(|line| {
-                line.split(';')
-                    .enumerate()
-                    .map(|(i, part)| {
-                        // In Set-Cookie only the first pair is the cookie; the rest are attributes.
-                        let is_cookie = !set_cookie || i == 0;
-                        match part.split_once('=') {
-                            Some((name, secret)) if is_cookie && !secret.trim().is_empty() => {
-                                format!("{name}={}", self.mask_cookie_value(name.trim(), secret))
-                            }
-                            // A cookie without a name is all value.
-                            None if is_cookie && !part.trim().is_empty() => {
-                                let leading = &part[..part.len() - part.trim_start().len()];
-                                format!("{leading}{}", self.mask(part.trim()))
-                            }
-                            _ => part.to_string(),
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(";")
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    /// Masks one cookie value, remembering it only when the cookie's name is
-    /// sensitive (session, sid, token): other cookies churn and are rarely
-    /// repeated elsewhere.
-    fn mask_cookie_value(&mut self, name: &str, value: &str) -> String {
-        if value == MASK {
-            MASK.to_string()
-        } else if rules::is_sensitive_key(name, KeyContext::Data) {
-            self.mask_key(name, value)
-        } else {
-            self.mask_only(value)
+    /// Redacts a JSON value in place: values under sensitive keys, URLs in
+    /// URL-valued fields, and secrets in every string. Name and value pairs
+    /// are read as one key: `{"key": "smtp_password", "value": …}`,
+    /// `["password", "hunter2"]` (FormData and `Object.entries`), and their
+    /// console previews.
+    pub fn redact_json(&mut self, value: &mut Value) {
+        match value {
+            Value::Object(map) => self.redact_object(map),
+            Value::Array(items) => {
+                if let Some(name) = secret_name_of_pair(items) {
+                    self.mask_all(&mut items[1], rules::recall_for(&name));
+                } else {
+                    items.iter_mut().for_each(|item| self.redact_json(item));
+                }
+            }
+            Value::String(text) => *text = self.redact_text(text),
+            _ => {}
         }
     }
 
-    /// Redacts a JSON value in place: values under sensitive keys, URLs in
-    /// URL-valued fields, and secrets in every string.
-    pub fn redact_json(&mut self, value: &mut Value) {
-        match value {
-            Value::Object(map) => {
-                let secret_preview = console_preview_of_secret(map);
-                for (key, child) in map.iter_mut() {
-                    if let (Some(name), "value" | "valuePreview") = (secret_preview.as_deref(), key.as_str())
-                    {
-                        self.mask_preview(child, rules::recall_for(name));
-                        continue;
-                    }
-                    match child {
-                        Value::Number(_) if rules::is_counter_key(key) => {}
-                        _ if rules::is_sensitive_key(key, KeyContext::Data) => {
-                            self.mask_all(child, rules::recall_for(key))
-                        }
-                        Value::String(text) if is_url_key(key) => *text = self.redact_url_or_text(text),
-                        Value::String(text)
-                            if rules::may_hold_card_number(key) && rules::is_card_number(text) =>
-                        {
-                            *text = self.mask(text)
-                        }
-                        Value::Number(n)
-                            if rules::may_hold_card_number(key) && rules::is_card_number(&n.to_string()) =>
-                        {
-                            self.mask_leaf(child, Recall::IfTokenLike)
-                        }
-                        _ => self.redact_json(child),
-                    }
+    fn redact_object(&mut self, map: &mut Map<String, Value>) {
+        let secret_name = secret_name_of_field(map);
+        let oauth_code = holds_oauth_code(map);
+        self.mask_preview_of_pair(map);
+        for (key, child) in map.iter_mut() {
+            if let (Some(name), "value" | "valuePreview") = (secret_name.as_deref(), key.as_str()) {
+                self.mask_preview(child, rules::recall_for(name));
+                continue;
+            }
+            match child {
+                Value::Number(_) if rules::is_counter_key(key) => {}
+                // `{"Authorization": "Bearer …"}` keeps its scheme, as the header does.
+                Value::String(text) if rules::is_authorization_key(key) && starts_with_auth_scheme(text) => {
+                    *text = self.redact_credential(key, text)
+                }
+                _ if rules::is_sensitive_key(key, KeyContext::Data) || (oauth_code && key == "code") => {
+                    self.mask_all(child, rules::recall_for(key))
+                }
+                Value::String(text) if is_url_key(key) => *text = self.redact_url_or_text(text),
+                Value::String(text) if rules::may_hold_card_number(key) && rules::is_card_number(text) => {
+                    *text = self.mask(text)
+                }
+                Value::Number(n)
+                    if rules::may_hold_card_number(key) && rules::is_card_number(&n.to_string()) =>
+                {
+                    self.mask_leaf(child, Recall::IfTokenLike)
+                }
+                _ => self.redact_json(child),
+            }
+        }
+    }
+
+    /// A console preview of a two-element array whose first element names a
+    /// secret, `["password", "hunter2"]`: its properties are named `0` and `1`.
+    fn mask_preview_of_pair(&mut self, map: &mut Map<String, Value>) {
+        let Some(Value::Array(properties)) = map.get_mut("properties") else {
+            return;
+        };
+        let named = |property: &Value, name: &str| property.get("name").and_then(Value::as_str) == Some(name);
+        if properties.len() != 2 || !named(&properties[0], "0") || !named(&properties[1], "1") {
+            return;
+        }
+        let Some(name) = properties[0]
+            .get("value")
+            .and_then(Value::as_str)
+            .filter(|name| rules::is_sensitive_key(name, KeyContext::Data))
+        else {
+            return;
+        };
+        let recall = rules::recall_for(name);
+        if let Value::Object(second) = &mut properties[1] {
+            for field in ["value", "valuePreview"] {
+                if let Some(value) = second.get_mut(field) {
+                    self.mask_preview(value, recall);
                 }
             }
-            Value::Array(items) => items.iter_mut().for_each(|item| self.redact_json(item)),
-            Value::String(text) => *text = self.redact_text(text),
-            _ => {}
         }
     }
 
@@ -391,73 +306,73 @@ impl Redactor {
     }
 }
 
-/// Where the secret of a `key: value` match in free text is, if it has one.
-/// `bare` values are unquoted, so they can be prose or a scheme word.
-fn secret_span(text: &str, key: &str, value: Range<usize>, bare: bool) -> Option<Range<usize>> {
-    if !rules::is_sensitive_key(key, KeyContext::Data) {
-        return None;
-    }
-    let mut span = value;
-    // A bare value ends at `;`, as in cookie text `sid=abc; theme=dark`.
-    if bare && text[span.clone()].ends_with(';') {
-        span.end -= 1;
-    }
-    if rules::is_authorization_key(key) {
-        if let Some(credential) = credential_after_scheme(text, span.clone(), bare) {
-            span = credential;
-        }
-    }
-    let secret = &text[span.clone()];
-    let ordinary = secret.is_empty()
-        || is_masked(secret)
-        // Already masked by the URL pass, and followed by punctuation: `token=[redacted]>`.
-        || (secret.starts_with(MASK) && !secret[MASK.len()..].contains(char::is_alphanumeric))
-        // A GraphQL variable or template placeholder: `login(password: $password)`.
-        || (bare && (secret.starts_with('$') || rules::is_prose_word(secret)))
-        || (rules::is_counter_key(key) && secret.bytes().all(|b| b.is_ascii_digit()));
-    (!ordinary).then_some(span)
-}
-
-/// In `Authorization: Basic abc` the secret is `abc`, not the scheme. A bare
-/// value is the scheme alone, so the credential is the word after it.
-fn credential_after_scheme(text: &str, value: Range<usize>, bare: bool) -> Option<Range<usize>> {
-    let content = &text[value.clone()];
-    if bare {
-        if !rules::is_auth_scheme(content) {
-            return None;
-        }
-        let rest = &text[value.end..];
-        let gap = rest.len() - rest.trim_start_matches([' ', '\t']).len();
-        let length = rest[gap..]
-            .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\''))
-            .unwrap_or(rest.len() - gap);
-        (gap > 0 && length > 0).then(|| value.end + gap..value.end + gap + length)
-    } else {
-        let (scheme, credential) = content.split_once(char::is_whitespace)?;
-        let credential = credential.trim_start();
-        (rules::is_auth_scheme(scheme) && !credential.is_empty())
-            .then(|| value.end - credential.len()..value.end)
-    }
-}
-
 /// Whether a value is exactly what this module writes in place of a secret:
 /// the mask, or an auth scheme followed by it (`Bearer [redacted]`).
-fn is_masked(value: &str) -> bool {
+pub(super) fn is_masked(value: &str) -> bool {
     value == MASK
         || value
             .split_once(' ')
             .is_some_and(|(scheme, rest)| rest == MASK && rules::is_scheme_word(scheme))
 }
 
-/// The sensitive name of a Chrome console preview, whose `value` is then the secret:
-/// a property `{"name": "password", "value": "hunter2"}`, or a Map entry
-/// `{"key": {"description": "password"}, "value": {"description": "hunter2"}}`.
-fn console_preview_of_secret(map: &serde_json::Map<String, Value>) -> Option<String> {
-    let name = map
-        .get("name")
-        .and_then(Value::as_str)
+/// The sensitive name of an object that holds a name and a value, whose
+/// `value` is then the secret: a settings entry `{"key": "smtp_password",
+/// "value": …}`, a form field `{"field": "otp", "value": …}`, a Chrome
+/// console property `{"name": "password", "value": "hunter2"}`, or a console
+/// Map entry `{"key": {"description": "password"}, "value": {…}}`.
+fn secret_name_of_field(map: &Map<String, Value>) -> Option<String> {
+    const NAME_FIELDS: [&str; 7] = [
+        "name",
+        "key",
+        "field",
+        "param",
+        "parameter",
+        "fieldName",
+        "paramName",
+    ];
+    if !map.contains_key("value") && !map.contains_key("valuePreview") {
+        return None;
+    }
+    let name = NAME_FIELDS
+        .iter()
+        .find_map(|field| map.get(*field)?.as_str())
         .or_else(|| map.get("key")?.get("description")?.as_str())?;
     rules::is_sensitive_key(name, KeyContext::Data).then(|| name.to_string())
+}
+
+/// The sensitive name of a two-element array `[name, value]`, as FormData,
+/// URLSearchParams and `Object.entries` list their pairs.
+fn secret_name_of_pair(items: &[Value]) -> Option<String> {
+    let [Value::String(name), value] = items else {
+        return None;
+    };
+    let holds_value = !matches!(value, Value::Null | Value::Bool(_));
+    (holds_value && rules::is_sensitive_key(name, KeyContext::Data)).then(|| name.clone())
+}
+
+/// Whether `code` in this object is an OAuth authorization code: it sits next
+/// to `grant_type`, `redirect_uri` or `code_verifier`, or next to `state` and
+/// looks like a token (`{"code": "ERR_NETWORK", "state": "failed"}` does not).
+fn holds_oauth_code(map: &Map<String, Value>) -> bool {
+    const OAUTH_FIELDS: [&str; 5] = [
+        "grant_type",
+        "redirect_uri",
+        "redirectUri",
+        "code_verifier",
+        "codeVerifier",
+    ];
+    let Some(code) = map.get("code") else {
+        return false;
+    };
+    OAUTH_FIELDS.iter().any(|field| map.contains_key(*field))
+        || (map.contains_key("state") && code.as_str().is_some_and(memory::is_token_like))
+}
+
+/// Whether a value starts with a known auth scheme and a space: `Bearer …`, `Basic …`.
+fn starts_with_auth_scheme(value: &str) -> bool {
+    value
+        .split_once(' ')
+        .is_some_and(|(scheme, _)| rules::is_auth_scheme(scheme))
 }
 
 /// Keys whose string values are URLs: `url`, `documentURL`, `redirectUri`, `href`, ...
@@ -665,7 +580,7 @@ mod tests {
         );
         assert_eq!(
             r.redact_text(r#"{"Authorization": "Bearer abcdefghijklmnop"}"#),
-            r#"{"Authorization": "Bearer [redacted]"}"#
+            r#"{"Authorization":"Bearer [redacted]"}"#
         );
         assert_eq!(
             r.redact_text("Authorization: Bearer [redacted]"),
@@ -757,7 +672,7 @@ mod tests {
         r.redact_headers(&mut h);
         assert_eq!(
             r.redact_text(r#"{"note": "NEWTOKEN_abc123def456ghi789"}"#),
-            r#"{"note": "[redacted]"}"#
+            r#"{"note":"[redacted]"}"#
         );
     }
 
@@ -978,5 +893,181 @@ mod tests {
         r.redact_json(&mut v);
         assert!(!v.to_string().contains("SECRET"), "{v}");
         assert_eq!(v["referer"], "https://a.test/?code=[redacted]");
+    }
+
+    #[test]
+    fn card_fields_under_common_names() {
+        let mut r = Redactor::new();
+        let mut v = json!({"cardCvv": "123", "card_cvv": "456", "cvv2": "789", "cvvCode": "321",
+            "cardCvc": "654", "cvvNumber": "111", "card_no": "4111111111111111", "cardNo": 4111111111111111u64,
+            "ccnum": "4111111111111111", "creditCard": "4111111111111111", "card": "4242 4242 4242 4242",
+            "cardType": "visa", "ccname": "Sam", "card_last4": "4242"});
+        r.redact_json(&mut v);
+        for key in [
+            "cardCvv",
+            "card_cvv",
+            "cvv2",
+            "cvvCode",
+            "cardCvc",
+            "cvvNumber",
+            "card_no",
+            "cardNo",
+            "ccnum",
+            "creditCard",
+            "card",
+        ] {
+            assert_eq!(v[key], MASK, "{key}");
+        }
+        assert_eq!(v["cardType"], "visa");
+        assert_eq!(v["ccname"], "Sam");
+        assert_eq!(v["card_last4"], "4242");
+        assert_eq!(
+            r.redact_body(
+                "txnid=t1&ccnum=5555555555554444&ccname=Sam&ccvv=123&ccexpmon=05",
+                None
+            ),
+            "txnid=t1&ccnum=[redacted]&ccname=Sam&ccvv=[redacted]&ccexpmon=05"
+        );
+    }
+
+    #[test]
+    fn password_pin_and_otp_spellings_in_json() {
+        let mut r = Redactor::new();
+        let mut v = json!({"pass1": "a", "pass2": "b", "newPwd": "c", "confirmPwd": "d", "user_pass": "e",
+            "mpin": "1234", "upiPin": "123456", "transactionPin": "2222", "emailOtp": "1", "mobile_otp": "2",
+            "otpValue": "3", "otp1": "4", "pincode": "560001", "footprint": "keep", "bypass": "on"});
+        r.redact_json(&mut v);
+        assert_eq!(
+            v,
+            json!({"pass1": MASK, "pass2": MASK, "newPwd": MASK, "confirmPwd": MASK, "user_pass": MASK,
+                "mpin": MASK, "upiPin": MASK, "transactionPin": MASK, "emailOtp": MASK, "mobile_otp": MASK,
+                "otpValue": MASK, "otp1": MASK, "pincode": "560001", "footprint": "keep", "bypass": "on"})
+        );
+        let mut h = json!({"X-GitHub-OTP": "123456", "X-MFA-Code": "654321", "X-TOTP": "111222"});
+        r.redact_headers(&mut h);
+        assert_eq!(
+            h,
+            json!({"X-GitHub-OTP": MASK, "X-MFA-Code": MASK, "X-TOTP": MASK})
+        );
+    }
+
+    #[test]
+    fn metadata_about_secrets_is_kept_and_not_remembered() {
+        let mut r = Redactor::new();
+        let mut v = json!({"passwordStrength": "strong", "passwordPolicy": {"minLength": 8},
+            "secretName": "prod/db/creds", "password_mode": "manual",
+            "tokenUrl": "https://auth.example.com/oauth/token", "token_expires_at": "2026-12-24T10:00:00.000Z",
+            "access_token_expires_in": 3600});
+        let before = v.clone();
+        r.redact_json(&mut v);
+        assert_eq!(v, before);
+        assert_eq!(r.count(), 0);
+        // Under a sensitive key, URLs, timestamps and plain words are masked
+        // there but not remembered elsewhere.
+        let mut v = json!({"password": "manual", "token": "https://auth.example.com/oauth/token",
+            "secret": "2026-12-24T10:00:00.000Z"});
+        r.redact_json(&mut v);
+        assert_eq!(v, json!({"password": MASK, "token": MASK, "secret": MASK}));
+        let text =
+            "<strong>see the manual</strong> https://auth.example.com/oauth/token 2026-12-24T10:00:00.000Z";
+        assert_eq!(r.redact_text(text), text);
+    }
+
+    #[test]
+    fn name_and_value_pairs() {
+        let mut r = Redactor::new();
+        let mut v = json!({"settings": [{"key": "smtp_password", "value": "hunter2"}, {"key": "theme", "value": "dark"},
+                {"field": "otp", "value": 123456}, {"param": "api_key", "value": "k-123"}],
+            "entries": [["email", "a@b.c"], ["password", "hunter2"], ["remember", true]],
+            "headers": [["Authorization", "Bearer abcdefgh1234"], ["Accept", "*/*"]]});
+        r.redact_json(&mut v);
+        assert_eq!(
+            v,
+            json!({"settings": [{"key": "smtp_password", "value": MASK}, {"key": "theme", "value": "dark"},
+                    {"field": "otp", "value": MASK}, {"param": "api_key", "value": MASK}],
+                "entries": [["email", "a@b.c"], ["password", MASK], ["remember", true]],
+                "headers": [["Authorization", MASK], ["Accept", "*/*"]]})
+        );
+    }
+
+    #[test]
+    fn console_preview_of_a_name_and_value_array() {
+        let mut r = Redactor::new();
+        let pair = |name: &str, value: &str| {
+            json!({"type": "object", "subtype": "array", "properties": [
+                {"name": "0", "type": "string", "value": name}, {"name": "1", "type": "string", "value": value}]})
+        };
+        let mut v = json!({"type": "object", "subtype": "array", "preview": {"type": "object", "subtype": "array",
+            "properties": [
+                {"name": "0", "type": "object", "value": "Array(2)", "valuePreview": pair("email", "a@b.c")},
+                {"name": "1", "type": "object", "value": "Array(2)", "valuePreview": pair("password", "hunter2!")}]}});
+        r.redact_json(&mut v);
+        let properties = &v["preview"]["properties"];
+        assert_eq!(properties[0]["valuePreview"]["properties"][1]["value"], "a@b.c");
+        assert_eq!(
+            properties[1]["valuePreview"]["properties"][0]["value"],
+            "password"
+        );
+        assert_eq!(properties[1]["valuePreview"]["properties"][1]["value"], MASK);
+    }
+
+    #[test]
+    fn oauth_codes_in_json_bodies() {
+        let mut r = Redactor::new();
+        for mut v in [
+            json!({"grant_type": "authorization_code", "code": "4/0AX4XfWhabc", "redirect_uri": "https://a.test/cb"}),
+            json!({"code": "4/0AeanS0aBcDeFgHiJ", "redirectUri": "https://app.test/cb"}),
+            json!({"code": "SplxlOBeZQQYbYS6WxSbIA1", "state": "af0ifjsldkj"}),
+        ] {
+            r.redact_json(&mut v);
+            assert_eq!(v["code"], MASK, "{v}");
+        }
+        let mut v = json!({"error": {"code": "ERR_NETWORK", "state": "failed"}, "code": 404});
+        r.redact_json(&mut v);
+        assert_eq!(
+            v,
+            json!({"error": {"code": "ERR_NETWORK", "state": "failed"}, "code": 404})
+        );
+    }
+
+    #[test]
+    fn more_secret_and_personal_names_in_json() {
+        let mut r = Redactor::new();
+        let mut v = json!({"_csrf": "a", "csrf": "b", "encryptionKey": "c", "masterKey": "d", "license_key": "e",
+            "accountKey": "f", "aadhaar": "1234 5678 9012", "pan_number": "ABCDE1234F", "account_number": "5010",
+            "accountNumber": "5011", "iban": "DE89370400440532013000", "passportNumber": "K1234567",
+            "ifsc": "HDFC0001234", "publicKey": "pk", "queryKey": ["todos"], "keyboard": "us"});
+        r.redact_json(&mut v);
+        for key in [
+            "_csrf",
+            "csrf",
+            "encryptionKey",
+            "masterKey",
+            "license_key",
+            "accountKey",
+            "aadhaar",
+            "pan_number",
+            "account_number",
+            "accountNumber",
+            "iban",
+            "passportNumber",
+        ] {
+            assert_eq!(v[key], MASK, "{key}");
+        }
+        assert_eq!(v["ifsc"], "HDFC0001234");
+        assert_eq!(v["publicKey"], "pk");
+        assert_eq!(v["queryKey"], json!(["todos"]));
+        assert_eq!(v["keyboard"], "us");
+    }
+
+    #[test]
+    fn authorization_in_json_keeps_its_scheme() {
+        let mut r = Redactor::new();
+        let mut v = json!({"headers": {"Authorization": "Bearer abcdefgh1234", "auth": "hunter2 words"}});
+        r.redact_json(&mut v);
+        assert_eq!(
+            v,
+            json!({"headers": {"Authorization": "Bearer [redacted]", "auth": MASK}})
+        );
     }
 }

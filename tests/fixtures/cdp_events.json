@@ -498,5 +498,207 @@
       "executionContextId": 1,
       "timestamp": 1798062487200.0
     }
+  },
+  {
+    "method": "Network.requestWillBeSent",
+    "params": {
+      "requestId": "1000.40",
+      "request": {
+        "url": "https://pay.test/v1/checkout?pincode=KEEP_560001",
+        "method": "POST",
+        "headers": {
+          "Content-Type": "application/json",
+          "X-GitHub-OTP": "SECRET_40",
+          "X-CSRF-Token": "SECRET_41"
+        },
+        "postData": "{\"cardNo\":\"4242 4242 4242 4242\",\"cardCvv\":\"SECRET_42\",\"creditCard\":\"4111111111111111\",\"upiPin\":\"SECRET_43\",\"emailOtp\":\"SECRET_44\",\"newPwd\":\"SECRET_45\",\"pass1\":\"SECRET_46\",\"_csrf\":\"SECRET_47\",\"accountNumber\":\"SECRET_48\",\"aadhaar\":\"SECRET_49\",\"pincode\":\"KEEP_pin560001\",\"passwordStrength\":\"KEEP_strength\",\"footprint\":\"KEEP_footprint\",\"mfaType\":\"KEEP_sms\"}"
+      },
+      "type": "Fetch"
+    }
+  },
+  {
+    "method": "Network.requestWillBeSent",
+    "params": {
+      "requestId": "1000.41",
+      "request": {
+        "url": "https://secure.payu.test/_payment",
+        "method": "POST",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        "postData": "txnid=KEEP_txn&amount=10&ccnum=5555555555554444&ccname=KEEP_ccname&ccvv=SECRET_50&ccexpmon=05"
+      },
+      "type": "Document"
+    }
+  },
+  {
+    "method": "Page.frameNavigated",
+    "params": {
+      "frame": {
+        "id": "F2",
+        "loaderId": "L9",
+        "url": "https://myapp.firebaseapp.com/__/auth/action?mode=KEEP_resetPassword&oobCode=SECRET_51abcdef&lang=KEEP_lang3",
+        "unreachableUrl": "https://auth.test/device?user_code=SECRET_52&device_code=SECRET_53&country_code=KEEP_IN",
+        "urlFragment": "#!/reset/SECRET_54abc123def456",
+        "securityOrigin": "https://myapp.firebaseapp.com",
+        "mimeType": "text/html"
+      },
+      "type": "Navigation"
+    }
+  },
+  {
+    "method": "Page.navigatedWithinDocument",
+    "params": {
+      "frameId": "F2",
+      "url": "https://a.test/login?next=%252Freset%253Ftoken%253DSECRET_55&SAMLart=SECRET_56&tab=KEEP_tab2"
+    }
+  },
+  {
+    "method": "Runtime.consoleAPICalled",
+    "params": {
+      "type": "log",
+      "args": [
+        {
+          "type": "string",
+          "value": "{\"session\":{\"id\":\"SECRET_57\",\"user\":\"sam\"},\"auth\":{\"pw\":\"SECRET_58\"},\"theme\":\"KEEP_theme\"}"
+        },
+        {
+          "type": "string",
+          "value": "[[\"email\",\"KEEP_fdemail\"],[\"password\",\"SECRET_59\"]]"
+        },
+        {
+          "type": "string",
+          "value": "Navigated to /auth/callback?code=SECRET_60&state=KEEP_state4"
+        },
+        {
+          "type": "string",
+          "value": "s3 upload to s3://AKIAIOSFODNN7EXAMPLE:SECRET_61/K7MDENG/bPxRfi@KEEP_bucket/key"
+        },
+        {
+          "type": "string",
+          "value": "redis://default:SECRET_62#x@KEEP_cache:6379"
+        },
+        {
+          "type": "string",
+          "value": "DefaultEndpointsProtocol=https;AccountName=KEEP_acct;AccountKey=SECRET_63abc+def==;EndpointSuffix=core.windows.net"
+        },
+        {
+          "type": "string",
+          "value": "li_at=SECRET_64; _gh_sess=SECRET_65; theme=SECRET_66"
+        },
+        {
+          "type": "string",
+          "value": "<login><user>KEEP_xmluser</user><password>SECRET_67</password><apiKey>SECRET_68</apiKey></login>"
+        },
+        {
+          "type": "string",
+          "value": "<div data-props=\"{&quot;csrf_token&quot;:&quot;SECRET_69&quot;,&quot;label&quot;:&quot;KEEP_label&quot;}\">"
+        },
+        {
+          "type": "string",
+          "value": "{\"password\"=>\"SECRET_70\", \"name\"=>\"KEEP_ruby\"}"
+        },
+        {
+          "type": "string",
+          "value": "login(password: \"ab\\\"SECRET_71\", note: \"KEEP_gql\")"
+        },
+        {
+          "type": "string",
+          "value": "state=%7B%22t%22%3A%22eyJhbGciOiJIUzI1NiJ9.eyJTRUNSRVRfNzIiOiIxIn0.c2lnbmF0dXJlLXNpZw%22%7D KEEP_encoded"
+        },
+        {
+          "type": "string",
+          "value": "auth: login succeeded (KEEP_authprose), session: 3 updates, pin: 3 items"
+        }
+      ],
+      "executionContextId": 1,
+      "timestamp": 1798062487300.0
+    }
+  },
+  {
+    "method": "Network.requestWillBeSent",
+    "params": {
+      "requestId": "1000.42",
+      "request": {
+        "url": "https://api.app.test/auth/token",
+        "method": "POST",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "postData": "{\"grant_type\":\"authorization_code\",\"code\":\"SECRET_73\",\"redirect_uri\":\"https://app.test/KEEP_cb\",\"settings\":[{\"key\":\"smtp_password\",\"value\":\"SECRET_74\"},{\"key\":\"theme\",\"value\":\"KEEP_dark2\"}],\"error\":{\"code\":\"KEEP_ERR_NETWORK\",\"state\":\"failed\"}}"
+      },
+      "type": "Fetch"
+    }
+  },
+  {
+    "method": "Network.responseReceivedExtraInfo",
+    "params": {
+      "requestId": "1000.42",
+      "statusCode": 200,
+      "headers": {
+        "set-cookie": "sid=SECRET_75; Path=/, token=SECRET_76; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/KEEP_path"
+      }
+    }
+  },
+  {
+    "method": "Network.responseReceived",
+    "params": {
+      "requestId": "1000.43",
+      "type": "Fetch",
+      "response": {
+        "url": "https://auth.example.test/.well-known/openid-configuration",
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "mimeType": "application/json"
+      }
+    }
+  },
+  {
+    "method": "Runtime.consoleAPICalled",
+    "params": {
+      "type": "log",
+      "args": [
+        {
+          "type": "object",
+          "className": "Object",
+          "description": "Object",
+          "preview": {
+            "type": "object",
+            "description": "Object",
+            "overflow": false,
+            "properties": [
+              {
+                "name": "passwordStrength",
+                "type": "string",
+                "value": "KEEP_strong"
+              },
+              {
+                "name": "password_mode",
+                "type": "string",
+                "value": "manual"
+              },
+              {
+                "name": "tokenUrl",
+                "type": "string",
+                "value": "https://auth.example.test/KEEP_oauth/token"
+              },
+              {
+                "name": "token_expires_at",
+                "type": "string",
+                "value": "2026-12-24T10:00:00.000Z"
+              }
+            ]
+          }
+        },
+        {
+          "type": "string",
+          "value": "<strong>KEEP_bold</strong> see the manual; token endpoint https://auth.example.test/KEEP_oauth/token expires 2026-12-24T10:00:00.000Z"
+        }
+      ],
+      "executionContextId": 1,
+      "timestamp": 1798062487400.0
+    }
   }
 ]

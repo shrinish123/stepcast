@@ -8,9 +8,10 @@
 
 use super::memory::{self, Recall};
 use super::rules::{self, KeyContext};
-use super::{MASK, Redactor};
+use super::{MASK, MAX_NESTING, Redactor};
 use regex::Regex;
 use serde_json::Value;
+use std::ops::Range;
 use std::sync::LazyLock;
 
 static PATH_PARAM: LazyLock<Regex> =
@@ -21,8 +22,8 @@ const SCHEMES: [&str; 4] = ["http://", "https://", "ws://", "wss://"];
 /// except for `blob:` URLs and base64 `data:` URLs, which hold no secrets
 /// worth the cost of scanning megabytes of encoded bytes.
 const OPAQUE_SCHEMES: [&str; 3] = ["data:", "blob:", "javascript:"];
-/// How many layers of encoded values (`?next=%2Fcb%3Fnext%3D…`) are opened.
-const MAX_NESTING: u8 = 4;
+/// How many times a value is percent-decoded at most (`%252F` is `/` encoded twice).
+const MAX_DECODES: usize = 3;
 /// Path segments after which random-looking segments are one-time tokens:
 /// `/reset/MQ/c4g7xz-5f8a…/` (Django), `/reset-password/3f9a…` (Laravel),
 /// `/email/verify/42/9f86…`, `/invite/AbC123xYz789`. Whole segments, compared
@@ -51,6 +52,11 @@ const TOKEN_PATH_WORDS: [&str; 22] = [
     "tokens",
     "unlock",
 ];
+/// Words that sit between a marker word and its token without ending the
+/// marker's effect: `/verify/email/<token>`, `/reset/password/<token>`.
+const TOKEN_PATH_SUBJECTS: [&str; 9] = [
+    "email", "account", "user", "users", "password", "phone", "mobile", "device", "login",
+];
 
 /// Absolute web URLs, paths, and anything with a query or fragment
 /// (relative `cb?code=…`, app links `myapp://callback#access_token=…`).
@@ -78,6 +84,9 @@ impl Redactor {
         if has_opaque_scheme(url) {
             return self.redact_opaque_url(url);
         }
+        if let Some(password) = odd_userinfo_password(url) {
+            return self.redact_url_with_odd_password(url, password);
+        }
         let (before_fragment, fragment) = match url.split_once('#') {
             Some((before, fragment)) => (before, Some(fragment)),
             None => (url, None),
@@ -102,6 +111,21 @@ impl Redactor {
             out.push_str(&self.redact_fragment(fragment));
         }
         out
+    }
+
+    /// `scheme://user:pa/ss@host/…`: a password holding `/`, `?` or `#` would
+    /// otherwise be read as the start of the path, query or fragment.
+    fn redact_url_with_odd_password(&mut self, url: &str, password: Range<usize>) -> String {
+        let secret = rules::percent_decode(&url[password.clone()]);
+        let masked = self.mask_as(&secret, Recall::IfPasswordLike);
+        // The rest, from the host on, is an ordinary URL with the same scheme.
+        let scheme_end = url.find("://").map_or(0, |i| i + 3);
+        let rest = format!("{}{}", &url[..scheme_end], &url[password.end + 1..]);
+        let rest = self.redact_url(&rest);
+        // The user name may be a token too: `s3://AKIA…:secret@bucket`.
+        let user = self.mask_known_tokens(&url[..password.start]);
+        let host_on = rest.strip_prefix(&url[..scheme_end]).unwrap_or(&rest);
+        format!("{user}{masked}@{host_on}")
     }
 
     /// Remembered secrets and token shapes, anywhere in a piece of a URL.
@@ -141,9 +165,14 @@ impl Redactor {
     /// The part of a fragment before any `?`: a hash-router path (`/reset/<token>`)
     /// or parameters (`access_token=…`, a bare `#<token>`).
     fn redact_route(&mut self, route: &str) -> String {
-        if route.starts_with('/') {
-            let path = self.redact_path(route);
-            self.mask_known_tokens(&path)
+        // `#!/reset/<token>`: a hash-bang route is a path too.
+        let (bang, path) = match route.strip_prefix('!') {
+            Some(path) if path.starts_with('/') => ("!", path),
+            _ => ("", route),
+        };
+        if path.starts_with('/') {
+            let path = self.redact_path(path);
+            format!("{bang}{}", self.mask_known_tokens(&path))
         } else {
             self.redact_query(route)
         }
@@ -176,9 +205,9 @@ impl Redactor {
         if value.is_empty() || value == MASK {
             return pair.to_string();
         }
-        let decoded = rules::percent_decode(value);
+        let decoded = decode_repeatedly(value);
         let masked = if key.is_some_and(|key| rules::is_sensitive_key(key, KeyContext::Url))
-            || self.looks_like_token(&decoded)
+            || self.is_known_or_token_shaped(&decoded)
         {
             self.mask_key(key.unwrap_or_default(), &decoded)
         } else if self.holds_nested_secret(&decoded) {
@@ -199,7 +228,10 @@ impl Redactor {
     /// Secrets found are remembered but not counted.
     fn holds_nested_secret(&mut self, decoded: &str) -> bool {
         if self.nesting >= MAX_NESTING {
-            return false;
+            // Too deep to open: a value that still has a query in it is masked
+            // rather than kept unread.
+            let lower = decoded.to_ascii_lowercase();
+            return decoded.contains(['?', '=']) || lower.contains("%3f") || lower.contains("%3d");
         }
         let before = self.count;
         self.nesting += 1;
@@ -258,13 +290,17 @@ impl Redactor {
     /// Masks random-looking segments that follow a reset, verification or
     /// invitation segment ([`TOKEN_PATH_WORDS`]). Plain words and numeric IDs
     /// are kept.
+    ///
+    /// The token may come a segment or two after the marker (`/reset/MQ/<token>`,
+    /// `/email/verify/42/<token>`), but a plain lowercase word in between ends
+    /// the marker's effect, so `/acme/confirm/blob/<commit>` keeps its commit.
     fn redact_path_tokens(&mut self, path: &str) -> String {
         let mut after_token_word = false;
         let mut changed = false;
         let segments: Vec<String> = path
             .split('/')
             .map(|segment| {
-                if after_token_word && segment != MASK && memory::looks_opaque(segment) {
+                if after_token_word && segment != MASK && is_path_token(segment) {
                     changed = true;
                     return self.mask(segment);
                 }
@@ -273,7 +309,14 @@ impl Redactor {
                     .filter(|c| !matches!(c, '-' | '_'))
                     .map(|c| c.to_ascii_lowercase())
                     .collect();
-                after_token_word |= TOKEN_PATH_WORDS.contains(&word.as_str());
+                if TOKEN_PATH_WORDS.contains(&word.as_str()) {
+                    after_token_word = true;
+                } else if segment.len() >= 3
+                    && segment.bytes().all(|b| b.is_ascii_lowercase())
+                    && !TOKEN_PATH_SUBJECTS.contains(&segment)
+                {
+                    after_token_word = false;
+                }
                 segment.to_string()
             })
             .collect();
@@ -299,6 +342,55 @@ impl Redactor {
             })
             .into_owned()
     }
+}
+
+/// A random-looking path segment, also when made of `:`-separated parts
+/// (django-allauth's `MQ:1rXyZa:AbCd…` email confirmation keys).
+fn is_path_token(segment: &str) -> bool {
+    memory::is_opaque_token(segment)
+        || (segment.contains(':')
+            && !segment.contains('@')
+            && segment.split(':').any(memory::is_opaque_token))
+}
+
+/// Percent-decodes a value up to [`MAX_DECODES`] times while escapes remain,
+/// so a value encoded twice (`%252Freset%253Ftoken%253D…`) is read as it was meant.
+fn decode_repeatedly(value: &str) -> String {
+    let mut decoded = rules::percent_decode(value);
+    for _ in 1..MAX_DECODES {
+        if !rules::has_percent_escape(&decoded) {
+            break;
+        }
+        decoded = rules::percent_decode(&decoded);
+    }
+    decoded
+}
+
+/// Where the password is in `scheme://user:pa/ss@host…`, a URL whose password
+/// holds `/`, `?` or `#`, so the ordinary split would read it as path, query
+/// or fragment: S3 secret keys hold `/`, other passwords `#` or `?`.
+///
+/// Only when the user part has none of those characters and the password does
+/// not start like a port (`host:8080/p?email=a@b.c` is an ordinary URL).
+fn odd_userinfo_password(url: &str) -> Option<Range<usize>> {
+    let scheme_end = url.find("://")? + 3;
+    let rest = &url[scheme_end..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    if rest[..authority_end].contains('@') {
+        // An ordinary `user:password@host`, which the usual path handles.
+        return None;
+    }
+    let at = rest.rfind('@')?;
+    let userinfo = &rest[..at];
+    let (user, password) = userinfo.split_once(':')?;
+    let first_part = password.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = &rest[at + 1..];
+    let plausible = !user.contains(['/', '?', '#'])
+        && !first_part.is_empty()
+        && !first_part.bytes().all(|b| b.is_ascii_digit())
+        && host.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '[');
+    let start = scheme_end + user.len() + 1;
+    plausible.then_some(start..scheme_end + at)
 }
 
 #[cfg(test)]
@@ -511,5 +603,112 @@ mod tests {
         let mut r = Redactor::new();
         let _ = r.redact_url("https://sam:hunter2@x.test/");
         assert_eq!(r.redact_text("pw hunter2"), "pw [redacted]");
+    }
+
+    #[test]
+    fn codes_in_urls() {
+        assert_eq!(
+            redact(
+                "https://myapp.firebaseapp.com/__/auth/action?mode=resetPassword&oobCode=7tQ2Nqd5eJm-_aBc&lang=en"
+            ),
+            "https://myapp.firebaseapp.com/__/auth/action?mode=resetPassword&oobCode=[redacted]&lang=en"
+        );
+        assert_eq!(
+            redact("https://auth.test/device?user_code=WDJB-MJHT&device_code=GmRhmhcxhwAzkoEq"),
+            "https://auth.test/device?user_code=[redacted]&device_code=[redacted]"
+        );
+        for url in [
+            "https://shop.test/?country_code=IN&currency_code=INR&promo_code=WINTER&pincode=560001",
+            "https://app.test/err?error_code=E42&status_code=500",
+        ] {
+            assert_eq!(redact(url), url);
+        }
+        assert_eq!(
+            redact("https://sp.test/acs?SAMLart=AAQAAMFbLinl%2BFIx&RelayState=x"),
+            "https://sp.test/acs?SAMLart=[redacted]&RelayState=[redacted]"
+        );
+        assert_eq!(
+            redact("https://app.test/sign-in?__clerk_ticket=eyQwerty123456"),
+            "https://app.test/sign-in?__clerk_ticket=[redacted]"
+        );
+    }
+
+    #[test]
+    fn passwords_with_slashes_hashes_and_question_marks() {
+        let mut r = Redactor::new();
+        assert_eq!(
+            r.redact_url("postgres://admin:wJalr/K7MDENG@db.internal:5432/app?sslmode=require"),
+            "postgres://admin:[redacted]@db.internal:5432/app?sslmode=require"
+        );
+        assert_eq!(
+            r.redact_url("redis://default:pa#ss123@cache:6379"),
+            "redis://default:[redacted]@cache:6379"
+        );
+        assert_eq!(
+            r.redact_url("amqp://user:pa?ss123@mq:5672/vhost"),
+            "amqp://user:[redacted]@mq:5672/vhost"
+        );
+        assert_eq!(
+            r.redact_url("s3://AKIAIOSFODNN7EXAMPLE:wJalrXUtnFEMI/K7MDENG/bPxRfi@bucket/key"),
+            "s3://[redacted]:[redacted]@bucket/key"
+        );
+        // The password is remembered like any other.
+        assert_eq!(r.redact_text("retry with wJalr/K7MDENG"), "retry with [redacted]");
+        // A port, or an `@` later in the URL, is not a password.
+        for url in [
+            "https://a.test:8080/p?email=a@b.c",
+            "https://a.test/p?u=x:y@b.c",
+            "https://docs.test/wiki/User:Sam/notes@2x.png",
+            "https://sam:[redacted]@a.test/p?email=a@b.c",
+        ] {
+            assert_eq!(Redactor::new().redact_url(url), url);
+        }
+    }
+
+    #[test]
+    fn values_encoded_twice_and_too_deep_to_open() {
+        assert_eq!(
+            redact("https://a.test/login?next=%252Freset%253Ftoken%253DSECRET123abc&lang=en"),
+            "https://a.test/login?next=[redacted]&lang=en"
+        );
+        assert_eq!(
+            redact("https://a.test/?q=100%2525&lang=en"),
+            "https://a.test/?q=100%2525&lang=en"
+        );
+        let encode = |s: &str| {
+            s.replace('%', "%25")
+                .replace(':', "%3A")
+                .replace('/', "%2F")
+                .replace('?', "%3F")
+                .replace('=', "%3D")
+        };
+        let mut url = "https://c.test/cb?token=SECRETabc123".to_string();
+        for _ in 0..7 {
+            url = format!("https://b.test/r?next={}", encode(&url));
+        }
+        assert!(!redact(&url).contains("SECRETabc123"));
+    }
+
+    #[test]
+    fn hash_bang_routes_and_colon_separated_keys() {
+        assert_eq!(
+            redact("https://a.test/#!/reset/abc123def456ghi789jkl"),
+            "https://a.test/#!/reset/[redacted]"
+        );
+        assert_eq!(
+            redact("https://a.test/accounts/confirm-email/MQ:1rXyZa:AbCdEfGh123456_ijklmnopqrstuv/"),
+            "https://a.test/accounts/confirm-email/[redacted]/"
+        );
+        assert_eq!(
+            redact("https://a.test/api/verify/email/abc123def456ghi789"),
+            "https://a.test/api/verify/email/[redacted]"
+        );
+        // A plain word after the marker ends its effect.
+        for url in [
+            "https://github.com/acme/confirm/blob/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b/README.md",
+            "https://app.test/verify/order/ORD20261224ABC",
+        ] {
+            assert_eq!(redact(url), url);
+        }
     }
 }
