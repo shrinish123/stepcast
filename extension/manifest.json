@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "description": "Record a browser session as a local, redacted, step-by-step report. Nothing is uploaded.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnwLJ0LppZX/LsxRecu4dSUB99+YnX/69/44tEElJcXH85ki+NhOOwgDg7LN040xayt2hOry3Oo9x5o6gLGiwIX7ZzCqDa+gBcy5uyNZWqQ6Z+ct/qnaZtFrhIAnpNoaLakEUbuXeL+vaSeMv7cBipzjgB67+00qULr4zJhuHKQmwa1n11FGCLi7umvKg3f2Qezpm6r/Ur5cmJ+EfaPGBqPdRwauD2/0+P97Pd2JvPKSoXNuZCbj2i5q1zIxSbriEGw1GeXP8QjofD7Iy/QDiGO1ZKFXTwiQwH8drTbTsb7kyFgu2iQMx0SkRfZ+S5RPiXXMqdOCT+02dZeESEz7IVwIDAQAB",
-  "minimum_chrome_version": "116",
+  "minimum_chrome_version": "118",
   "permissions": ["debugger", "nativeMessaging", "tabs", "scripting", "storage"],
   "host_permissions": ["<all_urls>"],
   "background": { "service_worker": "src/background.js", "type": "module" },

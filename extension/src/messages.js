@@ -1,0 +1,96 @@
+// The messages exchanged with the native host. Every message the extension
+// sends is built here and every message it receives is checked here, so this
+// file and src/protocol.rs (FromExtension and ToExtension) are the two sides
+// of one contract. tests/fixtures/extension-protocol.json pins that contract
+// from both ends: extension/test/messages.test.js and
+// tests/extension_contract.rs both check it.
+//
+// The host stops reading at the first message it cannot parse, so builders
+// never pass through a value of the wrong type: strings stay strings, and
+// anything else becomes ''.
+
+export const STEP_KINDS = Object.freeze(['click', 'input', 'submit']);
+
+/** The fields of `Element` in src/protocol.rs, all strings. */
+export const ELEMENT_FIELDS = Object.freeze(['tag', 'role', 'name', 'testid', 'id', 'inputType', 'placeholder']);
+
+const text = (value) => (typeof value === 'string' ? value : '');
+const time = (value) => (Number.isFinite(value) ? value : Date.now());
+
+/** A readable message for an error or rejection value. */
+export function errorText(error) {
+  if (error instanceof Error) return error.message;
+  return String(error);
+}
+
+export function hello(version) {
+  return { type: 'hello', version: text(version) };
+}
+
+export function error(cause) {
+  return { type: 'error', error: errorText(cause) };
+}
+
+/** @param {{url?: string, title?: string}} tab */
+export function sessionStart(session, t, tab) {
+  return { type: 'session-start', session, t: time(t), url: text(tab.url), title: text(tab.title) };
+}
+
+export function cdp(session, t, method, params) {
+  return { type: 'cdp', session, t: time(t), method: text(method), params: params ?? {} };
+}
+
+/**
+ * A step reported by content/steps.js, or null when the report is malformed.
+ * @param {{kind: string, element?: object, url?: string, t?: number, value?: string}} step
+ */
+export function step(session, { kind, element, url, t, value }) {
+  if (!STEP_KINDS.includes(kind)) return null;
+  const source = element && typeof element === 'object' ? element : {};
+  return {
+    type: 'step',
+    session,
+    t: time(t),
+    kind,
+    element: Object.fromEntries(ELEMENT_FIELDS.map((field) => [field, text(source[field])])),
+    url: text(url),
+    value: typeof value === 'string' ? value : null,
+  };
+}
+
+export function mark(session, t, note) {
+  return { type: 'mark', session, t: time(t), text: text(note) };
+}
+
+/** @param {string} data base64 JPEG */
+export function shot(session, t, label, data) {
+  return { type: 'shot', session, t: time(t), label: text(label), data: text(data) };
+}
+
+export function sessionEnd(session, t, reason) {
+  return { type: 'session-end', session, t: time(t), reason: text(reason) };
+}
+
+/**
+ * Checks a message from the host (ToExtension in src/protocol.rs). Returns
+ * the command in a normalised form, or null for anything unknown or malformed.
+ * @returns {null | {type: 'start', match: string | null} | {type: 'stop'}
+ *   | {type: 'mark', text: string} | {type: 'report', session: string, path: string}}
+ */
+export function parseHostMessage(message) {
+  if (!message || typeof message !== 'object') return null;
+  switch (message.type) {
+    case 'start':
+      if (message.match != null && typeof message.match !== 'string') return null;
+      return { type: 'start', match: message.match || null };
+    case 'stop':
+      return { type: 'stop' };
+    case 'mark':
+      return typeof message.text === 'string' ? { type: 'mark', text: message.text } : null;
+    case 'report':
+      if (typeof message.session !== 'string' || typeof message.path !== 'string') return null;
+      return { type: 'report', session: message.session, path: message.path };
+    default:
+      return null;
+  }
+}

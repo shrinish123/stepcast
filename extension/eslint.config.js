@@ -11,7 +11,7 @@ export default [
     },
     rules: {
       'no-unused-vars': ['error', { argsIgnorePattern: '^_' }],
-      eqeqeq: 'error',
+      eqeqeq: ['error', 'always', { null: 'ignore' }],
       'prefer-const': 'error',
     },
   },
@@ -19,5 +19,9 @@ export default [
     // Injected with chrome.scripting.executeScript, so it is a classic script.
     files: ['content/**/*.js'],
     languageOptions: { sourceType: 'script' },
+  },
+  {
+    files: ['test/**/*.js'],
+    languageOptions: { globals: { ...globals.node } },
   },
 ];

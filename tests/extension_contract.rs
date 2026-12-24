@@ -1,28 +1,87 @@
-//! The extension forwards a fixed list of DevTools Protocol events, and the
-//! host stores only events with a redaction rule. If the two lists drift, the
-//! host silently drops data, so this test keeps them in step.
+//! The host's side of the contract with the extension. The extension's side is
+//! extension/test/messages.test.js; both read tests/fixtures/extension-protocol.json.
 
-use serde_json::json;
+use serde_json::{Value, json};
+use stepcast::protocol::{FromExtension, ToExtension};
 use stepcast::redact::{Redactor, Verdict};
 
+const RECORDED_EVENTS_JS: &str = include_str!("../extension/src/recorded-events.js");
+const FIXTURE: &str = include_str!("fixtures/extension-protocol.json");
+
+/// The names in `RECORDED_EVENTS`. Every entry must be a plain quoted string,
+/// so a list this parser cannot read fails the test instead of shrinking it.
 fn recorded_events() -> Vec<String> {
-    let source = include_str!("../extension/src/recorder.js");
-    let start = source
-        .find("const RECORDED_EVENTS = new Set([")
-        .expect("RECORDED_EVENTS in recorder.js");
-    let end = start + source[start..].find("]);").expect("end of RECORDED_EVENTS");
-    source[start..end]
-        .split('\'')
-        .skip(1)
-        .step_by(2)
-        .map(str::to_string)
+    let code: String = RECORDED_EVENTS_JS
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let start = code
+        .find("new Set([")
+        .expect("RECORDED_EVENTS = new Set([ in recorded-events.js")
+        + "new Set([".len();
+    let end = start + code[start..].find("])").expect("end of RECORDED_EVENTS");
+    code[start..end]
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let unquoted = entry
+                .strip_prefix('\'')
+                .and_then(|e| e.strip_suffix('\''))
+                .or_else(|| entry.strip_prefix('"').and_then(|e| e.strip_suffix('"')));
+            match unquoted {
+                Some(name) if !name.is_empty() && !name.contains(['\'', '"']) => name.to_string(),
+                _ => panic!("RECORDED_EVENTS entry is not a quoted event name: {entry}"),
+            }
+        })
         .collect()
 }
+
+fn fixture(direction: &str) -> Vec<Value> {
+    let fixture: Value = serde_json::from_str(FIXTURE).expect("fixture is JSON");
+    fixture[direction].as_array().expect("fixture direction").clone()
+}
+
+/// The `type` of each variant. A new variant does not compile here until it
+/// is named, and the tests below then ask for it in the fixture.
+fn from_extension_type(msg: &FromExtension) -> &'static str {
+    match msg {
+        FromExtension::Hello { .. } => "hello",
+        FromExtension::Error { .. } => "error",
+        FromExtension::SessionStart { .. } => "session-start",
+        FromExtension::Cdp { .. } => "cdp",
+        FromExtension::Step { .. } => "step",
+        FromExtension::Mark { .. } => "mark",
+        FromExtension::Shot { .. } => "shot",
+        FromExtension::SessionEnd { .. } => "session-end",
+    }
+}
+const FROM_EXTENSION_TYPES: [&str; 8] = [
+    "hello",
+    "error",
+    "session-start",
+    "cdp",
+    "step",
+    "mark",
+    "shot",
+    "session-end",
+];
+
+fn to_extension_type(msg: &ToExtension) -> &'static str {
+    match msg {
+        ToExtension::Start { .. } => "start",
+        ToExtension::Stop => "stop",
+        ToExtension::Mark { .. } => "mark",
+        ToExtension::Report { .. } => "report",
+    }
+}
+const TO_EXTENSION_TYPES: [&str; 4] = ["start", "stop", "mark", "report"];
 
 #[test]
 fn every_recorded_event_has_a_redaction_rule() {
     let events = recorded_events();
-    assert!(events.len() >= 5, "parsed too few events: {events:?}");
+    assert!(!events.is_empty(), "no events parsed from recorded-events.js");
     let mut redactor = Redactor::new();
     for method in &events {
         let verdict = redactor.redact_cdp_event(method, &mut json!({}));
@@ -31,5 +90,34 @@ fn every_recorded_event_has_a_redaction_rule() {
             Verdict::Keep,
             "{method} is recorded but has no redaction rule"
         );
+    }
+}
+
+#[test]
+fn the_host_reads_every_extension_message_without_losing_a_field() {
+    let mut seen = Vec::new();
+    for message in fixture("fromExtension") {
+        let parsed: FromExtension =
+            serde_json::from_value(message.clone()).unwrap_or_else(|err| panic!("{err}: {message}"));
+        seen.push(from_extension_type(&parsed));
+        // A field the host does not know would be dropped silently.
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), message);
+    }
+    for kind in FROM_EXTENSION_TYPES {
+        assert!(seen.contains(&kind), "no {kind} message in the fixture");
+    }
+}
+
+#[test]
+fn the_host_sends_only_messages_the_extension_knows() {
+    let mut seen = Vec::new();
+    for message in fixture("toExtension") {
+        let parsed: ToExtension =
+            serde_json::from_value(message.clone()).unwrap_or_else(|err| panic!("{err}: {message}"));
+        seen.push(to_extension_type(&parsed));
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), message);
+    }
+    for kind in TO_EXTENSION_TYPES {
+        assert!(seen.contains(&kind), "no {kind} message in the fixture");
     }
 }

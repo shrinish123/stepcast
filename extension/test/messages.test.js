@@ -1,0 +1,79 @@
+// The extension's side of the host contract. The fixture is shared with
+// tests/extension_contract.rs, which checks the host's side.
+
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import * as messages from '../src/messages.js';
+
+const fixture = JSON.parse(readFileSync(new URL('../../tests/fixtures/extension-protocol.json', import.meta.url)));
+
+/** Builds each fixture message the way the extension does. */
+const builders = {
+  hello: (m) => messages.hello(m.version),
+  error: (m) => messages.error(new Error(m.error)),
+  'session-start': (m) => messages.sessionStart(m.session, m.t, { url: m.url, title: m.title, id: 42 }),
+  cdp: (m) => messages.cdp(m.session, m.t, m.method, m.params),
+  // content/steps.js sends no value for a click.
+  step: (m) => messages.step(m.session, { kind: m.kind, element: m.element, url: m.url, t: m.t, value: m.value ?? undefined }),
+  mark: (m) => messages.mark(m.session, m.t, m.text),
+  shot: (m) => messages.shot(m.session, m.t, m.label, m.data),
+  'session-end': (m) => messages.sessionEnd(m.session, m.t, m.reason),
+};
+
+test('every message type the extension sends is in the fixture', () => {
+  assert.deepEqual(new Set(fixture.fromExtension.map((m) => m.type)), new Set(Object.keys(builders)));
+});
+
+test('built messages match the fixture exactly', () => {
+  for (const expected of fixture.fromExtension) {
+    assert.deepEqual(builders[expected.type](expected), expected, expected.type);
+  }
+});
+
+test('every host message in the fixture is understood', () => {
+  for (const message of fixture.toExtension) {
+    const parsed = messages.parseHostMessage(message);
+    assert.ok(parsed, JSON.stringify(message));
+    assert.equal(parsed.type, message.type);
+  }
+  assert.deepEqual(messages.parseHostMessage({ type: 'start' }), { type: 'start', match: null });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', match: 'app' }), { type: 'start', match: 'app' });
+});
+
+test('malformed host messages are refused', () => {
+  for (const message of [null, 'stop', {}, { type: 'mark' }, { type: 'start', match: 3 }, { type: 'report', path: 1 }, { type: 'drive' }]) {
+    assert.equal(messages.parseHostMessage(message), null, JSON.stringify(message));
+  }
+});
+
+test('step fields of the wrong type become strings, so the host can parse them', () => {
+  // A form's `id` property is its control named "id" when it has one.
+  const clobbered = { tag: 'form', role: 'form', name: 'Sign in', id: { nodeType: 1 }, inputType: undefined, testid: null };
+  const built = messages.step('s', { kind: 'submit', element: clobbered, url: 'https://app.test', t: 1 });
+  assert.deepEqual(built.element, { tag: 'form', role: 'form', name: 'Sign in', testid: '', id: '', inputType: '', placeholder: '' });
+  assert.equal(built.value, null);
+  assert.deepEqual(messages.step('s', { kind: 'submit', element: 'nope', url: 1 }).element.tag, '');
+});
+
+test('steps of an unknown kind are dropped', () => {
+  assert.equal(messages.step('s', { kind: 'hover', element: {}, url: '' }), null);
+  assert.equal(messages.step('s', {}), null);
+});
+
+test('an event without params still carries an object', () => {
+  assert.deepEqual(messages.cdp('s', 1, 'Page.loadEventFired', undefined).params, {});
+});
+
+test('a missing time becomes now', () => {
+  const before = Date.now();
+  assert.ok(messages.mark('s', undefined, 'x').t >= before);
+});
+
+test('session IDs are folder names the host accepts', async () => {
+  const { newSessionId } = await import('../src/recorder.js');
+  const id = newSessionId(1234567, new Date('2026-12-24T09:30:00.123Z'));
+  assert.equal(id, '2026-12-24T09-30-00-123-t1234567');
+  // The rule in SessionStore::session_dir (src/host/store.rs).
+  assert.match(id, /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/);
+});
