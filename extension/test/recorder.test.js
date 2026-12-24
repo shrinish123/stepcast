@@ -714,3 +714,19 @@ test('a stop that comes while the tab starts means no video', async () => {
   await recorder.start(tab(), null, { video: true });
   assert.equal(video.calls.some(([call]) => call === 'start'), false);
 });
+
+test('a tab whose stopped session is still saving its video cannot start again yet', async () => {
+  const host = fakeHost();
+  const video = fakeVideo();
+  const recorder = new Recorder(host, {}, video);
+  await recorder.start(tab(), null, { video: true });
+  video.stopGate = deferred();
+  const stopping = recorder.stopAll();
+  while (!video.calls.some(([call]) => call === 'stop')) await tick();
+  // Its debugger is still attached: say so rather than fail to attach.
+  await assert.rejects(recorder.start(tab()), /still saving its last recording/);
+  video.stopGate.resolve();
+  await stopping;
+  await recorder.start(tab());
+  assert.equal(recorder.recording, true);
+});

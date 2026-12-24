@@ -295,6 +295,9 @@ impl ReportPage<'_> {
     fn content_security_policy(&self) -> String {
         let media = match &self.video {
             Some(video) if video.embedded() => " media-src data:;",
+            // 'self' is the report's folder; some browsers give a file://
+            // page no origin to match, so file: is allowed too. Nothing else
+            // may load, so a page cannot send any file anywhere.
             Some(_) => " media-src 'self' file:;",
             None => "",
         };

@@ -207,7 +207,12 @@ export class VideoCapture {
       if (recording.announced) this.tell(recording, 'stop', { reason });
     }
     return withTimeout(recording.done.promise, this.timeouts.stop, 'the video did not end in time').catch(() =>
-      this.finished(recording, Date.now(), 'the last second of video did not arrive in time'),
+      this.finished(
+        recording,
+        Date.now(),
+        // Still starting (a screencast waits for its first frame): it never began.
+        recording.announced ? 'the last second of video did not arrive in time' : STOPPED_FIRST,
+      ),
     );
   }
 

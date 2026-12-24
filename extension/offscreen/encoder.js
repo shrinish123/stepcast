@@ -222,7 +222,9 @@ export class Encoder {
     const video = this.videos.get(session);
     if (!video || video.stopReason) return;
     video.stopReason = reason;
-    // The last frame again, so the video lasts until now.
+    // The last frame again, so the video lasts until about now; the encoder
+    // may stop before it takes this one, so a still screencast can end up
+    // to REPEAT_FRAME_MS early.
     if (video.lastFrame) this.writeFrame(video, video.lastFrame);
     if (video.recorder && video.recorder.state !== 'inactive') {
       video.recorder.stop();

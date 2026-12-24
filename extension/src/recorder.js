@@ -126,6 +126,7 @@ async function disarmTab(tabId, ms = SCRIPT_TIMEOUT_MS) {
 }
 
 const HOST_GONE = 'the stepcast app disconnected, so nothing could be saved';
+const STILL_SAVING = 'this tab is still saving its last recording; try again in a moment';
 const ENDED_EARLY = 'recording ended before it began: the tab closed or a stop came in';
 
 /** Why a video stopped, from why its session ended. */
@@ -208,6 +209,13 @@ export class Recorder {
      * @type {Map<number, Promise<void>>}
      */
     this.lingering = new Map();
+    /**
+     * Tabs whose stopped session is ending: waiting for the last piece of its
+     * video, then detaching. The tab is not started again until then, as
+     * its debugger is still attached.
+     * @type {Map<number, Promise<void>>}
+     */
+    this.closing = new Map();
     /** Why the last recording ended without a stop, for the popup. */
     this.notice = null;
     /** Counts stopAll calls, so a start that waited through one gives up. */
@@ -273,7 +281,7 @@ export class Recorder {
     while (this.starting.has(tab.id)) await this.starting.get(tab.id).promise.catch(() => {});
     if (this.stops !== stops) throw new Error(ENDED_EARLY);
     const current = this.sessions.get(tab.id);
-    if (current?.stopping) throw new Error('this tab is still saving its last recording; try again in a moment');
+    if (current?.stopping || this.closing.has(tab.id)) throw new Error(STILL_SAVING);
     if (current) throw new Error('already recording this tab');
     if (this.lingering.has(tab.id)) throw new Error(NOT_ANSWERING);
     if (!this.host.connected) throw new Error('the stepcast app is not connected, so nothing could be saved');
@@ -389,8 +397,14 @@ export class Recorder {
     // the tab may even be recorded again by now, so leave its debugger be.
     if (!this.isCurrent(session)) return;
     // The screencast needs the debugger until the video has ended.
-    await this.end(session, reason);
-    await detachQuietly(session.target);
+    const { tabId } = session.target;
+    const closing = this.end(session, reason).then(() => detachQuietly(session.target));
+    this.closing.set(tabId, closing);
+    try {
+      await closing;
+    } finally {
+      if (this.closing.get(tabId) === closing) this.closing.delete(tabId);
+    }
   }
 
   /**

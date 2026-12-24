@@ -309,6 +309,7 @@ test('a video whose stop gave up before it started says nothing more to the host
   await tick();
   await video.stop('s1');
   assert.deepEqual(host.types(), ['video-end']);
+  assert.equal(host.sent[0].reason, 'the recording stopped before the video began');
   fake.startGate.resolve();
   assert.equal(await starting, null);
   assert.deepEqual(host.types(), ['video-end'], 'no video-start after its end');

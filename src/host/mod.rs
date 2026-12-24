@@ -458,6 +458,17 @@ impl Host {
                 let session = session.clone();
                 self.session_end(session, msg)
             }
+            FromExtension::VideoStart {
+                session,
+                t,
+                source,
+                mime,
+            } => {
+                if let Some(reason) = self.store.start_video(&session, t, source, &mime)? {
+                    self.outgoing.push(ToExtension::VideoStop { session, reason });
+                }
+                Ok(None)
+            }
             FromExtension::VideoChunk {
                 session,
                 t,

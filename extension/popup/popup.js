@@ -18,15 +18,24 @@ const videoNote = document.getElementById('video-note');
 /** chrome.storage.local key of the video toggle, kept between popups. */
 const VIDEO_SETTING = 'recordVideo';
 
+/**
+ * Whether the toggle shows the saved setting yet. Until then it is off and
+ * the start button waits, so a quick click never films a person who turned
+ * video off.
+ */
+let videoSettingLoaded = false;
+
 // On unless turned off: a person recording from here usually wants to see
 // what happened. The note about redaction shows while it is on.
-chrome.storage.local.get(VIDEO_SETTING).then(
-  (stored) => {
+chrome.storage.local
+  .get(VIDEO_SETTING)
+  .catch(() => ({}))
+  .then((stored) => {
     videoToggle.checked = stored[VIDEO_SETTING] !== false;
     videoNote.hidden = !videoToggle.checked;
-  },
-  () => {},
-);
+    videoSettingLoaded = true;
+    refresh();
+  });
 videoToggle.addEventListener('change', () => {
   videoNote.hidden = !videoToggle.checked;
   chrome.storage.local.set({ [VIDEO_SETTING]: videoToggle.checked }).catch(() => {});
@@ -86,9 +95,9 @@ function render(state) {
   // "Building report…" no longer holds, even if it came before the reply.
   const answered = result.text === BUILDING && Boolean(state.lastReport || state.reportFailed);
   statusEl.textContent = Date.now() < result.until && !answered ? result.text : stateText(state);
-  startButton.disabled = pending || !state.connected || state.recording;
+  startButton.disabled = pending || !state.connected || state.recording || !videoSettingLoaded;
   // It applies to the next recording, which cannot start until this one stops.
-  videoToggle.disabled = state.recording;
+  videoToggle.disabled = state.recording || !videoSettingLoaded;
   stopButton.disabled = pending || !state.recording;
   if (state.lastReport) reportEl.textContent = `Last report: ${state.lastReport}`;
   else if (state.reportFailed) reportEl.textContent = `No report: ${state.reportFailed}`;

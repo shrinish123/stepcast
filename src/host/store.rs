@@ -161,19 +161,29 @@ impl OpenSession {
     }
 
     /// Starts the session's video, saved as [`VIDEO_FILE`]. A session has
-    /// one video at most.
-    fn start_video(&mut self, t: Millis, source: VideoSource, mime: &str) -> Result<()> {
+    /// one video at most. A video whose file cannot be created is ended at
+    /// once, with why, which is returned so the extension stops sending it.
+    fn start_video(&mut self, t: Millis, source: VideoSource, mime: &str) -> Result<Option<String>> {
         if !matches!(self.video, VideoState::None) {
             bail!("session {} already has a video", self.id);
         }
-        let video = Video::create(&self.dir, self.max_video_bytes)?;
+        let video = match Video::create(&self.dir, self.max_video_bytes) {
+            Ok(video) => video,
+            Err(err) => {
+                let reason = format!("{err:#}");
+                log::info(&format!("session {}: error {reason}", self.id));
+                self.end_video(t, &reason)?;
+                return Ok(Some(reason));
+            }
+        };
         self.video = VideoState::Recording(video);
         self.append(&Record::Video {
             t,
             file: VIDEO_FILE.to_string(),
             source,
             mime: video::checked_mime(mime),
-        })
+        })?;
+        Ok(None)
     }
 
     /// Appends a piece of the video. Returns why the video stopped, when
@@ -337,9 +347,7 @@ impl SessionStore {
                 source,
                 mime,
             } => {
-                if let Some(s) = self.open.get_mut(&session) {
-                    s.start_video(t, source, &mime)?;
-                }
+                self.start_video(&session, t, source, &mime)?;
             }
             FromExtension::VideoChunk {
                 session,
@@ -363,6 +371,21 @@ impl SessionStore {
             FromExtension::Hello { .. } | FromExtension::Error { .. } => {}
         }
         Ok(None)
+    }
+
+    /// Starts a session's video. Returns why it stopped at once, when its
+    /// file could not be created, so the extension can be told to stop it.
+    pub fn start_video(
+        &mut self,
+        session: &str,
+        t: Millis,
+        source: VideoSource,
+        mime: &str,
+    ) -> Result<Option<String>> {
+        match self.open.get_mut(session) {
+            Some(s) => s.start_video(t, source, mime),
+            None => Ok(None),
+        }
     }
 
     /// Appends piece `seq` of a session's video. Returns why the video
@@ -1029,6 +1052,40 @@ mod tests {
             })
             .collect();
         assert_eq!(videos, ["video/webm"]);
+    }
+
+    #[test]
+    fn a_video_file_that_cannot_be_created_ends_the_video_with_why() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        // Something is in the way of the file.
+        fs::create_dir(tmp.path().join("s1").join(VIDEO_FILE)).unwrap();
+        let stopped = store
+            .start_video("s1", 1.5, VideoSource::Tab, "video/webm")
+            .unwrap()
+            .expect("the video stops");
+        assert!(stopped.contains(VIDEO_FILE), "{stopped}");
+        // Its pieces and its end from the extension are ignored.
+        let piece = base64::engine::general_purpose::STANDARD.encode([0x1a, 0x45, 0xdf, 0xa3]);
+        assert_eq!(store.add_video("s1", 2.0, 0, &piece).unwrap(), None);
+        store
+            .handle(FromExtension::VideoEnd {
+                session: "s1".into(),
+                t: 3.0,
+                reason: "stopped".into(),
+            })
+            .unwrap();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        let ends: Vec<_> = read_records(&dir)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r {
+                Record::VideoEnd { reason, .. } => Some(reason),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, [stopped]);
     }
 
     #[test]

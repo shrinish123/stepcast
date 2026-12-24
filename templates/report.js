@@ -126,12 +126,17 @@
     // look; a seek asked for meanwhile waits for that.
     let measuring = false;
     let wanted = null;
-    video.addEventListener('loadedmetadata', () => {
-      if (video.duration === Infinity) {
+    const measure = () => {
+      if (video.duration === Infinity && !measuring) {
         measuring = true;
         video.currentTime = 1e101;
       }
-    });
+    };
+    video.addEventListener('loadedmetadata', measure);
+    // A long page may finish parsing after the video has loaded.
+    if (video.readyState >= HTMLMediaElement.HAVE_METADATA) {
+      measure();
+    }
     const seek = (at) => {
       const time = Math.max(0, (at - offset) / 1000);
       if (measuring) {
