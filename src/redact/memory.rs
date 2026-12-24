@@ -7,10 +7,17 @@
 //! whole token, never inside a longer one.
 //!
 //! At most [`MAX_ENTRIES`] values are kept; the oldest are forgotten first.
-//! Values are matched with Aho-Corasick automatons in two tiers: the newest
+//! Values longer than [`MAX_VALUE_LEN`] are not kept: they are rarely repeated
+//! verbatim.
+//!
+//! Values are found with Aho-Corasick automatons in two tiers: the newest
 //! values sit in a small automaton that is cheap to rebuild after every
 //! insert, and are moved into the large one in batches, so a long session that
 //! keeps meeting new secrets does not rebuild the large automaton each time.
+//! The automatons hold only the last [`INDEXED_SUFFIX`] bytes of each value,
+//! and a match is confirmed against the whole value, so long tokens do not
+//! make them costly to build. Suffixes rather than prefixes, because tokens of
+//! one kind often share a prefix (a JWT header, `sk_live_`) but end randomly.
 
 use aho_corasick::{AhoCorasick, AhoCorasickKind};
 use std::collections::{HashSet, VecDeque};
@@ -22,8 +29,12 @@ const MIN_TOKEN_LEN: usize = 12;
 const MIN_PASSWORD_LEN: usize = 6;
 /// At most this many values are remembered per session.
 const MAX_ENTRIES: usize = 1024;
+/// Longer values are not remembered. Large JSON Web Tokens are still found by shape.
+const MAX_VALUE_LEN: usize = 4096;
 /// How many new values wait in the small automaton before a batch moves to the large one.
 const RECENT_BATCH: usize = 64;
+/// How many trailing bytes of each value the automatons hold.
+const INDEXED_SUFFIX: usize = 64;
 
 /// Placeholders and words that sit in password fields without being passwords.
 const NOT_PASSWORDS: [&str; 16] = [
@@ -109,23 +120,42 @@ impl Tier {
             return Vec::new();
         }
         let (values, kind) = (&self.values, self.kind);
-        self.matcher
-            .get_or_insert_with(|| {
-                AhoCorasick::builder()
-                    .kind(kind)
-                    .build(values)
-                    .expect("remembered values form a valid automaton")
-            })
+        let matcher = self.matcher.get_or_insert_with(|| {
+            AhoCorasick::builder()
+                .kind(kind)
+                .build(values.iter().map(|value| indexed_suffix(value)))
+                .expect("remembered values form a valid automaton")
+        });
+        // Pattern IDs follow the order of `values`; a suffix match counts only
+        // when the whole value comes before it.
+        matcher
             .find_overlapping_iter(text)
-            .map(|m| m.range())
+            .filter_map(|m| {
+                let value = &values[m.pattern().as_usize()];
+                text[..m.end()]
+                    .ends_with(value.as_str())
+                    .then(|| m.end() - value.len()..m.end())
+            })
             .collect()
     }
+}
+
+/// The last [`INDEXED_SUFFIX`] bytes of `value`, cut at a character boundary.
+fn indexed_suffix(value: &str) -> &str {
+    let mut start = value.len().saturating_sub(INDEXED_SUFFIX);
+    while !value.is_char_boundary(start) {
+        start += 1;
+    }
+    &value[start..]
 }
 
 impl SecretMemory {
     /// Remembers `value` if `recall` allows it. Returns whether it was added.
     pub fn remember(&mut self, value: &str, recall: Recall) -> bool {
         let value = value.trim();
+        if value.len() > MAX_VALUE_LEN {
+            return false;
+        }
         let worth_remembering = match recall {
             Recall::Never => false,
             Recall::IfOpaque => looks_opaque(value),
@@ -245,7 +275,7 @@ pub fn looks_like_token(value: &str) -> bool {
 
 /// A token that is random-looking rather than a timestamp, number, email,
 /// URL or path: letters and digits, and no `:`, `@` or leading `/`.
-fn looks_opaque(value: &str) -> bool {
+pub fn looks_opaque(value: &str) -> bool {
     looks_like_token(value)
         && value.chars().any(|c| c.is_ascii_alphabetic())
         && value.chars().any(|c| c.is_ascii_digit())
@@ -316,6 +346,26 @@ mod tests {
             assert!(!memory.remember(ordinary, Recall::IfOpaque), "{ordinary}");
         }
         assert!(memory.remember("sess-00000001-abcdef", Recall::IfOpaque));
+    }
+
+    #[test]
+    fn long_values_sharing_a_suffix() {
+        let mut memory = SecretMemory::default();
+        let suffix = "s1".repeat(INDEXED_SUFFIX);
+        let (first, second) = (format!("first-{suffix}"), format!("second-ü-{suffix}"));
+        memory.remember(&first, Recall::IfTokenLike);
+        memory.remember(&second, Recall::IfTokenLike);
+        let (out, hits) = memory.mask_in(&format!("a {second} b {first} c third-{suffix}"), "[m]");
+        assert_eq!(out, format!("a [m] b [m] c third-{suffix}"));
+        assert_eq!(hits, 2);
+    }
+
+    #[test]
+    fn very_long_values_are_not_remembered() {
+        let mut memory = SecretMemory::default();
+        let long = format!("tok-{}", "a1".repeat(MAX_VALUE_LEN));
+        assert!(!memory.remember(&long, Recall::IfTokenLike));
+        assert!(memory.remember(&long[..MAX_VALUE_LEN], Recall::IfTokenLike));
     }
 
     #[test]

@@ -1,11 +1,12 @@
 //! URL redaction: query parameters, fragments (including OAuth implicit-flow
-//! tokens and hash-router queries), passwords in the authority, and path
-//! parameters such as `;jsessionid=`.
+//! tokens and hash-router queries), passwords in the authority, path
+//! parameters such as `;jsessionid=`, and tokens in the path of reset,
+//! verification and invitation links.
 //!
 //! Works on the text rather than through a URL parser so the rest of the URL
 //! is kept exactly as recorded.
 
-use super::memory::Recall;
+use super::memory::{self, Recall};
 use super::rules::{self, KeyContext};
 use super::{MASK, Redactor};
 use regex::Regex;
@@ -22,6 +23,34 @@ const SCHEMES: [&str; 4] = ["http://", "https://", "ws://", "wss://"];
 const OPAQUE_SCHEMES: [&str; 3] = ["data:", "blob:", "javascript:"];
 /// How many layers of encoded values (`?next=%2Fcb%3Fnext%3D…`) are opened.
 const MAX_NESTING: u8 = 4;
+/// Path segments after which random-looking segments are one-time tokens:
+/// `/reset/MQ/c4g7xz-5f8a…/` (Django), `/reset-password/3f9a…` (Laravel),
+/// `/email/verify/42/9f86…`, `/invite/AbC123xYz789`. Whole segments, compared
+/// without case or separators, so a repository named `tokenizers` is not one.
+const TOKEN_PATH_WORDS: [&str; 22] = [
+    "reset",
+    "resetpassword",
+    "passwordreset",
+    "verify",
+    "verifyemail",
+    "verification",
+    "emailverification",
+    "confirm",
+    "confirmemail",
+    "confirmation",
+    "activate",
+    "activation",
+    "magic",
+    "magiclink",
+    "invite",
+    "invites",
+    "invitation",
+    "invitations",
+    "acceptinvite",
+    "token",
+    "tokens",
+    "unlock",
+];
 
 /// Absolute web URLs, paths, and anything with a query or fragment
 /// (relative `cb?code=…`, app links `myapp://callback#access_token=…`).
@@ -33,6 +62,12 @@ pub(super) fn looks_like_url(value: &str) -> bool {
             || value.contains(['?', '#']))
 }
 
+/// `data:`, `blob:` and `javascript:` URLs, which have no query to parse.
+pub(super) fn has_opaque_scheme(url: &str) -> bool {
+    let lower = url.get(..12).unwrap_or(url).to_ascii_lowercase();
+    OPAQUE_SCHEMES.iter().any(|s| lower.starts_with(s))
+}
+
 impl Redactor {
     /// Redacts a URL: query and fragment parameters, a password in the
     /// authority, sensitive path parameters, and token shapes or remembered
@@ -40,8 +75,7 @@ impl Redactor {
     /// app-scheme (`myapp://cb#…`) URLs are all handled; `data:` and
     /// `javascript:` URLs are scanned as text.
     pub fn redact_url(&mut self, url: &str) -> String {
-        let lower = url.get(..12).unwrap_or(url).to_ascii_lowercase();
-        if OPAQUE_SCHEMES.iter().any(|s| lower.starts_with(s)) {
+        if has_opaque_scheme(url) {
             return self.redact_opaque_url(url);
         }
         let (before_fragment, fragment) = match url.split_once('#') {
@@ -52,15 +86,13 @@ impl Redactor {
             Some((base, query)) => (base, Some(query)),
             None => (before_fragment, None),
         };
-        let mut out = if base.contains("://") {
+        let base = if base.contains("://") {
             self.redact_authority_and_path(base)
         } else {
-            self.redact_path_params(base)
+            self.redact_path(base)
         };
-        // Tokens in the path or user name: magic links, webhook URLs, `ghp_…@github.com`.
-        let (masked, hits) = self.memory.mask_in(&out, MASK);
-        self.count += hits;
-        out = self.mask_token_shapes(&masked);
+        // Tokens in the path or user name: webhook URLs, `ghp_…@github.com`.
+        let mut out = self.mask_known_tokens(&base);
         if let Some(query) = query {
             out.push('?');
             out.push_str(&self.redact_query(query));
@@ -70,6 +102,13 @@ impl Redactor {
             out.push_str(&self.redact_fragment(fragment));
         }
         out
+    }
+
+    /// Remembered secrets and token shapes, anywhere in a piece of a URL.
+    fn mask_known_tokens(&mut self, text: &str) -> String {
+        let (masked, hits) = self.memory.mask_in(text, MASK);
+        self.count += hits;
+        self.mask_token_shapes(&masked)
     }
 
     /// `data:text/html,…?token=…` and `javascript:` URLs are scanned as text.
@@ -84,32 +123,37 @@ impl Redactor {
     }
 
     /// Redacts a URL fragment, with or without its leading `#`:
-    /// `access_token=…&state=1` and hash-router `/cb?token=…` both work.
+    /// `access_token=…&state=1`, hash-router `/cb?token=…` and `/reset/<token>`,
+    /// and a bare token (`#eyJ…`) all work.
     pub fn redact_fragment(&mut self, fragment: &str) -> String {
         let (hash, body) = match fragment.strip_prefix('#') {
             Some(rest) => ("#", rest),
             None => ("", fragment),
         };
-        let body = if let Some((route, query)) = body.split_once('?') {
+        let body = match body.split_once('?') {
             // `#/cb?token=…` (hash router) or `#access_token=…?x=1`.
-            let route = if route.contains('=') {
-                self.redact_query(route)
-            } else {
-                route.to_string()
-            };
-            format!("{route}?{}", self.redact_query(query))
-        } else if body.contains('=') {
-            self.redact_query(body)
-        } else {
-            body.to_string()
+            Some((route, query)) => format!("{}?{}", self.redact_route(route), self.redact_query(query)),
+            None => self.redact_route(body),
         };
         format!("{hash}{body}")
     }
 
+    /// The part of a fragment before any `?`: a hash-router path (`/reset/<token>`)
+    /// or parameters (`access_token=…`, a bare `#<token>`).
+    fn redact_route(&mut self, route: &str) -> String {
+        if route.starts_with('/') {
+            let path = self.redact_path(route);
+            self.mask_known_tokens(&path)
+        } else {
+            self.redact_query(route)
+        }
+    }
+
     /// Masks sensitive values in an `a=1&b=2` string (query strings, fragments and
     /// form bodies). A value is masked when its key is sensitive, the value
-    /// itself looks like a token, or it is an encoded URL, query or JSON with a
-    /// secret inside. A stray `?` inside the string also separates pairs.
+    /// itself looks like a token, or it holds a secret inside (an encoded URL,
+    /// query or JSON, or text with a remembered secret in it). A stray `?`
+    /// inside the string also separates pairs.
     pub fn redact_query(&mut self, query: &str) -> String {
         query
             .split_inclusive(['&', '?'])
@@ -123,41 +167,55 @@ impl Redactor {
             .collect()
     }
 
+    /// One `key=value` pair, or a bare value without a key (`?<token>`, `#eyJ…`).
     fn redact_pair(&mut self, pair: &str) -> String {
-        let Some((key, value)) = pair.split_once('=') else {
-            return pair.to_string();
+        let (key, value) = match pair.split_once('=') {
+            Some((key, value)) => (Some(key), value),
+            None => (None, pair),
         };
         if value.is_empty() || value == MASK {
             return pair.to_string();
         }
         let decoded = rules::percent_decode(value);
-        if rules::is_sensitive_key(key, KeyContext::Url) || self.looks_like_token(&decoded) {
-            format!("{key}={}", self.mask_key(key, &decoded))
-        } else if value.contains('%') && self.holds_nested_secret(&decoded) {
+        let masked = if key.is_some_and(|key| rules::is_sensitive_key(key, KeyContext::Url))
+            || self.looks_like_token(&decoded)
+        {
+            self.mask_key(key.unwrap_or_default(), &decoded)
+        } else if self.holds_nested_secret(&decoded) {
             // The secret inside is remembered on its own; the whole value is masked.
-            format!("{key}={}", self.mask_only(&decoded))
+            self.mask_only(&decoded)
         } else {
-            pair.to_string()
+            return pair.to_string();
+        };
+        match key {
+            Some(key) => format!("{key}={masked}"),
+            None => masked,
         }
     }
 
-    /// Whether a decoded value that is itself a URL, query string or JSON
-    /// (`?next=%2Freset%3Ftoken%3D…`, `payload=%7B%22password%22…`) has a
-    /// secret inside. Secrets found are remembered but not counted.
+    /// Whether a decoded value holds a secret inside: a URL, query string or
+    /// JSON (`?next=%2Freset%3Ftoken%3D…`, `payload={"password":…}`), or text
+    /// with a remembered secret, a token shape or a `password: …` pair in it.
+    /// Secrets found are remembered but not counted.
     fn holds_nested_secret(&mut self, decoded: &str) -> bool {
         if self.nesting >= MAX_NESTING {
             return false;
         }
         let before = self.count;
         self.nesting += 1;
-        if decoded.trim_start().starts_with(['{', '[']) {
-            if let Ok(mut json) = serde_json::from_str::<Value>(decoded) {
-                self.redact_json(&mut json);
-            }
+        let json = if decoded.trim_start().starts_with(['{', '[']) {
+            serde_json::from_str::<Value>(decoded).ok()
+        } else {
+            None
+        };
+        if let Some(mut json) = json {
+            self.redact_json(&mut json);
         } else if looks_like_url(decoded) || decoded.contains("://") {
             let _ = self.redact_url(decoded);
-        } else if decoded.contains('=') {
+        } else if decoded.contains('=') && !decoded.contains(char::is_whitespace) {
             let _ = self.redact_query(decoded);
+        } else {
+            let _ = self.redact_text(decoded);
         }
         self.nesting -= 1;
         let found = self.count > before;
@@ -188,7 +246,42 @@ impl Redactor {
             },
             None => authority.to_string(),
         };
-        format!("{scheme}://{authority}{}", self.redact_path_params(path))
+        format!("{scheme}://{authority}{}", self.redact_path(path))
+    }
+
+    /// Sensitive path parameters (`;jsessionid=…`) and one-time tokens in the path.
+    fn redact_path(&mut self, path: &str) -> String {
+        let path = self.redact_path_params(path);
+        self.redact_path_tokens(&path)
+    }
+
+    /// Masks random-looking segments that follow a reset, verification or
+    /// invitation segment ([`TOKEN_PATH_WORDS`]). Plain words and numeric IDs
+    /// are kept.
+    fn redact_path_tokens(&mut self, path: &str) -> String {
+        let mut after_token_word = false;
+        let mut changed = false;
+        let segments: Vec<String> = path
+            .split('/')
+            .map(|segment| {
+                if after_token_word && segment != MASK && memory::looks_opaque(segment) {
+                    changed = true;
+                    return self.mask(segment);
+                }
+                let word: String = segment
+                    .chars()
+                    .filter(|c| !matches!(c, '-' | '_'))
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                after_token_word |= TOKEN_PATH_WORDS.contains(&word.as_str());
+                segment.to_string()
+            })
+            .collect();
+        if changed {
+            segments.join("/")
+        } else {
+            path.to_string()
+        }
     }
 
     fn redact_path_params(&mut self, path: &str) -> String {
@@ -300,6 +393,17 @@ mod tests {
     }
 
     #[test]
+    fn opaque_urls_with_slashes_in_text() {
+        // `javascript://` is a common no-op link; its text is scanned, not re-parsed as a URL.
+        let mut r = Redactor::new();
+        assert_eq!(
+            r.redact_text("<a href=\"javascript://\">x</a> data://token=abc"),
+            "<a href=\"javascript://\">x</a> data://token=[redacted]"
+        );
+        assert_eq!(redact("javascript://void(0)"), "javascript://void(0)");
+    }
+
+    #[test]
     fn fragment_field_on_its_own() {
         let mut r = Redactor::new();
         assert_eq!(
@@ -343,6 +447,63 @@ mod tests {
             assert_eq!(r.redact_url(url), url);
         }
         assert_eq!(r.count(), 0);
+    }
+
+    #[test]
+    fn one_time_tokens_in_the_path() {
+        assert_eq!(
+            redact("https://app.test/reset/MQ/c4g7xz-5f8a2b1e9d0c3f4a6b7e8d9c0a1b2c3d/"),
+            "https://app.test/reset/MQ/[redacted]/"
+        );
+        assert_eq!(
+            redact("https://app.test/reset-password/3f9a1c7e2b4d6f8091a3c5e7f9b1d3f5?email=a%40b.c"),
+            "https://app.test/reset-password/[redacted]?email=a%40b.c"
+        );
+        assert_eq!(
+            redact("https://app.test/#/invite/AbC123xYz789?ref=mail"),
+            "https://app.test/#/invite/[redacted]?ref=mail"
+        );
+        // Ordinary paths, and IDs that are not random-looking, are kept.
+        for url in [
+            "https://app.test/settings/password/edit",
+            "https://app.test/api/v1/verify/123456789012",
+            "https://app.test/users/a1b2c3d4e5f6a7b8/profile",
+            "https://app.test/docs/reset-your-password-in-three-steps",
+            "https://github.com/huggingface/tokenizers/commit/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+        ] {
+            assert_eq!(redact(url), url);
+        }
+    }
+
+    #[test]
+    fn bare_tokens_in_queries_and_fragments() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlLXNpZw";
+        assert_eq!(
+            redact(&format!("https://app.test/login?{jwt}")),
+            "https://app.test/login?[redacted]"
+        );
+        assert_eq!(
+            redact("https://app.test/cb#ghp_abcdefghijklmnopqrstuvwxyz0123"),
+            "https://app.test/cb#[redacted]"
+        );
+        assert_eq!(
+            redact("https://app.test/docs?debug#install"),
+            "https://app.test/docs?debug#install"
+        );
+    }
+
+    #[test]
+    fn secrets_inside_ordinary_values() {
+        let mut r = Redactor::new();
+        let _ = r.redact_body(r#"{"password":"hunter2x"}"#, Some("application/json"));
+        assert_eq!(
+            r.redact_url("https://a.test/log?msg=login%20failed%20for%20hunter2x&u=sam:hunter2x&lang=en"),
+            "https://a.test/log?msg=[redacted]&u=[redacted]&lang=en"
+        );
+        assert_eq!(
+            r.redact_query(r#"payload={"password":"SECRET_RAW"}&theme={"dark":true}"#),
+            r#"payload=[redacted]&theme={"dark":true}"#
+        );
     }
 
     #[test]

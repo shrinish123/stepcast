@@ -2,7 +2,7 @@
 //! event types stepcast may store: each one names the fields where it keeps
 //! secrets, and any event not listed here is dropped.
 
-use super::{MASK, Redactor, Verdict};
+use super::{Redactor, Verdict};
 use base64::Engine;
 use serde_json::{Map, Value};
 
@@ -142,9 +142,9 @@ fn fragment_field(r: &mut Redactor, object: &mut Map<String, Value>, key: &str) 
     }
 }
 
+/// Headers and body go first, so the secrets they hold are remembered before
+/// the URL is redacted.
 fn request_fields(r: &mut Redactor, request: &mut Map<String, Value>) {
-    url_field(r, request, "url");
-    fragment_field(r, request, "urlFragment");
     let content_type = header_value(request.get("headers"), "content-type");
     if let Some(headers) = request.get_mut("headers") {
         r.redact_headers(headers);
@@ -160,6 +160,8 @@ fn request_fields(r: &mut Redactor, request: &mut Map<String, Value>) {
     if let Some(Value::String(body)) = request.get_mut("postData") {
         *body = r.redact_body(body, content_type.as_deref());
     }
+    url_field(r, request, "url");
+    fragment_field(r, request, "urlFragment");
 }
 
 fn response_fields(r: &mut Redactor, response: &mut Map<String, Value>) {
@@ -192,8 +194,8 @@ fn cookie_value(r: &mut Redactor, cookie: &mut Map<String, Value>) {
         .unwrap_or_default()
         .to_string();
     if let Some(Value::String(value)) = cookie.get_mut("value") {
-        if !value.is_empty() && value != MASK {
-            *value = r.mask_key(&name, value);
+        if !value.is_empty() {
+            *value = r.mask_cookie_value(&name, value);
         }
     }
 }
@@ -294,6 +296,28 @@ mod tests {
         assert!(!sent.to_string().contains("SECRET"), "{sent}");
         assert!(!received.to_string().contains("SECRET"), "{received}");
         assert_eq!(sent["associatedCookies"][0]["cookie"]["name"], "sid");
+    }
+
+    #[test]
+    fn extra_info_cookies_are_remembered_only_when_sensitive() {
+        let mut r = Redactor::new();
+        let mut sent = json!({"requestId": "1", "headers": {}, "associatedCookies": [
+            {"blockedReasons": [], "cookie": {"name": "_ga", "value": "GA1.1.1234567890.1798062486"}},
+            {"blockedReasons": [], "cookie": {"name": "session_id", "value": "s3ss-abcdef-123456"}}]});
+        let _ = r.redact_cdp_event("Network.requestWillBeSentExtraInfo", &mut sent);
+        assert_eq!(
+            r.redact_text("ga GA1.1.1234567890.1798062486 sess s3ss-abcdef-123456"),
+            "ga GA1.1.1234567890.1798062486 sess [redacted]"
+        );
+    }
+
+    #[test]
+    fn request_headers_are_remembered_before_the_url() {
+        let mut r = Redactor::new();
+        let mut p = json!({"request": {"url": "https://x.test/files/k9Xb2-opaque-77Qz1/download",
+            "headers": {"X-Api-Key": "k9Xb2-opaque-77Qz1"}}});
+        let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut p);
+        assert_eq!(p["request"]["url"], "https://x.test/files/[redacted]/download");
     }
 
     #[test]

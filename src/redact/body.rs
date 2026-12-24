@@ -44,9 +44,12 @@ impl Redactor {
         self.redact_text(body)
     }
 
-    /// Masks the values of sensitive fields in a `multipart/form-data` body.
-    /// Each part has headers (`Content-Disposition: form-data; name="password"`),
-    /// a blank line, then its value, up to the next boundary line.
+    /// Redacts a `multipart/form-data` body part by part. Each part has
+    /// headers (`Content-Disposition: form-data; name="password"`), a blank
+    /// line, then its value up to the next boundary line. A sensitive field's
+    /// value is masked whole; any other value, an uploaded file included, is
+    /// redacted as a body of its own, so a private key spread over several
+    /// lines is found.
     fn redact_multipart(&mut self, body: &str, boundary: Option<&str>) -> String {
         let Some(boundary) = boundary else {
             return self.redact_text(body);
@@ -54,33 +57,82 @@ impl Redactor {
         let delimiter = format!("--{boundary}");
         let mut out = String::with_capacity(body.len());
         let mut in_headers = false;
-        let mut field: Option<String> = None;
+        let mut part = PartHeaders::default();
+        // Where the value of the current part starts in `body`.
+        let mut value_start: Option<usize> = None;
+        let mut offset = 0;
         for line in body.split_inclusive('\n') {
+            let line_start = offset;
+            offset += line.len();
             let content = line.trim_end_matches(['\r', '\n']);
             if content.starts_with(&delimiter) {
-                in_headers = true;
-                field = None;
+                if let Some(start) = value_start.take() {
+                    self.push_part_value(&mut out, &body[start..line_start], &part);
+                }
+                // `--boundary--` closes the body; anything after it is an epilogue.
+                in_headers = !content[delimiter.len()..].starts_with("--");
+                part = PartHeaders::default();
                 out.push_str(line);
             } else if in_headers {
                 if content.is_empty() {
                     in_headers = false;
-                } else if let Some(name) = disposition_name(content) {
-                    field = Some(name);
+                    value_start = Some(offset);
+                } else {
+                    part.read(content);
                 }
                 out.push_str(line);
-            } else if let Some(name) = field
-                .as_deref()
-                .filter(|f| rules::is_sensitive_key(f, KeyContext::Url))
-            {
-                let ending = &line[content.len()..];
-                let masked = self.mask_key(name, content);
-                out.push_str(&masked);
-                out.push_str(ending);
-            } else {
+            } else if value_start.is_none() {
+                // Preamble before the first boundary, or epilogue after the last.
                 out.push_str(&self.redact_text(line));
             }
         }
+        if let Some(start) = value_start {
+            // A body cut off before its closing boundary.
+            self.push_part_value(&mut out, &body[start..], &part);
+        }
         out
+    }
+
+    /// Redacts one part's value and appends it. The line break before the
+    /// next boundary belongs to the boundary and is kept as it is.
+    fn push_part_value(&mut self, out: &mut String, value: &str, part: &PartHeaders) {
+        let content = value
+            .strip_suffix("\r\n")
+            .or_else(|| value.strip_suffix('\n'))
+            .unwrap_or(value);
+        let ending = &value[content.len()..];
+        if content.is_empty() {
+            // Nothing to redact.
+        } else if let Some(name) = part
+            .name
+            .as_deref()
+            .filter(|name| rules::is_sensitive_key(name, KeyContext::Url))
+        {
+            out.push_str(&self.mask_key(name, content));
+        } else {
+            out.push_str(&self.redact_body(content, part.content_type.as_deref()));
+        }
+        out.push_str(ending);
+    }
+}
+
+/// The headers of one multipart part that redaction needs.
+#[derive(Default)]
+struct PartHeaders {
+    /// The field name, from `Content-Disposition: form-data; name="…"`.
+    name: Option<String>,
+    content_type: Option<String>,
+}
+
+impl PartHeaders {
+    fn read(&mut self, line: &str) {
+        if let Some(name) = disposition_name(line) {
+            self.name = Some(name);
+        } else if let Some((header, value)) = line.split_once(':') {
+            if header.trim().eq_ignore_ascii_case("content-type") {
+                self.content_type = Some(value.trim().to_string());
+            }
+        }
     }
 }
 
@@ -191,6 +243,32 @@ mod tests {
         let body = "\r\n--b\r\nContent-Disposition: form-data; filename=\"x\"; name=\"password\"\r\n\r\nSECRET_MP\r\n--b--\r\n";
         let out = r.redact_body(body, Some("multipart/form-data; boundary=b"));
         assert!(!out.contains("SECRET_MP"), "{out}");
+    }
+
+    #[test]
+    fn multipart_file_with_a_private_key() {
+        let mut r = Redactor::new();
+        let body = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"key.pem\"\r\nContent-Type: application/octet-stream\r\n\r\n-----BEGIN RSA PRIVATE KEY-----\r\nMIIEowIBAAKCAQEAsecretline1\r\nSECRETLINE2abcdefghijklmnop\r\n-----END RSA PRIVATE KEY-----\r\n\r\n--b\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nline one\r\nline two\r\n--b--\r\n";
+        let out = r.redact_body(body, Some("multipart/form-data; boundary=b"));
+        assert_eq!(
+            out,
+            "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"key.pem\"\r\nContent-Type: application/octet-stream\r\n\r\n[redacted]\r\n\r\n--b\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nline one\r\nline two\r\n--b--\r\n"
+        );
+    }
+
+    #[test]
+    fn multipart_json_part_and_multi_line_password() {
+        let mut r = Redactor::new();
+        let body = "--b\r\nContent-Disposition: form-data; name=\"operations\"\r\nContent-Type: application/json\r\n\r\n{\"variables\":{\"auth\":{\"user\":\"sam\"}}}\r\n--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\npart one\r\npart two\r\n--b--\r\nsent with token=SECRET_EPI";
+        let out = r.redact_body(body, Some("multipart/form-data; boundary=b"));
+        assert!(
+            !out.contains("sam") && !out.contains("part one") && !out.contains("part two"),
+            "{out}"
+        );
+        assert!(
+            out.ends_with("name=\"password\"\r\n\r\n[redacted]\r\n--b--\r\nsent with token=[redacted]"),
+            "{out}"
+        );
     }
 
     #[test]

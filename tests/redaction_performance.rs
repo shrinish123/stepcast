@@ -51,3 +51,25 @@ fn new_secrets_on_every_event_past_the_cap() {
     let reused = redactor.redact_text("retry with tok-00004999-abcdefXYZ");
     assert_eq!(reused, "retry with [redacted]");
 }
+
+#[test]
+#[ignore = "timing test; run in release mode"]
+fn long_tokens_and_large_secret_values() {
+    // Long opaque tokens (1.5 KB) on every request, and huge values under
+    // sensitive keys: neither may make the memory's automatons costly.
+    let mut redactor = Redactor::new();
+    let started = Instant::now();
+    for i in 0..3000 {
+        let token = format!("{i:08}{}", "Ab1".repeat(500));
+        let mut headers = json!({"Authorization": format!("Bearer {token}")});
+        redactor.redact_headers(&mut headers);
+        let mut body = json!({"credential": format!("{i:08}{}", "x".repeat(60_000))});
+        redactor.redact_json(&mut body);
+        let _ = redactor.redact_text("fetch finished, rendering the dashboard for user 42");
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed.as_secs_f64() < 2.0,
+        "3000 events with long secrets took {elapsed:?}"
+    );
+}

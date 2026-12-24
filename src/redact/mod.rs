@@ -103,7 +103,15 @@ impl Redactor {
         self.count += hits;
         if rules::URL_IN_TEXT.is_match(&out) {
             out = rules::URL_IN_TEXT
-                .replace_all(&out, |caps: &regex::Captures| self.redact_url(&caps[0]))
+                .replace_all(&out, |caps: &regex::Captures| {
+                    // A `data://` or `javascript://` URL is redacted as text, by the
+                    // passes below; redacting it as a URL would come back here.
+                    if url::has_opaque_scheme(&caps[0]) {
+                        caps[0].to_string()
+                    } else {
+                        self.redact_url(&caps[0])
+                    }
+                })
                 .into_owned();
         }
         out = self.mask_token_shapes(&out);
@@ -152,6 +160,12 @@ impl Redactor {
             let Some(value) = (2..=5).find_map(|group| caps.get(group)) else {
                 continue;
             };
+            // A GraphQL variable definition, `($password: String!)`, names a type
+            // (unlike a shell or PHP assignment, `$password = "…"`).
+            let key_span = caps.get(1).map_or(0..0, |m| m.range());
+            if text[..key_span.start].ends_with('$') && text[key_span.end..value.start()].contains(':') {
+                continue;
+            }
             let bare = caps.get(5).is_some();
             let Some(span) = secret_span(text, key, value.range(), bare) else {
                 continue;
@@ -236,14 +250,7 @@ impl Redactor {
                         let is_cookie = !set_cookie || i == 0;
                         match part.split_once('=') {
                             Some((name, secret)) if is_cookie && !secret.trim().is_empty() => {
-                                let mask = if secret == MASK {
-                                    MASK.to_string()
-                                } else if rules::is_sensitive_key(name.trim(), KeyContext::Data) {
-                                    self.mask_key(name.trim(), secret)
-                                } else {
-                                    self.mask_only(secret)
-                                };
-                                format!("{name}={mask}")
+                                format!("{name}={}", self.mask_cookie_value(name.trim(), secret))
                             }
                             // A cookie without a name is all value.
                             None if is_cookie && !part.trim().is_empty() => {
@@ -260,6 +267,19 @@ impl Redactor {
             .join("\n")
     }
 
+    /// Masks one cookie value, remembering it only when the cookie's name is
+    /// sensitive (session, sid, token): other cookies churn and are rarely
+    /// repeated elsewhere.
+    fn mask_cookie_value(&mut self, name: &str, value: &str) -> String {
+        if value == MASK {
+            MASK.to_string()
+        } else if rules::is_sensitive_key(name, KeyContext::Data) {
+            self.mask_key(name, value)
+        } else {
+            self.mask_only(value)
+        }
+    }
+
     /// Redacts a JSON value in place: values under sensitive keys, URLs in
     /// URL-valued fields, and secrets in every string.
     pub fn redact_json(&mut self, value: &mut Value) {
@@ -267,8 +287,9 @@ impl Redactor {
             Value::Object(map) => {
                 let secret_preview = console_preview_of_secret(map);
                 for (key, child) in map.iter_mut() {
-                    if let (Some(name), "value") = (secret_preview.as_deref(), key.as_str()) {
-                        self.mask_preview_value(name, child);
+                    if let (Some(name), "value" | "valuePreview") = (secret_preview.as_deref(), key.as_str())
+                    {
+                        self.mask_preview(child, rules::recall_for(name));
                         continue;
                     }
                     match child {
@@ -277,6 +298,16 @@ impl Redactor {
                             self.mask_all(child, rules::recall_for(key))
                         }
                         Value::String(text) if is_url_key(key) => *text = self.redact_url_or_text(text),
+                        Value::String(text)
+                            if rules::may_hold_card_number(key) && rules::is_card_number(text) =>
+                        {
+                            *text = self.mask(text)
+                        }
+                        Value::Number(n)
+                            if rules::may_hold_card_number(key) && rules::is_card_number(&n.to_string()) =>
+                        {
+                            self.mask_leaf(child, Recall::IfTokenLike)
+                        }
                         _ => self.redact_json(child),
                     }
                 }
@@ -287,18 +318,22 @@ impl Redactor {
         }
     }
 
-    /// Masks the value half of a console preview whose name is sensitive:
-    /// a property's `value` string, or a Map entry's `value` preview.
-    fn mask_preview_value(&mut self, name: &str, value: &mut Value) {
-        match value {
-            Value::Object(preview) => {
-                for field in ["description", "value"] {
-                    if let Some(leaf) = preview.get_mut(field) {
-                        self.mask_leaf(leaf, rules::recall_for(name));
+    /// Masks what a console preview of a sensitive name shows: a property's
+    /// `value`, a Map entry's `value` preview, and the properties inside an
+    /// object or array preview (`valuePreview`). Property names and types are
+    /// kept, so the report still shows the shape of what was logged.
+    fn mask_preview(&mut self, preview: &mut Value, recall: Recall) {
+        match preview {
+            Value::Object(fields) => {
+                for (field, child) in fields.iter_mut() {
+                    match field.as_str() {
+                        "name" | "type" | "subtype" | "className" | "overflow" => {}
+                        _ => self.mask_preview(child, recall),
                     }
                 }
             }
-            leaf => self.mask_leaf(leaf, rules::recall_for(name)),
+            Value::Array(items) => items.iter_mut().for_each(|item| self.mask_preview(item, recall)),
+            leaf => self.mask_leaf(leaf, recall),
         }
     }
 
@@ -312,13 +347,17 @@ impl Redactor {
     }
 
     /// Masks every string and number under a sensitive key, at any depth.
-    /// Booleans and nulls say nothing secret and are kept. Nested leaves are
-    /// remembered as their own key allows, or only if they look random when
-    /// their key is ordinary (`{"session": {"expires_at": …}}`).
+    /// Booleans, nulls and counts (`{"tokens_details": {"cached_tokens": 0}}`)
+    /// say nothing secret and are kept. Nested leaves are remembered as their
+    /// own key allows, or only if they look random when their key is ordinary
+    /// (`{"session": {"expires_at": …}}`).
     fn mask_all(&mut self, value: &mut Value, recall: Recall) {
         match value {
             Value::Object(map) => {
                 for (key, child) in map.iter_mut() {
+                    if child.is_number() && rules::is_counter_key(key) {
+                        continue;
+                    }
                     let recall = if rules::is_sensitive_key(key, KeyContext::Data) {
                         rules::recall_for(key)
                     } else {
@@ -371,7 +410,10 @@ fn secret_span(text: &str, key: &str, value: Range<usize>, bare: bool) -> Option
     let secret = &text[span.clone()];
     let ordinary = secret.is_empty()
         || is_masked(secret)
-        || (bare && rules::is_prose_word(secret))
+        // Already masked by the URL pass, and followed by punctuation: `token=[redacted]>`.
+        || (secret.starts_with(MASK) && !secret[MASK.len()..].contains(char::is_alphanumeric))
+        // A GraphQL variable or template placeholder: `login(password: $password)`.
+        || (bare && (secret.starts_with('$') || rules::is_prose_word(secret)))
         || (rules::is_counter_key(key) && secret.bytes().all(|b| b.is_ascii_digit()));
     (!ordinary).then_some(span)
 }
@@ -829,6 +871,103 @@ mod tests {
             r.redact_text("key: -----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC"),
             "key: [redacted]"
         );
+    }
+
+    #[test]
+    fn console_previews_of_secret_objects_and_arrays() {
+        let mut r = Redactor::new();
+        let mut v = json!({"type": "object", "preview": {"type": "object", "properties": [
+            {"name": "password", "type": "object", "subtype": "array", "value": "Array(1)",
+                "valuePreview": {"type": "object", "subtype": "array", "properties": [
+                    {"name": "0", "type": "string", "value": "SECRET_ARR"}]}},
+            {"name": "session", "type": "object", "value": "Object",
+                "valuePreview": {"type": "object", "properties": [
+                    {"name": "id", "type": "string", "value": "SECRET_SESS"}]}}
+        ]}});
+        r.redact_json(&mut v);
+        assert!(!v.to_string().contains("SECRET"), "{v}");
+        let session = &v["preview"]["properties"][1]["valuePreview"]["properties"][0];
+        assert_eq!(session["name"], "id");
+        assert_eq!(session["type"], "string");
+    }
+
+    #[test]
+    fn ordinary_data_named_like_secrets() {
+        let mut r = Redactor::new();
+        let mut v = json!({
+            "ticket": {"subject": "Printer broken", "priority": "urgent"},
+            "tokenUsage": {"promptTokens": 10, "completionTokens": 20},
+            "prompt_tokens_details": {"cached_tokens": 0}
+        });
+        r.redact_json(&mut v);
+        assert_eq!(v["ticket"]["subject"], "Printer broken");
+        assert_eq!(v["tokenUsage"]["promptTokens"], 10);
+        assert_eq!(v["prompt_tokens_details"]["cached_tokens"], 0);
+    }
+
+    #[test]
+    fn card_numbers_and_recovery_codes() {
+        let mut r = Redactor::new();
+        let mut v = json!({"card": {"number": "4111 1111 1111 1111", "cvc": "737"},
+            "pan": 5555555555554444u64, "recovery_codes": ["abcd-1234", "efgh-5678"],
+            "order": {"number": "1234567890123"}, "page": {"number": 2}});
+        r.redact_json(&mut v);
+        assert_eq!(
+            v,
+            json!({"card": {"number": MASK, "cvc": MASK}, "pan": MASK, "recovery_codes": [MASK, MASK],
+                "order": {"number": "1234567890123"}, "page": {"number": 2}})
+        );
+        assert_eq!(
+            r.redact_body("card[number]=4242424242424242&card[exp_month]=12", None),
+            "card[number]=[redacted]&card[exp_month]=12"
+        );
+    }
+
+    #[test]
+    fn graphql_variables_are_kept() {
+        let mut r = Redactor::new();
+        let query = "mutation Login($password: String!, $otp: String) { login(password: $password, otp: $otp) { token } }";
+        assert_eq!(r.redact_text(query), query);
+        assert_eq!(r.redact_text("$password = 'hunter2'"), "$password = '[redacted]'");
+        assert_eq!(
+            r.redact_text(r#"login(password: "hunter2")"#),
+            r#"login(password: "[redacted]")"#
+        );
+    }
+
+    #[test]
+    fn a_private_key_without_its_end_line_does_not_mask_the_rest() {
+        let mut r = Redactor::new();
+        assert_eq!(
+            r.redact_text("config:\n-----BEGIN PRIVATE KEY-----\n(paste yours here)\n\nThen run setup."),
+            "config:\n[redacted](paste yours here)\n\nThen run setup."
+        );
+        assert_eq!(
+            r.redact_text(
+                "PRIVATE_KEY=\"-----BEGIN PRIVATE KEY----- MIIEvQIB ADANBgkq -----END PRIVATE KEY-----\" ok"
+            ),
+            "PRIVATE_KEY=\"[redacted]\" ok"
+        );
+        assert_eq!(
+            r.redact_text("{\\\"key\\\":\\\"-----BEGIN EC PRIVATE KEY-----\\\\nMHcCAQEE\\\\nIDx9\\\\n-----END EC PRIVATE KEY-----\\\\n\\\"}"),
+            "{\\\"key\\\":\\\"[redacted]\\\\n\\\"}"
+        );
+    }
+
+    #[test]
+    fn prose_after_a_key_and_text_after_a_mask() {
+        let mut r = Redactor::new();
+        for text in [
+            "password: String must contain at least 8 character(s)",
+            "Error: token: expected string, received undefined",
+            "The token: it must be random.",
+        ] {
+            assert_eq!(r.redact_text(text), text);
+        }
+        let mut h = json!({"Link": "<https://cdn.test/a.js?token=SECRET_L>; rel=preload"});
+        r.redact_headers(&mut h);
+        assert_eq!(h["Link"], "<https://cdn.test/a.js?token=[redacted]>; rel=preload");
+        assert_eq!(r.count(), 1);
     }
 
     #[test]

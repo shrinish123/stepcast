@@ -15,11 +15,12 @@ pub enum KeyContext {
     Data,
 }
 
-/// Lowercases a key and drops separators: `api-Key`, `api_key` and `apiKey` all become `apikey`.
+/// Lowercases a key and drops separators and form brackets: `api-Key`,
+/// `api_key` and `apiKey` all become `apikey`, and `card[number]` becomes `cardnumber`.
 fn normalize(name: &str) -> String {
     percent_decode(name)
         .chars()
-        .filter(|c| !matches!(c, '-' | '_' | '.' | ' '))
+        .filter(|c| !matches!(c, '-' | '_' | '.' | ' ' | '[' | ']'))
         .flat_map(char::to_lowercase)
         .collect()
 }
@@ -54,6 +55,8 @@ fn is_harmless(key: &str) -> bool {
     const WORDS: [&str; 2] = ["tokeniz", "secretar"];
     EXACT.contains(&key)
         || TOKEN_COUNTERS.iter().any(|counter| key.ends_with(counter))
+        // Usage reports: `tokenUsage: {promptTokens: 10}`.
+        || key.ends_with("usage")
         || WORDS.iter().any(|word| key.contains(word))
         || key.ends_with("length")
         || key.ends_with("method")
@@ -75,7 +78,7 @@ pub fn is_sensitive_key(name: &str, context: KeyContext) -> bool {
 
 fn is_sensitive_normalized(key: &str, context: KeyContext) -> bool {
     // Substrings that mark a secret wherever they appear in the key.
-    const CONTAINS: [&str; 24] = [
+    const CONTAINS: [&str; 26] = [
         "password",
         "passwd",
         "passphrase",
@@ -100,11 +103,15 @@ fn is_sensitive_normalized(key: &str, context: KeyContext) -> bool {
         "samlresponse",
         "samlrequest",
         "onetimecode",
+        // Wallet recovery phrases.
+        "seedphrase",
+        "recoveryphrase",
     ];
     // Words that are secrets only as the whole key.
     const EXACT: [&str; 18] = [
         "pass",
         "pwd",
+        "pw",
         "auth",
         "authorization",
         "otp",
@@ -118,13 +125,13 @@ fn is_sensitive_normalized(key: &str, context: KeyContext) -> bool {
         "session",
         "sid",
         "phpsessid",
-        "ticket",
         "relaystate",
         "clientassertion",
     ];
-    // Words that are secrets as the whole key in a URL, but ordinary words in data.
-    const URL_ONLY: [&str; 4] = ["key", "code", "sig", "oauthverifier"];
-    // One-time codes: otp_code, verification_code, twoFactorCode ... but not country_code.
+    // Words that are secrets as the whole key in a URL (`?ticket=ST-…` is a CAS
+    // login ticket), but ordinary words in data (`{"ticket": {"subject": …}}`).
+    const URL_ONLY: [&str; 5] = ["key", "code", "sig", "oauthverifier", "ticket"];
+    // One-time codes: otp_code, verification_code, twoFactorCode, recovery_codes ... but not country_code.
     const CODE_PREFIXES: [&str; 14] = [
         "otp",
         "mfa",
@@ -151,8 +158,36 @@ fn is_sensitive_normalized(key: &str, context: KeyContext) -> bool {
         || key.ends_with("sid")
         || (context == KeyContext::Url && URL_ONLY.contains(&key))
         || key
-            .strip_suffix("code")
+            .strip_suffix("codes")
+            .or_else(|| key.strip_suffix("code"))
             .is_some_and(|prefix| CODE_PREFIXES.contains(&prefix))
+}
+
+/// Keys that hold a payment card number without saying so: `{"card": {"number": …}}`.
+/// Their values are masked only when they pass [`is_card_number`].
+pub fn may_hold_card_number(name: &str) -> bool {
+    matches!(normalize(name).as_str(), "number" | "pan")
+}
+
+/// 13 to 19 digits, optionally grouped with spaces or dashes, that pass the Luhn check.
+pub fn is_card_number(value: &str) -> bool {
+    let digits: Vec<u32> = value
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-'))
+        .map(|c| c.to_digit(10))
+        .collect::<Option<_>>()
+        .unwrap_or_default();
+    let luhn_sum: u32 = digits
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(i, &d)| match (i % 2 == 1, d * 2) {
+            (true, doubled) if doubled > 9 => doubled - 9,
+            (true, doubled) => doubled,
+            (false, _) => d,
+        })
+        .sum();
+    (13..=19).contains(&digits.len()) && luhn_sum % 10 == 0
 }
 
 /// How a value masked under `name` is remembered for the by-value pass.
@@ -209,7 +244,14 @@ pub fn is_scheme_word(word: &str) -> bool {
 /// Ordinary words that follow a key in error messages, such as `must` in
 /// "Invalid password: must be 8 characters". They are not the value.
 pub fn is_prose_word(value: &str) -> bool {
-    const WORDS: [&str; 24] = [
+    const WORDS: [&str; 31] = [
+        "a",
+        "an",
+        "the",
+        "it",
+        "expected",
+        "string",
+        "provided",
         "must",
         "is",
         "are",
@@ -342,9 +384,12 @@ pub static TOKEN_SHAPES: LazyLock<Vec<TokenShape>> = LazyLock::new(|| {
         ),
         // AWS access key IDs (long-term and STS) and Google API keys
         shape(r"\b((?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})\b", false),
-        // PEM private keys; a key cut off before its END line is masked to the end of the text
+        // PEM private keys: the BEGIN line, then base64 lines (raw, escaped `\n` or
+        // joined with spaces) and `Proc-Type:` headers, up to the END line. A key cut
+        // off before its END line is masked as far as its base64 goes, not to the end
+        // of the text.
         shape(
-            r"(-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z))",
+            r"(-----BEGIN [A-Z ]*PRIVATE KEY-----(?:[A-Za-z0-9+/=:, \t]|-[A-Za-z0-9]|\r?\n|\\+[nr])*(?:-----END [A-Z ]*PRIVATE KEY-----)?)",
             false,
         ),
     ]
