@@ -18,6 +18,9 @@
     },
     { "type": "mark", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568603000.5, "text": "logged in" },
     { "type": "shot", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568603100.5, "label": "after click", "data": "/9j/4AAQ" },
+    { "type": "video-start", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568600300.5, "source": "tab", "mime": "video/webm;codecs=vp9" },
+    { "type": "video-chunk", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568601300.5, "seq": 0, "data": "GkXfow==" },
+    { "type": "video-end", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568603900.5, "reason": "stopped" },
     { "type": "session-end", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568604000.5, "reason": "stopped" }
   ],
   "toExtension": [
@@ -25,8 +28,10 @@
     { "type": "start", "match": "app.test" },
     { "type": "start", "match": "app.test", "request": 8 },
     { "type": "start", "request": 9 },
+    { "type": "start", "match": "app.test", "request": 10, "video": true },
     { "type": "stop" },
     { "type": "mark", "text": "logged in" },
+    { "type": "video-stop", "session": "2026-12-24T09-30-00-123-t42", "reason": "the video reached its size limit" },
     { "type": "report", "session": "2026-12-24T09-30-00-123-t42", "path": "/home/sam/.stepcast/sessions/2026-12-24T09-30-00-123-t42/report.html" },
     {
       "type": "report-failed", "session": "2026-12-24T09-31-00-456-t43",

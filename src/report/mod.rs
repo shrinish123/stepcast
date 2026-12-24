@@ -1,5 +1,8 @@
 //! Builds `report.html` for a finished session: one self-contained file with
-//! screenshots embedded, so it can be opened, shared or attached as is.
+//! screenshots embedded, so it can be opened, shared or attached as is. The
+//! tab's video, when one was recorded, is embedded too while it is small
+//! enough; a longer one plays from `video.webm` beside the report (see
+//! [`VideoMode`]).
 //!
 //! Memory does not grow with the session's size (up to 1 GiB of events):
 //! records are read one line at a time, and the model keeps only what the
@@ -26,6 +29,7 @@ use std::io::{self, BufRead, BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use view::ReportPage;
+pub use view::{EMBED_VIDEO_BYTES, VideoMode};
 
 pub const REPORT_FILE: &str = "report.html";
 
@@ -49,9 +53,19 @@ const STALE_PARTIAL: Duration = Duration::from_secs(60 * 60);
 /// Errors do not name the session folder: the caller knows it, and says it
 /// once.
 pub fn build(session_dir: &Path) -> Result<PathBuf> {
+    build_with(session_dir, VideoMode::Auto)
+}
+
+/// [`build`], with the session's video embedded, played from beside the
+/// report or left out, as `video` says.
+pub fn build_with(session_dir: &Path, video: VideoMode) -> Result<PathBuf> {
     let recording = read_recording(session_dir).context("reading the session")?;
     let shots = Screenshots::new(session_dir);
-    let page = ReportPage::new(&recording, &|file| shots.get(file));
+    let found = recording
+        .video
+        .as_ref()
+        .and_then(|v| embed::video(session_dir, &v.file));
+    let page = ReportPage::new(&recording, &|file| shots.get(file)).with_video(&recording, found, video);
 
     remove_stale_partials(session_dir, SystemTime::now());
     let path = session_dir.join(REPORT_FILE);

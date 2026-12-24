@@ -250,9 +250,34 @@ pub fn summary(loaded: &Loaded, report: Option<&Path>, first: usize) -> Value {
         "dropped_events": rec.dropped,
         "meta_problem": rec.meta_problem.as_ref().map(|problem| format!("meta.json {problem}")),
         "report": report.map(|p| p.display().to_string()),
+        "video": video(loaded),
         "first_failed_requests": failed,
         "first_console_errors": errors,
         "note": UNTRUSTED_NOTE,
+    })
+}
+
+/// The session's video, why one that was asked for did not record, or null.
+/// Times are in milliseconds after the recording started, as elsewhere.
+fn video(loaded: &Loaded) -> Value {
+    let rec = &loaded.recording;
+    let Some(video) = &rec.video else {
+        return match &rec.video_failed {
+            Some(reason) => json!({"recorded": false, "error": reason}),
+            None => Value::Null,
+        };
+    };
+    let file = crate::report::embed::video(&loaded.dir, &video.file);
+    let end = video.ended_at.unwrap_or(rec.ended_at);
+    json!({
+        "recorded": true,
+        "file": file.as_ref().map(|_| loaded.dir.join(&video.file).display().to_string()),
+        "bytes": file.as_ref().map(crate::report::embed::Webm::size),
+        "source": video.source.label(),
+        "mime": video.mime,
+        "starts_at_ms": round(video.started_at - rec.started_at),
+        "duration_ms": round((end - video.started_at).max(0.0)),
+        "end_reason": video.end_reason,
     })
 }
 

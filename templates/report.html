@@ -109,6 +109,21 @@
   tr.bad .cut { color: inherit; }
   pre, .console-text { font: 12px/18px var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0 0; }
   footer { color: var(--color-on-surface-muted); font-size: 13px; }
+  .with-video { display: grid; grid-template-columns: minmax(0, 1fr); column-gap: 24px; }
+  .with-video .video-panel { order: -1; }
+  @media (min-width: 960px) {
+    .with-video { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
+    .with-video .video-panel { order: 0; position: sticky; top: 16px; }
+  }
+  .video-panel video { display: block; width: 100%; height: auto; max-height: 70vh; background: #000; }
+  .video-caption { color: var(--color-on-surface-variant); font-size: 13px; font-variant-numeric: tabular-nums; }
+  .video-note { color: var(--color-on-surface-variant); font-size: 13px; line-height: 18px; margin: 0; padding: 8px 16px; }
+  .video-note[hidden] { display: none; }
+  .seek { font: inherit; color: var(--color-on-surface-muted); font-variant-numeric: tabular-nums; background: none; border: 0; padding: 0; text-align: left; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
+  .timeline li.problem .seek { color: var(--color-on-error-container); }
+  .with-video .timeline li { cursor: pointer; }
+  .timeline li.current { box-shadow: inset 3px 0 0 var(--color-primary); }
+  .timeline li.current:not(.problem) { background: var(--color-surface-container-low); }
 </style>
 </head>
 <body>
@@ -130,13 +145,14 @@
 
 <nav class="tabs" aria-label="Sections"><a href="#steps">Steps</a><a href="#network">Network</a><a href="#console">Console</a></nav>
 
+{% if video.is_some() %}<div class="with-video">{% endif %}
 <section class="panel" id="steps" aria-labelledby="steps-title">
   <div class="panel-header"><h2 id="steps-title">Steps</h2></div>
   {% if timeline.is_empty() %}<p class="empty">Nothing was recorded.</p>{% else %}
   <ol class="timeline">
   {% for row in timeline %}
-    <li class="{{ row.class }}">
-      <span class="time">{{ row.time }}</span>
+    <li class="{{ row.class }}"{% if video.is_some() %} data-at="{{ row.at }}"{% endif %}>
+      {% if video.is_some() %}<button type="button" class="seek" aria-label="Show the video at {{ row.time }}">{{ row.time }}</button>{% else %}<span class="time">{{ row.time }}</span>{% endif %}
       {% if row.numbered %}<span class="marker"><span class="visually-hidden">Step </span>{{ row.marker }}</span>{% else %}<span class="marker" aria-hidden="true">{{ row.marker }}</span>{% endif %}
       <div>
         {% if let Some(image) = row.image %}
@@ -153,6 +169,15 @@
   </ol>
   {% endif %}
 </section>
+{% if let Some(video) = video %}
+<section class="panel video-panel" id="video" aria-labelledby="video-title">
+  <div class="panel-header"><h2 id="video-title">Video</h2><span class="video-caption">{{ video.caption }}</span></div>
+  <video id="session-video" controls preload="metadata" playsinline src="{{ video.src }}" data-offset="{{ video.offset }}" aria-label="Video of the recorded tab"></video>
+  <p class="video-note">The video isn't redacted: it shows everything that was on screen. Click a step to see that moment.</p>
+  {% if !video.embedded() %}<p class="video-note video-missing" role="alert" hidden>The video plays from {{ video.src }} beside this report, and it isn't there. Keep the two files in one folder, or rebuild the report with <code>stepcast report --embed-video</code> to put the video inside it.</p>{% endif %}
+</section>
+</div>
+{% endif %}
 
 <section class="panel" id="network" aria-labelledby="network-title">
   <div class="panel-header">
@@ -222,7 +247,7 @@
   {% endif %}
 </section>
 
-<footer>Recorded locally by stepcast. Secrets in headers, URLs, bodies and console text were redacted before anything was saved. Screenshots show the page as it looked and are not redacted.</footer>
+<footer>Recorded locally by stepcast. Secrets in headers, URLs, bodies and console text were redacted before anything was saved. Screenshots{% if video.is_some() %} and the video{% endif %} show the page as it looked and are not redacted.</footer>
 </main>
 <script>{{ self.script()|safe }}</script>
 </body>

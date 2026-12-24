@@ -8,9 +8,12 @@ use anyhow::{Result, anyhow, bail};
 use std::path::Path;
 
 /// Asks the extension to record the first tab whose URL contains `url_match`,
-/// or the active tab.
-pub fn start(socket: &Path, url_match: Option<String>) -> Result<()> {
-    expect_ok(control::request(socket, &ControlRequest::Start { url_match })?)
+/// or the active tab, and to film it when `video` is set.
+pub fn start(socket: &Path, url_match: Option<String>, video: bool) -> Result<()> {
+    expect_ok(control::request(
+        socket,
+        &ControlRequest::Start { url_match, video },
+    )?)
 }
 
 /// Adds a note to the current recording. The words are joined with spaces.
@@ -217,11 +220,25 @@ mod tests {
     #[test]
     fn start_sends_the_match() {
         let (_tmp, socket, host) = fake_host(ControlResponse::Ok);
-        start(&socket, Some("localhost:3000".into())).unwrap();
+        start(&socket, Some("localhost:3000".into()), false).unwrap();
         assert_eq!(
             sent(host),
             ControlRequest::Start {
-                url_match: Some("localhost:3000".into())
+                url_match: Some("localhost:3000".into()),
+                video: false
+            }
+        );
+    }
+
+    #[test]
+    fn start_asks_for_video_when_told_to() {
+        let (_tmp, socket, host) = fake_host(ControlResponse::Ok);
+        start(&socket, None, true).unwrap();
+        assert_eq!(
+            sent(host),
+            ControlRequest::Start {
+                url_match: None,
+                video: true
             }
         );
     }

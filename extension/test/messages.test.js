@@ -19,6 +19,9 @@ const builders = {
   mark: (m) => messages.mark(m.session, m.t, m.text),
   shot: (m) => messages.shot(m.session, m.t, m.label, m.data),
   'session-end': (m) => messages.sessionEnd(m.session, m.t, m.reason),
+  'video-start': (m) => messages.videoStart(m.session, m.t, m.source, m.mime),
+  'video-chunk': (m) => messages.videoChunk(m.session, m.t, m.seq, m.data),
+  'video-end': (m) => messages.videoEnd(m.session, m.t, m.reason),
 };
 
 test('every message type the extension sends is in the fixture', () => {
@@ -49,11 +52,17 @@ test('every host message in the fixture is understood', () => {
     assert.ok(parsed, JSON.stringify(message));
     assert.equal(parsed.type, message.type);
   }
-  assert.deepEqual(messages.parseHostMessage({ type: 'start' }), { type: 'start', match: null, request: null });
-  assert.deepEqual(messages.parseHostMessage({ type: 'start', match: 'app' }), { type: 'start', match: 'app', request: null });
-  assert.deepEqual(messages.parseHostMessage({ type: 'start', request: 0 }), { type: 'start', match: null, request: 0 });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start' }), { type: 'start', match: null, request: null, video: false });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', match: 'app' }), { type: 'start', match: 'app', request: null, video: false });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', request: 0 }), { type: 'start', match: null, request: 0, video: false });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', video: true }), { type: 'start', match: null, request: null, video: true });
   // Kept, so background.js can refuse it rather than record the active tab.
-  assert.deepEqual(messages.parseHostMessage({ type: 'start', match: '' }), { type: 'start', match: '', request: null });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', match: '' }), { type: 'start', match: '', request: null, video: false });
+  assert.deepEqual(messages.parseHostMessage({ type: 'video-stop', session: 's', reason: 'the video reached its size limit' }), {
+    type: 'video-stop',
+    session: 's',
+    reason: 'the video reached its size limit',
+  });
   assert.deepEqual(messages.parseHostMessage({ type: 'report-failed', session: 's', reason: 'disk full' }), {
     type: 'report-failed',
     session: 's',
@@ -73,7 +82,7 @@ test('an answer to a start echoes its request; any other message has none', () =
 });
 
 test('malformed host messages are refused', () => {
-  for (const message of [null, 'stop', {}, { type: 'mark' }, { type: 'start', match: 3 }, { type: 'start', request: -1 }, { type: 'start', request: '1' }, { type: 'start', request: 1.5 }, { type: 'report', path: 1 }, { type: 'report-failed', session: 's' }, { type: 'report-failed', reason: 'x' }, { type: 'drive' }]) {
+  for (const message of [null, 'stop', {}, { type: 'mark' }, { type: 'start', match: 3 }, { type: 'start', request: -1 }, { type: 'start', request: '1' }, { type: 'start', request: 1.5 }, { type: 'report', path: 1 }, { type: 'report-failed', session: 's' }, { type: 'report-failed', reason: 'x' }, { type: 'start', video: 'yes' }, { type: 'video-stop', session: 's' }, { type: 'drive' }]) {
     assert.equal(messages.parseHostMessage(message), null, JSON.stringify(message));
   }
 });
@@ -90,6 +99,16 @@ test('step fields of the wrong type become strings, so the host can parse them',
 test('steps of an unknown kind are dropped', () => {
   assert.equal(messages.step('s', { kind: 'hover', element: {}, url: '' }), null);
   assert.equal(messages.step('s', {}), null);
+});
+
+test('video messages keep the types the host reads', () => {
+  assert.equal(messages.videoStart('s', 1, 'desktop', 'video/webm').source, 'screencast');
+  assert.equal(messages.videoStart('s', 1, 'tab', undefined).mime, '');
+  // A piece number the host never expects stops the video there.
+  for (const seq of [-1, 1.5, '3', undefined]) {
+    assert.equal(messages.videoChunk('s', 1, seq, 'AA==').seq, Number.MAX_SAFE_INTEGER, String(seq));
+  }
+  assert.equal(messages.videoChunk('s', 1, 0, null).data, '');
 });
 
 test('an event without params still carries an object', () => {

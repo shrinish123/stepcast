@@ -411,7 +411,7 @@ fn handle(conn: UnixStream, host: &Mutex<Host>, outbox: &Outbox) -> Result<()> {
 
 fn respond(request: ControlRequest, host: &Mutex<Host>, outbox: &Outbox) -> ControlResponse {
     let result = match request {
-        ControlRequest::Start { url_match } => start(host, outbox, url_match),
+        ControlRequest::Start { url_match, video } => start(host, outbox, url_match, video),
         ControlRequest::Mark { text } => mark(host, outbox, text),
         ControlRequest::Stop => stop(host, outbox),
     };
@@ -422,8 +422,14 @@ fn respond(request: ControlRequest, host: &Mutex<Host>, outbox: &Outbox) -> Cont
 
 /// Asks the extension to record a tab and waits until it starts. The
 /// request's ID goes with the command, so the extension's answer reaches
-/// this request and no other `start` waiting.
-fn start(host: &Mutex<Host>, outbox: &Outbox, url_match: Option<String>) -> Result<ControlResponse> {
+/// this request and no other `start` waiting. `video` asks the extension to
+/// film the tab too.
+fn start(
+    host: &Mutex<Host>,
+    outbox: &Outbox,
+    url_match: Option<String>,
+    video: bool,
+) -> Result<ControlResponse> {
     let (reply, answer) = mpsc::channel();
     let id = {
         let mut host = lock(host, "host");
@@ -434,6 +440,7 @@ fn start(host: &Mutex<Host>, outbox: &Outbox, url_match: Option<String>) -> Resu
     let msg = ToExtension::Start {
         url_match,
         request: Some(id),
+        video,
     };
     if let Some(reply) = command(host, outbox, id, &msg, &answer)? {
         return Ok(reply);
@@ -639,6 +646,7 @@ mod tests {
                     ToExtension::Start {
                         url_match,
                         request: Some(id),
+                        ..
                     } => Some((url_match, id)),
                     _ => None,
                 });
@@ -718,6 +726,7 @@ mod tests {
         let f = Fixture::new();
         let client = f.request_in_background(ControlRequest::Start {
             url_match: Some("app".into()),
+            video: false,
         });
         assert_eq!(f.captured.wait_for_start().0.as_deref(), Some("app"));
         f.extension_sends(session_start("s1"));
@@ -727,7 +736,10 @@ mod tests {
     #[test]
     fn start_relays_the_extension_error() {
         let f = Fixture::new();
-        let client = f.request_in_background(ControlRequest::Start { url_match: None });
+        let client = f.request_in_background(ControlRequest::Start {
+            url_match: None,
+            video: false,
+        });
         f.captured.wait_for_start();
         f.extension_sends(FromExtension::Error {
             error: "no tab to record".into(),
@@ -832,7 +844,10 @@ mod tests {
         let _server = serve(&paths.control_socket(), host.clone(), outbox).unwrap();
         let reply = request(
             &paths.control_socket(),
-            &ControlRequest::Start { url_match: None },
+            &ControlRequest::Start {
+                url_match: None,
+                video: false,
+            },
         )
         .unwrap();
         assert_eq!(
@@ -1152,9 +1167,11 @@ mod tests {
         let f = Fixture::new();
         let first = f.request_in_background(ControlRequest::Start {
             url_match: Some("one".into()),
+            video: false,
         });
         let second = f.request_in_background(ControlRequest::Start {
             url_match: Some("two".into()),
+            video: false,
         });
         let requests: Vec<(String, u64)> = wait_for_messages(&f.captured, 2)
             .into_iter()
@@ -1162,6 +1179,7 @@ mod tests {
                 ToExtension::Start {
                     url_match: Some(m),
                     request: Some(id),
+                    ..
                 } => (m, id),
                 other => panic!("{other:?}"),
             })
@@ -1270,7 +1288,10 @@ mod tests {
         let disconnected = ControlResponse::Error {
             message: DISCONNECTED.into(),
         };
-        let start = ControlRequest::Start { url_match: None };
+        let start = ControlRequest::Start {
+            url_match: None,
+            video: false,
+        };
         assert_eq!(request(&paths.control_socket(), &start).unwrap(), disconnected);
         // A frame may have been cut short: the extension is taken as gone.
         fs::create_dir_all(paths.sessions()).unwrap();

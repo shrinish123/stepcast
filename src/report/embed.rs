@@ -1,9 +1,10 @@
-//! Screenshots embedded in the report as `data:` URLs.
+//! Screenshots and the video embedded in the report as `data:` URLs.
 //!
 //! A long session can hold hundreds of screenshots, so they are not loaded up
 //! front: each one is read and base64-encoded only while the page is written,
-//! straight into the output file.
+//! straight into the output file. The video is read the same way, once.
 
+use crate::host::video::VIDEO_FILE;
 use askama::filters::HtmlSafe;
 use base64::display::Base64Display;
 use base64::engine::general_purpose::STANDARD;
@@ -85,6 +86,55 @@ impl fmt::Display for Jpeg {
 /// none of which HTML escapes, so askama can skip escaping it.
 impl HtmlSafe for Jpeg {}
 
+/// The video a record names, if it is [`VIDEO_FILE`] directly inside the
+/// session folder, a regular file and not empty. Any other name in a record
+/// is ignored, so a tampered events file cannot pull another file into a
+/// shared report.
+pub fn video(session_dir: &Path, file: &str) -> Option<Webm> {
+    if file != VIDEO_FILE {
+        return None;
+    }
+    let path = session_dir.join(VIDEO_FILE);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    (meta.file_type().is_file() && meta.len() > 0).then_some(Webm {
+        path,
+        size: meta.len(),
+    })
+}
+
+/// A WebM video on disk that displays as its `data:` URL.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Webm {
+    path: PathBuf,
+    size: u64,
+}
+
+impl Webm {
+    /// Bytes on disk, before base64 makes them a third larger.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// The file's name, for a report that plays it from beside itself.
+    pub fn file_name(&self) -> &'static str {
+        VIDEO_FILE
+    }
+}
+
+impl fmt::Display for Webm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let bytes = fs::read(&self.path).map_err(|_| fmt::Error)?;
+        write!(
+            f,
+            "data:video/webm;base64,{}",
+            Base64Display::new(&bytes, &STANDARD)
+        )
+    }
+}
+
+/// As for [`Jpeg`]: a fixed prefix and the base64 alphabet.
+impl HtmlSafe for Webm {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,6 +167,26 @@ mod tests {
         ] {
             assert!(shots.get(bad).is_none(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn embeds_only_the_session_video() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        assert!(video(dir, VIDEO_FILE).is_none(), "not recorded");
+        fs::write(dir.join(VIDEO_FILE), []).unwrap();
+        assert!(video(dir, VIDEO_FILE).is_none(), "empty");
+        fs::write(dir.join(VIDEO_FILE), [0x1a, 0x45, 0xdf]).unwrap();
+        let webm = video(dir, VIDEO_FILE).expect("a saved video");
+        assert_eq!(webm.to_string(), "data:video/webm;base64,GkXf");
+        assert_eq!(webm.size(), 3);
+        fs::write(dir.join("secret.webm"), "x").unwrap();
+        for bad in ["secret.webm", "../video.webm", "/etc/hosts", "shots/0001.jpg", ""] {
+            assert!(video(dir, bad).is_none(), "{bad:?}");
+        }
+        fs::remove_file(dir.join(VIDEO_FILE)).unwrap();
+        std::os::unix::fs::symlink(dir.join("secret.webm"), dir.join(VIDEO_FILE)).unwrap();
+        assert!(video(dir, VIDEO_FILE).is_none(), "a link");
     }
 
     #[test]

@@ -3,9 +3,10 @@
 //! The model has already cut long values to what the report keeps; this cuts
 //! them further where a row only has room for a line.
 
-use super::embed::Jpeg;
+use super::embed::{Jpeg, Webm};
 use super::model::{self, ConsoleMessage, ConsoleSource, Entry, Headers, Recording, Request, RequestDetail};
 use super::text::{count, truncate};
+use crate::host::video::{SESSION_ENDED, VIDEO_FILE};
 use crate::protocol::{Element, Millis, StepKind};
 use askama::Template;
 use base64::Engine;
@@ -30,19 +31,72 @@ const NONE: &str = "—";
 /// session's report still opens.
 pub const MAX_SCREENSHOT_BYTES: u64 = 100 << 20;
 
+/// The largest video embedded in a report by default. A busy tab costs
+/// about 2.5 MB a minute (and at most 7.5), so this holds the video of a
+/// session of ten minutes or more; a longer one is played from
+/// `video.webm` beside the report, unless [`VideoMode::Embed`] asks for one
+/// file whatever its size. Embedded, it grows by a third, as base64.
+pub const EMBED_VIDEO_BYTES: u64 = 32 << 20;
+
+/// How long before the end of the recording a video may stop and still be
+/// taken to have run to the end: the last piece takes a moment to arrive.
+const VIDEO_END_SLACK_MS: Millis = 2000.0;
+
 /// The page's only script, written into it as is.
 const SCRIPT: &str = include_str!("../../templates/report.js");
 
-/// The report loads nothing and runs only its own script, so text from a
-/// recorded page that slipped past escaping still could not run or send
-/// anything anywhere.
-static CONTENT_SECURITY_POLICY: LazyLock<String> = LazyLock::new(|| {
-    let hash = STANDARD.encode(Sha256::digest(SCRIPT.as_bytes()));
-    format!(
-        "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'sha256-{hash}'; \
-         base-uri 'none'; form-action 'none'"
-    )
-});
+/// The hash of [`SCRIPT`], for the policy.
+static SCRIPT_HASH: LazyLock<String> = LazyLock::new(|| STANDARD.encode(Sha256::digest(SCRIPT.as_bytes())));
+
+/// What a report does with the session's video.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VideoMode {
+    /// Embedded when it takes at most [`EMBED_VIDEO_BYTES`], so the report
+    /// stays one file; otherwise played from `video.webm` beside it.
+    #[default]
+    Auto,
+    /// Embedded whatever its size, for one file to share.
+    Embed,
+    /// Left out, for sharing a report without it.
+    Omit,
+}
+
+/// The video beside the steps.
+pub struct VideoView {
+    pub src: VideoSrc,
+    /// When the video's first frame was recorded, in milliseconds after the
+    /// recording started: a step at `at` is at `at - offset` in the video.
+    pub offset: i64,
+    /// "4:05, by tab capture".
+    pub caption: String,
+}
+
+impl VideoView {
+    /// Whether the video is inside the page, not in a file beside it.
+    pub fn embedded(&self) -> bool {
+        matches!(self.src, VideoSrc::Embedded(_))
+    }
+}
+
+/// Where the page plays the video from.
+pub enum VideoSrc {
+    /// A `data:` URL, written out while the page renders.
+    Embedded(Webm),
+    /// A file beside the report, by its name.
+    Beside(&'static str),
+}
+
+impl std::fmt::Display for VideoSrc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Embedded(webm) => webm.fmt(f),
+            Self::Beside(file) => f.write_str(file),
+        }
+    }
+}
+
+/// A `data:` URL or a plain file name, neither of which HTML escapes.
+impl askama::filters::HtmlSafe for VideoSrc {}
 
 #[derive(Template)]
 #[template(path = "report.html", whitespace = "minimize")]
@@ -60,6 +114,8 @@ pub struct ReportPage<'a> {
     pub timeline: Vec<TimelineRow>,
     pub requests: Vec<RequestRow<'a>>,
     pub console: Vec<ConsoleRow<'a>>,
+    /// Shown beside the steps; see [`ReportPage::with_video`].
+    pub video: Option<VideoView>,
 }
 
 pub struct Stat {
@@ -73,6 +129,9 @@ pub struct Stat {
 }
 
 pub struct TimelineRow {
+    /// When it happened, in whole milliseconds after the recording started,
+    /// for seeking the video.
+    pub at: i64,
     /// The `id` of the network or console row with the details, for a problem.
     pub target: Option<String>,
     /// What the details link leads to, for screen readers: "request 3".
@@ -166,7 +225,56 @@ impl<'a> ReportPage<'a> {
                 .enumerate()
                 .map(|(i, m)| console_row(i, m, start))
                 .collect(),
+            video: None,
         }
+    }
+
+    /// Adds the session's video, `found` in its folder, as `mode` says, and
+    /// the notices that explain a video left out, missing or cut short.
+    pub fn with_video(mut self, rec: &Recording, found: Option<Webm>, mode: VideoMode) -> Self {
+        if let Some(reason) = &rec.video_failed {
+            self.notices
+                .push(format!("A video was asked for, but it did not record: {reason}."));
+        }
+        let Some(video) = &rec.video else {
+            return self;
+        };
+        let src = match (found, mode) {
+            (_, VideoMode::Omit) => {
+                self.notices.push(format!(
+                    "This report was built without the session's video. It is in the session folder as {VIDEO_FILE}."
+                ));
+                return self;
+            }
+            (None, _) => {
+                self.notices.push(format!(
+                    "A video was recorded, but {VIDEO_FILE} is missing from the session folder or empty."
+                ));
+                return self;
+            }
+            (Some(webm), VideoMode::Embed) => VideoSrc::Embedded(webm),
+            (Some(webm), VideoMode::Auto) if webm.size() <= EMBED_VIDEO_BYTES => VideoSrc::Embedded(webm),
+            (Some(webm), VideoMode::Auto) => VideoSrc::Beside(webm.file_name()),
+        };
+        let start = rec.started_at;
+        let end = video.ended_at.unwrap_or(rec.ended_at);
+        let stopped_early = end < rec.ended_at - VIDEO_END_SLACK_MS;
+        let stop_reason = video
+            .end_reason
+            .as_deref()
+            .filter(|reason| stopped_early && !reason.is_empty() && *reason != SESSION_ENDED);
+        if let Some(reason) = stop_reason {
+            self.notices.push(format!(
+                "The video stops at {}, before the recording ended: {reason}.",
+                relative(end, start)
+            ));
+        }
+        self.video = Some(VideoView {
+            src,
+            offset: (video.started_at - start).round() as i64,
+            caption: format!("{}, by {}", seconds(end - video.started_at), video.source.label()),
+        });
+        self
     }
 }
 
@@ -180,8 +288,21 @@ impl ReportPage<'_> {
         SCRIPT
     }
 
-    fn content_security_policy(&self) -> &'static str {
-        &CONTENT_SECURITY_POLICY
+    /// The report loads nothing and runs only its own script, so text from a
+    /// recorded page that slipped past escaping still could not run or send
+    /// anything anywhere. Media may come only from the page itself or, for
+    /// a video played from beside it, from its folder.
+    fn content_security_policy(&self) -> String {
+        let media = match &self.video {
+            Some(video) if video.embedded() => " media-src data:;",
+            Some(_) => " media-src 'self' file:;",
+            None => "",
+        };
+        format!(
+            "default-src 'none'; img-src data:;{media} style-src 'unsafe-inline'; script-src 'sha256-{}'; \
+             base-uri 'none'; form-action 'none'",
+            *SCRIPT_HASH
+        )
     }
 }
 
@@ -345,6 +466,7 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Jpeg>) -> Vec<Timeli
     for entry in &rec.timeline {
         let time = relative(entry.at(), start);
         let plain = |marker: &str, class, title: String, detail: String| TimelineRow {
+            at: (entry.at() - start).round() as i64,
             target: None,
             target_label: String::new(),
             time: time.clone(),

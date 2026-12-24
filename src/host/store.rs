@@ -1,5 +1,6 @@
 //! Writes each recording to `sessions/<id>/`: redacted events in
-//! `events.jsonl`, screenshots in `shots/`, and a summary in `meta.json`.
+//! `events.jsonl`, screenshots in `shots/`, the tab's video in `video.webm`
+//! when one was recorded (see [`super::video`]), and a summary in `meta.json`.
 //!
 //! Everything the extension sends is untrusted page data: every text field is
 //! redacted before it is written, session IDs are checked before they become
@@ -8,7 +9,8 @@
 
 use super::files::{sync_dir, write_atomic};
 use super::log;
-use crate::protocol::{Element, FromExtension, Millis, Record, StepKind};
+use super::video::{self, Appended, MAX_VIDEO_BYTES, VIDEO_FILE, Video};
+use crate::protocol::{Element, FromExtension, Millis, Record, StepKind, VideoSource};
 use crate::redact::{MASK, Redactor, Verdict};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -57,6 +59,17 @@ struct OpenSession {
     bytes_written: u64,
     max_bytes: u64,
     dropped: usize,
+    video: VideoState,
+    max_video_bytes: u64,
+}
+
+/// Where a session's video is.
+enum VideoState {
+    /// None was started.
+    None,
+    Recording(Video),
+    /// It ended, or never started; pieces still on their way are ignored.
+    Ended,
 }
 
 /// A record as one line of `events.jsonl`.
@@ -147,7 +160,59 @@ impl OpenSession {
         self.write_line(&line)
     }
 
+    /// Starts the session's video, saved as [`VIDEO_FILE`]. A session has
+    /// one video at most.
+    fn start_video(&mut self, t: Millis, source: VideoSource, mime: &str) -> Result<()> {
+        if !matches!(self.video, VideoState::None) {
+            bail!("session {} already has a video", self.id);
+        }
+        let video = Video::create(&self.dir, self.max_video_bytes)?;
+        self.video = VideoState::Recording(video);
+        self.append(&Record::Video {
+            t,
+            file: VIDEO_FILE.to_string(),
+            source,
+            mime: video::checked_mime(mime),
+        })
+    }
+
+    /// Appends a piece of the video. Returns why the video stopped, when
+    /// this piece stopped it; a piece of a video that is not being recorded
+    /// is ignored.
+    fn add_video(&mut self, t: Millis, seq: u64, data: &str) -> Result<Option<&'static str>> {
+        let VideoState::Recording(video) = &mut self.video else {
+            return Ok(None);
+        };
+        match video.append(seq, data)? {
+            Appended::Saved => Ok(None),
+            Appended::Stopped(reason) => {
+                log::info(&format!(
+                    "session {}: {reason} at {} bytes; the video stops there",
+                    self.id,
+                    video.bytes()
+                ));
+                self.end_video(t, reason)?;
+                Ok(Some(reason))
+            }
+        }
+    }
+
+    /// Ends the video, recording why. An end without a start says why a
+    /// video that was asked for did not start; a second end is ignored.
+    fn end_video(&mut self, t: Millis, reason: &str) -> Result<()> {
+        let bytes = match std::mem::replace(&mut self.video, VideoState::Ended) {
+            VideoState::Recording(video) => video.finish(),
+            VideoState::None => 0,
+            VideoState::Ended => return Ok(()),
+        };
+        let reason = self.redactor.redact_text(reason);
+        self.append(&Record::VideoEnd { t, reason, bytes })
+    }
+
     fn finish(mut self, t: Millis, reason: &str) -> Result<PathBuf> {
+        if matches!(self.video, VideoState::Recording(_)) {
+            self.end_video(t, video::SESSION_ENDED)?;
+        }
         let reason = self.redactor.redact_text(reason);
         self.append(&Record::SessionEnd { t, reason })?;
         self.events.flush().context("writing events.jsonl")?;
@@ -171,6 +236,7 @@ impl OpenSession {
 pub struct SessionStore {
     sessions_dir: PathBuf,
     max_session_bytes: u64,
+    max_video_bytes: u64,
     open: HashMap<String, OpenSession>,
     /// How many sessions this host has started.
     started: u64,
@@ -186,6 +252,7 @@ impl SessionStore {
         Self {
             sessions_dir: sessions_dir.into(),
             max_session_bytes: MAX_SESSION_BYTES,
+            max_video_bytes: MAX_VIDEO_BYTES,
             open: HashMap::new(),
             started: 0,
             #[cfg(test)]
@@ -196,6 +263,12 @@ impl SessionStore {
     /// Sets the most each session may take on disk (default [`MAX_SESSION_BYTES`]).
     pub fn with_size_limit(mut self, bytes: u64) -> Self {
         self.max_session_bytes = bytes;
+        self
+    }
+
+    /// Sets the most each session's video may take on disk (default [`MAX_VIDEO_BYTES`]).
+    pub fn with_video_limit(mut self, bytes: u64) -> Self {
+        self.max_video_bytes = bytes;
         self
     }
 
@@ -258,6 +331,29 @@ impl SessionStore {
                     s.save_screenshot(t, &label, &data)?;
                 }
             }
+            FromExtension::VideoStart {
+                session,
+                t,
+                source,
+                mime,
+            } => {
+                if let Some(s) = self.open.get_mut(&session) {
+                    s.start_video(t, source, &mime)?;
+                }
+            }
+            FromExtension::VideoChunk {
+                session,
+                t,
+                seq,
+                data,
+            } => {
+                self.add_video(&session, t, seq, &data)?;
+            }
+            FromExtension::VideoEnd { session, t, reason } => {
+                if let Some(s) = self.open.get_mut(&session) {
+                    s.end_video(t, &reason)?;
+                }
+            }
             FromExtension::SessionEnd { session, t, reason } => {
                 if self.open.contains_key(&session) {
                     return self.finish(&session, t, &reason).map(Some);
@@ -267,6 +363,22 @@ impl SessionStore {
             FromExtension::Hello { .. } | FromExtension::Error { .. } => {}
         }
         Ok(None)
+    }
+
+    /// Appends piece `seq` of a session's video. Returns why the video
+    /// stopped, when this piece stopped it, so the extension can be told to
+    /// stop sending it.
+    pub fn add_video(
+        &mut self,
+        session: &str,
+        t: Millis,
+        seq: u64,
+        data: &str,
+    ) -> Result<Option<&'static str>> {
+        match self.open.get_mut(session) {
+            Some(s) => s.add_video(t, seq, data),
+            None => Ok(None),
+        }
     }
 
     /// Ends every open session, for when the extension goes away without
@@ -370,6 +482,8 @@ impl SessionStore {
             bytes_written: 0,
             max_bytes: self.max_session_bytes,
             dropped: 0,
+            video: VideoState::None,
+            max_video_bytes: self.max_video_bytes,
         };
         let url = session.redactor.redact_url(url);
         let title = session.redactor.redact_text(title);
@@ -886,6 +1000,64 @@ mod tests {
         assert!(
             matches!(saved.as_slice(), [(id, Err(_))] if id == "gone"),
             "{saved:?}"
+        );
+    }
+
+    fn video_start(id: &str) -> FromExtension {
+        FromExtension::VideoStart {
+            session: id.into(),
+            t: 1.5,
+            source: VideoSource::Tab,
+            mime: "video/webm;codecs=vp9<b>".into(),
+        }
+    }
+
+    #[test]
+    fn a_session_has_one_video_and_odd_mime_types_are_not_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        store.handle(video_start("s1")).unwrap();
+        assert!(store.handle(video_start("s1")).is_err());
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        let videos: Vec<_> = read_records(&dir)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r {
+                Record::Video { mime, .. } => Some(mime),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(videos, ["video/webm"]);
+    }
+
+    #[test]
+    fn a_video_that_never_started_says_why() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        let failed = FromExtension::VideoEnd {
+            session: "s1".into(),
+            t: 1.2,
+            reason: "could not capture https://app.test/?token=abc".into(),
+        };
+        store.handle(failed.clone()).unwrap();
+        // Told twice, it is recorded once; and a video cannot start after it.
+        store.handle(failed).unwrap();
+        store.handle(video_start("s1")).unwrap_err();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        assert!(!dir.join(VIDEO_FILE).exists());
+        let ends: Vec<_> = read_records(&dir)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r {
+                Record::VideoEnd { reason, bytes, .. } => Some((reason, bytes)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ends,
+            [(format!("could not capture https://app.test/?token={MASK}"), 0)]
         );
     }
 

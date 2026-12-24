@@ -134,15 +134,17 @@ impl Tools {
 
     fn start_recording(&self, args: &Args<'_>) -> ToolResult {
         let url_match = args.text("match", MAX_NOTE)?;
+        let video = args.flag("video")?.unwrap_or(false);
         let before = self.session_names()?;
         // The host answers once the extension has started recording (or
         // failed to), within about 15 seconds.
-        record::start(&self.socket(), url_match.clone()).map_err(host_error)?;
+        record::start(&self.socket(), url_match.clone(), video).map_err(host_error)?;
         // The session folder is created before the host answers.
         let started: Vec<String> = self.session_names()?.difference(&before).cloned().collect();
         Ok(Output::Json(json!({
             "recording": true,
             "match": url_match,
+            "video": video,
             "sessions": started,
             "next": "Do the work in the browser, call add_note at key moments, then stop_recording.",
         })))
@@ -195,6 +197,7 @@ impl Tools {
                         item["failed_requests"] = json!(rec.failed_requests());
                         item["console_errors"] = json!(rec.console_errors());
                         item["dropped_events"] = json!(rec.dropped);
+                        item["video"] = json!(rec.video.is_some());
                     }
                     Err(err) => item["error"] = json!(format!("{err:#}")),
                 }
@@ -689,16 +692,22 @@ pub fn definitions() -> Vec<ToolDef> {
                 locally. Records the first tab whose URL contains `match`, or the active tab. Waits up \
                 to about 15 seconds for the extension to start. Needs Chrome open with the stepcast \
                 extension (set up once with `stepcast install`). It only records: drive the page with \
-                your own browser tool, then call stop_recording."
+                your own browser tool, then call stop_recording. With `video: true` it also records a \
+                video of the tab, which the report plays beside the steps; leave it off unless a video \
+                helps, as it is not redacted."
                 .into(),
             input_schema: object(
-                json!({"match": {"type": "string", "maxLength": MAX_NOTE, "description": "Record the first tab whose URL contains this text, for example \"localhost:3000\". Default: the active tab."}}),
+                json!({
+                    "match": {"type": "string", "maxLength": MAX_NOTE, "description": "Record the first tab whose URL contains this text, for example \"localhost:3000\". Default: the active tab."},
+                    "video": {"type": "boolean", "description": "Also record a video of the tab (default false). Not redacted: it shows everything on screen. For a recording started by an agent it is made from Chrome's screencast frames, about 5 a second and only while the page changes."},
+                }),
                 &[],
             ),
             output_schema: output(
                 json!({
                     "recording": {"type": "boolean"},
                     "match": {"type": ["string", "null"]},
+                    "video": {"type": "boolean", "description": "Whether a video was asked for; get_summary says whether one was recorded."},
                     "sessions": {"type": "array", "items": {"type": "string"}, "description": "Names of the sessions this started."},
                     "next": {"type": "string"},
                 }),
@@ -791,7 +800,9 @@ pub fn definitions() -> Vec<ToolDef> {
                  size limit, what was counted but not kept (`omitted`: requests, request headers and \
                  bodies, console messages, timeline items, page changes past the listed rows, and \
                  `requests_closed_early`: requests listed as unfinished because too many were in flight \
-                 at once), the report path, and the first \
+                 at once), the report path, the video (`video`: its file, how it was recorded, when \
+                 it starts and how long it runs, or why a video that was asked for did not record; \
+                 null without one), and the first \
                  {FIRST_PROBLEMS} failed requests and console errors (get_console has their whole \
                  text). Start here. {UNTRUSTED_NOTE}"
             ),
@@ -811,6 +822,7 @@ pub fn definitions() -> Vec<ToolDef> {
                     "dropped_events": {"type": "integer"},
                     "meta_problem": {"type": ["string", "null"]},
                     "report": {"type": ["string", "null"]},
+                    "video": {"type": ["object", "null"]},
                     "first_failed_requests": {"type": "array"},
                     "first_console_errors": {"type": "array"},
                     "note": {"type": "string"},

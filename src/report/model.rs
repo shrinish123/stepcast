@@ -11,7 +11,7 @@
 use super::console;
 use super::text::{clip, cut, truncate};
 use crate::host::store::SessionMeta;
-use crate::protocol::{Element, Millis, Record, StepKind};
+use crate::protocol::{Element, Millis, Record, StepKind, VideoSource};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -78,6 +78,27 @@ pub struct Recording {
     /// Why the session ended (`stopped`, `target_closed`, ...); `None` when it
     /// has no end record because the host or browser stopped first.
     pub end_reason: Option<String>,
+    /// The tab's video, when one was recorded.
+    pub video: Option<Video>,
+    /// Why a video that was asked for did not start.
+    pub video_failed: Option<String>,
+}
+
+/// The video of the tab, saved next to the events file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Video {
+    /// The file's name in the session folder, as its record gives it.
+    pub file: String,
+    pub source: VideoSource,
+    pub mime: String,
+    /// When its first frame was recorded: the moment its time 0 shows.
+    pub started_at: Millis,
+    /// When it stopped; `None` when the host stopped before it could say.
+    pub ended_at: Option<Millis>,
+    /// Why it stopped (see [`crate::host::video`]).
+    pub end_reason: Option<String>,
+    /// Bytes saved, once it has stopped.
+    pub bytes: Option<u64>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -448,6 +469,34 @@ impl RecordingBuilder {
                 file: file.clone(),
             }),
             Record::Cdp { t, method, params } => self.add_cdp(*t, method, params),
+            Record::Video {
+                t,
+                file,
+                source,
+                mime,
+            } => {
+                // A session has one video; the host never writes a second.
+                if self.recording.video.is_none() {
+                    self.recording.video = Some(Video {
+                        file: truncate(file, MAX_NAME),
+                        source: *source,
+                        mime: truncate(mime, MAX_NAME),
+                        started_at: *t,
+                        ended_at: None,
+                        end_reason: None,
+                        bytes: None,
+                    });
+                }
+            }
+            Record::VideoEnd { t, reason, bytes } => match &mut self.recording.video {
+                Some(video) if video.ended_at.is_none() => {
+                    video.ended_at = Some(*t);
+                    video.end_reason = Some(truncate(reason, MAX_NAME));
+                    video.bytes = Some(*bytes);
+                }
+                Some(_) => {}
+                None => self.recording.video_failed = Some(truncate(reason, MAX_NAME)),
+            },
         }
     }
 
@@ -854,7 +903,9 @@ fn record_time(record: &Record) -> Millis {
         | Record::Step { t, .. }
         | Record::Mark { t, .. }
         | Record::Shot { t, .. }
-        | Record::SessionEnd { t, .. } => *t,
+        | Record::SessionEnd { t, .. }
+        | Record::Video { t, .. }
+        | Record::VideoEnd { t, .. } => *t,
     }
 }
 
