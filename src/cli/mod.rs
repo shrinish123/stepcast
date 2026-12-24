@@ -3,7 +3,7 @@
 //! the files in the stepcast folder and the browsers' manifest folders.
 
 mod install;
-mod record;
+pub(crate) mod record;
 pub(crate) mod sessions;
 
 use crate::host::control;

@@ -159,14 +159,14 @@ fn list_sessions_is_newest_first_and_paged() {
     assert_eq!(page["next_offset"], 1);
     let first = &page["items"][0];
     assert_eq!(first["name"], NEWER);
-    assert_eq!(first["ended"], false);
+    assert_eq!(first["complete"], false);
     assert_eq!(first["report"], Value::Null);
     assert_eq!(first["title"], "Login");
     assert_eq!(first["started"], "2025-12-24T10:00:00.000Z");
 
     let page = ok(&tools, "list_sessions", json!({"offset": 1}));
     assert_eq!(page["items"][0]["name"], SESSION);
-    assert_eq!(page["items"][0]["ended"], true);
+    assert_eq!(page["items"][0]["complete"], true);
     assert_eq!(page["next_offset"], Value::Null);
 }
 
@@ -185,7 +185,8 @@ fn get_summary_defaults_to_the_newest_session() {
     record_sample(&paths, NEWER, false);
     let summary = ok(&tools, "get_summary", json!({}));
     assert_eq!(summary["session"], NEWER);
-    assert_eq!(summary["ended"], false);
+    assert_eq!(summary["complete"], false);
+    assert_eq!(summary["end_reason"], Value::Null);
 
     let e = err(&tools, "get_summary", json!({"session": "../../etc"}));
     assert!(e.contains("list_sessions"), "{e}");
@@ -237,8 +238,12 @@ fn get_network_filters_and_get_request_shows_one() {
     let none = ok(&tools, "get_network", json!({"resource_type": "Image"}));
     assert_eq!(none["total"], 0);
     assert_eq!(none["requests_in_session"], 2);
+    assert_eq!(none["requests_omitted"], 0);
+    assert_eq!(all["items"][0]["served_from"], Value::Null);
+    assert_eq!(all["items"][1]["served_from"], "disk cache");
 
     let detail = ok(&tools, "get_request", json!({"index": 0}));
+    assert_eq!(detail["details_kept"], true);
     assert_eq!(detail["request_body"], "{\"user\":\"ana\"}");
     let auth = detail["request_headers"]
         .as_array()
@@ -481,6 +486,8 @@ fn stop_recording_returns_every_stopped_session_with_counts() {
         &paths,
         ControlResponse::Report {
             path: report.display().to_string(),
+            others: vec![paths.session(SESSION).join("report.html").display().to_string()],
+            failed: Vec::new(),
         },
         move || {
             for name in [SESSION, NEWER] {
@@ -496,14 +503,106 @@ fn stop_recording_returns_every_stopped_session_with_counts() {
     let out = ok(&tools, "stop_recording", json!({}));
     assert_eq!(host.join().unwrap(), ControlRequest::Stop);
     assert_eq!(out["report"], report.display().to_string());
+    assert_eq!(out["reports"].as_array().unwrap().len(), 2);
+    assert_eq!(out["reports"][1], report.display().to_string());
+    assert_eq!(out["failed"], json!([]));
     let sessions = out["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 2);
     assert_eq!(sessions[0]["session"], SESSION);
     assert_eq!(sessions[1]["session"], NEWER);
     assert_eq!(sessions[1]["report"], report.display().to_string());
+    assert_eq!(sessions[1]["complete"], true);
     assert_eq!(sessions[1]["steps"], 3);
     assert_eq!(sessions[1]["failed_requests"], 1);
     assert_eq!(sessions[1]["console_errors"], 1);
+    assert_eq!(sessions[1]["dropped_events"], 0);
+}
+
+#[test]
+fn stop_recording_lists_sessions_saved_without_a_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    record_sample(&paths, SESSION, false);
+    record_sample(&paths, NEWER, false);
+    let tools = Tools::new(paths.clone());
+    let finished = paths.clone();
+    let report = paths.session(NEWER).join("report.html");
+    let failure = format!("session {SESSION} was saved, but its report could not be built: disk full");
+    let host = fake_host(
+        &paths,
+        ControlResponse::Report {
+            path: report.display().to_string(),
+            others: Vec::new(),
+            failed: vec![failure.clone()],
+        },
+        move || {
+            for name in [SESSION, NEWER] {
+                fs::write(finished.session(name).join("meta.json"), "{}").unwrap();
+            }
+            crate::report::build(&finished.session(NEWER)).unwrap();
+        },
+    );
+    let out = ok(&tools, "stop_recording", json!({}));
+    host.join().unwrap();
+    assert_eq!(out["failed"], json!([failure]));
+    let sessions = out["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2, "{out}");
+    assert_eq!(sessions[0]["session"], SESSION);
+    assert_eq!(sessions[0]["report"], Value::Null);
+    assert_eq!(sessions[1]["report"], report.display().to_string());
+}
+
+/// A session of `count` successful GETs, written as stored records.
+fn record_requests(paths: &Paths, name: &str, count: usize) {
+    let dir = paths.session(name);
+    fs::create_dir_all(&dir).unwrap();
+    let mut lines =
+        vec![json!({"type": "session-start", "t": 0.0, "url": "https://app.test/", "title": "Big"})];
+    for i in 0..count {
+        let id = i.to_string();
+        let t = i as f64;
+        lines.push(json!({"type": "cdp", "t": t, "method": "Network.requestWillBeSent", "params": {
+            "requestId": id, "type": "Fetch", "request": {"method": "GET", "url": format!("https://app.test/{i}"),
+            "headers": {"Accept": "*/*"}}}}));
+        lines.push(json!({"type": "cdp", "t": t, "method": "Network.responseReceived", "params": {
+            "requestId": id, "type": "Fetch", "response": {"status": 200, "mimeType": "text/plain", "headers": {}}}}));
+        lines.push(
+            json!({"type": "cdp", "t": t, "method": "Network.loadingFinished", "params": {"requestId": id}}),
+        );
+    }
+    lines.push(json!({"type": "session-end", "t": count as f64, "reason": "stopped"}));
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    fs::write(dir.join("events.jsonl"), text).unwrap();
+    fs::write(
+        dir.join("meta.json"),
+        r#"{"redactions":0,"screenshots":0,"dropped":3}"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn requests_past_the_detail_limit_say_their_details_were_not_kept() {
+    use crate::report::model::DETAILED_REQUESTS;
+    let (_tmp, paths, tools) = setup();
+    record_requests(&paths, NEWER, DETAILED_REQUESTS + 1);
+    let summary = ok(&tools, "get_summary", json!({"session": NEWER}));
+    assert_eq!(summary["counts"]["requests"], DETAILED_REQUESTS + 1);
+    assert_eq!(summary["omitted"]["request_details"], 1);
+    assert_eq!(summary["omitted"]["requests"], 0);
+    assert_eq!(summary["complete"], true);
+    assert_eq!(summary["meta_problem"], Value::Null);
+    assert_eq!(summary["dropped_events"], 3);
+
+    let kept = ok(&tools, "get_request", json!({"session": NEWER, "index": 0}));
+    assert_eq!(kept["details_kept"], true);
+    let last = ok(
+        &tools,
+        "get_request",
+        json!({"session": NEWER, "index": DETAILED_REQUESTS}),
+    );
+    assert_eq!(last["details_kept"], false);
+    assert_eq!(last["request_headers"], json!([]));
+    assert!(last["note"].as_str().unwrap().contains("size limits"), "{last}");
 }
 
 #[test]

@@ -7,11 +7,13 @@
 
 use super::har;
 use super::session_view::{self as view, Loaded, UNTRUSTED_NOTE};
+use crate::cli::{record, sessions};
 use crate::host::control;
+use crate::host::store::{EVENTS_FILE, META_FILE};
 use crate::paths::Paths;
-use crate::protocol::{ControlRequest, ControlResponse};
 use crate::report::REPORT_FILE;
 use crate::report::embed::Screenshots;
+use crate::report::model::{DETAILED_REQUESTS, MAX_TEXT as MAX_BODY_CHARS};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::fs;
@@ -71,8 +73,8 @@ struct Cached {
 type Stamp = (u64, Option<SystemTime>, bool);
 
 fn stamp(dir: &Path) -> Option<Stamp> {
-    let meta = fs::metadata(dir.join("events.jsonl")).ok()?;
-    Some((meta.len(), meta.modified().ok(), dir.join("meta.json").is_file()))
+    let meta = fs::metadata(dir.join(EVENTS_FILE)).ok()?;
+    Some((meta.len(), meta.modified().ok(), dir.join(META_FILE).is_file()))
 }
 
 impl Tools {
@@ -111,14 +113,6 @@ impl Tools {
         self.paths.control_socket()
     }
 
-    fn host(&self, request: &ControlRequest) -> Result<ControlResponse, String> {
-        match control::request(&self.socket(), request) {
-            Ok(ControlResponse::Error { message }) => Err(message),
-            Ok(response) => Ok(response),
-            Err(err) => Err(format!("{err:#}")),
-        }
-    }
-
     fn session_names(&self) -> Result<BTreeSet<String>, String> {
         Ok(view::list(&self.paths)
             .map_err(|e| format!("{e:#}"))?
@@ -130,13 +124,10 @@ impl Tools {
     fn start_recording(&self, args: &Args<'_>) -> ToolResult {
         let url_match = args.text("match", MAX_NOTE)?;
         let before = self.session_names()?;
-        match self.host(&ControlRequest::Start {
-            url_match: url_match.clone(),
-        })? {
-            ControlResponse::Ok => {}
-            other => return Err(format!("unexpected reply from the host: {other:?}")),
-        }
-        // The host creates the session folder before it answers.
+        // The host answers once the extension has started recording (or
+        // failed to), within about 15 seconds.
+        record::start(&self.socket(), url_match.clone()).map_err(host_error)?;
+        // The session folder is created before the host answers.
         let started: Vec<String> = self.session_names()?.difference(&before).cloned().collect();
         Ok(Output::Json(json!({
             "recording": true,
@@ -150,30 +141,34 @@ impl Tools {
         let text = args
             .text("text", MAX_NOTE)?
             .ok_or("text is required: the note to add, for example \"Submitted the signup form\"")?;
-        match self.host(&ControlRequest::Mark { text: text.clone() })? {
-            ControlResponse::Ok => Ok(Output::Json(json!({"added": true, "text": text}))),
-            other => Err(format!("unexpected reply from the host: {other:?}")),
-        }
+        record::mark(&self.socket(), std::slice::from_ref(&text)).map_err(host_error)?;
+        Ok(Output::Json(json!({"added": true, "text": text})))
     }
 
     fn stop_recording(&self) -> ToolResult {
         let open_before: Vec<String> = view::list(&self.paths)
             .map_err(|e| format!("{e:#}"))?
             .into_iter()
-            .filter(|s| !s.ended)
+            .filter(|s| !s.complete)
             .map(|s| s.name)
             .collect();
-        let report = match self.host(&ControlRequest::Stop)? {
-            ControlResponse::Report { path, .. } => PathBuf::from(path),
-            other => return Err(format!("unexpected reply from the host: {other:?}")),
-        };
-        // Every tab being recorded stops; the host answers with the last report.
+        // Every recorded tab stops; the host answers once each one is saved
+        // and its report built, or after about 165 seconds.
+        let stopped = record::stop(&self.socket()).map_err(host_error)?;
+        // Each tab is its own session. A session saved without a report is
+        // not in `reports`: it is one of those open before that has ended.
         let mut names: BTreeSet<String> = open_before
             .into_iter()
-            .filter(|name| self.paths.session(name).join("meta.json").is_file())
+            .filter(|name| sessions::is_complete(&self.paths.session(name)))
             .collect();
-        if let Some(name) = report.parent().and_then(Path::file_name).and_then(|n| n.to_str()) {
-            names.insert(name.to_owned());
+        for path in &stopped.reports {
+            if let Some(name) = Path::new(path)
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|n| n.to_str())
+            {
+                names.insert(name.to_owned());
+            }
         }
         let sessions: Vec<Value> = names
             .iter()
@@ -187,9 +182,12 @@ impl Tools {
                 match view::load(name, &dir) {
                     Ok(loaded) => {
                         let rec = &loaded.recording;
+                        item["complete"] = json!(view::is_complete(&loaded));
+                        item["end_reason"] = json!(rec.end_reason);
                         item["steps"] = json!(rec.steps());
                         item["failed_requests"] = json!(rec.failed_requests());
                         item["console_errors"] = json!(rec.console_errors());
+                        item["dropped_events"] = json!(rec.dropped);
                     }
                     Err(err) => item["error"] = json!(format!("{err:#}")),
                 }
@@ -198,7 +196,9 @@ impl Tools {
             .collect();
         Ok(Output::Json(json!({
             "stopped": true,
-            "report": report.display().to_string(),
+            "report": stopped.reports.last(),
+            "reports": stopped.reports,
+            "failed": stopped.failed,
             "sessions": sessions,
             "next": "Call get_summary, get_network with failed_only, or get_console with level \"error\" to see what went wrong.",
         })))
@@ -215,7 +215,7 @@ impl Tools {
                 "started": head.as_ref().map(|(t, _, _)| view::iso8601(*t)),
                 "url": head.as_ref().map(|(_, url, _)| view::clip(url, view::MAX_URL)),
                 "title": head.as_ref().map(|(_, _, title)| view::clip(title, view::MAX_TEXT)),
-                "ended": entry.ended,
+                "complete": entry.complete,
                 "report": entry.report.map(|p| p.display().to_string()),
             })
         });
@@ -300,8 +300,18 @@ impl Tools {
             .map(|(i, r)| view::request_row(&loaded, i, r));
         let mut result = paged(rows, total, offset);
         result["session"] = json!(loaded.name);
-        result["requests_in_session"] = json!(loaded.recording.requests.len());
-        result["note"] = json!(UNTRUSTED_NOTE);
+        let rec = &loaded.recording;
+        result["requests_in_session"] = json!(rec.totals.requests);
+        result["requests_omitted"] = json!(rec.requests_omitted());
+        result["note"] = json!(if rec.requests_omitted() > 0 {
+            format!(
+                "{} requests of this session were counted but not kept, because of the size \
+                 limits, and are not listed. {UNTRUSTED_NOTE}",
+                rec.requests_omitted()
+            )
+        } else {
+            UNTRUSTED_NOTE.to_owned()
+        });
         Ok(Output::Json(result))
     }
 
@@ -345,7 +355,16 @@ impl Tools {
             .map(|(i, m)| view::console_row(&loaded, i, m));
         let mut result = paged(rows, total, offset);
         result["session"] = json!(loaded.name);
-        result["note"] = json!(UNTRUSTED_NOTE);
+        let omitted = loaded.recording.console_omitted();
+        result["console_omitted"] = json!(omitted);
+        result["note"] = json!(if omitted > 0 {
+            format!(
+                "{omitted} console messages of this session were counted but not kept, because \
+                 of the size limits, and are not listed. {UNTRUSTED_NOTE}"
+            )
+        } else {
+            UNTRUSTED_NOTE.to_owned()
+        });
         Ok(Output::Json(result))
     }
 
@@ -356,8 +375,10 @@ impl Tools {
             "session": loaded.name,
             "path": path.display().to_string(),
             "entries": loaded.recording.requests.len(),
-            "note": "HAR 1.2 of the redacted requests. Request bodies are included where recorded; \
-                     response bodies are not recorded.",
+            "requests_omitted": loaded.recording.requests_omitted(),
+            "note": "HAR 1.2 of the redacted requests. Request headers and bodies are included where \
+                     kept; response bodies are not recorded. Entries whose comment starts with \
+                     \"stepcast:\" say what was left out.",
         })))
     }
 
@@ -418,6 +439,17 @@ impl Tools {
             }),
             jpeg: bytes,
         })
+    }
+}
+
+/// A recording request's error, as the agent sees it.
+fn host_error(err: anyhow::Error) -> String {
+    let message = format!("{err:#}");
+    if message == control::NOT_RUNNING {
+        // The CLI shows it as "stepcast: not running: ...".
+        format!("the stepcast host is {message}")
+    } else {
+        message
     }
 }
 
@@ -639,20 +671,25 @@ pub fn definitions() -> Vec<ToolDef> {
         ToolDef {
             name: "stop_recording",
             title: "Stop recording and build the report",
-            description: "Stops recording every recorded tab, waits for the report to be built (up to \
-                about 30 seconds) and returns the report path, the session names and, per session, \
-                the number of steps, failed requests and console errors. Then read the session with \
+            description: "Stops recording every recorded tab (each tab is its own session), waits for \
+                the reports to be built (seconds usually, up to about 3 minutes for a very large \
+                session) and returns the report paths, the sessions whose report could not be built \
+                (`failed`, with the reason) and, per session, whether it ended normally, the number \
+                of steps, failed requests and console errors, and events dropped at the size limit. \
+                Fails with \"nothing is being recorded\" when no tab is. Then read the session with \
                 get_summary, get_network and get_console."
                 .into(),
             input_schema: object(json!({}), &[]),
             output_schema: output(
                 json!({
                     "stopped": {"type": "boolean"},
-                    "report": {"type": "string", "description": "Path of the last report built."},
+                    "report": {"type": "string", "description": "Path of the newest report built."},
+                    "reports": {"type": "array", "items": {"type": "string"}, "description": "Every report built, oldest first."},
+                    "failed": {"type": "array", "items": {"type": "string"}, "description": "Sessions saved without a report, with the reason."},
                     "sessions": {"type": "array", "items": {"type": "object"}},
                     "next": {"type": "string"},
                 }),
-                &["stopped", "report", "sessions"],
+                &["stopped", "report", "reports", "failed", "sessions"],
             ),
             read_only: false,
             idempotent: false,
@@ -662,7 +699,7 @@ pub fn definitions() -> Vec<ToolDef> {
             title: "List recorded sessions",
             description: format!(
                 "Lists saved sessions, newest first: name, start time, URL and title of the page, \
-                 whether it ended (false while it is being recorded or if it was cut short) and the \
+                 `complete` (false while it is being recorded, or if it was interrupted) and the \
                  report path if one was built. Use a name as `session` in the other tools. {PAGED} \
                  {UNTRUSTED_NOTE}"
             ),
@@ -677,9 +714,11 @@ pub fn definitions() -> Vec<ToolDef> {
             description: format!(
                 "Summarises a session: page title and URL, start time, duration, counts (steps, notes, \
                  navigations, screenshots, requests, failed requests, console messages and errors), \
-                 why it ended, how many values were redacted and events dropped, the report path, and \
-                 the first {FIRST_PROBLEMS} failed requests and console errors. Start here. \
-                 {UNTRUSTED_NOTE}"
+                 whether it is complete (false while it is being recorded, or if it was interrupted) \
+                 and why it ended, how many values were redacted, events dropped at the session's \
+                 size limit, what was counted but not kept (`omitted`: requests, request headers and \
+                 bodies, console messages, timeline items), the report path, and the first \
+                 {FIRST_PROBLEMS} failed requests and console errors. Start here. {UNTRUSTED_NOTE}"
             ),
             input_schema: object(json!({"session": session_arg()}), &[]),
             output_schema: output(
@@ -689,11 +728,13 @@ pub fn definitions() -> Vec<ToolDef> {
                     "url": {"type": "string"},
                     "started": {"type": "string"},
                     "duration_ms": {"type": "integer"},
-                    "ended": {"type": "boolean"},
+                    "complete": {"type": "boolean"},
                     "end_reason": {"type": ["string", "null"]},
                     "counts": {"type": "object"},
+                    "omitted": {"type": "object"},
                     "redactions": {"type": ["integer", "null"]},
-                    "dropped_events": {"type": ["integer", "null"]},
+                    "dropped_events": {"type": "integer"},
+                    "meta_problem": {"type": ["string", "null"]},
                     "report": {"type": ["string", "null"]},
                     "first_failed_requests": {"type": "array"},
                     "first_console_errors": {"type": "array"},
@@ -705,7 +746,7 @@ pub fn definitions() -> Vec<ToolDef> {
                     "url",
                     "started",
                     "duration_ms",
-                    "ended",
+                    "complete",
                     "counts",
                 ],
             ),
@@ -740,7 +781,10 @@ pub fn definitions() -> Vec<ToolDef> {
                 "Lists the session's network requests in the order they started: index (for \
                  get_request), method, URL, status, failure (Chrome's error, such as \
                  net::ERR_FAILED with the CORS reason), whether it failed (an error or a status of 400 \
-                 or more, not counting cancelled requests), resource type, start time and duration. \
+                 or more, not counting cancelled requests), served_from (service worker, disk cache, \
+                 prefetch cache or early hints, when not the network), resource type, start time and \
+                 duration. A very large session lists its first requests and counts the rest \
+                 (requests_omitted). \
                  Filter with failed_only, url_contains (any case), resource_type (Document, XHR, \
                  Fetch, Script, Image, ...) and method. {PAGED} {UNTRUSTED_NOTE}"
             ),
@@ -766,9 +810,11 @@ pub fn definitions() -> Vec<ToolDef> {
             description: format!(
                 "Returns everything recorded for one request: full URL, request and response headers \
                  (secrets such as Authorization and cookies are already redacted), the request body \
-                 (up to {} KiB), status or failure and timing. Response bodies are not recorded. \
-                 {UNTRUSTED_NOTE}",
-                view::MAX_BODY / 1024
+                 (its first {} characters), status or failure, timing and served_from. Headers and \
+                 body are kept for a session's first {DETAILED_REQUESTS} failed and first \
+                 {DETAILED_REQUESTS} other requests; details_kept is false for the rest. Response \
+                 bodies are not recorded. {UNTRUSTED_NOTE}",
+                MAX_BODY_CHARS
             ),
             input_schema: object(
                 json!({
@@ -785,6 +831,7 @@ pub fn definitions() -> Vec<ToolDef> {
                     "url": {"type": "string"},
                     "status": {"type": ["integer", "null"]},
                     "failure": {"type": ["string", "null"]},
+                    "details_kept": {"type": "boolean"},
                     "request_headers": {"type": "array"},
                     "response_headers": {"type": "array"},
                     "request_body": {"type": ["string", "null"]},
@@ -794,6 +841,7 @@ pub fn definitions() -> Vec<ToolDef> {
                     "index",
                     "method",
                     "url",
+                    "details_kept",
                     "request_headers",
                     "response_headers",
                 ],

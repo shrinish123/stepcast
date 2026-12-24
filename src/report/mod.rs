@@ -103,8 +103,9 @@ fn remove_stale_partials(session_dir: &Path, now: SystemTime) {
 }
 
 /// Reads `events.jsonl` one line at a time: a session can be up to 1 GiB, far
-/// more than its records would take in memory all at once.
-fn read_recording(session_dir: &Path) -> Result<Recording> {
+/// more than its records would take in memory all at once. `stepcast mcp`
+/// reads sessions through this too.
+pub fn read_recording(session_dir: &Path) -> Result<Recording> {
     let file = File::open(session_dir.join(EVENTS_FILE)).context("opening events.jsonl")?;
     // Each record is folded in and dropped before the next line is read.
     let mut builder = RecordingBuilder::default();

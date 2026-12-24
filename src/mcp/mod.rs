@@ -54,8 +54,8 @@ pub fn run(paths: Paths) -> Result<()> {
             Err(err) => Err(err).context("starting the MCP session"),
         }
     });
-    // Exit at once: a tool still waiting on the host (up to 45 s) must not
-    // hold the process after the client has gone.
+    // Exit at once: a tool still waiting on the host (up to 165 s for a
+    // stop) must not hold the process after the client has gone.
     runtime.shutdown_timeout(Duration::from_millis(50));
     result
 }

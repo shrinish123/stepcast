@@ -1,11 +1,14 @@
 //! HAR 1.2 export of a session's requests, built from the report's parsed
 //! requests. Everything in it was redacted when the session was recorded.
 //! Response bodies are not recorded, so entries carry only the request body.
+//! It holds what the report keeps: the listed requests, with headers and
+//! bodies for the first of them, and values cut at the report's limits;
+//! entries and the log say in a `comment` what was left out.
 //!
 //! Format: <http://www.softwareishard.com/blog/har-12-spec/>
 
 use super::session_view::{Loaded, iso8601};
-use crate::report::model::Request;
+use crate::report::model::{Headers, Request};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::fs::{self, File};
@@ -20,6 +23,13 @@ const PAGE_ID: &str = "page_1";
 pub fn build(loaded: &Loaded) -> Value {
     let rec = &loaded.recording;
     let entries: Vec<Value> = rec.requests.iter().map(entry).collect();
+    let mut comment = "Recorded and redacted by stepcast. Response bodies are not recorded.".to_owned();
+    let omitted = rec.requests_omitted();
+    if omitted > 0 {
+        comment.push_str(&format!(
+            " {omitted} more requests were counted but not kept, because of the size limits."
+        ));
+    }
     json!({
         "log": {
             "version": "1.2",
@@ -31,7 +41,7 @@ pub fn build(loaded: &Loaded) -> Value {
                 "pageTimings": {"onContentLoad": -1, "onLoad": -1},
             }],
             "entries": entries,
-            "comment": "Recorded and redacted by stepcast. Response bodies are not recorded.",
+            "comment": comment,
         }
     })
 }
@@ -67,6 +77,12 @@ fn entry(request: &Request) -> Value {
         _ => 0.0,
     };
     let time = request.duration().unwrap_or(wait + receive);
+    let detail = request.detail.as_ref();
+    let no_headers = Headers::default();
+    let request_headers = detail.map_or(&no_headers, |d| &d.request_headers);
+    let response_headers = detail.map_or(&no_headers, |d| &d.response_headers);
+    let body = detail.and_then(|d| d.body.as_ref());
+    let body_cut = detail.is_some_and(|d| d.body_cut);
     let mut entry = json!({
         "pageref": PAGE_ID,
         "startedDateTime": iso8601(request.started_at),
@@ -76,19 +92,25 @@ fn entry(request: &Request) -> Value {
             "url": request.url,
             "httpVersion": "",
             "cookies": [],
-            "headers": headers(&request.request_headers),
+            "headers": headers(request_headers),
             "queryString": query_string(&request.url),
             "headersSize": -1,
-            "bodySize": request.body.as_ref().map_or(0, |b| b.len() as i64),
+            // The size is unknown once the body was cut, or when it was not kept.
+            "bodySize": match (detail, body) {
+                (None, _) => -1,
+                (Some(_), Some(_)) if body_cut => -1,
+                (Some(_), Some(body)) => body.len() as i64,
+                (Some(_), None) => 0,
+            },
         },
         "response": {
             "status": request.status.unwrap_or(0),
             "statusText": "",
             "httpVersion": "",
             "cookies": [],
-            "headers": headers(&request.response_headers),
+            "headers": headers(response_headers),
             "content": {"size": -1, "mimeType": request.mime_type},
-            "redirectURL": header(&request.response_headers, "location").unwrap_or_default(),
+            "redirectURL": header(response_headers, "location").unwrap_or_default(),
             "headersSize": -1,
             "bodySize": -1,
         },
@@ -96,9 +118,26 @@ fn entry(request: &Request) -> Value {
         "timings": {"send": 0, "wait": wait, "receive": receive},
         "_resourceType": request.resource_type,
     });
-    if let Some(body) = &request.body {
-        let mime = header(&request.request_headers, "content-type").unwrap_or_default();
+    if let Some(body) = body {
+        let mime = header(request_headers, "content-type").unwrap_or_default();
         entry["request"]["postData"] = json!({"mimeType": mime, "text": body});
+    }
+    let mut left_out = Vec::new();
+    if detail.is_none() {
+        left_out.push("headers and body were not kept, because of the size limits".to_owned());
+    }
+    if request.url_cut {
+        left_out.push("the URL was cut short".to_owned());
+    }
+    if body_cut {
+        left_out.push("the request body was cut short".to_owned());
+    }
+    let headers_omitted = request_headers.omitted + response_headers.omitted;
+    if headers_omitted > 0 {
+        left_out.push(format!("{headers_omitted} headers were left out"));
+    }
+    if !left_out.is_empty() {
+        entry["comment"] = json!(format!("stepcast: {}.", left_out.join("; ")));
     }
     if let Some(failure) = &request.failure {
         entry["response"]["_error"] = json!(failure);
@@ -109,14 +148,18 @@ fn entry(request: &Request) -> Value {
     entry
 }
 
-fn headers(list: &[(String, String)]) -> Vec<Value> {
-    list.iter()
+fn headers(headers: &Headers) -> Vec<Value> {
+    headers
+        .list
+        .iter()
         .map(|(name, value)| json!({"name": name, "value": value}))
         .collect()
 }
 
-fn header(list: &[(String, String)], name: &str) -> Option<String> {
-    list.iter()
+fn header(headers: &Headers, name: &str) -> Option<String> {
+    headers
+        .list
+        .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case(name))
         .map(|(_, v)| v.clone())
 }
@@ -214,6 +257,23 @@ mod tests {
         assert_eq!(
             entries[1]["request"]["queryString"],
             json!([{"name": "q", "value": "1"}])
+        );
+    }
+
+    #[test]
+    fn entries_say_what_was_not_kept() {
+        let (_tmp, paths) = sample_paths();
+        let mut loaded = load(SESSION, &paths.session(SESSION)).unwrap();
+        assert!(build(&loaded)["log"]["entries"][0].get("comment").is_none());
+        loaded.recording.requests[0].detail = None;
+        loaded.recording.requests[0].url_cut = true;
+        let entry = &build(&loaded)["log"]["entries"][0];
+        assert_eq!(entry["request"]["headers"], json!([]));
+        assert_eq!(entry["request"]["bodySize"], -1);
+        assert!(entry["request"].get("postData").is_none());
+        assert_eq!(
+            entry["comment"],
+            "stepcast: headers and body were not kept, because of the size limits; the URL was cut short."
         );
     }
 
