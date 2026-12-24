@@ -12,6 +12,25 @@ const statusEl = document.getElementById('status');
 const reportEl = document.getElementById('report');
 const startButton = document.getElementById('start');
 const stopButton = document.getElementById('stop');
+const videoToggle = document.getElementById('video');
+const videoNote = document.getElementById('video-note');
+
+/** chrome.storage.local key of the video toggle, kept between popups. */
+const VIDEO_SETTING = 'recordVideo';
+
+// On unless turned off: a person recording from here usually wants to see
+// what happened. The note about redaction shows while it is on.
+chrome.storage.local.get(VIDEO_SETTING).then(
+  (stored) => {
+    videoToggle.checked = stored[VIDEO_SETTING] !== false;
+    videoNote.hidden = !videoToggle.checked;
+  },
+  () => {},
+);
+videoToggle.addEventListener('change', () => {
+  videoNote.hidden = !videoToggle.checked;
+  chrome.storage.local.set({ [VIDEO_SETTING]: videoToggle.checked }).catch(() => {});
+});
 
 const BUILDING = 'Building report…';
 
@@ -49,7 +68,7 @@ function tabName(tab) {
 
 function recordingText(tabs = []) {
   if (tabs.length === 0) return 'Recording';
-  if (tabs.length === 1) return `Recording ${tabName(tabs[0])}`;
+  if (tabs.length === 1) return `Recording ${tabName(tabs[0])}${tabs[0].video ? ' with video' : ''}`;
   return `Recording ${tabs.length} tabs: ${tabs.map(tabName).join(', ')}`;
 }
 
@@ -68,6 +87,8 @@ function render(state) {
   const answered = result.text === BUILDING && Boolean(state.lastReport || state.reportFailed);
   statusEl.textContent = Date.now() < result.until && !answered ? result.text : stateText(state);
   startButton.disabled = pending || !state.connected || state.recording;
+  // It applies to the next recording, which cannot start until this one stops.
+  videoToggle.disabled = state.recording;
   stopButton.disabled = pending || !state.recording;
   if (state.lastReport) reportEl.textContent = `Last report: ${state.lastReport}`;
   else if (state.reportFailed) reportEl.textContent = `No report: ${state.reportFailed}`;
@@ -94,7 +115,7 @@ startButton.addEventListener('click', () =>
   press(
     async () => {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      return tab ? ask({ popup: 'start', tabId: tab.id }) : { ok: false, error: 'no active tab' };
+      return tab ? ask({ popup: 'start', tabId: tab.id, video: videoToggle.checked }) : { ok: false, error: 'no active tab' };
     },
     (reply) => (reply.ok ? null : `Could not start: ${reply.error}`),
   ),

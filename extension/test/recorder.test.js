@@ -607,3 +607,110 @@ test('the tabs being recorded are the ones the host was told of', async () => {
   await started;
   assert.deepEqual(recorder.recordedTabIds, [1, 2]);
 });
+
+/** Stands in for src/video.js: records what the recorder asks of it. */
+function fakeVideo() {
+  const video = {
+    calls: [],
+    filming: new Set(),
+    /** Resolves a stop once set to resolved; by default at once. */
+    stopGate: null,
+    closeOrphans: async () => {},
+    has: (id) => video.filming.has(id),
+    async start(session, post) {
+      video.calls.push(['start', session.id]);
+      video.filming.add(session.id);
+      post({ type: 'video-start', session: session.id, t: 1, source: 'tab', mime: 'video/webm' });
+      return 'tab';
+    },
+    async stop(id, reason) {
+      video.calls.push(['stop', id, reason]);
+      if (video.stopGate) await video.stopGate.promise;
+      video.filming.delete(id);
+    },
+    discard(id) {
+      video.calls.push(['discard', id]);
+      video.filming.delete(id);
+    },
+    onScreencastFrame(id, params) {
+      video.calls.push(['frame', id, params.sessionId]);
+    },
+    onDocumentMessage(message) {
+      video.calls.push(['message', message.type]);
+    },
+  };
+  return video;
+}
+
+test('a recording films the tab only when asked, after its session-start', async () => {
+  const host = fakeHost();
+  const video = fakeVideo();
+  const recorder = new Recorder(host, {}, video);
+  await recorder.start(tab(1));
+  assert.deepEqual(video.calls, []);
+  await recorder.start(tab(2), null, { video: true });
+  assert.deepEqual(host.types(), ['session-start', 'shot', 'session-start', 'shot', 'video-start']);
+  assert.equal(recorder.hasVideo(2), true);
+  assert.equal(recorder.hasVideo(1), false);
+});
+
+test('a stop ends the video before the session, and detaches after', async () => {
+  const host = fakeHost();
+  const video = fakeVideo();
+  const recorder = new Recorder(host, {}, video);
+  await recorder.start(tab(), null, { video: true });
+  const id = host.sent[0].session;
+  video.stopGate = deferred();
+  const stopping = recorder.stopAll();
+  while (!video.calls.some(([call]) => call === 'stop')) await tick();
+  assert.deepEqual(video.calls.at(-1), ['stop', id, 'stopped']);
+  assert.equal(host.types().includes('session-end'), false, 'the last piece of video comes first');
+  assert.equal(fake.calls.some(([call]) => call === 'detach'), false, 'the screencast needs the debugger');
+  video.stopGate.resolve();
+  await stopping;
+  assert.equal(host.types().at(-1), 'session-end');
+  assert.deepEqual(fake.calls.at(-1), ['detach', 7]);
+});
+
+test('a closed tab ends its video, then its session', async () => {
+  const host = fakeHost();
+  const video = fakeVideo();
+  const recorder = new Recorder(host, {}, video);
+  await recorder.start(tab(), null, { video: true });
+  for (const listener of fake.detaches) listener({ tabId: 7 }, 'target_closed');
+  assert.deepEqual(video.calls.at(-1), ['stop', host.sent[0].session, 'its tab was closed']);
+  await tick();
+  assert.deepEqual(host.sent.at(-1).type, 'session-end');
+  assert.equal(host.sent.at(-1).reason, 'target_closed');
+});
+
+test('a recording dropped because the host left drops its video', async () => {
+  const host = fakeHost();
+  const video = fakeVideo();
+  const recorder = new Recorder(host, {}, video);
+  await recorder.start(tab(), null, { video: true });
+  recorder.abortAll('the stepcast app disconnected');
+  assert.deepEqual(video.calls.at(-1), ['discard', host.sent[0].session]);
+});
+
+test('screencast frames go to the video, not to the host', async () => {
+  const host = fakeHost();
+  const video = fakeVideo();
+  const recorder = new Recorder(host, {}, video);
+  await recorder.start(tab(), null, { video: true });
+  const before = host.sent.length;
+  for (const listener of fake.events) listener({ tabId: 7 }, 'Page.screencastFrame', { data: '/9j/', sessionId: 3 });
+  assert.deepEqual(video.calls.at(-1), ['frame', host.sent[0].session, 3]);
+  assert.equal(host.sent.length, before);
+  recorder.onVideoMessage({ type: 'chunk' });
+  assert.deepEqual(video.calls.at(-1), ['message', 'chunk']);
+});
+
+test('a stop that comes while the tab starts means no video', async () => {
+  const host = fakeHost();
+  const video = fakeVideo();
+  const recorder = new Recorder(host, {}, video);
+  fake.shotGate = () => recorder.stopAll();
+  await recorder.start(tab(), null, { video: true });
+  assert.equal(video.calls.some(([call]) => call === 'start'), false);
+});

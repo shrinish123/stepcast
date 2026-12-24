@@ -1,0 +1,302 @@
+// src/video.js against a fake Chrome and a fake offscreen document: each
+// video starts by tab capture or by screencast, its pieces reach the host in
+// order, and it has ended, last piece sent, before a stop resolves.
+
+import assert from 'node:assert/strict';
+import { beforeEach, mock, test } from 'node:test';
+import { VideoCapture } from '../src/video.js';
+
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+/** A promise to resolve by hand. */
+function deferred() {
+  let resolve;
+  const promise = new Promise((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+let fake;
+
+function fakeChrome() {
+  const state = {
+    /** Messages to the offscreen document. */
+    toDocument: [],
+    documentOpen: false,
+    created: 0,
+    closed: 0,
+    commands: [],
+    /** Tab capture refuses (the extension was not invoked on the tab) when set. */
+    captureRefused: false,
+    /** The document's reply to 'start', and a gate it waits for. */
+    startReply: { ok: true, t: 1000, mime: 'video/webm;codecs=vp9' },
+    startGate: null,
+  };
+  state.chrome = {
+    runtime: {
+      getURL: (path) => `chrome-extension://stepcast/${path}`,
+      getContexts: async () => (state.documentOpen ? [{}] : []),
+      async sendMessage(message) {
+        state.toDocument.push(message);
+        if (message.type !== 'start') return undefined;
+        if (state.startGate) await state.startGate.promise;
+        return state.startReply;
+      },
+    },
+    offscreen: {
+      async createDocument(options) {
+        state.created += 1;
+        state.createdWith = options;
+        state.documentOpen = true;
+      },
+      async closeDocument() {
+        state.closed += 1;
+        state.documentOpen = false;
+      },
+    },
+    tabCapture: {
+      async getMediaStreamId({ targetTabId }) {
+        if (state.captureRefused) throw new Error('Extension has not been invoked for the current page (see activeTab permission).');
+        return `stream-for-${targetTabId}`;
+      },
+    },
+    tabs: { get: async (id) => ({ id, width: 1600, height: 1000 }) },
+    debugger: {
+      async sendCommand(target, method, params) {
+        state.commands.push([method, params]);
+        return {};
+      },
+    },
+  };
+  return state;
+}
+
+const session = { id: 's1', target: { tabId: 7 } };
+
+/** What the host was sent, by type. */
+function fakeHost() {
+  const sent = [];
+  return { sent, post: (message) => sent.push(message) && true, types: () => sent.map((m) => m.type) };
+}
+
+const fromDocument = (type, fields) => ({ stepcast: 'video', type, session: 's1', ...fields });
+const documentTypes = () => fake.toDocument.map((m) => m.type);
+
+beforeEach(() => {
+  fake = fakeChrome();
+  globalThis.chrome = fake.chrome;
+});
+
+test('a tab the person invoked the extension on is filmed by tab capture', async () => {
+  const video = new VideoCapture();
+  const host = fakeHost();
+  assert.equal(await video.start(session, host.post), 'tab');
+  assert.equal(fake.created, 1);
+  assert.deepEqual(fake.createdWith.reasons, ['USER_MEDIA']);
+  assert.deepEqual(fake.toDocument[0], {
+    target: 'stepcast-video',
+    type: 'start',
+    session: 's1',
+    source: 'tab',
+    streamId: 'stream-for-7',
+    // The tab's shape, scaled into 1280 × 800.
+    size: { width: 1280, height: 800 },
+  });
+  assert.deepEqual(host.sent, [{ type: 'video-start', session: 's1', t: 1000, source: 'tab', mime: 'video/webm;codecs=vp9' }]);
+  assert.equal(video.has('s1'), true);
+  assert.deepEqual(fake.commands, [], 'no screencast');
+});
+
+test('pieces reach the host in order, and a stop resolves once the video ended', async () => {
+  const video = new VideoCapture();
+  const host = fakeHost();
+  await video.start(session, host.post);
+  video.onDocumentMessage(fromDocument('chunk', { t: 2000, seq: 0, data: 'GkXfow==' }));
+  let stopped = false;
+  const stopping = video.stop('s1').then(() => {
+    stopped = true;
+  });
+  assert.deepEqual(fake.toDocument.at(-1), { target: 'stepcast-video', type: 'stop', session: 's1', reason: 'stopped' });
+  await tick();
+  assert.equal(stopped, false, 'the last piece is still on its way');
+  video.onDocumentMessage(fromDocument('chunk', { t: 2500, seq: 1, data: 'AAAA' }));
+  video.onDocumentMessage(fromDocument('ended', { t: 2600, reason: 'stopped' }));
+  await stopping;
+  assert.deepEqual(host.types(), ['video-start', 'video-chunk', 'video-chunk', 'video-end']);
+  assert.deepEqual(host.sent[2], { type: 'video-chunk', session: 's1', t: 2500, seq: 1, data: 'AAAA' });
+  assert.deepEqual(host.sent[3], { type: 'video-end', session: 's1', t: 2600, reason: 'stopped' });
+  assert.equal(video.has('s1'), false);
+  await tick();
+  assert.equal(fake.closed, 1, 'the document closes after the last video');
+});
+
+test('a stop gives up on a document that never says the video ended', async () => {
+  const video = new VideoCapture({ stopTimeoutMs: 20 });
+  const host = fakeHost();
+  await video.start(session, host.post);
+  await video.stop('s1');
+  assert.equal(host.sent.at(-1).type, 'video-end');
+  assert.match(host.sent.at(-1).reason, /did not arrive in time/);
+  // A late end is ignored.
+  video.onDocumentMessage(fromDocument('ended', { t: 1, reason: 'stopped' }));
+  assert.equal(host.types().filter((type) => type === 'video-end').length, 1);
+});
+
+test('a tab the extension was not invoked on is filmed by screencast, at most 5 frames a second', async () => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
+  try {
+    fake.captureRefused = true;
+    const video = new VideoCapture();
+    const host = fakeHost();
+    assert.equal(await video.start(session, host.post), 'screencast');
+    assert.equal(fake.toDocument[0].source, 'screencast');
+    assert.equal(fake.toDocument[0].streamId, null);
+    assert.deepEqual(fake.commands, [['Page.startScreencast', { format: 'jpeg', quality: 70, maxWidth: 1280, maxHeight: 800 }]]);
+
+    video.onScreencastFrame('s1', { data: '/9j/', sessionId: 1 });
+    assert.deepEqual(fake.toDocument.at(-1), { target: 'stepcast-video', type: 'frame', session: 's1', data: '/9j/' });
+    // The first frame is acknowledged at once: none came before it.
+    mock.timers.tick(0);
+    assert.deepEqual(fake.commands.at(-1), ['Page.screencastFrameAck', { sessionId: 1 }]);
+    // The next one 50 ms later waits until 200 ms have passed since.
+    mock.timers.tick(50);
+    video.onScreencastFrame('s1', { data: '/9j/', sessionId: 2 });
+    mock.timers.tick(100);
+    assert.equal(fake.commands.at(-1)[1].sessionId, 1);
+    mock.timers.tick(50);
+    assert.deepEqual(fake.commands.at(-1), ['Page.screencastFrameAck', { sessionId: 2 }]);
+
+    const stopping = video.stop('s1', 'its tab was closed');
+    assert.deepEqual(fake.commands.at(-1), ['Page.stopScreencast', undefined]);
+    // Frames after the stop are not passed on.
+    video.onScreencastFrame('s1', { data: '/9j/', sessionId: 3 });
+    assert.equal(fake.toDocument.at(-1).type, 'stop');
+    assert.equal(fake.toDocument.at(-1).reason, 'its tab was closed');
+    video.onDocumentMessage(fromDocument('ended', { t: 3, reason: 'its tab was closed' }));
+    await stopping;
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('a video that cannot start is told to the host, and the document closes', async () => {
+  fake.startReply = { ok: false, error: 'Permission denied' };
+  const video = new VideoCapture();
+  const host = fakeHost();
+  assert.equal(await video.start(session, host.post), null);
+  assert.deepEqual(host.types(), ['video-end']);
+  assert.equal(host.sent[0].reason, 'could not start: Permission denied');
+  assert.equal(video.has('s1'), false);
+  await tick();
+  assert.equal(fake.documentOpen, false);
+});
+
+test('a document that does not answer in time is a video that could not start', async () => {
+  fake.startGate = deferred();
+  const video = new VideoCapture({ startTimeoutMs: 10 });
+  const host = fakeHost();
+  assert.equal(await video.start(session, host.post), null);
+  assert.match(host.sent[0].reason, /^could not start: the tab capture did not start in time/);
+  // In case it starts after all, it is told to stop.
+  assert.equal(documentTypes().at(-1), 'stop');
+});
+
+test('a stop while the video starts stops it once it has', async () => {
+  fake.startGate = deferred();
+  const video = new VideoCapture();
+  const host = fakeHost();
+  const starting = video.start(session, host.post);
+  await tick();
+  const stopping = video.stop('s1');
+  assert.deepEqual(documentTypes(), ['start'], 'the document has nothing to stop yet');
+  fake.startGate.resolve();
+  await starting;
+  assert.deepEqual(documentTypes(), ['start', 'stop']);
+  video.onDocumentMessage(fromDocument('ended', { t: 5, reason: 'stopped' }));
+  await stopping;
+  assert.deepEqual(host.types(), ['video-start', 'video-end']);
+});
+
+test('a piece that comes before the video-start waits for it', async () => {
+  fake.startGate = deferred();
+  const video = new VideoCapture();
+  const host = fakeHost();
+  const starting = video.start(session, host.post);
+  await tick();
+  video.onDocumentMessage(fromDocument('chunk', { t: 1, seq: 0, data: 'GkXfow==' }));
+  assert.deepEqual(host.sent, []);
+  fake.startGate.resolve();
+  await starting;
+  assert.deepEqual(host.types(), ['video-start', 'video-chunk']);
+});
+
+test('pieces of a video this worker does not know stop it', () => {
+  const video = new VideoCapture();
+  video.onDocumentMessage({ stepcast: 'video', type: 'chunk', session: 'old', t: 1, seq: 4, data: 'AAAA' });
+  assert.deepEqual(fake.toDocument, [{ target: 'stepcast-video', type: 'stop', session: 'old', reason: 'unknown recording' }]);
+});
+
+test('a discarded video sends the host nothing more', async () => {
+  const video = new VideoCapture();
+  const host = fakeHost();
+  await video.start(session, host.post);
+  video.discard('s1');
+  video.onDocumentMessage(fromDocument('chunk', { t: 1, seq: 0, data: 'AAAA' }));
+  video.onDocumentMessage(fromDocument('ended', { t: 2, reason: 'the stepcast app disconnected' }));
+  assert.deepEqual(host.types(), ['video-start']);
+  assert.equal(documentTypes().at(-1), 'stop');
+});
+
+test('a worker that starts closes the document a previous one left', async () => {
+  fake.documentOpen = true;
+  await new VideoCapture().closeOrphans();
+  assert.equal(fake.closed, 1);
+  // Nothing to close, and no offscreen API at all, are both fine.
+  await new VideoCapture().closeOrphans();
+  globalThis.chrome = {};
+  await new VideoCapture().closeOrphans();
+  assert.equal(fake.closed, 1);
+});
+
+test('the document is opened once for two videos and closed after the last', async () => {
+  const video = new VideoCapture();
+  const host = fakeHost();
+  await Promise.all([video.start(session, host.post), video.start({ id: 's2', target: { tabId: 8 } }, host.post)]);
+  assert.equal(fake.created, 1);
+  video.onDocumentMessage(fromDocument('ended', { t: 1, reason: 'stopped' }));
+  await tick();
+  assert.equal(fake.closed, 0, 'one video is still recording');
+  video.onDocumentMessage({ stepcast: 'video', type: 'ended', session: 's2', t: 2, reason: 'stopped' });
+  await tick();
+  assert.equal(fake.closed, 1);
+});
+
+test('a screencast starts its frames before the document answers, as the recorder starts at the first one', async () => {
+  fake.captureRefused = true;
+  fake.startGate = deferred();
+  const video = new VideoCapture();
+  const host = fakeHost();
+  const starting = video.start(session, host.post);
+  while (fake.commands.length === 0) await tick();
+  assert.equal(fake.commands[0][0], 'Page.startScreencast');
+  // The first frame goes to the document while the start is pending.
+  video.onScreencastFrame('s1', { data: '/9j/', sessionId: 1 });
+  assert.equal(fake.toDocument.at(-1).type, 'frame');
+  assert.deepEqual(host.sent, []);
+  fake.startGate.resolve();
+  assert.equal(await starting, 'screencast');
+  assert.deepEqual(host.types(), ['video-start']);
+  // Its pending acknowledgement goes with it.
+  video.discard('s1');
+});
+
+test('a screencast that never sends a frame is a video that could not start', async () => {
+  fake.captureRefused = true;
+  fake.startGate = deferred();
+  const video = new VideoCapture({ startTimeoutMs: 10 });
+  const host = fakeHost();
+  assert.equal(await video.start(session, host.post), null);
+  assert.match(host.sent[0].reason, /no frame came from the tab in time \(Chrome paints no frames for a hidden tab\)/);
+  assert.deepEqual(fake.commands.map(([method]) => method), ['Page.startScreencast', 'Page.stopScreencast']);
+});

@@ -1,0 +1,300 @@
+// Records a video of a recorded tab, when one is asked for: on by default
+// for recordings a person starts from the popup, off for those an agent
+// starts (`stepcast start --video` and the MCP `video` argument turn it on).
+// The video is not redacted, which the popup and the report say.
+//
+// A service worker cannot encode video, so the encoding happens in an
+// offscreen document (offscreen/encoder.js), opened while any video is
+// being recorded and closed after the last one. This file decides how each
+// tab is filmed, relays what the document encodes to the host, and makes
+// sure a video has ended, its last piece sent, before its session does.
+//
+// How a tab is filmed:
+// - Tab capture (chrome.tabCapture.getMediaStreamId), the tab as Chrome
+//   renders it, up to MAX_FRAME_RATE. Chrome allows it only on a tab the
+//   person invoked the extension on, as opening the popup does, until that
+//   tab moves to another site; the capture itself then lasts across
+//   navigations.
+// - Otherwise, as for a recording an agent starts through the CLI or MCP,
+//   the DevTools Protocol's Page.startScreencast on the debugger session
+//   the recording already holds: JPEG frames when the page changes, at
+//   most SCREENCAST_FPS a second, which the document encodes. Chrome paints
+//   no frames for a hidden tab, so the video holds still while the tab is
+//   hidden.
+//
+// What survives what: the document keeps encoding if the worker is
+// suspended, but the worker cannot be suspended while it records (the host
+// port and the debugger keep it alive), and if it is restarted anyway (a
+// crash) its host connection is gone and the host has saved the session,
+// with every piece of video it was sent; video.webm is then playable up to
+// there. A restarted worker closes the document it finds (closeOrphans), so
+// no capture outlives its recording.
+
+import * as messages from './messages.js';
+import { withTimeout } from './timing.js';
+import {
+  MAX_HEIGHT,
+  MAX_WIDTH,
+  OFFSCREEN_URL,
+  SCREENCAST_FPS,
+  SCREENCAST_QUALITY,
+  VIDEO_TARGET,
+  captureSize,
+} from './video-format.js';
+
+/** How long the document may take to start a video (getUserMedia waits on the capture). */
+const START_TIMEOUT_MS = 5000;
+/** How long a stop waits for the last piece before the session ends without it. */
+const STOP_TIMEOUT_MS = 3000;
+const FRAME_INTERVAL_MS = 1000 / SCREENCAST_FPS;
+
+const SCREENCAST = { format: 'jpeg', quality: SCREENCAST_QUALITY, maxWidth: MAX_WIDTH, maxHeight: MAX_HEIGHT };
+const STOPPED_FIRST = 'the recording stopped before the video began';
+
+/** A promise with its resolve function. */
+function deferred() {
+  let resolve;
+  const promise = new Promise((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+/** One tab's video, from its start until the document says it ended. */
+class Recording {
+  constructor(id, target, post) {
+    this.id = id;
+    this.target = target;
+    /** Sends a message about this session to the host (Recorder.post). */
+    this.post = post;
+    /** 'tab' or 'screencast', once chosen. */
+    this.source = null;
+    /** Whether the host has been sent the video-start. */
+    this.announced = false;
+    /** Pieces that came before the video-start was sent. */
+    this.early = [];
+    this.stopping = false;
+    this.done = deferred();
+    this.lastFrameAt = 0;
+    this.ackTimer = null;
+  }
+}
+
+export class VideoCapture {
+  /** @param {{startTimeoutMs?: number, stopTimeoutMs?: number}} [timeouts] for tests */
+  constructor(timeouts = {}) {
+    this.timeouts = {
+      start: timeouts.startTimeoutMs ?? START_TIMEOUT_MS,
+      stop: timeouts.stopTimeoutMs ?? STOP_TIMEOUT_MS,
+    };
+    /** @type {Map<string, Recording>} by session ID */
+    this.recordings = new Map();
+    /** Opening and closing the document, one after another. */
+    this.documentQueue = Promise.resolve();
+  }
+
+  /** Whether `sessionId` has a video being recorded. */
+  has(sessionId) {
+    return this.recordings.has(sessionId);
+  }
+
+  /**
+   * Starts filming the tab of a session, by tab capture if Chrome allows it
+   * and by screencast otherwise. Never throws: a video that cannot start is
+   * told to the host as a video-end without a video-start, with the reason,
+   * and the recording goes on without it.
+   * @param {{id: string, target: {tabId: number}}} session
+   * @param {(message: object) => boolean} post sends a message to the host
+   * @returns {Promise<'tab' | 'screencast' | null>} how it is filmed, or null
+   */
+  async start(session, post) {
+    if (this.recordings.has(session.id)) return this.recordings.get(session.id).source;
+    const recording = new Recording(session.id, session.target, post);
+    this.recordings.set(session.id, recording);
+    try {
+      await this.openDocument();
+      const { streamId, size } = await this.tabCapture(session.target.tabId);
+      recording.source = streamId ? 'tab' : 'screencast';
+      if (recording.stopping) throw new Error(STOPPED_FIRST);
+      const started = withTimeout(
+        chrome.runtime.sendMessage({ target: VIDEO_TARGET, type: 'start', session: session.id, source: recording.source, streamId, size }),
+        this.timeouts.start,
+        recording.source === 'tab'
+          ? 'the tab capture did not start in time'
+          : 'no frame came from the tab in time (Chrome paints no frames for a hidden tab)',
+      );
+      started.catch(() => {});
+      // The recorder starts at the first frame, so the frames start flowing now.
+      if (recording.source === 'screencast') {
+        await chrome.debugger.sendCommand(session.target, 'Page.startScreencast', SCREENCAST);
+      }
+      const reply = await started;
+      if (!reply?.ok) throw new Error(reply?.error ?? 'the video recorder did not answer');
+      recording.announced = true;
+      post(messages.videoStart(session.id, reply.t, recording.source, reply.mime));
+      for (const message of recording.early.splice(0)) post(message);
+      // A stop that came while it started finds the document recording now.
+      if (recording.stopping) this.tell(recording, 'stop', { reason: 'stopped' });
+      return recording.source;
+    } catch (error) {
+      this.failed(recording, error);
+      return null;
+    }
+  }
+
+  /**
+   * A stream ID for tab capture, and the size to capture at, or no stream
+   * ID when Chrome refuses: the person did not invoke the extension on
+   * the tab, which is how a recording an agent starts goes.
+   */
+  async tabCapture(tabId) {
+    let streamId = null;
+    try {
+      streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
+    } catch {
+      // Not invoked on this tab: the screencast films it instead.
+    }
+    // The tab as it is now: the debugging banner shrank it after it was found.
+    const tab = await chrome.tabs.get(tabId).catch(() => ({}));
+    return { streamId, size: captureSize(tab.width, tab.height) };
+  }
+
+  /** A video that could not start: says why to the host, and undoes what it began. */
+  failed(recording, error) {
+    if (this.recordings.get(recording.id) !== recording) return;
+    const reason = recording.stopping ? STOPPED_FIRST : `could not start: ${messages.errorText(error)}`;
+    if (recording.announced) {
+      // Recording in the document already: its end comes from there.
+      this.stop(recording.id, reason);
+      return;
+    }
+    if (recording.source === 'screencast') {
+      chrome.debugger.sendCommand(recording.target, 'Page.stopScreencast').catch(() => {});
+    }
+    this.tell(recording, 'stop', { reason });
+    this.finished(recording, Date.now(), reason);
+  }
+
+  /**
+   * Stops a session's video. Resolves once its last piece and its end have
+   * gone to the host, or after the stop timeout.
+   */
+  stop(sessionId, reason = 'stopped') {
+    const recording = this.recordings.get(sessionId);
+    if (!recording) return Promise.resolve();
+    if (!recording.stopping) {
+      recording.stopping = true;
+      clearTimeout(recording.ackTimer);
+      if (recording.source === 'screencast') {
+        chrome.debugger.sendCommand(recording.target, 'Page.stopScreencast').catch(() => {});
+      }
+      // Before the document started it, `start` sees `stopping` and gives up.
+      if (recording.announced) this.tell(recording, 'stop', { reason });
+    }
+    return withTimeout(recording.done.promise, this.timeouts.stop, 'the video did not end in time').catch(() =>
+      this.finished(recording, Date.now(), 'the last second of video did not arrive in time'),
+    );
+  }
+
+  /** Drops a session's video without telling the host, which is gone. */
+  discard(sessionId) {
+    const recording = this.recordings.get(sessionId);
+    if (!recording) return;
+    recording.post = () => false;
+    this.stop(sessionId, 'the stepcast app disconnected');
+  }
+
+  /** A message from the offscreen document: a piece of video, or its end. */
+  onDocumentMessage(message) {
+    const recording = this.recordings.get(message.session);
+    if (!recording) {
+      // A video this worker does not know (the host is gone): stop it.
+      if (message.type === 'chunk') this.tell({ id: message.session }, 'stop', { reason: 'unknown recording' });
+      return;
+    }
+    if (message.type === 'chunk') {
+      const chunk = messages.videoChunk(recording.id, message.t, message.seq, message.data);
+      if (recording.announced) recording.post(chunk);
+      else recording.early.push(chunk);
+    } else if (message.type === 'ended') {
+      this.finished(recording, message.t, message.reason);
+    }
+  }
+
+  /**
+   * A screencast frame for the session `sessionId`: passed to the document,
+   * and acknowledged, as Chrome sends no next frame until then, once
+   * FRAME_INTERVAL_MS has passed since the last one.
+   */
+  onScreencastFrame(sessionId, params) {
+    const recording = this.recordings.get(sessionId);
+    if (!recording || recording.source !== 'screencast' || recording.stopping) return;
+    this.tell(recording, 'frame', { data: params?.data });
+    const wait = Math.max(0, FRAME_INTERVAL_MS - (Date.now() - recording.lastFrameAt));
+    clearTimeout(recording.ackTimer);
+    recording.ackTimer = setTimeout(() => {
+      recording.lastFrameAt = Date.now();
+      chrome.debugger
+        .sendCommand(recording.target, 'Page.screencastFrameAck', { sessionId: params?.sessionId })
+        .catch(() => {});
+    }, wait);
+  }
+
+  /** The video has ended: tells the host, and closes the document after the last one. */
+  finished(recording, t, reason) {
+    if (this.recordings.get(recording.id) !== recording) return;
+    this.recordings.delete(recording.id);
+    clearTimeout(recording.ackTimer);
+    for (const message of recording.early.splice(0)) recording.post(message);
+    recording.post(messages.videoEnd(recording.id, t, reason));
+    recording.done.resolve();
+    if (this.recordings.size === 0) this.closeDocument();
+  }
+
+  /** Sends `type` about `recording` to the offscreen document; nobody listening is fine. */
+  tell(recording, type, fields = {}) {
+    try {
+      chrome.runtime.sendMessage({ target: VIDEO_TARGET, type, session: recording.id, ...fields }).catch(() => {});
+    } catch {
+      // No document.
+    }
+  }
+
+  /** Runs `step` on the document after the steps before it. */
+  onDocument(step) {
+    const run = this.documentQueue.then(step);
+    this.documentQueue = run.catch(() => {});
+    return run;
+  }
+
+  async documentOpen() {
+    const contexts = await chrome.runtime.getContexts({
+      contextTypes: ['OFFSCREEN_DOCUMENT'],
+      documentUrls: [chrome.runtime.getURL(OFFSCREEN_URL)],
+    });
+    return contexts.length > 0;
+  }
+
+  openDocument() {
+    return this.onDocument(async () => {
+      if (await this.documentOpen()) return;
+      await chrome.offscreen.createDocument({
+        url: OFFSCREEN_URL,
+        reasons: ['USER_MEDIA'],
+        justification: 'Encodes the video of the tab being recorded, which the person or agent asked for.',
+      });
+    });
+  }
+
+  closeDocument() {
+    return this.onDocument(async () => {
+      // A video that started meanwhile keeps it open.
+      if (this.recordings.size === 0 && (await this.documentOpen())) await chrome.offscreen.closeDocument();
+    }).catch(() => {});
+  }
+
+  /** Closes a document a previous worker left recording; see the top of this file. */
+  closeOrphans() {
+    return this.closeDocument();
+  }
+}
