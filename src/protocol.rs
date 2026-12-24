@@ -86,6 +86,19 @@ pub enum FromExtension {
         label: String,
         data: String,
     },
+    /// A batch of rrweb events from the recorded tab's page, for the replay.
+    /// Each document the tab shows is recorded as its own segment, which
+    /// starts with a full snapshot of the page; later events change that
+    /// snapshot, so they are only of use while every batch before them in
+    /// the segment arrived.
+    Replay {
+        session: String,
+        /// Names the segment: one recording of one document.
+        segment: String,
+        /// Counts the segment's batches from 0.
+        seq: u64,
+        events: Vec<Value>,
+    },
     SessionEnd {
         session: String,
         t: Millis,

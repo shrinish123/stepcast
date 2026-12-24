@@ -227,3 +227,88 @@ fn card_keys_in_a_long_run_without_spaces() {
         });
     }
 }
+
+/// A full rrweb snapshot of a large page: `rows` table rows of four cells,
+/// each with classes, a test id, a link and text, and a 2 MB stylesheet.
+fn large_snapshot(rows: usize) -> Value {
+    let mut id = 10;
+    let mut next = || {
+        id += 1;
+        id
+    };
+    let body: Vec<Value> = (0..rows)
+        .map(|row| {
+            let cells: Vec<Value> = (0..4)
+                .map(|cell| {
+                    json!({"type": 2, "id": next(), "tagName": "td",
+                        "attributes": {"class": "cell cell--compact text-sm", "data-testid": format!("cell-{row}-{cell}")},
+                        "childNodes": [
+                            {"type": 2, "id": next(), "tagName": "a",
+                                "attributes": {"href": format!("https://app.test/items/{row}?view=full&ref=list"), "class": "link"},
+                                "childNodes": [{"type": 3, "id": next(), "textContent": format!("Item {row} of the project, updated by Sam")}]}
+                        ]})
+                })
+                .collect();
+            json!({"type": 2, "id": next(), "tagName": "tr", "attributes": {"class": "row"}, "childNodes": cells})
+        })
+        .collect();
+    let css: String = (0..20_000)
+        .map(|i| format!(".c{i}{{color:#047857;background:url(/img/{i}.png?v=3);margin:0 4px}}\n"))
+        .collect();
+    json!({"type": 2, "timestamp": 1, "data": {"initialOffset": {"top": 0, "left": 0}, "node": {"type": 0, "id": 1, "childNodes": [
+        {"type": 2, "id": 2, "tagName": "html", "attributes": {}, "childNodes": [
+            {"type": 2, "id": 3, "tagName": "head", "attributes": {}, "childNodes": [
+                {"type": 2, "id": 4, "tagName": "style", "attributes": {"_cssText": css}, "childNodes": []}
+            ]},
+            {"type": 2, "id": 5, "tagName": "table", "attributes": {}, "childNodes": body}
+        ]}
+    ]}}})
+}
+
+#[test]
+#[ignore = "timing test; run in release mode"]
+fn large_replay_snapshot() {
+    // 10,000 rows (about 130,000 nodes, 16 MB of JSON) and a 2 MB stylesheet:
+    // every text node and attribute goes through the rules, after a long
+    // session has remembered many secrets. About 1.8 s on an M-series Mac;
+    // a real page's snapshot is a tenth of this.
+    let mut redactor = Redactor::new();
+    for i in 0..3000 {
+        let mut headers = json!({"Authorization": format!("Bearer tok-{i:08}-abcdefXYZ")});
+        redactor.redact_headers(&mut headers);
+    }
+    let snapshot = large_snapshot(10_000);
+    let size = snapshot.to_string().len();
+    let mut page = stepcast::redact::ReplayPage::new();
+    let started = Instant::now();
+    let out = redactor.redact_replay_event(&mut page, snapshot).expect("kept");
+    let elapsed = started.elapsed();
+    assert!(out.to_string().len() > size / 2);
+    assert!(
+        elapsed.as_secs_f64() < 9.0,
+        "redacting a {size}-byte snapshot took {elapsed:?}"
+    );
+}
+
+#[test]
+#[ignore = "timing test; run in release mode"]
+fn many_small_replay_mutations() {
+    // A busy page: 20,000 mutations, each adding a row and changing a text,
+    // against a page that keeps every node it was told of. About 0.85 s.
+    let mut redactor = Redactor::new();
+    let mut page = stepcast::redact::ReplayPage::new();
+    let _ = redactor.redact_replay_event(&mut page, large_snapshot(100));
+    let started = Instant::now();
+    for i in 0..20_000u64 {
+        let id = 1_000_000 + i * 2;
+        let mutation = json!({"type": 3, "timestamp": i, "data": {"source": 0,
+            "adds": [{"parentId": 5, "nextId": null, "node": {"type": 2, "id": id, "tagName": "tr", "attributes": {"class": "row"},
+                "childNodes": [{"type": 3, "id": id + 1, "textContent": format!("Row {i} updated just now")}]}}],
+            "texts": [{"id": id + 1, "value": format!("Row {i} saved")}],
+            "attributes": [{"id": id, "attributes": {"class": "row row--new"}}],
+            "removes": []}});
+        let _ = redactor.redact_replay_event(&mut page, mutation);
+    }
+    let elapsed = started.elapsed();
+    assert!(elapsed.as_secs_f64() < 4.0, "20,000 mutations took {elapsed:?}");
+}

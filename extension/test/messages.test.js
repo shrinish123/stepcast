@@ -18,6 +18,8 @@ const builders = {
   step: (m) => messages.step(m.session, { kind: m.kind, element: m.element, url: m.url, t: m.t, value: m.value ?? undefined }),
   mark: (m) => messages.mark(m.session, m.t, m.text),
   shot: (m) => messages.shot(m.session, m.t, m.label, m.data),
+  // content/replay.js sends its batch with how large it is, which stays here.
+  replay: (m) => messages.replay(m.session, { segment: m.segment, seq: m.seq, events: m.events, units: 100 }),
   'session-end': (m) => messages.sessionEnd(m.session, m.t, m.reason),
 };
 

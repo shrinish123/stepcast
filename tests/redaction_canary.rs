@@ -1,16 +1,17 @@
-//! Canary test: realistic DevTools Protocol events, modelled on what Chrome
-//! sends, with `SECRET_` planted in every credential-bearing field and `KEEP_`
-//! in ordinary fields. After redaction no `SECRET_` may remain and every
-//! `KEEP_` must survive, so a forgotten field or an over-broad rule fails here.
+//! Canary tests: realistic DevTools Protocol events, modelled on what Chrome
+//! sends, and rrweb replay events, modelled on what rrweb 2.x records (a full
+//! snapshot, mutations, typing, stylesheet changes, and event types stepcast
+//! does not record), with `SECRET_` planted in every credential-bearing field
+//! and `KEEP_` in ordinary fields. After redaction no `SECRET_` may remain and
+//! every `KEEP_` must survive, so a forgotten field or an over-broad rule
+//! fails here.
 
 use serde_json::Value;
-use stepcast::redact::{Redactor, Verdict};
+use stepcast::redact::{Redactor, ReplayPage, Verdict};
 
-#[test]
-fn no_planted_secret_survives_and_ordinary_values_do() {
-    let fixture = include_str!("fixtures/cdp_events.json");
-    let events: Vec<Value> = serde_json::from_str(fixture).expect("fixture is valid JSON");
-    let keep_markers: Vec<String> = fixture
+/// The `KEEP_…` markers in a fixture.
+fn keep_markers(fixture: &str) -> Vec<String> {
+    fixture
         .match_indices("KEEP_")
         .map(|(i, _)| {
             fixture[i..]
@@ -18,7 +19,22 @@ fn no_planted_secret_survives_and_ordinary_values_do() {
                 .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                 .collect()
         })
-        .collect();
+        .collect()
+}
+
+/// The `SECRET_…` markers left in `output`, cut short.
+fn leaked(output: &str) -> Vec<&str> {
+    output
+        .match_indices("SECRET")
+        .map(|(i, _)| &output[i..(i + 20).min(output.len())])
+        .collect()
+}
+
+#[test]
+fn no_planted_secret_survives_and_ordinary_values_do() {
+    let fixture = include_str!("fixtures/cdp_events.json");
+    let events: Vec<Value> = serde_json::from_str(fixture).expect("fixture is valid JSON");
+    let keep_markers = keep_markers(fixture);
 
     let mut redactor = Redactor::new();
     let mut output = String::new();
@@ -31,10 +47,7 @@ fn no_planted_secret_survives_and_ordinary_values_do() {
         output.push('\n');
     }
 
-    let leaked: Vec<&str> = output
-        .match_indices("SECRET_")
-        .map(|(i, _)| &output[i..(i + 9).min(output.len())])
-        .collect();
+    let leaked = leaked(&output);
     assert!(
         leaked.is_empty(),
         "secrets survived redaction: {leaked:?}\n{output}"
@@ -80,5 +93,70 @@ fn no_planted_secret_survives_and_ordinary_values_do() {
         "Authorization: Basic [redacted]",
     ] {
         assert!(output.contains(kept), "{kept} must stay readable\n{output}");
+    }
+}
+
+#[test]
+fn no_planted_secret_survives_in_the_replay() {
+    let fixture = include_str!("fixtures/rrweb_events.json");
+    let events: Vec<Value> = serde_json::from_str(fixture).expect("fixture is valid JSON");
+    let mut redactor = Redactor::new();
+    let mut page = ReplayPage::new();
+    let mut output = String::new();
+    let mut kept_types = Vec::new();
+    for event in events {
+        if let Some(event) = redactor.redact_replay_event(&mut page, event) {
+            kept_types.push((event["type"].as_u64().unwrap(), event["data"]["source"].as_u64()));
+            output.push_str(&event.to_string());
+            output.push('\n');
+        }
+    }
+
+    let leaked = leaked(&output);
+    assert!(
+        leaked.is_empty(),
+        "secrets survived redaction: {leaked:?}\n{output}"
+    );
+    for marker in keep_markers(fixture) {
+        assert!(
+            output.contains(&marker),
+            "ordinary value {marker} was redacted\n{output}"
+        );
+    }
+    // Secrets that cannot carry a marker: card numbers typed or set as a
+    // value, and a JWT, whose marker is base64 inside it.
+    for raw in [
+        "4111 1111 1111 1111",
+        "4242 4242 4242 4242",
+        "5555555555554444",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJTRUNSRVRfSldUIn0",
+    ] {
+        assert!(!output.contains(raw), "{raw} survived\n{output}");
+    }
+    // Canvas, font and log events, and custom, plugin and asset events, are
+    // not recorded and so not kept; everything else is.
+    for (kind, source) in [
+        (3, Some(9)),
+        (3, Some(10)),
+        (3, Some(11)),
+        (5, None),
+        (6, None),
+        (7, None),
+    ] {
+        assert!(
+            !kept_types.contains(&(kind, source)),
+            "{kind}/{source:?} was kept"
+        );
+    }
+    assert_eq!(kept_types.len(), 14, "{kept_types:?}");
+    for kept in [
+        "outline: 0".to_string(),
+        "--token-color: #047857".into(),
+        "SCRIPT_PLACEHOLDER".into(),
+        "\"isChecked\":false".into(),
+        // The hidden field's CSRF token, as stars.
+        format!(r#""value":"{}""#, "*".repeat("SECRET_HIDDEN_CSRF".len())),
+    ] {
+        assert!(output.contains(&kept), "{kept} must be in the replay\n{output}");
     }
 }
