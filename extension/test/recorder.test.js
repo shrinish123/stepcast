@@ -722,3 +722,19 @@ test('without a canvas every screenshot is sent whole, as captured', async () =>
   );
   await recorder.stopAll();
 });
+
+test('a screenshot that cannot be prepared in time is sent as captured, and holds up nothing', async (t) => {
+  // Decoding a capture of level 10 never finishes.
+  const canvas = installFakeCanvas({ gate: (level) => (level === 10 ? new Promise(() => {}) : null) });
+  t.after(canvas.uninstall);
+  const host = fakeHost();
+  const recorder = new Recorder(host, { shotDelayMs: 0, shotTimeoutMs: 20 });
+  fake.shotData = capture(10);
+  await recorder.start(tab());
+  fake.shotData = capture(200);
+  await stepAndShot(recorder, host);
+  await recorder.stopAll();
+  assert.deepEqual(shots(host), ['start', 'after click', 'end']);
+  assert.equal(host.sent.find((m) => m.label === 'start').data, capture(10), 'as captured');
+  assert.equal(host.types().at(-1), 'session-end');
+});

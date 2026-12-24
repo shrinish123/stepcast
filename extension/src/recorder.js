@@ -583,7 +583,11 @@ export class Recorder {
       // The tab is hidden or closing; skip this screenshot.
       return;
     }
-    const prepared = prepareScreenshot(data).catch(() => ({ data, fingerprint: null }));
+    // A capture that cannot be prepared in time is sent as captured, so it
+    // never holds up the screenshots after it, or the stop. It is then a
+    // JPEG at the capture quality, larger than usual, but this is rare.
+    const preparing = withTimeout(prepareScreenshot(data), this.timeouts.shot, 'preparing the screenshot timed out');
+    const prepared = preparing.catch(() => ({ data, fingerprint: null }));
     // Prepared side by side, but compared and sent in the order taken, so
     // each is compared with the one sent just before it.
     const sent = session.shotsSent.then(async () => {

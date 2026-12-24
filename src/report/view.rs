@@ -11,7 +11,7 @@ use askama::Template;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 /// Characters of a URL shown on one line; the details show all that was kept.
@@ -147,6 +147,7 @@ impl<'a> ReportPage<'a> {
         let mut timeline = timeline(rec, image);
         let mut notices = notices(rec);
         notices.extend(limit_screenshots(&mut timeline, MAX_SCREENSHOT_BYTES));
+        unlink_pictureless(&mut timeline);
         Self {
             title: truncate(title, MAX_TITLE),
             url: truncate(&rec.url, MAX_HEADER_URL),
@@ -309,8 +310,9 @@ fn console_id(index: usize) -> String {
     format!("console-{}", index + 1)
 }
 
-fn shot_id(index: usize) -> String {
-    format!("shot-{}", index + 1)
+/// The id of the `number`th screenshot shown, from 1.
+fn shot_id(number: usize) -> String {
+    format!("shot-{number}")
 }
 
 fn stats(rec: &Recording) -> Vec<Stat> {
@@ -353,6 +355,7 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<Timel
     // The row id and time of each screenshot shown, by file, for the
     // unchanged ones that repeat it.
     let mut shown: HashMap<&str, (String, String)> = HashMap::new();
+    let mut shots = 0;
     let mut rows = Vec::with_capacity(rec.timeline.len());
     for entry in &rec.timeline {
         let time = relative(entry.at(), start);
@@ -447,7 +450,8 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<Timel
                     } else {
                         "Screenshot missing"
                     };
-                    let id = shot_id(shown.len());
+                    shots += 1;
+                    let id = shot_id(shots);
                     shown.insert(file, (id.clone(), time.clone()));
                     TimelineRow {
                         id: Some(id),
@@ -524,6 +528,22 @@ fn limit_screenshots(rows: &mut [TimelineRow], budget: u64) -> Option<String> {
         count(kept),
         count(sizes.len())
     ))
+}
+
+/// Takes the link off unchanged screenshots whose earlier screenshot has no
+/// picture in the report (left out, or missing), so none leads to a row
+/// without one; they still say when the page last looked that way.
+fn unlink_pictureless(rows: &mut [TimelineRow]) {
+    let pictureless: HashSet<String> = rows
+        .iter()
+        .filter(|row| row.image.is_none())
+        .filter_map(|row| row.id.clone())
+        .collect();
+    for row in rows {
+        if row.class == "shot" && row.target.as_ref().is_some_and(|id| pictureless.contains(id)) {
+            row.target = None;
+        }
+    }
 }
 
 fn request_row(index: usize, r: &Request, start: Millis) -> RequestRow<'_> {
@@ -1014,6 +1034,42 @@ mod tests {
             r##"<a class="jump" href="#shot-1" aria-label="Show the screenshot from 0.0s">Show screenshot</a>"##
         ));
         assert!(html.contains("Screenshot unchanged since 2.0s"));
+    }
+
+    #[test]
+    fn unchanged_screenshots_do_not_link_to_a_row_without_a_picture() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("shots")).unwrap();
+        std::fs::write(tmp.path().join("shots/0002.webp"), vec![0; 100]).unwrap();
+        let shot = |t: f64, file: &str, unchanged| Record::Shot {
+            t,
+            label: "after click".into(),
+            file: file.into(),
+            unchanged,
+        };
+        let records = [
+            // Missing from the folder.
+            shot(1000.0, "shots/0001.webp", false),
+            shot(2000.0, "shots/0001.webp", true),
+            shot(3000.0, "shots/0002.webp", false),
+            shot(4000.0, "shots/0002.webp", true),
+            // The same file twice (an edited events file) gets two ids.
+            shot(5000.0, "shots/0002.webp", false),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let shots = crate::report::embed::Screenshots::new(tmp.path());
+        let page = ReportPage::new(&rec, &|file| shots.get(file));
+        let ids: Vec<_> = page.timeline.iter().map(|r| r.id.as_deref()).collect();
+        assert_eq!(ids, [Some("shot-1"), None, Some("shot-2"), None, Some("shot-3")]);
+        let targets: Vec<_> = page.timeline.iter().map(|r| r.target.as_deref()).collect();
+        assert_eq!(targets, [None, None, None, Some("shot-2"), None]);
+        assert_eq!(page.timeline[1].title, "Screenshot unchanged since 0.0s");
+
+        // Left out by the budget: no link either.
+        let mut rows = timeline(&rec, &|file| shots.get(file));
+        limit_screenshots(&mut rows, 0).unwrap();
+        unlink_pictureless(&mut rows);
+        assert!(rows.iter().all(|r| r.target.is_none()));
     }
 
     #[test]

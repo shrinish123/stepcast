@@ -31,9 +31,11 @@ export const SHOT_QUALITY = 0.7;
  */
 export const CAPTURE_QUALITY = 90;
 
-// A fingerprint is the screenshot scaled to FINGERPRINT_WIDTH pixels wide, in
-// grey. Two screenshots look the same when at most MAX_CHANGED_PIXELS of its
-// pixels differ by more than PIXEL_TOLERANCE grey levels. A fingerprint pixel
+// A fingerprint is the screenshot scaled to FINGERPRINT_WIDTH pixels wide.
+// Two screenshots look the same when at most MAX_CHANGED_PIXELS of its pixels
+// differ by more than PIXEL_TOLERANCE levels in red, green or blue: each
+// channel on its own, as a blue and a red of the same brightness must not
+// count as the same. A fingerprint pixel
 // covers about 2.25 CSS pixels of a 1440-pixel-wide window, so one digit
 // changed in 14-pixel text changes over a dozen of them, and a point turned
 // into a comma five. The tolerance only absorbs noise: on real pages the
@@ -93,26 +95,35 @@ export async function encodeCanvas(canvas, quality = SHOT_QUALITY) {
 }
 
 /**
- * A fingerprint of `rgba` (`width` × `height` pixels, four bytes each): one
- * grey level per pixel.
- * @returns {{width: number, height: number, grey: Uint8Array}}
+ * A fingerprint of `rgba` (`width` × `height` pixels, four bytes each): the
+ * red, green and blue of each pixel, without its alpha.
+ * @returns {{width: number, height: number, rgb: Uint8Array}}
  */
 export function fingerprintFromPixels(rgba, width, height) {
-  const grey = new Uint8Array(width * height);
-  for (let i = 0; i < grey.length; i += 1) {
-    const p = i * 4;
-    // ITU-R BT.601 luma, in integers.
-    grey[i] = (77 * rgba[p] + 150 * rgba[p + 1] + 29 * rgba[p + 2]) >> 8;
+  const rgb = new Uint8Array(width * height * 3);
+  for (let i = 0, p = 0; i < rgb.length; i += 3, p += 4) {
+    rgb[i] = rgba[p];
+    rgb[i + 1] = rgba[p + 1];
+    rgb[i + 2] = rgba[p + 2];
   }
-  return { width, height, grey };
+  return { width, height, rgb };
 }
 
-/** How many pixels of fingerprint `b` differ from `a` by more than `tolerance`; Infinity for different sizes. */
+/**
+ * How many pixels of fingerprint `b` differ from `a` by more than
+ * `tolerance` in any channel; Infinity for different sizes.
+ */
 export function changedPixels(a, b, tolerance = PIXEL_TOLERANCE) {
   if (a.width !== b.width || a.height !== b.height) return Infinity;
   let changed = 0;
-  for (let i = 0; i < a.grey.length; i += 1) {
-    if (Math.abs(a.grey[i] - b.grey[i]) > tolerance) changed += 1;
+  for (let i = 0; i < a.rgb.length; i += 3) {
+    if (
+      Math.abs(a.rgb[i] - b.rgb[i]) > tolerance ||
+      Math.abs(a.rgb[i + 1] - b.rgb[i + 1]) > tolerance ||
+      Math.abs(a.rgb[i + 2] - b.rgb[i + 2]) > tolerance
+    ) {
+      changed += 1;
+    }
   }
   return changed;
 }
@@ -141,7 +152,7 @@ function fingerprintOf(bitmap) {
  * fingerprint. Where it cannot be encoded again here, it is `base64` itself,
  * with no fingerprint.
  * @param {string} base64
- * @returns {Promise<{data: string, fingerprint: {width: number, height: number, grey: Uint8Array} | null}>}
+ * @returns {Promise<{data: string, fingerprint: {width: number, height: number, rgb: Uint8Array} | null}>}
  */
 export async function prepareScreenshot(base64) {
   if (!canReencode()) return { data: base64, fingerprint: null };

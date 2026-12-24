@@ -870,16 +870,29 @@ mod tests {
     #[test]
     fn an_unchanged_screenshot_is_dropped_with_the_one_it_repeats() {
         let tmp = tempfile::tempdir().unwrap();
-        // Room for the start record and one screenshot with its record.
-        let mut store = SessionStore::new(tmp.path()).with_size_limit(220);
+        // Room for every record and the small pictures, not for the big one.
+        let mut store = SessionStore::new(tmp.path()).with_size_limit(1000);
+        let big = [&b"RIFF\0\0\0\0WEBP"[..], &[0; 2000]].concat();
+        let big = base64::engine::general_purpose::STANDARD.encode(big);
         store.handle(start("s1")).unwrap();
         store.handle(shot(WEBP, "a")).unwrap();
-        store.handle(shot(WEBP, "b")).unwrap();
+        store.handle(shot(&big, "b")).unwrap();
+        // Repeats b, which was not saved: it must not name a's picture.
         store.handle(unchanged_shot("c")).unwrap();
+        store.handle(shot(WEBP, "d")).unwrap();
+        store.handle(unchanged_shot("e")).unwrap();
         let dir = store.handle(end("s1")).unwrap().unwrap();
-        assert_eq!(shot_records(&dir), [("shots/0001.webp".to_string(), false)]);
+        assert_eq!(
+            shot_records(&dir),
+            [
+                ("shots/0001.webp", false),
+                ("shots/0002.webp", false),
+                ("shots/0002.webp", true),
+            ]
+            .map(|(file, unchanged)| (file.to_string(), unchanged))
+        );
         let meta: SessionMeta = serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
-        assert_eq!((meta.screenshots, meta.dropped), (1, 2));
+        assert_eq!((meta.screenshots, meta.dropped), (2, 2), "b, and c with it");
     }
 
     #[test]

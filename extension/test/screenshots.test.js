@@ -34,9 +34,15 @@ function typeOf(base64) {
   return 'other';
 }
 
-/** A fingerprint of `width` × `height` pixels with the given grey levels, row by row. */
+/** A fingerprint of `width` × `height` grey pixels with the given levels, row by row. */
 function fingerprint(width, height, levels) {
-  return { width, height, grey: Uint8Array.from(levels) };
+  return { width, height, rgb: Uint8Array.from(levels.flatMap((level) => [level, level, level])) };
+}
+
+/** A fingerprint of `count` pixels of one colour, given as `#rrggbb`. */
+function filled(count, hex) {
+  const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+  return { width: count, height: 1, rgb: Uint8Array.from({ length: count * 3 }, (_, i) => [r, g, b][i % 3]) };
 }
 
 test('wide screenshots are scaled to the maximum width, keeping their shape', () => {
@@ -68,7 +74,7 @@ test('with a canvas, Chrome captures a JPEG at high quality and it is sent as a 
   assert.deepEqual(canvas.encoded, [{ type: 'image/webp', width: MAX_SHOT_WIDTH, height: 911 }]);
   assert.equal(fingerprint.width, FINGERPRINT_WIDTH);
   assert.equal(fingerprint.height, Math.round((1640 * FINGERPRINT_WIDTH) / 2880));
-  assert.ok(fingerprint.grey.every((level) => level === 40));
+  assert.ok(fingerprint.rgb.every((level) => level === 40));
 });
 
 test('a narrow screenshot keeps its size but is still sent as a WebP', async () => {
@@ -108,10 +114,18 @@ test('encodeCanvas asks for WebP first, then JPEG, at the given quality', async 
   ]);
 });
 
-test('a fingerprint keeps one grey level per pixel', () => {
+test('a fingerprint keeps the red, green and blue of each pixel, not its alpha', () => {
   const rgba = Uint8ClampedArray.from([255, 255, 255, 255, 0, 0, 0, 255, 255, 0, 0, 0, 0, 255, 0, 9]);
   const print = fingerprintFromPixels(rgba, 2, 2);
-  assert.deepEqual(print, fingerprint(2, 2, [255, 0, 76, 149]));
+  assert.deepEqual(print, { width: 2, height: 2, rgb: Uint8Array.from([255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0]) });
+});
+
+test('a colour of the same brightness is a change', () => {
+  // Tailwind blue-500 and red-500, a status that turned from fine to failed:
+  // their brightness differs by two levels.
+  assert.equal(changedPixels(filled(4, '#3b82f6'), filled(4, '#ef4444')), 4);
+  assert.equal(changedPixels(filled(4, '#ff0000'), filled(4, '#008000')), 4);
+  assert.equal(looksUnchanged(filled(4, '#3b82f6'), filled(4, '#3c83f5')), true, 'within the tolerance');
 });
 
 test('pixels count as changed only past the tolerance', () => {
