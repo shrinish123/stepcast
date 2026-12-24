@@ -105,8 +105,19 @@ pub struct Loaded {
     pub name: String,
     pub dir: PathBuf,
     pub recording: Recording,
-    /// Screenshots in time order: (time, label, file inside the session folder).
-    pub screenshots: Vec<(Millis, String, String)>,
+    /// Screenshots in time order.
+    pub screenshots: Vec<Screenshot>,
+}
+
+/// One screenshot of a [`Loaded`] session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Screenshot {
+    pub at: Millis,
+    pub label: String,
+    /// The file inside the session folder.
+    pub file: String,
+    /// It looked the same as the screenshot before it, whose file it names.
+    pub unchanged: bool,
 }
 
 /// Reads a session folder into the report's [`Recording`], the way the
@@ -121,7 +132,17 @@ pub fn load(name: &str, dir: &Path) -> Result<Loaded> {
         .timeline
         .iter()
         .filter_map(|entry| match entry {
-            Entry::Screenshot { at, label, file } => Some((*at, label.clone(), file.clone())),
+            Entry::Screenshot {
+                at,
+                label,
+                file,
+                unchanged,
+            } => Some(Screenshot {
+                at: *at,
+                label: label.clone(),
+                file: file.clone(),
+                unchanged: *unchanged,
+            }),
             _ => None,
         })
         .collect();
@@ -610,6 +631,9 @@ pub(crate) mod tests {
     /// The smallest valid JPEG (1x1 pixel), base64.
     pub const PIXEL_JPEG: &str = "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=";
 
+    /// The smallest valid WebP (1x1 pixel, lossless), base64.
+    pub const PIXEL_WEBP: &str = "UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==";
+
     pub const SESSION: &str = "2026-12-24T10-00-00-000-t1";
 
     /// Records a session through the host's store, so it is redacted and
@@ -643,6 +667,7 @@ pub(crate) mod tests {
                 t: 1_766_570_400_150.0,
                 label: "after click".into(),
                 data: PIXEL_JPEG.into(),
+                unchanged: false,
             },
             FromExtension::Cdp {
                 session: id.into(),

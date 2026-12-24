@@ -1,11 +1,13 @@
 //! Tests of the MCP tools against sessions recorded through the host's store,
 //! and of the recording tools against a stand-in for the host's control socket.
 
-use super::session_view::tests::{SESSION, record_sample};
+use super::session_view::tests::{PIXEL_WEBP, SESSION, record_sample};
 use super::tools::{Output, ToolResult, Tools, definitions};
 use super::{to_result, tool_list};
+use crate::host::store::SessionStore;
+use crate::image::ImageFormat;
 use crate::paths::Paths;
-use crate::protocol::{ControlRequest, ControlResponse, FailedSession};
+use crate::protocol::{ControlRequest, ControlResponse, Element, FailedSession, FromExtension, StepKind};
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -283,20 +285,27 @@ fn export_har_writes_into_the_session_folder() {
     assert_eq!(har["log"]["version"], "1.2");
 }
 
-#[test]
-fn get_screenshot_returns_the_jpeg() {
-    let (_tmp, paths, tools) = setup();
-    let by = |args: Value| match call(&tools, "get_screenshot", args) {
-        Ok(Output::Image { info, jpeg }) => {
+/// The picture `get_screenshot` returns for `args`, checked against its schema.
+fn screenshot(tools: &Tools, args: Value) -> (Value, Vec<u8>, ImageFormat) {
+    match call(tools, "get_screenshot", args) {
+        Ok(Output::Image { info, bytes, format }) => {
             conforms("get_screenshot", &info);
-            (info, jpeg)
+            (info, bytes, format)
         }
         other => panic!("expected an image, got {other:?}"),
-    };
-    let (info, jpeg) = by(json!({"index": 0}));
+    }
+}
+
+#[test]
+fn get_screenshot_returns_the_jpeg_of_an_older_session() {
+    let (_tmp, paths, tools) = setup();
+    let by = |args: Value| screenshot(&tools, args);
+    let (info, jpeg, format) = by(json!({"index": 0}));
     assert!(jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
+    assert_eq!(format, ImageFormat::Jpeg);
     assert_eq!(info["label"], "after click");
     assert_eq!(info["t_ms"], 150);
+    assert_eq!(info["unchanged"], false);
     assert_eq!(by(json!({"step": 0})).1, jpeg);
     assert_eq!(by(json!({})).1, jpeg, "the last screenshot by default");
 
@@ -314,6 +323,90 @@ fn get_screenshot_returns_the_jpeg() {
         .replace("shots/0001.jpg", "../../secret.jpg");
     fs::write(&events, text).unwrap();
     assert!(err(&tools, "get_screenshot", json!({"index": 0})).contains("missing"));
+}
+
+/// Records a session with a WebP after a click and an unchanged screenshot
+/// after the next one, as the extension sends them.
+fn record_webp_session(paths: &Paths) {
+    let mut store = SessionStore::new(paths.sessions());
+    let step = |t: f64, name: &str| FromExtension::Step {
+        session: NEWER.into(),
+        t,
+        kind: StepKind::Click,
+        element: Element {
+            role: "button".into(),
+            name: name.into(),
+            ..Element::default()
+        },
+        url: "https://app.test/".into(),
+        value: None,
+    };
+    let shot = |t: f64, unchanged: bool| FromExtension::Shot {
+        session: NEWER.into(),
+        t,
+        label: "after click".into(),
+        data: if unchanged {
+            String::new()
+        } else {
+            PIXEL_WEBP.into()
+        },
+        unchanged,
+    };
+    let msgs = [
+        FromExtension::SessionStart {
+            session: NEWER.into(),
+            t: 1000.0,
+            url: "https://app.test/".into(),
+            title: "App".into(),
+            request: None,
+        },
+        step(1100.0, "Open"),
+        shot(1500.0, false),
+        step(2100.0, "Open again"),
+        shot(2500.0, true),
+        FromExtension::SessionEnd {
+            session: NEWER.into(),
+            t: 3000.0,
+            reason: "stopped".into(),
+        },
+    ];
+    for msg in msgs {
+        store.handle(msg).unwrap();
+    }
+}
+
+#[test]
+fn get_screenshot_returns_webp_and_says_which_are_unchanged() {
+    let (_tmp, paths, tools) = setup();
+    record_webp_session(&paths);
+    let by = |args: Value| screenshot(&tools, args);
+    let (info, webp, format) = by(json!({"session": NEWER, "step": 0}));
+    assert_eq!(format, ImageFormat::Webp);
+    assert!(webp.starts_with(b"RIFF"));
+    assert_eq!(
+        (info["index"].clone(), info["unchanged"].clone()),
+        (json!(0), json!(false))
+    );
+    let (info, repeated, format) = by(json!({"session": NEWER, "step": 1}));
+    assert_eq!(
+        (info["index"].clone(), info["unchanged"].clone()),
+        (json!(1), json!(true))
+    );
+    assert_eq!(
+        (repeated, format),
+        (webp, ImageFormat::Webp),
+        "the picture it repeats"
+    );
+    assert_eq!(info["t_ms"], 1500);
+    assert_eq!(info["screenshots"], 2);
+
+    // The MIME type comes from the bytes, which the client decodes.
+    let shot = paths.session(NEWER).join("shots/0001.webp");
+    fs::write(&shot, [0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
+    assert_eq!(by(json!({"session": NEWER, "index": 0})).2, ImageFormat::Jpeg);
+    fs::write(&shot, b"<html>").unwrap();
+    let message = err(&tools, "get_screenshot", json!({"session": NEWER, "index": 0}));
+    assert!(message.contains("neither a WebP nor a JPEG"), "{message}");
 }
 
 #[test]
@@ -383,13 +476,21 @@ fn results_become_mcp_tool_results() {
 
     let result = to_result(Ok(Output::Image {
         info: json!({"index": 0}),
-        jpeg: vec![0xFF, 0xD8, 0xFF],
+        bytes: vec![0xFF, 0xD8, 0xFF],
+        format: ImageFormat::Jpeg,
     }));
     let value = serde_json::to_value(&result).unwrap();
     assert_eq!(
         value["content"][1],
         json!({"type": "image", "data": "/9j/", "mimeType": "image/jpeg"})
     );
+    let result = to_result(Ok(Output::Image {
+        info: json!({"index": 0}),
+        bytes: b"RIFF\0\0\0\0WEBP".to_vec(),
+        format: ImageFormat::Webp,
+    }));
+    let value = serde_json::to_value(&result).unwrap();
+    assert_eq!(value["content"][1]["mimeType"], "image/webp");
 
     let value = serde_json::to_value(to_result(Err("no session".into()))).unwrap();
     assert_eq!(value["isError"], true);

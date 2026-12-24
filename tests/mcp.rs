@@ -46,6 +46,7 @@ fn record(home: &std::path::Path) {
             t: 1150.0,
             label: "after click".into(),
             data: PIXEL_JPEG.into(),
+            unchanged: false,
         },
         FromExtension::Mark {
             session: SESSION.into(),

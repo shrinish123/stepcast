@@ -8,6 +8,7 @@
 
 use super::files::{sync_dir, write_atomic};
 use super::log;
+use crate::image::ImageFormat;
 use crate::protocol::{Element, FromExtension, Millis, Record, StepKind};
 use crate::redact::{MASK, Redactor, Verdict};
 use anyhow::{Context, Result, bail};
@@ -28,9 +29,6 @@ pub const SHOTS_DIR: &str = "shots";
 
 /// The most a single session may take on disk (events and screenshots).
 pub const MAX_SESSION_BYTES: u64 = 1024 * 1024 * 1024;
-
-/// Every JPEG starts with these bytes.
-const JPEG_MAGIC: &[u8] = &[0xFF, 0xD8, 0xFF];
 
 /// Written when a session ends.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -57,6 +55,19 @@ struct OpenSession {
     bytes_written: u64,
     max_bytes: u64,
     dropped: usize,
+    last_shot: LastShot,
+}
+
+/// What became of the last screenshot the extension sent, which an
+/// unchanged one stands for.
+#[derive(Debug, Clone, PartialEq)]
+enum LastShot {
+    /// None came yet, or the last one was refused.
+    None,
+    /// Saved as this file, inside the session folder.
+    Saved(String),
+    /// Not saved: the session had reached its size limit.
+    Dropped,
 }
 
 /// A record as one line of `events.jsonl`.
@@ -116,21 +127,30 @@ impl OpenSession {
         false
     }
 
-    fn save_screenshot(&mut self, t: Millis, label: &str, base64_jpeg: &str) -> Result<()> {
+    /// Saves a screenshot, a WebP or a JPEG, with its record.
+    fn save_screenshot(&mut self, t: Millis, label: &str, base64: &str) -> Result<()> {
+        // Refused or dropped, it is not the screenshot an unchanged one stands for.
+        self.last_shot = LastShot::None;
         let bytes = base64::engine::general_purpose::STANDARD
-            .decode(base64_jpeg)
+            .decode(base64)
             .context("decoding screenshot")?;
-        if !bytes.starts_with(JPEG_MAGIC) {
-            bail!("screenshot is not a JPEG");
-        }
-        let file = format!("{SHOTS_DIR}/{:04}.jpg", self.screenshots + 1);
+        let Some(format) = ImageFormat::sniff(&bytes) else {
+            bail!("screenshot is neither a WebP nor a JPEG");
+        };
+        let file = format!("{SHOTS_DIR}/{:04}.{}", self.screenshots + 1, format.extension());
         let path = self.dir.join(&file);
         let before = self.redactor.count();
         let label = self.redactor.redact_text(label);
-        let line = encode(&Record::Shot { t, label, file })?;
+        let line = encode(&Record::Shot {
+            t,
+            label,
+            file: file.clone(),
+            unchanged: false,
+        })?;
         // The picture and its record fit together, or neither is kept.
         if !self.reserve(bytes.len() as u64 + line.len() as u64) {
             self.unsaved_redactions += self.redactor.count() - before;
+            self.last_shot = LastShot::Dropped;
             return Ok(());
         }
         // Synced, as events.jsonl is when the session ends: a session with a
@@ -144,7 +164,32 @@ impl OpenSession {
             .with_context(|| format!("writing {}", path.display()))?;
         self.screenshots += 1;
         self.bytes_written += bytes.len() as u64;
-        self.write_line(&line)
+        self.write_line(&line)?;
+        self.last_shot = LastShot::Saved(file);
+        Ok(())
+    }
+
+    /// Records a screenshot the extension did not send because it looked the
+    /// same as the last one, naming that one's file. It is dropped with that
+    /// one, and refused when that one was refused.
+    fn save_unchanged_screenshot(&mut self, t: Millis, label: &str) -> Result<()> {
+        let file = match &self.last_shot {
+            LastShot::Saved(file) => file.clone(),
+            LastShot::Dropped => {
+                self.dropped += 1;
+                return Ok(());
+            }
+            LastShot::None => bail!("an unchanged screenshot came with no saved screenshot before it"),
+        };
+        self.append_redacted(|redactor| {
+            let label = redactor.redact_text(label);
+            Some(Record::Shot {
+                t,
+                label,
+                file,
+                unchanged: true,
+            })
+        })
     }
 
     fn finish(mut self, t: Millis, reason: &str) -> Result<PathBuf> {
@@ -253,9 +298,14 @@ impl SessionStore {
                 t,
                 label,
                 data,
+                unchanged,
             } => {
                 if let Some(s) = self.open.get_mut(&session) {
-                    s.save_screenshot(t, &label, &data)?;
+                    if unchanged {
+                        s.save_unchanged_screenshot(t, &label)?;
+                    } else {
+                        s.save_screenshot(t, &label, &data)?;
+                    }
                 }
             }
             FromExtension::SessionEnd { session, t, reason } => {
@@ -370,6 +420,7 @@ impl SessionStore {
             bytes_written: 0,
             max_bytes: self.max_session_bytes,
             dropped: 0,
+            last_shot: LastShot::None,
         };
         let url = session.redactor.redact_url(url);
         let title = session.redactor.redact_text(title);
@@ -532,6 +583,7 @@ mod tests {
                 t: 1300.0,
                 label: "start".into(),
                 data: "/9j/4AAQ".into(),
+                unchanged: false,
             })
             .unwrap();
         assert!(store.is_recording());
@@ -665,6 +717,7 @@ mod tests {
                 t: 1.0,
                 label: "at https://app.test/?token=label-secret".into(),
                 data: JPEG.into(),
+                unchanged: false,
             })
             .unwrap();
         let dir = store
@@ -680,20 +733,166 @@ mod tests {
         assert!(!raw.contains("reason-secret"));
     }
 
+    /// The first bytes of a WebP, base64.
+    const WEBP: &str = "UklGRiQAAABXRUJQVlA4IA==";
+
+    fn shot(data: &str, label: &str) -> FromExtension {
+        FromExtension::Shot {
+            session: "s1".into(),
+            t: 1.0,
+            label: label.into(),
+            data: data.into(),
+            unchanged: false,
+        }
+    }
+
+    fn unchanged_shot(label: &str) -> FromExtension {
+        FromExtension::Shot {
+            session: "s1".into(),
+            t: 1.0,
+            label: label.into(),
+            data: String::new(),
+            unchanged: true,
+        }
+    }
+
+    /// The `file` and `unchanged` of each screenshot record.
+    fn shot_records(dir: &Path) -> Vec<(String, bool)> {
+        read_records(dir)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r {
+                Record::Shot { file, unchanged, .. } => Some((file, unchanged)),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
-    fn screenshots_that_are_not_jpeg_are_refused() {
+    fn screenshots_that_are_neither_webp_nor_jpeg_are_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let mut store = SessionStore::new(tmp.path());
         store.handle(start("s1")).unwrap();
-        let shot = FromExtension::Shot {
-            session: "s1".into(),
-            t: 1.0,
-            label: "x".into(),
-            data: base64::engine::general_purpose::STANDARD.encode("<html>"),
-        };
-        assert!(store.handle(shot).is_err());
+        let engine = base64::engine::general_purpose::STANDARD;
+        for bad in [
+            engine.encode("<html>"),
+            engine.encode(b"\x89PNG\r\n\x1a\n"),
+            engine.encode(b"RIFF\x24\0\0\0WAVEfmt "),
+            "not base64!".into(),
+            String::new(),
+        ] {
+            let err = store.handle(shot(&bad, "x")).unwrap_err();
+            assert!(format!("{err:#}").contains("screenshot"), "{err:#}");
+        }
         let dir = store.handle(end("s1")).unwrap().unwrap();
         assert_eq!(fs::read_dir(dir.join("shots")).unwrap().count(), 0);
+        assert!(shot_records(&dir).is_empty());
+    }
+
+    #[test]
+    fn webp_and_jpeg_screenshots_are_saved_under_their_own_extension() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        store.handle(shot(WEBP, "start")).unwrap();
+        store.handle(shot(JPEG, "after click")).unwrap();
+        store.handle(shot(WEBP, "end")).unwrap();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        let files = ["shots/0001.webp", "shots/0002.jpg", "shots/0003.webp"];
+        assert_eq!(shot_records(&dir), files.map(|file| (file.to_string(), false)));
+        for file in files {
+            let bytes = fs::read(dir.join(file)).unwrap();
+            let format = ImageFormat::sniff(&bytes).unwrap();
+            assert!(
+                file.ends_with(format.extension()),
+                "{file} holds a {}",
+                format.name()
+            );
+        }
+        let meta: SessionMeta = serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
+        assert_eq!(meta.screenshots, 3);
+    }
+
+    #[test]
+    fn an_unchanged_screenshot_names_the_last_one_saved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        store.handle(shot(WEBP, "start")).unwrap();
+        store.handle(unchanged_shot("after click")).unwrap();
+        store
+            .handle(unchanged_shot("after click https://app.test/?token=label-secret"))
+            .unwrap();
+        store.handle(shot(JPEG, "after input")).unwrap();
+        store.handle(unchanged_shot("after submit")).unwrap();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        assert_eq!(
+            shot_records(&dir),
+            [
+                ("shots/0001.webp", false),
+                ("shots/0001.webp", true),
+                ("shots/0001.webp", true),
+                ("shots/0002.jpg", false),
+                ("shots/0002.jpg", true),
+            ]
+            .map(|(file, unchanged)| (file.to_string(), unchanged))
+        );
+        assert!(
+            !fs::read_to_string(dir.join(EVENTS_FILE))
+                .unwrap()
+                .contains("label-secret")
+        );
+        assert_eq!(fs::read_dir(dir.join("shots")).unwrap().count(), 2);
+        let meta: SessionMeta = serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
+        // The start's address has a token too.
+        assert_eq!((meta.screenshots, meta.redactions, meta.dropped), (2, 2, 0));
+    }
+
+    #[test]
+    fn an_unchanged_screenshot_needs_a_saved_one_before_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        assert!(
+            store.handle(unchanged_shot("after click")).is_err(),
+            "none before it"
+        );
+        store.handle(shot(WEBP, "start")).unwrap();
+        assert!(store.handle(shot("PGh0bWw+", "after click")).is_err());
+        assert!(
+            store.handle(unchanged_shot("after input")).is_err(),
+            "the one before it was refused, so it is not the one this repeats"
+        );
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        assert_eq!(shot_records(&dir), [("shots/0001.webp".to_string(), false)]);
+    }
+
+    #[test]
+    fn an_unchanged_screenshot_is_dropped_with_the_one_it_repeats() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Room for every record and the small pictures, not for the big one.
+        let mut store = SessionStore::new(tmp.path()).with_size_limit(1000);
+        let big = [&b"RIFF\0\0\0\0WEBP"[..], &[0; 2000]].concat();
+        let big = base64::engine::general_purpose::STANDARD.encode(big);
+        store.handle(start("s1")).unwrap();
+        store.handle(shot(WEBP, "a")).unwrap();
+        store.handle(shot(&big, "b")).unwrap();
+        // Repeats b, which was not saved: it must not name a's picture.
+        store.handle(unchanged_shot("c")).unwrap();
+        store.handle(shot(WEBP, "d")).unwrap();
+        store.handle(unchanged_shot("e")).unwrap();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        assert_eq!(
+            shot_records(&dir),
+            [
+                ("shots/0001.webp", false),
+                ("shots/0002.webp", false),
+                ("shots/0002.webp", true),
+            ]
+            .map(|(file, unchanged)| (file.to_string(), unchanged))
+        );
+        let meta: SessionMeta = serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
+        assert_eq!((meta.screenshots, meta.dropped), (2, 2), "b, and c with it");
     }
 
     #[test]
@@ -868,6 +1067,7 @@ mod tests {
                 t: 1.0,
                 label: "x".into(),
                 data: JPEG.into(),
+                unchanged: false,
             })
             .unwrap();
         let dir = store.handle(end("s1")).unwrap().unwrap();

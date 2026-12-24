@@ -17,7 +17,7 @@ const builders = {
   // content/steps.js sends no value for a click.
   step: (m) => messages.step(m.session, { kind: m.kind, element: m.element, url: m.url, t: m.t, value: m.value ?? undefined }),
   mark: (m) => messages.mark(m.session, m.t, m.text),
-  shot: (m) => messages.shot(m.session, m.t, m.label, m.data),
+  shot: (m) => (m.unchanged ? messages.unchangedShot(m.session, m.t, m.label) : messages.shot(m.session, m.t, m.label, m.data)),
   'session-end': (m) => messages.sessionEnd(m.session, m.t, m.reason),
 };
 
@@ -32,8 +32,10 @@ test('every builder messages.js exports is checked against the fixture', () => {
   const exported = Object.entries(messages)
     .filter(([name, value]) => typeof value === 'function' && !NOT_BUILDERS.has(name))
     .map(([name]) => name);
-  // Each builder in the table above calls the one export of its name.
-  const checked = Object.values(builders).map((build) => /messages\.(\w+)\(/.exec(String(build))[1]);
+  // Each builder in the table above calls the exports it names.
+  const checked = Object.values(builders).flatMap((build) =>
+    [...String(build).matchAll(/messages\.(\w+)\(/g)].map((match) => match[1]),
+  );
   assert.deepEqual(new Set(exported), new Set(checked));
 });
 
