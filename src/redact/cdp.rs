@@ -2,6 +2,11 @@
 //! event types stepcast may store: each one names the fields where it keeps
 //! secrets, and any event not listed here is dropped.
 
+// Code from before the bump to Rust 1.88 (which rmcp needs), where clippy
+// started to suggest let-chains and `is_multiple_of`. Remove once the stacked
+// PRs have landed and this module is updated.
+#![allow(clippy::collapsible_if)]
+
 use super::{Redactor, Verdict};
 use base64::Engine;
 use serde_json::{Map, Value};

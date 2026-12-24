@@ -322,8 +322,12 @@ fn oversized_screenshots_are_refused() {
     let shot = paths.session(SESSION).join("shots/0001.jpg");
     let mut big = vec![0xFF, 0xD8, 0xFF];
     big.resize(2 * 1024 * 1024, 0);
-    fs::write(shot, big).unwrap();
-    assert!(err(&tools, "get_screenshot", json!({"index": 0})).contains("open the report"));
+    fs::write(&shot, big).unwrap();
+    let message = err(&tools, "get_screenshot", json!({"index": 0}));
+    assert!(message.contains("open the report"), "{message}");
+    let shown = std::path::absolute(&shot).unwrap();
+    assert!(shown.is_absolute());
+    assert!(message.contains(&shown.display().to_string()), "{message}");
 }
 
 #[test]
@@ -470,6 +474,11 @@ fn add_note_sends_a_mark() {
     // Refused before reaching the host (there is no host listening any more).
     assert!(err(&tools, "add_note", json!({"text": "  "})).contains("text is required"));
     assert!(err(&tools, "add_note", json!({"text": "x".repeat(3_000)})).contains("too long"));
+    // 2,000 characters are allowed however many bytes they take.
+    fs::remove_file(paths.control_socket()).unwrap();
+    let host = fake_host(&paths, ControlResponse::Ok, || {});
+    ok(&tools, "add_note", json!({"text": "é".repeat(2_000)}));
+    host.join().unwrap();
 }
 
 #[test]
@@ -617,4 +626,263 @@ fn recording_tools_say_when_the_host_is_not_running() {
     }
     let e = err(&tools, "add_note", json!({"text": "hi"}));
     assert!(e.contains("not running"), "{e}");
+}
+
+// --- Result sizes, the cache and odd folders ---------------------------------
+
+/// Characters Claude Code shows of a text result before saving it to a file.
+const CLIENT_LIMIT: usize = 50_000;
+
+/// The size of a tool's result as sent: structured content plus its text.
+fn sent_size(tools: &Tools, name: &str, args: Value) -> usize {
+    let result = to_result(call(tools, name, args));
+    let value = serde_json::to_value(&result).unwrap();
+    assert_eq!(value["isError"], false, "{name}: {}", value["content"][0]["text"]);
+    value.to_string().len()
+}
+
+/// A session where everything is as large as the model keeps it: requests
+/// with 100 headers of 2,000 characters each way and a long body, long
+/// console messages, notes and typed values full of characters JSON escapes.
+fn record_huge_values(paths: &Paths, name: &str) {
+    use crate::protocol::{Element, Record, StepKind};
+    let dir = paths.session(name);
+    fs::create_dir_all(&dir).unwrap();
+    let quoted = "\"q\" ".repeat(1_000);
+    let headers: Map<String, Value> = (0..100)
+        .map(|i| (format!("X-Header-{i}"), json!("v".repeat(2_000))))
+        .collect();
+    let mut records = vec![Record::SessionStart {
+        t: 0.0,
+        url: format!("https://app.test/{}", "u".repeat(3_000)),
+        title: quoted.clone(),
+    }];
+    for i in 0..20 {
+        let t = f64::from(i);
+        let id = i.to_string();
+        records.push(Record::Cdp {
+            t,
+            method: "Network.requestWillBeSent".into(),
+            params: json!({"requestId": id, "type": "Fetch", "request": {"method": "POST",
+                "url": format!("https://app.test/{i}/{}", "p".repeat(3_900)), "headers": headers, "postData": quoted}}),
+        });
+        records.push(Record::Cdp {
+            t,
+            method: "Network.responseReceived".into(),
+            params: json!({"requestId": id, "type": "Fetch", "response": {"status": 500,
+                "mimeType": "text/plain", "headers": headers}}),
+        });
+        records.push(Record::Cdp {
+            t,
+            method: "Network.loadingFinished".into(),
+            params: json!({"requestId": id}),
+        });
+        records.push(Record::Cdp {
+            t,
+            method: "Runtime.consoleAPICalled".into(),
+            params: json!({"type": "error", "args": [{"type": "string", "value": quoted}]}),
+        });
+        records.push(Record::Mark {
+            t,
+            text: quoted.clone(),
+        });
+        let long = "\"".repeat(200);
+        records.push(Record::Step {
+            t,
+            kind: StepKind::Input,
+            element: Element {
+                tag: long.clone(),
+                role: long.clone(),
+                name: long.clone(),
+                testid: long.clone(),
+                id: long.clone(),
+                placeholder: long.clone(),
+                input_type: long.clone(),
+            },
+            url: format!("https://app.test/{}", "\"".repeat(3_000)),
+            value: Some(quoted.clone()),
+        });
+    }
+    records.push(Record::SessionEnd {
+        t: 100.0,
+        reason: "stopped".into(),
+    });
+    let text: String = records
+        .iter()
+        .map(|r| serde_json::to_string(r).unwrap() + "\n")
+        .collect();
+    fs::write(dir.join("events.jsonl"), text).unwrap();
+}
+
+#[test]
+fn get_request_fits_a_request_with_100_long_headers_each_way() {
+    let (_tmp, paths, tools) = setup();
+    record_huge_values(&paths, NEWER);
+    let size = sent_size(&tools, "get_request", json!({"session": NEWER, "index": 0}));
+    assert!(size < CLIENT_LIMIT, "{size} bytes");
+
+    let detail = ok(&tools, "get_request", json!({"session": NEWER, "index": 0}));
+    let shown_req = detail["request_headers"].as_array().unwrap().len();
+    let shown_resp = detail["response_headers"].as_array().unwrap().len();
+    // Both lists get a share of the room.
+    assert!(shown_req > 0 && shown_resp > 0, "{shown_req} {shown_resp}");
+    assert_eq!(detail["request_headers_cut"], 100 - shown_req);
+    assert_eq!(detail["response_headers_cut"], 100 - shown_resp);
+    assert_eq!(detail["header_values_cut"], 200);
+    let value = detail["request_headers"][0]["value"].as_str().unwrap();
+    assert!(
+        value.starts_with(&"v".repeat(1_000)) && value.contains("1000 more bytes"),
+        "{value}"
+    );
+    let note = detail["note"].as_str().unwrap();
+    assert!(note.contains("export_har") && note.contains("left out"), "{note}");
+    assert!(detail["request_body"].is_string());
+
+    // The HAR keeps every header in full.
+    let har = ok(&tools, "export_har", json!({"session": NEWER}));
+    let har: Value = serde_json::from_slice(&fs::read(har["path"].as_str().unwrap()).unwrap()).unwrap();
+    let entry = &har["log"]["entries"][0];
+    assert_eq!(entry["request"]["headers"].as_array().unwrap().len(), 100);
+    assert_eq!(entry["response"]["headers"][99]["value"], "v".repeat(2_000));
+}
+
+#[test]
+fn a_small_request_shows_every_header_and_no_cut_note() {
+    let (_tmp, _paths, tools) = setup();
+    let detail = ok(&tools, "get_request", json!({"index": 0}));
+    assert_eq!(detail["request_headers_cut"], 0);
+    assert_eq!(detail["response_headers_cut"], 0);
+    assert_eq!(detail["header_values_cut"], 0);
+    assert!(!detail["note"].as_str().unwrap().contains("left out"), "{detail}");
+}
+
+#[test]
+fn every_reading_tool_stays_under_what_clients_show() {
+    let (_tmp, paths, tools) = setup();
+    record_huge_values(&paths, NEWER);
+    let session = json!(NEWER);
+    for (name, args) in [
+        ("list_sessions", json!({"limit": 100})),
+        ("get_summary", json!({"session": session})),
+        ("get_steps", json!({"session": session, "limit": 200})),
+        ("get_network", json!({"session": session, "limit": 200})),
+        ("get_request", json!({"session": session, "index": 19})),
+        ("get_console", json!({"session": session, "limit": 200})),
+        ("export_har", json!({"session": session})),
+    ] {
+        let size = sent_size(&tools, name, args);
+        assert!(size < CLIENT_LIMIT, "{name}: {size} bytes");
+    }
+}
+
+#[test]
+fn the_cache_keeps_the_last_few_sessions_and_notices_changes() {
+    let (_tmp, paths, tools) = setup();
+    let names = [
+        "2026-12-25T09-00-00-000-a",
+        "2026-12-25T09-00-00-000-b",
+        "2026-12-25T09-00-00-000-c",
+        "2026-12-25T09-00-00-000-d",
+    ];
+    for name in names {
+        record_sample(&paths, name, true);
+    }
+    let load = |name: &str| tools.session(Some(name)).unwrap();
+    let a = load(names[0]);
+    let b = load(names[1]);
+    // Going back and forth reads neither again.
+    assert!(std::sync::Arc::ptr_eq(&a, &load(names[0])));
+    assert!(std::sync::Arc::ptr_eq(&b, &load(names[1])));
+    let c = load(names[2]);
+    // A fourth session pushes out the one used longest ago: a.
+    load(names[3]);
+    assert!(std::sync::Arc::ptr_eq(&b, &load(names[1])));
+    assert!(std::sync::Arc::ptr_eq(&c, &load(names[2])));
+    assert!(!std::sync::Arc::ptr_eq(&a, &load(names[0])));
+
+    // A session whose events file changed is read again.
+    let before = load(names[1]);
+    let events = paths.session(names[1]).join("events.jsonl");
+    let mut text = fs::read_to_string(&events).unwrap();
+    text.push_str("{\"type\":\"mark\",\"t\":1766570401900,\"text\":\"late\"}\n");
+    fs::write(&events, text).unwrap();
+    let after = load(names[1]);
+    assert!(!std::sync::Arc::ptr_eq(&before, &after));
+    assert_eq!(
+        after.recording.timeline.len(),
+        before.recording.timeline.len() + 1
+    );
+}
+
+#[test]
+fn a_session_that_fails_to_load_is_not_cached() {
+    let (_tmp, paths, tools) = setup();
+    let events = paths.session(SESSION).join("events.jsonl");
+    let good = fs::read_to_string(&events).unwrap();
+    let (first_line, rest) = good.split_at(good.find('\n').unwrap() + 1);
+    let mark = r#"{"type":"mark","t":1766570400450,"text":"ok"}"#;
+    let bad = "x".repeat(mark.len());
+    fs::write(&events, format!("{first_line}{bad}\n{rest}")).unwrap();
+    let written = fs::metadata(&events).unwrap().modified().unwrap();
+    assert!(tools.session(Some(SESSION)).is_err());
+    // Fixed in place, with the same size and time: the same stamp. Had the
+    // error been kept, this would fail again.
+    fs::write(&events, format!("{first_line}{mark}\n{rest}")).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&events)
+        .unwrap()
+        .set_modified(written)
+        .unwrap();
+    assert!(tools.session(Some(SESSION)).is_ok());
+}
+
+#[test]
+fn linked_session_folders_are_skipped() {
+    let (tmp, paths, tools) = setup();
+    let outside = tmp.path().join("elsewhere");
+    let real = Paths::new(&outside);
+    record_sample(&real, NEWER, true);
+    std::os::unix::fs::symlink(real.session(NEWER), paths.session(NEWER)).unwrap();
+    let list = ok(&tools, "list_sessions", json!({}));
+    assert_eq!(list["total"], 1, "{list}");
+    assert_eq!(list["items"][0]["name"], SESSION);
+    // Not the default either, though it is the newest name.
+    assert_eq!(ok(&tools, "get_summary", json!({}))["session"], SESSION);
+    assert!(err(&tools, "get_summary", json!({"session": NEWER})).contains("no session named"));
+}
+
+#[test]
+fn a_huge_first_line_is_not_read_whole() {
+    let (_tmp, paths, tools) = setup();
+    let dir = paths.session(NEWER);
+    fs::create_dir_all(&dir).unwrap();
+    let start =
+        json!({"type": "session-start", "t": 0.0, "url": "https://a.test/", "title": "t".repeat(100_000)});
+    fs::write(dir.join("events.jsonl"), format!("{start}\n")).unwrap();
+    let list = ok(&tools, "list_sessions", json!({}));
+    assert_eq!(list["items"][0]["name"], NEWER);
+    assert_eq!(list["items"][0]["title"], Value::Null);
+    assert_eq!(list["items"][1]["title"], "Login");
+}
+
+#[test]
+fn string_limits_count_characters() {
+    let (_tmp, _paths, tools) = setup();
+    // 2,000 characters, 4,000 bytes: allowed.
+    let page = ok(&tools, "get_network", json!({"url_contains": "é".repeat(2_000)}));
+    assert_eq!(page["total"], 0);
+    let e = err(&tools, "get_network", json!({"url_contains": "é".repeat(2_001)}));
+    assert!(e.contains("2001 characters, at most 2000"), "{e}");
+    for def in definitions() {
+        for (arg, schema) in def.input_schema["properties"].as_object().unwrap() {
+            if schema["type"] == "string" && schema.get("enum").is_none() {
+                assert!(
+                    schema["maxLength"].is_u64(),
+                    "{}.{arg} has no maxLength",
+                    def.name
+                );
+            }
+        }
+    }
 }

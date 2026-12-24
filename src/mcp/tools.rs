@@ -6,7 +6,7 @@
 //! sessions. No tool runs anything in a page.
 
 use super::har;
-use super::session_view::{self as view, Loaded, UNTRUSTED_NOTE};
+use super::session_view::{self as view, Loaded, MAX_RESULT_BYTES, UNTRUSTED_NOTE};
 use crate::cli::{record, sessions};
 use crate::host::control;
 use crate::host::store::{EVENTS_FILE, META_FILE};
@@ -15,19 +15,21 @@ use crate::report::REPORT_FILE;
 use crate::report::embed::Screenshots;
 use crate::report::model::{DETAILED_REQUESTS, MAX_TEXT as MAX_BODY_CHARS};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
-/// Results are cut to about this many bytes of JSON, well under what agents
-/// accept from one tool call; paged tools say where the next page starts.
-const MAX_RESULT_BYTES: usize = 40_000;
 /// The largest screenshot returned as an image.
 const MAX_SCREENSHOT_BYTES: u64 = 1024 * 1024;
-/// The longest note `add_note` accepts, and the longest `match`.
+/// The longest note `add_note` accepts, and the longest `match`, in characters.
 const MAX_NOTE: usize = 2_000;
+/// The longest string arguments of the reading tools, in characters.
+const MAX_SESSION_NAME: usize = 200;
+const MAX_URL_FILTER: usize = 2_000;
+const MAX_TYPE_FILTER: usize = 100;
+const MAX_METHOD_FILTER: usize = 20;
 /// Problems listed in `get_summary` and `stop_recording`.
 const FIRST_PROBLEMS: usize = 5;
 
@@ -58,14 +60,23 @@ pub struct ToolDef {
 /// The tools, bound to one stepcast folder.
 pub struct Tools {
     paths: Paths,
-    /// The last session loaded, so paging through it does not re-read it.
-    cache: Mutex<Option<Cached>>,
+    /// The sessions read last, so paging through one, or going back and forth
+    /// between a few, does not read them again.
+    cache: Mutex<VecDeque<Cached>>,
 }
 
+/// Sessions kept in memory. A loaded session holds only what the report
+/// keeps (usually a few MB), but reading one can take seconds: its events
+/// file can be up to 1 GiB.
+const CACHED_SESSIONS: usize = 3;
+
+/// A session in the cache, or being read into it. Each one is read once: a
+/// call that wants a session another call is reading waits for that read,
+/// while calls for other sessions go ahead.
 struct Cached {
     dir: PathBuf,
     stamp: Stamp,
-    loaded: Arc<Loaded>,
+    loaded: Arc<OnceLock<Result<Arc<Loaded>, String>>>,
 }
 
 /// Changes whenever a session's files change: the events file's size and
@@ -81,7 +92,7 @@ impl Tools {
     pub fn new(paths: Paths) -> Self {
         Self {
             paths,
-            cache: Mutex::new(None),
+            cache: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -226,20 +237,59 @@ impl Tools {
 
     /// Loads the session named in the arguments, or the newest.
     fn load(&self, args: &Args<'_>) -> Result<Arc<Loaded>, String> {
-        let name = args.text("session", 200)?;
-        let (name, dir) = view::resolve(&self.paths, name.as_deref()).map_err(|e| e.to_string())?;
+        self.session(args.text("session", MAX_SESSION_NAME)?.as_deref())
+    }
+
+    /// The session called `name`, or the newest, from the cache if it has
+    /// not changed since it was read.
+    pub(super) fn session(&self, name: Option<&str>) -> Result<Arc<Loaded>, String> {
+        let (name, dir) = view::resolve(&self.paths, name).map_err(|e| e.to_string())?;
         let stamp = stamp(&dir).ok_or_else(|| format!("session {name:?} has no events.jsonl"))?;
-        let mut cache = self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cached) = cache.as_ref().filter(|c| c.dir == dir && c.stamp == stamp) {
-            return Ok(cached.loaded.clone());
+        let slot = self.slot(&dir, stamp);
+        // Read outside the cache's lock, so a large session does not hold up
+        // calls about other sessions.
+        let loaded = slot
+            .get_or_init(|| {
+                view::load(&name, &dir)
+                    .map(Arc::new)
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .clone();
+        if loaded.is_err() {
+            // Not kept: the next call tries again.
+            self.lock_cache()
+                .retain(|cached| !Arc::ptr_eq(&cached.loaded, &slot));
         }
-        let loaded = Arc::new(view::load(&name, &dir).map_err(|e| format!("{e:#}"))?);
-        *cache = Some(Cached {
-            dir,
-            stamp,
-            loaded: loaded.clone(),
-        });
-        Ok(loaded)
+        loaded
+    }
+
+    /// The cache entry for this version of the session in `dir`, newly made
+    /// if there is none, and marked as the most recently used.
+    fn slot(&self, dir: &Path, stamp: Stamp) -> Arc<OnceLock<Result<Arc<Loaded>, String>>> {
+        let mut cache = self.lock_cache();
+        let found = cache.iter().position(|c| c.dir == dir && c.stamp == stamp);
+        let cached = match found.and_then(|i| cache.remove(i)) {
+            Some(cached) => cached,
+            None => {
+                // An older version of the same session is out of date.
+                cache.retain(|c| c.dir != dir);
+                Cached {
+                    dir: dir.to_path_buf(),
+                    stamp,
+                    loaded: Arc::new(OnceLock::new()),
+                }
+            }
+        };
+        let slot = cached.loaded.clone();
+        cache.push_back(cached);
+        while cache.len() > CACHED_SESSIONS {
+            cache.pop_front();
+        }
+        slot
+    }
+
+    fn lock_cache(&self) -> std::sync::MutexGuard<'_, VecDeque<Cached>> {
+        self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn get_summary(&self, args: &Args<'_>) -> ToolResult {
@@ -270,9 +320,11 @@ impl Tools {
     fn get_network(&self, args: &Args<'_>) -> ToolResult {
         let (offset, limit) = args.page(50, 200)?;
         let failed_only = args.flag("failed_only")?.unwrap_or(false);
-        let url_contains = args.text("url_contains", 2_000)?.map(|s| s.to_lowercase());
-        let resource_type = args.text("resource_type", 100)?;
-        let method = args.text("method", 20)?;
+        let url_contains = args
+            .text("url_contains", MAX_URL_FILTER)?
+            .map(|s| s.to_lowercase());
+        let resource_type = args.text("resource_type", MAX_TYPE_FILTER)?;
+        let method = args.text("method", MAX_METHOD_FILTER)?;
         let loaded = self.load(args)?;
         let matching: Vec<(usize, &crate::report::model::Request)> = loaded
             .recording
@@ -418,9 +470,11 @@ impl Tools {
             .map_err(|e| format!("reading {file}: {e}"))?
             .len();
         if size > MAX_SCREENSHOT_BYTES {
+            let path = std::path::absolute(jpeg.path()).unwrap_or_else(|_| jpeg.path().to_path_buf());
             return Err(format!(
                 "screenshot {index} is {size} bytes, more than the {MAX_SCREENSHOT_BYTES} this tool returns; \
-                 open the report instead"
+                 the JPEG is {}, or open the report",
+                path.display()
             ));
         }
         let bytes = fs::read(jpeg.path()).map_err(|e| format!("reading {file}: {e}"))?;
@@ -453,14 +507,19 @@ fn host_error(err: anyhow::Error) -> String {
     }
 }
 
-/// A page of `items`, cut short once it would pass [`MAX_RESULT_BYTES`].
+/// Room left in a page for what tools add around the items: the session
+/// name, counts and a note.
+const PAGE_EXTRA: usize = 5_000;
+
+/// A page of `items`, cut short once it would pass [`MAX_RESULT_BYTES`]. The
+/// first item always goes in; no single item comes near the limit.
 fn paged(items: impl Iterator<Item = Value>, total: usize, offset: usize) -> Value {
     let mut out = Vec::new();
     let mut bytes = 0;
     let mut cut = false;
     for item in items {
-        let size = item.to_string().len() + 1;
-        if !out.is_empty() && bytes + size > MAX_RESULT_BYTES {
+        let size = view::wire_size(&item) + 2;
+        if !out.is_empty() && bytes + size > MAX_RESULT_BYTES - PAGE_EXTRA {
             cut = true;
             break;
         }
@@ -514,8 +573,10 @@ impl<'a> Args<'a> {
             .as_str()
             .ok_or_else(|| format!("{key} must be a string"))?
             .trim();
-        if text.len() > max {
-            return Err(format!("{key} is too long ({} bytes, at most {max})", text.len()));
+        // Characters, as `maxLength` counts them.
+        let chars = text.chars().count();
+        if chars > max {
+            return Err(format!("{key} is too long ({chars} characters, at most {max})"));
         }
         Ok((!text.is_empty()).then(|| text.to_owned()))
     }
@@ -576,6 +637,7 @@ fn output(properties: Value, required: &[&str]) -> Value {
 fn session_arg() -> Value {
     json!({
         "type": "string",
+        "maxLength": MAX_SESSION_NAME,
         "description": "Session name, as list_sessions shows it. Default: the most recently started session.",
     })
 }
@@ -634,7 +696,7 @@ pub fn definitions() -> Vec<ToolDef> {
                 your own browser tool, then call stop_recording."
                 .into(),
             input_schema: object(
-                json!({"match": {"type": "string", "description": "Record the first tab whose URL contains this text, for example \"localhost:3000\". Default: the active tab."}}),
+                json!({"match": {"type": "string", "maxLength": MAX_NOTE, "description": "Record the first tab whose URL contains this text, for example \"localhost:3000\". Default: the active tab."}}),
                 &[],
             ),
             output_schema: output(
@@ -718,7 +780,8 @@ pub fn definitions() -> Vec<ToolDef> {
                  and why it ended, how many values were redacted, events dropped at the session's \
                  size limit, what was counted but not kept (`omitted`: requests, request headers and \
                  bodies, console messages, timeline items), the report path, and the first \
-                 {FIRST_PROBLEMS} failed requests and console errors. Start here. {UNTRUSTED_NOTE}"
+                 {FIRST_PROBLEMS} failed requests and console errors (get_console has their whole \
+                 text). Start here. {UNTRUSTED_NOTE}"
             ),
             input_schema: object(json!({"session": session_arg()}), &[]),
             output_schema: output(
@@ -792,9 +855,9 @@ pub fn definitions() -> Vec<ToolDef> {
                 json!({
                     "session": session_arg(),
                     "failed_only": {"type": "boolean", "default": false, "description": "Only requests that failed."},
-                    "url_contains": {"type": "string", "description": "Only requests whose URL contains this text, in any case."},
-                    "resource_type": {"type": "string", "description": "Only this resource type, such as Fetch, XHR or Document."},
-                    "method": {"type": "string", "description": "Only this HTTP method, such as POST."},
+                    "url_contains": {"type": "string", "maxLength": MAX_URL_FILTER, "description": "Only requests whose URL contains this text, in any case."},
+                    "resource_type": {"type": "string", "maxLength": MAX_TYPE_FILTER, "description": "Only this resource type, such as Fetch, XHR or Document."},
+                    "method": {"type": "string", "maxLength": MAX_METHOD_FILTER, "description": "Only this HTTP method, such as POST."},
                     "limit": limit_arg(50, 200),
                     "offset": offset_arg(),
                 }),
@@ -812,8 +875,10 @@ pub fn definitions() -> Vec<ToolDef> {
                  (secrets such as Authorization and cookies are already redacted), the request body \
                  (its first {} characters), status or failure, timing and served_from. Headers and \
                  body are kept for a session's first {DETAILED_REQUESTS} failed and first \
-                 {DETAILED_REQUESTS} other requests; details_kept is false for the rest. Response \
-                 bodies are not recorded. {UNTRUSTED_NOTE}",
+                 {DETAILED_REQUESTS} other requests; details_kept is false for the rest. To keep \
+                 the result small, header values are cut at 1,000 bytes, and headers that do not \
+                 fit are left out and counted in request_headers_cut and response_headers_cut; \
+                 export_har has them all. Response bodies are not recorded. {UNTRUSTED_NOTE}",
                 MAX_BODY_CHARS
             ),
             input_schema: object(
@@ -833,8 +898,12 @@ pub fn definitions() -> Vec<ToolDef> {
                     "failure": {"type": ["string", "null"]},
                     "details_kept": {"type": "boolean"},
                     "request_headers": {"type": "array"},
+                    "request_headers_cut": {"type": "integer", "description": "Request headers left out of this result to keep it small; export_har has them."},
                     "response_headers": {"type": "array"},
+                    "response_headers_cut": {"type": "integer", "description": "Response headers left out of this result to keep it small; export_har has them."},
+                    "header_values_cut": {"type": "integer", "description": "Header values cut short in this result; export_har has them in full."},
                     "request_body": {"type": ["string", "null"]},
+                    "note": {"type": "string"},
                 }),
                 &[
                     "session",

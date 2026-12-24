@@ -200,10 +200,21 @@ Codex (`~/.codex/config.toml`):
 [mcp_servers.stepcast]
 command = "stepcast"
 args = ["mcp"]
+# Codex gives a tool 60 seconds by default; stop_recording can take up to
+# about 3 minutes on a very large session.
+tool_timeout_sec = 200
 ```
 
 If the client cannot find `stepcast` on its `PATH`, give the full path (often
 `~/.cargo/bin/stepcast`).
+
+Most calls return at once. `start_recording` waits up to about 15 seconds for
+the extension, and `stop_recording` waits for the reports to be built:
+seconds usually, up to about 3 minutes for a very large session. Claude Code
+has no lower limit unless `MCP_TOOL_TIMEOUT` is set (and moves a call that runs
+past two minutes to a background task). Cursor documents no setting for this.
+If a client gives up on `stop_recording`, the recording still stops and the
+reports are still built: read them with `list_sessions` and `get_summary`.
 
 Tools:
 
@@ -216,7 +227,7 @@ Tools:
 | `get_summary` | Title, URL, duration, counts, end reason, what was dropped or not kept, first failed requests and console errors |
 | `get_steps` | Clicks, inputs, submits, notes and navigations, with a suggested Playwright locator |
 | `get_network` | Requests, filtered by `failed_only`, `url_contains`, `resource_type`, `method` |
-| `get_request` | One request in full: headers, request body, status, timing (headers and body are kept for a session's first 2,000 failed and 2,000 other requests) |
+| `get_request` | One request: headers, request body, status, timing (headers and body are kept for a session's first 2,000 failed and 2,000 other requests; very long headers are cut to keep the result small, and `export_har` has them in full) |
 | `get_console` | Console messages, from a lowest `level` up |
 | `export_har` | Writes `session.har` (HAR 1.2) into the session folder |
 | `get_screenshot` | A screenshot as an image, by `index` or by `step` |

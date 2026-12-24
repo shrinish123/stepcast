@@ -1,6 +1,11 @@
 //! Request body redaction, chosen by the request's `Content-Type` when known
 //! and by the body's shape otherwise.
 
+// Code from before the bump to Rust 1.88 (which rmcp needs), where clippy
+// started to suggest let-chains and `is_multiple_of`. Remove once the stacked
+// PRs have landed and this module is updated.
+#![allow(clippy::collapsible_if)]
+
 use super::Redactor;
 use super::rules::{self, KeyContext};
 use regex::Regex;

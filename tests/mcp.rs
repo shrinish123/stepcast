@@ -4,15 +4,18 @@
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use stepcast::host::store::SessionStore;
 use stepcast::protocol::{Element, FromExtension, StepKind};
 
 const SESSION: &str = "2026-12-24T10-00-00-000-t1";
 const MODERN: &str = "2026-07-28";
+/// The smallest valid JPEG (1x1 pixel), base64.
+const PIXEL_JPEG: &str = "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=";
 
 /// Records a small session into `home` through the host's store.
 fn record(home: &std::path::Path) {
@@ -36,6 +39,12 @@ fn record(home: &std::path::Path) {
             },
             url: "https://app.test/".into(),
             value: None,
+        },
+        FromExtension::Shot {
+            session: SESSION.into(),
+            t: 1150.0,
+            label: "after click".into(),
+            data: PIXEL_JPEG.into(),
         },
         FromExtension::Mark {
             session: SESSION.into(),
@@ -98,6 +107,12 @@ impl Server {
         let value: Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("not JSON ({e}): {line}"));
         assert_eq!(value["jsonrpc"], "2.0", "{line}");
         value
+    }
+
+    /// The next message, or `None` if nothing comes within `wait`.
+    fn next_within(&self, wait: Duration) -> Option<Value> {
+        let line = self.lines.recv_timeout(wait).ok()?;
+        Some(serde_json::from_str(&line).unwrap_or_else(|e| panic!("not JSON ({e}): {line}")))
     }
 
     fn request(&mut self, id: u64, method: &str, params: Value) -> Value {
@@ -186,6 +201,10 @@ fn legacy_clients_initialize_then_list_and_call_tools() {
         ]
     );
     assert!(tools.iter().all(|t| t["inputSchema"]["type"] == "object"));
+    assert!(
+        list["result"].get("ttlMs").is_none(),
+        "no cache hints before 2026-07-28"
+    );
 
     let sessions = server.request(4, "tools/call", json!({"name": "list_sessions", "arguments": {}}));
     let sessions = tool_json(&sessions);
@@ -239,6 +258,9 @@ fn modern_clients_discover_then_call_tools_with_meta() {
     let list = server.request(2, "tools/list", json!({"_meta": meta()}));
     assert_eq!(list["result"]["resultType"], "complete");
     assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
+    // The list only changes with the binary, so clients may keep it.
+    assert_eq!(list["result"]["ttlMs"], 3_600_000);
+    assert_eq!(list["result"]["cacheScope"], "private");
 
     let steps = server.request(
         3,
@@ -273,4 +295,102 @@ fn modern_clients_discover_then_call_tools_with_meta() {
 fn a_client_that_leaves_before_any_request_is_not_an_error() {
     let home = tempfile::tempdir().unwrap();
     Server::start(home.path()).finish();
+}
+
+/// A host that takes requests on the control socket and never answers, as
+/// one does while it waits for a large report to be built.
+fn silent_host(home: &std::path::Path) -> thread::JoinHandle<()> {
+    let listener = UnixListener::bind(home.join("host.sock")).unwrap();
+    thread::spawn(move || {
+        let mut held = Vec::new();
+        for conn in listener.incoming() {
+            let Ok(conn) = conn else { break };
+            // Held open, unanswered, until the test ends.
+            held.push(conn);
+        }
+    })
+}
+
+/// A modern `tools/call` request.
+fn call(id: u64, name: &str, arguments: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": {"name": name, "arguments": arguments, "_meta": meta()}})
+}
+
+#[test]
+fn get_screenshot_returns_an_image() {
+    let home = tempfile::tempdir().unwrap();
+    record(home.path());
+    let mut server = Server::start(home.path());
+    server.send(&call(1, "get_screenshot", json!({"step": 0})));
+    let reply = server.next();
+    let content = reply["result"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2, "{reply}");
+    assert_eq!(content[0]["type"], "text");
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["mimeType"], "image/jpeg");
+    assert_eq!(content[1]["data"], PIXEL_JPEG);
+    assert_eq!(reply["result"]["structuredContent"]["label"], "after click");
+    server.finish();
+}
+
+#[test]
+fn a_cancelled_call_gets_no_reply_and_the_server_goes_on() {
+    let home = tempfile::tempdir().unwrap();
+    record(home.path());
+    let _host = silent_host(home.path());
+    let mut server = Server::start(home.path());
+    server.send(&call(1, "stop_recording", json!({})));
+    thread::sleep(Duration::from_millis(300));
+    server.send(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": {"requestId": 1, "reason": "user", "_meta": meta()}}));
+    assert_eq!(server.next_within(Duration::from_secs(1)), None);
+    server.send(&call(2, "list_sessions", json!({})));
+    let reply = server.next();
+    assert_eq!(reply["id"], 2);
+    assert_eq!(tool_json(&reply)["total"], 1);
+    server.finish();
+}
+
+#[test]
+fn calls_run_at_the_same_time() {
+    let home = tempfile::tempdir().unwrap();
+    record(home.path());
+    let _host = silent_host(home.path());
+    let mut server = Server::start(home.path());
+    // A stop waiting on the host does not hold up the calls after it.
+    server.send(&call(1, "stop_recording", json!({})));
+    server.send(&call(2, "get_summary", json!({})));
+    server.send(&call(3, "list_sessions", json!({})));
+    let mut ids: Vec<u64> = (0..2).map(|_| server.next()["id"].as_u64().unwrap()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, [2, 3]);
+    server.finish();
+}
+
+#[test]
+fn closing_stdin_during_a_call_ends_the_server_promptly() {
+    let home = tempfile::tempdir().unwrap();
+    record(home.path());
+    let _host = silent_host(home.path());
+    let mut server = Server::start(home.path());
+    server.send(&call(1, "stop_recording", json!({})));
+    thread::sleep(Duration::from_millis(300));
+    let closed = Instant::now();
+    server.finish();
+    let took = closed.elapsed();
+    assert!(took < Duration::from_secs(2), "took {took:?}");
+}
+
+#[test]
+fn a_call_answered_right_after_stdin_closes_still_gets_its_reply() {
+    let home = tempfile::tempdir().unwrap();
+    record(home.path());
+    let mut server = Server::start(home.path());
+    server.send(&call(1, "list_sessions", json!({})));
+    drop(server.stdin.take());
+    let reply = server.next();
+    assert_eq!(reply["id"], 1);
+    assert_eq!(tool_json(&reply)["total"], 1);
+    server.finish();
 }

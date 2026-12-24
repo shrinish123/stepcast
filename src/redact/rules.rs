@@ -17,6 +17,11 @@
 //!   mask `publicKey`, `queryKey`, `sortKey`, `issueKey`, `storageKey` and many
 //!   other ordinary fields. Secret kinds of key are listed by name instead.
 
+// Code from before the bump to Rust 1.88 (which rmcp needs), where clippy
+// started to suggest let-chains and `is_multiple_of`. Remove once the stacked
+// PRs have landed and this module is updated.
+#![allow(clippy::manual_is_multiple_of)]
+
 use super::memory::Recall;
 use aho_corasick::AhoCorasick;
 use regex::Regex;

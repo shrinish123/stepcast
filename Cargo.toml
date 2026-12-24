@@ -22,15 +22,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"
 tempfile = "3"
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-
-# rmcp needs Rust 1.88. With that as the minimum, clippy starts suggesting
-# let-chains for nested `if let`s (collapsible_if) and `is_multiple_of` for
-# `% n == 0`, which code from before the bump (src/redact, src/report) still
-# uses. Fix those and remove this once the stacked PRs have landed.
-[lints.clippy]
-collapsible_if = "allow"
-manual_is_multiple_of = "allow"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "sync", "time"] }
 
 [profile.release]
 lto = "thin"

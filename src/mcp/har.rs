@@ -69,14 +69,18 @@ pub fn write(loaded: &Loaded) -> Result<PathBuf> {
 }
 
 fn entry(request: &Request) -> Value {
-    let wait = request
-        .responded_at
-        .map_or(0.0, |at| (at - request.started_at).max(0.0));
-    let receive = match (request.responded_at, request.finished_at) {
-        (Some(responded), Some(finished)) => (finished - responded).max(0.0),
-        _ => 0.0,
+    // HAR's `time` is the sum of the timings. Chrome's finer timing is not
+    // recorded, so the time to the response is `wait` and the rest is
+    // `receive`. A request that ended without a response (it failed or was
+    // cancelled) spent all its time waiting for one.
+    let since_start = |at: f64| (at - request.started_at).max(0.0);
+    let (wait, receive) = match (request.responded_at, request.finished_at) {
+        (Some(responded), Some(finished)) => (since_start(responded), (finished - responded).max(0.0)),
+        (Some(responded), None) => (since_start(responded), 0.0),
+        (None, Some(finished)) => (since_start(finished), 0.0),
+        (None, None) => (0.0, 0.0),
     };
-    let time = request.duration().unwrap_or(wait + receive);
+    let time = wait + receive;
     let detail = request.detail.as_ref();
     let no_headers = Headers::default();
     let request_headers = detail.map_or(&no_headers, |d| &d.request_headers);
@@ -109,7 +113,9 @@ fn entry(request: &Request) -> Value {
             "httpVersion": "",
             "cookies": [],
             "headers": headers(response_headers),
-            "content": {"size": -1, "mimeType": request.mime_type},
+            // Response bodies are not recorded, so the HAR holds no content:
+            // `size` is what `content` carries here, not the body's real size.
+            "content": {"size": 0, "mimeType": request.mime_type},
             "redirectURL": header(response_headers, "location").unwrap_or_default(),
             "headersSize": -1,
             "bodySize": -1,
@@ -239,9 +245,18 @@ mod tests {
             }
             assert!(entry["response"]["content"]["size"].is_number());
             assert!(entry["response"]["content"]["mimeType"].is_string());
+            let mut sum = 0.0;
             for key in ["send", "wait", "receive"] {
-                assert!(entry["timings"][key].as_f64().unwrap() >= 0.0);
+                let timing = entry["timings"][key].as_f64().unwrap();
+                assert!(timing >= 0.0);
+                sum += timing;
             }
+            assert_eq!(
+                entry["time"].as_f64().unwrap(),
+                sum,
+                "time is the sum of the timings"
+            );
+            assert_eq!(entry["response"]["content"]["size"], 0);
         }
 
         let post = &entries[0];
@@ -275,6 +290,24 @@ mod tests {
             entry["comment"],
             "stepcast: headers and body were not kept, because of the size limits; the URL was cut short."
         );
+    }
+
+    #[test]
+    fn a_request_that_failed_before_a_response_spent_its_time_waiting() {
+        let (_tmp, paths) = sample_paths();
+        let mut loaded = load(SESSION, &paths.session(SESSION)).unwrap();
+        let request = &mut loaded.recording.requests[0];
+        request.responded_at = None;
+        request.status = None;
+        request.failure = Some("net::ERR_CONNECTION_REFUSED".into());
+        let entry = &build(&loaded)["log"]["entries"][0];
+        assert_eq!(entry["time"], 100.0);
+        assert_eq!(
+            entry["timings"],
+            json!({"send": 0, "wait": 100.0, "receive": 0.0})
+        );
+        assert_eq!(entry["response"]["status"], 0);
+        assert_eq!(entry["response"]["_error"], "net::ERR_CONNECTION_REFUSED");
     }
 
     #[test]

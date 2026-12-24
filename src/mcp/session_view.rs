@@ -16,8 +16,8 @@ use crate::report::model::{
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 /// Added to results that carry page text, and to the tool descriptions.
@@ -40,10 +40,18 @@ pub struct SessionEntry {
     pub complete: bool,
 }
 
+/// Whether `dir` is a real folder, not a link to one: the host only makes
+/// folders, so a link in `sessions/` was put there by something else and
+/// could point anywhere.
+fn is_real_dir(dir: &Path) -> bool {
+    fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())
+}
+
 /// Every saved session, newest first (session names start with their start time).
 pub fn list(paths: &Paths) -> Result<Vec<SessionEntry>> {
     let mut entries: Vec<SessionEntry> = sessions::list(paths)?
         .into_iter()
+        .filter(|session| is_real_dir(&paths.session(&session.name)))
         .map(|session| SessionEntry {
             dir: paths.session(&session.name),
             name: session.name,
@@ -61,8 +69,8 @@ pub fn list(paths: &Paths) -> Result<Vec<SessionEntry>> {
 pub fn resolve(paths: &Paths, name: Option<&str>) -> Result<(String, PathBuf)> {
     match name {
         Some(name) => match sessions::dir(paths, name) {
-            Ok(dir) => Ok((name.to_owned(), dir)),
-            Err(_) => bail!("no session named {name:?}; call list_sessions for the names"),
+            Ok(dir) if is_real_dir(&dir) => Ok((name.to_owned(), dir)),
+            _ => bail!("no session named {name:?}; call list_sessions for the names"),
         },
         None => {
             let newest = list(paths)?.into_iter().next();
@@ -74,12 +82,17 @@ pub fn resolve(paths: &Paths, name: Option<&str>) -> Result<(String, PathBuf)> {
     }
 }
 
+/// The longest first line [`head`] reads. A start record (a URL and a page
+/// title) is far shorter in practice; a session whose first line is longer is
+/// listed without them.
+const MAX_HEAD: u64 = 64 * 1024;
+
 /// The start record of a session: when, where and the page title. Reads only
-/// the first line of the events file.
+/// the first line of the events file, and at most [`MAX_HEAD`] bytes of it.
 pub fn head(dir: &Path) -> Option<(Millis, String, String)> {
     let file = File::open(dir.join(EVENTS_FILE)).ok()?;
     let mut line = String::new();
-    BufReader::new(file).read_line(&mut line).ok()?;
+    BufReader::new(file.take(MAX_HEAD)).read_line(&mut line).ok()?;
     match serde_json::from_str(&line).ok()? {
         Record::SessionStart { t, url, title } => Some((t, url, title)),
         _ => None,
@@ -183,6 +196,9 @@ fn round(ms: Millis) -> i64 {
     ms.round() as i64
 }
 
+/// Longest console text in a summary's first errors, in bytes.
+const SUMMARY_TEXT: usize = 500;
+
 /// The headline facts of a session, with its first few problems.
 pub fn summary(loaded: &Loaded, report: Option<&Path>, first: usize) -> Value {
     let rec = &loaded.recording;
@@ -201,7 +217,12 @@ pub fn summary(loaded: &Loaded, report: Option<&Path>, first: usize) -> Value {
         .enumerate()
         .filter(|(_, m)| m.is_problem())
         .take(first)
-        .map(|(i, m)| console_row(loaded, i, m))
+        .map(|(i, m)| {
+            // Shorter than in get_console, which has the whole text.
+            let mut row = console_row(loaded, i, m);
+            row["text"] = json!(clip(&m.text, SUMMARY_TEXT));
+            row
+        })
         .collect();
     json!({
         "session": loaded.name,
@@ -388,15 +409,37 @@ pub fn request_row(loaded: &Loaded, index: usize, request: &Request) -> Value {
     })
 }
 
-/// Longest header value in `get_request`, in bytes. The model already cut
-/// values at [`crate::report::model::MAX_HEADER_VALUE`] characters.
-const MAX_HEADER: usize = 8_000;
-/// Longest URL in `get_request`, in bytes.
-const MAX_FULL_URL: usize = 16_000;
+/// Results are cut to about this many bytes as sent: a tool's JSON goes out
+/// twice, as `structuredContent` and as the same JSON in a text block (where
+/// it is escaped once more), and both count. Claude Code saves a text result
+/// longer than 50,000 characters to a file instead of showing it; a byte is
+/// never less than one character. Paged tools say where the next page starts.
+pub const MAX_RESULT_BYTES: usize = 45_000;
 
-/// Everything recorded about one request. Headers and the request body are
-/// kept only for the first [`DETAILED_REQUESTS`] failed and other requests;
-/// the result says when they were not.
+/// The bytes `value` takes in a tool result: its JSON, plus that JSON again
+/// as an escaped string (see [`MAX_RESULT_BYTES`]).
+pub fn wire_size(value: &Value) -> usize {
+    let json = value.to_string();
+    let as_text = serde_json::to_string(&json).expect("strings serialize");
+    json.len() + as_text.len()
+}
+
+/// Longest header value in `get_request`, in bytes; `export_har` has them
+/// in full (as recorded: the model cut values at
+/// [`crate::report::model::MAX_HEADER_VALUE`] characters).
+const MAX_HEADER: usize = 1_000;
+/// Longest URL in `get_request`, in bytes (the model kept 4,000 characters).
+const MAX_FULL_URL: usize = 8_000;
+/// Longest request body in `get_request`, in bytes (the model kept 4,000
+/// characters).
+const MAX_BODY: usize = 8_000;
+
+/// Everything recorded about one request, within [`MAX_RESULT_BYTES`]:
+/// header values are cut at [`MAX_HEADER`] bytes, and headers that would not
+/// fit are left out and counted (`request_headers_cut`,
+/// `response_headers_cut`); `export_har` has them all. Headers and the
+/// request body are kept only for the first [`DETAILED_REQUESTS`] failed and
+/// other requests; the result says when they were not.
 pub fn request_detail(loaded: &Loaded, index: usize, request: &Request) -> Value {
     let headers = |headers: &Headers| -> Vec<Value> {
         headers
@@ -406,22 +449,24 @@ pub fn request_detail(loaded: &Loaded, index: usize, request: &Request) -> Value
             .collect()
     };
     let detail = request.detail.as_ref();
-    let note = if detail.is_some() {
-        format!("Response bodies are not recorded. {UNTRUSTED_NOTE}")
-    } else {
-        format!(
-            "Headers and body were not kept for this request, because of the size limits: a \
-             session keeps them for its first {DETAILED_REQUESTS} failed requests and its first \
-             {DETAILED_REQUESTS} others. Response bodies are not recorded. {UNTRUSTED_NOTE}"
-        )
-    };
-    json!({
+    let mut request_headers = detail.map_or_else(Vec::new, |d| headers(&d.request_headers));
+    let mut response_headers = detail.map_or_else(Vec::new, |d| headers(&d.response_headers));
+    let values_cut = detail.map_or(0, |d| {
+        d.request_headers
+            .list
+            .iter()
+            .chain(&d.response_headers.list)
+            .filter(|(_, value)| value.len() > MAX_HEADER)
+            .count()
+    });
+    let body = detail.and_then(|d| d.body.as_deref());
+    let mut result = json!({
         "session": loaded.name,
         "index": index,
         "t_ms": offset(loaded, request.started_at),
         "method": request.method,
         "url": clip(&request.url, MAX_FULL_URL),
-        "url_cut": request.url_cut,
+        "url_cut": request.url_cut || request.url.len() > MAX_FULL_URL,
         "type": request.resource_type,
         "status": request.status,
         "failure": request.failure,
@@ -432,16 +477,81 @@ pub fn request_detail(loaded: &Loaded, index: usize, request: &Request) -> Value
         "wait_ms": request.responded_at.map(|at| round((at - request.started_at).max(0.0))),
         "duration_ms": request.duration().map(round),
         "details_kept": detail.is_some(),
-        "request_headers": detail.map_or_else(Vec::new, |d| headers(&d.request_headers)),
+        "request_headers": [],
         "request_headers_omitted": detail.map_or(0, |d| d.request_headers.omitted),
-        "response_headers": detail.map_or_else(Vec::new, |d| headers(&d.response_headers)),
+        "request_headers_cut": 0,
+        "response_headers": [],
         "response_headers_omitted": detail.map_or(0, |d| d.response_headers.omitted),
-        "request_body": detail.and_then(|d| d.body.as_deref()),
-        "request_body_cut": detail.is_some_and(|d| d.body_cut),
+        "response_headers_cut": 0,
+        "header_values_cut": values_cut,
+        "request_body": body.map(|b| clip(b, MAX_BODY)),
+        "request_body_cut": detail.is_some_and(|d| d.body_cut) || body.is_some_and(|b| b.len() > MAX_BODY),
         "response_body": null,
-        "note": note,
-    })
+        "note": "",
+    });
+    // Room for the note, which is set last.
+    let room = MAX_RESULT_BYTES.saturating_sub(wire_size(&result) + 2_000);
+    let sizes = |list: &[Value]| -> Vec<usize> { list.iter().map(|h| wire_size(h) + 2).collect() };
+    let (req_sizes, resp_sizes) = (sizes(&request_headers), sizes(&response_headers));
+    let (req_room, resp_room) = share(req_sizes.iter().sum(), resp_sizes.iter().sum(), room);
+    let req_cut = request_headers.len() - fitting(&req_sizes, req_room);
+    let resp_cut = response_headers.len() - fitting(&resp_sizes, resp_room);
+    request_headers.truncate(request_headers.len() - req_cut);
+    response_headers.truncate(response_headers.len() - resp_cut);
+    result["request_headers"] = json!(request_headers);
+    result["request_headers_cut"] = json!(req_cut);
+    result["response_headers"] = json!(response_headers);
+    result["response_headers_cut"] = json!(resp_cut);
+
+    let mut note = String::new();
+    if detail.is_none() {
+        note.push_str(&format!(
+            "Headers and body were not kept for this request, because of the size limits: a \
+             session keeps them for its first {DETAILED_REQUESTS} failed requests and its first \
+             {DETAILED_REQUESTS} others. "
+        ));
+    }
+    if req_cut + resp_cut > 0 || values_cut > 0 {
+        note.push_str(&format!(
+            "To keep this result small, {} headers were left out (request_headers_cut, \
+             response_headers_cut) and {values_cut} header values were cut at {MAX_HEADER} bytes; \
+             export_har writes the session's requests with every header in full. ",
+            req_cut + resp_cut
+        ));
+    }
+    note.push_str(&format!("Response bodies are not recorded. {UNTRUSTED_NOTE}"));
+    result["note"] = json!(note);
+    result
 }
+
+/// Splits `room` between two lists that need `a` and `b`: each gets what it
+/// needs if both fit, and otherwise at least half, with what one does not use
+/// going to the other.
+fn share(a: usize, b: usize, room: usize) -> (usize, usize) {
+    let half = room / 2;
+    if a + b <= room {
+        (a, b)
+    } else if a <= half {
+        (a, room - a)
+    } else if b <= half {
+        (room - b, b)
+    } else {
+        (half, room - half)
+    }
+}
+
+/// How many of the first `sizes` fit in `room`.
+fn fitting(sizes: &[usize], room: usize) -> usize {
+    let mut used = 0;
+    sizes
+        .iter()
+        .take_while(|size| {
+            used += **size;
+            used <= room
+        })
+        .count()
+}
+
 /// Console levels from least to most severe, for the `level` filter.
 pub const LEVELS: [&str; 5] = ["debug", "log", "info", "warning", "error"];
 
