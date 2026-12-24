@@ -192,9 +192,12 @@
       seek(Number(row.dataset.at));
     });
 
-    // A video played from beside the report that is not there.
-    video.addEventListener('error', () => {
+    // A video played from beside the report that is not there. On a large
+    // report the error can fire before this script runs, so check it too.
+    const showMissing = () => {
       document.querySelector('.video-missing')?.removeAttribute('hidden');
-    });
+    };
+    video.addEventListener('error', showMissing);
+    if (video.error || video.networkState === HTMLMediaElement.NETWORK_NO_SOURCE) showMissing();
   }
 })();
