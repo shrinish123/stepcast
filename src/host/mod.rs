@@ -107,7 +107,7 @@ impl Ended {
     /// Until the report builder is added, the session folder stands in for
     /// the report: this returns the folder itself.
     pub fn complete(&self) -> Result<PathBuf> {
-        Ok(self.dir.clone())
+        crate::report::build(&self.dir)
     }
 }
 
@@ -1063,8 +1063,8 @@ mod tests {
         let (reports, failed) = stopped(report.try_recv());
         // In the order they ended: the newest last.
         assert_eq!(reports.len(), 2, "{reports:?}");
-        assert!(reports[0].ends_with("a"), "{reports:?}");
-        assert!(reports[1].ends_with("b"), "{reports:?}");
+        assert!(reports[0].ends_with("a/report.html"), "{reports:?}");
+        assert!(reports[1].ends_with("b/report.html"), "{reports:?}");
         assert!(failed.is_empty());
     }
 
@@ -1079,7 +1079,7 @@ mod tests {
         host.on_extension_message(end("late"), &outbox).unwrap();
         let (reports, _) = stopped(report.try_recv());
         assert!(
-            matches!(reports.as_slice(), [path] if path.ends_with("late")),
+            matches!(reports.as_slice(), [path] if path.ends_with("late/report.html")),
             "{reports:?}"
         );
     }
@@ -1096,7 +1096,7 @@ mod tests {
         host.on_extension_message(end("s1"), &outbox).unwrap();
         let (reports, _) = stopped(report.try_recv());
         assert!(
-            matches!(reports.as_slice(), [path] if path.ends_with("s1")),
+            matches!(reports.as_slice(), [path] if path.ends_with("s1/report.html")),
             "{reports:?}"
         );
     }
@@ -1268,7 +1268,7 @@ mod tests {
         assert!(host.on_extension_message(end("b"), &outbox).is_err());
         let (reports, failed) = stopped(report.try_recv());
         assert!(
-            matches!(reports.as_slice(), [path] if path.ends_with("a")),
+            matches!(reports.as_slice(), [path] if path.ends_with("a/report.html")),
             "{reports:?}"
         );
         assert_eq!(failed.len(), 1);
@@ -1349,7 +1349,7 @@ mod tests {
         assert!(first.try_recv().is_err());
         let (reports, _) = stopped(second.try_recv());
         assert!(
-            matches!(reports.as_slice(), [path] if path.ends_with("b")),
+            matches!(reports.as_slice(), [path] if path.ends_with("b/report.html")),
             "{reports:?}"
         );
     }
@@ -1386,7 +1386,7 @@ mod tests {
         assert_eq!(host.stop_status(id), StopStatus::Idle);
         let (reports, _) = stopped(report.try_recv());
         assert!(
-            matches!(reports.as_slice(), [path] if path.ends_with("s1")),
+            matches!(reports.as_slice(), [path] if path.ends_with("s1/report.html")),
             "{reports:?}"
         );
     }

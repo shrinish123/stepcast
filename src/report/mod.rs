@@ -1,0 +1,206 @@
+//! Builds `report.html` for a finished session: one self-contained file with
+//! screenshots embedded, so it can be opened, shared or attached as is.
+//!
+//! Memory stays bounded whatever the session's size (up to 1 GiB of events):
+//! records are read one line at a time, and the model keeps only what the
+//! report shows, within the limits in [`model`]. Screenshots are read one at
+//! a time while the page is written.
+
+mod console;
+pub mod embed;
+pub mod model;
+mod text;
+pub mod view;
+
+use crate::host::store::SessionMeta;
+use crate::protocol::Record;
+use anyhow::{Context, Result, anyhow};
+use askama::Template;
+use embed::Screenshots;
+use model::{Recording, RecordingBuilder};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, BufWriter};
+use std::path::{Path, PathBuf};
+use view::ReportPage;
+
+pub const REPORT_FILE: &str = "report.html";
+
+const EVENTS_FILE: &str = "events.jsonl";
+const META_FILE: &str = "meta.json";
+
+/// Writes `report.html` into the session folder and returns its path.
+///
+/// The page is streamed to a temporary file of its own and moved into place,
+/// so a failed build never leaves a half-written report behind, and two
+/// builds of one session never write into the same file.
+pub fn build(session_dir: &Path) -> Result<PathBuf> {
+    let recording = read_recording(session_dir)
+        .with_context(|| format!("reading the session in {}", session_dir.display()))?;
+    let shots = Screenshots::new(session_dir);
+    let page = ReportPage::new(&recording, &|file| shots.get(file));
+
+    let path = session_dir.join(REPORT_FILE);
+    let partial = tempfile::Builder::new()
+        .prefix(".report-")
+        .suffix(".html.partial")
+        .tempfile_in(session_dir)
+        .with_context(|| format!("creating a temporary file in {}", session_dir.display()))?;
+    // Dropping `partial` on an error removes it.
+    let mut out = BufWriter::new(partial);
+    page.write_into(&mut out).context("writing the report")?;
+    let partial = out
+        .into_inner()
+        .map_err(io::IntoInnerError::into_error)
+        .context("writing the report")?;
+    partial.as_file().sync_all().context("writing the report")?;
+    partial
+        .persist(&path)
+        .map_err(|err| err.error)
+        .with_context(|| format!("moving the report to {}", path.display()))?;
+    Ok(path)
+}
+
+/// Reads `events.jsonl` one line at a time: a session can be up to 1 GiB, far
+/// more than its records would take in memory all at once.
+fn read_recording(session_dir: &Path) -> Result<Recording> {
+    let file = File::open(session_dir.join(EVENTS_FILE)).context("opening events.jsonl")?;
+    // Each record is folded in and dropped before the next line is read.
+    let mut builder = RecordingBuilder::default();
+    for_each_record(BufReader::new(file), |record| builder.add(&record))?;
+    let meta = read_meta(session_dir);
+    let mut recording = builder.finish(meta.as_ref().ok().and_then(Option::as_ref));
+    // Shown as a notice in the report.
+    recording.meta_problem = meta.err();
+    Ok(recording)
+}
+
+/// Calls `add` with each record in a JSON Lines stream. Blank lines are
+/// skipped. A last line without its newline that does not parse, or is not
+/// even UTF-8, was cut off mid-write when the host stopped, and is left out;
+/// any other bad line is an error naming its line number.
+fn for_each_record(mut reader: impl BufRead, mut add: impl FnMut(Record)) -> Result<()> {
+    let mut line = Vec::new();
+    let mut number = 0;
+    loop {
+        number += 1;
+        line.clear();
+        if reader
+            .read_until(b'\n', &mut line)
+            .context("reading events.jsonl")?
+            == 0
+        {
+            return Ok(());
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        match serde_json::from_slice(&line) {
+            Ok(record) => add(record),
+            Err(_) if line.last() != Some(&b'\n') => return Ok(()),
+            Err(err) => return Err(anyhow!("{EVENTS_FILE} line {number}: {}", describe(&err))),
+        }
+    }
+}
+
+/// What is wrong with a line, without quoting it: error messages reach logs
+/// and the terminal, and the line may hold page data.
+fn describe(err: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    let what = match err.classify() {
+        Category::Io => "could not be read",
+        Category::Syntax => "is not valid JSON",
+        Category::Eof => "ends too early",
+        Category::Data => "is not a stepcast record",
+    };
+    format!("{what} (column {})", err.column())
+}
+
+/// `meta.json` is written when a session ends; a session cut short has none,
+/// which is `Ok(None)`. An error says why one that is there cannot be used.
+fn read_meta(session_dir: &Path) -> Result<Option<SessionMeta>, String> {
+    let bytes = match fs::read(session_dir.join(META_FILE)) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("could not be read ({})", err.kind())),
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|err| describe(&err))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn records(text: impl AsRef<[u8]>) -> Result<Vec<Record>> {
+        let mut out = Vec::new();
+        for_each_record(text.as_ref(), |r| out.push(r))?;
+        Ok(out)
+    }
+
+    const MARK: &str = r#"{"type":"mark","t":1.0,"text":"a"}"#;
+
+    #[test]
+    fn reads_records_line_by_line() {
+        assert_eq!(records(format!("{MARK}\n\n  \r\n{MARK}\r\n")).unwrap().len(), 2);
+        assert_eq!(records(MARK).unwrap().len(), 1, "the last newline is optional");
+        assert!(records("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_last_line_cut_off_mid_write_is_left_out() {
+        let torn = format!("{MARK}\n{{\"type\":\"mark\",\"t\":2");
+        assert_eq!(records(&torn).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_last_line_cut_inside_a_character_is_left_out() {
+        let whole = r#"{"type":"mark","t":2.0,"text":"नमस्ते"}"#;
+        assert_eq!(records(format!("{MARK}\n{whole}")).unwrap().len(), 2);
+        // "न" is three bytes: stop after the first of them.
+        let cut = whole.find('न').unwrap() + 1;
+        let torn = [format!("{MARK}\n").as_bytes(), &whole.as_bytes()[..cut]].concat();
+        assert!(std::str::from_utf8(&torn).is_err());
+        assert_eq!(records(&torn).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_bad_line_in_the_middle_is_an_error() {
+        let err = records(format!("{MARK}\nnot json\n{MARK}\n")).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "events.jsonl line 2: is not valid JSON (column 2)"
+        );
+        assert!(records("not json\n").is_err(), "a complete last line must parse");
+        let bad_utf8 = [
+            format!("{MARK}\n").as_bytes(),
+            b"{\"type\":\"mark\",\"t\":1,\"text\":\"\xff\"}\n",
+        ]
+        .concat();
+        let err = records(&bad_utf8).unwrap_err().to_string();
+        assert!(err.starts_with("events.jsonl line 2: "), "{err}");
+    }
+
+    #[test]
+    fn errors_do_not_quote_the_line() {
+        let secret = r#"{"type":"mark","t":"token-abc123","text":"x"}"#;
+        let err = records(format!("{secret}\n")).unwrap_err().to_string();
+        assert!(!err.contains("token-abc123"), "{err}");
+        assert!(
+            err.starts_with("events.jsonl line 1: is not a stepcast record (column "),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn meta_json_problems_are_told_apart_from_its_absence() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(read_meta(tmp.path()), Ok(None));
+        fs::write(tmp.path().join(META_FILE), r#"{"redactions":"secret-value"}"#).unwrap();
+        let problem = read_meta(tmp.path()).unwrap_err();
+        assert!(problem.starts_with("is not a stepcast record"), "{problem}");
+        assert!(!problem.contains("secret-value"));
+        fs::write(tmp.path().join(META_FILE), r#"{"redactions":2,"screenshots":0}"#).unwrap();
+        assert_eq!(read_meta(tmp.path()).unwrap().unwrap().redactions, 2);
+    }
+}

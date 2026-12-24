@@ -1,0 +1,224 @@
+//! End-to-end: a session written by the store becomes a self-contained
+//! report.html with steps, screenshots, failed requests and console errors,
+//! and page text is escaped. Sessions cut short, even mid-line, still get a
+//! report.
+
+use serde_json::json;
+use std::path::Path;
+use stepcast::host::store::SessionStore;
+use stepcast::protocol::{Element, FromExtension, StepKind};
+use stepcast::report;
+
+/// The smallest valid JPEG (1x1 pixel), base64.
+const PIXEL_JPEG: &str = "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=";
+
+fn session(store: &mut SessionStore, msg: FromExtension) {
+    store.handle(msg).expect("store accepts message");
+}
+
+fn write_events(dir: &Path, events: &[serde_json::Value]) {
+    let lines: Vec<String> = events.iter().map(|e| format!("{e}\n")).collect();
+    std::fs::write(dir.join("events.jsonl"), lines.concat()).unwrap();
+}
+
+/// Files a build left in the session folder besides what was there before and the report.
+fn leftovers(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("partial") || name.starts_with(".report-"))
+        .collect()
+}
+
+#[test]
+fn builds_a_self_contained_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = SessionStore::new(tmp.path());
+    let id = "2026-12-24T10-00-00-000";
+    session(
+        &mut store,
+        FromExtension::SessionStart {
+            session: id.into(),
+            t: 1000.0,
+            url: "https://app.test/projects".into(),
+            title: "Projects".into(),
+        },
+    );
+    session(
+        &mut store,
+        FromExtension::Step {
+            session: id.into(),
+            t: 1100.0,
+            kind: StepKind::Click,
+            element: Element {
+                role: "button".into(),
+                name: "New <script>alert(1)</script>".into(),
+                ..Element::default()
+            },
+            url: "https://app.test/projects".into(),
+            value: None,
+        },
+    );
+    session(
+        &mut store,
+        FromExtension::Shot {
+            session: id.into(),
+            t: 1500.0,
+            label: "after click".into(),
+            data: PIXEL_JPEG.into(),
+        },
+    );
+    session(
+        &mut store,
+        FromExtension::Cdp {
+            session: id.into(),
+            t: 1600.0,
+            method: "Network.requestWillBeSent".into(),
+            params: json!({"requestId": "9", "type": "Fetch", "request": {"method": "POST",
+                "url": "https://api.test/projects", "headers": {"Authorization": "Bearer abcdefghijk"}}}),
+        },
+    );
+    session(
+        &mut store,
+        FromExtension::Cdp {
+            session: id.into(),
+            t: 1700.0,
+            method: "Network.responseReceived".into(),
+            params: json!({"requestId": "9", "response": {"status": 403, "headers": {}}}),
+        },
+    );
+    session(
+        &mut store,
+        FromExtension::Cdp {
+            session: id.into(),
+            t: 1800.0,
+            method: "Runtime.exceptionThrown".into(),
+            params: json!({"exceptionDetails": {"text": "Uncaught", "exception": {"description": "TypeError: x is undefined"}}}),
+        },
+    );
+    let dir = store
+        .handle(FromExtension::SessionEnd {
+            session: id.into(),
+            t: 2500.0,
+            reason: "stopped".into(),
+        })
+        .unwrap()
+        .expect("session ended");
+
+    let path = report::build(&dir).unwrap();
+    assert_eq!(path, dir.join("report.html"));
+    let html = std::fs::read_to_string(&path).unwrap();
+
+    assert!(html.contains("<title>stepcast: Projects</title>"));
+    assert!(
+        html.contains("Clicked button “New &#60;script&#62;alert(1)&#60;/script&#62;”"),
+        "step text must be escaped:\n{html}"
+    );
+    assert!(
+        !html.contains("<script>alert(1)"),
+        "page text must not become markup"
+    );
+    let data_url = format!("data:image/jpeg;base64,{PIXEL_JPEG}");
+    assert_eq!(
+        html.matches(&data_url).count(),
+        1,
+        "each screenshot is embedded once, whole"
+    );
+    assert!(html.contains("Request failed: 403"));
+    assert!(html.contains("Uncaught TypeError: x is undefined"));
+    assert!(html.contains("Bearer [redacted]"));
+    assert!(!html.contains("abcdefghijk"));
+    assert!(
+        leftovers(&dir).is_empty(),
+        "the temporary file is moved into place"
+    );
+}
+
+#[test]
+fn rebuilds_a_session_cut_short() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir_all(dir.join("shots")).unwrap();
+    // No session end, no meta.json, and a screenshot that was never written.
+    write_events(
+        dir,
+        &[
+            json!({"type": "session-start", "t": 1000.0, "url": "https://app.test/", "title": ""}),
+            json!({"type": "mark", "t": 1200.0, "text": "before crash"}),
+            json!({"type": "shot", "t": 1300.0, "label": "lost", "file": "shots/0001.jpg"}),
+            json!({"type": "shot", "t": 1400.0, "label": "outside", "file": "../secret.jpg"}),
+        ],
+    );
+    // The host stopped halfway through writing the last line, inside a character.
+    let torn = r#"{"type": "mark", "t": 1500.0, "text": "न"#.as_bytes();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join("events.jsonl"))
+        .unwrap();
+    std::io::Write::write_all(&mut file, &torn[..torn.len() - 1]).unwrap();
+
+    let html = std::fs::read_to_string(report::build(dir).unwrap()).unwrap();
+    assert!(html.contains("<title>stepcast: https://app.test/</title>"));
+    assert!(html.contains("before crash"));
+    assert_eq!(html.matches("Screenshot missing").count(), 2);
+    assert!(!html.contains("<img"));
+    assert!(html.contains("<span class=\"stat-value\">0.4s</span>"), "{html}");
+    assert!(html.contains("<span class=\"stat-value\">—</span><span class=\"stat-label\">Values redacted"));
+    assert!(html.contains("The recording did not finish normally"));
+}
+
+#[test]
+fn a_failed_build_leaves_no_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("events.jsonl"), "{not json\n").unwrap();
+    assert!(report::build(tmp.path()).is_err());
+    assert!(!tmp.path().join("report.html").exists());
+    assert!(leftovers(tmp.path()).is_empty());
+}
+
+#[test]
+fn a_build_that_fails_while_writing_leaves_no_partial_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir_all(dir.join("shots")).unwrap();
+    let shot = dir.join("shots/0001.jpg");
+    std::fs::write(&shot, [0xff, 0xd8, 0xff]).unwrap();
+    write_events(
+        dir,
+        &[
+            json!({"type": "session-start", "t": 1000.0, "url": "https://app.test/", "title": ""}),
+            json!({"type": "shot", "t": 1300.0, "label": "unreadable", "file": "shots/0001.jpg"}),
+        ],
+    );
+    // The screenshot is there but cannot be read: rendering fails halfway.
+    std::fs::set_permissions(&shot, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&shot).is_ok() {
+        return; // Running as root: permissions do not stop reads.
+    }
+    let result = report::build(dir);
+    std::fs::set_permissions(&shot, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(result.is_err());
+    assert!(!dir.join("report.html").exists());
+    assert!(leftovers(dir).is_empty(), "{:?}", leftovers(dir));
+}
+
+#[test]
+fn an_unreadable_meta_json_is_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    write_events(
+        dir,
+        &[
+            json!({"type": "session-start", "t": 1000.0, "url": "https://app.test/", "title": ""}),
+            json!({"type": "session-end", "t": 2000.0, "reason": "target_closed"}),
+        ],
+    );
+    std::fs::write(dir.join("meta.json"), "{\"redactions\": 3").unwrap();
+    let html = std::fs::read_to_string(report::build(dir).unwrap()).unwrap();
+    assert!(
+        html.contains("meta.json in the session folder ends too early (column 16)"),
+        "{html}"
+    );
+    assert!(html.contains("Ended early: the tab was closed"));
+}
