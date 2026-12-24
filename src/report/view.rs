@@ -29,7 +29,8 @@ const NONE: &str = "—";
 /// Screenshot bytes embedded in one report. Past this, screenshots spread
 /// evenly over the session are left out until the rest fit, so a long
 /// session's report still opens. 12 MiB keeps every screenshot of a
-/// 15-minute session (about 9 MB of WebP) and keeps longer reports near the
+/// 15-minute session (about 9 MB of WebP); embedded as base64 it is about
+/// 16 MB of the page, so a report without an embedded video stays under the
 /// 25 MB attachment limit of email and GitHub.
 pub const MAX_SCREENSHOT_BYTES: u64 = 12 << 20;
 
