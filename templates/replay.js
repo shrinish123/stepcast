@@ -153,6 +153,7 @@
     };
 
     replayer.on('finish', () => {
+      pinnedUntil = null;
       setButton();
       show(totalTime);
     });
@@ -163,6 +164,7 @@
         return;
       }
       const offset = replayer.getCurrentTime();
+      pinnedUntil = null;
       play(offset >= totalTime ? 0 : offset);
     });
     seek.max = String(totalTime);
@@ -192,7 +194,7 @@
       const offset = Number(row.dataset.t) - startTime;
       play(offset - LEAD_MS);
       markStep(offset, false);
-      pinnedUntil = offset;
+      pinnedUntil = Math.min(offset, totalTime);
       // Stacked, the replay is above the list: bring it into sight.
       const box = panel.getBoundingClientRect();
       if (box.bottom < 0 || box.top > window.innerHeight) {

@@ -77,9 +77,12 @@ static CSS_URL: LazyLock<Regex> = LazyLock::new(|| {
         .expect("CSS URL pattern is valid")
 });
 
-/// A quoted string in CSS; group 1 or 2 is its text.
-static CSS_STRING: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#""([^"\\\n]*)"|'([^'\\\n]*)'"#).expect("CSS string pattern is valid"));
+/// A quoted string in CSS, escapes and all; group 1 or 2 is its text. A
+/// comment matches too, with neither group, so quotes in it are not paired.
+static CSS_STRING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"/\*(?s:.*?)\*/|"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'"#)
+        .expect("CSS string pattern is valid")
+});
 
 /// What rrweb writes for the text of a `<script>`.
 const SCRIPT_TEXT: &str = "SCRIPT_PLACEHOLDER";
@@ -512,10 +515,10 @@ impl Redactor {
         // URLs in other strings: `image-set("…" 1x)`, custom properties.
         let strings_redacted = CSS_STRING.replace_all(&urls_redacted, |caps: &regex::Captures| {
             let whole = caps.get(0).expect("group 0");
-            let text = caps
-                .get(1)
-                .or_else(|| caps.get(2))
-                .expect("one string group matches");
+            let Some(text) = caps.get(1).or_else(|| caps.get(2)) else {
+                // A comment.
+                return whole.as_str().to_string();
+            };
             if !url::looks_like_url(text.as_str()) {
                 return whole.as_str().to_string();
             }
@@ -750,6 +753,16 @@ impl Redactor {
                         page.nodes.insert(id, Node::Element(tag));
                         tag
                     }
+                    // An element made an editor: its text from now on is what is typed.
+                    (Tag::Other, _)
+                        if attributes
+                            .get("contenteditable")
+                            .and_then(Value::as_str)
+                            .is_some_and(|value| value != "false") =>
+                    {
+                        page.nodes.insert(id, Node::Element(Tag::Editable));
+                        Tag::Editable
+                    }
                     _ => tag,
                 };
                 let mut out = Map::new();
@@ -935,9 +948,14 @@ fn is_attribute_name(name: &str) -> bool {
 
 /// `javascript:…`, as browsers read it: case and leading spaces aside.
 fn is_javascript_url(url: &str) -> bool {
-    url.trim_start()
-        .get(..11)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("javascript:"))
+    // Browsers drop leading controls and spaces, and tabs and line breaks anywhere.
+    let scheme: String = url
+        .trim_start_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .take(11)
+        .collect();
+    scheme.eq_ignore_ascii_case("javascript:")
 }
 
 /// `onclick`, `onload`: code.
@@ -1260,6 +1278,30 @@ mod tests {
             r.redact_css(".a{--u:'/p?access_token=SECRET2';content:\"KEEP: a/b\"}"),
             ".a{--u:'/p?access_token=[redacted]';content:\"KEEP: a/b\"}"
         );
+    }
+
+    #[test]
+    fn css_strings_with_escapes_and_comments_are_paired_right() {
+        let mut r = Redactor::new();
+        let icons =
+            r#".a:before{content:"\e900";background:url(/i.png?sig=abc123)}.b:before{content:"\e901"}"#;
+        assert_eq!(
+            r.redact_css(icons),
+            r#".a:before{content:"\e900";background:url(/i.png?sig=[redacted])}.b:before{content:"\e901"}"#
+        );
+        let commented = "/* it's */ .a{--u:\"https://x.test/a?token=abc\\\"def\"}";
+        assert!(
+            !r.redact_css(commented).contains("token=abc"),
+            "{}",
+            r.redact_css(commented)
+        );
+        assert!(
+            r.redact_css(commented)
+                .starts_with("/* it's */ .a{--u:\"https://x.test/a?token=")
+        );
+        assert!(is_javascript_url("java\tscript:alert(1)"));
+        assert!(is_javascript_url("\u{1}javascript:x"));
+        assert!(!is_javascript_url("/javascript:x"));
     }
 
     #[test]

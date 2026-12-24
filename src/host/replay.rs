@@ -104,18 +104,31 @@ impl Segment {
             return Vec::new();
         }
         self.held.insert(seq, events);
-        let mut after_gap = false;
+        let mut ready = self.take_in_turn(false);
         if self.held.len() > HELD_BATCHES {
             // The batch awaited is lost: go on from the first one held.
             self.next_seq = *self.held.keys().next().expect("held is not empty");
-            after_gap = true;
             self.broken = true;
+            ready.extend(self.take_in_turn(true));
         }
+        ready
+    }
+
+    /// Takes the held batches that are next in turn; `after_gap` marks the
+    /// first as following a lost batch. The last batch number a segment can
+    /// have ends it: nothing after it can be in turn.
+    fn take_in_turn(&mut self, after_gap: bool) -> Vec<Ready> {
         let mut ready = Vec::new();
         while let Some(events) = self.held.remove(&self.next_seq) {
-            ready.push(Ready { after_gap, events });
-            after_gap = false;
-            self.next_seq += 1;
+            ready.push(Ready {
+                after_gap: after_gap && ready.is_empty(),
+                events,
+            });
+            let Some(next) = self.next_seq.checked_add(1) else {
+                self.held.clear();
+                break;
+            };
+            self.next_seq = next;
         }
         ready
     }
@@ -335,6 +348,40 @@ mod tests {
             meta.bytes,
             fs::metadata(tmp.path().join(REPLAY_FILE)).unwrap().len()
         );
+    }
+
+    #[test]
+    fn the_batch_awaited_is_kept_when_as_many_as_can_be_held_came_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut log = ReplayLog::new(tmp.path(), MAX_REPLAY_BYTES);
+        let mut r = Redactor::new();
+        save(&mut log, &mut r, "a", 0, snapshot(1));
+        for seq in 2..=HELD_BATCHES as u64 + 1 {
+            save(&mut log, &mut r, "a", seq, vec![scroll(seq + 1)]);
+        }
+        save(&mut log, &mut r, "a", 1, vec![scroll(2)]);
+        let meta = log.finish().unwrap().unwrap();
+        let expected: Vec<u64> = [1, 1].into_iter().chain(2..=HELD_BATCHES as u64 + 2).collect();
+        assert_eq!(times(tmp.path()), expected);
+        assert_eq!(meta.broken_segments, 0);
+    }
+
+    #[test]
+    fn the_last_batch_number_ends_a_segment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut log = ReplayLog::new(tmp.path(), MAX_REPLAY_BYTES);
+        let mut r = Redactor::new();
+        for seq in [
+            u64::MAX - 3,
+            u64::MAX - 2,
+            u64::MAX - 1,
+            u64::MAX,
+            u64::MAX - 4,
+            0,
+        ] {
+            save(&mut log, &mut r, "a", seq, snapshot(1));
+        }
+        assert!(log.finish().unwrap().unwrap().broken_segments <= 1);
     }
 
     #[test]
