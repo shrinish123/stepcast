@@ -46,13 +46,31 @@ export function hello(version) {
   return { type: 'hello', version: text(version) };
 }
 
-export function error(cause) {
-  return { type: 'error', error: errorText(cause) };
+/**
+ * Whether `value` can be a request ID: the host sends them as u64, so a
+ * whole number, never negative, and small enough for JS to keep exact.
+ */
+const isRequestId = (value) => Number.isSafeInteger(value) && value >= 0;
+
+/**
+ * `message` with the `request` of the host's start it answers. A recording
+ * the host did not ask for (the popup's) has none, so the field is left out.
+ */
+function answering(message, request) {
+  return isRequestId(request) ? { ...message, request } : message;
 }
 
-/** @param {{url?: string, title?: string}} tab */
-export function sessionStart(session, t, tab) {
-  return { type: 'session-start', session, t: time(t), url: text(tab.url), title: text(tab.title) };
+/** @param {number | null} [request] the start this error answers, if any */
+export function error(cause, request) {
+  return answering({ type: 'error', error: errorText(cause) }, request);
+}
+
+/**
+ * @param {{url?: string, title?: string}} tab
+ * @param {number | null} [request] the host's start this answers, if any
+ */
+export function sessionStart(session, t, tab, request) {
+  return answering({ type: 'session-start', session, t: time(t), url: text(tab.url), title: text(tab.title) }, request);
 }
 
 export function cdp(session, t, method, params) {
@@ -94,16 +112,18 @@ export function sessionEnd(session, t, reason) {
 /**
  * Checks a message from the host (ToExtension in src/protocol.rs). Returns
  * the command in a normalised form, or null for anything unknown or malformed.
- * @returns {null | {type: 'start', match: string | null} | {type: 'stop'}
- *   | {type: 'mark', text: string} | {type: 'report', session: string, path: string}}
+ * @returns {null | {type: 'start', match: string | null, request: number | null} | {type: 'stop'}
+ *   | {type: 'mark', text: string} | {type: 'report', session: string, path: string}
+ *   | {type: 'report-failed', session: string, reason: string}}
  */
 export function parseHostMessage(message) {
   if (!message || typeof message !== 'object') return null;
   switch (message.type) {
     case 'start':
       if (message.match != null && typeof message.match !== 'string') return null;
+      if (message.request != null && !isRequestId(message.request)) return null;
       // An empty match is kept, so it is refused rather than taken for none.
-      return { type: 'start', match: message.match ?? null };
+      return { type: 'start', match: message.match ?? null, request: message.request ?? null };
     case 'stop':
       return { type: 'stop' };
     case 'mark':
@@ -111,6 +131,9 @@ export function parseHostMessage(message) {
     case 'report':
       if (typeof message.session !== 'string' || typeof message.path !== 'string') return null;
       return { type: 'report', session: message.session, path: message.path };
+    case 'report-failed':
+      if (typeof message.session !== 'string' || typeof message.reason !== 'string') return null;
+      return { type: 'report-failed', session: message.session, reason: message.reason };
     default:
       return null;
   }

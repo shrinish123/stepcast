@@ -11,8 +11,8 @@ const fixture = JSON.parse(readFileSync(new URL('../../tests/fixtures/extension-
 /** Builds each fixture message the way the extension does. */
 const builders = {
   hello: (m) => messages.hello(m.version),
-  error: (m) => messages.error(new Error(m.error)),
-  'session-start': (m) => messages.sessionStart(m.session, m.t, { url: m.url, title: m.title, id: 42 }),
+  error: (m) => messages.error(new Error(m.error), m.request),
+  'session-start': (m) => messages.sessionStart(m.session, m.t, { url: m.url, title: m.title, id: 42 }, m.request),
   cdp: (m) => messages.cdp(m.session, m.t, m.method, m.params),
   // content/steps.js sends no value for a click.
   step: (m) => messages.step(m.session, { kind: m.kind, element: m.element, url: m.url, t: m.t, value: m.value ?? undefined }),
@@ -49,14 +49,31 @@ test('every host message in the fixture is understood', () => {
     assert.ok(parsed, JSON.stringify(message));
     assert.equal(parsed.type, message.type);
   }
-  assert.deepEqual(messages.parseHostMessage({ type: 'start' }), { type: 'start', match: null });
-  assert.deepEqual(messages.parseHostMessage({ type: 'start', match: 'app' }), { type: 'start', match: 'app' });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start' }), { type: 'start', match: null, request: null });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', match: 'app' }), { type: 'start', match: 'app', request: null });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', request: 0 }), { type: 'start', match: null, request: 0 });
   // Kept, so background.js can refuse it rather than record the active tab.
-  assert.deepEqual(messages.parseHostMessage({ type: 'start', match: '' }), { type: 'start', match: '' });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', match: '' }), { type: 'start', match: '', request: null });
+  assert.deepEqual(messages.parseHostMessage({ type: 'report-failed', session: 's', reason: 'disk full' }), {
+    type: 'report-failed',
+    session: 's',
+    reason: 'disk full',
+  });
+});
+
+test('an answer to a start echoes its request; any other message has none', () => {
+  const tab = { url: 'https://app.test', title: 'App' };
+  assert.equal(messages.sessionStart('s', 1, tab, 8).request, 8);
+  assert.equal(messages.error('no tab', 8).request, 8);
+  // A start from the popup, or a request the host could not have sent.
+  for (const request of [undefined, null, -1, 1.5, '8', Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal('request' in messages.sessionStart('s', 1, tab, request), false, String(request));
+    assert.equal('request' in messages.error('no tab', request), false, String(request));
+  }
 });
 
 test('malformed host messages are refused', () => {
-  for (const message of [null, 'stop', {}, { type: 'mark' }, { type: 'start', match: 3 }, { type: 'report', path: 1 }, { type: 'drive' }]) {
+  for (const message of [null, 'stop', {}, { type: 'mark' }, { type: 'start', match: 3 }, { type: 'start', request: -1 }, { type: 'start', request: '1' }, { type: 'start', request: 1.5 }, { type: 'report', path: 1 }, { type: 'report-failed', session: 's' }, { type: 'report-failed', reason: 'x' }, { type: 'drive' }]) {
     assert.equal(messages.parseHostMessage(message), null, JSON.stringify(message));
   }
 });

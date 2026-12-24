@@ -257,8 +257,10 @@ export class Recorder {
    * session-start (and the first screenshot was tried); rejects, having sent
    * the host nothing, when the tab cannot be recorded.
    * @param {chrome.tabs.Tab} tab
+   * @param {number | null} [request] the host's start this answers, echoed in
+   *   the session-start; none for a start from the popup
    */
-  async start(tab) {
+  async start(tab, request = null) {
     // A stop that comes while this start waits below ends it too.
     const stops = this.stops;
     await this.ready;
@@ -272,7 +274,7 @@ export class Recorder {
     if (this.lingering.has(tab.id)) throw new Error(NOT_ANSWERING);
     if (!this.host.connected) throw new Error('the stepcast app is not connected, so nothing could be saved');
     const session = new Session(tab.id, this.host.generation);
-    const promise = this.begin(session, tab);
+    const promise = this.begin(session, tab, request);
     this.starting.set(tab.id, { session, promise });
     try {
       await promise;
@@ -285,7 +287,7 @@ export class Recorder {
   }
 
   /** Attaches and enables the domains, within the start timeout, then sends the session-start. */
-  async begin(session, tab) {
+  async begin(session, tab, request) {
     try {
       await withTimeout(
         this.attachAndEnable(session),
@@ -302,7 +304,7 @@ export class Recorder {
     }
     session.announced = true;
     this.notice = null;
-    this.host.send(messages.sessionStart(session.id, Date.now(), tab));
+    this.host.send(messages.sessionStart(session.id, Date.now(), tab, request));
   }
 
   async attachAndEnable(session) {

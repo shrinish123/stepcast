@@ -21,10 +21,13 @@ export async function onHostMessage(raw) {
     host.send(messages.error(`unknown message from the host: ${JSON.stringify(raw).slice(0, 200)}`));
     return;
   }
+  // The session-start or error that answers a start echoes its request, so
+  // the host can tell which `stepcast start` it answers.
+  const request = message.type === 'start' ? message.request : null;
   try {
     switch (message.type) {
       case 'start':
-        await recorder.start(await findTab(message.match));
+        await recorder.start(await findTab(message.match), request);
         break;
       case 'stop':
         await stop();
@@ -33,20 +36,29 @@ export async function onHostMessage(raw) {
         recorder.mark(message.text);
         break;
       case 'report':
+        await chrome.storage.local.remove('reportFailed');
         await chrome.storage.local.set({ lastReport: message.path });
+        break;
+      case 'report-failed':
+        // The session was saved, but has no report to show: say why instead.
+        await chrome.storage.local.remove('lastReport');
+        await chrome.storage.local.set({ reportFailed: message.reason });
         break;
     }
   } catch (error) {
-    host.send(messages.error(error));
+    host.send(messages.error(error, request));
   }
 }
 
 /**
- * Stops every recording. The last report is forgotten first, so the popup
- * does not show it as this stop's report while the host builds that one.
+ * Stops every recording. The last report, or why it failed, is forgotten
+ * first, so the popup does not show it as this stop's while the host builds
+ * that one.
  */
 async function stop() {
-  const forgetting = recorder.recording ? chrome.storage.local.remove('lastReport').catch(() => {}) : null;
+  const forgetting = recorder.recording
+    ? Promise.all([chrome.storage.local.remove('lastReport'), chrome.storage.local.remove('reportFailed')]).catch(() => {})
+    : null;
   await recorder.stopAll();
   await forgetting;
 }
@@ -79,6 +91,7 @@ export async function onPopupMessage(message) {
   switch (message.popup) {
     case 'status': {
       const { lastReport } = await chrome.storage.local.get('lastReport');
+      const { reportFailed } = await chrome.storage.local.get('reportFailed');
       return {
         connected: host.connected,
         error: host.lastError,
@@ -86,6 +99,7 @@ export async function onPopupMessage(message) {
         tabs: await recordedTabs(),
         notice: recorder.notice,
         lastReport,
+        reportFailed,
       };
     }
     case 'start':

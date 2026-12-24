@@ -13,6 +13,8 @@ const reportEl = document.getElementById('report');
 const startButton = document.getElementById('start');
 const stopButton = document.getElementById('stop');
 
+const BUILDING = 'Building report…';
+
 /** The result of the last button press, shown instead of the state until `until`. */
 let result = { text: '', until: 0 };
 /** A button's request is out; its button stays disabled until the answer. */
@@ -61,10 +63,15 @@ function stateText(state) {
 }
 
 function render(state) {
-  statusEl.textContent = Date.now() < result.until ? result.text : stateText(state);
+  // A stop forgets the last report, so one known now is this stop's answer:
+  // "Building report…" no longer holds, even if it came before the reply.
+  const answered = result.text === BUILDING && Boolean(state.lastReport || state.reportFailed);
+  statusEl.textContent = Date.now() < result.until && !answered ? result.text : stateText(state);
   startButton.disabled = pending || !state.connected || state.recording;
   stopButton.disabled = pending || !state.recording;
-  reportEl.textContent = state.lastReport ? `Last report: ${state.lastReport}` : '';
+  if (state.lastReport) reportEl.textContent = `Last report: ${state.lastReport}`;
+  else if (state.reportFailed) reportEl.textContent = `No report: ${state.reportFailed}`;
+  else reportEl.textContent = '';
 }
 
 async function refresh() {
@@ -96,13 +103,14 @@ startButton.addEventListener('click', () =>
 stopButton.addEventListener('click', () =>
   press(
     () => ask({ popup: 'stop' }),
-    // The report line updates when the host reports the saved file.
-    (reply) => (reply.ok ? 'Building report…' : `Could not stop: ${reply.error}`),
+    // The report line updates when the host reports the saved file, or
+    // why it could not build it.
+    (reply) => (reply.ok ? BUILDING : `Could not stop: ${reply.error}`),
   ),
 );
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes.lastReport) refresh();
+  if (area === 'local' && (changes.lastReport || changes.reportFailed)) refresh();
 });
 
 refresh();

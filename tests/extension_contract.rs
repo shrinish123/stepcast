@@ -74,9 +74,10 @@ fn to_extension_type(msg: &ToExtension) -> &'static str {
         ToExtension::Stop => "stop",
         ToExtension::Mark { .. } => "mark",
         ToExtension::Report { .. } => "report",
+        ToExtension::ReportFailed { .. } => "report-failed",
     }
 }
-const TO_EXTENSION_TYPES: [&str; 4] = ["start", "stop", "mark", "report"];
+const TO_EXTENSION_TYPES: [&str; 5] = ["start", "stop", "mark", "report", "report-failed"];
 
 #[test]
 fn every_recorded_event_has_a_redaction_rule() {
@@ -120,4 +121,21 @@ fn the_host_sends_only_messages_the_extension_knows() {
     for kind in TO_EXTENSION_TYPES {
         assert!(seen.contains(&kind), "no {kind} message in the fixture");
     }
+}
+
+/// `request` is optional on both sides, so the round trips above would pass
+/// with it left out everywhere; the fixture must carry it where it can go.
+#[test]
+fn the_fixture_carries_the_start_request_both_ways() {
+    let carries = |direction: &str, kind: &str| {
+        fixture(direction)
+            .iter()
+            .any(|m| m["type"] == kind && m["request"].is_u64())
+    };
+    assert!(carries("toExtension", "start"), "no start with a request");
+    assert!(
+        carries("fromExtension", "session-start"),
+        "no session-start echoing a request"
+    );
+    assert!(carries("fromExtension", "error"), "no error echoing a request");
 }

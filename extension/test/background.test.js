@@ -166,6 +166,50 @@ test('a report path is kept for the popup', async () => {
   assert.deepEqual(port().types(), ['hello']);
 });
 
+test('a report that could not be built replaces the last report with why', async () => {
+  const worker = await startWorker();
+  browser.storage.lastReport = '/tmp/old/report.html';
+  const reason = 'session s was saved in /tmp/s, but its report could not be built: disk full; rebuild it with `stepcast report s`';
+  await worker.onHostMessage({ type: 'report-failed', session: 's', reason });
+  assert.equal(browser.storage.lastReport, undefined);
+  assert.equal(browser.storage.reportFailed, reason);
+  const status = await worker.onPopupMessage({ popup: 'status' });
+  assert.equal(status.lastReport, undefined);
+  assert.equal(status.reportFailed, reason);
+  // The next report clears the failure.
+  await worker.onHostMessage({ type: 'report', session: 't', path: '/tmp/t/report.html' });
+  assert.equal(browser.storage.lastReport, '/tmp/t/report.html');
+  assert.equal(browser.storage.reportFailed, undefined);
+  assert.deepEqual(port().types(), ['hello']);
+});
+
+test('the answer to a start from the host echoes its request', async () => {
+  const worker = await startWorker();
+  await worker.onHostMessage({ type: 'start', match: 'mail.test', request: 4 });
+  assert.equal(port().posted[1].type, 'session-start');
+  assert.equal(port().posted[1].request, 4);
+  await worker.onHostMessage({ type: 'start', match: 'nowhere.test', request: 5 });
+  assert.deepEqual(port().posted.at(-1), { type: 'error', error: 'no open tab\'s address contains "nowhere.test"', request: 5 });
+  await worker.onHostMessage({ type: 'start', match: 'mail.test', request: 6 });
+  assert.deepEqual(port().posted.at(-1), { type: 'error', error: 'already recording this tab', request: 6 });
+  // A start the host sent without a request (an older host) is answered without one.
+  await worker.onHostMessage({ type: 'start', match: 'mail.test' });
+  assert.deepEqual(port().posted.at(-1), { type: 'error', error: 'already recording this tab' });
+  // An error about a malformed message answers no start.
+  await worker.onHostMessage({ type: 'report-failed', session: 1, reason: 'x' });
+  assert.equal('request' in port().posted.at(-1), false);
+  await worker.recorder.stopAll();
+});
+
+test('a start from the popup sends no request', async () => {
+  const worker = await startWorker();
+  assert.deepEqual(await worker.onPopupMessage({ popup: 'start', tabId: 1 }), { ok: true });
+  const [, started] = port().posted;
+  assert.equal(started.type, 'session-start');
+  assert.equal('request' in started, false);
+  await worker.recorder.stopAll();
+});
+
 test('an unknown or malformed host message is answered with an error', async () => {
   const worker = await startWorker();
   for (const message of [{ type: 'drive' }, { type: 'start', match: 3 }, 'stop']) {
@@ -224,6 +268,11 @@ test('a stop forgets the last report, so the popup does not show it as the new o
   await worker.onHostMessage({ type: 'start' });
   await worker.onPopupMessage({ popup: 'stop' });
   assert.equal(browser.storage.lastReport, undefined);
+  // And so is a failure to build the last one.
+  browser.storage.reportFailed = 'session s was saved in /tmp/s, but its report could not be built';
+  await worker.onHostMessage({ type: 'start' });
+  await worker.onHostMessage({ type: 'stop' });
+  assert.equal(browser.storage.reportFailed, undefined);
 });
 
 test('a start for an address prefers a tab not yet recorded, and sees tabs still loading', async () => {
