@@ -29,6 +29,11 @@
 //! checked by looking up each whitespace- or punctuation-delimited run whole,
 //! which is linear but misses values with spaces or brackets inside.
 
+// Written before the bump to Rust 1.88 (which rmcp needs), from which clippy
+// suggests let-chains. Remove once the stacked PRs have landed and this
+// module is updated.
+#![allow(clippy::collapsible_if)]
+
 use aho_corasick::{AhoCorasick, AhoCorasickKind};
 use std::collections::{HashSet, VecDeque};
 use std::ops::Range;

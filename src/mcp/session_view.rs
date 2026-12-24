@@ -147,6 +147,8 @@ pub fn omitted(rec: &Recording) -> Value {
         "request_details": rec.totals.requests_without_detail,
         "console_messages": rec.console_omitted(),
         "timeline": rec.totals.timeline_omitted,
+        "navigations": rec.totals.navigations_omitted,
+        "requests_closed_early": rec.totals.requests_closed_early,
     })
 }
 
@@ -235,10 +237,11 @@ pub fn summary(loaded: &Loaded, report: Option<&Path>, first: usize) -> Value {
         "counts": {
             "steps": count(|e| matches!(e, Entry::Step { .. })),
             "notes": count(|e| matches!(e, Entry::Note { .. })),
-            "navigations": count(|e| matches!(e, Entry::Navigation { .. })),
+            "navigations": rec.totals.navigations,
             "screenshots": loaded.screenshots.len(),
             "requests": rec.totals.requests,
             "failed_requests": rec.failed_requests(),
+            "pending_requests": rec.totals.pending_requests,
             "console_messages": rec.totals.console,
             "console_errors": rec.console_errors(),
         },
@@ -289,12 +292,29 @@ pub fn steps(loaded: &Loaded) -> Vec<Value> {
                 "kind": "note",
                 "text": clip(text, MAX_TEXT),
             }),
-            Entry::Navigation { at, url } => json!({
-                "index": items.len(),
-                "t_ms": offset(loaded, *at),
-                "kind": "navigation",
-                "url": clip(url, MAX_URL),
-            }),
+            Entry::Navigation {
+                at,
+                url,
+                count,
+                first,
+            } => {
+                // A row can stand for several page changes in a row (a
+                // redirect chain, a single-page app's route changes): `url`
+                // is the last page, `first` the first one.
+                let mut item = json!({
+                    "index": items.len(),
+                    "t_ms": offset(loaded, *at),
+                    "kind": "navigation",
+                    "url": clip(url, MAX_URL),
+                });
+                if *count > 1 {
+                    item["count"] = json!(count);
+                }
+                if let Some(first) = first {
+                    item["first_url"] = json!(clip(first, MAX_URL));
+                }
+                item
+            }
             Entry::Screenshot { .. } => {
                 if let Some(last) = items.last_mut()
                     && last.get("screenshot").is_none()
@@ -603,6 +623,7 @@ pub(crate) mod tests {
                 t: 1_766_570_400_000.0,
                 url: "https://app.test/login?token=abc".into(),
                 title: "Login".into(),
+                request: None,
             },
             FromExtension::Step {
                 session: id.into(),
@@ -819,13 +840,14 @@ pub(crate) mod tests {
         assert_eq!(
             value["counts"],
             json!({"steps": 2, "notes": 1, "navigations": 1, "screenshots": 1, "requests": 2,
-                "failed_requests": 1, "console_messages": 2, "console_errors": 1})
+                "failed_requests": 1, "pending_requests": 0, "console_messages": 2, "console_errors": 1})
         );
         assert_eq!(value["dropped_events"], 0);
         assert_eq!(value["meta_problem"], Value::Null);
         assert_eq!(
             value["omitted"],
-            json!({"requests": 0, "request_details": 0, "console_messages": 0, "timeline": 0})
+            json!({"requests": 0, "request_details": 0, "console_messages": 0, "timeline": 0,
+                "navigations": 0, "requests_closed_early": 0})
         );
         assert_eq!(value["first_failed_requests"][0]["status"], 500);
         assert_eq!(value["first_console_errors"][0]["text"], "login failed: 500");

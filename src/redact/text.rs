@@ -12,6 +12,11 @@
 //! 7. `key: value` pairs with sensitive keys, also inside HTML-escaped JSON
 //!    (`{&quot;password&quot;:…}`).
 
+// Written before the bump to Rust 1.88 (which rmcp needs), from which clippy
+// suggests let-chains. Remove once the stacked PRs have landed and this
+// module is updated.
+#![allow(clippy::collapsible_if)]
+
 use super::memory::Recall;
 use super::rules::{self, KeyContext};
 use super::{MASK, MAX_NESTING, Redactor, is_masked, url};

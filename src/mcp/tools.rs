@@ -7,7 +7,7 @@
 
 use super::har;
 use super::session_view::{self as view, Loaded, MAX_RESULT_BYTES, UNTRUSTED_NOTE};
-use crate::cli::{record, sessions};
+use crate::cli::record;
 use crate::host::control;
 use crate::host::store::{EVENTS_FILE, META_FILE};
 use crate::paths::Paths;
@@ -157,21 +157,12 @@ impl Tools {
     }
 
     fn stop_recording(&self) -> ToolResult {
-        let open_before: Vec<String> = view::list(&self.paths)
-            .map_err(|e| format!("{e:#}"))?
-            .into_iter()
-            .filter(|s| !s.complete)
-            .map(|s| s.name)
-            .collect();
         // Every recorded tab stops; the host answers once each one is saved
-        // and its report built, or after about 165 seconds.
+        // and its report built, or after about 165 seconds. Its reply names
+        // every session that ended while it waited: each tab is its own
+        // session, with a report or in `failed` without one.
         let stopped = record::stop(&self.socket()).map_err(host_error)?;
-        // Each tab is its own session. A session saved without a report is
-        // not in `reports`: it is one of those open before that has ended.
-        let mut names: BTreeSet<String> = open_before
-            .into_iter()
-            .filter(|name| sessions::is_complete(&self.paths.session(name)))
-            .collect();
+        let mut names: BTreeSet<String> = stopped.failed.iter().map(|f| f.session.clone()).collect();
         for path in &stopped.reports {
             if let Some(name) = Path::new(path)
                 .parent()
@@ -184,7 +175,12 @@ impl Tools {
         let sessions: Vec<Value> = names
             .iter()
             .map(|name| {
-                let dir = self.paths.session(name);
+                // Names from the host are plain folder names; `resolve` makes
+                // sure, so a name can never point outside the sessions folder.
+                let dir = match view::resolve(&self.paths, Some(name)) {
+                    Ok((_, dir)) => dir,
+                    Err(err) => return json!({"session": name, "report": null, "error": format!("{err:#}")}),
+                };
                 let report = dir.join(REPORT_FILE);
                 let mut item = json!({
                     "session": name,
@@ -211,7 +207,7 @@ impl Tools {
             "reports": stopped.reports,
             "failed": stopped.failed,
             "sessions": sessions,
-            "next": "Call get_summary, get_network with failed_only, or get_console with level \"error\" to see what went wrong.",
+            "next": "Call get_summary with each session name, then get_network with failed_only or get_console with level \"error\" to see what went wrong.",
         })))
     }
 
@@ -735,20 +731,33 @@ pub fn definitions() -> Vec<ToolDef> {
             title: "Stop recording and build the report",
             description: "Stops recording every recorded tab (each tab is its own session), waits for \
                 the reports to be built (seconds usually, up to about 3 minutes for a very large \
-                session) and returns the report paths, the sessions whose report could not be built \
-                (`failed`, with the reason) and, per session, whether it ended normally, the number \
-                of steps, failed requests and console errors, and events dropped at the size limit. \
-                Fails with \"nothing is being recorded\" when no tab is. Then read the session with \
+                session) and returns the report paths, the sessions saved without a report (`failed`: \
+                the session name, its folder and why; what was recorded is still there and the reading \
+                tools work on it) and, per session, whether it ended normally, the number of steps, \
+                failed requests and console errors, and events dropped at the size limit. Fails with \
+                \"nothing is being recorded\" when no tab is. Then read each session by its name with \
                 get_summary, get_network and get_console."
                 .into(),
             input_schema: object(json!({}), &[]),
             output_schema: output(
                 json!({
                     "stopped": {"type": "boolean"},
-                    "report": {"type": "string", "description": "Path of the newest report built."},
+                    "report": {"type": ["string", "null"], "description": "Path of the newest report built, null when none was."},
                     "reports": {"type": "array", "items": {"type": "string"}, "description": "Every report built, oldest first."},
-                    "failed": {"type": "array", "items": {"type": "string"}, "description": "Sessions saved without a report, with the reason."},
-                    "sessions": {"type": "array", "items": {"type": "object"}},
+                    "failed": {
+                        "type": "array",
+                        "description": "Sessions saved without a report, in the order they ended.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "session": {"type": "string", "description": "The session name, for get_summary and the other reading tools."},
+                                "dir": {"type": "string", "description": "The session folder."},
+                                "reason": {"type": "string", "description": "Why it has no report, and what to do."},
+                            },
+                            "required": ["session", "dir", "reason"],
+                        },
+                    },
+                    "sessions": {"type": "array", "items": {"type": "object"}, "description": "Every session that ended, by name: the ones with a report and the ones in `failed`."},
                     "next": {"type": "string"},
                 }),
                 &["stopped", "report", "reports", "failed", "sessions"],
@@ -775,11 +784,14 @@ pub fn definitions() -> Vec<ToolDef> {
             title: "Summarise a session",
             description: format!(
                 "Summarises a session: page title and URL, start time, duration, counts (steps, notes, \
-                 navigations, screenshots, requests, failed requests, console messages and errors), \
+                 navigations, screenshots, requests, failed requests, requests that never finished, \
+                 console messages and errors), \
                  whether it is complete (false while it is being recorded, or if it was interrupted) \
                  and why it ended, how many values were redacted, events dropped at the session's \
                  size limit, what was counted but not kept (`omitted`: requests, request headers and \
-                 bodies, console messages, timeline items), the report path, and the first \
+                 bodies, console messages, timeline items, page changes past the listed rows, and \
+                 `requests_closed_early`: requests listed as unfinished because too many were in flight \
+                 at once), the report path, and the first \
                  {FIRST_PROBLEMS} failed requests and console errors (get_console has their whole \
                  text). Start here. {UNTRUSTED_NOTE}"
             ),
@@ -822,7 +834,10 @@ pub fn definitions() -> Vec<ToolDef> {
             description: format!(
                 "Returns what happened, in order: clicks, inputs and submits (with the element's role, \
                  accessible name, test id, id, tag and placeholder, and the value typed, already \
-                 redacted), notes and page navigations. t_ms is the time since the session started. \
+                 redacted), notes and page navigations. Page changes of the tab in a row (redirects, \
+                 route changes) share one navigation item: `url` is the last page and, when it stands \
+                 for more than one, `count` says how many and `first_url` is the first page. t_ms is \
+                 the time since the session started. \
                  A step may carry `screenshot` (an index for get_screenshot), `problems_after` (indexes \
                  of failed requests and console errors that came before the next item; see get_request \
                  and get_console) and `suggested_locator`, a Playwright locator guessed from the \

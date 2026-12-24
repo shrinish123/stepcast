@@ -222,7 +222,7 @@ Tools:
 |---|---|
 | `start_recording` | Starts recording the tab whose URL contains `match`, or the active tab |
 | `add_note` | Adds a note to the step list (`stepcast mark`) |
-| `stop_recording` | Stops, builds the reports, returns their paths, sessions saved without one, and each session's counts |
+| `stop_recording` | Stops, builds the reports, returns their paths, the sessions saved without one (name, folder and reason), and each session's counts |
 | `list_sessions` | Saved sessions, newest first, with start time, URL, title, report and whether each is complete |
 | `get_summary` | Title, URL, duration, counts, end reason, what was dropped or not kept, first failed requests and console errors |
 | `get_steps` | Clicks, inputs, submits, notes and navigations, with a suggested Playwright locator |

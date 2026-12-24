@@ -5,7 +5,7 @@ use super::session_view::tests::{SESSION, record_sample};
 use super::tools::{Output, ToolResult, Tools, definitions};
 use super::{to_result, tool_list};
 use crate::paths::Paths;
-use crate::protocol::{ControlRequest, ControlResponse};
+use crate::protocol::{ControlRequest, ControlResponse, FailedSession};
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -493,9 +493,11 @@ fn stop_recording_returns_every_stopped_session_with_counts() {
     let report = paths.session(NEWER).join("report.html");
     let host = fake_host(
         &paths,
-        ControlResponse::Report {
-            path: report.display().to_string(),
-            others: vec![paths.session(SESSION).join("report.html").display().to_string()],
+        ControlResponse::Stopped {
+            reports: vec![
+                paths.session(SESSION).join("report.html").display().to_string(),
+                report.display().to_string(),
+            ],
             failed: Vec::new(),
         },
         move || {
@@ -536,12 +538,15 @@ fn stop_recording_lists_sessions_saved_without_a_report() {
     let tools = Tools::new(paths.clone());
     let finished = paths.clone();
     let report = paths.session(NEWER).join("report.html");
-    let failure = format!("session {SESSION} was saved, but its report could not be built: disk full");
+    let failure = FailedSession {
+        session: SESSION.into(),
+        dir: paths.session(SESSION).display().to_string(),
+        reason: format!("session {SESSION} was saved, but its report could not be built: disk full"),
+    };
     let host = fake_host(
         &paths,
-        ControlResponse::Report {
-            path: report.display().to_string(),
-            others: Vec::new(),
+        ControlResponse::Stopped {
+            reports: vec![report.display().to_string()],
             failed: vec![failure.clone()],
         },
         move || {
@@ -553,12 +558,77 @@ fn stop_recording_lists_sessions_saved_without_a_report() {
     );
     let out = ok(&tools, "stop_recording", json!({}));
     host.join().unwrap();
-    assert_eq!(out["failed"], json!([failure]));
+    assert_eq!(
+        out["failed"],
+        json!([{"session": SESSION, "dir": failure.dir, "reason": failure.reason}])
+    );
     let sessions = out["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 2, "{out}");
     assert_eq!(sessions[0]["session"], SESSION);
     assert_eq!(sessions[0]["report"], Value::Null);
+    // The reading tools work on a session saved without a report.
+    assert_eq!(sessions[0]["complete"], true);
+    assert_eq!(sessions[0]["steps"], 3);
     assert_eq!(sessions[1]["report"], report.display().to_string());
+    let summary = ok(&tools, "get_summary", json!({"session": failure.session}));
+    assert_eq!(summary["report"], Value::Null);
+}
+
+#[test]
+fn stop_recording_with_no_report_built_returns_a_null_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    record_sample(&paths, SESSION, false);
+    let tools = Tools::new(paths.clone());
+    let finished = paths.clone();
+    let failure = FailedSession {
+        session: SESSION.into(),
+        dir: paths.session(SESSION).display().to_string(),
+        reason: "the host exited before building its report".into(),
+    };
+    let host = fake_host(
+        &paths,
+        ControlResponse::Stopped {
+            reports: Vec::new(),
+            failed: vec![failure],
+        },
+        move || fs::write(finished.session(SESSION).join("meta.json"), "{}").unwrap(),
+    );
+    let out = ok(&tools, "stop_recording", json!({}));
+    host.join().unwrap();
+    assert_eq!(out["report"], Value::Null);
+    assert_eq!(out["reports"], json!([]));
+    assert_eq!(out["failed"][0]["session"], SESSION);
+    assert_eq!(out["sessions"][0]["session"], SESSION);
+}
+
+#[test]
+fn stop_recording_never_reads_outside_the_sessions_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    let tools = Tools::new(paths.clone());
+    let host = fake_host(
+        &paths,
+        ControlResponse::Stopped {
+            reports: Vec::new(),
+            failed: vec![FailedSession {
+                session: "../outside".into(),
+                dir: "/elsewhere".into(),
+                reason: "saving session ../outside: no".into(),
+            }],
+        },
+        || {},
+    );
+    let out = ok(&tools, "stop_recording", json!({}));
+    host.join().unwrap();
+    assert_eq!(out["sessions"][0]["session"], "../outside");
+    assert!(
+        out["sessions"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("no session named"),
+        "{out}"
+    );
 }
 
 /// A session of `count` successful GETs, written as stored records.
@@ -885,4 +955,35 @@ fn string_limits_count_characters() {
             }
         }
     }
+}
+
+#[test]
+fn steps_show_page_changes_joined_in_one_row() {
+    let (_tmp, paths, tools) = setup();
+    let dir = paths.session(NEWER);
+    fs::create_dir_all(&dir).unwrap();
+    let navigated = |t: f64, url: &str| {
+        json!({"type": "cdp", "t": t, "method": "Page.frameNavigated",
+            "params": {"frame": {"id": "1", "url": url}}})
+    };
+    let lines = [
+        json!({"type": "session-start", "t": 0.0, "url": "https://app.test/", "title": "App"}),
+        navigated(10.0, "https://app.test/a"),
+        navigated(20.0, "https://app.test/b"),
+        navigated(30.0, "https://app.test/c"),
+        json!({"type": "session-end", "t": 40.0, "reason": "stopped"}),
+    ];
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    fs::write(dir.join("events.jsonl"), text).unwrap();
+    fs::write(dir.join("meta.json"), "{}").unwrap();
+    let out = ok(&tools, "get_steps", json!({"session": NEWER}));
+    let items = out["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{out}");
+    assert_eq!(items[0]["kind"], "navigation");
+    assert_eq!(items[0]["url"], "https://app.test/c");
+    assert_eq!(items[0]["first_url"], "https://app.test/a");
+    assert_eq!(items[0]["count"], 3);
+    let summary = ok(&tools, "get_summary", json!({"session": NEWER}));
+    assert_eq!(summary["counts"]["navigations"], 3);
+    assert_eq!(summary["omitted"]["navigations"], 0);
 }

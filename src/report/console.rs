@@ -1,9 +1,9 @@
 //! Console text the way DevTools shows it, from the `Runtime.RemoteObject`
 //! arguments and exception details Chrome sends.
 
-// Code from before the bump to Rust 1.88 (which rmcp needs), where clippy
-// started to suggest let-chains and `is_multiple_of`. Remove once the stacked
-// PRs have landed and this module is updated.
+// Written before the bump to Rust 1.88 (which rmcp needs), from which clippy
+// suggests let-chains. Remove once the stacked PRs have landed and this
+// module is updated.
 #![allow(clippy::collapsible_if)]
 
 use serde_json::Value;

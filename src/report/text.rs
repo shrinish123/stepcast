@@ -1,8 +1,8 @@
 //! Cutting long text short, by characters, never inside one.
 
-// Code from before the bump to Rust 1.88 (which rmcp needs), where clippy
-// started to suggest let-chains and `is_multiple_of`. Remove once the stacked
-// PRs have landed and this module is updated.
+// Written before the bump to Rust 1.88 (which rmcp needs), from which clippy
+// suggests `is_multiple_of`. Remove once the stacked PRs have landed and this
+// module is updated.
 #![allow(clippy::manual_is_multiple_of)]
 
 use std::borrow::Cow;

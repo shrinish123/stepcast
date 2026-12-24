@@ -23,11 +23,6 @@
 //! bits lose precision and whitespace is not kept there. JSON with nothing to
 //! mask is returned exactly as recorded.
 
-// Code from before the bump to Rust 1.88 (which rmcp needs), where clippy
-// started to suggest let-chains and `is_multiple_of`. Remove once the stacked
-// PRs have landed and this module is updated.
-#![allow(clippy::collapsible_if)]
-
 mod body;
 mod cdp;
 mod cookies;
