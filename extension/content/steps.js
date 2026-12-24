@@ -1,8 +1,9 @@
 // Injected into every frame of the recorded tab. Reports clicks, inputs and
 // submits as steps, with what the page says about the element (role,
 // accessible name, test id), so a step reads as "Clicked button “Create
-// project”". Values typed into fields that look secret are never sent; the
-// host redacts the rest again before anything is stored.
+// project”". Values typed into fields that look secret, or into anything the
+// app marked `data-stepcast-mask`, are never sent, and an element in a marked
+// one is not named; the host redacts the rest again before anything is stored.
 //
 // A classic script, run with chrome.scripting.executeScript in the
 // extension's isolated world. The listeners are armed only while the tab is
@@ -37,6 +38,8 @@
   const MAX_NAME = 80;
   const MAX_VALUE = 200;
   const REDACTED = '[redacted]';
+  /** What an app marks an element with to keep its text out. */
+  const MASK = '[data-stepcast-mask]';
   // A rich editor (contenteditable) fires no change event, so what was typed
   // is reported when the person leaves it, sends it (a chat box cleared after
   // Enter), acts elsewhere, leaves the page, or pauses this long.
@@ -105,24 +108,32 @@
   }
 
   function accessibleName(el) {
+    // A marked element's names are page text the app keeps out.
+    if (isMasked(el)) return '';
     const label = attr(el, 'aria-label');
     if (label) return clip(label);
     const labelledBy = attr(el, 'aria-labelledby');
     if (labelledBy) {
       // The labelling elements share the element's document or shadow root.
       const root = el.getRootNode();
-      const text = clip(labelledBy.split(/\s+/).map((id) => root.getElementById?.(id)?.innerText ?? '').join(' '));
+      const text = clip(
+        labelledBy
+          .split(/\s+/)
+          .map((id) => root.getElementById?.(id))
+          .map((labelling) => (labelling && !touchesMask(labelling) ? labelling.innerText : ''))
+          .join(' '),
+      );
       if (text) return text;
     }
     const labels = FORM_CONTROL.has(el.tagName) ? [...(el.labels ?? [])] : [];
-    const labelText = clip(labels.map((l) => l.innerText).join(' '));
+    const labelText = clip(labels.map((l) => (touchesMask(l) ? '' : l.innerText)).join(' '));
     if (labelText) return labelText;
     if (el.tagName === 'INPUT' && ['button', 'submit', 'reset'].includes(inputType(el))) return clip(el.value);
     // Own text only for something one acts on, such as a button: innerText of
     // anything else (a form, a page-wide wrapper) can be the whole page, which
     // costs a layout and would carry the page's text out as a name. A field's
     // own text is its value (or, for a select, every option): never its name.
-    const ownText = !isField(el) && el.matches(ACTIONABLE) && !isLarge(el) && !isMasked(el) ? clip(el.innerText) : '';
+    const ownText = !isField(el) && el.matches(ACTIONABLE) && !isLarge(el) && !holdsMask(el) ? clip(el.innerText) : '';
     return ownText || clip(attr(el, 'placeholder')) || clip(attr(el, 'title')) || clip(attr(el, 'alt')) || clip(attr(el, 'name'));
   }
 
@@ -152,7 +163,7 @@
       testid: attr(el, 'data-testid') || attr(el, 'data-test'),
       id: attr(el, 'id'),
       inputType: inputType(el),
-      placeholder: attr(el, 'placeholder'),
+      placeholder: isMasked(el) ? '' : attr(el, 'placeholder'),
     };
   }
 
@@ -180,9 +191,38 @@
     }
   }
 
-  /** Whether the app marked the element, or one it is in, to be kept out (`data-stepcast-mask`). */
+  /**
+   * Whether the app marked the element, or one it is in, to be kept out
+   * (`data-stepcast-mask`), looking out of shadow roots and of frames whose
+   * parent this frame can read.
+   */
   function isMasked(el) {
-    return Boolean(el.closest?.('[data-stepcast-mask]'));
+    let node = el;
+    for (let hops = 0; node && hops < 64; hops += 1) {
+      if (node.closest?.(MASK)) return true;
+      const root = node.getRootNode?.();
+      if (root?.host) {
+        node = root.host;
+        continue;
+      }
+      try {
+        node = node.ownerDocument?.defaultView?.frameElement ?? null;
+      } catch {
+        // A frame of another origin: its parent cannot be read.
+        node = null;
+      }
+    }
+    return false;
+  }
+
+  /** Whether a marked element is inside `el` (not looking into shadow roots). */
+  function holdsMask(el) {
+    return Boolean(el.querySelector?.(MASK));
+  }
+
+  /** Whether `el` is marked, is in a marked element, or holds one. */
+  function touchesMask(el) {
+    return isMasked(el) || holdsMask(el);
   }
 
   function isSecretField(el) {
@@ -196,7 +236,8 @@
 
   /** Whether an editor's text is secret: the editor, or the custom field it is part of, looks secret. */
   function isSecretEditor(host) {
-    if (isSecretField(host)) return true;
+    // Its text is all of it, a marked paragraph inside included.
+    if (isSecretField(host) || holdsMask(host)) return true;
     const field = host.parentElement?.closest(FIELD_ROLE);
     return Boolean(field) && isSecretField(field);
   }

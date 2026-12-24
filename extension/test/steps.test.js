@@ -492,7 +492,13 @@ test('an editor inside a custom field that looks secret is redacted', () => {
   assert.equal(page.sent[0].value, '[redacted]');
 });
 
-test('an editor or field marked data-stepcast-mask, or inside one, is redacted and not named by its text', () => {
+/** Makes `el` hold `marked`, as querySelector('[data-stepcast-mask]') finds it. */
+function holding(el, marked) {
+  el.querySelector = (selector) => (selector === '[data-stepcast-mask]' ? marked : null);
+  return el;
+}
+
+test('an editor or field marked data-stepcast-mask, or inside a marked element, is redacted', () => {
   const page = loadPage();
   const box = editor('my private note', { 'data-stepcast-mask': '' });
   page.fire('input', box);
@@ -502,10 +508,55 @@ test('an editor or field marked data-stepcast-mask, or inside one, is redacted a
   const field = new FakeElement('input', { attrs: { name: 'title' }, parent: panel, props: { value: 'Q3 plan' } });
   page.fire('change', field);
   assert.equal(page.sent[1].value, '[redacted]');
+  const inner = editor('draft');
+  inner.parentElement = panel;
+  inner.parentNode = panel;
+  page.fire('input', inner);
+  page.fire('focusout', inner);
+  assert.equal(page.sent[2].value, '[redacted]');
+});
+
+test('an editor holding a marked part is redacted whole', () => {
+  const page = loadPage();
+  const host = editor('public secret part');
+  const part = editor('secret part', { 'data-stepcast-mask': '' });
+  part.parentElement = host;
+  part.parentNode = host;
+  holding(host, part);
+  page.fire('input', part);
+  page.fire('focusout', part);
+  assert.equal(page.sent[0].value, '[redacted]');
+});
+
+test('a field in a shadow root under a marked element is redacted', () => {
+  const page = loadPage();
+  const panel = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
+  const root = new FakeShadowRoot(new FakeElement('my-field', { parent: panel }));
+  const input = new FakeElement('input', { attrs: { name: 'title' }, parent: root, props: { value: 'shadow text' } });
+  page.fire('focusin', input);
+  page.fire('change', input);
+  assert.equal(page.sent.at(-1).value, '[redacted]');
+});
+
+test('an element is not named by marked text', () => {
+  const page = loadPage();
+  const panel = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
+  const name = () => page.sent.at(-1).element.name;
   page.fire('click', new FakeElement('button', { text: 'Pay Sam 500', parent: panel }));
-  assert.equal(page.sent[2].element.name, '');
+  assert.equal(name(), '');
+  page.fire('click', new FakeElement('button', { attrs: { 'aria-label': 'Pay Sam', placeholder: 'Sam' }, parent: panel }));
+  assert.equal(name(), '');
+  assert.equal(page.sent.at(-1).element.placeholder, '');
+  const label = new FakeElement('label', { text: 'Salary 9000', parent: panel });
+  page.fire('click', new FakeElement('input', { attrs: { type: 'checkbox', name: 'opt' }, props: { labels: [label] } }));
+  assert.equal(name(), 'opt', 'a label inside a marked element does not name');
+  const button = new FakeElement('button', { text: 'Pay Sam 500' });
+  const amount = new FakeElement('span', { text: 'Sam 500', parent: button, attrs: { 'data-stepcast-mask': '' } });
+  holding(button, amount);
+  page.fire('click', amount);
+  assert.equal(name(), '', 'a button holding marked text is not named by it');
   page.fire('click', new FakeElement('button', { text: 'Save' }));
-  assert.equal(page.sent[3].element.name, 'Save', 'unmarked text still names');
+  assert.equal(name(), 'Save', 'unmarked text still names');
 });
 
 test('typing in a focused field with no change event yet is sent when disarmed or the page goes away', () => {

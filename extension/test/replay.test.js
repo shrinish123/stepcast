@@ -170,7 +170,6 @@ test('a first snapshot too large to send ends the document recording', () => {
 
 test('a contenteditable editor is recorded as page text, unless marked to be masked', () => {
   const { maskTextSelector } = loadPage().record.calls[0];
-  assert.doesNotMatch(maskTextSelector, /contenteditable/);
   assert.match(maskTextSelector, /^\[data-stepcast-mask\]$/);
 });
 

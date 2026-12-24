@@ -202,11 +202,16 @@ What it keeps out:
   `data-stepcast-mask` attribute (any value, at any depth) is replaced by
   stars, and an element with a `data-stepcast-block` attribute is recorded as
   an empty box of its size. Mark an editor `data-stepcast-mask` to mask what
-  is written in it: its text is masked in the replay, and what is typed in it
-  is `[redacted]` in the step list. The host masks text under
-  `data-stepcast-mask` again itself, also when the attribute is added later,
-  and keeps it masked if the attribute is taken away. The attribute does not
-  change the screenshots, which show the page as it was on screen.
+  is written in it: its text is masked in the replay, what is typed in it is
+  `[redacted]` in the step list, and nothing in it names a step's element.
+  The host masks text under `data-stepcast-mask` again itself, from the moment
+  the attribute appears (text recorded before stays as it was), and keeps it
+  masked if the attribute is taken away, until the page's next full snapshot.
+  The attribute masks text, not attributes: a placeholder, a `title` or a
+  button's label (`<input type="submit" value>`) inside a marked element is
+  still recorded; use `data-stepcast-block` for those. It does not change the
+  screenshots either, which show the page as it was on screen. The step list
+  cannot see a mark around a frame from another origin.
 - Scripts, comments, event handlers, `javascript:` links and `<meta>`
   contents are not recorded, nor the addresses of `<link>` elements other
   than stylesheets (`preconnect`, `dns-prefetch`), so opening a report never
