@@ -5,6 +5,7 @@
 
 pub mod cli;
 pub mod host;
+pub mod mcp;
 pub mod paths;
 pub mod protocol;
 pub mod redact;

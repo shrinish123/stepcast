@@ -35,6 +35,11 @@
 //!   number is masked under keys that may hold one, and token shapes are
 //!   masked under any key or none.
 
+// Written before the bump to Rust 1.88 (which rmcp needs), from which clippy
+// suggests let-chains. Remove once the stacked PRs have landed and this
+// module is updated.
+#![allow(clippy::collapsible_if)]
+
 use super::rules::{self, KeyContext, ProseRule};
 use super::{MASK, MAX_NESTING, Redactor, is_masked, url};
 use base64::Engine;

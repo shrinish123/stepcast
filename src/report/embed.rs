@@ -61,6 +61,13 @@ impl Jpeg {
     }
 }
 
+impl Jpeg {
+    /// Where the screenshot is on disk.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 impl fmt::Display for Jpeg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // `Screenshots::get` saw the file; if it vanished since, rendering fails

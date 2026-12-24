@@ -177,6 +177,84 @@ and Indian identifiers (Aadhaar, PAN, UPI PINs, bank account numbers), but it
 works by names and patterns and cannot know every format. Review a report
 before you share it.
 
+## Use with AI agents (MCP)
+
+`stepcast mcp` is an MCP server in the same binary. It talks MCP over stdin
+and stdout, which is how Claude Code, Cursor and Codex run local MCP servers.
+It serves the current MCP revision (2026-07-28) and the earlier ones that start
+with `initialize`. Install stepcast and the extension first (see above).
+
+Claude Code:
+
+```sh
+claude mcp add stepcast -- stepcast mcp
+```
+
+Cursor (`~/.cursor/mcp.json`, or `.cursor/mcp.json` in a project):
+
+```json
+{
+  "mcpServers": {
+    "stepcast": { "command": "stepcast", "args": ["mcp"] }
+  }
+}
+```
+
+Codex (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.stepcast]
+command = "stepcast"
+args = ["mcp"]
+# Codex gives a tool 60 seconds by default; stop_recording can take up to
+# about 3 minutes on a very large session.
+tool_timeout_sec = 200
+```
+
+If the client cannot find `stepcast` on its `PATH`, give the full path (often
+`~/.cargo/bin/stepcast`).
+
+Most calls return at once. `start_recording` waits up to about 15 seconds for
+the extension, and `stop_recording` waits for the reports to be built:
+seconds usually, up to about 3 minutes for a very large session. Claude Code
+has no lower limit unless `MCP_TOOL_TIMEOUT` is set (and moves a call that runs
+past two minutes to a background task). Cursor documents no setting for this.
+If a client gives up on `stop_recording`, the recording still stops and the
+reports are still built: read them with `list_sessions` and `get_summary`.
+
+Tools:
+
+| Tool | What it does |
+|---|---|
+| `start_recording` | Starts recording the tab whose URL contains `match`, or the active tab |
+| `add_note` | Adds a note to the step list (`stepcast mark`) |
+| `stop_recording` | Stops, builds the reports, returns their paths, the sessions saved without one (name, folder and reason), and each session's counts |
+| `list_sessions` | Saved sessions, newest first, with start time, URL, title, report and whether each is complete |
+| `get_summary` | Title, URL, duration, counts, end reason, what was dropped or not kept, first failed requests and console errors |
+| `get_steps` | Clicks, inputs, submits, notes and navigations, with a suggested Playwright locator |
+| `get_network` | Requests, filtered by `failed_only`, `url_contains`, `resource_type`, `method` |
+| `get_request` | One request: headers, request body, status, timing (headers and body are kept for a session's first 2,000 failed and 2,000 other requests; very long headers are cut to keep the result small, and `export_har` has them in full) |
+| `get_console` | Console messages, from a lowest `level` up |
+| `export_har` | Writes `session.har` (HAR 1.2) into the session folder |
+| `get_screenshot` | A screenshot as an image, by `index` or by `step` |
+
+The reading tools take an optional `session` (a name from `list_sessions`; by
+default the most recently started session) and page long results with `limit`
+and `offset`. A typical agent flow:
+
+1. `start_recording` with `match: "localhost:3000"`.
+2. Do the work with the agent's own browser tool (stepcast only records).
+3. `add_note` at key moments, such as "Submitted the signup form".
+4. `stop_recording`.
+5. `get_summary`, then `get_network` with `failed_only: true` or `get_console`
+   with `level: "error"`, and `get_request` for the details.
+6. Fix the code, and record again to check.
+
+Everything the tools return was redacted when it was recorded. Text from the
+page (titles, element names, console messages, headers) is still untrusted: the
+tool descriptions tell the agent to treat it as data, not instructions. No tool
+runs anything in the page.
+
 ## Development
 
 ```sh

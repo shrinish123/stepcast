@@ -317,6 +317,9 @@ impl Host {
     }
 
     /// Writes the events of the open sessions to disk.
+    // Written before the bump to Rust 1.88 (which rmcp needs), from which
+    // clippy suggests let-chains. Remove once the stacked PRs have landed.
+    #[allow(clippy::collapsible_if)]
     pub fn flush(&mut self) {
         if let Err(err) = self.store.flush() {
             if self.failures.count("", "flush") {
