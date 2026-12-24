@@ -31,8 +31,13 @@ Chrome tab ──► stepcast extension ──native messaging──► stepcast
 
 ```sh
 cargo install --path .
-stepcast install          # registers the native host with Chrome, Edge, Brave, Chromium
+stepcast install
 ```
+
+`stepcast install` registers the native host with each Chrome, Chromium, Edge
+and Brave it finds (a browser counts once it has been opened at least once), and
+prints the files it wrote. Run it again after moving the binary.
+`stepcast uninstall` removes the registration.
 
 Then load the extension: open `chrome://extensions`, turn on Developer mode,
 click "Load unpacked" and choose the `extension/` folder. Do this in every
@@ -43,18 +48,27 @@ profile you want to record from.
 From the extension: click the stepcast icon, then **Record this tab**, and
 **Stop and build report** when you're done.
 
-From a terminal or an AI agent:
+From a terminal or an AI agent, with the browser open:
 
 ```sh
-stepcast start --match localhost:3000   # record the tab whose URL contains this
+stepcast start --match localhost:3000   # record the first tab whose URL contains this
 stepcast mark "Submitted the signup form"
 stepcast stop                           # prints the report path
 stepcast open                           # opens the latest report
-stepcast list                           # all sessions
+stepcast open <session>                 # opens one session's report
+stepcast list                           # all sessions, oldest first
+stepcast report <session>               # rebuilds a session's report
 ```
 
+`stepcast start` without `--match` records the active tab. The terminal commands
+reach the extension through the first browser profile that connected to the
+host; when several profiles are open, record the others from their popup.
+
 Sessions are saved in `~/.stepcast/sessions/<id>/` (`report.html`,
-`events.jsonl`, `shots/`). Set `STEPCAST_HOME` to use another folder.
+`events.jsonl`, `shots/`), and the host logs to `~/.stepcast/host.log`.
+`STEPCAST_HOME` moves this folder, but the host only sees it if the browser
+itself was started with it set; otherwise the CLI and the host look in
+different folders.
 
 ## Development
 

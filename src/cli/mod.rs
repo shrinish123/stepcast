@@ -1,15 +1,15 @@
-//! Command-line interface. Recording commands talk to the running native
-//! host over its control socket; the rest work on the files in `~/.stepcast`.
+//! Command-line interface. `start`, `mark` and `stop` talk to the native host
+//! the browser is running, over its control socket; the other commands work on
+//! the files in the stepcast folder and the browsers' manifest folders.
 
 mod install;
+mod record;
+mod sessions;
 
-use crate::host::control;
 use crate::paths::Paths;
-use crate::protocol::{ControlRequest, ControlResponse};
-use crate::report::{self, REPORT_FILE};
+use crate::report;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 
@@ -17,7 +17,9 @@ use std::process::Command as Process;
 #[command(
     name = "stepcast",
     version,
-    about = "Record a browser session as a local, redacted, step-by-step report"
+    about = "Record a browser session as a local, redacted, step-by-step report",
+    after_help = "Run `stepcast install` once, load the extension, then record from the \
+                  extension's popup or with `stepcast start` and `stepcast stop`."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -26,9 +28,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Register the native messaging host with Chrome-family browsers.
+    /// Register the native messaging host with Chrome, Chromium, Edge and Brave.
     Install,
-    /// Start recording a tab.
+    /// Remove the native messaging host registration from every browser.
+    Uninstall,
+    /// Start recording a tab. Needs the browser open with the stepcast extension.
     Start {
         /// Record the first tab whose URL contains this text (default: the active tab).
         #[arg(long = "match", value_name = "TEXT")]
@@ -37,17 +41,17 @@ enum Command {
     /// Add a note to the step list of the current recording.
     Mark {
         /// The note, for example "Submitted the signup form".
-        #[arg(required = true)]
-        text: Vec<String>,
+        #[arg(required = true, value_name = "TEXT")]
+        words: Vec<String>,
     },
-    /// Stop recording and print the report path.
+    /// Stop recording and print the path of the report.
     Stop,
     /// Open a report in the default browser.
     Open {
-        /// Session name; the latest report when left out.
+        /// Session name, as shown by `stepcast list`; the latest report when left out.
         session: Option<String>,
     },
-    /// List recorded sessions, oldest first.
+    /// List saved sessions, oldest first.
     List,
     /// Rebuild a session's report, for example after upgrading stepcast.
     Report {
@@ -59,110 +63,112 @@ enum Command {
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
     let paths = Paths::from_env()?;
+    let socket = paths.control_socket();
     match cli.command {
         Command::Install => install(),
+        Command::Uninstall => uninstall(),
         Command::Start { url_match } => {
-            expect_ok(&paths, ControlRequest::Start { url_match })?;
-            println!("Recording. Run `stepcast stop` when done.");
+            record::start(&socket, url_match)?;
+            println!("Start sent to the browser. Run `stepcast stop` when done.");
             Ok(())
         }
-        Command::Mark { text } => expect_ok(&paths, ControlRequest::Mark { text: text.join(" ") }),
-        Command::Stop => match control::request(&paths.control_socket(), &ControlRequest::Stop)? {
-            ControlResponse::Report { path } => {
-                println!("{path}");
-                Ok(())
-            }
-            ControlResponse::Error { message } => bail!(message),
-            ControlResponse::Ok => bail!("the host stopped without a report"),
-        },
-        Command::Open { session } => open(&report_path(&paths, session.as_deref())?),
+        Command::Mark { words } => record::mark(&socket, &words),
+        Command::Stop => {
+            println!("{}", record::stop(&socket)?);
+            Ok(())
+        }
+        Command::Open { session } => open(&paths, session.as_deref()),
         Command::List => list(&paths),
         Command::Report { session } => {
-            let path = report::build(&session_dir(&paths, &session)?)?;
-            println!("{}", path.display());
+            let report = report::build(&sessions::dir(&paths, &session)?)?;
+            println!("{}", report.display());
             Ok(())
         }
     }
 }
 
+fn open(paths: &Paths, session: Option<&str>) -> Result<()> {
+    let report = match session {
+        Some(name) => sessions::report(paths, name)?,
+        None => sessions::latest_report(paths)?,
+    };
+    open_in_browser(&report)?;
+    println!("{}", report.display());
+    Ok(())
+}
+
+fn list(paths: &Paths) -> Result<()> {
+    let sessions = sessions::list(paths)?;
+    if sessions.is_empty() {
+        println!("No sessions yet.");
+    }
+    for session in sessions {
+        let note = if session.has_report { "" } else { "  (no report)" };
+        println!("{}{note}", session.name);
+    }
+    Ok(())
+}
+
 fn install() -> Result<()> {
-    let home = std::env::var_os("HOME").context("HOME is not set")?;
-    let executable = std::env::current_exe()?.canonicalize()?;
-    for file in install::install(Path::new(&home), &executable)? {
-        println!("Registered {}", file.display());
+    let executable = std::env::current_exe()
+        .and_then(|exe| exe.canonicalize())
+        .context("finding the stepcast executable")?;
+    let registrations = install::install(&home()?, &executable)?;
+    for registration in &registrations {
+        println!(
+            "Registered with {}: {}",
+            registration.browser.name,
+            registration.manifest.display()
+        );
+    }
+    println!("The browser will start {}", executable.display());
+    if install::is_build_output(&executable) {
+        eprintln!(
+            "warning: this binary is in a Cargo build folder, which `cargo clean` or the next build replaces. \
+             Run `cargo install --path .` and then `stepcast install` from the installed binary."
+        );
     }
     println!(
-        "Next: open chrome://extensions, turn on Developer mode, click \"Load unpacked\" and pick the \
-         extension/ folder of stepcast. If it was already loaded, reload it."
+        "Next: open chrome://extensions, turn on Developer mode, click \"Load unpacked\" and pick \
+         the extension/ folder of stepcast. If it was already loaded, reload it."
     );
     Ok(())
 }
 
-fn expect_ok(paths: &Paths, request: ControlRequest) -> Result<()> {
-    match control::request(&paths.control_socket(), &request)? {
-        ControlResponse::Ok => Ok(()),
-        ControlResponse::Error { message } => bail!(message),
-        ControlResponse::Report { .. } => Ok(()),
+fn uninstall() -> Result<()> {
+    let removed = install::uninstall(&home()?)?;
+    if removed.is_empty() {
+        println!("stepcast was not registered with any browser.");
     }
+    for registration in &removed {
+        println!(
+            "Removed from {}: {}",
+            registration.browser.name,
+            registration.manifest.display()
+        );
+    }
+    Ok(())
 }
 
-/// A session folder by name, refusing names that would leave the sessions folder.
-fn session_dir(paths: &Paths, session: &str) -> Result<PathBuf> {
-    let dir = paths.session(session);
-    let inside = !session.is_empty() && !session.contains(['/', '\\']) && session != "." && session != "..";
-    if !inside || !dir.is_dir() {
-        bail!("no session named {session:?}; see `stepcast list`");
-    }
-    Ok(dir)
+fn home() -> Result<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .context("HOME is not set")
 }
 
-fn report_path(paths: &Paths, session: Option<&str>) -> Result<PathBuf> {
-    match session {
-        Some(session) => Ok(session_dir(paths, session)?.join(REPORT_FILE)),
-        None => {
-            let latest =
-                fs::read_to_string(paths.latest()).context("no report yet: record a session first")?;
-            Ok(PathBuf::from(latest.trim()))
-        }
-    }
-}
-
-fn open(report: &Path) -> Result<()> {
-    if !report.is_file() {
-        bail!("{} does not exist", report.display());
-    }
-    println!("file://{}", report.display());
+/// Opens `file` with the desktop's default handler.
+fn open_in_browser(file: &Path) -> Result<()> {
     let opener = if cfg!(target_os = "macos") {
         "open"
     } else {
         "xdg-open"
     };
     let status = Process::new(opener)
-        .arg(report)
+        .arg(file)
         .status()
-        .with_context(|| format!("running {opener}"))?;
+        .with_context(|| format!("running {opener} to open {}", file.display()))?;
     if !status.success() {
-        bail!("{opener} failed with {status}");
-    }
-    Ok(())
-}
-
-fn list(paths: &Paths) -> Result<()> {
-    let Ok(entries) = fs::read_dir(paths.sessions()) else {
-        println!("No sessions yet.");
-        return Ok(());
-    };
-    let mut sessions: Vec<(String, bool)> = entries
-        .flatten()
-        .filter(|entry| entry.path().is_dir())
-        .map(|entry| {
-            let has_report = entry.path().join(REPORT_FILE).is_file();
-            (entry.file_name().to_string_lossy().into_owned(), has_report)
-        })
-        .collect();
-    sessions.sort();
-    for (name, has_report) in sessions {
-        println!("{name}{}", if has_report { "" } else { "  (no report)" });
+        bail!("{opener} could not open {} ({status})", file.display());
     }
     Ok(())
 }
@@ -170,21 +176,24 @@ fn list(paths: &Paths) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn session_names_cannot_escape_the_sessions_folder() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = Paths::new(tmp.path());
-        fs::create_dir_all(paths.session("s1")).unwrap();
-        assert!(session_dir(&paths, "s1").is_ok());
-        for bad in ["..", "../s1", "", "missing"] {
-            assert!(session_dir(&paths, bad).is_err(), "{bad:?}");
-        }
-    }
+    use clap::CommandFactory;
 
     #[test]
     fn cli_definition_is_valid() {
-        use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn mark_takes_the_rest_of_the_line() {
+        let cli = Cli::try_parse_from(["stepcast", "mark", "Submitted", "the", "form"]).unwrap();
+        assert!(matches!(cli.command, Command::Mark { words } if words.join(" ") == "Submitted the form"));
+    }
+
+    #[test]
+    fn start_takes_an_optional_match() {
+        let cli = Cli::try_parse_from(["stepcast", "start", "--match", "localhost:3000"]).unwrap();
+        assert!(matches!(cli.command, Command::Start { url_match: Some(m) } if m == "localhost:3000"));
+        let cli = Cli::try_parse_from(["stepcast", "start"]).unwrap();
+        assert!(matches!(cli.command, Command::Start { url_match: None }));
     }
 }

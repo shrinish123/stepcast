@@ -1,0 +1,157 @@
+//! `start`, `mark` and `stop`: requests to the running native host over its
+//! control socket.
+
+use crate::host::control;
+use crate::protocol::{ControlRequest, ControlResponse};
+use anyhow::{Result, anyhow, bail};
+use std::path::Path;
+
+/// Asks the extension to record the first tab whose URL contains `url_match`,
+/// or the active tab.
+pub fn start(socket: &Path, url_match: Option<String>) -> Result<()> {
+    expect_ok(control::request(socket, &ControlRequest::Start { url_match })?)
+}
+
+/// Adds a note to the current recording. The words are joined with spaces.
+pub fn mark(socket: &Path, words: &[String]) -> Result<()> {
+    let text = note(words)?;
+    expect_ok(control::request(socket, &ControlRequest::Mark { text })?)
+}
+
+/// Stops recording and returns the path of the report the host built.
+pub fn stop(socket: &Path) -> Result<String> {
+    expect_report(control::request(socket, &ControlRequest::Stop)?)
+}
+
+fn note(words: &[String]) -> Result<String> {
+    let text = words.join(" ");
+    let text = text.trim();
+    if text.is_empty() {
+        bail!("the note is empty");
+    }
+    Ok(text.to_owned())
+}
+
+fn expect_ok(response: ControlResponse) -> Result<()> {
+    match response {
+        ControlResponse::Ok => Ok(()),
+        other => Err(unexpected(other)),
+    }
+}
+
+fn expect_report(response: ControlResponse) -> Result<String> {
+    match response {
+        ControlResponse::Report { path } => Ok(path),
+        other => Err(unexpected(other)),
+    }
+}
+
+fn unexpected(response: ControlResponse) -> anyhow::Error {
+    match response {
+        ControlResponse::Error { message } => anyhow!(message),
+        other => anyhow!("unexpected reply from the host: {other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    /// A host stand-in that answers one request with `reply` and returns the request.
+    fn fake_host(
+        reply: ControlResponse,
+    ) -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        std::thread::JoinHandle<String>,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("host.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&conn).read_line(&mut line).unwrap();
+            serde_json::to_writer(&mut conn, &reply).unwrap();
+            conn.write_all(b"\n").unwrap();
+            line
+        });
+        (tmp, socket, handle)
+    }
+
+    fn sent(handle: std::thread::JoinHandle<String>) -> ControlRequest {
+        serde_json::from_str(handle.join().unwrap().trim()).unwrap()
+    }
+
+    #[test]
+    fn start_sends_the_match() {
+        let (_tmp, socket, host) = fake_host(ControlResponse::Ok);
+        start(&socket, Some("localhost:3000".into())).unwrap();
+        assert_eq!(
+            sent(host),
+            ControlRequest::Start {
+                url_match: Some("localhost:3000".into())
+            }
+        );
+    }
+
+    #[test]
+    fn mark_joins_the_words() {
+        let (_tmp, socket, host) = fake_host(ControlResponse::Ok);
+        mark(&socket, &["Submitted".into(), "the".into(), "form".into()]).unwrap();
+        assert_eq!(
+            sent(host),
+            ControlRequest::Mark {
+                text: "Submitted the form".into()
+            }
+        );
+    }
+
+    #[test]
+    fn blank_notes_are_refused_before_reaching_the_host() {
+        let missing = Path::new("/nonexistent/host.sock");
+        for words in [vec![], vec![String::new()], vec!["  ".into(), "\t".into()]] {
+            let err = mark(missing, &words).unwrap_err();
+            assert_eq!(err.to_string(), "the note is empty", "{words:?}");
+        }
+    }
+
+    #[test]
+    fn stop_returns_the_report_path() {
+        let (_tmp, socket, host) = fake_host(ControlResponse::Report {
+            path: "/home/me/.stepcast/sessions/s1/report.html".into(),
+        });
+        assert_eq!(
+            stop(&socket).unwrap(),
+            "/home/me/.stepcast/sessions/s1/report.html"
+        );
+        assert_eq!(sent(host), ControlRequest::Stop);
+    }
+
+    #[test]
+    fn host_errors_become_command_errors() {
+        let (_tmp, socket, _host) = fake_host(ControlResponse::Error {
+            message: "nothing is being recorded".into(),
+        });
+        assert_eq!(
+            stop(&socket).unwrap_err().to_string(),
+            "nothing is being recorded"
+        );
+    }
+
+    #[test]
+    fn unexpected_replies_are_errors() {
+        assert!(expect_report(ControlResponse::Ok).is_err());
+        let err = expect_ok(ControlResponse::Report { path: "x".into() }).unwrap_err();
+        assert!(err.to_string().contains("unexpected reply"), "{err}");
+    }
+
+    #[test]
+    fn a_missing_host_says_how_to_start_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = stop(&tmp.path().join("host.sock")).unwrap_err();
+        assert!(err.to_string().contains("not running"), "{err}");
+    }
+}
