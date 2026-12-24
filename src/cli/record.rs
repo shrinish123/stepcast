@@ -3,6 +3,7 @@
 
 use crate::host::control;
 use crate::protocol::{ControlRequest, ControlResponse};
+use crate::report::REPORT_FILE;
 use anyhow::{Result, anyhow, bail};
 use std::path::Path;
 
@@ -25,7 +26,9 @@ pub fn stop(socket: &Path) -> Result<Stopped> {
 }
 
 /// What `stop` saved: report paths, oldest first, and sessions whose report
-/// could not be built (each with the reason, as the host words it).
+/// could not be built (each with the reason). A session folder in place of
+/// a report (the browser closed while `stop` waited, and the host saved the
+/// session without building its report) counts as one with no report.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Stopped {
     pub reports: Vec<String>,
@@ -55,15 +58,32 @@ fn expect_report(response: ControlResponse) -> Result<Stopped> {
             path,
             mut others,
             failed,
+            ..
         } => {
             others.push(path);
-            Ok(Stopped {
-                reports: others,
-                failed,
-            })
+            let (reports, folders): (Vec<_>, Vec<_>) = others.into_iter().partition(|p| is_report(p));
+            let mut failed = failed;
+            failed.extend(folders.iter().map(|dir| saved_without_report(dir)));
+            Ok(Stopped { reports, failed })
         }
         other => Err(unexpected(other)),
     }
+}
+
+/// Whether `path` is a built report, not a session folder.
+fn is_report(path: &str) -> bool {
+    let path = Path::new(path);
+    path.file_name().is_some_and(|name| name == REPORT_FILE) && !path.is_dir()
+}
+
+fn saved_without_report(dir: &str) -> String {
+    let name = Path::new(dir)
+        .file_name()
+        .map_or_else(|| dir.to_owned(), |n| n.to_string_lossy().into_owned());
+    format!(
+        "session {name} was saved in {dir}, but the browser closed before its report was built; \
+         run `stepcast report {name}`"
+    )
 }
 
 fn unexpected(response: ControlResponse) -> anyhow::Error {
@@ -119,6 +139,28 @@ mod tests {
         let stopped = stop(&socket).unwrap();
         assert_eq!(stopped.reports, ["/s/a/report.html"]);
         assert_eq!(stopped.failed.len(), 1);
+    }
+
+    #[test]
+    fn session_folders_in_a_stop_reply_are_not_reports() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("2026-12-24T10-00-00-000-t2");
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = folder.to_str().unwrap();
+        let stopped = expect_report(report_reply(folder, &["/s/a/report.html", "/s/b"])).unwrap();
+        assert_eq!(stopped.reports, ["/s/a/report.html"]);
+        assert_eq!(
+            stopped.failed,
+            [
+                "session b was saved in /s/b, but the browser closed before its report was built; \
+                 run `stepcast report b`"
+                    .to_owned(),
+                format!(
+                    "session 2026-12-24T10-00-00-000-t2 was saved in {folder}, but the browser \
+                     closed before its report was built; run `stepcast report 2026-12-24T10-00-00-000-t2`"
+                ),
+            ]
+        );
     }
 
     fn sent(handle: std::thread::JoinHandle<String>) -> ControlRequest {

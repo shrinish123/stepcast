@@ -6,6 +6,7 @@ mod install;
 mod record;
 mod sessions;
 
+use crate::host::control;
 use crate::paths::Paths;
 use crate::report;
 use anyhow::{Context, Result, anyhow, bail};
@@ -70,27 +71,38 @@ enum Command {
     /// Stop recording every recorded tab and print the report paths.
     ///
     /// One path per line, one per recorded tab, with the newest report last.
+    /// It waits for the reports to be built, which can take up to about 150 s
+    /// for a long recording. A session saved without a report (it could not
+    /// be built, or the browser closed first) is named on stderr instead, and
+    /// the exit status is 1.
     Stop,
-    /// Open a report in the default app for .html files.
+    /// Open a report in the default app for .html files, and print its path.
     Open {
         /// Session name, as shown by `stepcast list`; the latest report when left out.
         session: Option<String>,
+        /// Only print the report's path; do not open it.
+        #[arg(long)]
+        print: bool,
     },
     /// List saved sessions, oldest first.
     List {
         /// Print a JSON array of {"name", "report", "complete"} objects:
-        /// "report" is the report's path, or null when it has not been built;
-        /// "complete" is false while the session is being recorded, or when
-        /// it was interrupted.
+        /// "report" is the report's path, or null when it has not been built
+        /// (`stepcast report NAME` builds it); "complete" is false while the
+        /// session is being recorded, or when its host was killed or crashed
+        /// before saving it (`stepcast report --force NAME` builds it). A
+        /// session cut short by the browser closing is complete, with no report.
         #[arg(long)]
         json: bool,
     },
-    /// Rebuild a session's report, for example after upgrading stepcast.
+    /// Build or rebuild a session's report: one the browser closed before it
+    /// was built, or after upgrading stepcast.
     Report {
         /// Session name, as shown by `stepcast list`.
         session: String,
-        /// Build a report for a session that has not ended (one that was
-        /// interrupted). Do not use it on a session still being recorded.
+        /// Build a report for a session that has not ended (its host was
+        /// killed or crashed mid-recording). Do not use it on a session still
+        /// being recorded.
         #[arg(long)]
         force: bool,
     },
@@ -120,7 +132,7 @@ pub fn run() -> Result<()> {
                 bail!("{}", stopped.failed.join("\n"))
             }
         }
-        Command::Open { session } => open(&Paths::from_env()?, session.as_deref()),
+        Command::Open { session, print } => open(&Paths::from_env()?, session.as_deref(), print),
         Command::List { json } => list(&Paths::from_env()?, json),
         Command::Report { session, force } => {
             let dir = sessions::dir_to_build(&Paths::from_env()?, &session, force)?;
@@ -131,19 +143,25 @@ pub fn run() -> Result<()> {
     }
 }
 
-/// Runs `request` against the host's control socket. When the host cannot be
-/// reached and `STEPCAST_HOME` is set, says that the host may not see it.
+/// Runs `request` against the host's control socket. When no host is
+/// listening there and `STEPCAST_HOME` is set, says that the host may not
+/// see it. A reply from the host gets no hint, even if the host has removed
+/// its socket since (it does on its way out).
 fn to_host<T>(request: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     let paths = Paths::from_env()?;
-    let socket = paths.control_socket();
-    request(&socket).map_err(|err| {
+    request(&paths.control_socket()).map_err(|err| {
         let custom_home = std::env::var_os("STEPCAST_HOME").is_some_and(|home| !home.is_empty());
-        if custom_home && !socket.exists() {
+        if custom_home && is_not_running(&err) {
             anyhow!("{err:#}\n{}", stepcast_home_hint(paths.root()))
         } else {
             err
         }
     })
+}
+
+/// Whether `err` says no host listens on the socket.
+fn is_not_running(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| cause.to_string() == control::NOT_RUNNING)
 }
 
 fn stepcast_home_hint(root: &Path) -> String {
@@ -156,12 +174,14 @@ fn stepcast_home_hint(root: &Path) -> String {
     )
 }
 
-fn open(paths: &Paths, session: Option<&str>) -> Result<()> {
+fn open(paths: &Paths, session: Option<&str>, print_only: bool) -> Result<()> {
     let report = match session {
         Some(name) => sessions::report(paths, name)?,
         None => sessions::latest_report(paths)?,
     };
-    open_in_browser(&report)?;
+    if !print_only {
+        open_in_browser(&report)?;
+    }
     println!("{}", report.display());
     Ok(())
 }
@@ -183,14 +203,14 @@ fn write_list(out: &mut impl Write, sessions: &[Session], json: bool) -> Result<
         return Ok(());
     }
     for session in sessions {
-        let note = if !session.complete {
-            "  (recording or interrupted)"
+        let name = &session.name;
+        if !session.complete {
+            writeln!(out, "{name}  (recording or interrupted)")?;
         } else if session.report.is_none() {
-            "  (no report)"
+            writeln!(out, "{name}  (no report: run `stepcast report {name}`)")?;
         } else {
-            ""
-        };
-        writeln!(out, "{}{note}", session.name)?;
+            writeln!(out, "{name}")?;
+        }
     }
     Ok(())
 }
@@ -208,8 +228,17 @@ fn install(user_data_dir: Option<&Path>) -> Result<()> {
     })?;
     match user_data_dir {
         Some(dir) => {
-            let manifest = install::install_in(&absolute(dir)?, &executable)?;
+            let dir = absolute(dir)?;
+            let manifest = install::install_in(&dir, &executable)?;
             println!("Registered: {}", manifest.display());
+            if !install::looks_like_user_data_dir(&dir) {
+                eprintln!(
+                    "warning: {} has no \"Local State\" file, so it may not be the folder the browser \
+                     is started with --user-data-dir (it writes that file there when it starts). If it \
+                     is a profile folder inside it, such as .../Default, register its parent folder.",
+                    dir.display()
+                );
+            }
         }
         None => {
             for registration in install::install(&browsers_root()?, &executable)? {
@@ -343,6 +372,32 @@ mod tests {
     }
 
     #[test]
+    fn open_takes_print() {
+        let cli = Cli::try_parse_from(["stepcast", "open", "--print"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Open {
+                session: None,
+                print: true
+            }
+        ));
+        let cli = Cli::try_parse_from(["stepcast", "open", "s1"]).unwrap();
+        assert!(matches!(cli.command, Command::Open { session: Some(s), print: false } if s == "s1"));
+    }
+
+    #[test]
+    fn only_a_missing_host_counts_as_not_running() {
+        let missing = control::request(
+            Path::new("/nonexistent/host.sock"),
+            &crate::protocol::ControlRequest::Stop,
+        )
+        .unwrap_err();
+        assert!(is_not_running(&missing), "{missing:#}");
+        assert!(is_not_running(&missing.context("stopping")));
+        assert!(!is_not_running(&anyhow!("the extension disconnected: gone")));
+    }
+
+    #[test]
     fn the_stepcast_home_hint_names_the_folder() {
         let hint = stepcast_home_hint(Path::new("/data/stepcast"));
         assert!(
@@ -381,7 +436,7 @@ mod tests {
     fn list_prints_one_name_per_line() {
         assert_eq!(
             listed(&sessions(), false),
-            "2026-12-22T08-00-00-000-t0  (no report)\n\
+            "2026-12-22T08-00-00-000-t0  (no report: run `stepcast report 2026-12-22T08-00-00-000-t0`)\n\
              2026-12-23T09-00-00-000-t1\n\
              2026-12-24T10-00-00-000-t2  (recording or interrupted)\n"
         );

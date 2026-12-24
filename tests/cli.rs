@@ -4,7 +4,9 @@
 
 use serde_json::{Value, json};
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use stepcast::host::store::SessionStore;
@@ -84,6 +86,28 @@ impl Env {
             fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         }
         bin
+    }
+
+    /// A host stand-in on `$STEPCAST_HOME/host.sock` that answers one request
+    /// with `reply`. With `leaving`, it removes its socket before replying,
+    /// as the host does when the browser closes while `stop` waits.
+    fn fake_host(&self, reply: Value, leaving: bool) -> std::thread::JoinHandle<String> {
+        let socket = self.stepcast_home().join("host.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&conn).read_line(&mut line).unwrap();
+            if leaving {
+                fs::remove_file(&socket).unwrap();
+            }
+            conn.write_all(format!("{reply}\n").as_bytes()).unwrap();
+            line
+        })
+    }
+
+    fn report_path(&self, name: &str) -> String {
+        self.session(name).join("report.html").display().to_string()
     }
 
     fn opened(&self) -> String {
@@ -186,7 +210,10 @@ fn list_marks_sessions_that_have_not_ended() {
     run.success();
     assert_eq!(
         run.stdout(),
-        format!("{FINISHED}  (no report)\n{RECORDING}  (recording or interrupted)\n")
+        format!(
+            "{FINISHED}  (no report: run `stepcast report {FINISHED}`)\n\
+             {RECORDING}  (recording or interrupted)\n"
+        )
     );
     assert_eq!(run.stderr(), "");
 }
@@ -291,7 +318,7 @@ fn open_opens_reports_with_the_desktop_opener() {
     assert_eq!(run.stdout(), format!("{}\n", report.display()));
     assert_eq!(env.opened(), format!("{}\n", report.display()));
 
-    // `open` alone follows the `latest` file the host writes.
+    // An older host wrote the report's own path into `latest`.
     fs::write(
         env.stepcast_home().join("latest"),
         format!("{}\n", report.display()),
@@ -300,6 +327,160 @@ fn open_opens_reports_with_the_desktop_opener() {
     let run = env.run(&["open"]);
     run.success();
     assert_eq!(run.stdout(), format!("{}\n", report.display()));
+
+    // `--print` only prints the path.
+    let before = env.opened();
+    let run = env.run(&["open", "--print"]);
+    run.success();
+    assert_eq!(run.stdout(), format!("{}\n", report.display()));
+    let run = env.run(&["open", "--print", FINISHED]);
+    run.success();
+    assert_eq!(run.stdout(), format!("{}\n", report.display()));
+    assert_eq!(env.opened(), before, "nothing more opened");
+}
+
+#[test]
+fn open_follows_latest_to_a_session_folder() {
+    let env = Env::new().with_sessions();
+    env.fake_opener();
+    let latest = env.stepcast_home().join("latest");
+
+    // An empty `latest` names nothing.
+    fs::write(&latest, "").unwrap();
+    let run = env.run(&["open"]);
+    run.failure(1);
+    assert!(run.stderr().contains("no report yet"), "{}", run.stderr());
+
+    // The host names the session folder; its report is not built yet (the
+    // browser closed first).
+    fs::write(&latest, env.session(FINISHED).display().to_string()).unwrap();
+    for args in [&["open"][..], &["open", "--print"]] {
+        let run = env.run(args);
+        run.failure(1);
+        assert!(
+            run.stderr().contains(&format!(
+                "no report yet; build it with `stepcast report {FINISHED}`"
+            )),
+            "{args:?}: {}",
+            run.stderr()
+        );
+    }
+
+    env.run(&["report", FINISHED]).success();
+    let run = env.run(&["open"]);
+    run.success();
+    assert_eq!(run.stdout(), format!("{}\n", env.report_path(FINISHED)));
+    assert_eq!(env.opened(), format!("{}\n", env.report_path(FINISHED)));
+    assert_eq!(
+        fs::read_to_string(&latest).unwrap(),
+        env.session(FINISHED).display().to_string(),
+        "`latest` keeps naming the session folder"
+    );
+
+    // A session that has not ended needs --force.
+    fs::write(&latest, format!("{}\n", env.session(RECORDING).display())).unwrap();
+    let run = env.run(&["open"]);
+    run.failure(1);
+    assert!(
+        run.stderr()
+            .contains(&format!("stepcast report --force {RECORDING}")),
+        "{}",
+        run.stderr()
+    );
+}
+
+#[test]
+fn stop_prints_reports_newest_last() {
+    let env = Env::new();
+    let host = env.fake_host(
+        json!({
+            "type": "report",
+            "path": env.report_path("b"),
+            "others": [env.report_path("a")],
+        }),
+        false,
+    );
+    let run = env.run(&["stop"]);
+    run.success();
+    assert_eq!(
+        run.stdout(),
+        format!("{}\n{}\n", env.report_path("a"), env.report_path("b"))
+    );
+    assert_eq!(run.stderr(), "");
+    assert_eq!(
+        serde_json::from_str::<Value>(host.join().unwrap().trim()).unwrap(),
+        json!({ "type": "stop" })
+    );
+}
+
+#[test]
+fn stop_names_sessions_without_a_report_on_stderr() {
+    let env = Env::new();
+    let _host = env.fake_host(
+        json!({
+            "type": "report",
+            "path": env.report_path("a"),
+            "failed": ["session b was saved in /s/b, but its report could not be built: disk full"],
+        }),
+        false,
+    );
+    let run = env.run(&["stop"]);
+    assert_eq!(run.code(), 1);
+    assert_eq!(run.stdout(), format!("{}\n", env.report_path("a")));
+    assert!(run.stderr().contains("disk full"), "{}", run.stderr());
+}
+
+#[test]
+fn stop_treats_session_folders_as_sessions_without_a_report() {
+    // The browser closed while `stop` waited: the host saved the sessions,
+    // answered with their folders, and removed its socket on the way out.
+    let env = Env::new().with_sessions();
+    let _host = env.fake_host(
+        json!({
+            "type": "report",
+            "path": env.session(FINISHED),
+            "others": [env.report_path("a"), env.session(RECORDING)],
+        }),
+        true,
+    );
+    let run = env.run(&["stop"]);
+    assert_eq!(run.code(), 1);
+    assert_eq!(
+        run.stdout(),
+        format!("{}\n", env.report_path("a")),
+        "no folder on stdout"
+    );
+    for name in [FINISHED, RECORDING] {
+        assert!(
+            run.stderr().contains(&format!(
+                "session {name} was saved in {}, but the browser closed before its report \
+                 was built; run `stepcast report {name}`",
+                env.session(name).display()
+            )),
+            "{}",
+            run.stderr()
+        );
+    }
+    assert!(
+        !run.stderr().contains("STEPCAST_HOME is set"),
+        "the host replied: {}",
+        run.stderr()
+    );
+}
+
+#[test]
+fn a_host_reply_gets_no_stepcast_home_hint() {
+    let env = Env::new();
+    let _host = env.fake_host(
+        json!({ "type": "error", "message": "the extension disconnected: the browser closed the connection" }),
+        true,
+    );
+    let run = env.run(&["stop"]);
+    run.failure(1);
+    assert_eq!(
+        run.stderr(),
+        "stepcast: the extension disconnected: the browser closed the connection\n"
+    );
 }
 
 #[test]
@@ -381,6 +562,15 @@ fn install_into_a_user_data_dir() {
     // A relative DIR is taken from the current folder.
     let run = env.run(&["install", "--user-data-dir", "playwright-profile"]);
     run.success();
+    assert!(
+        run.stderr().contains("has no \"Local State\" file"),
+        "{}",
+        run.stderr()
+    );
+    fs::write(profile.join("Local State"), "{}").unwrap();
+    let run = env.run(&["install", "--user-data-dir", "playwright-profile"]);
+    run.success();
+    assert!(!run.stderr().contains("Local State"), "{}", run.stderr());
     let manifest = profile.join("NativeMessagingHosts/dev.stepcast.host.json");
     assert!(
         run.stdout()
@@ -403,4 +593,9 @@ fn install_into_a_user_data_dir() {
     let run = env.run(&["uninstall", "--user-data-dir", dir]);
     run.success();
     assert_eq!(run.stdout(), format!("stepcast was not registered in {dir}.\n"));
+
+    // A folder that is gone is not an error either.
+    let run = env.run(&["uninstall", "--user-data-dir", "deleted-profile"]);
+    run.success();
+    assert_eq!(run.stdout(), "stepcast was not registered in deleted-profile.\n");
 }

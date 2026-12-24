@@ -42,9 +42,10 @@ impl Browser {
 
 // Folder names, from each browser's source or documentation: Chromium's
 // chrome/common/chrome_paths{,_mac.mm,_linux.cc} (Chrome for Testing included),
-// Brave's build/config.gni and common/brave_channel_info_posix.cc, and
-// Microsoft's Edge native messaging page, which lists the macOS channels but
-// only the stable channel on Linux.
+// Brave's build/config.gni and common/brave_channel_info_posix.cc (Linux
+// channel suffixes -Beta, -Dev and -Nightly), and Microsoft's Edge native
+// messaging page, which lists the macOS channels but only the stable channel
+// on Linux, so Edge Beta and Dev on Linux are left out.
 #[cfg(target_os = "macos")]
 const BROWSERS: &[Browser] = &[
     Browser::new("Google Chrome", "Google/Chrome"),
@@ -73,12 +74,15 @@ const BROWSERS: &[Browser] = &[
     Browser::new("Microsoft Edge", "microsoft-edge"),
     Browser::new("Brave", "BraveSoftware/Brave-Browser"),
     Browser::new("Brave Beta", "BraveSoftware/Brave-Browser-Beta"),
+    Browser::new("Brave Dev", "BraveSoftware/Brave-Browser-Dev"),
     Browser::new("Brave Nightly", "BraveSoftware/Brave-Browser-Nightly"),
 ];
 
 /// The folder that holds the browsers' user data folders:
 /// `~/Library/Application Support` on macOS; on Linux `$XDG_CONFIG_HOME`,
 /// which Chrome also honours, or `~/.config` when it is unset or not absolute.
+/// Chrome and Chromium also honour `$CHROME_CONFIG_HOME` before it; that is
+/// not followed here (the README says to use `--user-data-dir` then).
 pub fn browsers_root(home: Option<OsString>, xdg_config_home: Option<OsString>) -> Result<PathBuf> {
     let home = || home.map(PathBuf::from).context("HOME is not set");
     if cfg!(target_os = "macos") {
@@ -137,13 +141,31 @@ fn invoked_path(argv0: &OsStr, cwd: &Path, path_var: Option<&OsStr>) -> Option<P
     if argv0.is_empty() {
         return None;
     }
-    if argv0.as_encoded_bytes().contains(&b'/') {
-        return absolute(cwd, Path::new(argv0)).ok();
-    }
-    std::env::split_paths(path_var?)
-        .map(|dir| cwd.join(dir).join(argv0))
-        .find(|candidate| is_executable(candidate))
-        .and_then(|found| absolute(cwd, &found).ok())
+    let found = if argv0.as_encoded_bytes().contains(&b'/') {
+        cwd.join(argv0)
+    } else {
+        std::env::split_paths(path_var?)
+            .map(|dir| cwd.join(dir).join(argv0))
+            .find(|candidate| is_executable(candidate))?
+    };
+    without_parent_dirs(&absolute(cwd, &found).ok()?)
+}
+
+/// `path` with its `..` components resolved: the part up to the last `..` is
+/// canonicalized, and the rest kept as it is, so the symlinks after it (such
+/// as `~/.nix-profile` or the binary's own link) are not resolved.
+fn without_parent_dirs(path: &Path) -> Option<PathBuf> {
+    let components: Vec<_> = path.components().collect();
+    let Some(last) = components.iter().rposition(|c| *c == Component::ParentDir) else {
+        return Some(path.to_path_buf());
+    };
+    let mut resolved = components[..=last]
+        .iter()
+        .collect::<PathBuf>()
+        .canonicalize()
+        .ok()?;
+    resolved.extend(&components[last + 1..]);
+    Some(resolved)
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -252,10 +274,18 @@ pub fn uninstall(root: &Path) -> Result<Vec<Registration>> {
 }
 
 /// Removes the host manifest that [`install_in`] wrote into `user_data_dir`;
-/// returns its path, or `None` when there was none.
+/// returns its path, or `None` when there was none (also when the folder
+/// itself is gone).
 pub fn uninstall_from(user_data_dir: &Path) -> Result<Option<PathBuf>> {
-    let manifest = user_data_hosts_dir(user_data_dir)?.join(manifest_name());
+    let manifest = user_data_dir.join("NativeMessagingHosts").join(manifest_name());
     Ok(remove_manifest(&manifest)?.then_some(manifest))
+}
+
+/// Whether `dir` looks like a browser's user data folder: the browser writes
+/// `Local State` there when it starts. A profile folder inside it (such as
+/// `Default`) has none, and a browser never reads native hosts from one.
+pub fn looks_like_user_data_dir(dir: &Path) -> bool {
+    dir.join("Local State").is_file()
 }
 
 fn manifest_name() -> String {
@@ -293,11 +323,11 @@ fn write_manifest(hosts_dir: &Path, json: &str) -> Result<PathBuf> {
     Ok(manifest)
 }
 
-/// Removes `manifest`; false when it was not there.
+/// Removes `manifest`; false when it, or its folder, was not there.
 fn remove_manifest(manifest: &Path) -> Result<bool> {
     match fs::remove_file(manifest) {
         Ok(()) => Ok(true),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(false),
         Err(err) => Err(err).with_context(|| format!("removing {}", manifest.display())),
     }
 }
@@ -512,6 +542,37 @@ mod tests {
     }
 
     #[test]
+    fn host_path_resolves_parent_dirs_but_keeps_the_symlink() {
+        let (tmp, real, _link) = linked_install();
+        fs::create_dir_all(tmp.path().join("sub")).unwrap();
+        let cwd = tmp.path();
+        // The temporary folder may itself be under a symlink (macOS), which
+        // canonicalizing the part before `..` resolves.
+        let link = tmp.path().canonicalize().unwrap().join("profile/bin/stepcast");
+        assert_eq!(
+            host_path_for(Some("sub/../profile/bin/stepcast"), &real, cwd, None),
+            link
+        );
+        assert_eq!(
+            host_path_for(Some("stepcast"), &real, cwd, Some("sub/../profile/bin")),
+            link
+        );
+        // A `..` that leads nowhere falls back to `current_exe`.
+        assert_eq!(
+            host_path_for(Some("missing/../profile/bin/stepcast"), &real, cwd, None),
+            real
+        );
+    }
+
+    #[test]
+    fn recognises_a_user_data_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!looks_like_user_data_dir(dir.path()));
+        fs::write(dir.path().join("Local State"), "{}").unwrap();
+        assert!(looks_like_user_data_dir(dir.path()));
+    }
+
+    #[test]
     fn host_path_finds_a_bare_name_on_path() {
         let (tmp, real, link) = linked_install();
         let cwd = tmp.path();
@@ -643,7 +704,8 @@ mod tests {
         let err = install_in(&missing, Path::new(EXE)).unwrap_err();
         assert!(err.to_string().contains("is not a folder"), "{err}");
         assert!(!missing.exists(), "not created");
-        assert!(uninstall_from(&missing).is_err());
+        assert_eq!(uninstall_from(&missing).unwrap(), None, "nothing to remove");
+        assert!(!missing.exists(), "not created");
         assert!(install_in(tmp.path(), Path::new("relative/stepcast")).is_err());
     }
 }

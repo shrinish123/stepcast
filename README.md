@@ -39,9 +39,12 @@ and Brave it finds (a browser counts once it has been opened at least once), and
 prints the files it wrote: one per browser, which covers all of its profiles. It
 knows Chrome (stable, Beta, Dev, Canary and Chrome for Testing), Chromium, Edge
 (stable; on macOS also Beta, Dev and Canary) and Brave (stable, Beta and
-Nightly). On Linux it looks in `$XDG_CONFIG_HOME` (default `~/.config`), as
-Chrome does; Chromium installed as a snap or Flatpak is not supported, as its
-sandbox keeps it from reading that folder. Run it again after moving the binary.
+Nightly; on Linux also Dev). On Linux it looks in `$XDG_CONFIG_HOME` (default
+`~/.config`), as Chrome does. It does not follow `$CHROME_CONFIG_HOME`, which
+Chrome and Chromium read before `$XDG_CONFIG_HOME`: if you set it, register
+with `stepcast install --user-data-dir "$CHROME_CONFIG_HOME/google-chrome"` (or
+`chromium`, and so on; see below). Chromium installed as a snap or Flatpak is
+not supported, as its sandbox keeps it from reading that folder. Run it again after moving the binary.
 `stepcast uninstall` removes the registration and keeps your sessions.
 
 Then load the extension: open `chrome://extensions`, turn on Developer mode,
@@ -59,11 +62,13 @@ the old code until it is restarted: reload the extension, or restart the browser
 A browser started with `--user-data-dir <DIR>` looks for native hosts in
 `<DIR>/NativeMessagingHosts`, not in its usual folder, so `stepcast install`
 alone does not reach it. This covers Playwright MCP's persistent profile
-(`~/Library/Caches/ms-playwright-mcp/mcp-{channel}-{workspace-hash}` on macOS,
-`~/.cache/ms-playwright-mcp/mcp-{channel}-{workspace-hash}` on Linux, or the
-folder you give its `--user-data-dir`), Puppeteer's `userDataDir`, and any
-custom profile. Register with that folder once it exists (start the browser
-once), and load the extension in that browser too:
+(`~/Library/Caches/ms-playwright-mcp/mcp-{channel}-{workspace-hash}` on macOS;
+on Linux `$XDG_CACHE_HOME/ms-playwright-mcp/...`, by default `~/.cache/...`; or
+the folder you give its `--user-data-dir`), Puppeteer's `userDataDir`, and any
+custom profile. DIR is the user data folder itself, which holds a `Local State`
+file, not a profile folder inside it such as `DIR/Default`. Register with that
+folder once it exists (start the browser once), and load the extension in that
+browser too:
 
 ```sh
 stepcast install --user-data-dir ~/Library/Caches/ms-playwright-mcp/mcp-chrome-1a2b3c
@@ -71,6 +76,33 @@ stepcast uninstall --user-data-dir ~/Library/Caches/ms-playwright-mcp/mcp-chrome
 ```
 
 A plain `stepcast uninstall` leaves these registrations alone.
+
+Playwright and Puppeteer start Chromium with `--disable-extensions`, which
+turns off every extension, stepcast included. Have them leave that flag out.
+In Playwright MCP, put this in a config file and start the server with
+`--config <file>`:
+
+```json
+{
+  "browser": {
+    "userDataDir": "/path/to/profile",
+    "launchOptions": { "ignoreDefaultArgs": ["--disable-extensions"] }
+  }
+}
+```
+
+`launchOptions` is passed to Playwright's launch call, whose `ignoreDefaultArgs`
+drops the default flags you list. In Puppeteer, pass `enableExtensions: true`
+to `launch` (in older versions, `ignoreDefaultArgs: ["--disable-extensions"]`).
+
+Only one host answers `stepcast start`: the first browser to start one owns
+the socket in `~/.stepcast`. If your everyday Chrome also has the extension and
+is open, `stepcast start` reaches that browser, not the one the agent drives.
+Give the agent's browser its own stepcast folder: set `STEPCAST_HOME` in the
+`env` of the Playwright MCP server in your MCP client's config (the browser it
+starts, and so the host, inherit it), and run the agent's `stepcast` commands
+with the same `STEPCAST_HOME`, for example `STEPCAST_HOME=~/.stepcast-agent
+stepcast start`.
 
 ## Use
 
@@ -85,26 +117,39 @@ stepcast mark "Submitted the signup form"
 stepcast stop                           # prints the report path(s)
 stepcast open                           # opens the latest report
 stepcast open <session>                 # opens one session's report
+stepcast open --print                   # prints the latest report's path, opens nothing
 stepcast list                           # all sessions, oldest first
 stepcast list --json                    # the same, with each report's path
-stepcast report <session>               # rebuilds a session's report
-stepcast report --force <session>       # builds one for an interrupted session
+stepcast report <session>               # builds or rebuilds a session's report
+stepcast report --force <session>       # builds one for a session that never ended
 ```
 
-`stepcast open` opens the report in your default app for `.html` files.
+`stepcast open` opens the report in your default app for `.html` files, and
+prints its path.
 
 `stepcast start` without `--match` records the active tab. It returns once the
 extension has started recording (or failed to, with the reason), within about
 15 seconds. `stepcast stop` stops every tab being recorded and prints one report
-path per line, one per tab, with the newest last. If a tab's recording was
-saved but its report could not be built, the reason goes to stderr and the exit
-status is 1 (rebuild it later with `stepcast report <session>`).
+path per line, one per tab, with the newest last. It waits for the reports to
+be built, which for a long recording can take up to about 150 seconds (it gives
+up after 165), so give it a long enough timeout when an agent runs it (an
+agent's shell command often times out after two minutes). If it timed out,
+`stepcast list --json` shows afterwards which reports were built. If a tab's
+recording was saved but has no report (the report could not be built, or the
+browser closed before it was), the session and the reason go to stderr and the
+exit status is 1; build it later with `stepcast report <session>`.
 
-A session ends when it is stopped, and its report is built then. Until then
-`stepcast list` shows it as `(recording or interrupted)`, `list --json` gives
-`"complete": false`, and `stepcast report` refuses it: it may still be recording.
-A session cut short (the browser quit mid-recording) stays that way; build a
-report from what was saved with `stepcast report --force <session>`.
+A session ends when it is stopped, and its report is built then. It also ends
+when the browser closes or the extension is reloaded mid-recording: the host
+saves it, but has no time to build the report, so `stepcast list` shows it as
+`(no report: ...)` and `list --json` gives `"complete": true, "report": null`;
+build the report with `stepcast report <session>`.
+
+While a session is being recorded, `stepcast list` shows it as
+`(recording or interrupted)`, `list --json` gives `"complete": false`, and
+`stepcast report` refuses it. A session stays that way only if its host was
+killed or crashed before it could save it; build a report from what was saved
+with `stepcast report --force <session>`.
 
 For scripts and agents: `start`, `mark`, `stop`, `open`, `list` and `report`
 print only their results (report paths, session names) to stdout; messages and
