@@ -125,7 +125,7 @@ stepcast list                           # all sessions, oldest first
 stepcast list --json                    # the same, with each report's path
 stepcast report <session>               # builds or rebuilds a session's report
 stepcast report --force <session>       # builds one for a session that never ended
-stepcast report --no-video <session>    # rebuilds it without the video, for sharing
+stepcast report --no-video <session>    # writes report-no-video.html, a copy without the video
 stepcast report --embed-video <session> # rebuilds it as one file, video inside, whatever its size
 ```
 
@@ -198,9 +198,9 @@ printed on the page is in the video). So:
   the toggle is remembered.
 - From the CLI or an agent, video is off unless asked for: `stepcast start
   --video`, or `video: true` on the MCP `start_recording` tool.
-- `stepcast report --no-video <session>` rebuilds the report without the video,
-  for sharing. The report is rebuilt in place, and `video.webm` stays in the
-  session folder; run `stepcast report <session>` to put it back.
+- `stepcast report --no-video <session>` writes `report-no-video.html`, a copy
+  of the report without the video, for sharing. `report.html` keeps its video,
+  and `video.webm` stays in the session folder.
 
 How the tab is filmed:
 

@@ -122,10 +122,9 @@ enum Command {
         /// video.webm beside the report instead.
         #[arg(long, conflicts_with = "no_video")]
         embed_video: bool,
-        /// Leave the session's video out of the report, for sharing it
-        /// without the video (the video is not redacted). The report is
-        /// rebuilt in place; build it again without this to get the video
-        /// back.
+        /// Write a copy of the report without the session's video, for
+        /// sharing (the video is not redacted): report-no-video.html, beside
+        /// report.html, which keeps its video.
         #[arg(long)]
         no_video: bool,
     },

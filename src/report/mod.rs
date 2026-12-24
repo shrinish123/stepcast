@@ -32,6 +32,9 @@ use view::ReportPage;
 pub use view::{EMBED_VIDEO_BYTES, VideoMode};
 
 pub const REPORT_FILE: &str = "report.html";
+/// The copy `stepcast report --no-video` writes for sharing, beside
+/// [`REPORT_FILE`], which keeps its video.
+pub const NO_VIDEO_REPORT_FILE: &str = "report-no-video.html";
 
 const EVENTS_FILE: &str = "events.jsonl";
 const META_FILE: &str = "meta.json";
@@ -57,7 +60,8 @@ pub fn build(session_dir: &Path) -> Result<PathBuf> {
 }
 
 /// [`build`], with the session's video embedded, played from beside the
-/// report or left out, as `video` says.
+/// report or left out, as `video` says. A report without the video is a
+/// separate copy, [`NO_VIDEO_REPORT_FILE`], so `report.html` keeps its video.
 pub fn build_with(session_dir: &Path, video: VideoMode) -> Result<PathBuf> {
     let recording = read_recording(session_dir).context("reading the session")?;
     let shots = Screenshots::new(session_dir);
@@ -68,7 +72,11 @@ pub fn build_with(session_dir: &Path, video: VideoMode) -> Result<PathBuf> {
     let page = ReportPage::new(&recording, &|file| shots.get(file)).with_video(&recording, found, video);
 
     remove_stale_partials(session_dir, SystemTime::now());
-    let path = session_dir.join(REPORT_FILE);
+    let file = match video {
+        VideoMode::Omit => NO_VIDEO_REPORT_FILE,
+        VideoMode::Auto | VideoMode::Embed => REPORT_FILE,
+    };
+    let path = session_dir.join(file);
     let partial = tempfile::Builder::new()
         .prefix(PARTIAL_PREFIX)
         .suffix(PARTIAL_SUFFIX)
@@ -85,7 +93,7 @@ pub fn build_with(session_dir: &Path, video: VideoMode) -> Result<PathBuf> {
     partial
         .persist(&path)
         .map_err(|err| err.error)
-        .with_context(|| format!("moving the report into place as {REPORT_FILE}"))?;
+        .with_context(|| format!("moving the report into place as {file}"))?;
     // The move is only lasting once the folder is written too. The report
     // is in place either way, so a failure here is not the build's.
     let _ = File::open(session_dir).and_then(|dir| dir.sync_all());

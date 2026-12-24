@@ -295,6 +295,23 @@ fn a_report_can_leave_the_video_out() {
 }
 
 #[test]
+fn the_report_without_video_is_a_copy_beside_the_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = SessionStore::new(tmp.path());
+    let dir = record(&mut store, &[WEBM_START], Some("stopped"));
+    let with_video = build(&dir, VideoMode::Auto);
+
+    let copy = report::build_with(&dir, VideoMode::Omit).unwrap();
+    assert_eq!(copy, dir.join(report::NO_VIDEO_REPORT_FILE));
+    assert!(!fs::read_to_string(&copy).unwrap().contains("<video"));
+    assert_eq!(
+        fs::read_to_string(dir.join(report::REPORT_FILE)).unwrap(),
+        with_video,
+        "report.html keeps its video"
+    );
+}
+
+#[test]
 fn a_report_without_video_is_as_before() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
