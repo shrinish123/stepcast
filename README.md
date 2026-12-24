@@ -15,7 +15,7 @@ records, it never drives.
 ```
 Chrome tab ──► stepcast extension ──native messaging──► stepcast binary ──► ~/.stepcast/sessions/<id>/
               (captures steps,                          (redacts secrets,      events.jsonl
-               network, console,                         stores the session,   shots/*.jpg
+               network, console,                         stores the session,   shots/*.webp
                screenshots, video)                       builds the report)    video.webm
                                                                                report.html
                                          ▲
@@ -177,6 +177,13 @@ different folders, and `stepcast start` says the host is not running. On macOS,
 run `launchctl setenv STEPCAST_HOME /path/to/folder` and restart the browser so
 apps started from the Dock or Finder get it too.
 
+Screenshots are WebP (JPEG where the browser cannot encode WebP; sessions
+recorded by an older stepcast have JPEGs). A screenshot taken after a step
+that looks exactly like the one before it, such as after a click that changed
+nothing on the page, is not saved again: the report says "Screenshot
+unchanged" and links to the earlier one. The first and last screenshots and
+those taken for a note are always saved.
+
 Redaction is best-effort. It catches common secrets (passwords, PINs and
 one-time codes, auth headers and cookies, API keys and tokens, card numbers)
 and Indian identifiers (Aadhaar, PAN, UPI PINs, bank account numbers), but it
@@ -301,7 +308,7 @@ Tools:
 | `get_request` | One request: headers, request body, status, timing (headers and body are kept for a session's first 2,000 failed and 2,000 other requests; very long headers are cut to keep the result small, and `export_har` has them in full) |
 | `get_console` | Console messages, from a lowest `level` up |
 | `export_har` | Writes `session.har` (HAR 1.2) into the session folder |
-| `get_screenshot` | A screenshot as an image, by `index` or by `step` |
+| `get_screenshot` | A screenshot as an image (WebP; JPEG in older sessions), by `index` or by `step` |
 
 The reading tools take an optional `session` (a name from `list_sessions`; by
 default the most recently started session) and page long results with `limit`

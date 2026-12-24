@@ -103,6 +103,7 @@
   tr.bad td { background: var(--color-error-container); color: var(--color-on-error-container); }
   tr.canceled td { color: var(--color-on-surface-muted); }
   tr:target td:first-child { box-shadow: inset 3px 0 0 var(--color-primary); }
+  .timeline li:target { box-shadow: inset 3px 0 0 var(--color-primary); }
   summary { cursor: pointer; overflow-wrap: anywhere; }
   .label { display: block; font-size: 12.5px; font-weight: 500; margin-top: 8px; }
   .cut { color: var(--color-on-surface-muted); font-size: 12.5px; margin-top: 4px; }
@@ -151,7 +152,7 @@
   {% if timeline.is_empty() %}<p class="empty">Nothing was recorded.</p>{% else %}
   <ol class="timeline">
   {% for row in timeline %}
-    <li class="{{ row.class }}"{% if video.is_some() %} data-at="{{ row.at }}"{% endif %}>
+    <li class="{{ row.class }}"{% if let Some(id) = row.id %} id="{{ id }}"{% endif %}{% if video.is_some() %} data-at="{{ row.at }}"{% endif %}>
       {% if video.is_some() %}<button type="button" class="seek" aria-label="Show the video at {{ row.time }}">{{ row.time }}</button>{% else %}<span class="time">{{ row.time }}</span>{% endif %}
       {% if row.numbered %}<span class="marker"><span class="visually-hidden">Step </span>{{ row.marker }}</span>{% else %}<span class="marker" aria-hidden="true">{{ row.marker }}</span>{% endif %}
       <div>
@@ -162,7 +163,7 @@
         <div class="row-title">{{ row.title }}</div>
         {% if !row.detail.is_empty() %}<div class="detail">{{ row.detail }}</div>{% endif %}
         {% endif %}
-        {% if let Some(target) = row.target %}<a class="jump" href="#{{ target }}" aria-label="Show details of {{ row.target_label }}">Show details</a>{% endif %}
+        {% if let Some(target) = row.target %}{% if row.class == "shot" %}<a class="jump" href="#{{ target }}" aria-label="Show the screenshot from {{ row.target_label }}">Show screenshot</a>{% else %}<a class="jump" href="#{{ target }}" aria-label="Show details of {{ row.target_label }}">Show details</a>{% endif %}{% endif %}
       </div>
     </li>
   {% endfor %}

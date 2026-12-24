@@ -10,6 +10,7 @@ use super::session_view::{self as view, Loaded, MAX_RESULT_BYTES, UNTRUSTED_NOTE
 use crate::cli::record;
 use crate::host::control;
 use crate::host::store::{EVENTS_FILE, META_FILE};
+use crate::image::ImageFormat;
 use crate::paths::Paths;
 use crate::report::REPORT_FILE;
 use crate::report::embed::Screenshots;
@@ -38,8 +39,12 @@ const FIRST_PROBLEMS: usize = 5;
 pub enum Output {
     /// A JSON object, sent as structured content and as its compact text.
     Json(Value),
-    /// A JPEG and a JSON object describing it.
-    Image { info: Value, jpeg: Vec<u8> },
+    /// A picture and a JSON object describing it.
+    Image {
+        info: Value,
+        bytes: Vec<u8>,
+        format: ImageFormat,
+    },
 }
 
 /// A tool call's outcome: `Err` is an error the agent can act on (a bad
@@ -457,40 +462,44 @@ impl Tools {
             }
             (None, None) => count - 1,
         };
-        let (at, label, file) = loaded
+        let shot = loaded
             .screenshots
             .get(index)
             .ok_or_else(|| format!("no screenshot {index}: the session has {count} (indexes start at 0)"))?;
+        let file = &shot.file;
         let shots = Screenshots::new(&loaded.dir);
-        let jpeg = shots
+        let image = shots
             .get(file)
             .ok_or_else(|| format!("screenshot {index} ({file}) is missing from the session folder"))?;
-        let size = fs::metadata(jpeg.path())
+        let size = fs::metadata(image.path())
             .map_err(|e| format!("reading {file}: {e}"))?
             .len();
         if size > MAX_SCREENSHOT_BYTES {
-            let path = std::path::absolute(jpeg.path()).unwrap_or_else(|_| jpeg.path().to_path_buf());
+            let path = std::path::absolute(image.path()).unwrap_or_else(|_| image.path().to_path_buf());
             return Err(format!(
                 "screenshot {index} is {size} bytes, more than the {MAX_SCREENSHOT_BYTES} this tool returns; \
-                 the JPEG is {}, or open the report",
+                 the {} is {}, or open the report",
+                image.format().name(),
                 path.display()
             ));
         }
-        let bytes = fs::read(jpeg.path()).map_err(|e| format!("reading {file}: {e}"))?;
-        if !bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-            return Err(format!("{file} is not a JPEG"));
-        }
+        let bytes = fs::read(image.path()).map_err(|e| format!("reading {file}: {e}"))?;
+        // By its bytes: they are what the agent's client decodes.
+        let format =
+            ImageFormat::sniff(&bytes).ok_or_else(|| format!("{file} is neither a WebP nor a JPEG"))?;
         Ok(Output::Image {
             info: json!({
                 "session": loaded.name,
                 "index": index,
                 "screenshots": count,
-                "t_ms": (at - loaded.recording.started_at).round() as i64,
-                "label": view::clip(label, view::MAX_TEXT),
+                "t_ms": (shot.at - loaded.recording.started_at).round() as i64,
+                "label": view::clip(&shot.label, view::MAX_TEXT),
                 "bytes": bytes.len(),
+                "unchanged": shot.unchanged,
                 "note": UNTRUSTED_NOTE,
             }),
-            jpeg: bytes,
+            bytes,
+            format,
         })
     }
 }
@@ -992,10 +1001,12 @@ pub fn definitions() -> Vec<ToolDef> {
             name: "get_screenshot",
             title: "Get a screenshot from a session",
             description: format!(
-                "Returns one screenshot of the recorded tab as a JPEG image, with its label and time. \
-                 Choose it by `index` (0 is the first), or by `step` (a step's index from get_steps, \
-                 for the screenshot taken after it); with neither, the last screenshot. Images over \
-                 {} KiB are refused; open the report for those. {UNTRUSTED_NOTE}",
+                "Returns one screenshot of the recorded tab as an image (WebP; JPEG in older sessions), \
+                 with its label and time. Choose it by `index` (0 is the first), or by `step` (a step's \
+                 index from get_steps, for the screenshot taken after it); with neither, the last \
+                 screenshot. `unchanged` means the page looked the same as in the screenshot before, \
+                 and that screenshot's image is returned. Images over {} KiB are refused; open the \
+                 report for those. {UNTRUSTED_NOTE}",
                 MAX_SCREENSHOT_BYTES / 1024
             ),
             input_schema: object(
@@ -1014,9 +1025,18 @@ pub fn definitions() -> Vec<ToolDef> {
                     "t_ms": {"type": "integer"},
                     "label": {"type": "string"},
                     "bytes": {"type": "integer"},
+                    "unchanged": {"type": "boolean"},
                     "note": {"type": "string"},
                 }),
-                &["session", "index", "screenshots", "t_ms", "label", "bytes"],
+                &[
+                    "session",
+                    "index",
+                    "screenshots",
+                    "t_ms",
+                    "label",
+                    "bytes",
+                    "unchanged",
+                ],
             ),
             read_only: true,
             idempotent: true,

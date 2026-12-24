@@ -23,8 +23,9 @@ pub type Millis = f64;
 /// extension's answer reaches the CLI request that asked for it.
 pub type RequestId = u64;
 
-/// For `skip_serializing_if`: a `false` flag is left out, so messages without
-/// video look as they did before video existed.
+/// For `skip_serializing_if`: a `false` flag is left out, so messages and
+/// records without it look as they did before it existed (`video`,
+/// `unchanged`).
 fn is_false(flag: &bool) -> bool {
     !*flag
 }
@@ -108,12 +109,16 @@ pub enum FromExtension {
         t: Millis,
         text: String,
     },
-    /// A JPEG screenshot, base64-encoded.
+    /// A screenshot, base64-encoded: a WebP, or a JPEG where the browser
+    /// cannot encode WebP. `unchanged` says it looks the same as the last
+    /// screenshot sent, which then stands for it; `data` is empty.
     Shot {
         session: String,
         t: Millis,
         label: String,
         data: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        unchanged: bool,
     },
     SessionEnd {
         session: String,
@@ -251,11 +256,14 @@ pub enum Record {
         t: Millis,
         text: String,
     },
-    /// A screenshot saved next to the events file.
+    /// A screenshot saved next to the events file. An `unchanged` one looked
+    /// the same as the screenshot before it, and names that one's file.
     Shot {
         t: Millis,
         label: String,
         file: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        unchanged: bool,
     },
     SessionEnd {
         t: Millis,
@@ -509,6 +517,40 @@ mod tests {
         let unknown =
             json!({"type": "video-start", "session": "s1", "t": 1.0, "source": "desktop", "mime": ""});
         assert!(serde_json::from_value::<FromExtension>(unknown).is_err());
+    }
+
+    #[test]
+    fn screenshots_are_unchanged_only_when_they_say_so() {
+        let whole: FromExtension = serde_json::from_value(json!({
+            "type": "shot", "session": "s1", "t": 1.0, "label": "start", "data": "UklGR"
+        }))
+        .unwrap();
+        assert!(matches!(whole, FromExtension::Shot { unchanged: false, .. }));
+        let same: FromExtension = serde_json::from_value(json!({
+            "type": "shot", "session": "s1", "t": 1.0, "label": "after click", "data": "", "unchanged": true
+        }))
+        .unwrap();
+        assert!(matches!(same, FromExtension::Shot { unchanged: true, .. }));
+
+        // Records written before `unchanged` existed read as whole
+        // screenshots, and whole ones are still written without it, so an
+        // older stepcast reads them too.
+        let old: Record = serde_json::from_value(
+            json!({"type": "shot", "t": 1.0, "label": "start", "file": "shots/0001.jpg"}),
+        )
+        .unwrap();
+        assert!(matches!(old, Record::Shot { unchanged: false, .. }));
+        assert_eq!(
+            serde_json::to_value(&old).unwrap(),
+            json!({"type": "shot", "t": 1.0, "label": "start", "file": "shots/0001.jpg"})
+        );
+        let repeat = Record::Shot {
+            t: 2.0,
+            label: "after click".into(),
+            file: "shots/0001.jpg".into(),
+            unchanged: true,
+        };
+        assert_eq!(serde_json::to_value(&repeat).unwrap()["unchanged"], true);
     }
 
     #[test]
