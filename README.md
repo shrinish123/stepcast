@@ -171,6 +171,73 @@ different folders, and `stepcast start` says the host is not running. On macOS,
 run `launchctl setenv STEPCAST_HOME /path/to/folder` and restart the browser so
 apps started from the Dock or Finder get it too.
 
+## Use with AI agents (MCP)
+
+`stepcast mcp` is an MCP server in the same binary. It talks MCP over stdin
+and stdout, which is how Claude Code, Cursor and Codex run local MCP servers.
+It serves the current MCP revision (2026-07-28) and the earlier ones that start
+with `initialize`. Install stepcast and the extension first (see above).
+
+Claude Code:
+
+```sh
+claude mcp add stepcast -- stepcast mcp
+```
+
+Cursor (`~/.cursor/mcp.json`, or `.cursor/mcp.json` in a project):
+
+```json
+{
+  "mcpServers": {
+    "stepcast": { "command": "stepcast", "args": ["mcp"] }
+  }
+}
+```
+
+Codex (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.stepcast]
+command = "stepcast"
+args = ["mcp"]
+```
+
+If the client cannot find `stepcast` on its `PATH`, give the full path (often
+`~/.cargo/bin/stepcast`).
+
+Tools:
+
+| Tool | What it does |
+|---|---|
+| `start_recording` | Starts recording the tab whose URL contains `match`, or the active tab |
+| `add_note` | Adds a note to the step list (`stepcast mark`) |
+| `stop_recording` | Stops, builds the report, returns its path and each session's counts |
+| `list_sessions` | Saved sessions, newest first, with start time, URL, title and report |
+| `get_summary` | Title, URL, duration, counts, end reason, first failed requests and console errors |
+| `get_steps` | Clicks, inputs, submits, notes and navigations, with a suggested Playwright locator |
+| `get_network` | Requests, filtered by `failed_only`, `url_contains`, `resource_type`, `method` |
+| `get_request` | One request in full: headers, request body, status, timing |
+| `get_console` | Console messages, from a lowest `level` up |
+| `export_har` | Writes `session.har` (HAR 1.2) into the session folder |
+| `get_screenshot` | A screenshot as an image, by `index` or by `step` |
+
+The reading tools take an optional `session` (a name from `list_sessions`; by
+default the most recently started session) and page long results with `limit`
+and `offset`. A typical agent flow:
+
+1. `start_recording` with `match: "localhost:3000"`.
+2. Do the work with the agent's own browser tool (stepcast only records).
+3. `add_note` at key moments, such as "Submitted the signup form".
+4. `stop_recording`.
+5. `get_summary`, then `get_network` with `failed_only: true` or `get_console`
+   with `level: "error"`, and `get_request` for the details.
+6. Fix the code, and record again to check.
+
+Everything the tools return was redacted when it was recorded. Text from the
+page (titles, element names, console messages, headers) is still untrusted: the
+tool descriptions tell the agent to treat it as data, not instructions. No tool
+runs anything in the page.
+
 ## Development
 
 ```sh

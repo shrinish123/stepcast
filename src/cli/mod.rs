@@ -4,7 +4,7 @@
 
 mod install;
 mod record;
-mod sessions;
+pub(crate) mod sessions;
 
 use crate::host::control;
 use crate::paths::Paths;
@@ -96,6 +96,13 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Run an MCP server on stdin and stdout, for coding agents.
+    ///
+    /// Claude Code, Cursor, Codex and other MCP clients start it themselves,
+    /// for example with `claude mcp add stepcast -- stepcast mcp`. Its tools
+    /// start, mark and stop recordings and read saved sessions: steps,
+    /// network requests, console messages, screenshots and a HAR export.
+    Mcp,
     /// Build or rebuild a session's report: one the browser closed before it
     /// was built, or after upgrading stepcast.
     Report {
@@ -135,6 +142,7 @@ pub fn run() -> Result<()> {
         }
         Command::Open { session, print } => open(&Paths::from_env()?, session.as_deref(), print),
         Command::List { json } => list(&Paths::from_env()?, json),
+        Command::Mcp => crate::mcp::run(Paths::from_env()?),
         Command::Report { session, force } => {
             let dir = sessions::dir_to_build(&Paths::from_env()?, &session, force)?;
             // The builder's errors say what failed, not where.
@@ -336,6 +344,13 @@ mod tests {
         assert!(matches!(cli.command, Command::Start { url_match: Some(m) } if m == "localhost:3000"));
         let cli = Cli::try_parse_from(["stepcast", "start"]).unwrap();
         assert!(matches!(cli.command, Command::Start { url_match: None }));
+    }
+
+    #[test]
+    fn mcp_takes_no_arguments() {
+        let cli = Cli::try_parse_from(["stepcast", "mcp"]).unwrap();
+        assert!(matches!(cli.command, Command::Mcp));
+        assert!(Cli::try_parse_from(["stepcast", "mcp", "--stdio"]).is_err());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 name = "stepcast"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "Record a browser session as a local, redacted, step-by-step report, for people and AI agents."
 license = "MIT"
 readme = "README.md"
@@ -17,10 +17,18 @@ base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 regex = "1"
+rmcp = { version = "3.17", default-features = false, features = ["server", "transport-io"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"
 tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+# rmcp needs Rust 1.88, where clippy starts suggesting let-chains for nested
+# `if let`s. Code from before the bump still nests them; collapse those and
+# remove this once the stacked PRs have landed.
+[lints.clippy]
+collapsible_if = "allow"
 
 [profile.release]
 lto = "thin"
