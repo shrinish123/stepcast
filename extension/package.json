@@ -7,10 +7,13 @@
   },
   "scripts": {
     "lint": "eslint .",
-    "test": "node --test \"test/**/*.test.js\""
+    "test": "node --test \"test/**/*.test.js\"",
+    "vendor:rrweb": "node scripts/vendor-rrweb.js"
   },
   "devDependencies": {
     "@eslint/js": "^9",
+    "@rrweb/record": "2.4.2",
+    "@rrweb/replay": "2.4.2",
     "eslint": "^9",
     "globals": "^16"
   }
