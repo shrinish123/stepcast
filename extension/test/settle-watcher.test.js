@@ -310,6 +310,16 @@ test('unwatch stops the observer and the timers', async () => {
   assert.deepEqual(page.sent, []);
 });
 
+test("an unwatch of an earlier watch leaves the watch in progress be; one without a number stops it", () => {
+  const page = loadPage();
+  page.settle.watch(1, 300, 10000);
+  page.settle.watch(2, 300, 10000);
+  page.settle.unwatch(1);
+  assert.equal(page.observing, 1);
+  page.settle.unwatch();
+  assert.equal(page.observing, 0);
+});
+
 test('a new watch replaces the last one, whose reports stop', async () => {
   const page = loadPage();
   page.settle.watch(1, 300, 10000);

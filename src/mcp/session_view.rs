@@ -364,20 +364,21 @@ pub fn steps(loaded: &Loaded) -> Vec<Value> {
                 // A step's screenshot belongs to its step, even when a page
                 // change it waited for came between them; others, and those
                 // of older sessions, to the item just before them.
-                let owner = match wait {
-                    Some(wait) => step_items
+                // A wait whose step is not listed says nothing about the
+                // item the screenshot falls back to.
+                let own = wait.as_ref().and_then(|wait| {
+                    step_items
                         .iter()
                         .rev()
                         .find(|(_, at)| *at == wait.step)
-                        .map(|(index, _)| *index),
-                    None => None,
-                }
-                .or_else(|| items.len().checked_sub(1));
+                        .map(|(index, _)| (*index, wait))
+                });
+                let owner = own.map(|(index, _)| index).or_else(|| items.len().checked_sub(1));
                 if let Some(item) = owner.map(|index| &mut items[index])
                     && item.get("screenshot").is_none()
                 {
                     item["screenshot"] = json!(shot);
-                    if let Some(wait) = wait {
+                    if let Some((_, wait)) = own {
                         item["screenshot_wait"] = wait_json(loaded, wait);
                     }
                 }

@@ -167,8 +167,9 @@
     return true;
   }
 
-  function unwatch() {
-    if (!current) return;
+  /** Stops watch `id`, or whichever watch is in progress when none is given. */
+  function unwatch(id) {
+    if (!current || (id !== undefined && current.id !== id)) return;
     current.observer.disconnect();
     clearTimeout(current.timer);
     clearTimeout(current.end);

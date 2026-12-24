@@ -124,9 +124,9 @@ function watchSettle(watch, quietMs, forMs) {
   return globalThis.__stepcastSettle?.watch(watch, quietMs, forMs) ?? false;
 }
 
-/** Run in the top frame once the step's wait is over. */
-function unwatchSettle() {
-  globalThis.__stepcastSettle?.unwatch();
+/** Run in the top frame once the step's wait is over: stops watch `watch`, not a later one. */
+function unwatchSettle(watch) {
+  globalThis.__stepcastSettle?.unwatch(watch);
 }
 
 /** Disarms the step listener in every frame of `tabId`, if the tab can still be scripted. */
@@ -334,7 +334,7 @@ export class Recorder {
       {
         shoot: (step, wait) => this.screenshot(session, `after ${step.kind}`, { mayBeUnchanged: true, wait }),
         watchPage: (watch, { quietMs, forMs }) => this.watchPage(session, watch, quietMs, forMs),
-        unwatchPage: () => this.unwatchPage(session),
+        unwatchPage: (watch) => this.unwatchPage(session, watch),
       },
       this.settleOptions,
     );
@@ -686,15 +686,18 @@ export class Recorder {
   }
 
   /**
-   * Stops content/settle.js watching the page once a step's wait is over.
-   * It is not waited for: a watch for the next step replaces it anyway, and
-   * should this unwatch land after that watch, the next step only waits for
-   * its cap instead of the page.
+   * Stops content/settle.js watching the page once watch `watch` is over.
+   * It is not waited for, and should it land after the next step's watch,
+   * it leaves that one be.
    */
-  unwatchPage(session) {
+  unwatchPage(session, watch) {
     if (!this.isCurrent(session) || session.stopping) return;
     withTimeout(
-      chrome.scripting.executeScript({ target: { tabId: session.target.tabId, frameIds: [0] }, func: unwatchSettle }),
+      chrome.scripting.executeScript({
+        target: { tabId: session.target.tabId, frameIds: [0] },
+        func: unwatchSettle,
+        args: [watch],
+      }),
       this.timeouts.script,
       'unwatching the page timed out',
     ).catch(() => {

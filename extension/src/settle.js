@@ -80,7 +80,7 @@ export const realClock = Object.freeze({
  *   the wait ended, and what was still busy (empty when it settled);
  * - `watchPage(watch, {quietMs, forMs})` to have content/settle.js watch the
  *   top document, reporting with the number `watch`, for at most `forMs`;
- * - `unwatchPage()` to stop that once the wait is over.
+ * - `unwatchPage(watch)` to stop watch `watch` once the wait is over.
  */
 export class Settler {
   /**
@@ -148,7 +148,8 @@ export class Settler {
       timers: { cap: null, navigationCap: null, quiet: null },
     };
     for (const [id, request] of this.requests) {
-      if (request.started < now - this.limits.lookbackMs) continue;
+      // A new page still on its way is this step's too, however long ago it was asked for.
+      if (request.started < now - this.limits.lookbackMs && !request.document) continue;
       wait.counted.add(id);
       if (request.document) wait.navigation = id;
     }
@@ -254,13 +255,14 @@ export class Settler {
 
   /**
    * Forgets requests too old to count for a step taken at `now`, except
-   * those the step waiting counts. Requests are kept in the order they
-   * started, so this stops at the first one young enough.
+   * those the step waiting counts and a new page still on its way.
+   * Requests are kept in the order they started, so this stops at the
+   * first one young enough.
    */
   forgetOldRequests(now) {
     for (const [id, request] of this.requests) {
       if (request.started >= now - this.limits.lookbackMs) break;
-      if (!this.wait?.counted.has(id)) this.requests.delete(id);
+      if (!request.document && !this.wait?.counted.has(id)) this.requests.delete(id);
     }
   }
 
@@ -311,7 +313,7 @@ export class Settler {
     this.clearTimers(wait);
     this.wait = null;
     const busy = outcome === SETTLED ? [] : this.busy(wait, now);
-    if (!watchingOn) this.hooks.unwatchPage();
+    if (!watchingOn) this.hooks.unwatchPage(wait.watch);
     this.hooks.shoot(wait.step, { step: wait.step.t, ms: now - wait.started, outcome, busy });
   }
 

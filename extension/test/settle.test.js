@@ -22,13 +22,14 @@ import { FakeClock } from './fake-clock.js';
 /** A Settler on a fake clock, with what it asked of the recorder. */
 function settler() {
   const clock = new FakeClock();
-  const calls = { shots: [], watches: [], unwatches: 0 };
+  const calls = { shots: [], watches: [], unwatches: 0, unwatched: [] };
   const s = new Settler(
     {
       shoot: (step, wait) => calls.shots.push({ kind: step.kind, at: clock.now(), ...wait }),
       watchPage: (watch, options) => calls.watches.push({ watch, ...options }),
-      unwatchPage: () => {
+      unwatchPage: (watch) => {
         calls.unwatches += 1;
+        calls.unwatched.push(watch);
       },
     },
     { clock },
@@ -58,6 +59,7 @@ test('a quiet page is taken once the network has been quiet long enough and the 
     { kind: 'click', at: t0 + NETWORK_QUIET_MS, step: t0 - 5, ms: NETWORK_QUIET_MS, outcome: SETTLED, busy: [] },
   ]);
   assert.equal(calls.unwatches, 1);
+  assert.deepEqual(calls.unwatched, [1], 'the watch that ended, by its number');
   assert.equal(s.waiting, false);
   assert.equal(clock.pending, 0, 'no timer left behind');
 });
@@ -359,6 +361,29 @@ test('a document request that ends without replacing the page (a download) lets 
   assert.deepEqual(calls.shots, []);
   s.requestEnded('download');
   assert.deepEqual(calls.shots.map((shot) => [shot.outcome, shot.ms]), [[TIMED_OUT, SETTLE_CAP_MS + 100]]);
+});
+
+test('a step while a slow new page is on its way waits for that page too', () => {
+  const { s, clock, calls, quiet, step } = settler();
+  step('click');
+  s.requestStarted('doc', { type: 'Document', document: true });
+  clock.advance(REQUEST_LOOKBACK_MS + 500);
+  // Another click on the old page, long after the link was clicked.
+  step('click');
+  assert.deepEqual(calls.shots.map((shot) => [shot.outcome, shot.busy]), [[NEXT_STEP, ['navigation', 'network', 'dom']]]);
+  quiet();
+  clock.advance(NETWORK_QUIET_MS);
+  assert.equal(calls.shots.length, 1, 'the old page is not taken as the second step\'s');
+  s.documentChanged();
+  s.documentReady();
+  s.requestEnded('doc');
+  quiet();
+  clock.advance(NETWORK_QUIET_MS);
+  assert.deepEqual(calls.shots.map((shot) => shot.outcome), [NEXT_STEP, SETTLED]);
+  // Once the page replaced the old one, its request is forgotten like any other.
+  clock.advance(REQUEST_LOOKBACK_MS + 1);
+  s.requestStarted('later', { type: 'Fetch' });
+  assert.deepEqual([...s.requests.keys()], ['later']);
 });
 
 test('a document already shown before the step is not a navigation on its way', () => {

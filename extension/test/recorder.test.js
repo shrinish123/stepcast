@@ -895,6 +895,8 @@ test("a step's screenshot waits for its request and the page, and says how long 
   await until(() => stepShots(host).length === 1);
   assert.deepEqual(stepShots(host)[0].wait, { step: 1234.5, ms: 1000 + NETWORK_QUIET_MS, outcome: 'settled' });
   await until(() => fake.scripts.some((script) => script.func?.name === 'unwatchSettle'));
+  const unwatch = fake.scripts.find((script) => script.func?.name === 'unwatchSettle');
+  assert.deepEqual([unwatch.target, unwatch.args], [{ tabId: 7, frameIds: [0] }, [watch]]);
   await recorder.stopAll();
   assert.deepEqual(shots(host), ['start', 'after click', 'end']);
   assert.ok(host.sent.filter((m) => m.type === 'shot' && !m.label.startsWith('after ')).every((m) => !('wait' in m)));
