@@ -1,0 +1,619 @@
+//! Redaction for Chrome DevTools Protocol events. This is the single list of
+//! event types stepcast may store: each one names the fields where it keeps
+//! secrets, and any event not listed here is dropped.
+
+use super::rules::{self, KeyContext};
+use super::{Redactor, Verdict};
+use base64::Engine;
+use serde_json::{Map, Value};
+
+pub(super) fn redact(r: &mut Redactor, method: &str, params: &mut Value) -> Verdict {
+    let Some(fields) = params.as_object_mut() else {
+        return Verdict::Drop;
+    };
+    let Some(handled) = apply_rules(r, method, fields) else {
+        return Verdict::Drop;
+    };
+    general_pass(r, params, handled);
+    Verdict::Keep
+}
+
+/// Redacts the fields an event is known to keep secrets in. Returns the JSON
+/// pointers of the fields it redacted, or `None` for an unknown event.
+fn apply_rules(
+    r: &mut Redactor,
+    method: &str,
+    params: &mut Map<String, Value>,
+) -> Option<&'static [&'static str]> {
+    let handled: &[&str] = match method {
+        "Network.requestWillBeSent" => {
+            if let Some(request) = object(params, "request") {
+                request_fields(r, request);
+            }
+            if let Some(response) = object(params, "redirectResponse") {
+                response_fields(r, response);
+            }
+            url_field(r, params, "documentURL");
+            if let Some(initiator) = params.get_mut("initiator") {
+                // Initiator URLs and stack frames point at the page that made the request.
+                r.redact_json(initiator);
+            }
+            &[
+                "/request/url",
+                "/request/urlFragment",
+                "/request/headers",
+                "/request/postData",
+                "/redirectResponse/url",
+                "/redirectResponse/headers",
+                "/redirectResponse/requestHeaders",
+                "/documentURL",
+                "/initiator",
+            ]
+        }
+        "Network.requestWillBeSentExtraInfo" => {
+            if let Some(headers) = params.get_mut("headers") {
+                r.redact_headers(headers);
+            }
+            cookie_list(r, params, "associatedCookies");
+            &["/headers", "/associatedCookies"]
+        }
+        "Network.responseReceived" => {
+            if let Some(response) = object(params, "response") {
+                response_fields(r, response);
+            }
+            &["/response/url", "/response/headers", "/response/requestHeaders"]
+        }
+        "Network.responseReceivedExtraInfo" => {
+            if let Some(headers) = params.get_mut("headers") {
+                r.redact_headers(headers);
+            }
+            for key in ["blockedCookies", "exemptedCookies"] {
+                if let Some(Value::Array(entries)) = params.get_mut(key) {
+                    for entry in entries.iter_mut().filter_map(Value::as_object_mut) {
+                        if let Some(Value::String(line)) = entry.get_mut("cookieLine") {
+                            *line = r.redact_cookies("set-cookie", line);
+                        }
+                        if let Some(cookie) = object(entry, "cookie") {
+                            cookie_value(r, cookie);
+                        }
+                    }
+                }
+            }
+            params.remove("headersText");
+            // Set aside too: a `cookieLine` read again as text would lose its
+            // `Path=/` and `Domain=` attributes to the cookie-pairs pass.
+            &["/headers", "/blockedCookies", "/exemptedCookies"]
+        }
+        "Network.loadingFinished"
+        | "Network.loadingFailed"
+        | "Page.loadEventFired"
+        | "Page.domContentEventFired" => {
+            // Timing and error codes only.
+            &[]
+        }
+        "Page.frameNavigated" => {
+            if let Some(frame) = object(params, "frame") {
+                url_field(r, frame, "url");
+                url_field(r, frame, "unreachableUrl");
+                fragment_field(r, frame, "urlFragment");
+            }
+            &["/frame/url", "/frame/unreachableUrl", "/frame/urlFragment"]
+        }
+        "Page.navigatedWithinDocument" => {
+            url_field(r, params, "url");
+            &["/url"]
+        }
+        // Console arguments, exception details and log entries are free-form;
+        // the general pass covers them, after arguments that follow a secret's
+        // name (`console.log("password", pw)`) are masked.
+        "Runtime.consoleAPICalled" => {
+            if let Some(Value::Array(args)) = params.get_mut("args") {
+                console_args(r, args);
+            }
+            &[]
+        }
+        "Log.entryAdded" => {
+            if let Some(Value::Array(args)) = params.get_mut("entry").and_then(|entry| entry.get_mut("args"))
+            {
+                console_args(r, args);
+            }
+            &[]
+        }
+        "Runtime.exceptionThrown" => &[],
+        _ => return None,
+    };
+    Some(handled)
+}
+
+/// A pass over every field the rules did not handle, so fields they don't
+/// name (new Chrome fields, `frame.name`, ...) are still scanned. Handled
+/// fields are set aside first: scanning them again would count their masks
+/// twice and could undo a field-specific rule, such as the header rules that
+/// keep `WWW-Authenticate` and `Access-Control-Allow-Credentials`.
+fn general_pass(r: &mut Redactor, params: &mut Value, handled: &[&str]) {
+    let set_aside: Vec<(&str, Value)> = handled
+        .iter()
+        .filter_map(|pointer| Some((*pointer, params.pointer_mut(pointer)?.take())))
+        .collect();
+    r.redact_json(params);
+    for (pointer, value) in set_aside {
+        if let Some(slot) = params.pointer_mut(pointer) {
+            *slot = value;
+        }
+    }
+}
+
+/// Masks console arguments that are the values of secrets named in the
+/// arguments before them, as `console.log` prints them in order:
+/// `("password", pw)`, `("Password:", pw)`, `("otp", 482913)`, `("upi pin",
+/// 1234)`, and format strings, `("password: %s", pw)`, whose placeholders
+/// take the following arguments in turn.
+fn console_args(r: &mut Redactor, args: &mut [Value]) {
+    let mut next = 0;
+    // A format string: each placeholder takes the next argument, and the
+    // text before it names that argument.
+    if let Some(format) = args.first().and_then(string_arg).map(str::to_string) {
+        next = 1;
+        let mut text_start = 0;
+        for (at, placeholder) in placeholders(&format) {
+            if next >= args.len() {
+                break;
+            }
+            if placeholder != "%%" {
+                if let Some(name) = secret_named_at_end(&format[text_start..at]) {
+                    mask_console_value(r, &mut args[next], &name);
+                }
+                next += 1;
+            }
+            text_start = at + placeholder.len();
+        }
+        if text_start == 0 {
+            // No placeholders: the first argument is an ordinary one.
+            next = 0;
+        } else if let (Some(name), Some(arg)) =
+            (secret_named_at_end(&format[text_start..]), args.get_mut(next))
+        {
+            mask_console_value(r, arg, &name);
+            next += 1;
+        }
+    }
+    // The other arguments are printed one after another.
+    let mut pending: Option<String> = None;
+    for arg in args.iter_mut().skip(next) {
+        if let Some(name) = pending.take() {
+            mask_console_value(r, arg, &name);
+            continue;
+        }
+        pending = string_arg(arg).and_then(secret_named_at_end);
+    }
+}
+
+/// The text of a string console argument (`{"type": "string", "value": …}`).
+fn string_arg(arg: &Value) -> Option<&str> {
+    (arg.get("type")?.as_str()? == "string")
+        .then(|| arg.get("value")?.as_str())
+        .flatten()
+}
+
+/// The `console.log` placeholders in a format string, with their offsets,
+/// read left to right as `console.log` does: a match (`%%` or a placeholder)
+/// takes both of its bytes, so `%%s` is an escaped `%` and then `s`.
+fn placeholders(format: &str) -> Vec<(usize, &str)> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(offset) = format[at..].find('%') {
+        at += offset;
+        match format.get(at..at + 2) {
+            Some(placeholder) if placeholder == "%%" || super::text::is_format_placeholder(placeholder) => {
+                found.push((at, placeholder));
+                at += 2;
+            }
+            _ => at += 1,
+        }
+    }
+    found
+}
+
+/// The sensitive name a piece of console text ends with, if it reads as a
+/// label for what comes next: a name followed by `:` or `=` (`Password:`,
+/// `access token =`), by `is` or `was` (`Your OTP is`), or a text that is
+/// nothing but the name (`password`, `upi pin`). A last word that is not
+/// sensitive alone (`key`, `code`, `number`) is read with the word before it
+/// (`API key` is `API_key`); a last word that looks like a token is a value.
+fn secret_named_at_end(text: &str) -> Option<String> {
+    let trimmed = text.trim_end();
+    let separated = trimmed.ends_with([':', '=']);
+    let text = trimmed.trim_end_matches([':', '=']).trim_end();
+    let mut words: Vec<&str> = text
+        .split_whitespace()
+        .rev()
+        .map(|word| word.trim_matches(|c: char| !rules::is_key_char(c)))
+        .collect();
+    let before_verb = words
+        .first()
+        .is_some_and(|word| ["is", "was"].contains(&word.to_ascii_lowercase().as_str()));
+    if before_verb {
+        words.remove(0);
+    }
+    let last = *words.first()?;
+    if last.is_empty() || super::memory::is_token_like(last) {
+        return None;
+    }
+    let names =
+        |name: &str| rules::is_sensitive_key(name, KeyContext::Data) || rules::may_hold_shaped_secret(name);
+    let second = ["key", "code", "number", "no", "id", "phrase"]
+        .iter()
+        .any(|word| last.eq_ignore_ascii_case(word));
+    let (name, name_words) = match words.get(1) {
+        Some(first) if second && !names(last) => (format!("{first}_{last}"), 2),
+        _ => (last.to_string(), 1),
+    };
+    let labels = separated || before_verb || words.len() <= name_words.max(2);
+    (labels && names(&name)).then_some(name)
+}
+
+/// Masks what a console argument shows of its value (`value`,
+/// `description`, `unserializableValue`, and the values in its `preview`),
+/// keeping its type. A name that may hold a secret of a known shape (`card`)
+/// masks only a value of that shape.
+fn mask_console_value(r: &mut Redactor, arg: &mut Value, name: &str) {
+    if !rules::is_sensitive_key(name, KeyContext::Data) {
+        let shown = arg
+            .get("description")
+            .or_else(|| arg.get("value"))
+            .map(|value| value.as_str().map_or_else(|| value.to_string(), str::to_string));
+        if !shown.is_some_and(|shown| rules::is_shaped_secret(name, &shown)) {
+            return;
+        }
+    }
+    let recall = rules::recall_for(name);
+    let Value::Object(fields) = arg else { return };
+    for (field, value) in fields.iter_mut() {
+        match field.as_str() {
+            "value" | "description" | "unserializableValue" => r.mask_leaf(value, recall),
+            "preview" => r.mask_preview(value, recall),
+            _ => {}
+        }
+    }
+}
+
+fn object<'a>(parent: &'a mut Map<String, Value>, key: &str) -> Option<&'a mut Map<String, Value>> {
+    parent.get_mut(key).and_then(Value::as_object_mut)
+}
+
+fn url_field(r: &mut Redactor, object: &mut Map<String, Value>, key: &str) {
+    if let Some(Value::String(url)) = object.get_mut(key) {
+        *url = r.redact_url(url);
+    }
+}
+
+fn fragment_field(r: &mut Redactor, object: &mut Map<String, Value>, key: &str) {
+    if let Some(Value::String(fragment)) = object.get_mut(key) {
+        *fragment = r.redact_fragment(fragment);
+    }
+}
+
+/// Headers and body go first, so the secrets they hold are remembered before
+/// the URL is redacted.
+fn request_fields(r: &mut Redactor, request: &mut Map<String, Value>) {
+    let content_type = header_value(request.get("headers"), "content-type");
+    if let Some(headers) = request.get_mut("headers") {
+        r.redact_headers(headers);
+    }
+    // Newer Chrome sends the body as base64 chunks in postDataEntries; join them
+    // into postData so there is one redacted copy, then drop the raw chunks.
+    // All or nothing: if any chunk has no `bytes` or is not base64, the body
+    // is dropped rather than kept partly unread.
+    if !request.contains_key("postData") {
+        if let Some(body) = joined_entries(request.get("postDataEntries")) {
+            request.insert("postData".into(), Value::String(body));
+        }
+    }
+    request.remove("postDataEntries");
+    if let Some(Value::String(body)) = request.get_mut("postData") {
+        *body = r.redact_body(body, content_type.as_deref());
+    }
+    url_field(r, request, "url");
+    fragment_field(r, request, "urlFragment");
+}
+
+fn response_fields(r: &mut Redactor, response: &mut Map<String, Value>) {
+    url_field(r, response, "url");
+    for key in ["headers", "requestHeaders"] {
+        if let Some(headers) = response.get_mut(key) {
+            r.redact_headers(headers);
+        }
+    }
+    // Raw header text and TLS details duplicate the maps above or add nothing to a report.
+    for key in ["headersText", "requestHeadersText", "securityDetails"] {
+        response.remove(key);
+    }
+}
+
+fn cookie_list(r: &mut Redactor, params: &mut Map<String, Value>, key: &str) {
+    if let Some(Value::Array(entries)) = params.get_mut(key) {
+        for entry in entries.iter_mut().filter_map(Value::as_object_mut) {
+            if let Some(cookie) = object(entry, "cookie") {
+                cookie_value(r, cookie);
+            }
+        }
+    }
+}
+
+fn cookie_value(r: &mut Redactor, cookie: &mut Map<String, Value>) {
+    let name = cookie
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if let Some(Value::String(value)) = cookie.get_mut("value") {
+        if !value.is_empty() {
+            *value = r.mask_cookie_value(&name, value);
+        }
+    }
+}
+
+fn header_value(headers: Option<&Value>, name: &str) -> Option<String> {
+    headers?
+        .as_object()?
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .and_then(|(_, value)| value.as_str().map(str::to_string))
+}
+
+/// The `postDataEntries` chunks decoded and joined, or `None` if any chunk is
+/// missing its bytes or is not base64.
+fn joined_entries(entries: Option<&Value>) -> Option<String> {
+    let entries = entries?.as_array()?;
+    let mut bytes = Vec::new();
+    for entry in entries {
+        let chunk = entry.get("bytes")?.as_str()?;
+        bytes.extend(base64::engine::general_purpose::STANDARD.decode(chunk).ok()?);
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{MASK, Redactor, Verdict};
+    use serde_json::json;
+
+    #[test]
+    fn request_will_be_sent() {
+        let mut r = Redactor::new();
+        let mut p = json!({
+            "documentURL": "https://x.test/reset?token=SECRET_DOC",
+            "initiator": {"type": "script", "url": "https://x.test/app.js?key=SECRET_INIT",
+                "stack": {"callFrames": [{"url": "https://x.test/reset?token=SECRET_DOC"}]}},
+            "request": {
+                "url": "https://x.test/api?token=SECRET_Q&page=2",
+                "urlFragment": "#access_token=SECRET_FRAG",
+                "headers": {"Authorization": "Bearer SECRET_AUTH", "Content-Type": "application/json",
+                    "Referer": "https://x.test/reset?token=SECRET_DOC"},
+                "postDataEntries": [{"bytes": "eyJwYXNzd29yZCI6IlNFQ1JFVF9CT0RZIn0="}]
+            }
+        });
+        assert_eq!(
+            r.redact_cdp_event("Network.requestWillBeSent", &mut p),
+            Verdict::Keep
+        );
+        let out = p.to_string();
+        assert!(!out.contains("SECRET"), "{out}");
+        assert_eq!(p["request"]["url"], "https://x.test/api?token=[redacted]&page=2");
+        assert_eq!(p["request"]["postData"], r#"{"password":"[redacted]"}"#);
+        assert!(p["request"].get("postDataEntries").is_none());
+        assert_eq!(p["request"]["headers"]["Content-Type"], "application/json");
+    }
+
+    #[test]
+    fn redirect_location() {
+        let mut r = Redactor::new();
+        let mut p = json!({"request": {"url": "https://x.test/next"},
+            "redirectResponse": {"status": 302, "headers": {"Location": "https://x.test/cb?code=SECRET_CODE#id_token=SECRET_ID"}}});
+        let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut p);
+        assert!(!p.to_string().contains("SECRET"), "{p}");
+    }
+
+    #[test]
+    fn response_received() {
+        let mut r = Redactor::new();
+        let mut p = json!({"response": {
+            "url": "https://x.test/me",
+            "status": 200,
+            "headers": {"set-cookie": "sid=SECRET_SID", "content-type": "application/json"},
+            "requestHeaders": {"cookie": "sid=SECRET_OLD"},
+            "headersText": "HTTP/1.1 200 OK\r\nset-cookie: sid=SECRET_SID"
+        }});
+        assert_eq!(
+            r.redact_cdp_event("Network.responseReceived", &mut p),
+            Verdict::Keep
+        );
+        assert!(!p.to_string().contains("SECRET"), "{p}");
+        assert_eq!(p["response"]["headers"]["content-type"], "application/json");
+    }
+
+    #[test]
+    fn extra_info_events() {
+        let mut r = Redactor::new();
+        let mut sent = json!({"requestId": "1", "headers": {"Cookie": "sid=SECRET_C"},
+            "associatedCookies": [{"blockedReasons": [], "cookie": {"name": "sid", "value": "SECRET_V"}}]});
+        assert_eq!(
+            r.redact_cdp_event("Network.requestWillBeSentExtraInfo", &mut sent),
+            Verdict::Keep
+        );
+        let mut received = json!({"requestId": "1", "headers": {"set-cookie": "sid=SECRET_S"},
+            "blockedCookies": [{"cookieLine": "a=SECRET_B; Path=/", "cookie": {"name": "a", "value": "SECRET_B"}}],
+            "headersText": "set-cookie: sid=SECRET_S"});
+        assert_eq!(
+            r.redact_cdp_event("Network.responseReceivedExtraInfo", &mut received),
+            Verdict::Keep
+        );
+        assert!(!sent.to_string().contains("SECRET"), "{sent}");
+        assert!(!received.to_string().contains("SECRET"), "{received}");
+        assert_eq!(sent["associatedCookies"][0]["cookie"]["name"], "sid");
+    }
+
+    #[test]
+    fn extra_info_cookies_are_remembered_only_when_sensitive() {
+        let mut r = Redactor::new();
+        let mut sent = json!({"requestId": "1", "headers": {}, "associatedCookies": [
+            {"blockedReasons": [], "cookie": {"name": "_ga", "value": "GA1.1.1234567890.1798062486"}},
+            {"blockedReasons": [], "cookie": {"name": "session_id", "value": "s3ss-abcdef-123456"}}]});
+        let _ = r.redact_cdp_event("Network.requestWillBeSentExtraInfo", &mut sent);
+        assert_eq!(
+            r.redact_text("ga GA1.1.1234567890.1798062486 sess s3ss-abcdef-123456"),
+            "ga GA1.1.1234567890.1798062486 sess [redacted]"
+        );
+    }
+
+    #[test]
+    fn request_headers_are_remembered_before_the_url() {
+        let mut r = Redactor::new();
+        let mut p = json!({"request": {"url": "https://x.test/files/k9Xb2-opaque-77Qz1/download",
+            "headers": {"X-Api-Key": "k9Xb2-opaque-77Qz1"}}});
+        let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut p);
+        assert_eq!(p["request"]["url"], "https://x.test/files/[redacted]/download");
+    }
+
+    #[test]
+    fn unnamed_fields_of_known_events_are_scanned() {
+        let mut r = Redactor::new();
+        let mut received = json!({"requestId": "1", "headers": {},
+            "exemptedCookies": [{"cookieLine": "sid=SECRET_X; Path=/", "cookie": {"name": "sid", "value": "SECRET_X"}}]});
+        let _ = r.redact_cdp_event("Network.responseReceivedExtraInfo", &mut received);
+        let mut nav = json!({"frame": {"id": "1", "url": "https://x.test/", "name": "token=SECRET_NAME"}});
+        let _ = r.redact_cdp_event("Page.frameNavigated", &mut nav);
+        assert!(!received.to_string().contains("SECRET"), "{received}");
+        assert!(!nav.to_string().contains("SECRET"), "{nav}");
+    }
+
+    #[test]
+    fn authorization_keeps_its_scheme_through_the_general_pass() {
+        let mut r = Redactor::new();
+        let mut p = json!({"request": {"url": "https://x.test/", "headers": {"Authorization": "Bearer abcdefghijkl"}}});
+        let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut p);
+        assert_eq!(p["request"]["headers"]["Authorization"], "Bearer [redacted]");
+    }
+
+    #[test]
+    fn navigation_events() {
+        let mut r = Redactor::new();
+        let mut nav = json!({"frame": {"id": "1", "url": "https://x.test/cb",
+            "urlFragment": "#access_token=SECRET_NAV", "unreachableUrl": "https://x.test/?token=SECRET_U"}});
+        assert_eq!(r.redact_cdp_event("Page.frameNavigated", &mut nav), Verdict::Keep);
+        let mut within = json!({"frameId": "1", "url": "https://x.test/#/cb?token=SECRET_W"});
+        assert_eq!(
+            r.redact_cdp_event("Page.navigatedWithinDocument", &mut within),
+            Verdict::Keep
+        );
+        assert!(!nav.to_string().contains("SECRET"), "{nav}");
+        assert!(!within.to_string().contains("SECRET"), "{within}");
+    }
+
+    #[test]
+    fn console_exception_and_log() {
+        let mut r = Redactor::new();
+        let mut console = json!({"type": "log", "args": [
+            {"type": "string", "value": "auth Bearer SECRET_TOKEN1"},
+            {"type": "object", "preview": {"properties": [{"name": "password", "type": "string", "value": "SECRET_P"}]}}
+        ]});
+        let mut exception = json!({"exceptionDetails": {"text": "Uncaught", "url": "https://x.test/?token=SECRET_E",
+            "exception": {"description": "Error: failed https://x.test/api?key=SECRET_K"}}});
+        let mut log = json!({"entry": {"source": "network", "level": "error",
+            "text": "Failed to load resource: 401", "url": "https://x.test/me?access_token=SECRET_L"}});
+        assert_eq!(
+            r.redact_cdp_event("Runtime.consoleAPICalled", &mut console),
+            Verdict::Keep
+        );
+        assert_eq!(
+            r.redact_cdp_event("Runtime.exceptionThrown", &mut exception),
+            Verdict::Keep
+        );
+        assert_eq!(r.redact_cdp_event("Log.entryAdded", &mut log), Verdict::Keep);
+        for v in [&console, &exception, &log] {
+            assert!(!v.to_string().contains("SECRET"), "{v}");
+        }
+        assert_eq!(console["args"][0]["value"], format!("auth Bearer {MASK}"));
+    }
+
+    #[test]
+    fn unknown_events_are_dropped() {
+        let mut r = Redactor::new();
+        for method in [
+            "Network.webSocketFrameSent",
+            "Fetch.requestPaused",
+            "Target.targetInfoChanged",
+        ] {
+            let mut p = json!({"token": "x"});
+            assert_eq!(r.redact_cdp_event(method, &mut p), Verdict::Drop, "{method}");
+        }
+    }
+
+    #[test]
+    fn handled_fields_are_not_scanned_twice() {
+        let mut r = Redactor::new();
+        let mut p = json!({"request": {
+            "url": "https://x.test/a;jsessionid=SECRET_J?token=SECRET_T",
+            "headers": {"Authorization": "Bearer abcdefghijkl1", "Cookie": "sid=SECRET_C"},
+            "postData": "{\"password\":\"SECRET_B\"}",
+            "trustTokenParams": {"operation": "Redemption", "refreshPolicy": "UseCached",
+                "issuers": ["https://issuer.example"]}
+        }, "documentURL": "https://u:SECRET_U@x.test/"});
+        let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut p);
+        assert!(!p.to_string().contains("SECRET"), "{p}");
+        assert_eq!(r.count(), 6, "one per secret: {p}");
+        assert_eq!(p["request"]["trustTokenParams"]["operation"], "Redemption");
+        assert_eq!(
+            p["request"]["trustTokenParams"]["issuers"][0],
+            "https://issuer.example"
+        );
+    }
+
+    #[test]
+    fn header_exemptions_survive_the_general_pass() {
+        let mut r = Redactor::new();
+        let mut p = json!({"response": {"url": "https://x.test/", "headers": {
+            "Access-Control-Allow-Credentials": "true",
+            "WWW-Authenticate": "Bearer realm=\"api\"",
+            "Set-Cookie": "sid=SECRET_S; Path=/"
+        }}});
+        let _ = r.redact_cdp_event("Network.responseReceived", &mut p);
+        let headers = &p["response"]["headers"];
+        assert_eq!(headers["Access-Control-Allow-Credentials"], "true");
+        assert_eq!(headers["WWW-Authenticate"], "Bearer realm=\"api\"");
+        assert_eq!(headers["Set-Cookie"], "sid=[redacted]; Path=/");
+    }
+
+    #[test]
+    fn console_format_with_escaped_percent_does_not_panic() {
+        for (format, count) in [("Discount 50%%off", 2), ("%%s", 2), ("100%%c", 2), ("%s%%d", 3)] {
+            let mut r = Redactor::new();
+            let mut args = vec![json!({"type": "string", "value": format})];
+            args.extend((1..count).map(|_| json!({"type": "string", "value": "x"})));
+            let mut p = json!({"type": "log", "args": args});
+            let _ = r.redact_cdp_event("Runtime.consoleAPICalled", &mut p);
+            assert_eq!(p["args"][0]["value"], format, "{p}");
+            assert_eq!(p["args"][1]["value"], "x", "{p}");
+        }
+        // `%%` is an escaped `%`; the placeholder after it still takes the
+        // next argument.
+        let mut r = Redactor::new();
+        let mut p = json!({"type": "log", "args": [
+            {"type": "string", "value": "100%% sure, password: %s"},
+            {"type": "string", "value": "SECRET_PW"}
+        ]});
+        let _ = r.redact_cdp_event("Runtime.consoleAPICalled", &mut p);
+        assert!(!p.to_string().contains("SECRET_PW"), "{p}");
+    }
+
+    #[test]
+    fn console_map_entry_of_a_password() {
+        let mut r = Redactor::new();
+        let mut p = json!({"type": "log", "args": [{"type": "object", "subtype": "map", "preview": {
+            "type": "object", "subtype": "map", "overflow": false, "properties": [],
+            "entries": [{"key": {"type": "string", "description": "password", "overflow": false, "properties": []},
+                "value": {"type": "string", "description": "hunter2", "overflow": false, "properties": []}}]}}]});
+        let _ = r.redact_cdp_event("Runtime.consoleAPICalled", &mut p);
+        assert!(!p.to_string().contains("hunter2"), "{p}");
+    }
+}
