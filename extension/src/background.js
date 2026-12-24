@@ -7,9 +7,10 @@ import { Recorder } from './recorder.js';
 
 const host = new NativeHost({
   onMessage: (message) => onHostMessage(message),
-  // Nothing recorded from here on could be saved, so stop rather than
-  // keep the debugger banner up over a recording that goes nowhere.
-  onDisconnect: () => recorder.abortAll(),
+  // The host saved what it had. Nothing recorded from here on could be
+  // saved, and a new host would not know these sessions, so drop them rather
+  // than keep the debugger banner up over a recording that goes nowhere.
+  onDisconnect: (reason) => recorder.abortAll(`the stepcast app disconnected (${reason})`),
 });
 const recorder = new Recorder(host);
 
@@ -40,12 +41,18 @@ async function onHostMessage(raw) {
   }
 }
 
-/** The first tab whose URL contains `match`, or else the active tab. */
+/**
+ * The first tab whose URL contains `match`, or the active tab when there is
+ * no `match`. A match that fits no tab is an error, not some other tab.
+ * `tab.url` is set for every page the extension may access (the <all_urls>
+ * host permission), so the `tabs` permission is not needed.
+ */
 async function findTab(match) {
   if (match) {
     const tabs = await chrome.tabs.query({});
     const hit = tabs.find((tab) => tab.url?.includes(match));
-    if (hit) return hit;
+    if (!hit) throw new Error(`no open tab's address contains "${match}"`);
+    return hit;
   }
   const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   if (!active) throw new Error('there is no tab to record');
@@ -57,7 +64,13 @@ async function onPopupMessage(message) {
   switch (message.popup) {
     case 'status': {
       const { lastReport } = await chrome.storage.local.get('lastReport');
-      return { connected: host.connected, error: host.lastError, recording: recorder.recording, lastReport };
+      return {
+        connected: host.connected,
+        error: host.lastError,
+        recording: recorder.recording,
+        notice: recorder.notice,
+        lastReport,
+      };
     }
     case 'start':
       try {

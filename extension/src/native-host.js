@@ -11,6 +11,10 @@ import * as messages from './messages.js';
 const HOST_NAME = 'dev.stepcast.host';
 const RETRY_MIN_MS = 1000;
 const RETRY_MAX_MS = 30000;
+// The host refuses a message over 64 MiB by exiting (src/host/framing.rs).
+// JSON.stringify counts UTF-16 units, and one unit is at most 3 bytes of
+// UTF-8, so 16 Mi units stay well under that.
+export const MAX_MESSAGE_UNITS = 16 * 1024 * 1024;
 
 export class NativeHost {
   /**
@@ -28,6 +32,14 @@ export class NativeHost {
     this.retryTimer = null;
     /** Why the last connection ended, for the popup. */
     this.lastError = null;
+    /**
+     * Counts connections. A host that is started again knows nothing of the
+     * sessions the previous one recorded, so each session remembers the
+     * connection it began on.
+     */
+    this.generation = 0;
+    /** Messages not sent because they were too large for the host. */
+    this.oversized = 0;
   }
 
   /**
@@ -51,6 +63,7 @@ export class NativeHost {
       return;
     }
     this.port = port;
+    this.generation += 1;
     this.connectedAt = Date.now();
     port.onMessage.addListener((message) => this.onMessage(message));
     port.onDisconnect.addListener(() => {
@@ -66,6 +79,11 @@ export class NativeHost {
   send(message) {
     const port = this.port;
     if (!port) return false;
+    if (!fitsHost(message)) {
+      this.oversized += 1;
+      console.warn(`stepcast: dropped a ${message.type} message too large for the host`);
+      return false;
+    }
     try {
       port.postMessage(message);
       return true;
@@ -104,5 +122,15 @@ export class NativeHost {
     if (this.retryTimer === null) return;
     clearTimeout(this.retryTimer);
     this.retryTimer = null;
+  }
+}
+
+/** Whether `message` is small enough for the host to read it. */
+export function fitsHost(message, limit = MAX_MESSAGE_UNITS) {
+  try {
+    return JSON.stringify(message).length <= limit;
+  } catch {
+    // A cycle or a BigInt: postMessage could not send it either.
+    return false;
   }
 }

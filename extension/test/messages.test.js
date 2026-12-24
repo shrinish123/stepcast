@@ -77,3 +77,12 @@ test('session IDs are folder names the host accepts', async () => {
   // The rule in SessionStore::session_dir (src/host/store.rs).
   assert.match(id, /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/);
 });
+
+test('a tab recorded twice in one millisecond gets two session IDs', async () => {
+  const { uniqueSessionId } = await import('../src/recorder.js');
+  const now = new Date('2026-12-24T09:30:00.123Z');
+  assert.equal(uniqueSessionId(5, now), '2026-12-24T09-30-00-123-t5');
+  assert.equal(uniqueSessionId(5, now), '2026-12-24T09-30-00-123-t5-2');
+  assert.equal(uniqueSessionId(6, now), '2026-12-24T09-30-00-123-t6');
+  assert.equal(uniqueSessionId(5, new Date('2026-12-24T09:30:00.124Z')), '2026-12-24T09-30-00-124-t5');
+});
