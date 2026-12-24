@@ -200,7 +200,9 @@ printed on the page is in the video). So:
   --video`, or `video: true` on the MCP `start_recording` tool.
 - `stepcast report --no-video <session>` writes `report-no-video.html`, a copy
   of the report without the video, for sharing. `report.html` keeps its video,
-  and `video.webm` stays in the session folder.
+  and `video.webm` stays in the session folder. (Before this, `--no-video`
+  rebuilt `report.html` itself; `stepcast report <session>` puts the video
+  back.)
 
 How the tab is filmed:
 
