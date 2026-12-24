@@ -108,11 +108,17 @@ pub fn run() -> Result<()> {
         }
         Command::Mark { words } => to_host(|socket| record::mark(socket, &words)),
         Command::Stop => {
-            // One report path per line; with several tabs the newest is last.
-            for path in to_host(record::stop)? {
+            // One report path per line on stdout, newest last; sessions saved
+            // without a report go to stderr and make the exit status 1.
+            let stopped = to_host(record::stop)?;
+            for path in &stopped.reports {
                 println!("{path}");
             }
-            Ok(())
+            if stopped.failed.is_empty() {
+                Ok(())
+            } else {
+                bail!("{}", stopped.failed.join("\n"))
+            }
         }
         Command::Open { session } => open(&Paths::from_env()?, session.as_deref()),
         Command::List { json } => list(&Paths::from_env()?, json),

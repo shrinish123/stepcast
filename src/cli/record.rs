@@ -20,8 +20,16 @@ pub fn mark(socket: &Path, words: &[String]) -> Result<()> {
 
 /// Stops recording and returns the report paths the host built: one per
 /// recorded tab, oldest first, so the newest report is last.
-pub fn stop(socket: &Path) -> Result<Vec<String>> {
+pub fn stop(socket: &Path) -> Result<Stopped> {
     expect_report(control::request(socket, &ControlRequest::Stop)?)
+}
+
+/// What `stop` saved: report paths, oldest first, and sessions whose report
+/// could not be built (each with the reason, as the host words it).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Stopped {
+    pub reports: Vec<String>,
+    pub failed: Vec<String>,
 }
 
 fn note(words: &[String]) -> Result<String> {
@@ -40,12 +48,19 @@ fn expect_ok(response: ControlResponse) -> Result<()> {
     }
 }
 
-fn expect_report(response: ControlResponse) -> Result<Vec<String>> {
+fn expect_report(response: ControlResponse) -> Result<Stopped> {
     match response {
         // `others` are the reports of other tabs that ended while stop waited, oldest first.
-        ControlResponse::Report { path, mut others, .. } => {
+        ControlResponse::Report {
+            path,
+            mut others,
+            failed,
+        } => {
             others.push(path);
-            Ok(others)
+            Ok(Stopped {
+                reports: others,
+                failed,
+            })
         }
         other => Err(unexpected(other)),
     }
@@ -93,6 +108,19 @@ mod tests {
             .unwrap()
     }
 
+    #[test]
+    fn stop_returns_failed_sessions_beside_the_reports() {
+        let reply = serde_json::from_value(serde_json::json!({
+            "type": "report", "path": "/s/a/report.html",
+            "failed": ["session b was saved in /s/b, but its report could not be built: disk full"]
+        }))
+        .unwrap();
+        let (_tmp, socket, _host) = fake_host(reply);
+        let stopped = stop(&socket).unwrap();
+        assert_eq!(stopped.reports, ["/s/a/report.html"]);
+        assert_eq!(stopped.failed.len(), 1);
+    }
+
     fn sent(handle: std::thread::JoinHandle<String>) -> ControlRequest {
         serde_json::from_str(handle.join().unwrap().trim()).unwrap()
     }
@@ -134,7 +162,7 @@ mod tests {
     fn stop_returns_the_report_path() {
         let (_tmp, socket, host) = fake_host(report_reply("/home/me/.stepcast/sessions/s1/report.html", &[]));
         assert_eq!(
-            stop(&socket).unwrap(),
+            stop(&socket).unwrap().reports,
             ["/home/me/.stepcast/sessions/s1/report.html"]
         );
         assert_eq!(sent(host), ControlRequest::Stop);
@@ -143,7 +171,10 @@ mod tests {
     #[test]
     fn stop_returns_every_tab_report_newest_last() {
         let (_tmp, socket, _host) = fake_host(report_reply("/s/b/report.html", &["/s/a/report.html"]));
-        assert_eq!(stop(&socket).unwrap(), ["/s/a/report.html", "/s/b/report.html"]);
+        assert_eq!(
+            stop(&socket).unwrap().reports,
+            ["/s/a/report.html", "/s/b/report.html"]
+        );
     }
 
     #[test]

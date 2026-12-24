@@ -96,7 +96,9 @@ stepcast report --force <session>       # builds one for an interrupted session
 `stepcast start` without `--match` records the active tab. It returns once the
 extension has started recording (or failed to, with the reason), within about
 15 seconds. `stepcast stop` stops every tab being recorded and prints one report
-path per line, one per tab, with the newest last.
+path per line, one per tab, with the newest last. If a tab's recording was
+saved but its report could not be built, the reason goes to stderr and the exit
+status is 1 (rebuild it later with `stepcast report <session>`).
 
 A session ends when it is stopped, and its report is built then. Until then
 `stepcast list` shows it as `(recording or interrupted)`, `list --json` gives

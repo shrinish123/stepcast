@@ -309,7 +309,7 @@ fn recording_commands_need_the_host() {
         let run = env.run(args);
         run.failure(1);
         assert!(
-            run.stderr().contains("stepcast is not running"),
+            run.stderr().contains("stepcast: not running: open Chrome"),
             "{args:?}: {}",
             run.stderr()
         );
