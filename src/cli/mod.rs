@@ -72,9 +72,10 @@ enum Command {
     ///
     /// One path per line, one per recorded tab, with the newest report last.
     /// It waits for the reports to be built, which can take up to about 150 s
-    /// for a long recording. A session saved without a report (it could not
-    /// be built, or the browser closed first) is named on stderr instead, and
-    /// the exit status is 1.
+    /// for a long recording. A session without a report (it could not be
+    /// built, the browser closed first, or the session could not be saved) is
+    /// named on stderr instead, one line each with its folder and the
+    /// `stepcast report` command that builds it, and the exit status is 1.
     Stop,
     /// Open a report in the default app for .html files, and print its path.
     Open {
@@ -129,7 +130,7 @@ pub fn run() -> Result<()> {
             if stopped.failed.is_empty() {
                 Ok(())
             } else {
-                bail!("{}", stopped.failed.join("\n"))
+                bail!("{}", stopped.failure_lines().join("\n"))
             }
         }
         Command::Open { session, print } => open(&Paths::from_env()?, session.as_deref(), print),

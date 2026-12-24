@@ -395,9 +395,9 @@ fn stop_prints_reports_newest_last() {
     let env = Env::new();
     let host = env.fake_host(
         json!({
-            "type": "report",
-            "path": env.report_path("b"),
-            "others": [env.report_path("a")],
+            "type": "stopped",
+            "reports": [env.report_path("a"), env.report_path("b")],
+            "failed": [],
         }),
         false,
     );
@@ -419,16 +419,25 @@ fn stop_names_sessions_without_a_report_on_stderr() {
     let env = Env::new();
     let _host = env.fake_host(
         json!({
-            "type": "report",
-            "path": env.report_path("a"),
-            "failed": ["session b was saved in /s/b, but its report could not be built: disk full"],
+            "type": "stopped",
+            "reports": [env.report_path("a")],
+            "failed": [{
+                "session": "b",
+                "dir": "/s/b",
+                "reason": "session b was saved in /s/b, but its report could not be built: disk full; \
+                           rebuild it with `stepcast report b`",
+            }],
         }),
         false,
     );
     let run = env.run(&["stop"]);
     assert_eq!(run.code(), 1);
     assert_eq!(run.stdout(), format!("{}\n", env.report_path("a")));
-    assert!(run.stderr().contains("disk full"), "{}", run.stderr());
+    assert_eq!(
+        run.stderr(),
+        "stepcast: session b was saved in /s/b, but its report could not be built: disk full; \
+         rebuild it with `stepcast report b`\n"
+    );
 }
 
 #[test]
@@ -438,9 +447,8 @@ fn stop_treats_session_folders_as_sessions_without_a_report() {
     let env = Env::new().with_sessions();
     let _host = env.fake_host(
         json!({
-            "type": "report",
-            "path": env.session(FINISHED),
-            "others": [env.report_path("a"), env.session(RECORDING)],
+            "type": "stopped",
+            "reports": [env.report_path("a"), env.session(RECORDING), env.session(FINISHED)],
         }),
         true,
     );
@@ -455,7 +463,7 @@ fn stop_treats_session_folders_as_sessions_without_a_report() {
         assert!(
             run.stderr().contains(&format!(
                 "session {name} was saved in {}, but the browser closed before its report \
-                 was built; run `stepcast report {name}`",
+                 was built; build it with `stepcast report {name}`",
                 env.session(name).display()
             )),
             "{}",
@@ -472,18 +480,30 @@ fn stop_treats_session_folders_as_sessions_without_a_report() {
 #[test]
 fn stop_fails_when_every_session_was_saved_without_a_report() {
     // The browser closed while `stop` waited, before any report was built:
-    // the host answers with an error naming each session, and leaves.
+    // the host lists each session with its folder, and leaves.
     let env = Env::new().with_sessions();
-    let message = format!(
-        "session {FINISHED} was saved in {}, but the host exited before building its report \
-         (the browser closed the connection); build it with `stepcast report {FINISHED}`",
-        env.session(FINISHED).display()
+    let reason = |name: &str| {
+        format!(
+            "session {name} was saved in {}, but the host exited before building its report \
+             (the browser closed the connection); build it with `stepcast report {name}`",
+            env.session(name).display()
+        )
+    };
+    let failed: Vec<Value> = [FINISHED, RECORDING]
+        .iter()
+        .map(|name| json!({ "session": name, "dir": env.session(name), "reason": reason(name) }))
+        .collect();
+    let _host = env.fake_host(
+        json!({ "type": "stopped", "reports": [], "failed": failed }),
+        true,
     );
-    let _host = env.fake_host(json!({ "type": "error", "message": message }), true);
     let run = env.run(&["stop"]);
     run.failure(1);
     assert_eq!(run.stdout(), "", "nothing was built, so no path");
-    assert_eq!(run.stderr(), format!("stepcast: {message}\n"));
+    assert_eq!(
+        run.stderr(),
+        format!("stepcast: {}\n{}\n", reason(FINISHED), reason(RECORDING))
+    );
 }
 
 #[test]

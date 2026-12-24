@@ -135,9 +135,11 @@ be built, which for a long recording can take up to about 150 seconds (it gives
 up after 165), so give it a long enough timeout when an agent runs it (an
 agent's shell command often times out after two minutes). If it timed out,
 `stepcast list --json` shows afterwards which reports were built. If a tab's
-recording was saved but has no report (the report could not be built, or the
-browser closed before it was), the session and the reason go to stderr and the
-exit status is 1; build it later with `stepcast report <session>`.
+recording has no report (the report could not be built, the browser closed
+before it was, or the session could not be saved), one line per session goes
+to stderr, naming the session, its folder and the reason, and the exit status
+is 1; build the report later with `stepcast report <session>`. The other
+tabs' report paths are still printed on stdout.
 
 A session ends when it is stopped, and its report is built then. It also ends
 when the browser closes or the extension is reloaded mid-recording: the host
