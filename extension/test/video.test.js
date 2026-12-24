@@ -300,3 +300,17 @@ test('a screencast that never sends a frame is a video that could not start', as
   assert.match(host.sent[0].reason, /no frame came from the tab in time \(Chrome paints no frames for a hidden tab\)/);
   assert.deepEqual(fake.commands.map(([method]) => method), ['Page.startScreencast', 'Page.stopScreencast']);
 });
+
+test('a video whose stop gave up before it started says nothing more to the host', async () => {
+  fake.startGate = deferred();
+  const video = new VideoCapture({ stopTimeoutMs: 10 });
+  const host = fakeHost();
+  const starting = video.start(session, host.post);
+  await tick();
+  await video.stop('s1');
+  assert.deepEqual(host.types(), ['video-end']);
+  fake.startGate.resolve();
+  assert.equal(await starting, null);
+  assert.deepEqual(host.types(), ['video-end'], 'no video-start after its end');
+  assert.equal(documentTypes().at(-1), 'stop', 'the document stops it');
+});

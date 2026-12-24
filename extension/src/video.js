@@ -130,6 +130,12 @@ export class VideoCapture {
       }
       const reply = await started;
       if (!reply?.ok) throw new Error(reply?.error ?? 'the video recorder did not answer');
+      if (this.recordings.get(session.id) !== recording) {
+        // Its stop gave up waiting meanwhile, and its session may have ended:
+        // the host hears no more of it.
+        this.tell(recording, 'stop', { reason: STOPPED_FIRST });
+        return null;
+      }
       recording.announced = true;
       post(messages.videoStart(session.id, reply.t, recording.source, reply.mime));
       for (const message of recording.early.splice(0)) post(message);
@@ -161,18 +167,27 @@ export class VideoCapture {
 
   /** A video that could not start: says why to the host, and undoes what it began. */
   failed(recording, error) {
-    if (this.recordings.get(recording.id) !== recording) return;
+    if (this.recordings.get(recording.id) !== recording) {
+      // Given up on already (its stop timed out): only the document may still have it.
+      this.halt(recording, STOPPED_FIRST);
+      return;
+    }
     const reason = recording.stopping ? STOPPED_FIRST : `could not start: ${messages.errorText(error)}`;
     if (recording.announced) {
       // Recording in the document already: its end comes from there.
       this.stop(recording.id, reason);
       return;
     }
+    this.halt(recording, reason);
+    this.finished(recording, Date.now(), reason);
+  }
+
+  /** Stops the frames, if any, and the document's video, if it has one. */
+  halt(recording, reason) {
     if (recording.source === 'screencast') {
       chrome.debugger.sendCommand(recording.target, 'Page.stopScreencast').catch(() => {});
     }
     this.tell(recording, 'stop', { reason });
-    this.finished(recording, Date.now(), reason);
   }
 
   /**
