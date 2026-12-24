@@ -54,6 +54,7 @@ impl Env {
                     t: 1000.0,
                     url: "https://app.test".into(),
                     title: "App".into(),
+                    request: None,
                 })
                 .unwrap();
         }
@@ -464,6 +465,40 @@ fn stop_treats_session_folders_as_sessions_without_a_report() {
     assert!(
         !run.stderr().contains("STEPCAST_HOME is set"),
         "the host replied: {}",
+        run.stderr()
+    );
+}
+
+#[test]
+fn stop_fails_when_every_session_was_saved_without_a_report() {
+    // The browser closed while `stop` waited, before any report was built:
+    // the host answers with an error naming each session, and leaves.
+    let env = Env::new().with_sessions();
+    let message = format!(
+        "session {FINISHED} was saved in {}, but the host exited before building its report \
+         (the browser closed the connection); build it with `stepcast report {FINISHED}`",
+        env.session(FINISHED).display()
+    );
+    let _host = env.fake_host(json!({ "type": "error", "message": message }), true);
+    let run = env.run(&["stop"]);
+    run.failure(1);
+    assert_eq!(run.stdout(), "", "nothing was built, so no path");
+    assert_eq!(run.stderr(), format!("stepcast: {message}\n"));
+}
+
+#[test]
+fn a_report_that_cannot_be_built_names_its_folder() {
+    let env = Env::new().with_sessions();
+    // A folder where the report goes makes writing it fail.
+    fs::create_dir_all(env.session(FINISHED).join("report.html").join("taken")).unwrap();
+    let run = env.run(&["report", FINISHED]);
+    run.failure(1);
+    assert!(
+        run.stderr().starts_with(&format!(
+            "stepcast: building the report of {}: ",
+            env.session(FINISHED).display()
+        )),
+        "{}",
         run.stderr()
     );
 }

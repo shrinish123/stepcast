@@ -136,7 +136,9 @@ pub fn run() -> Result<()> {
         Command::List { json } => list(&Paths::from_env()?, json),
         Command::Report { session, force } => {
             let dir = sessions::dir_to_build(&Paths::from_env()?, &session, force)?;
-            let report = report::build(&dir)?;
+            // The builder's errors say what failed, not where.
+            let report =
+                report::build(&dir).with_context(|| format!("building the report of {}", dir.display()))?;
             println!("{}", report.display());
             Ok(())
         }

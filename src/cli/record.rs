@@ -20,15 +20,18 @@ pub fn mark(socket: &Path, words: &[String]) -> Result<()> {
 }
 
 /// Stops recording and returns the report paths the host built: one per
-/// recorded tab, oldest first, so the newest report is last.
+/// recorded tab, oldest first, so the newest report is last. When no session
+/// that ended has a report (each was saved, but its build failed or the host
+/// exited first), the host answers with an error naming each, with the
+/// `stepcast report` command that builds it; that is this command's error.
 pub fn stop(socket: &Path) -> Result<Stopped> {
     expect_report(control::request(socket, &ControlRequest::Stop)?)
 }
 
 /// What `stop` saved: report paths, oldest first, and sessions whose report
-/// could not be built (each with the reason). A session folder in place of
-/// a report (the browser closed while `stop` waited, and the host saved the
-/// session without building its report) counts as one with no report.
+/// could not be built (each with the reason). The host lists sessions saved
+/// without a report in `failed`; a session folder in place of a report path
+/// is still taken as one, so a folder is never printed as a report.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Stopped {
     pub reports: Vec<String>,
@@ -228,6 +231,19 @@ mod tests {
             stop(&socket).unwrap_err().to_string(),
             "nothing is being recorded"
         );
+    }
+
+    #[test]
+    fn sessions_saved_without_any_report_are_the_stop_error() {
+        // What the host answers when the browser closed before any report was built.
+        let message = "session a was saved in /s/a, but the host exited before building its report \
+                       (the browser closed the connection); build it with `stepcast report a`; \
+                       session b was saved in /s/b, but its report could not be built: disk full; \
+                       rebuild it with `stepcast report b`";
+        let (_tmp, socket, _host) = fake_host(ControlResponse::Error {
+            message: message.into(),
+        });
+        assert_eq!(stop(&socket).unwrap_err().to_string(), message);
     }
 
     #[test]
