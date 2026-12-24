@@ -189,11 +189,12 @@ just before it. The step the replay is at is marked as it plays.
 
 What it keeps out:
 
-- Form fields are always masked: what is typed or picked in an `<input>`, a
-  `<textarea>` or a `<select>` (passwords, hidden fields) is masked in the
-  page, before it leaves it, and masked again by the host. A replay shows that
-  something was typed and how long it was, never what.
-- Rich text editors (`contenteditable`, as in Notion, Google Docs or Jira) are
+- Form fields are always masked: what is typed in an `<input>` or a
+  `<textarea>`, or picked in a `<select>` (passwords and hidden fields
+  included), is masked in the page, before it leaves it, and masked again by
+  the host. A replay shows that something was typed and how long it was,
+  never what. Whether a checkbox or radio button is checked is recorded.
+- Rich text editors (`contenteditable`, as in Notion, Confluence or Jira) are
   recorded as page text, so a document app replays its content readably. Their
   text goes through the host's redaction as all page text does (below), which
   catches secrets by name and shape, not private prose.
@@ -201,9 +202,11 @@ What it keeps out:
   `data-stepcast-mask` attribute (any value, at any depth) is replaced by
   stars, and an element with a `data-stepcast-block` attribute is recorded as
   an empty box of its size. Mark an editor `data-stepcast-mask` to mask what
-  is written in it. The host masks text under `data-stepcast-mask` again
-  itself, also when the attribute is added later, and keeps it masked if the
-  attribute is taken away.
+  is written in it: its text is masked in the replay, and what is typed in it
+  is `[redacted]` in the step list. The host masks text under
+  `data-stepcast-mask` again itself, also when the attribute is added later,
+  and keeps it masked if the attribute is taken away. The attribute does not
+  change the screenshots, which show the page as it was on screen.
 - Scripts, comments, event handlers, `javascript:` links and `<meta>`
   contents are not recorded, nor the addresses of `<link>` elements other
   than stylesheets (`preconnect`, `dns-prefetch`), so opening a report never

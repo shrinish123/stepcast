@@ -14,8 +14,9 @@
 // back/forward cache, when the service worker answers that the tab is not
 // recorded or the replay is full, and when one event is too large to send.
 //
-// Privacy, in the page, before the host redacts again: every input is masked
-// (form fields: <input>, <textarea> and <select>; passwords always), the text
+// Privacy, in the page, before the host redacts again: what is typed or
+// picked in a form field (<input>, <textarea>, <select>) is masked, passwords
+// always (whether a checkbox or radio button is checked is kept), the text
 // of elements marked `data-stepcast-mask` is masked, an element marked
 // `data-stepcast-block` is recorded as an empty box of its size, and scripts
 // and comments are left out. The text of rich text editors (contenteditable)

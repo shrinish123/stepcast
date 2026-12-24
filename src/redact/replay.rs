@@ -35,12 +35,13 @@
 //! `value` set on a field, is redacted by where it is, and a change to a node
 //! it does not know is left out. An element marked `data-stepcast-mask` by a
 //! later mutation masks the text already in it from then on, and stays
-//! marked if the attribute is taken away again.
+//! marked if the attribute is taken away again or the element is moved,
+//! until the next full snapshot.
 
 use super::{MASK, Redactor, url};
 use regex::Regex;
 use serde_json::{Map, Number, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 /// rrweb's event types (`EventType` in `@rrweb/types`). Custom, plugin,
@@ -120,7 +121,7 @@ const BUTTON_INPUT_TYPES: [&str; 4] = ["button", "submit", "reset", "image"];
 const MASK_ATTRIBUTE: &str = "data-stepcast-mask";
 
 /// How many nodes up a lookup of whether text is masked goes before it calls
-/// it masked: ids are the page's to give, so they can make a loop.
+/// it masked: a malformed event can make the ids a loop.
 const MAX_DEPTH: usize = 4096;
 
 /// What an element is, as far as redacting its text and attributes goes.
@@ -208,8 +209,6 @@ struct Placed {
     node: Node,
     /// The node it is in; `None` for the top document.
     parent: Option<u64>,
-    /// An element marked `data-stepcast-mask`, now or before.
-    marked: bool,
 }
 
 /// What is known of the document being replayed: each node rrweb has
@@ -219,6 +218,9 @@ struct Placed {
 #[derive(Debug, Default)]
 pub struct ReplayPage {
     nodes: HashMap<u64, Placed>,
+    /// The elements marked `data-stepcast-mask`, now or before: a mark stays
+    /// when the attribute is taken away or the element is moved.
+    marked: HashSet<u64>,
     has_snapshot: bool,
 }
 
@@ -232,6 +234,7 @@ impl ReplayPage {
     /// that follow cannot be placed until the next full snapshot.
     pub fn lose_track(&mut self) {
         self.nodes = HashMap::new();
+        self.marked = HashSet::new();
         self.has_snapshot = false;
     }
 
@@ -241,7 +244,10 @@ impl ReplayPage {
     }
 
     fn place(&mut self, id: u64, node: Node, parent: Option<u64>, marked: bool) {
-        self.nodes.insert(id, Placed { node, parent, marked });
+        self.nodes.insert(id, Placed { node, parent });
+        if marked {
+            self.marked.insert(id);
+        }
     }
 
     /// What the element `id` is, for the nodes in it; `Other` for a document.
@@ -262,12 +268,12 @@ impl ReplayPage {
     fn masked(&self, id: u64) -> bool {
         let mut id = id;
         for _ in 0..MAX_DEPTH {
+            if self.marked.contains(&id) {
+                return true;
+            }
             let Some(placed) = self.nodes.get(&id) else {
                 return true;
             };
-            if placed.marked {
-                return true;
-            }
             let Some(parent) = placed.parent else {
                 return false;
             };
@@ -277,13 +283,11 @@ impl ReplayPage {
     }
 
     /// Marks the element `id` masked if `attributes` set `data-stepcast-mask`
-    /// on it. Taking the attribute away (`null`) leaves it marked.
+    /// on it, also before it is placed (a node added in the same mutation).
+    /// Taking the attribute away (`null`) leaves it marked.
     fn note_mask(&mut self, id: u64, attributes: &Map<String, Value>) {
-        if has_mask_attribute(attributes, false)
-            && let Some(placed) = self.nodes.get_mut(&id)
-            && matches!(placed.node, Node::Element(_))
-        {
-            placed.marked = true;
+        if has_mask_attribute(attributes, false) {
+            self.marked.insert(id);
         }
     }
 }
@@ -1480,7 +1484,7 @@ mod tests {
                     json!({"type": 2, "tagName": "span", "attributes": {}, "isShadow": true, "id": 13,
                         "childNodes": [text(14, "in the shadow")]}),
                     element(15, "style", json!({}), vec![text(16, ".a{color:red}")]),
-                    element(17, "textarea", json!({}), vec![text(18, "typed")]),
+                    element(17, "textarea", json!({}), vec![text(18, "two words")]),
                     element(19, "iframe", json!({}), vec![]),
                 ],
             )]),
@@ -1499,7 +1503,10 @@ mod tests {
             editor["childNodes"][2]["childNodes"][0]["textContent"], ".a{color:red}",
             "a stylesheet is not text the page shows"
         );
-        assert_eq!(editor["childNodes"][3]["childNodes"][0]["textContent"], "*****");
+        assert_eq!(
+            editor["childNodes"][3]["childNodes"][0]["textContent"], "*********",
+            "a textarea is masked as a field, its spaces too"
+        );
         // Text added deeper, a text changed, and a frame's document attached inside.
         let out = redact(
             &mut r,
@@ -1603,17 +1610,92 @@ mod tests {
             mutation(json!({"removes": [{"parentId": 4, "id": 10}], "texts": [{"id": 12, "value": "gone"}]})),
         );
         assert_eq!(out["data"]["texts"][0]["value"], "****");
-        // Ids are the page's: 20 in 21 in 20.
-        redact(
+        // A malformed event: 20 in 21 in 20.
+        let out = redact(
             &mut r,
             &mut page,
             mutation(json!({"adds": [
                 {"parentId": 4, "nextId": null, "node": element(20, "div", json!({}), vec![])},
                 {"parentId": 20, "nextId": null, "node": element(21, "div", json!({}), vec![])},
-                {"parentId": 21, "nextId": null, "node": element(20, "div", json!({}), vec![text(22, "x")])},
+                {"parentId": 21, "nextId": null, "node": element(20, "div", json!({}), vec![text(22, "loop")])},
             ]})),
         );
-        assert!(page.masked(22));
+        assert_eq!(
+            out["data"]["adds"][2]["node"]["childNodes"][0]["textContent"],
+            "****"
+        );
+    }
+
+    #[test]
+    fn a_node_added_and_marked_in_one_mutation_is_masked() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(&mut r, &mut page, snapshot(vec![]));
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({
+                "adds": [{"parentId": 4, "nextId": null, "node": element(10, "div", json!({}), vec![text(11, "private one")])}],
+                "attributes": [{"id": 10, "attributes": {"data-stepcast-mask": "true"}}]
+            })),
+        );
+        assert_eq!(
+            out["data"]["adds"][0]["node"]["childNodes"][0]["textContent"],
+            "******* ***"
+        );
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({"texts": [{"id": 11, "value": "private two"}]})),
+        );
+        assert_eq!(out["data"]["texts"][0]["value"], "******* ***");
+    }
+
+    #[test]
+    fn a_mark_taken_away_stays_when_the_element_is_moved() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![
+                element(
+                    10,
+                    "div",
+                    json!({"data-stepcast-mask": ""}),
+                    vec![text(11, "note")],
+                ),
+                element(12, "section", json!({}), vec![]),
+            ]),
+        );
+        redact(
+            &mut r,
+            &mut page,
+            mutation(json!({"attributes": [{"id": 10, "attributes": {"data-stepcast-mask": null}}]})),
+        );
+        // rrweb moves a node as a remove, then an add of it with the same id.
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({
+                "removes": [{"parentId": 4, "id": 10}],
+                "adds": [{"parentId": 12, "nextId": null, "node": element(10, "div", json!({}), vec![])},
+                    {"parentId": 10, "nextId": null, "node": text(11, "moved note")}],
+                "texts": [{"id": 11, "value": "after move"}]
+            })),
+        );
+        assert_eq!(out["data"]["adds"][1]["node"]["textContent"], "***** ****");
+        assert_eq!(out["data"]["texts"][0]["value"], "***** ****");
+        // A new full snapshot starts again.
+        let out = redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(10, "div", json!({}), vec![text(11, "page text")])]),
+        );
+        assert_eq!(
+            out["data"]["node"]["childNodes"][1]["childNodes"][1]["childNodes"][0]["childNodes"][0]["textContent"],
+            "page text"
+        );
     }
 
     #[test]

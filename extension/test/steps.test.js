@@ -492,6 +492,22 @@ test('an editor inside a custom field that looks secret is redacted', () => {
   assert.equal(page.sent[0].value, '[redacted]');
 });
 
+test('an editor or field marked data-stepcast-mask, or inside one, is redacted and not named by its text', () => {
+  const page = loadPage();
+  const box = editor('my private note', { 'data-stepcast-mask': '' });
+  page.fire('input', box);
+  page.fire('focusout', box);
+  assert.equal(page.sent[0].value, '[redacted]');
+  const panel = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
+  const field = new FakeElement('input', { attrs: { name: 'title' }, parent: panel, props: { value: 'Q3 plan' } });
+  page.fire('change', field);
+  assert.equal(page.sent[1].value, '[redacted]');
+  page.fire('click', new FakeElement('button', { text: 'Pay Sam 500', parent: panel }));
+  assert.equal(page.sent[2].element.name, '');
+  page.fire('click', new FakeElement('button', { text: 'Save' }));
+  assert.equal(page.sent[3].element.name, 'Save', 'unmarked text still names');
+});
+
 test('typing in a focused field with no change event yet is sent when disarmed or the page goes away', () => {
   for (const leave of [(page) => page.context.__stepcastDisarm(), (page) => page.window.dispatch('pagehide', {})]) {
     const page = loadPage();

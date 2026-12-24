@@ -122,7 +122,7 @@
     // anything else (a form, a page-wide wrapper) can be the whole page, which
     // costs a layout and would carry the page's text out as a name. A field's
     // own text is its value (or, for a select, every option): never its name.
-    const ownText = !isField(el) && el.matches(ACTIONABLE) && !isLarge(el) ? clip(el.innerText) : '';
+    const ownText = !isField(el) && el.matches(ACTIONABLE) && !isLarge(el) && !isMasked(el) ? clip(el.innerText) : '';
     return ownText || clip(attr(el, 'placeholder')) || clip(attr(el, 'title')) || clip(attr(el, 'alt')) || clip(attr(el, 'name'));
   }
 
@@ -180,8 +180,13 @@
     }
   }
 
+  /** Whether the app marked the element, or one it is in, to be kept out (`data-stepcast-mask`). */
+  function isMasked(el) {
+    return Boolean(el.closest?.('[data-stepcast-mask]'));
+  }
+
   function isSecretField(el) {
-    if (inputType(el) === 'password') return true;
+    if (inputType(el) === 'password' || isMasked(el)) return true;
     if (SECRET_AUTOCOMPLETE.test(attr(el, 'autocomplete'))) return true;
     if (isCodeBox(el) || masksText(el)) return true;
     const hints = [attr(el, 'name'), attr(el, 'id'), attr(el, 'placeholder'), attr(el, 'aria-label'), accessibleName(el)].join(' ');
