@@ -123,8 +123,9 @@ fn the_host_sends_only_messages_the_extension_knows() {
     }
 }
 
-/// `request` is optional on both sides, so the round trips above would pass
-/// with it left out everywhere; the fixture must carry it where it can go.
+/// `request` is optional on both sides, and so is the `hello` that promises
+/// it, so the round trips above would pass with them left out everywhere;
+/// the fixture must carry them where they can go.
 #[test]
 fn the_fixture_carries_the_start_request_both_ways() {
     let carries = |direction: &str, kind: &str| {
@@ -138,4 +139,10 @@ fn the_fixture_carries_the_start_request_both_ways() {
         "no session-start echoing a request"
     );
     assert!(carries("fromExtension", "error"), "no error echoing a request");
+    assert!(
+        fixture("fromExtension")
+            .iter()
+            .any(|m| m["type"] == "hello" && m["requests"] == true),
+        "no hello saying the extension echoes requests"
+    );
 }

@@ -42,8 +42,13 @@ export function errorText(error) {
   return String(error);
 }
 
+/**
+ * The first message on a connection. `requests: true` tells the host that
+ * this extension echoes the `request` of each start it answers, so the host
+ * never takes a recording started from the popup as the answer to a start.
+ */
 export function hello(version) {
-  return { type: 'hello', version: text(version) };
+  return { type: 'hello', version: text(version), requests: true };
 }
 
 /**

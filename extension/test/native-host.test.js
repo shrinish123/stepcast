@@ -79,7 +79,7 @@ test('connecting says hello, and connecting again while connected does nothing',
   host.connect();
   host.connect();
   assert.equal(ports.length, 1);
-  assert.deepEqual(ports[0].posted, [{ type: 'hello', version: '0.1.0' }]);
+  assert.deepEqual(ports[0].posted, [{ type: 'hello', version: '0.1.0', requests: true }]);
   assert.equal(host.connected, true);
   assert.equal(host.generation, 1);
 });
