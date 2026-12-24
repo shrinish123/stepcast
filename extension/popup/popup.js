@@ -1,0 +1,117 @@
+// The toolbar popup: shows whether stepcast can record, and starts or stops
+// recording the current tab. State lives in the service worker; the popup
+// asks for it on open and every second while open, because it changes
+// without the popup: Chrome reports a missing app only after the port opens,
+// the app can exit mid-recording, and the CLI can start or stop a recording.
+
+const REFRESH_MS = 1000;
+/** How long the result of a button stays in the status line. */
+const RESULT_MS = 4000;
+
+const statusEl = document.getElementById('status');
+const reportEl = document.getElementById('report');
+const startButton = document.getElementById('start');
+const stopButton = document.getElementById('stop');
+
+const BUILDING = 'Building report…';
+
+/** The result of the last button press, shown instead of the state until `until`. */
+let result = { text: '', until: 0 };
+/** A button's request is out; its button stays disabled until the answer. */
+let pending = false;
+
+/** Sends a request to the service worker; a failure becomes `{ok: false}`. */
+async function ask(request) {
+  try {
+    return (await chrome.runtime.sendMessage(request)) ?? { ok: false, error: 'no reply' };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** The tab this popup belongs to, once known. */
+let activeTabId = null;
+chrome.tabs.query({ active: true, currentWindow: true }).then(
+  ([tab]) => {
+    activeTabId = tab?.id ?? null;
+  },
+  () => {},
+);
+
+const MAX_TITLE = 60;
+
+/** How to name a recorded tab: "this tab", or its title. */
+function tabName(tab) {
+  if (tab.id === activeTabId) return 'this tab';
+  const title = (tab.title || tab.url || 'a tab without a title').replace(/\s+/g, ' ').trim();
+  return `“${title.length > MAX_TITLE ? `${title.slice(0, MAX_TITLE - 1)}…` : title}”`;
+}
+
+function recordingText(tabs = []) {
+  if (tabs.length === 0) return 'Recording';
+  if (tabs.length === 1) return `Recording ${tabName(tabs[0])}`;
+  return `Recording ${tabs.length} tabs: ${tabs.map(tabName).join(', ')}`;
+}
+
+function stateText(state) {
+  if (!state.connected) {
+    const reason = state.error ? ` (${state.error})` : '';
+    return `Can't reach the stepcast app${reason}. Run \`stepcast install\`, then reload this extension.`;
+  }
+  if (state.recording) return recordingText(state.tabs);
+  return state.notice ? `Ready. ${state.notice}` : 'Ready';
+}
+
+function render(state) {
+  // A stop forgets the last report, so one known now is this stop's answer:
+  // "Building report…" no longer holds, even if it came before the reply.
+  const answered = result.text === BUILDING && Boolean(state.lastReport || state.reportFailed);
+  statusEl.textContent = Date.now() < result.until && !answered ? result.text : stateText(state);
+  startButton.disabled = pending || !state.connected || state.recording;
+  stopButton.disabled = pending || !state.recording;
+  if (state.lastReport) reportEl.textContent = `Last report: ${state.lastReport}`;
+  else if (state.reportFailed) reportEl.textContent = `No report: ${state.reportFailed}`;
+  else reportEl.textContent = '';
+}
+
+async function refresh() {
+  render(await ask({ popup: 'status' }));
+}
+
+/** Sends a button's request, then shows `describe(reply)`, if anything, with the new state. */
+async function press(request, describe) {
+  pending = true;
+  startButton.disabled = true;
+  stopButton.disabled = true;
+  const reply = await request();
+  pending = false;
+  const text = describe(reply);
+  result = { text: text ?? '', until: text ? Date.now() + RESULT_MS : 0 };
+  await refresh();
+}
+
+startButton.addEventListener('click', () =>
+  press(
+    async () => {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      return tab ? ask({ popup: 'start', tabId: tab.id }) : { ok: false, error: 'no active tab' };
+    },
+    (reply) => (reply.ok ? null : `Could not start: ${reply.error}`),
+  ),
+);
+
+stopButton.addEventListener('click', () =>
+  press(
+    () => ask({ popup: 'stop' }),
+    // The report line updates when the host reports the saved file, or
+    // why it could not build it.
+    (reply) => (reply.ok ? BUILDING : `Could not stop: ${reply.error}`),
+  ),
+);
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && (changes.lastReport || changes.reportFailed)) refresh();
+});
+
+refresh();
+setInterval(refresh, REFRESH_MS);

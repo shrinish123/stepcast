@@ -1,0 +1,145 @@
+// The messages exchanged with the native host. Every message the extension
+// sends is built here and every message it receives is checked here, so this
+// file and src/protocol.rs (FromExtension and ToExtension) are the two sides
+// of one contract. tests/fixtures/extension-protocol.json pins that contract
+// from both ends: extension/test/messages.test.js and
+// tests/extension_contract.rs both check it.
+//
+// The host stops reading at the first message it cannot parse, so builders
+// never pass through a value of the wrong type: strings stay strings, and
+// anything else becomes ''.
+
+export const STEP_KINDS = Object.freeze(['click', 'input', 'submit']);
+
+/** The fields of `Element` in src/protocol.rs, all strings. */
+export const ELEMENT_FIELDS = Object.freeze(['tag', 'role', 'name', 'testid', 'id', 'inputType', 'placeholder']);
+
+const text = (value) => (typeof value === 'string' ? value : '');
+
+// A step comes from the page, which can put anything in an id, a test id or
+// its address; keep each field to a size a step needs.
+const MAX_ELEMENT_FIELD = 200;
+const MAX_STEP_URL = 2000;
+const MAX_STEP_VALUE = 1000;
+
+/** `value` as a string of at most `max` units. */
+const clipped = (value, max) => text(value).slice(0, max);
+
+/** A page address for a step; a data: URL holds a whole document, so only its type is kept. */
+function stepUrl(value) {
+  const url = text(value);
+  if (/^data:/i.test(url)) {
+    const comma = url.indexOf(',');
+    return `${url.slice(0, comma === -1 ? 0 : Math.min(comma, 100)) || 'data:'},…`;
+  }
+  return url.slice(0, MAX_STEP_URL);
+}
+const time = (value) => (Number.isFinite(value) ? value : Date.now());
+
+/** A readable message for an error or rejection value. */
+export function errorText(error) {
+  if (error instanceof Error) return error.message;
+  return String(error);
+}
+
+/**
+ * The first message on a connection. `requests: true` tells the host that
+ * this extension echoes the `request` of each start it answers, so the host
+ * never takes a recording started from the popup as the answer to a start.
+ */
+export function hello(version) {
+  return { type: 'hello', version: text(version), requests: true };
+}
+
+/**
+ * Whether `value` can be a request ID: the host sends them as u64, so a
+ * whole number, never negative, and small enough for JS to keep exact.
+ */
+const isRequestId = (value) => Number.isSafeInteger(value) && value >= 0;
+
+/**
+ * `message` with the `request` of the host's start it answers. A recording
+ * the host did not ask for (the popup's) has none, so the field is left out.
+ */
+function answering(message, request) {
+  return isRequestId(request) ? { ...message, request } : message;
+}
+
+/** @param {number | null} [request] the start this error answers, if any */
+export function error(cause, request) {
+  return answering({ type: 'error', error: errorText(cause) }, request);
+}
+
+/**
+ * @param {{url?: string, title?: string}} tab
+ * @param {number | null} [request] the host's start this answers, if any
+ */
+export function sessionStart(session, t, tab, request) {
+  return answering({ type: 'session-start', session, t: time(t), url: text(tab.url), title: text(tab.title) }, request);
+}
+
+export function cdp(session, t, method, params) {
+  return { type: 'cdp', session, t: time(t), method: text(method), params: params ?? {} };
+}
+
+/**
+ * A step reported by content/steps.js, or null when the report is malformed.
+ * Long fields are cut short.
+ * @param {{kind: string, element?: object, url?: string, t?: number, value?: string}} step
+ */
+export function step(session, { kind, element, url, t, value }) {
+  if (!STEP_KINDS.includes(kind)) return null;
+  const source = element && typeof element === 'object' ? element : {};
+  return {
+    type: 'step',
+    session,
+    t: time(t),
+    kind,
+    element: Object.fromEntries(ELEMENT_FIELDS.map((field) => [field, clipped(source[field], MAX_ELEMENT_FIELD)])),
+    url: stepUrl(url),
+    value: typeof value === 'string' ? value.slice(0, MAX_STEP_VALUE) : null,
+  };
+}
+
+export function mark(session, t, note) {
+  return { type: 'mark', session, t: time(t), text: text(note) };
+}
+
+/** @param {string} data base64 JPEG */
+export function shot(session, t, label, data) {
+  return { type: 'shot', session, t: time(t), label: text(label), data: text(data) };
+}
+
+export function sessionEnd(session, t, reason) {
+  return { type: 'session-end', session, t: time(t), reason: text(reason) };
+}
+
+/**
+ * Checks a message from the host (ToExtension in src/protocol.rs). Returns
+ * the command in a normalised form, or null for anything unknown or malformed.
+ * @returns {null | {type: 'start', match: string | null, request: number | null} | {type: 'stop'}
+ *   | {type: 'mark', text: string} | {type: 'report', session: string, path: string}
+ *   | {type: 'report-failed', session: string, reason: string}}
+ */
+export function parseHostMessage(message) {
+  if (!message || typeof message !== 'object') return null;
+  switch (message.type) {
+    case 'start':
+      if (message.match != null && typeof message.match !== 'string') return null;
+      if (message.request != null && !isRequestId(message.request)) return null;
+      // An empty match is kept, so it is refused rather than taken for none.
+      return { type: 'start', match: message.match ?? null, request: message.request ?? null };
+    case 'stop':
+      return { type: 'stop' };
+    case 'mark':
+      return typeof message.text === 'string' ? { type: 'mark', text: message.text } : null;
+    case 'report':
+      if (typeof message.session !== 'string' || typeof message.path !== 'string') return null;
+      return { type: 'report', session: message.session, path: message.path };
+    case 'report-failed':
+      if (typeof message.session !== 'string' || typeof message.reason !== 'string') return null;
+      return { type: 'report-failed', session: message.session, reason: message.reason };
+    default:
+      return null;
+  }
+}
