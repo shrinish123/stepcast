@@ -738,3 +738,44 @@ test('a screenshot that cannot be prepared in time is sent as captured, and hold
   assert.equal(host.sent.find((m) => m.label === 'start').data, capture(10), 'as captured');
   assert.equal(host.types().at(-1), 'session-end');
 });
+
+test('after a screenshot sent without a fingerprint, the next one is sent whole', async (t) => {
+  // Decoding a capture of level 50 never finishes, so it goes out as captured.
+  const canvas = installFakeCanvas({ gate: (level) => (level === 50 ? new Promise(() => {}) : null) });
+  t.after(canvas.uninstall);
+  const host = fakeHost();
+  const recorder = new Recorder(host, { shotDelayMs: 0, shotTimeoutMs: 20 });
+  fake.shotData = capture(10);
+  await recorder.start(tab());
+  fake.shotData = capture(50);
+  await stepAndShot(recorder, host);
+  // Looks like the start, but the host's last picture is the one before it.
+  fake.shotData = capture(10);
+  await stepAndShot(recorder, host);
+  assert.deepEqual(shots(host), ['start', 'after click', 'after click']);
+  await recorder.stopAll();
+});
+
+test('a screenshot the host was not sent leaves the last one sent as the one repeated', async (t) => {
+  const canvas = installFakeCanvas();
+  t.after(canvas.uninstall);
+  const host = fakeHost();
+  const recorder = new Recorder(host, { shotDelayMs: 0 });
+  fake.shotData = capture(10);
+  await recorder.start(tab());
+  // Too large for the host, say: the picture is not sent.
+  const send = host.send;
+  host.send = function (message) {
+    if (message.type === 'shot' && message.label === 'after input') return false;
+    return send.call(this, message);
+  };
+  fake.shotData = capture(200);
+  recorder.onStep(7, { kind: 'input', element: { tag: 'input' }, url: 'https://app.test/', value: 'x' });
+  while (!fake.calls.filter(([call]) => call === 'Page.captureScreenshot')[1]) await tick();
+  for (let i = 0; i < 20; i += 1) await tick();
+  fake.shotData = capture(10);
+  await stepAndShot(recorder, host);
+  // The host's last picture is the start, which this looks like.
+  assert.deepEqual(shots(host), ['start', 'after click (unchanged)']);
+  await recorder.stopAll();
+});

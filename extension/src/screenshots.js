@@ -31,18 +31,20 @@ export const SHOT_QUALITY = 0.7;
  */
 export const CAPTURE_QUALITY = 90;
 
-// A fingerprint is the screenshot scaled to FINGERPRINT_WIDTH pixels wide.
-// Two screenshots look the same when at most MAX_CHANGED_PIXELS of its pixels
-// differ by more than PIXEL_TOLERANCE levels in red, green or blue: each
-// channel on its own, as a blue and a red of the same brightness must not
-// count as the same. A fingerprint pixel
-// covers about 2.25 CSS pixels of a 1440-pixel-wide window, so one digit
-// changed in 14-pixel text changes over a dozen of them, and a point turned
-// into a comma five. The tolerance only absorbs noise: on real pages the
-// screenshots this drops were captured byte for byte the same as the one
-// before (a click that changed nothing), and 320 pixels wide, or a few
-// changed pixels allowed, would have dropped a changed digit.
-export const FINGERPRINT_WIDTH = 640;
+// A fingerprint is the picture that is sent, as its red, green and blue
+// values. Two screenshots look the same when at most MAX_CHANGED_PIXELS of its
+// pixels differ by more than PIXEL_TOLERANCE levels in any channel: each on
+// its own, as a blue and a red of the same brightness must not count as the
+// same. So anything the rule lets pass is something the report could not show
+// either, and its detail does not shrink as the window grows: at most
+// MAX_SHOT_WIDTH wide, a pixel covers at most 2.2 CSS pixels of even a
+// 3440-pixel-wide window. Measured in 14-pixel text: one digit changed
+// changes 73 pixels in a 1440-pixel-wide window and 19 in a 3440-pixel-wide
+// one; a point turned into a comma, 12 and 5. A coarser fingerprint (4.5 CSS
+// pixels a pixel), or a few changed pixels allowed, missed those changes. The
+// tolerance only absorbs noise: on real pages the screenshots this drops were
+// captured byte for byte the same as the one before (a click that changed
+// nothing).
 export const PIXEL_TOLERANCE = 8;
 export const MAX_CHANGED_PIXELS = 0;
 
@@ -111,12 +113,13 @@ export function fingerprintFromPixels(rgba, width, height) {
 
 /**
  * How many pixels of fingerprint `b` differ from `a` by more than
- * `tolerance` in any channel; Infinity for different sizes.
+ * `tolerance` in any channel, counting no further than one past `limit`;
+ * Infinity for different sizes.
  */
-export function changedPixels(a, b, tolerance = PIXEL_TOLERANCE) {
+export function changedPixels(a, b, tolerance = PIXEL_TOLERANCE, limit = Infinity) {
   if (a.width !== b.width || a.height !== b.height) return Infinity;
   let changed = 0;
-  for (let i = 0; i < a.rgb.length; i += 3) {
+  for (let i = 0; i < a.rgb.length && changed <= limit; i += 3) {
     if (
       Math.abs(a.rgb[i] - b.rgb[i]) > tolerance ||
       Math.abs(a.rgb[i + 1] - b.rgb[i + 1]) > tolerance ||
@@ -131,25 +134,13 @@ export function changedPixels(a, b, tolerance = PIXEL_TOLERANCE) {
 /** Whether a screenshot with fingerprint `next` shows nothing that the one with `previous` did not. */
 export function looksUnchanged(previous, next) {
   if (!previous || !next) return false;
-  return changedPixels(previous, next) <= MAX_CHANGED_PIXELS;
-}
-
-/** The fingerprint of `bitmap`. */
-function fingerprintOf(bitmap) {
-  const width = FINGERPRINT_WIDTH;
-  const height = Math.max(1, Math.round((bitmap.height * width) / bitmap.width));
-  const canvas = new OffscreenCanvas(width, height);
-  const context = canvas.getContext('2d', { willReadFrequently: true });
-  // Averages the pixels each fingerprint pixel covers, so a thin line still counts.
-  context.imageSmoothingQuality = 'high';
-  context.drawImage(bitmap, 0, 0, width, height);
-  return fingerprintFromPixels(context.getImageData(0, 0, width, height).data, width, height);
+  return changedPixels(previous, next, PIXEL_TOLERANCE, MAX_CHANGED_PIXELS) <= MAX_CHANGED_PIXELS;
 }
 
 /**
  * A captured screenshot (`base64`, a JPEG) made ready to send: scaled down to
- * MAX_SHOT_WIDTH and encoded as SHOT_TYPE (or FALLBACK_SHOT_TYPE), with its
- * fingerprint. Where it cannot be encoded again here, it is `base64` itself,
+ * MAX_SHOT_WIDTH and encoded as SHOT_TYPE (or FALLBACK_SHOT_TYPE), with the
+ * fingerprint of that picture. Where it cannot be encoded again here, it is `base64` itself,
  * with no fingerprint.
  * @param {string} base64
  * @returns {Promise<{data: string, fingerprint: {width: number, height: number, rgb: Uint8Array} | null}>}
@@ -158,12 +149,12 @@ export async function prepareScreenshot(base64) {
   if (!canReencode()) return { data: base64, fingerprint: null };
   const bitmap = await createImageBitmap(new Blob([base64ToBytes(base64)], { type: 'image/jpeg' }));
   try {
-    const fingerprint = fingerprintOf(bitmap);
-    const size = scaledSize(bitmap.width, bitmap.height) ?? { width: bitmap.width, height: bitmap.height };
-    const canvas = new OffscreenCanvas(size.width, size.height);
-    const context = canvas.getContext('2d');
+    const { width, height } = scaledSize(bitmap.width, bitmap.height) ?? bitmap;
+    const canvas = new OffscreenCanvas(width, height);
+    const context = canvas.getContext('2d', { willReadFrequently: true });
     context.imageSmoothingQuality = 'high';
-    context.drawImage(bitmap, 0, 0, size.width, size.height);
+    context.drawImage(bitmap, 0, 0, width, height);
+    const fingerprint = fingerprintFromPixels(context.getImageData(0, 0, width, height).data, width, height);
     const blob = await encodeCanvas(canvas);
     return { data: bytesToBase64(new Uint8Array(await blob.arrayBuffer())), fingerprint };
   } finally {

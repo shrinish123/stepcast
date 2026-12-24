@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import {
   CAPTURE_QUALITY,
-  FINGERPRINT_WIDTH,
   MAX_CHANGED_PIXELS,
   MAX_SHOT_WIDTH,
   PIXEL_TOLERANCE,
@@ -72,16 +71,17 @@ test('with a canvas, Chrome captures a JPEG at high quality and it is sent as a 
   const { data, fingerprint } = await prepareScreenshot(capture(40));
   assert.equal(typeOf(data), 'image/webp');
   assert.deepEqual(canvas.encoded, [{ type: 'image/webp', width: MAX_SHOT_WIDTH, height: 911 }]);
-  assert.equal(fingerprint.width, FINGERPRINT_WIDTH);
-  assert.equal(fingerprint.height, Math.round((1640 * FINGERPRINT_WIDTH) / 2880));
+  // The fingerprint is the picture sent, so its detail does not shrink as the window grows.
+  assert.deepEqual([fingerprint.width, fingerprint.height], [MAX_SHOT_WIDTH, 911]);
   assert.ok(fingerprint.rgb.every((level) => level === 40));
 });
 
 test('a narrow screenshot keeps its size but is still sent as a WebP', async () => {
   canvas = installFakeCanvas({ width: 1280, height: 720 });
-  const { data } = await prepareScreenshot(capture(40));
+  const { data, fingerprint } = await prepareScreenshot(capture(40));
   assert.equal(typeOf(data), 'image/webp');
   assert.deepEqual(canvas.encoded, [{ type: 'image/webp', width: 1280, height: 720 }]);
+  assert.deepEqual([fingerprint.width, fingerprint.height], [1280, 720]);
 });
 
 test('where Chrome cannot encode WebP the screenshot is a JPEG', async () => {
@@ -136,6 +136,7 @@ test('pixels count as changed only past the tolerance', () => {
   assert.equal(changedPixels(before, past), 2);
   assert.equal(changedPixels(before, past, 255), 0);
   assert.equal(changedPixels(before, fingerprint(4, 1, [100, 100, 100, 100])), Infinity, 'another size');
+  assert.equal(changedPixels(before, fingerprint(2, 2, [0, 0, 0, 0]), PIXEL_TOLERANCE, 1), 2, 'stops past the limit');
 });
 
 test('a screenshot looks unchanged only when no pixel changed past the tolerance', () => {

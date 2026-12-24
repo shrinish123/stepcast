@@ -571,7 +571,7 @@ export class Recorder {
     const wanted = () => this.isCurrent(session) && (label === 'end' || !session.stopping);
     if (!wanted()) return;
     const t = Date.now();
-    const { document } = session;
+    const documentNumber = session.document;
     let data;
     try {
       ({ data } = await withTimeout(
@@ -591,14 +591,19 @@ export class Recorder {
     // Prepared side by side, but compared and sent in the order taken, so
     // each is compared with the one sent just before it.
     const sent = session.shotsSent.then(async () => {
+      // A stop does not wait for a screenshot it would not send.
+      if (!wanted()) return;
       const { data: picture, fingerprint } = await prepared;
       if (!wanted()) return;
       const last = session.lastShot;
-      if (mayBeUnchanged && last?.document === document && looksUnchanged(last.fingerprint, fingerprint)) {
+      if (mayBeUnchanged && last?.document === documentNumber && looksUnchanged(last.fingerprint, fingerprint)) {
         this.post(session, messages.unchangedShot(session.id, t, label));
       } else if (this.post(session, messages.shot(session.id, t, label, picture))) {
-        session.lastShot = fingerprint ? { fingerprint, document } : null;
+        // One sent without a fingerprint is never repeated as unchanged.
+        session.lastShot = fingerprint ? { fingerprint, document: documentNumber } : null;
       }
+      // One the host was not sent leaves the last one sent as it was: an
+      // unchanged one after it stands for that one, as on the host.
     });
     // One that failed must not hold up the screenshots after it.
     session.shotsSent = sent.catch(() => {});
