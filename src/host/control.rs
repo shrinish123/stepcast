@@ -5,37 +5,57 @@
 //! The socket lives in the data folder, which only its owner can open, and is
 //! itself readable only by its owner. Each Chrome profile with the extension
 //! runs its own host; one of them owns the socket at a time, and the others
-//! keep trying so the CLI can reach one of them when the first exits.
+//! wait for it so the CLI can reach one of them when the first exits.
 //!
 //! Ownership is an exclusive lock on a file next to the socket (`host.lock`
 //! for `host.sock`). The system releases the lock when its process ends, even
 //! when it is killed, so the host that takes the lock knows any socket file
 //! it finds was left behind and can replace it. The lock file itself is never
-//! removed: removing it would let two hosts lock two different files.
+//! removed: removing it would let two hosts lock two different files. A host
+//! waiting for the socket blocks on that lock, so it takes the socket the
+//! moment the owner exits.
 
-use super::{Host, Outbox, lock, log, send};
+use super::{Host, NOTHING_RECORDED, Outbox, WaitId, lock, log, send};
 use crate::protocol::{ControlRequest, ControlResponse, ToExtension};
 use anyhow::{Context, Result, bail};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
 /// How long `start` waits for the extension to begin recording.
 const START_TIMEOUT: Duration = Duration::from_secs(15);
-/// How long `stop` waits for the extension to finish the session.
+/// How long `stop` waits for the extension to end the recorded sessions.
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long the CLI waits for any reply; longer than the host's own waits.
+/// How long `stop` then waits for their reports to be built.
+const REPORT_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long `stop` waits, when the host records nothing, for the extension to
+/// end a tab it records anyway (one whose start the host refused).
+const STOP_GRACE: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(3)
+};
+/// How long the CLI waits for any reply but `stop`'s; longer than the host's own waits.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long the CLI waits for `stop`'s reply, which may wait for reports too.
+const STOP_CLIENT_TIMEOUT: Duration =
+    Duration::from_secs(STOP_TIMEOUT.as_secs() + REPORT_TIMEOUT.as_secs() + 15);
 /// How long the host waits for a client to send its request or read the reply.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_REQUEST: u64 = 64 * 1024;
+/// The largest request the host reads, in bytes.
+pub const MAX_REQUEST: usize = 64 * 1024;
+/// How long the accept loop pauses after an error, such as running out of file descriptors.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+/// What a request that could not be sent to the extension is told.
+const DISCONNECTED: &str = "the extension disconnected";
 
 /// A listening control socket. Dropping it removes the socket file, unless
 /// something else has replaced it since, and then gives up ownership.
@@ -66,21 +86,61 @@ fn ownership_file(socket: &Path) -> PathBuf {
     socket.with_extension("lock")
 }
 
-/// Takes ownership of `socket`, or fails when another host has it.
-fn take_ownership(socket: &Path) -> Result<File> {
+fn open_ownership_file(socket: &Path) -> Result<File> {
     let path = ownership_file(socket);
-    let file = OpenOptions::new()
+    OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
         .mode(0o600)
         .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
+        .with_context(|| format!("opening {}", path.display()))
+}
+
+/// Takes ownership of `socket`, or fails when another host has it.
+fn take_ownership(socket: &Path) -> Result<File> {
+    let file = open_ownership_file(socket)?;
     match try_lock_exclusive(&file) {
         Ok(true) => Ok(file),
         Ok(false) => bail!("another stepcast host owns {}", socket.display()),
-        Err(err) => Err(err).with_context(|| format!("locking {}", path.display())),
+        Err(err) => Err(err).with_context(|| format!("locking {}", ownership_file(socket).display())),
     }
+}
+
+/// Takes ownership of `socket`, waiting for as long as another host has it.
+fn wait_for_ownership(socket: &Path) -> Result<File> {
+    let file = open_ownership_file(socket)?;
+    loop {
+        // SAFETY: flock only takes a descriptor, which `file` keeps open for the call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(file);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != ErrorKind::Interrupted {
+            return Err(err).with_context(|| format!("locking {}", ownership_file(socket).display()));
+        }
+    }
+}
+
+/// The longest socket path the system takes, in bytes.
+fn max_socket_path() -> usize {
+    // SAFETY: sockaddr_un is plain data, for which all zeroes is a valid value.
+    let addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    // One byte is kept for the terminating NUL.
+    addr.sun_path.len() - 1
+}
+
+/// Fails when `socket` is too long a path for a Unix socket.
+fn check_socket_path(socket: &Path) -> Result<()> {
+    let (len, max) = (socket.as_os_str().as_bytes().len(), max_socket_path());
+    if len > max {
+        bail!(
+            "the control socket path {} is {len} bytes, longer than the {max} the system allows; \
+             set STEPCAST_HOME to a shorter folder",
+            socket.display()
+        );
+    }
+    Ok(())
 }
 
 /// Takes an exclusive lock on `file` without waiting; `Ok(false)` when
@@ -113,7 +173,19 @@ fn serve_counted(
     outbox: Outbox,
     connections: Arc<Connections>,
 ) -> Result<ControlServer> {
+    check_socket_path(path)?;
     let ownership = take_ownership(path)?;
+    serve_owned(path, ownership, host, outbox, connections)
+}
+
+/// [`serve_counted`], for a host that has already taken ownership of `path`.
+fn serve_owned(
+    path: &Path,
+    ownership: File,
+    host: Arc<Mutex<Host>>,
+    outbox: Outbox,
+    connections: Arc<Connections>,
+) -> Result<ControlServer> {
     match fs::symlink_metadata(path) {
         // The host that made it no longer owns the socket, so it has exited.
         Ok(meta) if meta.file_type().is_socket() => {
@@ -130,7 +202,20 @@ fn serve_counted(
     };
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     thread::spawn(move || {
-        for conn in listener.incoming().flatten() {
+        let mut told = false;
+        for conn in listener.incoming() {
+            let conn = match conn {
+                Ok(conn) => conn,
+                Err(err) => {
+                    // Out of file descriptors, say: pause rather than spin.
+                    if !told {
+                        log::info(&format!("control socket: accepting a connection: {err}"));
+                        told = true;
+                    }
+                    thread::sleep(ACCEPT_PAUSE);
+                    continue;
+                }
+            };
             let open = connections.open();
             let host = host.clone();
             let outbox = outbox.clone();
@@ -225,8 +310,10 @@ impl Drop for ControlSlot {
     }
 }
 
-/// Serves the control socket at `path`, trying again every `retry` while
-/// another host (another Chrome profile, or one still exiting) owns it.
+/// Serves the control socket at `path`, waiting while another host (another
+/// Chrome profile, or one still exiting) owns it, and trying again every
+/// `retry` when the socket cannot be made. A path too long for a socket is
+/// logged once and never served.
 pub fn serve_when_free(
     path: PathBuf,
     host: Arc<Mutex<Host>>,
@@ -240,25 +327,41 @@ pub fn serve_when_free(
         connections: connections.clone(),
     };
     thread::spawn(move || {
+        if let Err(err) = check_socket_path(&path) {
+            log::info(&format!("the CLI cannot reach this host: {err:#}"));
+            return;
+        }
         let mut told = false;
+        let mut tell = |err: anyhow::Error| {
+            if !told {
+                log::info(&format!("control socket unavailable, will retry: {err:#}"));
+                told = true;
+            }
+        };
         loop {
-            {
-                let Ok(mut state) = state.lock() else { return };
-                if state.closed {
-                    return;
-                }
-                match serve_counted(&path, host.clone(), outbox.clone(), connections.clone()) {
-                    Ok(server) => {
-                        log::info(&format!("control socket ready at {}", path.display()));
-                        state.server = Some(server);
+            // Blocks while another host owns the socket, without the slot's lock.
+            match wait_for_ownership(&path) {
+                Ok(ownership) => {
+                    let Ok(mut state) = state.lock() else { return };
+                    if state.closed {
                         return;
                     }
-                    Err(err) if !told => {
-                        log::info(&format!("control socket unavailable, will retry: {err:#}"));
-                        told = true;
+                    match serve_owned(
+                        &path,
+                        ownership,
+                        host.clone(),
+                        outbox.clone(),
+                        connections.clone(),
+                    ) {
+                        Ok(server) => {
+                            log::info(&format!("control socket ready at {}", path.display()));
+                            state.server = Some(server);
+                            return;
+                        }
+                        Err(err) => tell(err),
                     }
-                    Err(_) => {}
                 }
+                Err(err) => tell(err),
             }
             thread::sleep(retry);
         }
@@ -269,17 +372,27 @@ pub fn serve_when_free(
 fn handle(conn: UnixStream, host: &Mutex<Host>, outbox: &Outbox) -> Result<()> {
     conn.set_read_timeout(Some(CONNECTION_TIMEOUT))?;
     conn.set_write_timeout(Some(CONNECTION_TIMEOUT))?;
-    let mut line = String::new();
-    BufReader::new((&conn).take(MAX_REQUEST)).read_line(&mut line)?;
+    let mut line = Vec::new();
+    // One byte more than the largest request, to see the newline after one.
+    BufReader::new((&conn).take(MAX_REQUEST as u64 + 1)).read_until(b'\n', &mut line)?;
     if line.is_empty() {
         // A connection opened only to see whether a host is listening.
         return Ok(());
     }
-    let response = match serde_json::from_str::<ControlRequest>(line.trim()) {
-        Ok(request) => respond(request, host, outbox),
-        Err(err) => ControlResponse::Error {
-            message: format!("bad request: {err}"),
-        },
+    if line.last() == Some(&b'\n') {
+        line.pop();
+    }
+    let bad = |message: String| ControlResponse::Error { message };
+    let response = if line.len() > MAX_REQUEST {
+        bad(format!("request is larger than {} KiB", MAX_REQUEST / 1024))
+    } else {
+        match std::str::from_utf8(&line) {
+            Err(_) => bad("bad request: not UTF-8".into()),
+            Ok(text) => match serde_json::from_str::<ControlRequest>(text.trim()) {
+                Ok(request) => respond(request, host, outbox),
+                Err(err) => bad(format!("bad request: {err}")),
+            },
+        }
     };
     let mut conn = conn;
     serde_json::to_writer(&mut conn, &response)?;
@@ -289,82 +402,132 @@ fn handle(conn: UnixStream, host: &Mutex<Host>, outbox: &Outbox) -> Result<()> {
 
 fn respond(request: ControlRequest, host: &Mutex<Host>, outbox: &Outbox) -> ControlResponse {
     let result = match request {
-        ControlRequest::Start { url_match } => send_and_wait(
-            host,
-            outbox,
-            &ToExtension::Start { url_match },
-            |host, reply| {
-                host.wait_for_start(reply);
-                Ok(())
-            },
-            START_TIMEOUT,
-            "the extension did not start recording in time",
-        ),
+        ControlRequest::Start { url_match } => start(host, outbox, url_match),
         ControlRequest::Mark { text } => mark(host, outbox, text),
-        ControlRequest::Stop => send_and_wait(
-            host,
-            outbox,
-            &ToExtension::Stop,
-            |host, reply| {
-                ensure_recording(host)?;
-                host.wait_for_report(reply);
-                Ok(())
-            },
-            STOP_TIMEOUT,
-            "the extension did not finish the recording in time",
-        ),
+        ControlRequest::Stop => stop(host, outbox),
     };
     result.unwrap_or_else(|err| ControlResponse::Error {
         message: format!("{err:#}"),
     })
 }
 
-fn ensure_recording(host: &Host) -> Result<()> {
-    if !host.is_recording() {
-        bail!("nothing is being recorded");
+/// Asks the extension to record a tab and waits until it starts.
+fn start(host: &Mutex<Host>, outbox: &Outbox, url_match: Option<String>) -> Result<ControlResponse> {
+    let (reply, answer) = mpsc::channel();
+    let id = {
+        let mut host = lock(host, "host")?;
+        host.check_connected()?;
+        host.wait_for_start(reply)
+    };
+    // The host lock is released first, so the answer can arrive.
+    command(host, outbox, id, &ToExtension::Start { url_match })?;
+    match wait(&answer, START_TIMEOUT) {
+        Some(reply) => Ok(reply),
+        None => give_up(host, id, &answer, "the extension did not start recording in time"),
     }
-    Ok(())
 }
 
 fn mark(host: &Mutex<Host>, outbox: &Outbox, text: String) -> Result<ControlResponse> {
-    ensure_recording(&*lock(host, "host")?)?;
-    send(outbox, &ToExtension::Mark { text })?;
+    lock(host, "host")?.require_recording()?;
+    send(outbox, &ToExtension::Mark { text }).map_err(|err| disconnected(&err))?;
     Ok(ControlResponse::Ok)
 }
 
-/// Registers a waiting request with the host, sends `command` to the
-/// extension and waits up to `timeout` for the answer. The host lock is
-/// released before the command is sent, so the answer can arrive.
-fn send_and_wait(
+/// Asks the extension to stop recording and waits for the reports, in two
+/// steps: for the extension to end every session, then for their reports,
+/// which can take a while for a large session.
+///
+/// `stop` goes to the extension even when the host records nothing: the
+/// extension may be recording a tab whose start the host refused (a full
+/// disk, say), and only `stop` ends it without the popup.
+fn stop(host: &Mutex<Host>, outbox: &Outbox) -> Result<ControlResponse> {
+    let (reply, answer) = mpsc::channel();
+    let (id, recording) = {
+        let mut host = lock(host, "host")?;
+        host.check_connected()?;
+        (host.wait_for_report(reply), host.is_recording())
+    };
+    command(host, outbox, id, &ToExtension::Stop)?;
+    let wait_for_extension = if recording { STOP_TIMEOUT } else { STOP_GRACE };
+    if let Some(reply) = wait(&answer, wait_for_extension) {
+        return Ok(reply);
+    }
+    if lock(host, "host")?.is_building_reports() {
+        if let Some(reply) = wait(&answer, REPORT_TIMEOUT) {
+            return Ok(reply);
+        }
+        let too_late = format!(
+            "the recording is saved, but its report was not ready within {} s",
+            REPORT_TIMEOUT.as_secs()
+        );
+        return give_up(host, id, &answer, &too_late);
+    }
+    let too_late = if recording {
+        "the extension did not finish the recording in time"
+    } else {
+        NOTHING_RECORDED
+    };
+    give_up(host, id, &answer, too_late)
+}
+
+/// Sends a command for the request `id` to the extension; when it cannot be
+/// sent, the request stops waiting.
+fn command(host: &Mutex<Host>, outbox: &Outbox, id: WaitId, msg: &ToExtension) -> Result<()> {
+    send(outbox, msg).map_err(|err| {
+        if let Ok(mut host) = lock(host, "host") {
+            host.forget(id);
+        }
+        disconnected(&err)
+    })
+}
+
+/// A failure to write to the extension, as the CLI is told it: the system's
+/// "Broken pipe" says nothing to the person running it.
+fn disconnected(err: &anyhow::Error) -> anyhow::Error {
+    log::info(&format!("sending to the extension: {err:#}"));
+    anyhow::anyhow!("{DISCONNECTED}")
+}
+
+/// The answer, if it comes within `timeout`.
+fn wait(answer: &Receiver<ControlResponse>, timeout: Duration) -> Option<ControlResponse> {
+    answer.recv_timeout(timeout).ok()
+}
+
+/// Stops waiting for the request `id` and fails with `too_late`, unless its
+/// answer came at the last moment.
+fn give_up(
     host: &Mutex<Host>,
-    outbox: &Outbox,
-    command: &ToExtension,
-    register: impl FnOnce(&mut Host, Sender<ControlResponse>) -> Result<()>,
-    timeout: Duration,
+    id: WaitId,
+    answer: &Receiver<ControlResponse>,
     too_late: &str,
 ) -> Result<ControlResponse> {
-    let (reply, answer) = mpsc::channel();
-    register(&mut *lock(host, "host")?, reply)?;
-    send(outbox, command)?;
-    match answer.recv_timeout(timeout) {
-        Ok(response) => Ok(response),
-        Err(RecvTimeoutError::Timeout) => bail!("{too_late}"),
-        Err(RecvTimeoutError::Disconnected) => bail!("the host stopped waiting for the extension"),
+    lock(host, "host")?.forget(id);
+    match answer.try_recv() {
+        Ok(reply) => Ok(reply),
+        Err(_) => bail!("{too_late}"),
     }
 }
 
 /// Sends one request to the running host and returns its reply.
 pub fn request(socket: &Path, request: &ControlRequest) -> Result<ControlResponse> {
+    let mut line = serde_json::to_vec(request)?;
+    if line.len() > MAX_REQUEST {
+        bail!("request is larger than {} KiB", MAX_REQUEST / 1024);
+    }
+    line.push(b'\n');
+    let timeout = match request {
+        ControlRequest::Stop => STOP_CLIENT_TIMEOUT,
+        _ => CLIENT_TIMEOUT,
+    };
     let mut conn = connect(socket)?;
-    conn.set_read_timeout(Some(CLIENT_TIMEOUT))?;
+    conn.set_read_timeout(Some(timeout))?;
     conn.set_write_timeout(Some(CONNECTION_TIMEOUT))?;
-    serde_json::to_writer(&mut conn, request).context("sending the request to the host")?;
-    conn.write_all(b"\n").context("sending the request to the host")?;
+    conn.write_all(&line).context("sending the request to the host")?;
     let mut line = String::new();
     match BufReader::new(conn).read_line(&mut line) {
         Ok(_) => {}
         Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-            bail!("the host did not reply within {} s", CLIENT_TIMEOUT.as_secs())
+            bail!("the host did not reply within {} s", timeout.as_secs())
         }
         Err(err) => return Err(err).context("waiting for the host's reply"),
     }
@@ -374,13 +537,15 @@ pub fn request(socket: &Path, request: &ControlRequest) -> Result<ControlRespons
     serde_json::from_str(line.trim()).context("reading the host's reply")
 }
 
+/// What the CLI is told when no host is running. The CLI puts "stepcast: " before it.
+pub const NOT_RUNNING: &str =
+    "not running: open Chrome with the stepcast extension (run `stepcast install` once first)";
+
 /// Connects to the host's socket. No socket, or one nobody listens on, means
 /// no host is running: say what to do rather than quote the system error.
 fn connect(socket: &Path) -> Result<UnixStream> {
     UnixStream::connect(socket).or_else(|err| match err.kind() {
-        ErrorKind::NotFound | ErrorKind::ConnectionRefused => bail!(
-            "stepcast is not running: open Chrome with the stepcast extension (run `stepcast install` once first)"
-        ),
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused => bail!("{NOT_RUNNING}"),
         _ => Err(err).with_context(|| format!("connecting to {}", socket.display())),
     })
 }
@@ -532,7 +697,154 @@ mod tests {
     fn stop_without_recording_is_an_error() {
         let f = Fixture::new();
         let reply = request(&f.socket, &ControlRequest::Stop).unwrap();
-        assert!(matches!(reply, ControlResponse::Error { message } if message.contains("nothing")));
+        assert!(matches!(reply, ControlResponse::Error { message } if message == NOTHING_RECORDED));
+        // Sent anyway, for a tab the extension may record without the host.
+        assert_eq!(f.captured.messages(), vec![ToExtension::Stop]);
+    }
+
+    #[test]
+    fn stop_ends_a_tab_whose_start_the_host_refused() {
+        let f = Fixture::new();
+        let refused = || session_start("../refused");
+        assert!(
+            f.host
+                .lock()
+                .unwrap()
+                .on_extension_message(refused(), &f.outbox)
+                .is_err()
+        );
+        let client = f.request_in_background(ControlRequest::Stop);
+        f.captured.wait_for(&ToExtension::Stop);
+        f.extension_sends(FromExtension::SessionEnd {
+            session: "../refused".into(),
+            t: 2.0,
+            reason: "stopped".into(),
+        });
+        let reply = client.join().unwrap();
+        assert!(matches!(reply, ControlResponse::Error { message } if message == NOTHING_RECORDED));
+    }
+
+    #[test]
+    fn requests_after_the_extension_left_say_so() {
+        let f = Fixture::new();
+        f.extension_sends(session_start("s1"));
+        f.host
+            .lock()
+            .unwrap()
+            .shutdown("the browser closed the connection");
+        for req in [ControlRequest::Stop, ControlRequest::Mark { text: "x".into() }] {
+            let reply = request(&f.socket, &req).unwrap();
+            assert!(
+                matches!(&reply, ControlResponse::Error { message } if message.contains("disconnected")),
+                "{reply:?}"
+            );
+        }
+        assert!(f.captured.messages().is_empty());
+    }
+
+    /// An extension that has gone: writing to it fails.
+    struct Gone;
+
+    impl Write for Gone {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_command_the_extension_cannot_get_says_it_disconnected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path());
+        let host = Arc::new(Mutex::new(Host::new(paths.clone())));
+        let outbox: Outbox = Arc::new(Mutex::new(Gone));
+        let _server = serve(&paths.control_socket(), host.clone(), outbox).unwrap();
+        let reply = request(
+            &paths.control_socket(),
+            &ControlRequest::Start { url_match: None },
+        )
+        .unwrap();
+        assert_eq!(
+            reply,
+            ControlResponse::Error {
+                message: DISCONNECTED.into()
+            }
+        );
+        // The request is not left waiting for an answer.
+        assert!(host.lock().unwrap().waiting.start.is_empty());
+    }
+
+    /// Sends `bytes` as a raw request and reads the reply.
+    fn raw_request(socket: &Path, bytes: &[u8]) -> ControlResponse {
+        let mut conn = UnixStream::connect(socket).unwrap();
+        conn.write_all(bytes).unwrap();
+        let mut line = String::new();
+        BufReader::new(conn).read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    #[test]
+    fn a_request_too_large_or_not_utf8_gets_an_error_reply() {
+        let f = Fixture::new();
+        let mut big = br#"{"type": "mark", "text": ""#.to_vec();
+        big.resize(MAX_REQUEST + 10, b'x');
+        let reply = raw_request(&f.socket, &big);
+        assert!(
+            matches!(reply, ControlResponse::Error { message } if message == "request is larger than 64 KiB")
+        );
+        let reply = raw_request(&f.socket, b"{\"type\": \"mark\", \"text\": \"\xff\"}\n");
+        assert!(matches!(reply, ControlResponse::Error { message } if message == "bad request: not UTF-8"));
+
+        let mark = ControlRequest::Mark {
+            text: "x".repeat(MAX_REQUEST),
+        };
+        let err = request(&f.socket, &mark).unwrap_err();
+        assert_eq!(err.to_string(), "request is larger than 64 KiB");
+    }
+
+    #[test]
+    fn a_socket_path_too_long_is_refused_plainly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let long = tmp.path().join("x".repeat(120)).join("host.sock");
+        let host = Arc::new(Mutex::new(Host::new(Paths::new(tmp.path()))));
+        let outbox: Outbox = Arc::new(Mutex::new(Captured::default()));
+        let err = format!("{:#}", serve(&long, host, outbox).err().unwrap());
+        assert!(err.contains("set STEPCAST_HOME to a shorter folder"), "{err}");
+    }
+
+    #[test]
+    fn mark_is_served_while_a_report_is_being_built() {
+        let f = Fixture::new();
+        f.extension_sends(session_start("a"));
+        f.extension_sends(session_start("b"));
+        let client = f.request_in_background(ControlRequest::Stop);
+        f.captured.wait_for(&ToExtension::Stop);
+        let ended = {
+            let mut host = f.host.lock().unwrap();
+            let end = |id: &str| FromExtension::SessionEnd {
+                session: id.into(),
+                t: 2.0,
+                reason: "stopped".into(),
+            };
+            host.on_extension_message(end("a"), &f.outbox).unwrap();
+            host.receive(end("b")).unwrap().unwrap()
+        };
+        // The host lock is free while b's report is built.
+        let reply = request(&f.socket, &ControlRequest::Mark { text: "x".into() }).unwrap();
+        assert!(matches!(reply, ControlResponse::Error { .. }));
+        assert!(!client.is_finished());
+        let built = ended.complete();
+        f.host
+            .lock()
+            .unwrap()
+            .report_built(ended, built, &f.outbox)
+            .unwrap();
+        let reply = client.join().unwrap();
+        assert!(
+            matches!(reply, ControlResponse::Report { path, others, .. } if path.ends_with("b") && others.len() == 1)
+        );
     }
 
     #[test]
@@ -722,8 +1034,10 @@ mod tests {
         drop(UnixListener::bind(&stale).unwrap());
         for socket in [missing, stale] {
             let err = format!("{:#}", request(&socket, &ControlRequest::Stop).unwrap_err());
-            assert!(err.starts_with("stepcast is not running"), "{err}");
-            assert!(!err.contains("os error"), "{err}");
+            assert_eq!(
+                err,
+                "not running: open Chrome with the stepcast extension (run `stepcast install` once first)"
+            );
         }
     }
 

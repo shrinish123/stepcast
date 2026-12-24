@@ -190,6 +190,10 @@ pub enum ControlResponse {
         /// when one tab was recorded.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         others: Vec<String>,
+        /// Why the other sessions that ended meanwhile were not saved, one
+        /// line each ("saving session X: ..."); empty when every one was.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        failed: Vec<String>,
     },
     Error {
         message: String,
@@ -236,6 +240,7 @@ mod tests {
         let one = ControlResponse::Report {
             path: "/r/a".into(),
             others: Vec::new(),
+            failed: Vec::new(),
         };
         let json = serde_json::to_value(&one).unwrap();
         assert_eq!(json, json!({"type": "report", "path": "/r/a"}));
@@ -243,7 +248,9 @@ mod tests {
 
         let two: ControlResponse =
             serde_json::from_value(json!({"type": "report", "path": "/r/b", "others": ["/r/a"]})).unwrap();
-        assert!(matches!(two, ControlResponse::Report { others, .. } if others == ["/r/a"]));
+        assert!(
+            matches!(two, ControlResponse::Report { others, failed, .. } if others == ["/r/a"] && failed.is_empty())
+        );
     }
 
     #[test]

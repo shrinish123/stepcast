@@ -6,7 +6,7 @@
 //! folder names, and each session has a size limit so a busy page cannot fill
 //! the disk.
 
-use super::log;
+use super::{log, write_atomic};
 use crate::protocol::{Element, FromExtension, Millis, Record, StepKind};
 use crate::redact::{MASK, Redactor, Verdict};
 use anyhow::{Context, Result, bail};
@@ -33,6 +33,8 @@ const JPEG_MAGIC: &[u8] = &[0xFF, 0xD8, 0xFF];
 /// Written when a session ends.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionMeta {
+    /// Values masked in the records that were saved; masks in records the
+    /// size limit dropped are not counted.
     pub redactions: usize,
     pub screenshots: usize,
     /// Events and screenshots not saved because the session reached its size limit.
@@ -45,6 +47,8 @@ struct OpenSession {
     dir: PathBuf,
     events: BufWriter<File>,
     redactor: Redactor,
+    /// Masks made in records that were then not saved.
+    unsaved_redactions: usize,
     screenshots: usize,
     bytes_written: u64,
     max_bytes: u64,
@@ -65,11 +69,24 @@ impl OpenSession {
         self.write_line(&line)
     }
 
-    /// Appends a record unless the session has reached its size limit.
-    fn append_within_limit(&mut self, record: &Record) -> Result<()> {
-        let line = encode(record)?;
-        if self.reserve(line.len() as u64) {
-            self.write_line(&line)?;
+    /// Redacts a record with `redact` and appends it, unless `redact` drops
+    /// it or the session has reached its size limit. Masks made in a record
+    /// that is not saved are not counted in the session's redactions.
+    fn append_redacted(&mut self, redact: impl FnOnce(&mut Redactor) -> Option<Record>) -> Result<()> {
+        let before = self.redactor.count();
+        let saved = match redact(&mut self.redactor) {
+            Some(record) => {
+                let line = encode(&record)?;
+                let fits = self.reserve(line.len() as u64);
+                if fits {
+                    self.write_line(&line)?;
+                }
+                fits
+            }
+            None => false,
+        };
+        if !saved {
+            self.unsaved_redactions += self.redactor.count() - before;
         }
         Ok(())
     }
@@ -104,10 +121,12 @@ impl OpenSession {
         }
         let file = format!("{SHOTS_DIR}/{:04}.jpg", self.screenshots + 1);
         let path = self.dir.join(&file);
+        let before = self.redactor.count();
         let label = self.redactor.redact_text(label);
         let line = encode(&Record::Shot { t, label, file })?;
         // The picture and its record fit together, or neither is kept.
         if !self.reserve(bytes.len() as u64 + line.len() as u64) {
+            self.unsaved_redactions += self.redactor.count() - before;
             return Ok(());
         }
         fs::write(&path, &bytes).with_context(|| format!("writing {}", path.display()))?;
@@ -121,11 +140,11 @@ impl OpenSession {
         self.append(&Record::SessionEnd { t, reason })?;
         self.events.flush().context("writing events.jsonl")?;
         let meta = SessionMeta {
-            redactions: self.redactor.count(),
+            redactions: self.redactor.count() - self.unsaved_redactions,
             screenshots: self.screenshots,
             dropped: self.dropped,
         };
-        fs::write(self.dir.join(META_FILE), serde_json::to_vec_pretty(&meta)?)
+        write_atomic(&self.dir.join(META_FILE), &serde_json::to_vec_pretty(&meta)?)
             .context("writing meta.json")?;
         Ok(self.dir)
     }
@@ -174,10 +193,11 @@ impl SessionStore {
                 mut params,
             } => {
                 if let Some(s) = self.open.get_mut(&session) {
-                    // Event types without a redaction rule are never stored.
-                    if s.redactor.redact_cdp_event(&method, &mut params) == Verdict::Keep {
-                        s.append_within_limit(&Record::Cdp { t, method, params })?;
-                    }
+                    s.append_redacted(|redactor| {
+                        // Event types without a redaction rule are never stored.
+                        let keep = redactor.redact_cdp_event(&method, &mut params) == Verdict::Keep;
+                        keep.then_some(Record::Cdp { t, method, params })
+                    })?;
                 }
             }
             FromExtension::Step {
@@ -189,14 +209,15 @@ impl SessionStore {
                 value,
             } => {
                 if let Some(s) = self.open.get_mut(&session) {
-                    let record = redact_step(&mut s.redactor, t, kind, element, &url, value);
-                    s.append_within_limit(&record)?;
+                    s.append_redacted(|redactor| Some(redact_step(redactor, t, kind, element, &url, value)))?;
                 }
             }
             FromExtension::Mark { session, t, text } => {
                 if let Some(s) = self.open.get_mut(&session) {
-                    let text = s.redactor.redact_text(&text);
-                    s.append_within_limit(&Record::Mark { t, text })?;
+                    s.append_redacted(|redactor| {
+                        let text = redactor.redact_text(&text);
+                        Some(Record::Mark { t, text })
+                    })?;
                 }
             }
             FromExtension::Shot {
@@ -232,6 +253,18 @@ impl SessionStore {
         !self.open.is_empty()
     }
 
+    /// Writes every open session's buffered events to disk, so a host that
+    /// is killed loses at most what it has not handled yet.
+    pub fn flush(&mut self) -> Result<()> {
+        for session in self.open.values_mut() {
+            session
+                .events
+                .flush()
+                .with_context(|| format!("writing events.jsonl of session {}", session.id))?;
+        }
+        Ok(())
+    }
+
     fn start(&mut self, id: &str, t: Millis, url: &str, title: &str) -> Result<()> {
         if self.open.contains_key(id) {
             bail!("session {id} is already being recorded");
@@ -248,6 +281,7 @@ impl SessionStore {
             dir,
             events: BufWriter::new(events),
             redactor: Redactor::new(),
+            unsaved_redactions: 0,
             screenshots: 0,
             bytes_written: 0,
             max_bytes: self.max_session_bytes,
@@ -285,8 +319,8 @@ impl SessionStore {
 }
 
 /// Redacts a step: its URL, its value and every text field the page gave for
-/// the element. Values typed into password fields are never kept, whatever
-/// the extension sent.
+/// the element, its tag, role and type included. Values typed into password
+/// fields are never kept, whatever the extension sent.
 fn redact_step(
     redactor: &mut Redactor,
     t: Millis,
@@ -305,12 +339,12 @@ fn redact_step(
     });
     let mut text = |field: String| redactor.redact_text(&field);
     let element = Element {
-        tag: element.tag,
-        role: element.role,
+        tag: text(element.tag),
+        role: text(element.role),
         name: text(element.name),
         testid: text(element.testid),
         id: text(element.id),
-        input_type: element.input_type,
+        input_type: text(element.input_type),
         placeholder: text(element.placeholder),
     };
     Record::Step {
@@ -603,6 +637,71 @@ mod tests {
                 matches!(records.last(), Some(Record::SessionEnd { reason, .. }) if reason == "host exited")
             );
         }
+    }
+
+    #[test]
+    fn redactions_in_dropped_events_are_not_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path()).with_size_limit(300);
+        store.handle(start("s1")).unwrap();
+        for i in 0..20 {
+            store
+                .handle(FromExtension::Mark {
+                    session: "s1".into(),
+                    t: f64::from(i),
+                    text: format!("Bearer secret{i:02}abcdefghijklmnop"),
+                })
+                .unwrap();
+        }
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        let raw = fs::read_to_string(dir.join(EVENTS_FILE)).unwrap();
+        let meta: SessionMeta = serde_json::from_slice(&fs::read(dir.join(META_FILE)).unwrap()).unwrap();
+        assert!(meta.dropped > 0);
+        // The start URL's token and each saved mark's secret.
+        assert_eq!(meta.redactions, raw.matches(MASK).count());
+    }
+
+    #[test]
+    fn open_sessions_are_on_disk_after_a_flush() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        store
+            .handle(FromExtension::Mark {
+                session: "s1".into(),
+                t: 1.0,
+                text: "before the crash".into(),
+            })
+            .unwrap();
+        store.flush().unwrap();
+        let records = read_records(&tmp.path().join("s1")).unwrap();
+        assert!(matches!(records.last(), Some(Record::Mark { text, .. }) if text == "before the crash"));
+        assert!(store.is_recording());
+    }
+
+    #[test]
+    fn element_tag_and_role_are_redacted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        let secret = "Bearer abc123def456ghi789";
+        store
+            .handle(FromExtension::Step {
+                session: "s1".into(),
+                t: 1.0,
+                kind: StepKind::Click,
+                element: Element {
+                    tag: format!("x-{secret}"),
+                    role: secret.into(),
+                    ..Element::default()
+                },
+                url: "https://app.test/".into(),
+                value: None,
+            })
+            .unwrap();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        let raw = fs::read_to_string(dir.join(EVENTS_FILE)).unwrap();
+        assert!(!raw.contains("abc123def456ghi789"), "{raw}");
     }
 
     #[test]
