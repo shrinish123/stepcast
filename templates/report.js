@@ -72,11 +72,12 @@
     }
   };
 
-  // Opens the row the address points to, even if a filter hid it.
+  // Opens the row the address points to, even if a filter hid it. A
+  // timeline row (a screenshot an unchanged one links to) is only shown.
   const reveal = () => {
     markTab();
     const row = location.hash ? document.getElementById(location.hash.slice(1)) : null;
-    if (!row || row.tagName !== 'TR') {
+    if (!row || (row.tagName !== 'TR' && row.tagName !== 'LI')) {
       return;
     }
     if (row.hidden) {

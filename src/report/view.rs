@@ -3,7 +3,7 @@
 //! The model has already cut long values to what the report keeps; this cuts
 //! them further where a row only has room for a line.
 
-use super::embed::Jpeg;
+use super::embed::Image;
 use super::model::{self, ConsoleMessage, ConsoleSource, Entry, Headers, Recording, Request, RequestDetail};
 use super::text::{count, truncate};
 use crate::protocol::{Element, Millis, StepKind};
@@ -11,6 +11,7 @@ use askama::Template;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 /// Characters of a URL shown on one line; the details show all that was kept.
@@ -73,9 +74,13 @@ pub struct Stat {
 }
 
 pub struct TimelineRow {
-    /// The `id` of the network or console row with the details, for a problem.
+    /// Element `id`, for a screenshot that later unchanged ones link to.
+    pub id: Option<String>,
+    /// The `id` of the network or console row with the details, for a
+    /// problem; of the screenshot it repeats, for an unchanged one.
     pub target: Option<String>,
-    /// What the details link leads to, for screen readers: "request 3".
+    /// What the details link leads to, for screen readers: "request 3", or
+    /// the time of the screenshot an unchanged one repeats.
     pub target_label: String,
     pub time: String,
     /// The step number, or a symbol for navigations and problems.
@@ -88,7 +93,7 @@ pub struct TimelineRow {
     /// Empty when there is nothing more to say.
     pub detail: String,
     /// Written out as a `data:` URL while the page renders.
-    pub image: Option<Jpeg>,
+    pub image: Option<Image>,
 }
 
 pub struct RequestRow<'a> {
@@ -132,7 +137,7 @@ pub struct ConsoleRow<'a> {
 
 impl<'a> ReportPage<'a> {
     /// `image` finds the screenshot a record names; `None` when it is missing.
-    pub fn new(rec: &'a Recording, image: &dyn Fn(&str) -> Option<Jpeg>) -> Self {
+    pub fn new(rec: &'a Recording, image: &dyn Fn(&str) -> Option<Image>) -> Self {
         let start = rec.started_at;
         let title = if rec.title.is_empty() {
             &rec.url
@@ -304,6 +309,10 @@ fn console_id(index: usize) -> String {
     format!("console-{}", index + 1)
 }
 
+fn shot_id(index: usize) -> String {
+    format!("shot-{}", index + 1)
+}
+
 fn stats(rec: &Recording) -> Vec<Stat> {
     let failed = rec.failed_requests();
     let errors = rec.console_errors();
@@ -336,15 +345,19 @@ fn stats(rec: &Recording) -> Vec<Stat> {
     ]
 }
 
-fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Jpeg>) -> Vec<TimelineRow> {
+fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<TimelineRow> {
     let start = rec.started_at;
     let mut number = 0;
     // A step shows its page only when it is not the one already shown.
     let mut page = rec.url.as_str();
+    // The row id and time of each screenshot shown, by file, for the
+    // unchanged ones that repeat it.
+    let mut shown: HashMap<&str, (String, String)> = HashMap::new();
     let mut rows = Vec::with_capacity(rec.timeline.len());
     for entry in &rec.timeline {
         let time = relative(entry.at(), start);
         let plain = |marker: &str, class, title: String, detail: String| TimelineRow {
+            id: None,
             target: None,
             target_label: String::new(),
             time: time.clone(),
@@ -406,21 +419,41 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Jpeg>) -> Vec<Timeli
                     _ => plain("→", "nav", "Opened page".into(), truncate(url, MAX_URL)),
                 }
             }
-            Entry::Screenshot { label, file, .. } => {
-                let image = image(file);
-                let title = if image.is_some() {
-                    "Screenshot"
-                } else {
-                    "Screenshot missing"
-                };
+            Entry::Screenshot {
+                label,
+                file,
+                unchanged,
+                ..
+            } => {
                 let detail = if label.is_empty() {
                     format!("at {time}")
                 } else {
                     label.clone()
                 };
-                TimelineRow {
-                    image,
-                    ..plain("", "shot", title.into(), detail)
+                // Not embedded again: the row links to the one it repeats.
+                if *unchanged {
+                    match shown.get(file.as_str()) {
+                        Some((id, at)) => TimelineRow {
+                            target: Some(id.clone()),
+                            target_label: at.clone(),
+                            ..plain("", "shot", format!("Screenshot unchanged since {at}"), detail)
+                        },
+                        None => plain("", "shot", "Screenshot unchanged".into(), detail),
+                    }
+                } else {
+                    let image = image(file);
+                    let title = if image.is_some() {
+                        "Screenshot"
+                    } else {
+                        "Screenshot missing"
+                    };
+                    let id = shot_id(shown.len());
+                    shown.insert(file, (id.clone(), time.clone()));
+                    TimelineRow {
+                        id: Some(id),
+                        image,
+                        ..plain("", "shot", title.into(), detail)
+                    }
                 }
             }
             Entry::ConsoleError { index, .. } => TimelineRow {
@@ -907,11 +940,13 @@ mod tests {
                 t: 1.0,
                 label: "after save".into(),
                 file: "shots/0001.jpg".into(),
+                unchanged: false,
             },
             Record::Shot {
                 t: 1500.0,
                 label: String::new(),
                 file: "shots/0002.jpg".into(),
+                unchanged: false,
             },
         ];
         let (rec, html) = page(&records, None);
@@ -921,6 +956,83 @@ mod tests {
         assert_eq!(page.timeline[1].detail, "at 1.5s", "never empty");
         assert!(html.contains("Screenshot missing"));
         assert!(!html.contains("<img"));
+    }
+
+    #[test]
+    fn unchanged_screenshots_link_to_the_one_they_repeat() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("shots")).unwrap();
+        std::fs::write(tmp.path().join("shots/0001.webp"), b"RIFF\x04\0\0\0WEBP").unwrap();
+        std::fs::write(tmp.path().join("shots/0002.jpg"), [0xff, 0xd8, 0xff]).unwrap();
+        let shot = |t: f64, label: &str, file: &str, unchanged| Record::Shot {
+            t,
+            label: label.into(),
+            file: file.into(),
+            unchanged,
+        };
+        let records = [
+            shot(1000.0, "start", "shots/0001.webp", false),
+            shot(2000.0, "after click", "shots/0001.webp", true),
+            shot(3000.0, "after input", "shots/0002.jpg", false),
+            shot(4000.0, "after submit", "shots/0002.jpg", true),
+            // Names a screenshot no row shows (an edited events file).
+            shot(5000.0, "after click", "shots/0009.webp", true),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let shots = crate::report::embed::Screenshots::new(tmp.path());
+        let page = ReportPage::new(&rec, &|file| shots.get(file));
+        let rows: Vec<_> = page
+            .timeline
+            .iter()
+            .map(|r| {
+                (
+                    r.id.as_deref(),
+                    r.title.as_str(),
+                    r.target.as_deref(),
+                    r.image.is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (Some("shot-1"), "Screenshot", None, true),
+                (None, "Screenshot unchanged since 0.0s", Some("shot-1"), false),
+                (Some("shot-2"), "Screenshot", None, true),
+                (None, "Screenshot unchanged since 2.0s", Some("shot-2"), false),
+                (None, "Screenshot unchanged", None, false),
+            ]
+        );
+        assert_eq!(page.timeline[1].detail, "after click");
+
+        let html = page.render().unwrap();
+        assert_eq!(html.matches("<img").count(), 2, "each picture is embedded once");
+        assert!(html.contains("data:image/webp;base64,"));
+        assert!(html.contains("data:image/jpeg;base64,"));
+        assert!(html.contains(r#"<li class="shot" id="shot-1">"#));
+        assert!(html.contains(
+            r##"<a class="jump" href="#shot-1" aria-label="Show the screenshot from 0.0s">Show screenshot</a>"##
+        ));
+        assert!(html.contains("Screenshot unchanged since 2.0s"));
+    }
+
+    #[test]
+    fn unchanged_screenshots_take_nothing_from_the_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("shots")).unwrap();
+        std::fs::write(tmp.path().join("shots/0001.webp"), vec![0; 100]).unwrap();
+        let records: Vec<_> = (0..10)
+            .map(|i| Record::Shot {
+                t: f64::from(i),
+                label: format!("shot {i}"),
+                file: "shots/0001.webp".into(),
+                unchanged: i > 0,
+            })
+            .collect();
+        let rec = Recording::from_records(&records, None);
+        let shots = crate::report::embed::Screenshots::new(tmp.path());
+        let mut rows = timeline(&rec, &|file| shots.get(file));
+        assert_eq!(limit_screenshots(&mut rows, 100), None, "one picture, shown once");
     }
 
     #[test]
@@ -1108,6 +1220,7 @@ mod tests {
                 t: f64::from(i),
                 label: format!("shot {i}"),
                 file,
+                unchanged: false,
             });
         }
         let rec = Recording::from_records(&records, None);

@@ -134,6 +134,8 @@ pub enum Entry {
         at: Millis,
         label: String,
         file: String,
+        /// It looked the same as the screenshot before it, whose `file` it names.
+        unchanged: bool,
     },
     ConsoleError {
         at: Millis,
@@ -442,10 +444,16 @@ impl RecordingBuilder {
                     text: truncate(text, MAX_TEXT),
                 });
             }
-            Record::Shot { t, label, file } => self.recording.timeline.push(Entry::Screenshot {
+            Record::Shot {
+                t,
+                label,
+                file,
+                unchanged,
+            } => self.recording.timeline.push(Entry::Screenshot {
                 at: *t,
                 label: truncate(label, MAX_NAME),
                 file: file.clone(),
+                unchanged: *unchanged,
             }),
             Record::Cdp { t, method, params } => self.add_cdp(*t, method, params),
         }
@@ -1672,6 +1680,7 @@ pub(crate) mod tests {
             t: 1e9,
             label: "always".into(),
             file: "shots/1.jpg".into(),
+            unchanged: false,
         });
         let rec = builder.finish(None);
         assert_eq!(rec.totals.console, 2 * (LISTED_CONSOLE + 3));

@@ -9,6 +9,9 @@ use stepcast::host::store::SessionStore;
 use stepcast::protocol::{Element, FromExtension, StepKind};
 use stepcast::report;
 
+/// The smallest valid WebP (1x1 pixel, lossless), base64.
+const PIXEL_WEBP: &str = "UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==";
+
 /// The smallest valid JPEG (1x1 pixel), base64.
 const PIXEL_JPEG: &str = "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=";
 
@@ -67,6 +70,7 @@ fn builds_a_self_contained_report() {
             t: 1500.0,
             label: "after click".into(),
             data: PIXEL_JPEG.into(),
+            unchanged: false,
         },
     );
     session(
@@ -222,4 +226,88 @@ fn an_unreadable_meta_json_is_reported() {
         "{html}"
     );
     assert!(html.contains("Ended early: the tab was closed"));
+}
+
+/// A WebP, a JPEG (from a browser that cannot encode WebP) and unchanged
+/// screenshots in one session, each embedded with its own type, once.
+#[test]
+fn a_session_with_webp_jpeg_and_unchanged_screenshots_embeds_each_picture_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = SessionStore::new(tmp.path());
+    let id = "2026-12-25T10-00-00-000";
+    let shot = |t: f64, label: &str, data: &str| FromExtension::Shot {
+        session: id.into(),
+        t,
+        label: label.into(),
+        data: data.into(),
+        unchanged: data.is_empty(),
+    };
+    session(
+        &mut store,
+        FromExtension::SessionStart {
+            session: id.into(),
+            t: 1000.0,
+            url: "https://app.test/".into(),
+            title: "App".into(),
+            request: None,
+        },
+    );
+    for msg in [
+        shot(1100.0, "start", PIXEL_WEBP),
+        shot(2000.0, "after click", ""),
+        shot(3000.0, "after input", PIXEL_JPEG),
+        shot(4000.0, "after submit", ""),
+        shot(5000.0, "end", PIXEL_WEBP),
+    ] {
+        session(&mut store, msg);
+    }
+    let dir = store
+        .handle(FromExtension::SessionEnd {
+            session: id.into(),
+            t: 6000.0,
+            reason: "stopped".into(),
+        })
+        .unwrap()
+        .unwrap();
+    let mut files: Vec<_> = std::fs::read_dir(dir.join("shots"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    assert_eq!(files, ["0001.webp", "0002.jpg", "0003.webp"]);
+
+    let html = std::fs::read_to_string(report::build(&dir).unwrap()).unwrap();
+    let webp = format!("data:image/webp;base64,{PIXEL_WEBP}");
+    let jpeg = format!("data:image/jpeg;base64,{PIXEL_JPEG}");
+    assert_eq!(html.matches(&webp).count(), 2, "the start and the end");
+    assert_eq!(html.matches(&jpeg).count(), 1);
+    assert!(html.contains("Screenshot unchanged since 0.1s"));
+    assert!(html.contains("Screenshot unchanged since 2.0s"));
+    assert!(html.contains(r##"href="#shot-1""##) && html.contains(r##"href="#shot-2""##));
+}
+
+/// A session recorded before WebP: its records have no `unchanged`, and
+/// its pictures are all JPEGs.
+#[test]
+fn a_session_recorded_before_webp_still_builds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir(dir.join("shots")).unwrap();
+    std::fs::write(
+        dir.join("shots/0001.jpg"),
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, PIXEL_JPEG).unwrap(),
+    )
+    .unwrap();
+    write_events(
+        dir,
+        &[
+            json!({"type": "session-start", "t": 1000.0, "url": "https://app.test/", "title": "Old"}),
+            json!({"type": "shot", "t": 1100.0, "label": "start", "file": "shots/0001.jpg"}),
+            json!({"type": "session-end", "t": 2000.0, "reason": "stopped"}),
+        ],
+    );
+    std::fs::write(dir.join("meta.json"), r#"{"redactions":0,"screenshots":1}"#).unwrap();
+    let html = std::fs::read_to_string(report::build(dir).unwrap()).unwrap();
+    assert!(html.contains(&format!("data:image/jpeg;base64,{PIXEL_JPEG}")));
+    assert!(!html.contains("Screenshot unchanged"));
 }

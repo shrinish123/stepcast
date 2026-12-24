@@ -105,9 +105,17 @@ export function mark(session, t, note) {
   return { type: 'mark', session, t: time(t), text: text(note) };
 }
 
-/** @param {string} data base64 JPEG */
+/** @param {string} data base64 WebP, or JPEG where Chrome cannot encode WebP */
 export function shot(session, t, label, data) {
   return { type: 'shot', session, t: time(t), label: text(label), data: text(data) };
+}
+
+/**
+ * A screenshot that looked the same as the last one sent, which stands for
+ * it, so it carries no picture.
+ */
+export function unchangedShot(session, t, label) {
+  return { type: 'shot', session, t: time(t), label: text(label), data: '', unchanged: true };
 }
 
 export function sessionEnd(session, t, reason) {
