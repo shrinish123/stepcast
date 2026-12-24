@@ -1,6 +1,12 @@
 // Connection to the stepcast native host (the Rust binary). Reconnects with
 // backoff when the host exits or is not installed yet.
 //
+// background.js connects whenever the service worker starts, and listens for
+// chrome.runtime.onStartup and onInstalled so that Chrome starts the worker,
+// and with it the host and the CLI's control socket, when the browser starts
+// or the extension is installed or updated. Without those, nothing would wake
+// the worker after a browser restart until the popup was opened.
+//
 // An open native messaging port keeps the service worker alive (Chrome 105+),
 // so while the host runs the worker is not suspended. Retry timers do not
 // survive a suspended worker; the next wake-up runs background.js again,
@@ -11,10 +17,14 @@ import * as messages from './messages.js';
 const HOST_NAME = 'dev.stepcast.host';
 const RETRY_MIN_MS = 1000;
 const RETRY_MAX_MS = 30000;
-// The host refuses a message over 64 MiB by exiting (src/host/framing.rs).
-// JSON.stringify counts UTF-16 units, and one unit is at most 3 bytes of
-// UTF-8, so 16 Mi units stay well under that.
+// The host reads past a message over 64 MiB and drops it (src/host/framing.rs),
+// so such a message would be lost without a word; it is dropped here instead,
+// with a warning. JSON.stringify counts UTF-16 units, and one unit is at most
+// 3 bytes of UTF-8, so 16 Mi units stay well under that.
 export const MAX_MESSAGE_UNITS = 16 * 1024 * 1024;
+// What a shot message holds besides its image data, at most: the session ID,
+// the label and the field names.
+const SHOT_OVERHEAD_UNITS = 1024;
 
 export class NativeHost {
   /**
@@ -38,8 +48,6 @@ export class NativeHost {
      * connection it began on.
      */
     this.generation = 0;
-    /** Messages not sent because they were too large for the host. */
-    this.oversized = 0;
   }
 
   /**
@@ -80,7 +88,6 @@ export class NativeHost {
     const port = this.port;
     if (!port) return false;
     if (!fitsHost(message)) {
-      this.oversized += 1;
       console.warn(`stepcast: dropped a ${message.type} message too large for the host`);
       return false;
     }
@@ -125,8 +132,16 @@ export class NativeHost {
   }
 }
 
-/** Whether `message` is small enough for the host to read it. */
+/**
+ * Whether `message` is small enough for the host to read it. A screenshot is
+ * measured by its image data, the only large part of it, as postMessage
+ * serialises the message again anyway; other messages are small, so
+ * measuring them in full costs little.
+ */
 export function fitsHost(message, limit = MAX_MESSAGE_UNITS) {
+  if (message?.type === 'shot' && typeof message.data === 'string') {
+    return message.data.length + SHOT_OVERHEAD_UNITS <= limit;
+  }
   try {
     return JSON.stringify(message).length <= limit;
   } catch {

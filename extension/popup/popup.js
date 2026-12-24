@@ -27,12 +27,36 @@ async function ask(request) {
   }
 }
 
+/** The tab this popup belongs to, once known. */
+let activeTabId = null;
+chrome.tabs.query({ active: true, currentWindow: true }).then(
+  ([tab]) => {
+    activeTabId = tab?.id ?? null;
+  },
+  () => {},
+);
+
+const MAX_TITLE = 60;
+
+/** How to name a recorded tab: "this tab", or its title. */
+function tabName(tab) {
+  if (tab.id === activeTabId) return 'this tab';
+  const title = (tab.title || tab.url || 'a tab without a title').replace(/\s+/g, ' ').trim();
+  return `“${title.length > MAX_TITLE ? `${title.slice(0, MAX_TITLE - 1)}…` : title}”`;
+}
+
+function recordingText(tabs = []) {
+  if (tabs.length === 0) return 'Recording';
+  if (tabs.length === 1) return `Recording ${tabName(tabs[0])}`;
+  return `Recording ${tabs.length} tabs: ${tabs.map(tabName).join(', ')}`;
+}
+
 function stateText(state) {
   if (!state.connected) {
     const reason = state.error ? ` (${state.error})` : '';
     return `Can't reach the stepcast app${reason}. Run \`stepcast install\`, then reload this extension.`;
   }
-  if (state.recording) return 'Recording';
+  if (state.recording) return recordingText(state.tabs);
   return state.notice ? `Ready. ${state.notice}` : 'Ready';
 }
 

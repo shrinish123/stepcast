@@ -86,3 +86,21 @@ test('a tab recorded twice in one millisecond gets two session IDs', async () =>
   assert.equal(uniqueSessionId(6, now), '2026-12-24T09-30-00-123-t6');
   assert.equal(uniqueSessionId(5, new Date('2026-12-24T09:30:00.124Z')), '2026-12-24T09-30-00-124-t5');
 });
+
+test('long step fields are cut short, and a data: URL keeps only its type', () => {
+  const long = 'x'.repeat(5000);
+  const built = messages.step('s', {
+    kind: 'click',
+    element: { tag: 'div', id: long, testid: long, placeholder: long, name: 'Save' },
+    url: `https://app.test/?q=${long}`,
+    value: long,
+  });
+  assert.equal(built.element.id.length, 200);
+  assert.equal(built.element.testid.length, 200);
+  assert.equal(built.element.placeholder.length, 200);
+  assert.equal(built.element.name, 'Save');
+  assert.equal(built.url.length, 2000);
+  assert.equal(built.value.length, 1000);
+  assert.equal(messages.step('s', { kind: 'click', url: `data:text/html;base64,${long}` }).url, 'data:text/html;base64,…');
+  assert.equal(messages.step('s', { kind: 'click', url: `data:${long}` }).url, 'data:,…');
+});

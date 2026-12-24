@@ -15,6 +15,25 @@ export const STEP_KINDS = Object.freeze(['click', 'input', 'submit']);
 export const ELEMENT_FIELDS = Object.freeze(['tag', 'role', 'name', 'testid', 'id', 'inputType', 'placeholder']);
 
 const text = (value) => (typeof value === 'string' ? value : '');
+
+// A step comes from the page, which can put anything in an id, a test id or
+// its address; keep each field to a size a step needs.
+const MAX_ELEMENT_FIELD = 200;
+const MAX_STEP_URL = 2000;
+const MAX_STEP_VALUE = 1000;
+
+/** `value` as a string of at most `max` units. */
+const clipped = (value, max) => text(value).slice(0, max);
+
+/** A page address for a step; a data: URL holds a whole document, so only its type is kept. */
+function stepUrl(value) {
+  const url = text(value);
+  if (/^data:/i.test(url)) {
+    const comma = url.indexOf(',');
+    return `${url.slice(0, comma === -1 ? 0 : Math.min(comma, 100)) || 'data:'},…`;
+  }
+  return url.slice(0, MAX_STEP_URL);
+}
 const time = (value) => (Number.isFinite(value) ? value : Date.now());
 
 /** A readable message for an error or rejection value. */
@@ -42,6 +61,7 @@ export function cdp(session, t, method, params) {
 
 /**
  * A step reported by content/steps.js, or null when the report is malformed.
+ * Long fields are cut short.
  * @param {{kind: string, element?: object, url?: string, t?: number, value?: string}} step
  */
 export function step(session, { kind, element, url, t, value }) {
@@ -52,9 +72,9 @@ export function step(session, { kind, element, url, t, value }) {
     session,
     t: time(t),
     kind,
-    element: Object.fromEntries(ELEMENT_FIELDS.map((field) => [field, text(source[field])])),
-    url: text(url),
-    value: typeof value === 'string' ? value : null,
+    element: Object.fromEntries(ELEMENT_FIELDS.map((field) => [field, clipped(source[field], MAX_ELEMENT_FIELD)])),
+    url: stepUrl(url),
+    value: typeof value === 'string' ? value.slice(0, MAX_STEP_VALUE) : null,
   };
 }
 

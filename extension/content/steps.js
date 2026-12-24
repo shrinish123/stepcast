@@ -5,19 +5,33 @@
 // host redacts the rest again before anything is stored.
 //
 // A classic script, run with chrome.scripting.executeScript in the
-// extension's isolated world; running it twice in one document is a no-op,
-// unless the first copy belongs to an extension that was since reloaded and
-// can no longer send anything.
+// extension's isolated world. The listeners are armed only while the tab is
+// recorded: src/recorder.js calls globalThis.__stepcastDisarm() in every
+// frame when the recording ends, so nothing leaves the page afterwards and a
+// click no longer wakes the service worker. Running the script again in a
+// document re-arms the copy already there, unless that copy belongs to an
+// extension that was since reloaded and can no longer send anything; it is
+// then disarmed and replaced. A stale copy also disarms itself at its next
+// event.
 (() => {
-  if (globalThis.__stepcastSteps?.()) return;
-  globalThis.__stepcastSteps = () => Boolean(chrome.runtime?.id);
+  const previous = globalThis.__stepcast;
+  if (previous?.live()) {
+    previous.arm();
+    return;
+  }
+  previous?.disarm();
+
+  // Kept from when this copy ran: after a reload of the extension this
+  // copy's runtime has no id, even if a new copy sees a working one.
+  const runtime = chrome.runtime;
+  const live = () => Boolean(runtime?.id);
 
   const MAX_NAME = 80;
   const MAX_VALUE = 200;
   const REDACTED = '[redacted]';
   // A rich editor (contenteditable) fires no change event, so what was typed
   // is reported when the person leaves it, empties it (a chat box that just
-  // sent its message), acts elsewhere, or pauses this long.
+  // sent its message), acts elsewhere, leaves the page, or pauses this long.
   const EDIT_PAUSE_MS = 1500;
 
   // Words in a field's name, id, label or placeholder that mark it as secret.
@@ -25,8 +39,8 @@
   const SECRET_WORDS = new Set([
     'password', 'passwd', 'pass', 'pwd', 'passcode', 'passphrase',
     'secret', 'token', 'apikey', 'otp', 'totp', 'mfa', '2fa', 'pin',
-    'card', 'cardnumber', 'ccnumber', 'ccnum', 'cvv', 'cvc', 'csc',
-    'iban', 'ssn',
+    'card', 'cardnumber', 'cardno', 'cardnum', 'creditcard', 'ccnumber', 'ccnum',
+    'cvv', 'cvv2', 'cvc', 'cvc2', 'csc', 'iban', 'ssn',
   ]);
   const SECRET_PHRASES =
     /\bcc[\s_-]?(num|number|no)\b|api[\s_-]?key|one[\s_-]?time|(security|verification|auth|recovery)[\s_-]?code|social[\s_-]?security|access[\s_-]?key|private[\s_-]?key|seed[\s_-]?phrase/i;
@@ -86,8 +100,11 @@
     const labelText = clip(labels.map((l) => l.innerText).join(' '));
     if (labelText) return labelText;
     if (el.tagName === 'INPUT' && ['button', 'submit', 'reset'].includes(inputType(el))) return clip(el.value);
-    // A field's own text is its value (or, for a select, every option): never use it as its name.
-    const ownText = isField(el) ? '' : clip(el.innerText);
+    // Own text only for something one acts on, such as a button: innerText of
+    // anything else (a form, a page-wide wrapper) can be the whole page, which
+    // costs a layout and would carry the page's text out as a name. A field's
+    // own text is its value (or, for a select, every option): never its name.
+    const ownText = !isField(el) && el.matches(ACTIONABLE) ? clip(el.innerText) : '';
     return ownText || clip(attr(el, 'placeholder')) || clip(attr(el, 'title')) || clip(attr(el, 'alt')) || clip(attr(el, 'name'));
   }
 
@@ -124,9 +141,26 @@
       .filter(Boolean);
   }
 
+  /** One box of a one-time code split into a box per digit. */
+  function isCodeBox(el) {
+    if (!/^\s*[01]\s*$/.test(attr(el, 'maxlength'))) return false;
+    return /^(numeric|decimal)$/i.test(attr(el, 'inputmode').trim()) || ['number', 'tel'].includes(inputType(el));
+  }
+
+  /** A field styled to show dots for what is typed, like a password field. */
+  function masksText(el) {
+    try {
+      const security = getComputedStyle(el).getPropertyValue('-webkit-text-security').trim();
+      return security !== '' && security !== 'none';
+    } catch {
+      return false;
+    }
+  }
+
   function isSecretField(el) {
     if (inputType(el) === 'password') return true;
     if (SECRET_AUTOCOMPLETE.test(attr(el, 'autocomplete'))) return true;
+    if (isCodeBox(el) || masksText(el)) return true;
     const hints = [attr(el, 'name'), attr(el, 'id'), attr(el, 'placeholder'), attr(el, 'aria-label'), accessibleName(el)].join(' ');
     return SECRET_PHRASES.test(hints) || words(hints).some((word) => SECRET_WORDS.has(word));
   }
@@ -152,11 +186,12 @@
 
   function send(kind, el, value, t) {
     try {
-      chrome.runtime
+      runtime
         .sendMessage({ stepcast: 'step', kind, element: describe(el), url: location.href, t, value })
         .catch(() => {});
     } catch {
-      // The extension was reloaded; this document's listener is stale.
+      // The extension was reloaded; this copy can never send again.
+      disarm();
     }
   }
 
@@ -190,50 +225,86 @@
     edit = { host, text, t: Date.now(), timer: setTimeout(flushEdit, EDIT_PAUSE_MS) };
   }
 
-  document.addEventListener(
-    'click',
-    (event) => {
-      const target = eventElement(event);
-      if (!target) return;
-      const el = target.closest(ACTIONABLE) ?? target;
-      // Clicking into a text field is not a step; typing into it is.
-      if (el.matches(TEXT_INPUT) || target.isContentEditable || el.isContentEditable) return;
-      report('click', el);
-    },
-    true,
-  );
-  document.addEventListener(
-    'change',
-    (event) => {
-      const el = eventElement(event);
-      if (!el) return;
-      // A checkbox or radio change is already its click.
-      if (['checkbox', 'radio'].includes(inputType(el))) return;
-      report('input', el, changedValue(el));
-    },
-    true,
-  );
-  document.addEventListener(
-    'input',
-    (event) => {
-      const host = editingHost(eventElement(event));
-      if (host) onEdit(host);
-    },
-    true,
-  );
-  document.addEventListener(
-    'focusout',
-    (event) => {
-      if (edit && editingHost(eventElement(event)) === edit.host) flushEdit();
-    },
-    true,
-  );
-  document.addEventListener(
-    'submit',
-    (event) => {
-      const el = eventElement(event);
-      if (el) report('submit', el);
-    },
-    true,
-  );
+  function onClick(event) {
+    if (!event.isTrusted) return;
+    const target = eventElement(event);
+    if (!target) return;
+    const el = target.closest(ACTIONABLE) ?? target;
+    // A label passes the click on to its control, and that click is the step.
+    if (el.tagName === 'LABEL' && el.control) return;
+    // Clicking into a text field is not a step; typing into it is.
+    if (el.matches(TEXT_INPUT) || target.isContentEditable || el.isContentEditable) return;
+    report('click', el);
+  }
+
+  function onChange(event) {
+    if (!event.isTrusted) return;
+    const el = eventElement(event);
+    if (!el) return;
+    // A checkbox or radio change is already its click.
+    if (['checkbox', 'radio'].includes(inputType(el))) return;
+    report('input', el, changedValue(el));
+  }
+
+  function onInput(event) {
+    if (!event.isTrusted) return;
+    const host = editingHost(eventElement(event));
+    if (host) onEdit(host);
+  }
+
+  // Leaving the editor only reports typing that was trusted already, so a
+  // script's blur() may end it too.
+  function onFocusOut(event) {
+    if (edit && editingHost(eventElement(event)) === edit.host) flushEdit();
+  }
+
+  function onSubmit(event) {
+    if (!event.isTrusted) return;
+    const el = eventElement(event);
+    if (el) report('submit', el);
+  }
+
+  // The page is going away or out of sight: what was typed is not coming back.
+  function onVisibilityChange() {
+    if (document.visibilityState === 'hidden') flushEdit();
+  }
+
+  /** Aborts the listeners while armed. */
+  let controller = null;
+
+  function listen(target, type, handler) {
+    const listener = (event) => {
+      if (!live()) {
+        disarm();
+        return;
+      }
+      handler(event);
+    };
+    target.addEventListener(type, listener, { capture: true, signal: controller.signal });
+  }
+
+  function arm() {
+    if (controller) return;
+    controller = new AbortController();
+    listen(document, 'click', onClick);
+    listen(document, 'change', onChange);
+    listen(document, 'input', onInput);
+    listen(document, 'focusout', onFocusOut);
+    listen(document, 'submit', onSubmit);
+    listen(document, 'visibilitychange', onVisibilityChange);
+    listen(window, 'pagehide', flushEdit);
+  }
+
+  /** Reports typing not yet reported, then stops listening. */
+  function disarm() {
+    if (live()) flushEdit();
+    clearTimeout(edit?.timer);
+    edit = null;
+    controller?.abort();
+    controller = null;
+  }
+
+  globalThis.__stepcast = { live, arm, disarm };
+  globalThis.__stepcastDisarm = disarm;
+  arm();
 })();

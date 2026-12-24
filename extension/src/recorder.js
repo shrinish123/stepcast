@@ -10,9 +10,12 @@
 // connection ends, the host saves what it has and forgets the session, so the
 // recorder drops it too instead of sending its events to the next host.
 //
-// Every start ends in exactly one message to the host: a session-start, or
-// an error (thrown to the caller, which sends it). The host's `stepcast
-// start` waits for one of the two.
+// Every start ends in exactly one answer: a session-start sent to the host,
+// or an error thrown to the caller. background.js sends that error to the
+// host when the start came from the host (`stepcast start` waits for one of
+// the two) and shows it in the popup when the start came from there. A start
+// gives up after START_TIMEOUT_MS, so the answer comes before the host stops
+// waiting.
 
 import * as messages from './messages.js';
 import { RECORDED_EVENTS } from './recorded-events.js';
@@ -22,6 +25,11 @@ import { shrinkScreenshot } from './screenshots.js';
 const DOMAINS = [
   // Request bodies past 64 KiB are left out (requestWillBeSent says
   // hasPostData): an upload would otherwise travel to the host in full.
+  // Network.enable also takes maxTotalBufferSize and maxResourceBufferSize,
+  // the memory Chrome keeps response bodies in for Network.getResponseBody.
+  // stepcast never asks for a body, so small values would save memory, but
+  // they are experimental and Chrome checks them against each other; they
+  // are left at Chrome's defaults until that is tried in a real browser.
   ['Network', { maxPostDataSize: 64 * 1024 }],
   ['Runtime', {}],
   ['Log', {}],
@@ -29,9 +37,16 @@ const DOMAINS = [
 ];
 const DEBUGGER_VERSION = '1.3';
 const STEP_LISTENER = 'content/steps.js';
-// A new document in some frame replaced the step listener there. Injection
-// waits for the document to be idle, so frameNavigated is early enough.
-const NEW_DOCUMENT_EVENTS = new Set(['Page.frameNavigated', 'Page.loadEventFired']);
+
+// Attaching and enabling the domains wait for the page, which can be stuck in
+// a long script. Give up before the host stops waiting for the answer
+// (START_TIMEOUT, 15 s, in src/host/control.rs).
+const START_TIMEOUT_MS = 10000;
+// Injecting or disarming the step listener waits for the page too.
+const SCRIPT_TIMEOUT_MS = 3000;
+// A frame inside the page loaded a new document. Frames such as ads navigate
+// often, so one injection serves every frame that navigates in this time.
+const SUBFRAME_INJECT_DELAY_MS = 500;
 
 const SCREENSHOT_QUALITY = 70;
 // Chrome does not paint hidden tabs, and captureScreenshot then waits until
@@ -50,10 +65,13 @@ export function newSessionId(tabId, now = new Date()) {
   return `${now.toISOString().replace(/[:.]/g, '-').replace('Z', '')}-t${tabId}`;
 }
 
+class TimeoutError extends Error {}
+
+/** `promise`, or a TimeoutError with the message `what` after `ms`. */
 function withTimeout(promise, ms, what) {
   let timer;
   const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${what} timed out`)), ms);
+    timer = setTimeout(() => reject(new TimeoutError(what)), ms);
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
@@ -66,8 +84,37 @@ async function detachQuietly(target) {
   }
 }
 
+/** Run in every frame of a tab when its recording ends (see content/steps.js). */
+function disarmSteps() {
+  globalThis.__stepcastDisarm?.();
+}
+
+/** Disarms the step listener in every frame of `tabId`, if the tab can still be scripted. */
+async function disarmTab(tabId, ms = SCRIPT_TIMEOUT_MS) {
+  const disarm = (target) =>
+    withTimeout(
+      chrome.scripting.executeScript({ target, func: disarmSteps }),
+      ms,
+      'disarming the step listener timed out',
+    );
+  try {
+    await disarm({ tabId, allFrames: true });
+  } catch (error) {
+    // A busy page runs the disarm when it gets to it.
+    if (error instanceof TimeoutError) return;
+    try {
+      // Some frame could not be scripted; stop at least the top document's listener.
+      await disarm({ tabId });
+    } catch {
+      // The tab closed or cannot be scripted, so it has no listener to stop.
+    }
+  }
+}
+
 const HOST_GONE = 'the stepcast app disconnected, so nothing could be saved';
 const ENDED_EARLY = 'recording ended before it began: the tab closed or a stop came in';
+const NOT_ANSWERING =
+  'the tab has not answered the last start yet (a script may be keeping the page busy); try again once the page responds';
 
 /** The millisecond of the last session ID handed out, and the IDs handed out in it. */
 let issuedAt = 0;
@@ -97,19 +144,43 @@ class Session {
     this.generation = generation;
     /** Whether the host has been sent this session's session-start. */
     this.announced = false;
+    /** The start gave up (timed out, or a stop came in) before it was known. */
+    this.abandoned = false;
     this.stopping = false;
+    /** Whether the step listener was told to stop. */
+    this.disarmed = false;
     this.pendingShot = null;
+    this.pendingInject = null;
   }
 }
 
 export class Recorder {
-  /** @param {import('./native-host.js').NativeHost} host */
-  constructor(host) {
+  /**
+   * @param {import('./native-host.js').NativeHost} host
+   * @param {{startTimeoutMs?: number, scriptTimeoutMs?: number, shotTimeoutMs?: number}} [timeouts] for tests
+   */
+  constructor(host, timeouts = {}) {
     this.host = host;
+    this.timeouts = {
+      start: timeouts.startTimeoutMs ?? START_TIMEOUT_MS,
+      script: timeouts.scriptTimeoutMs ?? SCRIPT_TIMEOUT_MS,
+      shot: timeouts.shotTimeoutMs ?? SCREENSHOT_TIMEOUT_MS,
+    };
     /** @type {Map<number, Session>} */
     this.sessions = new Map();
-    /** @type {Map<number, Promise<void>>} starts between attach and the first screenshot */
+    /**
+     * Starts that have not answered yet, from the check that the tab is free
+     * to the session-start or the error.
+     * @type {Map<number, {session: Session, promise: Promise<void>}>}
+     */
     this.starting = new Map();
+    /**
+     * Attaches in progress. One whose start gave up keeps its tab here until
+     * it settles (and detaches), and the tab is not started again meanwhile,
+     * so the late detach cannot end a newer recording of the tab.
+     * @type {Map<number, Promise<void>>}
+     */
+    this.lingering = new Map();
     /** Why the last recording ended without a stop, for the popup. */
     this.notice = null;
     chrome.debugger.onEvent.addListener((source, method, params) => this.onDebuggerEvent(source, method, params));
@@ -119,14 +190,17 @@ export class Recorder {
 
   /**
    * Detaches from tabs this extension still debugs although no session knows
-   * them, which happens only if the service worker was restarted. Detaching a
-   * tab that another client debugs fails harmlessly: it detaches only us.
+   * them, which happens only if the service worker was restarted, and stops
+   * their step listeners. Detaching a tab that another client debugs fails
+   * harmlessly: it detaches only us.
    */
   static async releaseOrphanedTabs() {
     try {
       const targets = await chrome.debugger.getTargets();
       const tabs = targets.filter((target) => target.attached && target.tabId !== undefined);
-      await Promise.allSettled(tabs.map((target) => chrome.debugger.detach({ tabId: target.tabId })));
+      await Promise.allSettled(
+        tabs.map((target) => Promise.all([chrome.debugger.detach({ tabId: target.tabId }), disarmTab(target.tabId)])),
+      );
     } catch {
       // Nothing to release.
     }
@@ -136,52 +210,52 @@ export class Recorder {
     return this.sessions.size > 0;
   }
 
+  /** The tabs being recorded, as the host knows them. */
+  get recordedTabIds() {
+    return [...this.sessions.values()].filter((session) => session.announced).map((session) => session.target.tabId);
+  }
+
   /**
    * Starts recording `tab`. Resolves once the host has been sent the
-   * session-start; rejects, having sent the host nothing, when the tab
-   * cannot be recorded.
+   * session-start (and the first screenshot was tried); rejects, having sent
+   * the host nothing, when the tab cannot be recorded.
    * @param {chrome.tabs.Tab} tab
    */
   async start(tab) {
     await this.ready;
     // A second start for a tab that is starting waits for the first, so the
     // host hears the first one's session-start before this one's error.
-    while (this.starting.has(tab.id)) await this.starting.get(tab.id).catch(() => {});
+    while (this.starting.has(tab.id)) await this.starting.get(tab.id).promise.catch(() => {});
     const current = this.sessions.get(tab.id);
     if (current?.stopping) throw new Error('this tab is still saving its last recording; try again in a moment');
     if (current) throw new Error('already recording this tab');
+    if (this.lingering.has(tab.id)) throw new Error(NOT_ANSWERING);
     if (!this.host.connected) throw new Error('the stepcast app is not connected, so nothing could be saved');
-    const begun = this.begin(tab);
-    this.starting.set(tab.id, begun);
+    const session = new Session(tab.id, this.host.generation);
+    const promise = this.begin(session, tab);
+    this.starting.set(tab.id, { session, promise });
     try {
-      await begun;
+      await promise;
     } finally {
       this.starting.delete(tab.id);
     }
+    // The host has its answer; nothing from here on throws.
+    await this.injectStepListener(session);
+    await this.screenshot(session, 'start');
   }
 
-  async begin(tab) {
-    const session = new Session(tab.id, this.host.generation);
-    await chrome.debugger.attach(session.target, DEBUGGER_VERSION);
-    // The host may have exited, or been started again, while we attached.
-    if (!this.hostKnows(session)) {
-      await detachQuietly(session.target);
-      throw new Error(HOST_GONE);
-    }
-    // Known from here, so a stop or a closed tab ends it, but announced to
-    // the host only once it is recording, so a failure is one error.
-    this.sessions.set(tab.id, session);
+  /** Attaches and enables the domains, within the start timeout, then sends the session-start. */
+  async begin(session, tab) {
     try {
-      for (const [domain, params] of DOMAINS) {
-        await chrome.debugger.sendCommand(session.target, `${domain}.enable`, params);
-      }
+      await withTimeout(
+        this.attachAndEnable(session),
+        this.timeouts.start,
+        `the tab did not answer within ${Math.round(this.timeouts.start / 1000)} s; a script may be keeping the page busy`,
+      );
     } catch (error) {
-      if (!this.isCurrent(session)) throw new Error(ENDED_EARLY);
-      this.sessions.delete(tab.id);
-      await detachQuietly(session.target);
+      this.giveUp(session);
       throw error;
     }
-    if (!this.isCurrent(session)) throw new Error(ENDED_EARLY);
     if (!this.hostKnows(session)) {
       this.abort(session, 'the stepcast app disconnected');
       throw new Error(HOST_GONE);
@@ -189,20 +263,72 @@ export class Recorder {
     session.announced = true;
     this.notice = null;
     this.host.send(messages.sessionStart(session.id, Date.now(), tab));
-    await this.injectStepListener(tab.id);
-    await this.screenshot(session, 'start');
   }
 
+  async attachAndEnable(session) {
+    const { tabId } = session.target;
+    const attaching = (async () => {
+      await chrome.debugger.attach(session.target, DEBUGGER_VERSION);
+      // The start gave up while attaching: undo the attach, as nothing else will.
+      if (session.abandoned) {
+        await detachQuietly(session.target);
+        throw new Error(ENDED_EARLY);
+      }
+    })();
+    this.lingering.set(tabId, attaching);
+    try {
+      await attaching;
+    } finally {
+      if (this.lingering.get(tabId) === attaching) this.lingering.delete(tabId);
+    }
+    // The host may have exited, or been started again, while we attached.
+    if (!this.hostKnows(session)) {
+      await detachQuietly(session.target);
+      throw new Error(HOST_GONE);
+    }
+    // Known from here, so a stop or a closed tab ends it, but announced to
+    // the host only once it is recording, so a failure is one error.
+    this.sessions.set(tabId, session);
+    try {
+      for (const [domain, params] of DOMAINS) {
+        await chrome.debugger.sendCommand(session.target, `${domain}.enable`, params);
+        if (!this.isCurrent(session)) break;
+      }
+    } catch (error) {
+      if (!this.isCurrent(session)) throw new Error(ENDED_EARLY);
+      this.sessions.delete(tabId);
+      await detachQuietly(session.target);
+      throw error;
+    }
+    if (!this.isCurrent(session)) throw new Error(ENDED_EARLY);
+  }
+
+  /** Undoes a start that will not answer with a session-start. */
+  giveUp(session) {
+    session.abandoned = true;
+    if (!this.isCurrent(session)) return;
+    this.sessions.delete(session.target.tabId);
+    detachQuietly(session.target);
+  }
+
+  /** Stops every recording, and every start that has not answered yet. */
   async stopAll(reason = 'stopped') {
+    const starts = [...this.starting.values()];
+    for (const { session } of starts) session.abandoned = true;
     await Promise.all([...this.sessions.values()].map((session) => this.finish(session, reason)));
+    await Promise.allSettled(starts.map(({ promise }) => promise));
   }
 
   /** Takes the last screenshot, ends the session with the host and detaches. */
   async finish(session, reason) {
     if (session.stopping || !this.isCurrent(session)) return;
     session.stopping = true;
-    clearTimeout(session.pendingShot);
-    if (session.announced) await this.screenshot(session, 'end');
+    this.cancelTimers(session);
+    if (session.announced) {
+      // Typing not reported yet is reported now, while the session takes it.
+      await this.disarmStepListener(session);
+      await this.screenshot(session, 'end');
+    }
     // The tab may have closed meanwhile, which ended the session already;
     // the tab may even be recorded again by now, so leave its debugger be.
     if (!this.isCurrent(session)) return;
@@ -220,9 +346,10 @@ export class Recorder {
 
   abort(session, reason) {
     if (!this.isCurrent(session)) return;
-    clearTimeout(session.pendingShot);
+    this.cancelTimers(session);
     this.sessions.delete(session.target.tabId);
     this.notice = `The last recording ended because ${reason}.`;
+    this.disarmStepListener(session);
     detachQuietly(session.target);
   }
 
@@ -234,24 +361,33 @@ export class Recorder {
     }
   }
 
-  /** A click, input or submit reported by content/steps.js. */
+  /**
+   * A click, input or submit reported by content/steps.js. Taken while the
+   * session stops too, for the typing its listener reports when disarmed.
+   */
   onStep(tabId, step) {
     const session = this.sessions.get(tabId);
-    if (!session || session.stopping) return;
+    if (!session) return;
     const message = messages.step(session.id, step);
     if (!message || !this.post(session, message)) return;
-    if (session.pendingShot === null) {
-      session.pendingShot = setTimeout(() => {
-        session.pendingShot = null;
-        this.screenshot(session, `after ${message.kind}`);
-      }, SCREENSHOT_AFTER_STEP_MS);
-    }
+    // The end screenshot is the last one.
+    if (session.stopping || session.pendingShot !== null) return;
+    session.pendingShot = setTimeout(() => {
+      session.pendingShot = null;
+      this.screenshot(session, `after ${message.kind}`);
+    }, SCREENSHOT_AFTER_STEP_MS);
   }
 
   onDebuggerEvent(source, method, params) {
     const session = this.sessions.get(source.tabId);
     if (!session) return;
-    if (NEW_DOCUMENT_EVENTS.has(method)) this.injectStepListener(source.tabId);
+    if (method === 'Page.loadEventFired' || (method === 'Page.frameNavigated' && !params?.frame?.parentId)) {
+      // A new top document replaced the step listener. Injection waits for
+      // the document to be idle, so frameNavigated is early enough.
+      this.injectStepListener(session);
+    } else if (method === 'Page.frameNavigated') {
+      this.injectSoon(session);
+    }
     if (RECORDED_EVENTS.has(method)) {
       this.post(session, messages.cdp(session.id, Date.now(), method, params));
     }
@@ -266,11 +402,18 @@ export class Recorder {
   /** Forgets `session` and tells the host it ended. */
   end(session, reason) {
     if (!this.isCurrent(session)) return;
-    clearTimeout(session.pendingShot);
+    this.cancelTimers(session);
     this.sessions.delete(session.target.tabId);
+    this.disarmStepListener(session);
     if (session.announced && this.hostKnows(session)) {
       this.host.send(messages.sessionEnd(session.id, Date.now(), reason));
     }
+  }
+
+  cancelTimers(session) {
+    clearTimeout(session.pendingShot);
+    clearTimeout(session.pendingInject);
+    session.pendingInject = null;
   }
 
   isCurrent(session) {
@@ -297,22 +440,51 @@ export class Recorder {
     return this.host.send(message);
   }
 
-  /** Injects the step listener into every frame of the tab; it ignores a second injection. */
-  async injectStepListener(tabId) {
+  /**
+   * Injects the step listener into every frame of the tab, which arms it; a
+   * frame that has it already only re-arms it.
+   */
+  async injectStepListener(session) {
+    if (!this.isCurrent(session) || !session.announced || session.stopping) return;
+    const { tabId } = session.target;
+    const inject = (target) =>
+      withTimeout(
+        chrome.scripting.executeScript({ target, files: [STEP_LISTENER] }),
+        this.timeouts.script,
+        'injecting the step listener timed out',
+      );
     try {
-      await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: [STEP_LISTENER] });
+      await inject({ tabId, allFrames: true });
     } catch {
       try {
         // Some frame could not be scripted; record at least the top document.
-        await chrome.scripting.executeScript({ target: { tabId }, files: [STEP_LISTENER] });
+        await inject({ tabId });
       } catch {
         // Pages such as chrome:// and the Web Store cannot be scripted; steps are skipped there.
       }
     }
   }
 
+  /** Injects the step listener once a burst of frame navigations is over. */
+  injectSoon(session) {
+    if (session.pendingInject !== null) return;
+    session.pendingInject = setTimeout(() => {
+      session.pendingInject = null;
+      this.injectStepListener(session);
+    }, SUBFRAME_INJECT_DELAY_MS);
+  }
+
+  /** Stops the step listener in every frame, once per session. */
+  async disarmStepListener(session) {
+    if (session.disarmed || !session.announced) return;
+    session.disarmed = true;
+    await disarmTab(session.target.tabId, this.timeouts.script);
+  }
+
   async screenshot(session, label) {
-    if (!this.isCurrent(session)) return;
+    // Once a stop began, only its own screenshot is taken, and it is the last.
+    const wanted = () => this.isCurrent(session) && (label === 'end' || !session.stopping);
+    if (!wanted()) return;
     const t = Date.now();
     let data;
     try {
@@ -321,14 +493,14 @@ export class Recorder {
           format: 'jpeg',
           quality: SCREENSHOT_QUALITY,
         }),
-        SCREENSHOT_TIMEOUT_MS,
-        'screenshot',
+        this.timeouts.shot,
+        'screenshot timed out',
       ));
     } catch {
       // The tab is hidden or closing; skip this screenshot.
       return;
     }
     data = await shrinkScreenshot(data, SCREENSHOT_QUALITY / 100).catch(() => data);
-    if (this.isCurrent(session)) this.post(session, messages.shot(session.id, t, label, data));
+    if (wanted()) this.post(session, messages.shot(session.id, t, label, data));
   }
 }

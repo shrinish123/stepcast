@@ -1,21 +1,21 @@
 // Service worker: wires the native host, the recorder, the page step listener
-// and the popup together.
+// and the popup together. The exports are for the tests.
 
 import * as messages from './messages.js';
 import { NativeHost } from './native-host.js';
 import { Recorder } from './recorder.js';
 
-const host = new NativeHost({
+export const host = new NativeHost({
   onMessage: (message) => onHostMessage(message),
   // The host saved what it had. Nothing recorded from here on could be
   // saved, and a new host would not know these sessions, so drop them rather
   // than keep the debugger banner up over a recording that goes nowhere.
   onDisconnect: (reason) => recorder.abortAll(`the stepcast app disconnected (${reason})`),
 });
-const recorder = new Recorder(host);
+export const recorder = new Recorder(host);
 
 /** Commands from the CLI (through the host), and report notices. */
-async function onHostMessage(raw) {
+export async function onHostMessage(raw) {
   const message = messages.parseHostMessage(raw);
   if (!message) {
     host.send(messages.error(`unknown message from the host: ${JSON.stringify(raw).slice(0, 200)}`));
@@ -60,7 +60,7 @@ async function findTab(match) {
 }
 
 /** Requests from popup/popup.js. Resolves to the reply. */
-async function onPopupMessage(message) {
+export async function onPopupMessage(message) {
   switch (message.popup) {
     case 'status': {
       const { lastReport } = await chrome.storage.local.get('lastReport');
@@ -68,6 +68,7 @@ async function onPopupMessage(message) {
         connected: host.connected,
         error: host.lastError,
         recording: recorder.recording,
+        tabs: await recordedTabs(),
         notice: recorder.notice,
         lastReport,
       };
@@ -87,6 +88,19 @@ async function onPopupMessage(message) {
   }
 }
 
+/** The tabs being recorded, for the popup; a tab that just closed is left out. */
+async function recordedTabs() {
+  const tabs = await Promise.all(
+    recorder.recordedTabIds.map((id) =>
+      chrome.tabs.get(id).then(
+        (tab) => ({ id: tab.id, title: tab.title ?? '', url: tab.url ?? '' }),
+        () => null,
+      ),
+    ),
+  );
+  return tabs.filter(Boolean);
+}
+
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (message?.stepcast === 'step') {
     if (sender.tab?.id !== undefined) recorder.onStep(sender.tab.id, message);
@@ -99,4 +113,10 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   return false;
 });
 
+// Chrome starts the worker for these events only if they have listeners, so
+// these bring the host, and the control socket `stepcast start` talks to, up
+// with the browser and after an install or update. connect() does nothing
+// while connected, and the worker connects as it starts anyway.
+chrome.runtime.onStartup.addListener(() => host.connect());
+chrome.runtime.onInstalled.addListener(() => host.connect());
 host.connect();

@@ -28,18 +28,26 @@ function fakeChrome() {
     /** Returns the promise a screenshot waits for, when set. */
     shotGate: null,
     failCommand: null,
+    /** Error attach rejects with, when set. */
+    attachError: null,
+    /** Promises a command waits for, by method. */
+    commandGates: {},
+    targets: [],
+    scripts: [],
   };
   state.chrome = {
     debugger: {
       async attach(target) {
         state.calls.push(['attach', target.tabId]);
         if (state.attachGate) await state.attachGate.promise;
+        if (state.attachError) throw state.attachError;
       },
       async detach(target) {
         state.calls.push(['detach', target.tabId]);
       },
       async sendCommand(target, method, params) {
         state.calls.push([method, params]);
+        if (state.commandGates[method]) await state.commandGates[method].promise;
         if (method === state.failCommand) throw new Error(`${method} failed`);
         if (method === 'Page.captureScreenshot') {
           if (state.shotGate) await state.shotGate();
@@ -47,11 +55,16 @@ function fakeChrome() {
         }
         return {};
       },
-      getTargets: async () => [],
+      getTargets: async () => state.targets,
       onEvent: { addListener: (listener) => state.events.push(listener) },
       onDetach: { addListener: (listener) => state.detaches.push(listener) },
     },
-    scripting: { executeScript: async () => [] },
+    scripting: {
+      async executeScript(injection) {
+        state.scripts.push(injection);
+        return [];
+      },
+    },
   };
   return state;
 }
@@ -75,8 +88,13 @@ function fakeHost() {
 
 /** Waits until the fake debugger has been asked to `call`. */
 async function called(call) {
-  while (!fake.calls.some(([name]) => name === call)) await new Promise((resolve) => setImmediate(resolve));
+  while (!fake.calls.some(([name]) => name === call)) await tick();
 }
+
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+/** The scripts run in the tab: 'inject' for the step listener, 'disarm' for its stop. */
+const scriptKinds = () => fake.scripts.map((script) => (script.files ? 'inject' : 'disarm'));
 
 const tab = (id = 7) => ({ id, url: 'https://app.test/', title: 'App' });
 
@@ -211,4 +229,209 @@ test('steps are sent for recorded tabs only', async () => {
   recorder.onStep(7, { kind: 'click', element: { tag: 'button' }, url: 'https://app.test/' });
   assert.deepEqual(host.types(), ['step']);
   await recorder.stopAll();
+});
+
+test('a tab that cannot be attached to is one error, and the tab can be tried again', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  fake.attachError = new Error('Cannot access a chrome:// URL');
+  await assert.rejects(recorder.start(tab()), /Cannot access a chrome:\/\/ URL/);
+  assert.deepEqual(host.sent, []);
+  assert.equal(recorder.recording, false);
+  fake.attachError = null;
+  await recorder.start(tab());
+  assert.deepEqual(host.types(), ['session-start', 'shot']);
+});
+
+test('a tab that closes while its domains are enabled is one error and no session-start', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  fake.commandGates['Runtime.enable'] = deferred();
+  const started = recorder.start(tab());
+  await called('Runtime.enable');
+  for (const listener of fake.detaches) listener({ tabId: 7 }, 'target_closed');
+  fake.commandGates['Runtime.enable'].resolve();
+  await assert.rejects(started, /ended before it began/);
+  assert.deepEqual(host.sent, []);
+  assert.equal(recorder.recording, false);
+  // Enabling stopped at the closed tab.
+  assert.equal(fake.calls.some(([call]) => call === 'Log.enable'), false);
+});
+
+test('a page that never answers fails the start in time, and the tab can be started again', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { startTimeoutMs: 20 });
+  fake.commandGates['Runtime.enable'] = deferred();
+  await assert.rejects(recorder.start(tab()), /did not answer/);
+  assert.deepEqual(host.sent, []);
+  assert.equal(recorder.recording, false);
+  assert.deepEqual(fake.calls.at(-1), ['detach', 7]);
+  // Not stuck in `starting`: the next start goes ahead.
+  delete fake.commandGates['Runtime.enable'];
+  await recorder.start(tab());
+  assert.deepEqual(host.types(), ['session-start', 'shot']);
+});
+
+test('an attach that never answers fails the start, and holds the tab until it settles', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { startTimeoutMs: 20 });
+  fake.attachGate = deferred();
+  await assert.rejects(recorder.start(tab()), /did not answer/);
+  // The late attach would detach a new recording of the tab, so there is none yet.
+  await assert.rejects(recorder.start(tab()), /has not answered the last start yet/);
+  assert.equal(fake.calls.filter(([call]) => call === 'attach').length, 1);
+  fake.attachGate.resolve();
+  await called('detach');
+  await tick();
+  fake.attachGate = null;
+  await recorder.start(tab());
+  assert.deepEqual(host.types(), ['session-start', 'shot']);
+});
+
+test('a stop while a tab is attaching cancels that start', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  fake.attachGate = deferred();
+  const started = recorder.start(tab());
+  await called('attach');
+  const stopping = recorder.stopAll();
+  fake.attachGate.resolve();
+  await assert.rejects(started, /ended before it began/);
+  await stopping;
+  assert.deepEqual(host.sent, []);
+  assert.equal(recorder.recording, false);
+  assert.deepEqual(fake.calls.at(-1), ['detach', 7]);
+});
+
+test('a stop while the domains are enabled cancels that start', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  fake.commandGates['Page.enable'] = deferred();
+  const started = recorder.start(tab());
+  await called('Page.enable');
+  const stopping = recorder.stopAll();
+  fake.commandGates['Page.enable'].resolve();
+  await assert.rejects(started, /ended before it began/);
+  await stopping;
+  assert.deepEqual(host.sent, []);
+  assert.equal(recorder.recording, false);
+});
+
+test('a screenshot that never comes does not hold up the start', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { shotTimeoutMs: 20 });
+  fake.shotGate = () => new Promise(() => {});
+  await recorder.start(tab());
+  assert.deepEqual(host.types(), ['session-start']);
+  await recorder.stopAll();
+  assert.deepEqual(host.types(), ['session-start', 'session-end']);
+});
+
+test('the start screenshot is not sent once the stop began', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  const startShot = deferred();
+  fake.shotGate = () => {
+    fake.shotGate = null;
+    return startShot.promise;
+  };
+  const started = recorder.start(tab());
+  await called('Page.captureScreenshot');
+  await recorder.stopAll();
+  startShot.resolve();
+  await started;
+  assert.deepEqual(host.types(), ['session-start', 'shot', 'session-end']);
+  assert.equal(host.sent[1].label, 'end');
+});
+
+test('the step listener is armed when recording begins and disarmed in every frame when it ends', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  assert.deepEqual(scriptKinds(), ['inject']);
+  assert.deepEqual(fake.scripts[0].target, { tabId: 7, allFrames: true });
+  await recorder.stopAll();
+  assert.deepEqual(scriptKinds(), ['inject', 'disarm']);
+  assert.deepEqual(fake.scripts[1].target, { tabId: 7, allFrames: true });
+  // The function runs in the page, so it must stand alone.
+  assert.match(String(fake.scripts[1].func), /__stepcastDisarm/);
+});
+
+test('typing the listener reports as it is disarmed still reaches the host', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  fake.chrome.scripting.executeScript = async (injection) => {
+    fake.scripts.push(injection);
+    if (injection.func) recorder.onStep(7, { kind: 'input', element: { tag: 'div' }, url: 'https://app.test/', value: 'draft' });
+    return [];
+  };
+  await recorder.stopAll();
+  assert.deepEqual(host.types(), ['session-start', 'shot', 'step', 'shot', 'session-end']);
+  assert.equal(host.sent[3].label, 'end');
+});
+
+test('a closed tab or a gone host disarms the step listener too', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab(1));
+  await recorder.start(tab(2));
+  for (const listener of fake.detaches) listener({ tabId: 1 }, 'target_closed');
+  recorder.abortAll('the stepcast app disconnected');
+  const disarmed = fake.scripts.filter((script) => script.func).map((script) => script.target.tabId);
+  assert.deepEqual(disarmed, [1, 2]);
+});
+
+test('the step listener is injected again for a new top document, and once for a burst of frames', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  const send = (method, params) => {
+    for (const listener of fake.events) listener({ tabId: 7 }, method, params);
+  };
+  fake.scripts = [];
+  send('Page.frameNavigated', { frame: { id: 'main' } });
+  send('Page.loadEventFired', {});
+  assert.deepEqual(scriptKinds(), ['inject', 'inject']);
+  fake.scripts = [];
+  for (const id of ['ad1', 'ad2', 'ad3']) send('Page.frameNavigated', { frame: { id, parentId: 'main' } });
+  assert.deepEqual(scriptKinds(), []);
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.deepEqual(scriptKinds(), ['inject']);
+  await recorder.stopAll();
+});
+
+test('a stop drops a pending subframe injection', async () => {
+  const recorder = new Recorder(fakeHost());
+  await recorder.start(tab());
+  fake.scripts = [];
+  for (const listener of fake.events) listener({ tabId: 7 }, 'Page.frameNavigated', { frame: { id: 'ad', parentId: 'main' } });
+  await recorder.stopAll();
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.deepEqual(scriptKinds(), ['disarm']);
+});
+
+test('tabs left attached by a restarted worker are detached and disarmed', async () => {
+  fake.targets = [
+    { attached: true, tabId: 3, type: 'page' },
+    { attached: false, tabId: 4, type: 'page' },
+    { attached: true, type: 'worker' },
+  ];
+  const recorder = new Recorder(fakeHost());
+  await recorder.ready;
+  assert.deepEqual(fake.calls, [['detach', 3]]);
+  assert.deepEqual(fake.scripts.map((script) => [script.target.tabId, Boolean(script.func)]), [[3, true]]);
+});
+
+test('the tabs being recorded are the ones the host was told of', async () => {
+  const recorder = new Recorder(fakeHost());
+  await recorder.start(tab(1));
+  fake.commandGates['Runtime.enable'] = deferred();
+  const started = recorder.start(tab(2));
+  while (fake.calls.filter(([call]) => call === 'Runtime.enable').length < 2) await tick();
+  // Tab 2 is attached, but its start has not answered yet.
+  assert.deepEqual(recorder.recordedTabIds, [1]);
+  fake.commandGates['Runtime.enable'].resolve();
+  await started;
+  assert.deepEqual(recorder.recordedTabIds, [1, 2]);
 });
