@@ -134,8 +134,9 @@ impl OpenSession {
             return Ok(());
         }
         // Synced, as events.jsonl is when the session ends: a session with a
-        // meta.json has every picture its events name.
-        File::create_new(&path)
+        // meta.json has every picture its events name. `create`, not
+        // `create_new`: a write that failed is tried again by the next shot.
+        File::create(&path)
             .and_then(|mut file| {
                 file.write_all(&bytes)?;
                 file.sync_all()
