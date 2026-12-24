@@ -200,15 +200,17 @@
     let node = el;
     for (let hops = 0; node && hops < 64; hops += 1) {
       if (node.closest?.(MASK)) return true;
+      // A document's `host` can be one of its elements (`<form name="host">`).
       const root = node.getRootNode?.();
-      if (root?.host) {
+      if (root instanceof ShadowRoot) {
         node = root.host;
         continue;
       }
       try {
         node = node.ownerDocument?.defaultView?.frameElement ?? null;
       } catch {
-        // A frame of another origin: its parent cannot be read.
+        // A frame of another origin: its parent cannot be read (Chrome gives
+        // null; other engines may throw).
         node = null;
       }
     }
@@ -289,10 +291,11 @@
   /**
    * The editor being typed in, until it is reported. Its text is read when
    * it is reported, not at every keystroke, and at Enter (`atEnter`), which
-   * may send it. Whether it is marked `data-stepcast-mask` (`secret`, and
-   * `atEnterSecret` for the text at Enter) is noted at each keystroke: by
-   * the time the text is sent, the page may have cleared the editor of its
-   * marked part or taken it out of the marked element it was in.
+   * may send it. Whether it is marked `data-stepcast-mask` is noted as
+   * `secret` at each keystroke and at Enter, and as `atEnterSecret` for the
+   * text at Enter: by the time the text is sent, the page may have cleared
+   * the editor of its marked part or taken it out of the marked element it
+   * was in. A message sent with Enter takes its mark with it.
    */
   let edit = null;
 
@@ -330,11 +333,14 @@
   function onEdit(host) {
     if (edit && edit.host !== host) flushEdit();
     // The first keystroke after an Enter tells whether the Enter sent the text.
+    let carried = Boolean(edit?.secret);
     if (edit?.atEnter !== undefined && sentAtEnter(host.textContent ?? '')) {
       sendEdit(host, edit.atEnter, edit.t, edit.atEnterSecret);
+      // That message, and its marked part, are gone from the editor.
+      carried = false;
     }
     clearTimeout(edit?.timer);
-    const secret = Boolean(edit?.secret) || touchesMask(host);
+    const secret = carried || touchesMask(host);
     edit = { host, t: Date.now(), timer: setTimeout(flushEdit, EDIT_PAUSE_MS), secret };
   }
 
@@ -417,11 +423,13 @@
     if (!event.isTrusted || !firstSight(event)) return;
     const el = eventElement(event);
     if (!el) return;
+    // Marked when it got focus, even if the page took the mark away since.
+    const masked = focused?.el === el && focused.masked;
     // Reported now; typing after this is new.
     if (focused?.el === el) focused.value = el.value;
     // A checkbox or radio change is already its click.
     if (['checkbox', 'radio'].includes(inputType(el))) return;
-    report('input', el, changedValue(el));
+    report('input', el, masked ? REDACTED : changedValue(el));
   }
 
   function onInput(event) {

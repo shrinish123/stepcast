@@ -203,9 +203,9 @@ What it keeps out:
   by stars, and an element with a `data-stepcast-block` attribute is recorded
   as an empty box of its size. Mark an editor `data-stepcast-mask` to mask
   what is written in it: its text is masked in the replay, and what is typed
-  in it is `[redacted]` in the step list. So is what is typed in an editor
-  that holds a marked part (a mention chip), and a `<select>` holding a
-  marked option; marked text never names a step's element (a button whose
+  in it is `[redacted]` in the step list. So is what is typed in a field
+  inside a marked element or in an editor that holds a marked part (a
+  mention chip), and a `<select>` holding a marked option; marked text never names a step's element (a button whose
   text holds a marked part is named by its other attributes).
   The host masks text under `data-stepcast-mask` again itself, from the moment
   the attribute appears (text recorded before stays as it was), and keeps it

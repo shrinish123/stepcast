@@ -563,6 +563,45 @@ test('whether an editor or field is marked is noted when typed in, not when sent
   assert.deepEqual(form.sent.map((m) => m.value), ['[redacted]']);
 });
 
+test('a field marked when it got focus is redacted at its change, after the mark is gone', () => {
+  const page = loadPage();
+  const panel = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
+  const field = new FakeElement('input', { attrs: { name: 'title' }, parent: panel, props: { value: '' } });
+  page.fire('focusin', field);
+  field.value = 'private title';
+  delete panel.attrs['data-stepcast-mask'];
+  page.fire('change', field);
+  assert.deepEqual(page.sent.map((m) => m.value), ['[redacted]']);
+});
+
+test('in a chat box, a marked message sent with Enter does not mark the next one', () => {
+  const page = loadPage();
+  const box = editor();
+  box.textContent = 'hi Sam';
+  holding(box, new FakeElement('span', { text: 'Sam', parent: box, attrs: { 'data-stepcast-mask': '' } }));
+  page.fire('input', box);
+  page.fire('keydown', box, { key: 'Enter' });
+  // The page sends it and clears the box, chip and all.
+  box.textContent = 'n';
+  holding(box, null);
+  page.fire('input', box);
+  box.textContent = 'next msg';
+  page.fire('input', box);
+  page.fire('focusout', box);
+  assert.deepEqual(page.sent.map((m) => m.value), ['[redacted]', 'next msg']);
+});
+
+test('a document whose `host` names one of its elements is not taken for a shadow root', () => {
+  const page = loadPage();
+  const panel = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
+  const frame = new FakeElement('iframe', { parent: panel });
+  const form = new FakeElement('form', { attrs: { name: 'host' } });
+  const field = new FakeElement('input', { attrs: { name: 'title' }, props: { value: 'framed', ownerDocument: { defaultView: { frameElement: frame } } } });
+  field.getRootNode = () => ({ host: form, getElementById: () => null });
+  page.fire('change', field);
+  assert.equal(page.sent[0].value, '[redacted]');
+});
+
 test('a mark is seen around the frame a field is in, when the frame can read its parent', () => {
   const page = loadPage();
   const panel = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
