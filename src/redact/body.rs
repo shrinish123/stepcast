@@ -113,11 +113,9 @@ impl Redactor {
         let ending = &value[content.len()..];
         if content.is_empty() {
             // Nothing to redact.
-        } else if let Some(name) = part
-            .name
-            .as_deref()
-            .filter(|name| rules::is_sensitive_key(name, KeyContext::Url))
-        {
+        } else if let Some(name) = part.name.as_deref().filter(|name| {
+            rules::is_sensitive_key(name, KeyContext::Url) || rules::holds_shaped_secret(name, content)
+        }) {
             out.push_str(&self.mask_key(name, content));
         } else if self.nesting >= MAX_NESTING {
             out.push_str(&self.mask_only(content));

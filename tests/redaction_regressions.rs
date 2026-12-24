@@ -629,3 +629,88 @@ fn relative_urls_in_escaped_json_keep_their_escapes() {
         r#"payload {\"next\":\"/cb?code=[redacted]\",\"n\":1}"#
     );
 }
+
+fn form(input: &str) -> String {
+    Redactor::new().redact_body(input, Some("application/x-www-form-urlencoded"))
+}
+
+fn multipart_field(name: &str, value: &str) -> String {
+    format!("--b\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n--b--\r\n")
+}
+
+#[test]
+fn shaped_secrets_in_forms_queries_and_multipart() {
+    for (input, expected) in [
+        (
+            "name=Sam&pan=ABCDE1234F&dob=1990-01-01",
+            "name=Sam&pan=[redacted]&dob=1990-01-01",
+        ),
+        ("PAN=ABCDE1234F", "PAN=[redacted]"),
+        (
+            "number=4111111111111111&cvc=123",
+            "number=[redacted]&cvc=[redacted]",
+        ),
+        ("card=4111111111111111", "card=[redacted]"),
+        ("cc=4111111111111111", "cc=[redacted]"),
+        ("vid=9134567890123456", "vid=[redacted]"),
+        // Ordinary fields under the same keys stay readable.
+        ("number=3&page=2", "number=3&page=2"),
+        ("pan=left&vid=abc123", "pan=left&vid=abc123"),
+    ] {
+        assert_eq!(form(input), expected, "{input}");
+    }
+    assert_eq!(
+        url("https://api.test/verify-pan?pan=ABCDE1234F&consent=Y"),
+        "https://api.test/verify-pan?pan=[redacted]&consent=Y"
+    );
+    assert_eq!(
+        url("https://api.test/list?number=3&page=2"),
+        "https://api.test/list?number=3&page=2"
+    );
+    let multipart = Some("multipart/form-data; boundary=b");
+    for (name, value) in [("pan", "ABCDE1234F"), ("number", "4111111111111111")] {
+        let out = Redactor::new().redact_body(&multipart_field(name, value), multipart);
+        assert_eq!(out, multipart_field(name, MASK), "{name}");
+    }
+    let out = Redactor::new().redact_body(&multipart_field("number", "3"), multipart);
+    assert_eq!(out, multipart_field("number", "3"));
+}
+
+#[test]
+fn paytm_card_info_with_pipes() {
+    let out = json(json!({"paymentMode": "CREDIT_CARD", "cardInfo": "|4111111111111111|123|122032"}));
+    assert_eq!(out, json!({"paymentMode": "CREDIT_CARD", "cardInfo": MASK}));
+    assert_eq!(
+        form("paymentMode=CREDIT_CARD&cardInfo=%7C4111111111111111%7C123%7C122032"),
+        "paymentMode=CREDIT_CARD&cardInfo=[redacted]"
+    );
+    // Pipes without a card number in them are not a card.
+    let out = json(json!({"cardInfo": "|VISA|credit|"}));
+    assert_eq!(out["cardInfo"], "|VISA|credit|");
+}
+
+#[test]
+fn one_time_codes_next_to_a_phone_session() {
+    let out = json(json!({"sessionInfo": "AJOnW4R6xYzAbCdEfGhIjKlMnOp", "code": "482913"}));
+    assert_eq!(out, json!({"sessionInfo": MASK, "code": MASK}));
+    for input in [
+        json!({"phoneNumber": "+919876543210", "code": "482913"}),
+        json!({"email": "sam@x.in", "code": "482913"}),
+        json!({"method_id": "phone-number-test-x", "code": 482913}),
+        json!({"verificationId": "abc", "code": "4829"}),
+    ] {
+        let out = json(input.clone());
+        assert_eq!(out["code"], MASK, "{input}");
+        assert!(!out.to_string().contains("482913"), "{out}");
+    }
+    // Codes that are not one-time codes stay as they are.
+    for input in [
+        json!({"code": "US"}),
+        json!({"code": 404, "message": "Not found"}),
+        json!({"code": "482913"}),
+        json!({"phone": "+919876543210", "code": "IN"}),
+        json!({"email": "sam@x.in", "code": 12}),
+    ] {
+        assert_eq!(json(input.clone()), input, "{input}");
+    }
+}

@@ -195,16 +195,23 @@ fn string_arg(arg: &Value) -> Option<&str> {
         .flatten()
 }
 
-/// The `console.log` placeholders in a format string, with their offsets.
+/// The `console.log` placeholders in a format string, with their offsets,
+/// read left to right as `console.log` does: a match (`%%` or a placeholder)
+/// takes both of its bytes, so `%%s` is an escaped `%` and then `s`.
 fn placeholders(format: &str) -> Vec<(usize, &str)> {
-    format
-        .match_indices('%')
-        .filter_map(|(at, _)| {
-            let placeholder = format.get(at..at + 2)?;
-            (super::text::is_format_placeholder(placeholder) || placeholder == "%%")
-                .then_some((at, placeholder))
-        })
-        .collect()
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(offset) = format[at..].find('%') {
+        at += offset;
+        match format.get(at..at + 2) {
+            Some(placeholder) if placeholder == "%%" || super::text::is_format_placeholder(placeholder) => {
+                found.push((at, placeholder));
+                at += 2;
+            }
+            _ => at += 1,
+        }
+    }
+    found
 }
 
 /// The sensitive name a piece of console text ends with, if it reads as a
@@ -575,6 +582,28 @@ mod tests {
         assert_eq!(headers["Access-Control-Allow-Credentials"], "true");
         assert_eq!(headers["WWW-Authenticate"], "Bearer realm=\"api\"");
         assert_eq!(headers["Set-Cookie"], "sid=[redacted]; Path=/");
+    }
+
+    #[test]
+    fn console_format_with_escaped_percent_does_not_panic() {
+        for (format, count) in [("Discount 50%%off", 2), ("%%s", 2), ("100%%c", 2), ("%s%%d", 3)] {
+            let mut r = Redactor::new();
+            let mut args = vec![json!({"type": "string", "value": format})];
+            args.extend((1..count).map(|_| json!({"type": "string", "value": "x"})));
+            let mut p = json!({"type": "log", "args": args});
+            let _ = r.redact_cdp_event("Runtime.consoleAPICalled", &mut p);
+            assert_eq!(p["args"][0]["value"], format, "{p}");
+            assert_eq!(p["args"][1]["value"], "x", "{p}");
+        }
+        // `%%` is an escaped `%`; the placeholder after it still takes the
+        // next argument.
+        let mut r = Redactor::new();
+        let mut p = json!({"type": "log", "args": [
+            {"type": "string", "value": "100%% sure, password: %s"},
+            {"type": "string", "value": "SECRET_PW"}
+        ]});
+        let _ = r.redact_cdp_event("Runtime.consoleAPICalled", &mut p);
+        assert!(!p.to_string().contains("SECRET_PW"), "{p}");
     }
 
     #[test]

@@ -230,8 +230,9 @@ impl Redactor {
         if key.is_some_and(|key| rules::is_ordinary_value_for(key, &decoded)) {
             return pair.to_string();
         }
-        let masked = if key.is_some_and(|key| rules::is_sensitive_key(key, KeyContext::Url))
-            || self.is_known_or_token_shaped(&decoded)
+        let masked = if key.is_some_and(|key| {
+            rules::is_sensitive_key(key, KeyContext::Url) || rules::holds_shaped_secret(key, &decoded)
+        }) || self.is_known_or_token_shaped(&decoded)
         {
             self.mask_key(key.unwrap_or_default(), &decoded)
         } else if self.holds_nested_secret(&decoded) {

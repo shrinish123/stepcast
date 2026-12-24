@@ -184,3 +184,32 @@ fn deeply_nested_multipart() {
         Redactor::new().redact_body(&body, Some("multipart/form-data; boundary=x0y"))
     });
 }
+
+#[test]
+#[ignore = "timing test; run in release mode"]
+fn many_keys_that_redact_to_the_same_key() {
+    // Keys that hold secrets become equal once redacted and are numbered
+    // `#2`, `#3`, …; each was numbered by trying every number from 2: 800 KB
+    // of `/api/x?token=…` keys took 55 s, 629 KB of `password=…` keys 152 s.
+    // The `password=` keys are fewer because each one also adds a new value
+    // to the memory, which costs more than the numbering.
+    for (key, redacted_key, count, size) in [
+        ("/api/x?token=abc", "/api/x?token=[redacted]", 40_000, 1_000_000),
+        ("password=a", "password=[redacted]", 28_000, 600_000),
+    ] {
+        let fields: serde_json::Map<String, Value> =
+            (0..count).map(|i| (format!("{key}{i:08}"), json!(1))).collect();
+        let body = Value::Object(fields).to_string();
+        assert!(body.len() > size, "{}", body.len());
+        let mut redacted = String::new();
+        assert_fast(&format!("{} KB of {key}… keys", body.len() / 1000), 1.0, || {
+            redacted = Redactor::new().redact_body(&body, Some("application/json"));
+            String::new()
+        });
+        let out: serde_json::Map<String, Value> = serde_json::from_str(&redacted).unwrap();
+        assert_eq!(out.len(), count, "no key was lost");
+        assert!(out.contains_key(redacted_key));
+        assert!(out.contains_key(&format!("{redacted_key} #2")));
+        assert!(out.contains_key(&format!("{redacted_key} #{count}")));
+    }
+}

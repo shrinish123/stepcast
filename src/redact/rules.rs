@@ -172,7 +172,7 @@ pub fn may_hold_secret(name: &str, context: KeyContext) -> bool {
 }
 
 /// Substrings that mark a secret wherever they appear in a normalized key.
-const SECRET_PARTS: [&str; 61] = [
+const SECRET_PARTS: [&str; 63] = [
     "password",
     "passwd",
     "passphrase",
@@ -220,6 +220,9 @@ const SECRET_PARTS: [&str; 61] = [
     // Firebase email-action codes, OAuth device flow codes.
     "oobcode",
     "devicecode",
+    // Phone sign-in sessions (Firebase `sessionInfo`, `verificationId`).
+    "sessioninfo",
+    "verificationid",
     "csrf",
     "xsrf",
     // Clerk sign-in tickets (`__clerk_ticket`).
@@ -464,11 +467,20 @@ pub fn may_hold_shaped_secret(name: &str) -> bool {
 }
 
 /// Whether `value` is a secret of the shape its key may hold ([`may_hold_shaped_secret`]).
+/// Under a card key, a value of `|`-separated pieces with a card number among
+/// them is one too: Paytm's `cardInfo` is `|<number>|<cvv>|<expiry>`.
 pub fn is_shaped_secret(name: &str, value: &str) -> bool {
     let key = normalize(name);
-    (is_card_key(&key) && is_card_number(value))
+    (is_card_key(&key) && value.split('|').any(is_card_number))
         || (key.starts_with("pan") && (is_pan(value) || is_card_number(value)))
         || (key == "vid" && digits_in_groups(value).is_some_and(|digits| digits == 16))
+}
+
+/// Whether a form, query or multipart field holds a secret of the shape its
+/// key may hold (`pan=ABCDE1234F`, `number=4111111111111111`), as JSON fields
+/// and `key: value` text are read. Surrounding whitespace is ignored.
+pub fn holds_shaped_secret(name: &str, value: &str) -> bool {
+    may_hold_shaped_secret(name) && is_shaped_secret(name, value.trim())
 }
 
 /// Keys whose values are long numbers often written in groups of digits:

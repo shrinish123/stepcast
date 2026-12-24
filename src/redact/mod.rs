@@ -34,6 +34,7 @@ mod url;
 use memory::{Recall, SecretMemory};
 use rules::KeyContext;
 use serde_json::{Map, Value};
+use std::collections::HashMap;
 
 /// The text that replaces every redacted value.
 pub const MASK: &str = "[redacted]";
@@ -190,7 +191,7 @@ impl Redactor {
 
     fn redact_object(&mut self, map: &mut Map<String, Value>) {
         let secret_name = secret_name_of_field(map);
-        let oauth_code = holds_oauth_code(map);
+        let secret_code = holds_secret_code(map);
         // An LLM's log probabilities: `{"token": "Hello", "logprob": -0.1}`.
         let logprob = map.contains_key("logprob");
         self.mask_preview_of_pair(map);
@@ -203,7 +204,7 @@ impl Redactor {
                 self.redact_json(child);
                 continue;
             }
-            if oauth_code && key == "code" {
+            if secret_code && key == "code" {
                 self.mask_all(child, rules::recall_for(key));
                 continue;
             }
@@ -248,7 +249,10 @@ impl Redactor {
     /// that are long or hold `(`, `=`, `:`, `?`, `/`, `@`, `%` or a space are
     /// read, so ordinary field names cost a byte scan. The map is rebuilt, in
     /// its order, only when a key changes; keys that become equal are told
-    /// apart with a number (`[redacted] #2`).
+    /// apart with a number: the second is `[redacted] #2`, the third
+    /// `[redacted] #3`, and so on, skipping a number some key already holds.
+    /// The next number to try is kept per key, so many equal keys cost one
+    /// lookup each.
     fn redact_keys(&mut self, map: &mut Map<String, Value>) {
         let renamed: Vec<Option<String>> = map
             .keys()
@@ -268,14 +272,18 @@ impl Redactor {
             return;
         }
         let old = std::mem::take(map);
+        let mut next_number: HashMap<String, usize> = HashMap::new();
         for ((key, value), new_key) in old.into_iter().zip(renamed) {
             let mut key = new_key.unwrap_or(key);
             if map.contains_key(&key) {
-                let base = key.clone();
-                key = (2..)
-                    .map(|n| format!("{base} #{n}"))
-                    .find(|candidate| !map.contains_key(candidate))
-                    .expect("some numbered key is free");
+                let n = next_number.entry(key.clone()).or_insert(2);
+                let mut candidate = format!("{key} #{n}");
+                while map.contains_key(&candidate) {
+                    *n += 1;
+                    candidate = format!("{key} #{n}");
+                }
+                *n += 1;
+                key = candidate;
             }
             map.insert(key, value);
         }
@@ -447,10 +455,14 @@ fn secret_name_of_pair(items: &[Value]) -> Option<String> {
     (holds_value && rules::is_sensitive_key(name, KeyContext::Data)).then(|| name.clone())
 }
 
-/// Whether `code` in this object is an OAuth authorization code: it sits next
-/// to `grant_type`, `redirect_uri` or `code_verifier`, or next to `state` and
-/// looks like a token (`{"code": "ERR_NETWORK", "state": "failed"}` does not).
-fn holds_oauth_code(map: &Map<String, Value>) -> bool {
+/// Whether `code` in this object is a secret code. An OAuth authorization
+/// code sits next to `grant_type`, `redirect_uri` or `code_verifier`, or next
+/// to `state` and looks like a token (`{"code": "ERR_NETWORK", "state":
+/// "failed"}` does not). A one-time code is 4 to 8 digits, as a string or a
+/// number, next to the session or the phone number or email it verifies
+/// (Firebase's `{"sessionInfo": …, "code": "482913"}`, Stytch's `method_id`);
+/// `{"code": 404, "message": …}` and a `code` alone are not.
+fn holds_secret_code(map: &Map<String, Value>) -> bool {
     const OAUTH_FIELDS: [&str; 5] = [
         "grant_type",
         "redirect_uri",
@@ -458,11 +470,29 @@ fn holds_oauth_code(map: &Map<String, Value>) -> bool {
         "code_verifier",
         "codeVerifier",
     ];
+    const OTP_FIELDS: [&str; 8] = [
+        "sessionInfo",
+        "verificationId",
+        "phone",
+        "phoneNumber",
+        "phone_number",
+        "mobile",
+        "email",
+        "method_id",
+    ];
     let Some(code) = map.get("code") else {
         return false;
     };
+    let digits = match code {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(n) => n.as_u64().map(|n| n.to_string()),
+        _ => None,
+    };
+    let one_time_code =
+        digits.is_some_and(|d| (4..=8).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit()));
     OAUTH_FIELDS.iter().any(|field| map.contains_key(*field))
         || (map.contains_key("state") && code.as_str().is_some_and(memory::is_token_like))
+        || (one_time_code && OTP_FIELDS.iter().any(|field| map.contains_key(*field)))
 }
 
 /// Whether a value starts with a known auth scheme and a space: `Bearer …`, `Basic …`.
@@ -1224,5 +1254,30 @@ mod tests {
             v,
             json!({"headers": {"Authorization": "Bearer [redacted]", "auth": MASK}})
         );
+    }
+
+    #[test]
+    fn keys_that_redact_alike_are_numbered_in_order() {
+        let mut r = Redactor::new();
+        let mut v = json!({
+            "sk_live_abcdefghij1234567890": 1,
+            "[redacted] #3": 2,
+            "sk_live_zyxwvutsrq0987654321": 3,
+            "sk_live_qwertyuiop1122334455": 4,
+            "sk_live_asdfghjklz5566778899": 5
+        });
+        r.redact_json(&mut v);
+        let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+        assert_eq!(
+            keys,
+            [
+                "[redacted]",
+                "[redacted] #3",
+                "[redacted] #2",
+                "[redacted] #4",
+                "[redacted] #5"
+            ]
+        );
+        assert_eq!(v["[redacted] #3"], 2, "{v}");
     }
 }
