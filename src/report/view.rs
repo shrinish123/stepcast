@@ -8,6 +8,10 @@ use super::model::{self, ConsoleMessage, ConsoleSource, Entry, Headers, Recordin
 use super::text::{count, truncate};
 use crate::protocol::{Element, Millis, StepKind};
 use askama::Template;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use sha2::{Digest, Sha256};
+use std::sync::LazyLock;
 
 /// Characters of a URL shown on one line; the details show all that was kept.
 const MAX_URL: usize = 160;
@@ -20,6 +24,25 @@ const MAX_STEP_NAME: usize = 80;
 
 /// Shown for values that are unknown or not there.
 const NONE: &str = "—";
+
+/// Screenshot bytes embedded in one report. Past this, screenshots spread
+/// evenly over the session are left out until the rest fit, so a long
+/// session's report still opens.
+pub const MAX_SCREENSHOT_BYTES: u64 = 100 << 20;
+
+/// The page's only script, written into it as is.
+const SCRIPT: &str = include_str!("../../templates/report.js");
+
+/// The report loads nothing and runs only its own script, so text from a
+/// recorded page that slipped past escaping still could not run or send
+/// anything anywhere.
+static CONTENT_SECURITY_POLICY: LazyLock<String> = LazyLock::new(|| {
+    let hash = STANDARD.encode(Sha256::digest(SCRIPT.as_bytes()));
+    format!(
+        "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'sha256-{hash}'; \
+         base-uri 'none'; form-action 'none'"
+    )
+});
 
 #[derive(Template)]
 #[template(path = "report.html", whitespace = "minimize")]
@@ -116,6 +139,9 @@ impl<'a> ReportPage<'a> {
         } else {
             &rec.title
         };
+        let mut timeline = timeline(rec, image);
+        let mut notices = notices(rec);
+        notices.extend(limit_screenshots(&mut timeline, MAX_SCREENSHOT_BYTES));
         Self {
             title: truncate(title, MAX_TITLE),
             url: truncate(&rec.url, MAX_HEADER_URL),
@@ -125,9 +151,9 @@ impl<'a> ReportPage<'a> {
                 .as_deref()
                 .filter(|reason| !reason.is_empty() && *reason != NORMAL_END)
                 .map(end_reason),
-            notices: notices(rec),
+            notices,
             stats: stats(rec),
-            timeline: timeline(rec, image),
+            timeline,
             requests: rec
                 .requests
                 .iter()
@@ -149,19 +175,36 @@ impl ReportPage<'_> {
     pub fn kept_chars(&self) -> String {
         count(model::MAX_TEXT)
     }
+
+    fn script(&self) -> &'static str {
+        SCRIPT
+    }
+
+    fn content_security_policy(&self) -> &'static str {
+        &CONTENT_SECURITY_POLICY
+    }
 }
 
 /// The end reason of a session stopped by `stepcast stop` or the popup.
 const NORMAL_END: &str = "stopped";
 
-/// Chrome's reasons for detaching the debugger, said plainly; other reasons
-/// are already sentences from stepcast and are shown as they are.
+/// Chrome's reasons for detaching the debugger, and the host's for saving
+/// the sessions still open when it stopped, said plainly. Other reasons are
+/// already sentences from stepcast and are shown as they are.
 fn end_reason(reason: &str) -> String {
     match reason {
         "target_closed" => "the tab was closed".into(),
         "canceled_by_user" => "recording was canceled from Chrome's debugging banner".into(),
         "replaced_with_devtools" => "DevTools was opened on the tab".into(),
-        "host exited" => "the stepcast app exited".into(),
+        "the browser closed the connection" => "Chrome closed its connection to the stepcast app".into(),
+        _ if reason.starts_with("the host received SIG") => {
+            "the stepcast app on this computer was stopped".into()
+        }
+        _ if reason.starts_with("the extension disconnected") => "the stepcast extension disconnected".into(),
+        // The host could no longer read what Chrome sent (see `host::framing`).
+        _ if reason.starts_with("reading message") || reason.starts_with("incoming message") => {
+            "the connection between Chrome and stepcast broke".into()
+        }
         _ => truncate(reason, model::MAX_NAME),
     }
 }
@@ -196,11 +239,19 @@ fn notices(rec: &Recording) -> Vec<String> {
     let omitted = rec.requests_omitted();
     if omitted > 0 {
         cut.push(format!(
-            "the network table lists {} of {}: failed ones up to {}, and the first {} others",
+            "the network table lists {} of {}: failed ones up to {}, unfinished ones up to {}, and the first {} others",
             count(rec.requests.len()),
             plural(rec.totals.requests, "request", "requests"),
             count(model::LISTED_REQUESTS),
+            count(model::LISTED_PENDING),
             count(model::LISTED_REQUESTS)
+        ));
+    }
+    if rec.totals.requests_closed_early > 0 {
+        cut.push(format!(
+            "more than {} requests were in flight at once, so the {} oldest are counted as unfinished, even if they finished later",
+            count(model::MAX_OPEN),
+            count(rec.totals.requests_closed_early)
         ));
     }
     if rec.totals.requests_without_detail > 0 {
@@ -224,9 +275,16 @@ fn notices(rec: &Recording) -> Vec<String> {
     }
     if rec.totals.timeline_omitted > 0 {
         cut.push(format!(
-            "the steps list stops after {} steps, notes and page changes, leaving out {} more",
+            "the steps list stops after {} steps and notes, leaving out {} more",
             count(model::LISTED_STEPS),
             count(rec.totals.timeline_omitted)
+        ));
+    }
+    if rec.totals.navigations_omitted > 0 {
+        cut.push(format!(
+            "page changes stop being listed after {} rows, leaving out {} more",
+            count(model::LISTED_NAVIGATIONS),
+            count(rec.totals.navigations_omitted)
         ));
     }
     if !cut.is_empty() {
@@ -334,9 +392,19 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Jpeg>) -> Vec<Timeli
                     )
                 }
             }
-            Entry::Navigation { url, .. } => {
+            Entry::Navigation {
+                url, count, first, ..
+            } => {
                 page = url;
-                plain("→", "nav", "Opened page".into(), truncate(url, MAX_URL))
+                match first {
+                    Some(first) if *count > 1 => plain(
+                        "→",
+                        "nav",
+                        format!("Opened {} pages", self::count(*count)),
+                        format!("From {}\nto {}", truncate(first, MAX_URL), truncate(url, MAX_URL)),
+                    ),
+                    _ => plain("→", "nav", "Opened page".into(), truncate(url, MAX_URL)),
+                }
             }
             Entry::Screenshot { label, file, .. } => {
                 let image = image(file);
@@ -382,6 +450,47 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Jpeg>) -> Vec<Timeli
         rows.push(row);
     }
     rows
+}
+
+/// Leaves screenshots out, spread evenly over the session, until those left
+/// take at most `budget` bytes, and says so. Every one stays in the session
+/// folder.
+fn limit_screenshots(rows: &mut [TimelineRow], budget: u64) -> Option<String> {
+    let sizes: Vec<(usize, u64)> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, row)| row.image.as_ref().map(|image| (i, image.size())))
+        .collect();
+    let total: u64 = sizes.iter().map(|(_, size)| size).sum();
+    if total <= budget {
+        return None;
+    }
+    // Keep every `step`-th screenshot, the smallest step that fits.
+    let kept_with = |step: usize| -> u64 { sizes.iter().step_by(step).map(|(_, size)| size).sum() };
+    let mut step = usize::try_from(total.div_ceil(budget.max(1)))
+        .unwrap_or(usize::MAX)
+        .max(2);
+    while step < sizes.len() && kept_with(step) > budget {
+        step += 1;
+    }
+    let keep_any = kept_with(step) <= budget;
+    let mut kept = 0;
+    for (n, (i, _)) in sizes.iter().enumerate() {
+        if keep_any && n % step == 0 {
+            kept += 1;
+            continue;
+        }
+        let row = &mut rows[*i];
+        row.image = None;
+        row.title = "Screenshot not included".into();
+    }
+    Some(format!(
+        "The screenshots take {} MB, more than a report holds: {} of {} are shown, spread evenly over the session. \
+         All of them are in the session folder's shots folder.",
+        count(usize::try_from(total >> 20).unwrap_or(usize::MAX)),
+        count(kept),
+        count(sizes.len())
+    ))
 }
 
 fn request_row(index: usize, r: &Request, start: Millis) -> RequestRow<'_> {
@@ -484,6 +593,8 @@ pub fn describe_step(kind: StepKind, element: &Element, value: Option<&str>) -> 
 
 fn status_label(r: &Request) -> String {
     match (&r.failure, r.status) {
+        // The server's answer says more than the page giving up on it afterwards.
+        (_, Some(status)) if r.error_status() => status.to_string(),
         _ if r.canceled => "canceled".into(),
         (Some(error), _) => error.clone(),
         (None, Some(status)) => status.to_string(),
@@ -681,9 +792,23 @@ mod tests {
             ended("canceled_by_user").as_deref(),
             Some("recording was canceled from Chrome's debugging banner")
         );
+        // The host's reasons, from `host::run` and its signal handler.
         assert_eq!(
             ended("the browser closed the connection").as_deref(),
-            Some("the browser closed the connection")
+            Some("Chrome closed its connection to the stepcast app")
+        );
+        assert_eq!(
+            ended("the host received SIGTERM").as_deref(),
+            Some("the stepcast app on this computer was stopped")
+        );
+        assert_eq!(
+            ended("reading message body: failed to fill whole buffer").as_deref(),
+            Some("the connection between Chrome and stepcast broke")
+        );
+        assert_eq!(
+            ended("could not start: no debugger").as_deref(),
+            Some("could not start: no debugger"),
+            "stepcast's own sentences are shown as they are"
         );
         assert_eq!(ended("stopped"), None);
         assert_eq!(ended(""), None);
@@ -849,7 +974,7 @@ mod tests {
         let (rec, html) = page(&records, Some(&SessionMeta::default()));
         assert_eq!(rec.requests.len(), model::LISTED_REQUESTS);
         let notice = "This session is too large to show in full: the network table lists 5,000 of 5,002 \
-            requests: failed ones up to 5,000, and the first 5,000 others; 3,000 listed requests show \
+            requests: failed ones up to 5,000, unfinished ones up to 1,000, and the first 5,000 others; 3,000 listed requests show \
             their URL and status but not their headers or body. The session folder's events.jsonl has \
             everything.";
         assert_eq!(ReportPage::new(&rec, &|_| None).notices, [notice]);
@@ -889,5 +1014,118 @@ mod tests {
         assert!(page.requests[0].detail.as_ref().unwrap().url_cut);
         assert!(html.contains("data-url=\"https://a.test/ppp"));
         assert!(html.contains("URL (first 4,000 characters)"));
+    }
+
+    #[test]
+    fn page_changes_in_a_row_show_the_first_and_last() {
+        let records = [
+            session_start(),
+            cdp(
+                1.0,
+                "Page.frameNavigated",
+                json!({"frame": {"id": "top", "url": "https://a.test/"}}),
+            ),
+            cdp(
+                2.0,
+                "Page.navigatedWithinDocument",
+                json!({"frameId": "top", "url": "https://a.test/#/a"}),
+            ),
+            cdp(
+                3.0,
+                "Page.navigatedWithinDocument",
+                json!({"frameId": "top", "url": "https://a.test/#/b"}),
+            ),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        assert_eq!(page.timeline.len(), 1);
+        assert_eq!(page.timeline[0].title, "Opened 3 pages");
+        assert_eq!(
+            page.timeline[0].detail,
+            "From https://a.test/\nto https://a.test/#/b"
+        );
+    }
+
+    #[test]
+    fn an_error_status_shows_even_if_cancelled_later() {
+        let records = [
+            cdp(
+                1.0,
+                "Network.requestWillBeSent",
+                json!({"requestId": "1", "request": {"method": "GET", "url": "https://a.test/"}}),
+            ),
+            cdp(
+                2.0,
+                "Network.responseReceived",
+                json!({"requestId": "1", "response": {"status": 404}}),
+            ),
+            cdp(
+                3.0,
+                "Network.loadingFailed",
+                json!({"requestId": "1", "errorText": "net::ERR_ABORTED", "canceled": true}),
+            ),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        assert_eq!(page.requests[0].status, "404");
+        assert_eq!(page.requests[0].class, "bad");
+        assert_eq!(page.timeline[0].title, "Request failed: 404");
+    }
+
+    #[test]
+    fn the_script_is_the_only_one_allowed_to_run() {
+        let html = page(&[session_start()], None).1;
+        let policy = html
+            .split_once(r#"<meta http-equiv="Content-Security-Policy" content=""#)
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(policy, _)| policy)
+            .expect("the page has a policy");
+        assert!(policy.starts_with(
+            "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'sha256-"
+        ));
+        // The policy must name the hash of the script exactly as the page has it.
+        let (_, rest) = html.split_once("<script>").unwrap();
+        let (script, _) = rest.split_once("</script>").unwrap();
+        assert_eq!(html.matches("<script").count(), 1);
+        let hash = STANDARD.encode(Sha256::digest(script.as_bytes()));
+        assert!(
+            policy.contains(&format!("script-src 'sha256-{hash}';")),
+            "{policy}"
+        );
+        let head = html.split_once("<style>").unwrap().0;
+        assert!(head.contains("Content-Security-Policy"), "the policy comes first");
+    }
+
+    #[test]
+    fn too_many_screenshot_bytes_are_spread_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("shots")).unwrap();
+        let mut records = Vec::new();
+        for i in 0..10 {
+            let file = format!("shots/{i:04}.jpg");
+            std::fs::write(tmp.path().join(&file), vec![0xff; 100]).unwrap();
+            records.push(Record::Shot {
+                t: f64::from(i),
+                label: format!("shot {i}"),
+                file,
+            });
+        }
+        let rec = Recording::from_records(&records, None);
+        let shots = crate::report::embed::Screenshots::new(tmp.path());
+        let mut rows = timeline(&rec, &|file| shots.get(file));
+        assert_eq!(limit_screenshots(&mut rows, 1000), None, "all fit");
+        let notice = limit_screenshots(&mut rows, 350).expect("too many bytes");
+        let kept: Vec<_> = rows.iter().map(|r| r.image.is_some()).collect();
+        assert_eq!(
+            kept,
+            [true, false, false, false, true, false, false, false, true, false],
+            "every fourth: every third would take 400 bytes"
+        );
+        assert_eq!(rows[1].title, "Screenshot not included");
+        assert_eq!(rows[1].detail, "shot 1");
+        assert!(notice.contains(": 3 of 10 are shown"), "{notice}");
+        let mut one = timeline(&rec, &|file| shots.get(file));
+        limit_screenshots(&mut one, 50).unwrap();
+        assert!(one.iter().all(|r| r.image.is_none()), "not even one fits");
     }
 }

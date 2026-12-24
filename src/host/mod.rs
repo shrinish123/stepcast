@@ -1377,13 +1377,13 @@ mod tests {
         assert_eq!(host.stop_status(id), StopStatus::Building);
         assert!(report.try_recv().is_err());
         // The latest session is known before its report is built.
-        assert_eq!(
-            fs::read_to_string(paths.latest()).unwrap(),
-            ended.dir().display().to_string()
-        );
+        let dir = ended.dir().display().to_string();
+        assert_eq!(fs::read_to_string(paths.latest()).unwrap(), dir);
         let built = ended.complete();
         host.report_built(ended, built).unwrap();
         assert_eq!(host.stop_status(id), StopStatus::Idle);
+        // `latest` always names the folder; readers add report.html.
+        assert_eq!(fs::read_to_string(paths.latest()).unwrap(), dir);
         let (reports, _) = stopped(report.try_recv());
         assert!(
             matches!(reports.as_slice(), [path] if path.ends_with("s1/report.html")),

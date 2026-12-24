@@ -4,15 +4,17 @@
 //! A session can hold up to 1 GiB of events, far more than a report can show
 //! or a browser can open. So the builder keeps only what the report shows:
 //! long text is cut as it is added, and past the limits below, requests,
-//! console messages and steps are counted instead of kept. The full record
-//! stays in `events.jsonl`.
+//! console messages, steps and page changes are counted instead of kept, and
+//! requests still in flight are capped at [`MAX_OPEN`]. The full record stays
+//! in `events.jsonl`.
 
 use super::console;
-use super::text::{cut, truncate};
+use super::text::{clip, cut, truncate};
 use crate::host::store::SessionMeta;
 use crate::protocol::{Element, Millis, Record, StepKind};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 
 /// Characters kept of a URL, note, console message or request body.
 pub const MAX_TEXT: usize = 4000;
@@ -23,18 +25,32 @@ pub const MAX_HEADERS: usize = 100;
 /// Characters kept of a title, an element's attributes, a typed value, a
 /// screenshot label and other short text.
 pub const MAX_NAME: usize = 200;
-/// Failed requests listed, and other requests listed; the rest are counted.
+/// Failed requests listed, and finished requests listed; the rest are counted.
 pub const LISTED_REQUESTS: usize = 5_000;
-/// Of the listed failed requests, and of the other listed requests, how many
+/// Of the listed failed requests, and of the listed finished ones, how many
 /// keep their headers and body.
 pub const DETAILED_REQUESTS: usize = 2_000;
+/// Requests that never finished listed, apart from the others: they are often
+/// the ones a report is about (a call that hung), so a flood of finished
+/// requests does not push them out, nor they the others.
+pub const LISTED_PENDING: usize = 1_000;
+/// Of the listed requests that never finished, how many keep their headers.
+pub const DETAILED_PENDING: usize = 500;
 /// Console errors listed, and other console messages listed.
 pub const LISTED_CONSOLE: usize = 2_000;
-/// Steps, notes and page changes listed in the timeline. Screenshots are
-/// always listed.
+/// Steps and notes listed in the timeline. Screenshots are always listed.
 pub const LISTED_STEPS: usize = 5_000;
-/// Requests still in flight that keep their headers. Requests that never
-/// finish would otherwise pile up; past this, new ones start without them.
+/// Rows of page changes listed in the timeline, apart from steps, so a page
+/// that changes its address all the time cannot push the steps out. Page
+/// changes in a row, with nothing between them, share one row.
+pub const LISTED_NAVIGATIONS: usize = 2_000;
+/// Requests in flight kept at once. Requests that never finish (beacons,
+/// streams, long polls) would otherwise pile up without end: past this, the
+/// oldest is listed as it is, unfinished, to make room.
+pub const MAX_OPEN: usize = 20_000;
+/// Requests in flight that keep their headers and their whole URL. Past this,
+/// new ones start with neither, so the requests in flight take at most about
+/// `MAX_OPEN_DETAILED * MAX_TEXT + MAX_OPEN * MAX_NAME` characters of URL.
 const MAX_OPEN_DETAILED: usize = 5_000;
 
 /// One recorded session, ready to render.
@@ -68,6 +84,11 @@ pub struct Recording {
 pub struct Totals {
     pub requests: usize,
     pub failed_requests: usize,
+    /// Requests that never finished (and did not fail), listed or not.
+    pub pending_requests: usize,
+    /// Requests listed as unfinished to make room under [`MAX_OPEN`]; some
+    /// may have finished later.
+    pub requests_closed_early: usize,
     /// Listed requests whose headers and body were not kept.
     pub requests_without_detail: usize,
     pub console: usize,
@@ -75,8 +96,12 @@ pub struct Totals {
     pub console_errors: usize,
     /// Steps and notes.
     pub steps: usize,
-    /// Steps, notes and page changes past [`LISTED_STEPS`].
+    /// Steps and notes past [`LISTED_STEPS`].
     pub timeline_omitted: usize,
+    /// Changes of the tab's address, listed or not.
+    pub navigations: usize,
+    /// Page changes past [`LISTED_NAVIGATIONS`] rows.
+    pub navigations_omitted: usize,
 }
 
 /// Something that happened, in time order. Errors and failed requests point
@@ -94,9 +119,16 @@ pub enum Entry {
         at: Millis,
         text: String,
     },
+    /// One page change, or several in a row with nothing between them.
     Navigation {
+        /// When the first of them happened.
         at: Millis,
+        /// The last page opened.
         url: String,
+        /// How many page changes the row stands for, at least 1.
+        count: usize,
+        /// The first page opened, when the row stands for more than one.
+        first: Option<String>,
     },
     Screenshot {
         at: Millis,
@@ -177,9 +209,15 @@ impl Headers {
 }
 
 impl Request {
-    /// A network error or an HTTP status of 400 or more, unless it was cancelled.
+    /// An HTTP status of 400 or more, even if the page then cancelled the
+    /// request, or a network error that was not a cancellation.
     pub fn failed(&self) -> bool {
-        !self.canceled && (self.failure.is_some() || self.status.is_some_and(|s| s >= 400))
+        self.error_status() || (!self.canceled && self.failure.is_some())
+    }
+
+    /// The server answered with a status of 400 or more.
+    pub fn error_status(&self) -> bool {
+        self.status.is_some_and(|s| s >= 400)
     }
 
     pub fn duration(&self) -> Option<Millis> {
@@ -188,10 +226,10 @@ impl Request {
 
     /// When the failure became known; see [`Entry::FailedRequest`].
     fn failed_at(&self) -> Millis {
-        let at = if self.failure.is_some() {
-            self.finished_at
-        } else {
+        let at = if self.error_status() {
             self.responded_at
+        } else {
+            self.finished_at
         };
         at.unwrap_or(self.started_at)
     }
@@ -312,12 +350,22 @@ impl Recording {
 #[derive(Default)]
 pub struct RecordingBuilder {
     recording: Recording,
-    /// Requests in flight, by Chrome request ID. One moves to the list, or is
-    /// only counted, once it finishes, fails or is redirected.
-    open: HashMap<String, Request>,
+    /// Requests in flight, by Chrome request ID, with the order they started
+    /// in. One moves to the list, or is only counted, once it finishes, fails
+    /// or is redirected, or once [`MAX_OPEN`] newer ones are in flight.
+    open: HashMap<String, (u64, Request)>,
+    /// Request IDs in flight by the order they started in.
+    open_order: BTreeMap<u64, String>,
+    started_requests: u64,
     listed: Listed,
-    /// The tab's top frame, once a navigation names it.
+    /// The tab's top frame, once a top-frame navigation names it.
     main_frame: Option<String>,
+    /// Page changes listed before the top frame was known, as their timeline
+    /// index and frame: those of other frames are taken out once it is.
+    guessed: Vec<(usize, Option<String>)>,
+    /// The timeline index and frame of the last page-change row, which the
+    /// next page change of that frame joins if nothing came between.
+    last_navigation: Option<(usize, Option<String>)>,
     /// The tab's own address as far as the records tell: where recording
     /// started, then each page the top frame opened.
     page_url: Option<String>,
@@ -332,9 +380,20 @@ pub struct RecordingBuilder {
 struct Listed {
     failed_requests: Kept,
     other_requests: Kept,
+    pending_requests: Kept,
     console_errors: usize,
     other_console: usize,
     steps: usize,
+    navigations: usize,
+}
+
+impl Listed {
+    /// No more listed request can keep its headers and body.
+    fn details_full(&self) -> bool {
+        self.failed_requests.detailed >= DETAILED_REQUESTS
+            && self.other_requests.detailed >= DETAILED_REQUESTS
+            && self.pending_requests.detailed >= DETAILED_PENDING
+    }
 }
 
 #[derive(Default)]
@@ -400,7 +459,7 @@ impl RecordingBuilder {
         self.last_seen = Some(self.last_seen.map_or(t, |last| last.max(t)));
     }
 
-    /// Lists a step, note or page change, or only counts it past [`LISTED_STEPS`].
+    /// Lists a step or note, or only counts it past [`LISTED_STEPS`].
     fn list_step(&mut self, entry: Entry) {
         if self.listed.steps < LISTED_STEPS {
             self.listed.steps += 1;
@@ -473,18 +532,20 @@ impl RecordingBuilder {
             }
             "Page.frameNavigated" if params["frame"]["parentId"].is_null() => {
                 let frame = &params["frame"];
-                if let Some(id) = frame["id"].as_str() {
-                    self.main_frame = Some(id.to_string());
+                let id = frame["id"].as_str();
+                if let Some(id) = id {
+                    self.top_frame_known(id);
                 }
                 let url = truncate(frame["url"].as_str().unwrap_or_default(), MAX_TEXT);
-                self.page_url = Some(url.clone());
-                self.list_step(Entry::Navigation { at: t, url });
+                self.navigation(t, url, id, false);
             }
             "Page.navigatedWithinDocument" => {
+                let id = params["frameId"].as_str();
                 let url = truncate(params["url"].as_str().unwrap_or_default(), MAX_TEXT);
-                if self.is_main_frame(params["frameId"].as_str(), &url) {
-                    self.page_url = Some(url.clone());
-                    self.list_step(Entry::Navigation { at: t, url });
+                match self.frame_kind(id, &url) {
+                    Frame::Top => self.navigation(t, url, id, false),
+                    Frame::MaybeTop => self.navigation(t, url, id, true),
+                    Frame::Other => {}
                 }
             }
             _ => {}
@@ -492,27 +553,104 @@ impl RecordingBuilder {
     }
 
     /// Frames inside the page change their URL too (embedded players,
-    /// payment forms); only the tab's own address is a navigation. Before
-    /// the top frame is known (recording started mid-page), a change is
-    /// taken for the tab's own when it stays on the origin of the tab's page,
-    /// and its frame is then known as the top frame.
-    fn is_main_frame(&mut self, frame_id: Option<&str>, url: &str) -> bool {
+    /// payment forms); only the tab's own address is a navigation. Before a
+    /// top-frame navigation names the top frame (recording started mid-page),
+    /// a change that stays on the origin of the tab's page may be the tab's
+    /// own: it is listed, but not trusted to name the top frame, since a
+    /// frame of the same site would then hide every real page change.
+    fn frame_kind(&self, frame_id: Option<&str>, url: &str) -> Frame {
         if let (Some(main), Some(id)) = (&self.main_frame, frame_id) {
-            return main == id;
+            return if main == id { Frame::Top } else { Frame::Other };
         }
         let page_origin = self.page_url.as_deref().and_then(origin);
         let same_origin =
             matches!((page_origin, origin(url)), (Some(page), Some(new)) if page.eq_ignore_ascii_case(new));
-        if same_origin && self.main_frame.is_none() {
-            self.main_frame = frame_id.map(str::to_string);
+        match (same_origin, &self.main_frame) {
+            (false, _) => Frame::Other,
+            // A known top frame, and a change that names no frame.
+            (true, Some(_)) => Frame::Top,
+            (true, None) => Frame::MaybeTop,
         }
-        same_origin
+    }
+
+    /// A top-frame navigation named the top frame. The first time, the page
+    /// changes guessed so far that were in other frames are taken back out.
+    fn top_frame_known(&mut self, id: &str) {
+        if self.main_frame.is_none() && !self.guessed.is_empty() {
+            let wrong: Vec<usize> = self
+                .guessed
+                .drain(..)
+                .filter(|(_, frame)| frame.as_deref().is_some_and(|frame| frame != id))
+                .map(|(index, _)| index)
+                .collect();
+            let rec = &mut self.recording;
+            let mut index = 0;
+            rec.timeline.retain(|entry| {
+                index += 1;
+                if wrong.binary_search(&(index - 1)).is_err() {
+                    return true;
+                }
+                if let Entry::Navigation { count, .. } = entry {
+                    rec.totals.navigations -= count;
+                }
+                false
+            });
+            self.listed.navigations -= wrong.len();
+            // Of the rows left, the last one, if a page change, is of the top frame.
+            self.last_navigation = match rec.timeline.last() {
+                Some(Entry::Navigation { .. }) => Some((rec.timeline.len() - 1, Some(id.to_string()))),
+                _ => None,
+            };
+        }
+        self.main_frame = Some(id.to_string());
+    }
+
+    /// Lists a page change of the tab: joins it to the row before when that
+    /// is a page change of the same frame, or starts a row, or past
+    /// [`LISTED_NAVIGATIONS`] rows, only counts it.
+    fn navigation(&mut self, at: Millis, url: String, frame: Option<&str>, guessed: bool) {
+        self.page_url = Some(url.clone());
+        let rec = &mut self.recording;
+        rec.totals.navigations += 1;
+        let last = rec.timeline.len().checked_sub(1);
+        if let Some((index, last_frame)) = &self.last_navigation
+            && Some(*index) == last
+            && last_frame.as_deref() == frame
+            && let Some(Entry::Navigation {
+                url: last_url,
+                count,
+                first,
+                ..
+            }) = rec.timeline.last_mut()
+        {
+            let previous = std::mem::replace(last_url, url);
+            first.get_or_insert(previous);
+            *count += 1;
+            return;
+        }
+        if self.listed.navigations == LISTED_NAVIGATIONS {
+            rec.totals.navigations_omitted += 1;
+            return;
+        }
+        self.listed.navigations += 1;
+        let index = rec.timeline.len();
+        rec.timeline.push(Entry::Navigation {
+            at,
+            url,
+            count: 1,
+            first: None,
+        });
+        let frame = frame.map(str::to_string);
+        if guessed {
+            self.guessed.push((index, frame.clone()));
+        }
+        self.last_navigation = Some((index, frame));
     }
 
     fn request_started(&mut self, t: Millis, params: &Value) {
         let id = text(&params["requestId"]);
         let redirect = params.get("redirectResponse").filter(|r| r.is_object());
-        if let Some(mut previous) = self.open.remove(&id) {
+        if let Some(mut previous) = self.remove_open(&id) {
             match redirect {
                 // A redirect reuses the request ID: the previous hop ends with the redirect status.
                 Some(redirect) => {
@@ -528,27 +666,54 @@ impl RecordingBuilder {
                 None if previous.is_unanswered() => {
                     let mut again = self.new_request(t, params);
                     again.started_at = previous.started_at;
-                    self.open.insert(id, again);
+                    self.insert_open(id, again);
                     return;
                 }
                 None => self.settle(previous),
             }
         }
         let request = self.new_request(t, params);
-        self.open.insert(id, request);
+        self.insert_open(id, request);
+    }
+
+    /// Keeps a request in flight; past [`MAX_OPEN`], the oldest one in flight
+    /// is listed as it is, unfinished, to make room.
+    fn insert_open(&mut self, id: String, request: Request) {
+        while self.open.len() >= MAX_OPEN {
+            let Some((_, oldest)) = self.open_order.pop_first() else {
+                break;
+            };
+            if let Some((_, request)) = self.open.remove(&oldest) {
+                self.recording.totals.requests_closed_early += 1;
+                self.settle(request);
+            }
+        }
+        let order = self.started_requests;
+        self.started_requests += 1;
+        self.open_order.insert(order, id.clone());
+        self.open.insert(id, (order, request));
+    }
+
+    fn remove_open(&mut self, id: &str) -> Option<Request> {
+        let (order, request) = self.open.remove(id)?;
+        self.open_order.remove(&order);
+        Some(request)
     }
 
     fn new_request(&self, t: Millis, params: &Value) -> Request {
         let request = &params["request"];
-        let mut url = text(&request["url"]);
-        let url_cut = cut(&mut url, MAX_TEXT);
-        let detail = (self.open.len() < MAX_OPEN_DETAILED).then(|| {
-            let mut body = request["postData"].as_str().map(str::to_string);
-            let body_cut = body.as_mut().is_some_and(|b| cut(b, MAX_TEXT));
+        // With many requests in flight, new ones keep only the start of
+        // their URL, and no headers: requests that never finish must not
+        // add up to more memory than the report needs.
+        let crowded = self.open.len() >= MAX_OPEN_DETAILED;
+        let max_url = if crowded { MAX_NAME } else { MAX_TEXT };
+        let (url, url_cut) = clipped(request["url"].as_str().unwrap_or_default(), max_url);
+        let detail = (!crowded && !self.listed.details_full()).then(|| {
+            let body = request["postData"].as_str().map(|b| clipped(b, MAX_TEXT));
             RequestDetail {
                 request_headers: headers(&request["headers"]),
-                body,
-                body_cut,
+                body_cut: body.as_ref().is_some_and(|(_, cut)| *cut),
+                body: body.map(|(body, _)| body),
                 ..RequestDetail::default()
             }
         });
@@ -564,30 +729,48 @@ impl RecordingBuilder {
     }
 
     fn open_request(&mut self, params: &Value) -> Option<&mut Request> {
-        self.open.get_mut(params["requestId"].as_str()?)
+        let (_, request) = self.open.get_mut(params["requestId"].as_str()?)?;
+        Some(request)
     }
 
     fn take_open_request(&mut self, params: &Value) -> Option<Request> {
-        self.open.remove(params["requestId"].as_str()?)
+        self.remove_open(params["requestId"].as_str()?)
     }
 
-    /// A request is done: list it, with or without its headers, or only
-    /// count it once enough like it are listed.
+    /// A request is done, or will never be: list it, with or without its
+    /// headers, or only count it once enough like it are listed. Failed,
+    /// unfinished and other requests each have a budget of their own.
     fn settle(&mut self, mut request: Request) {
         let totals = &mut self.recording.totals;
         totals.requests += 1;
         let failed = request.failed();
+        let pending = !failed && request.finished_at.is_none();
         totals.failed_requests += usize::from(failed);
-        let kept = if failed {
-            &mut self.listed.failed_requests
+        totals.pending_requests += usize::from(pending);
+        let (kept, listed, detailed) = if failed {
+            (
+                &mut self.listed.failed_requests,
+                LISTED_REQUESTS,
+                DETAILED_REQUESTS,
+            )
+        } else if pending {
+            (
+                &mut self.listed.pending_requests,
+                LISTED_PENDING,
+                DETAILED_PENDING,
+            )
         } else {
-            &mut self.listed.other_requests
+            (
+                &mut self.listed.other_requests,
+                LISTED_REQUESTS,
+                DETAILED_REQUESTS,
+            )
         };
-        if kept.listed == LISTED_REQUESTS {
+        if kept.listed == listed {
             return;
         }
         kept.listed += 1;
-        if request.detail.is_some() && kept.detailed < DETAILED_REQUESTS {
+        if request.detail.is_some() && kept.detailed < detailed {
             kept.detailed += 1;
         } else {
             request.detail = None;
@@ -628,11 +811,12 @@ impl RecordingBuilder {
 
     /// `meta` is `None` when the session has no readable `meta.json`.
     pub fn finish(mut self, meta: Option<&SessionMeta>) -> Recording {
-        // Requests that never finished are listed as they were.
-        let mut open: Vec<Request> = std::mem::take(&mut self.open).into_values().collect();
-        open.sort_by(|a, b| a.started_at.total_cmp(&b.started_at));
-        for request in open {
-            self.settle(request);
+        // Requests that never finished are listed as they were, in the order they started.
+        let mut open = std::mem::take(&mut self.open);
+        for (_, id) in std::mem::take(&mut self.open_order) {
+            if let Some((_, request)) = open.remove(&id) {
+                self.settle(request);
+            }
         }
         let rec = &mut self.recording;
         rec.requests.sort_by(|a, b| a.started_at.total_cmp(&b.started_at));
@@ -653,6 +837,14 @@ impl RecordingBuilder {
         rec.ended_at = self.ended.or(self.last_seen).unwrap_or(rec.started_at);
         self.recording
     }
+}
+
+/// Whether a page change is the tab's own.
+enum Frame {
+    Top,
+    /// Before the top frame is known: a change on the page's own origin.
+    MaybeTop,
+    Other,
 }
 
 fn record_time(record: &Record) -> Millis {
@@ -725,6 +917,15 @@ fn failure_text(params: &Value) -> String {
 
 fn text(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_string()
+}
+
+/// The first `max` characters of `text` as a new string, and whether it was
+/// cut: copies only what is kept.
+fn clipped(text: &str, max: usize) -> (String, bool) {
+    match clip(text, max) {
+        Cow::Borrowed(whole) => (whole.to_string(), false),
+        Cow::Owned(start) => (start, true),
+    }
 }
 
 fn short_text(value: &Value) -> String {
@@ -1039,24 +1240,50 @@ pub(crate) mod tests {
         assert!(matches!(rec.timeline[0], Entry::ConsoleError { index: 1, .. }));
     }
 
+    fn within(t: Millis, frame: &str, url: &str) -> Record {
+        cdp(
+            t,
+            "Page.navigatedWithinDocument",
+            json!({"frameId": frame, "url": url}),
+        )
+    }
+
+    fn top(t: Millis, frame: &str, url: &str) -> Record {
+        cdp(
+            t,
+            "Page.frameNavigated",
+            json!({"frame": {"id": frame, "url": url}}),
+        )
+    }
+
+    fn note(t: Millis) -> Record {
+        Record::Mark { t, text: "n".into() }
+    }
+
+    /// Each page-change row as (first page, last page, how many).
+    fn navigation_rows(rec: &Recording) -> Vec<(&str, &str, usize)> {
+        rec.timeline
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Navigation {
+                    url, count, first, ..
+                } => Some((first.as_deref().unwrap_or(url), url.as_str(), *count)),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn only_main_frame_navigations_are_shown() {
         let records = vec![
-            cdp(
-                1.0,
-                "Page.frameNavigated",
-                json!({"frame": {"id": "1", "url": "https://a.test/"}}),
-            ),
+            top(1.0, "1", "https://a.test/"),
             cdp(
                 2.0,
                 "Page.frameNavigated",
                 json!({"frame": {"id": "2", "parentId": "1", "url": "https://ads.test/"}}),
             ),
-            cdp(
-                3.0,
-                "Page.navigatedWithinDocument",
-                json!({"frameId": "1", "url": "https://a.test/#/b"}),
-            ),
+            note(2.5),
+            within(3.0, "1", "https://a.test/#/b"),
         ];
         assert_eq!(
             navigation_urls(&build(&records)),
@@ -1065,54 +1292,156 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn page_changes_in_a_row_share_one_row() {
+        let records = vec![
+            top(1.0, "top", "https://a.test/"),
+            within(2.0, "top", "https://a.test/#/a"),
+            within(3.0, "top", "https://a.test/#/b"),
+            note(4.0),
+            within(5.0, "top", "https://a.test/#/c"),
+        ];
+        let rec = build(&records);
+        assert_eq!(
+            navigation_rows(&rec),
+            [
+                ("https://a.test/", "https://a.test/#/b", 3),
+                ("https://a.test/#/c", "https://a.test/#/c", 1)
+            ]
+        );
+        assert_eq!(rec.timeline[0].at(), 1.0, "placed at the first of them");
+        assert_eq!(rec.totals.navigations, 4);
+    }
+
+    #[test]
+    fn a_flood_of_page_changes_leaves_the_steps_alone() {
+        // A scroll spy changes the address on every scroll, then the steps
+        // that matter happen (the reviewer's s-navflood session).
+        let mut records = vec![
+            start("https://docs.test/guide"),
+            top(1.0, "TOP", "https://docs.test/guide"),
+        ];
+        for i in 0..6_000 {
+            records.push(within(
+                2.0 + f64::from(i),
+                "TOP",
+                &format!("https://docs.test/guide#s{}", i % 40),
+            ));
+        }
+        for i in 0..5 {
+            records.push(Record::Step {
+                t: 10_000.0 + f64::from(i),
+                kind: StepKind::Click,
+                element: Element::default(),
+                url: "https://docs.test/guide".into(),
+                value: None,
+            });
+        }
+        records.push(note(20_000.0));
+        let rec = build(&records);
+        assert_eq!(
+            kinds(&rec),
+            ["nav", "step", "step", "step", "step", "step", "note"]
+        );
+        assert_eq!(
+            navigation_rows(&rec),
+            [("https://docs.test/guide", "https://docs.test/guide#s39", 6_001)]
+        );
+        assert_eq!(rec.totals.timeline_omitted, 0);
+        assert_eq!(rec.totals.navigations_omitted, 0);
+    }
+
+    #[test]
+    fn page_changes_have_a_budget_of_their_own() {
+        // Every page change apart from the next: each takes a row.
+        let mut builder = RecordingBuilder::default();
+        builder.add(&top(0.0, "top", "https://a.test/"));
+        let extra = 3;
+        for i in 0..LISTED_NAVIGATIONS + extra {
+            let t = 1.0 + i as f64;
+            builder.add(&note(t));
+            builder.add(&within(t, "top", &format!("https://a.test/#{i}")));
+        }
+        let rec = builder.finish(None);
+        let k = kinds(&rec);
+        assert_eq!(
+            k.iter().filter(|k| **k == "note").count(),
+            LISTED_NAVIGATIONS + extra,
+            "every note is listed"
+        );
+        assert_eq!(k.iter().filter(|k| **k == "nav").count(), LISTED_NAVIGATIONS);
+        assert_eq!(rec.totals.navigations_omitted, extra + 1);
+        assert_eq!(rec.totals.timeline_omitted, 0);
+    }
+
+    #[test]
     fn route_changes_inside_frames_are_not_navigations() {
         let records = vec![
             start("https://a.test/"),
             // Recording started mid-page: the top frame is not known yet.
-            cdp(
-                1.0,
-                "Page.navigatedWithinDocument",
-                json!({"frameId": "top", "url": "https://a.test/#/a"}),
-            ),
-            cdp(
-                2.0,
-                "Page.frameNavigated",
-                json!({"frame": {"id": "top", "url": "https://a.test/"}}),
-            ),
-            cdp(
-                3.0,
-                "Page.navigatedWithinDocument",
-                json!({"frameId": "player", "url": "https://video.test/#t=10"}),
-            ),
-            cdp(
-                4.0,
-                "Page.navigatedWithinDocument",
-                json!({"frameId": "top", "url": "https://a.test/#/b"}),
-            ),
+            within(1.0, "top", "https://a.test/#/a"),
+            top(2.0, "top", "https://a.test/"),
+            within(3.0, "player", "https://video.test/#t=10"),
+            within(4.0, "top", "https://a.test/#/b"),
         ];
         assert_eq!(
-            navigation_urls(&build(&records)),
-            ["https://a.test/#/a", "https://a.test/", "https://a.test/#/b"]
+            navigation_rows(&build(&records)),
+            [("https://a.test/#/a", "https://a.test/#/b", 3)]
         );
+    }
+
+    #[test]
+    fn a_same_origin_frame_does_not_hide_the_tabs_page_changes() {
+        // Recording started mid-page, and a frame of the same site changed
+        // its address first (the reviewer's s-iframe session).
+        let mut records = vec![
+            start("https://docs.test/guide"),
+            within(10.0, "IFRAME", "https://docs.test/help#/topic1"),
+        ];
+        for i in 0..3 {
+            let t = 1000.0 * f64::from(i + 1);
+            records.push(within(t, "TOP", &format!("https://docs.test/app/route{i}")));
+            records.push(note(t + 5.0));
+        }
+        let guesses = navigation_urls(&build(&records)).len();
+        assert_eq!(
+            navigation_urls(&build(&records)),
+            [
+                "https://docs.test/help#/topic1",
+                "https://docs.test/app/route0",
+                "https://docs.test/app/route1",
+                "https://docs.test/app/route2"
+            ],
+            "without a top-frame navigation, the frame cannot be told apart"
+        );
+
+        // Once a top-frame navigation names the top frame, the guess about
+        // the other frame is taken back.
+        records.push(top(5000.0, "TOP", "https://docs.test/app/route3"));
+        records.push(within(6000.0, "IFRAME", "https://docs.test/help#/topic2"));
+        let rec = build(&records);
+        assert_eq!(
+            navigation_urls(&rec),
+            [
+                "https://docs.test/app/route0",
+                "https://docs.test/app/route1",
+                "https://docs.test/app/route2",
+                "https://docs.test/app/route3"
+            ]
+        );
+        // One guess taken back, one top-frame navigation added.
+        assert_eq!(rec.totals.navigations, guesses);
+        assert_eq!(kinds(&rec).iter().filter(|k| **k == "note").count(), 3);
     }
 
     #[test]
     fn frames_of_a_page_recorded_mid_way_are_not_navigations() {
         // A single-page app recorded after it loaded: no top-frame navigation
         // ever names the top frame.
-        let within = |t, frame: &str, url: &str| {
-            cdp(
-                t,
-                "Page.navigatedWithinDocument",
-                json!({"frameId": frame, "url": url}),
-            )
-        };
         let records = vec![
             start("https://App.test/inbox"),
             within(1.0, "player", "https://video.test/embed#t=10"),
             within(2.0, "top", "https://app.test/inbox/2"),
-            // Same origin, but another frame now that the top one is known.
-            within(3.0, "widget", "https://app.test/widget#open"),
+            note(2.5),
             within(4.0, "top", "https://app.test/inbox/3"),
             within(5.0, "blank", "about:blank#x"),
         ];
@@ -1355,5 +1684,103 @@ pub(crate) mod tests {
         assert_eq!(k.iter().filter(|k| **k == "note").count(), LISTED_STEPS);
         assert_eq!(k.iter().filter(|k| **k == "error").count(), LISTED_CONSOLE);
         assert_eq!(k.last(), Some(&"shot"));
+    }
+
+    #[test]
+    fn requests_in_flight_are_capped() {
+        // Beacons that never finish, with long URLs (the reviewer's
+        // s-openforever session, smaller).
+        let extra = 5;
+        let long = "d".repeat(MAX_TEXT);
+        let mut builder = RecordingBuilder::default();
+        builder.add(&sent(0.0, "first", "https://t.test/first"));
+        for i in 0..MAX_OPEN + extra {
+            builder.add(&sent(
+                1.0 + i as f64,
+                &i.to_string(),
+                &format!("https://t.test/b?{long}{i}"),
+            ));
+            assert!(builder.open.len() <= MAX_OPEN);
+        }
+        assert_eq!(builder.open_order.len(), builder.open.len());
+        // Requests started while many were in flight keep only the start of their URL.
+        let short = builder
+            .open
+            .values()
+            .filter(|(_, r)| r.url.chars().count() <= MAX_NAME + 1 && r.url_cut && r.detail.is_none())
+            .count();
+        // Those started with fewer in flight, less the oldest that made room.
+        assert_eq!(short, MAX_OPEN - (MAX_OPEN_DETAILED - extra - 1));
+        // A request that finishes after making room was listed already.
+        builder.add(&cdp(
+            1e9,
+            "Network.loadingFinished",
+            json!({"requestId": "first"}),
+        ));
+        let rec = builder.finish(None);
+        assert_eq!(rec.totals.requests, MAX_OPEN + extra + 1);
+        assert_eq!(rec.totals.requests_closed_early, extra + 1);
+        assert_eq!(rec.totals.pending_requests, MAX_OPEN + extra + 1);
+        assert_eq!(rec.requests.len(), LISTED_PENDING);
+        assert_eq!(rec.requests[0].url, "https://t.test/first", "the oldest first");
+        assert_eq!(rec.requests[0].finished_at, None);
+    }
+
+    #[test]
+    fn unfinished_requests_are_not_pushed_out_by_finished_ones() {
+        let mut builder = RecordingBuilder::default();
+        builder.add(&sent(0.0, "hung", "https://a.test/hung"));
+        for i in 0..LISTED_REQUESTS + 10 {
+            for record in finished(1.0 + i as f64, &format!("ok{i}"), 200) {
+                builder.add(&record);
+            }
+        }
+        let rec = builder.finish(None);
+        assert_eq!(rec.requests.len(), LISTED_REQUESTS + 1);
+        let hung = &rec.requests[0];
+        assert_eq!(hung.url, "https://a.test/hung");
+        assert!(hung.detail.is_some(), "it keeps its headers too");
+        assert_eq!(rec.totals.pending_requests, 1);
+        assert_eq!(rec.requests_omitted(), 10);
+    }
+
+    #[test]
+    fn an_error_status_is_a_failure_even_if_cancelled_later() {
+        let records = vec![
+            sent(1.0, "1", "https://a.test/api"),
+            cdp(
+                2.0,
+                "Network.responseReceived",
+                json!({"requestId": "1", "response": {"status": 503}}),
+            ),
+            cdp(
+                3.0,
+                "Network.loadingFailed",
+                json!({"requestId": "1", "errorText": "net::ERR_ABORTED", "canceled": true}),
+            ),
+        ];
+        let rec = build(&records);
+        assert!(rec.requests[0].failed());
+        assert_eq!(rec.failed_requests(), 1);
+        assert_eq!(kinds(&rec), ["failed"]);
+        assert_eq!(rec.timeline[0].at(), 2.0, "placed when the status arrived");
+    }
+
+    #[test]
+    fn details_are_not_read_once_none_can_be_kept() {
+        let mut builder = RecordingBuilder::default();
+        builder.listed.failed_requests.detailed = DETAILED_REQUESTS;
+        builder.listed.other_requests.detailed = DETAILED_REQUESTS;
+        assert!(
+            !builder.listed.details_full(),
+            "unfinished ones can still keep theirs"
+        );
+        builder.listed.pending_requests.detailed = DETAILED_PENDING;
+        builder.add(&cdp(
+            1.0,
+            "Network.requestWillBeSent",
+            json!({"requestId": "1", "request": {"method": "GET", "url": "https://a.test/", "headers": {"A": "b"}}}),
+        ));
+        assert!(builder.open["1"].1.detail.is_none());
     }
 }

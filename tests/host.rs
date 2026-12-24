@@ -155,7 +155,8 @@ fn a_recording_stopped_from_the_cli_is_saved_and_the_host_exits_cleanly() {
     assert!(dir.join("meta.json").exists());
     assert_eq!(
         fs::read_to_string(host.path("latest")).unwrap(),
-        dir.join("report.html").display().to_string()
+        dir.display().to_string(),
+        "`latest` names the session folder; readers add report.html"
     );
     assert!(!host.socket().exists(), "the socket is removed on exit");
     assert!(matches!(records(&dir).last(), Some(Record::SessionEnd { reason, .. }) if reason == "stopped"));

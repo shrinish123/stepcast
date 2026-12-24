@@ -1,10 +1,13 @@
 //! Builds `report.html` for a finished session: one self-contained file with
 //! screenshots embedded, so it can be opened, shared or attached as is.
 //!
-//! Memory stays bounded whatever the session's size (up to 1 GiB of events):
+//! Memory does not grow with the session's size (up to 1 GiB of events):
 //! records are read one line at a time, and the model keeps only what the
-//! report shows, within the limits in [`model`]. Screenshots are read one at
-//! a time while the page is written.
+//! report shows, within the limits in [`model`], which also caps the requests
+//! still in flight. What is kept can still reach some tens of megabytes for
+//! a session that hits every limit with the longest values. Screenshots are
+//! read one at a time while the page is written, and past
+//! [`view::MAX_SCREENSHOT_BYTES`] some are left out.
 
 mod console;
 pub mod embed;
@@ -21,30 +24,42 @@ use model::{Recording, RecordingBuilder};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 use view::ReportPage;
 
 pub const REPORT_FILE: &str = "report.html";
 
 const EVENTS_FILE: &str = "events.jsonl";
 const META_FILE: &str = "meta.json";
+/// Temporary files a build writes the report into, `.report-XXXXXX.html.partial`.
+const PARTIAL_PREFIX: &str = ".report-";
+const PARTIAL_SUFFIX: &str = ".html.partial";
+/// A temporary report file left this long is from a build that never
+/// finished (the host was killed): a running build writes to its file all
+/// the time.
+const STALE_PARTIAL: Duration = Duration::from_secs(60 * 60);
 
 /// Writes `report.html` into the session folder and returns its path.
 ///
 /// The page is streamed to a temporary file of its own and moved into place,
 /// so a failed build never leaves a half-written report behind, and two
-/// builds of one session never write into the same file.
+/// builds of one session never write into the same file. Temporary files
+/// left by builds that were killed are removed.
+///
+/// Errors do not name the session folder: the caller knows it, and says it
+/// once.
 pub fn build(session_dir: &Path) -> Result<PathBuf> {
-    let recording = read_recording(session_dir)
-        .with_context(|| format!("reading the session in {}", session_dir.display()))?;
+    let recording = read_recording(session_dir).context("reading the session")?;
     let shots = Screenshots::new(session_dir);
     let page = ReportPage::new(&recording, &|file| shots.get(file));
 
+    remove_stale_partials(session_dir, SystemTime::now());
     let path = session_dir.join(REPORT_FILE);
     let partial = tempfile::Builder::new()
-        .prefix(".report-")
-        .suffix(".html.partial")
+        .prefix(PARTIAL_PREFIX)
+        .suffix(PARTIAL_SUFFIX)
         .tempfile_in(session_dir)
-        .with_context(|| format!("creating a temporary file in {}", session_dir.display()))?;
+        .context("creating a temporary file for the report")?;
     // Dropping `partial` on an error removes it.
     let mut out = BufWriter::new(partial);
     page.write_into(&mut out).context("writing the report")?;
@@ -56,8 +71,35 @@ pub fn build(session_dir: &Path) -> Result<PathBuf> {
     partial
         .persist(&path)
         .map_err(|err| err.error)
-        .with_context(|| format!("moving the report to {}", path.display()))?;
+        .with_context(|| format!("moving the report into place as {REPORT_FILE}"))?;
+    // The move is only lasting once the folder is written too. The report
+    // is in place either way, so a failure here is not the build's.
+    let _ = File::open(session_dir).and_then(|dir| dir.sync_all());
     Ok(path)
+}
+
+/// Removes temporary report files older than [`STALE_PARTIAL`]: a build that
+/// was killed leaves its file behind. One that cannot be removed now is left
+/// for the next build.
+fn remove_stale_partials(session_dir: &Path, now: SystemTime) {
+    let Ok(entries) = fs::read_dir(session_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with(PARTIAL_PREFIX) && name.ends_with(PARTIAL_SUFFIX)) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let age = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok());
+        if meta.is_file() && age.is_some_and(|age| age >= STALE_PARTIAL) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Reads `events.jsonl` one line at a time: a session can be up to 1 GiB, far
@@ -190,6 +232,30 @@ mod tests {
             err.starts_with("events.jsonl line 1: is not a stepcast record (column "),
             "{err}"
         );
+    }
+
+    #[test]
+    fn stale_temporary_reports_are_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let old = dir.join(".report-old123.html.partial");
+        let fresh = dir.join(".report-new456.html.partial");
+        let other = dir.join("notes.html.partial");
+        for file in [&old, &fresh, &other] {
+            fs::write(file, "x").unwrap();
+        }
+        let later = SystemTime::now() + STALE_PARTIAL + Duration::from_secs(60);
+        // As if `fresh` were still being written: touched just now.
+        File::options()
+            .write(true)
+            .open(&fresh)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        remove_stale_partials(dir, later);
+        assert!(!old.exists(), "left by a build that was killed");
+        assert!(fresh.exists(), "a build still writing it");
+        assert!(other.exists(), "not a report's");
     }
 
     #[test]

@@ -39,8 +39,11 @@ impl<'a> Screenshots<'a> {
         }
         let path = self.session_dir.join(relative);
         // Only regular files: a link could point anywhere.
-        let regular = fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file());
-        regular.then_some(Jpeg { path })
+        let meta = fs::symlink_metadata(&path).ok()?;
+        meta.file_type().is_file().then_some(Jpeg {
+            path,
+            size: meta.len(),
+        })
     }
 }
 
@@ -48,6 +51,14 @@ impl<'a> Screenshots<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Jpeg {
     path: PathBuf,
+    size: u64,
+}
+
+impl Jpeg {
+    /// Bytes on disk, before base64 makes them a third larger.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
 }
 
 impl fmt::Display for Jpeg {
@@ -85,6 +96,7 @@ mod tests {
         let shots = Screenshots::new(dir);
         let jpeg = shots.get("shots/0001.jpg").expect("a saved screenshot");
         assert_eq!(jpeg.to_string(), "data:image/jpeg;base64,/9j/");
+        assert_eq!(jpeg.size(), 3);
         for bad in [
             "shots/missing.jpg",
             "shots/nested/0002.jpg",

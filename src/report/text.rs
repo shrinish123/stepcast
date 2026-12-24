@@ -4,6 +4,10 @@ use std::borrow::Cow;
 
 /// `text` cut to `max` characters with an ellipsis, borrowed when it fits.
 pub fn clip(text: &str, max: usize) -> Cow<'_, str> {
+    // A character takes at least a byte: short text needs no counting.
+    if text.len() <= max {
+        return Cow::Borrowed(text);
+    }
     match text.char_indices().nth(max) {
         Some((cut, _)) => Cow::Owned(format!("{}…", &text[..cut])),
         None => Cow::Borrowed(text),
@@ -18,6 +22,9 @@ pub fn truncate(text: &str, max: usize) -> String {
 /// console message must not keep 5 MB once only 4,000 characters are kept.
 /// Returns whether anything was cut.
 pub fn cut(text: &mut String, max: usize) -> bool {
+    if text.len() <= max {
+        return false;
+    }
     let Some((end, _)) = text.char_indices().nth(max) else {
         return false;
     };
