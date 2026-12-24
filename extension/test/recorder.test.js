@@ -979,6 +979,29 @@ test('a navigation within the cap waits for the new document to be quiet', async
   await recorder.stopAll();
 });
 
+test('in a redirect chain only the last document is watched', async () => {
+  const { clock, host, recorder } = await settlingRecorder();
+  recorder.onStep(7, { kind: 'click', element: { tag: 'a' }, url: 'https://app.test/', t: 1 });
+  await until(() => watches().length === 1);
+  const injections = [deferred(), deferred()];
+  let injection = 0;
+  fake.scriptGate = (script) => (script.files ? injections[injection++]?.promise : null);
+  emit('Page.frameNavigated', { frame: { id: 'top', url: 'https://app.test/a' } });
+  emit('Page.frameNavigated', { frame: { id: 'top', url: 'https://app.test/b' } });
+  // The injection into the first document ends after the second replaced it.
+  injections[0].resolve();
+  for (let i = 0; i < 20; i += 1) await tick();
+  assert.equal(watches().length, 1, 'the second document has no watcher yet, so it is not watched');
+  injections[1].resolve();
+  await until(() => watches().length === 2);
+  recorder.onPageSettle(7, watches()[1][0], 'quiet');
+  clock.advance(NETWORK_QUIET_MS);
+  await until(() => stepShots(host).length === 1);
+  assert.equal(stepShots(host)[0].wait.outcome, 'settled');
+  fake.scriptGate = null;
+  await recorder.stopAll();
+});
+
 test("a frame's document of the page's origin is waited for, not as a navigation; another origin's is not", async () => {
   const { clock, host, recorder } = await settlingRecorder();
   recorder.onStep(7, { kind: 'click', element: { tag: 'button' }, url: 'https://app.test/', t: 1 });

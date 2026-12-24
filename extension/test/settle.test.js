@@ -169,6 +169,19 @@ test('a step before the last one settled takes the last one at once, then waits 
   assert.equal(calls.shots[1].step, t0 + 200 - 5);
 });
 
+test('steps the page reported in the same millisecond share the later one\'s screenshot', () => {
+  const { s, clock, calls, quiet } = settler();
+  // A click on a submit button, and the submit it causes, in one task.
+  s.step({ t: 500, kind: 'click' });
+  clock.advance(2);
+  s.step({ t: 500, kind: 'submit' });
+  assert.deepEqual(calls.shots, [], 'no screenshot for the click on its own');
+  assert.equal(calls.watches.length, 1, 'the same wait goes on');
+  quiet();
+  clock.advance(NETWORK_QUIET_MS);
+  assert.deepEqual(calls.shots.map((shot) => [shot.kind, shot.step, shot.ms, shot.outcome]), [['submit', 500, NETWORK_QUIET_MS, SETTLED]]);
+});
+
 test('quick steps each get one screenshot, in order', () => {
   const { clock, calls, quiet, step } = settler();
   for (const kind of ['click', 'input', 'click', 'submit']) {

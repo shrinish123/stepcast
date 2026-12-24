@@ -21,7 +21,10 @@
 //
 // Each step gets its own screenshot: a step that comes while the one before
 // it still waits takes that one's screenshot at once, showing what that step
-// left, and then waits for its own.
+// left, and then waits for its own. Steps the page reported in the same
+// millisecond are one action (a click on a submit button and the submit it
+// causes) and share the later one's screenshot: the page cannot have shown
+// anything between them.
 //
 // This is a state machine fed by the recorder, with its clock and timers
 // injected and no Chrome API of its own, so the same events at the same times
@@ -43,9 +46,7 @@ export const REQUEST_LOOKBACK_MS = 1000;
  * may stay open as long as the page (WebSocket, EventSource, media streams),
  * and requests the page does not wait for (beacons, reports, prefetches).
  */
-export const IGNORED_REQUEST_TYPES = Object.freeze(
-  new Set(['WebSocket', 'EventSource', 'Media', 'Ping', 'CSPViolationReport', 'Prefetch']),
-);
+export const IGNORED_REQUEST_TYPES = new Set(['WebSocket', 'EventSource', 'Media', 'Ping', 'CSPViolationReport', 'Prefetch']);
 
 /** How a wait ended, one of WAIT_OUTCOMES in messages.js. */
 export const SETTLED = 'settled';
@@ -53,14 +54,15 @@ export const TIMED_OUT = 'timeout';
 export const NEXT_STEP = 'next-step';
 
 /** What content/settle.js reports about the page: quiet, or what it waits for. */
-export const PAGE_STATES = Object.freeze(new Set(['quiet', 'dom', 'animation']));
+export const PAGE_STATES = new Set(['quiet', 'dom', 'animation']);
 
 // The page's state while a new top-level document has not been watched yet.
 const LOADING = 'loading';
 
 /** The clock the recorder runs on; tests pass their own. */
 export const realClock = Object.freeze({
-  now: () => Date.now(),
+  // Monotonic: a change of the wall clock does not move it.
+  now: () => performance.now(),
   setTimeout: (fn, ms) => setTimeout(fn, ms),
   clearTimeout: (timer) => clearTimeout(timer),
 });
@@ -118,6 +120,10 @@ export class Settler {
    * @param {{t: number, kind: string}} step
    */
   step(step) {
+    if (this.wait?.step.t === step.t) {
+      this.wait.step = step;
+      return;
+    }
     if (this.wait) this.finish(NEXT_STEP, { watchingOn: true });
     const now = this.clock.now();
     this.forgetOldRequests(now);

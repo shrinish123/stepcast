@@ -3,9 +3,13 @@
 // stopped changing: no DOM change for a while, no finite animation running
 // (infinite ones, such as spinners, never finish and are left out), and a
 // frame painted since. Only changes a screenshot could show count: to an
-// element with a box in the viewport. Pages often keep changing what is out
-// of sight (an editor or a sandbox loading below the fold, tags added to the
-// head), and waiting for those would only delay the screenshot.
+// element with a box in the viewport, or adding one. Pages often keep
+// changing what is out of sight (an editor or a sandbox loading below the
+// fold, tags added to the head), and waiting for those would only delay the
+// screenshot. The changed elements are measured once a frame, not as they
+// change, so the watch never forces a layout in the middle of the page's
+// work. Changes inside shadow roots are not seen; the recorder still waits
+// for the requests that bring them.
 //
 // A classic script, run with chrome.scripting.executeScript in the
 // extension's isolated world, like content/steps.js. It does nothing until
@@ -41,14 +45,32 @@
     post(watch.id, state);
   }
 
-  /** Animations that will finish and have not: running or about to, with an end. */
+  /** Whether `node`, an element or a text, has a box in the viewport. */
+  function inView(node) {
+    const el = node?.nodeType === 1 ? node : node?.parentElement;
+    if (!el?.isConnected) return false;
+    const box = el.getBoundingClientRect();
+    if (box.width === 0 && box.height === 0) return false;
+    return box.bottom > 0 && box.right > 0 && box.top < innerHeight && box.left < innerWidth;
+  }
+
+  /** Animations in view that will finish and have not: running or about to, with an end. */
   function finiteAnimations() {
     if (typeof document.getAnimations !== 'function') return [];
     return document.getAnimations().filter((animation) => {
       if (animation.playState !== 'running' && !animation.pending) return false;
       const end = animation.effect?.getComputedTiming?.().endTime;
-      return Number.isFinite(end);
+      const target = animation.effect?.target;
+      return Number.isFinite(end) && (!target || inView(target));
     });
+  }
+
+  /** Whether any node changed since the last look is in view; forgets them. */
+  function changedInView(watch) {
+    const changed = [...watch.changed];
+    watch.changed.clear();
+    // One in view is enough.
+    return changed.some(inView);
   }
 
   /** Resolves once a frame has been painted: the second animation frame comes after the first is drawn. */
@@ -74,24 +96,37 @@
       if (stale()) return;
     }
     await painted();
-    if (!stale()) report(watch, 'quiet');
+    if (stale()) return;
+    // Changes not looked at yet, made in the frame just painted.
+    if (changedInView(watch)) {
+      changedSeen(watch);
+      return;
+    }
+    report(watch, 'quiet');
   }
 
-  /** Whether a DOM change could show in a screenshot: its element has a box in the viewport. */
-  function inView(record) {
-    const node = record.target;
-    const el = node?.nodeType === 1 ? node : node?.parentElement;
-    if (!el?.isConnected) return false;
-    const box = el.getBoundingClientRect();
-    if (box.width === 0 && box.height === 0) return false;
-    return box.bottom > 0 && box.right > 0 && box.top < innerHeight && box.left < innerWidth;
+  /** A change in view: busy, and quiet only `quietMs` from now. */
+  function changedSeen(watch) {
+    report(watch, 'dom');
+    schedule(watch);
+  }
+
+  /** Looks at the nodes changed since the last frame. */
+  function look(watch) {
+    watch.looking = false;
+    if (current === watch && changedInView(watch)) changedSeen(watch);
   }
 
   function onMutation(watch, records) {
-    // One element read is enough: the first change in view decides.
-    if (current !== watch || !records.some(inView)) return;
-    report(watch, 'dom');
-    schedule(watch);
+    if (current !== watch) return;
+    for (const record of records) {
+      watch.changed.add(record.target);
+      // A container with no box of its own (a portal root) shows what is added to it.
+      for (const node of record.addedNodes ?? []) watch.changed.add(node);
+    }
+    if (watch.looking) return;
+    watch.looking = true;
+    requestAnimationFrame(() => look(watch));
   }
 
   /**
@@ -101,7 +136,18 @@
    */
   function watch(id, quietMs, forMs) {
     unwatch();
-    const next = { id, quietMs, state: 'dom', round: 0, timer: null, end: null, observer: null };
+    const next = {
+      id,
+      quietMs,
+      state: 'dom',
+      round: 0,
+      timer: null,
+      end: null,
+      observer: null,
+      /** Nodes changed since the last look, and whether a look is due at the next frame. */
+      changed: new Set(),
+      looking: false,
+    };
     current = next;
     next.observer = new MutationObserver((records) => onMutation(next, records));
     next.observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
@@ -117,6 +163,7 @@
     current.observer.disconnect();
     clearTimeout(current.timer);
     clearTimeout(current.end);
+    current.changed.clear();
     current = null;
   }
 

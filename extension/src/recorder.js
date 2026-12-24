@@ -517,8 +517,13 @@ export class Recorder {
     if (newDocument) {
       // A new top document replaced the step listener. Injection waits for
       // the document to be idle, so frameNavigated is early enough; the
-      // step's screenshot can watch the document from then on.
-      this.injectStepListener(session).then(() => session.settler.documentReady());
+      // step's screenshot can watch the document from then on, unless a
+      // later document replaced it meanwhile (a redirect), which is watched
+      // once its own injection is done.
+      const injectedInto = session.document;
+      this.injectStepListener(session).then(() => {
+        if (session.document === injectedInto) session.settler.documentReady();
+      });
     } else if (method === 'Page.loadEventFired') {
       this.injectStepListener(session);
     } else if (method === 'Page.frameNavigated') {
@@ -535,8 +540,11 @@ export class Recorder {
     switch (method) {
       case 'Network.requestWillBeSent': {
         const top = params?.frameId != null && params.frameId === session.topFrame;
-        // A frame's requests are for its document, documentURL; a frame's own document request is for that document too.
-        const foreign = !top && session.topOrigin !== null && origin(params?.documentURL) !== session.topOrigin;
+        // A frame's requests are for its document, documentURL, and so is a
+        // frame's own document request. A frame with no origin of its own
+        // (about:blank, srcdoc: an editor's frame) shares the page's.
+        const frameOrigin = origin(params?.documentURL);
+        const foreign = !top && session.topOrigin !== null && frameOrigin !== null && frameOrigin !== session.topOrigin;
         settler.requestStarted(params?.requestId, { type: params?.type, document: top && params.type === 'Document', foreign });
         break;
       }
@@ -677,7 +685,12 @@ export class Recorder {
     if (!watching) session.settler.pageUnwatchable(watch);
   }
 
-  /** Stops content/settle.js watching the page once a step's wait is over. */
+  /**
+   * Stops content/settle.js watching the page once a step's wait is over.
+   * It is not waited for: a watch for the next step replaces it anyway, and
+   * should this unwatch land after that watch, the next step only waits for
+   * its cap instead of the page.
+   */
   unwatchPage(session) {
     if (!this.isCurrent(session) || session.stopping) return;
     withTimeout(
