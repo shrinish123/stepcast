@@ -971,10 +971,15 @@ mod tests {
                 .is_err()
         );
 
-        let reply = client.join().unwrap();
+        // The session is listed with its folder, not as a flat error.
+        let (reports, failed) = stopped(client.join().unwrap());
+        assert!(reports.is_empty(), "{reports:?}");
+        let dir = Paths::new(f._tmp.path()).session("s1");
         assert!(
-            matches!(&reply, ControlResponse::Error { message } if message.contains("report could not be built")),
-            "{reply:?}"
+            matches!(failed.as_slice(), [failed] if failed.session == "s1"
+                && failed.dir == dir.display().to_string()
+                && failed.reason.contains("report could not be built")),
+            "{failed:?}"
         );
         assert!(!f.host.lock().unwrap().is_recording());
     }
@@ -1217,7 +1222,7 @@ mod tests {
         });
         let (reports, _) = stopped(client.join().unwrap());
         assert!(
-            matches!(reports.as_slice(), [path] if path.ends_with("racing")),
+            matches!(reports.as_slice(), [path] if path.ends_with("racing/report.html")),
             "{reports:?}"
         );
         assert!(f.host.lock().unwrap().is_recording());
