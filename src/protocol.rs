@@ -181,8 +181,19 @@ pub enum ControlRequest {
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum ControlResponse {
     Ok,
-    Report { path: String },
-    Error { message: String },
+    /// The reports a `stop` produced. `stop` ends every recorded tab, and
+    /// each tab is its own session with its own report.
+    Report {
+        /// The report of the last session to end.
+        path: String,
+        /// The reports of the other sessions, in the order they ended; empty
+        /// when one tab was recorded.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        others: Vec<String>,
+    },
+    Error {
+        message: String,
+    },
 }
 
 #[cfg(test)]
@@ -218,6 +229,21 @@ mod tests {
         assert_eq!(json, json!({"type": "start", "match": "smartui"}));
         let json = serde_json::to_value(ToExtension::Stop).unwrap();
         assert_eq!(json, json!({"type": "stop"}));
+    }
+
+    #[test]
+    fn a_report_for_one_tab_has_no_others() {
+        let one = ControlResponse::Report {
+            path: "/r/a".into(),
+            others: Vec::new(),
+        };
+        let json = serde_json::to_value(&one).unwrap();
+        assert_eq!(json, json!({"type": "report", "path": "/r/a"}));
+        assert_eq!(serde_json::from_value::<ControlResponse>(json).unwrap(), one);
+
+        let two: ControlResponse =
+            serde_json::from_value(json!({"type": "report", "path": "/r/b", "others": ["/r/a"]})).unwrap();
+        assert!(matches!(two, ControlResponse::Report { others, .. } if others == ["/r/a"]));
     }
 
     #[test]

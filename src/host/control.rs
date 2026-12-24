@@ -4,19 +4,26 @@
 //!
 //! The socket lives in the data folder, which only its owner can open, and is
 //! itself readable only by its owner. Each Chrome profile with the extension
-//! runs its own host; one of them holds the socket at a time, and the others
+//! runs its own host; one of them owns the socket at a time, and the others
 //! keep trying so the CLI can reach one of them when the first exits.
+//!
+//! Ownership is an exclusive lock on a file next to the socket (`host.lock`
+//! for `host.sock`). The system releases the lock when its process ends, even
+//! when it is killed, so the host that takes the lock knows any socket file
+//! it finds was left behind and can replace it. The lock file itself is never
+//! removed: removing it would let two hosts lock two different files.
 
 use super::{Host, Outbox, lock, log, send};
 use crate::protocol::{ControlRequest, ControlResponse, ToExtension};
 use anyhow::{Context, Result, bail};
-use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -31,10 +38,12 @@ const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REQUEST: u64 = 64 * 1024;
 
 /// A listening control socket. Dropping it removes the socket file, unless
-/// another host has replaced it since.
+/// something else has replaced it since, and then gives up ownership.
 pub struct ControlServer {
     path: PathBuf,
     socket: Option<FileId>,
+    /// Held for as long as this server lives; dropped after the socket file is removed.
+    _ownership: File,
 }
 
 /// Device and inode, to tell our socket file from one put there later.
@@ -52,13 +61,61 @@ impl Drop for ControlServer {
     }
 }
 
-/// Starts listening on `path` in a background thread. Fails when another
-/// host is listening there; a socket left behind by a host that exited is replaced.
-pub fn serve(path: &Path, host: Arc<Mutex<Host>>, outbox: Outbox) -> Result<ControlServer> {
-    if UnixStream::connect(path).is_ok() {
-        bail!("another stepcast host is already listening on {}", path.display());
+/// The file whose lock makes a host the owner of `socket`.
+fn ownership_file(socket: &Path) -> PathBuf {
+    socket.with_extension("lock")
+}
+
+/// Takes ownership of `socket`, or fails when another host has it.
+fn take_ownership(socket: &Path) -> Result<File> {
+    let path = ownership_file(socket);
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    match try_lock_exclusive(&file) {
+        Ok(true) => Ok(file),
+        Ok(false) => bail!("another stepcast host owns {}", socket.display()),
+        Err(err) => Err(err).with_context(|| format!("locking {}", path.display())),
     }
+}
+
+/// Takes an exclusive lock on `file` without waiting; `Ok(false)` when
+/// another open file holds it. The lock lasts until `file` is closed.
+/// (`File::try_lock` does the same from Rust 1.89, newer than this crate's
+/// `rust-version`.)
+fn try_lock_exclusive(file: &File) -> io::Result<bool> {
+    // SAFETY: flock only takes a descriptor, which `file` keeps open for the call.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    if err.kind() == ErrorKind::WouldBlock {
+        Ok(false)
+    } else {
+        Err(err)
+    }
+}
+
+/// Starts listening on `path` in a background thread. Fails when another
+/// host owns the socket; a socket file left behind by a host that exited is replaced.
+pub fn serve(path: &Path, host: Arc<Mutex<Host>>, outbox: Outbox) -> Result<ControlServer> {
+    serve_counted(path, host, outbox, Arc::default())
+}
+
+/// [`serve`], counting each connection in `connections` until its reply is written.
+fn serve_counted(
+    path: &Path,
+    host: Arc<Mutex<Host>>,
+    outbox: Outbox,
+    connections: Arc<Connections>,
+) -> Result<ControlServer> {
+    let ownership = take_ownership(path)?;
     match fs::symlink_metadata(path) {
+        // The host that made it no longer owns the socket, so it has exited.
         Ok(meta) if meta.file_type().is_socket() => {
             fs::remove_file(path).with_context(|| format!("removing the stale {}", path.display()))?;
         }
@@ -69,25 +126,68 @@ pub fn serve(path: &Path, host: Arc<Mutex<Host>>, outbox: Outbox) -> Result<Cont
     let server = ControlServer {
         path: path.to_path_buf(),
         socket: file_id(path),
+        _ownership: ownership,
     };
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     thread::spawn(move || {
         for conn in listener.incoming().flatten() {
+            let open = connections.open();
             let host = host.clone();
             let outbox = outbox.clone();
             thread::spawn(move || {
                 if let Err(err) = handle(conn, &host, &outbox) {
                     log::info(&format!("control connection: {err:#}"));
                 }
+                drop(open);
             });
         }
     });
     Ok(server)
 }
 
+/// Counts the control connections still being served, so a host that is
+/// exiting can let them write their replies first.
+#[derive(Default)]
+struct Connections {
+    open: Mutex<usize>,
+    changed: Condvar,
+}
+
+/// One connection being served; counted until it is dropped.
+struct OpenConnection(Arc<Connections>);
+
+impl Connections {
+    fn count(&self) -> MutexGuard<'_, usize> {
+        // A plain counter is valid whatever a panicking thread was doing.
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn open(self: &Arc<Self>) -> OpenConnection {
+        *self.count() += 1;
+        OpenConnection(self.clone())
+    }
+
+    /// Waits up to `timeout` for every connection to close; whether they all did.
+    fn wait_until_closed(&self, timeout: Duration) -> bool {
+        let (_open, wait) = self
+            .changed
+            .wait_timeout_while(self.count(), timeout, |open| *open > 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        !wait.timed_out()
+    }
+}
+
+impl Drop for OpenConnection {
+    fn drop(&mut self) {
+        *self.0.count() -= 1;
+        self.0.changed.notify_all();
+    }
+}
+
 /// Holds the control socket for as long as it lives, taking it as soon as it is free.
 pub struct ControlSlot {
     state: Arc<Mutex<SlotState>>,
+    connections: Arc<Connections>,
 }
 
 #[derive(Default)]
@@ -101,20 +201,32 @@ impl ControlSlot {
     pub fn is_serving(&self) -> bool {
         self.state.lock().is_ok_and(|state| state.server.is_some())
     }
+
+    /// Gives up the socket for good, so the CLI reaches another host from now
+    /// on. Requests already accepted are still served.
+    pub fn release(&self) {
+        // Under the lock, so the retry thread cannot take the socket after this.
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.closed = true;
+        state.server = None;
+    }
+
+    /// Waits up to `timeout` for the requests already accepted to write their
+    /// replies; whether they all did. Call [`Self::release`] first, or new
+    /// requests can keep it waiting.
+    pub fn wait_for_replies(&self, timeout: Duration) -> bool {
+        self.connections.wait_until_closed(timeout)
+    }
 }
 
 impl Drop for ControlSlot {
     fn drop(&mut self) {
-        // Under the lock, so the retry thread cannot bind after this.
-        if let Ok(mut state) = self.state.lock() {
-            state.closed = true;
-            state.server = None;
-        }
+        self.release();
     }
 }
 
 /// Serves the control socket at `path`, trying again every `retry` while
-/// another host (another Chrome profile, or one still exiting) holds it.
+/// another host (another Chrome profile, or one still exiting) owns it.
 pub fn serve_when_free(
     path: PathBuf,
     host: Arc<Mutex<Host>>,
@@ -122,7 +234,11 @@ pub fn serve_when_free(
     retry: Duration,
 ) -> ControlSlot {
     let state = Arc::new(Mutex::new(SlotState::default()));
-    let slot = ControlSlot { state: state.clone() };
+    let connections = Arc::new(Connections::default());
+    let slot = ControlSlot {
+        state: state.clone(),
+        connections: connections.clone(),
+    };
     thread::spawn(move || {
         let mut told = false;
         loop {
@@ -131,7 +247,7 @@ pub fn serve_when_free(
                 if state.closed {
                     return;
                 }
-                match serve(&path, host.clone(), outbox.clone()) {
+                match serve_counted(&path, host.clone(), outbox.clone(), connections.clone()) {
                     Ok(server) => {
                         log::info(&format!("control socket ready at {}", path.display()));
                         state.server = Some(server);
@@ -239,21 +355,34 @@ fn send_and_wait(
 
 /// Sends one request to the running host and returns its reply.
 pub fn request(socket: &Path, request: &ControlRequest) -> Result<ControlResponse> {
-    let mut conn = UnixStream::connect(socket).context(
-        "stepcast is not running: open Chrome with the stepcast extension (run `stepcast install` once first)",
-    )?;
+    let mut conn = connect(socket)?;
     conn.set_read_timeout(Some(CLIENT_TIMEOUT))?;
     conn.set_write_timeout(Some(CONNECTION_TIMEOUT))?;
-    serde_json::to_writer(&mut conn, request)?;
-    conn.write_all(b"\n")?;
+    serde_json::to_writer(&mut conn, request).context("sending the request to the host")?;
+    conn.write_all(b"\n").context("sending the request to the host")?;
     let mut line = String::new();
-    BufReader::new(conn)
-        .read_line(&mut line)
-        .context("waiting for the host's reply")?;
+    match BufReader::new(conn).read_line(&mut line) {
+        Ok(_) => {}
+        Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            bail!("the host did not reply within {} s", CLIENT_TIMEOUT.as_secs())
+        }
+        Err(err) => return Err(err).context("waiting for the host's reply"),
+    }
     if line.is_empty() {
         bail!("the host closed the connection without replying");
     }
     serde_json::from_str(line.trim()).context("reading the host's reply")
+}
+
+/// Connects to the host's socket. No socket, or one nobody listens on, means
+/// no host is running: say what to do rather than quote the system error.
+fn connect(socket: &Path) -> Result<UnixStream> {
+    UnixStream::connect(socket).or_else(|err| match err.kind() {
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused => bail!(
+            "stepcast is not running: open Chrome with the stepcast extension (run `stepcast install` once first)"
+        ),
+        _ => Err(err).with_context(|| format!("connecting to {}", socket.display())),
+    })
 }
 
 #[cfg(test)]
@@ -419,7 +548,7 @@ mod tests {
         });
 
         let reply = client.join().unwrap();
-        assert!(matches!(reply, ControlResponse::Report { path } if path.ends_with("s1")));
+        assert!(matches!(reply, ControlResponse::Report { path, .. } if path.ends_with("s1")));
         assert!(
             f.captured
                 .messages()
@@ -477,9 +606,82 @@ mod tests {
         let path = f.socket.with_file_name("shared.sock");
         let first = serve(&path, f.host.clone(), f.outbox.clone()).unwrap();
         fs::remove_file(&path).unwrap();
-        let _second = serve(&path, f.host.clone(), f.outbox.clone()).unwrap();
+        let _other = UnixListener::bind(&path).unwrap();
         drop(first);
         assert!(path.exists());
+    }
+
+    #[test]
+    fn a_socket_file_is_not_taken_from_the_host_that_owns_it() {
+        let f = Fixture::new();
+        let path = f.socket.with_file_name("owned.sock");
+        // Another host owns the socket but is not listening yet (or is busy):
+        // connecting fails, yet its socket file must stay.
+        let _owner = take_ownership(&path).unwrap();
+        drop(UnixListener::bind(&path).unwrap());
+        let id = file_id(&path);
+        assert!(serve(&path, f.host.clone(), f.outbox.clone()).is_err());
+        assert_eq!(file_id(&path), id);
+    }
+
+    #[test]
+    fn dropping_a_server_frees_the_socket_for_the_next_host() {
+        let f = Fixture::new();
+        let path = f.socket.with_file_name("handover.sock");
+        let first = serve(&path, f.host.clone(), f.outbox.clone()).unwrap();
+        assert!(serve(&path, f.host.clone(), f.outbox.clone()).is_err());
+        drop(first);
+        let _second = serve(&path, f.host.clone(), f.outbox.clone()).unwrap();
+        assert!(UnixStream::connect(&path).is_ok());
+    }
+
+    /// Takes the socket at `name` in the fixture's folder through a slot.
+    fn slot(f: &Fixture, name: &str) -> (ControlSlot, PathBuf) {
+        let path = f.socket.with_file_name(name);
+        let slot = serve_when_free(
+            path.clone(),
+            f.host.clone(),
+            f.outbox.clone(),
+            Duration::from_millis(10),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !slot.is_serving() {
+            assert!(Instant::now() < deadline, "the slot never took the socket");
+            thread::sleep(Duration::from_millis(5));
+        }
+        (slot, path)
+    }
+
+    #[test]
+    fn an_exiting_host_lets_waiting_requests_write_their_replies() {
+        let f = Fixture::new();
+        let (slot, path) = slot(&f, "exiting.sock");
+        f.extension_sends(session_start("s1"));
+        let client = thread::spawn(move || request(&path, &ControlRequest::Stop).unwrap());
+        f.captured.wait_for(&ToExtension::Stop);
+        // Give the request a moment to register; the reply must not be lost either way.
+        assert!(!slot.wait_for_replies(Duration::from_millis(20)));
+
+        // What the host does when the browser closes the connection.
+        slot.release();
+        f.host
+            .lock()
+            .unwrap()
+            .shutdown("the browser closed the connection");
+        assert!(slot.wait_for_replies(Duration::from_secs(5)));
+        assert!(
+            matches!(client.join().unwrap(), ControlResponse::Report { path, .. } if path.ends_with("s1"))
+        );
+    }
+
+    #[test]
+    fn a_released_slot_frees_the_socket_at_once() {
+        let f = Fixture::new();
+        let (slot, path) = slot(&f, "released.sock");
+        slot.release();
+        assert!(!slot.is_serving());
+        assert!(!path.exists());
+        let _next = serve(&path, f.host.clone(), f.outbox.clone()).unwrap();
     }
 
     #[test]
@@ -510,6 +712,19 @@ mod tests {
 
         drop(slot);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn no_running_host_is_a_plain_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("host.sock");
+        let stale = tmp.path().join("stale.sock");
+        drop(UnixListener::bind(&stale).unwrap());
+        for socket in [missing, stale] {
+            let err = format!("{:#}", request(&socket, &ControlRequest::Stop).unwrap_err());
+            assert!(err.starts_with("stepcast is not running"), "{err}");
+            assert!(!err.contains("os error"), "{err}");
+        }
     }
 
     #[test]

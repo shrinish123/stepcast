@@ -17,6 +17,13 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
+/// The events of a session, one JSON [`Record`] per line.
+pub const EVENTS_FILE: &str = "events.jsonl";
+/// The [`SessionMeta`] of a session, written when it ends.
+pub const META_FILE: &str = "meta.json";
+/// The folder of a session's screenshots.
+pub const SHOTS_DIR: &str = "shots";
+
 /// The most a single session may take on disk (events and screenshots).
 pub const MAX_SESSION_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -44,22 +51,32 @@ struct OpenSession {
     dropped: usize,
 }
 
+/// A record as one line of `events.jsonl`.
+fn encode(record: &Record) -> Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(record)?;
+    line.push(b'\n');
+    Ok(line)
+}
+
 impl OpenSession {
     /// Appends a record whatever the size limit; for the start and end records.
     fn append(&mut self, record: &Record) -> Result<()> {
-        let mut line = serde_json::to_vec(record)?;
-        line.push(b'\n');
-        self.events.write_all(&line).context("writing events.jsonl")?;
-        self.bytes_written += line.len() as u64;
-        Ok(())
+        let line = encode(record)?;
+        self.write_line(&line)
     }
 
     /// Appends a record unless the session has reached its size limit.
     fn append_within_limit(&mut self, record: &Record) -> Result<()> {
-        let line = serde_json::to_vec(record)?;
-        if self.reserve(line.len() as u64 + 1) {
-            self.append(record)?;
+        let line = encode(record)?;
+        if self.reserve(line.len() as u64) {
+            self.write_line(&line)?;
         }
+        Ok(())
+    }
+
+    fn write_line(&mut self, line: &[u8]) -> Result<()> {
+        self.events.write_all(line).context("writing events.jsonl")?;
+        self.bytes_written += line.len() as u64;
         Ok(())
     }
 
@@ -85,15 +102,18 @@ impl OpenSession {
         if !bytes.starts_with(JPEG_MAGIC) {
             bail!("screenshot is not a JPEG");
         }
-        if !self.reserve(bytes.len() as u64) {
+        let file = format!("{SHOTS_DIR}/{:04}.jpg", self.screenshots + 1);
+        let path = self.dir.join(&file);
+        let label = self.redactor.redact_text(label);
+        let line = encode(&Record::Shot { t, label, file })?;
+        // The picture and its record fit together, or neither is kept.
+        if !self.reserve(bytes.len() as u64 + line.len() as u64) {
             return Ok(());
         }
-        let file = format!("shots/{:04}.jpg", self.screenshots + 1);
-        fs::write(self.dir.join(&file), &bytes).with_context(|| format!("writing {file}"))?;
+        fs::write(&path, &bytes).with_context(|| format!("writing {}", path.display()))?;
         self.screenshots += 1;
         self.bytes_written += bytes.len() as u64;
-        let label = self.redactor.redact_text(label);
-        self.append_within_limit(&Record::Shot { t, label, file })
+        self.write_line(&line)
     }
 
     fn finish(mut self, t: Millis, reason: &str) -> Result<PathBuf> {
@@ -105,7 +125,7 @@ impl OpenSession {
             screenshots: self.screenshots,
             dropped: self.dropped,
         };
-        fs::write(self.dir.join("meta.json"), serde_json::to_vec_pretty(&meta)?)
+        fs::write(self.dir.join(META_FILE), serde_json::to_vec_pretty(&meta)?)
             .context("writing meta.json")?;
         Ok(self.dir)
     }
@@ -135,7 +155,8 @@ impl SessionStore {
 
     /// Handles one message from the extension. Returns the folder of a session
     /// that just ended, so the caller can build its report. Messages for a
-    /// session that is not open are ignored.
+    /// session that is not open are ignored, its end included: the extension
+    /// ends every tab it records, even one whose start the host refused.
     pub fn handle(&mut self, msg: FromExtension) -> Result<Option<PathBuf>> {
         match msg {
             FromExtension::SessionStart {
@@ -189,7 +210,10 @@ impl SessionStore {
                 }
             }
             FromExtension::SessionEnd { session, t, reason } => {
-                return self.finish(&session, t, &reason).map(Some);
+                if self.open.contains_key(&session) {
+                    return self.finish(&session, t, &reason).map(Some);
+                }
+                log::info("ignored the end of a session that is not being recorded");
             }
             FromExtension::Hello { .. } | FromExtension::Error { .. } => {}
         }
@@ -217,8 +241,8 @@ impl SessionStore {
             .with_context(|| format!("creating {}", self.sessions_dir.display()))?;
         // `create_dir`, not `create_dir_all`: never write into an earlier session's folder.
         fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        fs::create_dir(dir.join("shots")).context("creating the shots folder")?;
-        let events = File::create_new(dir.join("events.jsonl")).context("creating events.jsonl")?;
+        fs::create_dir(dir.join(SHOTS_DIR)).context("creating the shots folder")?;
+        let events = File::create_new(dir.join(EVENTS_FILE)).context("creating events.jsonl")?;
         let mut session = OpenSession {
             id: id.to_string(),
             dir,
@@ -254,7 +278,7 @@ impl SessionStore {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
             && !id.starts_with('.');
         if !safe {
-            bail!("invalid session id {id:?}");
+            bail!("invalid session id {}", log::quote(id));
         }
         Ok(self.sessions_dir.join(id))
     }
@@ -298,14 +322,19 @@ fn redact_step(
     }
 }
 
-/// Reads a finished session's records back, for the report.
+/// Reads a session's records back from its events file, whole, so it suits
+/// tests and small sessions; the report streams the file instead. Lines that
+/// cannot be read are skipped: a host killed mid-write leaves a cut-off last
+/// line, and a newer stepcast may write records this one does not know.
 pub fn read_records(dir: &Path) -> Result<Vec<Record>> {
-    let text = fs::read_to_string(dir.join("events.jsonl"))?;
-    text.lines()
-        .enumerate()
-        .filter(|(_, line)| !line.trim().is_empty())
-        .map(|(i, line)| serde_json::from_str(line).with_context(|| format!("events.jsonl line {}", i + 1)))
-        .collect()
+    let path = dir.join(EVENTS_FILE);
+    // Bytes, not a string: a cut-off line can end inside a UTF-8 character.
+    let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(bytes
+        .split(|&b| b == b'\n')
+        .filter(|line| !line.trim_ascii().is_empty())
+        .filter_map(|line| serde_json::from_slice(line).ok())
+        .collect())
 }
 
 #[cfg(test)]
@@ -583,10 +612,53 @@ mod tests {
     }
 
     #[test]
-    fn read_records_reports_the_real_line_number() {
+    fn a_cut_off_session_still_reads() {
         let tmp = tempfile::tempdir().unwrap();
-        fs::write(tmp.path().join("events.jsonl"), "\n\nnot json\n").unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        let mut bytes = fs::read(dir.join("events.jsonl")).unwrap();
+        bytes.extend_from_slice(b"\n{\"type\":\"future-record\"}\n");
+        // A last line cut inside "é", as a killed host leaves it.
+        bytes.extend_from_slice(&"{\"type\":\"mark\",\"t\":3,\"text\":\"caf\u{e9}".as_bytes()[..30]);
+        fs::write(dir.join("events.jsonl"), bytes).unwrap();
+
+        let records = read_records(&dir).unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(matches!(records.last(), Some(Record::SessionEnd { .. })));
+    }
+
+    #[test]
+    fn a_missing_events_file_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
         let err = read_records(tmp.path()).unwrap_err();
-        assert!(format!("{err:#}").contains("line 3"), "{err:#}");
+        assert!(format!("{err:#}").contains("events.jsonl"), "{err:#}");
+    }
+
+    #[test]
+    fn the_end_of_an_unknown_session_is_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        assert!(store.handle(end("never-started")).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_screenshot_and_its_record_are_kept_together_or_not_at_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Room for the start record and the picture, not for the picture's record too.
+        let mut store = SessionStore::new(tmp.path()).with_size_limit(110);
+        store.handle(start("s1")).unwrap();
+        store
+            .handle(FromExtension::Shot {
+                session: "s1".into(),
+                t: 1.0,
+                label: "x".into(),
+                data: JPEG.into(),
+            })
+            .unwrap();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        assert_eq!(fs::read_dir(dir.join("shots")).unwrap().count(), 0);
+        let meta: SessionMeta = serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
+        assert_eq!((meta.screenshots, meta.dropped), (0, 1));
     }
 }

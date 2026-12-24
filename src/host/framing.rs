@@ -4,20 +4,30 @@
 //!
 //! Reading is split in two so callers can tell a broken stream (fatal: the
 //! next length prefix cannot be found) from one message that does not parse
-//! (the stream is still in step, so the message can be skipped).
+//! or is too large (the stream is still in step, so the message can be skipped).
 
 use anyhow::{Context, Result, bail};
 use serde::{Serialize, de::DeserializeOwned};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 
 /// Messages from the extension to the host may be up to 64 MiB (Chrome allows 4 GiB).
 pub const MAX_INCOMING: usize = 64 * 1024 * 1024;
 /// Chrome rejects messages larger than 1 MiB sent from the host to the extension.
 pub const MAX_OUTGOING: usize = 1024 * 1024;
 
-/// Reads the body of one message; `Ok(None)` when the browser closed the
-/// connection between messages. An error means the stream can no longer be read.
-pub fn read_frame(input: &mut impl Read) -> Result<Option<Vec<u8>>> {
+/// One message read from the stream.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Frame {
+    /// The message's bytes.
+    Body(Vec<u8>),
+    /// A message larger than [`MAX_INCOMING`], of this many bytes. It was read
+    /// past without being kept, so the stream is still in step.
+    TooLarge(usize),
+}
+
+/// Reads one message; `Ok(None)` when the browser closed the connection
+/// between messages. An error means the stream can no longer be read.
+pub fn read_frame(input: &mut impl Read) -> Result<Option<Frame>> {
     let mut len = [0u8; 4];
     match input.read_exact(&mut len) {
         Ok(()) => {}
@@ -26,20 +36,28 @@ pub fn read_frame(input: &mut impl Read) -> Result<Option<Vec<u8>>> {
     }
     let len = u32::from_le_bytes(len) as usize;
     if len > MAX_INCOMING {
-        bail!("incoming message of {len} bytes is larger than {MAX_INCOMING}");
+        let skipped =
+            io::copy(&mut input.take(len as u64), &mut io::sink()).context("reading message body")?;
+        if skipped < len as u64 {
+            bail!("reading message body: the stream ended {skipped} bytes into a {len}-byte message");
+        }
+        return Ok(Some(Frame::TooLarge(len)));
     }
     let mut body = vec![0u8; len];
     input.read_exact(&mut body).context("reading message body")?;
-    Ok(Some(body))
+    Ok(Some(Frame::Body(body)))
 }
 
-/// Reads and parses one message; `Ok(None)` when the browser closed the connection.
+/// Reads and parses one message; `Ok(None)` when the browser closed the
+/// connection. A message too large to read is an error.
 pub fn read<T: DeserializeOwned>(input: &mut impl Read) -> Result<Option<T>> {
-    let Some(body) = read_frame(input)? else {
-        return Ok(None);
-    };
-    let msg = serde_json::from_slice(&body).context("parsing message JSON")?;
-    Ok(Some(msg))
+    match read_frame(input)? {
+        None => Ok(None),
+        Some(Frame::TooLarge(len)) => bail!("incoming message of {len} bytes is larger than {MAX_INCOMING}"),
+        Some(Frame::Body(body)) => Ok(Some(
+            serde_json::from_slice(&body).context("parsing message JSON")?,
+        )),
+    }
 }
 
 /// Writes one message and flushes it.
@@ -80,7 +98,19 @@ mod tests {
     }
 
     #[test]
-    fn rejects_oversized_length() {
+    fn an_oversized_message_is_read_past() {
+        let len = MAX_INCOMING + 1;
+        let mut buf = (len as u32).to_le_bytes().to_vec();
+        buf.resize(4 + len, b'x');
+        write(&mut buf, &json!({"type": "stop"})).unwrap();
+        let mut input = Cursor::new(buf);
+        assert_eq!(read_frame(&mut input).unwrap(), Some(Frame::TooLarge(len)));
+        let next: Value = read(&mut input).unwrap().unwrap();
+        assert_eq!(next["type"], "stop");
+    }
+
+    #[test]
+    fn an_oversized_message_cut_short_is_an_error() {
         let mut input = Cursor::new(u32::MAX.to_le_bytes().to_vec());
         assert!(read_frame(&mut input).is_err());
     }
@@ -98,7 +128,9 @@ mod tests {
         buf.extend_from_slice(b"{x}");
         write(&mut buf, &json!({"type": "stop"})).unwrap();
         let mut input = Cursor::new(buf);
-        let bad = read_frame(&mut input).unwrap().unwrap();
+        let Some(Frame::Body(bad)) = read_frame(&mut input).unwrap() else {
+            panic!("no message")
+        };
         assert!(serde_json::from_slice::<Value>(&bad).is_err());
         let next: Value = read(&mut input).unwrap().unwrap();
         assert_eq!(next["type"], "stop");
@@ -107,7 +139,10 @@ mod tests {
     #[test]
     fn empty_message_is_a_frame() {
         let input = 0u32.to_le_bytes().to_vec();
-        assert_eq!(read_frame(&mut Cursor::new(input)).unwrap(), Some(Vec::new()));
+        assert_eq!(
+            read_frame(&mut Cursor::new(input)).unwrap(),
+            Some(Frame::Body(Vec::new()))
+        );
     }
 
     #[test]

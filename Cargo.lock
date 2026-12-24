@@ -353,6 +353,7 @@ dependencies = [
  "anyhow",
  "base64",
  "clap",
+ "libc",
  "regex",
  "serde",
  "serde_json",
