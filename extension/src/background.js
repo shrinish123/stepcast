@@ -131,6 +131,13 @@ async function recordedTabs() {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if (message?.stepcast === 'replay') {
+    const tabId = sender.tab?.id;
+    if (tabId === undefined) return false;
+    // A recorder in a tab that is not recorded, or whose replay is full, stops itself.
+    reply(recorder.onReplay(tabId, sender.frameId, message));
+    return false;
+  }
   if (message?.stepcast === 'step' || message?.stepcast === 'frame') {
     const tabId = sender.tab?.id;
     if (tabId === undefined) return false;

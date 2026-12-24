@@ -12,6 +12,11 @@
 // connection ends, the host saves what it has and forgets the session, so the
 // recorder drops it too instead of sending its events to the next host.
 //
+// The page replay: content/replay.js records the top document of the tab
+// with rrweb and sends its events here in batches, which go on to the host as
+// they are. A session stops taking them once they reach REPLAY_BUDGET_UNITS,
+// and its later documents are not recorded for the replay.
+//
 // Every start ends in exactly one answer: a session-start sent to the host,
 // or an error thrown to the caller. background.js sends that error to the
 // host when the start came from the host (`stepcast start` waits for one of
@@ -39,6 +44,15 @@ const DOMAINS = [
 ];
 const DEBUGGER_VERSION = '1.3';
 const STEP_LISTENER = 'content/steps.js';
+/** rrweb's recorder, then the script that runs it. */
+export const REPLAY_RECORDER = Object.freeze(['vendor/rrweb/record.min.js', 'content/replay.js']);
+/**
+ * Replay events a session sends at most, in UTF-16 units of JSON. A backstop
+ * above the host's own limit for the replay (MAX_REPLAY_BYTES, 64 MiB, in
+ * src/host/replay.rs), which normally ends the replay first: past it the
+ * page is no longer recorded for nothing.
+ */
+export const REPLAY_BUDGET_UNITS = 80 * 1024 * 1024;
 
 // Attaching and enabling the domains wait for the page, which can be stuck in
 // a long script. Give up before the host stops waiting for the answer
@@ -103,29 +117,41 @@ async function detachQuietly(target) {
   }
 }
 
-/** Run in every frame of a tab when its recording ends (see content/steps.js). */
-function disarmSteps() {
+/**
+ * Run in every frame of a tab when its recording ends: stops the step
+ * listener (see content/steps.js) and, in the top document, the replay
+ * recorder, whose events not sent yet come back as the result.
+ */
+function disarmPage() {
   globalThis.__stepcastDisarm?.();
+  return globalThis.__stepcastReplayDisarm?.() ?? null;
 }
 
-/** Disarms the step listener in every frame of `tabId`, if the tab can still be scripted. */
+/**
+ * Disarms the step listener in every frame of `tabId` and the replay
+ * recorder in its top document, if the tab can still be scripted. Resolves
+ * to the replay batch the top document had not sent yet, or null.
+ */
 async function disarmTab(tabId, ms = SCRIPT_TIMEOUT_MS) {
-  const disarm = (target) =>
-    withTimeout(
-      chrome.scripting.executeScript({ target, func: disarmSteps }),
+  const disarm = async (target) => {
+    const results = await withTimeout(
+      chrome.scripting.executeScript({ target, func: disarmPage }),
       ms,
       'disarming the step listener timed out',
     );
+    return results?.find((result) => result.frameId === 0)?.result ?? null;
+  };
   try {
-    await disarm({ tabId, allFrames: true });
+    return await disarm({ tabId, allFrames: true });
   } catch (error) {
     // A busy page runs the disarm when it gets to it.
-    if (error instanceof TimeoutError) return;
+    if (error instanceof TimeoutError) return null;
     try {
       // Some frame could not be scripted; stop at least the top document's listener.
-      await disarm({ tabId });
+      return await disarm({ tabId });
     } catch {
       // The tab closed or cannot be scripted, so it has no listener to stop.
+      return null;
     }
   }
 }
@@ -176,6 +202,10 @@ class Session {
     this.disarmed = false;
     this.pendingShot = null;
     this.pendingInject = null;
+    /** Replay events sent, in UTF-16 units of JSON. */
+    this.replayUnits = 0;
+    /** Whether the replay reached REPLAY_BUDGET_UNITS. */
+    this.replayFull = false;
   }
 }
 
@@ -283,6 +313,7 @@ export class Recorder {
     }
     // The host has its answer; nothing from here on throws.
     await this.injectStepListener(session);
+    await this.injectReplayRecorder(session);
     await this.screenshot(session, 'start');
   }
 
@@ -374,8 +405,9 @@ export class Recorder {
     session.stopping = true;
     this.cancelTimers(session);
     if (session.announced) {
-      // Typing not reported yet is reported now, while the session takes it.
-      await this.disarmStepListener(session);
+      // Typing and replay events not reported yet are reported now, while
+      // the session takes them.
+      await this.disarmPage(session);
       await this.screenshot(session, 'end');
     }
     // The tab may have closed meanwhile, which ended the session already;
@@ -399,7 +431,7 @@ export class Recorder {
     this.sessions.delete(session.target.tabId);
     // A start that never began is answered with an error instead.
     if (session.announced) this.notice = `The last recording ended because ${reason}.`;
-    this.disarmStepListener(session);
+    this.disarmPage(session);
     detachQuietly(session.target);
   }
 
@@ -432,9 +464,11 @@ export class Recorder {
     const session = this.sessions.get(source.tabId);
     if (!session) return;
     if (method === 'Page.loadEventFired' || (method === 'Page.frameNavigated' && !params?.frame?.parentId)) {
-      // A new top document replaced the step listener. Injection waits for
-      // the document to be idle, so frameNavigated is early enough.
+      // A new top document replaced the step listener and the replay
+      // recorder. Injection waits for the document to be idle, so
+      // frameNavigated is early enough.
       this.injectStepListener(session);
+      this.injectReplayRecorder(session);
     } else if (method === 'Page.frameNavigated') {
       this.injectSoon(session);
     }
@@ -455,6 +489,26 @@ export class Recorder {
     this.end(session, reason);
   }
 
+  /**
+   * A batch of replay events from content/replay.js in `tabId`'s frame
+   * `frameId`. Returns whether the tab is recorded and whether its replay
+   * still is, for the page's answer.
+   * @param {{segment?: unknown, seq?: unknown, events?: unknown, units?: unknown}} batch
+   */
+  onReplay(tabId, frameId, batch) {
+    const session = this.sessions.get(tabId);
+    if (!session) return { recording: false, replay: false };
+    if (frameId !== 0 || session.replayFull) return { recording: true, replay: false };
+    const message = messages.replay(session.id, batch);
+    if (message) {
+      const units = Number.isSafeInteger(batch.units) && batch.units > 0 ? batch.units : 0;
+      session.replayUnits += units;
+      if (session.replayUnits > REPLAY_BUDGET_UNITS) session.replayFull = true;
+      else this.post(session, message);
+    }
+    return { recording: this.isCurrent(session), replay: !session.replayFull };
+  }
+
   /** A frame in `tabId` loaded a document (see content/steps.js); arm the listener in it. */
   onFrameLoaded(tabId) {
     const session = this.sessions.get(tabId);
@@ -466,7 +520,7 @@ export class Recorder {
     if (!this.isCurrent(session)) return;
     this.cancelTimers(session);
     this.sessions.delete(session.target.tabId);
-    this.disarmStepListener(session);
+    this.disarmPage(session);
     if (session.announced && this.hostKnows(session)) {
       this.host.send(messages.sessionEnd(session.id, Date.now(), reason));
     }
@@ -541,11 +595,35 @@ export class Recorder {
     }, SUBFRAME_INJECT_DELAY_MS);
   }
 
-  /** Stops the step listener in every frame, once per session. */
-  async disarmStepListener(session) {
+  /**
+   * Injects the replay recorder into the top document of the tab; a
+   * document that records already goes on as it is. Not once the session's
+   * replay is full.
+   */
+  async injectReplayRecorder(session) {
+    if (!this.isCurrent(session) || !session.announced || session.stopping || session.replayFull) return;
+    try {
+      await withTimeout(
+        chrome.scripting.executeScript({ target: { tabId: session.target.tabId }, files: REPLAY_RECORDER }),
+        this.timeouts.script,
+        'injecting the replay recorder timed out',
+      );
+    } catch {
+      // A busy page runs it when it gets to it; a page that cannot be
+      // scripted has no replay.
+    }
+  }
+
+  /**
+   * Stops the step listener in every frame and the replay recorder, once
+   * per session. The replay events the page had not sent yet come back with
+   * the disarm, and are sent now, before the session ends.
+   */
+  async disarmPage(session) {
     if (session.disarmed || !session.announced) return;
     session.disarmed = true;
-    await disarmTab(session.target.tabId, this.timeouts.script);
+    const rest = await disarmTab(session.target.tabId, this.timeouts.script);
+    if (rest && this.isCurrent(session)) this.onReplay(session.target.tabId, 0, rest);
   }
 
   async screenshot(session, label) {

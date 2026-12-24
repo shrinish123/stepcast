@@ -1,0 +1,322 @@
+// Injected into the top document of the recorded tab, after
+// vendor/rrweb/record.min.js. Records the page with rrweb for the report's
+// replay and sends its events to the service worker in batches; the host
+// redacts them before anything is written.
+//
+// Each document is recorded as its own segment, which starts with a full
+// snapshot of the page and numbers its batches, so the host can tell when one
+// went missing. src/recorder.js injects this when the recording starts and
+// whenever the tab shows a new document, a page restored from the
+// back/forward cache included; running it again in a document that records
+// already does nothing. The recording of a document stops when the tab's
+// recording ends (src/recorder.js calls globalThis.__stepcastReplayDisarm(),
+// which hands back the events not sent yet), when the page goes into the
+// back/forward cache, when the service worker answers that the tab is not
+// recorded or the replay is full, and when one event is too large to send.
+//
+// Privacy, in the page, before the host redacts again: every input is masked
+// (passwords always), text inside an element marked `data-stepcast-mask` is
+// masked, an element marked `data-stepcast-block` is recorded as an empty box
+// of its size, and scripts and comments are left out.
+//
+// This runs in the extension's isolated world, so the page can neither see
+// nor feed the recorder, and the recorder changes nothing the page sees. The
+// cost: rrweb cannot see stylesheet rules that page scripts insert through
+// the CSSOM (insertRule, as CSS-in-JS libraries do in production), since
+// its hooks live in this world. The style watcher below finds such changes in
+// the page's stylesheets and adds them to the replay itself.
+(() => {
+  if (window.top !== window) return;
+  const previous = globalThis.__stepcastReplay;
+  if (previous?.live()) {
+    previous.arm();
+    return;
+  }
+  previous?.disarm();
+
+  // Kept from when this copy ran, as in content/steps.js.
+  const runtime = chrome.runtime;
+  const live = () => Boolean(runtime?.id);
+  // vendor/rrweb/record.min.js defines rrwebRecord, whose record() starts recording.
+  const record = globalThis.rrwebRecord?.record;
+
+  // rrweb's numbers for the events this script makes or looks at.
+  const FULL_SNAPSHOT = 2;
+  const INCREMENTAL_SNAPSHOT = 3;
+  const MUTATION = 0;
+  const STYLE_SHEET_RULE = 8;
+  const ELEMENT_NODE = 2;
+
+  /** Events are sent at least this often while the page changes. */
+  const FLUSH_MS = 1000;
+  /** A batch is sent at once when it holds this many UTF-16 units of JSON. */
+  const BATCH_UNITS = 512 * 1024;
+  /**
+   * An event larger than this (a full snapshot of a huge page) ends the
+   * document's recording: it would make a message too large to pass on.
+   */
+  const MAX_EVENT_UNITS = 8 * 1024 * 1024;
+  /** How often the style watcher looks at the page's stylesheets. */
+  const STYLE_CHECK_MS = 2000;
+
+  const OPTIONS = {
+    maskAllInputs: true,
+    maskTextSelector: '[data-stepcast-mask]',
+    blockSelector: '[data-stepcast-block]',
+    slimDOMOptions: {
+      script: true,
+      comment: true,
+      headFavicon: true,
+      headWhitespace: true,
+      headMetaSocial: true,
+      headMetaRobots: true,
+      headMetaHttpEquiv: true,
+      headMetaVerification: true,
+      headMetaAuthorship: true,
+      headMetaDescKeywords: true,
+    },
+    // Same-origin stylesheets travel with the snapshot, so the replay works
+    // offline; the report loads nothing from the network.
+    inlineStylesheet: true,
+    inlineImages: false,
+    recordCanvas: false,
+    collectFonts: false,
+    recordCrossOriginIframes: false,
+    sampling: { mousemove: 50, scroll: 150, media: 800, input: 'last' },
+  };
+
+  /** Counts arm() calls: an answer that comes after a newer arm does not stop it. */
+  let arms = 0;
+  /** rrweb's stop function while recording. */
+  let stopRecording = null;
+  let segment = '';
+  let seq = 0;
+  let queue = [];
+  let queuedUnits = 0;
+  let flushTimer = null;
+  let styleTimer = null;
+  /** Aborts the page listeners while recording. */
+  let controller = null;
+
+  /** A name for one recording of one document, unlike any other. */
+  function newSegment() {
+    const random = crypto.getRandomValues(new Uint32Array(2));
+    return `${Date.now().toString(36)}-${[...random].map((n) => n.toString(36)).join('')}`;
+  }
+
+  function onEvent(event) {
+    let units;
+    try {
+      units = JSON.stringify(event).length;
+    } catch {
+      return;
+    }
+    if (units > MAX_EVENT_UNITS) {
+      stop();
+      return;
+    }
+    queue.push(event);
+    queuedUnits += units;
+    if (event.type === FULL_SNAPSHOT) styles.reset();
+    else if (event.type === INCREMENTAL_SNAPSHOT && event.data?.source === MUTATION) styles.noteAdded(event.data.adds);
+    if (queuedUnits >= BATCH_UNITS) flush();
+    else flushTimer ??= setTimeout(flush, FLUSH_MS);
+  }
+
+  /** The events not sent yet as the next batch, or null when there are none. */
+  function take() {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+    if (queue.length === 0) return null;
+    const batch = { segment, seq, events: queue, units: queuedUnits };
+    seq += 1;
+    queue = [];
+    queuedUnits = 0;
+    return batch;
+  }
+
+  function flush() {
+    const batch = take();
+    if (batch) post(batch);
+  }
+
+  /** Sends a batch; an answer that the tab or its replay is not recorded stops the recording. */
+  function post(batch) {
+    const armsAtSend = arms;
+    try {
+      runtime.sendMessage({ stepcast: 'replay', ...batch }).then(
+        (reply) => {
+          if (arms === armsAtSend && (reply?.recording === false || reply?.replay === false)) stop();
+        },
+        () => {},
+      );
+    } catch {
+      // The extension was reloaded; this copy can never send again.
+      stop();
+    }
+  }
+
+  /**
+   * Finds rules that page scripts inserted into or deleted from the page's
+   * stylesheets, which rrweb in this world does not see, and adds them to
+   * the replay as rrweb's own stylesheet rule events. Each stylesheet's
+   * rules are noted as rrweb records them: all of them when it takes a full
+   * snapshot, and a `<style>` or `<link>` element's when a mutation adds it
+   * (rrweb hands its events over as it makes them, so the rules are the
+   * ones it wrote down). A stylesheet whose number of rules then changes is
+   * told apart from its note by the rules the two share at the start and
+   * the end. A stylesheet first seen otherwise (its element's text changed)
+   * is noted as it is then. Stylesheets of other origins cannot be read,
+   * and constructed ones (adoptedStyleSheets) have no node to name.
+   */
+  const styles = {
+    /** @type {WeakMap<CSSStyleSheet, string[]>} */
+    noted: new WeakMap(),
+
+    reset() {
+      this.noted = new WeakMap();
+      for (const sheet of document.styleSheets) this.note(sheet);
+    },
+
+    /** The rules of `sheet` as text, or null when they cannot be read. */
+    rules(sheet) {
+      try {
+        return Array.from(sheet.cssRules, (rule) => rule.cssText);
+      } catch {
+        return null;
+      }
+    },
+
+    note(sheet) {
+      const rules = this.rules(sheet);
+      if (rules) this.noted.set(sheet, rules);
+    },
+
+    /** Notes the stylesheets of the elements a mutation added, at any depth. */
+    noteAdded(adds) {
+      const pending = Array.isArray(adds) ? adds.map((add) => add?.node) : [];
+      while (pending.length > 0) {
+        const node = pending.pop();
+        if (node?.type !== ELEMENT_NODE) continue;
+        if (node.tagName === 'style' || node.tagName === 'link') {
+          const sheet = record.mirror.getNode(node.id)?.sheet;
+          if (sheet) this.note(sheet);
+        }
+        if (Array.isArray(node.childNodes)) pending.push(...node.childNodes);
+      }
+    },
+
+    check() {
+      for (const sheet of document.styleSheets) {
+        const before = this.noted.get(sheet);
+        if (!before) {
+          this.note(sheet);
+          continue;
+        }
+        if (before.length === safeLength(sheet)) continue;
+        const after = this.rules(sheet);
+        const id = sheet.ownerNode ? record.mirror.getId(sheet.ownerNode) : -1;
+        if (!after || id < 0) continue;
+        this.noted.set(sheet, after);
+        onEvent({ type: INCREMENTAL_SNAPSHOT, data: ruleChanges(id, before, after), timestamp: Date.now() });
+      }
+    },
+  };
+
+  function safeLength(sheet) {
+    try {
+      return sheet.cssRules.length;
+    } catch {
+      return -1;
+    }
+  }
+
+  /**
+   * The rules deleted from and inserted into a stylesheet that held `before`
+   * and now holds `after`: everything between the rules the two share at
+   * the start and at the end. Deletions run from the last, so each index
+   * still points at the rule meant.
+   */
+  function ruleChanges(id, before, after) {
+    let start = 0;
+    while (start < before.length && start < after.length && before[start] === after[start]) start += 1;
+    let end = 0;
+    while (
+      end < before.length - start &&
+      end < after.length - start &&
+      before[before.length - 1 - end] === after[after.length - 1 - end]
+    ) {
+      end += 1;
+    }
+    const removes = [];
+    for (let index = before.length - end - 1; index >= start; index -= 1) removes.push({ index });
+    const adds = [];
+    for (let index = start; index < after.length - end; index += 1) adds.push({ rule: after[index], index });
+    return { source: STYLE_SHEET_RULE, id, removes, adds };
+  }
+
+  // A page going into the back/forward cache stops; if it is restored and
+  // still recorded, the recorder injects this again, which starts a new segment.
+  function onPageHide(event) {
+    flush();
+    if (event.persisted) stop();
+  }
+
+  function arm() {
+    arms += 1;
+    if (stopRecording || typeof record !== 'function') return;
+    segment = newSegment();
+    seq = 0;
+    controller = new AbortController();
+    window.addEventListener('pagehide', onPageHide, { capture: true, signal: controller.signal });
+    try {
+      stopRecording = record({ ...OPTIONS, emit: onEvent }) ?? null;
+    } catch {
+      stopRecording = null;
+    }
+    if (!stopRecording) {
+      stop();
+      return;
+    }
+    styleTimer = setInterval(() => {
+      if (!live()) stop();
+      else if (document.visibilityState === 'visible') styles.check();
+    }, STYLE_CHECK_MS);
+  }
+
+  /** Stops recording, dropping the events not sent yet. */
+  function stop() {
+    try {
+      stopRecording?.();
+    } catch {
+      // rrweb could not remove every listener; the page goes on.
+    }
+    stopRecording = null;
+    clearInterval(styleTimer);
+    styleTimer = null;
+    clearTimeout(flushTimer);
+    flushTimer = null;
+    queue = [];
+    queuedUnits = 0;
+    controller?.abort();
+    controller = null;
+  }
+
+  /** Stops recording and hands back the events not sent yet, for the recorder to send. */
+  function disarm() {
+    const recording = stopRecording !== null;
+    try {
+      stopRecording?.();
+    } catch {
+      // As in stop().
+    }
+    stopRecording = null;
+    const batch = recording && live() ? take() : null;
+    stop();
+    return batch;
+  }
+
+  globalThis.__stepcastReplay = { live, arm, disarm };
+  globalThis.__stepcastReplayDisarm = disarm;
+  arm();
+})();
