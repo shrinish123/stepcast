@@ -171,6 +171,18 @@ different folders, and `stepcast start` says the host is not running. On macOS,
 run `launchctl setenv STEPCAST_HOME /path/to/folder` and restart the browser so
 apps started from the Dock or Finder get it too.
 
+After each click, input or submit, stepcast waits for the page to settle
+before it takes the step's screenshot: no request in flight for half a second
+(connections that stay open, such as WebSockets, server-sent events, media
+streams and beacons, are not waited for, nor are requests that started more
+than a second before the step), no change to the page for 300 ms, finite
+animations finished, and a frame painted. A page still busy after 3 seconds
+is taken anyway, and a click that opens a new page waits for that page, up
+to 10 seconds, rather than show the old one. A step that comes before the
+last one's page settled takes that screenshot at once, so every step has its
+own. The report says how long each screenshot waited ("settled after 1.2s",
+or "page still busy after 3.0s (network)"), and so does `get_screenshot`.
+
 Screenshots are WebP (JPEG where the browser cannot encode WebP; sessions
 recorded by an older stepcast have JPEGs). A screenshot taken after a step
 that looks exactly like the one before it, such as after a click that changed

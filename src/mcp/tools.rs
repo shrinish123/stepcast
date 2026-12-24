@@ -484,20 +484,20 @@ impl Tools {
         // By its bytes: they are what the agent's client decodes.
         let format =
             ImageFormat::sniff(&bytes).ok_or_else(|| format!("{file} is neither a WebP nor a JPEG"))?;
-        Ok(Output::Image {
-            info: json!({
-                "session": loaded.name,
-                "index": index,
-                "screenshots": count,
-                "t_ms": (shot.at - loaded.recording.started_at).round() as i64,
-                "label": view::clip(&shot.label, view::MAX_TEXT),
-                "bytes": bytes.len(),
-                "unchanged": shot.unchanged,
-                "note": UNTRUSTED_NOTE,
-            }),
-            bytes,
-            format,
-        })
+        let mut info = json!({
+            "session": loaded.name,
+            "index": index,
+            "screenshots": count,
+            "t_ms": (shot.at - loaded.recording.started_at).round() as i64,
+            "label": view::clip(&shot.label, view::MAX_TEXT),
+            "bytes": bytes.len(),
+            "unchanged": shot.unchanged,
+            "note": UNTRUSTED_NOTE,
+        });
+        if let Some(wait) = &shot.wait {
+            info["wait"] = view::wait_json(&loaded, wait);
+        }
+        Ok(Output::Image { info, bytes, format })
     }
 }
 
@@ -847,7 +847,8 @@ pub fn definitions() -> Vec<ToolDef> {
                  route changes) share one navigation item: `url` is the last page and, when it stands \
                  for more than one, `count` says how many and `first_url` is the first page. t_ms is \
                  the time since the session started. \
-                 A step may carry `screenshot` (an index for get_screenshot), `problems_after` (indexes \
+                 A step may carry `screenshot` (an index for get_screenshot) with `screenshot_wait` (how \
+                 long it waited for the page to settle; see get_screenshot), `problems_after` (indexes \
                  of failed requests and console errors that came before the next item; see get_request \
                  and get_console) and `suggested_locator`, a Playwright locator guessed from the \
                  element (getByTestId, then getByRole with the name, then getByPlaceholder, then \
@@ -993,8 +994,13 @@ pub fn definitions() -> Vec<ToolDef> {
                  with its label and time. Choose it by `index` (0 is the first), or by `step` (a step's \
                  index from get_steps, for the screenshot taken after it); with neither, the last \
                  screenshot. `unchanged` means the page looked the same as in the screenshot before, \
-                 and that screenshot's image is returned. Images over {} KiB are refused; open the \
-                 report for those. {UNTRUSTED_NOTE}",
+                 and that screenshot's image is returned. A step's screenshot is taken once the page \
+                 has settled after the step; its `wait` says how long it waited (`waited_ms`) and how \
+                 the wait ended: `settled` (no request in flight and no DOM change or animation), \
+                 `timeout` (the page was still busy, with what kept it busy in `busy`: navigation, \
+                 network, dom, animation) or `next-step` (the next step came first, so it shows the \
+                 page as this step left it then). Images over {} KiB are refused; open the report \
+                 for those. {UNTRUSTED_NOTE}",
                 MAX_SCREENSHOT_BYTES / 1024
             ),
             input_schema: object(
@@ -1014,6 +1020,16 @@ pub fn definitions() -> Vec<ToolDef> {
                     "label": {"type": "string"},
                     "bytes": {"type": "integer"},
                     "unchanged": {"type": "boolean"},
+                    "wait": {
+                        "type": "object",
+                        "properties": {
+                            "step_t_ms": {"type": "integer"},
+                            "waited_ms": {"type": "integer"},
+                            "outcome": {"type": "string", "enum": ["settled", "timeout", "next-step"]},
+                            "busy": {"type": "array", "items": {"type": "string", "enum": ["navigation", "network", "dom", "animation"]}},
+                        },
+                        "required": ["step_t_ms", "waited_ms", "outcome"],
+                    },
                     "note": {"type": "string"},
                 }),
                 &[

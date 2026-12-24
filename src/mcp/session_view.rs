@@ -8,7 +8,7 @@
 use crate::cli::sessions;
 use crate::host::store::EVENTS_FILE;
 use crate::paths::Paths;
-use crate::protocol::{Element, Millis, Record, StepKind};
+use crate::protocol::{Element, Millis, Record, ShotWait, StepKind};
 use crate::redact::MASK;
 use crate::report;
 use crate::report::model::{
@@ -118,6 +118,8 @@ pub struct Screenshot {
     pub file: String,
     /// It looked the same as the screenshot before it, whose file it names.
     pub unchanged: bool,
+    /// How a step's screenshot waited for the page; see [`wait_json`].
+    pub wait: Option<ShotWait>,
 }
 
 /// Reads a session folder into the report's [`Recording`], the way the
@@ -137,11 +139,13 @@ pub fn load(name: &str, dir: &Path) -> Result<Loaded> {
                 label,
                 file,
                 unchanged,
+                wait,
             } => Some(Screenshot {
                 at: *at,
                 label: label.clone(),
                 file: file.clone(),
                 unchanged: *unchanged,
+                wait: wait.clone(),
             }),
             _ => None,
         })
@@ -217,6 +221,23 @@ fn offset(loaded: &Loaded, at: Millis) -> i64 {
 
 fn round(ms: Millis) -> i64 {
     ms.round() as i64
+}
+
+/// How a step's screenshot waited for the page to settle after the step:
+/// `outcome` is `settled` (the network and the page went quiet), `timeout`
+/// (still busy when the wait ran out) or `next-step` (the next step came
+/// first, so it shows what this step left then); `busy` says what was still
+/// busy, and is left out when nothing was.
+pub fn wait_json(loaded: &Loaded, wait: &ShotWait) -> Value {
+    let mut json = json!({
+        "step_t_ms": offset(loaded, wait.step),
+        "waited_ms": wait.ms,
+        "outcome": wait.outcome,
+    });
+    if !wait.busy.is_empty() {
+        json["busy"] = json!(wait.busy);
+    }
+    json
 }
 
 /// Longest console text in a summary's first errors, in bytes.
@@ -336,11 +357,14 @@ pub fn steps(loaded: &Loaded) -> Vec<Value> {
                 }
                 item
             }
-            Entry::Screenshot { .. } => {
+            Entry::Screenshot { wait, .. } => {
                 if let Some(last) = items.last_mut()
                     && last.get("screenshot").is_none()
                 {
                     last["screenshot"] = json!(shot);
+                    if let Some(wait) = wait {
+                        last["screenshot_wait"] = wait_json(loaded, wait);
+                    }
                 }
                 shot += 1;
                 continue;
@@ -668,6 +692,7 @@ pub(crate) mod tests {
                 label: "after click".into(),
                 data: PIXEL_JPEG.into(),
                 unchanged: false,
+                wait: None,
             },
             FromExtension::Cdp {
                 session: id.into(),

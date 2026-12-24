@@ -1,0 +1,372 @@
+// src/settle.js on a fake clock: when each step's screenshot is taken, and
+// what its record says about the wait.
+
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { BUSY_REASONS, WAIT_OUTCOMES } from '../src/messages.js';
+import {
+  DOM_QUIET_MS,
+  IGNORED_REQUEST_TYPES,
+  NAVIGATION_CAP_MS,
+  NETWORK_QUIET_MS,
+  NEXT_STEP,
+  REQUEST_LOOKBACK_MS,
+  SETTLED,
+  SETTLE_CAP_MS,
+  Settler,
+  TIMED_OUT,
+} from '../src/settle.js';
+import { FakeClock } from './fake-clock.js';
+
+/** A Settler on a fake clock, with what it asked of the recorder. */
+function settler() {
+  const clock = new FakeClock();
+  const calls = { shots: [], watches: [], unwatches: 0 };
+  const s = new Settler(
+    {
+      shoot: (step, wait) => calls.shots.push({ kind: step.kind, at: clock.now(), ...wait }),
+      watchPage: (watch, options) => calls.watches.push({ watch, ...options }),
+      unwatchPage: () => {
+        calls.unwatches += 1;
+      },
+    },
+    { clock },
+  );
+  const lastWatch = () => calls.watches.at(-1).watch;
+  /** content/settle.js saying the page is quiet for the latest watch. */
+  const quiet = () => s.pageState(lastWatch(), 'quiet');
+  const step = (kind = 'click') => s.step({ t: clock.now() - 5, kind });
+  return { s, clock, calls, quiet, step, lastWatch };
+}
+
+test('the outcomes and busy reasons are the ones the host knows', () => {
+  for (const outcome of [SETTLED, TIMED_OUT, NEXT_STEP]) assert.ok(WAIT_OUTCOMES.includes(outcome), outcome);
+  assert.deepEqual(BUSY_REASONS, ['navigation', 'network', 'dom', 'animation']);
+});
+
+test('a quiet page is taken once the network has been quiet long enough and the page said so', () => {
+  const { s, clock, calls, quiet, step } = settler();
+  const t0 = clock.now();
+  step();
+  assert.deepEqual(calls.watches, [{ watch: 1, quietMs: DOM_QUIET_MS, forMs: NAVIGATION_CAP_MS }]);
+  clock.advance(DOM_QUIET_MS + 20);
+  quiet();
+  assert.deepEqual(calls.shots, [], 'the network has not been quiet long enough');
+  clock.advance(NETWORK_QUIET_MS - DOM_QUIET_MS - 20);
+  assert.deepEqual(calls.shots, [
+    { kind: 'click', at: t0 + NETWORK_QUIET_MS, step: t0 - 5, ms: NETWORK_QUIET_MS, outcome: SETTLED, busy: [] },
+  ]);
+  assert.equal(calls.unwatches, 1);
+  assert.equal(s.waiting, false);
+  assert.equal(clock.pending, 0, 'no timer left behind');
+});
+
+test('the page reporting quiet last takes the screenshot at that moment', () => {
+  const { clock, calls, quiet, step } = settler();
+  step();
+  clock.advance(800);
+  assert.deepEqual(calls.shots, []);
+  quiet();
+  assert.equal(calls.shots[0].ms, 800);
+  assert.equal(calls.shots[0].outcome, SETTLED);
+});
+
+test('a request waits for its end, then for the network to stay quiet', () => {
+  const { s, clock, calls, quiet, step } = settler();
+  step();
+  clock.advance(50);
+  s.requestStarted('r1', { type: 'Fetch' });
+  quiet();
+  clock.advance(1000);
+  assert.deepEqual(calls.shots, []);
+  s.requestEnded('r1');
+  clock.advance(NETWORK_QUIET_MS - 1);
+  assert.deepEqual(calls.shots, []);
+  clock.advance(1);
+  assert.equal(calls.shots[0].ms, 50 + 1000 + NETWORK_QUIET_MS);
+  assert.equal(calls.shots[0].outcome, SETTLED);
+});
+
+test('a request that starts while the network is going quiet starts the quiet over', () => {
+  const { s, clock, calls, quiet, step } = settler();
+  step();
+  quiet();
+  clock.advance(400);
+  s.requestStarted('r1', { type: 'XHR' });
+  clock.advance(100);
+  s.requestEnded('r1');
+  clock.advance(NETWORK_QUIET_MS - 1);
+  assert.deepEqual(calls.shots, []);
+  clock.advance(1);
+  assert.equal(calls.shots[0].ms, 400 + 100 + NETWORK_QUIET_MS);
+});
+
+test('the page changing again after it said quiet is waited for', () => {
+  const { s, clock, calls, quiet, step, lastWatch } = settler();
+  step();
+  quiet();
+  s.pageState(lastWatch(), 'dom');
+  clock.advance(NETWORK_QUIET_MS + 100);
+  assert.deepEqual(calls.shots, []);
+  s.pageState(lastWatch(), 'animation');
+  clock.advance(100);
+  quiet();
+  assert.equal(calls.shots[0].ms, NETWORK_QUIET_MS + 200);
+});
+
+test('a page that never settles is taken at the cap, saying what kept it busy', () => {
+  const { s, clock, calls, step, lastWatch } = settler();
+  step();
+  s.requestStarted('slow', { type: 'Fetch' });
+  s.pageState(lastWatch(), 'animation');
+  clock.advance(SETTLE_CAP_MS - 1);
+  assert.deepEqual(calls.shots, []);
+  clock.advance(1);
+  assert.equal(calls.shots.length, 1);
+  assert.equal(calls.shots[0].ms, SETTLE_CAP_MS);
+  assert.equal(calls.shots[0].outcome, TIMED_OUT);
+  assert.deepEqual(calls.shots[0].busy, ['network', 'animation']);
+  assert.equal(clock.pending, 0);
+  // Its end later changes nothing.
+  s.requestEnded('slow');
+  clock.advance(SETTLE_CAP_MS);
+  assert.equal(calls.shots.length, 1);
+});
+
+test('a page whose DOM keeps changing is taken at the cap as busy with the DOM', () => {
+  const { clock, calls, step } = settler();
+  step();
+  clock.advance(SETTLE_CAP_MS);
+  assert.deepEqual(calls.shots.map((shot) => [shot.outcome, shot.busy]), [[TIMED_OUT, ['dom']]]);
+});
+
+test('a step before the last one settled takes the last one at once, then waits for its own', () => {
+  const { s, clock, calls, quiet, step } = settler();
+  const t0 = clock.now();
+  step('click');
+  s.requestStarted('r1', { type: 'Fetch' });
+  clock.advance(200);
+  step('input');
+  assert.deepEqual(calls.shots, [
+    { kind: 'click', at: t0 + 200, step: t0 - 5, ms: 200, outcome: NEXT_STEP, busy: ['network', 'dom'] },
+  ]);
+  // The page is watched again for the new step, without an unwatch between.
+  assert.deepEqual(calls.watches.map((w) => w.watch), [1, 2]);
+  assert.equal(calls.unwatches, 0);
+  // A report for the first step's watch is not about the second.
+  s.pageState(1, 'quiet');
+  s.requestEnded('r1');
+  clock.advance(NETWORK_QUIET_MS);
+  assert.equal(calls.shots.length, 1);
+  quiet();
+  assert.deepEqual(
+    calls.shots.map((shot) => [shot.kind, shot.outcome]),
+    [
+      ['click', NEXT_STEP],
+      ['input', SETTLED],
+    ],
+  );
+  assert.equal(calls.shots[1].step, t0 + 200 - 5);
+});
+
+test('quick steps each get one screenshot, in order', () => {
+  const { clock, calls, quiet, step } = settler();
+  for (const kind of ['click', 'input', 'click', 'submit']) {
+    step(kind);
+    clock.advance(10);
+  }
+  quiet();
+  clock.advance(NETWORK_QUIET_MS);
+  assert.deepEqual(
+    calls.shots.map((shot) => `${shot.kind} ${shot.outcome}`),
+    ['click next-step', 'input next-step', 'click next-step', 'submit settled'],
+  );
+});
+
+test('requests in flight at the step count if they started just before it; older ones never do', () => {
+  const { s, clock, calls, quiet, step } = settler();
+  s.requestStarted('long-poll', { type: 'XHR' });
+  clock.advance(REQUEST_LOOKBACK_MS + 1);
+  // The click's own request reached the recorder before the click did.
+  s.requestStarted('own', { type: 'Fetch' });
+  clock.advance(5);
+  step();
+  quiet();
+  clock.advance(NETWORK_QUIET_MS);
+  assert.deepEqual(calls.shots, [], 'waits for its own request');
+  s.requestEnded('own');
+  clock.advance(NETWORK_QUIET_MS);
+  assert.equal(calls.shots[0].outcome, SETTLED, 'the long poll still in flight is not waited for');
+});
+
+test('connections that stay open and requests the page does not wait for are ignored', () => {
+  const { s, clock, calls, quiet, step } = settler();
+  step();
+  for (const type of IGNORED_REQUEST_TYPES) s.requestStarted(`r-${type}`, { type });
+  quiet();
+  clock.advance(NETWORK_QUIET_MS);
+  assert.equal(calls.shots[0].outcome, SETTLED);
+  assert.deepEqual([...IGNORED_REQUEST_TYPES].sort(), ['CSPViolationReport', 'EventSource', 'Media', 'Ping', 'Prefetch', 'WebSocket']);
+});
+
+test('a redirect is one request, and an end of a request never seen changes nothing', () => {
+  const { s, clock, calls, quiet, step } = settler();
+  step();
+  s.requestStarted('r1', { type: 'Document' });
+  clock.advance(100);
+  s.requestStarted('r1', { type: 'Document' });
+  s.requestEnded('unknown');
+  quiet();
+  clock.advance(NETWORK_QUIET_MS);
+  assert.deepEqual(calls.shots, []);
+  s.requestEnded('r1');
+  clock.advance(NETWORK_QUIET_MS);
+  assert.equal(calls.shots[0].outcome, SETTLED);
+});
+
+test('a navigation during the wait is followed to the new document, which is watched once ready', () => {
+  const { s, clock, calls, quiet, step } = settler();
+  step();
+  quiet();
+  clock.advance(100);
+  s.requestStarted('doc', { type: 'Document', document: true });
+  clock.advance(300);
+  // A report the old document sent before it went is not about the new one.
+  const oldWatch = calls.watches.at(-1).watch;
+  s.documentChanged();
+  s.pageState(oldWatch, 'quiet');
+  s.requestEnded('doc');
+  clock.advance(NETWORK_QUIET_MS);
+  assert.deepEqual(calls.shots, [], 'the new document has not been watched yet');
+  s.documentReady();
+  assert.equal(calls.watches.length, 2);
+  s.pageState(oldWatch, 'quiet');
+  assert.deepEqual(calls.shots, []);
+  quiet();
+  assert.equal(calls.shots[0].outcome, SETTLED);
+  assert.equal(calls.shots[0].ms, 100 + 300 + NETWORK_QUIET_MS);
+});
+
+test('the old page is not taken at the cap while a new document is on its way', () => {
+  const { s, clock, calls, quiet, step } = settler();
+  step();
+  s.requestStarted('doc', { type: 'Document', document: true });
+  quiet();
+  clock.advance(SETTLE_CAP_MS + 2000);
+  assert.deepEqual(calls.shots, [], 'held past the cap');
+  s.documentChanged();
+  clock.advance(500);
+  assert.deepEqual(calls.shots, [], 'the new document is not ready yet');
+  s.documentReady();
+  // Past the cap, it is taken as soon as the new document can be seen.
+  assert.deepEqual(calls.shots.map((shot) => [shot.outcome, shot.ms, shot.busy]), [
+    [TIMED_OUT, SETTLE_CAP_MS + 2500, ['network', 'dom']],
+  ]);
+});
+
+test('a navigation that never commits is taken at the navigation cap', () => {
+  const { s, clock, calls, quiet, step } = settler();
+  step();
+  s.requestStarted('doc', { type: 'Document', document: true });
+  quiet();
+  clock.advance(NAVIGATION_CAP_MS - 1);
+  assert.deepEqual(calls.shots, []);
+  clock.advance(1);
+  assert.deepEqual(calls.shots.map((shot) => [shot.outcome, shot.ms, shot.busy]), [
+    [TIMED_OUT, NAVIGATION_CAP_MS, ['navigation', 'network']],
+  ]);
+  assert.equal(clock.pending, 0);
+});
+
+test('a document request that ends without replacing the page (a download) lets the cap take it', () => {
+  const { s, clock, calls, quiet, step } = settler();
+  step();
+  s.requestStarted('download', { type: 'Document', document: true });
+  quiet();
+  clock.advance(SETTLE_CAP_MS + 100);
+  assert.deepEqual(calls.shots, []);
+  s.requestEnded('download');
+  assert.deepEqual(calls.shots.map((shot) => [shot.outcome, shot.ms]), [[TIMED_OUT, SETTLE_CAP_MS + 100]]);
+});
+
+test('a document already shown before the step is not a navigation on its way', () => {
+  const { s, clock, calls, quiet, step } = settler();
+  s.requestStarted('doc', { type: 'Document', document: true });
+  s.documentChanged();
+  clock.advance(10);
+  step();
+  quiet();
+  clock.advance(SETTLE_CAP_MS);
+  // Its body was still loading: busy with the network, not held past the cap.
+  assert.deepEqual(calls.shots.map((shot) => [shot.outcome, shot.busy]), [[TIMED_OUT, ['network']]]);
+});
+
+test('a frame inside the page navigating is a request like any other', () => {
+  const { s, clock, calls, quiet, step } = settler();
+  step();
+  s.requestStarted('frame-doc', { type: 'Document', document: false });
+  quiet();
+  clock.advance(SETTLE_CAP_MS);
+  assert.deepEqual(calls.shots.map((shot) => [shot.outcome, shot.busy]), [[TIMED_OUT, ['network']]]);
+});
+
+test('a cancel during the wait takes no screenshot and leaves no timer', () => {
+  const { s, clock, calls, step } = settler();
+  step();
+  s.requestStarted('r1', { type: 'Fetch' });
+  s.cancel();
+  assert.equal(s.waiting, false);
+  assert.equal(clock.pending, 0);
+  s.requestEnded('r1');
+  clock.advance(NAVIGATION_CAP_MS);
+  assert.deepEqual(calls.shots, []);
+  assert.equal(calls.unwatches, 0, 'the recorder disarms the page itself');
+});
+
+test('a page that cannot be watched is waited for by its network only', () => {
+  const { s, clock, calls, step, lastWatch } = settler();
+  step();
+  s.pageUnwatchable(lastWatch());
+  clock.advance(NETWORK_QUIET_MS);
+  assert.equal(calls.shots[0].outcome, SETTLED);
+});
+
+test('unknown page states and reports with no step waiting are ignored', () => {
+  const { s, clock, calls, step, lastWatch } = settler();
+  s.pageState(1, 'quiet');
+  s.documentReady();
+  step();
+  s.pageState(lastWatch(), 'sleepy');
+  clock.advance(NETWORK_QUIET_MS);
+  assert.deepEqual(calls.shots, []);
+});
+
+test('old requests are forgotten, so a long session keeps few', () => {
+  const { s, clock } = settler();
+  for (let i = 0; i < 1000; i += 1) {
+    s.requestStarted(`hanging-${i}`, { type: 'Fetch' });
+    clock.advance(10);
+  }
+  assert.ok(s.requests.size <= REQUEST_LOOKBACK_MS / 10 + 1, String(s.requests.size));
+});
+
+test('the same events at the same times give the screenshot at the same point', () => {
+  const run = () => {
+    const { s, clock, calls, quiet, step, lastWatch } = settler();
+    step();
+    clock.advance(30);
+    s.requestStarted('a', { type: 'Fetch' });
+    clock.advance(70);
+    s.pageState(lastWatch(), 'animation');
+    clock.advance(250);
+    s.requestEnded('a');
+    clock.advance(120);
+    quiet();
+    clock.advance(1000);
+    return calls.shots;
+  };
+  const first = run();
+  assert.equal(first.length, 1);
+  assert.deepEqual(run(), first);
+  assert.equal(first[0].ms, 30 + 70 + 250 + NETWORK_QUIET_MS);
+});

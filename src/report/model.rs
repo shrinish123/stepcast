@@ -11,7 +11,7 @@
 use super::console;
 use super::text::{clip, cut, truncate};
 use crate::host::store::SessionMeta;
-use crate::protocol::{Element, Millis, Record, StepKind};
+use crate::protocol::{Element, Millis, Record, ShotWait, StepKind};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -136,6 +136,9 @@ pub enum Entry {
         file: String,
         /// It looked the same as the screenshot before it, whose `file` it names.
         unchanged: bool,
+        /// How a step's screenshot waited for the page; `None` for the
+        /// others, and in sessions recorded before it was kept.
+        wait: Option<ShotWait>,
     },
     ConsoleError {
         at: Millis,
@@ -449,11 +452,13 @@ impl RecordingBuilder {
                 label,
                 file,
                 unchanged,
+                wait,
             } => self.recording.timeline.push(Entry::Screenshot {
                 at: *t,
                 label: truncate(label, MAX_NAME),
                 file: file.clone(),
                 unchanged: *unchanged,
+                wait: wait.clone(),
             }),
             Record::Cdp { t, method, params } => self.add_cdp(*t, method, params),
         }
@@ -840,10 +845,39 @@ impl RecordingBuilder {
         }
         // Stable sort keeps screenshots after the step they follow when times tie.
         rec.timeline.sort_by(|a, b| a.at().total_cmp(&b.at()));
+        place_late_screenshots(&mut rec.timeline);
         // A session cut short has no start or end record: use the events it has.
         rec.started_at = self.started.or(self.first_seen).unwrap_or_default();
         rec.ended_at = self.ended.or(self.last_seen).unwrap_or(rec.started_at);
         self.recording
+    }
+}
+
+/// Moves each step's screenshot that was taken after a later step back to
+/// just before that step, so it follows the step whose result it shows. The
+/// later step coming first is what made the extension take it then (a
+/// `next-step` wait), but by time it would sort after that step, and read as
+/// that step's. `timeline` is in time order; a screenshot keeps its time.
+fn place_late_screenshots(timeline: &mut [Entry]) {
+    for i in 0..timeline.len() {
+        let Entry::Screenshot { wait: Some(wait), .. } = &timeline[i] else {
+            continue;
+        };
+        // The first step after the screenshot's own, among the entries
+        // between the two; a step at the same time is not a later one.
+        let mut later_step = None;
+        for j in (0..i).rev() {
+            let entry = &timeline[j];
+            if entry.at() <= wait.step {
+                break;
+            }
+            if matches!(entry, Entry::Step { .. }) {
+                later_step = Some(j);
+            }
+        }
+        if let Some(j) = later_step {
+            timeline[j..=i].rotate_right(1);
+        }
     }
 }
 
@@ -1033,17 +1067,7 @@ pub(crate) mod tests {
     }
 
     fn kinds(rec: &Recording) -> Vec<&'static str> {
-        rec.timeline
-            .iter()
-            .map(|e| match e {
-                Entry::FailedRequest { .. } => "failed",
-                Entry::Step { .. } => "step",
-                Entry::ConsoleError { .. } => "error",
-                Entry::Navigation { .. } => "nav",
-                Entry::Screenshot { .. } => "shot",
-                Entry::Note { .. } => "note",
-            })
-            .collect()
+        rec.timeline.iter().map(kind_of).collect()
     }
 
     fn navigation_urls(rec: &Recording) -> Vec<&str> {
@@ -1657,6 +1681,86 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_screenshot_taken_late_because_the_next_step_came_first_follows_its_own_step() {
+        use crate::protocol::WaitOutcome;
+        let step = |t: Millis| Record::Step {
+            t,
+            kind: StepKind::Click,
+            element: Element::default(),
+            url: String::new(),
+            value: None,
+        };
+        let shot = |t: Millis, label: &str, wait: Option<(Millis, WaitOutcome)>| Record::Shot {
+            t,
+            label: label.into(),
+            file: "shots/0001.webp".into(),
+            unchanged: false,
+            wait: wait.map(|(step, outcome)| ShotWait {
+                step,
+                ms: 0,
+                outcome,
+                busy: vec![],
+            }),
+        };
+        let error = cdp(
+            1205.0,
+            "Runtime.consoleAPICalled",
+            json!({"type": "error", "args": [{"type": "string", "value": "boom"}]}),
+        );
+        // As the extension sends them: the second step before the first
+        // step's screenshot, taken as the second step came in.
+        let records = [
+            step(1000.0),
+            step(1200.0),
+            error,
+            shot(1210.0, "a", Some((1000.0, WaitOutcome::NextStep))),
+            shot(1800.0, "b", Some((1200.0, WaitOutcome::Settled))),
+            // Same time as its step: not a later one.
+            step(2000.0),
+            shot(2000.0, "c", Some((2000.0, WaitOutcome::Settled))),
+            // Without a wait (an older session), it stays where its time puts it.
+            step(2500.0),
+            step(2600.0),
+            shot(2610.0, "d", None),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let order: Vec<String> = rec
+            .timeline
+            .iter()
+            .map(|entry| match entry {
+                Entry::Screenshot { label, at, .. } => format!("shot {label} at {at}"),
+                other => format!("{} at {}", kind_of(other), other.at()),
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "step at 1000",
+                "shot a at 1210",
+                "step at 1200",
+                "error at 1205",
+                "shot b at 1800",
+                "step at 2000",
+                "shot c at 2000",
+                "step at 2500",
+                "step at 2600",
+                "shot d at 2610",
+            ]
+        );
+    }
+
+    fn kind_of(entry: &Entry) -> &'static str {
+        match entry {
+            Entry::FailedRequest { .. } => "failed",
+            Entry::Step { .. } => "step",
+            Entry::ConsoleError { .. } => "error",
+            Entry::Navigation { .. } => "nav",
+            Entry::Screenshot { .. } => "shot",
+            Entry::Note { .. } => "note",
+        }
+    }
+
+    #[test]
     fn past_the_limits_console_messages_and_steps_are_counted_not_kept() {
         let mut builder = RecordingBuilder::default();
         let log = |t, kind: &str| {
@@ -1681,6 +1785,7 @@ pub(crate) mod tests {
             label: "always".into(),
             file: "shots/1.jpg".into(),
             unchanged: false,
+            wait: None,
         });
         let rec = builder.finish(None);
         assert_eq!(rec.totals.console, 2 * (LISTED_CONSOLE + 3));

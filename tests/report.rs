@@ -71,6 +71,7 @@ fn builds_a_self_contained_report() {
             label: "after click".into(),
             data: PIXEL_JPEG.into(),
             unchanged: false,
+            wait: None,
         },
     );
     session(
@@ -241,6 +242,7 @@ fn a_session_with_webp_jpeg_and_unchanged_screenshots_embeds_each_picture_once()
         label: label.into(),
         data: data.into(),
         unchanged: data.is_empty(),
+        wait: None,
     };
     session(
         &mut store,
