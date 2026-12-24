@@ -209,6 +209,20 @@ test('connections that stay open and requests the page does not wait for are ign
   assert.deepEqual([...IGNORED_REQUEST_TYPES].sort(), ['CSPViolationReport', 'EventSource', 'Media', 'Ping', 'Prefetch', 'WebSocket']);
 });
 
+test("requests of a frame from another origin are ignored, the page's own frames' are not", () => {
+  const { s, clock, calls, quiet, step } = settler();
+  step();
+  s.requestStarted('ad', { type: 'Script', foreign: true });
+  quiet();
+  clock.advance(NETWORK_QUIET_MS);
+  assert.equal(calls.shots[0].outcome, SETTLED);
+  step();
+  s.requestStarted('panel', { type: 'XHR', foreign: false });
+  quiet();
+  clock.advance(NETWORK_QUIET_MS);
+  assert.equal(calls.shots.length, 1);
+});
+
 test('a redirect is one request, and an end of a request never seen changes nothing', () => {
   const { s, clock, calls, quiet, step } = settler();
   step();

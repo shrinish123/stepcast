@@ -78,6 +78,16 @@ function withTimeout(promise, ms, what) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
+/** The origin of `url`, or null for none (about:blank, a value that is not a URL). */
+function origin(url) {
+  try {
+    const { origin } = new URL(url);
+    return origin === 'null' ? null : origin;
+  } catch {
+    return null;
+  }
+}
+
 /** The chrome.storage.session key that notes this extension debugs a tab. */
 const ATTACHED_PREFIX = 'attached-tab-';
 
@@ -188,8 +198,13 @@ class Session {
     this.pendingInject = null;
     /** Times each step's screenshot; set by the recorder. */
     this.settler = null;
-    /** The ID of the tab's top frame, once known, to tell its new documents from those of frames inside it. */
+    /**
+     * The ID of the tab's top frame and the origin of its document, once
+     * known, to tell its new documents from those of frames inside it, and
+     * frames of the page's own origin from others (see src/settle.js).
+     */
     this.topFrame = null;
+    this.topOrigin = null;
     /** Counts the top-level documents the tab loaded while recorded. */
     this.document = 0;
     /**
@@ -338,7 +353,10 @@ export class Recorder {
         'reading the frame tree timed out',
       );
       // A new top document that came meanwhile has told it already.
-      session.topFrame ??= frameTree?.frame?.id ?? null;
+      if (session.topFrame === null && frameTree?.frame) {
+        session.topFrame = frameTree.frame.id ?? null;
+        session.topOrigin = origin(frameTree.frame.url);
+      }
     } catch {
       // Learnt from the next top-level navigation instead.
     }
@@ -516,8 +534,10 @@ export class Recorder {
     const { settler } = session;
     switch (method) {
       case 'Network.requestWillBeSent': {
-        const document = params?.type === 'Document' && params.frameId != null && params.frameId === session.topFrame;
-        settler.requestStarted(params?.requestId, { type: params?.type, document });
+        const top = params?.frameId != null && params.frameId === session.topFrame;
+        // A frame's requests are for its document, documentURL; a frame's own document request is for that document too.
+        const foreign = !top && session.topOrigin !== null && origin(params?.documentURL) !== session.topOrigin;
+        settler.requestStarted(params?.requestId, { type: params?.type, document: top && params.type === 'Document', foreign });
         break;
       }
       case 'Network.loadingFinished':
@@ -527,6 +547,7 @@ export class Recorder {
       case 'Page.frameNavigated':
         if (newDocument) {
           session.topFrame = params.frame.id ?? session.topFrame;
+          session.topOrigin = origin(params.frame.url);
           settler.documentChanged();
         }
         break;

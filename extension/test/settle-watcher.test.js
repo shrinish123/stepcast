@@ -46,9 +46,10 @@ function loadPage({ id = 'extension-id' } = {}) {
         return Promise.resolve();
       },
     },
-    /** A DOM change the observers see. */
-    mutate() {
-      for (const observer of page.observers.filter((o) => o.observing)) observer.callback([{ type: 'childList' }]);
+    /** A DOM change the observers see, to an element in the viewport unless `box` says otherwise. */
+    mutate(box = { top: 10, left: 10, bottom: 50, right: 200, width: 190, height: 40 }) {
+      const target = { nodeType: 1, isConnected: true, getBoundingClientRect: () => box };
+      for (const observer of page.observers.filter((o) => o.observing)) observer.callback([{ type: 'childList', target }]);
     },
     /** Paints one frame: runs the animation frame callbacks queued so far. */
     paint() {
@@ -88,6 +89,8 @@ function loadPage({ id = 'extension-id' } = {}) {
     requestAnimationFrame: (callback) => page.frames.push(callback),
     setTimeout: clock.setTimeout,
     clearTimeout: clock.clearTimeout,
+    innerWidth: 1280,
+    innerHeight: 800,
     Number,
     Promise,
   });
@@ -136,6 +139,29 @@ test('a DOM change starts the quiet time over, and one after quiet says busy', a
   assert.deepEqual(states(page), ['4:quiet']);
   page.mutate();
   assert.deepEqual(states(page), ['4:quiet', '4:dom']);
+});
+
+test('changes out of sight do not count: below the fold, without a box, or detached', async () => {
+  const page = loadPage();
+  page.settle.watch(1, 300, 10000);
+  page.clock.advance(200);
+  page.mutate({ top: 900, left: 0, bottom: 950, right: 100, width: 100, height: 50 });
+  page.mutate({ top: 0, left: 0, bottom: 0, right: 0, width: 0, height: 0 });
+  for (const observer of page.observers) observer.callback([{ type: 'attributes', target: { nodeType: 1, isConnected: false } }]);
+  // A text change counts by its element.
+  const text = { nodeType: 3, parentElement: { nodeType: 1, isConnected: true, getBoundingClientRect: () => ({ top: 2000, left: 0, bottom: 2010, right: 10, width: 10, height: 10 }) } };
+  for (const observer of page.observers) observer.callback([{ type: 'characterData', target: text }]);
+  page.clock.advance(100);
+  await settled();
+  page.paint();
+  page.paint();
+  await settled();
+  assert.deepEqual(states(page), ['1:quiet'], 'quiet 300 ms after the watch began');
+  // One change in view among several out of sight counts.
+  for (const observer of page.observers) {
+    observer.callback([{ type: 'characterData', target: text }, { type: 'childList', target: { nodeType: 1, isConnected: true, getBoundingClientRect: () => ({ top: 100, left: 0, bottom: 120, right: 10, width: 10, height: 20 }) } }]);
+  }
+  assert.deepEqual(states(page), ['1:quiet', '1:dom']);
 });
 
 test('a change between the quiet time and the painted frame is not reported quiet', async () => {

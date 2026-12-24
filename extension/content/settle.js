@@ -2,7 +2,10 @@
 // settle after a step (src/settle.js), tells it when the top document has
 // stopped changing: no DOM change for a while, no finite animation running
 // (infinite ones, such as spinners, never finish and are left out), and a
-// frame painted since.
+// frame painted since. Only changes a screenshot could show count: to an
+// element with a box in the viewport. Pages often keep changing what is out
+// of sight (an editor or a sandbox loading below the fold, tags added to the
+// head), and waiting for those would only delay the screenshot.
 //
 // A classic script, run with chrome.scripting.executeScript in the
 // extension's isolated world, like content/steps.js. It does nothing until
@@ -74,8 +77,19 @@
     if (!stale()) report(watch, 'quiet');
   }
 
-  function onMutation(watch) {
-    if (current !== watch) return;
+  /** Whether a DOM change could show in a screenshot: its element has a box in the viewport. */
+  function inView(record) {
+    const node = record.target;
+    const el = node?.nodeType === 1 ? node : node?.parentElement;
+    if (!el?.isConnected) return false;
+    const box = el.getBoundingClientRect();
+    if (box.width === 0 && box.height === 0) return false;
+    return box.bottom > 0 && box.right > 0 && box.top < innerHeight && box.left < innerWidth;
+  }
+
+  function onMutation(watch, records) {
+    // One element read is enough: the first change in view decides.
+    if (current !== watch || !records.some(inView)) return;
     report(watch, 'dom');
     schedule(watch);
   }
@@ -89,7 +103,7 @@
     unwatch();
     const next = { id, quietMs, state: 'dom', round: 0, timer: null, end: null, observer: null };
     current = next;
-    next.observer = new MutationObserver(() => onMutation(next));
+    next.observer = new MutationObserver((records) => onMutation(next, records));
     next.observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
     next.end = setTimeout(() => {
       if (current === next) unwatch();

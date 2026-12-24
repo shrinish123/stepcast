@@ -6,12 +6,13 @@
 // - the network is quiet: no request that counts has been in flight for
 //   NETWORK_QUIET_MS. A request counts if it started after the step, or up to
 //   REQUEST_LOOKBACK_MS before it (the step's own request can reach the
-//   recorder before the step does). Older requests (long polls) and kinds
-//   that may stay open for the whole session (IGNORED_REQUEST_TYPES) never
-//   count.
+//   recorder before the step does). Older requests (long polls), kinds that
+//   may stay open for the whole session (IGNORED_REQUEST_TYPES), and
+//   requests of frames from another origin than the page (ads, embedded
+//   sandboxes and players, which load on their own schedule) never count.
 // - the page is quiet: content/settle.js, watching the top document only
-//   while a step waits, saw no DOM change for DOM_QUIET_MS, no finite
-//   animation running, and a frame painted since.
+//   while a step waits, saw no DOM change in the viewport for DOM_QUIET_MS,
+//   no finite animation running, and a frame painted since.
 // A page that has not settled SETTLE_CAP_MS after the step is taken anyway,
 // and says what kept it busy. A new top-level document on its way (a click
 // on a link) holds the screenshot past the cap, up to NAVIGATION_CAP_MS, so
@@ -147,10 +148,11 @@ export class Settler {
 
   /**
    * A request started (Network.requestWillBeSent). `document` marks the
-   * top frame's new document. A redirect keeps its request's first start.
+   * top frame's new document; `foreign` a request of a frame from another
+   * origin than the page. A redirect keeps its request's first start.
    */
-  requestStarted(id, { type = '', document = false } = {}) {
-    if (IGNORED_REQUEST_TYPES.has(type) || this.requests.has(id)) return;
+  requestStarted(id, { type = '', document = false, foreign = false } = {}) {
+    if (IGNORED_REQUEST_TYPES.has(type) || foreign || this.requests.has(id)) return;
     const now = this.clock.now();
     this.forgetOldRequests(now);
     this.requests.set(id, { started: now, document });

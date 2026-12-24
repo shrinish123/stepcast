@@ -976,15 +976,26 @@ test('a navigation within the cap waits for the new document to be quiet', async
   await recorder.stopAll();
 });
 
-test("a frame's document is not a navigation of the page", async () => {
+test("a frame's document of the page's origin is waited for, not as a navigation; another origin's is not", async () => {
   const { clock, host, recorder } = await settlingRecorder();
   recorder.onStep(7, { kind: 'click', element: { tag: 'button' }, url: 'https://app.test/', t: 1 });
-  emit('Network.requestWillBeSent', { requestId: 'ad', loaderId: 'ad', type: 'Document', frameId: 'ad-frame' });
+  const frameDocument = (requestId, url) =>
+    emit('Network.requestWillBeSent', { requestId, loaderId: requestId, type: 'Document', frameId: requestId, documentURL: url });
+  frameDocument('ad', 'https://ads.test/slot');
+  emit('Network.requestWillBeSent', { requestId: 'ad-image', type: 'Image', frameId: 'ad', documentURL: 'https://ads.test/slot' });
   await until(() => watches().length === 1);
   recorder.onPageSettle(7, watches()[0][0], 'quiet');
-  clock.advance(SETTLE_CAP_MS);
+  clock.advance(NETWORK_QUIET_MS);
   await until(() => stepShots(host).length === 1);
-  assert.deepEqual(stepShots(host)[0].wait.busy, ['network']);
+  assert.equal(stepShots(host)[0].wait.outcome, 'settled', "another origin's frame is not waited for");
+
+  recorder.onStep(7, { kind: 'click', element: { tag: 'button' }, url: 'https://app.test/', t: 2 });
+  frameDocument('panel', 'https://app.test/panel');
+  await until(() => watches().length === 2);
+  recorder.onPageSettle(7, watches()[1][0], 'quiet');
+  clock.advance(SETTLE_CAP_MS);
+  await until(() => stepShots(host).length === 2);
+  assert.deepEqual(stepShots(host)[1].wait, { step: 2, ms: SETTLE_CAP_MS, outcome: 'timeout', busy: ['network'] });
   await recorder.stopAll();
 });
 
