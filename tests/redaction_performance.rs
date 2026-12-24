@@ -213,3 +213,17 @@ fn many_keys_that_redact_to_the_same_key() {
         assert!(out.contains_key(&format!("{redacted_key} #{count}")));
     }
 }
+
+#[test]
+#[ignore = "timing test; run in release mode"]
+fn card_keys_in_a_long_run_without_spaces() {
+    // A bare value in text runs to the next space or comma, and each card or
+    // PAN key once scanned the rest of the run for `|`-separated pieces:
+    // 1 MB of `cc=1;` took 7 s.
+    for unit in ["cc=1;", "x=1;pan=2;", "number:1;", "card=a/", "cc=", "number="] {
+        let text = unit.repeat(1_000_000 / unit.len());
+        assert_fast(&format!("1 MB of {unit}"), 1.0, || {
+            Redactor::new().redact_text(&text)
+        });
+    }
+}

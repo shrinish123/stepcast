@@ -471,9 +471,22 @@ pub fn may_hold_shaped_secret(name: &str) -> bool {
 /// them is one too: Paytm's `cardInfo` is `|<number>|<cvv>|<expiry>`.
 pub fn is_shaped_secret(name: &str, value: &str) -> bool {
     let key = normalize(name);
-    (is_card_key(&key) && value.split('|').any(is_card_number))
+    (is_card_key(&key) && (is_card_number(value) || is_piped_card(value)))
         || (key.starts_with("pan") && (is_pan(value) || is_card_number(value)))
         || (key == "vid" && digits_in_groups(value).is_some_and(|digits| digits == 16))
+}
+
+/// Longest value searched for a card number between `|` separators. Paytm's
+/// `cardInfo` (`|4111111111111111|123|122032`) is about 30 bytes. In free text
+/// a bare value runs to the next space or comma, so without this bound every
+/// card key in a long run without spaces (`cc=1;cc=1;…`) would scan the rest
+/// of the run, which is quadratic.
+const MAX_PIPED_CARD_LEN: usize = 64;
+
+/// Whether a short value holds a card number between `|` separators, as
+/// Paytm's `cardInfo` does (`|number|cvv|expiry`).
+fn is_piped_card(value: &str) -> bool {
+    value.len() <= MAX_PIPED_CARD_LEN && value.contains('|') && value.split('|').any(is_card_number)
 }
 
 /// Whether a form, query or multipart field holds a secret of the shape its
