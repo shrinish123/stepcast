@@ -265,7 +265,7 @@ impl SecretMemory {
     /// Moves the newest values into the large automaton, forgetting the oldest
     /// values beyond the cap. The large automaton is rebuilt on its next use.
     fn settle_recent(&mut self) {
-        self.settled.values.extend(self.recent.values.drain(..));
+        self.settled.values.append(&mut self.recent.values);
         self.recent.invalidate();
         while self.settled.values.len() > MAX_ENTRIES - RECENT_BATCH {
             if let Some(oldest) = self.settled.values.pop_front() {
