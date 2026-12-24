@@ -156,6 +156,11 @@ fn no_planted_secret_survives_in_the_replay() {
         "\"isChecked\":false".into(),
         // The hidden field's CSRF token, as stars.
         format!(r#""value":"{}""#, "*".repeat("SECRET_HIDDEN_CSRF".len())),
+        // An editor's text is kept, its key masked.
+        "KEEP_editor_text Meeting notes api_key=".into(),
+        // Text inside `data-stepcast-mask`, also when marked later, as stars.
+        format!(r#""textContent":"{}""#, "*".repeat("SECRET_MASKED_TEXT".len())),
+        format!(r#""value":"{} *****""#, "*".repeat("SECRET_AFTER_MASK".len())),
     ] {
         assert!(output.contains(&kept), "{kept} must be in the replay\n{output}");
     }

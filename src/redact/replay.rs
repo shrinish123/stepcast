@@ -10,11 +10,14 @@
 //! input, and text inside `data-stepcast-mask`); nothing here relies on that.
 //!
 //! What each part goes through:
-//! - text nodes: the text pass ([`Redactor::redact_text`]). The text of a
-//!   `<script>` is never kept, the text of a `<textarea>` (what was typed) is
-//!   masked, and CSS (in `<style>`, `style` and `_cssText`, stylesheet rules)
-//!   gets a pass of its own: URLs in `url(…)` get the URL pass, and token
-//!   shapes and secrets seen before are masked anywhere; comments are emptied;
+//! - text nodes: the text pass ([`Redactor::redact_text`]), the text of rich
+//!   text editors (`contenteditable`) included, as the page shows it. The
+//!   text of a `<script>` is never kept, the text of a `<textarea>` (what was
+//!   typed) is masked, and so is any text inside an element marked
+//!   `data-stepcast-mask`, at any depth, shadow roots and frames included.
+//!   CSS (in `<style>`, `style` and `_cssText`, stylesheet rules) gets a pass
+//!   of its own: URLs in `url(…)` get the URL pass, and token shapes and
+//!   secrets seen before are masked anywhere; comments are emptied;
 //! - attributes, by name: URL attributes (`href`, `src`, `action`, ...) get
 //!   the URL pass; event handlers (`onclick`), `srcdoc`, `nonce` and inlined
 //!   images or canvases (`rr_dataURL`) are dropped; the `value` of a field is
@@ -27,9 +30,12 @@
 //!   numbers only.
 //!
 //! A mutation names the nodes it changes by id. [`ReplayPage`] remembers what
-//! each node of the current document is, so text added inside a `<script>` or
-//! a `<textarea>`, or a `value` set on a field, is redacted by where it is,
-//! and a change to a node it does not know is left out.
+//! each node of the current document is and which node it is in, so text
+//! added inside a `<script>`, a `<textarea>` or a masked element, or a
+//! `value` set on a field, is redacted by where it is, and a change to a node
+//! it does not know is left out. An element marked `data-stepcast-mask` by a
+//! later mutation masks the text already in it from then on, and stays
+//! marked if the attribute is taken away again.
 
 use super::{MASK, Redactor, url};
 use regex::Regex;
@@ -110,6 +116,13 @@ const URL_ATTRIBUTES: [&str; 16] = [
 /// Input types whose `value` is the label the button shows, not something typed.
 const BUTTON_INPUT_TYPES: [&str; 4] = ["button", "submit", "reset", "image"];
 
+/// The attribute that marks an element whose text is kept out of the replay.
+const MASK_ATTRIBUTE: &str = "data-stepcast-mask";
+
+/// How many nodes up a lookup of whether text is masked goes before it calls
+/// it masked: ids are the page's to give, so they can make a loop.
+const MAX_DEPTH: usize = 4096;
+
 /// What an element is, as far as redacting its text and attributes goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tag {
@@ -134,16 +147,14 @@ enum Tag {
     Link {
         stylesheet: bool,
     },
-    /// Inside a rich text editor (`contenteditable`): its text is what was typed.
-    Editable,
     Other,
 }
 
 impl Tag {
-    /// What an element is, by its tag name and attributes, in an element of kind `parent`.
-    fn of(tag_name: &str, attributes: &Map<String, Value>, parent: Tag) -> Self {
+    /// What an element is, by its tag name and attributes.
+    fn of(tag_name: &str, attributes: &Map<String, Value>) -> Self {
         let attribute = |name: &str| attributes.get(name).and_then(Value::as_str);
-        let tag = match tag_name.to_ascii_lowercase().as_str() {
+        match tag_name.to_ascii_lowercase().as_str() {
             "script" => Self::Script,
             "style" => Self::Style,
             "textarea" => Self::Textarea,
@@ -154,18 +165,7 @@ impl Tag {
             "link" => Self::Link {
                 stylesheet: attribute("rel").is_some_and(is_stylesheet_rel),
             },
-            _ if attributes
-                .get("contenteditable")
-                .is_some_and(|value| value.as_str() != Some("false")) =>
-            {
-                Self::Editable
-            }
             _ => Self::Other,
-        };
-        // An element inside an editor is part of it.
-        match (parent, tag) {
-            (Self::Editable, Self::Other) => Self::Editable,
-            _ => tag,
         }
     }
 
@@ -175,6 +175,15 @@ impl Tag {
             label: input_type.is_some_and(|t| BUTTON_INPUT_TYPES.iter().any(|b| t.eq_ignore_ascii_case(b))),
         }
     }
+}
+
+/// Whether `attributes` hold `data-stepcast-mask`, as `[data-stepcast-mask]`
+/// matches it: with any value. In a mutation (`in_snapshot` false) a `null`
+/// value takes the attribute away, so it does not count.
+fn has_mask_attribute(attributes: &Map<String, Value>, in_snapshot: bool) -> bool {
+    attributes
+        .iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case(MASK_ATTRIBUTE) && (in_snapshot || !value.is_null()))
 }
 
 /// Whether a `<link>`'s `rel` makes it a stylesheet.
@@ -193,13 +202,23 @@ enum Node {
     Other,
 }
 
+/// A node of the replayed document: what it is and where it is.
+#[derive(Debug, Clone, Copy)]
+struct Placed {
+    node: Node,
+    /// The node it is in; `None` for the top document.
+    parent: Option<u64>,
+    /// An element marked `data-stepcast-mask`, now or before.
+    marked: bool,
+}
+
 /// What is known of the document being replayed: each node rrweb has
 /// described, by id, from the last full snapshot on. A new full snapshot
 /// starts it again; until the first, there is no document for incremental
 /// events to change, so they are left out.
 #[derive(Debug, Default)]
 pub struct ReplayPage {
-    nodes: HashMap<u64, Node>,
+    nodes: HashMap<u64, Placed>,
     has_snapshot: bool,
 }
 
@@ -221,8 +240,51 @@ impl ReplayPage {
         self.has_snapshot
     }
 
-    fn node(&self, id: &Value) -> Option<Node> {
-        self.nodes.get(&id.as_u64()?).copied()
+    fn place(&mut self, id: u64, node: Node, parent: Option<u64>, marked: bool) {
+        self.nodes.insert(id, Placed { node, parent, marked });
+    }
+
+    /// What the element `id` is, for the nodes in it; `Other` for a document.
+    fn tag(&self, id: Option<u64>) -> Tag {
+        match id.and_then(|id| self.nodes.get(&id)) {
+            Some(Placed {
+                node: Node::Element(tag),
+                ..
+            }) => *tag,
+            _ => Tag::Other,
+        }
+    }
+
+    /// Whether text in the node `id` is masked: it, or a node it is in, is
+    /// marked `data-stepcast-mask`. A node cut off from the document (a node
+    /// it is in was removed) counts as masked, and so does one whose chain of
+    /// parents is too long to be a page's.
+    fn masked(&self, id: u64) -> bool {
+        let mut id = id;
+        for _ in 0..MAX_DEPTH {
+            let Some(placed) = self.nodes.get(&id) else {
+                return true;
+            };
+            if placed.marked {
+                return true;
+            }
+            let Some(parent) = placed.parent else {
+                return false;
+            };
+            id = parent;
+        }
+        true
+    }
+
+    /// Marks the element `id` masked if `attributes` set `data-stepcast-mask`
+    /// on it. Taking the attribute away (`null`) leaves it marked.
+    fn note_mask(&mut self, id: u64, attributes: &Map<String, Value>) {
+        if has_mask_attribute(attributes, false)
+            && let Some(placed) = self.nodes.get_mut(&id)
+            && matches!(placed.node, Node::Element(_))
+        {
+            placed.marked = true;
+        }
     }
 }
 
@@ -268,7 +330,7 @@ impl Redactor {
         mut data: Map<String, Value>,
     ) -> Option<Map<String, Value>> {
         page.lose_track();
-        let node = self.replay_node(page, data.remove("node")?, Tag::Other)?;
+        let node = self.replay_node(page, data.remove("node")?, None)?;
         let mut offset = Map::new();
         if let Some(Value::Object(initial)) = data.get("initialOffset") {
             copy_optional_numbers(&mut offset, initial, &["top", "left"]);
@@ -280,9 +342,9 @@ impl Redactor {
         Some(out)
     }
 
-    /// One serialized node and its children, in an element of kind `parent`.
-    /// Each node kept is noted in `page`.
-    fn replay_node(&mut self, page: &mut ReplayPage, node: Value, parent: Tag) -> Option<Value> {
+    /// One serialized node and its children, in the node `parent` (`None`
+    /// for the top document). Each node kept is noted in `page`.
+    fn replay_node(&mut self, page: &mut ReplayPage, node: Value, parent: Option<u64>) -> Option<Value> {
         let Value::Object(mut node) = node else {
             return None;
         };
@@ -290,18 +352,17 @@ impl Redactor {
         let kind = node.get("type")?.as_u64()?;
         let mut out = Map::new();
         out.insert("type".into(), kind.into());
-        let noted = match kind {
+        match kind {
             DOCUMENT_NODE => {
                 if let Some(mode) = node.get("compatMode").and_then(Value::as_str)
                     && matches!(mode, "BackCompat" | "CSS1Compat")
                 {
                     out.insert("compatMode".into(), mode.into());
                 }
-                // Noted before its children, which may name it.
-                page.nodes.insert(id, Node::Other);
-                let children = self.replay_children(page, node.remove("childNodes"), Tag::Other);
+                // Noted before its children, which are in it.
+                page.place(id, Node::Other, parent, false);
+                let children = self.replay_children(page, node.remove("childNodes"), id);
                 out.insert("childNodes".into(), children);
-                Node::Other
             }
             DOCUMENT_TYPE_NODE => {
                 let name = node.get("name")?.as_str()?;
@@ -313,62 +374,62 @@ impl Redactor {
                     let text = node.get(field).and_then(Value::as_str).unwrap_or_default();
                     out.insert(field.into(), self.redact_text(text).into());
                 }
-                Node::Other
+                page.place(id, Node::Other, parent, false);
             }
             ELEMENT_NODE => {
-                let tag = self.replay_element(&mut out, &mut node, parent)?;
-                page.nodes.insert(id, Node::Element(tag));
-                let children = self.replay_children(page, node.remove("childNodes"), tag);
+                let (tag, marked) = self.replay_element(&mut out, &mut node)?;
+                page.place(id, Node::Element(tag), parent, marked);
+                let children = self.replay_children(page, node.remove("childNodes"), id);
                 out.insert("childNodes".into(), children);
-                Node::Element(tag)
             }
             TEXT_NODE => {
                 let text = match node.remove("textContent") {
                     Some(Value::String(text)) => text,
                     _ => String::new(),
                 };
-                out.insert("textContent".into(), self.text_in(parent, text).into());
+                let tag = page.tag(parent);
+                page.place(id, Node::Text(tag), parent, false);
+                let text = self.text_in(tag, page.masked(id), text);
+                out.insert("textContent".into(), text.into());
                 if node.get("isStyle") == Some(&Value::Bool(true)) {
                     out.insert("isStyle".into(), true.into());
                 }
-                Node::Text(parent)
             }
             CDATA_NODE | COMMENT_NODE => {
                 // Comments are no part of what the page shows.
                 out.insert("textContent".into(), "".into());
-                Node::Other
+                page.place(id, Node::Other, parent, false);
             }
             _ => return None,
-        };
+        }
         if let Some(root) = node.get("rootId").and_then(Value::as_u64) {
             out.insert("rootId".into(), root.into());
         }
         copy_flags(&mut out, &node, &["isShadowHost", "isShadow"]);
         out.insert("id".into(), id.into());
-        page.nodes.insert(id, noted);
         Some(Value::Object(out))
     }
 
-    fn replay_children(&mut self, page: &mut ReplayPage, children: Option<Value>, parent: Tag) -> Value {
+    fn replay_children(&mut self, page: &mut ReplayPage, children: Option<Value>, parent: u64) -> Value {
         let Some(Value::Array(children)) = children else {
             return Value::Array(Vec::new());
         };
         Value::Array(
             children
                 .into_iter()
-                .filter_map(|child| self.replay_node(page, child, parent))
+                .filter_map(|child| self.replay_node(page, child, Some(parent)))
                 .collect(),
         )
     }
 
     /// The tag name, attributes and flags of an element node, into `out`.
-    /// Returns what the element is, or `None` for a tag name that is not one.
+    /// Returns what the element is and whether it is marked
+    /// `data-stepcast-mask`, or `None` for a tag name that is not one.
     fn replay_element(
         &mut self,
         out: &mut Map<String, Value>,
         node: &mut Map<String, Value>,
-        parent: Tag,
-    ) -> Option<Tag> {
+    ) -> Option<(Tag, bool)> {
         let name = node.get("tagName")?.as_str()?.to_string();
         if !is_tag_name(&name) {
             return None;
@@ -378,14 +439,15 @@ impl Redactor {
             None => Map::new(),
             Some(_) => return None,
         };
-        let tag = Tag::of(&name, &attributes, parent);
+        let tag = Tag::of(&name, &attributes);
+        let marked = has_mask_attribute(&attributes, true);
         out.insert("tagName".into(), name.into());
         out.insert(
             "attributes".into(),
             Value::Object(self.attributes(tag, attributes)),
         );
         copy_flags(out, node, &["isSVG", "needBlock", "isCustom"]);
-        Some(tag)
+        Some((tag, marked))
     }
 
     fn attributes(&mut self, tag: Tag, attributes: Map<String, Value>) -> Map<String, Value> {
@@ -477,15 +539,18 @@ impl Redactor {
             .collect()
     }
 
-    /// The text of a text node in an element of kind `parent`.
-    fn text_in(&mut self, parent: Tag, text: String) -> String {
+    /// The text of a text node in an element of kind `parent`, `masked` if
+    /// it is inside an element marked `data-stepcast-mask`.
+    fn text_in(&mut self, parent: Tag, masked: bool, text: String) -> String {
         match parent {
             Tag::Script => SCRIPT_TEXT.into(),
             Tag::Textarea => self.mask_typed(&text),
-            Tag::Editable => self.mask_text(&text),
             // Most text nodes are the whitespace between elements.
             _ if text.trim().is_empty() => text,
+            // A stylesheet's text is no text the page shows; rrweb does not
+            // mask it either.
             Tag::Style => self.redact_css(&text),
+            _ if masked => self.mask_text(&text),
             _ => self.redact_text(&text),
         }
     }
@@ -530,7 +595,7 @@ impl Redactor {
         self.mask_token_shapes(&masked)
     }
 
-    /// Text typed into an editor, as stars, keeping its spaces and line
+    /// Text inside a masked element, as stars, keeping its spaces and line
     /// breaks, as rrweb masks text. Text that is stars already is not counted.
     fn mask_text(&mut self, text: &str) -> String {
         if text.chars().any(|c| c != '*' && !c.is_whitespace()) {
@@ -639,6 +704,17 @@ impl Redactor {
         mut data: Map<String, Value>,
         out: &mut Map<String, Value>,
     ) {
+        // An element marked `data-stepcast-mask` in this mutation masks the
+        // text added to it and changed in it in the same mutation.
+        if let Some(Value::Array(changes)) = data.get("attributes") {
+            for change in changes {
+                if let Some(id) = change.get("id").and_then(Value::as_u64)
+                    && let Some(Value::Object(attributes)) = change.get("attributes")
+                {
+                    page.note_mask(id, attributes);
+                }
+            }
+        }
         let removes = each_object(data.get("removes"), |remove| {
             let mut kept = Map::new();
             copy_numbers(&mut kept, remove, &["parentId", "id"])?;
@@ -653,13 +729,18 @@ impl Redactor {
             _ => Vec::new(),
         };
         let texts = each_object(data.get("texts"), |change| {
-            let Some(Node::Text(parent)) = page.node(change.get("id")?) else {
+            let id = change.get("id")?.as_u64()?;
+            let Some(Placed {
+                node: Node::Text(parent),
+                ..
+            }) = page.nodes.get(&id).copied()
+            else {
                 return None;
             };
             let mut kept = Map::new();
             copy_numbers(&mut kept, change, &["id"])?;
             let value = match change.get("value")? {
-                Value::String(text) => Value::String(self.text_in(parent, text.clone())),
+                Value::String(text) => Value::String(self.text_in(parent, page.masked(id), text.clone())),
                 Value::Null => Value::Null,
                 _ => return None,
             };
@@ -693,19 +774,21 @@ impl Redactor {
             let before = waiting.len();
             let mut still_waiting = Vec::new();
             for mut add in waiting {
-                let parent = match add.get("parentId").map(|id| page.node(id)) {
-                    Some(Some(Node::Element(tag))) => tag,
-                    Some(Some(Node::Other)) => Tag::Other,
+                let Some(parent) = add.get("parentId").and_then(Value::as_u64) else {
+                    continue;
+                };
+                match page.nodes.get(&parent).map(|placed| placed.node) {
+                    Some(Node::Element(_) | Node::Other) => {}
                     // A text node has no children.
-                    Some(Some(Node::Text(_))) | None => continue,
-                    Some(None) => {
+                    Some(Node::Text(_)) => continue,
+                    None => {
                         still_waiting.push(add);
                         continue;
                     }
-                };
+                }
                 let Some(node) = add
                     .remove("node")
-                    .and_then(|node| self.replay_node(page, node, parent))
+                    .and_then(|node| self.replay_node(page, node, Some(parent)))
                 else {
                     continue;
                 };
@@ -738,7 +821,11 @@ impl Redactor {
                     return None;
                 };
                 let id = change.get("id")?.as_u64()?;
-                let Some(Node::Element(tag)) = page.nodes.get(&id).copied() else {
+                let Some(Placed {
+                    node: Node::Element(tag),
+                    ..
+                }) = page.nodes.get(&id).copied()
+                else {
                     return None;
                 };
                 let Some(Value::Object(attributes)) = change.remove("attributes") else {
@@ -750,18 +837,10 @@ impl Redactor {
                     // A `type` removed (`null`) makes a text field.
                     (Tag::Field { .. }, Some(input_type @ (Value::String(_) | Value::Null))) => {
                         let tag = Tag::input(input_type.as_str());
-                        page.nodes.insert(id, Node::Element(tag));
+                        if let Some(placed) = page.nodes.get_mut(&id) {
+                            placed.node = Node::Element(tag);
+                        }
                         tag
-                    }
-                    // An element made an editor: its text from now on is what is typed.
-                    (Tag::Other, _)
-                        if attributes
-                            .get("contenteditable")
-                            .and_then(Value::as_str)
-                            .is_some_and(|value| value != "false") =>
-                    {
-                        page.nodes.insert(id, Node::Element(Tag::Editable));
-                        Tag::Editable
                     }
                     _ => tag,
                 };
@@ -1342,8 +1421,10 @@ mod tests {
     }
 
     #[test]
-    fn text_typed_into_an_editor_is_masked() {
+    fn editor_text_is_kept_but_its_secrets_are_not() {
         let mut r = Redactor::new();
+        let mut headers = json!({"Authorization": "Bearer tok-1234567890abcdef"});
+        r.redact_headers(&mut headers);
         let mut page = ReplayPage::new();
         let out = redact(
             &mut r,
@@ -1352,35 +1433,187 @@ mod tests {
                 10,
                 "div",
                 json!({"contenteditable": "true"}),
-                vec![element(11, "p", json!({}), vec![text(12, "my note")])],
+                vec![element(
+                    11,
+                    "p",
+                    json!({}),
+                    vec![text(12, "Meeting notes: ship on Friday")],
+                )],
             )]),
         );
         let editor = &out["data"]["node"]["childNodes"][1]["childNodes"][1]["childNodes"][0];
-        assert_eq!(editor["childNodes"][0]["childNodes"][0]["textContent"], "** ****");
+        assert_eq!(
+            editor["childNodes"][0]["childNodes"][0]["textContent"],
+            "Meeting notes: ship on Friday"
+        );
         let out = redact(
             &mut r,
             &mut page,
-            mutation(
-                json!({"adds": [{"parentId": 11, "nextId": null, "node": text(13, "more text")}],
-                "texts": [{"id": 12, "value": "edited note"}]}),
-            ),
+            mutation(json!({
+                "adds": [{"parentId": 11, "nextId": null, "node": text(13, " and the password: hunter2")}],
+                "texts": [{"id": 12, "value": "Signed in with tok-1234567890abcdef, key sk_live_51HxyzABCDEF0123456789abcd"}]
+            })),
         );
-        assert_eq!(out["data"]["adds"][0]["node"]["textContent"], "**** ****");
-        assert_eq!(out["data"]["texts"][0]["value"], "****** ****");
-        let plain = redact(
+        let added = out["data"]["adds"][0]["node"]["textContent"].as_str().unwrap();
+        assert!(added.starts_with(" and the password"), "{added}");
+        assert!(!added.contains("hunter2"), "{added}");
+        let changed = out["data"]["texts"][0]["value"].as_str().unwrap();
+        assert!(changed.starts_with("Signed in with "), "{changed}");
+        assert!(!changed.contains("tok-1234567890abcdef"), "{changed}");
+        assert!(!changed.contains("sk_live_"), "{changed}");
+    }
+
+    #[test]
+    fn text_in_a_masked_element_is_masked_at_any_depth() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let out = redact(
             &mut r,
             &mut page,
             snapshot(vec![element(
-                20,
+                10,
                 "div",
-                json!({"contenteditable": "false"}),
-                vec![text(21, "page text")],
+                json!({"contenteditable": "true", "data-stepcast-mask": ""}),
+                vec![
+                    element(11, "p", json!({}), vec![text(12, "my note")]),
+                    // A shadow root's nodes are recorded as the host's children.
+                    json!({"type": 2, "tagName": "span", "attributes": {}, "isShadow": true, "id": 13,
+                        "childNodes": [text(14, "in the shadow")]}),
+                    element(15, "style", json!({}), vec![text(16, ".a{color:red}")]),
+                    element(17, "textarea", json!({}), vec![text(18, "typed")]),
+                    element(19, "iframe", json!({}), vec![]),
+                ],
             )]),
         );
+        let raw = out.to_string();
+        let editor = &out["data"]["node"]["childNodes"][1]["childNodes"][1]["childNodes"][0];
         assert_eq!(
-            plain["data"]["node"]["childNodes"][1]["childNodes"][1]["childNodes"][0]["childNodes"][0]["textContent"],
-            "page text"
+            editor["childNodes"][0]["childNodes"][0]["textContent"], "** ****",
+            "{raw}"
         );
+        assert_eq!(
+            editor["childNodes"][1]["childNodes"][0]["textContent"],
+            "** *** ******"
+        );
+        assert_eq!(
+            editor["childNodes"][2]["childNodes"][0]["textContent"], ".a{color:red}",
+            "a stylesheet is not text the page shows"
+        );
+        assert_eq!(editor["childNodes"][3]["childNodes"][0]["textContent"], "*****");
+        // Text added deeper, a text changed, and a frame's document attached inside.
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({
+                "adds": [
+                    {"parentId": 11, "nextId": null, "node": element(20, "b", json!({}), vec![text(21, "more text")])},
+                    {"parentId": 19, "nextId": null, "node": {"type": 0, "id": 30, "childNodes": [
+                        element(31, "html", json!({}), vec![element(32, "body", json!({}), vec![text(33, "framed note")])])
+                    ]}},
+                ],
+                "texts": [{"id": 12, "value": "edited note"}, {"id": 14, "value": "shadow edit"}],
+                "isAttachIframe": true
+            })),
+        );
+        let data = &out["data"];
+        assert_eq!(
+            data["adds"][0]["node"]["childNodes"][0]["textContent"],
+            "**** ****"
+        );
+        assert_eq!(
+            data["adds"][1]["node"]["childNodes"][0]["childNodes"][0]["childNodes"][0]["textContent"],
+            "****** ****"
+        );
+        assert_eq!(
+            data["texts"],
+            json!([{"id": 12, "value": "****** ****"}, {"id": 14, "value": "****** ****"}])
+        );
+    }
+
+    #[test]
+    fn an_element_marked_later_masks_the_text_already_in_it() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                10,
+                "div",
+                json!({"contenteditable": "true"}),
+                vec![element(11, "p", json!({}), vec![text(12, "draft")])],
+            )]),
+        );
+        // Marked in the same mutation that changes and adds text in it.
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({
+                "adds": [{"parentId": 11, "nextId": null, "node": text(13, "added")}],
+                "texts": [{"id": 12, "value": "private"}],
+                "attributes": [{"id": 10, "attributes": {"DATA-STEPCAST-MASK": ""}}]
+            })),
+        );
+        assert_eq!(out["data"]["adds"][0]["node"]["textContent"], "*****");
+        assert_eq!(out["data"]["texts"][0]["value"], "*******");
+        // Taking the attribute away again leaves the element masked.
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({
+                "texts": [{"id": 12, "value": "still private"}],
+                "attributes": [{"id": 10, "attributes": {"data-stepcast-mask": null}}]
+            })),
+        );
+        assert_eq!(out["data"]["texts"][0]["value"], "***** *******");
+        // A `null` on an element never marked does not mark it.
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(10, "div", json!({}), vec![text(11, "page text")])]),
+        );
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({
+                "texts": [{"id": 11, "value": "new text"}],
+                "attributes": [{"id": 10, "attributes": {"data-stepcast-mask": null}}]
+            })),
+        );
+        assert_eq!(out["data"]["texts"][0]["value"], "new text");
+    }
+
+    #[test]
+    fn text_cut_off_from_the_document_or_in_a_loop_counts_as_masked() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                10,
+                "div",
+                json!({}),
+                vec![element(11, "p", json!({}), vec![text(12, "note")])],
+            )]),
+        );
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({"removes": [{"parentId": 4, "id": 10}], "texts": [{"id": 12, "value": "gone"}]})),
+        );
+        assert_eq!(out["data"]["texts"][0]["value"], "****");
+        // Ids are the page's: 20 in 21 in 20.
+        redact(
+            &mut r,
+            &mut page,
+            mutation(json!({"adds": [
+                {"parentId": 4, "nextId": null, "node": element(20, "div", json!({}), vec![])},
+                {"parentId": 20, "nextId": null, "node": element(21, "div", json!({}), vec![])},
+                {"parentId": 21, "nextId": null, "node": element(20, "div", json!({}), vec![text(22, "x")])},
+            ]})),
+        );
+        assert!(page.masked(22));
     }
 
     #[test]

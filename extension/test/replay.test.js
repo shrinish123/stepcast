@@ -129,7 +129,6 @@ test('records the top document only, with every input masked', () => {
   assert.equal(page.record.calls.length, 1);
   const options = page.record.calls[0];
   assert.equal(options.maskAllInputs, true);
-  assert.match(options.maskTextSelector, /^\[data-stepcast-mask\], /);
   assert.equal(options.blockSelector, '[data-stepcast-block]');
   assert.equal(options.slimDOMOptions.script, true);
   assert.equal(options.recordCanvas, false);
@@ -169,9 +168,10 @@ test('a first snapshot too large to send ends the document recording', () => {
   assert.equal(page.batches.length, 0);
 });
 
-test('a contenteditable editor is masked as an input is', () => {
-  const page = loadPage();
-  assert.match(page.record.calls[0].maskTextSelector, /\[contenteditable\]:not\(\[contenteditable="false"\]\)/);
+test('a contenteditable editor is recorded as page text, unless marked to be masked', () => {
+  const { maskTextSelector } = loadPage().record.calls[0];
+  assert.doesNotMatch(maskTextSelector, /contenteditable/);
+  assert.match(maskTextSelector, /^\[data-stepcast-mask\]$/);
 });
 
 test('an event too large to send ends the document recording', () => {

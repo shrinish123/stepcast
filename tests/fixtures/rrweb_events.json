@@ -34,7 +34,14 @@
           { "type": 2, "id": 37, "tagName": "iframe", "attributes": { "srcdoc": "<p>SECRET_SRCDOC</p>", "rr_src": "https://widgets.test/embed?session=SECRET_IFRAME_SRC" }, "childNodes": [] },
           { "type": 2, "id": 38, "tagName": "canvas", "attributes": { "rr_dataURL": "data:image/png;base64,SECRET_CANVAS" }, "childNodes": [] },
           { "type": 2, "id": 39, "tagName": "div", "attributes": { "bad attribute": "SECRET_BAD_NAME", "x\"onmouseover": "SECRET_INJECTED" }, "childNodes": [] },
-          { "type": 2, "id": 40, "tagName": "ul", "attributes": {}, "childNodes": [] }
+          { "type": 2, "id": 40, "tagName": "ul", "attributes": {}, "childNodes": [] },
+          { "type": 2, "id": 46, "tagName": "div", "attributes": { "contenteditable": "true", "class": "KEEP_editor" }, "childNodes": [
+            { "type": 2, "id": 47, "tagName": "p", "attributes": {}, "childNodes": [ { "type": 3, "id": 48, "textContent": "KEEP_editor_text Meeting notes api_key=SECRET_EDITOR_KEY" } ] }
+          ] },
+          { "type": 2, "id": 49, "tagName": "div", "attributes": { "data-stepcast-mask": "" }, "childNodes": [
+            { "type": 2, "id": 50, "tagName": "span", "attributes": {}, "childNodes": [ { "type": 3, "id": 51, "textContent": "SECRET_MASKED_TEXT" } ] }
+          ] },
+          { "type": 2, "id": 52, "tagName": "div", "attributes": { "contenteditable": "true" }, "childNodes": [ { "type": 3, "id": 53, "textContent": "KEEP_before_mask Draft" } ] }
         ] }
       ] }
     ] } } },
@@ -48,13 +55,16 @@
       { "id": 21, "value": "password: SECRET_TEXT_CHANGE" },
       { "id": 32, "value": "SECRET_TEXTAREA_CHANGE" },
       { "id": 14, "value": "SECRET_SCRIPT_CHANGE" },
+      { "id": 48, "value": "KEEP_editor_edit Meeting notes, typed" },
+      { "id": 53, "value": "SECRET_AFTER_MASK typed" },
       { "id": 4040, "value": "SECRET_UNKNOWN_TEXT" }
     ],
     "attributes": [
       { "id": 22, "attributes": { "href": "https://app.test/cb#access_token=SECRET_ATTR_FRAGMENT&KEEP_frag=1", "data-otp": "SECRET_ATTR_OTP" } },
       { "id": 29, "attributes": { "value": "5555555555554444" } },
       { "id": 26, "attributes": { "style": { "background-image": "url(https://cdn.app.test/c.png?token=SECRET_STYLE_DIFF)", "color": ["KEEP_diff_color", "important"], "border": false } } },
-      { "id": 4041, "attributes": { "title": "SECRET_UNKNOWN_NODE" } }
+      { "id": 4041, "attributes": { "title": "SECRET_UNKNOWN_NODE" } },
+      { "id": 52, "attributes": { "data-stepcast-mask": "" } }
     ],
     "removes": [ { "parentId": 5, "id": 39 } ]
   } },

@@ -189,14 +189,21 @@ just before it. The step the replay is at is marked as it plays.
 
 What it keeps out:
 
-- Everything typed into a field or a rich text editor (`contenteditable`) is
-  masked in the page, before it leaves it (passwords always), and masked
-  again by the host. A replay shows that something was typed and how long it
-  was, never what. An app whose page content is an editor (a document app)
-  replays that content as stars too.
+- Form fields are always masked: what is typed or picked in an `<input>`, a
+  `<textarea>` or a `<select>` (passwords, hidden fields) is masked in the
+  page, before it leaves it, and masked again by the host. A replay shows that
+  something was typed and how long it was, never what.
+- Rich text editors (`contenteditable`, as in Notion, Google Docs or Jira) are
+  recorded as page text, so a document app replays its content readably. Their
+  text goes through the host's redaction as all page text does (below), which
+  catches secrets by name and shape, not private prose.
 - Mark elements in your app to keep them out: text inside an element with a
-  `data-stepcast-mask` attribute is replaced by stars, and an element with a
-  `data-stepcast-block` attribute is recorded as an empty box of its size.
+  `data-stepcast-mask` attribute (any value, at any depth) is replaced by
+  stars, and an element with a `data-stepcast-block` attribute is recorded as
+  an empty box of its size. Mark an editor `data-stepcast-mask` to mask what
+  is written in it. The host masks text under `data-stepcast-mask` again
+  itself, also when the attribute is added later, and keeps it masked if the
+  attribute is taken away.
 - Scripts, comments, event handlers, `javascript:` links and `<meta>`
   contents are not recorded, nor the addresses of `<link>` elements other
   than stylesheets (`preconnect`, `dns-prefetch`), so opening a report never
