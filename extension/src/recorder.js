@@ -571,7 +571,7 @@ export class Recorder {
     const wanted = () => this.isCurrent(session) && (label === 'end' || !session.stopping);
     if (!wanted()) return;
     const t = Date.now();
-    const documentNumber = session.document;
+    const documentBefore = session.document;
     let data;
     try {
       ({ data } = await withTimeout(
@@ -583,6 +583,10 @@ export class Recorder {
       // The tab is hidden or closing; skip this screenshot.
       return;
     }
+    // A new page that came during the capture may or may not be in it:
+    // such a screenshot is never taken for unchanged.
+    const documentNumber = session.document;
+    const sameDocument = documentNumber === documentBefore;
     // A capture that cannot be prepared in time is sent as captured, so it
     // never holds up the screenshots after it, or the stop. It is then a
     // JPEG at the capture quality, larger than usual, but this is rare.
@@ -596,7 +600,8 @@ export class Recorder {
       const { data: picture, fingerprint } = await prepared;
       if (!wanted()) return;
       const last = session.lastShot;
-      if (mayBeUnchanged && last?.document === documentNumber && looksUnchanged(last.fingerprint, fingerprint)) {
+      const comparable = mayBeUnchanged && sameDocument && last?.document === documentNumber;
+      if (comparable && looksUnchanged(last.fingerprint, fingerprint)) {
         this.post(session, messages.unchangedShot(session.id, t, label));
       } else if (this.post(session, messages.shot(session.id, t, label, picture))) {
         // One sent without a fingerprint is never repeated as unchanged.

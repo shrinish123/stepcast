@@ -779,3 +779,52 @@ test('a screenshot the host was not sent leaves the last one sent as the one rep
   assert.deepEqual(shots(host), ['start', 'after click (unchanged)']);
   await recorder.stopAll();
 });
+
+test('a screenshot taken while a new page comes in is sent whole', async (t) => {
+  const canvas = installFakeCanvas();
+  t.after(canvas.uninstall);
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  fake.shotData = capture(10);
+  await recorder.start(tab());
+  const session = recorder.sessions.get(7);
+  const capturing = deferred();
+  fake.shotGate = () => capturing.promise;
+  const shot = recorder.screenshot(session, 'after click', { mayBeUnchanged: true });
+  await called('Page.captureScreenshot');
+  // The page navigated during the capture, which still shows the old page.
+  for (const listener of fake.events) listener({ tabId: 7 }, 'Page.frameNavigated', { frame: { id: 'top', url: 'https://app.test/b' } });
+  capturing.resolve();
+  await shot;
+  fake.shotGate = null;
+  // The next one, of the same new page, can be unchanged again.
+  await recorder.screenshot(session, 'after click', { mayBeUnchanged: true });
+  assert.deepEqual(shots(host), ['start', 'after click', 'after click (unchanged)']);
+  await recorder.stopAll();
+});
+
+for (const [what, end] of [
+  ['a stop', (recorder) => recorder.stopAll()],
+  ['a closed tab', () => fake.detaches.forEach((listener) => listener({ tabId: 7 }, 'target_closed'))],
+]) {
+  test(`a step screenshot still being prepared when ${what} ends the session is never sent`, async (t) => {
+    const decoding = deferred();
+    const canvas = installFakeCanvas({ gate: (level) => (level === 200 ? decoding.promise : null) });
+    t.after(canvas.uninstall);
+    const host = fakeHost();
+    const recorder = new Recorder(host, { shotDelayMs: 0 });
+    fake.shotData = capture(10);
+    await recorder.start(tab());
+    fake.shotData = capture(200);
+    recorder.onStep(7, { kind: 'click', element: { tag: 'button' }, url: 'https://app.test/' });
+    while (fake.calls.filter(([call]) => call === 'Page.captureScreenshot').length < 2) await tick();
+    fake.shotData = capture(30);
+    const ending = end(recorder);
+    for (let i = 0; i < 20; i += 1) await tick();
+    decoding.resolve();
+    await ending;
+    for (let i = 0; i < 20; i += 1) await tick();
+    assert.ok(!shots(host).includes('after click'), shots(host).join());
+    assert.equal(host.types().at(-1), 'session-end');
+  });
+}

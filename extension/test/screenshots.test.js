@@ -11,6 +11,7 @@ import {
   captureParams,
   changedPixels,
   encodeCanvas,
+  forgetEncoderSupport,
   fingerprintFromPixels,
   looksUnchanged,
   prepareScreenshot,
@@ -23,6 +24,7 @@ let canvas = null;
 afterEach(() => {
   canvas?.uninstall();
   canvas = null;
+  forgetEncoderSupport();
 });
 
 /** The type of a picture, base64, by its first bytes. */
@@ -107,11 +109,17 @@ test('encodeCanvas asks for WebP first, then JPEG, at the given quality', async 
   assert.equal((await encodeCanvas(fakeCanvas(['image/webp', 'image/jpeg']))).type, 'image/webp');
   assert.deepEqual(asked, [{ type: 'image/webp', quality: SHOT_QUALITY }]);
   asked.length = 0;
+  forgetEncoderSupport();
+  asked.length = 0;
   assert.equal((await encodeCanvas(fakeCanvas(['image/jpeg']), 0.5)).type, 'image/jpeg');
   assert.deepEqual(asked, [
     { type: 'image/webp', quality: 0.5 },
     { type: 'image/jpeg', quality: 0.5 },
   ]);
+  // Found out once: no PNG is made for the screenshots after.
+  asked.length = 0;
+  assert.equal((await encodeCanvas(fakeCanvas(['image/jpeg']), 0.5)).type, 'image/jpeg');
+  assert.deepEqual(asked, [{ type: 'image/jpeg', quality: 0.5 }]);
 });
 
 test('a fingerprint keeps the red, green and blue of each pixel, not its alpha', () => {

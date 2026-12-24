@@ -31,8 +31,8 @@ export const SHOT_QUALITY = 0.7;
  */
 export const CAPTURE_QUALITY = 90;
 
-// A fingerprint is the picture that is sent, as its red, green and blue
-// values. Two screenshots look the same when at most MAX_CHANGED_PIXELS of its
+// A fingerprint is the picture that is sent, scaled but not yet encoded, as
+// its red, green and blue values. Two screenshots look the same when at most MAX_CHANGED_PIXELS of its
 // pixels differ by more than PIXEL_TOLERANCE levels in any channel: each on
 // its own, as a blue and a red of the same brightness must not count as the
 // same. So anything the rule lets pass is something the report could not show
@@ -83,16 +83,28 @@ export function captureParams() {
   return { format: 'jpeg', quality: canReencode() ? CAPTURE_QUALITY : Math.round(SHOT_QUALITY * 100) };
 }
 
+/** Whether this browser encodes SHOT_TYPE; null until a screenshot finds out. */
+let encodesShotType = null;
+
+/** Forgets whether this browser encodes SHOT_TYPE, for tests. */
+export function forgetEncoderSupport() {
+  encodesShotType = null;
+}
+
 /**
  * The picture on `canvas` as a SHOT_TYPE blob, or a FALLBACK_SHOT_TYPE one
- * where Chrome cannot encode SHOT_TYPE: convertToBlob then makes a PNG.
+ * where Chrome cannot encode SHOT_TYPE: convertToBlob then makes a PNG, so
+ * the first screenshot finds out and the rest go straight to the fallback.
  * @param {OffscreenCanvas} canvas
  * @param {number} quality 0 to 1
  * @returns {Promise<Blob>}
  */
 export async function encodeCanvas(canvas, quality = SHOT_QUALITY) {
-  const blob = await canvas.convertToBlob({ type: SHOT_TYPE, quality });
-  if (blob.type === SHOT_TYPE) return blob;
+  if (encodesShotType !== false) {
+    const blob = await canvas.convertToBlob({ type: SHOT_TYPE, quality });
+    encodesShotType = blob.type === SHOT_TYPE;
+    if (encodesShotType) return blob;
+  }
   return canvas.convertToBlob({ type: FALLBACK_SHOT_TYPE, quality });
 }
 
