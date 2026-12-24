@@ -87,6 +87,11 @@ impl Redactor {
         if let Some(password) = odd_userinfo_password(url) {
             return self.redact_url_with_odd_password(url, password);
         }
+        self.redact_url_parts(url)
+    }
+
+    /// [`Redactor::redact_url`] once the authority is known to be ordinary.
+    fn redact_url_parts(&mut self, url: &str) -> String {
         let (before_fragment, fragment) = match url.split_once('#') {
             Some((before, fragment)) => (before, Some(fragment)),
             None => (url, None),
@@ -119,9 +124,11 @@ impl Redactor {
         let secret = rules::percent_decode(&url[password.clone()]);
         let masked = self.mask_as(&secret, Recall::IfPasswordLike);
         // The rest, from the host on, is an ordinary URL with the same scheme.
+        // It is not searched for another password: a URL has one authority,
+        // and `a:b/c@a:b/c@…` must not recurse once per `@`.
         let scheme_end = url.find("://").map_or(0, |i| i + 3);
         let rest = format!("{}{}", &url[..scheme_end], &url[password.end + 1..]);
-        let rest = self.redact_url(&rest);
+        let rest = self.redact_url_parts(&rest);
         // The user name may be a token too: `s3://AKIA…:secret@bucket`.
         let user = self.mask_known_tokens(&url[..password.start]);
         let host_on = rest.strip_prefix(&url[..scheme_end]).unwrap_or(&rest);
@@ -183,17 +190,27 @@ impl Redactor {
     /// itself looks like a token, or it holds a secret inside (an encoded URL,
     /// query or JSON, or text with a remembered secret in it). A stray `?`
     /// inside the string also separates pairs.
+    ///
+    /// A `;` separates pairs too when another `name=` follows it, as in
+    /// `password=hunter2;user=sam` (HTML 4 forms); a `;` inside a value
+    /// (`password=ab;cd`) does not.
     pub fn redact_query(&mut self, query: &str) -> String {
-        query
-            .split_inclusive(['&', '?'])
-            .map(|segment| {
-                let (pair, separator) = match segment.strip_suffix(['&', '?']) {
-                    Some(pair) => (pair, &segment[pair.len()..]),
-                    None => (segment, ""),
-                };
-                format!("{}{separator}", self.redact_pair(pair))
-            })
-            .collect()
+        let mut out = String::with_capacity(query.len());
+        let mut start = 0;
+        for (i, c) in query.char_indices() {
+            let separates = match c {
+                '&' | '?' => true,
+                ';' => starts_pair(&query[i + 1..]),
+                _ => false,
+            };
+            if separates {
+                out.push_str(&self.redact_pair(&query[start..i]));
+                out.push(c);
+                start = i + 1;
+            }
+        }
+        out.push_str(&self.redact_pair(&query[start..]));
+        out
     }
 
     /// One `key=value` pair, or a bare value without a key (`?<token>`, `#eyJ…`).
@@ -202,12 +219,20 @@ impl Redactor {
             Some((key, value)) => (Some(key), value),
             None => (None, pair),
         };
-        if value.is_empty() || value == MASK {
+        // Nothing to mask, or masked already (by the text pass, with the
+        // punctuation that followed it: `Pwd=[redacted];`).
+        if value.is_empty()
+            || (value.starts_with(MASK) && !value[MASK.len()..].contains(char::is_alphanumeric))
+        {
             return pair.to_string();
         }
         let decoded = decode_repeatedly(value);
-        let masked = if key.is_some_and(|key| rules::is_sensitive_key(key, KeyContext::Url))
-            || self.is_known_or_token_shaped(&decoded)
+        if key.is_some_and(|key| rules::is_ordinary_value_for(key, &decoded)) {
+            return pair.to_string();
+        }
+        let masked = if key.is_some_and(|key| {
+            rules::is_sensitive_key(key, KeyContext::Url) || rules::holds_shaped_secret(key, &decoded)
+        }) || self.is_known_or_token_shaped(&decoded)
         {
             self.mask_key(key.unwrap_or_default(), &decoded)
         } else if self.holds_nested_secret(&decoded) {
@@ -233,26 +258,27 @@ impl Redactor {
             let lower = decoded.to_ascii_lowercase();
             return decoded.contains(['?', '=']) || lower.contains("%3f") || lower.contains("%3d");
         }
-        let before = self.count;
-        self.nesting += 1;
-        let json = if decoded.trim_start().starts_with(['{', '[']) {
-            serde_json::from_str::<Value>(decoded).ok()
-        } else {
-            None
-        };
-        if let Some(mut json) = json {
-            self.redact_json(&mut json);
-        } else if looks_like_url(decoded) || decoded.contains("://") {
-            let _ = self.redact_url(decoded);
-        } else if decoded.contains('=') && !decoded.contains(char::is_whitespace) {
-            let _ = self.redact_query(decoded);
-        } else {
-            let _ = self.redact_text(decoded);
-        }
-        self.nesting -= 1;
-        let found = self.count > before;
-        self.count = before;
-        found
+        self.holds_secret_inside(|r| {
+            let json = if decoded.trim_start().starts_with(['{', '[']) {
+                serde_json::from_str::<Value>(decoded).ok()
+            } else {
+                None
+            };
+            if let Some(mut json) = json {
+                r.redact_json(&mut json);
+            } else if looks_like_url(decoded) || decoded.contains("://") {
+                let _ = r.redact_url(decoded);
+            } else if decoded.contains('=')
+                && !decoded.contains(char::is_whitespace)
+                && !looks_like_base64_json(decoded)
+            {
+                let _ = r.redact_query(decoded);
+            } else {
+                // Free text, and base64 JSON (`state=eyJyZXR1cm5Ubz…`), which
+                // the text passes open.
+                let _ = r.redact_text(decoded);
+            }
+        })
     }
 
     /// `scheme://user:password@host/path;params` with the password and
@@ -282,7 +308,7 @@ impl Redactor {
     }
 
     /// Sensitive path parameters (`;jsessionid=…`) and one-time tokens in the path.
-    fn redact_path(&mut self, path: &str) -> String {
+    pub(super) fn redact_path(&mut self, path: &str) -> String {
         let path = self.redact_path_params(path);
         self.redact_path_tokens(&path)
     }
@@ -355,7 +381,7 @@ fn is_path_token(segment: &str) -> bool {
 
 /// Percent-decodes a value up to [`MAX_DECODES`] times while escapes remain,
 /// so a value encoded twice (`%252Freset%253Ftoken%253D…`) is read as it was meant.
-fn decode_repeatedly(value: &str) -> String {
+pub(super) fn decode_repeatedly(value: &str) -> String {
     let mut decoded = rules::percent_decode(value);
     for _ in 1..MAX_DECODES {
         if !rules::has_percent_escape(&decoded) {
@@ -366,31 +392,62 @@ fn decode_repeatedly(value: &str) -> String {
     decoded
 }
 
+/// Whether text after a `;` starts another `name=` pair.
+fn starts_pair(rest: &str) -> bool {
+    let name_len = rest.find(|c: char| !rules::is_key_char(c)).unwrap_or(rest.len());
+    name_len > 0 && rest[name_len..].starts_with('=')
+}
+
+/// Whether a value is base64 that may decode to JSON (`eyJ…`, `ew0K…`), padding included.
+fn looks_like_base64_json(value: &str) -> bool {
+    ["eyJ", "ew0K", "ewog", "W3si"]
+        .iter()
+        .any(|prefix| value.starts_with(prefix))
+        && value
+            .trim_end_matches('=')
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_'))
+}
+
 /// Where the password is in `scheme://user:pa/ss@host…`, a URL whose password
 /// holds `/`, `?` or `#`, so the ordinary split would read it as path, query
 /// or fragment: S3 secret keys hold `/`, other passwords `#` or `?`.
 ///
-/// Only when the user part has none of those characters and the password does
-/// not start like a port (`host:8080/p?email=a@b.c` is an ordinary URL).
+/// The rule, so that ordinary URLs with an `@` later on (`?email=a@b.c`,
+/// `/@vite/client`, `/wiki/User:Sam/notes@2x.png`) are left to the ordinary
+/// split:
+/// - the authority, up to the first `/`, `?` or `#`, holds no `@` (else the
+///   ordinary split finds the password) and is not an IPv6 host (`[::1]:8080`);
+/// - the user name runs from the authority's start to its first `:` and holds
+///   none of `/`, `?`, `#`, `[`, `]` or `@`;
+/// - the password runs from that `:` to the first `@` after it, does not start
+///   like a port (digits up to the first `/`, `?` or `#`), and holds no query
+///   or fragment parameters (`=` or `&` after a `?` or `#`), which would make
+///   `host:xyz/cb?email=a@b.c` a password;
+/// - a host follows the `@`.
 fn odd_userinfo_password(url: &str) -> Option<Range<usize>> {
     let scheme_end = url.find("://")? + 3;
     let rest = &url[scheme_end..];
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    if rest[..authority_end].contains('@') {
-        // An ordinary `user:password@host`, which the usual path handles.
+    if rest[..authority_end].contains('@') || rest.starts_with('[') {
         return None;
     }
-    let at = rest.rfind('@')?;
-    let userinfo = &rest[..at];
-    let (user, password) = userinfo.split_once(':')?;
+    let colon = rest[..authority_end].find(':')?;
+    let user = &rest[..colon];
+    let at = colon + rest[colon..].find('@')?;
+    let password = &rest[colon + 1..at];
     let first_part = password.split(['/', '?', '#']).next().unwrap_or_default();
+    let parameters = password
+        .find(['?', '#'])
+        .is_some_and(|i| password[i..].contains(['=', '&']));
     let host = &rest[at + 1..];
-    let plausible = !user.contains(['/', '?', '#'])
+    let plausible = !user.contains(['/', '?', '#', '[', ']', '@'])
         && !first_part.is_empty()
         && !first_part.bytes().all(|b| b.is_ascii_digit())
+        && !parameters
+        && !password.contains(char::is_whitespace)
         && host.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '[');
-    let start = scheme_end + user.len() + 1;
-    plausible.then_some(start..scheme_end + at)
+    plausible.then_some(scheme_end + colon + 1..scheme_end + at)
 }
 
 #[cfg(test)]

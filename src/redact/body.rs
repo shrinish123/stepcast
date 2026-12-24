@@ -1,8 +1,8 @@
 //! Request body redaction, chosen by the request's `Content-Type` when known
 //! and by the body's shape otherwise.
 
-use super::Redactor;
 use super::rules::{self, KeyContext};
+use super::{MAX_NESTING, Redactor};
 use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -36,10 +36,17 @@ impl Redactor {
         if lower_type.contains("multipart/form-data") || is_multipart(trimmed) {
             return self.redact_multipart(body, boundary_param(content_type, body).as_deref());
         }
-        let looks_like_form = trimmed.contains('=') && !trimmed.chars().any(char::is_whitespace);
-        if lower_type.contains("x-www-form-urlencoded") || (looks_like_form && !lower_type.contains("json")) {
+        if lower_type.contains("x-www-form-urlencoded") {
             // Form bodies are compared trimmed: a trailing newline carries nothing.
             return self.redact_query(trimmed);
+        }
+        let looks_like_form = trimmed.contains('=') && !trimmed.chars().any(char::is_whitespace);
+        if looks_like_form && !lower_type.contains("json") {
+            // A body that only looks like a form may be other text without
+            // spaces (`user:sam;password:hunter2`, `v=1&<password>…</password>`):
+            // the text passes read it first, then the form rules.
+            let text = self.redact_text(trimmed);
+            return self.redact_query(&text);
         }
         self.redact_text(body)
     }
@@ -94,7 +101,10 @@ impl Redactor {
     }
 
     /// Redacts one part's value and appends it. The line break before the
-    /// next boundary belongs to the boundary and is kept as it is.
+    /// next boundary belongs to the boundary and is kept as it is. A part is
+    /// redacted as a body of its own one layer deeper; past [`MAX_NESTING`]
+    /// layers of multipart in multipart it is masked unread, so a body nested
+    /// thousands of times neither exhausts the stack nor costs quadratic time.
     fn push_part_value(&mut self, out: &mut String, value: &str, part: &PartHeaders) {
         let content = value
             .strip_suffix("\r\n")
@@ -103,14 +113,17 @@ impl Redactor {
         let ending = &value[content.len()..];
         if content.is_empty() {
             // Nothing to redact.
-        } else if let Some(name) = part
-            .name
-            .as_deref()
-            .filter(|name| rules::is_sensitive_key(name, KeyContext::Url))
-        {
+        } else if let Some(name) = part.name.as_deref().filter(|name| {
+            rules::is_sensitive_key(name, KeyContext::Url) || rules::holds_shaped_secret(name, content)
+        }) {
             out.push_str(&self.mask_key(name, content));
+        } else if self.nesting >= MAX_NESTING {
+            out.push_str(&self.mask_only(content));
         } else {
-            out.push_str(&self.redact_body(content, part.content_type.as_deref()));
+            self.nesting += 1;
+            let redacted = self.redact_body(content, part.content_type.as_deref());
+            self.nesting -= 1;
+            out.push_str(&redacted);
         }
         out.push_str(ending);
     }
@@ -136,8 +149,13 @@ impl PartHeaders {
     }
 }
 
+/// A part header, in any case: `Content-Disposition: form-data`.
+static PART_DISPOSITION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)content-disposition:[ \t]*form-data").expect("disposition pattern is valid")
+});
+
 fn is_multipart(body: &str) -> bool {
-    body.contains("Content-Disposition: form-data")
+    PART_DISPOSITION.is_match(body)
 }
 
 /// The boundary from `multipart/form-data; boundary=…`, kept in its original

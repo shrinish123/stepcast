@@ -4,17 +4,41 @@
 //! [`Redactor::redact_text`] runs these passes in order:
 //! 1. text that is JSON as a whole is parsed and redacted as JSON;
 //! 2. remembered secrets ([`super::memory`]);
-//! 3. cookie strings: `Cookie:` and `Set-Cookie:` lines, and text that is
-//!    nothing but `name=value; name=value` pairs (`document.cookie`);
-//! 4. URLs, of any scheme, including connection strings;
+//! 3. cookie strings: `Cookie:` and `Set-Cookie:` lines, and text that reads
+//!    as `document.cookie` (see below);
+//! 4. URLs, of any scheme, including connection strings, and relative URLs
+//!    with a query or fragment (`/login?next=…`);
 //! 5. token shapes ([`rules::TOKEN_SHAPES`]);
-//! 6. XML elements with sensitive names and text content (`<password>…</password>`);
-//! 7. `key: value` pairs with sensitive keys, also inside HTML-escaped JSON
-//!    (`{&quot;password&quot;:…}`).
+//! 6. JSON hidden in an encoding: base64 (`eyJ…`, `ew0K…`) and percent
+//!    encoding (`%7B%22…`), opened and masked whole if anything inside is
+//!    secret;
+//! 7. XML elements with sensitive names and text content (`<password>…</password>`);
+//! 8. `key: value` pairs with sensitive keys, also inside HTML-escaped and
+//!    `\u0022`-escaped JSON (`{&quot;password&quot;:…}`).
+//!
+//! Where passes could disagree, this is the precedence:
+//! - Cookie strings versus `key=value` pairs. Text that is nothing but
+//!   `name=value; name=value` is a cookie string only if one of its names is a
+//!   cookie name (sensitive, or starting with `_` as tracking and framework
+//!   cookies do) or one of its values looks like a token; then every value is
+//!   masked, as in a `Cookie` header. Otherwise (`status=200; duration=35ms`,
+//!   `width=1280; height=720`) it is left to the `key=value` pass, which masks
+//!   sensitive keys only. Header values ([`TextKind::HeaderValue`]) are never
+//!   read as cookie strings: `Keep-Alive: timeout=5; max=100` is parameters.
+//! - Prose versus secret keys. A bare value after a sensitive key may be the
+//!   start of a sentence (`password: required`, `session: 3 updates`); the
+//!   key decides how far that reading goes ([`rules::prose_rule`]): never for
+//!   phrases, only ordinary words for passwords, PINs, one-time codes, card
+//!   security codes and personal identifiers (so `cvv: 123 entered` is
+//!   masked), and also counts and plain words for other keys.
+//! - A value's shape over its key's silence: a card number, PAN or Aadhaar
+//!   number is masked under keys that may hold one, and token shapes are
+//!   masked under any key or none.
 
-use super::memory::Recall;
-use super::rules::{self, KeyContext};
+use super::rules::{self, KeyContext, ProseRule};
 use super::{MASK, MAX_NESTING, Redactor, is_masked, url};
+use base64::Engine;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use regex::Regex;
 use serde_json::Value;
 use std::ops::Range;
@@ -37,9 +61,36 @@ static COOKIE_PAIRS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(r"^{pair}(?:;[ \t]+{pair})+;?$")).expect("cookie pairs pattern is valid")
 });
 
-/// HTML character references for quotes and ampersands, decoded before the
-/// `key: value` pass so JSON inside an HTML attribute is read as JSON.
-const ENTITIES: [(&str, char); 7] = [
+/// Base64 that decodes to JSON: `{"` is `eyJ`, `{\r\n` is `ew0K`, `{\n ` is
+/// `ewog` and `[{"` is `W3si`. Group 1 is the run. A run followed by `.` is a
+/// JSON Web Token's part, left to the token shapes.
+static BASE64_JSON: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"{}((?:eyJ|ew0K|ewog|W3si)[A-Za-z0-9+/_-]{{8,}}={{0,2}})",
+        rules::TOKEN_START
+    ))
+    .expect("base64 json pattern is valid")
+});
+
+/// A run of percent-encoded text: group 1, from a letter, digit or escape to
+/// the last character a URL leaves unencoded.
+static PERCENT_RUN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[^A-Za-z0-9])([A-Za-z0-9._~!*'()+-]*%[0-9A-Fa-f]{2}[A-Za-z0-9%._~!*'()+-]*)")
+        .expect("percent run pattern is valid")
+});
+
+/// Base64 decoders that accept missing padding and loose trailing bits, as
+/// base64 in the wild has both.
+static BASE64_STANDARD: GeneralPurpose = GeneralPurpose::new(&base64::alphabet::STANDARD, LENIENT);
+static BASE64_URL_SAFE: GeneralPurpose = GeneralPurpose::new(&base64::alphabet::URL_SAFE, LENIENT);
+const LENIENT: GeneralPurposeConfig = GeneralPurposeConfig::new()
+    .with_decode_padding_mode(DecodePaddingMode::RequireNone)
+    .with_decode_allow_trailing_bits(true);
+
+/// HTML character references and JavaScript escapes for quotes and
+/// ampersands, decoded before the `key: value` pass so JSON inside an HTML
+/// attribute or a JavaScript string is read as JSON.
+const ENTITIES: [(&str, char); 11] = [
     ("&quot;", '"'),
     ("&#34;", '"'),
     ("&#x22;", '"'),
@@ -47,31 +98,38 @@ const ENTITIES: [(&str, char); 7] = [
     ("&#x27;", '\''),
     ("&apos;", '\''),
     ("&amp;", '&'),
+    (r"\u0022", '"'),
+    (r"\u0027", '\''),
+    (r"\x22", '"'),
+    (r"\x27", '\''),
 ];
+
+/// What a text is, where that changes how it is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TextKind {
+    /// Console messages, exception text, log entries, string values.
+    Free,
+    /// The value of an HTTP header that has no rule of its own: its
+    /// `name=value; …` parts are parameters, not cookies.
+    HeaderValue,
+}
 
 impl Redactor {
     /// Redacts free text: see the [module docs](self) for the passes.
     pub fn redact_text(&mut self, text: &str) -> String {
+        self.redact_text_as(text, TextKind::Free)
+    }
+
+    pub(super) fn redact_text_as(&mut self, text: &str, kind: TextKind) -> String {
         if let Some(out) = self.redact_text_as_json(text) {
             return out;
         }
         let (mut out, hits) = self.memory.mask_in(text, MASK);
         self.count += hits;
-        out = self.redact_cookie_text(&out);
-        if out.contains("://") && rules::URL_IN_TEXT.is_match(&out) {
-            out = rules::URL_IN_TEXT
-                .replace_all(&out, |caps: &regex::Captures| {
-                    // A `data://` or `javascript://` URL is redacted as text, by the
-                    // passes below; redacting it as a URL would come back here.
-                    if url::has_opaque_scheme(&caps[0]) {
-                        caps[0].to_string()
-                    } else {
-                        self.redact_url(&caps[0])
-                    }
-                })
-                .into_owned();
-        }
+        out = self.redact_cookie_text(&out, kind);
+        out = self.redact_urls_in_text(&out);
         out = self.mask_token_shapes(&out);
+        out = self.mask_encoded_json(&out);
         out = self.mask_xml_elements(&out);
         self.mask_key_values(&out)
     }
@@ -95,6 +153,43 @@ impl Redactor {
         } else {
             value.to_string()
         })
+    }
+
+    /// Absolute URLs of any scheme, then relative ones: those with a query or
+    /// fragment get URL redaction, other paths only the path rules (one-time
+    /// tokens after `/reset/`, `;jsessionid=`).
+    fn redact_urls_in_text(&mut self, text: &str) -> String {
+        let mut out = text.to_string();
+        if out.contains("://") && rules::URL_IN_TEXT.is_match(&out) {
+            out = rules::URL_IN_TEXT
+                .replace_all(&out, |caps: &regex::Captures| {
+                    let (whole, url) = (caps.get(0).expect("group 0"), caps.get(1).expect("group 1"));
+                    let prefix = &whole.as_str()[..url.start() - whole.start()];
+                    // A `data://` or `javascript://` URL is redacted as text, by the
+                    // passes below; redacting it as a URL would come back here.
+                    if url::has_opaque_scheme(url.as_str()) {
+                        whole.as_str().to_string()
+                    } else {
+                        format!("{prefix}{}", self.redact_url(url.as_str()))
+                    }
+                })
+                .into_owned();
+        }
+        if out.contains('/') && rules::RELATIVE_URL_IN_TEXT.is_match(&out) {
+            out = rules::RELATIVE_URL_IN_TEXT
+                .replace_all(&out, |caps: &regex::Captures| {
+                    let (whole, path) = (caps.get(0).expect("group 0"), caps.get(1).expect("group 1"));
+                    let prefix = &whole.as_str()[..path.start() - whole.start()];
+                    let redacted = if path.as_str().contains(['?', '#']) {
+                        self.redact_url(path.as_str())
+                    } else {
+                        self.redact_path(path.as_str())
+                    };
+                    format!("{prefix}{redacted}")
+                })
+                .into_owned();
+        }
+        out
     }
 
     /// Masks token shapes (bearer tokens, JWTs, API keys), without the URL and
@@ -127,11 +222,107 @@ impl Redactor {
         out
     }
 
+    /// JSON hidden in base64 (`saved eyJhY2Nlc3NfdG9rZW4iOi…`, a payment
+    /// gateway's base64 request body, an OAuth `state`) or in percent encoding
+    /// (`payload=%7B%22password%22…`) is decoded and redacted; if anything in
+    /// it was secret, the whole encoded run is masked. Runs nested deeper than
+    /// [`MAX_NESTING`] are masked unread.
+    fn mask_encoded_json(&mut self, text: &str) -> String {
+        let mut out = text.to_string();
+        if ["eyJ", "ew0K", "ewog", "W3si"]
+            .iter()
+            .any(|prefix| out.contains(prefix))
+        {
+            out = self.mask_runs(&out, &BASE64_JSON, |r, run| {
+                let after = run.end;
+                let encoded = &run.text[run.start..run.end];
+                if run.text[after..].starts_with('.') {
+                    return false;
+                }
+                let Some(mut json) = decode_base64_json(encoded) else {
+                    return false;
+                };
+                r.holds_secret_inside(|r| r.redact_json(&mut json))
+            });
+        }
+        if out.contains('%') {
+            out = self.mask_runs(&out, &PERCENT_RUN, |r, run| {
+                let encoded = &run.text[run.start..run.end];
+                let lower = encoded.to_ascii_lowercase();
+                if !["%7b%22", "%5b%7b", "%5b%22", "%3d"]
+                    .iter()
+                    .any(|escape| lower.contains(escape))
+                {
+                    return false;
+                }
+                let decoded = url::decode_repeatedly(encoded);
+                r.holds_secret_inside(|r| {
+                    let _ = r.redact_text(&decoded);
+                })
+            });
+        }
+        out
+    }
+
+    /// Masks the group-1 runs of `pattern` in `text` for which `holds_secret` says so.
+    fn mask_runs(
+        &mut self,
+        text: &str,
+        pattern: &Regex,
+        mut holds_secret: impl FnMut(&mut Self, Run) -> bool,
+    ) -> String {
+        let spans: Vec<Range<usize>> = pattern
+            .captures_iter(text)
+            .filter_map(|caps| caps.get(1).map(|run| run.range()))
+            .collect();
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0;
+        for span in spans {
+            let run = Run {
+                text,
+                start: span.start,
+                end: span.end,
+            };
+            if holds_secret(self, run) {
+                out.push_str(&text[last..span.start]);
+                out.push_str(&self.mask_only(&text[span.clone()]));
+                last = span.end;
+            }
+        }
+        if last == 0 {
+            return text.to_string();
+        }
+        out.push_str(&text[last..]);
+        out
+    }
+
+    /// Runs `redact` one layer deeper and says whether it masked anything.
+    /// What it found is remembered but not counted: the caller masks the
+    /// whole value once. Too deep to open, it says yes.
+    pub(super) fn holds_secret_inside(&mut self, redact: impl FnOnce(&mut Self)) -> bool {
+        if self.nesting >= MAX_NESTING {
+            return true;
+        }
+        let before = self.count;
+        self.nesting += 1;
+        redact(self);
+        self.nesting -= 1;
+        let found = self.count > before;
+        self.count = before;
+        found
+    }
+
     /// Cookie strings in text are masked as cookie headers are: every value,
-    /// keeping the names and `Set-Cookie` attributes.
-    fn redact_cookie_text(&mut self, text: &str) -> String {
+    /// keeping the names and `Set-Cookie` attributes. Text that is only
+    /// `name=value; …` pairs counts as a cookie string only as the module docs
+    /// say, and never in a header value.
+    fn redact_cookie_text(&mut self, text: &str, kind: TextKind) -> String {
         let trimmed = text.trim();
-        if trimmed.contains("; ") && COOKIE_PAIRS.is_match(trimmed) {
+        if kind == TextKind::Free
+            && trimmed.contains("; ")
+            && COOKIE_PAIRS.is_match(trimmed)
+            && reads_as_cookies(trimmed)
+        {
             let start = text.len() - text.trim_start().len();
             let cookies = self.redact_cookies("cookie", trimmed);
             return format!("{}{cookies}{}", &text[..start], &text[start + trimmed.len()..]);
@@ -161,6 +352,7 @@ impl Redactor {
         }
         let mut out = String::new();
         let mut last = 0;
+        let mut cdata_ends = CdataEnds::default();
         for tag in XML_OPEN_TAG.find_iter(text) {
             let name_end = text[tag.start() + 1..]
                 .find(|c: char| c.is_whitespace() || c == '>')
@@ -173,9 +365,12 @@ impl Redactor {
             // Text content, or a CDATA section: `<password><![CDATA[…]]></password>`.
             let after = &text[tag.end()..];
             let content_len = match after.strip_prefix("<![CDATA[") {
-                Some(cdata) => cdata
-                    .find("]]>")
-                    .map_or(after.len(), |i| "<![CDATA[".len() + i + "]]>".len()),
+                Some(_) => {
+                    let cdata_start = tag.end() + "<![CDATA[".len();
+                    cdata_ends
+                        .find(text, cdata_start)
+                        .map_or(after.len(), |end| end + "]]>".len() - tag.end())
+                }
                 None => after.find('<').unwrap_or(after.len()),
             };
             let content = &after[..content_len];
@@ -183,12 +378,15 @@ impl Redactor {
                 .strip_prefix("</")
                 .and_then(|rest| rest.strip_prefix(name))
                 .is_some_and(|rest| rest.trim_start().starts_with('>'));
+            if !closes {
+                continue;
+            }
             let secret = content
                 .trim()
                 .strip_prefix("<![CDATA[")
                 .and_then(|cdata| cdata.strip_suffix("]]>"))
                 .unwrap_or(content.trim());
-            if !closes || secret.is_empty() || is_masked(secret) {
+            if secret.is_empty() || is_masked(secret) {
                 continue;
             }
             // Whitespace and CDATA markers around the secret are kept.
@@ -205,13 +403,15 @@ impl Redactor {
     }
 
     /// `password=...`, `auth_token: "..."`, `"otp": "..."` and
-    /// `Authorization: Basic ...` in free text. HTML-escaped quotes
-    /// (`{&quot;password&quot;:&quot;…&quot;}`) are read as quotes.
+    /// `Authorization: Basic ...` in free text. HTML-escaped and
+    /// `\u0022`-escaped quotes (`{&quot;password&quot;:&quot;…&quot;}`) are read
+    /// as quotes.
     fn mask_key_values(&mut self, text: &str) -> String {
         if !text.contains([':', '=']) {
             return text.to_string();
         }
-        let has_entities = text.contains('&') && ENTITIES.iter().any(|(entity, _)| text.contains(entity));
+        let has_entities =
+            text.contains(['&', '\\']) && ENTITIES.iter().any(|(entity, _)| text.contains(entity));
         let (secrets, spans): (Vec<(String, String)>, Vec<Range<usize>>) = if has_entities {
             let (decoded, offsets) = decode_entities(text);
             key_value_spans(&decoded)
@@ -244,6 +444,64 @@ impl Redactor {
     }
 }
 
+/// A run found by [`Redactor::mask_runs`], with the text around it.
+struct Run<'a> {
+    text: &'a str,
+    start: usize,
+    end: usize,
+}
+
+/// Base64 that decodes to a JSON object or array.
+fn decode_base64_json(encoded: &str) -> Option<Value> {
+    let trimmed = encoded.trim_end_matches('=');
+    let engine = if trimmed.contains(['-', '_']) {
+        &BASE64_URL_SAFE
+    } else {
+        &BASE64_STANDARD
+    };
+    let bytes = engine.decode(trimmed).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    matches!(value, Value::Object(_) | Value::Array(_)).then_some(value)
+}
+
+/// Whether `name=value; …` text (already matched by [`COOKIE_PAIRS`]) is a
+/// cookie string: one of its names is a cookie name or one of its values
+/// looks like a token. See the module docs.
+fn reads_as_cookies(text: &str) -> bool {
+    text.split(';')
+        .filter_map(|pair| pair.trim().split_once('='))
+        .any(|(name, value)| {
+            let value = value.trim_matches('"');
+            name.starts_with('_')
+                || rules::is_sensitive_key(name, KeyContext::Data)
+                || super::memory::is_token_like(value)
+        })
+}
+
+/// Where `]]>` first comes at or after a place in one text, remembering the
+/// last search so that many unterminated `<![CDATA[` sections cost one scan.
+#[derive(Default)]
+struct CdataEnds {
+    /// The last search: where it started, and where it found `]]>` (or `None`).
+    last: Option<(usize, Option<usize>)>,
+}
+
+impl CdataEnds {
+    fn find(&mut self, text: &str, from: usize) -> Option<usize> {
+        if let Some((searched_from, found)) = self.last {
+            // Nothing between `searched_from` and `found` (or the end) is `]]>`.
+            match found {
+                None if from >= searched_from => return None,
+                Some(end) if (searched_from..=end).contains(&from) => return Some(end),
+                _ => {}
+            }
+        }
+        let found = text[from..].find("]]>").map(|i| from + i);
+        self.last = Some((from, found));
+        found
+    }
+}
+
 /// The secrets of the `key: value` pairs in `text`, with their keys, in order
 /// and without overlaps.
 ///
@@ -252,10 +510,11 @@ impl Redactor {
 /// read. Candidates end at their separator, so a value that holds another
 /// pair is searched too (in `Error: token: abc` the value of `Error` holds
 /// `token`), and work stays linear: a bare value inside one already measured
-/// shares its end ([`BareValueEnds`]).
+/// shares its end ([`ValueEnds`]).
 fn key_value_spans(text: &str) -> Vec<(Range<usize>, String)> {
     let mut locations = rules::VALUE_AFTER_KEY.capture_locations();
-    let mut bare_ends = BareValueEnds::default();
+    let mut bare_ends = ValueEnds::new(rules::ends_bare_value);
+    let mut phrase_ends = ValueEnds::new(ends_phrase);
     let mut spans: Vec<(Range<usize>, String)> = Vec::new();
     for found in rules::KEY_IN_TEXT.find_iter(text) {
         let key_start = found.start();
@@ -266,14 +525,14 @@ fn key_value_spans(text: &str) -> Vec<(Range<usize>, String)> {
         let key_end = text[key_start..]
             .find(|c: char| !rules::is_key_char(c))
             .map_or(text.len(), |i| key_start + i);
-        let key = &text[key_start..key_end];
-        let context = if text[..key_start].ends_with(['?', '&', '#', ';']) {
+        let (key, name_start) = two_word_key(text, key_start, key_end);
+        let context = if text[..name_start].ends_with(['?', '&', '#', ';']) {
             // A query or form pair in text: `/cb?code=…`, `…;AccountKey=…`.
             KeyContext::Url
         } else {
             KeyContext::Data
         };
-        if !rules::may_hold_secret(key, context) {
+        if !rules::may_hold_secret(&key, context) {
             continue;
         }
         // Anchored at the key, so a key without a value costs nothing more.
@@ -289,37 +548,148 @@ fn key_value_spans(text: &str) -> Vec<(Range<usize>, String)> {
             continue;
         };
         let bare = group == 5;
-        let value = if bare {
-            key_start + start..bare_ends.end_of(text, key_start + end)
+        let value_start = key_start + start;
+        let value = if !bare {
+            value_start..key_start + end
+        } else if rules::is_phrase_key(&key) {
+            // `mnemonic: abandon ability able …` runs to the end of the line.
+            let end = phrase_ends.end_of(text, key_start + end);
+            value_start..value_start + text[value_start..end].trim_end().len()
         } else {
-            key_start + start..key_start + end
+            let end = bare_ends.end_of(text, key_start + end);
+            let value = value_start..end;
+            if rules::may_hold_grouped_number(&key) {
+                extend_digit_groups(text, value)
+            } else {
+                value
+            }
         };
         // A GraphQL variable definition, `($password: String!)`, names a type
         // (unlike a shell or PHP assignment, `$password = "…"`).
         if text[..key_start].ends_with('$') && text[key_end..value.start].contains(':') {
             continue;
         }
-        let Some(span) = secret_span(text, key, context, value, bare) else {
+        // A YAML list under the key: `secrets:\n  - abc\n  - def`.
+        if bare
+            && text[key_end..value.start].contains('\n')
+            && text[value.start..].starts_with("- ")
+            && rules::is_sensitive_key(&key, context)
+        {
+            for item in yaml_list_items(text, value.start) {
+                spans.push((item, key.clone()));
+            }
+            continue;
+        }
+        let Some(span) = secret_span(text, &key, context, value, bare) else {
             continue;
         };
         if spans.last().is_some_and(|(last, _)| span.start < last.end) {
             continue;
         }
-        spans.push((span, key.to_string()));
+        spans.push((span, key));
     }
     spans
 }
 
-/// Where bare values end, remembering the last stretch measured: every bare
-/// value that continues inside it ends where it does, so a text such as
+/// The key that ends at `key_end`, and where its name starts. `key`,
+/// `secret`, `token` and `phrase` take the word before them when they are
+/// not sensitive alone in that place, so `API Key: …`, `"access key": …` and
+/// `seed phrase: …` are read as `API_Key`, `access_key` and `seed_phrase`.
+fn two_word_key(text: &str, key_start: usize, key_end: usize) -> (String, usize) {
+    let word = &text[key_start..key_end];
+    let single = || (word.to_string(), key_start);
+    let second = ["key", "secret", "token", "phrase"]
+        .iter()
+        .any(|second| word.eq_ignore_ascii_case(second));
+    if !second || rules::is_sensitive_key(word, KeyContext::Data) {
+        return single();
+    }
+    let Some(before) = text[..key_start].strip_suffix(' ') else {
+        return single();
+    };
+    let first_start = before
+        .rfind(|c: char| !rules::is_key_char(c))
+        .map_or(0, |i| i + before[i..].chars().next().map_or(1, char::len_utf8));
+    let first = &before[first_start..];
+    if first.is_empty() {
+        return single();
+    }
+    (format!("{first}_{word}"), first_start)
+}
+
+/// A grouped number goes on across a single space or dash before another
+/// group of up to six digits (`4111 1111 1111 1111`, `2345-6789-0123`), up to
+/// 19 digits, a card number's longest.
+fn extend_digit_groups(text: &str, value: Range<usize>) -> Range<usize> {
+    let digits = |s: &str| s.bytes().filter(u8::is_ascii_digit).count();
+    if value.is_empty() || !text[value.clone()].bytes().all(|b| b.is_ascii_digit()) {
+        return value;
+    }
+    let mut end = value.end;
+    let mut count = digits(&text[value.clone()]);
+    loop {
+        let rest = &text[end..];
+        let Some(group) = rest.strip_prefix([' ', '-']) else {
+            break;
+        };
+        let len = group.bytes().take_while(u8::is_ascii_digit).count();
+        let ends_word = !group[len..].starts_with(|c: char| c.is_ascii_alphanumeric());
+        if len == 0 || len > 6 || !ends_word || count + len > 19 {
+            break;
+        }
+        count += len;
+        end += 1 + len;
+    }
+    value.start..end
+}
+
+/// The items of a YAML list that starts at `first` (`- abc`), one per line at
+/// the same indentation. Each item is a span; the dashes are kept.
+fn yaml_list_items(text: &str, first: usize) -> Vec<Range<usize>> {
+    let line_start = text[..first].rfind('\n').map_or(0, |i| i + 1);
+    let indent = &text[line_start..first];
+    let mut items = Vec::new();
+    let mut at = line_start;
+    while at < text.len() {
+        let line_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+        let line = text[at..line_end].trim_end_matches('\r');
+        let Some(item) = line.strip_prefix(indent).and_then(|rest| rest.strip_prefix("- ")) else {
+            break;
+        };
+        let item_start = line_end - (text[at..line_end].len() - (indent.len() + 2));
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && !is_masked(trimmed) {
+            let start = item_start + (item.len() - item.trim_start().len());
+            items.push(start..start + trimmed.len());
+        }
+        at = line_end + 1;
+    }
+    items
+}
+
+/// Whether `c` ends a phrase value in text ([`rules::is_phrase_key`]): a line
+/// break, a separator or a quote, but not a space.
+fn ends_phrase(c: char) -> bool {
+    matches!(c, '\n' | '\r' | ',' | '&' | ')' | '}' | '"' | '\'' | '`' | '<')
+}
+
+/// Where values end, remembering the last stretch measured: every value that
+/// continues inside it ends where it does, so a text such as
 /// `password:password:password:…` is measured once, not once per key.
-#[derive(Default)]
-struct BareValueEnds {
+struct ValueEnds {
+    ends_value: fn(char) -> bool,
     measured: Option<Range<usize>>,
 }
 
-impl BareValueEnds {
-    /// Where a bare value whose rest starts at `from` ends.
+impl ValueEnds {
+    fn new(ends_value: fn(char) -> bool) -> Self {
+        Self {
+            ends_value,
+            measured: None,
+        }
+    }
+
+    /// Where a value whose rest starts at `from` ends.
     fn end_of(&mut self, text: &str, from: usize) -> usize {
         if let Some(measured) = &self.measured {
             if measured.start <= from && from <= measured.end {
@@ -327,7 +697,7 @@ impl BareValueEnds {
             }
         }
         let end = text[from..]
-            .find(rules::ends_bare_value)
+            .find(self.ends_value)
             .map_or(text.len(), |i| from + i);
         self.measured = Some(from..end);
         end
@@ -343,8 +713,8 @@ fn secret_span(
     value: Range<usize>,
     bare: bool,
 ) -> Option<Range<usize>> {
-    let card = rules::may_hold_card_number(key) && rules::is_card_number(&text[value.clone()]);
-    if !card && !rules::is_sensitive_key(key, context) {
+    let shaped = rules::may_hold_shaped_secret(key) && rules::is_shaped_secret(key, &text[value.clone()]);
+    if !shaped && !rules::is_sensitive_key(key, context) {
         return None;
     }
     let mut span = value;
@@ -367,10 +737,17 @@ fn secret_span(
         || is_masked(secret)
         // Already masked by the URL pass, and followed by punctuation: `token=[redacted]>`.
         || (secret.starts_with(MASK) && !secret[MASK.len()..].contains(char::is_alphanumeric))
-        // A GraphQL variable or template placeholder: `login(password: $password)`.
-        || (bare && (secret.starts_with('$') || reads_as_prose(text, key, span.clone())))
-        || (rules::is_counter_key(key) && secret.bytes().all(|b| b.is_ascii_digit()));
+        // A GraphQL variable, a template or a format placeholder:
+        // `login(password: $password)`, `console.log("password: %s", pw)`.
+        || (bare && (secret.starts_with('$') || is_format_placeholder(secret) || reads_as_prose(text, key, span.clone())))
+        || (rules::is_counter_key(key) && secret.bytes().all(|b| b.is_ascii_digit()))
+        || rules::is_ordinary_value_for(key, secret);
     (!ordinary).then_some(span)
+}
+
+/// A `console.log` format placeholder: `%s`, `%d`, `%i`, `%f`, `%o`, `%O`, `%c`.
+pub(super) fn is_format_placeholder(value: &str) -> bool {
+    matches!(value, "%s" | "%d" | "%i" | "%f" | "%o" | "%O" | "%c")
 }
 
 /// Where a `;` in a bare value starts another `name=` pair, if one does.
@@ -382,22 +759,28 @@ fn pair_after_semicolon(value: &str) -> Option<usize> {
     })
 }
 
-/// Whether a bare value is the start of a sentence rather than a secret:
-/// an ordinary word (`password: required`), or a small count or plain word
-/// that a sentence goes on after (`session: 3 updates`, `auth: login
-/// succeeded`). Plain words under password-like keys are still masked: a
-/// password can be a word.
+/// Whether a bare value is the start of a sentence rather than a secret, as
+/// far as its key allows ([`rules::prose_rule`]): an ordinary word
+/// (`password: required`), or a small count or short plain word that a
+/// sentence goes on after (`session: 3 updates`, `auth: login succeeded`).
 fn reads_as_prose(text: &str, key: &str, span: Range<usize>) -> bool {
+    let rule = rules::prose_rule(key);
+    if rule == ProseRule::Never {
+        return false;
+    }
     let value = &text[span.clone()];
     if rules::is_prose_word(value) {
         return true;
+    }
+    if rule == ProseRule::ProseWordsOnly {
+        return false;
     }
     let continues = text[span.end..]
         .strip_prefix(' ')
         .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_lowercase()));
     let small_count = value.len() <= 3 && value.bytes().all(|b| b.is_ascii_digit());
-    let plain_word =
-        value.bytes().all(|b| b.is_ascii_lowercase()) && rules::recall_for(key) != Recall::IfPasswordLike;
+    // A run of lowercase letters longer than most words is more likely a token.
+    let plain_word = value.len() <= 16 && value.bytes().all(|b| b.is_ascii_lowercase());
     continues && (small_count || plain_word)
 }
 
@@ -432,7 +815,7 @@ fn decode_entities(text: &str) -> (String, Vec<usize>) {
     let mut i = 0;
     while i < text.len() {
         let entity = text[i..]
-            .starts_with('&')
+            .starts_with(['&', '\\'])
             .then(|| ENTITIES.iter().find(|(entity, _)| text[i..].starts_with(entity)))
             .flatten();
         let (decoded_char, source_len) = match entity {
@@ -645,15 +1028,29 @@ mod tests {
         for text in [
             "auth: login succeeded for sam@example.com in 120ms",
             "[HMR] connected. session: 3 updates",
-            "pin: 3 items",
             "What does `password: required` mean?",
+            "otp: not received? resend",
             ":root{--secret-color:#f00}",
         ] {
             assert_eq!(redact(text), text);
         }
-        // A password can be a word, even mid-sentence; a PIN is not a count.
+        // A password can be a word, even mid-sentence; a PIN, a one-time code
+        // or a card security code is never a count, whatever follows it.
         assert_eq!(redact("password: sunshine is set"), "password: [redacted] is set");
-        assert_eq!(redact("pin: 4321 entered"), "pin: [redacted] entered");
+        for (text, masked) in [
+            ("pin: 4321 entered", "pin: [redacted] entered"),
+            ("pin: 3 items", "pin: [redacted] items"),
+            ("pin: 123 is set", "pin: [redacted] is set"),
+            ("otp: 482 sent", "otp: [redacted] sent"),
+            ("cvv: 123 entered by user", "cvv: [redacted] entered by user"),
+            ("card cvc: 737 accepted", "card cvc: [redacted] accepted"),
+            ("cvv=123 ok", "cvv=[redacted] ok"),
+            ("csc: 123 was valid", "csc: [redacted] was valid"),
+            ("password: 123 is set", "password: [redacted] is set"),
+            ("otp1: 4 otp2: 8", "otp1: [redacted] otp2: [redacted]"),
+        ] {
+            assert_eq!(redact(text), masked, "{text}");
+        }
     }
 
     #[test]
