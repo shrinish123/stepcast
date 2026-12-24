@@ -1,12 +1,17 @@
 //! Saved sessions on disk: finding one by name, the latest report, and the list.
+//!
+//! The host writes `meta.json` when a session ends, so a session folder
+//! without it is still being recorded, or was cut short (the browser or the
+//! host quit mid-recording).
 
+use crate::host::store::META_FILE;
 use crate::paths::Paths;
 use crate::report::REPORT_FILE;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// A saved session, as shown by `stepcast list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -14,25 +19,56 @@ pub struct Session {
     pub name: String,
     /// The session's report, or `None` when it has not been built.
     pub report: Option<PathBuf>,
+    /// Whether the session ended: false while it is being recorded, and for
+    /// a session that was interrupted.
+    pub complete: bool,
 }
 
-/// The folder of the session called `name`. Only plain folder names are
-/// accepted, so a name can never point outside the sessions folder.
+/// The folder of the session called `name`. Only names the host could have
+/// given a session are accepted, so a name can never point outside the
+/// sessions folder.
 pub fn dir(paths: &Paths, name: &str) -> Result<PathBuf> {
     let dir = paths.session(name);
-    if !is_plain_name(name) || !dir.is_dir() {
+    if !is_session_name(name) || !dir.is_dir() {
         bail!("no session named {name:?}; see `stepcast list`");
+    }
+    Ok(dir)
+}
+
+/// Whether the session in `dir` has ended (see the module docs).
+pub fn is_complete(dir: &Path) -> bool {
+    dir.join(META_FILE).is_file()
+}
+
+/// The folder of the session called `name`, for building its report. A
+/// session that has not ended is refused unless `force` is set: it may still
+/// be recording, and the host builds the report itself when it stops.
+pub fn dir_to_build(paths: &Paths, name: &str, force: bool) -> Result<PathBuf> {
+    let dir = dir(paths, name)?;
+    if !force && !is_complete(&dir) {
+        bail!(
+            "session {name:?} has not ended: it may still be recording (run `stepcast stop` \
+             and the report is built then), or it was interrupted. To build a report from what \
+             was saved, run `stepcast report --force {name}`"
+        );
     }
     Ok(dir)
 }
 
 /// The report of the session called `name`, which must already be built.
 pub fn report(paths: &Paths, name: &str) -> Result<PathBuf> {
-    let report = dir(paths, name)?.join(REPORT_FILE);
-    if !report.is_file() {
-        bail!("session {name:?} has no report yet; build it with `stepcast report {name}`");
+    let dir = dir(paths, name)?;
+    let report = dir.join(REPORT_FILE);
+    if report.is_file() {
+        return Ok(report);
     }
-    Ok(report)
+    if !is_complete(&dir) {
+        bail!(
+            "session {name:?} has no report: it may still be recording, so stop it first \
+             (`stepcast stop`); if it was interrupted, build one with `stepcast report --force {name}`"
+        );
+    }
+    bail!("session {name:?} has no report yet; build it with `stepcast report {name}`");
 }
 
 /// The report of the most recently finished session.
@@ -73,23 +109,29 @@ pub fn list(paths: &Paths) -> Result<Vec<Session>> {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        if !is_session_name(name) {
+            continue;
+        }
         let report = path.join(REPORT_FILE);
         sessions.push(Session {
             name: name.to_owned(),
             report: report.is_file().then_some(report),
+            complete: is_complete(&path),
         });
     }
     sessions.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(sessions)
 }
 
-/// True for a single, ordinary path component such as `2026-12-24T10-00-00-000`.
-fn is_plain_name(name: &str) -> bool {
-    let mut components = Path::new(name).components();
-    matches!(
-        (components.next(), components.next()),
-        (Some(Component::Normal(only)), None) if only == name
-    )
+/// The host's rule for session IDs, which become folder names: 1 to 64 ASCII
+/// letters, digits, `.`, `_` or `-`, not starting with `.`. Keep it the same
+/// as `SessionStore::session_dir` in `src/host/store.rs`.
+fn is_session_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && !name.starts_with('.')
 }
 
 #[cfg(test)]
@@ -103,6 +145,10 @@ mod tests {
             fs::create_dir_all(paths.session(name)).unwrap();
         }
         (tmp, paths)
+    }
+
+    fn finish(paths: &Paths, name: &str) {
+        fs::write(paths.session(name).join(META_FILE), "{}").unwrap();
     }
 
     #[test]
@@ -126,16 +172,57 @@ mod tests {
     }
 
     #[test]
+    fn session_names_follow_the_hosts_rule() {
+        let longest = "a".repeat(64);
+        for good in ["s1", "2026-12-24T10-00-00-000-t2", "a.b_c-d", longest.as_str()] {
+            assert!(is_session_name(good), "{good:?}");
+        }
+        let too_long = "a".repeat(65);
+        for bad in ["", ".hidden", "a b", "a/b", "é", "a\nb", too_long.as_str()] {
+            assert!(!is_session_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn report_needs_a_built_report() {
         let (_tmp, paths) = paths_with_sessions(&["s1"]);
+        finish(&paths, "s1");
         let err = report(&paths, "s1").unwrap_err();
-        assert!(err.to_string().contains("stepcast report s1"), "{err}");
+        assert!(
+            err.to_string().contains("build it with `stepcast report s1`"),
+            "{err}"
+        );
 
         fs::write(paths.session("s1").join(REPORT_FILE), "<html>").unwrap();
         assert_eq!(
             report(&paths, "s1").unwrap(),
             paths.session("s1").join(REPORT_FILE)
         );
+    }
+
+    #[test]
+    fn report_of_an_unfinished_session_says_it_may_be_recording() {
+        let (_tmp, paths) = paths_with_sessions(&["s1"]);
+        let err = report(&paths, "s1").unwrap_err().to_string();
+        assert!(err.contains("may still be recording"), "{err}");
+        assert!(err.contains("stepcast report --force s1"), "{err}");
+
+        // A report built with --force opens.
+        fs::write(paths.session("s1").join(REPORT_FILE), "<html>").unwrap();
+        assert!(report(&paths, "s1").is_ok());
+    }
+
+    #[test]
+    fn building_an_unfinished_session_needs_force() {
+        let (_tmp, paths) = paths_with_sessions(&["s1"]);
+        let err = dir_to_build(&paths, "s1", false).unwrap_err().to_string();
+        assert!(err.contains("has not ended"), "{err}");
+        assert!(err.contains("--force"), "{err}");
+        assert_eq!(dir_to_build(&paths, "s1", true).unwrap(), paths.session("s1"));
+
+        finish(&paths, "s1");
+        assert_eq!(dir_to_build(&paths, "s1", false).unwrap(), paths.session("s1"));
+        assert!(dir_to_build(&paths, "missing", true).is_err());
     }
 
     #[test]
@@ -154,21 +241,31 @@ mod tests {
     }
 
     #[test]
-    fn list_is_sorted_and_marks_sessions_without_a_report() {
-        let (_tmp, paths) = paths_with_sessions(&["2026-12-24T10", "2026-12-23T09"]);
+    fn list_is_sorted_and_says_which_sessions_ended() {
+        let (_tmp, paths) =
+            paths_with_sessions(&["2026-12-24T10", "2026-12-23T09", "2026-12-22T08", ".hidden"]);
         fs::write(paths.session("2026-12-23T09").join(REPORT_FILE), "<html>").unwrap();
+        finish(&paths, "2026-12-23T09");
+        finish(&paths, "2026-12-22T08");
         fs::write(paths.sessions().join("stray-file"), "").unwrap();
 
         assert_eq!(
             list(&paths).unwrap(),
             vec![
                 Session {
+                    name: "2026-12-22T08".into(),
+                    report: None,
+                    complete: true,
+                },
+                Session {
                     name: "2026-12-23T09".into(),
                     report: Some(paths.session("2026-12-23T09").join(REPORT_FILE)),
+                    complete: true,
                 },
                 Session {
                     name: "2026-12-24T10".into(),
                     report: None,
+                    complete: false,
                 },
             ]
         );

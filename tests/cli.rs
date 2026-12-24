@@ -1,0 +1,406 @@
+//! The `stepcast` binary end to end, with `HOME` and `STEPCAST_HOME` in a
+//! temporary folder: what each command prints to stdout and stderr, and its
+//! exit code.
+
+use serde_json::{Value, json};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use stepcast::host::store::SessionStore;
+use stepcast::protocol::FromExtension;
+
+const FINISHED: &str = "2026-12-23T09-00-00-000-t1";
+const RECORDING: &str = "2026-12-24T10-00-00-000-t2";
+
+struct Env {
+    _tmp: tempfile::TempDir,
+    /// The temporary folder with symlinks resolved, as the binary sees its
+    /// current folder (on macOS the temp folder is under a symlink).
+    root: PathBuf,
+}
+
+impl Env {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let env = Self { _tmp: tmp, root };
+        fs::create_dir_all(env.home()).unwrap();
+        fs::create_dir_all(env.stepcast_home()).unwrap();
+        env
+    }
+
+    fn home(&self) -> PathBuf {
+        self.root.join("home")
+    }
+
+    fn stepcast_home(&self) -> PathBuf {
+        self.root.join("stepcast")
+    }
+
+    fn session(&self, name: &str) -> PathBuf {
+        self.stepcast_home().join("sessions").join(name)
+    }
+
+    /// A finished session and one still being recorded (no `meta.json`).
+    fn with_sessions(self) -> Self {
+        let mut store = SessionStore::new(self.stepcast_home().join("sessions"));
+        for name in [FINISHED, RECORDING] {
+            store
+                .handle(FromExtension::SessionStart {
+                    session: name.into(),
+                    t: 1000.0,
+                    url: "https://app.test".into(),
+                    title: "App".into(),
+                })
+                .unwrap();
+        }
+        store
+            .handle(FromExtension::SessionEnd {
+                session: FINISHED.into(),
+                t: 2000.0,
+                reason: "stopped".into(),
+            })
+            .unwrap();
+        // Dropping the store flushes the open session's events without ending it.
+        drop(store);
+        assert!(self.session(FINISHED).join("meta.json").is_file());
+        assert!(!self.session(RECORDING).join("meta.json").exists());
+        self
+    }
+
+    /// Stand-ins for `open` and `xdg-open` that write their argument to `opened`.
+    fn fake_opener(&self) -> PathBuf {
+        let bin = self.root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let log = self.root.join("opened");
+        for name in ["open", "xdg-open"] {
+            let script = bin.join(name);
+            fs::write(
+                &script,
+                format!("#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\n", log.display()),
+            )
+            .unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        bin
+    }
+
+    fn opened(&self) -> String {
+        fs::read_to_string(self.root.join("opened")).unwrap_or_default()
+    }
+
+    /// The folder `stepcast install` looks in for browsers under this `HOME`.
+    fn browsers_root(&self) -> PathBuf {
+        if cfg!(target_os = "macos") {
+            self.home().join("Library/Application Support")
+        } else {
+            self.home().join(".config")
+        }
+    }
+
+    fn chrome_dir(&self) -> PathBuf {
+        let chrome = if cfg!(target_os = "macos") {
+            "Google/Chrome"
+        } else {
+            "google-chrome"
+        };
+        self.browsers_root().join(chrome)
+    }
+
+    fn run(&self, args: &[&str]) -> Run {
+        let path = std::env::join_paths(
+            std::iter::once(self.root.join("bin")).chain(std::env::split_paths(
+                &std::env::var_os("PATH").unwrap_or_default(),
+            )),
+        )
+        .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_stepcast"))
+            .args(args)
+            .current_dir(&self.root)
+            .env_clear()
+            .env("HOME", self.home())
+            .env("STEPCAST_HOME", self.stepcast_home())
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        Run(output)
+    }
+}
+
+struct Run(Output);
+
+impl Run {
+    fn stdout(&self) -> String {
+        String::from_utf8(self.0.stdout.clone()).unwrap()
+    }
+
+    fn stderr(&self) -> String {
+        String::from_utf8(self.0.stderr.clone()).unwrap()
+    }
+
+    fn code(&self) -> i32 {
+        self.0.status.code().unwrap()
+    }
+
+    #[track_caller]
+    fn success(&self) -> &Self {
+        assert_eq!(
+            self.code(),
+            0,
+            "stdout: {}\nstderr: {}",
+            self.stdout(),
+            self.stderr()
+        );
+        self
+    }
+
+    #[track_caller]
+    fn failure(&self, code: i32) -> &Self {
+        assert_eq!(
+            self.code(),
+            code,
+            "stdout: {}\nstderr: {}",
+            self.stdout(),
+            self.stderr()
+        );
+        assert_eq!(self.stdout(), "", "nothing on stdout when a command fails");
+        self
+    }
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn list_marks_sessions_that_have_not_ended() {
+    let env = Env::new();
+    let run = env.run(&["list"]);
+    run.success();
+    assert_eq!(run.stdout(), "");
+    assert_eq!(run.stderr(), "No sessions yet.\n");
+
+    let env = env.with_sessions();
+    let run = env.run(&["list"]);
+    run.success();
+    assert_eq!(
+        run.stdout(),
+        format!("{FINISHED}  (no report)\n{RECORDING}  (recording or interrupted)\n")
+    );
+    assert_eq!(run.stderr(), "");
+}
+
+#[test]
+fn list_json_says_which_sessions_are_complete() {
+    let env = Env::new();
+    let run = env.run(&["list", "--json"]);
+    run.success();
+    assert_eq!(serde_json::from_str::<Value>(&run.stdout()).unwrap(), json!([]));
+
+    let env = env.with_sessions();
+    let run = env.run(&["list", "--json"]);
+    run.success();
+    assert_eq!(
+        serde_json::from_str::<Value>(&run.stdout()).unwrap(),
+        json!([
+            { "name": FINISHED, "report": null, "complete": true },
+            { "name": RECORDING, "report": null, "complete": false },
+        ])
+    );
+}
+
+#[test]
+fn report_builds_finished_sessions_and_needs_force_for_the_rest() {
+    let env = Env::new().with_sessions();
+
+    let run = env.run(&["report", FINISHED]);
+    run.success();
+    let report = env.session(FINISHED).join("report.html");
+    assert_eq!(run.stdout(), format!("{}\n", report.display()));
+    assert!(report.is_file());
+
+    let run = env.run(&["report", RECORDING]);
+    run.failure(1);
+    assert!(
+        run.stderr().contains("may still be recording"),
+        "{}",
+        run.stderr()
+    );
+    assert!(
+        run.stderr()
+            .contains(&format!("stepcast report --force {RECORDING}")),
+        "{}",
+        run.stderr()
+    );
+    assert!(!env.session(RECORDING).join("report.html").exists());
+
+    let run = env.run(&["report", "--force", RECORDING]);
+    run.success();
+    let report = env.session(RECORDING).join("report.html");
+    assert_eq!(run.stdout(), format!("{}\n", report.display()));
+    assert!(report.is_file());
+
+    let run = env.run(&["list", "--json"]);
+    let listed: Value = serde_json::from_str(&run.success().stdout()).unwrap();
+    assert_eq!(
+        listed[1]["complete"], false,
+        "a forced report does not end the session"
+    );
+
+    for missing in ["missing", "../stepcast", ".hidden"] {
+        let run = env.run(&["report", missing]);
+        run.failure(1);
+        assert!(run.stderr().contains("no session named"), "{}", run.stderr());
+    }
+    env.run(&["report"]).failure(2);
+}
+
+#[test]
+fn open_opens_reports_with_the_desktop_opener() {
+    let env = Env::new().with_sessions();
+    env.fake_opener();
+
+    let run = env.run(&["open", FINISHED]);
+    run.failure(1);
+    assert!(
+        run.stderr()
+            .contains(&format!("build it with `stepcast report {FINISHED}`")),
+        "{}",
+        run.stderr()
+    );
+
+    let run = env.run(&["open", RECORDING]);
+    run.failure(1);
+    assert!(
+        run.stderr().contains("may still be recording"),
+        "{}",
+        run.stderr()
+    );
+    assert!(run.stderr().contains("--force"), "{}", run.stderr());
+
+    let run = env.run(&["open"]);
+    run.failure(1);
+    assert!(run.stderr().contains("no report yet"), "{}", run.stderr());
+    assert_eq!(env.opened(), "", "nothing opened");
+
+    env.run(&["report", FINISHED]).success();
+    let report = env.session(FINISHED).join("report.html");
+    let run = env.run(&["open", FINISHED]);
+    run.success();
+    assert_eq!(run.stdout(), format!("{}\n", report.display()));
+    assert_eq!(env.opened(), format!("{}\n", report.display()));
+
+    // `open` alone follows the `latest` file the host writes.
+    fs::write(
+        env.stepcast_home().join("latest"),
+        format!("{}\n", report.display()),
+    )
+    .unwrap();
+    let run = env.run(&["open"]);
+    run.success();
+    assert_eq!(run.stdout(), format!("{}\n", report.display()));
+}
+
+#[test]
+fn recording_commands_need_the_host() {
+    let env = Env::new();
+    for args in [&["start"][..], &["mark", "a note"], &["stop"]] {
+        let run = env.run(args);
+        run.failure(1);
+        assert!(
+            run.stderr().contains("stepcast is not running"),
+            "{args:?}: {}",
+            run.stderr()
+        );
+        assert!(
+            run.stderr().contains("STEPCAST_HOME is set"),
+            "{args:?}: {}",
+            run.stderr()
+        );
+    }
+    let run = env.run(&["start", "--match", ""]);
+    run.failure(2);
+}
+
+#[test]
+fn install_and_uninstall_write_and_remove_the_manifests() {
+    let env = Env::new();
+
+    let run = env.run(&["install"]);
+    run.failure(1);
+    assert!(run.stderr().contains("Open the browser once"), "{}", run.stderr());
+    assert!(run.stderr().contains("--user-data-dir"), "{}", run.stderr());
+
+    fs::create_dir_all(env.chrome_dir()).unwrap();
+    let run = env.run(&["install"]);
+    run.success();
+    let manifest = env
+        .chrome_dir()
+        .join("NativeMessagingHosts/dev.stepcast.host.json");
+    assert!(
+        run.stdout()
+            .contains(&format!("Registered with Google Chrome: {}", manifest.display())),
+        "{}",
+        run.stdout()
+    );
+    let exe = env!("CARGO_BIN_EXE_stepcast");
+    assert!(
+        run.stdout().contains(&format!("The browser will start {exe}")),
+        "{}",
+        run.stdout()
+    );
+    assert!(run.stderr().contains("Cargo build folder"), "{}", run.stderr());
+    assert_eq!(read_json(&manifest)["path"], exe);
+    assert_eq!(read_json(&manifest)["name"], "dev.stepcast.host");
+
+    let run = env.run(&["uninstall"]);
+    run.success();
+    assert_eq!(
+        run.stdout(),
+        format!("Removed from Google Chrome: {}\n", manifest.display())
+    );
+    assert!(!manifest.exists());
+
+    let run = env.run(&["uninstall"]);
+    run.success();
+    assert_eq!(run.stdout(), "stepcast was not registered with any browser.\n");
+}
+
+#[test]
+fn install_into_a_user_data_dir() {
+    let env = Env::new();
+    let profile = env.root.join("playwright-profile");
+
+    let run = env.run(&["install", "--user-data-dir", "playwright-profile"]);
+    run.failure(1);
+    assert!(run.stderr().contains("is not a folder"), "{}", run.stderr());
+    assert!(!profile.exists());
+
+    fs::create_dir_all(&profile).unwrap();
+    // A relative DIR is taken from the current folder.
+    let run = env.run(&["install", "--user-data-dir", "playwright-profile"]);
+    run.success();
+    let manifest = profile.join("NativeMessagingHosts/dev.stepcast.host.json");
+    assert!(
+        run.stdout()
+            .starts_with(&format!("Registered: {}\n", manifest.display())),
+        "{}",
+        run.stdout()
+    );
+    assert_eq!(read_json(&manifest)["path"], env!("CARGO_BIN_EXE_stepcast"));
+    // Nothing is written to the browsers' usual folders.
+    assert!(!env.browsers_root().exists());
+
+    // A plain uninstall leaves it; uninstall with the folder removes it.
+    env.run(&["uninstall"]).success();
+    assert!(manifest.exists());
+    let dir = profile.to_str().unwrap();
+    let run = env.run(&["uninstall", "--user-data-dir", dir]);
+    run.success();
+    assert_eq!(run.stdout(), format!("Removed: {}\n", manifest.display()));
+    assert!(!manifest.exists());
+    let run = env.run(&["uninstall", "--user-data-dir", dir]);
+    run.success();
+    assert_eq!(run.stdout(), format!("stepcast was not registered in {dir}.\n"));
+}

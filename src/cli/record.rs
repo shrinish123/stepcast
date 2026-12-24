@@ -43,7 +43,7 @@ fn expect_ok(response: ControlResponse) -> Result<()> {
 fn expect_report(response: ControlResponse) -> Result<Vec<String>> {
     match response {
         // `others` are the reports of other tabs that ended while stop waited, oldest first.
-        ControlResponse::Report { path, mut others } => {
+        ControlResponse::Report { path, mut others, .. } => {
             others.push(path);
             Ok(others)
         }
@@ -86,6 +86,13 @@ mod tests {
         (tmp, socket, handle)
     }
 
+    /// A `report` reply, built from JSON so the tests keep compiling when the
+    /// reply gains fields.
+    fn report_reply(path: &str, others: &[&str]) -> ControlResponse {
+        serde_json::from_value(serde_json::json!({ "type": "report", "path": path, "others": others }))
+            .unwrap()
+    }
+
     fn sent(handle: std::thread::JoinHandle<String>) -> ControlRequest {
         serde_json::from_str(handle.join().unwrap().trim()).unwrap()
     }
@@ -125,10 +132,7 @@ mod tests {
 
     #[test]
     fn stop_returns_the_report_path() {
-        let (_tmp, socket, host) = fake_host(ControlResponse::Report {
-            path: "/home/me/.stepcast/sessions/s1/report.html".into(),
-            others: vec![],
-        });
+        let (_tmp, socket, host) = fake_host(report_reply("/home/me/.stepcast/sessions/s1/report.html", &[]));
         assert_eq!(
             stop(&socket).unwrap(),
             ["/home/me/.stepcast/sessions/s1/report.html"]
@@ -138,10 +142,7 @@ mod tests {
 
     #[test]
     fn stop_returns_every_tab_report_newest_last() {
-        let (_tmp, socket, _host) = fake_host(ControlResponse::Report {
-            path: "/s/b/report.html".into(),
-            others: vec!["/s/a/report.html".into()],
-        });
+        let (_tmp, socket, _host) = fake_host(report_reply("/s/b/report.html", &["/s/a/report.html"]));
         assert_eq!(stop(&socket).unwrap(), ["/s/a/report.html", "/s/b/report.html"]);
     }
 
@@ -159,11 +160,7 @@ mod tests {
     #[test]
     fn unexpected_replies_are_errors() {
         assert!(expect_report(ControlResponse::Ok).is_err());
-        let err = expect_ok(ControlResponse::Report {
-            path: "x".into(),
-            others: vec![],
-        })
-        .unwrap_err();
+        let err = expect_ok(report_reply("x", &[])).unwrap_err();
         assert!(err.to_string().contains("unexpected reply"), "{err}");
     }
 
