@@ -143,7 +143,7 @@ fn a_recording_stopped_from_the_cli_is_saved_and_the_host_exits_cleanly() {
     let dir = host.path("sessions/s1");
     let reply = cli.join().unwrap();
     assert!(
-        matches!(&reply, ControlResponse::Report { path, others, failed } if Path::new(path) == dir && others.is_empty() && failed.is_empty()),
+        matches!(&reply, ControlResponse::Stopped { reports, failed } if reports.len() == 1 && Path::new(&reports[0]) == dir && failed.is_empty()),
         "{reply:?}"
     );
     let told = host.receive();

@@ -3,8 +3,13 @@
 //! ended to be saved.
 
 use super::NOTHING_RECORDED;
-use crate::protocol::{ControlResponse, RequestId};
+use crate::protocol::{ControlResponse, FailedSession, RequestId};
 use std::sync::mpsc::Sender;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Request IDs stay below this, JavaScript's largest exact integer, so the
+/// extension echoes them unchanged.
+const MAX_ID: WaitId = (1 << 53) - 1;
 
 /// Identifies a CLI request waiting for the extension, so that one which
 /// gives up can be forgotten. A `start`'s ID is also the `request` sent to
@@ -21,31 +26,28 @@ struct StopWaiter {
     reply: Sender<ControlResponse>,
     /// The sessions this `stop` waits to end: those open when it was asked.
     sessions: Vec<String>,
-    /// Asked while nothing was recorded: the sessions that start while it
-    /// waits are added to `sessions`, since the extension may have been
-    /// starting a tab as `stop` reached it, and then ends that tab too.
+    /// Asked while nothing was recorded: until its grace is over (see
+    /// [`Waiting::end_adoption`]), the sessions that start are added to
+    /// `sessions`, since the extension may have been starting a tab as
+    /// `stop` reached it, and then ends that tab too.
     adopts: bool,
     /// Report files saved while it waits, in order.
     saved: Vec<String>,
-    /// Sessions that ended without a report while it waits, one line each.
-    failed: Vec<String>,
+    /// Sessions that ended without a report while it waits, in order.
+    failed: Vec<FailedSession>,
 }
 
 impl StopWaiter {
-    /// The reply: the reports saved, with the failures beside them; an error
-    /// when no session that ended has a report; `None` when none ended.
-    fn reply(mut self) -> Option<ControlResponse> {
-        match self.saved.pop() {
-            Some(path) => Some(ControlResponse::Report {
-                path,
-                others: self.saved,
-                failed: self.failed,
-            }),
-            None if self.failed.is_empty() => None,
-            None => Some(ControlResponse::Error {
-                message: self.failed.join("; "),
-            }),
+    /// The reply: the reports saved and the sessions that failed; `None`
+    /// when no session ended.
+    fn reply(self) -> Option<ControlResponse> {
+        if self.saved.is_empty() && self.failed.is_empty() {
+            return None;
         }
+        Some(ControlResponse::Stopped {
+            reports: self.saved,
+            failed: self.failed,
+        })
     }
 
     fn answer(self, otherwise: &ControlResponse) {
@@ -56,8 +58,10 @@ impl StopWaiter {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Waiting {
+    /// The last ID given out. It starts from the time and the process ID,
+    /// so that a late answer to an earlier host's `start` matches no
+    /// request of this one.
     last_id: WaitId,
     start: Vec<StartWaiter>,
     stop: Vec<StopWaiter>,
@@ -66,10 +70,47 @@ pub(super) struct Waiting {
     echoes_requests: bool,
 }
 
+impl Default for Waiting {
+    fn default() -> Self {
+        Self::starting_after(first_id())
+    }
+}
+
+/// Where this process's request IDs start: milliseconds since the epoch
+/// times 1024, plus the low bits of the process ID. Below [`MAX_ID`] until
+/// the 23rd century.
+fn first_id() -> WaitId {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let pid = u64::from(std::process::id()) % 1024;
+    millis.saturating_mul(1024).saturating_add(pid) % (MAX_ID / 2)
+}
+
 impl Waiting {
+    /// Requests waiting for nothing yet, whose IDs start after `last_id`.
+    fn starting_after(last_id: WaitId) -> Self {
+        Self {
+            last_id,
+            start: Vec::new(),
+            stop: Vec::new(),
+            echoes_requests: false,
+        }
+    }
+
     pub fn next_id(&mut self) -> WaitId {
-        self.last_id += 1;
+        self.last_id = if self.last_id >= MAX_ID {
+            1
+        } else {
+            self.last_id + 1
+        };
         self.last_id
+    }
+
+    /// Notes that the extension echoes request IDs (its `hello` said so):
+    /// answers without one answer no `start`, from the first one on.
+    pub fn expect_echoes(&mut self) {
+        self.echoes_requests = true;
     }
 
     pub fn wait_for_start(&mut self, id: WaitId, reply: Sender<ControlResponse>) {
@@ -117,6 +158,14 @@ impl Waiting {
         }
     }
 
+    /// Ends the grace of the `stop` request `id`: sessions that start from
+    /// now on (from the popup, say) no longer keep it waiting.
+    pub fn end_adoption(&mut self, id: WaitId) {
+        if let Some(waiter) = self.stop.iter_mut().find(|w| w.id == id) {
+            waiter.adopts = false;
+        }
+    }
+
     /// Tells every waiting `stop` about a report that was saved.
     pub fn stop_saved(&mut self, path: &str) {
         for waiter in &mut self.stop {
@@ -125,9 +174,9 @@ impl Waiting {
     }
 
     /// Tells every waiting `stop` about a session that ended without a report.
-    pub fn stop_failed(&mut self, failure: &str) {
+    pub fn stop_failed(&mut self, failure: &FailedSession) {
         for waiter in &mut self.stop {
-            waiter.failed.push(failure.to_string());
+            waiter.failed.push(failure.clone());
         }
     }
 
@@ -215,6 +264,14 @@ mod tests {
         assert_eq!(second.try_recv().unwrap(), ControlResponse::Ok);
     }
 
+    fn failed(session: &str) -> FailedSession {
+        FailedSession {
+            session: session.into(),
+            dir: format!("/s/{session}"),
+            reason: format!("session {session}: no"),
+        }
+    }
+
     #[test]
     fn each_stop_lists_what_ended_while_it_waited() {
         let mut waiting = Waiting::default();
@@ -225,21 +282,62 @@ mod tests {
         let (two, second) = mpsc::channel();
         let id = waiting.next_id();
         waiting.wait_for_stop(id, two, vec!["b".into()]);
-        waiting.stop_failed("session b: no");
+        waiting.stop_failed(&failed("b"));
         waiting.answer_stops(|_| true);
         assert_eq!(
             first.try_recv().unwrap(),
-            ControlResponse::Report {
-                path: "/s/a".into(),
-                others: Vec::new(),
-                failed: vec!["session b: no".into()],
+            ControlResponse::Stopped {
+                reports: vec!["/s/a".into()],
+                failed: vec![failed("b")],
             }
         );
+        // No session got a report: still the list, never a flat error.
         assert_eq!(
             second.try_recv().unwrap(),
-            ControlResponse::Error {
-                message: "session b: no".into()
+            ControlResponse::Stopped {
+                reports: Vec::new(),
+                failed: vec![failed("b")],
             }
         );
+    }
+
+    #[test]
+    fn a_stop_adopts_sessions_only_during_its_grace() {
+        let mut waiting = Waiting::default();
+        let (reply, _answer) = mpsc::channel();
+        let id = waiting.next_id();
+        waiting.wait_for_stop(id, reply, Vec::new());
+        waiting.session_started("racing");
+        waiting.end_adoption(id);
+        waiting.session_started("popup");
+        assert_eq!(waiting.stop_sessions(id).unwrap(), ["racing"]);
+    }
+
+    #[test]
+    fn request_ids_differ_between_hosts_and_stay_exact_in_javascript() {
+        let first = first_id();
+        assert!(first > 1_000_000 && first < MAX_ID, "{first}");
+        let mut waiting = Waiting::starting_after(MAX_ID - 1);
+        assert_eq!(waiting.next_id(), MAX_ID);
+        assert_eq!(waiting.next_id(), 1);
+        // A host started a millisecond later gives out IDs far from this one's.
+        let mut earlier = Waiting::starting_after(first);
+        let mut later = Waiting::starting_after(first + 1024);
+        let earlier: Vec<_> = (0..100).map(|_| earlier.next_id()).collect();
+        assert!(!earlier.contains(&later.next_id()));
+    }
+
+    #[test]
+    fn a_hello_that_promises_echoes_protects_the_first_start() {
+        let mut waiting = Waiting::default();
+        waiting.expect_echoes();
+        let (reply, answer) = mpsc::channel();
+        let id = waiting.next_id();
+        waiting.wait_for_start(id, reply);
+        // A recording started from the popup before any echo.
+        waiting.answer_start(None, &ControlResponse::Ok);
+        assert!(answer.try_recv().is_err());
+        waiting.answer_start(Some(id), &ControlResponse::Ok);
+        assert_eq!(answer.try_recv().unwrap(), ControlResponse::Ok);
     }
 }

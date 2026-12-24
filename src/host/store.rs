@@ -6,7 +6,7 @@
 //! folder names, and each session has a size limit so a busy page cannot fill
 //! the disk.
 
-use super::files::write_atomic;
+use super::files::{sync_dir, write_atomic};
 use super::log;
 use crate::protocol::{Element, FromExtension, Millis, Record, StepKind};
 use crate::redact::{MASK, Redactor, Verdict};
@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
 /// The events of a session, one JSON [`Record`] per line.
@@ -45,6 +46,8 @@ pub struct SessionMeta {
 
 struct OpenSession {
     id: String,
+    /// Counts the sessions started by this host, to save them in that order.
+    started: u64,
     dir: PathBuf,
     events: BufWriter<File>,
     redactor: Redactor,
@@ -130,7 +133,14 @@ impl OpenSession {
             self.unsaved_redactions += self.redactor.count() - before;
             return Ok(());
         }
-        fs::write(&path, &bytes).with_context(|| format!("writing {}", path.display()))?;
+        // Synced, as events.jsonl is when the session ends: a session with a
+        // meta.json has every picture its events name.
+        File::create_new(&path)
+            .and_then(|mut file| {
+                file.write_all(&bytes)?;
+                file.sync_all()
+            })
+            .with_context(|| format!("writing {}", path.display()))?;
         self.screenshots += 1;
         self.bytes_written += bytes.len() as u64;
         self.write_line(&line)
@@ -142,6 +152,9 @@ impl OpenSession {
         self.events.flush().context("writing events.jsonl")?;
         // Synced before meta.json is written: a session with a meta.json is complete.
         self.events.get_ref().sync_all().context("writing events.jsonl")?;
+        // And the names of the pictures in their folder; meta.json's own
+        // write syncs the session folder, with events.jsonl and shots/ in it.
+        sync_dir(&self.dir.join(SHOTS_DIR));
         let meta = SessionMeta {
             redactions: self.redactor.count() - self.unsaved_redactions,
             screenshots: self.screenshots,
@@ -158,6 +171,8 @@ pub struct SessionStore {
     sessions_dir: PathBuf,
     max_session_bytes: u64,
     open: HashMap<String, OpenSession>,
+    /// How many sessions this host has started.
+    started: u64,
     /// Makes the host panic while it starts ("session-start") or saves
     /// ("session-end") a session, as a bug could, after the store has
     /// changed: a started session is not open yet, a saved one no longer is.
@@ -171,6 +186,7 @@ impl SessionStore {
             sessions_dir: sessions_dir.into(),
             max_session_bytes: MAX_SESSION_BYTES,
             open: HashMap::new(),
+            started: 0,
             #[cfg(test)]
             panic_in: None,
         }
@@ -253,11 +269,17 @@ impl SessionStore {
     }
 
     /// Ends every open session, for when the extension goes away without
-    /// ending them. Returns each session's folder, or why it could not be saved.
-    pub fn finish_all(&mut self, t: Millis, reason: &str) -> Vec<Result<PathBuf>> {
-        let mut ids: Vec<String> = self.open.keys().cloned().collect();
+    /// ending them, in the order they started. Returns each session's name
+    /// with its folder, or why it could not be saved.
+    pub fn finish_all(&mut self, t: Millis, reason: &str) -> Vec<(String, Result<PathBuf>)> {
+        let mut ids: Vec<(u64, String)> = self.open.values().map(|s| (s.started, s.id.clone())).collect();
         ids.sort();
-        ids.iter().map(|id| self.finish(id, t, reason)).collect()
+        ids.into_iter()
+            .map(|(_, id)| {
+                let saved = self.finish(&id, t, reason);
+                (id, saved)
+            })
+            .collect()
     }
 
     pub fn is_recording(&self) -> bool {
@@ -302,11 +324,44 @@ impl SessionStore {
             .with_context(|| format!("creating {}", self.sessions_dir.display()))?;
         // `create_dir`, not `create_dir_all`: never write into an earlier session's folder.
         fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        // The folder is this session's from here on. A start that fails or
+        // panics after this removes it: it holds no more than the start, and
+        // a folder without meta.json would look like a recording forever.
+        let opened = panic::catch_unwind(AssertUnwindSafe(|| self.open_session(id, &dir, t, url, title)));
+        match opened {
+            Ok(Ok(session)) => {
+                self.open.insert(id.to_string(), session);
+                Ok(())
+            }
+            Ok(Err(err)) => {
+                remove_unstarted(&dir);
+                Err(err)
+            }
+            Err(panicked) => {
+                remove_unstarted(&dir);
+                panic::resume_unwind(panicked)
+            }
+        }
+    }
+
+    /// Fills the new folder `dir` of session `id` and writes its first record.
+    fn open_session(
+        &mut self,
+        id: &str,
+        dir: &Path,
+        t: Millis,
+        url: &str,
+        title: &str,
+    ) -> Result<OpenSession> {
+        // The new folder's name lasts through a crash of the system, as its files do.
+        sync_dir(&self.sessions_dir);
         fs::create_dir(dir.join(SHOTS_DIR)).context("creating the shots folder")?;
         let events = File::create_new(dir.join(EVENTS_FILE)).context("creating events.jsonl")?;
+        self.started += 1;
         let mut session = OpenSession {
             id: id.to_string(),
-            dir,
+            started: self.started,
+            dir: dir.to_path_buf(),
             events: BufWriter::new(events),
             redactor: Redactor::new(),
             unsaved_redactions: 0,
@@ -322,8 +377,7 @@ impl SessionStore {
         if self.panic_in == Some("session-start") {
             panic!("a bug while starting a session");
         }
-        self.open.insert(id.to_string(), session);
-        Ok(())
+        Ok(session)
     }
 
     fn finish(&mut self, id: &str, t: Millis, reason: &str) -> Result<PathBuf> {
@@ -351,6 +405,20 @@ impl SessionStore {
             bail!("invalid session id {}", log::quote(id));
         }
         Ok(self.sessions_dir.join(id))
+    }
+}
+
+/// Removes the folder of a session that did not start, logging what happens.
+fn remove_unstarted(dir: &Path) {
+    match fs::remove_dir_all(dir) {
+        Ok(()) => log::info(&format!(
+            "removed {} of a session that could not start",
+            dir.display()
+        )),
+        Err(err) => log::info(&format!(
+            "error removing {} of a session that could not start: {err}",
+            dir.display()
+        )),
     }
 }
 
@@ -660,12 +728,21 @@ mod tests {
         let mut store = SessionStore::new(tmp.path());
         store.handle(start("a")).unwrap();
         store.handle(start("b")).unwrap();
-        let dirs: Vec<PathBuf> = store
+        store.handle(start("0-started-last")).unwrap();
+        let (ids, dirs): (Vec<String>, Vec<PathBuf>) = store
             .finish_all(3.0, "host exited")
             .into_iter()
-            .map(Result::unwrap)
-            .collect();
-        assert_eq!(dirs, vec![tmp.path().join("a"), tmp.path().join("b")]);
+            .map(|(id, dir)| (id, dir.unwrap()))
+            .unzip();
+        assert_eq!(ids, ["a", "b", "0-started-last"]);
+        assert_eq!(
+            dirs,
+            vec![
+                tmp.path().join("a"),
+                tmp.path().join("b"),
+                tmp.path().join("0-started-last")
+            ]
+        );
         assert!(!store.is_recording());
         for dir in dirs {
             assert!(dir.join("meta.json").exists());
@@ -796,5 +873,35 @@ mod tests {
         assert_eq!(fs::read_dir(dir.join("shots")).unwrap().count(), 0);
         let meta: SessionMeta = serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
         assert_eq!((meta.screenshots, meta.dropped), (0, 1));
+    }
+
+    #[test]
+    fn finish_all_names_a_session_it_could_not_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("gone")).unwrap();
+        fs::remove_dir_all(tmp.path().join("gone")).unwrap();
+        let saved = store.finish_all(3.0, "host exited");
+        assert!(
+            matches!(saved.as_slice(), [(id, Err(_))] if id == "gone"),
+            "{saved:?}"
+        );
+    }
+
+    #[test]
+    fn a_session_that_panics_while_starting_leaves_no_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.panic_in = Some("session-start");
+        let started = panic::catch_unwind(AssertUnwindSafe(|| store.handle(start("s1"))));
+        assert!(started.is_err());
+        assert!(!store.is_recording());
+        assert!(!tmp.path().join("s1").exists());
+        // The name is free again, and an earlier session's folder is never removed.
+        store.panic_in = None;
+        store.handle(start("s1")).unwrap();
+        store.handle(end("s1")).unwrap();
+        assert!(store.handle(start("s1")).is_err());
+        assert!(tmp.path().join("s1").join(META_FILE).exists());
     }
 }

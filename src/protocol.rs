@@ -27,8 +27,15 @@ pub type RequestId = u64;
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum FromExtension {
+    /// The first message on a connection. `requests` says the extension
+    /// echoes the `request` of each [`ToExtension::Start`] in the
+    /// `session-start` or `error` that answers it, so the host matches
+    /// answers to requests from the very first `start`. An extension that
+    /// leaves it out (an older one) still works; see [`ToExtension::Start`].
     Hello {
         version: String,
+        #[serde(default)]
+        requests: bool,
     },
     /// Something the extension could not do. An error that answers a
     /// [`ToExtension::Start`] echoes its `request`.
@@ -94,10 +101,13 @@ pub enum ToExtension {
     /// Record the first tab whose URL contains `url_match`, or the active tab.
     ///
     /// The extension echoes `request` in the `session-start` or `error` that
-    /// answers it. An extension that echoes nothing still works: the host
-    /// then takes any `session-start` or `error` as the answer to every
-    /// `start` waiting. Once it has seen one echo, it takes a `session-start`
-    /// or `error` without `request` as answering no `start`.
+    /// answers it. Once the extension has said so in its `hello`, a
+    /// `session-start` or `error` without `request` answers no `start` (it
+    /// was started from the popup, or is about something else). An extension
+    /// that does not say so still works: the host takes any `session-start`
+    /// or `error` as the answer to every `start` waiting, until the first
+    /// echo it sees. Request IDs are below 2^53, so JavaScript echoes them
+    /// exactly, and differ from one host process to the next.
     Start {
         #[serde(rename = "match", skip_serializing_if = "Option::is_none")]
         url_match: Option<String>,
@@ -113,9 +123,9 @@ pub enum ToExtension {
         session: String,
         path: String,
     },
-    /// A finished session was saved without a report: building it failed,
-    /// or the host was stopped first. `reason` is one line for people, like
-    /// the `failed` lines of [`ControlResponse::Report`].
+    /// A finished session has no report: building it failed, the host was
+    /// stopped first, or the session could not be saved. `reason` is one
+    /// line for people, the [`FailedSession::reason`] a `stop` gets.
     ReportFailed {
         session: String,
         reason: String,
@@ -209,36 +219,47 @@ pub enum ControlRequest {
 pub enum ControlResponse {
     Ok,
     /// What a `stop` saved. `stop` ends every tab being recorded when it is
-    /// asked, and each tab is its own session with its own report; it lists
-    /// the sessions that ended while it waited.
+    /// asked, and each tab is its own session with its own report; the reply
+    /// lists every session that ended while it waited, with a report or
+    /// without one.
     ///
-    /// When no session that ended has a report, the reply is an
-    /// [`ControlResponse::Error`] whose message is the `failed` lines joined
-    /// with "; " instead, or "nothing is being recorded" when none ended.
-    Report {
-        /// The report file of the last session to end that has one.
-        path: String,
-        /// The report files of the other sessions, in the order they ended;
-        /// empty when one tab was recorded.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        others: Vec<String>,
-        /// The sessions that ended without a report, one line each, naming
-        /// the session and saying why:
-        /// - "session X was saved in DIR, but its report could not be built:
-        ///   ...; rebuild it with `stepcast report X`";
-        /// - "session X was saved in DIR, but the host exited before building
-        ///   its report (...); build it with `stepcast report X`", when the
-        ///   browser closed the connection or the host was stopped;
-        /// - "saving session X: ...", when the session could not be saved;
-        /// - "session X: the host hit an internal error while saving it ...".
-        ///
-        /// Empty when every session has its report.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        failed: Vec<String>,
+    /// When no session ended, the reply is an [`ControlResponse::Error`]
+    /// instead: "nothing is being recorded", or why the host could not wait
+    /// (it timed out, or the extension disconnected).
+    Stopped {
+        /// The report files built, in the order their sessions ended, so the
+        /// newest is last. Empty when no session got one.
+        #[serde(default)]
+        reports: Vec<String>,
+        /// The sessions that ended without a report, in the order they
+        /// ended. Empty when every session has its report.
+        #[serde(default)]
+        failed: Vec<FailedSession>,
     },
+    /// The request failed: nothing is being recorded, the extension did not
+    /// answer in time, or it disconnected.
     Error {
         message: String,
     },
+}
+
+/// A session that ended without a report, in a [`ControlResponse::Stopped`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct FailedSession {
+    /// The session's name, which `stepcast report` takes.
+    pub session: String,
+    /// The session's folder: what was recorded is there.
+    pub dir: String,
+    /// One line for people, naming the session and saying why it has no
+    /// report and what to do:
+    /// - "session X was saved in DIR, but its report could not be built:
+    ///   ...; rebuild it with `stepcast report X`";
+    /// - "session X was saved in DIR, but the host exited before building
+    ///   its report (...); build it with `stepcast report X`", when the
+    ///   browser closed the connection or the host was stopped;
+    /// - "saving session X: ...", when the session could not be saved;
+    /// - "session X: the host hit an internal error while saving it ...".
+    pub reason: String,
 }
 
 #[cfg(test)]
@@ -293,21 +314,44 @@ mod tests {
     }
 
     #[test]
-    fn a_report_for_one_tab_has_no_others() {
-        let one = ControlResponse::Report {
-            path: "/r/a".into(),
-            others: Vec::new(),
+    fn a_stop_reply_lists_reports_and_failed_sessions() {
+        let one = ControlResponse::Stopped {
+            reports: vec!["/r/a/report.html".into()],
             failed: Vec::new(),
         };
         let json = serde_json::to_value(&one).unwrap();
-        assert_eq!(json, json!({"type": "report", "path": "/r/a"}));
+        assert_eq!(
+            json,
+            json!({"type": "stopped", "reports": ["/r/a/report.html"], "failed": []})
+        );
         assert_eq!(serde_json::from_value::<ControlResponse>(json).unwrap(), one);
 
-        let two: ControlResponse =
-            serde_json::from_value(json!({"type": "report", "path": "/r/b", "others": ["/r/a"]})).unwrap();
-        assert!(
-            matches!(two, ControlResponse::Report { others, failed, .. } if others == ["/r/a"] && failed.is_empty())
+        let failed: ControlResponse = serde_json::from_value(json!({
+            "type": "stopped",
+            "failed": [{"session": "b", "dir": "/r/b", "reason": "session b was saved in /r/b, but ..."}]
+        }))
+        .unwrap();
+        assert_eq!(
+            failed,
+            ControlResponse::Stopped {
+                reports: Vec::new(),
+                failed: vec![FailedSession {
+                    session: "b".into(),
+                    dir: "/r/b".into(),
+                    reason: "session b was saved in /r/b, but ...".into(),
+                }],
+            }
         );
+    }
+
+    #[test]
+    fn hello_says_whether_the_extension_echoes_requests() {
+        let old: FromExtension =
+            serde_json::from_value(json!({"type": "hello", "version": "0.1.0"})).unwrap();
+        assert!(matches!(old, FromExtension::Hello { requests: false, .. }));
+        let new: FromExtension =
+            serde_json::from_value(json!({"type": "hello", "version": "0.2.0", "requests": true})).unwrap();
+        assert!(matches!(new, FromExtension::Hello { requests: true, .. }));
     }
 
     #[test]

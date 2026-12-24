@@ -426,7 +426,7 @@ fn respond(request: ControlRequest, host: &Mutex<Host>, outbox: &Outbox) -> Cont
 fn start(host: &Mutex<Host>, outbox: &Outbox, url_match: Option<String>) -> Result<ControlResponse> {
     let (reply, answer) = mpsc::channel();
     let id = {
-        let mut host = lock(host, "host")?;
+        let mut host = lock(host, "host");
         host.check_connected()?;
         host.wait_for_start(reply)
     };
@@ -445,7 +445,7 @@ fn start(host: &Mutex<Host>, outbox: &Outbox, url_match: Option<String>) -> Resu
 }
 
 fn mark(host: &Mutex<Host>, outbox: &Outbox, text: String) -> Result<ControlResponse> {
-    lock(host, "host")?.require_recording()?;
+    lock(host, "host").require_recording()?;
     send(outbox, &ToExtension::Mark { text }).map_err(|err| disconnected(&err))?;
     Ok(ControlResponse::Ok)
 }
@@ -461,7 +461,7 @@ fn mark(host: &Mutex<Host>, outbox: &Outbox, text: String) -> Result<ControlResp
 fn stop(host: &Mutex<Host>, outbox: &Outbox) -> Result<ControlResponse> {
     let (reply, answer) = mpsc::channel();
     let (id, recording) = {
-        let mut host = lock(host, "host")?;
+        let mut host = lock(host, "host");
         host.check_connected()?;
         (host.wait_for_stop(reply), host.is_recording())
     };
@@ -472,13 +472,18 @@ fn stop(host: &Mutex<Host>, outbox: &Outbox) -> Result<ControlResponse> {
     if let Some(reply) = wait(&answer, wait_for_extension) {
         return Ok(reply);
     }
-    let mut status = lock(host, "host")?.stop_status(id);
+    let mut status = {
+        let mut host = lock(host, "host");
+        // Sessions that start from now on (from the popup) are not this stop's.
+        host.end_grace(id);
+        host.stop_status(id)
+    };
     if !recording && status == StopStatus::Recording {
         // A session started during the grace: the extension ends it too.
         if let Some(reply) = wait(&answer, STOP_TIMEOUT) {
             return Ok(reply);
         }
-        status = lock(host, "host")?.stop_status(id);
+        status = lock(host, "host").stop_status(id);
     }
     let too_late = match status {
         StopStatus::Building => {
@@ -511,9 +516,7 @@ fn command(
     let Err(err) = send(outbox, msg) else {
         return Ok(None);
     };
-    if let Ok(mut host) = lock(host, "host") {
-        host.forget(id);
-    }
+    lock(host, "host").forget(id);
     match answer.try_recv() {
         Ok(reply) => Ok(Some(reply)),
         Err(_) => Err(disconnected(&err)),
@@ -540,7 +543,7 @@ fn give_up(
     answer: &Receiver<ControlResponse>,
     too_late: &str,
 ) -> Result<ControlResponse> {
-    lock(host, "host")?.forget(id);
+    lock(host, "host").forget(id);
     match answer.try_recv() {
         Ok(reply) => Ok(reply),
         Err(_) => bail!("{too_late}"),
@@ -595,7 +598,7 @@ mod tests {
     use super::*;
     use crate::host::framing;
     use crate::paths::Paths;
-    use crate::protocol::FromExtension;
+    use crate::protocol::{FailedSession, FromExtension, RequestId};
     use std::io::Cursor;
     use std::time::Instant;
 
@@ -624,6 +627,25 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(5);
             while !self.messages().contains(msg) {
                 assert!(Instant::now() < deadline, "{msg:?} was never sent");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// Waits until the host has sent a `start`, and returns its `match` and request ID.
+        fn wait_for_start(&self) -> (Option<String>, RequestId) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let start = self.messages().into_iter().find_map(|msg| match msg {
+                    ToExtension::Start {
+                        url_match,
+                        request: Some(id),
+                    } => Some((url_match, id)),
+                    _ => None,
+                });
+                if let Some(start) = start {
+                    return start;
+                }
+                assert!(Instant::now() < deadline, "no start was sent");
                 thread::sleep(Duration::from_millis(5));
             }
         }
@@ -683,17 +705,21 @@ mod tests {
         }
     }
 
+    /// The reports and the failed sessions of a `stop` reply.
+    fn stopped(reply: ControlResponse) -> (Vec<String>, Vec<FailedSession>) {
+        match reply {
+            ControlResponse::Stopped { reports, failed } => (reports, failed),
+            other => panic!("stop was not answered with what it saved: {other:?}"),
+        }
+    }
+
     #[test]
     fn start_replies_once_the_extension_starts_recording() {
         let f = Fixture::new();
-        let start = ToExtension::Start {
-            url_match: Some("app".into()),
-            request: Some(1),
-        };
         let client = f.request_in_background(ControlRequest::Start {
             url_match: Some("app".into()),
         });
-        f.captured.wait_for(&start);
+        assert_eq!(f.captured.wait_for_start().0.as_deref(), Some("app"));
         f.extension_sends(session_start("s1"));
         assert_eq!(client.join().unwrap(), ControlResponse::Ok);
     }
@@ -702,10 +728,7 @@ mod tests {
     fn start_relays_the_extension_error() {
         let f = Fixture::new();
         let client = f.request_in_background(ControlRequest::Start { url_match: None });
-        f.captured.wait_for(&ToExtension::Start {
-            url_match: None,
-            request: Some(1),
-        });
+        f.captured.wait_for_start();
         f.extension_sends(FromExtension::Error {
             error: "no tab to record".into(),
             request: None,
@@ -883,10 +906,9 @@ mod tests {
         assert!(!client.is_finished());
         let built = ended.complete();
         f.host.lock().unwrap().report_built(ended, built).unwrap();
-        let reply = client.join().unwrap();
-        assert!(
-            matches!(reply, ControlResponse::Report { path, others, .. } if path.ends_with("b") && others.len() == 1)
-        );
+        let (reports, _) = stopped(client.join().unwrap());
+        assert_eq!(reports.len(), 2, "{reports:?}");
+        assert!(reports[1].ends_with("b"), "{reports:?}");
     }
 
     #[test]
@@ -901,8 +923,12 @@ mod tests {
             reason: "stopped".into(),
         });
 
-        let reply = client.join().unwrap();
-        assert!(matches!(reply, ControlResponse::Report { path, .. } if path.ends_with("s1")));
+        let (reports, failed) = stopped(client.join().unwrap());
+        assert!(
+            matches!(reports.as_slice(), [path] if path.ends_with("s1")),
+            "{reports:?}"
+        );
+        assert!(failed.is_empty());
         assert!(
             f.captured
                 .messages()
@@ -1024,10 +1050,11 @@ mod tests {
             .shutdown("the browser closed the connection");
         assert!(slot.wait_for_replies(Duration::from_secs(5)));
         // Saved, but without a report: it is not listed as one.
-        let reply = client.join().unwrap();
+        let (reports, failed) = stopped(client.join().unwrap());
+        assert!(reports.is_empty());
         assert!(
-            matches!(&reply, ControlResponse::Error { message } if message.ends_with("build it with `stepcast report s1`")),
-            "{reply:?}"
+            matches!(failed.as_slice(), [f] if f.session == "s1" && f.reason.ends_with("build it with `stepcast report s1`")),
+            "{failed:?}"
         );
     }
 
@@ -1136,9 +1163,48 @@ mod tests {
             t: 2.0,
             reason: "stopped".into(),
         });
+        let (reports, _) = stopped(client.join().unwrap());
         assert!(
-            matches!(client.join().unwrap(), ControlResponse::Report { path, .. } if path.ends_with("racing"))
+            matches!(reports.as_slice(), [path] if path.ends_with("racing")),
+            "{reports:?}"
         );
+    }
+
+    #[test]
+    fn a_session_starting_after_the_stop_grace_does_not_keep_stop_waiting() {
+        let f = Fixture::new();
+        let client = f.request_in_background(ControlRequest::Stop);
+        f.captured.wait_for(&ToExtension::Stop);
+        f.extension_sends(session_start("racing"));
+        thread::sleep(STOP_GRACE + Duration::from_millis(200));
+        // Started from the popup once the extension has ended every tab stop asked for.
+        f.extension_sends(session_start("popup"));
+        f.extension_sends(FromExtension::SessionEnd {
+            session: "racing".into(),
+            t: 2.0,
+            reason: "stopped".into(),
+        });
+        let (reports, _) = stopped(client.join().unwrap());
+        assert!(
+            matches!(reports.as_slice(), [path] if path.ends_with("racing")),
+            "{reports:?}"
+        );
+        assert!(f.host.lock().unwrap().is_recording());
+    }
+
+    #[test]
+    fn a_panicking_request_does_not_lock_the_host_out() {
+        let f = Fixture::new();
+        f.extension_sends(session_start("s1"));
+        let host = f.host.clone();
+        let _ = thread::spawn(move || {
+            let _guard = host.lock().unwrap();
+            panic!("a bug in a control request");
+        })
+        .join();
+        assert!(f.host.is_poisoned());
+        let reply = request(&f.socket, &ControlRequest::Mark { text: "x".into() }).unwrap();
+        assert_eq!(reply, ControlResponse::Ok);
     }
 
     /// Panics on the first write, as a bug could; works after it.
@@ -1213,10 +1279,10 @@ mod tests {
         host.lock().unwrap().receive(session_start("s1")).unwrap();
         let outbox: Outbox = Arc::new(Mutex::new(LeavesWhileWritten(host.clone())));
         let _server = serve(&paths.control_socket(), host.clone(), outbox).unwrap();
-        let reply = request(&paths.control_socket(), &ControlRequest::Stop).unwrap();
+        let (_, failed) = stopped(request(&paths.control_socket(), &ControlRequest::Stop).unwrap());
         assert!(
-            matches!(&reply, ControlResponse::Error { message } if message.contains("stepcast report s1")),
-            "{reply:?}"
+            matches!(failed.as_slice(), [f] if f.reason.contains("stepcast report s1")),
+            "{failed:?}"
         );
     }
 

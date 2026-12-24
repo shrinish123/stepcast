@@ -43,7 +43,7 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
 /// Syncs a folder, so the files just renamed or made in it last. Not every
 /// file system can sync a folder; the file itself is synced already, so a
 /// failure here is ignored.
-fn sync_dir(dir: &Path) {
+pub(crate) fn sync_dir(dir: &Path) {
     let dir = if dir.as_os_str().is_empty() {
         Path::new(".")
     } else {
