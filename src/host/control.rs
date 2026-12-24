@@ -908,7 +908,7 @@ mod tests {
         f.host.lock().unwrap().report_built(ended, built).unwrap();
         let (reports, _) = stopped(client.join().unwrap());
         assert_eq!(reports.len(), 2, "{reports:?}");
-        assert!(reports[1].ends_with("b"), "{reports:?}");
+        assert!(reports[1].ends_with("b/report.html"), "{reports:?}");
     }
 
     #[test]
@@ -925,7 +925,7 @@ mod tests {
 
         let (reports, failed) = stopped(client.join().unwrap());
         assert!(
-            matches!(reports.as_slice(), [path] if path.ends_with("s1")),
+            matches!(reports.as_slice(), [path] if path.ends_with("s1/report.html")),
             "{reports:?}"
         );
         assert!(failed.is_empty());
@@ -946,6 +946,42 @@ mod tests {
         BufReader::new(conn).read_line(&mut line).unwrap();
         let reply: ControlResponse = serde_json::from_str(&line).unwrap();
         assert!(matches!(reply, ControlResponse::Error { message } if message.starts_with("bad request")));
+    }
+
+    #[test]
+    fn stop_reports_a_failed_report_build() {
+        let f = Fixture::new();
+        f.extension_sends(session_start("s1"));
+        // A folder where the report should go makes writing it fail.
+        let blocker = Paths::new(f._tmp.path()).session("s1").join("report.html");
+        fs::create_dir_all(blocker.join("taken")).unwrap();
+
+        let client = f.request_in_background(ControlRequest::Stop);
+        f.captured.wait_for(&ToExtension::Stop);
+        let end = FromExtension::SessionEnd {
+            session: "s1".into(),
+            t: 2.0,
+            reason: "stopped".into(),
+        };
+        assert!(
+            f.host
+                .lock()
+                .unwrap()
+                .on_extension_message(end, &f.outbox)
+                .is_err()
+        );
+
+        // The session is listed with its folder, not as a flat error.
+        let (reports, failed) = stopped(client.join().unwrap());
+        assert!(reports.is_empty(), "{reports:?}");
+        let dir = Paths::new(f._tmp.path()).session("s1");
+        assert!(
+            matches!(failed.as_slice(), [failed] if failed.session == "s1"
+                && failed.dir == dir.display().to_string()
+                && failed.reason.contains("report could not be built")),
+            "{failed:?}"
+        );
+        assert!(!f.host.lock().unwrap().is_recording());
     }
 
     #[test]
@@ -1165,7 +1201,7 @@ mod tests {
         });
         let (reports, _) = stopped(client.join().unwrap());
         assert!(
-            matches!(reports.as_slice(), [path] if path.ends_with("racing")),
+            matches!(reports.as_slice(), [path] if path.ends_with("racing/report.html")),
             "{reports:?}"
         );
     }
@@ -1186,7 +1222,7 @@ mod tests {
         });
         let (reports, _) = stopped(client.join().unwrap());
         assert!(
-            matches!(reports.as_slice(), [path] if path.ends_with("racing")),
+            matches!(reports.as_slice(), [path] if path.ends_with("racing/report.html")),
             "{reports:?}"
         );
         assert!(f.host.lock().unwrap().is_recording());

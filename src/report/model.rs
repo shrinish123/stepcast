@@ -1,0 +1,1786 @@
+//! A recorded session as the report sees it: built from the stored records,
+//! with network events joined into requests and the timeline in order.
+//!
+//! A session can hold up to 1 GiB of events, far more than a report can show
+//! or a browser can open. So the builder keeps only what the report shows:
+//! long text is cut as it is added, and past the limits below, requests,
+//! console messages, steps and page changes are counted instead of kept, and
+//! requests still in flight are capped at [`MAX_OPEN`]. The full record stays
+//! in `events.jsonl`.
+
+use super::console;
+use super::text::{clip, cut, truncate};
+use crate::host::store::SessionMeta;
+use crate::protocol::{Element, Millis, Record, StepKind};
+use serde_json::Value;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+
+/// Characters kept of a URL, note, console message or request body.
+pub const MAX_TEXT: usize = 4000;
+/// Characters kept of a header value.
+pub const MAX_HEADER_VALUE: usize = 2000;
+/// Headers kept of one request or response.
+pub const MAX_HEADERS: usize = 100;
+/// Characters kept of a title, an element's attributes, a typed value, a
+/// screenshot label and other short text.
+pub const MAX_NAME: usize = 200;
+/// Failed requests listed, and finished requests listed; the rest are counted.
+pub const LISTED_REQUESTS: usize = 5_000;
+/// Of the listed failed requests, and of the listed finished ones, how many
+/// keep their headers and body.
+pub const DETAILED_REQUESTS: usize = 2_000;
+/// Requests that never finished listed, apart from the others: they are often
+/// the ones a report is about (a call that hung), so a flood of finished
+/// requests does not push them out, nor they the others.
+pub const LISTED_PENDING: usize = 1_000;
+/// Of the listed requests that never finished, how many keep their headers.
+pub const DETAILED_PENDING: usize = 500;
+/// Console errors listed, and other console messages listed.
+pub const LISTED_CONSOLE: usize = 2_000;
+/// Steps and notes listed in the timeline. Screenshots are always listed.
+pub const LISTED_STEPS: usize = 5_000;
+/// Rows of page changes listed in the timeline, apart from steps, so a page
+/// that changes its address all the time cannot push the steps out. Page
+/// changes in a row, with nothing between them, share one row.
+pub const LISTED_NAVIGATIONS: usize = 2_000;
+/// Requests in flight kept at once. Requests that never finish (beacons,
+/// streams, long polls) would otherwise pile up without end: past this, the
+/// oldest is listed as it is, unfinished, to make room.
+pub const MAX_OPEN: usize = 20_000;
+/// Requests in flight that keep their headers and their whole URL. Past this,
+/// new ones start with neither, so the requests in flight take at most about
+/// `MAX_OPEN_DETAILED * MAX_TEXT + MAX_OPEN * MAX_NAME` characters of URL.
+const MAX_OPEN_DETAILED: usize = 5_000;
+
+/// One recorded session, ready to render.
+#[derive(Debug, Default)]
+pub struct Recording {
+    pub title: String,
+    pub url: String,
+    pub started_at: Millis,
+    pub ended_at: Millis,
+    pub timeline: Vec<Entry>,
+    /// The listed requests, in the order they started.
+    pub requests: Vec<Request>,
+    /// The listed console messages, in time order.
+    pub console: Vec<ConsoleMessage>,
+    /// Counts over the whole session, listed or not.
+    pub totals: Totals,
+    /// `None` when the session has no readable `meta.json`, so the count is unknown.
+    pub redactions: Option<usize>,
+    /// Events and screenshots not saved because the session reached its size
+    /// limit: the recording stops short of what happened.
+    pub dropped: usize,
+    /// Why `meta.json` is there but could not be used (`is not valid JSON
+    /// (column 17)`), without quoting it.
+    pub meta_problem: Option<String>,
+    /// Why the session ended (`stopped`, `target_closed`, ...); `None` when it
+    /// has no end record because the host or browser stopped first.
+    pub end_reason: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Totals {
+    pub requests: usize,
+    pub failed_requests: usize,
+    /// Requests that never finished (and did not fail), listed or not.
+    pub pending_requests: usize,
+    /// Requests listed as unfinished to make room under [`MAX_OPEN`]; some
+    /// may have finished later.
+    pub requests_closed_early: usize,
+    /// Listed requests whose headers and body were not kept.
+    pub requests_without_detail: usize,
+    pub console: usize,
+    /// Console messages that are problems; see [`ConsoleMessage::is_problem`].
+    pub console_errors: usize,
+    /// Steps and notes.
+    pub steps: usize,
+    /// Steps and notes past [`LISTED_STEPS`].
+    pub timeline_omitted: usize,
+    /// Changes of the tab's address, listed or not.
+    pub navigations: usize,
+    /// Page changes past [`LISTED_NAVIGATIONS`] rows.
+    pub navigations_omitted: usize,
+}
+
+/// Something that happened, in time order. Errors and failed requests point
+/// into [`Recording::console`] and [`Recording::requests`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Entry {
+    Step {
+        at: Millis,
+        kind: StepKind,
+        element: Element,
+        value: Option<String>,
+        url: String,
+    },
+    Note {
+        at: Millis,
+        text: String,
+    },
+    /// One page change, or several in a row with nothing between them.
+    Navigation {
+        /// When the first of them happened.
+        at: Millis,
+        /// The last page opened.
+        url: String,
+        /// How many page changes the row stands for, at least 1.
+        count: usize,
+        /// The first page opened, when the row stands for more than one.
+        first: Option<String>,
+    },
+    Screenshot {
+        at: Millis,
+        label: String,
+        file: String,
+    },
+    ConsoleError {
+        at: Millis,
+        index: usize,
+    },
+    /// Placed when the failure became known: the error status arrived or the
+    /// load failed.
+    FailedRequest {
+        at: Millis,
+        index: usize,
+    },
+}
+
+impl Entry {
+    pub fn at(&self) -> Millis {
+        match self {
+            Entry::Step { at, .. }
+            | Entry::Note { at, .. }
+            | Entry::Navigation { at, .. }
+            | Entry::Screenshot { at, .. }
+            | Entry::ConsoleError { at, .. }
+            | Entry::FailedRequest { at, .. } => *at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Request {
+    pub method: String,
+    pub url: String,
+    /// `url` was cut at [`MAX_TEXT`] characters.
+    pub url_cut: bool,
+    pub resource_type: String,
+    pub started_at: Millis,
+    /// When the response headers arrived.
+    pub responded_at: Option<Millis>,
+    pub finished_at: Option<Millis>,
+    pub status: Option<u16>,
+    pub mime_type: String,
+    /// Chrome's error text when the request never completed (`net::ERR_FAILED`),
+    /// with the blocked or CORS reason when Chrome gives one.
+    pub failure: Option<String>,
+    /// Cancelled by the page or the browser (navigating away, an aborted
+    /// fetch). Not a failure of the site.
+    pub canceled: bool,
+    /// Answered without the network: `service worker`, `disk cache`, ...
+    pub served_from: Option<&'static str>,
+    /// Headers and body; `None` when they were not kept, to keep the report small.
+    pub detail: Option<RequestDetail>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RequestDetail {
+    pub request_headers: Headers,
+    pub response_headers: Headers,
+    pub body: Option<String>,
+    /// `body` was cut at [`MAX_TEXT`] characters.
+    pub body_cut: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Headers {
+    /// (name, value) in recorded order, values cut at [`MAX_HEADER_VALUE`].
+    pub list: Vec<(String, String)>,
+    /// Headers past [`MAX_HEADERS`], not kept.
+    pub omitted: usize,
+}
+
+impl Headers {
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty() && self.omitted == 0
+    }
+}
+
+impl Request {
+    /// An HTTP status of 400 or more, even if the page then cancelled the
+    /// request, or a network error that was not a cancellation.
+    pub fn failed(&self) -> bool {
+        self.error_status() || (!self.canceled && self.failure.is_some())
+    }
+
+    /// The server answered with a status of 400 or more.
+    pub fn error_status(&self) -> bool {
+        self.status.is_some_and(|s| s >= 400)
+    }
+
+    pub fn duration(&self) -> Option<Millis> {
+        self.finished_at.map(|end| (end - self.started_at).max(0.0))
+    }
+
+    /// When the failure became known; see [`Entry::FailedRequest`].
+    fn failed_at(&self) -> Millis {
+        let at = if self.error_status() {
+            self.responded_at
+        } else {
+            self.finished_at
+        };
+        at.unwrap_or(self.started_at)
+    }
+
+    /// Chrome sends a second `requestWillBeSent` for some requests (service
+    /// workers, prefetch) before anything else happened to the first.
+    fn is_unanswered(&self) -> bool {
+        self.responded_at.is_none() && self.finished_at.is_none() && self.status.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleLevel {
+    Debug,
+    Log,
+    Info,
+    Warning,
+    Error,
+}
+
+impl ConsoleLevel {
+    /// `Runtime.consoleAPICalled` types and `Log.entryAdded` levels.
+    fn parse(level: &str) -> Self {
+        match level {
+            "debug" | "verbose" => Self::Debug,
+            "info" => Self::Info,
+            "warning" => Self::Warning,
+            "error" | "assert" => Self::Error,
+            _ => Self::Log,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Log => "log",
+            Self::Info => "info",
+            Self::Warning => "warning",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Where a console message came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleSource {
+    /// The page called `console.*`.
+    Page,
+    /// An uncaught exception.
+    Exception,
+    /// The browser logged it (`Log.entryAdded`): security, intervention, ...
+    Browser,
+    /// The browser logged a failed load. The request itself is already in
+    /// the network list, so this is not counted again as a problem.
+    Network,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConsoleMessage {
+    pub at: Millis,
+    pub level: ConsoleLevel,
+    pub source: ConsoleSource,
+    pub text: String,
+    /// `text` was cut at [`MAX_TEXT`] characters.
+    pub cut: bool,
+}
+
+impl ConsoleMessage {
+    /// An error worth showing in the timeline and counting.
+    pub fn is_problem(&self) -> bool {
+        is_problem(self.level, self.source)
+    }
+}
+
+fn is_problem(level: ConsoleLevel, source: ConsoleSource) -> bool {
+    level == ConsoleLevel::Error && source != ConsoleSource::Network
+}
+
+impl Recording {
+    /// `meta` is `None` when the session has no readable `meta.json`.
+    pub fn from_records(records: &[Record], meta: Option<&SessionMeta>) -> Self {
+        let mut builder = RecordingBuilder::default();
+        for record in records {
+            builder.add(record);
+        }
+        builder.finish(meta)
+    }
+
+    pub fn duration(&self) -> Millis {
+        (self.ended_at - self.started_at).max(0.0)
+    }
+
+    pub fn steps(&self) -> usize {
+        self.totals.steps
+    }
+
+    pub fn failed_requests(&self) -> usize {
+        self.totals.failed_requests
+    }
+
+    pub fn console_errors(&self) -> usize {
+        self.totals.console_errors
+    }
+
+    /// Requests counted but not listed.
+    pub fn requests_omitted(&self) -> usize {
+        self.totals.requests - self.requests.len()
+    }
+
+    /// Console messages counted but not listed.
+    pub fn console_omitted(&self) -> usize {
+        self.totals.console - self.console.len()
+    }
+}
+
+/// Joins stored records into a [`Recording`] one at a time, so a large
+/// session never has to be held in memory as records.
+#[derive(Default)]
+pub struct RecordingBuilder {
+    recording: Recording,
+    /// Requests in flight, by Chrome request ID, with the order they started
+    /// in. One moves to the list, or is only counted, once it finishes, fails
+    /// or is redirected, or once [`MAX_OPEN`] newer ones are in flight.
+    open: HashMap<String, (u64, Request)>,
+    /// Request IDs in flight by the order they started in.
+    open_order: BTreeMap<u64, String>,
+    started_requests: u64,
+    listed: Listed,
+    /// The tab's top frame, once a top-frame navigation names it.
+    main_frame: Option<String>,
+    /// Page changes listed before the top frame was known, as their timeline
+    /// index and frame: those of other frames are taken out once it is.
+    guessed: Vec<(usize, Option<String>)>,
+    /// The timeline index and frame of the last page-change row, which the
+    /// next page change of that frame joins if nothing came between.
+    last_navigation: Option<(usize, Option<String>)>,
+    /// The tab's own address as far as the records tell: where recording
+    /// started, then each page the top frame opened.
+    page_url: Option<String>,
+    started: Option<Millis>,
+    ended: Option<Millis>,
+    first_seen: Option<Millis>,
+    last_seen: Option<Millis>,
+}
+
+/// How much of each kind is listed so far.
+#[derive(Default)]
+struct Listed {
+    failed_requests: Kept,
+    other_requests: Kept,
+    pending_requests: Kept,
+    console_errors: usize,
+    other_console: usize,
+    steps: usize,
+    navigations: usize,
+}
+
+impl Listed {
+    /// No more listed request can keep its headers and body.
+    fn details_full(&self) -> bool {
+        self.failed_requests.detailed >= DETAILED_REQUESTS
+            && self.other_requests.detailed >= DETAILED_REQUESTS
+            && self.pending_requests.detailed >= DETAILED_PENDING
+    }
+}
+
+#[derive(Default)]
+struct Kept {
+    listed: usize,
+    detailed: usize,
+}
+
+impl RecordingBuilder {
+    pub fn add(&mut self, record: &Record) {
+        self.seen(record_time(record));
+        match record {
+            Record::SessionStart { t, url, title } => {
+                self.started = Some(*t);
+                let rec = &mut self.recording;
+                rec.url = truncate(url, MAX_TEXT);
+                rec.title = truncate(title, MAX_NAME);
+                if !url.is_empty() {
+                    self.page_url = Some(rec.url.clone());
+                }
+            }
+            Record::SessionEnd { t, reason } => {
+                self.ended = Some(*t);
+                self.recording.end_reason = Some(truncate(reason, MAX_NAME));
+            }
+            Record::Step {
+                t,
+                kind,
+                element,
+                url,
+                value,
+            } => {
+                self.recording.totals.steps += 1;
+                self.list_step(Entry::Step {
+                    at: *t,
+                    kind: *kind,
+                    element: clip_element(element),
+                    value: value.as_deref().map(|v| truncate(v, MAX_NAME)),
+                    url: truncate(url, MAX_TEXT),
+                });
+            }
+            Record::Mark { t, text } => {
+                self.recording.totals.steps += 1;
+                self.list_step(Entry::Note {
+                    at: *t,
+                    text: truncate(text, MAX_TEXT),
+                });
+            }
+            Record::Shot { t, label, file } => self.recording.timeline.push(Entry::Screenshot {
+                at: *t,
+                label: truncate(label, MAX_NAME),
+                file: file.clone(),
+            }),
+            Record::Cdp { t, method, params } => self.add_cdp(*t, method, params),
+        }
+    }
+
+    fn seen(&mut self, t: Millis) {
+        if !t.is_finite() {
+            return;
+        }
+        self.first_seen = Some(self.first_seen.map_or(t, |first| first.min(t)));
+        self.last_seen = Some(self.last_seen.map_or(t, |last| last.max(t)));
+    }
+
+    /// Lists a step or note, or only counts it past [`LISTED_STEPS`].
+    fn list_step(&mut self, entry: Entry) {
+        if self.listed.steps < LISTED_STEPS {
+            self.listed.steps += 1;
+            self.recording.timeline.push(entry);
+        } else {
+            self.recording.totals.timeline_omitted += 1;
+        }
+    }
+
+    fn add_cdp(&mut self, t: Millis, method: &str, params: &Value) {
+        match method {
+            "Network.requestWillBeSent" => self.request_started(t, params),
+            "Network.responseReceived" => {
+                if let Some(request) = self.open_request(params) {
+                    let response = &params["response"];
+                    request.responded_at = Some(t);
+                    request.status = status(response);
+                    request.mime_type = short_text(&response["mimeType"]);
+                    request.served_from = served_from(response);
+                    if let Some(detail) = &mut request.detail {
+                        detail.response_headers = headers(&response["headers"]);
+                    }
+                }
+            }
+            "Network.loadingFinished" => {
+                if let Some(mut request) = self.take_open_request(params) {
+                    request.finished_at = Some(t);
+                    self.settle(request);
+                }
+            }
+            "Network.loadingFailed" => {
+                if let Some(mut request) = self.take_open_request(params) {
+                    request.finished_at = Some(t);
+                    request.canceled = params["canceled"].as_bool().unwrap_or(false);
+                    request.failure = Some(truncate(&failure_text(params), MAX_NAME));
+                    self.settle(request);
+                }
+            }
+            "Runtime.consoleAPICalled" => {
+                let kind = params["type"].as_str().unwrap_or("log");
+                let args = params["args"].as_array().map_or(&[][..], Vec::as_slice);
+                let text = match kind {
+                    // Closing a group has nothing to show, nor has a profile without a name.
+                    "endGroup" => return,
+                    "profile" | "profileEnd" if args.is_empty() => return,
+                    "clear" => "Console was cleared".to_string(),
+                    // What DevTools shows for `console.assert(false)`.
+                    "assert" if args.is_empty() => "Assertion failed: console.assert".to_string(),
+                    "assert" => format!("Assertion failed: {}", console::format_args(args)),
+                    _ => console::format_args(args),
+                };
+                self.console(t, ConsoleLevel::parse(kind), ConsoleSource::Page, text);
+            }
+            "Runtime.exceptionThrown" => {
+                let text = console::exception_text(&params["exceptionDetails"]);
+                self.console(t, ConsoleLevel::Error, ConsoleSource::Exception, text);
+            }
+            "Log.entryAdded" => {
+                let entry = &params["entry"];
+                let level = ConsoleLevel::parse(entry["level"].as_str().unwrap_or("info"));
+                let source = match entry["source"].as_str() {
+                    Some("network") => ConsoleSource::Network,
+                    _ => ConsoleSource::Browser,
+                };
+                let message = match entry["url"].as_str() {
+                    Some(url) if !url.is_empty() => format!("{} ({url})", text(&entry["text"])),
+                    _ => text(&entry["text"]),
+                };
+                self.console(t, level, source, message);
+            }
+            "Page.frameNavigated" if params["frame"]["parentId"].is_null() => {
+                let frame = &params["frame"];
+                let id = frame["id"].as_str();
+                if let Some(id) = id {
+                    self.top_frame_known(id);
+                }
+                let url = truncate(frame["url"].as_str().unwrap_or_default(), MAX_TEXT);
+                self.navigation(t, url, id, false);
+            }
+            "Page.navigatedWithinDocument" => {
+                let id = params["frameId"].as_str();
+                let url = truncate(params["url"].as_str().unwrap_or_default(), MAX_TEXT);
+                match self.frame_kind(id, &url) {
+                    Frame::Top => self.navigation(t, url, id, false),
+                    Frame::MaybeTop => self.navigation(t, url, id, true),
+                    Frame::Other => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Frames inside the page change their URL too (embedded players,
+    /// payment forms); only the tab's own address is a navigation. Before a
+    /// top-frame navigation names the top frame (recording started mid-page),
+    /// a change that stays on the origin of the tab's page may be the tab's
+    /// own: it is listed, but not trusted to name the top frame, since a
+    /// frame of the same site would then hide every real page change.
+    fn frame_kind(&self, frame_id: Option<&str>, url: &str) -> Frame {
+        if let (Some(main), Some(id)) = (&self.main_frame, frame_id) {
+            return if main == id { Frame::Top } else { Frame::Other };
+        }
+        let page_origin = self.page_url.as_deref().and_then(origin);
+        let same_origin =
+            matches!((page_origin, origin(url)), (Some(page), Some(new)) if page.eq_ignore_ascii_case(new));
+        match (same_origin, &self.main_frame) {
+            (false, _) => Frame::Other,
+            // A known top frame, and a change that names no frame.
+            (true, Some(_)) => Frame::Top,
+            (true, None) => Frame::MaybeTop,
+        }
+    }
+
+    /// A top-frame navigation named the top frame. The first time, the page
+    /// changes guessed so far that were in other frames are taken back out.
+    fn top_frame_known(&mut self, id: &str) {
+        if self.main_frame.is_none() && !self.guessed.is_empty() {
+            let wrong: Vec<usize> = self
+                .guessed
+                .drain(..)
+                .filter(|(_, frame)| frame.as_deref().is_some_and(|frame| frame != id))
+                .map(|(index, _)| index)
+                .collect();
+            let rec = &mut self.recording;
+            let mut index = 0;
+            rec.timeline.retain(|entry| {
+                index += 1;
+                if wrong.binary_search(&(index - 1)).is_err() {
+                    return true;
+                }
+                if let Entry::Navigation { count, .. } = entry {
+                    rec.totals.navigations -= count;
+                }
+                false
+            });
+            self.listed.navigations -= wrong.len();
+            // Of the rows left, the last one, if a page change, is of the top frame.
+            self.last_navigation = match rec.timeline.last() {
+                Some(Entry::Navigation { .. }) => Some((rec.timeline.len() - 1, Some(id.to_string()))),
+                _ => None,
+            };
+        }
+        self.main_frame = Some(id.to_string());
+    }
+
+    /// Lists a page change of the tab: joins it to the row before when that
+    /// is a page change of the same frame, or starts a row, or past
+    /// [`LISTED_NAVIGATIONS`] rows, only counts it.
+    fn navigation(&mut self, at: Millis, url: String, frame: Option<&str>, guessed: bool) {
+        self.page_url = Some(url.clone());
+        let rec = &mut self.recording;
+        rec.totals.navigations += 1;
+        let last = rec.timeline.len().checked_sub(1);
+        if let Some((index, last_frame)) = &self.last_navigation
+            && Some(*index) == last
+            && last_frame.as_deref() == frame
+            && let Some(Entry::Navigation {
+                url: last_url,
+                count,
+                first,
+                ..
+            }) = rec.timeline.last_mut()
+        {
+            let previous = std::mem::replace(last_url, url);
+            first.get_or_insert(previous);
+            *count += 1;
+            return;
+        }
+        if self.listed.navigations == LISTED_NAVIGATIONS {
+            rec.totals.navigations_omitted += 1;
+            return;
+        }
+        self.listed.navigations += 1;
+        let index = rec.timeline.len();
+        rec.timeline.push(Entry::Navigation {
+            at,
+            url,
+            count: 1,
+            first: None,
+        });
+        let frame = frame.map(str::to_string);
+        if guessed {
+            self.guessed.push((index, frame.clone()));
+        }
+        self.last_navigation = Some((index, frame));
+    }
+
+    fn request_started(&mut self, t: Millis, params: &Value) {
+        let id = text(&params["requestId"]);
+        let redirect = params.get("redirectResponse").filter(|r| r.is_object());
+        if let Some(mut previous) = self.remove_open(&id) {
+            match redirect {
+                // A redirect reuses the request ID: the previous hop ends with the redirect status.
+                Some(redirect) => {
+                    previous.status = status(redirect);
+                    previous.responded_at = Some(t);
+                    previous.finished_at = Some(t);
+                    if let Some(detail) = &mut previous.detail {
+                        detail.response_headers = headers(&redirect["headers"]);
+                    }
+                    self.settle(previous);
+                }
+                // The same request announced again: update it rather than list it twice.
+                None if previous.is_unanswered() => {
+                    let mut again = self.new_request(t, params);
+                    again.started_at = previous.started_at;
+                    self.insert_open(id, again);
+                    return;
+                }
+                None => self.settle(previous),
+            }
+        }
+        let request = self.new_request(t, params);
+        self.insert_open(id, request);
+    }
+
+    /// Keeps a request in flight; past [`MAX_OPEN`], the oldest one in flight
+    /// is listed as it is, unfinished, to make room.
+    fn insert_open(&mut self, id: String, request: Request) {
+        while self.open.len() >= MAX_OPEN {
+            let Some((_, oldest)) = self.open_order.pop_first() else {
+                break;
+            };
+            if let Some((_, request)) = self.open.remove(&oldest) {
+                self.recording.totals.requests_closed_early += 1;
+                self.settle(request);
+            }
+        }
+        let order = self.started_requests;
+        self.started_requests += 1;
+        self.open_order.insert(order, id.clone());
+        self.open.insert(id, (order, request));
+    }
+
+    fn remove_open(&mut self, id: &str) -> Option<Request> {
+        let (order, request) = self.open.remove(id)?;
+        self.open_order.remove(&order);
+        Some(request)
+    }
+
+    fn new_request(&self, t: Millis, params: &Value) -> Request {
+        let request = &params["request"];
+        // With many requests in flight, new ones keep only the start of
+        // their URL, and no headers: requests that never finish must not
+        // add up to more memory than the report needs.
+        let crowded = self.open.len() >= MAX_OPEN_DETAILED;
+        let max_url = if crowded { MAX_NAME } else { MAX_TEXT };
+        let (url, url_cut) = clipped(request["url"].as_str().unwrap_or_default(), max_url);
+        let detail = (!crowded && !self.listed.details_full()).then(|| {
+            let body = request["postData"].as_str().map(|b| clipped(b, MAX_TEXT));
+            RequestDetail {
+                request_headers: headers(&request["headers"]),
+                body_cut: body.as_ref().is_some_and(|(_, cut)| *cut),
+                body: body.map(|(body, _)| body),
+                ..RequestDetail::default()
+            }
+        });
+        Request {
+            method: short_text(&request["method"]),
+            url,
+            url_cut,
+            resource_type: short_text(&params["type"]),
+            started_at: t,
+            detail,
+            ..Request::default()
+        }
+    }
+
+    fn open_request(&mut self, params: &Value) -> Option<&mut Request> {
+        let (_, request) = self.open.get_mut(params["requestId"].as_str()?)?;
+        Some(request)
+    }
+
+    fn take_open_request(&mut self, params: &Value) -> Option<Request> {
+        self.remove_open(params["requestId"].as_str()?)
+    }
+
+    /// A request is done, or will never be: list it, with or without its
+    /// headers, or only count it once enough like it are listed. Failed,
+    /// unfinished and other requests each have a budget of their own.
+    fn settle(&mut self, mut request: Request) {
+        let totals = &mut self.recording.totals;
+        totals.requests += 1;
+        let failed = request.failed();
+        let pending = !failed && request.finished_at.is_none();
+        totals.failed_requests += usize::from(failed);
+        totals.pending_requests += usize::from(pending);
+        let (kept, listed, detailed) = if failed {
+            (
+                &mut self.listed.failed_requests,
+                LISTED_REQUESTS,
+                DETAILED_REQUESTS,
+            )
+        } else if pending {
+            (
+                &mut self.listed.pending_requests,
+                LISTED_PENDING,
+                DETAILED_PENDING,
+            )
+        } else {
+            (
+                &mut self.listed.other_requests,
+                LISTED_REQUESTS,
+                DETAILED_REQUESTS,
+            )
+        };
+        if kept.listed == listed {
+            return;
+        }
+        kept.listed += 1;
+        if request.detail.is_some() && kept.detailed < detailed {
+            kept.detailed += 1;
+        } else {
+            request.detail = None;
+            totals.requests_without_detail += 1;
+        }
+        self.recording.requests.push(request);
+    }
+
+    fn console(&mut self, at: Millis, level: ConsoleLevel, source: ConsoleSource, mut text: String) {
+        let rec = &mut self.recording;
+        let problem = is_problem(level, source);
+        rec.totals.console += 1;
+        rec.totals.console_errors += usize::from(problem);
+        let listed = if problem {
+            &mut self.listed.console_errors
+        } else {
+            &mut self.listed.other_console
+        };
+        if *listed == LISTED_CONSOLE {
+            return;
+        }
+        *listed += 1;
+        if problem {
+            rec.timeline.push(Entry::ConsoleError {
+                at,
+                index: rec.console.len(),
+            });
+        }
+        let cut = cut(&mut text, MAX_TEXT);
+        rec.console.push(ConsoleMessage {
+            at,
+            level,
+            source,
+            text,
+            cut,
+        });
+    }
+
+    /// `meta` is `None` when the session has no readable `meta.json`.
+    pub fn finish(mut self, meta: Option<&SessionMeta>) -> Recording {
+        // Requests that never finished are listed as they were, in the order they started.
+        let mut open = std::mem::take(&mut self.open);
+        for (_, id) in std::mem::take(&mut self.open_order) {
+            if let Some((_, request)) = open.remove(&id) {
+                self.settle(request);
+            }
+        }
+        let rec = &mut self.recording;
+        rec.requests.sort_by(|a, b| a.started_at.total_cmp(&b.started_at));
+        rec.redactions = meta.map(|m| m.redactions);
+        rec.dropped = meta.map_or(0, |m| m.dropped);
+        for (index, request) in rec.requests.iter().enumerate() {
+            if request.failed() {
+                rec.timeline.push(Entry::FailedRequest {
+                    at: request.failed_at(),
+                    index,
+                });
+            }
+        }
+        // Stable sort keeps screenshots after the step they follow when times tie.
+        rec.timeline.sort_by(|a, b| a.at().total_cmp(&b.at()));
+        // A session cut short has no start or end record: use the events it has.
+        rec.started_at = self.started.or(self.first_seen).unwrap_or_default();
+        rec.ended_at = self.ended.or(self.last_seen).unwrap_or(rec.started_at);
+        self.recording
+    }
+}
+
+/// Whether a page change is the tab's own.
+enum Frame {
+    Top,
+    /// Before the top frame is known: a change on the page's own origin.
+    MaybeTop,
+    Other,
+}
+
+fn record_time(record: &Record) -> Millis {
+    match record {
+        Record::SessionStart { t, .. }
+        | Record::Cdp { t, .. }
+        | Record::Step { t, .. }
+        | Record::Mark { t, .. }
+        | Record::Shot { t, .. }
+        | Record::SessionEnd { t, .. } => *t,
+    }
+}
+
+fn clip_element(element: &Element) -> Element {
+    let clip = |text: &str| truncate(text, MAX_NAME);
+    Element {
+        tag: clip(&element.tag),
+        role: clip(&element.role),
+        name: clip(&element.name),
+        testid: clip(&element.testid),
+        id: clip(&element.id),
+        input_type: clip(&element.input_type),
+        placeholder: clip(&element.placeholder),
+    }
+}
+
+/// `https://a.test:8080` of `https://a.test:8080/x?y`; `None` for an address
+/// without a host, such as `about:blank` or `data:`.
+fn origin(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.split_once("://")?;
+    let host = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    (!scheme.is_empty() && host > 0).then(|| &url[..scheme.len() + 3 + host])
+}
+
+fn served_from(response: &Value) -> Option<&'static str> {
+    let flag = |name: &str| response[name].as_bool().unwrap_or(false);
+    if flag("fromServiceWorker") {
+        Some("service worker")
+    } else if flag("fromPrefetchCache") {
+        Some("prefetch cache")
+    } else if flag("fromDiskCache") {
+        Some("disk cache")
+    } else if flag("fromEarlyHints") {
+        Some("early hints")
+    } else {
+        None
+    }
+}
+
+fn status(response: &Value) -> Option<u16> {
+    response["status"].as_u64().and_then(|s| u16::try_from(s).ok())
+}
+
+/// `net::ERR_BLOCKED_BY_CLIENT (inspector)`, `net::ERR_FAILED (CORS: MissingAllowOriginHeader)`.
+fn failure_text(params: &Value) -> String {
+    let error = params["errorText"]
+        .as_str()
+        .filter(|e| !e.is_empty())
+        .unwrap_or("failed");
+    let reason = params["blockedReason"].as_str().map(str::to_string).or_else(|| {
+        params["corsErrorStatus"]["corsError"]
+            .as_str()
+            .map(|cors| format!("CORS: {cors}"))
+    });
+    match reason {
+        Some(reason) => format!("{error} ({reason})"),
+        None => error.to_string(),
+    }
+}
+
+fn text(value: &Value) -> String {
+    value.as_str().unwrap_or_default().to_string()
+}
+
+/// The first `max` characters of `text` as a new string, and whether it was
+/// cut: copies only what is kept.
+fn clipped(text: &str, max: usize) -> (String, bool) {
+    match clip(text, max) {
+        Cow::Borrowed(whole) => (whole.to_string(), false),
+        Cow::Owned(start) => (start, true),
+    }
+}
+
+fn short_text(value: &Value) -> String {
+    truncate(value.as_str().unwrap_or_default(), MAX_NAME)
+}
+
+/// A header map as a list of (name, value) in recorded order, cut to the limits.
+fn headers(headers: &Value) -> Headers {
+    let Some(map) = headers.as_object() else {
+        return Headers::default();
+    };
+    let list = map
+        .iter()
+        .take(MAX_HEADERS)
+        .map(|(name, value)| {
+            let value = match value.as_str() {
+                Some(text) => truncate(text, MAX_HEADER_VALUE),
+                None => truncate(&value.to_string(), MAX_HEADER_VALUE),
+            };
+            (truncate(name, MAX_NAME), value)
+        })
+        .collect();
+    Headers {
+        list,
+        omitted: map.len().saturating_sub(MAX_HEADERS),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use serde_json::json;
+
+    pub(crate) fn cdp(t: Millis, method: &str, params: Value) -> Record {
+        Record::Cdp {
+            t,
+            method: method.into(),
+            params,
+        }
+    }
+
+    fn sent(t: Millis, id: &str, url: &str) -> Record {
+        cdp(
+            t,
+            "Network.requestWillBeSent",
+            json!({"requestId": id, "type": "Fetch", "request": {"method": "GET", "url": url}}),
+        )
+    }
+
+    fn start(url: &str) -> Record {
+        Record::SessionStart {
+            t: 0.0,
+            url: url.into(),
+            title: String::new(),
+        }
+    }
+
+    fn build(records: &[Record]) -> Recording {
+        Recording::from_records(records, Some(&SessionMeta::default()))
+    }
+
+    fn sample() -> Vec<Record> {
+        vec![
+            Record::SessionStart {
+                t: 1000.0,
+                url: "https://app.test/".into(),
+                title: "App".into(),
+            },
+            cdp(
+                1100.0,
+                "Network.requestWillBeSent",
+                json!({"requestId": "1", "type": "Fetch", "request": {"method": "POST", "url": "https://app.test/login", "headers": {"Accept": "*/*"}}}),
+            ),
+            cdp(
+                1150.0,
+                "Network.responseReceived",
+                json!({"requestId": "1", "response": {"status": 500, "mimeType": "application/json", "headers": {}}}),
+            ),
+            cdp(1160.0, "Network.loadingFinished", json!({"requestId": "1"})),
+            Record::Step {
+                t: 1200.0,
+                kind: StepKind::Click,
+                element: Element::default(),
+                url: "https://app.test/".into(),
+                value: None,
+            },
+            cdp(
+                1250.0,
+                "Runtime.consoleAPICalled",
+                json!({"type": "error", "args": [{"type": "string", "value": "boom"}, {"type": "number", "value": 2}]}),
+            ),
+            Record::SessionEnd {
+                t: 3000.0,
+                reason: "stopped".into(),
+            },
+        ]
+    }
+
+    fn kinds(rec: &Recording) -> Vec<&'static str> {
+        rec.timeline
+            .iter()
+            .map(|e| match e {
+                Entry::FailedRequest { .. } => "failed",
+                Entry::Step { .. } => "step",
+                Entry::ConsoleError { .. } => "error",
+                Entry::Navigation { .. } => "nav",
+                Entry::Screenshot { .. } => "shot",
+                Entry::Note { .. } => "note",
+            })
+            .collect()
+    }
+
+    fn navigation_urls(rec: &Recording) -> Vec<&str> {
+        rec.timeline
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Navigation { url, .. } => Some(url.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn joins_network_events_into_requests() {
+        let rec = build(&sample());
+        assert_eq!(rec.requests.len(), 1);
+        let req = &rec.requests[0];
+        assert_eq!(req.status, Some(500));
+        assert_eq!(req.duration(), Some(60.0));
+        assert!(req.failed());
+        assert_eq!(rec.failed_requests(), 1);
+        let detail = req.detail.as_ref().expect("headers are kept");
+        assert_eq!(detail.request_headers.list, [("Accept".into(), "*/*".into())]);
+    }
+
+    #[test]
+    fn timeline_is_ordered_and_includes_problems() {
+        let rec = build(&sample());
+        assert_eq!(kinds(&rec), ["failed", "step", "error"]);
+        assert_eq!(
+            rec.timeline[0].at(),
+            1150.0,
+            "placed when the error status arrived"
+        );
+        assert_eq!(rec.console[0].text, "boom 2");
+        assert_eq!(rec.duration(), 2000.0);
+        assert_eq!(rec.steps(), 1);
+        assert_eq!(rec.console_errors(), 1);
+    }
+
+    #[test]
+    fn failures_are_placed_when_they_happen() {
+        let records = vec![
+            sent(1.0, "1", "https://a.test/slow"),
+            Record::Step {
+                t: 5.0,
+                kind: StepKind::Click,
+                element: Element::default(),
+                url: String::new(),
+                value: None,
+            },
+            cdp(
+                9.0,
+                "Network.loadingFailed",
+                json!({"requestId": "1", "errorText": "net::ERR_TIMED_OUT"}),
+            ),
+        ];
+        let rec = build(&records);
+        assert_eq!(kinds(&rec), ["step", "failed"]);
+        assert_eq!(rec.timeline[1].at(), 9.0);
+    }
+
+    #[test]
+    fn redirects_become_separate_hops() {
+        let records = vec![
+            sent(1.0, "7", "https://a.test/old"),
+            cdp(
+                2.0,
+                "Network.requestWillBeSent",
+                json!({"requestId": "7", "request": {"method": "GET", "url": "https://a.test/new"},
+                    "redirectResponse": {"status": 301, "headers": {"Location": "/new"}}}),
+            ),
+            cdp(
+                3.0,
+                "Network.responseReceived",
+                json!({"requestId": "7", "response": {"status": 404, "headers": {}}}),
+            ),
+        ];
+        let rec = build(&records);
+        assert_eq!(rec.requests.len(), 2);
+        assert_eq!(rec.requests[0].status, Some(301));
+        assert_eq!(rec.requests[0].finished_at, Some(2.0));
+        let location = &rec.requests[0].detail.as_ref().unwrap().response_headers.list;
+        assert_eq!(location, &[("Location".to_string(), "/new".to_string())]);
+        assert!(!rec.requests[0].failed());
+        assert_eq!(rec.requests[1].url, "https://a.test/new");
+        assert_eq!(rec.requests[1].status, Some(404));
+        assert_eq!(rec.failed_requests(), 1);
+    }
+
+    #[test]
+    fn a_request_announced_twice_is_listed_once() {
+        let records = vec![
+            sent(1.0, "3", "https://a.test/doc"),
+            sent(2.0, "3", "https://a.test/doc"),
+            cdp(
+                3.0,
+                "Network.responseReceived",
+                json!({"requestId": "3", "response": {"status": 200}}),
+            ),
+        ];
+        let rec = build(&records);
+        assert_eq!(rec.requests.len(), 1);
+        assert_eq!(rec.requests[0].started_at, 1.0);
+        assert_eq!(rec.requests[0].status, Some(200));
+    }
+
+    #[test]
+    fn requests_are_listed_in_the_order_they_started() {
+        let records = vec![
+            sent(1.0, "slow", "https://a.test/slow"),
+            sent(2.0, "fast", "https://a.test/fast"),
+            cdp(3.0, "Network.loadingFinished", json!({"requestId": "fast"})),
+            cdp(4.0, "Network.loadingFinished", json!({"requestId": "slow"})),
+            sent(5.0, "never", "https://a.test/never"),
+        ];
+        let urls: Vec<_> = build(&records).requests.into_iter().map(|r| r.url).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://a.test/slow",
+                "https://a.test/fast",
+                "https://a.test/never"
+            ]
+        );
+    }
+
+    #[test]
+    fn cancelled_requests_are_not_failures() {
+        let records = vec![
+            sent(1.0, "1", "https://a.test/img.png"),
+            cdp(
+                2.0,
+                "Network.loadingFailed",
+                json!({"requestId": "1", "errorText": "net::ERR_ABORTED", "canceled": true}),
+            ),
+        ];
+        let rec = build(&records);
+        assert!(rec.requests[0].canceled);
+        assert!(!rec.requests[0].failed());
+        assert!(rec.timeline.is_empty());
+    }
+
+    #[test]
+    fn failure_text_includes_the_reason() {
+        let records = vec![
+            sent(1.0, "1", "https://ads.test/"),
+            cdp(
+                2.0,
+                "Network.loadingFailed",
+                json!({"requestId": "1", "errorText": "net::ERR_BLOCKED_BY_CLIENT", "blockedReason": "inspector"}),
+            ),
+            sent(3.0, "2", "https://api.test/"),
+            cdp(
+                4.0,
+                "Network.loadingFailed",
+                json!({"requestId": "2", "errorText": "net::ERR_FAILED",
+                    "corsErrorStatus": {"corsError": "MissingAllowOriginHeader", "failedParameter": ""}}),
+            ),
+        ];
+        let rec = build(&records);
+        assert_eq!(
+            rec.requests[0].failure.as_deref(),
+            Some("net::ERR_BLOCKED_BY_CLIENT (inspector)")
+        );
+        assert_eq!(
+            rec.requests[1].failure.as_deref(),
+            Some("net::ERR_FAILED (CORS: MissingAllowOriginHeader)")
+        );
+    }
+
+    #[test]
+    fn events_for_unknown_requests_are_ignored() {
+        let records = vec![
+            cdp(1.0, "Network.loadingFinished", json!({"requestId": "nope"})),
+            cdp(2.0, "Network.responseReceived", json!({"requestId": 5})),
+        ];
+        assert!(build(&records).requests.is_empty());
+    }
+
+    #[test]
+    fn network_log_entries_are_not_counted_twice() {
+        let records = vec![
+            cdp(
+                1.0,
+                "Log.entryAdded",
+                json!({"entry": {"source": "network", "level": "error", "url": "https://a.test/x",
+                    "text": "Failed to load resource: the server responded with a status of 404 ()"}}),
+            ),
+            cdp(
+                2.0,
+                "Log.entryAdded",
+                json!({"entry": {"source": "security", "level": "error", "text": "Mixed content"}}),
+            ),
+        ];
+        let rec = build(&records);
+        assert_eq!(rec.console.len(), 2);
+        assert_eq!(rec.console[0].source, ConsoleSource::Network);
+        assert!(rec.console[0].text.ends_with("(https://a.test/x)"));
+        assert_eq!(rec.console_errors(), 1);
+        assert_eq!(kinds(&rec), ["error"]);
+        assert!(matches!(rec.timeline[0], Entry::ConsoleError { index: 1, .. }));
+    }
+
+    fn within(t: Millis, frame: &str, url: &str) -> Record {
+        cdp(
+            t,
+            "Page.navigatedWithinDocument",
+            json!({"frameId": frame, "url": url}),
+        )
+    }
+
+    fn top(t: Millis, frame: &str, url: &str) -> Record {
+        cdp(
+            t,
+            "Page.frameNavigated",
+            json!({"frame": {"id": frame, "url": url}}),
+        )
+    }
+
+    fn note(t: Millis) -> Record {
+        Record::Mark { t, text: "n".into() }
+    }
+
+    /// Each page-change row as (first page, last page, how many).
+    fn navigation_rows(rec: &Recording) -> Vec<(&str, &str, usize)> {
+        rec.timeline
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Navigation {
+                    url, count, first, ..
+                } => Some((first.as_deref().unwrap_or(url), url.as_str(), *count)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_main_frame_navigations_are_shown() {
+        let records = vec![
+            top(1.0, "1", "https://a.test/"),
+            cdp(
+                2.0,
+                "Page.frameNavigated",
+                json!({"frame": {"id": "2", "parentId": "1", "url": "https://ads.test/"}}),
+            ),
+            note(2.5),
+            within(3.0, "1", "https://a.test/#/b"),
+        ];
+        assert_eq!(
+            navigation_urls(&build(&records)),
+            ["https://a.test/", "https://a.test/#/b"]
+        );
+    }
+
+    #[test]
+    fn page_changes_in_a_row_share_one_row() {
+        let records = vec![
+            top(1.0, "top", "https://a.test/"),
+            within(2.0, "top", "https://a.test/#/a"),
+            within(3.0, "top", "https://a.test/#/b"),
+            note(4.0),
+            within(5.0, "top", "https://a.test/#/c"),
+        ];
+        let rec = build(&records);
+        assert_eq!(
+            navigation_rows(&rec),
+            [
+                ("https://a.test/", "https://a.test/#/b", 3),
+                ("https://a.test/#/c", "https://a.test/#/c", 1)
+            ]
+        );
+        assert_eq!(rec.timeline[0].at(), 1.0, "placed at the first of them");
+        assert_eq!(rec.totals.navigations, 4);
+    }
+
+    #[test]
+    fn a_flood_of_page_changes_leaves_the_steps_alone() {
+        // A scroll spy changes the address on every scroll, then the steps
+        // that matter happen (the reviewer's s-navflood session).
+        let mut records = vec![
+            start("https://docs.test/guide"),
+            top(1.0, "TOP", "https://docs.test/guide"),
+        ];
+        for i in 0..6_000 {
+            records.push(within(
+                2.0 + f64::from(i),
+                "TOP",
+                &format!("https://docs.test/guide#s{}", i % 40),
+            ));
+        }
+        for i in 0..5 {
+            records.push(Record::Step {
+                t: 10_000.0 + f64::from(i),
+                kind: StepKind::Click,
+                element: Element::default(),
+                url: "https://docs.test/guide".into(),
+                value: None,
+            });
+        }
+        records.push(note(20_000.0));
+        let rec = build(&records);
+        assert_eq!(
+            kinds(&rec),
+            ["nav", "step", "step", "step", "step", "step", "note"]
+        );
+        assert_eq!(
+            navigation_rows(&rec),
+            [("https://docs.test/guide", "https://docs.test/guide#s39", 6_001)]
+        );
+        assert_eq!(rec.totals.timeline_omitted, 0);
+        assert_eq!(rec.totals.navigations_omitted, 0);
+    }
+
+    #[test]
+    fn page_changes_have_a_budget_of_their_own() {
+        // Every page change apart from the next: each takes a row.
+        let mut builder = RecordingBuilder::default();
+        builder.add(&top(0.0, "top", "https://a.test/"));
+        let extra = 3;
+        for i in 0..LISTED_NAVIGATIONS + extra {
+            let t = 1.0 + i as f64;
+            builder.add(&note(t));
+            builder.add(&within(t, "top", &format!("https://a.test/#{i}")));
+        }
+        let rec = builder.finish(None);
+        let k = kinds(&rec);
+        assert_eq!(
+            k.iter().filter(|k| **k == "note").count(),
+            LISTED_NAVIGATIONS + extra,
+            "every note is listed"
+        );
+        assert_eq!(k.iter().filter(|k| **k == "nav").count(), LISTED_NAVIGATIONS);
+        assert_eq!(rec.totals.navigations_omitted, extra + 1);
+        assert_eq!(rec.totals.timeline_omitted, 0);
+    }
+
+    #[test]
+    fn route_changes_inside_frames_are_not_navigations() {
+        let records = vec![
+            start("https://a.test/"),
+            // Recording started mid-page: the top frame is not known yet.
+            within(1.0, "top", "https://a.test/#/a"),
+            top(2.0, "top", "https://a.test/"),
+            within(3.0, "player", "https://video.test/#t=10"),
+            within(4.0, "top", "https://a.test/#/b"),
+        ];
+        assert_eq!(
+            navigation_rows(&build(&records)),
+            [("https://a.test/#/a", "https://a.test/#/b", 3)]
+        );
+    }
+
+    #[test]
+    fn a_same_origin_frame_does_not_hide_the_tabs_page_changes() {
+        // Recording started mid-page, and a frame of the same site changed
+        // its address first (the reviewer's s-iframe session).
+        let mut records = vec![
+            start("https://docs.test/guide"),
+            within(10.0, "IFRAME", "https://docs.test/help#/topic1"),
+        ];
+        for i in 0..3 {
+            let t = 1000.0 * f64::from(i + 1);
+            records.push(within(t, "TOP", &format!("https://docs.test/app/route{i}")));
+            records.push(note(t + 5.0));
+        }
+        let guesses = navigation_urls(&build(&records)).len();
+        assert_eq!(
+            navigation_urls(&build(&records)),
+            [
+                "https://docs.test/help#/topic1",
+                "https://docs.test/app/route0",
+                "https://docs.test/app/route1",
+                "https://docs.test/app/route2"
+            ],
+            "without a top-frame navigation, the frame cannot be told apart"
+        );
+
+        // Once a top-frame navigation names the top frame, the guess about
+        // the other frame is taken back.
+        records.push(top(5000.0, "TOP", "https://docs.test/app/route3"));
+        records.push(within(6000.0, "IFRAME", "https://docs.test/help#/topic2"));
+        let rec = build(&records);
+        assert_eq!(
+            navigation_urls(&rec),
+            [
+                "https://docs.test/app/route0",
+                "https://docs.test/app/route1",
+                "https://docs.test/app/route2",
+                "https://docs.test/app/route3"
+            ]
+        );
+        // One guess taken back, one top-frame navigation added.
+        assert_eq!(rec.totals.navigations, guesses);
+        assert_eq!(kinds(&rec).iter().filter(|k| **k == "note").count(), 3);
+    }
+
+    #[test]
+    fn frames_of_a_page_recorded_mid_way_are_not_navigations() {
+        // A single-page app recorded after it loaded: no top-frame navigation
+        // ever names the top frame.
+        let records = vec![
+            start("https://App.test/inbox"),
+            within(1.0, "player", "https://video.test/embed#t=10"),
+            within(2.0, "top", "https://app.test/inbox/2"),
+            note(2.5),
+            within(4.0, "top", "https://app.test/inbox/3"),
+            within(5.0, "blank", "about:blank#x"),
+        ];
+        assert_eq!(
+            navigation_urls(&build(&records)),
+            ["https://app.test/inbox/2", "https://app.test/inbox/3"]
+        );
+        assert!(
+            navigation_urls(&build(&records[1..])).is_empty(),
+            "no page to compare with"
+        );
+    }
+
+    #[test]
+    fn origins() {
+        assert_eq!(origin("https://a.test:8080/x?y"), Some("https://a.test:8080"));
+        assert_eq!(origin("https://a.test?y"), Some("https://a.test"));
+        assert_eq!(origin("https://a.test"), Some("https://a.test"));
+        assert_eq!(origin("about:blank"), None);
+        assert_eq!(origin("file:///tmp/x"), None);
+        assert_eq!(origin("://x"), None);
+    }
+
+    #[test]
+    fn responses_say_where_they_came_from() {
+        let records = vec![
+            sent(1.0, "1", "https://a.test/app.js"),
+            cdp(
+                2.0,
+                "Network.responseReceived",
+                json!({"requestId": "1", "response": {"status": 200, "fromServiceWorker": true, "fromDiskCache": false}}),
+            ),
+            sent(3.0, "2", "https://a.test/logo.png"),
+            cdp(
+                4.0,
+                "Network.responseReceived",
+                json!({"requestId": "2", "response": {"status": 200, "fromDiskCache": true}}),
+            ),
+            sent(5.0, "3", "https://a.test/api"),
+            cdp(
+                6.0,
+                "Network.responseReceived",
+                json!({"requestId": "3", "response": {"status": 200}}),
+            ),
+        ];
+        let served: Vec<_> = build(&records).requests.iter().map(|r| r.served_from).collect();
+        assert_eq!(served, [Some("service worker"), Some("disk cache"), None]);
+    }
+
+    #[test]
+    fn console_calls_without_text_of_their_own() {
+        let call = |t, kind: &str, args: Value| {
+            cdp(t, "Runtime.consoleAPICalled", json!({"type": kind, "args": args}))
+        };
+        let records = vec![
+            call(1.0, "startGroup", json!([{"type": "string", "value": "load"}])),
+            call(2.0, "endGroup", json!([])),
+            call(3.0, "assert", json!([{"type": "string", "value": "x > 0"}])),
+            call(4.0, "clear", json!([])),
+            call(5.0, "profile", json!([])),
+            call(6.0, "profileEnd", json!([])),
+            call(7.0, "assert", json!([])),
+        ];
+        let rec = build(&records);
+        let texts: Vec<_> = rec.console.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "load",
+                "Assertion failed: x > 0",
+                "Console was cleared",
+                "Assertion failed: console.assert"
+            ]
+        );
+        assert_eq!(rec.console_errors(), 2);
+    }
+
+    #[test]
+    fn meta_and_end_record_say_how_complete_it_is() {
+        let meta = SessionMeta {
+            dropped: 12,
+            ..SessionMeta::default()
+        };
+        let rec = Recording::from_records(&sample(), Some(&meta));
+        assert_eq!(rec.dropped, 12);
+        assert_eq!(rec.end_reason.as_deref(), Some("stopped"));
+
+        let cut_short = Recording::from_records(&sample()[..2], None);
+        assert_eq!(cut_short.dropped, 0);
+        assert_eq!(cut_short.end_reason, None);
+    }
+
+    #[test]
+    fn missing_end_uses_last_event() {
+        let mut records = sample();
+        records.pop();
+        let rec = build(&records);
+        assert_eq!(rec.ended_at, 1250.0);
+    }
+
+    #[test]
+    fn missing_start_uses_first_event() {
+        let records = &sample()[1..];
+        let rec = build(records);
+        assert_eq!(rec.started_at, 1100.0);
+        assert_eq!(rec.duration(), 1900.0);
+    }
+
+    #[test]
+    fn redactions_are_unknown_without_meta() {
+        assert_eq!(Recording::from_records(&sample(), None).redactions, None);
+        let meta = SessionMeta {
+            redactions: 4,
+            ..SessionMeta::default()
+        };
+        assert_eq!(
+            Recording::from_records(&sample(), Some(&meta)).redactions,
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn long_text_is_cut_as_it_is_added() {
+        let huge = "x".repeat(MAX_TEXT * 3);
+        let many_headers: serde_json::Map<String, Value> = (0..MAX_HEADERS + 5)
+            .map(|i| (format!("X-{i}"), Value::from("v".repeat(MAX_HEADER_VALUE + 1))))
+            .collect();
+        let records = vec![
+            cdp(
+                1.0,
+                "Network.requestWillBeSent",
+                json!({"requestId": "1", "request": {"method": "POST", "url": format!("https://a.test/?q={huge}"),
+                    "headers": many_headers, "postData": huge}}),
+            ),
+            cdp(
+                2.0,
+                "Runtime.consoleAPICalled",
+                json!({"type": "log", "args": [{"type": "string", "value": huge}]}),
+            ),
+            cdp(
+                3.0,
+                "Runtime.consoleAPICalled",
+                json!({"type": "log", "args": [{"type": "string", "value": "short"}]}),
+            ),
+        ];
+        let rec = build(&records);
+        let request = &rec.requests[0];
+        assert!(request.url_cut);
+        assert_eq!(request.url.chars().count(), MAX_TEXT + 1);
+        let detail = request.detail.as_ref().unwrap();
+        assert!(detail.body_cut);
+        assert_eq!(detail.body.as_ref().unwrap().chars().count(), MAX_TEXT + 1);
+        assert_eq!(detail.request_headers.list.len(), MAX_HEADERS);
+        assert_eq!(detail.request_headers.omitted, 5);
+        assert_eq!(
+            detail.request_headers.list[0].1.chars().count(),
+            MAX_HEADER_VALUE + 1
+        );
+        assert!(rec.console[0].cut);
+        assert_eq!(rec.console[0].text.chars().count(), MAX_TEXT + 1);
+        assert!(!rec.console[1].cut);
+    }
+
+    fn finished(t: Millis, id: &str, status: u16) -> [Record; 3] {
+        [
+            sent(t, id, &format!("https://a.test/{id}")),
+            cdp(
+                t,
+                "Network.responseReceived",
+                json!({"requestId": id, "response": {"status": status, "headers": {"A": "b"}}}),
+            ),
+            cdp(t, "Network.loadingFinished", json!({"requestId": id})),
+        ]
+    }
+
+    #[test]
+    fn past_the_limits_requests_are_counted_not_kept() {
+        let extra = 7;
+        let mut builder = RecordingBuilder::default();
+        for i in 0..LISTED_REQUESTS + extra {
+            for record in finished(i as f64, &format!("ok{i}"), 200) {
+                builder.add(&record);
+            }
+            if i % 2 == 0 {
+                for record in finished(i as f64, &format!("bad{i}"), 500) {
+                    builder.add(&record);
+                }
+            }
+        }
+        let rec = builder.finish(None);
+        let failed = (LISTED_REQUESTS + extra).div_ceil(2);
+        assert_eq!(rec.totals.requests, LISTED_REQUESTS + extra + failed);
+        assert_eq!(rec.failed_requests(), failed);
+        assert_eq!(rec.requests.len(), LISTED_REQUESTS + failed);
+        assert_eq!(rec.requests_omitted(), extra);
+        let detailed = rec.requests.iter().filter(|r| r.detail.is_some()).count();
+        assert_eq!(detailed, 2 * DETAILED_REQUESTS);
+        assert_eq!(rec.totals.requests_without_detail, rec.requests.len() - detailed);
+        // Every failed request is listed and in the timeline.
+        assert_eq!(rec.requests.iter().filter(|r| r.failed()).count(), failed);
+        assert_eq!(kinds(&rec).len(), failed);
+        // The failed ones keep their headers first come, first served.
+        let first_failed = rec.requests.iter().find(|r| r.failed()).unwrap();
+        assert!(first_failed.detail.is_some());
+    }
+
+    #[test]
+    fn past_the_limits_console_messages_and_steps_are_counted_not_kept() {
+        let mut builder = RecordingBuilder::default();
+        let log = |t, kind: &str| {
+            cdp(
+                t,
+                "Runtime.consoleAPICalled",
+                json!({"type": kind, "args": [{"type": "string", "value": "m"}]}),
+            )
+        };
+        for i in 0..LISTED_CONSOLE + 3 {
+            builder.add(&log(i as f64, "log"));
+            builder.add(&log(i as f64, "error"));
+        }
+        for i in 0..LISTED_STEPS + 2 {
+            builder.add(&Record::Mark {
+                t: i as f64,
+                text: "n".into(),
+            });
+        }
+        builder.add(&Record::Shot {
+            t: 1e9,
+            label: "always".into(),
+            file: "shots/1.jpg".into(),
+        });
+        let rec = builder.finish(None);
+        assert_eq!(rec.totals.console, 2 * (LISTED_CONSOLE + 3));
+        assert_eq!(rec.console.len(), 2 * LISTED_CONSOLE);
+        assert_eq!(rec.console_omitted(), 6);
+        assert_eq!(rec.console_errors(), LISTED_CONSOLE + 3);
+        assert_eq!(rec.steps(), LISTED_STEPS + 2);
+        assert_eq!(rec.totals.timeline_omitted, 2);
+        let k = kinds(&rec);
+        assert_eq!(k.iter().filter(|k| **k == "note").count(), LISTED_STEPS);
+        assert_eq!(k.iter().filter(|k| **k == "error").count(), LISTED_CONSOLE);
+        assert_eq!(k.last(), Some(&"shot"));
+    }
+
+    #[test]
+    fn requests_in_flight_are_capped() {
+        // Beacons that never finish, with long URLs (the reviewer's
+        // s-openforever session, smaller).
+        let extra = 5;
+        let long = "d".repeat(MAX_TEXT);
+        let mut builder = RecordingBuilder::default();
+        builder.add(&sent(0.0, "first", "https://t.test/first"));
+        for i in 0..MAX_OPEN + extra {
+            builder.add(&sent(
+                1.0 + i as f64,
+                &i.to_string(),
+                &format!("https://t.test/b?{long}{i}"),
+            ));
+            assert!(builder.open.len() <= MAX_OPEN);
+        }
+        assert_eq!(builder.open_order.len(), builder.open.len());
+        // Requests started while many were in flight keep only the start of their URL.
+        let short = builder
+            .open
+            .values()
+            .filter(|(_, r)| r.url.chars().count() <= MAX_NAME + 1 && r.url_cut && r.detail.is_none())
+            .count();
+        // Those started with fewer in flight, less the oldest that made room.
+        assert_eq!(short, MAX_OPEN - (MAX_OPEN_DETAILED - extra - 1));
+        // A request that finishes after making room was listed already.
+        builder.add(&cdp(
+            1e9,
+            "Network.loadingFinished",
+            json!({"requestId": "first"}),
+        ));
+        let rec = builder.finish(None);
+        assert_eq!(rec.totals.requests, MAX_OPEN + extra + 1);
+        assert_eq!(rec.totals.requests_closed_early, extra + 1);
+        assert_eq!(rec.totals.pending_requests, MAX_OPEN + extra + 1);
+        assert_eq!(rec.requests.len(), LISTED_PENDING);
+        assert_eq!(rec.requests[0].url, "https://t.test/first", "the oldest first");
+        assert_eq!(rec.requests[0].finished_at, None);
+    }
+
+    #[test]
+    fn unfinished_requests_are_not_pushed_out_by_finished_ones() {
+        let mut builder = RecordingBuilder::default();
+        builder.add(&sent(0.0, "hung", "https://a.test/hung"));
+        for i in 0..LISTED_REQUESTS + 10 {
+            for record in finished(1.0 + i as f64, &format!("ok{i}"), 200) {
+                builder.add(&record);
+            }
+        }
+        let rec = builder.finish(None);
+        assert_eq!(rec.requests.len(), LISTED_REQUESTS + 1);
+        let hung = &rec.requests[0];
+        assert_eq!(hung.url, "https://a.test/hung");
+        assert!(hung.detail.is_some(), "it keeps its headers too");
+        assert_eq!(rec.totals.pending_requests, 1);
+        assert_eq!(rec.requests_omitted(), 10);
+    }
+
+    #[test]
+    fn an_error_status_is_a_failure_even_if_cancelled_later() {
+        let records = vec![
+            sent(1.0, "1", "https://a.test/api"),
+            cdp(
+                2.0,
+                "Network.responseReceived",
+                json!({"requestId": "1", "response": {"status": 503}}),
+            ),
+            cdp(
+                3.0,
+                "Network.loadingFailed",
+                json!({"requestId": "1", "errorText": "net::ERR_ABORTED", "canceled": true}),
+            ),
+        ];
+        let rec = build(&records);
+        assert!(rec.requests[0].failed());
+        assert_eq!(rec.failed_requests(), 1);
+        assert_eq!(kinds(&rec), ["failed"]);
+        assert_eq!(rec.timeline[0].at(), 2.0, "placed when the status arrived");
+    }
+
+    #[test]
+    fn details_are_not_read_once_none_can_be_kept() {
+        let mut builder = RecordingBuilder::default();
+        builder.listed.failed_requests.detailed = DETAILED_REQUESTS;
+        builder.listed.other_requests.detailed = DETAILED_REQUESTS;
+        assert!(
+            !builder.listed.details_full(),
+            "unfinished ones can still keep theirs"
+        );
+        builder.listed.pending_requests.detailed = DETAILED_PENDING;
+        builder.add(&cdp(
+            1.0,
+            "Network.requestWillBeSent",
+            json!({"requestId": "1", "request": {"method": "GET", "url": "https://a.test/", "headers": {"A": "b"}}}),
+        ));
+        assert!(builder.open["1"].1.detail.is_none());
+    }
+}

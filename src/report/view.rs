@@ -1,0 +1,1131 @@
+//! Turns a [`Recording`] into the rows the HTML template shows. All text
+//! decisions (wording, time format, truncation) live here, not in the template.
+//! The model has already cut long values to what the report keeps; this cuts
+//! them further where a row only has room for a line.
+
+use super::embed::Jpeg;
+use super::model::{self, ConsoleMessage, ConsoleSource, Entry, Headers, Recording, Request, RequestDetail};
+use super::text::{count, truncate};
+use crate::protocol::{Element, Millis, StepKind};
+use askama::Template;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use sha2::{Digest, Sha256};
+use std::sync::LazyLock;
+
+/// Characters of a URL shown on one line; the details show all that was kept.
+const MAX_URL: usize = 160;
+/// Characters of the page title and address shown at the top.
+const MAX_TITLE: usize = 120;
+const MAX_HEADER_URL: usize = 300;
+const MAX_TIMELINE_TEXT: usize = 300;
+/// Characters of an element name or typed value in a step description.
+const MAX_STEP_NAME: usize = 80;
+
+/// Shown for values that are unknown or not there.
+const NONE: &str = "—";
+
+/// Screenshot bytes embedded in one report. Past this, screenshots spread
+/// evenly over the session are left out until the rest fit, so a long
+/// session's report still opens.
+pub const MAX_SCREENSHOT_BYTES: u64 = 100 << 20;
+
+/// The page's only script, written into it as is.
+const SCRIPT: &str = include_str!("../../templates/report.js");
+
+/// The report loads nothing and runs only its own script, so text from a
+/// recorded page that slipped past escaping still could not run or send
+/// anything anywhere.
+static CONTENT_SECURITY_POLICY: LazyLock<String> = LazyLock::new(|| {
+    let hash = STANDARD.encode(Sha256::digest(SCRIPT.as_bytes()));
+    format!(
+        "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'sha256-{hash}'; \
+         base-uri 'none'; form-action 'none'"
+    )
+});
+
+#[derive(Template)]
+#[template(path = "report.html", whitespace = "minimize")]
+pub struct ReportPage<'a> {
+    pub title: String,
+    pub url: String,
+    /// When recording started, as an RFC 3339 UTC time for `<time datetime>`
+    /// and as the text shown until the page script shows local time.
+    pub recorded: Option<(String, String)>,
+    /// Why the session ended, when it was not stopped the normal way.
+    pub ended: Option<String>,
+    /// Reasons the report may not show everything that happened.
+    pub notices: Vec<String>,
+    pub stats: Vec<Stat>,
+    pub timeline: Vec<TimelineRow>,
+    pub requests: Vec<RequestRow<'a>>,
+    pub console: Vec<ConsoleRow<'a>>,
+}
+
+pub struct Stat {
+    pub label: &'static str,
+    pub value: String,
+    pub alert: bool,
+    /// The section that lists what the tile counts.
+    pub href: Option<&'static str>,
+    /// Following the link turns on the section's problems-only filter.
+    pub problems: bool,
+}
+
+pub struct TimelineRow {
+    /// The `id` of the network or console row with the details, for a problem.
+    pub target: Option<String>,
+    /// What the details link leads to, for screen readers: "request 3".
+    pub target_label: String,
+    pub time: String,
+    /// The step number, or a symbol for navigations and problems.
+    pub marker: String,
+    /// The marker is a step number, read out as "Step 3".
+    pub numbered: bool,
+    /// CSS class: step, note, nav, shot or problem.
+    pub class: &'static str,
+    pub title: String,
+    /// Empty when there is nothing more to say.
+    pub detail: String,
+    /// Written out as a `data:` URL while the page renders.
+    pub image: Option<Jpeg>,
+}
+
+pub struct RequestRow<'a> {
+    /// Element `id`, linked from the timeline.
+    pub id: String,
+    pub time: String,
+    pub method: &'a str,
+    pub status: String,
+    pub url: String,
+    /// All of the URL that was kept, for the filter, when `url` is shortened.
+    pub search_url: Option<&'a str>,
+    /// The resource type, and where the response came from when not the network.
+    pub resource_type: String,
+    pub duration: String,
+    /// CSS class: bad, canceled or empty.
+    pub class: &'static str,
+    /// `None` when the headers and body were not kept.
+    pub detail: Option<DetailRows<'a>>,
+}
+
+pub struct DetailRows<'a> {
+    pub full_url: &'a str,
+    pub url_cut: bool,
+    /// `Name: value` lines.
+    pub request_headers: String,
+    pub response_headers: String,
+    pub body: Option<&'a str>,
+    pub body_cut: bool,
+}
+
+pub struct ConsoleRow<'a> {
+    /// Element `id`, linked from the timeline.
+    pub id: String,
+    pub time: String,
+    pub level: &'static str,
+    pub source: &'static str,
+    pub text: &'a str,
+    pub cut: bool,
+    pub problem: bool,
+}
+
+impl<'a> ReportPage<'a> {
+    /// `image` finds the screenshot a record names; `None` when it is missing.
+    pub fn new(rec: &'a Recording, image: &dyn Fn(&str) -> Option<Jpeg>) -> Self {
+        let start = rec.started_at;
+        let title = if rec.title.is_empty() {
+            &rec.url
+        } else {
+            &rec.title
+        };
+        let mut timeline = timeline(rec, image);
+        let mut notices = notices(rec);
+        notices.extend(limit_screenshots(&mut timeline, MAX_SCREENSHOT_BYTES));
+        Self {
+            title: truncate(title, MAX_TITLE),
+            url: truncate(&rec.url, MAX_HEADER_URL),
+            recorded: utc_time(rec.started_at),
+            ended: rec
+                .end_reason
+                .as_deref()
+                .filter(|reason| !reason.is_empty() && *reason != NORMAL_END)
+                .map(end_reason),
+            notices,
+            stats: stats(rec),
+            timeline,
+            requests: rec
+                .requests
+                .iter()
+                .enumerate()
+                .map(|(i, r)| request_row(i, r, start))
+                .collect(),
+            console: rec
+                .console
+                .iter()
+                .enumerate()
+                .map(|(i, m)| console_row(i, m, start))
+                .collect(),
+        }
+    }
+}
+
+impl ReportPage<'_> {
+    /// How much of a long value the report keeps: `4,000`.
+    pub fn kept_chars(&self) -> String {
+        count(model::MAX_TEXT)
+    }
+
+    fn script(&self) -> &'static str {
+        SCRIPT
+    }
+
+    fn content_security_policy(&self) -> &'static str {
+        &CONTENT_SECURITY_POLICY
+    }
+}
+
+/// The end reason of a session stopped by `stepcast stop` or the popup.
+const NORMAL_END: &str = "stopped";
+
+/// Chrome's reasons for detaching the debugger, and the host's for saving
+/// the sessions still open when it stopped, said plainly. Other reasons are
+/// already sentences from stepcast and are shown as they are.
+fn end_reason(reason: &str) -> String {
+    match reason {
+        "target_closed" => "the tab was closed".into(),
+        "canceled_by_user" => "recording was canceled from Chrome's debugging banner".into(),
+        "replaced_with_devtools" => "DevTools was opened on the tab".into(),
+        "the browser closed the connection" => "Chrome closed its connection to the stepcast app".into(),
+        _ if reason.starts_with("the host received SIG") => {
+            "the stepcast app on this computer was stopped".into()
+        }
+        _ if reason.starts_with("the extension disconnected") => "the stepcast extension disconnected".into(),
+        // The host could no longer read what Chrome sent (see `host::framing`).
+        _ if reason.starts_with("reading message") || reason.starts_with("incoming message") => {
+            "the connection between Chrome and stepcast broke".into()
+        }
+        _ => truncate(reason, model::MAX_NAME),
+    }
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{} {}", count(n), if n == 1 { one } else { many })
+}
+
+fn notices(rec: &Recording) -> Vec<String> {
+    let mut notices = Vec::new();
+    if rec.dropped > 0 {
+        let events = if rec.dropped == 1 {
+            "event was"
+        } else {
+            "events were"
+        };
+        notices.push(format!(
+            "The session reached its size limit: {} later {events} not saved, so the report ends early.",
+            count(rec.dropped)
+        ));
+    }
+    if rec.end_reason.is_none() && rec.started_at > 0.0 {
+        notices
+            .push("The recording did not finish normally, so the end of the session may be missing.".into());
+    }
+    if let Some(problem) = &rec.meta_problem {
+        notices.push(format!(
+            "meta.json in the session folder {problem}, so the number of redacted values and of events not saved is unknown."
+        ));
+    }
+    let mut cut = Vec::new();
+    let omitted = rec.requests_omitted();
+    if omitted > 0 {
+        cut.push(format!(
+            "the network table lists {} of {}: failed ones up to {}, unfinished ones up to {}, and the first {} others",
+            count(rec.requests.len()),
+            plural(rec.totals.requests, "request", "requests"),
+            count(model::LISTED_REQUESTS),
+            count(model::LISTED_PENDING),
+            count(model::LISTED_REQUESTS)
+        ));
+    }
+    if rec.totals.requests_closed_early > 0 {
+        cut.push(format!(
+            "more than {} requests were in flight at once, so the {} oldest are counted as unfinished, even if they finished later",
+            count(model::MAX_OPEN),
+            count(rec.totals.requests_closed_early)
+        ));
+    }
+    if rec.totals.requests_without_detail > 0 {
+        cut.push(format!(
+            "{} show their URL and status but not their headers or body",
+            plural(
+                rec.totals.requests_without_detail,
+                "listed request",
+                "listed requests"
+            )
+        ));
+    }
+    if rec.console_omitted() > 0 {
+        cut.push(format!(
+            "the console table lists {} of {}: errors up to {}, and the first {} others",
+            count(rec.console.len()),
+            plural(rec.totals.console, "message", "messages"),
+            count(model::LISTED_CONSOLE),
+            count(model::LISTED_CONSOLE)
+        ));
+    }
+    if rec.totals.timeline_omitted > 0 {
+        cut.push(format!(
+            "the steps list stops after {} steps and notes, leaving out {} more",
+            count(model::LISTED_STEPS),
+            count(rec.totals.timeline_omitted)
+        ));
+    }
+    if rec.totals.navigations_omitted > 0 {
+        cut.push(format!(
+            "page changes stop being listed after {} rows, leaving out {} more",
+            count(model::LISTED_NAVIGATIONS),
+            count(rec.totals.navigations_omitted)
+        ));
+    }
+    if !cut.is_empty() {
+        notices.push(format!(
+            "This session is too large to show in full: {}. The session folder's events.jsonl has everything.",
+            cut.join("; ")
+        ));
+    }
+    notices
+}
+
+fn request_id(index: usize) -> String {
+    format!("request-{}", index + 1)
+}
+
+fn console_id(index: usize) -> String {
+    format!("console-{}", index + 1)
+}
+
+fn stats(rec: &Recording) -> Vec<Stat> {
+    let failed = rec.failed_requests();
+    let errors = rec.console_errors();
+    let stat = |label, value, href| Stat {
+        label,
+        value,
+        alert: false,
+        href,
+        problems: false,
+    };
+    vec![
+        stat("Duration", seconds(rec.duration()), None),
+        stat("Steps", count(rec.steps()), Some("#steps")),
+        stat("Requests", count(rec.totals.requests), Some("#network")),
+        Stat {
+            alert: failed > 0,
+            problems: true,
+            ..stat("Failed requests", count(failed), Some("#network"))
+        },
+        Stat {
+            alert: errors > 0,
+            problems: true,
+            ..stat("Console errors", count(errors), Some("#console"))
+        },
+        stat(
+            "Values redacted",
+            rec.redactions.map_or_else(|| NONE.to_string(), count),
+            None,
+        ),
+    ]
+}
+
+fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Jpeg>) -> Vec<TimelineRow> {
+    let start = rec.started_at;
+    let mut number = 0;
+    // A step shows its page only when it is not the one already shown.
+    let mut page = rec.url.as_str();
+    let mut rows = Vec::with_capacity(rec.timeline.len());
+    for entry in &rec.timeline {
+        let time = relative(entry.at(), start);
+        let plain = |marker: &str, class, title: String, detail: String| TimelineRow {
+            target: None,
+            target_label: String::new(),
+            time: time.clone(),
+            marker: marker.to_string(),
+            numbered: false,
+            class,
+            title,
+            detail,
+            image: None,
+        };
+        let row = match entry {
+            Entry::Step {
+                kind,
+                element,
+                value,
+                url,
+                ..
+            } => {
+                number += 1;
+                let detail = if url.is_empty() || url == page {
+                    String::new()
+                } else {
+                    page = url;
+                    truncate(url, MAX_URL)
+                };
+                TimelineRow {
+                    numbered: true,
+                    ..plain(
+                        &number.to_string(),
+                        "step",
+                        describe_step(*kind, element, value.as_deref()),
+                        detail,
+                    )
+                }
+            }
+            Entry::Note { text, .. } => {
+                number += 1;
+                TimelineRow {
+                    numbered: true,
+                    ..plain(
+                        &number.to_string(),
+                        "note",
+                        truncate(text, MAX_TIMELINE_TEXT),
+                        "Note".into(),
+                    )
+                }
+            }
+            Entry::Navigation {
+                url, count, first, ..
+            } => {
+                page = url;
+                match first {
+                    Some(first) if *count > 1 => plain(
+                        "→",
+                        "nav",
+                        format!("Opened {} pages", self::count(*count)),
+                        format!("From {}\nto {}", truncate(first, MAX_URL), truncate(url, MAX_URL)),
+                    ),
+                    _ => plain("→", "nav", "Opened page".into(), truncate(url, MAX_URL)),
+                }
+            }
+            Entry::Screenshot { label, file, .. } => {
+                let image = image(file);
+                let title = if image.is_some() {
+                    "Screenshot"
+                } else {
+                    "Screenshot missing"
+                };
+                let detail = if label.is_empty() {
+                    format!("at {time}")
+                } else {
+                    label.clone()
+                };
+                TimelineRow {
+                    image,
+                    ..plain("", "shot", title.into(), detail)
+                }
+            }
+            Entry::ConsoleError { index, .. } => TimelineRow {
+                target: Some(console_id(*index)),
+                target_label: format!("console message {}", index + 1),
+                ..plain(
+                    "!",
+                    "problem",
+                    "Console error".into(),
+                    truncate(&rec.console[*index].text, MAX_TIMELINE_TEXT),
+                )
+            },
+            Entry::FailedRequest { index, .. } => {
+                let request = &rec.requests[*index];
+                TimelineRow {
+                    target: Some(request_id(*index)),
+                    target_label: format!("request {}", index + 1),
+                    ..plain(
+                        "!",
+                        "problem",
+                        format!("Request failed: {}", status_label(request)),
+                        format!("{} {}", request.method, truncate(&request.url, MAX_URL)),
+                    )
+                }
+            }
+        };
+        rows.push(row);
+    }
+    rows
+}
+
+/// Leaves screenshots out, spread evenly over the session, until those left
+/// take at most `budget` bytes, and says so. Every one stays in the session
+/// folder.
+fn limit_screenshots(rows: &mut [TimelineRow], budget: u64) -> Option<String> {
+    let sizes: Vec<(usize, u64)> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, row)| row.image.as_ref().map(|image| (i, image.size())))
+        .collect();
+    let total: u64 = sizes.iter().map(|(_, size)| size).sum();
+    if total <= budget {
+        return None;
+    }
+    // Keep every `step`-th screenshot, the smallest step that fits.
+    let kept_with = |step: usize| -> u64 { sizes.iter().step_by(step).map(|(_, size)| size).sum() };
+    let mut step = usize::try_from(total.div_ceil(budget.max(1)))
+        .unwrap_or(usize::MAX)
+        .max(2);
+    while step < sizes.len() && kept_with(step) > budget {
+        step += 1;
+    }
+    let keep_any = kept_with(step) <= budget;
+    let mut kept = 0;
+    for (n, (i, _)) in sizes.iter().enumerate() {
+        if keep_any && n % step == 0 {
+            kept += 1;
+            continue;
+        }
+        let row = &mut rows[*i];
+        row.image = None;
+        row.title = "Screenshot not included".into();
+    }
+    Some(format!(
+        "The screenshots take {} MB, more than a report holds: {} of {} are shown, spread evenly over the session. \
+         All of them are in the session folder's shots folder.",
+        count(usize::try_from(total >> 20).unwrap_or(usize::MAX)),
+        count(kept),
+        count(sizes.len())
+    ))
+}
+
+fn request_row(index: usize, r: &Request, start: Millis) -> RequestRow<'_> {
+    let url = truncate(&r.url, MAX_URL);
+    RequestRow {
+        id: request_id(index),
+        time: relative(r.started_at, start),
+        method: &r.method,
+        status: status_label(r),
+        search_url: (url != r.url).then_some(r.url.as_str()),
+        url,
+        resource_type: match r.served_from {
+            Some(from) if r.resource_type.is_empty() => format!("({from})"),
+            Some(from) => format!("{} ({from})", r.resource_type),
+            None => r.resource_type.clone(),
+        },
+        duration: r.duration().map_or_else(|| NONE.to_string(), duration),
+        class: if r.failed() {
+            "bad"
+        } else if r.canceled {
+            "canceled"
+        } else {
+            ""
+        },
+        detail: r.detail.as_ref().map(|d| detail_rows(r, d)),
+    }
+}
+
+fn detail_rows<'a>(r: &'a Request, d: &'a RequestDetail) -> DetailRows<'a> {
+    DetailRows {
+        full_url: &r.url,
+        url_cut: r.url_cut,
+        request_headers: header_text(&d.request_headers),
+        response_headers: header_text(&d.response_headers),
+        body: d.body.as_deref(),
+        body_cut: d.body_cut,
+    }
+}
+
+/// `Name: value` lines, without a newline after the last.
+fn header_text(headers: &Headers) -> String {
+    let mut lines: Vec<String> = headers
+        .list
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}"))
+        .collect();
+    if headers.omitted > 0 {
+        lines.push(format!(
+            "… {} not kept",
+            plural(headers.omitted, "more header", "more headers")
+        ));
+    }
+    lines.join("\n")
+}
+
+fn console_row(index: usize, m: &ConsoleMessage, start: Millis) -> ConsoleRow<'_> {
+    ConsoleRow {
+        id: console_id(index),
+        time: relative(m.at, start),
+        level: m.level.label(),
+        source: match m.source {
+            ConsoleSource::Page => "page",
+            ConsoleSource::Exception => "exception",
+            ConsoleSource::Browser => "browser",
+            ConsoleSource::Network => "network",
+        },
+        text: &m.text,
+        cut: m.cut,
+        problem: m.is_problem(),
+    }
+}
+
+/// "Clicked button “Create project”", "Entered “sam” in textbox “Email”".
+pub fn describe_step(kind: StepKind, element: &Element, value: Option<&str>) -> String {
+    let what = if !element.role.is_empty() {
+        element.role.as_str()
+    } else if !element.tag.is_empty() {
+        element.tag.as_str()
+    } else {
+        "element"
+    };
+    let target = if element.name.is_empty() {
+        what.to_string()
+    } else {
+        format!("{what} “{}”", truncate(&element.name, MAX_STEP_NAME))
+    };
+    // The extension never sends password values; if one slips through, it
+    // still does not reach a report people share.
+    let secret = element.input_type.eq_ignore_ascii_case("password");
+    match (kind, value) {
+        (StepKind::Click, _) => format!("Clicked {target}"),
+        (StepKind::Input, Some(_)) if secret => format!("Entered a password in {target}"),
+        (StepKind::Input, Some(value)) => {
+            format!("Entered “{}” in {target}", truncate(value, MAX_STEP_NAME))
+        }
+        (StepKind::Input, None) => format!("Changed {target}"),
+        (StepKind::Submit, _) => format!("Submitted {target}"),
+    }
+}
+
+fn status_label(r: &Request) -> String {
+    match (&r.failure, r.status) {
+        // The server's answer says more than the page giving up on it afterwards.
+        (_, Some(status)) if r.error_status() => status.to_string(),
+        _ if r.canceled => "canceled".into(),
+        (Some(error), _) => error.clone(),
+        (None, Some(status)) => status.to_string(),
+        (None, None) => "pending".into(),
+    }
+}
+
+fn relative(at: Millis, start: Millis) -> String {
+    seconds(at - start)
+}
+
+/// `4.2s` under a minute, then `1:05.3` and `1:02:05.3`.
+fn seconds(ms: Millis) -> String {
+    let tenths = (ms.max(0.0) / 100.0).round() as u64;
+    let (minutes, tenths) = (tenths / 600, tenths % 600);
+    let secs = format!("{}.{}", tenths / 10, tenths % 10);
+    match (minutes / 60, minutes % 60) {
+        (0, 0) => format!("{secs}s"),
+        (0, m) => format!("{m}:{secs:0>4}"),
+        (h, m) => format!("{h}:{m:02}:{secs:0>4}"),
+    }
+}
+
+/// How long a request took: `85 ms`, then `12.3 s`.
+fn duration(ms: Millis) -> String {
+    if ms.round() < 1000.0 {
+        format!("{ms:.0} ms")
+    } else {
+        format!("{:.1} s", ms / 1000.0)
+    }
+}
+
+/// `("2026-12-24T10:00:00Z", "2026-12-24 10:00 UTC")` for a time after 1970.
+fn utc_time(ms: Millis) -> Option<(String, String)> {
+    if !ms.is_finite() || ms <= 0.0 {
+        return None;
+    }
+    let secs = (ms / 1000.0) as i64;
+    let (days, of_day) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let (year, month, day) = civil_from_days(days);
+    let (hour, minute, second) = (of_day / 3600, of_day % 3600 / 60, of_day % 60);
+    Some((
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"),
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC"),
+    ))
+}
+
+/// The Gregorian date `days` after 1970-01-01, by Howard Hinnant's
+/// `civil_from_days` (<https://howardhinnant.github.io/date_algorithms.html>).
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::store::SessionMeta;
+    use crate::protocol::Record;
+    use crate::report::model::tests::cdp;
+    use serde_json::json;
+
+    fn element(role: &str, name: &str) -> Element {
+        Element {
+            role: role.into(),
+            name: name.into(),
+            ..Element::default()
+        }
+    }
+
+    fn page(records: &[Record], meta: Option<&SessionMeta>) -> (Recording, String) {
+        let rec = Recording::from_records(records, meta);
+        let html = ReportPage::new(&rec, &|_| None).render().unwrap();
+        (rec, html)
+    }
+
+    #[test]
+    fn step_descriptions() {
+        assert_eq!(
+            describe_step(StepKind::Click, &element("button", "Create project"), None),
+            "Clicked button “Create project”"
+        );
+        assert_eq!(
+            describe_step(StepKind::Input, &element("textbox", "Email"), Some("sam@x.test")),
+            "Entered “sam@x.test” in textbox “Email”"
+        );
+        assert_eq!(
+            describe_step(StepKind::Submit, &Element::default(), None),
+            "Submitted element"
+        );
+    }
+
+    #[test]
+    fn password_values_are_never_shown() {
+        let field = Element {
+            input_type: "password".into(),
+            ..element("textbox", "Password")
+        };
+        assert_eq!(
+            describe_step(StepKind::Input, &field, Some("hunter2")),
+            "Entered a password in textbox “Password”"
+        );
+    }
+
+    #[test]
+    fn times_are_relative_seconds() {
+        assert_eq!(relative(2500.0, 1000.0), "1.5s");
+        assert_eq!(relative(500.0, 1000.0), "0.0s");
+        assert_eq!(seconds(59_960.0), "1:00.0", "rounding carries into minutes");
+        assert_eq!(seconds(65_300.0), "1:05.3");
+        assert_eq!(seconds(3_725_300.0), "1:02:05.3");
+    }
+
+    #[test]
+    fn request_durations() {
+        assert_eq!(duration(0.4), "0 ms");
+        assert_eq!(duration(999.4), "999 ms");
+        assert_eq!(duration(999.6), "1.0 s");
+        assert_eq!(duration(12_345.0), "12.3 s");
+    }
+
+    #[test]
+    fn recording_time_is_utc() {
+        assert_eq!(
+            utc_time(1_798_106_400_000.0),
+            Some(("2026-12-24T10:00:00Z".into(), "2026-12-24 10:00 UTC".into()))
+        );
+        assert_eq!(utc_time(1_000_000_000_000.0).unwrap().1, "2001-09-09 01:46 UTC");
+        // The last second of a leap day.
+        assert_eq!(utc_time(951_868_799_000.0).unwrap().0, "2000-02-29T23:59:59Z");
+        assert_eq!(utc_time(0.0), None);
+    }
+
+    fn session_start() -> Record {
+        Record::SessionStart {
+            t: 1_766_570_400_000.0,
+            url: "https://a.test/".into(),
+            title: String::new(),
+        }
+    }
+
+    fn end(reason: &str) -> Record {
+        Record::SessionEnd {
+            t: 1_766_570_401_000.0,
+            reason: reason.into(),
+        }
+    }
+
+    #[test]
+    fn incomplete_sessions_say_so() {
+        let meta = SessionMeta {
+            dropped: 3,
+            ..SessionMeta::default()
+        };
+
+        let rec = Recording::from_records(&[session_start(), end("stopped")], Some(&meta));
+        let page = ReportPage::new(&rec, &|_| None);
+        assert_eq!(
+            page.notices,
+            ["The session reached its size limit: 3 later events were not saved, so the report ends early."]
+        );
+        assert_eq!(page.ended, None);
+        assert!(page.render().unwrap().contains("3 later events were not saved"));
+
+        let rec = Recording::from_records(&[session_start()], None);
+        let page = ReportPage::new(&rec, &|_| None);
+        assert_eq!(page.notices.len(), 1);
+        assert!(page.notices[0].starts_with("The recording did not finish normally"));
+
+        let mut rec = Recording::from_records(&[session_start(), end("stopped")], None);
+        rec.meta_problem = Some("is not valid JSON (column 3)".into());
+        let page = ReportPage::new(&rec, &|_| None);
+        assert!(
+            page.notices[0].starts_with("meta.json in the session folder is not valid JSON (column 3), so"),
+            "{:?}",
+            page.notices
+        );
+    }
+
+    #[test]
+    fn end_reasons_are_plain_sentences() {
+        let ended = |reason: &str| {
+            let rec = Recording::from_records(&[session_start(), end(reason)], None);
+            ReportPage::new(&rec, &|_| None).ended
+        };
+        assert_eq!(ended("target_closed").as_deref(), Some("the tab was closed"));
+        assert_eq!(
+            ended("canceled_by_user").as_deref(),
+            Some("recording was canceled from Chrome's debugging banner")
+        );
+        // The host's reasons, from `host::run` and its signal handler.
+        assert_eq!(
+            ended("the browser closed the connection").as_deref(),
+            Some("Chrome closed its connection to the stepcast app")
+        );
+        assert_eq!(
+            ended("the host received SIGTERM").as_deref(),
+            Some("the stepcast app on this computer was stopped")
+        );
+        assert_eq!(
+            ended("reading message body: failed to fill whole buffer").as_deref(),
+            Some("the connection between Chrome and stepcast broke")
+        );
+        assert_eq!(
+            ended("could not start: no debugger").as_deref(),
+            Some("could not start: no debugger"),
+            "stepcast's own sentences are shown as they are"
+        );
+        assert_eq!(ended("stopped"), None);
+        assert_eq!(ended(""), None);
+        let (_, html) = page(&[session_start(), end("target_closed")], None);
+        assert!(html.contains("Ended early: the tab was closed"), "{html}");
+    }
+
+    #[test]
+    fn problems_link_to_their_details() {
+        let records = [
+            cdp(
+                1.0,
+                "Network.requestWillBeSent",
+                json!({"requestId": "1", "type": "Script", "request": {"method": "GET", "url": "https://a.test/a.js",
+                    "headers": {"Cookie": "x".repeat(model::MAX_HEADER_VALUE + 10), "Accept": "*/*"}}}),
+            ),
+            cdp(
+                2.0,
+                "Network.responseReceived",
+                json!({"requestId": "1", "response": {"status": 404, "fromDiskCache": true}}),
+            ),
+            cdp(
+                3.0,
+                "Runtime.exceptionThrown",
+                json!({"exceptionDetails": {"text": "Uncaught boom"}}),
+            ),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        let targets: Vec<_> = page.timeline.iter().map(|r| r.target.as_deref()).collect();
+        assert_eq!(targets, [Some("request-1"), Some("console-1")]);
+        assert_eq!(page.requests[0].id, "request-1");
+        assert_eq!(page.console[0].id, "console-1");
+        assert_eq!(page.requests[0].resource_type, "Script (disk cache)");
+        let headers = &page.requests[0].detail.as_ref().unwrap().request_headers;
+        let (cookie, accept) = headers.split_once('\n').unwrap();
+        assert_eq!(
+            cookie.chars().count(),
+            "Cookie: ".len() + model::MAX_HEADER_VALUE + 1,
+            "cut, with an ellipsis"
+        );
+        assert_eq!(accept, "Accept: */*");
+
+        let html = page.render().unwrap();
+        assert!(html.contains(r##"href="#request-1""##));
+        assert!(html.contains(r#"aria-label="Show details of request 1""#));
+        assert!(html.contains(r#"aria-label="Show details of console message 1""#));
+        assert!(html.contains(r#"id="request-1""#));
+        assert!(html.contains(r#"id="console-1""#));
+        assert!(
+            html.contains("Accept: */*</pre>"),
+            "no blank line after the last header"
+        );
+    }
+
+    #[test]
+    fn unknown_values_show_a_dash() {
+        let records = [cdp(
+            1.0,
+            "Network.requestWillBeSent",
+            json!({"requestId": "1", "request": {"method": "GET", "url": "https://a.test/"}}),
+        )];
+        let rec = Recording::from_records(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        let redacted = page.stats.iter().find(|s| s.label == "Values redacted").unwrap();
+        assert_eq!(redacted.value, NONE);
+        assert_eq!(page.requests[0].status, "pending");
+        assert_eq!(page.requests[0].duration, NONE);
+    }
+
+    #[test]
+    fn cancelled_requests_are_marked_but_not_failed() {
+        let records = [
+            cdp(
+                1.0,
+                "Network.requestWillBeSent",
+                json!({"requestId": "1", "request": {"method": "GET", "url": "https://a.test/"}}),
+            ),
+            cdp(
+                2.0,
+                "Network.loadingFailed",
+                json!({"requestId": "1", "errorText": "net::ERR_ABORTED", "canceled": true}),
+            ),
+        ];
+        let rec = Recording::from_records(&records, Some(&SessionMeta::default()));
+        let page = ReportPage::new(&rec, &|_| None);
+        assert_eq!(page.requests[0].status, "canceled");
+        assert_eq!(page.requests[0].class, "canceled");
+        assert!(page.timeline.is_empty());
+    }
+
+    #[test]
+    fn missing_screenshots_say_so() {
+        let records = [
+            Record::Shot {
+                t: 1.0,
+                label: "after save".into(),
+                file: "shots/0001.jpg".into(),
+            },
+            Record::Shot {
+                t: 1500.0,
+                label: String::new(),
+                file: "shots/0002.jpg".into(),
+            },
+        ];
+        let (rec, html) = page(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        assert_eq!(page.timeline[0].title, "Screenshot missing");
+        assert_eq!(page.timeline[0].detail, "after save");
+        assert_eq!(page.timeline[1].detail, "at 1.5s", "never empty");
+        assert!(html.contains("Screenshot missing"));
+        assert!(!html.contains("<img"));
+    }
+
+    #[test]
+    fn empty_sessions_render() {
+        let (_, html) = page(&[], None);
+        assert!(html.contains("Nothing was recorded."));
+        assert!(html.contains("No requests."));
+        assert!(html.contains("No console messages."));
+    }
+
+    #[test]
+    fn a_step_shows_its_page_only_when_it_changes() {
+        let step = |t, url: &str| Record::Step {
+            t,
+            kind: StepKind::Click,
+            element: element("button", "Go"),
+            url: url.into(),
+            value: None,
+        };
+        let records = [
+            session_start(),
+            step(1.0, "https://a.test/"),
+            step(2.0, "https://a.test/b"),
+            step(3.0, "https://a.test/b"),
+            cdp(
+                4.0,
+                "Page.frameNavigated",
+                json!({"frame": {"id": "top", "url": "https://a.test/c"}}),
+            ),
+            step(5.0, "https://a.test/c"),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        let details: Vec<_> = page.timeline.iter().map(|r| r.detail.as_str()).collect();
+        assert_eq!(details, ["", "https://a.test/b", "", "https://a.test/c", ""]);
+    }
+
+    #[test]
+    fn large_sessions_say_what_is_left_out() {
+        let mut records = vec![session_start()];
+        for i in 0..model::LISTED_REQUESTS + 2 {
+            let id = i.to_string();
+            records.push(cdp(
+                2.0,
+                "Network.requestWillBeSent",
+                json!({"requestId": id, "request": {"method": "GET", "url": "https://a.test/"}}),
+            ));
+            records.push(cdp(3.0, "Network.loadingFinished", json!({"requestId": id})));
+        }
+        records.push(end("stopped"));
+        let (rec, html) = page(&records, Some(&SessionMeta::default()));
+        assert_eq!(rec.requests.len(), model::LISTED_REQUESTS);
+        let notice = "This session is too large to show in full: the network table lists 5,000 of 5,002 \
+            requests: failed ones up to 5,000, unfinished ones up to 1,000, and the first 5,000 others; 3,000 listed requests show \
+            their URL and status but not their headers or body. The session folder's events.jsonl has \
+            everything.";
+        assert_eq!(ReportPage::new(&rec, &|_| None).notices, [notice]);
+        assert!(
+            html.contains("5,002</span><span class=\"stat-label\">Requests"),
+            "the total"
+        );
+        assert_eq!(html.matches("<details>").count(), model::DETAILED_REQUESTS);
+    }
+
+    #[test]
+    fn summary_tiles_link_to_what_they_count() {
+        let (_, html) = page(&[session_start()], None);
+        assert!(
+            html.contains(r##"<a class="stat" href="#network" data-problems>"##),
+            "{html}"
+        );
+        assert!(html.contains(r##"<a class="stat" href="#console" data-problems>"##));
+        assert!(html.contains(r##"<a class="stat" href="#steps">"##));
+        assert!(
+            html.contains(r#"<div class="stat">"#),
+            "duration has nowhere to go"
+        );
+    }
+
+    #[test]
+    fn long_urls_stay_searchable_and_marked_as_cut() {
+        let long = format!("https://a.test/{}", "p".repeat(model::MAX_TEXT));
+        let records = [cdp(
+            1.0,
+            "Network.requestWillBeSent",
+            json!({"requestId": "1", "request": {"method": "GET", "url": long}}),
+        )];
+        let (rec, html) = page(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        assert_eq!(page.requests[0].search_url, Some(rec.requests[0].url.as_str()));
+        assert!(page.requests[0].detail.as_ref().unwrap().url_cut);
+        assert!(html.contains("data-url=\"https://a.test/ppp"));
+        assert!(html.contains("URL (first 4,000 characters)"));
+    }
+
+    #[test]
+    fn page_changes_in_a_row_show_the_first_and_last() {
+        let records = [
+            session_start(),
+            cdp(
+                1.0,
+                "Page.frameNavigated",
+                json!({"frame": {"id": "top", "url": "https://a.test/"}}),
+            ),
+            cdp(
+                2.0,
+                "Page.navigatedWithinDocument",
+                json!({"frameId": "top", "url": "https://a.test/#/a"}),
+            ),
+            cdp(
+                3.0,
+                "Page.navigatedWithinDocument",
+                json!({"frameId": "top", "url": "https://a.test/#/b"}),
+            ),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        assert_eq!(page.timeline.len(), 1);
+        assert_eq!(page.timeline[0].title, "Opened 3 pages");
+        assert_eq!(
+            page.timeline[0].detail,
+            "From https://a.test/\nto https://a.test/#/b"
+        );
+    }
+
+    #[test]
+    fn an_error_status_shows_even_if_cancelled_later() {
+        let records = [
+            cdp(
+                1.0,
+                "Network.requestWillBeSent",
+                json!({"requestId": "1", "request": {"method": "GET", "url": "https://a.test/"}}),
+            ),
+            cdp(
+                2.0,
+                "Network.responseReceived",
+                json!({"requestId": "1", "response": {"status": 404}}),
+            ),
+            cdp(
+                3.0,
+                "Network.loadingFailed",
+                json!({"requestId": "1", "errorText": "net::ERR_ABORTED", "canceled": true}),
+            ),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        assert_eq!(page.requests[0].status, "404");
+        assert_eq!(page.requests[0].class, "bad");
+        assert_eq!(page.timeline[0].title, "Request failed: 404");
+    }
+
+    #[test]
+    fn the_script_is_the_only_one_allowed_to_run() {
+        let html = page(&[session_start()], None).1;
+        let policy = html
+            .split_once(r#"<meta http-equiv="Content-Security-Policy" content=""#)
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(policy, _)| policy)
+            .expect("the page has a policy");
+        assert!(policy.starts_with(
+            "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'sha256-"
+        ));
+        // The policy must name the hash of the script exactly as the page has it.
+        let (_, rest) = html.split_once("<script>").unwrap();
+        let (script, _) = rest.split_once("</script>").unwrap();
+        assert_eq!(html.matches("<script").count(), 1);
+        let hash = STANDARD.encode(Sha256::digest(script.as_bytes()));
+        assert!(
+            policy.contains(&format!("script-src 'sha256-{hash}';")),
+            "{policy}"
+        );
+        let head = html.split_once("<style>").unwrap().0;
+        assert!(head.contains("Content-Security-Policy"), "the policy comes first");
+    }
+
+    #[test]
+    fn too_many_screenshot_bytes_are_spread_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("shots")).unwrap();
+        let mut records = Vec::new();
+        for i in 0..10 {
+            let file = format!("shots/{i:04}.jpg");
+            std::fs::write(tmp.path().join(&file), vec![0xff; 100]).unwrap();
+            records.push(Record::Shot {
+                t: f64::from(i),
+                label: format!("shot {i}"),
+                file,
+            });
+        }
+        let rec = Recording::from_records(&records, None);
+        let shots = crate::report::embed::Screenshots::new(tmp.path());
+        let mut rows = timeline(&rec, &|file| shots.get(file));
+        assert_eq!(limit_screenshots(&mut rows, 1000), None, "all fit");
+        let notice = limit_screenshots(&mut rows, 350).expect("too many bytes");
+        let kept: Vec<_> = rows.iter().map(|r| r.image.is_some()).collect();
+        assert_eq!(
+            kept,
+            [true, false, false, false, true, false, false, false, true, false],
+            "every fourth: every third would take 400 bytes"
+        );
+        assert_eq!(rows[1].title, "Screenshot not included");
+        assert_eq!(rows[1].detail, "shot 1");
+        assert!(notice.contains(": 3 of 10 are shown"), "{notice}");
+        let mut one = timeline(&rec, &|file| shots.get(file));
+        limit_screenshots(&mut one, 50).unwrap();
+        assert!(one.iter().all(|r| r.image.is_none()), "not even one fits");
+    }
+}

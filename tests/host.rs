@@ -143,7 +143,7 @@ fn a_recording_stopped_from_the_cli_is_saved_and_the_host_exits_cleanly() {
     let dir = host.path("sessions/s1");
     let reply = cli.join().unwrap();
     assert!(
-        matches!(&reply, ControlResponse::Stopped { reports, failed } if reports.len() == 1 && Path::new(&reports[0]) == dir && failed.is_empty()),
+        matches!(&reply, ControlResponse::Stopped { reports, failed } if reports.len() == 1 && Path::new(&reports[0]) == dir.join("report.html") && failed.is_empty()),
         "{reply:?}"
     );
     let told = host.receive();
@@ -155,7 +155,8 @@ fn a_recording_stopped_from_the_cli_is_saved_and_the_host_exits_cleanly() {
     assert!(dir.join("meta.json").exists());
     assert_eq!(
         fs::read_to_string(host.path("latest")).unwrap(),
-        dir.display().to_string()
+        dir.display().to_string(),
+        "`latest` names the session folder; readers add report.html"
     );
     assert!(!host.socket().exists(), "the socket is removed on exit");
     assert!(matches!(records(&dir).last(), Some(Record::SessionEnd { reason, .. }) if reason == "stopped"));

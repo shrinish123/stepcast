@@ -8,3 +8,4 @@ pub mod host;
 pub mod paths;
 pub mod protocol;
 pub mod redact;
+pub mod report;
