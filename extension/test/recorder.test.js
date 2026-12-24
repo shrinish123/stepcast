@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
 import { Recorder } from '../src/recorder.js';
+import { capture, installFakeCanvas } from './fake-canvas.js';
 
 /** A promise to resolve by hand. */
 function deferred() {
@@ -27,6 +28,8 @@ function fakeChrome() {
     attachGate: null,
     /** Returns the promise a screenshot waits for, when set. */
     shotGate: null,
+    /** What the next screenshots capture, base64. */
+    shotData: '/9j/AA==',
     failCommand: null,
     /** Error attach rejects with, when set. */
     attachError: null,
@@ -59,7 +62,7 @@ function fakeChrome() {
         if (method === state.failCommand) throw new Error(`${method} failed`);
         if (method === 'Page.captureScreenshot') {
           if (state.shotGate) await state.shotGate();
-          return { data: '/9j/AA==' };
+          return { data: state.shotData };
         }
         return {};
       },
@@ -606,4 +609,116 @@ test('the tabs being recorded are the ones the host was told of', async () => {
   fake.commandGates['Runtime.enable'].resolve();
   await started;
   assert.deepEqual(recorder.recordedTabIds, [1, 2]);
+});
+
+// --- Screenshots that show nothing new -------------------------------------
+
+/** Takes a step in tab 7 and waits for its screenshot to be sent. */
+async function stepAndShot(recorder, host, kind = 'click') {
+  const before = host.sent.length;
+  recorder.onStep(7, { kind, element: { tag: 'button' }, url: 'https://app.test/' });
+  while (host.sent.length < before + 2) await tick();
+}
+
+/** The screenshots sent: their label, and whether each was sent as unchanged. */
+const shots = (host) =>
+  host.sent.filter((m) => m.type === 'shot').map((m) => `${m.label}${m.unchanged ? ' (unchanged)' : ''}`);
+
+test('a step screenshot that looks like the last one sent is sent as unchanged, without its picture', async (t) => {
+  const canvas = installFakeCanvas();
+  t.after(canvas.uninstall);
+  const host = fakeHost();
+  const recorder = new Recorder(host, { shotDelayMs: 0 });
+  fake.shotData = capture(10);
+  await recorder.start(tab());
+  await stepAndShot(recorder, host);
+  fake.shotData = capture(200);
+  await stepAndShot(recorder, host, 'input');
+  await stepAndShot(recorder, host, 'submit');
+  // Back to the first picture: compared with the last one sent, not the first.
+  fake.shotData = capture(10);
+  await stepAndShot(recorder, host);
+  assert.deepEqual(shots(host), [
+    'start',
+    'after click (unchanged)',
+    'after input',
+    'after submit (unchanged)',
+    'after click',
+  ]);
+  const unchanged = host.sent.find((m) => m.unchanged);
+  assert.equal(unchanged.data, '');
+  assert.ok(host.sent.filter((m) => m.type === 'shot' && !m.unchanged).every((m) => m.data.startsWith('UklGR')));
+  await recorder.stopAll();
+});
+
+test('the start, note and end screenshots are always sent whole', async (t) => {
+  const canvas = installFakeCanvas();
+  t.after(canvas.uninstall);
+  const host = fakeHost();
+  const recorder = new Recorder(host, { shotDelayMs: 0 });
+  fake.shotData = capture(10);
+  await recorder.start(tab());
+  recorder.mark('looks the same');
+  while (shots(host).length < 2) await tick();
+  await stepAndShot(recorder, host);
+  await recorder.stopAll();
+  assert.deepEqual(shots(host), ['start', 'note', 'after click (unchanged)', 'end']);
+});
+
+test('a new page in the tab is never taken for unchanged, a new frame in it can be', async (t) => {
+  const canvas = installFakeCanvas();
+  t.after(canvas.uninstall);
+  const host = fakeHost();
+  const recorder = new Recorder(host, { shotDelayMs: 0 });
+  fake.shotData = capture(10);
+  await recorder.start(tab());
+  const navigate = (frame) => {
+    for (const listener of fake.events) listener({ tabId: 7 }, 'Page.frameNavigated', { frame });
+  };
+  navigate({ id: 'sub', parentId: 'top', url: 'https://ads.test/' });
+  await stepAndShot(recorder, host);
+  navigate({ id: 'top', url: 'https://app.test/next' });
+  await stepAndShot(recorder, host);
+  await stepAndShot(recorder, host);
+  assert.deepEqual(shots(host), ['start', 'after click (unchanged)', 'after click', 'after click (unchanged)']);
+  await recorder.stopAll();
+});
+
+test('screenshots are compared and sent in the order they were taken', async (t) => {
+  // The first capture takes longer to decode than the second.
+  const slow = deferred();
+  const canvas = installFakeCanvas({ gate: (level) => (level === 10 ? slow.promise : null) });
+  t.after(canvas.uninstall);
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  fake.shotData = capture(200);
+  await recorder.start(tab());
+  const session = recorder.sessions.get(7);
+  fake.shotData = capture(10);
+  const first = recorder.screenshot(session, 'after click', { mayBeUnchanged: true });
+  await called('Page.captureScreenshot');
+  fake.shotData = capture(200);
+  const second = recorder.screenshot(session, 'after input', { mayBeUnchanged: true });
+  for (let i = 0; i < 20; i += 1) await tick();
+  assert.deepEqual(shots(host), ['start'], 'the second waits for the first');
+  slow.resolve();
+  await Promise.all([first, second]);
+  // Compared with the first, which differs, not with the start.
+  assert.deepEqual(shots(host), ['start', 'after click', 'after input']);
+  await recorder.stopAll();
+});
+
+test('without a canvas every screenshot is sent whole, as captured', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { shotDelayMs: 0 });
+  await recorder.start(tab());
+  await stepAndShot(recorder, host);
+  await stepAndShot(recorder, host);
+  assert.deepEqual(shots(host), ['start', 'after click', 'after click']);
+  assert.ok(host.sent.filter((m) => m.type === 'shot').every((m) => m.data === '/9j/AA=='));
+  assert.deepEqual(
+    fake.calls.find(([call]) => call === 'Page.captureScreenshot'),
+    ['Page.captureScreenshot', { format: 'jpeg', quality: 70 }],
+  );
+  await recorder.stopAll();
 });

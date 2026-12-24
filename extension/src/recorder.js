@@ -21,7 +21,7 @@
 
 import * as messages from './messages.js';
 import { RECORDED_EVENTS } from './recorded-events.js';
-import { shrinkScreenshot } from './screenshots.js';
+import { captureParams, looksUnchanged, prepareScreenshot } from './screenshots.js';
 
 /** The domains to enable, and how. */
 const DOMAINS = [
@@ -50,7 +50,6 @@ const SCRIPT_TIMEOUT_MS = 3000;
 // often, so one injection serves every frame that navigates in this time.
 const SUBFRAME_INJECT_DELAY_MS = 500;
 
-const SCREENSHOT_QUALITY = 70;
 // Chrome does not paint hidden tabs, and captureScreenshot then waits until
 // the tab is shown again. Give up rather than hold up a start or a stop.
 const SCREENSHOT_TIMEOUT_MS = 3000;
@@ -176,13 +175,23 @@ class Session {
     this.disarmed = false;
     this.pendingShot = null;
     this.pendingInject = null;
+    /** Counts the top-level documents the tab loaded while recorded. */
+    this.document = 0;
+    /**
+     * The fingerprint of the last screenshot sent, and the document it shows;
+     * a step's screenshot that looks the same is sent as unchanged.
+     */
+    this.lastShot = null;
+    /** Settles once the screenshots taken so far are sent, in the order they were taken. */
+    this.shotsSent = Promise.resolve();
   }
 }
 
 export class Recorder {
   /**
    * @param {import('./native-host.js').NativeHost} host
-   * @param {{startTimeoutMs?: number, scriptTimeoutMs?: number, shotTimeoutMs?: number}} [timeouts] for tests
+   * @param {{startTimeoutMs?: number, scriptTimeoutMs?: number, shotTimeoutMs?: number, shotDelayMs?: number}} [timeouts]
+   *   for tests
    */
   constructor(host, timeouts = {}) {
     this.host = host;
@@ -190,6 +199,7 @@ export class Recorder {
       start: timeouts.startTimeoutMs ?? START_TIMEOUT_MS,
       script: timeouts.scriptTimeoutMs ?? SCRIPT_TIMEOUT_MS,
       shot: timeouts.shotTimeoutMs ?? SCREENSHOT_TIMEOUT_MS,
+      shotDelay: timeouts.shotDelayMs ?? SCREENSHOT_AFTER_STEP_MS,
     };
     /** @type {Map<number, Session>} */
     this.sessions = new Map();
@@ -424,14 +434,16 @@ export class Recorder {
     if (session.stopping || session.pendingShot !== null) return;
     session.pendingShot = setTimeout(() => {
       session.pendingShot = null;
-      this.screenshot(session, `after ${message.kind}`);
-    }, SCREENSHOT_AFTER_STEP_MS);
+      this.screenshot(session, `after ${message.kind}`, { mayBeUnchanged: true });
+    }, this.timeouts.shotDelay);
   }
 
   onDebuggerEvent(source, method, params) {
     const session = this.sessions.get(source.tabId);
     if (!session) return;
-    if (method === 'Page.loadEventFired' || (method === 'Page.frameNavigated' && !params?.frame?.parentId)) {
+    const newDocument = method === 'Page.frameNavigated' && !params?.frame?.parentId;
+    if (newDocument) session.document += 1;
+    if (method === 'Page.loadEventFired' || newDocument) {
       // A new top document replaced the step listener. Injection waits for
       // the document to be idle, so frameNavigated is early enough.
       this.injectStepListener(session);
@@ -548,18 +560,22 @@ export class Recorder {
     await disarmTab(session.target.tabId, this.timeouts.script);
   }
 
-  async screenshot(session, label) {
+  /**
+   * Takes a screenshot and sends it to the host. With `mayBeUnchanged` (a
+   * step's screenshot), one that looks the same as the last screenshot sent
+   * of the same document is sent as unchanged, without its picture; the
+   * start, end and note screenshots are always sent whole.
+   */
+  async screenshot(session, label, { mayBeUnchanged = false } = {}) {
     // Once a stop began, only its own screenshot is taken, and it is the last.
     const wanted = () => this.isCurrent(session) && (label === 'end' || !session.stopping);
     if (!wanted()) return;
     const t = Date.now();
+    const { document } = session;
     let data;
     try {
       ({ data } = await withTimeout(
-        chrome.debugger.sendCommand(session.target, 'Page.captureScreenshot', {
-          format: 'jpeg',
-          quality: SCREENSHOT_QUALITY,
-        }),
+        chrome.debugger.sendCommand(session.target, 'Page.captureScreenshot', captureParams()),
         this.timeouts.shot,
         'screenshot timed out',
       ));
@@ -567,7 +583,21 @@ export class Recorder {
       // The tab is hidden or closing; skip this screenshot.
       return;
     }
-    data = await shrinkScreenshot(data, SCREENSHOT_QUALITY / 100).catch(() => data);
-    if (wanted()) this.post(session, messages.shot(session.id, t, label, data));
+    const prepared = prepareScreenshot(data).catch(() => ({ data, fingerprint: null }));
+    // Prepared side by side, but compared and sent in the order taken, so
+    // each is compared with the one sent just before it.
+    const sent = session.shotsSent.then(async () => {
+      const { data: picture, fingerprint } = await prepared;
+      if (!wanted()) return;
+      const last = session.lastShot;
+      if (mayBeUnchanged && last?.document === document && looksUnchanged(last.fingerprint, fingerprint)) {
+        this.post(session, messages.unchangedShot(session.id, t, label));
+      } else if (this.post(session, messages.shot(session.id, t, label, picture))) {
+        session.lastShot = fingerprint ? { fingerprint, document } : null;
+      }
+    });
+    // One that failed must not hold up the screenshots after it.
+    session.shotsSent = sent.catch(() => {});
+    await session.shotsSent;
   }
 }

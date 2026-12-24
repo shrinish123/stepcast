@@ -1,13 +1,48 @@
-// Makes screenshots smaller before they go to the host. A Retina screen
-// captures the viewport at twice its CSS size, so each JPEG can be 1 MB;
-// scaled to at most MAX_SHOT_WIDTH pixels wide it stays readable at a
-// fraction of that.
+// Makes screenshots smaller before they go to the host, and tells when one
+// shows nothing new.
+//
+// A Retina screen captures the viewport at twice its CSS size, so each
+// capture can be 1 MB; scaled to at most MAX_SHOT_WIDTH pixels wide and
+// encoded as WebP it stays readable at a fraction of that. WebP at quality
+// 0.7 is about 40% smaller than JPEG at the same quality, and text looks the
+// same. Where Chrome cannot encode WebP the screenshot is a JPEG; the host
+// takes either.
+//
+// Chrome is asked for a JPEG at CAPTURE_QUALITY, not a WebP: the capture is
+// decoded and encoded again here anyway (to scale it, and to compare it with
+// the last one), and Chrome encodes a Retina-sized WebP about five times
+// slower than a JPEG, for the same result.
 //
 // Scaling happens here, on the captured image, and not with a clip and scale
 // passed to Page.captureScreenshot: Chrome applies those through device
 // emulation, which can make the recorded page resize for a moment.
 
 export const MAX_SHOT_WIDTH = 1600;
+
+/** The type screenshots are sent as, and the one used where Chrome cannot encode it. */
+export const SHOT_TYPE = 'image/webp';
+export const FALLBACK_SHOT_TYPE = 'image/jpeg';
+/** Encoder quality of the screenshots sent, 0 to 1. */
+export const SHOT_QUALITY = 0.7;
+/**
+ * JPEG quality Chrome captures at, 0 to 100, when the capture is encoded
+ * again here; high, so the second encoding is the one that loses detail.
+ * A capture sent as it is uses the quality screenshots are sent at.
+ */
+export const CAPTURE_QUALITY = 90;
+
+// A fingerprint is the screenshot scaled to FINGERPRINT_WIDTH pixels wide, in
+// grey. Two screenshots look the same when at most MAX_CHANGED_PIXELS of its
+// pixels differ by more than PIXEL_TOLERANCE grey levels. A fingerprint pixel
+// covers about 2.25 CSS pixels of a 1440-pixel-wide window, so one digit
+// changed in 14-pixel text changes over a dozen of them, and a point turned
+// into a comma five. The tolerance only absorbs noise: on real pages the
+// screenshots this drops were captured byte for byte the same as the one
+// before (a click that changed nothing), and 320 pixels wide, or a few
+// changed pixels allowed, would have dropped a changed digit.
+export const FINGERPRINT_WIDTH = 640;
+export const PIXEL_TOLERANCE = 8;
+export const MAX_CHANGED_PIXELS = 0;
 
 /**
  * The size to scale a `width` × `height` image to, or null when it is narrow
@@ -34,25 +69,92 @@ export function bytesToBase64(bytes) {
   return btoa(binary);
 }
 
+/** Whether screenshots can be decoded and encoded again here. */
+export function canReencode() {
+  return typeof createImageBitmap === 'function' && typeof OffscreenCanvas === 'function';
+}
+
+/** The Page.captureScreenshot parameters for the next screenshot. */
+export function captureParams() {
+  return { format: 'jpeg', quality: canReencode() ? CAPTURE_QUALITY : Math.round(SHOT_QUALITY * 100) };
+}
+
 /**
- * `base64` (a JPEG) scaled down to MAX_SHOT_WIDTH, or `base64` itself when it
- * is small enough or cannot be scaled here.
- * @param {string} base64
- * @param {number} quality JPEG quality, 0 to 1
- * @returns {Promise<string>}
+ * The picture on `canvas` as a SHOT_TYPE blob, or a FALLBACK_SHOT_TYPE one
+ * where Chrome cannot encode SHOT_TYPE: convertToBlob then makes a PNG.
+ * @param {OffscreenCanvas} canvas
+ * @param {number} quality 0 to 1
+ * @returns {Promise<Blob>}
  */
-export async function shrinkScreenshot(base64, quality) {
-  if (typeof createImageBitmap !== 'function' || typeof OffscreenCanvas !== 'function') return base64;
+export async function encodeCanvas(canvas, quality = SHOT_QUALITY) {
+  const blob = await canvas.convertToBlob({ type: SHOT_TYPE, quality });
+  if (blob.type === SHOT_TYPE) return blob;
+  return canvas.convertToBlob({ type: FALLBACK_SHOT_TYPE, quality });
+}
+
+/**
+ * A fingerprint of `rgba` (`width` × `height` pixels, four bytes each): one
+ * grey level per pixel.
+ * @returns {{width: number, height: number, grey: Uint8Array}}
+ */
+export function fingerprintFromPixels(rgba, width, height) {
+  const grey = new Uint8Array(width * height);
+  for (let i = 0; i < grey.length; i += 1) {
+    const p = i * 4;
+    // ITU-R BT.601 luma, in integers.
+    grey[i] = (77 * rgba[p] + 150 * rgba[p + 1] + 29 * rgba[p + 2]) >> 8;
+  }
+  return { width, height, grey };
+}
+
+/** How many pixels of fingerprint `b` differ from `a` by more than `tolerance`; Infinity for different sizes. */
+export function changedPixels(a, b, tolerance = PIXEL_TOLERANCE) {
+  if (a.width !== b.width || a.height !== b.height) return Infinity;
+  let changed = 0;
+  for (let i = 0; i < a.grey.length; i += 1) {
+    if (Math.abs(a.grey[i] - b.grey[i]) > tolerance) changed += 1;
+  }
+  return changed;
+}
+
+/** Whether a screenshot with fingerprint `next` shows nothing that the one with `previous` did not. */
+export function looksUnchanged(previous, next) {
+  if (!previous || !next) return false;
+  return changedPixels(previous, next) <= MAX_CHANGED_PIXELS;
+}
+
+/** The fingerprint of `bitmap`. */
+function fingerprintOf(bitmap) {
+  const width = FINGERPRINT_WIDTH;
+  const height = Math.max(1, Math.round((bitmap.height * width) / bitmap.width));
+  const canvas = new OffscreenCanvas(width, height);
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+  // Averages the pixels each fingerprint pixel covers, so a thin line still counts.
+  context.imageSmoothingQuality = 'high';
+  context.drawImage(bitmap, 0, 0, width, height);
+  return fingerprintFromPixels(context.getImageData(0, 0, width, height).data, width, height);
+}
+
+/**
+ * A captured screenshot (`base64`, a JPEG) made ready to send: scaled down to
+ * MAX_SHOT_WIDTH and encoded as SHOT_TYPE (or FALLBACK_SHOT_TYPE), with its
+ * fingerprint. Where it cannot be encoded again here, it is `base64` itself,
+ * with no fingerprint.
+ * @param {string} base64
+ * @returns {Promise<{data: string, fingerprint: {width: number, height: number, grey: Uint8Array} | null}>}
+ */
+export async function prepareScreenshot(base64) {
+  if (!canReencode()) return { data: base64, fingerprint: null };
   const bitmap = await createImageBitmap(new Blob([base64ToBytes(base64)], { type: 'image/jpeg' }));
   try {
-    const size = scaledSize(bitmap.width, bitmap.height);
-    if (!size) return base64;
+    const fingerprint = fingerprintOf(bitmap);
+    const size = scaledSize(bitmap.width, bitmap.height) ?? { width: bitmap.width, height: bitmap.height };
     const canvas = new OffscreenCanvas(size.width, size.height);
     const context = canvas.getContext('2d');
     context.imageSmoothingQuality = 'high';
     context.drawImage(bitmap, 0, 0, size.width, size.height);
-    const jpeg = await canvas.convertToBlob({ type: 'image/jpeg', quality });
-    return bytesToBase64(new Uint8Array(await jpeg.arrayBuffer()));
+    const blob = await encodeCanvas(canvas);
+    return { data: bytesToBase64(new Uint8Array(await blob.arrayBuffer())), fingerprint };
   } finally {
     bitmap.close();
   }
