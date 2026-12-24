@@ -28,8 +28,10 @@ const NONE: &str = "—";
 
 /// Screenshot bytes embedded in one report. Past this, screenshots spread
 /// evenly over the session are left out until the rest fit, so a long
-/// session's report still opens.
-pub const MAX_SCREENSHOT_BYTES: u64 = 100 << 20;
+/// session's report still opens. 12 MiB keeps every screenshot of a
+/// 15-minute session (about 9 MB of WebP) and keeps longer reports near the
+/// 25 MB attachment limit of email and GitHub.
+pub const MAX_SCREENSHOT_BYTES: u64 = 12 << 20;
 
 /// The page's only script, written into it as is.
 const SCRIPT: &str = include_str!("../../templates/report.js");
