@@ -519,7 +519,7 @@ pub fn read_records(dir: &Path) -> Result<Vec<Record>> {
     Ok(bytes
         .split(|&b| b == b'\n')
         .filter(|line| !line.trim_ascii().is_empty())
-        .filter_map(|line| serde_json::from_slice(line).ok())
+        .filter_map(|line| crate::json::from_slice(line).ok())
         .collect())
 }
 

@@ -8,8 +8,8 @@ import vm from 'node:vm';
 
 const SOURCE = readFileSync(new URL('../content/replay.js', import.meta.url), 'utf8');
 
-/** rrweb's record(), recording the options it was given and the events emitted to it. */
-function fakeRecord() {
+/** rrweb's record(), recording the options it was given; `first` are emitted after its first snapshot. */
+function fakeRecord(first = []) {
   const record = (options) => {
     record.calls.push(options);
     record.emit = options.emit;
@@ -17,6 +17,7 @@ function fakeRecord() {
     // rrweb starts with a meta event and a full snapshot.
     options.emit({ type: 4, data: { href: 'https://app.test/', width: 800, height: 600 }, timestamp: 1 });
     options.emit({ type: 2, data: { node: { type: 0, id: 1, childNodes: [] } }, timestamp: 1 });
+    for (const event of first) options.emit(event);
     return () => {
       record.running = false;
       record.stops += 1;
@@ -45,7 +46,7 @@ function fakeSheet(ownerNode, rules) {
 }
 
 /** Runs replay.js in a fresh top document. */
-function loadPage({ top = true } = {}) {
+function loadPage({ top = true, first = [] } = {}) {
   const listeners = [];
   const window = {
     addEventListener(type, fn, options) {
@@ -55,7 +56,7 @@ function loadPage({ top = true } = {}) {
     },
   };
   const page = {
-    record: fakeRecord(),
+    record: fakeRecord(first),
     runtime: { id: 'extension-id', sent: [], reply: { recording: true, replay: true } },
     document: { styleSheets: [], visibilityState: 'visible' },
     timers: [],
@@ -128,7 +129,7 @@ test('records the top document only, with every input masked', () => {
   assert.equal(page.record.calls.length, 1);
   const options = page.record.calls[0];
   assert.equal(options.maskAllInputs, true);
-  assert.equal(options.maskTextSelector, '[data-stepcast-mask]');
+  assert.match(options.maskTextSelector, /^\[data-stepcast-mask\], /);
   assert.equal(options.blockSelector, '[data-stepcast-block]');
   assert.equal(options.slimDOMOptions.script, true);
   assert.equal(options.recordCanvas, false);
@@ -155,6 +156,22 @@ test('a large batch goes out at once', () => {
   const page = loadPage();
   page.record.emit({ type: 3, data: { source: 0, adds: [], texts: [{ id: 1, value: 'x'.repeat(600 * 1024) }] }, timestamp: 2 });
   assert.equal(page.batches.length, 1);
+});
+
+test('a first snapshot too large to send ends the document recording', () => {
+  // rrweb emits the first snapshot before record() returns its stop function.
+  const huge = { type: 2, data: { node: { type: 0, id: 1, textContent: 'x'.repeat(9 * 1024 * 1024) } }, timestamp: 1 };
+  const page = loadPage({ first: [huge] });
+  assert.equal(page.record.running, false, "rrweb's own stop ran");
+  assert.equal(page.record.stops, 1);
+  page.tickStyles();
+  page.tickFlush();
+  assert.equal(page.batches.length, 0);
+});
+
+test('a contenteditable editor is masked as an input is', () => {
+  const page = loadPage();
+  assert.match(page.record.calls[0].maskTextSelector, /\[contenteditable\]:not\(\[contenteditable="false"\]\)/);
 });
 
 test('an event too large to send ends the document recording', () => {
@@ -234,17 +251,26 @@ test('stylesheet rules inserted by page scripts are added to the replay', () => 
   page.tickStyles();
   page.tickFlush();
   const changes = page.batches.at(-1).events.map((event) => event.data);
+  // Deletions first, in an event of their own: rrweb's replayer applies an
+  // event's insertions before its deletions.
   assert.deepEqual(plain(changes), [
+    { source: 8, id: 42, removes: [{ index: 0 }] },
     {
       source: 8,
       id: 42,
-      removes: [{ index: 0 }],
       adds: [
         { rule: '.b{color:green}', index: 0 },
         { rule: '.c{margin:0}', index: 1 },
       ],
     },
   ]);
+  // Applied in order, the deletions then the insertions give the page's rules.
+  const replayed = ['.a{color:red}', '.z{color:blue}'];
+  for (const change of changes) {
+    for (const { rule, index } of change.adds ?? []) replayed.splice(index, 0, rule);
+    for (const { index } of change.removes ?? []) replayed.splice(index, 1);
+  }
+  assert.deepEqual(replayed, sheet.rules);
 });
 
 test('a stylesheet a mutation adds is noted as rrweb recorded it', () => {
@@ -260,7 +286,7 @@ test('a stylesheet a mutation adds is noted as rrweb recorded it', () => {
   page.tickStyles();
   page.tickFlush();
   const added = page.batches.at(-1).events.filter((event) => event.data.source === 8);
-  assert.deepEqual(plain(added.map((event) => event.data)), [{ source: 8, id: 50, removes: [], adds: [{ rule: '.later{}', index: 1 }] }]);
+  assert.deepEqual(plain(added.map((event) => event.data)), [{ source: 8, id: 50, adds: [{ rule: '.later{}', index: 1 }] }]);
 });
 
 test('stylesheets that cannot be read or have no recorded node are left alone', () => {

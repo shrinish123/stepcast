@@ -140,7 +140,8 @@ fn for_each_record(mut reader: impl BufRead, mut add: impl FnMut(Record)) -> Res
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        match serde_json::from_slice(&line) {
+        // As deep as the host reads what it writes (see `crate::json`).
+        match crate::json::from_slice(&line) {
             Ok(record) => add(record),
             Err(_) if line.last() != Some(&b'\n') => return Ok(()),
             Err(err) => return Err(anyhow!("{EVENTS_FILE} line {number}: {}", describe(&err))),

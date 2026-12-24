@@ -31,7 +31,7 @@
 //! a `<textarea>`, or a `value` set on a field, is redacted by where it is,
 //! and a change to a node it does not know is left out.
 
-use super::{MASK, Redactor};
+use super::{MASK, Redactor, url};
 use regex::Regex;
 use serde_json::{Map, Number, Value};
 use std::collections::HashMap;
@@ -77,6 +77,10 @@ static CSS_URL: LazyLock<Regex> = LazyLock::new(|| {
         .expect("CSS URL pattern is valid")
 });
 
+/// A quoted string in CSS; group 1 or 2 is its text.
+static CSS_STRING: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""([^"\\\n]*)"|'([^'\\\n]*)'"#).expect("CSS string pattern is valid"));
+
 /// What rrweb writes for the text of a `<script>`.
 const SCRIPT_TEXT: &str = "SCRIPT_PLACEHOLDER";
 
@@ -121,25 +125,59 @@ enum Tag {
     Option,
     /// Its `content` can be a CSRF token, and the replay needs none of it.
     Meta,
+    /// `<link>`: only a stylesheet's is of use to the replay. Any other
+    /// (`dns-prefetch`, `preconnect`, `prefetch`) would reach out to the
+    /// recorded page's servers when the report is opened.
+    Link {
+        stylesheet: bool,
+    },
+    /// Inside a rich text editor (`contenteditable`): its text is what was typed.
+    Editable,
     Other,
 }
 
 impl Tag {
-    fn of(tag_name: &str, input_type: Option<&str>) -> Self {
-        match tag_name.to_ascii_lowercase().as_str() {
+    /// What an element is, by its tag name and attributes, in an element of kind `parent`.
+    fn of(tag_name: &str, attributes: &Map<String, Value>, parent: Tag) -> Self {
+        let attribute = |name: &str| attributes.get(name).and_then(Value::as_str);
+        let tag = match tag_name.to_ascii_lowercase().as_str() {
             "script" => Self::Script,
             "style" => Self::Style,
             "textarea" => Self::Textarea,
             "select" => Self::Field { label: false },
-            "input" => Self::Field {
-                label: input_type
-                    .is_some_and(|t| BUTTON_INPUT_TYPES.iter().any(|b| t.eq_ignore_ascii_case(b))),
-            },
+            "input" => Self::input(attribute("type")),
             "option" => Self::Option,
             "meta" => Self::Meta,
+            "link" => Self::Link {
+                stylesheet: attribute("rel").is_some_and(is_stylesheet_rel),
+            },
+            _ if attributes
+                .get("contenteditable")
+                .is_some_and(|value| value.as_str() != Some("false")) =>
+            {
+                Self::Editable
+            }
             _ => Self::Other,
+        };
+        // An element inside an editor is part of it.
+        match (parent, tag) {
+            (Self::Editable, Self::Other) => Self::Editable,
+            _ => tag,
         }
     }
+
+    /// An `<input>` of type `input_type`.
+    fn input(input_type: Option<&str>) -> Self {
+        Self::Field {
+            label: input_type.is_some_and(|t| BUTTON_INPUT_TYPES.iter().any(|b| t.eq_ignore_ascii_case(b))),
+        }
+    }
+}
+
+/// Whether a `<link>`'s `rel` makes it a stylesheet.
+fn is_stylesheet_rel(rel: &str) -> bool {
+    rel.split_ascii_whitespace()
+        .any(|word| word.eq_ignore_ascii_case("stylesheet"))
 }
 
 /// What a node of the replayed document is.
@@ -275,7 +313,7 @@ impl Redactor {
                 Node::Other
             }
             ELEMENT_NODE => {
-                let tag = self.replay_element(&mut out, &mut node)?;
+                let tag = self.replay_element(&mut out, &mut node, parent)?;
                 page.nodes.insert(id, Node::Element(tag));
                 let children = self.replay_children(page, node.remove("childNodes"), tag);
                 out.insert("childNodes".into(), children);
@@ -322,7 +360,12 @@ impl Redactor {
 
     /// The tag name, attributes and flags of an element node, into `out`.
     /// Returns what the element is, or `None` for a tag name that is not one.
-    fn replay_element(&mut self, out: &mut Map<String, Value>, node: &mut Map<String, Value>) -> Option<Tag> {
+    fn replay_element(
+        &mut self,
+        out: &mut Map<String, Value>,
+        node: &mut Map<String, Value>,
+        parent: Tag,
+    ) -> Option<Tag> {
         let name = node.get("tagName")?.as_str()?.to_string();
         if !is_tag_name(&name) {
             return None;
@@ -332,7 +375,7 @@ impl Redactor {
             None => Map::new(),
             Some(_) => return None,
         };
-        let tag = Tag::of(&name, attributes.get("type").and_then(Value::as_str));
+        let tag = Tag::of(&name, &attributes, parent);
         out.insert("tagName".into(), name.into());
         out.insert(
             "attributes".into(),
@@ -362,10 +405,13 @@ impl Redactor {
         if is_event_handler(&lower) || matches!(lower.as_str(), "srcdoc" | "nonce" | "rr_dataurl") {
             return None;
         }
-        // What was picked, and what a `<meta>` holds (the replay needs none of it).
+        // What was picked, what a `<meta>` holds, and where a `<link>` that
+        // is not a stylesheet points (the replay needs none of it).
         if matches!(
             (tag, lower.as_str()),
-            (Tag::Option, "selected") | (Tag::Meta, "content" | "http-equiv")
+            (Tag::Option, "selected")
+                | (Tag::Meta, "content" | "http-equiv")
+                | (Tag::Link { stylesheet: false }, "href" | "imagesrcset")
         ) {
             return None;
         }
@@ -389,6 +435,8 @@ impl Redactor {
             (Tag::Field { label: false } | Tag::Textarea, "value") => Some(self.mask_typed(&text)),
             _ if text.is_empty() => Some(text),
             (_, "style" | "_csstext") => Some(self.redact_css(&text)),
+            // A `javascript:` URL is code.
+            _ if URL_ATTRIBUTES.contains(&name) && is_javascript_url(&text) => None,
             _ if URL_ATTRIBUTES.contains(&name) => Some(self.redact_url(&text)),
             _ => {
                 // `data-api-key` is read as the key `api-key`.
@@ -431,6 +479,7 @@ impl Redactor {
         match parent {
             Tag::Script => SCRIPT_TEXT.into(),
             Tag::Textarea => self.mask_typed(&text),
+            Tag::Editable => self.mask_text(&text),
             // Most text nodes are the whitespace between elements.
             _ if text.trim().is_empty() => text,
             Tag::Style => self.redact_css(&text),
@@ -460,9 +509,33 @@ impl Redactor {
                 &whole.as_str()[url.end() - whole.start()..]
             )
         });
-        let (masked, hits) = self.memory.mask_in(&urls_redacted, MASK);
+        // URLs in other strings: `image-set("…" 1x)`, custom properties.
+        let strings_redacted = CSS_STRING.replace_all(&urls_redacted, |caps: &regex::Captures| {
+            let whole = caps.get(0).expect("group 0");
+            let text = caps
+                .get(1)
+                .or_else(|| caps.get(2))
+                .expect("one string group matches");
+            if !url::looks_like_url(text.as_str()) {
+                return whole.as_str().to_string();
+            }
+            let quote = &whole.as_str()[..1];
+            format!("{quote}{}{quote}", self.redact_url(text.as_str()))
+        });
+        let (masked, hits) = self.memory.mask_in(&strings_redacted, MASK);
         self.count += hits;
         self.mask_token_shapes(&masked)
+    }
+
+    /// Text typed into an editor, as stars, keeping its spaces and line
+    /// breaks, as rrweb masks text. Text that is stars already is not counted.
+    fn mask_text(&mut self, text: &str) -> String {
+        if text.chars().any(|c| c != '*' && !c.is_whitespace()) {
+            self.count += 1;
+        }
+        text.chars()
+            .map(|c| if c.is_whitespace() { c } else { '*' })
+            .collect()
     }
 
     /// What was typed, as stars, one per character, as rrweb masks it. A
@@ -670,9 +743,10 @@ impl Redactor {
                 };
                 // A field that becomes a button, or a button that becomes a
                 // field, is redacted as what it is now.
-                let tag = match (tag, attributes.get("type").and_then(Value::as_str)) {
-                    (Tag::Field { .. }, Some(input_type)) => {
-                        let tag = Tag::of("input", Some(input_type));
+                let tag = match (tag, attributes.get("type")) {
+                    // A `type` removed (`null`) makes a text field.
+                    (Tag::Field { .. }, Some(input_type @ (Value::String(_) | Value::Null))) => {
+                        let tag = Tag::input(input_type.as_str());
                         page.nodes.insert(id, Node::Element(tag));
                         tag
                     }
@@ -857,6 +931,13 @@ fn is_attribute_name(name: &str) -> bool {
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '_' | ':' | '@'))
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.' | '@'))
+}
+
+/// `javascript:…`, as browsers read it: case and leading spaces aside.
+fn is_javascript_url(url: &str) -> bool {
+    url.trim_start()
+        .get(..11)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("javascript:"))
 }
 
 /// `onclick`, `onload`: code.
@@ -1164,6 +1245,127 @@ mod tests {
         );
         let font = "@font-face{src:url(data:font/woff2;base64,d09GMgABAAAAeyJhbGciOiJIUzI1NiJ9AAAA)}";
         assert_eq!(r.redact_css(font), font, "inlined fonts are not scanned");
+    }
+
+    #[test]
+    fn urls_in_other_css_strings_are_redacted() {
+        let mut r = Redactor::new();
+        assert_eq!(
+            r.redact_css(
+                r#"a{background-image:image-set("https://cdn.test/a.png?X-Amz-Signature=SECRET1" 1x)}"#
+            ),
+            r#"a{background-image:image-set("https://cdn.test/a.png?X-Amz-Signature=[redacted]" 1x)}"#
+        );
+        assert_eq!(
+            r.redact_css(".a{--u:'/p?access_token=SECRET2';content:\"KEEP: a/b\"}"),
+            ".a{--u:'/p?access_token=[redacted]';content:\"KEEP: a/b\"}"
+        );
+    }
+
+    #[test]
+    fn what_could_load_or_run_from_the_report_is_dropped() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let out = redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![
+                element(
+                    10,
+                    "link",
+                    json!({"rel": "dns-prefetch", "href": "https://internal.corp.test"}),
+                    vec![],
+                ),
+                element(
+                    11,
+                    "link",
+                    json!({"rel": "preconnect stylesheet", "href": "https://cdn.test/a.css"}),
+                    vec![],
+                ),
+                element(
+                    12,
+                    "a",
+                    json!({"href": " JavaScript:login('x')", "title": "Go"}),
+                    vec![],
+                ),
+            ]),
+        );
+        let body = &out["data"]["node"]["childNodes"][1]["childNodes"][1]["childNodes"];
+        assert_eq!(body[0]["attributes"], json!({"rel": "dns-prefetch"}));
+        assert_eq!(
+            body[1]["attributes"]["href"], "https://cdn.test/a.css",
+            "a stylesheet keeps its address"
+        );
+        assert_eq!(body[2]["attributes"], json!({"title": "Go"}));
+    }
+
+    #[test]
+    fn text_typed_into_an_editor_is_masked() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let out = redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                10,
+                "div",
+                json!({"contenteditable": "true"}),
+                vec![element(11, "p", json!({}), vec![text(12, "my note")])],
+            )]),
+        );
+        let editor = &out["data"]["node"]["childNodes"][1]["childNodes"][1]["childNodes"][0];
+        assert_eq!(editor["childNodes"][0]["childNodes"][0]["textContent"], "** ****");
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(
+                json!({"adds": [{"parentId": 11, "nextId": null, "node": text(13, "more text")}],
+                "texts": [{"id": 12, "value": "edited note"}]}),
+            ),
+        );
+        assert_eq!(out["data"]["adds"][0]["node"]["textContent"], "**** ****");
+        assert_eq!(out["data"]["texts"][0]["value"], "****** ****");
+        let plain = redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                20,
+                "div",
+                json!({"contenteditable": "false"}),
+                vec![text(21, "page text")],
+            )]),
+        );
+        assert_eq!(
+            plain["data"]["node"]["childNodes"][1]["childNodes"][1]["childNodes"][0]["childNodes"][0]["textContent"],
+            "page text"
+        );
+    }
+
+    #[test]
+    fn a_button_whose_type_is_removed_becomes_a_field() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                10,
+                "input",
+                json!({"type": "submit", "value": "Go"}),
+                vec![],
+            )]),
+        );
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(
+                json!({"attributes": [{"id": 10, "attributes": {"type": null, "value": "typedpassword123"}}]}),
+            ),
+        );
+        assert_eq!(
+            out["data"]["attributes"][0]["attributes"]["value"],
+            "****************"
+        );
     }
 
     #[test]

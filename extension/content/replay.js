@@ -15,8 +15,8 @@
 // recorded or the replay is full, and when one event is too large to send.
 //
 // Privacy, in the page, before the host redacts again: every input is masked
-// (passwords always), text inside an element marked `data-stepcast-mask` is
-// masked, an element marked `data-stepcast-block` is recorded as an empty box
+// (passwords always), and so is the text of rich text editors
+// (contenteditable) and of elements marked `data-stepcast-mask`, an element marked `data-stepcast-block` is recorded as an empty box
 // of its size, and scripts and comments are left out.
 //
 // This runs in the extension's isolated world, so the page can neither see
@@ -24,7 +24,8 @@
 // cost: rrweb cannot see stylesheet rules that page scripts insert through
 // the CSSOM (insertRule, as CSS-in-JS libraries do in production), since
 // its hooks live in this world. The style watcher below finds such changes in
-// the page's stylesheets and adds them to the replay itself.
+// the page's stylesheets and adds them to the replay itself, as far as a
+// change in a stylesheet's number of top-level rules shows them.
 (() => {
   if (window.top !== window) return;
   const previous = globalThis.__stepcastReplay;
@@ -61,7 +62,8 @@
 
   const OPTIONS = {
     maskAllInputs: true,
-    maskTextSelector: '[data-stepcast-mask]',
+    // Rich text editors hold what was typed, as inputs do.
+    maskTextSelector: '[data-stepcast-mask], [contenteditable]:not([contenteditable="false"])',
     blockSelector: '[data-stepcast-block]',
     slimDOMOptions: {
       script: true,
@@ -89,6 +91,9 @@
   let arms = 0;
   /** rrweb's stop function while recording. */
   let stopRecording = null;
+  /** Whether record() is running, and whether a stop came meanwhile (from its first events). */
+  let starting = false;
+  let stoppedWhileStarting = false;
   let segment = '';
   let seq = 0;
   let queue = [];
@@ -218,7 +223,8 @@
         const id = sheet.ownerNode ? record.mirror.getId(sheet.ownerNode) : -1;
         if (!after || id < 0) continue;
         this.noted.set(sheet, after);
-        onEvent({ type: INCREMENTAL_SNAPSHOT, data: ruleChanges(id, before, after), timestamp: Date.now() });
+        const timestamp = Date.now();
+        for (const data of ruleChanges(id, before, after)) onEvent({ type: INCREMENTAL_SNAPSHOT, data, timestamp });
       }
     },
   };
@@ -234,8 +240,10 @@
   /**
    * The rules deleted from and inserted into a stylesheet that held `before`
    * and now holds `after`: everything between the rules the two share at
-   * the start and at the end. Deletions run from the last, so each index
-   * still points at the rule meant.
+   * the start and at the end, as rrweb stylesheet rule events. rrweb's
+   * replayer applies an event's insertions before its deletions, so the
+   * deletions come in an event of their own, first; they run from the last,
+   * so each index still points at the rule meant.
    */
   function ruleChanges(id, before, after) {
     let start = 0;
@@ -252,7 +260,10 @@
     for (let index = before.length - end - 1; index >= start; index -= 1) removes.push({ index });
     const adds = [];
     for (let index = start; index < after.length - end; index += 1) adds.push({ rule: after[index], index });
-    return { source: STYLE_SHEET_RULE, id, removes, adds };
+    const changes = [];
+    if (removes.length > 0) changes.push({ source: STYLE_SHEET_RULE, id, removes });
+    if (adds.length > 0) changes.push({ source: STYLE_SHEET_RULE, id, adds });
+    return changes;
   }
 
   // A page going into the back/forward cache stops; if it is restored and
@@ -269,12 +280,17 @@
     seq = 0;
     controller = new AbortController();
     window.addEventListener('pagehide', onPageHide, { capture: true, signal: controller.signal });
+    starting = true;
+    stoppedWhileStarting = false;
     try {
       stopRecording = record({ ...OPTIONS, emit: onEvent }) ?? null;
     } catch {
       stopRecording = null;
     }
-    if (!stopRecording) {
+    starting = false;
+    // record() emits the first snapshot before it returns; one too large to
+    // send stopped the recording before rrweb's stop function was known.
+    if (!stopRecording || stoppedWhileStarting) {
       stop();
       return;
     }
@@ -286,6 +302,7 @@
 
   /** Stops recording, dropping the events not sent yet. */
   function stop() {
+    if (starting) stoppedWhileStarting = true;
     try {
       stopRecording?.();
     } catch {

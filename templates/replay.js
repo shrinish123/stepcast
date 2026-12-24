@@ -127,10 +127,15 @@
       playButton.textContent = playing() ? 'Pause' : 'Play';
     };
     let frame = 0;
+    // A step chosen from the list stays marked while the replay plays up to it.
+    let pinnedUntil = null;
     const follow = () => {
       const offset = replayer.getCurrentTime();
       show(offset);
-      markStep(offset, true);
+      if (pinnedUntil === null || offset >= pinnedUntil) {
+        pinnedUntil = null;
+        markStep(offset, true);
+      }
       frame = playing() ? requestAnimationFrame(follow) : 0;
     };
     const play = (offset) => {
@@ -140,6 +145,7 @@
       frame = requestAnimationFrame(follow);
     };
     const pauseAt = (offset) => {
+      pinnedUntil = null;
       replayer.pause(Math.min(Math.max(offset, 0), totalTime));
       setButton();
       show(offset);
@@ -186,6 +192,7 @@
       const offset = Number(row.dataset.t) - startTime;
       play(offset - LEAD_MS);
       markStep(offset, false);
+      pinnedUntil = offset;
       // Stacked, the replay is above the list: bring it into sight.
       const box = panel.getBoundingClientRect();
       if (box.bottom < 0 || box.top > window.innerHeight) {

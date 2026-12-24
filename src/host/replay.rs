@@ -3,10 +3,13 @@
 //!
 //! The extension records each document the tab shows as a segment, in
 //! numbered batches. A segment starts with a full snapshot of the page, and
-//! every later event changes what came before it, so a batch that went
-//! missing (too large to send, say) leaves the segment's next changes with
-//! nothing to apply to: they are left out until the page's next full
-//! snapshot, by [`ReplayPage`], which also drops changes before the first.
+//! every later event changes what came before it, so batches are applied in
+//! order: one that comes early (the last batch of a page can arrive after the
+//! first of the next, from another process) is held until the ones before it
+//! come. A batch that went missing (too large to send, say) leaves the
+//! segment's next changes with nothing to apply to: they are left out until
+//! the page's next full snapshot, by [`ReplayPage`], which also drops changes
+//! before the first.
 //!
 //! The replay has a size limit of its own, apart from the session's: once an
 //! event does not fit, the replay stops there for the rest of the session,
@@ -18,6 +21,7 @@ use crate::redact::{Redactor, ReplayPage};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -47,62 +51,97 @@ pub struct ReplayMeta {
     pub broken_segments: usize,
 }
 
-/// The segment being recorded.
+/// Segments kept at once. The last batch of a page (sent as it is left) can
+/// arrive after the first of the next, which comes from another process.
+const KEPT_SEGMENTS: usize = 4;
+/// Batches of a segment held while one before them is still on its way;
+/// past this, the one awaited is taken as lost.
+const HELD_BATCHES: usize = 4;
+/// Longest segment name the extension sends.
+const MAX_SEGMENT_ID: usize = 64;
+
+/// One recording of one document.
 struct Segment {
     id: String,
     /// The batch expected next.
     next_seq: u64,
     page: ReplayPage,
+    /// Batches that came before the one expected, by number.
+    held: BTreeMap<u64, Vec<Value>>,
     /// Whether a batch of it was lost.
     broken: bool,
 }
 
-/// The replay of one open session.
-pub(super) struct ReplayLog {
+/// A batch to apply, and whether a batch before it was lost.
+struct Ready {
+    after_gap: bool,
+    events: Vec<Value>,
+}
+
+impl Segment {
+    fn new(id: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            next_seq: 0,
+            page: ReplayPage::new(),
+            held: BTreeMap::new(),
+            broken: false,
+        }
+    }
+
+    /// Whether a batch of it was lost, or is still awaited.
+    fn lost_any(&self) -> bool {
+        self.broken || !self.held.is_empty()
+    }
+
+    /// Takes batch `seq` and returns the batches to apply now, in order: it
+    /// and those held after it, once the batches before it have come. A
+    /// batch that comes after its turn was given up (or is a repeat), and is
+    /// dropped.
+    fn arrive(&mut self, seq: u64, events: Vec<Value>) -> Vec<Ready> {
+        if seq < self.next_seq {
+            self.broken = true;
+            return Vec::new();
+        }
+        self.held.insert(seq, events);
+        let mut after_gap = false;
+        if self.held.len() > HELD_BATCHES {
+            // The batch awaited is lost: go on from the first one held.
+            self.next_seq = *self.held.keys().next().expect("held is not empty");
+            after_gap = true;
+            self.broken = true;
+        }
+        let mut ready = Vec::new();
+        while let Some(events) = self.held.remove(&self.next_seq) {
+            ready.push(Ready { after_gap, events });
+            after_gap = false;
+            self.next_seq += 1;
+        }
+        ready
+    }
+}
+
+/// Where the replay is written, and what it holds so far.
+struct Writer {
     path: PathBuf,
     /// Created with the first event saved, so a session without a replay has no file.
     file: Option<BufWriter<File>>,
     max_bytes: u64,
     meta: ReplayMeta,
-    /// Whether any replay batch arrived.
-    received: bool,
-    segment: Option<Segment>,
 }
 
-/// Longest segment name the extension sends.
-const MAX_SEGMENT_ID: usize = 64;
-
-impl ReplayLog {
-    pub(super) fn new(session_dir: &Path, max_bytes: u64) -> Self {
-        Self {
-            path: session_dir.join(REPLAY_FILE),
-            file: None,
-            max_bytes,
-            meta: ReplayMeta::default(),
-            received: false,
-            segment: None,
-        }
-    }
-
-    /// Redacts and saves a batch of `segment`'s events, while the replay
-    /// and the session (`session_room` more bytes) have room. Returns the
-    /// bytes written; masks made in events not saved are added to `unsaved`.
-    pub(super) fn save(
+impl Writer {
+    /// Redacts `events` of `page` and appends them while the replay and the
+    /// session (`room` more bytes) have room; the first that does not fit
+    /// stops the replay. Returns the bytes written.
+    fn append(
         &mut self,
         redactor: &mut Redactor,
-        segment: &str,
-        seq: u64,
+        page: &mut ReplayPage,
         events: Vec<Value>,
-        session_room: u64,
+        room: u64,
         unsaved: &mut usize,
     ) -> Result<u64> {
-        self.received = true;
-        if self.meta.stopped_at.is_some() {
-            return Ok(0);
-        }
-        let Some(page) = Self::page_for(&mut self.segment, &mut self.meta, segment, seq) else {
-            return Ok(0);
-        };
         let mut written = 0u64;
         for event in events {
             let timestamp = event.get("timestamp").and_then(Value::as_f64);
@@ -114,8 +153,7 @@ impl ReplayLog {
             let mut line = serde_json::to_vec(&event)?;
             line.push(b'\n');
             let len = line.len() as u64;
-            let fits = self.meta.bytes + len <= self.max_bytes && written + len <= session_room;
-            if !fits {
+            if self.meta.bytes + len > self.max_bytes || written + len > room {
                 *unsaved += redactor.count() - before;
                 self.meta.stopped_at = Some(timestamp.unwrap_or_default());
                 log::info(&format!(
@@ -137,59 +175,108 @@ impl ReplayLog {
         }
         Ok(written)
     }
+}
 
-    /// The page of `segment`, given that its batch `seq` arrived: a new
-    /// segment replaces the last one, and a batch out of turn means one was
-    /// lost, so the page loses track until its next full snapshot. `None`
-    /// for a segment name the extension would not send.
-    fn page_for<'a>(
-        current: &'a mut Option<Segment>,
-        meta: &mut ReplayMeta,
+/// The replay of one open session.
+pub(super) struct ReplayLog {
+    writer: Writer,
+    /// Whether any replay batch arrived.
+    received: bool,
+    /// The latest segments, oldest first.
+    segments: VecDeque<Segment>,
+}
+
+impl ReplayLog {
+    pub(super) fn new(session_dir: &Path, max_bytes: u64) -> Self {
+        Self {
+            writer: Writer {
+                path: session_dir.join(REPLAY_FILE),
+                file: None,
+                max_bytes,
+                meta: ReplayMeta::default(),
+            },
+            received: false,
+            segments: VecDeque::new(),
+        }
+    }
+
+    /// Redacts and saves a batch of `segment`'s events, in turn, while the
+    /// replay and the session (`session_room` more bytes) have room. A batch
+    /// that comes early is held until the ones before it come; one that
+    /// follows a lost batch finds the page lost track, until its next full
+    /// snapshot. Returns the bytes written; masks made in events not saved
+    /// are added to `unsaved`.
+    pub(super) fn save(
+        &mut self,
+        redactor: &mut Redactor,
         segment: &str,
         seq: u64,
-    ) -> Option<&'a mut ReplayPage> {
+        events: Vec<Value>,
+        session_room: u64,
+        unsaved: &mut usize,
+    ) -> Result<u64> {
+        self.received = true;
         let valid = !segment.is_empty()
             && segment.len() <= MAX_SEGMENT_ID
             && segment.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-        if !valid {
-            return None;
+        if self.writer.meta.stopped_at.is_some() || !valid {
+            return Ok(0);
         }
-        if current.as_ref().is_none_or(|current| current.id != segment) {
-            *current = Some(Segment {
-                id: segment.to_string(),
-                next_seq: 0,
-                page: ReplayPage::new(),
-                broken: false,
-            });
-        }
-        let current = current.as_mut()?;
-        if seq != current.next_seq {
-            current.page.lose_track();
-            if !current.broken {
-                current.broken = true;
-                meta.broken_segments += 1;
+        let index = self.segment(segment);
+        let current = &mut self.segments[index];
+        let mut written = 0u64;
+        for ready in current.arrive(seq, events) {
+            if self.writer.meta.stopped_at.is_some() {
+                break;
             }
+            if ready.after_gap {
+                current.page.lose_track();
+            }
+            written += self.writer.append(
+                redactor,
+                &mut current.page,
+                ready.events,
+                session_room - written,
+                unsaved,
+            )?;
         }
-        current.next_seq = seq.saturating_add(1);
-        Some(&mut current.page)
+        Ok(written)
+    }
+
+    /// The index of the segment called `id`, a new one if it is not among the latest.
+    fn segment(&mut self, id: &str) -> usize {
+        if let Some(index) = self.segments.iter().position(|segment| segment.id == id) {
+            return index;
+        }
+        if self.segments.len() == KEPT_SEGMENTS
+            && let Some(oldest) = self.segments.pop_front()
+        {
+            self.writer.meta.broken_segments += usize::from(oldest.lost_any());
+        }
+        self.segments.push_back(Segment::new(id));
+        self.segments.len() - 1
     }
 
     /// Writes what is buffered to disk.
     pub(super) fn flush(&mut self) -> Result<()> {
-        if let Some(file) = &mut self.file {
+        if let Some(file) = &mut self.writer.file {
             file.flush().context("writing replay.jsonl")?;
         }
         Ok(())
     }
 
     /// Flushes and syncs the file, for a session that ends, and says what it
-    /// holds: `None` when no replay was recorded at all.
+    /// holds: `None` when no replay was recorded at all. A segment still
+    /// waiting for a batch lost it.
     pub(super) fn finish(&mut self) -> Result<Option<ReplayMeta>> {
-        if let Some(file) = &mut self.file {
+        if let Some(file) = &mut self.writer.file {
             file.flush().context("writing replay.jsonl")?;
             file.get_ref().sync_all().context("writing replay.jsonl")?;
         }
-        Ok(self.received.then(|| self.meta.clone()))
+        for segment in self.segments.drain(..) {
+            self.writer.meta.broken_segments += usize::from(segment.lost_any());
+        }
+        Ok(self.received.then(|| self.writer.meta.clone()))
     }
 }
 
@@ -223,34 +310,79 @@ mod tests {
         log.save(r, segment, seq, events, u64::MAX, &mut unsaved).unwrap()
     }
 
+    fn times(dir: &Path) -> Vec<u64> {
+        lines(dir)
+            .iter()
+            .map(|e| e["timestamp"].as_u64().unwrap())
+            .collect()
+    }
+
     #[test]
-    fn saves_segments_in_turn_and_drops_what_follows_a_lost_batch() {
+    fn saves_batches_in_turn_and_holds_one_that_comes_early() {
         let tmp = tempfile::tempdir().unwrap();
         let mut log = ReplayLog::new(tmp.path(), MAX_REPLAY_BYTES);
         let mut r = Redactor::new();
         save(&mut log, &mut r, "a", 0, snapshot(1));
+        // Batch 2 comes before batch 1: held until 1 comes.
+        save(&mut log, &mut r, "a", 2, vec![scroll(3)]);
+        log.flush().unwrap();
+        assert_eq!(times(tmp.path()), [1, 1]);
         save(&mut log, &mut r, "a", 1, vec![scroll(2)]);
-        // Batch 2 was lost: batch 3's change has nothing to apply to.
-        save(&mut log, &mut r, "a", 3, vec![scroll(4)]);
-        // Until a new full snapshot of the page.
-        save(&mut log, &mut r, "a", 4, [snapshot(5), vec![scroll(6)]].concat());
-        // The next document.
-        save(&mut log, &mut r, "b", 0, [snapshot(7), vec![scroll(8)]].concat());
-        // A segment whose first batch was lost.
-        save(&mut log, &mut r, "c", 1, vec![scroll(9)]);
         let meta = log.finish().unwrap().unwrap();
-        let times: Vec<_> = lines(tmp.path())
-            .iter()
-            .map(|e| e["timestamp"].as_u64().unwrap())
-            .collect();
-        assert_eq!(times, [1, 1, 2, 5, 5, 6, 7, 7, 8]);
-        assert_eq!(meta.events, 9);
-        assert_eq!(meta.broken_segments, 2);
-        assert_eq!(meta.stopped_at, None);
+        assert_eq!(times(tmp.path()), [1, 1, 2, 3]);
+        assert_eq!((meta.events, meta.broken_segments), (4, 0));
         assert_eq!(
             meta.bytes,
             fs::metadata(tmp.path().join(REPLAY_FILE)).unwrap().len()
         );
+    }
+
+    #[test]
+    fn a_late_batch_of_the_last_page_does_not_break_the_next() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut log = ReplayLog::new(tmp.path(), MAX_REPLAY_BYTES);
+        let mut r = Redactor::new();
+        save(&mut log, &mut r, "a", 0, snapshot(10));
+        save(&mut log, &mut r, "b", 0, snapshot(20));
+        // The last page's flush as it was left, after the next page's first batch.
+        save(&mut log, &mut r, "a", 1, vec![scroll(15)]);
+        save(&mut log, &mut r, "b", 1, vec![scroll(21)]);
+        save(&mut log, &mut r, "b", 2, vec![scroll(22)]);
+        let meta = log.finish().unwrap().unwrap();
+        assert_eq!(times(tmp.path()), [10, 10, 20, 20, 15, 21, 22]);
+        assert_eq!(meta.broken_segments, 0);
+    }
+
+    #[test]
+    fn what_follows_a_lost_batch_waits_for_the_next_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut log = ReplayLog::new(tmp.path(), MAX_REPLAY_BYTES);
+        let mut r = Redactor::new();
+        save(&mut log, &mut r, "a", 0, snapshot(1));
+        // Batch 1 never comes; past the batches held, it is taken as lost.
+        for seq in 2..=HELD_BATCHES as u64 + 1 {
+            save(&mut log, &mut r, "a", seq, vec![scroll(seq)]);
+        }
+        log.flush().unwrap();
+        assert_eq!(times(tmp.path()), [1, 1], "held");
+        let next = HELD_BATCHES as u64 + 2;
+        save(
+            &mut log,
+            &mut r,
+            "a",
+            next,
+            [snapshot(50), vec![scroll(51)]].concat(),
+        );
+        // A late batch 1 is dropped, as is a segment that never got its first.
+        save(&mut log, &mut r, "a", 1, vec![scroll(60)]);
+        save(&mut log, &mut r, "c", 1, vec![scroll(70)]);
+        let meta = log.finish().unwrap().unwrap();
+        assert_eq!(
+            times(tmp.path()),
+            [1, 1, 50, 50, 51],
+            "changes without a document are left out"
+        );
+        assert_eq!(meta.broken_segments, 2);
     }
 
     #[test]

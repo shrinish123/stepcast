@@ -189,13 +189,18 @@ just before it. The step the replay is at is marked as it plays.
 
 What it keeps out:
 
-- Everything typed is masked in the page, before it leaves it (passwords
-  always), and masked again by the host. A replay shows that something was
-  typed and how long it was, never what.
+- Everything typed into a field or a rich text editor (`contenteditable`) is
+  masked in the page, before it leaves it (passwords always), and masked
+  again by the host. A replay shows that something was typed and how long it
+  was, never what. An app whose page content is an editor (a document app)
+  replays that content as stars too.
 - Mark elements in your app to keep them out: text inside an element with a
   `data-stepcast-mask` attribute is replaced by stars, and an element with a
   `data-stepcast-block` attribute is recorded as an empty box of its size.
-- Scripts, comments, event handlers and `<meta>` contents are not recorded.
+- Scripts, comments, event handlers, `javascript:` links and `<meta>`
+  contents are not recorded, nor the addresses of `<link>` elements other
+  than stylesheets (`preconnect`, `dns-prefetch`), so opening a report never
+  reaches out to the recorded site.
 - The host runs the page's text and attributes through the same redaction as
   the rest (URLs, `data-*` attributes by name, tokens by shape, and secrets
   seen elsewhere in the session), and drops any part of an rrweb event it does
@@ -213,8 +218,9 @@ Limits:
 - The recorder runs in the extension's own world, apart from the page's
   scripts, so it changes nothing the page sees. Stylesheet rules that page
   scripts insert (CSS-in-JS libraries do) are picked up by checking the page's
-  stylesheets every two seconds; constructed stylesheets
-  (`adoptedStyleSheets`) changed later are not.
+  stylesheets every two seconds, when their number of top-level rules
+  changes; a rule replaced in place, rules inside `@media` blocks, and
+  constructed stylesheets (`adoptedStyleSheets`) changed later are not.
 - Frames from other origins, canvases and video content are not recorded.
 - A replay keeps up to 64 MB a session (an hour or so of a busy page), and a
   report embeds up to 32 MB of it compressed; past either, the report says so
