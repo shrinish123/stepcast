@@ -1,8 +1,8 @@
 # stepcast
 
 Record a browser session as a local, redacted, step-by-step report: the steps,
-screenshots, network requests and console errors, in one HTML file you open with
-a click. Nothing is uploaded.
+screenshots, a replay of the page, network requests and console errors, in one
+HTML file you open with a click. Nothing is uploaded.
 
 It works the same whether a person is clicking or an AI agent is driving the
 browser (Claude in Chrome, Playwright MCP, or any other tool): stepcast only
@@ -15,14 +15,16 @@ records, it never drives.
 ```
 Chrome tab ──► stepcast extension ──native messaging──► stepcast binary ──► ~/.stepcast/sessions/<id>/
               (captures steps,                          (redacts secrets,      events.jsonl
-               network, console,                         stores the session,   shots/*.jpg
-               screenshots)                              builds the report)    report.html
+               network, console,                         stores the session,   replay.jsonl
+               screenshots, page                         builds the report)    shots/*.jpg
+               replay)                                                         report.html
                                          ▲
                      stepcast start / mark / stop (CLI or agent, over a local socket)
 ```
 
 - **Extension** (`extension/`, JavaScript, Manifest V3): attaches to the tab you
-  record and turns clicks and typing into steps.
+  record, turns clicks and typing into steps, and records the page with
+  [rrweb](https://github.com/rrweb-io/rrweb) for the replay.
 - **Binary** (`src/`, Rust): the native messaging host. It redacts secrets
   (auth headers, cookies, password and token fields, tokens in URLs and console
   text) before anything is written to disk, then builds the report.
@@ -164,7 +166,8 @@ when it closes, the next one takes over. Record in the other profiles from their
 popup, and stop those recordings there too.
 
 Sessions are saved in `~/.stepcast/sessions/<id>/` (`report.html`,
-`events.jsonl`, `shots/`), and the host logs to `~/.stepcast/host.log`.
+`events.jsonl`, `replay.jsonl`, `shots/`), and the host logs to
+`~/.stepcast/host.log`.
 `STEPCAST_HOME` moves this folder, but the host only sees it if the browser
 itself was started with it set; otherwise the CLI and the host look in
 different folders, and `stepcast start` says the host is not running. On macOS,
@@ -176,6 +179,46 @@ one-time codes, auth headers and cookies, API keys and tokens, card numbers)
 and Indian identifiers (Aadhaar, PAN, UPI PINs, bank account numbers), but it
 works by names and patterns and cannot know every format. Review a report
 before you share it.
+
+### The replay
+
+The report plays back what the page did between screenshots: a replay of the
+page recorded with rrweb, which writes down the page's DOM and its changes, not
+pixels. Press Play or drag the position bar; click a step's time to play from
+just before it. The step the replay is at is marked as it plays.
+
+What it keeps out:
+
+- Everything typed is masked in the page, before it leaves it (passwords
+  always), and masked again by the host. A replay shows that something was
+  typed and how long it was, never what.
+- Mark elements in your app to keep them out: text inside an element with a
+  `data-stepcast-mask` attribute is replaced by stars, and an element with a
+  `data-stepcast-block` attribute is recorded as an empty box of its size.
+- Scripts, comments, event handlers and `<meta>` contents are not recorded.
+- The host runs the page's text and attributes through the same redaction as
+  the rest (URLs, `data-*` attributes by name, tokens by shape, and secrets
+  seen elsewhere in the session), and drops any part of an rrweb event it does
+  not know. It cannot know which plain text on a page is private (a name, an
+  address, an account balance), so the replay shows the page's text as the
+  page showed it, as the screenshots do.
+
+Limits:
+
+- The report loads nothing from the network, so the replay shows images,
+  fonts and stylesheets only if they came with the page's DOM. Stylesheets
+  from the page's own origin are included; ones from other origins (a CDN)
+  that the page loads without CORS cannot be read, and the replay shows the
+  page without them. Images from the network show as empty boxes.
+- The recorder runs in the extension's own world, apart from the page's
+  scripts, so it changes nothing the page sees. Stylesheet rules that page
+  scripts insert (CSS-in-JS libraries do) are picked up by checking the page's
+  stylesheets every two seconds; constructed stylesheets
+  (`adoptedStyleSheets`) changed later are not.
+- Frames from other origins, canvases and video content are not recorded.
+- A replay keeps up to 64 MB a session (an hour or so of a busy page), and a
+  report embeds up to 32 MB of it compressed; past either, the report says so
+  and `replay.jsonl` in the session folder has what was kept.
 
 ## Use with AI agents (MCP)
 
@@ -230,7 +273,7 @@ Tools:
 | `add_note` | Adds a note to the step list (`stepcast mark`) |
 | `stop_recording` | Stops, builds the reports, returns their paths, the sessions saved without one (name, folder and reason), and each session's counts |
 | `list_sessions` | Saved sessions, newest first, with start time, URL, title, report and whether each is complete |
-| `get_summary` | Title, URL, duration, counts, end reason, what was dropped or not kept, first failed requests and console errors |
+| `get_summary` | Title, URL, duration, counts, end reason, what was dropped or not kept, whether the report has a replay, first failed requests and console errors |
 | `get_steps` | Clicks, inputs, submits, notes and navigations, with a suggested Playwright locator |
 | `get_network` | Requests, filtered by `failed_only`, `url_contains`, `resource_type`, `method` |
 | `get_request` | One request: headers, request body, status, timing (headers and body are kept for a session's first 2,000 failed and 2,000 other requests; very long headers are cut to keep the result small, and `export_har` has them in full) |
@@ -261,7 +304,15 @@ runs anything in the page.
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cd extension && npm ci && npm run lint && npm test
 ```
+
+rrweb is pinned to one exact version in `extension/package.json`, and its
+built files are kept in `extension/vendor/rrweb` (the recorder) and
+`templates/vendor/rrweb` (the replayer), with their licences. To update it,
+change both pins, run `npm install` and `npm run vendor:rrweb` in
+`extension/`, and review the diff; the extension's tests fail while the
+copies differ from the pinned packages.
 
 ## License
 

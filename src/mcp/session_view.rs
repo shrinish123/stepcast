@@ -250,6 +250,11 @@ pub fn summary(loaded: &Loaded, report: Option<&Path>, first: usize) -> Value {
         "dropped_events": rec.dropped,
         "meta_problem": rec.meta_problem.as_ref().map(|problem| format!("meta.json {problem}")),
         "report": report.map(|p| p.display().to_string()),
+        "replay": rec.replay.as_ref().map(|replay| json!({
+            "events": replay.events,
+            "stopped_at_ms": replay.stopped_at.map(|at| offset(loaded, at)),
+            "broken_segments": replay.broken_segments,
+        })),
         "first_failed_requests": failed,
         "first_console_errors": errors,
         "note": UNTRUSTED_NOTE,
@@ -844,6 +849,7 @@ pub(crate) mod tests {
         );
         assert_eq!(value["dropped_events"], 0);
         assert_eq!(value["meta_problem"], Value::Null);
+        assert_eq!(value["replay"], Value::Null, "no replay was recorded");
         assert_eq!(
             value["omitted"],
             json!({"requests": 0, "request_details": 0, "console_messages": 0, "timeline": 0,
@@ -854,6 +860,46 @@ pub(crate) mod tests {
         assert!(
             !value["url"].as_str().unwrap().contains("abc"),
             "the token was redacted"
+        );
+    }
+
+    #[test]
+    fn summary_says_what_the_replay_holds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path());
+        let mut store = SessionStore::new(paths.sessions()).with_replay_limit(250);
+        store
+            .handle(FromExtension::SessionStart {
+                session: SESSION.into(),
+                t: 1_766_570_400_000.0,
+                url: "https://app.test/".into(),
+                title: "App".into(),
+                request: None,
+            })
+            .unwrap();
+        let meta = json!({"type": 4, "timestamp": 1_766_570_400_100u64, "data": {"href": "https://app.test/", "width": 800, "height": 600}});
+        let snapshot = json!({"type": 2, "timestamp": 1_766_570_400_300u64, "data": {"node": {"type": 0, "id": 1, "childNodes": [
+            {"type": 3, "id": 2, "textContent": "x".repeat(300)}
+        ]}, "initialOffset": {"top": 0, "left": 0}}});
+        store
+            .handle(FromExtension::Replay {
+                session: SESSION.into(),
+                segment: "seg".into(),
+                seq: 0,
+                events: vec![meta, snapshot],
+            })
+            .unwrap();
+        store
+            .handle(FromExtension::SessionEnd {
+                session: SESSION.into(),
+                t: 1_766_570_401_000.0,
+                reason: "stopped".into(),
+            })
+            .unwrap();
+        let loaded = load(SESSION, &paths.session(SESSION)).unwrap();
+        assert_eq!(
+            summary(&loaded, None, 5)["replay"],
+            json!({"events": 1, "stopped_at_ms": 300, "broken_segments": 0})
         );
     }
 
