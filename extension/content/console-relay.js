@@ -1,0 +1,85 @@
+// Sends the console calls and uncaught errors content/page-console.js reports
+// from the page's world on to the service worker, while the tab is recorded
+// without the debugger. A classic script in the extension's isolated world,
+// injected before page-console.js; see src/page-console.js.
+//
+// Entries are sent in batches, at most every BATCH_MS, so a page that logs in
+// a loop costs one message to the service worker per batch, not per call;
+// past MAX_BATCH in one batch the rest are counted and the count is sent.
+// Like content/steps.js, a copy whose extension was reloaded, or whose batch
+// the service worker answers with `recording: false`, disarms itself.
+(() => {
+  const KEY = '__stepcastConsoleRelay';
+  const previous = globalThis[KEY];
+  if (previous?.live()) {
+    previous.arm();
+    return;
+  }
+  previous?.disarm();
+
+  const EVENT = '__stepcast-console';
+  const BATCH_MS = 250;
+  const MAX_BATCH = 200;
+  /** Longest entry passed on, in UTF-16 units of its JSON. */
+  const MAX_ENTRY = 64 * 1024;
+
+  const runtime = chrome.runtime;
+  const live = () => Boolean(runtime?.id);
+
+  let armed = false;
+  let batch = [];
+  let dropped = 0;
+  let timer = null;
+
+  function flush() {
+    timer = null;
+    if (!live()) {
+      disarm();
+      return;
+    }
+    const entries = batch;
+    const lost = dropped;
+    batch = [];
+    dropped = 0;
+    if (entries.length === 0 && lost === 0) return;
+    runtime.sendMessage({ stepcast: 'console', entries, dropped: lost }).then(
+      (reply) => {
+        if (reply?.recording === false) disarm();
+      },
+      () => {},
+    );
+  }
+
+  function onEntry(event) {
+    if (!armed || typeof event.detail !== 'string') return;
+    if (event.detail.length > MAX_ENTRY || batch.length >= MAX_BATCH) {
+      dropped += 1;
+    } else {
+      try {
+        batch.push(JSON.parse(event.detail));
+      } catch {
+        return;
+      }
+    }
+    timer ??= setTimeout(flush, BATCH_MS);
+  }
+
+  function arm() {
+    if (armed) return;
+    armed = true;
+    window.addEventListener(EVENT, onEntry, true);
+  }
+
+  /** Sends what is waiting, then stops listening. */
+  function disarm() {
+    if (!armed) return;
+    armed = false;
+    window.removeEventListener(EVENT, onEntry, true);
+    clearTimeout(timer);
+    if (live()) flush();
+    else timer = null;
+  }
+
+  globalThis[KEY] = { live, arm, disarm };
+  arm();
+})();

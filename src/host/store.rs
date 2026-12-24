@@ -9,6 +9,7 @@
 
 use super::files::{sync_dir, write_atomic};
 use super::log;
+use super::noise::NoiseFilter;
 use super::video::{self, Appended, MAX_VIDEO_BYTES, VIDEO_FILE, Video};
 use crate::image::ImageFormat;
 use crate::protocol::{Element, FromExtension, Millis, Record, StepKind, VideoSource};
@@ -60,6 +61,7 @@ struct OpenSession {
     last_shot: LastShot,
     video: VideoState,
     max_video_bytes: u64,
+    noise: NoiseFilter,
 }
 
 /// Where a session's video is.
@@ -348,7 +350,9 @@ impl SessionStore {
                 method,
                 mut params,
             } => {
-                if let Some(s) = self.open.get_mut(&session) {
+                if let Some(s) = self.open.get_mut(&session)
+                    && s.noise.keep(&method, &params)
+                {
                     s.append_redacted(|redactor| {
                         // Event types without a redaction rule are never stored.
                         let keep = redactor.redact_cdp_event(&method, &mut params) == Verdict::Keep;
@@ -410,6 +414,33 @@ impl SessionStore {
             FromExtension::VideoEnd { session, t, reason } => {
                 if let Some(s) = self.open.get_mut(&session) {
                     s.end_video(t, &reason)?;
+                }
+            }
+            FromExtension::CaptureMode {
+                session,
+                t,
+                mode,
+                reason,
+            } => {
+                if let Some(s) = self.open.get_mut(&session) {
+                    s.append_redacted(|redactor| {
+                        let reason = redactor.redact_text(&reason);
+                        Some(Record::CaptureMode { t, mode, reason })
+                    })?;
+                }
+            }
+            FromExtension::ShotSkipped {
+                session,
+                t,
+                label,
+                reason,
+            } => {
+                if let Some(s) = self.open.get_mut(&session) {
+                    s.append_redacted(|redactor| {
+                        let label = redactor.redact_text(&label);
+                        let reason = redactor.redact_text(&reason);
+                        Some(Record::ShotSkipped { t, label, reason })
+                    })?;
                 }
             }
             FromExtension::SessionEnd { session, t, reason } => {
@@ -558,6 +589,7 @@ impl SessionStore {
             last_shot: LastShot::None,
             video: VideoState::None,
             max_video_bytes: self.max_video_bytes,
+            noise: NoiseFilter::default(),
         };
         let url = session.redactor.redact_url(url);
         let title = session.redactor.redact_text(title);
@@ -667,6 +699,7 @@ pub fn read_records(dir: &Path) -> Result<Vec<Record>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::CaptureMode;
     use serde_json::json;
 
     /// The first bytes of a JPEG, base64.
@@ -841,6 +874,91 @@ mod tests {
             })
             .collect();
         assert_eq!(values, vec![MASK.to_string(), "plain text".to_string()]);
+    }
+
+    #[test]
+    fn capture_modes_and_skipped_screenshots_are_saved_redacted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        store
+            .handle(FromExtension::CaptureMode {
+                session: "s1".into(),
+                t: 1.0,
+                mode: CaptureMode::NoDebugger,
+                reason: "Chrome refused the debugger (https://app.test/?token=mode-secret)".into(),
+            })
+            .unwrap();
+        store
+            .handle(FromExtension::ShotSkipped {
+                session: "s1".into(),
+                t: 1.5,
+                label: "after input https://app.test/?token=label-secret".into(),
+                reason: "the tab was not the one showing".into(),
+            })
+            .unwrap();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        let raw = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(
+            !raw.contains("mode-secret") && !raw.contains("label-secret"),
+            "{raw}"
+        );
+        let records = read_records(&dir).unwrap();
+        assert!(matches!(
+            &records[1],
+            Record::CaptureMode { mode: CaptureMode::NoDebugger, reason, .. } if reason.starts_with("Chrome refused the debugger")
+        ));
+        assert!(
+            matches!(&records[2], Record::ShotSkipped { reason, .. } if reason == "the tab was not the one showing")
+        );
+    }
+
+    #[test]
+    fn noise_requests_are_not_saved_with_their_later_events() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        let cdp = |method: &str, params: serde_json::Value| FromExtension::Cdp {
+            session: "s1".into(),
+            t: 1.0,
+            method: method.into(),
+            params,
+        };
+        let big = format!("data:image/png;base64,{}", "A".repeat(200_000));
+        store
+            .handle(cdp(
+                "Network.requestWillBeSent",
+                json!({"requestId": "1", "request": {"method": "GET", "url": big}}),
+            ))
+            .unwrap();
+        store
+            .handle(cdp("Network.loadingFinished", json!({"requestId": "1"})))
+            .unwrap();
+        store
+            .handle(cdp(
+                "Network.requestWillBeSent",
+                json!({"requestId": "2", "request": {"method": "GET", "url": "chrome-extension://abc/x.png"}}),
+            ))
+            .unwrap();
+        store
+            .handle(cdp(
+                "Network.requestWillBeSent",
+                json!({"requestId": "3", "request": {"method": "GET", "url": "https://app.test/api"}}),
+            ))
+            .unwrap();
+        store
+            .handle(cdp("Network.loadingFinished", json!({"requestId": "3"})))
+            .unwrap();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        let ids: Vec<String> = read_records(&dir)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r {
+                Record::Cdp { params, .. } => Some(params["requestId"].as_str().unwrap().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, ["3", "3"]);
     }
 
     #[test]

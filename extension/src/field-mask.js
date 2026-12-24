@@ -1,0 +1,98 @@
+// Hides what was typed into form fields while a screenshot is taken, so a
+// card number or password that the steps and the network redact does not
+// show in the picture of the field. Both ways of taking a screenshot (the
+// debugger's, and chrome.tabs.captureVisibleTab without it) go through here.
+//
+// The fields are covered by a stylesheet that chrome.scripting.insertCSS
+// adds to every frame of the tab just before the capture and removeCSS takes
+// away just after: text fields show their text as discs
+// (-webkit-text-security), and selects and date or time fields show none.
+// It is a user stylesheet, which the page's own !important rules do not
+// override, and which is not in the page's DOM or document.styleSheets: the
+// page's scripts cannot see it, and nothing is left behind when it is taken
+// away, or when the page is replaced before it is. Hidden fields are never
+// drawn, and buttons, checkboxes, radios, sliders and file and colour pickers
+// keep what they show.
+//
+// What it cannot cover: fields inside shadow roots (a document's stylesheet
+// does not reach into them), text typed into rich editors (contenteditable),
+// and the video, which films the page as it is. A video's frames taken while a
+// screenshot is taken show the fields covered for that moment.
+
+import { withTimeout } from './timing.js';
+
+/** Inputs that show what was typed or picked as text. */
+const TEXT_FIELDS =
+  'input:not([type=hidden]):not([type=button]):not([type=submit]):not([type=reset]):not([type=image])' +
+  ':not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]):not([type=file])' +
+  ':not([type=date]):not([type=datetime-local]):not([type=month]):not([type=time]):not([type=week])';
+const PICKED_FIELDS = 'select, input[type=date], input[type=datetime-local], input[type=month], input[type=time], input[type=week]';
+
+export const MASK_CSS =
+  `${TEXT_FIELDS}, textarea { -webkit-text-security: disc !important; }\n` +
+  // A placeholder is the page's text, not the person's.
+  `${TEXT_FIELDS}::placeholder, textarea::placeholder { -webkit-text-security: none !important; }\n` +
+  `${PICKED_FIELDS} { color: transparent !important; text-shadow: none !important; }`;
+
+/** How long a capture waits for the fields to be covered before it goes ahead. */
+const COVER_TIMEOUT_MS = 1000;
+
+const injection = (tabId) => ({ target: { tabId, allFrames: true }, css: MASK_CSS, origin: 'USER' });
+
+/** The covering of one tab: how many captures need it, and its inserts and removals, one after another. */
+class Covering {
+  constructor() {
+    this.users = 0;
+    this.queue = Promise.resolve();
+    /** Settles once the stylesheet is in, or could not be put in. */
+    this.covered = Promise.resolve();
+  }
+
+  /** Runs `step` after the steps before it; never rejects. */
+  then(step) {
+    this.queue = this.queue.then(step).catch(() => {});
+    return this.queue;
+  }
+}
+
+export class FieldMask {
+  /** @param {{timeoutMs?: number}} [options] for tests */
+  constructor({ timeoutMs = COVER_TIMEOUT_MS } = {}) {
+    this.timeoutMs = timeoutMs;
+    /** @type {Map<number, Covering>} by tab ID */
+    this.tabs = new Map();
+  }
+
+  /**
+   * Runs `capture` with the fields of `tabId` covered, and uncovers them
+   * after, however it ends. Captures that overlap share one covering, which
+   * comes off after the last of them. A page that cannot be scripted (a
+   * chrome:// page) or does not answer in time is captured as it is.
+   * @template T
+   * @param {number} tabId
+   * @param {() => Promise<T>} capture
+   * @returns {Promise<T>}
+   */
+  async around(tabId, capture) {
+    let covering = this.tabs.get(tabId);
+    if (!covering) {
+      covering = new Covering();
+      this.tabs.set(tabId, covering);
+    }
+    covering.users += 1;
+    if (covering.users === 1) covering.covered = covering.then(() => chrome.scripting.insertCSS(injection(tabId)));
+    try {
+      await withTimeout(covering.covered, this.timeoutMs, 'covering the fields timed out').catch(() => {});
+      return await capture();
+    } finally {
+      covering.users -= 1;
+      if (covering.users === 0) {
+        // After the insert, even one that timed out, so the page is never left covered.
+        const removed = covering.then(() => chrome.scripting.removeCSS(injection(tabId)));
+        removed.then(() => {
+          if (this.tabs.get(tabId) === covering && covering.users === 0) this.tabs.delete(tabId);
+        });
+      }
+    }
+  }
+}

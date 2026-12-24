@@ -118,6 +118,32 @@ export function unchangedShot(session, t, label) {
   return { type: 'shot', session, t: time(t), label: text(label), data: '', unchanged: true };
 }
 
+/**
+ * A screenshot that was not taken, and why: the tab, recorded without the
+ * debugger, was not the one showing in its window, say.
+ */
+export function shotSkipped(session, t, label, reason) {
+  return { type: 'shot-skipped', session, t: time(t), label: text(label), reason: text(reason) };
+}
+
+/** How src/recorder.js records a tab: CaptureMode in src/protocol.rs. */
+export const CAPTURE_MODES = Object.freeze(['debugger', 'no-debugger']);
+
+/**
+ * The recording of a session goes on in `mode` from `t`: through the
+ * debugger, or without it (see src/recorder.js), and why it changed.
+ * @param {'debugger' | 'no-debugger'} mode
+ */
+export function captureMode(session, t, mode, reason) {
+  return {
+    type: 'capture-mode',
+    session,
+    t: time(t),
+    mode: CAPTURE_MODES.includes(mode) ? mode : 'no-debugger',
+    reason: text(reason),
+  };
+}
+
 export function sessionEnd(session, t, reason) {
   return { type: 'session-end', session, t: time(t), reason: text(reason) };
 }

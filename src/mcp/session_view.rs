@@ -272,10 +272,31 @@ pub fn summary(loaded: &Loaded, report: Option<&Path>, first: usize) -> Value {
         "meta_problem": rec.meta_problem.as_ref().map(|problem| format!("meta.json {problem}")),
         "report": report.map(|p| p.display().to_string()),
         "video": video(loaded),
+        "debugger_free": debugger_free(rec),
+        "screenshots_skipped": rec
+            .skipped_shots
+            .iter()
+            .map(|skipped| json!({"reason": skipped.reason, "count": skipped.count}))
+            .collect::<Vec<_>>(),
         "first_failed_requests": failed,
         "first_console_errors": errors,
         "note": UNTRUSTED_NOTE,
     })
+}
+
+/// The stretches recorded without Chrome's debugger, in milliseconds after
+/// the recording started; `to_ms` is null when the debugger never came back.
+fn debugger_free(rec: &Recording) -> Vec<Value> {
+    rec.debugger_free
+        .iter()
+        .map(|stretch| {
+            json!({
+                "from_ms": round((stretch.from - rec.started_at).max(0.0)),
+                "to_ms": stretch.to.map(|to| round((to - rec.started_at).max(0.0))),
+                "reason": stretch.reason,
+            })
+        })
+        .collect()
 }
 
 /// The session's video, why one that was asked for did not record, or null.

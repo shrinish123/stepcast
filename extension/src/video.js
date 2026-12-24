@@ -20,7 +20,9 @@
 //   the recording already holds: JPEG frames when the page changes, at
 //   most SCREENCAST_FPS a second, which the document encodes. Chrome paints
 //   no frames for a hidden tab, so the video holds still while the tab is
-//   hidden.
+//   hidden. A tab recorded without the debugger (src/recorder.js) has no
+//   screencast: its video, if it was filmed that way, stops when the
+//   debugger goes, and one that would start that way does not start.
 //
 // What survives what: the document keeps encoding if the worker is
 // suspended, but the worker cannot be suspended while it records (the host
@@ -105,15 +107,19 @@ export class VideoCapture {
    * and the recording goes on without it.
    * @param {{id: string, target: {tabId: number}}} session
    * @param {(message: object) => boolean} post sends a message to the host
+   * @param {{noScreencast?: string | null}} [options] `noScreencast` says why
+   *   the screencast cannot film the tab (it is recorded without the
+   *   debugger): without tab capture, there is then no video
    * @returns {Promise<'tab' | 'screencast' | null>} how it is filmed, or null
    */
-  async start(session, post) {
+  async start(session, post, { noScreencast = null } = {}) {
     if (this.recordings.has(session.id)) return this.recordings.get(session.id).source;
     const recording = new Recording(session.id, session.target, post);
     this.recordings.set(session.id, recording);
     try {
       await this.openDocument();
       const { streamId, size } = await this.tabCapture(session.target.tabId);
+      if (!streamId && noScreencast) throw new Error(noScreencast);
       recording.source = streamId ? 'tab' : 'screencast';
       if (recording.stopping) throw new Error(STOPPED_FIRST);
       const started = withTimeout(
@@ -214,6 +220,16 @@ export class VideoCapture {
         recording.announced ? 'the last second of video did not arrive in time' : STOPPED_FIRST,
       ),
     );
+  }
+
+  /**
+   * The debugger of a session's tab is gone: a screencast, which comes
+   * through it, stops with `reason`; tab capture goes on without it.
+   */
+  debuggerLost(sessionId, reason) {
+    const recording = this.recordings.get(sessionId);
+    if (recording?.source !== 'screencast') return Promise.resolve();
+    return this.stop(sessionId, reason);
   }
 
   /** Drops a session's video without telling the host, which is gone. */

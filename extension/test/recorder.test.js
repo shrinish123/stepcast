@@ -45,8 +45,51 @@ function fakeChrome() {
      * busy page) or throw (a frame that cannot be scripted).
      */
     scriptGate: null,
+    /** Tabs that closed: chrome.tabs.get and executeScript fail for them. */
+    closed: new Set(),
+    /** Tabs that are not the one their window shows. */
+    hidden: new Set(),
+    /** chrome.tabs.onRemoved and onUpdated listeners. */
+    removed: [],
+    updated: [],
+    /** Stylesheets in each tab, from insertCSS, and every insert and removal. */
+    css: new Map(),
+    cssCalls: [],
+    /** Whether the fields were covered at each capture, by captureVisibleTab and through the debugger. */
+    visibleCaptures: [],
+    debuggerCaptures: [],
+    /** chrome.webRequest listeners, by event. */
+    webRequest: {},
   };
+  const event = (list) => ({ addListener: (listener) => list.push(listener) });
+  const webRequestEvent = (name) => ({
+    addListener: (listener, filter, extra) => {
+      (state.webRequest[name] ??= []).push({ listener, filter, extra });
+    },
+    removeListener: (listener) => {
+      state.webRequest[name] = (state.webRequest[name] ?? []).filter((entry) => entry.listener !== listener);
+    },
+  });
   state.chrome = {
+    runtime: { getURL: (path) => `chrome-extension://stepcast/${path}` },
+    tabs: {
+      async get(id) {
+        if (state.closed.has(id)) throw new Error(`No tab with id: ${id}.`);
+        return { id, windowId: 1, active: !state.hidden.has(id) };
+      },
+      async captureVisibleTab(windowId, options) {
+        state.calls.push(['captureVisibleTab', windowId, options]);
+        state.visibleCaptures.push({ masked: [...state.css.values()].some((sheets) => sheets > 0) });
+        return `data:image/jpeg;base64,${state.shotData}`;
+      },
+      onRemoved: event(state.removed),
+      onUpdated: event(state.updated),
+    },
+    webRequest: Object.fromEntries(
+      ['onBeforeRequest', 'onSendHeaders', 'onBeforeRedirect', 'onResponseStarted', 'onCompleted', 'onErrorOccurred'].map(
+        (name) => [name, webRequestEvent(name)],
+      ),
+    ),
     debugger: {
       async attach(target) {
         state.calls.push(['attach', target.tabId]);
@@ -61,6 +104,7 @@ function fakeChrome() {
         if (state.commandGates[method]) await state.commandGates[method].promise;
         if (method === state.failCommand) throw new Error(`${method} failed`);
         if (method === 'Page.captureScreenshot') {
+          state.debuggerCaptures.push({ masked: [...state.css.values()].some((sheets) => sheets > 0) });
           if (state.shotGate) await state.shotGate();
           return { data: state.shotData };
         }
@@ -72,8 +116,19 @@ function fakeChrome() {
     scripting: {
       async executeScript(injection) {
         state.scripts.push(injection);
+        if (state.closed.has(injection.target.tabId)) throw new Error(`No tab with id: ${injection.target.tabId}.`);
         if (state.scriptGate) await state.scriptGate(injection);
         return [];
+      },
+      async insertCSS(injection) {
+        const { tabId } = injection.target;
+        state.cssCalls.push(['insert', tabId, injection.origin]);
+        state.css.set(tabId, (state.css.get(tabId) ?? 0) + 1);
+      },
+      async removeCSS(injection) {
+        const { tabId } = injection.target;
+        state.cssCalls.push(['remove', tabId]);
+        state.css.set(tabId, Math.max(0, (state.css.get(tabId) ?? 0) - 1));
       },
     },
     storage: {
@@ -113,7 +168,12 @@ function fakeHost() {
 
 /** Waits until the fake debugger has been asked to `call`. */
 async function called(call) {
-  while (!fake.calls.some(([name]) => name === call)) await tick();
+  await calledTimes(call, 1);
+}
+
+/** Waits until the fake browser has been asked to `call` `times` times. */
+async function calledTimes(call, times) {
+  while (fake.calls.filter(([name]) => name === call).length < times) await tick();
 }
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -126,6 +186,13 @@ const scriptTargets = () =>
   fake.scripts.map((script) => `${script.files ? 'inject' : 'disarm'}(${script.target.allFrames ? 'all' : 'top'})`);
 
 const tab = (id = 7) => ({ id, url: 'https://app.test/', title: 'App' });
+
+/** Closes a tab as Chrome does: chrome.tabs.onRemoved, then the debugger's detach. */
+function closeTab(tabId) {
+  fake.closed.add(tabId);
+  for (const listener of fake.removed) listener(tabId, { windowId: 1, isWindowClosing: false });
+  for (const listener of fake.detaches) listener({ tabId }, 'target_closed');
+}
 
 beforeEach(() => {
   fake = fakeChrome();
@@ -264,10 +331,15 @@ test('a tab that cannot be attached to is one error, and the tab can be tried ag
   const host = fakeHost();
   const recorder = new Recorder(host);
   fake.attachError = new Error('Cannot access a chrome:// URL');
+  // Nor can it be scripted, so it cannot be recorded without the debugger either.
+  fake.scriptGate = () => {
+    throw new Error('Cannot access a chrome:// URL');
+  };
   await assert.rejects(recorder.start(tab()), /Cannot access a chrome:\/\/ URL/);
   assert.deepEqual(host.sent, []);
   assert.equal(recorder.recording, false);
   fake.attachError = null;
+  fake.scriptGate = null;
   await recorder.start(tab());
   assert.deepEqual(host.types(), ['session-start', 'shot']);
 });
@@ -278,7 +350,7 @@ test('a tab that closes while its domains are enabled is one error and no sessio
   fake.commandGates['Runtime.enable'] = deferred();
   const started = recorder.start(tab());
   await called('Runtime.enable');
-  for (const listener of fake.detaches) listener({ tabId: 7 }, 'target_closed');
+  closeTab(7);
   fake.commandGates['Runtime.enable'].resolve();
   await assert.rejects(started, /ended before it began/);
   assert.deepEqual(host.sent, []);
@@ -405,7 +477,7 @@ test('a closed tab or a gone host disarms the step listener too', async () => {
   const recorder = new Recorder(host);
   await recorder.start(tab(1));
   await recorder.start(tab(2));
-  for (const listener of fake.detaches) listener({ tabId: 1 }, 'target_closed');
+  closeTab(1);
   recorder.abortAll('the stepcast app disconnected');
   const disarmed = fake.scripts.filter((script) => script.func).map((script) => script.target.tabId);
   assert.deepEqual(disarmed, [1, 2]);
@@ -447,7 +519,11 @@ test('tabs left attached by a restarted worker are detached and disarmed, and on
   const recorder = new Recorder(fakeHost());
   await recorder.ready;
   assert.deepEqual(fake.calls, [['detach', 3]]);
-  assert.deepEqual(fake.scripts.map((script) => [script.target.tabId, Boolean(script.func)]), [[3, true]]);
+  // The step listener, and the console script of a tab recorded without the debugger, in both its worlds.
+  assert.deepEqual(
+    fake.scripts.map((script) => [script.target.tabId, script.func?.name, script.world ?? 'ISOLATED']).sort(),
+    [[3, 'disarmPage', 'MAIN'], [3, 'disarmRelay', 'ISOLATED'], [3, 'disarmSteps', 'ISOLATED']],
+  );
   assert.deepEqual(fake.stored, { unrelated: 1 });
 });
 
@@ -456,7 +532,7 @@ test('a tab is noted as attached while it is recorded', async () => {
   await recorder.start(tab(1));
   await recorder.start(tab(2));
   assert.deepEqual(Object.keys(fake.stored).sort(), ['attached-tab-1', 'attached-tab-2']);
-  for (const listener of fake.detaches) listener({ tabId: 1 }, 'target_closed');
+  closeTab(1);
   assert.deepEqual(Object.keys(fake.stored), ['attached-tab-2']);
   await recorder.stopAll();
   assert.deepEqual(fake.stored, {});
@@ -575,14 +651,14 @@ test('a cancelled debugging banner or a closed tab says why the recording ended'
   await recorder.start(tab(2));
   for (const listener of fake.detaches) listener({ tabId: 1 }, 'canceled_by_user');
   assert.equal(recorder.notice, 'The last recording ended because the debugging banner was cancelled.');
-  for (const listener of fake.detaches) listener({ tabId: 2 }, 'target_closed');
+  closeTab(2);
   assert.equal(recorder.notice, 'The last recording ended because its tab was closed.');
   // A tab that closes before its recording began is the start's error instead.
   recorder.notice = null;
   fake.commandGates['Runtime.enable'] = deferred();
   const started = recorder.start(tab(3));
   while (fake.calls.filter(([call]) => call === 'Runtime.enable').length < 3) await tick();
-  for (const listener of fake.detaches) listener({ tabId: 3 }, 'target_closed');
+  closeTab(3);
   fake.commandGates['Runtime.enable'].resolve();
   await assert.rejects(started, /ended before it began/);
   assert.equal(recorder.notice, null);
@@ -635,6 +711,9 @@ function fakeVideo() {
       video.calls.push(['discard', id]);
       video.filming.delete(id);
     },
+    async debuggerLost(id, reason) {
+      video.calls.push(['debugger-lost', id, reason]);
+    },
     onScreencastFrame(id, params) {
       video.calls.push(['frame', id, params.sessionId]);
     },
@@ -680,7 +759,7 @@ test('a closed tab ends its video, then its session', async () => {
   const video = fakeVideo();
   const recorder = new Recorder(host, {}, video);
   await recorder.start(tab(), null, { video: true });
-  for (const listener of fake.detaches) listener({ tabId: 7 }, 'target_closed');
+  closeTab(7);
   assert.deepEqual(video.calls.at(-1), ['stop', host.sent[0].session, 'its tab was closed']);
   await tick();
   assert.deepEqual(host.sent.at(-1).type, 'session-end');
@@ -819,7 +898,7 @@ test('screenshots are compared and sent in the order they were taken', async (t)
   const session = recorder.sessions.get(7);
   fake.shotData = capture(10);
   const first = recorder.screenshot(session, 'after click', { mayBeUnchanged: true });
-  await called('Page.captureScreenshot');
+  await calledTimes('Page.captureScreenshot', 2);
   fake.shotData = capture(200);
   const second = recorder.screenshot(session, 'after input', { mayBeUnchanged: true });
   for (let i = 0; i < 20; i += 1) await tick();
@@ -928,7 +1007,7 @@ test('a screenshot taken while a new page comes in is sent whole', async (t) => 
 
 for (const [what, end] of [
   ['a stop', (recorder) => recorder.stopAll()],
-  ['a closed tab', () => fake.detaches.forEach((listener) => listener({ tabId: 7 }, 'target_closed'))],
+  ['a closed tab', () => closeTab(7)],
 ]) {
   test(`a step screenshot still being prepared when ${what} ends the session is never sent`, async (t) => {
     const decoding = deferred();
@@ -951,3 +1030,378 @@ for (const [what, end] of [
     assert.equal(host.types().at(-1), 'session-end');
   });
 }
+
+// Without the debugger: Chrome refuses it on pages that hold another
+// extension's frame, and cuts it off when such a frame appears.
+
+const REFUSED = 'Cannot access a chrome-extension:// URL of different extension';
+
+/** Sends a chrome.webRequest event to the listeners for `tabId`. */
+function webRequest(name, details) {
+  for (const { listener, filter } of fake.webRequest[name] ?? []) {
+    if (filter.tabId === details.tabId) listener(details);
+  }
+}
+
+/** The number of chrome.webRequest listeners there are. */
+const webRequestListeners = () => Object.values(fake.webRequest).reduce((sum, list) => sum + list.length, 0);
+
+/** The capture-mode messages sent: their mode. */
+const modes = (host) => host.sent.filter((m) => m.type === 'capture-mode').map((m) => m.mode);
+
+/** Scripts run in the page's own world, and in the isolated world, by what they were. */
+const pageScripts = () =>
+  fake.scripts
+    .filter((script) => script.files?.some((file) => file.includes('console')) || /^disarm(Page|Relay)$/.test(script.func?.name))
+    .map((script) => `${script.world ?? 'ISOLATED'}:${script.files ? script.files[0] : 'disarm'}`);
+
+/** Cuts the debugger off as Chrome does when another extension's frame appears, with the tab still open. */
+function cutOff(tabId = 7) {
+  for (const listener of fake.detaches) listener({ tabId }, 'target_closed');
+}
+
+/** Waits until `predicate` holds, a few ticks at a time. */
+async function until(predicate) {
+  for (let i = 0; i < 500 && !predicate(); i += 1) await tick();
+  assert.ok(predicate(), 'timed out waiting');
+}
+
+test('a refused first attach starts the recording without the debugger, and says why', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  fake.attachError = new Error(REFUSED);
+  await recorder.start(tab());
+  assert.deepEqual(host.types(), ['session-start', 'capture-mode', 'shot']);
+  assert.equal(host.sent[1].mode, 'no-debugger');
+  assert.match(host.sent[1].reason, /Chrome refused the debugger: another extension .* its own frame/);
+  // The screenshot came from captureVisibleTab, with the fields covered, and nothing went through the debugger.
+  assert.deepEqual(fake.visibleCaptures, [{ masked: true }]);
+  assert.equal(fake.calls.some(([call]) => call.endsWith('.enable')), false);
+  // Network from chrome.webRequest for this tab only, console from the page script.
+  assert.ok(Object.values(fake.webRequest).flat().every(({ filter }) => filter.tabId === 7 && filter.urls[0] === '<all_urls>'));
+  assert.equal(webRequestListeners(), 6);
+  assert.deepEqual(pageScripts(), ['ISOLATED:content/console-relay.js', 'MAIN:content/page-console.js']);
+  assert.equal(recorder.isDebuggerFree(7), true);
+  // Noted, so a restarted worker would stop its page scripts.
+  assert.deepEqual(Object.keys(fake.stored), ['attached-tab-7']);
+  await recorder.stopAll();
+  assert.deepEqual(fake.stored, {});
+  assert.equal(host.types().at(-1), 'session-end');
+  assert.equal(host.sent.at(-1).reason, 'stopped');
+  assert.equal(webRequestListeners(), 0);
+  assert.deepEqual(pageScripts().slice(-2), ['MAIN:disarm', 'ISOLATED:disarm']);
+});
+
+test('a page that cannot be scripted still fails a refused start', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  fake.attachError = new Error('Cannot access a chrome:// URL');
+  fake.scriptGate = (injection) => {
+    if (injection.func) throw new Error('Cannot access a chrome:// URL');
+  };
+  await assert.rejects(recorder.start(tab()), /Cannot access a chrome:\/\/ URL/);
+  assert.deepEqual(host.sent, []);
+  assert.equal(recorder.recording, false);
+});
+
+test('without the debugger, requests come from chrome.webRequest as the events the host redacts', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  fake.attachError = new Error(REFUSED);
+  await recorder.start(tab());
+  host.sent = [];
+  const base = { tabId: 7, requestId: '41', frameId: 0, type: 'xmlhttprequest', method: 'POST', url: 'https://app.test/api?token=t0k' };
+  webRequest('onBeforeRequest', base);
+  webRequest('onSendHeaders', { ...base, requestHeaders: [{ name: 'Authorization', value: 'Bearer abc' }] });
+  webRequest('onResponseStarted', { ...base, statusCode: 201, statusLine: 'HTTP/1.1 201 Created', responseHeaders: [] });
+  webRequest('onCompleted', { ...base, statusCode: 201 });
+  // Another tab's request is not this recording's.
+  webRequest('onBeforeRequest', { ...base, tabId: 8, requestId: '42' });
+  const events = host.sent.map((m) => [m.type, m.method, m.params.requestId]);
+  assert.deepEqual(events, [
+    ['cdp', 'Network.requestWillBeSent', 'webrequest-41'],
+    ['cdp', 'Network.responseReceived', 'webrequest-41'],
+    ['cdp', 'Network.loadingFinished', 'webrequest-41'],
+  ]);
+  assert.deepEqual(host.sent[0].params.request, { url: base.url, method: 'POST', headers: { Authorization: 'Bearer abc' } });
+  assert.equal(host.sent[1].params.response.status, 201);
+  await recorder.stopAll();
+});
+
+test('a detach with the tab still open goes on without the debugger, tries again, and comes back after a new page', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 0 });
+  await recorder.start(tab());
+  assert.equal(recorder.isDebuggerFree(7), false);
+  fake.attachError = new Error(REFUSED);
+  cutOff();
+  await until(() => modes(host).length === 1);
+  assert.match(host.sent.find((m) => m.type === 'capture-mode').reason, /cut off the debugger while the tab stayed open/);
+  assert.equal(recorder.recording, true);
+  assert.equal(recorder.isDebuggerFree(7), true);
+  // The first attempt, soon after, is refused: the frame is still there.
+  await until(() => fake.calls.filter(([call]) => call === 'attach').length === 2);
+  await tick();
+  assert.equal(recorder.isDebuggerFree(7), true);
+  // A request in flight when the debugger comes back is followed to its end.
+  const request = { tabId: 7, requestId: '9', frameId: 0, type: 'script', method: 'GET', url: 'https://app.test/a.js' };
+  webRequest('onBeforeRequest', request);
+  webRequest('onSendHeaders', { ...request, requestHeaders: [] });
+  // A new page without the frame loads: the next attempt succeeds.
+  fake.attachError = null;
+  for (const listener of fake.updated) listener(7, { status: 'complete' }, { id: 7 });
+  await until(() => modes(host).length === 2);
+  assert.deepEqual(modes(host), ['no-debugger', 'debugger']);
+  assert.equal(host.sent.find((m) => m.mode === 'debugger').reason, 'Chrome let stepcast debug the tab again');
+  assert.equal(recorder.isDebuggerFree(7), false);
+  assert.ok(pageScripts().includes('MAIN:disarm'), 'the page console script is stopped');
+  assert.ok(webRequestListeners() > 0, 'the request in flight is still followed');
+  webRequest('onCompleted', { ...request, statusCode: 200 });
+  assert.equal(host.sent.at(-1).method, 'Network.loadingFinished');
+  assert.equal(webRequestListeners(), 0);
+  // New requests are the debugger's now.
+  webRequest('onBeforeRequest', { ...request, requestId: '10' });
+  webRequest('onCompleted', { ...request, requestId: '10' });
+  assert.equal(host.sent.filter((m) => m.params?.requestId === 'webrequest-10').length, 0);
+  await recorder.stopAll();
+  assert.equal(host.sent.at(-1).reason, 'stopped');
+});
+
+test('attaching again is tried a few times at most', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 0 });
+  fake.attachError = new Error(REFUSED);
+  await recorder.start(tab());
+  const attaches = () => fake.calls.filter(([call]) => call === 'attach').length;
+  const loaded = () => {
+    for (const listener of fake.updated) listener(7, { status: 'complete' }, { id: 7 });
+  };
+  // The start's attach, then three more, one after each new page.
+  for (let i = 2; i <= 4; i += 1) {
+    loaded();
+    await until(() => attaches() === i);
+    await until(() => recorder.sessions.get(7).debugger === 'detached');
+  }
+  for (let i = 0; i < 3; i += 1) {
+    loaded();
+    for (let j = 0; j < 20; j += 1) await tick();
+  }
+  assert.equal(attaches(), 4);
+  assert.equal(recorder.recording, true);
+  await recorder.stopAll();
+});
+
+test('a debugger cut off again while it is attached again leaves the tab without it', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 0 });
+  fake.attachError = new Error(REFUSED);
+  await recorder.start(tab());
+  fake.attachError = null;
+  fake.commandGates['Runtime.enable'] = deferred();
+  for (const listener of fake.updated) listener(7, { status: 'complete' }, { id: 7 });
+  await called('Runtime.enable');
+  cutOff();
+  fake.commandGates['Runtime.enable'].resolve();
+  for (let i = 0; i < 20; i += 1) await tick();
+  assert.deepEqual(modes(host), ['no-debugger']);
+  assert.equal(recorder.isDebuggerFree(7), true);
+  await recorder.stopAll();
+});
+
+test('a stop while the debugger is attached again ends the recording and lets the debugger go', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 0 });
+  fake.attachError = new Error(REFUSED);
+  await recorder.start(tab());
+  fake.attachError = null;
+  fake.attachGate = deferred();
+  for (const listener of fake.updated) listener(7, { status: 'complete' }, { id: 7 });
+  await until(() => fake.calls.filter(([call]) => call === 'attach').length === 2);
+  await recorder.stopAll();
+  fake.attachGate.resolve();
+  for (let i = 0; i < 20; i += 1) await tick();
+  assert.equal(host.types().at(-1), 'session-end');
+  assert.deepEqual(modes(host), ['no-debugger']);
+  assert.deepEqual(fake.calls.at(-1), ['detach', 7], 'the late attach is undone');
+  assert.equal(recorder.recording, false);
+  // The tab can be recorded again once that attach settled.
+  await recorder.start(tab());
+  assert.equal(recorder.recording, true);
+});
+
+test('a detach because the tab closed ends the recording, and never says it went on without the debugger', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  // Chrome may tell of the detach before it tells of the removal.
+  fake.closed.add(7);
+  cutOff();
+  await until(() => host.types().includes('session-end'));
+  assert.equal(host.sent.at(-1).reason, 'target_closed');
+  assert.deepEqual(modes(host), []);
+  assert.equal(recorder.notice, 'The last recording ended because its tab was closed.');
+});
+
+test('a tab recorded without the debugger that closes ends its recording', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  fake.attachError = new Error(REFUSED);
+  await recorder.start(tab());
+  closeTab(7);
+  assert.equal(host.sent.at(-1).type, 'session-end');
+  assert.equal(host.sent.at(-1).reason, 'target_closed');
+  assert.equal(webRequestListeners(), 0);
+});
+
+test('the debugging banner cancelled still ends the recording', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 0 });
+  await recorder.start(tab());
+  for (const listener of fake.detaches) listener({ tabId: 7 }, 'canceled_by_user');
+  assert.equal(host.sent.at(-1).reason, 'canceled_by_user');
+  for (let i = 0; i < 10; i += 1) await tick();
+  assert.equal(fake.calls.filter(([call]) => call === 'attach').length, 1, 'never attached again');
+});
+
+test('without the debugger, a screenshot of a tab not on screen is skipped, and the host told why', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { visibleTabIntervalMs: 0 });
+  fake.attachError = new Error(REFUSED);
+  fake.hidden.add(7);
+  await recorder.start(tab());
+  assert.deepEqual(host.types(), ['session-start', 'capture-mode', 'shot-skipped']);
+  assert.equal(host.sent[2].label, 'start');
+  assert.match(host.sent[2].reason, /not the one showing in its window/);
+  assert.deepEqual(fake.visibleCaptures, []);
+  fake.hidden.delete(7);
+  recorder.mark('now on screen');
+  await until(() => host.types().includes('shot'));
+  await recorder.stopAll();
+});
+
+test('the fields are covered around every capture, both ways, and uncovered after', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000, visibleTabIntervalMs: 0 });
+  await recorder.start(tab());
+  await recorder.screenshot(recorder.sessions.get(7), 'note');
+  assert.deepEqual(fake.debuggerCaptures, [{ masked: true }, { masked: true }]);
+  assert.equal(fake.css.get(7), 0);
+  assert.deepEqual(fake.cssCalls.slice(0, 2), [['insert', 7, 'USER'], ['remove', 7]]);
+  fake.attachError = new Error(REFUSED);
+  cutOff();
+  await until(() => modes(host).length === 1);
+  await recorder.screenshot(recorder.sessions.get(7), 'note');
+  assert.deepEqual(fake.visibleCaptures, [{ masked: true }]);
+  // A capture that fails uncovers them too.
+  fake.chrome.tabs.captureVisibleTab = async () => {
+    throw new Error('Failed to capture tab: the window is minimised');
+  };
+  await recorder.screenshot(recorder.sessions.get(7), 'note');
+  assert.match(host.sent.at(-1).reason, /could not capture the tab \(Failed to capture tab/);
+  await tick();
+  assert.equal(fake.css.get(7), 0);
+  await recorder.stopAll();
+});
+
+test('requests for data: and blob: URLs and other extensions are left out, with their other events', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  host.sent = [];
+  const send = (method, params) => {
+    for (const listener of fake.events) listener({ tabId: 7 }, method, params);
+  };
+  send('Network.requestWillBeSent', { requestId: '1', request: { url: 'data:image/png;base64,AAAA' } });
+  send('Network.responseReceived', { requestId: '1', response: { status: 200 } });
+  send('Network.loadingFinished', { requestId: '1' });
+  send('Network.requestWillBeSent', { requestId: '2', request: { url: 'blob:https://app.test/x' } });
+  send('Network.requestWillBeSent', { requestId: '3', request: { url: 'chrome-extension://abcdef/frame.html' } });
+  send('Network.requestWillBeSent', { requestId: '4', documentURL: 'chrome-extension://abcdef/frame.html', request: { url: 'https://vault.test/' } });
+  send('Network.requestWillBeSent', { requestId: '5', request: { url: 'https://app.test/api' } });
+  send('Network.loadingFinished', { requestId: '5' });
+  assert.deepEqual(host.sent.map((m) => [m.method, m.params.requestId]), [
+    ['Network.requestWillBeSent', '5'],
+    ['Network.loadingFinished', '5'],
+  ]);
+  await recorder.stopAll();
+});
+
+test('console calls the page script reports are recorded only while the debugger is away', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  assert.equal(recorder.onPageConsole(7, [{ kind: 'console', type: 'log', args: [{ type: 'string', value: 'x' }] }], 0), false);
+  await recorder.stopAll();
+  host.sent = [];
+  fake.attachError = new Error(REFUSED);
+  await recorder.start(tab());
+  host.sent = [];
+  const at = Date.now() - 100;
+  const kept = recorder.onPageConsole(
+    7,
+    [
+      { kind: 'console', type: 'warning', t: at, args: [{ type: 'string', value: 'password' }, { type: 'string', value: 'hunter2' }] },
+      { kind: 'exception', details: { text: 'Uncaught', exception: { type: 'object', subtype: 'error', description: 'Error: boom' } } },
+      { kind: 'console', type: 'eval', args: [] },
+      'not an entry',
+    ],
+    3,
+  );
+  assert.equal(kept, true);
+  assert.deepEqual(host.sent.map((m) => m.method), ['Runtime.consoleAPICalled', 'Runtime.exceptionThrown', 'Runtime.consoleAPICalled']);
+  assert.equal(host.sent[0].t, at, 'when the page logged it');
+  assert.equal(host.sent[0].params.type, 'warning');
+  assert.match(host.sent[2].params.args[0].value, /3 more console messages/);
+  await recorder.stopAll();
+});
+
+test('without the debugger, page changes come from the tab: a requested document is a new page', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000 });
+  fake.attachError = new Error(REFUSED);
+  await recorder.start(tab());
+  host.sent = [];
+  const update = (change) => {
+    for (const listener of fake.updated) listener(7, change, { id: 7 });
+  };
+  webRequest('onBeforeRequest', { tabId: 7, requestId: '1', frameId: 0, type: 'main_frame', method: 'GET', url: 'https://app.test/next' });
+  update({ status: 'loading', url: 'https://app.test/next' });
+  // history.pushState: no document was requested.
+  update({ status: 'loading', url: 'https://app.test/next?tab=2' });
+  update({ url: 'https://app.test/next?tab=2#top' });
+  const changes = host.sent.filter((m) => m.method?.startsWith('Page.')).map((m) => [m.method, m.params.frame?.url ?? m.params.url]);
+  assert.deepEqual(changes, [
+    ['Page.frameNavigated', 'https://app.test/next'],
+    ['Page.navigatedWithinDocument', 'https://app.test/next?tab=2'],
+    ['Page.navigatedWithinDocument', 'https://app.test/next?tab=2#top'],
+  ]);
+  // Once it has loaded, the step listener and the console script go into it.
+  fake.scripts = [];
+  update({ status: 'complete' });
+  await until(() => fake.scripts.length >= 3);
+  assert.ok(fake.scripts.some((script) => script.files?.[0] === 'content/steps.js'));
+  assert.ok(pageScripts().includes('MAIN:content/page-console.js'));
+  await recorder.stopAll();
+});
+
+test('a video asked for without the debugger is not filmed by screencast, and one filmed so stops when the debugger goes', async () => {
+  const host = fakeHost();
+  const video = fakeVideo();
+  const options = [];
+  const start = video.start;
+  video.start = (session, post, option) => {
+    options.push(option);
+    return start(session, post);
+  };
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000 }, video);
+  await recorder.start(tab(), null, { video: true });
+  assert.deepEqual(options, [{ noScreencast: null }]);
+  cutOff();
+  await until(() => video.calls.some(([call]) => call === 'debugger-lost'));
+  assert.match(video.calls.find(([call]) => call === 'debugger-lost')[2], /cut off the debugger/);
+  await recorder.stopAll();
+  fake.attachError = new Error(REFUSED);
+  await recorder.start(tab(), null, { video: true });
+  assert.match(options[1].noScreencast, /without the debugger/);
+  await recorder.stopAll();
+});

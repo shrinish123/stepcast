@@ -1,0 +1,174 @@
+// What every screenshot goes through: the fields covered around the capture
+// (src/field-mask.js), and without the debugger, captureVisibleTab of the
+// tab on screen only, at Chrome's pace (src/visible-tab.js).
+
+import assert from 'node:assert/strict';
+import { beforeEach, test } from 'node:test';
+import { FieldMask, MASK_CSS } from '../src/field-mask.js';
+import { NOT_SHOWN, ShotSkipped, VisibleTabCapture } from '../src/visible-tab.js';
+
+/** A promise to resolve by hand. */
+function deferred() {
+  let resolve;
+  const promise = new Promise((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+let fake;
+
+beforeEach(() => {
+  fake = {
+    log: [],
+    sheets: 0,
+    insertGate: null,
+    insertError: null,
+    tab: { id: 3, windowId: 9, active: true },
+    /** Runs during a capture, when set: the person switches tabs, say. */
+    duringCapture: null,
+  };
+  globalThis.chrome = {
+    scripting: {
+      async insertCSS(injection) {
+        fake.log.push(['insert', injection.target, injection.origin]);
+        if (fake.insertGate) await fake.insertGate.promise;
+        if (fake.insertError) throw fake.insertError;
+        fake.sheets += 1;
+      },
+      async removeCSS(injection) {
+        fake.log.push(['remove', injection.target, injection.origin]);
+        fake.sheets = Math.max(0, fake.sheets - 1);
+      },
+    },
+    tabs: {
+      async get(id) {
+        if (id !== fake.tab.id) throw new Error(`No tab with id: ${id}.`);
+        return { ...fake.tab };
+      },
+      async captureVisibleTab(windowId, options) {
+        fake.log.push(['capture', windowId, options, Date.now()]);
+        fake.duringCapture?.();
+        return 'data:image/jpeg;base64,/9j/AA==';
+      },
+    },
+  };
+});
+
+test('the stylesheet covers text fields and pickers, but not hidden fields, buttons or checkboxes', () => {
+  const [textRule, placeholderRule, pickedRule] = MASK_CSS.split('\n');
+  assert.match(textRule, /-webkit-text-security: disc !important/);
+  assert.match(textRule, /textarea \{/);
+  for (const type of ['hidden', 'button', 'submit', 'checkbox', 'radio', 'range', 'color', 'file', 'image', 'reset']) {
+    assert.ok(textRule.includes(`:not([type=${type}])`), type);
+  }
+  assert.match(placeholderRule, /::placeholder.*-webkit-text-security: none/);
+  assert.match(pickedRule, /^select, input\[type=date\].*color: transparent !important/);
+});
+
+test('fields are covered during the capture, in every frame, as a user stylesheet, and uncovered after', async () => {
+  const mask = new FieldMask();
+  const covered = await mask.around(3, async () => fake.sheets);
+  await tick();
+  assert.equal(covered, 1);
+  assert.equal(fake.sheets, 0);
+  assert.deepEqual(fake.log, [
+    ['insert', { tabId: 3, allFrames: true }, 'USER'],
+    ['remove', { tabId: 3, allFrames: true }, 'USER'],
+  ]);
+});
+
+test('a capture that fails is uncovered too', async () => {
+  const mask = new FieldMask();
+  await assert.rejects(
+    mask.around(3, async () => {
+      throw new Error('capture failed');
+    }),
+    /capture failed/,
+  );
+  await tick();
+  assert.equal(fake.sheets, 0);
+});
+
+test('captures that overlap share one covering, which comes off after the last', async () => {
+  const mask = new FieldMask();
+  const first = deferred();
+  const a = mask.around(3, () => first.promise);
+  const b = mask.around(3, async () => fake.sheets);
+  assert.equal(await b, 1);
+  assert.equal(fake.sheets, 1, 'still covered for the first');
+  first.resolve('done');
+  await a;
+  await tick();
+  assert.equal(fake.sheets, 0);
+  assert.deepEqual(fake.log.map(([what]) => what), ['insert', 'remove']);
+});
+
+test('a page that does not answer in time is captured as it is, and uncovered once the cover went in', async () => {
+  const mask = new FieldMask({ timeoutMs: 10 });
+  fake.insertGate = deferred();
+  const covered = await mask.around(3, async () => fake.sheets);
+  assert.equal(covered, 0);
+  assert.deepEqual(fake.log.map(([what]) => what), ['insert'], 'the removal waits for the insert');
+  fake.insertGate.resolve();
+  for (let i = 0; i < 5; i += 1) await tick();
+  assert.equal(fake.sheets, 0);
+  assert.deepEqual(fake.log.map(([what]) => what), ['insert', 'remove']);
+});
+
+test('a page that cannot be scripted is captured as it is', async () => {
+  const mask = new FieldMask();
+  fake.insertError = new Error('Cannot access a chrome:// URL');
+  assert.equal(await mask.around(3, async () => 'captured'), 'captured');
+});
+
+test('the tab on screen is captured as a JPEG at the quality asked for', async () => {
+  const capture = new VisibleTabCapture({ minIntervalMs: 0 });
+  assert.equal(await capture.capture(3, { quality: 90 }, 1000), '/9j/AA==');
+  assert.deepEqual(fake.log[0].slice(0, 3), ['capture', 9, { format: 'jpeg', quality: 90 }]);
+});
+
+test('a tab that is not the one its window shows is skipped, not captured', async () => {
+  const capture = new VisibleTabCapture({ minIntervalMs: 0 });
+  fake.tab.active = false;
+  await assert.rejects(capture.capture(3, { quality: 90 }, 1000), (error) => error instanceof ShotSkipped && error.message === NOT_SHOWN);
+  assert.deepEqual(fake.log, []);
+  await assert.rejects(capture.capture(4, { quality: 90 }, 1000), /the tab had closed/);
+});
+
+test('a switch to another tab during the capture drops it', async () => {
+  const capture = new VisibleTabCapture({ minIntervalMs: 0 });
+  fake.duringCapture = () => {
+    fake.tab.active = false;
+  };
+  await assert.rejects(capture.capture(3, { quality: 90 }, 1000), (error) => error instanceof ShotSkipped);
+});
+
+test('captures are spaced out to stay within Chrome’s two a second, and a failed one keeps its place', async () => {
+  const capture = new VisibleTabCapture({ minIntervalMs: 60 });
+  let fail = true;
+  chrome.tabs.captureVisibleTab = async (windowId) => {
+    fake.log.push(['capture', windowId, null, Date.now()]);
+    if (fail) {
+      fail = false;
+      throw new Error('This request exceeds the MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND quota.');
+    }
+    return 'data:image/jpeg;base64,AA==';
+  };
+  const results = await Promise.allSettled([1, 2, 3].map(() => capture.capture(3, { quality: 90 }, 1000)));
+  assert.equal(results[0].status, 'rejected');
+  assert.match(results[0].reason.message, /could not capture the tab \(This request exceeds/);
+  assert.deepEqual(results.slice(1).map((r) => r.value), ['AA==', 'AA==']);
+  const times = fake.log.map((entry) => entry[3]);
+  assert.ok(times[1] - times[0] >= 55 && times[2] - times[1] >= 55, times.join());
+});
+
+test('the capture runs inside the covering, after its turn came', async () => {
+  const capture = new VisibleTabCapture({ minIntervalMs: 0 });
+  const mask = new FieldMask();
+  await capture.capture(3, { quality: 90 }, 1000, (take) => mask.around(3, take));
+  await tick();
+  assert.deepEqual(fake.log.map(([what]) => what), ['insert', 'capture', 'remove']);
+});

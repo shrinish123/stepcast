@@ -195,6 +195,40 @@ fn get_summary_defaults_to_the_newest_session() {
 }
 
 #[test]
+fn get_summary_says_which_stretches_were_recorded_without_the_debugger() {
+    let (_tmp, paths, tools) = setup();
+    let summary = ok(&tools, "get_summary", json!({}));
+    assert_eq!(summary["debugger_free"], json!([]));
+    assert_eq!(summary["screenshots_skipped"], json!([]));
+
+    let dir = paths.session(NEWER);
+    fs::create_dir_all(&dir).unwrap();
+    let events = [
+        json!({"type": "session-start", "t": 1000.0, "url": "https://app.test/", "title": "Checkout"}),
+        json!({"type": "capture-mode", "t": 1000.0, "mode": "no-debugger", "reason": "Chrome refused the debugger"}),
+        json!({"type": "shot-skipped", "t": 1500.0, "label": "start", "reason": "the tab was not on screen"}),
+        json!({"type": "capture-mode", "t": 3000.0, "mode": "debugger", "reason": "Chrome let stepcast debug the tab again"}),
+        json!({"type": "capture-mode", "t": 4000.0, "mode": "no-debugger", "reason": "Chrome cut off the debugger"}),
+        json!({"type": "session-end", "t": 4500.0, "reason": "target_closed"}),
+    ];
+    let text: String = events.iter().map(|l| format!("{l}\n")).collect();
+    fs::write(dir.join("events.jsonl"), text).unwrap();
+    let summary = ok(&tools, "get_summary", json!({}));
+    assert_eq!(
+        summary["debugger_free"],
+        json!([
+            {"from_ms": 0, "to_ms": 2000, "reason": "Chrome refused the debugger"},
+            {"from_ms": 3000, "to_ms": null, "reason": "Chrome cut off the debugger"},
+        ])
+    );
+    assert_eq!(
+        summary["screenshots_skipped"],
+        json!([{"reason": "the tab was not on screen", "count": 1}])
+    );
+    assert_eq!(summary["end_reason"], "target_closed");
+}
+
+#[test]
 fn get_summary_says_whether_the_session_has_a_video() {
     let (_tmp, paths, tools) = setup();
     assert_eq!(ok(&tools, "get_summary", json!({}))["video"], Value::Null);

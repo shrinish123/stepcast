@@ -811,7 +811,11 @@ pub fn definitions() -> Vec<ToolDef> {
                  `requests_closed_early`: requests listed as unfinished because too many were in flight \
                  at once), the report path, the video (`video`: its file, how it was recorded, when \
                  it starts and how long it runs, or why a video that was asked for did not record; \
-                 null without one), and the first \
+                 null without one), the stretches recorded without Chrome's debugger (`debugger_free`: \
+                 from_ms, to_ms or null, and why; Chrome refuses the debugger on pages that hold another \
+                 extension's frame, such as a password manager's; meanwhile requests have no bodies, \
+                 console messages come from a script in the page and screenshots only of the tab on \
+                 screen), screenshots that were not taken and why (`screenshots_skipped`), and the first \
                  {FIRST_PROBLEMS} failed requests and console errors (get_console has their whole \
                  text). Start here. {UNTRUSTED_NOTE}"
             ),
@@ -832,6 +836,8 @@ pub fn definitions() -> Vec<ToolDef> {
                     "meta_problem": {"type": ["string", "null"]},
                     "report": {"type": ["string", "null"]},
                     "video": {"type": ["object", "null"]},
+                    "debugger_free": {"type": "array"},
+                    "screenshots_skipped": {"type": "array"},
                     "first_failed_requests": {"type": "array"},
                     "first_console_errors": {"type": "array"},
                     "note": {"type": "string"},
