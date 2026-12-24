@@ -942,9 +942,12 @@ test('a click on a link is taken on the new page, not the old one', async (t) =>
   for (let i = 0; i < 20; i += 1) await tick();
   assert.deepEqual(stepShots(host), []);
   emit('Page.frameNavigated', { frame: { id: 'top', url: 'https://app.test/next' } });
+  await until(() => watches().length === 2);
+  // The new page gets a cap of its own.
+  clock.advance(SETTLE_CAP_MS);
   await until(() => stepShots(host).length === 1);
   const [shot] = stepShots(host);
-  assert.equal(shot.wait.outcome, 'timeout');
+  assert.deepEqual(shot.wait, { step: 1, ms: 2 * SETTLE_CAP_MS + 1000, outcome: 'timeout', busy: ['network', 'dom'] });
   assert.ok(!shot.unchanged, 'a new page is never unchanged');
   assert.equal(session.document, 1);
   // Taken once.

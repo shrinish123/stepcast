@@ -15,8 +15,9 @@
 //   no finite animation running, and a frame painted since.
 // A page that has not settled SETTLE_CAP_MS after the step is taken anyway,
 // and says what kept it busy. A new top-level document on its way (a click
-// on a link) holds the screenshot past the cap, up to NAVIGATION_CAP_MS, so
-// the old page is not taken as the step's result.
+// on a link) holds the screenshot past the cap, so the old page is not taken
+// as the step's result, and once it replaces the page it gets SETTLE_CAP_MS
+// of its own to settle; all within NAVIGATION_CAP_MS of the step.
 //
 // Each step gets its own screenshot: a step that comes while the one before
 // it still waits takes that one's screenshot at once, showing what that step
@@ -32,7 +33,7 @@ export const NETWORK_QUIET_MS = 500;
 export const DOM_QUIET_MS = 300;
 /** The longest a step's screenshot waits for the page to settle. */
 export const SETTLE_CAP_MS = 3000;
-/** The longest it waits for a top-level navigation that started meanwhile. */
+/** The longest it waits when a new top-level document comes meanwhile. */
 export const NAVIGATION_CAP_MS = 10000;
 /** Requests that started this long before the step count as the step's. */
 export const REQUEST_LOOKBACK_MS = 1000;
@@ -132,6 +133,7 @@ export class Settler {
       /** What content/settle.js last said, or LOADING before it watches a new document. */
       page: 'dom',
       watch: 0,
+      /** Past the cap: taken as soon as no new document is on its way. */
       capped: false,
       timers: { cap: null, navigationCap: null, quiet: null },
     };
@@ -141,7 +143,8 @@ export class Settler {
       if (request.document) wait.navigation = id;
     }
     this.wait = wait;
-    wait.timers.cap = this.clock.setTimeout(() => this.onCap(wait), this.limits.capMs);
+    this.startCap(wait);
+    wait.timers.navigationCap = this.clock.setTimeout(() => this.finish(TIMED_OUT), this.limits.navigationCapMs);
     this.watchPage(wait);
     this.update();
   }
@@ -186,6 +189,8 @@ export class Settler {
     wait.page = LOADING;
     // Reports still on their way from the old document are not about this one.
     wait.watch = ++this.watches;
+    // The new page gets as long to settle as a step does.
+    this.startCap(wait);
     this.update();
   }
 
@@ -270,15 +275,14 @@ export class Settler {
     }
   }
 
-  onCap(wait) {
-    if (wait !== this.wait) return;
-    wait.capped = true;
-    // update() waits on only while a new document is on its way.
-    const left = this.limits.navigationCapMs - this.limits.capMs;
-    wait.timers.navigationCap = this.clock.setTimeout(() => {
-      if (wait === this.wait) this.finish(TIMED_OUT);
-    }, Math.max(0, left));
-    this.update();
+  /** Takes `wait` as busy SETTLE_CAP_MS from now, unless a new document is on its way then. */
+  startCap(wait) {
+    this.clock.clearTimeout(wait.timers.cap);
+    wait.capped = false;
+    wait.timers.cap = this.clock.setTimeout(() => {
+      wait.capped = true;
+      this.update();
+    }, this.limits.capMs);
   }
 
   /**

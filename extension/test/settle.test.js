@@ -270,12 +270,40 @@ test('the old page is not taken at the cap while a new document is on its way', 
   assert.deepEqual(calls.shots, [], 'held past the cap');
   s.documentChanged();
   clock.advance(500);
-  assert.deepEqual(calls.shots, [], 'the new document is not ready yet');
   s.documentReady();
-  // Past the cap, it is taken as soon as the new document can be seen.
+  s.requestEnded('doc');
+  // The new page gets a cap of its own, and settles within it.
+  clock.advance(1000);
+  assert.deepEqual(calls.shots, []);
+  quiet();
+  assert.deepEqual(calls.shots.map((shot) => [shot.outcome, shot.ms]), [[SETTLED, SETTLE_CAP_MS + 3500]]);
+});
+
+test('a new page that does not settle is taken at its own cap', () => {
+  const { s, clock, calls, step } = settler();
+  step();
+  s.requestStarted('doc', { type: 'Document', document: true });
+  clock.advance(1000);
+  s.documentChanged();
+  s.documentReady();
+  clock.advance(SETTLE_CAP_MS - 1);
+  assert.deepEqual(calls.shots, [], 'the step began more than SETTLE_CAP_MS ago, the new page did not');
+  clock.advance(1);
   assert.deepEqual(calls.shots.map((shot) => [shot.outcome, shot.ms, shot.busy]), [
-    [TIMED_OUT, SETTLE_CAP_MS + 2500, ['network', 'dom']],
+    [TIMED_OUT, 1000 + SETTLE_CAP_MS, ['network', 'dom']],
   ]);
+});
+
+test('pages that keep replacing each other are taken at the navigation cap', () => {
+  const { s, clock, calls, step } = settler();
+  step();
+  for (let i = 0; i < 10; i += 1) {
+    clock.advance(SETTLE_CAP_MS - 500);
+    s.documentChanged();
+    s.documentReady();
+  }
+  assert.deepEqual(calls.shots.map((shot) => [shot.outcome, shot.ms]), [[TIMED_OUT, NAVIGATION_CAP_MS]]);
+  assert.equal(clock.pending, 0);
 });
 
 test('a navigation that never commits is taken at the navigation cap', () => {
