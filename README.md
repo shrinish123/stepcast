@@ -171,6 +171,12 @@ different folders, and `stepcast start` says the host is not running. On macOS,
 run `launchctl setenv STEPCAST_HOME /path/to/folder` and restart the browser so
 apps started from the Dock or Finder get it too.
 
+Redaction is best-effort. It catches common secrets (passwords, PINs and
+one-time codes, auth headers and cookies, API keys and tokens, card numbers)
+and Indian identifiers (Aadhaar, PAN, UPI PINs, bank account numbers), but it
+works by names and patterns and cannot know every format. Review a report
+before you share it.
+
 ## Use with AI agents (MCP)
 
 `stepcast mcp` is an MCP server in the same binary. It talks MCP over stdin
