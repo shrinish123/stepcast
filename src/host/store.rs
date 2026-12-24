@@ -1,0 +1,908 @@
+//! Writes each recording to `sessions/<id>/`: redacted events in
+//! `events.jsonl`, screenshots in `shots/`, and a summary in `meta.json`.
+//!
+//! Everything the extension sends is untrusted page data: every text field is
+//! redacted before it is written, session IDs are checked before they become
+//! folder names, and each session has a size limit so a busy page cannot fill
+//! the disk.
+
+use super::files::{sync_dir, write_atomic};
+use super::log;
+use crate::protocol::{Element, FromExtension, Millis, Record, StepKind};
+use crate::redact::{MASK, Redactor, Verdict};
+use anyhow::{Context, Result, bail};
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+
+/// The events of a session, one JSON [`Record`] per line.
+pub const EVENTS_FILE: &str = "events.jsonl";
+/// The [`SessionMeta`] of a session, written when it ends.
+pub const META_FILE: &str = "meta.json";
+/// The folder of a session's screenshots.
+pub const SHOTS_DIR: &str = "shots";
+
+/// The most a single session may take on disk (events and screenshots).
+pub const MAX_SESSION_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Every JPEG starts with these bytes.
+const JPEG_MAGIC: &[u8] = &[0xFF, 0xD8, 0xFF];
+
+/// Written when a session ends.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionMeta {
+    /// Values masked in the records that were saved; masks in records the
+    /// size limit dropped are not counted.
+    pub redactions: usize,
+    pub screenshots: usize,
+    /// Events and screenshots not saved because the session reached its size limit.
+    #[serde(default)]
+    pub dropped: usize,
+}
+
+struct OpenSession {
+    id: String,
+    /// Counts the sessions started by this host, to save them in that order.
+    started: u64,
+    dir: PathBuf,
+    events: BufWriter<File>,
+    redactor: Redactor,
+    /// Masks made in records that were then not saved.
+    unsaved_redactions: usize,
+    screenshots: usize,
+    bytes_written: u64,
+    max_bytes: u64,
+    dropped: usize,
+}
+
+/// A record as one line of `events.jsonl`.
+fn encode(record: &Record) -> Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(record)?;
+    line.push(b'\n');
+    Ok(line)
+}
+
+impl OpenSession {
+    /// Appends a record whatever the size limit; for the start and end records.
+    fn append(&mut self, record: &Record) -> Result<()> {
+        let line = encode(record)?;
+        self.write_line(&line)
+    }
+
+    /// Redacts a record with `redact` and appends it, unless `redact` drops
+    /// it or the session has reached its size limit. Masks made in a record
+    /// that is not saved are not counted in the session's redactions.
+    fn append_redacted(&mut self, redact: impl FnOnce(&mut Redactor) -> Option<Record>) -> Result<()> {
+        let before = self.redactor.count();
+        let saved = match redact(&mut self.redactor) {
+            Some(record) => {
+                let line = encode(&record)?;
+                let fits = self.reserve(line.len() as u64);
+                if fits {
+                    self.write_line(&line)?;
+                }
+                fits
+            }
+            None => false,
+        };
+        if !saved {
+            self.unsaved_redactions += self.redactor.count() - before;
+        }
+        Ok(())
+    }
+
+    fn write_line(&mut self, line: &[u8]) -> Result<()> {
+        self.events.write_all(line).context("writing events.jsonl")?;
+        self.bytes_written += line.len() as u64;
+        Ok(())
+    }
+
+    /// Whether `bytes` more still fit in the session; counts what does not.
+    fn reserve(&mut self, bytes: u64) -> bool {
+        if self.bytes_written.saturating_add(bytes) <= self.max_bytes {
+            return true;
+        }
+        if self.dropped == 0 {
+            log::info(&format!(
+                "session {} reached {} bytes; later events are not saved",
+                self.id, self.max_bytes
+            ));
+        }
+        self.dropped += 1;
+        false
+    }
+
+    fn save_screenshot(&mut self, t: Millis, label: &str, base64_jpeg: &str) -> Result<()> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(base64_jpeg)
+            .context("decoding screenshot")?;
+        if !bytes.starts_with(JPEG_MAGIC) {
+            bail!("screenshot is not a JPEG");
+        }
+        let file = format!("{SHOTS_DIR}/{:04}.jpg", self.screenshots + 1);
+        let path = self.dir.join(&file);
+        let before = self.redactor.count();
+        let label = self.redactor.redact_text(label);
+        let line = encode(&Record::Shot { t, label, file })?;
+        // The picture and its record fit together, or neither is kept.
+        if !self.reserve(bytes.len() as u64 + line.len() as u64) {
+            self.unsaved_redactions += self.redactor.count() - before;
+            return Ok(());
+        }
+        // Synced, as events.jsonl is when the session ends: a session with a
+        // meta.json has every picture its events name. `create`, not
+        // `create_new`: a write that failed is tried again by the next shot.
+        File::create(&path)
+            .and_then(|mut file| {
+                file.write_all(&bytes)?;
+                file.sync_all()
+            })
+            .with_context(|| format!("writing {}", path.display()))?;
+        self.screenshots += 1;
+        self.bytes_written += bytes.len() as u64;
+        self.write_line(&line)
+    }
+
+    fn finish(mut self, t: Millis, reason: &str) -> Result<PathBuf> {
+        let reason = self.redactor.redact_text(reason);
+        self.append(&Record::SessionEnd { t, reason })?;
+        self.events.flush().context("writing events.jsonl")?;
+        // Synced before meta.json is written: a session with a meta.json is complete.
+        self.events.get_ref().sync_all().context("writing events.jsonl")?;
+        // And the names of the pictures in their folder; meta.json's own
+        // write syncs the session folder, with events.jsonl and shots/ in it.
+        sync_dir(&self.dir.join(SHOTS_DIR));
+        let meta = SessionMeta {
+            redactions: self.redactor.count() - self.unsaved_redactions,
+            screenshots: self.screenshots,
+            dropped: self.dropped,
+        };
+        write_atomic(&self.dir.join(META_FILE), &serde_json::to_vec_pretty(&meta)?)
+            .context("writing meta.json")?;
+        Ok(self.dir)
+    }
+}
+
+/// The sessions currently being recorded.
+pub struct SessionStore {
+    sessions_dir: PathBuf,
+    max_session_bytes: u64,
+    open: HashMap<String, OpenSession>,
+    /// How many sessions this host has started.
+    started: u64,
+    /// Makes the host panic while it starts ("session-start") or saves
+    /// ("session-end") a session, as a bug could, after the store has
+    /// changed: a started session is not open yet, a saved one no longer is.
+    #[cfg(test)]
+    pub(crate) panic_in: Option<&'static str>,
+}
+
+impl SessionStore {
+    pub fn new(sessions_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            sessions_dir: sessions_dir.into(),
+            max_session_bytes: MAX_SESSION_BYTES,
+            open: HashMap::new(),
+            started: 0,
+            #[cfg(test)]
+            panic_in: None,
+        }
+    }
+
+    /// Sets the most each session may take on disk (default [`MAX_SESSION_BYTES`]).
+    pub fn with_size_limit(mut self, bytes: u64) -> Self {
+        self.max_session_bytes = bytes;
+        self
+    }
+
+    /// Handles one message from the extension. Returns the folder of a session
+    /// that just ended, so the caller can build its report. Messages for a
+    /// session that is not open are ignored, its end included: the extension
+    /// ends every tab it records, even one whose start the host refused.
+    pub fn handle(&mut self, msg: FromExtension) -> Result<Option<PathBuf>> {
+        match msg {
+            FromExtension::SessionStart {
+                session,
+                t,
+                url,
+                title,
+                ..
+            } => {
+                self.start(&session, t, &url, &title)?;
+            }
+            FromExtension::Cdp {
+                session,
+                t,
+                method,
+                mut params,
+            } => {
+                if let Some(s) = self.open.get_mut(&session) {
+                    s.append_redacted(|redactor| {
+                        // Event types without a redaction rule are never stored.
+                        let keep = redactor.redact_cdp_event(&method, &mut params) == Verdict::Keep;
+                        keep.then_some(Record::Cdp { t, method, params })
+                    })?;
+                }
+            }
+            FromExtension::Step {
+                session,
+                t,
+                kind,
+                element,
+                url,
+                value,
+            } => {
+                if let Some(s) = self.open.get_mut(&session) {
+                    s.append_redacted(|redactor| Some(redact_step(redactor, t, kind, element, &url, value)))?;
+                }
+            }
+            FromExtension::Mark { session, t, text } => {
+                if let Some(s) = self.open.get_mut(&session) {
+                    s.append_redacted(|redactor| {
+                        let text = redactor.redact_text(&text);
+                        Some(Record::Mark { t, text })
+                    })?;
+                }
+            }
+            FromExtension::Shot {
+                session,
+                t,
+                label,
+                data,
+            } => {
+                if let Some(s) = self.open.get_mut(&session) {
+                    s.save_screenshot(t, &label, &data)?;
+                }
+            }
+            FromExtension::SessionEnd { session, t, reason } => {
+                if self.open.contains_key(&session) {
+                    return self.finish(&session, t, &reason).map(Some);
+                }
+                log::info("ignored the end of a session that is not being recorded");
+            }
+            FromExtension::Hello { .. } | FromExtension::Error { .. } => {}
+        }
+        Ok(None)
+    }
+
+    /// Ends every open session, for when the extension goes away without
+    /// ending them, in the order they started. Returns each session's name
+    /// with its folder, or why it could not be saved.
+    pub fn finish_all(&mut self, t: Millis, reason: &str) -> Vec<(String, Result<PathBuf>)> {
+        let mut ids: Vec<(u64, String)> = self.open.values().map(|s| (s.started, s.id.clone())).collect();
+        ids.sort();
+        ids.into_iter()
+            .map(|(_, id)| {
+                let saved = self.finish(&id, t, reason);
+                (id, saved)
+            })
+            .collect()
+    }
+
+    pub fn is_recording(&self) -> bool {
+        !self.open.is_empty()
+    }
+
+    /// Whether the session `id` is being recorded.
+    pub fn is_open(&self, id: &str) -> bool {
+        self.open.contains_key(id)
+    }
+
+    /// The sessions being recorded.
+    pub fn open_ids(&self) -> Vec<String> {
+        self.open.keys().cloned().collect()
+    }
+
+    /// Stops recording the session `id` without ending it, when the host
+    /// can no longer trust its state; what it has written stays on disk.
+    /// Whether it was open.
+    pub fn abandon(&mut self, id: &str) -> bool {
+        self.open.remove(id).is_some()
+    }
+
+    /// Writes every open session's buffered events to disk, so a host that
+    /// is killed loses at most what it has not handled yet.
+    pub fn flush(&mut self) -> Result<()> {
+        for session in self.open.values_mut() {
+            session
+                .events
+                .flush()
+                .with_context(|| format!("writing events.jsonl of session {}", session.id))?;
+        }
+        Ok(())
+    }
+
+    fn start(&mut self, id: &str, t: Millis, url: &str, title: &str) -> Result<()> {
+        if self.open.contains_key(id) {
+            bail!("session {id} is already being recorded");
+        }
+        let dir = self.session_dir(id)?;
+        fs::create_dir_all(&self.sessions_dir)
+            .with_context(|| format!("creating {}", self.sessions_dir.display()))?;
+        // `create_dir`, not `create_dir_all`: never write into an earlier session's folder.
+        fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        // The folder is this session's from here on. A start that fails or
+        // panics after this removes it: it holds no more than the start, and
+        // a folder without meta.json would look like a recording forever.
+        let opened = panic::catch_unwind(AssertUnwindSafe(|| self.open_session(id, &dir, t, url, title)));
+        match opened {
+            Ok(Ok(session)) => {
+                self.open.insert(id.to_string(), session);
+                Ok(())
+            }
+            Ok(Err(err)) => {
+                remove_unstarted(&dir);
+                Err(err)
+            }
+            Err(panicked) => {
+                remove_unstarted(&dir);
+                panic::resume_unwind(panicked)
+            }
+        }
+    }
+
+    /// Fills the new folder `dir` of session `id` and writes its first record.
+    fn open_session(
+        &mut self,
+        id: &str,
+        dir: &Path,
+        t: Millis,
+        url: &str,
+        title: &str,
+    ) -> Result<OpenSession> {
+        // The new folder's name lasts through a crash of the system, as its files do.
+        sync_dir(&self.sessions_dir);
+        fs::create_dir(dir.join(SHOTS_DIR)).context("creating the shots folder")?;
+        let events = File::create_new(dir.join(EVENTS_FILE)).context("creating events.jsonl")?;
+        self.started += 1;
+        let mut session = OpenSession {
+            id: id.to_string(),
+            started: self.started,
+            dir: dir.to_path_buf(),
+            events: BufWriter::new(events),
+            redactor: Redactor::new(),
+            unsaved_redactions: 0,
+            screenshots: 0,
+            bytes_written: 0,
+            max_bytes: self.max_session_bytes,
+            dropped: 0,
+        };
+        let url = session.redactor.redact_url(url);
+        let title = session.redactor.redact_text(title);
+        session.append(&Record::SessionStart { t, url, title })?;
+        #[cfg(test)]
+        if self.panic_in == Some("session-start") {
+            panic!("a bug while starting a session");
+        }
+        Ok(session)
+    }
+
+    fn finish(&mut self, id: &str, t: Millis, reason: &str) -> Result<PathBuf> {
+        let Some(session) = self.open.remove(id) else {
+            bail!("session {id} is not being recorded");
+        };
+        #[cfg(test)]
+        if self.panic_in == Some("session-end") {
+            panic!("a bug while saving a session");
+        }
+        session
+            .finish(t, reason)
+            .with_context(|| format!("saving session {id}"))
+    }
+
+    /// Session IDs come from the extension; keep them to a safe file name.
+    fn session_dir(&self, id: &str) -> Result<PathBuf> {
+        let safe = !id.is_empty()
+            && id.len() <= 64
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            && !id.starts_with('.');
+        if !safe {
+            bail!("invalid session id {}", log::quote(id));
+        }
+        Ok(self.sessions_dir.join(id))
+    }
+}
+
+/// Removes the folder of a session that did not start, logging what happens.
+fn remove_unstarted(dir: &Path) {
+    match fs::remove_dir_all(dir) {
+        Ok(()) => log::info(&format!(
+            "removed {} of a session that could not start",
+            dir.display()
+        )),
+        Err(err) => log::info(&format!(
+            "error removing {} of a session that could not start: {err}",
+            dir.display()
+        )),
+    }
+}
+
+/// Redacts a step: its URL, its value and every text field the page gave for
+/// the element, its tag, role and type included. Values typed into password
+/// fields are never kept, whatever the extension sent.
+fn redact_step(
+    redactor: &mut Redactor,
+    t: Millis,
+    kind: StepKind,
+    element: Element,
+    url: &str,
+    value: Option<String>,
+) -> Record {
+    let is_password = element.input_type.eq_ignore_ascii_case("password");
+    let value = value.map(|v| {
+        if is_password {
+            MASK.to_string()
+        } else {
+            redactor.redact_text(&v)
+        }
+    });
+    let mut text = |field: String| redactor.redact_text(&field);
+    let element = Element {
+        tag: text(element.tag),
+        role: text(element.role),
+        name: text(element.name),
+        testid: text(element.testid),
+        id: text(element.id),
+        input_type: text(element.input_type),
+        placeholder: text(element.placeholder),
+    };
+    Record::Step {
+        t,
+        kind,
+        element,
+        url: redactor.redact_url(url),
+        value,
+    }
+}
+
+/// Reads a session's records back from its events file, whole, so it suits
+/// tests and small sessions; the report streams the file instead. Lines that
+/// cannot be read are skipped: a host killed mid-write leaves a cut-off last
+/// line, and a newer stepcast may write records this one does not know.
+pub fn read_records(dir: &Path) -> Result<Vec<Record>> {
+    let path = dir.join(EVENTS_FILE);
+    // Bytes, not a string: a cut-off line can end inside a UTF-8 character.
+    let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(bytes
+        .split(|&b| b == b'\n')
+        .filter(|line| !line.trim_ascii().is_empty())
+        .filter_map(|line| serde_json::from_slice(line).ok())
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The first bytes of a JPEG, base64.
+    const JPEG: &str = "/9j/4AAQ";
+
+    fn end(id: &str) -> FromExtension {
+        FromExtension::SessionEnd {
+            session: id.into(),
+            t: 2.0,
+            reason: "stopped".into(),
+        }
+    }
+
+    fn start(id: &str) -> FromExtension {
+        FromExtension::SessionStart {
+            session: id.into(),
+            t: 1000.0,
+            url: "https://app.test/login?token=abc".into(),
+            title: "Login".into(),
+            request: None,
+        }
+    }
+
+    #[test]
+    fn records_a_session_with_redaction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        store
+            .handle(FromExtension::Cdp {
+                session: "s1".into(),
+                t: 1100.0,
+                method: "Network.requestWillBeSent".into(),
+                params: json!({"requestId": "1", "request": {"url": "https://app.test/api", "method": "POST",
+                    "headers": {"Authorization": "Bearer secret-token-123"}}}),
+            })
+            .unwrap();
+        store
+            .handle(FromExtension::Step {
+                session: "s1".into(),
+                t: 1200.0,
+                kind: StepKind::Input,
+                element: Element::default(),
+                url: "https://app.test/login".into(),
+                value: Some("Bearer abc123def456ghi".into()),
+            })
+            .unwrap();
+        store
+            .handle(FromExtension::Shot {
+                session: "s1".into(),
+                t: 1300.0,
+                label: "start".into(),
+                data: "/9j/4AAQ".into(),
+            })
+            .unwrap();
+        assert!(store.is_recording());
+        let dir = store
+            .handle(FromExtension::SessionEnd {
+                session: "s1".into(),
+                t: 2000.0,
+                reason: "stopped".into(),
+            })
+            .unwrap()
+            .expect("session folder");
+        assert!(!store.is_recording());
+
+        let raw = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(!raw.contains("secret-token-123"));
+        assert!(!raw.contains("token=abc"));
+        let records = read_records(&dir).unwrap();
+        assert_eq!(records.len(), 5);
+        assert!(matches!(&records[3], Record::Shot { file, .. } if file == "shots/0001.jpg"));
+        assert!(dir.join("shots/0001.jpg").exists());
+
+        let meta: SessionMeta = serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
+        assert_eq!(meta.screenshots, 1);
+        assert_eq!(meta.redactions, 3);
+    }
+
+    #[test]
+    fn unknown_event_types_are_not_stored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        store
+            .handle(FromExtension::Cdp {
+                session: "s1".into(),
+                t: 1.5,
+                method: "Network.webSocketFrameSent".into(),
+                params: json!({"response": {"payloadData": "token=abc"}}),
+            })
+            .unwrap();
+        let dir = store
+            .handle(FromExtension::SessionEnd {
+                session: "s1".into(),
+                t: 2.0,
+                reason: String::new(),
+            })
+            .unwrap()
+            .unwrap();
+        let records = read_records(&dir).unwrap();
+        assert!(records.iter().all(|r| !matches!(r, Record::Cdp { .. })));
+    }
+
+    #[test]
+    fn rejects_unsafe_session_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        for bad in ["../escape", "", ".hidden", "a/b"] {
+            assert!(store.handle(start(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn events_for_unknown_sessions_are_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        let msg = FromExtension::Mark {
+            session: "nope".into(),
+            t: 1.0,
+            text: "x".into(),
+        };
+        assert!(store.handle(msg).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_session_id_already_on_disk_is_not_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        let before = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+
+        assert!(store.handle(start("s1")).is_err());
+        assert!(!store.is_recording());
+        assert_eq!(fs::read_to_string(dir.join("events.jsonl")).unwrap(), before);
+    }
+
+    #[test]
+    fn step_text_is_redacted_and_password_values_are_never_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        let secret = "Bearer abc123def456ghi789";
+        let step = |value: &str, input_type: &str| FromExtension::Step {
+            session: "s1".into(),
+            t: 1.0,
+            kind: StepKind::Input,
+            element: Element {
+                name: format!("Key {secret}"),
+                placeholder: format!("token={secret}"),
+                input_type: input_type.into(),
+                ..Element::default()
+            },
+            url: "https://app.test/".into(),
+            value: Some(value.into()),
+        };
+        store.handle(step("hunter2", "password")).unwrap();
+        store.handle(step("plain text", "text")).unwrap();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+
+        let raw = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(!raw.contains("hunter2"));
+        assert!(!raw.contains("abc123def456ghi789"));
+        let values: Vec<_> = read_records(&dir)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r {
+                Record::Step { value, .. } => value,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(values, vec![MASK.to_string(), "plain text".to_string()]);
+    }
+
+    #[test]
+    fn end_reason_and_shot_label_are_redacted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        store
+            .handle(FromExtension::Shot {
+                session: "s1".into(),
+                t: 1.0,
+                label: "at https://app.test/?token=label-secret".into(),
+                data: JPEG.into(),
+            })
+            .unwrap();
+        let dir = store
+            .handle(FromExtension::SessionEnd {
+                session: "s1".into(),
+                t: 2.0,
+                reason: "could not start: https://app.test/?token=reason-secret".into(),
+            })
+            .unwrap()
+            .unwrap();
+        let raw = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(!raw.contains("label-secret"));
+        assert!(!raw.contains("reason-secret"));
+    }
+
+    #[test]
+    fn screenshots_that_are_not_jpeg_are_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        let shot = FromExtension::Shot {
+            session: "s1".into(),
+            t: 1.0,
+            label: "x".into(),
+            data: base64::engine::general_purpose::STANDARD.encode("<html>"),
+        };
+        assert!(store.handle(shot).is_err());
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        assert_eq!(fs::read_dir(dir.join("shots")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn events_past_the_size_limit_are_dropped_and_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path()).with_size_limit(300);
+        store.handle(start("s1")).unwrap();
+        for i in 0..20 {
+            store
+                .handle(FromExtension::Mark {
+                    session: "s1".into(),
+                    t: f64::from(i),
+                    text: format!("note number {i}"),
+                })
+                .unwrap();
+        }
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+
+        let records = read_records(&dir).unwrap();
+        assert!(matches!(records.last(), Some(Record::SessionEnd { .. })));
+        let marks = records
+            .iter()
+            .filter(|r| matches!(r, Record::Mark { .. }))
+            .count();
+        assert!(marks > 0 && marks < 20, "{marks} marks kept");
+        let meta: SessionMeta = serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
+        assert_eq!(meta.dropped, 20 - marks);
+    }
+
+    #[test]
+    fn finish_all_ends_every_open_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("a")).unwrap();
+        store.handle(start("b")).unwrap();
+        store.handle(start("0-started-last")).unwrap();
+        let (ids, dirs): (Vec<String>, Vec<PathBuf>) = store
+            .finish_all(3.0, "host exited")
+            .into_iter()
+            .map(|(id, dir)| (id, dir.unwrap()))
+            .unzip();
+        assert_eq!(ids, ["a", "b", "0-started-last"]);
+        assert_eq!(
+            dirs,
+            vec![
+                tmp.path().join("a"),
+                tmp.path().join("b"),
+                tmp.path().join("0-started-last")
+            ]
+        );
+        assert!(!store.is_recording());
+        for dir in dirs {
+            assert!(dir.join("meta.json").exists());
+            let records = read_records(&dir).unwrap();
+            assert!(
+                matches!(records.last(), Some(Record::SessionEnd { reason, .. }) if reason == "host exited")
+            );
+        }
+    }
+
+    #[test]
+    fn redactions_in_dropped_events_are_not_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path()).with_size_limit(300);
+        store.handle(start("s1")).unwrap();
+        for i in 0..20 {
+            store
+                .handle(FromExtension::Mark {
+                    session: "s1".into(),
+                    t: f64::from(i),
+                    text: format!("Bearer secret{i:02}abcdefghijklmnop"),
+                })
+                .unwrap();
+        }
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        let raw = fs::read_to_string(dir.join(EVENTS_FILE)).unwrap();
+        let meta: SessionMeta = serde_json::from_slice(&fs::read(dir.join(META_FILE)).unwrap()).unwrap();
+        assert!(meta.dropped > 0);
+        // The start URL's token and each saved mark's secret.
+        assert_eq!(meta.redactions, raw.matches(MASK).count());
+    }
+
+    #[test]
+    fn open_sessions_are_on_disk_after_a_flush() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        store
+            .handle(FromExtension::Mark {
+                session: "s1".into(),
+                t: 1.0,
+                text: "before the crash".into(),
+            })
+            .unwrap();
+        store.flush().unwrap();
+        let records = read_records(&tmp.path().join("s1")).unwrap();
+        assert!(matches!(records.last(), Some(Record::Mark { text, .. }) if text == "before the crash"));
+        assert!(store.is_recording());
+    }
+
+    #[test]
+    fn element_tag_and_role_are_redacted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        let secret = "Bearer abc123def456ghi789";
+        store
+            .handle(FromExtension::Step {
+                session: "s1".into(),
+                t: 1.0,
+                kind: StepKind::Click,
+                element: Element {
+                    tag: format!("x-{secret}"),
+                    role: secret.into(),
+                    ..Element::default()
+                },
+                url: "https://app.test/".into(),
+                value: None,
+            })
+            .unwrap();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        let raw = fs::read_to_string(dir.join(EVENTS_FILE)).unwrap();
+        assert!(!raw.contains("abc123def456ghi789"), "{raw}");
+    }
+
+    #[test]
+    fn old_meta_without_dropped_still_reads() {
+        let meta: SessionMeta = serde_json::from_str(r#"{"redactions": 2, "screenshots": 1}"#).unwrap();
+        assert_eq!(meta.dropped, 0);
+    }
+
+    #[test]
+    fn a_cut_off_session_still_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        let mut bytes = fs::read(dir.join("events.jsonl")).unwrap();
+        bytes.extend_from_slice(b"\n{\"type\":\"future-record\"}\n");
+        // A last line cut inside "é", as a killed host leaves it.
+        bytes.extend_from_slice(&"{\"type\":\"mark\",\"t\":3,\"text\":\"caf\u{e9}".as_bytes()[..30]);
+        fs::write(dir.join("events.jsonl"), bytes).unwrap();
+
+        let records = read_records(&dir).unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(matches!(records.last(), Some(Record::SessionEnd { .. })));
+    }
+
+    #[test]
+    fn a_missing_events_file_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = read_records(tmp.path()).unwrap_err();
+        assert!(format!("{err:#}").contains("events.jsonl"), "{err:#}");
+    }
+
+    #[test]
+    fn the_end_of_an_unknown_session_is_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        assert!(store.handle(end("never-started")).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_screenshot_and_its_record_are_kept_together_or_not_at_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Room for the start record and the picture, not for the picture's record too.
+        let mut store = SessionStore::new(tmp.path()).with_size_limit(110);
+        store.handle(start("s1")).unwrap();
+        store
+            .handle(FromExtension::Shot {
+                session: "s1".into(),
+                t: 1.0,
+                label: "x".into(),
+                data: JPEG.into(),
+            })
+            .unwrap();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        assert_eq!(fs::read_dir(dir.join("shots")).unwrap().count(), 0);
+        let meta: SessionMeta = serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
+        assert_eq!((meta.screenshots, meta.dropped), (0, 1));
+    }
+
+    #[test]
+    fn finish_all_names_a_session_it_could_not_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("gone")).unwrap();
+        fs::remove_dir_all(tmp.path().join("gone")).unwrap();
+        let saved = store.finish_all(3.0, "host exited");
+        assert!(
+            matches!(saved.as_slice(), [(id, Err(_))] if id == "gone"),
+            "{saved:?}"
+        );
+    }
+
+    #[test]
+    fn a_session_that_panics_while_starting_leaves_no_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.panic_in = Some("session-start");
+        let started = panic::catch_unwind(AssertUnwindSafe(|| store.handle(start("s1"))));
+        assert!(started.is_err());
+        assert!(!store.is_recording());
+        assert!(!tmp.path().join("s1").exists());
+        // The name is free again, and an earlier session's folder is never removed.
+        store.panic_in = None;
+        store.handle(start("s1")).unwrap();
+        store.handle(end("s1")).unwrap();
+        assert!(store.handle(start("s1")).is_err());
+        assert!(tmp.path().join("s1").join(META_FILE).exists());
+    }
+}

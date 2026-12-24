@@ -1,0 +1,416 @@
+//! Messages exchanged between the extension, the native host and the CLI,
+//! and the records stored for each session.
+//!
+//! Every message is a JSON object with a `type` field.
+
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+
+/// Reads a missing or `null` value as the type's default. Page scripts often
+/// send `null` for text they could not find.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Milliseconds since the Unix epoch, as reported by the browser.
+pub type Millis = f64;
+
+/// Identifies a `start` the host sent to the extension, so that the
+/// extension's answer reaches the CLI request that asked for it.
+pub type RequestId = u64;
+
+/// Sent by the extension to the native host.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum FromExtension {
+    /// The first message on a connection. `requests` says the extension
+    /// echoes the `request` of each [`ToExtension::Start`] in the
+    /// `session-start` or `error` that answers it, so the host matches
+    /// answers to requests from the very first `start`. An extension that
+    /// leaves it out (an older one) still works; see [`ToExtension::Start`].
+    Hello {
+        version: String,
+        #[serde(default)]
+        requests: bool,
+    },
+    /// Something the extension could not do. An error that answers a
+    /// [`ToExtension::Start`] echoes its `request`.
+    Error {
+        error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<RequestId>,
+    },
+    /// A tab started recording. `request` echoes the [`ToExtension::Start`]
+    /// that asked for it; a recording started another way (the popup) has none.
+    SessionStart {
+        session: String,
+        t: Millis,
+        url: String,
+        #[serde(default, deserialize_with = "null_as_default")]
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<RequestId>,
+    },
+    /// A Chrome DevTools Protocol event from the recorded tab.
+    Cdp {
+        session: String,
+        t: Millis,
+        method: String,
+        params: Value,
+    },
+    /// A click, input or submit seen in the page.
+    Step {
+        session: String,
+        t: Millis,
+        kind: StepKind,
+        #[serde(default, deserialize_with = "null_as_default")]
+        element: Element,
+        url: String,
+        #[serde(default)]
+        value: Option<String>,
+    },
+    /// A note added by a person or an agent with `stepcast mark`.
+    Mark {
+        session: String,
+        t: Millis,
+        text: String,
+    },
+    /// A JPEG screenshot, base64-encoded.
+    Shot {
+        session: String,
+        t: Millis,
+        label: String,
+        data: String,
+    },
+    SessionEnd {
+        session: String,
+        t: Millis,
+        #[serde(default, deserialize_with = "null_as_default")]
+        reason: String,
+    },
+}
+
+/// Sent by the native host to the extension.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum ToExtension {
+    /// Record the first tab whose URL contains `url_match`, or the active tab.
+    ///
+    /// The extension echoes `request` in the `session-start` or `error` that
+    /// answers it. Once the extension has said so in its `hello`, a
+    /// `session-start` or `error` without `request` answers no `start` (it
+    /// was started from the popup, or is about something else). An extension
+    /// that does not say so still works: the host takes any `session-start`
+    /// or `error` as the answer to every `start` waiting, until the first
+    /// echo it sees. Request IDs are below 2^53, so JavaScript echoes them
+    /// exactly, and differ from one host process to the next.
+    Start {
+        #[serde(rename = "match", skip_serializing_if = "Option::is_none")]
+        url_match: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<RequestId>,
+    },
+    Stop,
+    Mark {
+        text: String,
+    },
+    /// A report was built for a finished session.
+    Report {
+        session: String,
+        path: String,
+    },
+    /// A finished session has no report: building it failed, the host was
+    /// stopped first, or the session could not be saved. `reason` is one
+    /// line for people, the [`FailedSession::reason`] a `stop` gets.
+    ReportFailed {
+        session: String,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StepKind {
+    Click,
+    Input,
+    Submit,
+}
+
+/// What the page told us about the element a step acted on.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Element {
+    #[serde(deserialize_with = "null_as_default")]
+    pub tag: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub role: String,
+    /// Accessible name: aria-label, label text, button text or placeholder.
+    #[serde(deserialize_with = "null_as_default")]
+    pub name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub testid: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub id: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub input_type: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub placeholder: String,
+}
+
+/// One line of a session's `events.jsonl`, written after redaction.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum Record {
+    SessionStart {
+        t: Millis,
+        url: String,
+        title: String,
+    },
+    Cdp {
+        t: Millis,
+        method: String,
+        params: Value,
+    },
+    Step {
+        t: Millis,
+        kind: StepKind,
+        element: Element,
+        url: String,
+        value: Option<String>,
+    },
+    Mark {
+        t: Millis,
+        text: String,
+    },
+    /// A screenshot saved next to the events file.
+    Shot {
+        t: Millis,
+        label: String,
+        file: String,
+    },
+    SessionEnd {
+        t: Millis,
+        reason: String,
+    },
+}
+
+/// A request from the CLI to the native host, one JSON line per connection.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum ControlRequest {
+    Start {
+        #[serde(rename = "match", skip_serializing_if = "Option::is_none")]
+        url_match: Option<String>,
+    },
+    Mark {
+        text: String,
+    },
+    /// Stop recording; the reply comes once the reports are built.
+    Stop,
+}
+
+/// The native host's one-line reply to a [`ControlRequest`].
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum ControlResponse {
+    Ok,
+    /// What a `stop` saved. `stop` ends every tab being recorded when it is
+    /// asked, and each tab is its own session with its own report; the reply
+    /// lists every session that ended while it waited, with a report or
+    /// without one.
+    ///
+    /// When no session ended, the reply is an [`ControlResponse::Error`]
+    /// instead: "nothing is being recorded", or why the host could not wait
+    /// (it timed out, or the extension disconnected).
+    Stopped {
+        /// The report files built, in the order their sessions ended, so the
+        /// newest is last. Empty when no session got one.
+        #[serde(default)]
+        reports: Vec<String>,
+        /// The sessions that ended without a report, in the order they
+        /// ended. Empty when every session has its report.
+        #[serde(default)]
+        failed: Vec<FailedSession>,
+    },
+    /// The request failed: nothing is being recorded, the extension did not
+    /// answer in time, or it disconnected.
+    Error {
+        message: String,
+    },
+}
+
+/// A session that ended without a report, in a [`ControlResponse::Stopped`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct FailedSession {
+    /// The session's name, which `stepcast report` takes.
+    pub session: String,
+    /// The session's folder: what was recorded is there.
+    pub dir: String,
+    /// One line for people, naming the session and saying why it has no
+    /// report and what to do:
+    /// - "session X was saved in DIR, but its report could not be built:
+    ///   ...; rebuild it with `stepcast report X`";
+    /// - "session X was saved in DIR, but the host exited before building
+    ///   its report (...); build it with `stepcast report X`", when the
+    ///   browser closed the connection or the host was stopped;
+    /// - "saving session X: ...", when the session could not be saved;
+    /// - "session X: the host hit an internal error while saving it ...".
+    pub reason: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn extension_messages_parse() {
+        let msg: FromExtension = serde_json::from_value(json!({
+            "type": "step", "session": "s1", "t": 1.0, "kind": "click",
+            "element": {"tag": "button", "role": "button", "name": "Create", "inputType": ""},
+            "url": "https://x.test"
+        }))
+        .unwrap();
+        let FromExtension::Step {
+            kind, element, value, ..
+        } = msg
+        else {
+            panic!("not a step")
+        };
+        assert_eq!(kind, StepKind::Click);
+        assert_eq!(element.name, "Create");
+        assert_eq!(value, None);
+    }
+
+    #[test]
+    fn start_command_uses_match_key() {
+        let json = serde_json::to_value(ToExtension::Start {
+            url_match: Some("smartui".into()),
+            request: None,
+        })
+        .unwrap();
+        assert_eq!(json, json!({"type": "start", "match": "smartui"}));
+        let json = serde_json::to_value(ToExtension::Start {
+            url_match: None,
+            request: Some(7),
+        })
+        .unwrap();
+        assert_eq!(json, json!({"type": "start", "request": 7}));
+        let json = serde_json::to_value(ToExtension::Stop).unwrap();
+        assert_eq!(json, json!({"type": "stop"}));
+        let json = serde_json::to_value(ToExtension::ReportFailed {
+            session: "s1".into(),
+            reason: "disk full".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            json!({"type": "report-failed", "session": "s1", "reason": "disk full"})
+        );
+    }
+
+    #[test]
+    fn a_stop_reply_lists_reports_and_failed_sessions() {
+        let one = ControlResponse::Stopped {
+            reports: vec!["/r/a/report.html".into()],
+            failed: Vec::new(),
+        };
+        let json = serde_json::to_value(&one).unwrap();
+        assert_eq!(
+            json,
+            json!({"type": "stopped", "reports": ["/r/a/report.html"], "failed": []})
+        );
+        assert_eq!(serde_json::from_value::<ControlResponse>(json).unwrap(), one);
+
+        let failed: ControlResponse = serde_json::from_value(json!({
+            "type": "stopped",
+            "failed": [{"session": "b", "dir": "/r/b", "reason": "session b was saved in /r/b, but ..."}]
+        }))
+        .unwrap();
+        assert_eq!(
+            failed,
+            ControlResponse::Stopped {
+                reports: Vec::new(),
+                failed: vec![FailedSession {
+                    session: "b".into(),
+                    dir: "/r/b".into(),
+                    reason: "session b was saved in /r/b, but ...".into(),
+                }],
+            }
+        );
+    }
+
+    #[test]
+    fn hello_says_whether_the_extension_echoes_requests() {
+        let old: FromExtension =
+            serde_json::from_value(json!({"type": "hello", "version": "0.1.0"})).unwrap();
+        assert!(matches!(old, FromExtension::Hello { requests: false, .. }));
+        let new: FromExtension =
+            serde_json::from_value(json!({"type": "hello", "version": "0.2.0", "requests": true})).unwrap();
+        assert!(matches!(new, FromExtension::Hello { requests: true, .. }));
+    }
+
+    #[test]
+    fn request_ids_are_optional_both_ways() {
+        let old: FromExtension =
+            serde_json::from_value(json!({"type": "session-start", "session": "s1", "t": 1.0, "url": "u"}))
+                .unwrap();
+        assert!(matches!(old, FromExtension::SessionStart { request: None, .. }));
+        let echoed: FromExtension = serde_json::from_value(
+            json!({"type": "session-start", "session": "s1", "t": 1.0, "url": "u", "request": 3}),
+        )
+        .unwrap();
+        assert!(matches!(
+            echoed,
+            FromExtension::SessionStart { request: Some(3), .. }
+        ));
+        let error: FromExtension =
+            serde_json::from_value(json!({"type": "error", "error": "no tab", "request": 4})).unwrap();
+        assert!(matches!(error, FromExtension::Error { request: Some(4), .. }));
+        let error = FromExtension::Error {
+            error: "no tab".into(),
+            request: None,
+        };
+        assert_eq!(
+            serde_json::to_value(error).unwrap(),
+            json!({"type": "error", "error": "no tab"})
+        );
+    }
+
+    #[test]
+    fn null_text_from_the_page_reads_as_empty() {
+        let msg: FromExtension = serde_json::from_value(json!({
+            "type": "step", "session": "s1", "t": 1.0, "kind": "click",
+            "element": {"tag": "a", "name": null, "testid": null, "inputType": null},
+            "url": "https://x.test", "value": null
+        }))
+        .unwrap();
+        let FromExtension::Step { element, value, .. } = msg else {
+            panic!("not a step")
+        };
+        assert_eq!(element.tag, "a");
+        assert_eq!(element.name, "");
+        assert_eq!(value, None);
+
+        let msg: FromExtension = serde_json::from_value(json!({
+            "type": "step", "session": "s1", "t": 1.0, "kind": "click", "element": null, "url": "u"
+        }))
+        .unwrap();
+        assert!(matches!(msg, FromExtension::Step { element, .. } if element == Element::default()));
+
+        let msg: FromExtension = serde_json::from_value(json!({
+            "type": "session-start", "session": "s1", "t": 1.0, "url": "u", "title": null
+        }))
+        .unwrap();
+        assert!(matches!(msg, FromExtension::SessionStart { title, .. } if title.is_empty()));
+
+        let msg: FromExtension =
+            serde_json::from_value(json!({"type": "session-end", "session": "s1", "t": 1.0, "reason": null}))
+                .unwrap();
+        assert!(matches!(msg, FromExtension::SessionEnd { reason, .. } if reason.is_empty()));
+    }
+}
