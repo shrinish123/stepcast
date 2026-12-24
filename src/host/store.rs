@@ -6,7 +6,8 @@
 //! folder names, and each session has a size limit so a busy page cannot fill
 //! the disk.
 
-use super::{log, write_atomic};
+use super::files::write_atomic;
+use super::log;
 use crate::protocol::{Element, FromExtension, Millis, Record, StepKind};
 use crate::redact::{MASK, Redactor, Verdict};
 use anyhow::{Context, Result, bail};
@@ -139,6 +140,8 @@ impl OpenSession {
         let reason = self.redactor.redact_text(reason);
         self.append(&Record::SessionEnd { t, reason })?;
         self.events.flush().context("writing events.jsonl")?;
+        // Synced before meta.json is written: a session with a meta.json is complete.
+        self.events.get_ref().sync_all().context("writing events.jsonl")?;
         let meta = SessionMeta {
             redactions: self.redactor.count() - self.unsaved_redactions,
             screenshots: self.screenshots,
@@ -155,6 +158,11 @@ pub struct SessionStore {
     sessions_dir: PathBuf,
     max_session_bytes: u64,
     open: HashMap<String, OpenSession>,
+    /// Makes the host panic while it starts ("session-start") or saves
+    /// ("session-end") a session, as a bug could, after the store has
+    /// changed: a started session is not open yet, a saved one no longer is.
+    #[cfg(test)]
+    pub(crate) panic_in: Option<&'static str>,
 }
 
 impl SessionStore {
@@ -163,6 +171,8 @@ impl SessionStore {
             sessions_dir: sessions_dir.into(),
             max_session_bytes: MAX_SESSION_BYTES,
             open: HashMap::new(),
+            #[cfg(test)]
+            panic_in: None,
         }
     }
 
@@ -183,6 +193,7 @@ impl SessionStore {
                 t,
                 url,
                 title,
+                ..
             } => {
                 self.start(&session, t, &url, &title)?;
             }
@@ -253,6 +264,23 @@ impl SessionStore {
         !self.open.is_empty()
     }
 
+    /// Whether the session `id` is being recorded.
+    pub fn is_open(&self, id: &str) -> bool {
+        self.open.contains_key(id)
+    }
+
+    /// The sessions being recorded.
+    pub fn open_ids(&self) -> Vec<String> {
+        self.open.keys().cloned().collect()
+    }
+
+    /// Stops recording the session `id` without ending it, when the host
+    /// can no longer trust its state; what it has written stays on disk.
+    /// Whether it was open.
+    pub fn abandon(&mut self, id: &str) -> bool {
+        self.open.remove(id).is_some()
+    }
+
     /// Writes every open session's buffered events to disk, so a host that
     /// is killed loses at most what it has not handled yet.
     pub fn flush(&mut self) -> Result<()> {
@@ -290,6 +318,10 @@ impl SessionStore {
         let url = session.redactor.redact_url(url);
         let title = session.redactor.redact_text(title);
         session.append(&Record::SessionStart { t, url, title })?;
+        #[cfg(test)]
+        if self.panic_in == Some("session-start") {
+            panic!("a bug while starting a session");
+        }
         self.open.insert(id.to_string(), session);
         Ok(())
     }
@@ -298,6 +330,10 @@ impl SessionStore {
         let Some(session) = self.open.remove(id) else {
             bail!("session {id} is not being recorded");
         };
+        #[cfg(test)]
+        if self.panic_in == Some("session-end") {
+            panic!("a bug while saving a session");
+        }
         session
             .finish(t, reason)
             .with_context(|| format!("saving session {id}"))
@@ -393,6 +429,7 @@ mod tests {
             t: 1000.0,
             url: "https://app.test/login?token=abc".into(),
             title: "Login".into(),
+            request: None,
         }
     }
 

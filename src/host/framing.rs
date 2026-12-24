@@ -69,7 +69,10 @@ pub fn write<T: Serialize, W: Write + ?Sized>(output: &mut W, msg: &T) -> Result
             body.len()
         );
     }
-    // One buffer, one write: a partial frame never reaches the browser on its own.
+    // The whole frame is built first, so a message that cannot be encoded
+    // writes nothing. Stdout is line-buffered and may hand the frame to the
+    // system in more than one write; frames still never interleave, since
+    // every writer holds the outbox lock until its frame is flushed.
     let mut frame = Vec::with_capacity(4 + body.len());
     frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
     frame.extend_from_slice(&body);

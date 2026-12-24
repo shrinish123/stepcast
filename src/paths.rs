@@ -59,7 +59,8 @@ impl Paths {
         self.root.join("host.sock")
     }
 
-    /// Holds the path of the most recent report.
+    /// Holds the folder of the most recent session to end. Its report is
+    /// `report.html` in that folder once it is built.
     pub fn latest(&self) -> PathBuf {
         self.root.join("latest")
     }

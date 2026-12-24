@@ -5,15 +5,19 @@
 //! Threads and locks: the main thread reads the extension's messages from
 //! stdin, and the control socket serves each CLI connection on its own thread.
 //! They share one [`Host`] behind a mutex. The lock order is host, then
-//! outbox: code that holds the outbox lock never takes the host lock, and
-//! control requests release the host lock before they write to the extension
+//! outbox, and nothing writes to the extension while it holds the host lock:
+//! a browser that stops reading would otherwise stall every request, and the
+//! host's exit with them. Messages the host itself sends (a report was built,
+//! or could not be) are queued in the [`Host`] and sent once the lock is
+//! released; control requests release it before they write to the extension
 //! or wait for its answer. A session's report, which can take a while for a
-//! large session, is built without the host lock (see [`Ended`]).
+//! large session, is built without the host lock too (see [`Ended`]).
 //!
 //! Losing little: events are written to disk each time the host has handled
 //! all the input it has read, so a host that is killed loses at most the
 //! messages still on their way. A panic while handling one message is
-//! logged and that message skipped.
+//! logged and that message skipped; the CLI requests waiting on it are
+//! answered.
 //!
 //! Exiting: when the browser closes the connection, or the host receives
 //! SIGTERM or SIGINT, the host gives up the control socket (so the CLI
@@ -21,163 +25,200 @@
 //! the CLI requests still waiting, and gives their replies a moment to be
 //! written. Chrome terminates a host about two seconds after closing its
 //! connection, so all of this must be quick: sessions saved on the way out
-//! get no report, which is built later, when someone asks for it.
+//! get no report; `stepcast report` builds it later. A second SIGTERM or
+//! SIGINT ends the host at once.
 
 pub mod control;
+mod files;
 pub mod framing;
 mod log;
 mod signals;
 pub mod store;
+mod waiting;
 
 use crate::paths::Paths;
 use crate::protocol::{ControlResponse, FromExtension, Millis, ToExtension};
 use crate::redact::Redactor;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use framing::Frame;
-use std::fs::{self, DirBuilder, Permissions};
+use std::collections::HashMap;
 use std::io::{self, BufReader, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use store::SessionStore;
+use waiting::Waiting;
+
+pub(crate) use files::write_atomic;
+pub(crate) use waiting::WaitId;
 
 /// Where messages to the extension go: stdout when running under the browser.
-pub type Outbox = Arc<Mutex<dyn Write + Send>>;
+pub(crate) type Outbox = Arc<Mutex<dyn Write + Send>>;
 
 /// How often a host whose control socket is taken by another host tries again.
 const CONTROL_RETRY: Duration = Duration::from_secs(2);
 /// How long an exiting host waits for control requests to write their replies.
 const REPLY_GRACE: Duration = Duration::from_secs(1);
+/// How long an exiting host waits for the host lock before it leaves
+/// without saving the open sessions (their events are on disk already).
+const LEAVE_LOCK_WAIT: Duration = Duration::from_secs(1);
 /// How much of the extension's input the host reads at once.
 const INPUT_BUFFER: usize = 64 * 1024;
 /// The most of an extension error that is passed on to a waiting `start`.
 const MAX_FORWARDED_ERROR: usize = 2048;
+/// The most sessions whose failures [`Failures`] counts one by one.
+const MAX_COUNTED_SESSIONS: usize = 256;
 
 /// The answer to a request that needs a recording when there is none.
 pub(crate) const NOTHING_RECORDED: &str = "nothing is being recorded";
 
-/// Identifies a CLI request waiting for the extension, so that one which
-/// gives up can be forgotten.
-pub type WaitId = u64;
-
-struct Waiter {
-    id: WaitId,
-    reply: Sender<ControlResponse>,
-}
-
-/// CLI requests waiting for the extension to act on a command.
-#[derive(Default)]
-struct Waiting {
-    last_id: WaitId,
-    /// Answered when the next session starts, or when the extension reports an error.
-    start: Vec<Waiter>,
-    /// Answered once no session is being recorded and no report is being built.
-    report: Vec<Waiter>,
-    /// Reports saved while a `stop` waits, in order; its reply lists them all.
-    saved: Vec<String>,
-    /// Sessions that could not be saved while a `stop` waits, one line each.
-    failed: Vec<String>,
-}
-
-impl Waiting {
-    fn next_id(&mut self) -> WaitId {
-        self.last_id += 1;
-        self.last_id
-    }
-
-    fn report_saved(&mut self, path: String) {
-        if !self.report.is_empty() {
-            self.saved.push(path);
-        }
-    }
-
-    fn report_failed(&mut self, failure: String) {
-        if !self.report.is_empty() {
-            self.failed.push(failure);
-        }
-    }
-
-    /// The reply for the waiting `stop` requests: the reports saved, with
-    /// the failures beside them; an error when every session failed; `None`
-    /// when no session ended while they waited.
-    fn take_stop_reply(&mut self) -> Option<ControlResponse> {
-        let mut others = std::mem::take(&mut self.saved);
-        let failed = std::mem::take(&mut self.failed);
-        match others.pop() {
-            Some(path) => Some(ControlResponse::Report { path, others, failed }),
-            None if failed.is_empty() => None,
-            None => Some(ControlResponse::Error {
-                message: failed.join("; "),
-            }),
-        }
-    }
-
-    /// Forgets a request that stopped waiting.
-    fn forget(&mut self, id: WaitId) {
-        self.start.retain(|w| w.id != id);
-        self.report.retain(|w| w.id != id);
-        if self.report.is_empty() {
-            // Nobody is left to tell about them; a later `stop` lists only its own.
-            self.saved.clear();
-            self.failed.clear();
-        }
-    }
-}
-
-/// Sends `response` to every request in `waiting`. A request whose CLI has
-/// given up is skipped.
-fn answer(waiting: &mut Vec<Waiter>, response: &ControlResponse) {
-    for waiter in waiting.drain(..) {
-        let _ = waiter.reply.send(response.clone());
-    }
-}
+/// Set by the first thread to [`leave`]: only that one ends the process.
+static LEAVING: AtomicBool = AtomicBool::new(false);
 
 /// A session the extension ended, saved to its folder, whose report is still
 /// to be built. Building can be slow for a large session, so
 /// [`Host::receive`] hands it back to be built with [`Ended::complete`]
 /// without holding the host lock, and then given to [`Host::report_built`].
 #[derive(Debug)]
-pub struct Ended {
+pub(crate) struct Ended {
     dir: PathBuf,
 }
 
 impl Ended {
     /// The session's folder.
+    #[cfg(test)]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
     /// The session's name, its folder's name.
     pub fn session(&self) -> String {
-        self.dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
+        session_name(&self.dir)
     }
 
     /// Turns the session folder into the file people open, and returns its
     /// path. This is the slow part of saving a session: it runs without the
     /// host lock, and never on the way out (see [`Host::shutdown`]).
+    ///
+    /// Until the report builder is added, the session folder stands in for
+    /// the report: this returns the folder itself.
     pub fn complete(&self) -> Result<PathBuf> {
         Ok(self.dir.clone())
     }
 }
 
+fn session_name(dir: &Path) -> String {
+    dir.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Where a `stop` is, for a request that has waited long enough.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopStatus {
+    /// A session it waits for is still being recorded.
+    Recording,
+    /// Its sessions have ended; reports are still being built.
+    Building,
+    /// Nothing left to wait for.
+    Idle,
+}
+
+/// What the host needs to know about a message after handing it on.
+struct About {
+    kind: &'static str,
+    session: Option<String>,
+    request: Option<WaitId>,
+}
+
+impl About {
+    fn of(msg: &FromExtension) -> Self {
+        let (kind, session, request) = match msg {
+            FromExtension::Hello { .. } => ("hello", None, None),
+            FromExtension::Error { request, .. } => ("error", None, *request),
+            FromExtension::SessionStart { session, request, .. } => {
+                ("session-start", Some(session), *request)
+            }
+            FromExtension::Cdp { session, .. } => ("cdp", Some(session), None),
+            FromExtension::Step { session, .. } => ("step", Some(session), None),
+            FromExtension::Mark { session, .. } => ("mark", Some(session), None),
+            FromExtension::Shot { session, .. } => ("shot", Some(session), None),
+            FromExtension::SessionEnd { session, .. } => ("session-end", Some(session), None),
+        };
+        Self {
+            kind,
+            session: session.cloned(),
+            request,
+        }
+    }
+}
+
+/// Counts the messages the host could not handle, by session and kind, so
+/// that a session whose every message fails (a full disk, say) logs the
+/// first failure of each kind and then a count, not one line per message.
+#[derive(Default)]
+struct Failures(HashMap<(String, &'static str), usize>);
+
+impl Failures {
+    /// Counts one failure; whether it is the first of its session and kind,
+    /// and so should be logged.
+    fn count(&mut self, session: &str, kind: &'static str) -> bool {
+        let known = self.0.keys().any(|(s, _)| s == session);
+        // Past the limit, sessions share one count rather than grow the map.
+        let session = if known || self.0.len() < MAX_COUNTED_SESSIONS {
+            session
+        } else {
+            ""
+        };
+        let count = self.0.entry((session.to_string(), kind)).or_insert(0);
+        *count += 1;
+        *count == 1
+    }
+
+    /// Takes the counts of `session`, or of every session when `None`, as
+    /// log lines for the failures that were not logged.
+    fn summary(&mut self, session: Option<&str>) -> Vec<String> {
+        let mut lines = Vec::new();
+        self.0.retain(|(s, kind), count| {
+            if session.is_some_and(|session| session != s) {
+                return true;
+            }
+            if *count > 1 {
+                let whose = if s.is_empty() {
+                    String::new()
+                } else {
+                    format!("session {}: ", log::quote(s))
+                };
+                lines.push(format!(
+                    "{whose}{} more {kind} messages failed after the first one logged",
+                    *count - 1
+                ));
+            }
+            false
+        });
+        lines.sort();
+        lines
+    }
+}
+
 /// Shared state of a running host.
-pub struct Host {
+pub(crate) struct Host {
     paths: Paths,
     store: SessionStore,
     waiting: Waiting,
     /// Sessions that ended whose reports are being built.
     building: Vec<PathBuf>,
+    /// Messages for the extension, sent once the host lock is released.
+    outgoing: Vec<ToExtension>,
     /// Set by [`Host::shutdown`]: why requests made after it fail.
     gone: Option<String>,
     /// Redacts the extension's error messages before they go to the host log.
     log_redactor: Redactor,
+    failures: Failures,
 }
 
 impl Host {
@@ -187,18 +228,15 @@ impl Host {
             paths,
             waiting: Waiting::default(),
             building: Vec::new(),
+            outgoing: Vec::new(),
             gone: None,
             log_redactor: Redactor::new(),
+            failures: Failures::default(),
         }
     }
 
     pub fn is_recording(&self) -> bool {
         self.store.is_recording()
-    }
-
-    /// Whether every session has ended but some of their reports are still being built.
-    pub fn is_building_reports(&self) -> bool {
-        !self.is_recording() && !self.building.is_empty()
     }
 
     /// Fails once the extension has gone away.
@@ -218,30 +256,50 @@ impl Host {
         Ok(())
     }
 
-    /// Registers a CLI request to be answered when the next session starts,
-    /// or with the error the extension reports instead.
+    /// Registers a CLI request to be answered when the session it asks for
+    /// starts, or with the error the extension reports instead. Its ID goes
+    /// to the extension as the `start`'s `request`.
     pub fn wait_for_start(&mut self, reply: Sender<ControlResponse>) -> WaitId {
         let id = self.waiting.next_id();
         match &self.gone {
             Some(gone) => drop(reply.send(gone_response(gone))),
-            None => self.waiting.start.push(Waiter { id, reply }),
+            None => self.waiting.wait_for_start(id, reply),
         }
         id
     }
 
-    /// Registers a CLI request to be answered once no session is being
-    /// recorded and every report is built, with the reports of the sessions
-    /// that ended meanwhile. Registered while nothing is recorded, it is
-    /// answered when a session the host did not record ends (the extension
-    /// may still record a tab whose start the host refused), or when a
-    /// session that starts meanwhile is saved.
-    pub fn wait_for_report(&mut self, reply: Sender<ControlResponse>) -> WaitId {
+    /// Registers a `stop`, to be answered once the sessions being recorded
+    /// now have ended and every report is built, with the reports of the
+    /// sessions that ended meanwhile. Sessions that start later (from the
+    /// popup, say) do not keep it waiting.
+    ///
+    /// Registered while nothing is recorded, it waits for the sessions that
+    /// start meanwhile instead (the extension may be starting a tab as it
+    /// gets `stop`, and then ends it too). It is then answered when such a
+    /// session is saved, or when a session the host did not record ends (the
+    /// extension may record a tab whose start the host refused).
+    pub fn wait_for_stop(&mut self, reply: Sender<ControlResponse>) -> WaitId {
         let id = self.waiting.next_id();
         match &self.gone {
             Some(gone) => drop(reply.send(gone_response(gone))),
-            None => self.waiting.report.push(Waiter { id, reply }),
+            None => self.waiting.wait_for_stop(id, reply, self.store.open_ids()),
         }
         id
+    }
+
+    /// Where the `stop` request `id` is.
+    pub fn stop_status(&self, id: WaitId) -> StopStatus {
+        let recording = self
+            .waiting
+            .stop_sessions(id)
+            .is_some_and(|sessions| sessions.iter().any(|s| self.store.is_open(s)));
+        if recording {
+            StopStatus::Recording
+        } else if !self.building.is_empty() {
+            StopStatus::Building
+        } else {
+            StopStatus::Idle
+        }
     }
 
     /// Forgets a request that stopped waiting, so it does not count later.
@@ -249,22 +307,101 @@ impl Host {
         self.waiting.forget(id);
     }
 
+    /// Takes the messages for the extension, to be sent without the host lock.
+    pub fn take_outgoing(&mut self) -> Vec<ToExtension> {
+        std::mem::take(&mut self.outgoing)
+    }
+
     /// Writes the events of the open sessions to disk.
     pub fn flush(&mut self) {
         if let Err(err) = self.store.flush() {
-            log::info(&format!("error: {err:#}"));
+            if self.failures.count("", "flush") {
+                log::info(&format!("error: {err:#}"));
+            }
         }
     }
 
     /// Handles one message from the extension, building the report of a
-    /// session that ends in place, while the caller holds the host lock.
-    /// The host itself uses [`Host::receive`], which builds reports without it.
+    /// session that ends in place, while the caller holds the host lock,
+    /// and sends what the host has for the extension. The host itself uses
+    /// [`Host::handle_message`], and builds reports without the lock.
+    #[cfg(test)]
     pub fn on_extension_message(&mut self, msg: FromExtension, outbox: &Outbox) -> Result<()> {
-        if let Some(ended) = self.receive(msg)? {
-            let built = ended.complete();
-            self.report_built(ended, built, outbox)?;
+        let result = self.receive(msg).and_then(|ended| match ended {
+            Some(ended) => {
+                let built = ended.complete();
+                self.report_built(ended, built)
+            }
+            None => Ok(()),
+        });
+        for msg in self.take_outgoing() {
+            send(outbox, &msg)?;
         }
-        Ok(())
+        result
+    }
+
+    /// [`Host::receive`], for the main loop: an error is logged (the first of
+    /// its session and kind), and a panic is caught and logged, and the CLI
+    /// requests waiting on the message are answered.
+    pub fn handle_message(&mut self, msg: FromExtension) -> Option<Ended> {
+        let about = About::of(&msg);
+        let ended = match panic::catch_unwind(AssertUnwindSafe(|| self.receive(msg))) {
+            Ok(Ok(ended)) => ended,
+            Ok(Err(err)) => {
+                if self
+                    .failures
+                    .count(about.session.as_deref().unwrap_or_default(), about.kind)
+                {
+                    log::info(&format!("error: {err:#}"));
+                }
+                None
+            }
+            Err(_) => {
+                log::info(&format!("the host panicked handling a {} message", about.kind));
+                self.recover(&about);
+                None
+            }
+        };
+        if let ("session-end", Some(session)) = (about.kind, &about.session) {
+            for line in self.failures.summary(Some(session)) {
+                log::info(&line);
+            }
+        }
+        ended
+    }
+
+    /// Answers the requests a message that made the host panic leaves waiting.
+    fn recover(&mut self, about: &About) {
+        match (about.kind, &about.session) {
+            ("session-start", _) => {
+                let error = ControlResponse::Error {
+                    message: "the host hit an internal error while starting the recording; see host.log"
+                        .into(),
+                };
+                self.waiting.answer_start(about.request, &error);
+            }
+            ("session-end", Some(session)) => {
+                // Its state is unknown: stop recording it, keeping what is on disk.
+                let was_open = self.store.abandon(session);
+                let dir = self.paths.session(session);
+                let is_folder_name = session_name(&dir) == *session;
+                if was_open || (is_folder_name && dir.join(store::EVENTS_FILE).is_file()) {
+                    let failure = format!(
+                        "session {}: the host hit an internal error while saving it; \
+                         what was recorded is in {}",
+                        session_name(&dir),
+                        dir.display()
+                    );
+                    self.waiting.stop_failed(&failure);
+                    self.outgoing.push(ToExtension::ReportFailed {
+                        session: session_name(&dir),
+                        reason: failure,
+                    });
+                }
+                self.answer_stop_if_idle();
+            }
+            _ => {}
+        }
     }
 
     /// Handles one message from the extension. The end of a session comes
@@ -280,17 +417,23 @@ impl Host {
                 log::info(&format!("extension {} connected", log::quote(&version)));
                 Ok(None)
             }
-            FromExtension::Error { error } => {
-                self.extension_error(&error);
+            FromExtension::Error { error, request } => {
+                self.extension_error(&error, request);
                 Ok(None)
             }
-            FromExtension::SessionStart { .. } => {
+            FromExtension::SessionStart {
+                ref session, request, ..
+            } => {
+                let session = session.clone();
                 let started = self.store.handle(msg).map(drop);
                 let response = match &started {
-                    Ok(()) => ControlResponse::Ok,
+                    Ok(()) => {
+                        self.waiting.session_started(&session);
+                        ControlResponse::Ok
+                    }
                     Err(err) => error_response(err),
                 };
-                answer(&mut self.waiting.start, &response);
+                self.waiting.answer_start(request, &response);
                 started.map(|()| None)
             }
             FromExtension::SessionEnd { .. } => match self.store.handle(msg) {
@@ -304,7 +447,7 @@ impl Host {
                     Ok(None)
                 }
                 Err(err) => {
-                    self.waiting.report_failed(format!("{err:#}"));
+                    self.waiting.stop_failed(&format!("{err:#}"));
                     self.answer_stop_if_idle();
                     Err(err)
                 }
@@ -314,67 +457,108 @@ impl Host {
     }
 
     /// Takes the report built for `ended`, or why it could not be built, and
-    /// tells the CLI requests waiting for it and the extension.
-    pub fn report_built(&mut self, ended: Ended, built: Result<PathBuf>, outbox: &Outbox) -> Result<()> {
+    /// tells the CLI requests waiting for it. The extension is told too, by
+    /// a message queued for [`Host::take_outgoing`]: `report`, or
+    /// `report-failed`.
+    pub fn report_built(&mut self, ended: Ended, built: Result<PathBuf>) -> Result<()> {
         self.building.retain(|dir| *dir != ended.dir);
         if self.gone.is_some() {
-            // `shutdown` already answered for this session, with its folder.
+            // `shutdown` already answered for this session, as saved without a report.
             return built.map(drop);
         }
+        let session = ended.session();
         let report = match built {
             Ok(report) => report,
             Err(err) => {
-                let failure = format!("session {}: {err:#}", ended.session());
-                self.waiting.report_failed(failure);
+                // The recording is safe on disk; say why there is no report.
+                let failure = format!(
+                    "session {session} was saved in {}, but its report could not be built: {err:#}; \
+                     rebuild it with `stepcast report {session}`",
+                    ended.dir.display()
+                );
+                self.waiting.stop_failed(&failure);
                 self.answer_stop_if_idle();
+                self.outgoing.push(ToExtension::ReportFailed {
+                    session,
+                    reason: failure,
+                });
                 return Err(err);
             }
         };
         let path = report.display().to_string();
         log::info(&format!("session saved: {path}"));
-        self.waiting.report_saved(path.clone());
+        self.waiting.stop_saved(&path);
         self.answer_stop_if_idle();
-        let session = ended.session();
-        send(outbox, &ToExtension::Report { session, path })
+        self.outgoing.push(ToExtension::Report { session, path });
+        Ok(())
     }
 
-    /// Answers the waiting `stop` requests once nothing is recorded or being
-    /// built any more: `stop` ends every recorded tab, and is answered once
-    /// the last one is saved.
+    /// [`Host::report_built`], for the main loop: an error is logged, and a
+    /// panic is caught and logged, and the session counted as failed.
+    pub fn finish_report(&mut self, ended: Ended, built: Result<PathBuf>) {
+        let (dir, session) = (ended.dir.clone(), ended.session());
+        match panic::catch_unwind(AssertUnwindSafe(|| self.report_built(ended, built))) {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => log::info(&format!("error: session {session}: {err:#}")),
+            Err(_) => {
+                log::info(&format!(
+                    "the host panicked saving the report of session {session}"
+                ));
+                self.building.retain(|d| *d != dir);
+                if self.gone.is_none() {
+                    let failure = format!(
+                        "session {session} was saved in {}, but the host hit an internal error while \
+                         saving its report; rebuild it with `stepcast report {session}`",
+                        dir.display()
+                    );
+                    self.waiting.stop_failed(&failure);
+                    self.answer_stop_if_idle();
+                    self.outgoing.push(ToExtension::ReportFailed {
+                        session,
+                        reason: failure,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Answers the waiting `stop` requests whose sessions have all ended,
+    /// once no report is being built: `stop` ends every recorded tab, and is
+    /// answered once the last one is saved.
     fn answer_stop_if_idle(&mut self) {
-        if self.waiting.report.is_empty() || self.store.is_recording() || !self.building.is_empty() {
+        if !self.building.is_empty() {
             return;
         }
-        let reply = self
-            .waiting
-            .take_stop_reply()
-            .unwrap_or_else(|| ControlResponse::Error {
-                message: NOTHING_RECORDED.into(),
-            });
-        answer(&mut self.waiting.report, &reply);
+        let store = &self.store;
+        self.waiting
+            .answer_stops(|sessions| !sessions.iter().any(|s| store.is_open(s)));
     }
 
-    /// Logs an error the extension reports and passes it on to a waiting
-    /// `start`. Errors carry no request ID, so one that comes while a `start`
-    /// waits is taken as its answer; with none waiting, it is only logged.
-    fn extension_error(&mut self, error: &str) {
+    /// Logs an error the extension reports and passes it on to the `start`
+    /// it answers: the one whose ID it echoes, or with an extension that
+    /// echoes none, every `start` waiting.
+    fn extension_error(&mut self, error: &str, request: Option<WaitId>) {
         let (error, cut) = shorten(error, MAX_FORWARDED_ERROR);
         let mut message = self.log_redactor.redact_text(error);
         log::info(&format!("extension error: {}", log::quote(&message)));
         if cut {
             message.push_str("...");
         }
-        answer(&mut self.waiting.start, &ControlResponse::Error { message });
+        self.waiting
+            .answer_start(request, &ControlResponse::Error { message });
     }
 
     /// Saves every session still open when the extension goes away, and
-    /// answers the CLI requests still waiting, and any made later. Nothing is
-    /// sent to the extension: it is gone. Running it again does nothing.
+    /// answers the CLI requests still waiting, and any made later. Running
+    /// it again does nothing.
     ///
     /// It has to be quick (Chrome kills the host about two seconds after
     /// closing the connection), so it only ends each session's events,
     /// writes its `meta.json` and records it as the latest. It builds no
-    /// report: [`Ended::complete`] is left for when someone asks for one.
+    /// report: [`Ended::complete`] is left for `stepcast report`. Each such
+    /// session goes in the `failed` lines of a waiting `stop`, never with
+    /// the reports, and a `report-failed` for it is queued, for an extension
+    /// still listening (the host was stopped by a signal).
     pub fn shutdown(&mut self, reason: &str) {
         if self.gone.is_some() {
             return;
@@ -382,32 +566,48 @@ impl Host {
         let gone = format!("the extension disconnected: {reason}");
         let gone_reply = gone_response(&gone);
         self.gone = Some(gone);
-        answer(&mut self.waiting.start, &gone_reply);
+        self.waiting.answer_every_start(&gone_reply);
+        let not_built = |dir: &Path| {
+            let session = session_name(dir);
+            let failure = format!(
+                "session {session} was saved in {}, but the host exited before building its report \
+                 ({reason}); build it with `stepcast report {session}`",
+                dir.display()
+            );
+            (session, failure)
+        };
         // Sessions whose reports are still being built are saved already.
-        let building: Vec<String> = self.building.iter().map(|d| d.display().to_string()).collect();
-        for dir in building {
-            self.waiting.report_saved(dir);
-        }
+        let mut unbuilt: Vec<(String, String)> = self.building.iter().map(|dir| not_built(dir)).collect();
         for saved in self.store.finish_all(now_millis(), reason) {
             match saved {
                 Ok(dir) => {
                     self.set_latest(&dir);
                     log::info(&format!("session saved on exit: {}", dir.display()));
-                    self.waiting.report_saved(dir.display().to_string());
+                    unbuilt.push(not_built(&dir));
                 }
                 Err(err) => {
                     log::info(&format!("error saving a session on exit: {err:#}"));
-                    self.waiting.report_failed(format!("{err:#}"));
+                    self.waiting.stop_failed(&format!("{err:#}"));
                 }
             }
         }
-        let reply = self.waiting.take_stop_reply().unwrap_or(gone_reply);
-        answer(&mut self.waiting.report, &reply);
+        for (session, failure) in unbuilt {
+            self.waiting.stop_failed(&failure);
+            self.outgoing.push(ToExtension::ReportFailed {
+                session,
+                reason: failure,
+            });
+        }
+        self.waiting.answer_every_stop(&gone_reply);
+        for line in self.failures.summary(None) {
+            log::info(&line);
+        }
     }
 
-    /// Records `dir` as the latest session, for `stepcast open`. Quick: it
-    /// runs under the host lock and on the way out. A failure is only logged,
-    /// since the session itself is saved.
+    /// Records `dir` as the latest session, for `stepcast open`: `latest`
+    /// always names the session folder, whose report is `report.html` in it
+    /// once built. Quick: it runs under the host lock and on the way out. A
+    /// failure is only logged, since the session itself is saved.
     fn set_latest(&self, dir: &Path) {
         let latest = self.paths.latest();
         if let Err(err) = write_atomic(&latest, dir.display().to_string().as_bytes()) {
@@ -443,35 +643,52 @@ fn shorten(text: &str, max: usize) -> (&str, bool) {
     (text[..end].trim_end(), true)
 }
 
-/// Writes `contents` to `path` through a temporary file in the same folder,
-/// so a reader never finds the file half written.
-pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    let written = fs::write(&tmp, contents).and_then(|()| fs::rename(&tmp, path));
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    written
-}
-
 /// Locks `mutex`, turning a poisoned lock (a thread panicked while holding it) into an error.
 pub(crate) fn lock<'a, T: ?Sized>(mutex: &'a Mutex<T>, what: &str) -> Result<MutexGuard<'a, T>> {
-    mutex.lock().map_err(|_| anyhow::anyhow!("{what} lock poisoned"))
+    mutex.lock().map_err(|_| anyhow!("{what} lock poisoned"))
 }
 
-/// Sends one message to the extension.
-pub fn send(outbox: &Outbox, msg: &ToExtension) -> Result<()> {
-    let mut out = lock(outbox, "outbox")?;
-    framing::write(&mut *out, msg)
+/// Locks `mutex` if it comes free within `wait`; a poisoned lock is taken as it is.
+fn lock_within<T: ?Sized>(mutex: &Mutex<T>, wait: Duration) -> Option<MutexGuard<'_, T>> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(TryLockError::WouldBlock) => return None,
+        }
+    }
+}
+
+/// Sends one message to the extension. A panic while writing (a bug) is
+/// caught; it leaves the outbox poisoned, since a frame may be cut short,
+/// and every later message fails as if the extension had gone.
+pub(crate) fn send(outbox: &Outbox, msg: &ToExtension) -> Result<()> {
+    // The guard is taken inside the closure, so that a panic poisons the lock.
+    panic::catch_unwind(AssertUnwindSafe(|| {
+        let mut out = outbox
+            .lock()
+            .map_err(|_| anyhow!("an earlier message to the extension was cut short"))?;
+        framing::write(&mut *out, msg)
+    }))
+    .unwrap_or_else(|_| Err(anyhow!("the host panicked writing to the extension")))
+}
+
+/// Sends messages to the extension, logging the ones that cannot be sent.
+fn tell(outbox: &Outbox, messages: Vec<ToExtension>) {
+    for msg in messages {
+        if let Err(err) = send(outbox, &msg) {
+            log::info(&format!("sending to the extension: {err:#}"));
+        }
+    }
 }
 
 /// Runs the host until the browser closes the connection.
 pub fn run(paths: Paths) -> Result<()> {
-    prepare_root(&paths)?;
+    files::prepare_root(&paths)?;
     log::init(paths.host_log());
     log::info("host started");
     log_panics();
@@ -486,7 +703,7 @@ pub fn run(paths: Paths) -> Result<()> {
         outbox.clone(),
         CONTROL_RETRY,
     ));
-    exit_on_signal(&host, &control);
+    exit_on_signal(&host, &control, &outbox);
 
     let mut input = BufReader::with_capacity(INPUT_BUFFER, io::stdin().lock());
     let result = serve_extension(&mut input, &host, &outbox);
@@ -494,47 +711,80 @@ pub fn run(paths: Paths) -> Result<()> {
         Ok(()) => "the browser closed the connection".to_string(),
         Err(err) => format!("{err:#}"),
     };
-    leave(&control, &host, &reason);
+    leave(&control, &host, &outbox, &reason);
     result
 }
 
 /// Frees the control socket, saves the open sessions and lets the answered
 /// control requests write their replies, before the process ends.
-fn leave(control: &control::ControlSlot, host: &Mutex<Host>, reason: &str) {
+///
+/// The browser closing the connection and a stop signal can both get here.
+/// Only the first caller goes on to end the process; a second one waits
+/// here for good, so the process never exits from two threads at once.
+fn leave(control: &control::ControlSlot, host: &Mutex<Host>, outbox: &Outbox, reason: &str) {
+    if LEAVING.swap(true, Ordering::AcqRel) {
+        loop {
+            thread::park();
+        }
+    }
     log::info(&format!("host exiting: {reason}"));
+    let deadline = Instant::now() + REPLY_GRACE;
     control.release();
-    // Save the sessions even if a thread panicked while holding the lock.
-    host.lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .shutdown(reason);
+    // The lock is free unless a message is being handled; a host stuck in
+    // one (a bug, a hung disk) still exits, its events on disk up to the last flush.
+    let outgoing = match lock_within(host, LEAVE_LOCK_WAIT) {
+        Some(mut host) => {
+            host.shutdown(reason);
+            host.take_outgoing()
+        }
+        None => {
+            log::info("the host was busy for too long: open sessions are left without meta.json");
+            Vec::new()
+        }
+    };
+    // Told from another thread: an extension that stops reading must not keep the host from exiting.
+    let (told, sent) = mpsc::channel();
+    if !outgoing.is_empty() {
+        let outbox = outbox.clone();
+        thread::spawn(move || {
+            tell(&outbox, outgoing);
+            let _ = told.send(());
+        });
+    }
     // Threads are killed when the process ends: let the answered requests reply first.
     if !control.wait_for_replies(REPLY_GRACE) {
         log::info("exiting before every control request was answered");
     }
+    let _ = sent.recv_timeout(deadline.saturating_duration_since(Instant::now()));
 }
 
 /// On SIGTERM or SIGINT, leaves as when the browser closes the connection,
-/// then ends the process with the usual 128 + signal status.
-fn exit_on_signal(host: &Arc<Mutex<Host>>, control: &Arc<control::ControlSlot>) {
+/// then ends the process with the usual 128 + signal status. A second
+/// signal ends it at once.
+fn exit_on_signal(host: &Arc<Mutex<Host>>, control: &Arc<control::ControlSlot>, outbox: &Outbox) {
     let signals = match signals::watch() {
         Ok(signals) => signals,
         Err(err) => {
+            signals::restore_defaults();
             log::info(&format!(
                 "cannot catch SIGTERM, a stop signal will lose open sessions: {err}"
             ));
             return;
         }
     };
-    let (host, control) = (host.clone(), control.clone());
+    let (host, control, outbox) = (host.clone(), control.clone(), outbox.clone());
     thread::spawn(move || {
-        let Some(signal) = signals.wait() else { return };
-        leave(&control, &host, &format!("the host received {signal}"));
-        let status = if signal == "SIGINT" {
-            libc::SIGINT
-        } else {
-            libc::SIGTERM
+        let Some(signal) = signals.wait() else {
+            signals::restore_defaults();
+            log::info(
+                "cannot read stop signals any more: SIGTERM now ends the host without saving its sessions",
+            );
+            return;
         };
-        std::process::exit(128 + status);
+        signals::restore_defaults();
+        let name = signals::name(signal);
+        leave(&control, &host, &outbox, &format!("the host received {name}"));
+        std::process::exit(128 + signal);
     });
 }
 
@@ -561,7 +811,8 @@ fn catch<T>(what: impl FnOnce() -> String, f: impl FnOnce() -> Result<T>) -> Res
 ///
 /// Events reach the disk each time the host has handled all the input it
 /// has read, so a host that is killed loses little, and a busy stream is
-/// still written in large pieces.
+/// still written in large pieces. What the host has for the extension is
+/// sent after the host lock is released.
 fn serve_extension<R: Read>(input: &mut BufReader<R>, host: &Mutex<Host>, outbox: &Outbox) -> Result<()> {
     while let Some(frame) = framing::read_frame(input)? {
         let msg = parse(frame);
@@ -569,31 +820,24 @@ fn serve_extension<R: Read>(input: &mut BufReader<R>, host: &Mutex<Host>, outbox
         if msg.is_none() && !caught_up {
             continue;
         }
-        let ended = {
+        let (ended, outgoing) = {
             let mut host = lock(host, "host")?;
-            let ended = msg.and_then(|msg| {
-                let kind = kind(&msg);
-                let received = catch(|| format!("handling a {kind} message"), || host.receive(msg));
-                received.unwrap_or_else(|err| {
-                    log::info(&format!("error: {err:#}"));
-                    None
-                })
-            });
+            let ended = msg.and_then(|msg| host.handle_message(msg));
             if caught_up {
                 host.flush();
             }
-            ended
+            (ended, host.take_outgoing())
         };
+        tell(outbox, outgoing);
         // Built without the host lock, so the CLI is answered meanwhile.
         if let Some(ended) = ended {
             let built = catch(|| "building a report".into(), || ended.complete());
-            let mut host = lock(host, "host")?;
-            if let Err(err) = catch(
-                || "saving a report".into(),
-                || host.report_built(ended, built, outbox),
-            ) {
-                log::info(&format!("error: {err:#}"));
-            }
+            let outgoing = {
+                let mut host = lock(host, "host")?;
+                host.finish_report(ended, built);
+                host.take_outgoing()
+            };
+            tell(outbox, outgoing);
         }
     }
     Ok(())
@@ -616,20 +860,6 @@ fn parse(frame: Frame) -> Option<FromExtension> {
         .ok()
 }
 
-/// The `type` of a message, for the log.
-fn kind(msg: &FromExtension) -> &'static str {
-    match msg {
-        FromExtension::Hello { .. } => "hello",
-        FromExtension::Error { .. } => "error",
-        FromExtension::SessionStart { .. } => "session-start",
-        FromExtension::Cdp { .. } => "cdp",
-        FromExtension::Step { .. } => "step",
-        FromExtension::Mark { .. } => "mark",
-        FromExtension::Shot { .. } => "shot",
-        FromExtension::SessionEnd { .. } => "session-end",
-    }
-}
-
 /// Says which message could not be read without logging its content, which
 /// is unredacted page data (serde's messages quote the values they reject).
 fn describe_unreadable(body: &[u8], err: &serde_json::Error) -> String {
@@ -646,18 +876,6 @@ fn describe_unreadable(body: &[u8], err: &serde_json::Error) -> String {
     )
 }
 
-/// Creates the data folder, readable only by the user: sessions hold page
-/// data, and the control socket lives there.
-fn prepare_root(paths: &Paths) -> Result<()> {
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(paths.sessions())
-        .with_context(|| format!("creating {}", paths.sessions().display()))?;
-    fs::set_permissions(paths.root(), Permissions::from_mode(0o700))
-        .with_context(|| format!("making {} private", paths.root().display()))
-}
-
 fn now_millis() -> Millis {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -671,13 +889,14 @@ mod tests {
     use crate::host::store::read_records;
     use crate::protocol::Record;
     use serde_json::json;
+    use std::fs;
     use std::io::Cursor;
     use std::sync::mpsc;
 
     fn setup() -> (tempfile::TempDir, Paths, Host, Outbox) {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::new(tmp.path());
-        prepare_root(&paths).unwrap();
+        files::prepare_root(&paths).unwrap();
         let host = Host::new(paths.clone());
         let outbox: Outbox = Arc::new(Mutex::new(Vec::<u8>::new()));
         (tmp, paths, host, outbox)
@@ -689,6 +908,7 @@ mod tests {
             t: 1.0,
             url: "https://app.test".into(),
             title: String::new(),
+            request: None,
         }
     }
 
@@ -767,7 +987,7 @@ mod tests {
         let (_tmp, _paths, mut host, outbox) = setup();
         host.on_extension_message(start("s1"), &outbox).unwrap();
         let (reply, report) = mpsc::channel();
-        host.wait_for_report(reply);
+        host.wait_for_stop(reply);
         // A second start for the same session fails, but stop still waits for the end.
         assert!(host.on_extension_message(start("s1"), &outbox).is_err());
         assert!(report.try_recv().is_err());
@@ -781,7 +1001,7 @@ mod tests {
         host.on_extension_message(start("a"), &outbox).unwrap();
         host.on_extension_message(start("b"), &outbox).unwrap();
         let (reply, report) = mpsc::channel();
-        host.wait_for_report(reply);
+        host.wait_for_stop(reply);
         host.on_extension_message(end("a"), &outbox).unwrap();
         assert!(report.try_recv().is_err());
         host.on_extension_message(end("b"), &outbox).unwrap();
@@ -800,7 +1020,7 @@ mod tests {
         host.on_extension_message(start("late"), &outbox).unwrap();
         host.on_extension_message(end("early"), &outbox).unwrap();
         let (reply, report) = mpsc::channel();
-        host.wait_for_report(reply);
+        host.wait_for_stop(reply);
         host.on_extension_message(end("late"), &outbox).unwrap();
         assert!(
             matches!(report.try_recv(), Ok(ControlResponse::Report { path, others, .. }) if path.ends_with("late") && others.is_empty())
@@ -812,7 +1032,7 @@ mod tests {
         let (_tmp, _paths, mut host, outbox) = setup();
         host.on_extension_message(start("s1"), &outbox).unwrap();
         let (reply, report) = mpsc::channel();
-        host.wait_for_report(reply);
+        host.wait_for_stop(reply);
         // A tab whose start the host refused still sends its end.
         host.on_extension_message(end("refused"), &outbox).unwrap();
         assert!(report.try_recv().is_err());
@@ -829,7 +1049,7 @@ mod tests {
         let (reply, started) = mpsc::channel();
         host.wait_for_start(reply);
         let (reply, report) = mpsc::channel();
-        host.wait_for_report(reply);
+        host.wait_for_stop(reply);
         for answer in [started.try_recv(), report.try_recv()] {
             assert!(
                 matches!(&answer, Ok(ControlResponse::Error { message }) if message.contains("disconnected")),
@@ -850,6 +1070,7 @@ mod tests {
         host.wait_for_start(reply);
         let error = FromExtension::Error {
             error: "no tab to record".into(),
+            request: None,
         };
         host.on_extension_message(error, &outbox).unwrap();
         assert!(
@@ -862,7 +1083,7 @@ mod tests {
         let (_tmp, paths, mut host, outbox) = setup();
         host.on_extension_message(start("s1"), &outbox).unwrap();
         let (reply, report) = mpsc::channel();
-        host.wait_for_report(reply);
+        host.wait_for_stop(reply);
         let (reply, started) = mpsc::channel();
         host.wait_for_start(reply);
 
@@ -874,10 +1095,17 @@ mod tests {
             read_records(&dir).unwrap().last(),
             Some(Record::SessionEnd { reason, .. }) if reason == "the browser closed the connection"
         ));
+        // Saved without a report: never listed as one.
+        let reply = report.try_recv().unwrap();
         assert!(
-            matches!(report.try_recv(), Ok(ControlResponse::Report { path, .. }) if path.ends_with("s1"))
+            matches!(&reply, ControlResponse::Error { message } if message.contains(&format!("saved in {}", dir.display())) && message.ends_with("build it with `stepcast report s1`")),
+            "{reply:?}"
         );
         assert!(matches!(started.try_recv(), Ok(ControlResponse::Error { .. })));
+        assert!(matches!(
+            host.take_outgoing().as_slice(),
+            [ToExtension::ReportFailed { session, reason }] if session == "s1" && reason.contains("stepcast report s1")
+        ));
         assert_eq!(
             fs::read_to_string(paths.latest()).unwrap(),
             dir.display().to_string()
@@ -948,7 +1176,7 @@ mod tests {
         let (reply, started) = mpsc::channel();
         host.wait_for_start(reply);
         let error = format!("line one\n1766000000 [999] forged {}", "word ".repeat(100_000));
-        host.on_extension_message(FromExtension::Error { error }, &outbox)
+        host.on_extension_message(FromExtension::Error { error, request: None }, &outbox)
             .unwrap();
         let Ok(ControlResponse::Error { message }) = started.try_recv() else {
             panic!("start was not answered")
@@ -971,7 +1199,7 @@ mod tests {
         host.on_extension_message(start("a"), &outbox).unwrap();
         host.on_extension_message(start("b"), &outbox).unwrap();
         let (reply, report) = mpsc::channel();
-        host.wait_for_report(reply);
+        host.wait_for_stop(reply);
         // Session b's folder disappears, so its meta.json cannot be written.
         fs::remove_dir_all(paths.session("b")).unwrap();
         host.on_extension_message(end("a"), &outbox).unwrap();
@@ -989,7 +1217,7 @@ mod tests {
         let (_tmp, paths, mut host, outbox) = setup();
         host.on_extension_message(start("a"), &outbox).unwrap();
         let (reply, report) = mpsc::channel();
-        host.wait_for_report(reply);
+        host.wait_for_stop(reply);
         fs::remove_dir_all(paths.session("a")).unwrap();
         assert!(host.on_extension_message(end("a"), &outbox).is_err());
         assert!(
@@ -1003,11 +1231,11 @@ mod tests {
         host.on_extension_message(start("a"), &outbox).unwrap();
         host.on_extension_message(start("b"), &outbox).unwrap();
         let (reply, first) = mpsc::channel();
-        let id = host.wait_for_report(reply);
+        let id = host.wait_for_stop(reply);
         host.on_extension_message(end("a"), &outbox).unwrap();
         host.forget(id);
         let (reply, second) = mpsc::channel();
-        host.wait_for_report(reply);
+        host.wait_for_stop(reply);
         host.on_extension_message(end("b"), &outbox).unwrap();
         assert!(first.try_recv().is_err());
         assert!(
@@ -1020,7 +1248,7 @@ mod tests {
         let (_tmp, _paths, mut host, outbox) = setup();
         assert!(host.on_extension_message(start("../refused"), &outbox).is_err());
         let (reply, report) = mpsc::channel();
-        host.wait_for_report(reply);
+        host.wait_for_stop(reply);
         host.on_extension_message(end("../refused"), &outbox).unwrap();
         assert!(
             matches!(report.try_recv(), Ok(ControlResponse::Error { message }) if message == NOTHING_RECORDED)
@@ -1032,9 +1260,10 @@ mod tests {
         let (_tmp, paths, mut host, outbox) = setup();
         host.on_extension_message(start("s1"), &outbox).unwrap();
         let (reply, report) = mpsc::channel();
-        host.wait_for_report(reply);
+        let id = host.wait_for_stop(reply);
+        assert_eq!(host.stop_status(id), StopStatus::Recording);
         let ended = host.receive(end("s1")).unwrap().expect("the session ended");
-        assert!(host.is_building_reports());
+        assert_eq!(host.stop_status(id), StopStatus::Building);
         assert!(report.try_recv().is_err());
         // The latest session is known before its report is built.
         assert_eq!(
@@ -1042,29 +1271,91 @@ mod tests {
             ended.dir().display().to_string()
         );
         let built = ended.complete();
-        host.report_built(ended, built, &outbox).unwrap();
-        assert!(!host.is_building_reports());
+        host.report_built(ended, built).unwrap();
+        assert_eq!(host.stop_status(id), StopStatus::Idle);
         assert!(
             matches!(report.try_recv(), Ok(ControlResponse::Report { path, .. }) if path.ends_with("s1"))
         );
     }
 
     #[test]
-    fn shutdown_lists_sessions_whose_reports_are_being_built() {
+    fn a_built_report_is_queued_for_the_extension_not_written() {
         let (_tmp, _paths, mut host, outbox) = setup();
+        host.on_extension_message(start("s1"), &outbox).unwrap();
+        let ended = host.receive(end("s1")).unwrap().unwrap();
+        let built = ended.complete();
+        // Nothing is written under the host lock: the message waits in the queue.
+        host.report_built(ended, built).unwrap();
+        assert!(matches!(
+            host.take_outgoing().as_slice(),
+            [ToExtension::Report { session, path }] if session == "s1" && path.ends_with("s1")
+        ));
+        assert!(host.take_outgoing().is_empty());
+    }
+
+    #[test]
+    fn a_failed_report_build_tells_stop_and_the_extension() {
+        let (_tmp, paths, mut host, outbox) = setup();
+        host.on_extension_message(start("s1"), &outbox).unwrap();
+        let (reply, report) = mpsc::channel();
+        host.wait_for_stop(reply);
+        let ended = host.receive(end("s1")).unwrap().unwrap();
+        assert!(host.report_built(ended, Err(anyhow!("disk full"))).is_err());
+        let expected = format!(
+            "session s1 was saved in {}, but its report could not be built: disk full; \
+             rebuild it with `stepcast report s1`",
+            paths.session("s1").display()
+        );
+        assert_eq!(
+            report.try_recv().unwrap(),
+            ControlResponse::Error {
+                message: expected.clone()
+            }
+        );
+        assert_eq!(
+            host.take_outgoing(),
+            vec![ToExtension::ReportFailed {
+                session: "s1".into(),
+                reason: expected
+            }]
+        );
+    }
+
+    #[test]
+    fn shutdown_never_lists_a_folder_as_a_report() {
+        let (_tmp, _paths, mut host, outbox) = setup();
+        host.on_extension_message(start("done"), &outbox).unwrap();
         host.on_extension_message(start("built"), &outbox).unwrap();
         host.on_extension_message(start("open"), &outbox).unwrap();
         let (reply, report) = mpsc::channel();
-        host.wait_for_report(reply);
+        host.wait_for_stop(reply);
+        host.on_extension_message(end("done"), &outbox).unwrap();
         let ended = host.receive(end("built")).unwrap().unwrap();
         host.shutdown("the browser closed the connection");
-        let Ok(ControlResponse::Report { path, others, .. }) = report.try_recv() else {
+        let Ok(ControlResponse::Report { path, others, failed }) = report.try_recv() else {
             panic!("stop was not answered with the reports")
         };
-        assert!(path.ends_with("open") && others.len() == 1 && others[0].ends_with("built"));
+        assert!(path.ends_with("done") && others.is_empty(), "{path} {others:?}");
+        assert_eq!(failed.len(), 2, "{failed:?}");
+        assert!(failed[0].starts_with("session built was saved in"), "{failed:?}");
+        assert!(failed[1].starts_with("session open was saved in"), "{failed:?}");
+        assert!(
+            failed
+                .iter()
+                .all(|f| f.contains("(the browser closed the connection)"))
+        );
         // The report finished after shutdown goes nowhere, and does not fail.
         let built = ended.complete();
-        host.report_built(ended, built, &outbox).unwrap();
+        host.report_built(ended, built).unwrap();
+        let sessions: Vec<_> = host
+            .take_outgoing()
+            .into_iter()
+            .map(|msg| match msg {
+                ToExtension::ReportFailed { session, .. } => session,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(sessions, ["built", "open"]);
     }
 
     #[test]
@@ -1079,20 +1370,162 @@ mod tests {
         assert!(err.contains("disconnected: first"), "{err}");
     }
 
-    #[test]
-    fn atomic_writes_leave_no_temporary_file() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("latest");
-        write_atomic(&path, b"one").unwrap();
-        write_atomic(&path, b"two").unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "two");
-        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    fn panicking_in(host: &mut Host, place: &'static str) {
+        host.store.panic_in = Some(place);
     }
 
     #[test]
-    fn data_folder_is_private() {
-        let (_tmp, paths, _host, _outbox) = setup();
-        let mode = fs::metadata(paths.root()).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o700);
+    fn a_panic_starting_a_session_answers_the_start() {
+        let (_tmp, _paths, mut host, _outbox) = setup();
+        let (reply, started) = mpsc::channel();
+        host.wait_for_start(reply);
+        panicking_in(&mut host, "session-start");
+        let host = Mutex::new(host);
+        let outbox: Outbox = Arc::new(Mutex::new(Vec::<u8>::new()));
+        serve(
+            frames(&[json!({"type": "session-start", "session": "s1", "t": 1.0, "url": "u"})]),
+            &host,
+            &outbox,
+        )
+        .unwrap();
+        assert!(
+            matches!(started.try_recv(), Ok(ControlResponse::Error { message }) if message.contains("internal error"))
+        );
+        assert!(!host.lock().unwrap().is_recording());
+    }
+
+    #[test]
+    fn a_panic_saving_a_session_answers_stop_and_the_extension() {
+        let (_tmp, paths, mut host, _outbox) = setup();
+        let sent = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let outbox: Outbox = sent.clone();
+        host.on_extension_message(start("a"), &outbox).unwrap();
+        host.on_extension_message(start("b"), &outbox).unwrap();
+        let (reply, report) = mpsc::channel();
+        host.wait_for_stop(reply);
+        let host = Mutex::new(host);
+        serve(
+            frames(&[json!({"type": "session-end", "session": "a", "t": 2.0})]),
+            &host,
+            &outbox,
+        )
+        .unwrap();
+        panicking_in(&mut host.lock().unwrap(), "session-end");
+        serve(
+            frames(&[json!({"type": "session-end", "session": "b", "t": 2.0})]),
+            &host,
+            &outbox,
+        )
+        .unwrap();
+        let Ok(ControlResponse::Report { path, failed, .. }) = report.try_recv() else {
+            panic!("stop was not answered")
+        };
+        assert!(path.ends_with("a"), "{path}");
+        assert_eq!(
+            failed,
+            [format!(
+                "session b: the host hit an internal error while saving it; what was recorded is in {}",
+                paths.session("b").display()
+            )]
+        );
+        assert!(!host.lock().unwrap().is_recording());
+        let bytes = sent.lock().unwrap().clone();
+        let mut input = Cursor::new(bytes);
+        let told: Vec<ToExtension> = std::iter::from_fn(|| framing::read(&mut input).unwrap()).collect();
+        assert!(
+            matches!(told.as_slice(), [ToExtension::Report { session: a, .. }, ToExtension::ReportFailed { session: b, .. }] if a == "a" && b == "b"),
+            "{told:?}"
+        );
+    }
+
+    #[test]
+    fn a_session_started_while_stop_waits_does_not_keep_it_waiting() {
+        let (_tmp, _paths, mut host, outbox) = setup();
+        host.on_extension_message(start("cli"), &outbox).unwrap();
+        let (reply, report) = mpsc::channel();
+        host.wait_for_stop(reply);
+        // Started from the popup after the extension stopped the first tab.
+        host.on_extension_message(start("popup"), &outbox).unwrap();
+        host.on_extension_message(end("cli"), &outbox).unwrap();
+        assert!(
+            matches!(report.try_recv(), Ok(ControlResponse::Report { path, others, .. }) if path.ends_with("cli") && others.is_empty())
+        );
+        assert!(host.is_recording());
+    }
+
+    #[test]
+    fn a_stop_asked_while_nothing_is_recorded_waits_for_a_session_starting_meanwhile() {
+        let (_tmp, _paths, mut host, outbox) = setup();
+        let (reply, report) = mpsc::channel();
+        let id = host.wait_for_stop(reply);
+        host.on_extension_message(start("racing"), &outbox).unwrap();
+        assert_eq!(host.stop_status(id), StopStatus::Recording);
+        // The end of a tab the host did not record no longer answers it.
+        host.on_extension_message(end("refused"), &outbox).unwrap();
+        assert!(report.try_recv().is_err());
+        host.on_extension_message(end("racing"), &outbox).unwrap();
+        assert!(
+            matches!(report.try_recv(), Ok(ControlResponse::Report { path, .. }) if path.ends_with("racing"))
+        );
+    }
+
+    #[test]
+    fn the_extension_answers_the_start_whose_request_it_echoes() {
+        let (_tmp, _paths, mut host, outbox) = setup();
+        let (reply, first) = mpsc::channel();
+        let one = host.wait_for_start(reply);
+        let (reply, second) = mpsc::channel();
+        let two = host.wait_for_start(reply);
+        let started = FromExtension::SessionStart {
+            session: "s2".into(),
+            t: 1.0,
+            url: "u".into(),
+            title: String::new(),
+            request: Some(two),
+        };
+        host.on_extension_message(started, &outbox).unwrap();
+        assert_eq!(second.try_recv().unwrap(), ControlResponse::Ok);
+        assert!(first.try_recv().is_err());
+        // A recording started from the popup answers no start.
+        host.on_extension_message(start("popup"), &outbox).unwrap();
+        assert!(first.try_recv().is_err());
+        let error = FromExtension::Error {
+            error: "no tab matches".into(),
+            request: Some(one),
+        };
+        host.on_extension_message(error, &outbox).unwrap();
+        assert!(
+            matches!(first.try_recv(), Ok(ControlResponse::Error { message }) if message == "no tab matches")
+        );
+    }
+
+    #[test]
+    fn repeated_failures_are_counted_not_logged() {
+        let mut failures = Failures::default();
+        assert!(failures.count("s1", "shot"));
+        assert!(!failures.count("s1", "shot"));
+        assert!(!failures.count("s1", "shot"));
+        assert!(failures.count("s1", "mark"));
+        assert!(failures.count("s2", "shot"));
+        assert_eq!(
+            failures.summary(Some("s1")),
+            ["session \"s1\": 2 more shot messages failed after the first one logged"]
+        );
+        assert!(failures.count("s1", "shot"), "counted afresh once summed up");
+        for i in 0..MAX_COUNTED_SESSIONS * 2 {
+            failures.count(&format!("bad{i}"), "session-start");
+        }
+        assert!(failures.0.len() <= MAX_COUNTED_SESSIONS + 1);
+    }
+
+    #[test]
+    fn leaving_waits_only_so_long_for_a_busy_host() {
+        let mutex = Mutex::new(0);
+        let held = mutex.lock().unwrap();
+        let begun = Instant::now();
+        assert!(lock_within(&mutex, Duration::from_millis(50)).is_none());
+        assert!(begun.elapsed() >= Duration::from_millis(50));
+        drop(held);
+        assert!(lock_within(&mutex, Duration::from_millis(50)).is_some());
     }
 }

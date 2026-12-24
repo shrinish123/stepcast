@@ -68,9 +68,14 @@ impl Host {
     }
 
     fn signal(&self, signal: libc::c_int) {
+        assert!(self.try_signal(signal), "the host is gone");
+    }
+
+    /// Sends `signal`; whether the host was still there to get it.
+    fn try_signal(&self, signal: libc::c_int) -> bool {
         let pid = libc::pid_t::try_from(self.child.id()).unwrap();
         // SAFETY: kill only takes a process ID and a signal number.
-        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+        unsafe { libc::kill(pid, signal) == 0 }
     }
 
     fn wait_for_exit(&mut self) -> ExitStatus {
@@ -209,4 +214,75 @@ fn an_extension_error_cannot_forge_or_flood_log_lines() {
     let mut rest = Vec::new();
     host.stdout.read_to_end(&mut rest).unwrap();
     assert!(rest.is_empty());
+}
+
+#[test]
+fn sigint_saves_open_sessions_and_exits_with_its_status() {
+    let mut host = Host::start();
+    start_session(&mut host, "s1", 2);
+    wait_for_marks(&host, "s1", 2);
+    host.signal(libc::SIGINT);
+    assert_eq!(host.wait_for_exit().code(), Some(128 + libc::SIGINT));
+    let dir = host.path("sessions/s1");
+    assert!(dir.join("meta.json").exists());
+    assert!(matches!(
+        records(&dir).last(),
+        Some(Record::SessionEnd { reason, .. }) if reason == "the host received SIGINT"
+    ));
+}
+
+#[test]
+fn a_browser_that_stops_reading_does_not_keep_the_host_from_saving_and_exiting() {
+    let mut host = Host::start();
+    start_session(&mut host, "s1", 0);
+    start_session(&mut host, "s2", 1);
+    wait_for_marks(&host, "s2", 1);
+    let socket = host.socket();
+    wait_until("the socket is served", || socket.exists());
+    // Nobody reads the host's stdout: marks fill the pipe, and their writes block.
+    for _ in 0..8 {
+        let socket = socket.clone();
+        thread::spawn(move || {
+            let mark = ControlRequest::Mark {
+                text: "x".repeat(60_000),
+            };
+            let _ = control::request(&socket, &mark);
+        });
+    }
+    thread::sleep(Duration::from_millis(300));
+    // Telling the extension about s1's report blocks too, but not the host lock.
+    host.send(json!({"type": "session-end", "session": "s1", "t": 3.0}));
+    let s1 = host.path("sessions/s1");
+    wait_until("s1 is saved", || s1.join("meta.json").exists());
+    thread::sleep(Duration::from_millis(100));
+
+    let begun = Instant::now();
+    host.signal(libc::SIGTERM);
+    assert_eq!(host.wait_for_exit().code(), Some(128 + libc::SIGTERM));
+    assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
+    let s2 = host.path("sessions/s2");
+    assert!(s2.join("meta.json").exists());
+    assert_eq!(
+        fs::read_to_string(host.path("latest")).unwrap(),
+        s2.display().to_string()
+    );
+}
+
+#[test]
+fn closing_the_connection_and_a_stop_signal_together_exit_once() {
+    for delay in [0, 1, 10] {
+        let mut host = Host::start();
+        start_session(&mut host, "s1", 1);
+        wait_for_marks(&host, "s1", 1);
+        host.close_stdin();
+        thread::sleep(Duration::from_millis(delay));
+        host.try_signal(libc::SIGTERM);
+        let code = host.wait_for_exit().code();
+        assert!(
+            matches!(code, Some(0) | Some(143)),
+            "delay {delay} ms: exit {code:?}"
+        );
+        assert!(host.path("sessions/s1/meta.json").exists(), "delay {delay} ms");
+        assert!(!host.socket().exists(), "delay {delay} ms");
+    }
 }
