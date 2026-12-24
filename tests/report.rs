@@ -42,6 +42,7 @@ fn builds_a_self_contained_report() {
             t: 1000.0,
             url: "https://app.test/projects".into(),
             title: "Projects".into(),
+            request: None,
         },
     );
     session(

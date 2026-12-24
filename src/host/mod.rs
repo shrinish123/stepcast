@@ -103,9 +103,6 @@ impl Ended {
     /// Turns the session folder into the file people open, and returns its
     /// path. This is the slow part of saving a session: it runs without the
     /// host lock, and never on the way out (see [`Host::shutdown`]).
-    ///
-    /// Until the report builder is added, the session folder stands in for
-    /// the report: this returns the folder itself.
     pub fn complete(&self) -> Result<PathBuf> {
         crate::report::build(&self.dir)
     }
@@ -1401,7 +1398,7 @@ mod tests {
         host.report_built(ended, built).unwrap();
         assert!(matches!(
             host.take_outgoing().as_slice(),
-            [ToExtension::Report { session, path }] if session == "s1" && path.ends_with("s1")
+            [ToExtension::Report { session, path }] if session == "s1" && path.ends_with("s1/report.html")
         ));
         assert!(host.take_outgoing().is_empty());
     }
@@ -1452,7 +1449,7 @@ mod tests {
         host.shutdown("the browser closed the connection");
         let (reports, failed) = stopped(report.try_recv());
         assert!(
-            matches!(reports.as_slice(), [path] if path.ends_with("done")),
+            matches!(reports.as_slice(), [path] if path.ends_with("done/report.html")),
             "{reports:?}"
         );
         assert_eq!(failed.len(), 2, "{failed:?}");
@@ -1544,7 +1541,7 @@ mod tests {
         .unwrap();
         let (reports, failed) = stopped(report.try_recv());
         assert!(
-            matches!(reports.as_slice(), [path] if path.ends_with("a")),
+            matches!(reports.as_slice(), [path] if path.ends_with("a/report.html")),
             "{reports:?}"
         );
         assert_eq!(
@@ -1579,7 +1576,7 @@ mod tests {
         host.on_extension_message(end("cli"), &outbox).unwrap();
         let (reports, _) = stopped(report.try_recv());
         assert!(
-            matches!(reports.as_slice(), [path] if path.ends_with("cli")),
+            matches!(reports.as_slice(), [path] if path.ends_with("cli/report.html")),
             "{reports:?}"
         );
         assert!(host.is_recording());
@@ -1598,7 +1595,7 @@ mod tests {
         host.on_extension_message(end("racing"), &outbox).unwrap();
         let (reports, _) = stopped(report.try_recv());
         assert!(
-            matches!(reports.as_slice(), [path] if path.ends_with("racing")),
+            matches!(reports.as_slice(), [path] if path.ends_with("racing/report.html")),
             "{reports:?}"
         );
     }

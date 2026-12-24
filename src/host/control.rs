@@ -1196,7 +1196,7 @@ mod tests {
         });
         let (reports, _) = stopped(client.join().unwrap());
         assert!(
-            matches!(reports.as_slice(), [path] if path.ends_with("racing")),
+            matches!(reports.as_slice(), [path] if path.ends_with("racing/report.html")),
             "{reports:?}"
         );
     }
