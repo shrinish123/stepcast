@@ -3,8 +3,18 @@
 //!
 //! Every message is a JSON object with a `type` field.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+
+/// Reads a missing or `null` value as the type's default. Page scripts often
+/// send `null` for text they could not find.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 /// Milliseconds since the Unix epoch, as reported by the browser.
 pub type Millis = f64;
@@ -23,7 +33,7 @@ pub enum FromExtension {
         session: String,
         t: Millis,
         url: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         title: String,
     },
     /// A Chrome DevTools Protocol event from the recorded tab.
@@ -38,7 +48,7 @@ pub enum FromExtension {
         session: String,
         t: Millis,
         kind: StepKind,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         element: Element,
         url: String,
         #[serde(default)]
@@ -60,7 +70,7 @@ pub enum FromExtension {
     SessionEnd {
         session: String,
         t: Millis,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         reason: String,
     },
 }
@@ -97,13 +107,20 @@ pub enum StepKind {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Element {
+    #[serde(deserialize_with = "null_as_default")]
     pub tag: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub role: String,
     /// Accessible name: aria-label, label text, button text or placeholder.
+    #[serde(deserialize_with = "null_as_default")]
     pub name: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub testid: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub id: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub input_type: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub placeholder: String,
 }
 
@@ -201,5 +218,38 @@ mod tests {
         assert_eq!(json, json!({"type": "start", "match": "smartui"}));
         let json = serde_json::to_value(ToExtension::Stop).unwrap();
         assert_eq!(json, json!({"type": "stop"}));
+    }
+
+    #[test]
+    fn null_text_from_the_page_reads_as_empty() {
+        let msg: FromExtension = serde_json::from_value(json!({
+            "type": "step", "session": "s1", "t": 1.0, "kind": "click",
+            "element": {"tag": "a", "name": null, "testid": null, "inputType": null},
+            "url": "https://x.test", "value": null
+        }))
+        .unwrap();
+        let FromExtension::Step { element, value, .. } = msg else {
+            panic!("not a step")
+        };
+        assert_eq!(element.tag, "a");
+        assert_eq!(element.name, "");
+        assert_eq!(value, None);
+
+        let msg: FromExtension = serde_json::from_value(json!({
+            "type": "step", "session": "s1", "t": 1.0, "kind": "click", "element": null, "url": "u"
+        }))
+        .unwrap();
+        assert!(matches!(msg, FromExtension::Step { element, .. } if element == Element::default()));
+
+        let msg: FromExtension = serde_json::from_value(json!({
+            "type": "session-start", "session": "s1", "t": 1.0, "url": "u", "title": null
+        }))
+        .unwrap();
+        assert!(matches!(msg, FromExtension::SessionStart { title, .. } if title.is_empty()));
+
+        let msg: FromExtension =
+            serde_json::from_value(json!({"type": "session-end", "session": "s1", "t": 1.0, "reason": null}))
+                .unwrap();
+        assert!(matches!(msg, FromExtension::SessionEnd { reason, .. } if reason.is_empty()));
     }
 }
