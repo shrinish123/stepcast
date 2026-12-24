@@ -7,11 +7,13 @@
 //! still in flight. What is kept can still reach some tens of megabytes for
 //! a session that hits every limit with the longest values. Screenshots are
 //! read one at a time while the page is written, and past
-//! [`view::MAX_SCREENSHOT_BYTES`] some are left out.
+//! [`view::MAX_SCREENSHOT_BYTES`] some are left out. The page replay is
+//! packed in memory, compressed, up to [`replay::MAX_EMBEDDED_BYTES`].
 
 mod console;
 pub mod embed;
 pub mod model;
+pub mod replay;
 mod text;
 pub mod view;
 
@@ -51,7 +53,8 @@ const STALE_PARTIAL: Duration = Duration::from_secs(60 * 60);
 pub fn build(session_dir: &Path) -> Result<PathBuf> {
     let recording = read_recording(session_dir).context("reading the session")?;
     let shots = Screenshots::new(session_dir);
-    let page = ReportPage::new(&recording, &|file| shots.get(file));
+    let page = ReportPage::new(&recording, &|file| shots.get(file))
+        .with_replay(&recording, replay::load(session_dir));
 
     remove_stale_partials(session_dir, SystemTime::now());
     let path = session_dir.join(REPORT_FILE);

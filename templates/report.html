@@ -19,6 +19,7 @@
     --color-outline: #8b8a85;
     --color-outline-variant: #e2e0da;
     --color-primary: #047857;
+    --color-on-primary: #ffffff;
     --color-error: #c62828;
     --color-error-container: #fdecea;
     --color-on-error-container: #5f1412;
@@ -41,6 +42,7 @@
       --color-outline: #7a7873;
       --color-outline-variant: #2e2d2a;
       --color-primary: #34d399;
+      --color-on-primary: #052e1f;
       --color-error: #f28b82;
       --color-error-container: #5c1a16;
       --color-on-error-container: #fad4d0;
@@ -109,10 +111,38 @@
   tr.bad .cut { color: inherit; }
   pre, .console-text { font: 12px/18px var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0 0; }
   footer { color: var(--color-on-surface-muted); font-size: 13px; }
+  .button { height: 32px; padding: 0 14px; font: inherit; font-size: 13px; font-weight: 500; color: var(--color-on-surface); background: var(--color-surface-container); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-md); cursor: pointer; transition: border-color 150ms; }
+  .button:hover { border-color: var(--color-outline); }
+  .button.primary { min-width: 72px; color: var(--color-on-primary); background: var(--color-primary); border-color: var(--color-primary); }
+  .with-replay { display: grid; gap: 24px; margin-bottom: 24px; }
+  .with-replay > .panel { margin-bottom: 0; }
+  @media (min-width: 1100px) {
+    main.has-replay { max-width: 1440px; }
+    .with-replay { grid-template-columns: minmax(0, 3fr) minmax(360px, 2fr); align-items: start; }
+    .with-replay > .replay { position: sticky; top: 16px; }
+    .with-replay > #steps { max-height: calc(100vh - 32px); overflow-y: auto; }
+  }
+  .replay-status:empty { display: none; }
+  .replay-stage { position: relative; overflow: hidden; min-height: 160px; background: var(--color-surface-container-high); }
+  .replay-stage .replayer-wrapper { transform-origin: 0 0; }
+  .replay-stage iframe { display: block; border: 0; background: #ffffff; }
+  .replay-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 10px 16px; border-top: 1px solid var(--color-outline-variant); }
+  .replay-controls[hidden] { display: none; }
+  .replay-track { position: relative; flex: 1 1 200px; padding-bottom: 8px; }
+  .replay-seek { display: block; width: 100%; margin: 0; accent-color: var(--color-primary); }
+  .replay-marks { position: absolute; left: 0; right: 0; bottom: 0; height: 6px; pointer-events: none; }
+  .replay-mark { position: absolute; top: 0; width: 2px; height: 6px; margin-left: -1px; border-radius: 1px; background: var(--color-outline); }
+  .replay-mark.problem { background: var(--color-error); }
+  .replay-time { color: var(--color-on-surface-variant); font-size: 13px; }
+  .replay-speed { font: inherit; font-size: 13px; height: 32px; padding: 0 6px; color: var(--color-on-surface); background: var(--color-surface-container); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-md); }
+  .seek-to { font: inherit; color: inherit; background: none; border: 0; padding: 0; text-align: left; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
+  .seek-to:hover { color: var(--color-on-surface); }
+  .timeline li.current { box-shadow: inset 3px 0 0 var(--color-primary); }
+  {% if replay.is_some() %}{{ self.replay_style()|safe }}{% endif %}
 </style>
 </head>
 <body>
-<main>
+<main{% if replay.is_some() %} class="has-replay"{% endif %}>
 <header>
   <h1>{{ title }}</h1>
   <div class="meta">{{ url }}</div>
@@ -128,15 +158,28 @@
 {% endfor %}
 </ul>
 
-<nav class="tabs" aria-label="Sections"><a href="#steps">Steps</a><a href="#network">Network</a><a href="#console">Console</a></nav>
+<nav class="tabs" aria-label="Sections">{% if replay.is_some() %}<a href="#replay">Replay</a>{% endif %}<a href="#steps">Steps</a><a href="#network">Network</a><a href="#console">Console</a></nav>
 
+{% if replay.is_some() %}
+<div class="with-replay">
+<section class="panel replay" id="replay" aria-labelledby="replay-title">
+  <div class="panel-header"><h2 id="replay-title">Replay</h2><span class="replay-status meta" role="status">Loading the replay…</span></div>
+  <div class="replay-stage"><noscript><p class="empty">Turn on JavaScript to play the replay.</p></noscript></div>
+  <div class="replay-controls" hidden>
+    <button type="button" class="button primary replay-play">Play</button>
+    <div class="replay-track"><input type="range" class="replay-seek" min="0" max="0" step="100" value="0" aria-label="Replay position"><div class="replay-marks" aria-hidden="true"></div></div>
+    <span class="replay-time num">0:00 / 0:00</span>
+    <select class="replay-speed" aria-label="Playback speed"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select>
+  </div>
+</section>
+{% endif %}
 <section class="panel" id="steps" aria-labelledby="steps-title">
   <div class="panel-header"><h2 id="steps-title">Steps</h2></div>
   {% if timeline.is_empty() %}<p class="empty">Nothing was recorded.</p>{% else %}
   <ol class="timeline">
   {% for row in timeline %}
-    <li class="{{ row.class }}">
-      <span class="time">{{ row.time }}</span>
+    <li class="{{ row.class }}"{% if replay.is_some() %} data-t="{{ row.at }}"{% endif %}>
+      {% if replay.is_some() %}<button type="button" class="time seek-to" aria-label="Play the replay from {{ row.time }}">{{ row.time }}</button>{% else %}<span class="time">{{ row.time }}</span>{% endif %}
       {% if row.numbered %}<span class="marker"><span class="visually-hidden">Step </span>{{ row.marker }}</span>{% else %}<span class="marker" aria-hidden="true">{{ row.marker }}</span>{% endif %}
       <div>
         {% if let Some(image) = row.image %}
@@ -153,6 +196,7 @@
   </ol>
   {% endif %}
 </section>
+{% if replay.is_some() %}</div>{% endif %}
 
 <section class="panel" id="network" aria-labelledby="network-title">
   <div class="panel-header">
@@ -222,8 +266,9 @@
   {% endif %}
 </section>
 
-<footer>Recorded locally by stepcast. Secrets in headers, URLs, bodies and console text were redacted before anything was saved. Screenshots show the page as it looked and are not redacted.</footer>
+<footer>Recorded locally by stepcast. Secrets in headers, URLs, bodies and console text were redacted before anything was saved.{% if replay.is_some() %} The replay masks what was typed and is redacted the same way, as best it can; it shows the page's text.{% endif %} Screenshots show the page as it looked and are not redacted.</footer>
 </main>
 <script>{{ self.script()|safe }}</script>
+{% if let Some(events) = replay %}<script type="application/octet-stream" id="replay-events">{{ events }}</script>{% for script in self.replay_scripts() %}<script>{{ script|safe }}</script>{% endfor %}{% endif %}
 </body>
 </html>

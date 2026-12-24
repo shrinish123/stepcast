@@ -5,6 +5,7 @@
 
 use super::embed::Jpeg;
 use super::model::{self, ConsoleMessage, ConsoleSource, Entry, Headers, Recording, Request, RequestDetail};
+use super::replay::{self, Packed, Replay};
 use super::text::{count, truncate};
 use crate::protocol::{Element, Millis, StepKind};
 use askama::Template;
@@ -30,19 +31,35 @@ const NONE: &str = "—";
 /// session's report still opens.
 pub const MAX_SCREENSHOT_BYTES: u64 = 100 << 20;
 
-/// The page's only script, written into it as is.
+/// The page's script, written into it as is.
 const SCRIPT: &str = include_str!("../../templates/report.js");
+/// rrweb's replayer and its styles (see `extension/scripts/vendor-rrweb.js`),
+/// and the player that drives it, in a report that has a replay.
+const RRWEB_REPLAY: &str = include_str!("../../templates/vendor/rrweb/replay.min.js");
+const RRWEB_STYLE: &str = include_str!("../../templates/vendor/rrweb/replay.min.css");
+const PLAYER_SCRIPT: &str = include_str!("../../templates/replay.js");
 
-/// The report loads nothing and runs only its own script, so text from a
+/// `'sha256-…'` for a script, as a Content-Security-Policy names it.
+fn script_hash(script: &str) -> String {
+    format!("'sha256-{}'", STANDARD.encode(Sha256::digest(script.as_bytes())))
+}
+
+/// The report loads nothing and runs only its own scripts, so text from a
 /// recorded page that slipped past escaping still could not run or send
-/// anything anywhere.
-static CONTENT_SECURITY_POLICY: LazyLock<String> = LazyLock::new(|| {
-    let hash = STANDARD.encode(Sha256::digest(SCRIPT.as_bytes()));
+/// anything anywhere. The replay's page runs in a frame the replayer makes,
+/// which keeps this policy: nothing in it loads from the network either.
+fn policy(scripts: &[&str]) -> String {
+    let hashes: Vec<String> = scripts.iter().map(|script| script_hash(script)).collect();
     format!(
-        "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'sha256-{hash}'; \
-         base-uri 'none'; form-action 'none'"
+        "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src {}; \
+         base-uri 'none'; form-action 'none'",
+        hashes.join(" ")
     )
-});
+}
+
+static CONTENT_SECURITY_POLICY: LazyLock<String> = LazyLock::new(|| policy(&[SCRIPT]));
+static CONTENT_SECURITY_POLICY_WITH_REPLAY: LazyLock<String> =
+    LazyLock::new(|| policy(&[SCRIPT, RRWEB_REPLAY, PLAYER_SCRIPT]));
 
 #[derive(Template)]
 #[template(path = "report.html", whitespace = "minimize")]
@@ -60,6 +77,8 @@ pub struct ReportPage<'a> {
     pub timeline: Vec<TimelineRow>,
     pub requests: Vec<RequestRow<'a>>,
     pub console: Vec<ConsoleRow<'a>>,
+    /// The page replay, packed, when the report has one.
+    pub replay: Option<Packed>,
 }
 
 pub struct Stat {
@@ -73,6 +92,9 @@ pub struct Stat {
 }
 
 pub struct TimelineRow {
+    /// When it happened, in whole milliseconds since the Unix epoch, for the
+    /// replay to seek to.
+    pub at: i64,
     /// The `id` of the network or console row with the details, for a problem.
     pub target: Option<String>,
     /// What the details link leads to, for screen readers: "request 3".
@@ -166,8 +188,59 @@ impl<'a> ReportPage<'a> {
                 .enumerate()
                 .map(|(i, m)| console_row(i, m, start))
                 .collect(),
+            replay: None,
         }
     }
+
+    /// Adds the session's replay, as [`replay::load`] read it, and says what
+    /// it leaves out.
+    pub fn with_replay(mut self, rec: &Recording, replay: Replay) -> Self {
+        match replay {
+            Replay::None => {}
+            Replay::Packed(packed) => {
+                self.notices.extend(replay_notices(rec, &packed));
+                self.replay = Some(packed);
+            }
+            Replay::TooLarge { compressed } => self.notices.push(format!(
+                "The page replay is too large to include in this report ({} MB compressed, more than {} MB). \
+                 It is in the session folder's replay.jsonl.",
+                count(compressed >> 20),
+                count(replay::MAX_EMBEDDED_BYTES >> 20)
+            )),
+            Replay::Unreadable(why) => self
+                .notices
+                .push(format!("The page replay is not included: {why}.")),
+        }
+        self
+    }
+}
+
+/// What a replay in the report leaves out.
+fn replay_notices(rec: &Recording, packed: &Packed) -> Vec<String> {
+    let mut notices = Vec::new();
+    let meta = rec.replay.as_ref();
+    if let Some(stopped) = meta.and_then(|meta| meta.stopped_at) {
+        notices.push(format!(
+            "The replay stops at {}: it reached its size limit. The steps, screenshots, requests and \
+             console messages go on to the end.",
+            relative(stopped, rec.started_at)
+        ));
+    }
+    if let Some(broken) = meta.map(|meta| meta.broken_segments).filter(|n| *n > 0) {
+        notices.push(format!(
+            "Some changes to the page did not reach stepcast, so the replay of {} has gaps.",
+            plural(broken, "page", "pages")
+        ));
+    }
+    if packed.skipped > 0 {
+        notices.push(format!(
+            "{} of replay.jsonl could not be read and {} left out, so the replay may look wrong after {}.",
+            plural(packed.skipped, "line", "lines"),
+            if packed.skipped == 1 { "is" } else { "are" },
+            if packed.skipped == 1 { "it" } else { "them" },
+        ));
+    }
+    notices
 }
 
 impl ReportPage<'_> {
@@ -180,8 +253,20 @@ impl ReportPage<'_> {
         SCRIPT
     }
 
+    fn replay_scripts(&self) -> [&'static str; 2] {
+        [RRWEB_REPLAY, PLAYER_SCRIPT]
+    }
+
+    fn replay_style(&self) -> &'static str {
+        RRWEB_STYLE
+    }
+
     fn content_security_policy(&self) -> &'static str {
-        &CONTENT_SECURITY_POLICY
+        if self.replay.is_some() {
+            &CONTENT_SECURITY_POLICY_WITH_REPLAY
+        } else {
+            &CONTENT_SECURITY_POLICY
+        }
     }
 }
 
@@ -345,6 +430,7 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Jpeg>) -> Vec<Timeli
     for entry in &rec.timeline {
         let time = relative(entry.at(), start);
         let plain = |marker: &str, class, title: String, detail: String| TimelineRow {
+            at: entry.at().round() as i64,
             target: None,
             target_label: String::new(),
             time: time.clone(),
@@ -1094,6 +1180,142 @@ mod tests {
         );
         let head = html.split_once("<style>").unwrap().0;
         assert!(head.contains("Content-Security-Policy"), "the policy comes first");
+    }
+
+    /// The replay of a folder holding these `replay.jsonl` lines, as the report reads it.
+    fn replay_of(lines: &str) -> Replay {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(crate::host::replay::REPLAY_FILE), lines).unwrap();
+        replay::load(tmp.path())
+    }
+
+    const REPLAY_LINES: &str = "{\"type\":4,\"data\":{\"href\":\"https://a.test/\",\"width\":800,\"height\":600},\"timestamp\":1766570400000}\n";
+
+    fn step_at(t: Millis) -> Record {
+        Record::Step {
+            t,
+            kind: StepKind::Click,
+            element: element("button", "Save"),
+            url: "https://a.test/".into(),
+            value: None,
+        }
+    }
+
+    #[test]
+    fn a_replay_is_embedded_and_every_script_it_runs_is_allowed() {
+        let rec = Recording::from_records(&[session_start(), step_at(1_766_570_400_500.0)], None);
+        let html = ReportPage::new(&rec, &|_| None)
+            .with_replay(&rec, replay_of(REPLAY_LINES))
+            .render()
+            .unwrap();
+        let policy = html
+            .split_once(r#"<meta http-equiv="Content-Security-Policy" content=""#)
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(policy, _)| policy)
+            .unwrap();
+        // Each script that runs is named by its hash; the packed events are data.
+        let mut scripts = 0;
+        for chunk in html.split("<script").skip(1) {
+            let (attributes, rest) = chunk.split_once('>').unwrap();
+            let (body, _) = rest.split_once("</script>").unwrap();
+            if attributes.is_empty() {
+                scripts += 1;
+                assert!(
+                    policy.contains(&script_hash(body)),
+                    "a script runs that the policy does not name"
+                );
+            } else {
+                assert_eq!(
+                    attributes,
+                    r#" type="application/octet-stream" id="replay-events""#
+                );
+                assert!(!policy.contains(&script_hash(body)));
+            }
+        }
+        assert_eq!(scripts, 3, "the report's, rrweb's replayer and the player");
+        assert!(html.contains(r##"<a href="#replay">Replay</a>"##));
+        assert!(html.contains(r#"data-t="1766570400500""#));
+        assert!(html.contains(r#"class="time seek-to""#));
+        assert!(html.contains(".replayer-mouse"), "rrweb's styles");
+    }
+
+    #[test]
+    fn a_report_without_a_replay_has_none_of_it() {
+        let rec = Recording::from_records(&[session_start(), step_at(1_766_570_400_500.0)], None);
+        let html = ReportPage::new(&rec, &|_| None)
+            .with_replay(&rec, Replay::None)
+            .render()
+            .unwrap();
+        for absent in [
+            r#"id="replay""#,
+            "replay-events",
+            "#replay",
+            "data-t=",
+            r#"class="time seek-to""#,
+            ".replayer-mouse",
+        ] {
+            assert!(!html.contains(absent), "{absent}");
+        }
+        assert_eq!(html.matches("<script").count(), 1);
+    }
+
+    #[test]
+    fn what_a_replay_leaves_out_is_said() {
+        let meta = SessionMeta {
+            replay: Some(crate::host::replay::ReplayMeta {
+                events: 1,
+                bytes: 10,
+                stopped_at: Some(1_766_570_465_300.0),
+                broken_segments: 2,
+            }),
+            ..SessionMeta::default()
+        };
+        let rec = Recording::from_records(&[session_start(), end("stopped")], Some(&meta));
+        let page = ReportPage::new(&rec, &|_| None).with_replay(
+            &rec,
+            replay_of(&format!("{REPLAY_LINES}not json\n{REPLAY_LINES}")),
+        );
+        assert_eq!(
+            page.notices,
+            [
+                "The replay stops at 1:05.3: it reached its size limit. The steps, screenshots, requests and \
+                 console messages go on to the end.",
+                "Some changes to the page did not reach stepcast, so the replay of 2 pages has gaps.",
+                "1 line of replay.jsonl could not be read and is left out, so the replay may look wrong after it.",
+            ]
+        );
+        let page =
+            ReportPage::new(&rec, &|_| None).with_replay(&rec, Replay::TooLarge { compressed: 40 << 20 });
+        assert!(page.replay.is_none());
+        assert_eq!(
+            page.notices,
+            [
+                "The page replay is too large to include in this report (40 MB compressed, more than 32 MB). \
+              It is in the session folder's replay.jsonl."
+            ]
+        );
+        let page = ReportPage::new(&rec, &|_| None).with_replay(
+            &rec,
+            Replay::Unreadable("replay.jsonl could not be read (permission denied)".into()),
+        );
+        assert_eq!(
+            page.notices,
+            ["The page replay is not included: replay.jsonl could not be read (permission denied)."]
+        );
+    }
+
+    #[test]
+    fn rrweb_s_files_can_be_written_into_the_page_as_they_are() {
+        // Text that would end the element or start a comment early in the HTML parser.
+        for (name, text, closing) in [
+            ("replay.min.js", RRWEB_REPLAY, "</script"),
+            ("replay.js", PLAYER_SCRIPT, "</script"),
+            ("replay.min.css", RRWEB_STYLE, "</style"),
+        ] {
+            let lower = text.to_ascii_lowercase();
+            assert!(!lower.contains(closing), "{name} holds {closing}");
+            assert!(!lower.contains("<!--"), "{name} holds <!--");
+        }
     }
 
     #[test]
