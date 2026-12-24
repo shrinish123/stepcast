@@ -12,7 +12,15 @@
 // document re-arms the copy already there, unless that copy belongs to an
 // extension that was since reloaded and can no longer send anything; it is
 // then disarmed and replaced. A stale copy also disarms itself at its next
-// event.
+// event, and so does a copy whose step the service worker answers with
+// `recording: false` (a disarm that never reached it), or one in a page
+// restored from the back/forward cache that is not armed again.
+//
+// Fields inside open shadow roots (web components) are recorded too: change
+// and submit do not leave a shadow root, so the root gets its own listeners
+// the first time focus or a click goes into it. Closed shadow roots cannot be
+// reached from outside; steps inside them are recorded as a click on their
+// host element at best.
 (() => {
   const previous = globalThis.__stepcast;
   if (previous?.live()) {
@@ -30,9 +38,12 @@
   const MAX_VALUE = 200;
   const REDACTED = '[redacted]';
   // A rich editor (contenteditable) fires no change event, so what was typed
-  // is reported when the person leaves it, empties it (a chat box that just
-  // sent its message), acts elsewhere, leaves the page, or pauses this long.
+  // is reported when the person leaves it, sends it (a chat box cleared after
+  // Enter), acts elsewhere, leaves the page, or pauses this long.
   const EDIT_PAUSE_MS = 1500;
+  // An element with more text than this is not named by its text: reading
+  // innerText of a large element costs a layout, and it is no name anyway.
+  const MAX_OWN_TEXT = 1000;
 
   // Words in a field's name, id, label or placeholder that mark it as secret.
   // Matched as whole words, so "shipping" does not match "pin".
@@ -40,10 +51,12 @@
     'password', 'passwd', 'pass', 'pwd', 'passcode', 'passphrase',
     'secret', 'token', 'apikey', 'otp', 'totp', 'mfa', '2fa', 'pin',
     'card', 'cardnumber', 'cardno', 'cardnum', 'creditcard', 'ccnumber', 'ccnum',
-    'cvv', 'cvv2', 'cvc', 'cvc2', 'csc', 'iban', 'ssn',
+    'cvv', 'cvv2', 'cvc', 'cvc2', 'csc', 'cvn', 'iban', 'ssn', 'acct', 'aadhaar', 'aadhar', 'pan',
   ]);
   const SECRET_PHRASES =
     /\bcc[\s_-]?(num|number|no)\b|api[\s_-]?key|one[\s_-]?time|(security|verification|auth|recovery)[\s_-]?code|social[\s_-]?security|access[\s_-]?key|private[\s_-]?key|seed[\s_-]?phrase/i;
+  // Pairs of whole words, matched in the hints split into words.
+  const SECRET_WORD_PAIRS = /\b(account|routing) (number|num|no)\b|\bsecurity (answer|question)\b/;
   // autocomplete tokens for passwords, one-time codes and card details.
   const SECRET_AUTOCOMPLETE = /\b(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp(-month|-year)?)\b/;
 
@@ -58,6 +71,11 @@
     .concat(INTERACTIVE_ROLES.map((role) => `[role=${role}]`))
     .join(',');
   const FORM_CONTROL = new Set(['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON']);
+  // Roles of custom fields: what they show is what was typed or picked.
+  const FIELD_ROLES = new Set(['textbox', 'searchbox', 'combobox']);
+  const FIELD_ROLE = [...FIELD_ROLES].map((role) => `[role=${role}]`).join(',');
+  // Clicking into these is not a step; typing into them is.
+  const TEXT_ROLE = '[role=textbox],[role=searchbox]';
 
   const clip = (text, max = MAX_NAME) => (typeof text === 'string' ? text : '').replace(/\s+/g, ' ').trim().slice(0, max);
   // Attributes, not properties: a form's `id` or `type` property can be one of
@@ -104,13 +122,18 @@
     // anything else (a form, a page-wide wrapper) can be the whole page, which
     // costs a layout and would carry the page's text out as a name. A field's
     // own text is its value (or, for a select, every option): never its name.
-    const ownText = !isField(el) && el.matches(ACTIONABLE) ? clip(el.innerText) : '';
+    const ownText = !isField(el) && el.matches(ACTIONABLE) && !isLarge(el) ? clip(el.innerText) : '';
     return ownText || clip(attr(el, 'placeholder')) || clip(attr(el, 'title')) || clip(attr(el, 'alt')) || clip(attr(el, 'name'));
   }
 
   /** Whether the element holds what the person typed or picked. */
   function isField(el) {
-    return (FORM_CONTROL.has(el.tagName) && el.tagName !== 'BUTTON') || el.isContentEditable;
+    return (FORM_CONTROL.has(el.tagName) && el.tagName !== 'BUTTON') || el.isContentEditable || FIELD_ROLES.has(attr(el, 'role'));
+  }
+
+  /** Whether the element has too much text to be named by it (textContent costs no layout). */
+  function isLarge(el) {
+    return (el.textContent?.length ?? 0) > MAX_OWN_TEXT;
   }
 
   /** The outermost contenteditable element `el` is in, or null. */
@@ -162,7 +185,15 @@
     if (SECRET_AUTOCOMPLETE.test(attr(el, 'autocomplete'))) return true;
     if (isCodeBox(el) || masksText(el)) return true;
     const hints = [attr(el, 'name'), attr(el, 'id'), attr(el, 'placeholder'), attr(el, 'aria-label'), accessibleName(el)].join(' ');
-    return SECRET_PHRASES.test(hints) || words(hints).some((word) => SECRET_WORDS.has(word));
+    const split = words(hints);
+    return SECRET_PHRASES.test(hints) || SECRET_WORD_PAIRS.test(split.join(' ')) || split.some((word) => SECRET_WORDS.has(word));
+  }
+
+  /** Whether an editor's text is secret: the editor, or the custom field it is part of, looks secret. */
+  function isSecretEditor(host) {
+    if (isSecretField(host)) return true;
+    const field = host.parentElement?.closest(FIELD_ROLE);
+    return Boolean(field) && isSecretField(field);
   }
 
   /** The value to report for a changed field, or undefined for none. */
@@ -184,26 +215,59 @@
     return first instanceof Element ? first : null;
   }
 
-  function send(kind, el, value, t) {
+  /** Counts arm() calls: an answer or a page restore that comes after one does not disarm. */
+  let arms = 0;
+
+  /** Sends a message to the service worker; one that says the tab is not recorded disarms. */
+  function post(message) {
+    const armsAtSend = arms;
     try {
-      runtime
-        .sendMessage({ stepcast: 'step', kind, element: describe(el), url: location.href, t, value })
-        .catch(() => {});
+      runtime.sendMessage(message).then(
+        (reply) => {
+          if (reply?.recording === false && arms === armsAtSend) stop();
+        },
+        () => {},
+      );
     } catch {
       // The extension was reloaded; this copy can never send again.
       disarm();
     }
   }
 
-  /** The editor being typed in and its text so far, until it is reported. */
+  function send(kind, el, value, t) {
+    post({ stepcast: 'step', kind, element: describe(el), url: location.href, t, value });
+  }
+
+  /**
+   * The editor being typed in, until it is reported. Its text is read when
+   * it is reported, not at every keystroke, and at Enter (`atEnter`), which
+   * may send it.
+   */
   let edit = null;
+
+  const normalized = (text) => text.replace(/\s+/g, ' ').trim();
+
+  function sendEdit(host, text, t) {
+    send('input', host, isSecretEditor(host) ? REDACTED : clip(text, MAX_VALUE), t);
+  }
+
+  /**
+   * Whether the text at the last Enter was sent: the editor no longer starts
+   * with it (a chat box cleared it), rather than going on after it (a new line).
+   */
+  function sentAtEnter(text) {
+    return edit.atEnter !== undefined && !normalized(text).startsWith(edit.atEnter);
+  }
 
   function flushEdit() {
     if (!edit) return;
-    const { host, text, t, timer } = edit;
+    const { host, t, timer } = edit;
     clearTimeout(timer);
+    // textContent, not innerText: it costs no layout.
+    const text = host.textContent ?? '';
+    if (sentAtEnter(text)) sendEdit(host, edit.atEnter, t);
     edit = null;
-    send('input', host, isSecretField(host) ? REDACTED : clip(text, MAX_VALUE), t);
+    if (normalized(text)) sendEdit(host, text, t);
   }
 
   function report(kind, el, value) {
@@ -214,33 +278,87 @@
 
   function onEdit(host) {
     if (edit && edit.host !== host) flushEdit();
-    // textContent, not innerText: read on every keystroke, it must not force a layout.
-    const text = host.textContent ?? '';
-    if (!text.trim()) {
-      // Emptied: report what it held, if anything was typed.
-      flushEdit();
-      return;
-    }
+    // The first keystroke after an Enter tells whether the Enter sent the text.
+    if (edit?.atEnter !== undefined && sentAtEnter(host.textContent ?? '')) sendEdit(host, edit.atEnter, edit.t);
     clearTimeout(edit?.timer);
-    edit = { host, text, t: Date.now(), timer: setTimeout(flushEdit, EDIT_PAUSE_MS) };
+    edit = { host, t: Date.now(), timer: setTimeout(flushEdit, EDIT_PAUSE_MS) };
+  }
+
+  // Enter may send what was typed (a chat box), and the page clears the
+  // editor before the next event: keep its text from before the page acts.
+  function onKeyDown(event) {
+    if (!event.isTrusted || event.key !== 'Enter' || event.shiftKey || event.isComposing || !edit) return;
+    if (editingHost(eventElement(event)) !== edit.host) return;
+    const text = normalized(edit.host.textContent ?? '');
+    if (text) edit.atEnter = text;
+  }
+
+  /** The plain text field that has focus and its value then, for typing that has no change event yet. */
+  let focused = null;
+
+  function onFocusIn(event) {
+    watchShadowRoots(event);
+    const el = eventElement(event);
+    focused = el && el.matches(TEXT_INPUT) && typeof el.value === 'string' ? { el, value: el.value } : null;
+  }
+
+  /** Reports the focused field's typing, which its change event would report later. */
+  function flushField() {
+    if (!focused || focused.el.value === focused.value) return;
+    focused.value = focused.el.value;
+    report('input', focused.el, changedValue(focused.el));
+  }
+
+  /** Typing not yet reported, in an editor or a field. */
+  function flushTyping() {
+    flushEdit();
+    flushField();
+  }
+
+  /** The shadow roots that have their own listeners while armed. */
+  let watched = new WeakSet();
+  /** Events already handled, as one can reach a shadow root's listener and the document's. */
+  let handled = new WeakSet();
+
+  /** Adds listeners for events that do not leave a shadow root to each open root the event passed. */
+  function watchShadowRoots(event) {
+    for (const node of event.composedPath()) {
+      if (!(node instanceof ShadowRoot) || watched.has(node)) continue;
+      watched.add(node);
+      listen(node, 'change', onChange);
+      listen(node, 'submit', onSubmit);
+      listen(node, 'load', onLoad);
+    }
+  }
+
+  /** Whether `event` is seen for the first time. */
+  function firstSight(event) {
+    if (handled.has(event)) return false;
+    handled.add(event);
+    return true;
   }
 
   function onClick(event) {
     if (!event.isTrusted) return;
+    // A submit that follows the click happens inside the root the click went into.
+    watchShadowRoots(event);
     const target = eventElement(event);
     if (!target) return;
-    const el = target.closest(ACTIONABLE) ?? target;
+    // The path goes through open shadow roots, where closest() stops.
+    const el = event.composedPath().find((node) => node instanceof Element && node.matches(ACTIONABLE)) ?? target;
     // A label passes the click on to its control, and that click is the step.
     if (el.tagName === 'LABEL' && el.control) return;
     // Clicking into a text field is not a step; typing into it is.
-    if (el.matches(TEXT_INPUT) || target.isContentEditable || el.isContentEditable) return;
+    if (el.matches(TEXT_INPUT) || el.matches(TEXT_ROLE) || target.isContentEditable || el.isContentEditable) return;
     report('click', el);
   }
 
   function onChange(event) {
-    if (!event.isTrusted) return;
+    if (!event.isTrusted || !firstSight(event)) return;
     const el = eventElement(event);
     if (!el) return;
+    // Reported now; typing after this is new.
+    if (focused?.el === el) focused.value = el.value;
     // A checkbox or radio change is already its click.
     if (['checkbox', 'radio'].includes(inputType(el))) return;
     report('input', el, changedValue(el));
@@ -255,18 +373,43 @@
   // Leaving the editor only reports typing that was trusted already, so a
   // script's blur() may end it too.
   function onFocusOut(event) {
-    if (edit && editingHost(eventElement(event)) === edit.host) flushEdit();
+    const el = eventElement(event);
+    if (edit && editingHost(el) === edit.host) flushEdit();
+    // Its change event, if any, came first.
+    if (focused?.el === el) focused = null;
   }
 
   function onSubmit(event) {
-    if (!event.isTrusted) return;
+    if (!event.isTrusted || !firstSight(event)) return;
     const el = eventElement(event);
     if (el) report('submit', el);
   }
 
-  // The page is going away or out of sight: what was typed is not coming back.
+  // A frame added after the recording began, maybe from another site, has
+  // no listener yet: ask the service worker to inject one.
+  function onLoad(event) {
+    const tag = event.target?.tagName;
+    if (!event.isTrusted || (tag !== 'IFRAME' && tag !== 'FRAME') || !firstSight(event)) return;
+    post({ stepcast: 'frame' });
+  }
+
+  // The page is going out of sight: what was typed in an editor is not coming back.
   function onVisibilityChange() {
     if (document.visibilityState === 'hidden') flushEdit();
+  }
+
+  /** arm() calls when the page last went into the back/forward cache. */
+  let armsAtHide = -1;
+
+  function onPageHide(event) {
+    flushTyping();
+    if (event.persisted) armsAtHide = arms;
+  }
+
+  // A page back from the back/forward cache missed any disarm sent while it
+  // was away; the recorder injects the listener again if it still records.
+  function onPageShow(event) {
+    if (event.persisted && arms === armsAtHide) stop();
   }
 
   /** Aborts the listeners while armed. */
@@ -284,24 +427,37 @@
   }
 
   function arm() {
+    arms += 1;
     if (controller) return;
     controller = new AbortController();
+    watched = new WeakSet();
+    handled = new WeakSet();
     listen(document, 'click', onClick);
     listen(document, 'change', onChange);
     listen(document, 'input', onInput);
+    listen(document, 'keydown', onKeyDown);
+    listen(document, 'focusin', onFocusIn);
     listen(document, 'focusout', onFocusOut);
     listen(document, 'submit', onSubmit);
+    listen(document, 'load', onLoad);
     listen(document, 'visibilitychange', onVisibilityChange);
-    listen(window, 'pagehide', flushEdit);
+    listen(window, 'pagehide', onPageHide);
+    listen(window, 'pageshow', onPageShow);
+  }
+
+  /** Stops listening, dropping typing not yet reported. */
+  function stop() {
+    clearTimeout(edit?.timer);
+    edit = null;
+    focused = null;
+    controller?.abort();
+    controller = null;
   }
 
   /** Reports typing not yet reported, then stops listening. */
   function disarm() {
-    if (live()) flushEdit();
-    clearTimeout(edit?.timer);
-    edit = null;
-    controller?.abort();
-    controller = null;
+    if (live() && controller) flushTyping();
+    stop();
   }
 
   globalThis.__stepcast = { live, arm, disarm };

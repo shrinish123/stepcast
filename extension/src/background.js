@@ -27,7 +27,7 @@ export async function onHostMessage(raw) {
         await recorder.start(await findTab(message.match));
         break;
       case 'stop':
-        await recorder.stopAll();
+        await stop();
         break;
       case 'mark':
         recorder.mark(message.text);
@@ -42,17 +42,32 @@ export async function onHostMessage(raw) {
 }
 
 /**
- * The first tab whose URL contains `match`, or the active tab when there is
- * no `match`. A match that fits no tab is an error, not some other tab.
- * `tab.url` is set for every page the extension may access (the <all_urls>
- * host permission), so the `tabs` permission is not needed.
+ * Stops every recording. The last report is forgotten first, so the popup
+ * does not show it as this stop's report while the host builds that one.
+ */
+async function stop() {
+  const forgetting = recorder.recording ? chrome.storage.local.remove('lastReport').catch(() => {}) : null;
+  await recorder.stopAll();
+  await forgetting;
+}
+
+/**
+ * The first tab whose URL contains `match`, preferring one that is not
+ * recorded yet, or the active tab when there is no `match`. A match that
+ * fits no tab is an error, not some other tab, and so is an empty one, which
+ * would fit every tab. A tab still loading its first page has only
+ * `pendingUrl`. `tab.url` and `tab.pendingUrl` are set for every page the
+ * extension may access (the <all_urls> host permission), so the `tabs`
+ * permission is not needed.
  */
 async function findTab(match) {
-  if (match) {
+  if (match === '') throw new Error('the tab address to match is empty; leave it out to record the active tab');
+  if (match != null) {
     const tabs = await chrome.tabs.query({});
-    const hit = tabs.find((tab) => tab.url?.includes(match));
-    if (!hit) throw new Error(`no open tab's address contains "${match}"`);
-    return hit;
+    const hits = tabs.filter((tab) => [tab.url, tab.pendingUrl].some((url) => url?.includes(match)));
+    if (hits.length === 0) throw new Error(`no open tab's address contains "${match}"`);
+    // A tab already recorded answers "already recording this tab".
+    return hits.find((tab) => !recorder.busy(tab.id)) ?? hits[0];
   }
   const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   if (!active) throw new Error('there is no tab to record');
@@ -81,7 +96,7 @@ export async function onPopupMessage(message) {
         return { ok: false, error: messages.errorText(error) };
       }
     case 'stop':
-      await recorder.stopAll();
+      await stop();
       return { ok: true };
     default:
       return { ok: false, error: `unknown request ${message.popup}` };
@@ -102,8 +117,13 @@ async function recordedTabs() {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
-  if (message?.stepcast === 'step') {
-    if (sender.tab?.id !== undefined) recorder.onStep(sender.tab.id, message);
+  if (message?.stepcast === 'step' || message?.stepcast === 'frame') {
+    const tabId = sender.tab?.id;
+    if (tabId === undefined) return false;
+    if (message.stepcast === 'step') recorder.onStep(tabId, message);
+    else recorder.onFrameLoaded(tabId);
+    // A listener in a tab that is not recorded (its disarm never reached it) disarms itself.
+    reply({ recording: recorder.sessions.has(tabId) });
     return false;
   }
   if (typeof message?.popup === 'string' && !sender.tab) {

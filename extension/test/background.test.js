@@ -22,7 +22,7 @@ function fakePort() {
 }
 
 function fakeBrowser(tabs) {
-  const state = { ports: [], tabs, storage: {}, listeners: { message: [], startup: [], installed: [] } };
+  const state = { ports: [], tabs, storage: {}, scripts: [], listeners: { message: [], startup: [], installed: [] } };
   const event = (list) => ({ addListener: (listener) => list.push(listener) });
   state.chrome = {
     runtime: {
@@ -51,6 +51,14 @@ function fakeBrowser(tabs) {
       local: {
         get: async (key) => ({ [key]: state.storage[key] }),
         set: async (items) => Object.assign(state.storage, items),
+        remove: async (key) => {
+          delete state.storage[key];
+        },
+      },
+      session: {
+        get: async () => ({}),
+        set: async () => {},
+        remove: async () => {},
       },
     },
     debugger: {
@@ -61,7 +69,12 @@ function fakeBrowser(tabs) {
       onEvent: event([]),
       onDetach: event([]),
     },
-    scripting: { executeScript: async () => [] },
+    scripting: {
+      async executeScript(injection) {
+        state.scripts.push(injection);
+        return [];
+      },
+    },
   };
   return state;
 }
@@ -178,11 +191,63 @@ test('steps from a recorded tab reach the host; steps from elsewhere do not', as
   await worker.onHostMessage({ type: 'start' });
   const [listener] = browser.listeners.message;
   const step = { stepcast: 'step', kind: 'click', element: { tag: 'button' }, url: 'https://app.test/board', t: 1 };
-  assert.equal(listener(step, { tab: { id: 2 } }, () => {}), false);
-  listener(step, { tab: { id: 1 } }, () => {});
-  listener(step, {}, () => {});
+  const replies = [];
+  assert.equal(listener(step, { tab: { id: 2 } }, (reply) => replies.push(reply)), false);
+  listener(step, { tab: { id: 1 } }, (reply) => replies.push(reply));
+  listener(step, {}, (reply) => replies.push(reply));
   assert.deepEqual(port().types(), ['hello', 'session-start', 'shot', 'step']);
+  // The listener in a tab that is not recorded learns it, and disarms.
+  assert.deepEqual(replies, [{ recording: true }, { recording: false }]);
   await worker.recorder.stopAll();
+});
+
+test('a frame that loads in a recorded tab gets the step listener', async () => {
+  const worker = await startWorker();
+  await worker.onHostMessage({ type: 'start' });
+  const [listener] = browser.listeners.message;
+  browser.scripts = [];
+  const replies = [];
+  assert.equal(listener({ stepcast: 'frame' }, { tab: { id: 2 } }, (reply) => replies.push(reply)), false);
+  listener({ stepcast: 'frame' }, { tab: { id: 1 } }, (reply) => replies.push(reply));
+  assert.deepEqual(replies, [{ recording: true }, { recording: false }]);
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.deepEqual(browser.scripts.map((script) => [script.target.tabId, Boolean(script.files)]), [[2, true]]);
+  await worker.recorder.stopAll();
+});
+
+test('a stop forgets the last report, so the popup does not show it as the new one', async () => {
+  const worker = await startWorker();
+  browser.storage.lastReport = '/tmp/old/report.html';
+  // Nothing recorded: the last report stays.
+  await worker.onHostMessage({ type: 'stop' });
+  assert.equal(browser.storage.lastReport, '/tmp/old/report.html');
+  await worker.onHostMessage({ type: 'start' });
+  await worker.onPopupMessage({ popup: 'stop' });
+  assert.equal(browser.storage.lastReport, undefined);
+});
+
+test('a start for an address prefers a tab not yet recorded, and sees tabs still loading', async () => {
+  browser.tabs.push(
+    { id: 3, url: 'https://mail.test/sent', title: 'Sent', active: false },
+    { id: 4, url: '', pendingUrl: 'https://loading.test/', title: '', active: false },
+  );
+  const worker = await startWorker();
+  await worker.onHostMessage({ type: 'start', match: 'mail.test' });
+  await worker.onHostMessage({ type: 'start', match: 'mail.test' });
+  await worker.onHostMessage({ type: 'start', match: 'loading.test' });
+  assert.deepEqual(worker.recorder.recordedTabIds, [1, 3, 4]);
+  // Every matching tab is recorded: the error says so.
+  await worker.onHostMessage({ type: 'start', match: 'mail.test' });
+  assert.deepEqual(port().posted.at(-1), { type: 'error', error: 'already recording this tab' });
+  await worker.recorder.stopAll();
+});
+
+test('an empty address to match is an error, not every tab', async () => {
+  const worker = await startWorker();
+  await worker.onHostMessage({ type: 'start', match: '' });
+  assert.deepEqual(port().types(), ['hello', 'error']);
+  assert.match(port().posted[1].error, /empty/);
+  assert.equal(worker.recorder.recording, false);
 });
 
 test('the popup is told which tabs are recording', async () => {

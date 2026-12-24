@@ -25,6 +25,18 @@ test('every message type the extension sends is in the fixture', () => {
   assert.deepEqual(new Set(fixture.fromExtension.map((m) => m.type)), new Set(Object.keys(builders)));
 });
 
+/** The functions messages.js exports that build no message. */
+const NOT_BUILDERS = new Set(['errorText', 'parseHostMessage']);
+
+test('every builder messages.js exports is checked against the fixture', () => {
+  const exported = Object.entries(messages)
+    .filter(([name, value]) => typeof value === 'function' && !NOT_BUILDERS.has(name))
+    .map(([name]) => name);
+  // Each builder in the table above calls the one export of its name.
+  const checked = Object.values(builders).map((build) => /messages\.(\w+)\(/.exec(String(build))[1]);
+  assert.deepEqual(new Set(exported), new Set(checked));
+});
+
 test('built messages match the fixture exactly', () => {
   for (const expected of fixture.fromExtension) {
     assert.deepEqual(builders[expected.type](expected), expected, expected.type);
@@ -39,6 +51,8 @@ test('every host message in the fixture is understood', () => {
   }
   assert.deepEqual(messages.parseHostMessage({ type: 'start' }), { type: 'start', match: null });
   assert.deepEqual(messages.parseHostMessage({ type: 'start', match: 'app' }), { type: 'start', match: 'app' });
+  // Kept, so background.js can refuse it rather than record the active tab.
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', match: '' }), { type: 'start', match: '' });
 });
 
 test('malformed host messages are refused', () => {

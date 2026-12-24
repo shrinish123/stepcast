@@ -5,6 +5,8 @@
 // alive (Chrome 118+, the manifest minimum), so the worker is not suspended
 // mid-recording; if it is restarted anyway (a crash), the host connection it
 // recorded through is gone too, and `ready` detaches the tabs it left behind.
+// It knows them from chrome.storage.session, where every tab this extension
+// attaches to is noted until it detaches.
 //
 // Each session belongs to the host connection it began on. When that
 // connection ends, the host saves what it has and forgets the session, so the
@@ -76,7 +78,24 @@ function withTimeout(promise, ms, what) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
+/** The chrome.storage.session key that notes this extension debugs a tab. */
+const ATTACHED_PREFIX = 'attached-tab-';
+
+/** Notes in chrome.storage.session that this extension debugs `tabId`, or no longer does. */
+function noteAttached(tabId, attached) {
+  const key = `${ATTACHED_PREFIX}${tabId}`;
+  try {
+    const done = attached ? chrome.storage.session.set({ [key]: true }) : chrome.storage.session.remove(key);
+    done.catch(() => {});
+  } catch {
+    // No session storage: the tab is not released after a worker crash.
+  }
+}
+
 async function detachQuietly(target) {
+  // Forgotten first, so a new recording of the tab, noted after its attach,
+  // is not forgotten by this detach.
+  noteAttached(target.tabId, false);
   try {
     await chrome.debugger.detach(target);
   } catch {
@@ -113,6 +132,12 @@ async function disarmTab(tabId, ms = SCRIPT_TIMEOUT_MS) {
 
 const HOST_GONE = 'the stepcast app disconnected, so nothing could be saved';
 const ENDED_EARLY = 'recording ended before it began: the tab closed or a stop came in';
+
+/** Why Chrome detached the debugger, as the popup says it. */
+const DETACH_REASONS = {
+  canceled_by_user: 'the debugging banner was cancelled',
+  target_closed: 'its tab was closed',
+};
 const NOT_ANSWERING =
   'the tab has not answered the last start yet (a script may be keeping the page busy); try again once the page responds';
 
@@ -183,6 +208,8 @@ export class Recorder {
     this.lingering = new Map();
     /** Why the last recording ended without a stop, for the popup. */
     this.notice = null;
+    /** Counts stopAll calls, so a start that waited through one gives up. */
+    this.stops = 0;
     chrome.debugger.onEvent.addListener((source, method, params) => this.onDebuggerEvent(source, method, params));
     chrome.debugger.onDetach.addListener((source, reason) => this.onDetach(source, reason));
     this.ready = Recorder.releaseOrphanedTabs();
@@ -191,19 +218,29 @@ export class Recorder {
   /**
    * Detaches from tabs this extension still debugs although no session knows
    * them, which happens only if the service worker was restarted, and stops
-   * their step listeners. Detaching a tab that another client debugs fails
-   * harmlessly: it detaches only us.
+   * their step listeners. The tabs are the ones noted in
+   * chrome.storage.session (see noteAttached), so a tab that only DevTools or
+   * another extension debugs is left alone; chrome.debugger.getTargets cannot
+   * tell who is attached. Detaching a tab this extension no longer debugs
+   * fails harmlessly, and chrome.storage.session is cleared with the browser
+   * and with the extension, as the attachments are.
    */
   static async releaseOrphanedTabs() {
     try {
-      const targets = await chrome.debugger.getTargets();
-      const tabs = targets.filter((target) => target.attached && target.tabId !== undefined);
+      const noted = Object.keys(await chrome.storage.session.get(null)).filter((key) => key.startsWith(ATTACHED_PREFIX));
+      const tabIds = noted.map((key) => Number(key.slice(ATTACHED_PREFIX.length))).filter(Number.isInteger);
       await Promise.allSettled(
-        tabs.map((target) => Promise.all([chrome.debugger.detach({ tabId: target.tabId }), disarmTab(target.tabId)])),
+        tabIds.map((tabId) => Promise.allSettled([chrome.debugger.detach({ tabId }), disarmTab(tabId)])),
       );
+      await chrome.storage.session.remove(noted);
     } catch {
       // Nothing to release.
     }
+  }
+
+  /** Whether `tabId` is recorded, or a start for it has not answered yet. */
+  busy(tabId) {
+    return this.sessions.has(tabId) || this.starting.has(tabId);
   }
 
   get recording() {
@@ -222,10 +259,13 @@ export class Recorder {
    * @param {chrome.tabs.Tab} tab
    */
   async start(tab) {
+    // A stop that comes while this start waits below ends it too.
+    const stops = this.stops;
     await this.ready;
     // A second start for a tab that is starting waits for the first, so the
     // host hears the first one's session-start before this one's error.
     while (this.starting.has(tab.id)) await this.starting.get(tab.id).promise.catch(() => {});
+    if (this.stops !== stops) throw new Error(ENDED_EARLY);
     const current = this.sessions.get(tab.id);
     if (current?.stopping) throw new Error('this tab is still saving its last recording; try again in a moment');
     if (current) throw new Error('already recording this tab');
@@ -269,6 +309,7 @@ export class Recorder {
     const { tabId } = session.target;
     const attaching = (async () => {
       await chrome.debugger.attach(session.target, DEBUGGER_VERSION);
+      noteAttached(tabId, true);
       // The start gave up while attaching: undo the attach, as nothing else will.
       if (session.abandoned) {
         await detachQuietly(session.target);
@@ -295,12 +336,17 @@ export class Recorder {
         if (!this.isCurrent(session)) break;
       }
     } catch (error) {
-      if (!this.isCurrent(session)) throw new Error(ENDED_EARLY);
+      if (!this.isCurrent(session)) throw new Error(this.endedEarly(session));
       this.sessions.delete(tabId);
       await detachQuietly(session.target);
       throw error;
     }
-    if (!this.isCurrent(session)) throw new Error(ENDED_EARLY);
+    if (!this.isCurrent(session)) throw new Error(this.endedEarly(session));
+  }
+
+  /** Why a start that was ended by something else failed: the host left, or a stop or the tab did it. */
+  endedEarly(session) {
+    return this.hostKnows(session) ? ENDED_EARLY : HOST_GONE;
   }
 
   /** Undoes a start that will not answer with a session-start. */
@@ -313,6 +359,7 @@ export class Recorder {
 
   /** Stops every recording, and every start that has not answered yet. */
   async stopAll(reason = 'stopped') {
+    this.stops += 1;
     const starts = [...this.starting.values()];
     for (const { session } of starts) session.abandoned = true;
     await Promise.all([...this.sessions.values()].map((session) => this.finish(session, reason)));
@@ -348,7 +395,8 @@ export class Recorder {
     if (!this.isCurrent(session)) return;
     this.cancelTimers(session);
     this.sessions.delete(session.target.tabId);
-    this.notice = `The last recording ended because ${reason}.`;
+    // A start that never began is answered with an error instead.
+    if (session.announced) this.notice = `The last recording ended because ${reason}.`;
     this.disarmStepListener(session);
     detachQuietly(session.target);
   }
@@ -395,8 +443,20 @@ export class Recorder {
 
   onDetach(source, reason) {
     // The user cancelled the debugging banner, or the tab closed.
+    noteAttached(source.tabId, false);
     const session = this.sessions.get(source.tabId);
-    if (session) this.end(session, reason);
+    if (!session) return;
+    if (session.announced && !session.stopping) {
+      const why = DETACH_REASONS[reason] ?? `Chrome stopped debugging the tab (${reason})`;
+      this.notice = `The last recording ended because ${why}.`;
+    }
+    this.end(session, reason);
+  }
+
+  /** A frame in `tabId` loaded a document (see content/steps.js); arm the listener in it. */
+  onFrameLoaded(tabId) {
+    const session = this.sessions.get(tabId);
+    if (session?.announced && !session.stopping) this.injectSoon(session);
   }
 
   /** Forgets `session` and tells the host it ended. */
@@ -412,6 +472,7 @@ export class Recorder {
 
   cancelTimers(session) {
     clearTimeout(session.pendingShot);
+    session.pendingShot = null;
     clearTimeout(session.pendingInject);
     session.pendingInject = null;
   }
@@ -455,7 +516,11 @@ export class Recorder {
       );
     try {
       await inject({ tabId, allFrames: true });
-    } catch {
+    } catch (error) {
+      // A busy page runs the injection when it gets to it. And once the
+      // recording ended, its disarm may already have run: a late injection
+      // would arm the page again, with nothing to disarm it.
+      if (error instanceof TimeoutError || !this.isCurrent(session) || session.stopping) return;
       try {
         // Some frame could not be scripted; record at least the top document.
         await inject({ tabId });

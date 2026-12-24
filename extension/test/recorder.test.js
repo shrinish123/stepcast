@@ -17,7 +17,7 @@ function deferred() {
 
 let fake;
 
-/** Just enough of chrome.debugger and chrome.scripting. */
+/** Just enough of chrome.debugger, chrome.scripting and chrome.storage.session. */
 function fakeChrome() {
   const state = {
     calls: [],
@@ -32,8 +32,16 @@ function fakeChrome() {
     attachError: null,
     /** Promises a command waits for, by method. */
     commandGates: {},
-    targets: [],
+    /** chrome.storage.session. */
+    stored: {},
+    /** Awaited by chrome.storage.session.get, when set. */
+    storageGate: null,
     scripts: [],
+    /**
+     * Runs before an executeScript call returns, when set: it can wait (a
+     * busy page) or throw (a frame that cannot be scripted).
+     */
+    scriptGate: null,
   };
   state.chrome = {
     debugger: {
@@ -55,14 +63,28 @@ function fakeChrome() {
         }
         return {};
       },
-      getTargets: async () => state.targets,
       onEvent: { addListener: (listener) => state.events.push(listener) },
       onDetach: { addListener: (listener) => state.detaches.push(listener) },
     },
     scripting: {
       async executeScript(injection) {
         state.scripts.push(injection);
+        if (state.scriptGate) await state.scriptGate(injection);
         return [];
+      },
+    },
+    storage: {
+      session: {
+        async get(keys) {
+          if (state.storageGate) await state.storageGate.promise;
+          return keys === null ? { ...state.stored } : {};
+        },
+        async set(items) {
+          Object.assign(state.stored, items);
+        },
+        async remove(keys) {
+          for (const key of [keys].flat()) delete state.stored[key];
+        },
       },
     },
   };
@@ -95,6 +117,10 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 /** The scripts run in the tab: 'inject' for the step listener, 'disarm' for its stop. */
 const scriptKinds = () => fake.scripts.map((script) => (script.files ? 'inject' : 'disarm'));
+
+/** The same, with the frames each went to: 'inject(all)' or 'inject(top)'. */
+const scriptTargets = () =>
+  fake.scripts.map((script) => `${script.files ? 'inject' : 'disarm'}(${script.target.allFrames ? 'all' : 'top'})`);
 
 const tab = (id = 7) => ({ id, url: 'https://app.test/', title: 'App' });
 
@@ -411,16 +437,162 @@ test('a stop drops a pending subframe injection', async () => {
   assert.deepEqual(scriptKinds(), ['disarm']);
 });
 
-test('tabs left attached by a restarted worker are detached and disarmed', async () => {
-  fake.targets = [
-    { attached: true, tabId: 3, type: 'page' },
-    { attached: false, tabId: 4, type: 'page' },
-    { attached: true, type: 'worker' },
-  ];
+test('tabs left attached by a restarted worker are detached and disarmed, and only those', async () => {
+  // Noted by the worker before it was restarted; tabs that DevTools or
+  // another extension debugs are not noted.
+  fake.stored = { 'attached-tab-3': true, unrelated: 1 };
   const recorder = new Recorder(fakeHost());
   await recorder.ready;
   assert.deepEqual(fake.calls, [['detach', 3]]);
   assert.deepEqual(fake.scripts.map((script) => [script.target.tabId, Boolean(script.func)]), [[3, true]]);
+  assert.deepEqual(fake.stored, { unrelated: 1 });
+});
+
+test('a tab is noted as attached while it is recorded', async () => {
+  const recorder = new Recorder(fakeHost());
+  await recorder.start(tab(1));
+  await recorder.start(tab(2));
+  assert.deepEqual(Object.keys(fake.stored).sort(), ['attached-tab-1', 'attached-tab-2']);
+  for (const listener of fake.detaches) listener({ tabId: 1 }, 'target_closed');
+  assert.deepEqual(Object.keys(fake.stored), ['attached-tab-2']);
+  await recorder.stopAll();
+  assert.deepEqual(fake.stored, {});
+});
+
+test('a stop while a start waits for the worker to be ready ends that start', async () => {
+  fake.storageGate = deferred();
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  const started = recorder.start(tab());
+  await recorder.stopAll();
+  fake.storageGate.resolve();
+  await assert.rejects(started, /ended before it began/);
+  assert.deepEqual(host.sent, []);
+  assert.equal(recorder.recording, false);
+  assert.equal(fake.calls.some(([call]) => call === 'attach'), false);
+});
+
+test('a stop while a start waits behind an earlier start of the tab ends both, with one error each', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  fake.attachGate = deferred();
+  const first = recorder.start(tab());
+  await called('attach');
+  const second = recorder.start(tab());
+  const stopping = recorder.stopAll();
+  fake.attachGate.resolve();
+  await assert.rejects(first, /ended before it began/);
+  await assert.rejects(second, /ended before it began/);
+  await stopping;
+  assert.deepEqual(host.sent, []);
+  assert.equal(recorder.recording, false);
+  assert.equal(fake.calls.filter(([call]) => call === 'attach').length, 1);
+  // A start after the stop goes ahead.
+  fake.attachGate = null;
+  await recorder.start(tab());
+  assert.deepEqual(host.types(), ['session-start', 'shot']);
+});
+
+test('an injection that times out is not tried again in the top frame', async () => {
+  const recorder = new Recorder(fakeHost(), { scriptTimeoutMs: 20 });
+  const page = deferred();
+  // The page is busy: scripts wait until it is idle.
+  fake.scriptGate = () => page.promise;
+  const started = recorder.start(tab());
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  await recorder.stopAll();
+  await started;
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  page.resolve();
+  // In the page's queue the disarm comes after the only injection.
+  assert.deepEqual(scriptTargets(), ['inject(all)', 'disarm(all)']);
+});
+
+test('an injection that fails after the recording ended is not tried again in the top frame', async () => {
+  const recorder = new Recorder(fakeHost());
+  const allFrames = deferred();
+  fake.scriptGate = async (injection) => {
+    if (injection.files && injection.target.allFrames) {
+      await allFrames.promise;
+      throw new Error('Cannot access contents of the page');
+    }
+  };
+  const started = recorder.start(tab());
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  await recorder.stopAll();
+  allFrames.resolve();
+  await started;
+  assert.deepEqual(scriptTargets(), ['inject(all)', 'disarm(all)']);
+});
+
+test('an injection that fails in some frame is tried again in the top frame while recording', async () => {
+  const recorder = new Recorder(fakeHost());
+  fake.scriptGate = async (injection) => {
+    if (injection.files && injection.target.allFrames) throw new Error('Cannot access contents of the page');
+  };
+  await recorder.start(tab());
+  assert.deepEqual(scriptTargets(), ['inject(all)', 'inject(top)']);
+  await recorder.stopAll();
+});
+
+test('a frame that loads while recording gets the step listener; not once the stop began', async () => {
+  const recorder = new Recorder(fakeHost());
+  await recorder.start(tab());
+  fake.scripts = [];
+  recorder.onFrameLoaded(7);
+  recorder.onFrameLoaded(8);
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.deepEqual(scriptKinds(), ['inject']);
+  const endShot = deferred();
+  fake.shotGate = () => endShot.promise;
+  const stopping = recorder.stopAll();
+  recorder.onFrameLoaded(7);
+  endShot.resolve();
+  await stopping;
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.deepEqual(scriptKinds(), ['inject', 'disarm']);
+});
+
+test('a host that goes away while the domains are enabled is the host-gone error, with no notice', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  fake.commandGates['Runtime.enable'] = deferred();
+  const started = recorder.start(tab());
+  await called('Runtime.enable');
+  host.connected = false;
+  recorder.abortAll('the stepcast app disconnected (Native host has exited.)');
+  fake.commandGates['Runtime.enable'].resolve();
+  await assert.rejects(started, /disconnected, so nothing could be saved/);
+  assert.equal(recorder.notice, null);
+});
+
+test('a cancelled debugging banner or a closed tab says why the recording ended', async () => {
+  const recorder = new Recorder(fakeHost());
+  await recorder.start(tab(1));
+  await recorder.start(tab(2));
+  for (const listener of fake.detaches) listener({ tabId: 1 }, 'canceled_by_user');
+  assert.equal(recorder.notice, 'The last recording ended because the debugging banner was cancelled.');
+  for (const listener of fake.detaches) listener({ tabId: 2 }, 'target_closed');
+  assert.equal(recorder.notice, 'The last recording ended because its tab was closed.');
+  // A tab that closes before its recording began is the start's error instead.
+  recorder.notice = null;
+  fake.commandGates['Runtime.enable'] = deferred();
+  const started = recorder.start(tab(3));
+  while (fake.calls.filter(([call]) => call === 'Runtime.enable').length < 3) await tick();
+  for (const listener of fake.detaches) listener({ tabId: 3 }, 'target_closed');
+  fake.commandGates['Runtime.enable'].resolve();
+  await assert.rejects(started, /ended before it began/);
+  assert.equal(recorder.notice, null);
+});
+
+test('a stop drops a pending screenshot timer', async () => {
+  const recorder = new Recorder(fakeHost());
+  await recorder.start(tab());
+  recorder.onStep(7, { kind: 'click', element: { tag: 'button' }, url: 'https://app.test/' });
+  const session = recorder.sessions.get(7);
+  assert.notEqual(session.pendingShot, null);
+  await recorder.stopAll();
+  assert.equal(session.pendingShot, null);
 });
 
 test('the tabs being recorded are the ones the host was told of', async () => {

@@ -102,7 +102,8 @@ export function parseHostMessage(message) {
   switch (message.type) {
     case 'start':
       if (message.match != null && typeof message.match !== 'string') return null;
-      return { type: 'start', match: message.match || null };
+      // An empty match is kept, so it is refused rather than taken for none.
+      return { type: 'start', match: message.match ?? null };
     case 'stop':
       return { type: 'stop' };
     case 'mark':
