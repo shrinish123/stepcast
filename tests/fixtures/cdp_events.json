@@ -700,5 +700,95 @@
       "executionContextId": 1,
       "timestamp": 1798062487400.0
     }
+  },
+  {
+    "method": "Runtime.consoleAPICalled",
+    "params": {
+      "type": "log",
+      "args": [
+        {
+          "type": "string",
+          "value": "password"
+        },
+        {
+          "type": "string",
+          "value": "SECRET_42"
+        },
+        {
+          "type": "string",
+          "value": "otp"
+        },
+        {
+          "type": "number",
+          "value": 482913,
+          "description": "482913"
+        },
+        {
+          "type": "string",
+          "value": "user"
+        },
+        {
+          "type": "string",
+          "value": "KEEP_consoleuser"
+        }
+      ],
+      "executionContextId": 1,
+      "timestamp": 1798062487500.0
+    }
+  },
+  {
+    "method": "Runtime.consoleAPICalled",
+    "params": {
+      "type": "log",
+      "args": [
+        {
+          "type": "string",
+          "value": "login %s password %s"
+        },
+        {
+          "type": "string",
+          "value": "KEEP_fmtuser"
+        },
+        {
+          "type": "string",
+          "value": "SECRET_43"
+        }
+      ],
+      "executionContextId": 1,
+      "timestamp": 1798062487510.0
+    }
+  },
+  {
+    "method": "Network.requestWillBeSent",
+    "params": {
+      "requestId": "9001",
+      "loaderId": "L1",
+      "documentURL": "http://[::1]:5173/KEEP_ipv6doc?email=sam@example.test&token=SECRET_44",
+      "request": {
+        "url": "http://[::1]:5173/api/kyc?email=sam@example.test&api_key=SECRET_45",
+        "method": "POST",
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "postData": "{\"kyc\":{\"pan\":\"ABCDE1234F\",\"aadhaar\":\"2345 6789 0123\",\"panName\":\"KEEP_panname\"},\"ChallengeResponses\":{\"USERNAME\":\"KEEP_cognito\",\"SMS_MFA_CODE\":\"SECRET_46\"},\"request\":\"eyJtZXJjaGFudElkIjoiS0VFUF9tZXJjaGFudCIsIm1vYmlsZU51bWJlciI6Ijk4NzY1NDMyMTAiLCJwYXNzd29yZCI6IlNFQ1JFVF80MSJ9\"}"
+      },
+      "timestamp": 1.0,
+      "wallTime": 1798062487.6,
+      "initiator": {
+        "type": "other"
+      },
+      "type": "Fetch"
+    }
+  },
+  {
+    "method": "Log.entryAdded",
+    "params": {
+      "entry": {
+        "source": "javascript",
+        "level": "info",
+        "text": "cvv: 737 entered by KEEP_cvvuser; Aadhaar 2345 6789 0123 linked; Your OTP is 482913",
+        "timestamp": 1798062487700.0
+      }
+    }
   }
 ]

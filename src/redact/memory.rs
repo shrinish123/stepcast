@@ -111,10 +111,10 @@ impl Default for SecretMemory {
         Self {
             known: HashSet::new(),
             // Searched often and rebuilt rarely: always through its automaton.
-            settled: Tier::new(AhoCorasickKind::ContiguousNFA, 0),
+            settled: Tier::new(0),
             // Changed on every insert: short texts are searched value by value,
             // and the automaton is built only for long ones.
-            recent: Tier::new(AhoCorasickKind::ContiguousNFA, DIRECT_SEARCH_WORK),
+            recent: Tier::new(DIRECT_SEARCH_WORK),
         }
     }
 }
@@ -123,7 +123,6 @@ impl Default for SecretMemory {
 #[derive(Debug)]
 struct Tier {
     values: VecDeque<String>,
-    kind: AhoCorasickKind,
     matcher: Option<AhoCorasick>,
     /// How much direct searching is allowed between changes (0: never).
     direct_search_work: usize,
@@ -140,10 +139,9 @@ struct Found {
 }
 
 impl Tier {
-    fn new(kind: AhoCorasickKind, direct_search_work: usize) -> Self {
+    fn new(direct_search_work: usize) -> Self {
         Self {
             values: VecDeque::new(),
-            kind,
             matcher: None,
             direct_search_work,
             direct_search_left: direct_search_work,
@@ -175,10 +173,11 @@ impl Tier {
             self.direct_search_left -= direct_cost;
             return self.search_directly(text, budget, found);
         }
-        let (values, kind) = (&self.values, self.kind);
+        let values = &self.values;
         let matcher = self.matcher.get_or_insert_with(|| {
             AhoCorasick::builder()
-                .kind(Some(kind))
+                // Quick to build and to search; both tiers are rebuilt now and then.
+                .kind(Some(AhoCorasickKind::ContiguousNFA))
                 .build(values.iter().map(|value| indexed_suffix(value)))
                 .expect("remembered values form a valid automaton")
         });

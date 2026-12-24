@@ -2,6 +2,7 @@
 //! event types stepcast may store: each one names the fields where it keeps
 //! secrets, and any event not listed here is dropped.
 
+use super::rules::{self, KeyContext};
 use super::{Redactor, Verdict};
 use base64::Engine;
 use serde_json::{Map, Value};
@@ -54,7 +55,7 @@ fn apply_rules(
                 r.redact_headers(headers);
             }
             cookie_list(r, params, "associatedCookies");
-            &["/headers"]
+            &["/headers", "/associatedCookies"]
         }
         "Network.responseReceived" => {
             if let Some(response) = object(params, "response") {
@@ -79,7 +80,9 @@ fn apply_rules(
                 }
             }
             params.remove("headersText");
-            &["/headers"]
+            // Set aside too: a `cookieLine` read again as text would lose its
+            // `Path=/` and `Domain=` attributes to the cookie-pairs pass.
+            &["/headers", "/blockedCookies", "/exemptedCookies"]
         }
         "Network.loadingFinished"
         | "Network.loadingFailed"
@@ -101,8 +104,22 @@ fn apply_rules(
             &["/url"]
         }
         // Console arguments, exception details and log entries are free-form;
-        // the general pass covers them.
-        "Runtime.consoleAPICalled" | "Runtime.exceptionThrown" | "Log.entryAdded" => &[],
+        // the general pass covers them, after arguments that follow a secret's
+        // name (`console.log("password", pw)`) are masked.
+        "Runtime.consoleAPICalled" => {
+            if let Some(Value::Array(args)) = params.get_mut("args") {
+                console_args(r, args);
+            }
+            &[]
+        }
+        "Log.entryAdded" => {
+            if let Some(Value::Array(args)) = params.get_mut("entry").and_then(|entry| entry.get_mut("args"))
+            {
+                console_args(r, args);
+            }
+            &[]
+        }
+        "Runtime.exceptionThrown" => &[],
         _ => return None,
     };
     Some(handled)
@@ -122,6 +139,133 @@ fn general_pass(r: &mut Redactor, params: &mut Value, handled: &[&str]) {
     for (pointer, value) in set_aside {
         if let Some(slot) = params.pointer_mut(pointer) {
             *slot = value;
+        }
+    }
+}
+
+/// Masks console arguments that are the values of secrets named in the
+/// arguments before them, as `console.log` prints them in order:
+/// `("password", pw)`, `("Password:", pw)`, `("otp", 482913)`, `("upi pin",
+/// 1234)`, and format strings, `("password: %s", pw)`, whose placeholders
+/// take the following arguments in turn.
+fn console_args(r: &mut Redactor, args: &mut [Value]) {
+    let mut next = 0;
+    // A format string: each placeholder takes the next argument, and the
+    // text before it names that argument.
+    if let Some(format) = args.first().and_then(string_arg).map(str::to_string) {
+        next = 1;
+        let mut text_start = 0;
+        for (at, placeholder) in placeholders(&format) {
+            if next >= args.len() {
+                break;
+            }
+            if placeholder != "%%" {
+                if let Some(name) = secret_named_at_end(&format[text_start..at]) {
+                    mask_console_value(r, &mut args[next], &name);
+                }
+                next += 1;
+            }
+            text_start = at + placeholder.len();
+        }
+        if text_start == 0 {
+            // No placeholders: the first argument is an ordinary one.
+            next = 0;
+        } else if let (Some(name), Some(arg)) =
+            (secret_named_at_end(&format[text_start..]), args.get_mut(next))
+        {
+            mask_console_value(r, arg, &name);
+            next += 1;
+        }
+    }
+    // The other arguments are printed one after another.
+    let mut pending: Option<String> = None;
+    for arg in args.iter_mut().skip(next) {
+        if let Some(name) = pending.take() {
+            mask_console_value(r, arg, &name);
+            continue;
+        }
+        pending = string_arg(arg).and_then(secret_named_at_end);
+    }
+}
+
+/// The text of a string console argument (`{"type": "string", "value": …}`).
+fn string_arg(arg: &Value) -> Option<&str> {
+    (arg.get("type")?.as_str()? == "string")
+        .then(|| arg.get("value")?.as_str())
+        .flatten()
+}
+
+/// The `console.log` placeholders in a format string, with their offsets.
+fn placeholders(format: &str) -> Vec<(usize, &str)> {
+    format
+        .match_indices('%')
+        .filter_map(|(at, _)| {
+            let placeholder = format.get(at..at + 2)?;
+            (super::text::is_format_placeholder(placeholder) || placeholder == "%%")
+                .then_some((at, placeholder))
+        })
+        .collect()
+}
+
+/// The sensitive name a piece of console text ends with, if it reads as a
+/// label for what comes next: a name followed by `:` or `=` (`Password:`,
+/// `access token =`), by `is` or `was` (`Your OTP is`), or a text that is
+/// nothing but the name (`password`, `upi pin`). A last word that is not
+/// sensitive alone (`key`, `code`, `number`) is read with the word before it
+/// (`API key` is `API_key`); a last word that looks like a token is a value.
+fn secret_named_at_end(text: &str) -> Option<String> {
+    let trimmed = text.trim_end();
+    let separated = trimmed.ends_with([':', '=']);
+    let text = trimmed.trim_end_matches([':', '=']).trim_end();
+    let mut words: Vec<&str> = text
+        .split_whitespace()
+        .rev()
+        .map(|word| word.trim_matches(|c: char| !rules::is_key_char(c)))
+        .collect();
+    let before_verb = words
+        .first()
+        .is_some_and(|word| ["is", "was"].contains(&word.to_ascii_lowercase().as_str()));
+    if before_verb {
+        words.remove(0);
+    }
+    let last = *words.first()?;
+    if last.is_empty() || super::memory::is_token_like(last) {
+        return None;
+    }
+    let names =
+        |name: &str| rules::is_sensitive_key(name, KeyContext::Data) || rules::may_hold_shaped_secret(name);
+    let second = ["key", "code", "number", "no", "id", "phrase"]
+        .iter()
+        .any(|word| last.eq_ignore_ascii_case(word));
+    let (name, name_words) = match words.get(1) {
+        Some(first) if second && !names(last) => (format!("{first}_{last}"), 2),
+        _ => (last.to_string(), 1),
+    };
+    let labels = separated || before_verb || words.len() <= name_words.max(2);
+    (labels && names(&name)).then_some(name)
+}
+
+/// Masks what a console argument shows of its value (`value`,
+/// `description`, `unserializableValue`, and the values in its `preview`),
+/// keeping its type. A name that may hold a secret of a known shape (`card`)
+/// masks only a value of that shape.
+fn mask_console_value(r: &mut Redactor, arg: &mut Value, name: &str) {
+    if !rules::is_sensitive_key(name, KeyContext::Data) {
+        let shown = arg
+            .get("description")
+            .or_else(|| arg.get("value"))
+            .map(|value| value.as_str().map_or_else(|| value.to_string(), str::to_string));
+        if !shown.is_some_and(|shown| rules::is_shaped_secret(name, &shown)) {
+            return;
+        }
+    }
+    let recall = rules::recall_for(name);
+    let Value::Object(fields) = arg else { return };
+    for (field, value) in fields.iter_mut() {
+        match field.as_str() {
+            "value" | "description" | "unserializableValue" => r.mask_leaf(value, recall),
+            "preview" => r.mask_preview(value, recall),
+            _ => {}
         }
     }
 }
@@ -151,6 +295,8 @@ fn request_fields(r: &mut Redactor, request: &mut Map<String, Value>) {
     }
     // Newer Chrome sends the body as base64 chunks in postDataEntries; join them
     // into postData so there is one redacted copy, then drop the raw chunks.
+    // All or nothing: if any chunk has no `bytes` or is not base64, the body
+    // is dropped rather than kept partly unread.
     if !request.contains_key("postData") {
         if let Some(body) = joined_entries(request.get("postDataEntries")) {
             request.insert("postData".into(), Value::String(body));
@@ -208,6 +354,8 @@ fn header_value(headers: Option<&Value>, name: &str) -> Option<String> {
         .and_then(|(_, value)| value.as_str().map(str::to_string))
 }
 
+/// The `postDataEntries` chunks decoded and joined, or `None` if any chunk is
+/// missing its bytes or is not base64.
 fn joined_entries(entries: Option<&Value>) -> Option<String> {
     let entries = entries?.as_array()?;
     let mut bytes = Vec::new();

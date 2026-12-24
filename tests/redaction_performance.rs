@@ -102,3 +102,85 @@ fn remembered_values_in_long_runs_of_one_character() {
         );
     }
 }
+
+/// Times one redaction of `text` and checks it stays under `limit` seconds.
+fn assert_fast(label: &str, limit: f64, redact: impl FnOnce() -> String) {
+    let started = Instant::now();
+    let _ = redact();
+    let elapsed = started.elapsed();
+    assert!(elapsed.as_secs_f64() < limit, "{label} took {elapsed:?}");
+}
+
+#[test]
+#[ignore = "timing test; run in release mode"]
+fn long_runs_of_rejected_token_starts() {
+    // A token shape that matches inside a longer word was rejected and the
+    // search restarted one character later, rescanning the run each time:
+    // 250 KB of `eyJ` took 78 s.
+    let jwt_run = format!("a{}.aaaaa.aaaaa", "eyJ".repeat(333_334));
+    assert_fast("1 MB of eyJ after a letter", 1.0, || {
+        Redactor::new().redact_text(&jwt_run)
+    });
+    let dashed = format!("{}.aaaaa.aaaaa", "-xeyJAAAA".repeat(110_000));
+    assert_fast("1 MB of -xeyJAAAA", 1.0, || Redactor::new().redact_text(&dashed));
+    let ask = "ask-".repeat(250_000);
+    assert_fast("1 MB of ask-", 1.0, || Redactor::new().redact_text(&ask));
+    let eaa = format!("a{}", "EAA".repeat(333_334));
+    assert_fast("1 MB of EAA", 1.0, || Redactor::new().redact_text(&eaa));
+}
+
+#[test]
+#[ignore = "timing test; run in release mode"]
+fn base64_of_sparse_binary_data() {
+    use base64::Engine;
+    // A mostly zero buffer (silence, a mask, a cleared texture) encodes to
+    // long runs of `AAAA` with an `EAA` now and then: 350 KB took 7 s.
+    let mut bytes = vec![0u8; 1 << 20];
+    for i in (3..bytes.len()).step_by(96) {
+        bytes[i] = 0x10;
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let message = format!("upload chunk {encoded}");
+    assert_fast("1.4 MB of sparse base64 in text", 1.0, || {
+        Redactor::new().redact_text(&message)
+    });
+    assert_fast("1.4 MB of sparse base64 as a body", 1.0, || {
+        Redactor::new().redact_body(&encoded, Some("application/grpc-web-text"))
+    });
+}
+
+#[test]
+#[ignore = "timing test; run in release mode"]
+fn unterminated_xml_and_many_at_signs() {
+    let cdata = format!("{}</x>", "<password><![CDATA[".repeat(50_000));
+    assert_fast("1 MB of unterminated CDATA", 1.0, || {
+        Redactor::new().redact_text(&cdata)
+    });
+    let at_signs = format!("http://[::1]:1/{}", "x@".repeat(500_000));
+    assert_fast("1 MB URL of @ after an IPv6 host", 1.0, || {
+        Redactor::new().redact_url(&at_signs)
+    });
+    let passwords = format!("https://{}h/", "a:b/x@".repeat(160_000));
+    assert_fast("1 MB URL of user:password@ parts", 1.0, || {
+        Redactor::new().redact_url(&passwords)
+    });
+}
+
+#[test]
+#[ignore = "timing test; run in release mode"]
+fn deeply_nested_multipart() {
+    // Each level was redacted as a body of its own, one stack frame and one
+    // scan of the rest per level: 16,000 levels aborted the host.
+    let mut open = String::new();
+    let mut close = String::new();
+    for k in 0..16_000 {
+        open.push_str(&format!(
+            "--x{k}y\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\n"
+        ));
+        close = format!("\r\n--x{k}y--{close}");
+    }
+    let body = format!("{open}password=hunter22{close}");
+    assert_fast("16,000 levels of multipart", 1.0, || {
+        Redactor::new().redact_body(&body, Some("multipart/form-data; boundary=x0y"))
+    });
+}

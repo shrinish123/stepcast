@@ -27,6 +27,12 @@ Chrome tab ──► stepcast extension ──native messaging──► stepcast
   (auth headers, cookies, password and token fields, tokens in URLs and console
   text) before anything is written to disk, then builds the report.
 
+Redaction is best-effort. It catches common secrets (passwords, PINs and
+one-time codes, auth headers and cookies, API keys and tokens, card numbers)
+and Indian identifiers (Aadhaar, PAN, UPI PINs, bank account numbers), but it
+works by names and patterns and cannot know every format. Review a report
+before you share it.
+
 ## Development
 
 ```sh

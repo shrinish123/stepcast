@@ -60,13 +60,19 @@ fn no_planted_secret_survives_and_ordinary_values_do() {
         "4111111111111111",
         "5555555555554444",
         "eyJhbGciOiJIUzI1NiJ9.eyJTRUNSRVRfNzIiOiIxIn0",
+        // Secrets of a fixed shape: a PAN, an Aadhaar number, one-time codes
+        // and a card security code.
+        "ABCDE1234F",
+        "2345 6789 0123",
+        "482913",
+        "737",
     ] {
         assert!(!output.contains(raw), "{raw} survived\n{output}");
     }
     for kept in [
         "Invalid password: must be 8 characters",
         "auth: login succeeded",
-        "session: 3 updates, pin: 3 items",
+        "session: 3 updates, pin: [redacted] items",
         "see the manual",
         "expires 2026-12-24T10:00:00.000Z",
         "AccountName=KEEP_acct",

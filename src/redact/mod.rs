@@ -27,7 +27,7 @@ mod body;
 mod cdp;
 mod cookies;
 mod memory;
-pub(crate) mod rules;
+mod rules;
 mod text;
 mod url;
 
@@ -119,25 +119,39 @@ impl Redactor {
     /// their names (`sid=[redacted]; theme=[redacted]`), URL headers such as
     /// `Referer`, `Location` and `:path` get URL redaction, auth challenges
     /// (`WWW-Authenticate`) are kept, and every other value is scanned as free
-    /// text.
+    /// text, except that `name=value; name=value` parameters in it
+    /// (`Keep-Alive: timeout=5; max=100`) are not read as cookies. A header
+    /// whose value is an array of strings has each one redacted.
     pub fn redact_headers(&mut self, headers: &mut Value) {
         let Value::Object(map) = headers else { return };
         for (name, value) in map.iter_mut() {
-            let Value::String(text) = value else { continue };
-            if text.is_empty() || rules::is_challenge_header(name) {
-                continue;
+            match value {
+                Value::String(text) => *text = self.redact_header_value(name, text),
+                Value::Array(items) => {
+                    for item in items {
+                        if let Value::String(text) = item {
+                            *text = self.redact_header_value(name, text);
+                        }
+                    }
+                }
+                _ => {}
             }
-            *text = if rules::is_cookie_header(name) {
-                self.redact_cookies(name, text)
-            } else if rules::keeps_auth_scheme(name) {
-                self.redact_credential(name, text)
-            } else if rules::is_sensitive_header(name) {
-                self.mask_key(name, text)
-            } else if rules::is_url_header(name) {
-                self.redact_url(text)
-            } else {
-                self.redact_text(text)
-            };
+        }
+    }
+
+    fn redact_header_value(&mut self, name: &str, text: &str) -> String {
+        if text.is_empty() || rules::is_challenge_header(name) {
+            text.to_string()
+        } else if rules::is_cookie_header(name) {
+            self.redact_cookies(name, text)
+        } else if rules::keeps_auth_scheme(name) {
+            self.redact_credential(name, text)
+        } else if rules::is_sensitive_header(name) {
+            self.mask_key(name, text)
+        } else if rules::is_url_header(name) {
+            self.redact_url(text)
+        } else {
+            self.redact_text_as(text, text::TextKind::HeaderValue)
         }
     }
 
@@ -155,10 +169,10 @@ impl Redactor {
     }
 
     /// Redacts a JSON value in place: values under sensitive keys, URLs in
-    /// URL-valued fields, and secrets in every string. Name and value pairs
-    /// are read as one key: `{"key": "smtp_password", "value": …}`,
-    /// `["password", "hunter2"]` (FormData and `Object.entries`), and their
-    /// console previews.
+    /// URL-valued fields, secrets in every string, and secrets in object keys
+    /// (`{"/api/me?access_token=…": …}`). Name and value pairs are read as one
+    /// key: `{"key": "smtp_password", "value": …}`, `["password", "hunter2"]`
+    /// (FormData and `Object.entries`), and their console previews.
     pub fn redact_json(&mut self, value: &mut Value) {
         match value {
             Value::Object(map) => self.redact_object(map),
@@ -177,29 +191,105 @@ impl Redactor {
     fn redact_object(&mut self, map: &mut Map<String, Value>) {
         let secret_name = secret_name_of_field(map);
         let oauth_code = holds_oauth_code(map);
+        // An LLM's log probabilities: `{"token": "Hello", "logprob": -0.1}`.
+        let logprob = map.contains_key("logprob");
         self.mask_preview_of_pair(map);
         for (key, child) in map.iter_mut() {
             if let (Some(name), "value" | "valuePreview") = (secret_name.as_deref(), key.as_str()) {
                 self.mask_preview(child, rules::recall_for(name));
                 continue;
             }
-            match child {
-                Value::Number(_) if rules::is_counter_key(key) => {}
-                // `{"Authorization": "Bearer …"}` keeps its scheme, as the header does.
-                Value::String(text) if rules::is_authorization_key(key) && starts_with_auth_scheme(text) => {
-                    *text = self.redact_credential(key, text)
+            if logprob && key == "token" {
+                self.redact_json(child);
+                continue;
+            }
+            if oauth_code && key == "code" {
+                self.mask_all(child, rules::recall_for(key));
+                continue;
+            }
+            self.redact_field(key, child);
+        }
+        self.redact_keys(map);
+    }
+
+    /// Redacts the value of one field of an object by its key.
+    fn redact_field(&mut self, key: &str, child: &mut Value) {
+        match child {
+            Value::Number(_) if rules::is_counter_key(key) => {}
+            // `{"Authorization": "Bearer …"}` keeps its scheme, as the header does.
+            Value::String(text) if rules::is_authorization_key(key) && starts_with_auth_scheme(text) => {
+                *text = self.redact_credential(key, text)
+            }
+            Value::String(text) if rules::is_ordinary_value_for(key, text) => {}
+            Value::Object(fields) if rules::is_sensitive_key(key, KeyContext::Data) && is_schema(fields) => {
+                self.redact_schema(fields)
+            }
+            _ if rules::is_sensitive_key(key, KeyContext::Data) => {
+                self.mask_all(child, rules::recall_for(key))
+            }
+            Value::String(text) if is_url_key(key) => *text = self.redact_url_or_text(text),
+            Value::String(text)
+                if rules::may_hold_shaped_secret(key) && rules::is_shaped_secret(key, text) =>
+            {
+                *text = self.mask(text)
+            }
+            Value::Number(n)
+                if rules::may_hold_shaped_secret(key) && rules::is_shaped_secret(key, &n.to_string()) =>
+            {
+                self.mask_leaf(child, Recall::IfTokenLike)
+            }
+            _ => self.redact_json(child),
+        }
+    }
+
+    /// Redacts object keys that may hold secrets: cache keys with inline
+    /// arguments (Apollo's `verifyOtp({"otp":"482913"})`), URLs used as keys
+    /// (SWR's `/api/me?access_token=…`), and tokens used as keys. Only keys
+    /// that are long or hold `(`, `=`, `:`, `?`, `/`, `@`, `%` or a space are
+    /// read, so ordinary field names cost a byte scan. The map is rebuilt, in
+    /// its order, only when a key changes; keys that become equal are told
+    /// apart with a number (`[redacted] #2`).
+    fn redact_keys(&mut self, map: &mut Map<String, Value>) {
+        let renamed: Vec<Option<String>> = map
+            .keys()
+            .map(|key| {
+                if !may_hide_a_secret(key) {
+                    return None;
                 }
-                _ if rules::is_sensitive_key(key, KeyContext::Data) || (oauth_code && key == "code") => {
-                    self.mask_all(child, rules::recall_for(key))
-                }
-                Value::String(text) if is_url_key(key) => *text = self.redact_url_or_text(text),
-                Value::String(text) if rules::may_hold_card_number(key) && rules::is_card_number(text) => {
-                    *text = self.mask(text)
-                }
-                Value::Number(n)
-                    if rules::may_hold_card_number(key) && rules::is_card_number(&n.to_string()) =>
-                {
-                    self.mask_leaf(child, Recall::IfTokenLike)
+                let redacted = if url::looks_like_url(key) || key.contains("://") {
+                    self.redact_url(key)
+                } else {
+                    self.redact_text(key)
+                };
+                (redacted != *key).then_some(redacted)
+            })
+            .collect();
+        if renamed.iter().all(Option::is_none) {
+            return;
+        }
+        let old = std::mem::take(map);
+        for ((key, value), new_key) in old.into_iter().zip(renamed) {
+            let mut key = new_key.unwrap_or(key);
+            if map.contains_key(&key) {
+                let base = key.clone();
+                key = (2..)
+                    .map(|n| format!("{base} #{n}"))
+                    .find(|candidate| !map.contains_key(candidate))
+                    .expect("some numbered key is free");
+            }
+            map.insert(key, value);
+        }
+    }
+
+    /// A JSON Schema of a sensitive field (`"password": {"type": "string",
+    /// "minLength": 8}`), as LLM tool definitions and form libraries send:
+    /// its descriptive keywords are kept, and the values it may give as
+    /// examples (`default`, `example`, `examples`, `const`, `enum`) are masked.
+    fn redact_schema(&mut self, schema: &mut Map<String, Value>) {
+        for (keyword, child) in schema.iter_mut() {
+            match keyword.as_str() {
+                "default" | "example" | "examples" | "const" | "enum" => {
+                    self.mask_all(child, Recall::IfOpaque)
                 }
                 _ => self.redact_json(child),
             }
@@ -263,7 +353,8 @@ impl Redactor {
 
     /// Masks every string and number under a sensitive key, at any depth.
     /// Booleans, nulls and counts (`{"tokens_details": {"cached_tokens": 0}}`)
-    /// say nothing secret and are kept. Nested leaves are remembered as their
+    /// say nothing secret and are kept, and so are fields that describe the
+    /// secret ([`rules::is_metadata_key`]). Nested leaves are remembered as their
     /// own key allows, or only if they look random when their key is ordinary
     /// (`{"session": {"expires_at": …}}`).
     fn mask_all(&mut self, value: &mut Value, recall: Recall) {
@@ -271,6 +362,12 @@ impl Redactor {
             Value::Object(map) => {
                 for (key, child) in map.iter_mut() {
                     if child.is_number() && rules::is_counter_key(key) {
+                        continue;
+                    }
+                    // Facts about the secret (`type`, `status`, `expires_at`,
+                    // `username`) are redacted as ordinary fields, not masked.
+                    if rules::is_metadata_key(key) {
+                        self.redact_field(key, child);
                         continue;
                     }
                     let recall = if rules::is_sensitive_key(key, KeyContext::Data) {
@@ -373,6 +470,62 @@ fn starts_with_auth_scheme(value: &str) -> bool {
     value
         .split_once(' ')
         .is_some_and(|(scheme, _)| rules::is_auth_scheme(scheme))
+}
+
+/// Whether an object is a JSON Schema: a `type` that names a JSON type (or a
+/// list of them), and only schema keywords besides, so a settings entry such
+/// as `{"type": "string", "value": "hunter2"}` is not one.
+fn is_schema(map: &Map<String, Value>) -> bool {
+    const TYPES: [&str; 7] = [
+        "string", "number", "integer", "boolean", "object", "array", "null",
+    ];
+    const KEYWORDS: [&str; 30] = [
+        "type",
+        "title",
+        "description",
+        "format",
+        "pattern",
+        "minLength",
+        "maxLength",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+        "items",
+        "properties",
+        "required",
+        "additionalProperties",
+        "nullable",
+        "deprecated",
+        "readOnly",
+        "writeOnly",
+        "default",
+        "example",
+        "examples",
+        "const",
+        "enum",
+        "$ref",
+        "$id",
+    ];
+    let is_type = |value: &Value| value.as_str().is_some_and(|name| TYPES.contains(&name));
+    let typed = match map.get("type") {
+        Some(Value::Array(names)) => !names.is_empty() && names.iter().all(is_type),
+        Some(name) => is_type(name),
+        None => false,
+    };
+    typed
+        && map
+            .keys()
+            .all(|key| KEYWORDS.contains(&key.as_str()) || key.starts_with("x-"))
+}
+
+/// Whether an object key may hold a secret worth a scan: see [`Redactor::redact_keys`].
+fn may_hide_a_secret(key: &str) -> bool {
+    key.len() >= 16 || key.contains(['(', '=', ':', '?', '/', '@', '%', ' '])
 }
 
 /// Keys whose string values are URLs: `url`, `documentURL`, `redirectUri`, `href`, ...
@@ -615,7 +768,9 @@ mod tests {
         let mut v = json!({"session": {"expires_at": "2026-12-24T10:00:00.000Z", "user_id": 123456789012i64,
             "home": "https://app.example.com/dashboard", "id": "sess-00000001-abcdef", "token": "short1"}});
         r.redact_json(&mut v);
-        assert_eq!(v["session"]["expires_at"], MASK);
+        // A fact about the session is kept; its id and token are masked.
+        assert_eq!(v["session"]["expires_at"], "2026-12-24T10:00:00.000Z");
+        assert_eq!(v["session"]["token"], MASK);
         assert_eq!(
             r.redact_text("at 2026-12-24T10:00:00.000Z user 123456789012 https://app.example.com/dashboard"),
             "at 2026-12-24T10:00:00.000Z user 123456789012 https://app.example.com/dashboard"
