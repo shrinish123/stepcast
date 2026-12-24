@@ -11,6 +11,7 @@ import {
   NETWORK_QUIET_MS,
   NEXT_STEP,
   REQUEST_LOOKBACK_MS,
+  SAME_ACTION_MS,
   SETTLED,
   SETTLE_CAP_MS,
   Settler,
@@ -182,11 +183,27 @@ test('steps the page reported in the same millisecond share the later one\'s scr
   assert.deepEqual(calls.shots.map((shot) => [shot.kind, shot.step, shot.ms, shot.outcome]), [['submit', 500, NETWORK_QUIET_MS, SETTLED]]);
 });
 
+test('a submit soon after a click is the same action; a later one, or another click, is not', () => {
+  const { s, clock, calls, quiet } = settler();
+  s.step({ t: 500, kind: 'click' });
+  s.step({ t: 500 + SAME_ACTION_MS, kind: 'submit' });
+  assert.deepEqual(calls.shots, []);
+  s.step({ t: 500 + 2 * SAME_ACTION_MS + 1, kind: 'submit' });
+  s.step({ t: 500 + 2 * SAME_ACTION_MS + 2, kind: 'click' });
+  quiet();
+  clock.advance(NETWORK_QUIET_MS);
+  assert.deepEqual(
+    calls.shots.map((shot) => `${shot.kind} ${shot.outcome}`),
+    ['submit next-step', 'submit next-step', 'click settled'],
+  );
+});
+
 test('quick steps each get one screenshot, in order', () => {
   const { clock, calls, quiet, step } = settler();
   for (const kind of ['click', 'input', 'click', 'submit']) {
     step(kind);
-    clock.advance(10);
+    // Quicker than the page settles, slower than one action.
+    clock.advance(SAME_ACTION_MS + 20);
   }
   quiet();
   clock.advance(NETWORK_QUIET_MS);

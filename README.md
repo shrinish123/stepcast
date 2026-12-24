@@ -181,10 +181,9 @@ and a frame painted. A page still busy after 3 seconds is taken anyway; a
 click that opens a new page waits for that page rather than show the old one,
 and gives it 3 seconds of its own, within 10 seconds of the click. A step that
 comes before the last one's page settled takes that screenshot at once, so
-every step has its own (a click and the submit it causes, reported in the same
-millisecond, share one). The report says how long each screenshot waited
-("settled after 1.2s", or "page still busy after 3.0s (network)"), and so does
-`get_screenshot`.
+every step has its own (a click and the submit it causes share one). The
+report says how long each screenshot waited ("settled after 1.2s", or "page
+still busy after 3.0s (network)"), and so do `get_screenshot` and `get_steps`.
 
 Screenshots are WebP (JPEG where the browser cannot encode WebP; sessions
 recorded by an older stepcast have JPEGs). A screenshot taken after a step

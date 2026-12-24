@@ -395,6 +395,41 @@ fn record_webp_session(paths: &Paths) {
 }
 
 #[test]
+fn a_click_that_opens_a_page_keeps_its_screenshot() {
+    let (_tmp, paths, tools) = setup();
+    let navigated = FromExtension::Cdp {
+        session: NEWER.into(),
+        t: 1400.0,
+        method: "Page.frameNavigated".into(),
+        params: json!({"frame": {"id": "top", "url": "https://app.test/next"}}),
+    };
+    let wait = ShotWait {
+        step: 1100.0,
+        ms: 900,
+        outcome: WaitOutcome::Settled,
+        busy: vec![],
+    };
+    // The screenshot waited for the new page, so it comes after the page change.
+    record_newer(
+        &paths,
+        vec![
+            click(1100.0, "Next"),
+            navigated,
+            shot_after_click(2000.0, false, Some(wait)),
+        ],
+    );
+    let steps = ok(&tools, "get_steps", json!({"session": NEWER}));
+    let items = steps["items"].as_array().unwrap();
+    let kinds: Vec<_> = items.iter().map(|item| item["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["click", "navigation"]);
+    assert_eq!(items[0]["screenshot"], 0);
+    assert_eq!(items[0]["screenshot_wait"]["outcome"], "settled");
+    assert!(items[1].get("screenshot").is_none());
+    let (info, _, _) = screenshot(&tools, json!({"session": NEWER, "step": 0}));
+    assert_eq!(info["index"], 0);
+}
+
+#[test]
 fn screenshots_say_how_they_waited_for_the_page_and_belong_to_their_own_step() {
     let (_tmp, paths, tools) = setup();
     let wait = |step: f64, ms: u64, outcome: WaitOutcome, busy: Vec<Busy>| {

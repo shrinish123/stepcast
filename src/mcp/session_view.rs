@@ -304,6 +304,8 @@ pub fn summary(loaded: &Loaded, report: Option<&Path>, first: usize) -> Value {
 pub fn steps(loaded: &Loaded) -> Vec<Value> {
     let mut items: Vec<Value> = Vec::new();
     let mut shot = 0;
+    // The item index and time of each step, for screenshots that name their step.
+    let mut step_items: Vec<(usize, Millis)> = Vec::new();
     for entry in &loaded.recording.timeline {
         let item = match entry {
             Entry::Step {
@@ -326,6 +328,7 @@ pub fn steps(loaded: &Loaded) -> Vec<Value> {
                 if let Some(locator) = suggest_locator(element) {
                     item["suggested_locator"] = json!(locator);
                 }
+                step_items.push((items.len(), *at));
                 item
             }
             Entry::Note { at, text } => json!({
@@ -358,12 +361,24 @@ pub fn steps(loaded: &Loaded) -> Vec<Value> {
                 item
             }
             Entry::Screenshot { wait, .. } => {
-                if let Some(last) = items.last_mut()
-                    && last.get("screenshot").is_none()
+                // A step's screenshot belongs to its step, even when a page
+                // change it waited for came between them; others, and those
+                // of older sessions, to the item just before them.
+                let owner = match wait {
+                    Some(wait) => step_items
+                        .iter()
+                        .rev()
+                        .find(|(_, at)| *at == wait.step)
+                        .map(|(index, _)| *index),
+                    None => None,
+                }
+                .or_else(|| items.len().checked_sub(1));
+                if let Some(item) = owner.map(|index| &mut items[index])
+                    && item.get("screenshot").is_none()
                 {
-                    last["screenshot"] = json!(shot);
+                    item["screenshot"] = json!(shot);
                     if let Some(wait) = wait {
-                        last["screenshot_wait"] = wait_json(loaded, wait);
+                        item["screenshot_wait"] = wait_json(loaded, wait);
                     }
                 }
                 shot += 1;

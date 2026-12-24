@@ -117,12 +117,21 @@
     if (current === watch && changedInView(watch)) changedSeen(watch);
   }
 
+  /** Added elements that never show: a script, a style, a tracking tag. */
+  const UNSEEN = new Set(['SCRIPT', 'STYLE', 'LINK', 'META', 'NOSCRIPT', 'TEMPLATE']);
+
   function onMutation(watch, records) {
     if (current !== watch) return;
     for (const record of records) {
-      watch.changed.add(record.target);
-      // A container with no box of its own (a portal root) shows what is added to it.
-      for (const node of record.addedNodes ?? []) watch.changed.add(node);
+      if (record.type !== 'childList') {
+        watch.changed.add(record.target);
+        continue;
+      }
+      // What is added shows by its own box: a script added to the body does
+      // not, a toast added to a portal root of no height does. What is
+      // removed shows through the container it left.
+      for (const node of record.addedNodes ?? []) if (!UNSEEN.has(node.tagName)) watch.changed.add(node);
+      if (record.removedNodes?.length > 0) watch.changed.add(record.target);
     }
     if (watch.looking) return;
     watch.looking = true;

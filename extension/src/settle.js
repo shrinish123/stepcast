@@ -21,10 +21,11 @@
 //
 // Each step gets its own screenshot: a step that comes while the one before
 // it still waits takes that one's screenshot at once, showing what that step
-// left, and then waits for its own. Steps the page reported in the same
-// millisecond are one action (a click on a submit button and the submit it
-// causes) and share the later one's screenshot: the page cannot have shown
-// anything between them.
+// left, and then waits for its own. A submit reported within SAME_ACTION_MS
+// of the step waiting, and any step in the same millisecond, is part of the
+// same action (a click on a submit button, or Enter in a field, and the
+// submit it causes): they share the later step's screenshot, as the page
+// had no time to show anything between them.
 //
 // This is a state machine fed by the recorder, with its clock and timers
 // injected and no Chrome API of its own, so the same events at the same times
@@ -38,6 +39,8 @@ export const DOM_QUIET_MS = 300;
 export const SETTLE_CAP_MS = 3000;
 /** The longest it waits when a new top-level document comes meanwhile. */
 export const NAVIGATION_CAP_MS = 10000;
+/** A submit this soon after the step waiting (by the page's clock) is the one that step caused. */
+export const SAME_ACTION_MS = 50;
 /** Requests that started this long before the step count as the step's. */
 export const REQUEST_LOOKBACK_MS = 1000;
 
@@ -94,6 +97,7 @@ export class Settler {
       capMs: SETTLE_CAP_MS,
       navigationCapMs: NAVIGATION_CAP_MS,
       lookbackMs: REQUEST_LOOKBACK_MS,
+      sameActionMs: SAME_ACTION_MS,
       ...limits,
     };
     /**
@@ -120,7 +124,7 @@ export class Settler {
    * @param {{t: number, kind: string}} step
    */
   step(step) {
-    if (this.wait?.step.t === step.t) {
+    if (this.wait && this.sameAction(this.wait.step, step)) {
       this.wait.step = step;
       return;
     }
@@ -153,6 +157,12 @@ export class Settler {
     wait.timers.navigationCap = this.clock.setTimeout(() => this.finish(TIMED_OUT), this.limits.navigationCapMs);
     this.watchPage(wait);
     this.update();
+  }
+
+  /** Whether `next` is part of the action that took `step`. */
+  sameAction(step, next) {
+    const after = next.t - step.t;
+    return after === 0 || (next.kind === 'submit' && after >= 0 && after <= this.limits.sameActionMs);
   }
 
   /**

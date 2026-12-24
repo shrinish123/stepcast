@@ -50,9 +50,10 @@ function loadPage({ id = 'extension-id' } = {}) {
     change(records) {
       for (const observer of page.observers.filter((o) => o.observing)) observer.callback(records);
     },
-    /** A DOM change the observers see, to an element in the viewport unless `box` says otherwise. */
+    /** An element added to the page, in the viewport unless `box` says otherwise. */
     mutate(box = { top: 10, left: 10, bottom: 50, right: 200, width: 190, height: 40 }) {
-      page.change([{ type: 'childList', target: { nodeType: 1, isConnected: true, getBoundingClientRect: () => box } }]);
+      const added = { nodeType: 1, tagName: 'DIV', isConnected: true, getBoundingClientRect: () => box };
+      page.change([{ type: 'childList', target: { nodeType: 1, tagName: 'BODY' }, addedNodes: [added], removedNodes: [] }]);
     },
     /** Paints one frame: runs the animation frame callbacks queued so far. */
     paint() {
@@ -184,7 +185,7 @@ test('changes out of sight do not count: below the fold, without a box, or detac
   // One change in view among several out of sight counts.
   page.change([
     { type: 'characterData', target: text },
-    { type: 'childList', target: element(IN_VIEW) },
+    { type: 'attributes', target: element(IN_VIEW) },
   ]);
   page.paint();
   assert.deepEqual(states(page), ['1:quiet', '1:dom']);
@@ -200,6 +201,23 @@ test('an element added to a container with no box of its own counts by its own b
   await settled();
   // A toast added to a portal root of no height.
   page.change([{ type: 'childList', target: element(NO_BOX), addedNodes: [element(IN_VIEW)] }]);
+  page.paint();
+  assert.deepEqual(states(page), ['1:quiet', '1:dom']);
+});
+
+test('a script or style added to a visible container does not count; a removal from it does', async () => {
+  const page = loadPage();
+  page.settle.watch(1, 300, 10000);
+  const body = element(IN_VIEW);
+  page.change([{ type: 'childList', target: body, addedNodes: ['SCRIPT', 'STYLE', 'LINK'].map((tagName) => ({ ...element(IN_VIEW), tagName })), removedNodes: [] }]);
+  page.paint();
+  page.clock.advance(300);
+  await settled();
+  page.paint();
+  page.paint();
+  await settled();
+  assert.deepEqual(states(page), ['1:quiet']);
+  page.change([{ type: 'childList', target: body, addedNodes: [], removedNodes: [{ nodeType: 1 }] }]);
   page.paint();
   assert.deepEqual(states(page), ['1:quiet', '1:dom']);
 });

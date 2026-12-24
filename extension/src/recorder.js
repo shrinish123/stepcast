@@ -554,8 +554,8 @@ export class Recorder {
         break;
       case 'Page.frameNavigated':
         if (newDocument) {
-          session.topFrame = params.frame.id ?? session.topFrame;
-          session.topOrigin = origin(params.frame.url);
+          session.topFrame = params.frame?.id ?? session.topFrame;
+          session.topOrigin = origin(params.frame?.url);
           settler.documentChanged();
         }
         break;
