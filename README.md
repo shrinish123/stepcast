@@ -27,6 +27,150 @@ Chrome tab ──► stepcast extension ──native messaging──► stepcast
   (auth headers, cookies, password and token fields, tokens in URLs and console
   text) before anything is written to disk, then builds the report.
 
+## Install (from source)
+
+```sh
+cargo install --path .
+stepcast install
+```
+
+`stepcast install` registers the native host with each Chrome, Chromium, Edge
+and Brave it finds (a browser counts once it has been opened at least once), and
+prints the files it wrote: one per browser, which covers all of its profiles. It
+knows Chrome (stable, Beta, Dev, Canary and Chrome for Testing), Chromium, Edge
+(stable; on macOS also Beta, Dev and Canary) and Brave (stable, Beta and
+Nightly; on Linux also Dev). On Linux it looks in `$XDG_CONFIG_HOME` (default
+`~/.config`), as Chrome does. It does not follow `$CHROME_CONFIG_HOME`, which
+Chrome and Chromium read before `$XDG_CONFIG_HOME`: if you set it, register
+with `stepcast install --user-data-dir "$CHROME_CONFIG_HOME/google-chrome"` (or
+`chromium`, and so on; see below). Chromium installed as a snap or Flatpak is
+not supported, as its sandbox keeps it from reading that folder. Run it again after moving the binary.
+`stepcast uninstall` removes the registration and keeps your sessions.
+
+Then load the extension: open `chrome://extensions`, turn on Developer mode,
+click "Load unpacked" and choose the `extension/` folder. Do this in every
+profile you want to record from. If the extension was loaded before you ran
+`stepcast install`, reload it (the reload button on its card). The browser loads
+an unpacked extension from that folder each time, so keep the checkout where it
+is: if you move or delete it, load the extension again from its new place.
+
+After `cargo install` replaces the binary, a host that is already running keeps
+the old code until it is restarted: reload the extension, or restart the browser.
+
+### Browsers started with `--user-data-dir`
+
+A browser started with `--user-data-dir <DIR>` looks for native hosts in
+`<DIR>/NativeMessagingHosts`, not in its usual folder, so `stepcast install`
+alone does not reach it. This covers Playwright MCP's persistent profile
+(`~/Library/Caches/ms-playwright-mcp/mcp-{channel}-{workspace-hash}` on macOS;
+on Linux `$XDG_CACHE_HOME/ms-playwright-mcp/...`, by default `~/.cache/...`; or
+the folder you give its `--user-data-dir`), Puppeteer's `userDataDir`, and any
+custom profile. DIR is the user data folder itself, which holds a `Local State`
+file, not a profile folder inside it such as `DIR/Default`. Register with that
+folder once it exists (start the browser once), and load the extension in that
+browser too:
+
+```sh
+stepcast install --user-data-dir ~/Library/Caches/ms-playwright-mcp/mcp-chrome-1a2b3c
+stepcast uninstall --user-data-dir ~/Library/Caches/ms-playwright-mcp/mcp-chrome-1a2b3c
+```
+
+A plain `stepcast uninstall` leaves these registrations alone.
+
+Playwright and Puppeteer start Chromium with `--disable-extensions`, which
+turns off every extension, stepcast included. Have them leave that flag out.
+In Playwright MCP, put this in a config file and start the server with
+`--config <file>`:
+
+```json
+{
+  "browser": {
+    "userDataDir": "/path/to/profile",
+    "launchOptions": { "ignoreDefaultArgs": ["--disable-extensions"] }
+  }
+}
+```
+
+`launchOptions` is passed to Playwright's launch call, whose `ignoreDefaultArgs`
+drops the default flags you list. In Puppeteer, pass `enableExtensions: true`
+to `launch` (in older versions, `ignoreDefaultArgs: ["--disable-extensions"]`).
+
+Only one host answers `stepcast start`: the first browser to start one owns
+the socket in `~/.stepcast`. If your everyday Chrome also has the extension and
+is open, `stepcast start` reaches that browser, not the one the agent drives.
+Give the agent's browser its own stepcast folder: set `STEPCAST_HOME` in the
+`env` of the Playwright MCP server in your MCP client's config (the browser it
+starts, and so the host, inherit it), and run the agent's `stepcast` commands
+with the same `STEPCAST_HOME`, for example `STEPCAST_HOME=~/.stepcast-agent
+stepcast start`.
+
+## Use
+
+From the extension: click the stepcast icon, then **Record this tab**, and
+**Stop and build report** when you're done.
+
+From a terminal or an AI agent, with the browser open:
+
+```sh
+stepcast start --match localhost:3000   # record the first tab whose URL contains this
+stepcast mark "Submitted the signup form"
+stepcast stop                           # prints the report path(s)
+stepcast open                           # opens the latest report
+stepcast open <session>                 # opens one session's report
+stepcast open --print                   # prints the latest report's path, opens nothing
+stepcast list                           # all sessions, oldest first
+stepcast list --json                    # the same, with each report's path
+stepcast report <session>               # builds or rebuilds a session's report
+stepcast report --force <session>       # builds one for a session that never ended
+```
+
+`stepcast open` opens the report in your default app for `.html` files, and
+prints its path.
+
+`stepcast start` without `--match` records the active tab. It returns once the
+extension has started recording (or failed to, with the reason), within about
+15 seconds. `stepcast stop` stops every tab being recorded and prints one report
+path per line, one per tab, with the newest last. It waits for the reports to
+be built, which for a long recording can take up to about 150 seconds (it gives
+up after 165), so give it a long enough timeout when an agent runs it (an
+agent's shell command often times out after two minutes). If it timed out,
+`stepcast list --json` shows afterwards which reports were built. If a tab's
+recording has no report (the report could not be built, the browser closed
+before it was, or the session could not be saved), one line per session goes
+to stderr, naming the session, its folder and the reason, and the exit status
+is 1; build the report later with `stepcast report <session>`. The other
+tabs' report paths are still printed on stdout.
+
+A session ends when it is stopped, and its report is built then. It also ends
+when the browser closes or the extension is reloaded mid-recording: the host
+saves it, but has no time to build the report, so `stepcast list` shows it as
+`(no report: ...)` and `list --json` gives `"complete": true, "report": null`;
+build the report with `stepcast report <session>`.
+
+While a session is being recorded, `stepcast list` shows it as
+`(recording or interrupted)`, `list --json` gives `"complete": false`, and
+`stepcast report` refuses it. A session stays that way only if its host was
+killed or crashed before it could save it; build a report from what was saved
+with `stepcast report --force <session>`.
+
+For scripts and agents: `start`, `mark`, `stop`, `open`, `list` and `report`
+print only their results (report paths, session names) to stdout; messages and
+errors go to stderr, and a failed command exits non-zero (1, or 2 for a
+usage error).
+
+Several profiles: each profile with the extension starts its own host, and the
+terminal commands reach only one of them, the first to open (in any browser);
+when it closes, the next one takes over. Record in the other profiles from their
+popup, and stop those recordings there too.
+
+Sessions are saved in `~/.stepcast/sessions/<id>/` (`report.html`,
+`events.jsonl`, `shots/`), and the host logs to `~/.stepcast/host.log`.
+`STEPCAST_HOME` moves this folder, but the host only sees it if the browser
+itself was started with it set; otherwise the CLI and the host look in
+different folders, and `stepcast start` says the host is not running. On macOS,
+run `launchctl setenv STEPCAST_HOME /path/to/folder` and restart the browser so
+apps started from the Dock or Finder get it too.
+
 Redaction is best-effort. It catches common secrets (passwords, PINs and
 one-time codes, auth headers and cookies, API keys and tokens, card numbers)
 and Indian identifiers (Aadhaar, PAN, UPI PINs, bank account numbers), but it
