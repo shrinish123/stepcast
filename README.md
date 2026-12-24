@@ -55,7 +55,7 @@ From a terminal or an AI agent, with the browser open:
 ```sh
 stepcast start --match localhost:3000   # record the first tab whose URL contains this
 stepcast mark "Submitted the signup form"
-stepcast stop                           # prints the report path
+stepcast stop                           # prints the report path(s)
 stepcast open                           # opens the latest report
 stepcast open <session>                 # opens one session's report
 stepcast list                           # all sessions, oldest first
@@ -66,7 +66,7 @@ stepcast report <session>               # rebuilds a session's report
 `stepcast start` without `--match` records the active tab. It returns once the
 extension has started recording (or failed to, with the reason), within about
 15 seconds. `stepcast stop` stops every tab being recorded and prints one report
-path, the last one built; `stepcast list` shows the others.
+path per line, one per tab, with the newest last.
 
 For scripts and agents: `start`, `mark`, `stop`, `open`, `list` and `report`
 print only their results (report paths, session names) to stdout; messages and

@@ -56,10 +56,9 @@ enum Command {
         )]
         words: Vec<String>,
     },
-    /// Stop recording every recorded tab and print the path of the report.
+    /// Stop recording every recorded tab and print the report paths.
     ///
-    /// When several tabs were recorded, the path printed is the last report
-    /// built; `stepcast list` shows them all.
+    /// One path per line, one per recorded tab, with the newest report last.
     Stop,
     /// Open a report in the default browser.
     Open {
@@ -94,7 +93,10 @@ pub fn run() -> Result<()> {
         }
         Command::Mark { words } => record::mark(&socket, &words),
         Command::Stop => {
-            println!("{}", record::stop(&socket)?);
+            // One report path per line; with several tabs the newest is last.
+            for path in record::stop(&socket)? {
+                println!("{path}");
+            }
             Ok(())
         }
         Command::Open { session } => open(&paths, session.as_deref()),
