@@ -36,8 +36,10 @@ stepcast install
 
 `stepcast install` registers the native host with each Chrome, Chromium, Edge
 and Brave it finds (a browser counts once it has been opened at least once), and
-prints the files it wrote. Run it again after moving the binary.
-`stepcast uninstall` removes the registration.
+prints the files it wrote: one per browser, which covers all of its profiles. On
+Linux it looks in `$XDG_CONFIG_HOME` (default `~/.config`), as Chrome does. Run
+it again after moving the binary. `stepcast uninstall` removes the registration
+and keeps your sessions.
 
 Then load the extension: open `chrome://extensions`, turn on Developer mode,
 click "Load unpacked" and choose the `extension/` folder. Do this in every
@@ -57,12 +59,24 @@ stepcast stop                           # prints the report path
 stepcast open                           # opens the latest report
 stepcast open <session>                 # opens one session's report
 stepcast list                           # all sessions, oldest first
+stepcast list --json                    # the same, with each report's path
 stepcast report <session>               # rebuilds a session's report
 ```
 
-`stepcast start` without `--match` records the active tab. The terminal commands
-reach the extension through the first browser profile that connected to the
-host; when several profiles are open, record the others from their popup.
+`stepcast start` without `--match` records the active tab. It returns once the
+extension has started recording (or failed to, with the reason), within about
+15 seconds. `stepcast stop` stops every tab being recorded and prints one report
+path, the last one built; `stepcast list` shows the others.
+
+For scripts and agents: `start`, `mark`, `stop`, `open`, `list` and `report`
+print only their results (report paths, session names) to stdout; messages and
+errors go to stderr, and a failed command exits non-zero (1, or 2 for a
+usage error).
+
+Several profiles: each profile with the extension starts its own host, and the
+terminal commands reach only one of them, the first to open (in any browser);
+when it closes, the next one takes over. Record in the other profiles from their
+popup, and stop those recordings there too.
 
 Sessions are saved in `~/.stepcast/sessions/<id>/` (`report.html`,
 `events.jsonl`, `shots/`), and the host logs to `~/.stepcast/host.log`.

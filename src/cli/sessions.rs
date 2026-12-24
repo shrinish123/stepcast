@@ -3,15 +3,17 @@
 use crate::paths::Paths;
 use crate::report::REPORT_FILE;
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 /// A saved session, as shown by `stepcast list`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Session {
     pub name: String,
-    pub has_report: bool,
+    /// The session's report, or `None` when it has not been built.
+    pub report: Option<PathBuf>,
 }
 
 /// The folder of the session called `name`. Only plain folder names are
@@ -71,9 +73,10 @@ pub fn list(paths: &Paths) -> Result<Vec<Session>> {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        let report = path.join(REPORT_FILE);
         sessions.push(Session {
             name: name.to_owned(),
-            has_report: path.join(REPORT_FILE).is_file(),
+            report: report.is_file().then_some(report),
         });
     }
     sessions.sort_by(|a, b| a.name.cmp(&b.name));
@@ -161,11 +164,11 @@ mod tests {
             vec![
                 Session {
                     name: "2026-12-23T09".into(),
-                    has_report: true
+                    report: Some(paths.session("2026-12-23T09").join(REPORT_FILE)),
                 },
                 Session {
                     name: "2026-12-24T10".into(),
-                    has_report: false
+                    report: None,
                 },
             ]
         );

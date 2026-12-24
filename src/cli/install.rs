@@ -8,6 +8,7 @@
 use crate::paths::{EXTENSION_ID, HOST_NAME};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
+use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -16,8 +17,8 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Browser {
     pub name: &'static str,
-    /// The browser's user data folder, relative to `$HOME`. It exists once the
-    /// browser has been opened; `NativeMessagingHosts` inside it is created.
+    /// The browser's user data folder, relative to [`browsers_root`]. It exists
+    /// once the browser has been opened; `NativeMessagingHosts` inside it is created.
     data_dir: &'static str,
 }
 
@@ -26,48 +27,88 @@ impl Browser {
         Self { name, data_dir }
     }
 
-    fn hosts_dir(&self, home: &Path) -> PathBuf {
-        home.join(self.data_dir).join("NativeMessagingHosts")
+    fn hosts_dir(&self, root: &Path) -> PathBuf {
+        root.join(self.data_dir).join("NativeMessagingHosts")
     }
 
-    fn manifest_file(&self, home: &Path) -> PathBuf {
-        self.hosts_dir(home).join(format!("{HOST_NAME}.json"))
+    fn manifest_file(&self, root: &Path) -> PathBuf {
+        self.hosts_dir(root).join(format!("{HOST_NAME}.json"))
     }
 
-    fn is_installed(&self, home: &Path) -> bool {
-        home.join(self.data_dir).is_dir()
+    fn is_installed(&self, root: &Path) -> bool {
+        root.join(self.data_dir).is_dir()
     }
 }
 
 #[cfg(target_os = "macos")]
 const BROWSERS: &[Browser] = &[
-    Browser::new("Google Chrome", "Library/Application Support/Google/Chrome"),
-    Browser::new(
-        "Google Chrome Beta",
-        "Library/Application Support/Google/Chrome Beta",
-    ),
-    Browser::new(
-        "Google Chrome Dev",
-        "Library/Application Support/Google/Chrome Dev",
-    ),
-    Browser::new(
-        "Google Chrome Canary",
-        "Library/Application Support/Google/Chrome Canary",
-    ),
-    Browser::new("Chromium", "Library/Application Support/Chromium"),
-    Browser::new("Microsoft Edge", "Library/Application Support/Microsoft Edge"),
-    Browser::new("Brave", "Library/Application Support/BraveSoftware/Brave-Browser"),
+    Browser::new("Google Chrome", "Google/Chrome"),
+    Browser::new("Google Chrome Beta", "Google/Chrome Beta"),
+    Browser::new("Google Chrome Dev", "Google/Chrome Dev"),
+    Browser::new("Google Chrome Canary", "Google/Chrome Canary"),
+    Browser::new("Chromium", "Chromium"),
+    Browser::new("Microsoft Edge", "Microsoft Edge"),
+    Browser::new("Brave", "BraveSoftware/Brave-Browser"),
 ];
 
 #[cfg(not(target_os = "macos"))]
 const BROWSERS: &[Browser] = &[
-    Browser::new("Google Chrome", ".config/google-chrome"),
-    Browser::new("Google Chrome Beta", ".config/google-chrome-beta"),
-    Browser::new("Google Chrome Dev", ".config/google-chrome-unstable"),
-    Browser::new("Chromium", ".config/chromium"),
-    Browser::new("Microsoft Edge", ".config/microsoft-edge"),
-    Browser::new("Brave", ".config/BraveSoftware/Brave-Browser"),
+    Browser::new("Google Chrome", "google-chrome"),
+    Browser::new("Google Chrome Beta", "google-chrome-beta"),
+    Browser::new("Google Chrome Dev", "google-chrome-unstable"),
+    Browser::new("Google Chrome Canary", "google-chrome-canary"),
+    Browser::new("Chromium", "chromium"),
+    Browser::new("Microsoft Edge", "microsoft-edge"),
+    Browser::new("Brave", "BraveSoftware/Brave-Browser"),
 ];
+
+/// The folder that holds the browsers' user data folders:
+/// `~/Library/Application Support` on macOS; on Linux `$XDG_CONFIG_HOME`,
+/// which Chrome also honours, or `~/.config` when it is unset or not absolute.
+pub fn browsers_root(home: Option<OsString>, xdg_config_home: Option<OsString>) -> Result<PathBuf> {
+    let home = || home.map(PathBuf::from).context("HOME is not set");
+    if cfg!(target_os = "macos") {
+        return Ok(home()?.join("Library/Application Support"));
+    }
+    match xdg_config_home.map(PathBuf::from) {
+        Some(config) if config.is_absolute() => Ok(config),
+        _ => Ok(home()?.join(".config")),
+    }
+}
+
+/// The path to put in the manifest for the binary at `executable`, as
+/// `std::env::current_exe` gives it. Symlinks are kept, so a link that a
+/// package manager repoints on upgrade keeps working. A Homebrew keg path
+/// (`<prefix>/Cellar/<formula>/<version>/...`, which an upgrade deletes) is
+/// swapped for the formula's stable `<prefix>/opt/<formula>/...` link when that
+/// link leads to the same file.
+pub fn host_path(executable: &Path) -> Result<PathBuf> {
+    let executable = std::path::absolute(executable)
+        .with_context(|| format!("making {} absolute", executable.display()))?;
+    Ok(homebrew_opt_path(&executable)
+        .filter(|opt| same_file(opt, &executable))
+        .unwrap_or(executable))
+}
+
+fn homebrew_opt_path(executable: &Path) -> Option<PathBuf> {
+    let components: Vec<_> = executable.components().collect();
+    let cellar = components.iter().position(|c| c.as_os_str() == "Cellar")?;
+    let [formula, _version, rest @ ..] = &components[cellar + 1..] else {
+        return None;
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let mut opt: PathBuf = components[..cellar].iter().collect();
+    opt.push("opt");
+    opt.push(formula);
+    opt.extend(rest);
+    Some(opt)
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
 
 /// The native messaging host manifest the browser reads.
 #[derive(Debug, Serialize)]
@@ -100,9 +141,10 @@ pub struct Registration {
     pub manifest: PathBuf,
 }
 
-/// Writes the host manifest for every installed browser, replacing any earlier
-/// one, and returns what was written. `executable` must be an absolute path.
-pub fn install(home: &Path, executable: &Path) -> Result<Vec<Registration>> {
+/// Writes the host manifest for every browser installed under `root` (see
+/// [`browsers_root`]), replacing any earlier one, and returns what was
+/// written. `executable` must be an absolute path.
+pub fn install(root: &Path, executable: &Path) -> Result<Vec<Registration>> {
     ensure!(
         executable.is_absolute(),
         "the host path must be absolute, got {}",
@@ -114,10 +156,10 @@ pub fn install(home: &Path, executable: &Path) -> Result<Vec<Registration>> {
     let json = serde_json::to_string_pretty(&HostManifest::new(executable))? + "\n";
 
     let mut written = Vec::new();
-    for browser in BROWSERS.iter().filter(|b| b.is_installed(home)) {
-        let dir = browser.hosts_dir(home);
+    for browser in BROWSERS.iter().filter(|b| b.is_installed(root)) {
+        let dir = browser.hosts_dir(root);
         fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let manifest = browser.manifest_file(home);
+        let manifest = browser.manifest_file(root);
         fs::write(&manifest, &json).with_context(|| format!("writing {}", manifest.display()))?;
         written.push(Registration {
             browser: *browser,
@@ -126,9 +168,9 @@ pub fn install(home: &Path, executable: &Path) -> Result<Vec<Registration>> {
     }
     if written.is_empty() {
         bail!(
-            "no Chrome, Chromium, Edge or Brave user data folder found under {}. \
+            "no Chrome, Chromium, Edge or Brave user data folder found in {}. \
              Open the browser once so it creates one, then run `stepcast install` again",
-            home.display()
+            root.display()
         );
     }
     Ok(written)
@@ -136,10 +178,10 @@ pub fn install(home: &Path, executable: &Path) -> Result<Vec<Registration>> {
 
 /// Removes the host manifest from every browser that has one and returns what
 /// was removed. Running it again removes nothing and is not an error.
-pub fn uninstall(home: &Path) -> Result<Vec<Registration>> {
+pub fn uninstall(root: &Path) -> Result<Vec<Registration>> {
     let mut removed = Vec::new();
     for browser in BROWSERS {
-        let manifest = browser.manifest_file(home);
+        let manifest = browser.manifest_file(root);
         match fs::remove_file(&manifest) {
             Ok(()) => removed.push(Registration {
                 browser: *browser,
@@ -174,12 +216,12 @@ mod tests {
 
     const EXE: &str = "/opt/stepcast/bin/stepcast";
 
-    fn home_with(browsers: &[Browser]) -> tempfile::TempDir {
-        let home = tempfile::tempdir().unwrap();
+    fn root_with(browsers: &[Browser]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
         for browser in browsers {
-            fs::create_dir_all(home.path().join(browser.data_dir)).unwrap();
+            fs::create_dir_all(root.path().join(browser.data_dir)).unwrap();
         }
-        home
+        root
     }
 
     fn read_json(path: &Path) -> Value {
@@ -189,11 +231,11 @@ mod tests {
     #[test]
     fn writes_the_manifest_chrome_expects() {
         let chrome = BROWSERS[0];
-        let home = home_with(&[chrome]);
+        let root = root_with(&[chrome]);
 
-        let written = install(home.path(), Path::new(EXE)).unwrap();
+        let written = install(root.path(), Path::new(EXE)).unwrap();
 
-        let expected = home
+        let expected = root
             .path()
             .join(chrome.data_dir)
             .join("NativeMessagingHosts/dev.stepcast.host.json");
@@ -219,23 +261,23 @@ mod tests {
     #[test]
     fn skips_browsers_that_were_never_opened() {
         let installed = [BROWSERS[0], BROWSERS[BROWSERS.len() - 1]];
-        let home = home_with(&installed);
+        let root = root_with(&installed);
 
-        let written = install(home.path(), Path::new(EXE)).unwrap();
+        let written = install(root.path(), Path::new(EXE)).unwrap();
 
         let browsers: Vec<_> = written.iter().map(|r| r.browser).collect();
         assert_eq!(browsers, installed);
         for browser in &BROWSERS[1..BROWSERS.len() - 1] {
-            assert!(!home.path().join(browser.data_dir).exists(), "{}", browser.name);
+            assert!(!root.path().join(browser.data_dir).exists(), "{}", browser.name);
         }
     }
 
     #[test]
     fn running_install_again_replaces_the_manifest() {
-        let home = home_with(&[BROWSERS[0]]);
-        install(home.path(), Path::new("/old/stepcast")).unwrap();
+        let root = root_with(&[BROWSERS[0]]);
+        install(root.path(), Path::new("/old/stepcast")).unwrap();
 
-        let written = install(home.path(), Path::new(EXE)).unwrap();
+        let written = install(root.path(), Path::new(EXE)).unwrap();
 
         assert_eq!(written.len(), 1);
         assert_eq!(read_json(&written[0].manifest)["path"], EXE);
@@ -243,31 +285,31 @@ mod tests {
 
     #[test]
     fn fails_with_a_hint_when_no_browser_was_opened() {
-        let home = tempfile::tempdir().unwrap();
-        let err = install(home.path(), Path::new(EXE)).unwrap_err();
+        let root = tempfile::tempdir().unwrap();
+        let err = install(root.path(), Path::new(EXE)).unwrap_err();
         assert!(err.to_string().contains("Open the browser once"), "{err}");
     }
 
     #[test]
     fn refuses_a_relative_host_path() {
-        let home = home_with(&[BROWSERS[0]]);
-        assert!(install(home.path(), Path::new("target/debug/stepcast")).is_err());
+        let root = root_with(&[BROWSERS[0]]);
+        assert!(install(root.path(), Path::new("target/debug/stepcast")).is_err());
     }
 
     #[test]
     fn uninstall_removes_manifests_and_can_run_twice() {
-        let home = home_with(&[BROWSERS[0], BROWSERS[1]]);
-        let written = install(home.path(), Path::new(EXE)).unwrap();
+        let root = root_with(&[BROWSERS[0], BROWSERS[1]]);
+        let written = install(root.path(), Path::new(EXE)).unwrap();
 
-        let removed = uninstall(home.path()).unwrap();
+        let removed = uninstall(root.path()).unwrap();
 
         assert_eq!(removed, written);
         assert!(removed.iter().all(|r| !r.manifest.exists()));
         assert!(
-            home.path().join(BROWSERS[0].data_dir).is_dir(),
+            root.path().join(BROWSERS[0].data_dir).is_dir(),
             "browser folder kept"
         );
-        assert_eq!(uninstall(home.path()).unwrap(), vec![]);
+        assert_eq!(uninstall(root.path()).unwrap(), vec![]);
     }
 
     #[test]
@@ -278,5 +320,103 @@ mod tests {
         )));
         assert!(!is_build_output(Path::new("/home/me/.cargo/bin/stepcast")));
         assert!(!is_build_output(Path::new("/opt/target/bin/stepcast")));
+    }
+
+    #[test]
+    fn browsers_root_follows_the_platform() {
+        let home = || Some(OsString::from("/home/me"));
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                browsers_root(home(), Some("/xdg".into())).unwrap(),
+                Path::new("/home/me/Library/Application Support")
+            );
+        } else {
+            assert_eq!(
+                browsers_root(home(), None).unwrap(),
+                Path::new("/home/me/.config")
+            );
+            assert_eq!(
+                browsers_root(home(), Some("/xdg".into())).unwrap(),
+                Path::new("/xdg")
+            );
+            for ignored in ["", "relative/config"] {
+                assert_eq!(
+                    browsers_root(home(), Some(ignored.into())).unwrap(),
+                    Path::new("/home/me/.config"),
+                    "{ignored:?}"
+                );
+            }
+        }
+        assert!(browsers_root(None, None).is_err());
+    }
+
+    #[test]
+    fn host_path_keeps_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real-stepcast");
+        fs::write(&real, "").unwrap();
+        let link = tmp.path().join("stepcast");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(host_path(&link).unwrap(), link);
+    }
+
+    #[test]
+    fn host_path_is_absolute() {
+        let path = host_path(Path::new("bin/stepcast")).unwrap();
+        assert!(path.is_absolute(), "{}", path.display());
+        assert!(path.ends_with("bin/stepcast"));
+    }
+
+    #[test]
+    fn host_path_prefers_the_homebrew_opt_link() {
+        let prefix = tempfile::tempdir().unwrap();
+        let keg = prefix.path().join("Cellar/stepcast/0.1.0");
+        let exe = keg.join("bin/stepcast");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, "").unwrap();
+        // Without the opt link, the keg path is all there is.
+        assert_eq!(host_path(&exe).unwrap(), exe);
+
+        fs::create_dir_all(prefix.path().join("opt")).unwrap();
+        std::os::unix::fs::symlink(&keg, prefix.path().join("opt/stepcast")).unwrap();
+        assert_eq!(
+            host_path(&exe).unwrap(),
+            prefix.path().join("opt/stepcast/bin/stepcast")
+        );
+    }
+
+    #[test]
+    fn host_path_ignores_an_opt_link_to_another_file() {
+        let prefix = tempfile::tempdir().unwrap();
+        let exe = prefix.path().join("Cellar/stepcast/0.1.0/bin/stepcast");
+        let other = prefix.path().join("Cellar/stepcast/0.2.0/bin/stepcast");
+        for file in [&exe, &other] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "").unwrap();
+        }
+        fs::create_dir_all(prefix.path().join("opt")).unwrap();
+        std::os::unix::fs::symlink(
+            prefix.path().join("Cellar/stepcast/0.2.0"),
+            prefix.path().join("opt/stepcast"),
+        )
+        .unwrap();
+        assert_eq!(host_path(&exe).unwrap(), exe);
+    }
+
+    #[test]
+    fn homebrew_opt_path_needs_a_full_keg_path() {
+        assert_eq!(homebrew_opt_path(Path::new("/opt/homebrew/bin/stepcast")), None);
+        assert_eq!(
+            homebrew_opt_path(Path::new("/opt/homebrew/Cellar/stepcast/0.1")),
+            None
+        );
+        assert_eq!(
+            homebrew_opt_path(Path::new(
+                "/home/linuxbrew/.linuxbrew/Cellar/stepcast/0.1/bin/stepcast"
+            )),
+            Some(PathBuf::from(
+                "/home/linuxbrew/.linuxbrew/opt/stepcast/bin/stepcast"
+            ))
+        );
     }
 }
