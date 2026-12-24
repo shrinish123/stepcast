@@ -198,12 +198,15 @@ What it keeps out:
   recorded as page text, so a document app replays its content readably. Their
   text goes through the host's redaction as all page text does (below), which
   catches secrets by name and shape, not private prose.
-- Mark elements in your app to keep them out: text inside an element with a
-  `data-stepcast-mask` attribute (any value, at any depth) is replaced by
-  stars, and an element with a `data-stepcast-block` attribute is recorded as
-  an empty box of its size. Mark an editor `data-stepcast-mask` to mask what
-  is written in it: its text is masked in the replay, what is typed in it is
-  `[redacted]` in the step list, and nothing in it names a step's element.
+- Mark elements in your app to keep them out: page text inside an element
+  with a `data-stepcast-mask` attribute (any value, at any depth) is replaced
+  by stars, and an element with a `data-stepcast-block` attribute is recorded
+  as an empty box of its size. Mark an editor `data-stepcast-mask` to mask
+  what is written in it: its text is masked in the replay, and what is typed
+  in it is `[redacted]` in the step list. So is what is typed in an editor
+  that holds a marked part (a mention chip), and a `<select>` holding a
+  marked option; marked text never names a step's element (a button whose
+  text holds a marked part is named by its other attributes).
   The host masks text under `data-stepcast-mask` again itself, from the moment
   the attribute appears (text recorded before stays as it was), and keeps it
   masked if the attribute is taken away, until the page's next full snapshot.
@@ -211,7 +214,8 @@ What it keeps out:
   button's label (`<input type="submit" value>`) inside a marked element is
   still recorded; use `data-stepcast-block` for those. It does not change the
   screenshots either, which show the page as it was on screen. The step list
-  cannot see a mark around a frame from another origin.
+  cannot see a mark around a frame from another origin, nor a marked part
+  inside a component's own shadow root.
 - Scripts, comments, event handlers, `javascript:` links and `<meta>`
   contents are not recorded, nor the addresses of `<link>` elements other
   than stylesheets (`preconnect`, `dns-prefetch`), so opening a report never

@@ -18,9 +18,10 @@
 // picked in a form field (<input>, <textarea>, <select>) is masked (whether
 // a checkbox or radio button is checked is kept), the text of elements marked
 // `data-stepcast-mask` is masked, an element marked `data-stepcast-block` is
-// recorded as an empty box of its size, and scripts and comments are left out. The text of rich text editors (contenteditable)
-// is recorded as the page shows it, as other page text is, so a document app
-// replays readably; an app masks an editor by marking it `data-stepcast-mask`.
+// recorded as an empty box of its size, and scripts and comments are left out.
+// The text of rich text editors (contenteditable) is recorded as the page
+// shows it, as other page text is, so a document app replays readably; an app
+// masks an editor by marking it `data-stepcast-mask`.
 //
 // This runs in the extension's isolated world, so the page can neither see
 // nor feed the recorder, and the recorder changes nothing the page sees. The

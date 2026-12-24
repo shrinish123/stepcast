@@ -518,13 +518,74 @@ test('an editor or field marked data-stepcast-mask, or inside a marked element, 
 
 test('an editor holding a marked part is redacted whole', () => {
   const page = loadPage();
-  const host = editor('public secret part');
-  const part = editor('secret part', { 'data-stepcast-mask': '' });
-  part.parentElement = host;
-  part.parentNode = host;
-  holding(host, part);
-  page.fire('input', part);
-  page.fire('focusout', part);
+  const host = editor('hello Sam Jones');
+  // A mention chip: a plain element inside the editor.
+  const chip = new FakeElement('span', { text: 'Sam Jones', parent: host, attrs: { 'data-stepcast-mask': '' } });
+  holding(host, chip);
+  page.fire('input', host);
+  page.fire('focusout', host);
+  assert.equal(page.sent[0].value, '[redacted]');
+});
+
+test('whether an editor or field is marked is noted when typed in, not when sent', () => {
+  // A chat box holding a marked chip, sent with Enter and cleared by the page.
+  const chat = loadPage();
+  const box = editor();
+  box.textContent = 'hello Sam Jones';
+  holding(box, new FakeElement('span', { text: 'Sam Jones', parent: box, attrs: { 'data-stepcast-mask': '' } }));
+  chat.fire('input', box);
+  chat.fire('keydown', box, { key: 'Enter' });
+  box.textContent = '';
+  holding(box, null);
+  chat.fire('focusout', box);
+  assert.deepEqual(chat.sent.map((m) => m.value), ['[redacted]']);
+
+  // An editor in a marked panel, taken out of it before its typing is sent.
+  const page = loadPage();
+  const panel = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
+  const draft = editor('private draft');
+  draft.parentElement = panel;
+  draft.parentNode = panel;
+  page.fire('input', draft);
+  draft.parentElement = null;
+  draft.parentNode = null;
+  page.context.__stepcastDisarm();
+  assert.deepEqual(page.sent.map((m) => m.value), ['[redacted]']);
+
+  // A focused field in a marked panel, taken out of it before the page goes away.
+  const form = loadPage();
+  const field = new FakeElement('input', { attrs: { name: 'title' }, parent: panel, props: { value: '' } });
+  form.fire('focusin', field);
+  field.value = 'private title';
+  field.parentElement = null;
+  field.parentNode = null;
+  form.window.dispatch('pagehide', {});
+  assert.deepEqual(form.sent.map((m) => m.value), ['[redacted]']);
+});
+
+test('a mark is seen around the frame a field is in, when the frame can read its parent', () => {
+  const page = loadPage();
+  const panel = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
+  const frame = new FakeElement('iframe', { parent: panel });
+  const inFrame = (frameElement) =>
+    new FakeElement('input', { attrs: { name: 'title' }, props: { value: 'framed', ownerDocument: { defaultView: frameElement } } });
+  page.fire('change', inFrame({ frameElement: frame }));
+  assert.equal(page.sent[0].value, '[redacted]');
+  const crossOrigin = {
+    get frameElement() {
+      throw new Error('SecurityError');
+    },
+  };
+  page.fire('change', inFrame(crossOrigin));
+  assert.equal(page.sent[1].value, 'framed', 'a parent of another origin cannot be read');
+});
+
+test('a select holding a marked option reports no option', () => {
+  const page = loadPage();
+  const option = new FakeElement('option', { attrs: { 'data-stepcast-mask': '' }, props: { label: 'Sam Jones' } });
+  const select = new FakeElement('select', { attrs: { name: 'assignee' }, props: { value: 'u1', selectedOptions: [option] } });
+  holding(select, option);
+  page.fire('change', select);
   assert.equal(page.sent[0].value, '[redacted]');
 });
 
@@ -555,6 +616,20 @@ test('an element is not named by marked text', () => {
   holding(button, amount);
   page.fire('click', amount);
   assert.equal(name(), '', 'a button holding marked text is not named by it');
+  const marked = new FakeElement('span', { text: 'Sam 500', attrs: { 'data-stepcast-mask': '' } });
+  const holder = holding(new FakeElement('span', { text: 'Pay Sam 500' }), marked);
+  const plain = new FakeElement('span', { text: 'Pay now' });
+  const labelled = (id) => {
+    const el = new FakeElement('button', { attrs: { 'aria-labelledby': id, name: 'pay' } });
+    el.getRootNode = () => ({ getElementById: (wanted) => ({ marked, holder, plain })[wanted] ?? null });
+    return el;
+  };
+  page.fire('click', labelled('marked'));
+  assert.equal(name(), 'pay', 'a marked labelling element does not name');
+  page.fire('click', labelled('holder'));
+  assert.equal(name(), 'pay', 'nor one holding a mark');
+  page.fire('click', labelled('plain'));
+  assert.equal(name(), 'Pay now');
   page.fire('click', new FakeElement('button', { text: 'Save' }));
   assert.equal(name(), 'Save', 'unmarked text still names');
 });

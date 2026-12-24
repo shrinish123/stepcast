@@ -247,6 +247,8 @@
     if (isSecretField(el)) return REDACTED;
     const type = inputType(el);
     if (el.tagName === 'SELECT') {
+      // An option the app marked is no value to report.
+      if (holdsMask(el)) return REDACTED;
       return clip([...el.selectedOptions].map((option) => option.label).join(', '), MAX_VALUE);
     }
     // The path of a picked file names local folders; the count is enough.
@@ -287,14 +289,17 @@
   /**
    * The editor being typed in, until it is reported. Its text is read when
    * it is reported, not at every keystroke, and at Enter (`atEnter`), which
-   * may send it.
+   * may send it. Whether it is marked `data-stepcast-mask` (`secret`, and
+   * `atEnterSecret` for the text at Enter) is noted at each keystroke: by
+   * the time the text is sent, the page may have cleared the editor of its
+   * marked part or taken it out of the marked element it was in.
    */
   let edit = null;
 
   const normalized = (text) => text.replace(/\s+/g, ' ').trim();
 
-  function sendEdit(host, text, t) {
-    send('input', host, isSecretEditor(host) ? REDACTED : clip(text, MAX_VALUE), t);
+  function sendEdit(host, text, t, secret) {
+    send('input', host, secret || isSecretEditor(host) ? REDACTED : clip(text, MAX_VALUE), t);
   }
 
   /**
@@ -307,13 +312,13 @@
 
   function flushEdit() {
     if (!edit) return;
-    const { host, t, timer } = edit;
+    const { host, t, timer, secret, atEnterSecret } = edit;
     clearTimeout(timer);
     // textContent, not innerText: it costs no layout.
     const text = host.textContent ?? '';
-    if (sentAtEnter(text)) sendEdit(host, edit.atEnter, t);
+    if (sentAtEnter(text)) sendEdit(host, edit.atEnter, t, atEnterSecret);
     edit = null;
-    if (normalized(text)) sendEdit(host, text, t);
+    if (normalized(text)) sendEdit(host, text, t, secret);
   }
 
   function report(kind, el, value) {
@@ -325,9 +330,12 @@
   function onEdit(host) {
     if (edit && edit.host !== host) flushEdit();
     // The first keystroke after an Enter tells whether the Enter sent the text.
-    if (edit?.atEnter !== undefined && sentAtEnter(host.textContent ?? '')) sendEdit(host, edit.atEnter, edit.t);
+    if (edit?.atEnter !== undefined && sentAtEnter(host.textContent ?? '')) {
+      sendEdit(host, edit.atEnter, edit.t, edit.atEnterSecret);
+    }
     clearTimeout(edit?.timer);
-    edit = { host, t: Date.now(), timer: setTimeout(flushEdit, EDIT_PAUSE_MS) };
+    const secret = Boolean(edit?.secret) || touchesMask(host);
+    edit = { host, t: Date.now(), timer: setTimeout(flushEdit, EDIT_PAUSE_MS), secret };
   }
 
   // Enter may send what was typed (a chat box), and the page clears the
@@ -336,7 +344,10 @@
     if (!event.isTrusted || event.key !== 'Enter' || event.shiftKey || event.isComposing || !edit) return;
     if (editingHost(eventElement(event)) !== edit.host) return;
     const text = normalized(edit.host.textContent ?? '');
-    if (text) edit.atEnter = text;
+    if (!text) return;
+    edit.atEnter = text;
+    edit.secret ||= touchesMask(edit.host);
+    edit.atEnterSecret = edit.secret || isSecretEditor(edit.host);
   }
 
   /** The plain text field that has focus and its value then, for typing that has no change event yet. */
@@ -345,14 +356,17 @@
   function onFocusIn(event) {
     watchShadowRoots(event);
     const el = eventElement(event);
-    focused = el && el.matches(TEXT_INPUT) && typeof el.value === 'string' ? { el, value: el.value } : null;
+    // Whether it is marked is noted now: the page may take it out of the
+    // marked element before its typing is reported.
+    focused =
+      el && el.matches(TEXT_INPUT) && typeof el.value === 'string' ? { el, value: el.value, masked: isMasked(el) } : null;
   }
 
   /** Reports the focused field's typing, which its change event would report later. */
   function flushField() {
     if (!focused || focused.el.value === focused.value) return;
     focused.value = focused.el.value;
-    report('input', focused.el, changedValue(focused.el));
+    report('input', focused.el, focused.masked ? REDACTED : changedValue(focused.el));
   }
 
   /** Typing not yet reported, in an editor or a field. */
