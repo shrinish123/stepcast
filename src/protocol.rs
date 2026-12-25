@@ -23,6 +23,36 @@ pub type Millis = f64;
 /// extension's answer reaches the CLI request that asked for it.
 pub type RequestId = u64;
 
+/// For `skip_serializing_if`: a `false` flag is left out, so messages and
+/// records without it look as they did before it existed (`video`,
+/// `unchanged`).
+fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
+/// How the extension films the tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoSource {
+    /// `chrome.tabCapture`: the tab as Chrome renders it, for recordings a
+    /// person starts from the popup.
+    Tab,
+    /// The DevTools Protocol's `Page.startScreencast` frames, encoded in the
+    /// extension: for recordings an agent starts, which tab capture refuses
+    /// (it needs the person to have invoked the extension on the tab).
+    Screencast,
+}
+
+impl VideoSource {
+    /// How the report and the MCP tools name it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tab => "tab capture",
+            Self::Screencast => "screencast",
+        }
+    }
+}
+
 /// Sent by the extension to the native host.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -79,12 +109,19 @@ pub enum FromExtension {
         t: Millis,
         text: String,
     },
-    /// A JPEG screenshot, base64-encoded.
+    /// A screenshot, base64-encoded: a WebP, or a JPEG where the browser
+    /// cannot encode WebP. `unchanged` says it looks the same as the last
+    /// screenshot sent, which then stands for it; `data` is empty. A step's
+    /// screenshot says how it waited for the page in `wait`.
     Shot {
         session: String,
         t: Millis,
         label: String,
         data: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        unchanged: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait: Option<ShotWait>,
     },
     /// A batch of rrweb events from the recorded tab's page, for the replay.
     /// Each document the tab shows is recorded as its own segment, which
@@ -100,6 +137,31 @@ pub enum FromExtension {
         events: Vec<Value>,
     },
     SessionEnd {
+        session: String,
+        t: Millis,
+        #[serde(default, deserialize_with = "null_as_default")]
+        reason: String,
+    },
+    /// The video of a session began at `t`: its WebM bytes follow in
+    /// `video-chunk` messages.
+    VideoStart {
+        session: String,
+        t: Millis,
+        source: VideoSource,
+        mime: String,
+    },
+    /// The next piece of a session's video, base64, encoded by `t`. `seq`
+    /// counts the pieces from 0, so the host can tell when one went missing.
+    VideoChunk {
+        session: String,
+        t: Millis,
+        seq: u64,
+        data: String,
+    },
+    /// A session's video stopped (the recording stopped, the tab closed, an
+    /// error); its last piece came before this. Sent without a `video-start`
+    /// when a video was asked for but could not start, with the reason.
+    VideoEnd {
         session: String,
         t: Millis,
         #[serde(default, deserialize_with = "null_as_default")]
@@ -121,15 +183,26 @@ pub enum ToExtension {
     /// or `error` as the answer to every `start` waiting, until the first
     /// echo it sees. Request IDs are below 2^53, so JavaScript echoes them
     /// exactly, and differ from one host process to the next.
+    ///
+    /// `video` asks for a video of the tab too.
     Start {
         #[serde(rename = "match", skip_serializing_if = "Option::is_none")]
         url_match: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request: Option<RequestId>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        video: bool,
     },
     Stop,
     Mark {
         text: String,
+    },
+    /// Stop the video of `session`: the host saves no more of it, because
+    /// it reached its size limit or a piece of it was lost. `reason` says
+    /// which, for people.
+    VideoStop {
+        session: String,
+        reason: String,
     },
     /// A report was built for a finished session.
     Report {
@@ -151,6 +224,48 @@ pub enum StepKind {
     Click,
     Input,
     Submit,
+}
+
+/// How a step's screenshot waited for the page to settle after the step
+/// (extension/src/settle.js): taken once the network and the page were
+/// quiet, at the cap, or at once because the next step came first.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct ShotWait {
+    /// The `t` of the step the screenshot was taken after.
+    pub step: Millis,
+    /// Milliseconds from the step to the screenshot.
+    pub ms: u64,
+    pub outcome: WaitOutcome,
+    /// What was still busy when the screenshot was taken; empty once the
+    /// page settled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub busy: Vec<Busy>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WaitOutcome {
+    /// The network and the page were quiet.
+    Settled,
+    /// The page was still busy when the wait ran out.
+    Timeout,
+    /// The next step came first, so the screenshot shows what this step
+    /// left at that moment.
+    NextStep,
+}
+
+/// What kept the page busy while a step's screenshot waited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Busy {
+    /// A new top-level document was on its way, or not yet watched.
+    Navigation,
+    /// Requests were in flight, or had only just finished.
+    Network,
+    /// The DOM was still changing.
+    Dom,
+    /// Animations were still running.
+    Animation,
 }
 
 /// What the page told us about the element a step acted on.
@@ -199,15 +314,38 @@ pub enum Record {
         t: Millis,
         text: String,
     },
-    /// A screenshot saved next to the events file.
+    /// A screenshot saved next to the events file. An `unchanged` one looked
+    /// the same as the screenshot before it, and names that one's file. A
+    /// step's screenshot says how it waited for the page in `wait`; the
+    /// others, and those of sessions recorded before it existed, have none.
     Shot {
         t: Millis,
         label: String,
         file: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        unchanged: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait: Option<ShotWait>,
     },
     SessionEnd {
         t: Millis,
         reason: String,
+    },
+    /// The video of the tab began at `t`, saved as `file` next to the events
+    /// file.
+    Video {
+        t: Millis,
+        file: String,
+        source: VideoSource,
+        mime: String,
+    },
+    /// The video stopped at `t` with `bytes` saved; `reason` says why (see
+    /// [`crate::host::video`]). Without a [`Record::Video`] before it, a
+    /// video was asked for but did not start, and `reason` says why.
+    VideoEnd {
+        t: Millis,
+        reason: String,
+        bytes: u64,
     },
 }
 
@@ -215,9 +353,12 @@ pub enum Record {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum ControlRequest {
+    /// Record a tab; `video` films it too.
     Start {
         #[serde(rename = "match", skip_serializing_if = "Option::is_none")]
         url_match: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        video: bool,
     },
     Mark {
         text: String,
@@ -304,15 +445,17 @@ mod tests {
         let json = serde_json::to_value(ToExtension::Start {
             url_match: Some("smartui".into()),
             request: None,
+            video: false,
         })
         .unwrap();
         assert_eq!(json, json!({"type": "start", "match": "smartui"}));
         let json = serde_json::to_value(ToExtension::Start {
             url_match: None,
             request: Some(7),
+            video: true,
         })
         .unwrap();
-        assert_eq!(json, json!({"type": "start", "request": 7}));
+        assert_eq!(json, json!({"type": "start", "request": 7, "video": true}));
         let json = serde_json::to_value(ToExtension::Stop).unwrap();
         assert_eq!(json, json!({"type": "stop"}));
         let json = serde_json::to_value(ToExtension::ReportFailed {
@@ -391,6 +534,137 @@ mod tests {
         assert_eq!(
             serde_json::to_value(error).unwrap(),
             json!({"type": "error", "error": "no tab"})
+        );
+    }
+
+    #[test]
+    fn video_is_off_unless_asked_for() {
+        let old: ControlRequest = serde_json::from_value(json!({"type": "start"})).unwrap();
+        assert_eq!(
+            old,
+            ControlRequest::Start {
+                url_match: None,
+                video: false
+            }
+        );
+        let with_video = ControlRequest::Start {
+            url_match: None,
+            video: true,
+        };
+        let json = serde_json::to_value(&with_video).unwrap();
+        assert_eq!(json, json!({"type": "start", "video": true}));
+        assert_eq!(
+            serde_json::from_value::<ControlRequest>(json).unwrap(),
+            with_video
+        );
+    }
+
+    #[test]
+    fn video_messages_parse() {
+        let start: FromExtension = serde_json::from_value(json!({
+            "type": "video-start", "session": "s1", "t": 1.0, "source": "screencast", "mime": "video/webm"
+        }))
+        .unwrap();
+        assert!(matches!(
+            start,
+            FromExtension::VideoStart {
+                source: VideoSource::Screencast,
+                ..
+            }
+        ));
+        let end: FromExtension =
+            serde_json::from_value(json!({"type": "video-end", "session": "s1", "t": 2.0, "reason": null}))
+                .unwrap();
+        assert!(matches!(end, FromExtension::VideoEnd { reason, .. } if reason.is_empty()));
+        let unknown =
+            json!({"type": "video-start", "session": "s1", "t": 1.0, "source": "desktop", "mime": ""});
+        assert!(serde_json::from_value::<FromExtension>(unknown).is_err());
+    }
+
+    #[test]
+    fn screenshots_are_unchanged_only_when_they_say_so() {
+        let whole: FromExtension = serde_json::from_value(json!({
+            "type": "shot", "session": "s1", "t": 1.0, "label": "start", "data": "UklGR"
+        }))
+        .unwrap();
+        assert!(matches!(whole, FromExtension::Shot { unchanged: false, .. }));
+        let same: FromExtension = serde_json::from_value(json!({
+            "type": "shot", "session": "s1", "t": 1.0, "label": "after click", "data": "", "unchanged": true
+        }))
+        .unwrap();
+        assert!(matches!(same, FromExtension::Shot { unchanged: true, .. }));
+
+        // Records written before `unchanged` existed read as whole
+        // screenshots, and whole ones are still written without it, so an
+        // older stepcast reads them too.
+        let old: Record = serde_json::from_value(
+            json!({"type": "shot", "t": 1.0, "label": "start", "file": "shots/0001.jpg"}),
+        )
+        .unwrap();
+        assert!(matches!(old, Record::Shot { unchanged: false, .. }));
+        assert_eq!(
+            serde_json::to_value(&old).unwrap(),
+            json!({"type": "shot", "t": 1.0, "label": "start", "file": "shots/0001.jpg"})
+        );
+        let repeat = Record::Shot {
+            t: 2.0,
+            label: "after click".into(),
+            file: "shots/0001.jpg".into(),
+            unchanged: true,
+            wait: None,
+        };
+        assert_eq!(serde_json::to_value(&repeat).unwrap()["unchanged"], true);
+    }
+
+    #[test]
+    fn a_step_screenshot_says_how_it_waited_and_others_say_nothing() {
+        let settled: FromExtension = serde_json::from_value(json!({
+            "type": "shot", "session": "s1", "t": 9.0, "label": "after click", "data": "UklGR",
+            "wait": {"step": 1.5, "ms": 480, "outcome": "settled"}
+        }))
+        .unwrap();
+        let FromExtension::Shot { wait: Some(wait), .. } = settled else {
+            panic!("no wait: {settled:?}")
+        };
+        assert_eq!(
+            wait,
+            ShotWait {
+                step: 1.5,
+                ms: 480,
+                outcome: WaitOutcome::Settled,
+                busy: vec![],
+            }
+        );
+        // Nothing busy is left out, as `unchanged: false` is.
+        assert_eq!(
+            serde_json::to_value(&wait).unwrap(),
+            json!({"step": 1.5, "ms": 480, "outcome": "settled"})
+        );
+
+        let busy: ShotWait = serde_json::from_value(json!({
+            "step": 1.5, "ms": 3000, "outcome": "timeout", "busy": ["navigation", "network", "dom", "animation"]
+        }))
+        .unwrap();
+        assert_eq!(busy.outcome, WaitOutcome::Timeout);
+        assert_eq!(
+            busy.busy,
+            [Busy::Navigation, Busy::Network, Busy::Dom, Busy::Animation]
+        );
+        let next: ShotWait =
+            serde_json::from_value(json!({"step": 1.5, "ms": 20, "outcome": "next-step", "busy": ["dom"]}))
+                .unwrap();
+        assert_eq!(next.outcome, WaitOutcome::NextStep);
+
+        // Records written before `wait` existed read without one, and
+        // records without one are written as before.
+        let old: Record = serde_json::from_value(
+            json!({"type": "shot", "t": 1.0, "label": "after click", "file": "shots/0001.webp"}),
+        )
+        .unwrap();
+        assert!(matches!(old, Record::Shot { wait: None, .. }));
+        assert_eq!(
+            serde_json::to_value(&old).unwrap(),
+            json!({"type": "shot", "t": 1.0, "label": "after click", "file": "shots/0001.webp"})
         );
     }
 

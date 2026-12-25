@@ -17,10 +17,14 @@ const builders = {
   // content/steps.js sends no value for a click.
   step: (m) => messages.step(m.session, { kind: m.kind, element: m.element, url: m.url, t: m.t, value: m.value ?? undefined }),
   mark: (m) => messages.mark(m.session, m.t, m.text),
-  shot: (m) => messages.shot(m.session, m.t, m.label, m.data),
+  shot: (m) =>
+    m.unchanged ? messages.unchangedShot(m.session, m.t, m.label, m.wait) : messages.shot(m.session, m.t, m.label, m.data, m.wait),
   // content/replay.js sends its batch with how large it is, which stays here.
   replay: (m) => messages.replay(m.session, { segment: m.segment, seq: m.seq, events: m.events, units: 100 }),
   'session-end': (m) => messages.sessionEnd(m.session, m.t, m.reason),
+  'video-start': (m) => messages.videoStart(m.session, m.t, m.source, m.mime),
+  'video-chunk': (m) => messages.videoChunk(m.session, m.t, m.seq, m.data),
+  'video-end': (m) => messages.videoEnd(m.session, m.t, m.reason),
 };
 
 test('every message type the extension sends is in the fixture', () => {
@@ -34,8 +38,10 @@ test('every builder messages.js exports is checked against the fixture', () => {
   const exported = Object.entries(messages)
     .filter(([name, value]) => typeof value === 'function' && !NOT_BUILDERS.has(name))
     .map(([name]) => name);
-  // Each builder in the table above calls the one export of its name.
-  const checked = Object.values(builders).map((build) => /messages\.(\w+)\(/.exec(String(build))[1]);
+  // Each builder in the table above calls the exports it names.
+  const checked = Object.values(builders).flatMap((build) =>
+    [...String(build).matchAll(/messages\.(\w+)\(/g)].map((match) => match[1]),
+  );
   assert.deepEqual(new Set(exported), new Set(checked));
 });
 
@@ -51,11 +57,17 @@ test('every host message in the fixture is understood', () => {
     assert.ok(parsed, JSON.stringify(message));
     assert.equal(parsed.type, message.type);
   }
-  assert.deepEqual(messages.parseHostMessage({ type: 'start' }), { type: 'start', match: null, request: null });
-  assert.deepEqual(messages.parseHostMessage({ type: 'start', match: 'app' }), { type: 'start', match: 'app', request: null });
-  assert.deepEqual(messages.parseHostMessage({ type: 'start', request: 0 }), { type: 'start', match: null, request: 0 });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start' }), { type: 'start', match: null, request: null, video: false });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', match: 'app' }), { type: 'start', match: 'app', request: null, video: false });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', request: 0 }), { type: 'start', match: null, request: 0, video: false });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', video: true }), { type: 'start', match: null, request: null, video: true });
   // Kept, so background.js can refuse it rather than record the active tab.
-  assert.deepEqual(messages.parseHostMessage({ type: 'start', match: '' }), { type: 'start', match: '', request: null });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', match: '' }), { type: 'start', match: '', request: null, video: false });
+  assert.deepEqual(messages.parseHostMessage({ type: 'video-stop', session: 's', reason: 'the video reached its size limit' }), {
+    type: 'video-stop',
+    session: 's',
+    reason: 'the video reached its size limit',
+  });
   assert.deepEqual(messages.parseHostMessage({ type: 'report-failed', session: 's', reason: 'disk full' }), {
     type: 'report-failed',
     session: 's',
@@ -75,7 +87,7 @@ test('an answer to a start echoes its request; any other message has none', () =
 });
 
 test('malformed host messages are refused', () => {
-  for (const message of [null, 'stop', {}, { type: 'mark' }, { type: 'start', match: 3 }, { type: 'start', request: -1 }, { type: 'start', request: '1' }, { type: 'start', request: 1.5 }, { type: 'report', path: 1 }, { type: 'report-failed', session: 's' }, { type: 'report-failed', reason: 'x' }, { type: 'drive' }]) {
+  for (const message of [null, 'stop', {}, { type: 'mark' }, { type: 'start', match: 3 }, { type: 'start', request: -1 }, { type: 'start', request: '1' }, { type: 'start', request: 1.5 }, { type: 'report', path: 1 }, { type: 'report-failed', session: 's' }, { type: 'report-failed', reason: 'x' }, { type: 'start', video: 'yes' }, { type: 'video-stop', session: 's' }, { type: 'drive' }]) {
     assert.equal(messages.parseHostMessage(message), null, JSON.stringify(message));
   }
 });
@@ -92,6 +104,16 @@ test('step fields of the wrong type become strings, so the host can parse them',
 test('steps of an unknown kind are dropped', () => {
   assert.equal(messages.step('s', { kind: 'hover', element: {}, url: '' }), null);
   assert.equal(messages.step('s', {}), null);
+});
+
+test('video messages keep the types the host reads', () => {
+  assert.equal(messages.videoStart('s', 1, 'desktop', 'video/webm').source, 'screencast');
+  assert.equal(messages.videoStart('s', 1, 'tab', undefined).mime, '');
+  // A piece number the host never expects stops the video there.
+  for (const seq of [-1, 1.5, '3', undefined]) {
+    assert.equal(messages.videoChunk('s', 1, seq, 'AA==').seq, Number.MAX_SAFE_INTEGER, String(seq));
+  }
+  assert.equal(messages.videoChunk('s', 1, 0, null).data, '');
 });
 
 test('an event without params still carries an object', () => {
@@ -136,4 +158,22 @@ test('long step fields are cut short, and a data: URL keeps only its type', () =
   assert.equal(built.value.length, 1000);
   assert.equal(messages.step('s', { kind: 'click', url: `data:text/html;base64,${long}` }).url, 'data:text/html;base64,…');
   assert.equal(messages.step('s', { kind: 'click', url: `data:${long}` }).url, 'data:,…');
+});
+
+test("a step screenshot's wait is sent only when it is one, with whole milliseconds and known reasons", () => {
+  const wait = { step: 5, ms: 1234.6, outcome: 'timeout', busy: ['dom', 'sleep', 'network'] };
+  assert.deepEqual(messages.shot('s', 1, 'after click', 'UklGR', wait).wait, {
+    step: 5,
+    ms: 1235,
+    outcome: 'timeout',
+    busy: ['network', 'dom'],
+  });
+  assert.deepEqual(messages.unchangedShot('s', 1, 'after click', { step: 5, ms: -2, outcome: 'settled', busy: [] }).wait, {
+    step: 5,
+    ms: 0,
+    outcome: 'settled',
+  });
+  for (const bad of [null, undefined, {}, { step: 5, ms: 1, outcome: 'done' }, { step: '5', ms: 1, outcome: 'settled' }, { step: 5, ms: NaN, outcome: 'settled' }]) {
+    assert.equal('wait' in messages.shot('s', 1, 'start', 'UklGR', bad), false, JSON.stringify(bad));
+  }
 });

@@ -5,6 +5,7 @@
 
 pub mod cli;
 pub mod host;
+pub mod image;
 pub mod json;
 pub mod mcp;
 pub mod paths;

@@ -1,7 +1,7 @@
 (() => {
   // Plays the page replay with rrweb's replayer, and keeps it in step with
-  // the steps list: a step's time plays the replay from just before it, and
-  // the step the replay is at is marked while it plays.
+  // the steps list through report.js: a step's time plays the replay from
+  // just before it, and the step the replay is at is marked while it plays.
   const panel = document.getElementById('replay');
   const packed = document.getElementById('replay-events');
   if (!panel || !packed || typeof rrwebReplay === 'undefined') {
@@ -15,7 +15,9 @@
   const clock = panel.querySelector('.replay-time');
   const speed = panel.querySelector('.replay-speed');
   const marks = panel.querySelector('.replay-marks');
-  const steps = document.getElementById('steps');
+  // When recording started, in ms since the epoch, as rrweb times its events;
+  // the steps are timed from it.
+  const recordingStart = Number(panel.dataset.start) || 0;
   // A step plays from a moment before it, so the replay shows it happen.
   const LEAD_MS = 1000;
 
@@ -64,42 +66,15 @@
     });
     new ResizeObserver(fit).observe(stage);
 
-    const rows = steps
-      ? Array.from(steps.querySelectorAll('ol.timeline li[data-t]'), (row) => ({
-        row,
-        offset: Number(row.dataset.t) - startTime,
-      })).filter(({ offset }) => Number.isFinite(offset))
-      : [];
-    let current = null;
-
-    /** Marks the last step at or before `offset`, and keeps it in sight while the replay plays. */
-    const markStep = (offset, follow) => {
-      let found = null;
-      for (const entry of rows) {
-        if (entry.offset > offset) {
-          break;
-        }
-        found = entry.row;
-      }
-      if (found === current) {
-        return;
-      }
-      current?.classList.remove('current');
-      current?.removeAttribute('aria-current');
-      current = found;
-      if (!current) {
-        return;
-      }
-      current.classList.add('current');
-      current.setAttribute('aria-current', 'step');
-      // Only inside the steps list when it scrolls on its own, beside the replay.
-      if (follow && steps.scrollHeight > steps.clientHeight) {
-        const top = current.offsetTop - steps.offsetTop;
-        if (top < steps.scrollTop || top + current.offsetHeight > steps.scrollTop + steps.clientHeight) {
-          steps.scrollTo({ top: top - steps.clientHeight / 3, behavior: 'smooth' });
-        }
-      }
-    };
+    // Where the replay is, and where a step is in it, in ms from its start.
+    const toReplay = (at) => at + recordingStart - startTime;
+    const fromReplay = (offset) => offset + startTime - recordingStart;
+    const rows = Array.from(document.querySelectorAll('.timeline li[data-at]'), (row) => ({
+      row,
+      offset: toReplay(Number(row.dataset.at)),
+    })).filter(({ offset }) => Number.isFinite(offset));
+    // report.js marks the step the replay is at; until it takes the player, nothing does.
+    const player = { moved: () => {} };
 
     // A mark under the position bar for each step, note and problem.
     for (const { row, offset } of rows) {
@@ -127,15 +102,10 @@
       playButton.textContent = playing() ? 'Pause' : 'Play';
     };
     let frame = 0;
-    // A step chosen from the list stays marked while the replay plays up to it.
-    let pinnedUntil = null;
     const follow = () => {
       const offset = replayer.getCurrentTime();
       show(offset);
-      if (pinnedUntil === null || offset >= pinnedUntil) {
-        pinnedUntil = null;
-        markStep(offset, true);
-      }
+      player.moved(fromReplay(offset), playing());
       frame = playing() ? requestAnimationFrame(follow) : 0;
     };
     const play = (offset) => {
@@ -145,15 +115,14 @@
       frame = requestAnimationFrame(follow);
     };
     const pauseAt = (offset) => {
-      pinnedUntil = null;
-      replayer.pause(Math.min(Math.max(offset, 0), totalTime));
+      const at = Math.min(Math.max(offset, 0), totalTime);
+      replayer.pause(at);
       setButton();
-      show(offset);
-      markStep(offset, false);
+      show(at);
+      player.moved(fromReplay(at), false);
     };
 
     replayer.on('finish', () => {
-      pinnedUntil = null;
       setButton();
       show(totalTime);
     });
@@ -164,7 +133,6 @@
         return;
       }
       const offset = replayer.getCurrentTime();
-      pinnedUntil = null;
       play(offset >= totalTime ? 0 : offset);
     });
     seek.max = String(totalTime);
@@ -184,27 +152,26 @@
     });
     speed.addEventListener('change', () => replayer.setConfig({ speed: Number(speed.value) }));
 
-    // A step's time plays the replay from just before the step.
-    document.addEventListener('click', (event) => {
-      const button = event.target.closest('.seek-to');
-      const row = button?.closest('li[data-t]');
-      if (!row) {
-        return;
+    // A step plays the replay from just before it, so it shows the step
+    // happen; out of sight, the replay waits at the step's moment.
+    player.show = (at, inSight) => {
+      const offset = toReplay(at);
+      if (inSight) {
+        play(offset - LEAD_MS);
+      } else {
+        pauseAt(offset);
       }
-      const offset = Number(row.dataset.t) - startTime;
-      play(offset - LEAD_MS);
-      markStep(offset, false);
-      pinnedUntil = Math.min(offset, totalTime);
-      // Stacked, the replay is above the list: bring it into sight.
-      const box = panel.getBoundingClientRect();
-      if (box.bottom < 0 || box.top > window.innerHeight) {
-        panel.scrollIntoView({ block: 'start', behavior: 'smooth' });
-      }
-    });
+    };
+    player.now = () => fromReplay(replayer.getCurrentTime());
+    player.pause = () => {
+      replayer.pause();
+      setButton();
+    };
 
     status.textContent = '';
     controls.hidden = false;
     pauseAt(0);
+    panel.dispatchEvent(new CustomEvent('stepcast:player', { bubbles: true, detail: player }));
   };
 
   unpack(packed.textContent).then(start).catch((error) => {

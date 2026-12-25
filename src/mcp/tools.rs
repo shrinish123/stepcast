@@ -10,6 +10,7 @@ use super::session_view::{self as view, Loaded, MAX_RESULT_BYTES, UNTRUSTED_NOTE
 use crate::cli::record;
 use crate::host::control;
 use crate::host::store::{EVENTS_FILE, META_FILE};
+use crate::image::ImageFormat;
 use crate::paths::Paths;
 use crate::report::REPORT_FILE;
 use crate::report::embed::Screenshots;
@@ -38,8 +39,12 @@ const FIRST_PROBLEMS: usize = 5;
 pub enum Output {
     /// A JSON object, sent as structured content and as its compact text.
     Json(Value),
-    /// A JPEG and a JSON object describing it.
-    Image { info: Value, jpeg: Vec<u8> },
+    /// A picture and a JSON object describing it.
+    Image {
+        info: Value,
+        bytes: Vec<u8>,
+        format: ImageFormat,
+    },
 }
 
 /// A tool call's outcome: `Err` is an error the agent can act on (a bad
@@ -134,15 +139,17 @@ impl Tools {
 
     fn start_recording(&self, args: &Args<'_>) -> ToolResult {
         let url_match = args.text("match", MAX_NOTE)?;
+        let video = args.flag("video")?.unwrap_or(false);
         let before = self.session_names()?;
         // The host answers once the extension has started recording (or
         // failed to), within about 15 seconds.
-        record::start(&self.socket(), url_match.clone()).map_err(host_error)?;
+        record::start(&self.socket(), url_match.clone(), video).map_err(host_error)?;
         // The session folder is created before the host answers.
         let started: Vec<String> = self.session_names()?.difference(&before).cloned().collect();
         Ok(Output::Json(json!({
             "recording": true,
             "match": url_match,
+            "video": video,
             "sessions": started,
             "next": "Do the work in the browser, call add_note at key moments, then stop_recording.",
         })))
@@ -195,6 +202,7 @@ impl Tools {
                         item["failed_requests"] = json!(rec.failed_requests());
                         item["console_errors"] = json!(rec.console_errors());
                         item["dropped_events"] = json!(rec.dropped);
+                        item["video"] = json!(rec.video.is_some());
                     }
                     Err(err) => item["error"] = json!(format!("{err:#}")),
                 }
@@ -454,41 +462,45 @@ impl Tools {
             }
             (None, None) => count - 1,
         };
-        let (at, label, file) = loaded
+        let shot = loaded
             .screenshots
             .get(index)
             .ok_or_else(|| format!("no screenshot {index}: the session has {count} (indexes start at 0)"))?;
+        let file = &shot.file;
         let shots = Screenshots::new(&loaded.dir);
-        let jpeg = shots
+        let image = shots
             .get(file)
             .ok_or_else(|| format!("screenshot {index} ({file}) is missing from the session folder"))?;
-        let size = fs::metadata(jpeg.path())
+        let size = fs::metadata(image.path())
             .map_err(|e| format!("reading {file}: {e}"))?
             .len();
         if size > MAX_SCREENSHOT_BYTES {
-            let path = std::path::absolute(jpeg.path()).unwrap_or_else(|_| jpeg.path().to_path_buf());
+            let path = std::path::absolute(image.path()).unwrap_or_else(|_| image.path().to_path_buf());
             return Err(format!(
                 "screenshot {index} is {size} bytes, more than the {MAX_SCREENSHOT_BYTES} this tool returns; \
-                 the JPEG is {}, or open the report",
+                 the {} is {}, or open the report",
+                image.format().name(),
                 path.display()
             ));
         }
-        let bytes = fs::read(jpeg.path()).map_err(|e| format!("reading {file}: {e}"))?;
-        if !bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-            return Err(format!("{file} is not a JPEG"));
+        let bytes = fs::read(image.path()).map_err(|e| format!("reading {file}: {e}"))?;
+        // By its bytes: they are what the agent's client decodes.
+        let format =
+            ImageFormat::sniff(&bytes).ok_or_else(|| format!("{file} is neither a WebP nor a JPEG"))?;
+        let mut info = json!({
+            "session": loaded.name,
+            "index": index,
+            "screenshots": count,
+            "t_ms": (shot.at - loaded.recording.started_at).round() as i64,
+            "label": view::clip(&shot.label, view::MAX_TEXT),
+            "bytes": bytes.len(),
+            "unchanged": shot.unchanged,
+            "note": UNTRUSTED_NOTE,
+        });
+        if let Some(wait) = &shot.wait {
+            info["wait"] = view::wait_json(&loaded, wait);
         }
-        Ok(Output::Image {
-            info: json!({
-                "session": loaded.name,
-                "index": index,
-                "screenshots": count,
-                "t_ms": (at - loaded.recording.started_at).round() as i64,
-                "label": view::clip(label, view::MAX_TEXT),
-                "bytes": bytes.len(),
-                "note": UNTRUSTED_NOTE,
-            }),
-            jpeg: bytes,
-        })
+        Ok(Output::Image { info, bytes, format })
     }
 }
 
@@ -689,16 +701,22 @@ pub fn definitions() -> Vec<ToolDef> {
                 locally. Records the first tab whose URL contains `match`, or the active tab. Waits up \
                 to about 15 seconds for the extension to start. Needs Chrome open with the stepcast \
                 extension (set up once with `stepcast install`). It only records: drive the page with \
-                your own browser tool, then call stop_recording."
+                your own browser tool, then call stop_recording. With `video: true` it also records a \
+                video of the tab, which the report plays beside the steps; leave it off unless a video \
+                helps, as it is not redacted."
                 .into(),
             input_schema: object(
-                json!({"match": {"type": "string", "maxLength": MAX_NOTE, "description": "Record the first tab whose URL contains this text, for example \"localhost:3000\". Default: the active tab."}}),
+                json!({
+                    "match": {"type": "string", "maxLength": MAX_NOTE, "description": "Record the first tab whose URL contains this text, for example \"localhost:3000\". Default: the active tab."},
+                    "video": {"type": "boolean", "description": "Also record a video of the tab (default false). Not redacted: it shows everything on screen. For a recording started by an agent it is made from Chrome's screencast frames, about 5 a second and only while the page changes."},
+                }),
                 &[],
             ),
             output_schema: output(
                 json!({
                     "recording": {"type": "boolean"},
                     "match": {"type": ["string", "null"]},
+                    "video": {"type": "boolean", "description": "Whether a video was asked for; get_summary says whether one was recorded."},
                     "sessions": {"type": "array", "items": {"type": "string"}, "description": "Names of the sessions this started."},
                     "next": {"type": "string"},
                 }),
@@ -793,7 +811,9 @@ pub fn definitions() -> Vec<ToolDef> {
                  `requests_closed_early`: requests listed as unfinished because too many were in flight \
                  at once), the report path, whether the report has a page replay (`replay`: \
                  events saved, `stopped_at_ms` when it reached its size limit, pages with gaps; \
-                 null when none was recorded; it plays in the report, for people), and the first \
+                 null when none was recorded; it plays in the report, for people), the video \
+                 (`video`: its file, how it was recorded, when it starts and how long it runs, or \
+                 why a video that was asked for did not record; null without one), and the first \
                  {FIRST_PROBLEMS} failed requests and console errors (get_console has their whole \
                  text). Start here. {UNTRUSTED_NOTE}"
             ),
@@ -818,6 +838,7 @@ pub fn definitions() -> Vec<ToolDef> {
                         "stopped_at_ms": {"type": ["integer", "null"], "description": "Milliseconds from the session start where the replay reached its size limit and stopped."},
                         "broken_segments": {"type": "integer", "description": "Pages some of whose changes were lost, so their replay has gaps."}
                     }},
+                    "video": {"type": ["object", "null"]},
                     "first_failed_requests": {"type": "array"},
                     "first_console_errors": {"type": "array"},
                     "note": {"type": "string"},
@@ -845,7 +866,8 @@ pub fn definitions() -> Vec<ToolDef> {
                  route changes) share one navigation item: `url` is the last page and, when it stands \
                  for more than one, `count` says how many and `first_url` is the first page. t_ms is \
                  the time since the session started. \
-                 A step may carry `screenshot` (an index for get_screenshot), `problems_after` (indexes \
+                 A step may carry `screenshot` (an index for get_screenshot) with `screenshot_wait` (how \
+                 long it waited for the page to settle; see get_screenshot), `problems_after` (indexes \
                  of failed requests and console errors that came before the next item; see get_request \
                  and get_console) and `suggested_locator`, a Playwright locator guessed from the \
                  element (getByTestId, then getByRole with the name, then getByPlaceholder, then \
@@ -987,10 +1009,17 @@ pub fn definitions() -> Vec<ToolDef> {
             name: "get_screenshot",
             title: "Get a screenshot from a session",
             description: format!(
-                "Returns one screenshot of the recorded tab as a JPEG image, with its label and time. \
-                 Choose it by `index` (0 is the first), or by `step` (a step's index from get_steps, \
-                 for the screenshot taken after it); with neither, the last screenshot. Images over \
-                 {} KiB are refused; open the report for those. {UNTRUSTED_NOTE}",
+                "Returns one screenshot of the recorded tab as an image (WebP; JPEG in older sessions), \
+                 with its label and time. Choose it by `index` (0 is the first), or by `step` (a step's \
+                 index from get_steps, for the screenshot taken after it); with neither, the last \
+                 screenshot. `unchanged` means the page looked the same as in the screenshot before, \
+                 and that screenshot's image is returned. A step's screenshot is taken once the page \
+                 has settled after the step; its `wait` says how long it waited (`waited_ms`) and how \
+                 the wait ended: `settled` (no request in flight and no DOM change or animation), \
+                 `timeout` (the page was still busy, with what kept it busy in `busy`: navigation, \
+                 network, dom, animation) or `next-step` (the next step came first, so it shows the \
+                 page as this step left it then). Images over {} KiB are refused; open the report \
+                 for those. {UNTRUSTED_NOTE}",
                 MAX_SCREENSHOT_BYTES / 1024
             ),
             input_schema: object(
@@ -1009,9 +1038,28 @@ pub fn definitions() -> Vec<ToolDef> {
                     "t_ms": {"type": "integer"},
                     "label": {"type": "string"},
                     "bytes": {"type": "integer"},
+                    "unchanged": {"type": "boolean"},
+                    "wait": {
+                        "type": "object",
+                        "properties": {
+                            "step_t_ms": {"type": "integer"},
+                            "waited_ms": {"type": "integer"},
+                            "outcome": {"type": "string", "enum": ["settled", "timeout", "next-step"]},
+                            "busy": {"type": "array", "items": {"type": "string", "enum": ["navigation", "network", "dom", "animation"]}},
+                        },
+                        "required": ["step_t_ms", "waited_ms", "outcome"],
+                    },
                     "note": {"type": "string"},
                 }),
-                &["session", "index", "screenshots", "t_ms", "label", "bytes"],
+                &[
+                    "session",
+                    "index",
+                    "screenshots",
+                    "t_ms",
+                    "label",
+                    "bytes",
+                    "unchanged",
+                ],
             ),
             read_only: true,
             idempotent: true,

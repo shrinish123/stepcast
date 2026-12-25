@@ -1,6 +1,7 @@
 //! Writes each recording to `sessions/<id>/`: redacted events in
 //! `events.jsonl`, screenshots in `shots/`, the page replay in
-//! `replay.jsonl` (see [`super::replay`]), and a summary in `meta.json`.
+//! `replay.jsonl` (see [`super::replay`]), the tab's video in `video.webm`
+//! when one was recorded (see [`super::video`]), and a summary in `meta.json`.
 //!
 //! Everything the extension sends is untrusted page data: every text field is
 //! redacted before it is written, session IDs are checked before they become
@@ -10,7 +11,9 @@
 use super::files::{sync_dir, write_atomic};
 use super::log;
 use super::replay::{MAX_REPLAY_BYTES, ReplayLog, ReplayMeta};
-use crate::protocol::{Element, FromExtension, Millis, Record, StepKind};
+use super::video::{self, Appended, MAX_VIDEO_BYTES, VIDEO_FILE, Video};
+use crate::image::ImageFormat;
+use crate::protocol::{Element, FromExtension, Millis, Record, ShotWait, StepKind, VideoSource};
 use crate::redact::{MASK, Redactor, Verdict};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -28,11 +31,9 @@ pub const META_FILE: &str = "meta.json";
 /// The folder of a session's screenshots.
 pub const SHOTS_DIR: &str = "shots";
 
-/// The most a single session may take on disk (events, screenshots and replay).
+/// The most a single session may take on disk (events, screenshots and
+/// replay; the video has a limit of its own, [`MAX_VIDEO_BYTES`]).
 pub const MAX_SESSION_BYTES: u64 = 1024 * 1024 * 1024;
-
-/// Every JPEG starts with these bytes.
-const JPEG_MAGIC: &[u8] = &[0xFF, 0xD8, 0xFF];
 
 /// Written when a session ends.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -63,6 +64,30 @@ struct OpenSession {
     max_bytes: u64,
     dropped: usize,
     replay: ReplayLog,
+    last_shot: LastShot,
+    video: VideoState,
+    max_video_bytes: u64,
+}
+
+/// Where a session's video is.
+enum VideoState {
+    /// None was started.
+    None,
+    Recording(Video),
+    /// It ended, or never started; pieces still on their way are ignored.
+    Ended,
+}
+
+/// What became of the last screenshot the extension sent, which an
+/// unchanged one stands for.
+#[derive(Debug, Clone, PartialEq)]
+enum LastShot {
+    /// None came yet, or the last one was refused.
+    None,
+    /// Saved as this file, inside the session folder.
+    Saved(String),
+    /// Not saved: the session had reached its size limit.
+    Dropped,
 }
 
 /// A record as one line of `events.jsonl`.
@@ -122,21 +147,37 @@ impl OpenSession {
         false
     }
 
-    fn save_screenshot(&mut self, t: Millis, label: &str, base64_jpeg: &str) -> Result<()> {
+    /// Saves a screenshot, a WebP or a JPEG, with its record.
+    fn save_screenshot(
+        &mut self,
+        t: Millis,
+        label: &str,
+        base64: &str,
+        wait: Option<ShotWait>,
+    ) -> Result<()> {
+        // Refused or dropped, it is not the screenshot an unchanged one stands for.
+        self.last_shot = LastShot::None;
         let bytes = base64::engine::general_purpose::STANDARD
-            .decode(base64_jpeg)
+            .decode(base64)
             .context("decoding screenshot")?;
-        if !bytes.starts_with(JPEG_MAGIC) {
-            bail!("screenshot is not a JPEG");
-        }
-        let file = format!("{SHOTS_DIR}/{:04}.jpg", self.screenshots + 1);
+        let Some(format) = ImageFormat::sniff(&bytes) else {
+            bail!("screenshot is neither a WebP nor a JPEG");
+        };
+        let file = format!("{SHOTS_DIR}/{:04}.{}", self.screenshots + 1, format.extension());
         let path = self.dir.join(&file);
         let before = self.redactor.count();
         let label = self.redactor.redact_text(label);
-        let line = encode(&Record::Shot { t, label, file })?;
+        let line = encode(&Record::Shot {
+            t,
+            label,
+            file: file.clone(),
+            unchanged: false,
+            wait,
+        })?;
         // The picture and its record fit together, or neither is kept.
         if !self.reserve(bytes.len() as u64 + line.len() as u64) {
             self.unsaved_redactions += self.redactor.count() - before;
+            self.last_shot = LastShot::Dropped;
             return Ok(());
         }
         // Synced, as events.jsonl is when the session ends: a session with a
@@ -150,7 +191,92 @@ impl OpenSession {
             .with_context(|| format!("writing {}", path.display()))?;
         self.screenshots += 1;
         self.bytes_written += bytes.len() as u64;
-        self.write_line(&line)
+        self.write_line(&line)?;
+        self.last_shot = LastShot::Saved(file);
+        Ok(())
+    }
+
+    /// Records a screenshot the extension did not send because it looked the
+    /// same as the last one, naming that one's file. It is dropped with that
+    /// one, and refused when that one was refused.
+    fn save_unchanged_screenshot(&mut self, t: Millis, label: &str, wait: Option<ShotWait>) -> Result<()> {
+        let file = match &self.last_shot {
+            LastShot::Saved(file) => file.clone(),
+            LastShot::Dropped => {
+                self.dropped += 1;
+                return Ok(());
+            }
+            LastShot::None => bail!("an unchanged screenshot came with no saved screenshot before it"),
+        };
+        self.append_redacted(|redactor| {
+            let label = redactor.redact_text(label);
+            Some(Record::Shot {
+                t,
+                label,
+                file,
+                unchanged: true,
+                wait,
+            })
+        })
+    }
+
+    /// Starts the session's video, saved as [`VIDEO_FILE`]. A session has
+    /// one video at most. A video whose file cannot be created is ended at
+    /// once, with why, which is returned so the extension stops sending it.
+    fn start_video(&mut self, t: Millis, source: VideoSource, mime: &str) -> Result<Option<String>> {
+        if !matches!(self.video, VideoState::None) {
+            bail!("session {} already has a video", self.id);
+        }
+        let video = match Video::create(&self.dir, self.max_video_bytes) {
+            Ok(video) => video,
+            Err(err) => {
+                let reason = format!("{err:#}");
+                log::info(&format!("session {}: error {reason}", self.id));
+                self.end_video(t, &reason)?;
+                return Ok(Some(reason));
+            }
+        };
+        self.video = VideoState::Recording(video);
+        self.append(&Record::Video {
+            t,
+            file: VIDEO_FILE.to_string(),
+            source,
+            mime: video::checked_mime(mime),
+        })?;
+        Ok(None)
+    }
+
+    /// Appends a piece of the video. Returns why the video stopped, when
+    /// this piece stopped it; a piece of a video that is not being recorded
+    /// is ignored.
+    fn add_video(&mut self, t: Millis, seq: u64, data: &str) -> Result<Option<&'static str>> {
+        let VideoState::Recording(video) = &mut self.video else {
+            return Ok(None);
+        };
+        match video.append(seq, data)? {
+            Appended::Saved => Ok(None),
+            Appended::Stopped(reason) => {
+                log::info(&format!(
+                    "session {}: {reason} at {} bytes; the video stops there",
+                    self.id,
+                    video.bytes()
+                ));
+                self.end_video(t, reason)?;
+                Ok(Some(reason))
+            }
+        }
+    }
+
+    /// Ends the video, recording why. An end without a start says why a
+    /// video that was asked for did not start; a second end is ignored.
+    fn end_video(&mut self, t: Millis, reason: &str) -> Result<()> {
+        let bytes = match std::mem::replace(&mut self.video, VideoState::Ended) {
+            VideoState::Recording(video) => video.finish(),
+            VideoState::None => 0,
+            VideoState::Ended => return Ok(()),
+        };
+        let reason = self.redactor.redact_text(reason);
+        self.append(&Record::VideoEnd { t, reason, bytes })
     }
 
     /// Redacts and saves a batch of replay events, within the session's
@@ -170,6 +296,9 @@ impl OpenSession {
     }
 
     fn finish(mut self, t: Millis, reason: &str) -> Result<PathBuf> {
+        if matches!(self.video, VideoState::Recording(_)) {
+            self.end_video(t, video::SESSION_ENDED)?;
+        }
         let reason = self.redactor.redact_text(reason);
         self.append(&Record::SessionEnd { t, reason })?;
         self.events.flush().context("writing events.jsonl")?;
@@ -196,6 +325,7 @@ pub struct SessionStore {
     sessions_dir: PathBuf,
     max_session_bytes: u64,
     max_replay_bytes: u64,
+    max_video_bytes: u64,
     open: HashMap<String, OpenSession>,
     /// How many sessions this host has started.
     started: u64,
@@ -212,6 +342,7 @@ impl SessionStore {
             sessions_dir: sessions_dir.into(),
             max_session_bytes: MAX_SESSION_BYTES,
             max_replay_bytes: MAX_REPLAY_BYTES,
+            max_video_bytes: MAX_VIDEO_BYTES,
             open: HashMap::new(),
             started: 0,
             #[cfg(test)]
@@ -228,6 +359,12 @@ impl SessionStore {
     /// Sets the most each session's replay may take on disk (default [`MAX_REPLAY_BYTES`]).
     pub fn with_replay_limit(mut self, bytes: u64) -> Self {
         self.max_replay_bytes = bytes;
+        self
+    }
+
+    /// Sets the most each session's video may take on disk (default [`MAX_VIDEO_BYTES`]).
+    pub fn with_video_limit(mut self, bytes: u64) -> Self {
+        self.max_video_bytes = bytes;
         self
     }
 
@@ -285,9 +422,36 @@ impl SessionStore {
                 t,
                 label,
                 data,
+                unchanged,
+                wait,
             } => {
                 if let Some(s) = self.open.get_mut(&session) {
-                    s.save_screenshot(t, &label, &data)?;
+                    if unchanged {
+                        s.save_unchanged_screenshot(t, &label, wait)?;
+                    } else {
+                        s.save_screenshot(t, &label, &data, wait)?;
+                    }
+                }
+            }
+            FromExtension::VideoStart {
+                session,
+                t,
+                source,
+                mime,
+            } => {
+                self.start_video(&session, t, source, &mime)?;
+            }
+            FromExtension::VideoChunk {
+                session,
+                t,
+                seq,
+                data,
+            } => {
+                self.add_video(&session, t, seq, &data)?;
+            }
+            FromExtension::VideoEnd { session, t, reason } => {
+                if let Some(s) = self.open.get_mut(&session) {
+                    s.end_video(t, &reason)?;
                 }
             }
             FromExtension::Replay {
@@ -309,6 +473,37 @@ impl SessionStore {
             FromExtension::Hello { .. } | FromExtension::Error { .. } => {}
         }
         Ok(None)
+    }
+
+    /// Starts a session's video. Returns why it stopped at once, when its
+    /// file could not be created, so the extension can be told to stop it.
+    pub fn start_video(
+        &mut self,
+        session: &str,
+        t: Millis,
+        source: VideoSource,
+        mime: &str,
+    ) -> Result<Option<String>> {
+        match self.open.get_mut(session) {
+            Some(s) => s.start_video(t, source, mime),
+            None => Ok(None),
+        }
+    }
+
+    /// Appends piece `seq` of a session's video. Returns why the video
+    /// stopped, when this piece stopped it, so the extension can be told to
+    /// stop sending it.
+    pub fn add_video(
+        &mut self,
+        session: &str,
+        t: Millis,
+        seq: u64,
+        data: &str,
+    ) -> Result<Option<&'static str>> {
+        match self.open.get_mut(session) {
+            Some(s) => s.add_video(t, seq, data),
+            None => Ok(None),
+        }
     }
 
     /// Ends every open session, for when the extension goes away without
@@ -417,6 +612,9 @@ impl SessionStore {
             max_bytes: self.max_session_bytes,
             dropped: 0,
             replay: ReplayLog::new(dir, self.max_replay_bytes),
+            last_shot: LastShot::None,
+            video: VideoState::None,
+            max_video_bytes: self.max_video_bytes,
         };
         let url = session.redactor.redact_url(url);
         let title = session.redactor.redact_text(title);
@@ -579,6 +777,8 @@ mod tests {
                 t: 1300.0,
                 label: "start".into(),
                 data: "/9j/4AAQ".into(),
+                unchanged: false,
+                wait: None,
             })
             .unwrap();
         assert!(store.is_recording());
@@ -712,6 +912,8 @@ mod tests {
                 t: 1.0,
                 label: "at https://app.test/?token=label-secret".into(),
                 data: JPEG.into(),
+                unchanged: false,
+                wait: None,
             })
             .unwrap();
         let dir = store
@@ -727,20 +929,211 @@ mod tests {
         assert!(!raw.contains("reason-secret"));
     }
 
+    /// The first bytes of a WebP, base64.
+    const WEBP: &str = "UklGRiQAAABXRUJQVlA4IA==";
+
+    fn shot(data: &str, label: &str) -> FromExtension {
+        FromExtension::Shot {
+            session: "s1".into(),
+            t: 1.0,
+            label: label.into(),
+            data: data.into(),
+            unchanged: false,
+            wait: None,
+        }
+    }
+
+    fn unchanged_shot(label: &str) -> FromExtension {
+        FromExtension::Shot {
+            session: "s1".into(),
+            t: 1.0,
+            label: label.into(),
+            data: String::new(),
+            unchanged: true,
+            wait: None,
+        }
+    }
+
+    /// The `file` and `unchanged` of each screenshot record.
+    fn shot_records(dir: &Path) -> Vec<(String, bool)> {
+        read_records(dir)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r {
+                Record::Shot { file, unchanged, .. } => Some((file, unchanged)),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
-    fn screenshots_that_are_not_jpeg_are_refused() {
+    fn screenshots_that_are_neither_webp_nor_jpeg_are_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let mut store = SessionStore::new(tmp.path());
         store.handle(start("s1")).unwrap();
-        let shot = FromExtension::Shot {
-            session: "s1".into(),
-            t: 1.0,
-            label: "x".into(),
-            data: base64::engine::general_purpose::STANDARD.encode("<html>"),
-        };
-        assert!(store.handle(shot).is_err());
+        let engine = base64::engine::general_purpose::STANDARD;
+        for bad in [
+            engine.encode("<html>"),
+            engine.encode(b"\x89PNG\r\n\x1a\n"),
+            engine.encode(b"RIFF\x24\0\0\0WAVEfmt "),
+            "not base64!".into(),
+            String::new(),
+        ] {
+            let err = store.handle(shot(&bad, "x")).unwrap_err();
+            assert!(format!("{err:#}").contains("screenshot"), "{err:#}");
+        }
         let dir = store.handle(end("s1")).unwrap().unwrap();
         assert_eq!(fs::read_dir(dir.join("shots")).unwrap().count(), 0);
+        assert!(shot_records(&dir).is_empty());
+    }
+
+    #[test]
+    fn webp_and_jpeg_screenshots_are_saved_under_their_own_extension() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        store.handle(shot(WEBP, "start")).unwrap();
+        store.handle(shot(JPEG, "after click")).unwrap();
+        store.handle(shot(WEBP, "end")).unwrap();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        let files = ["shots/0001.webp", "shots/0002.jpg", "shots/0003.webp"];
+        assert_eq!(shot_records(&dir), files.map(|file| (file.to_string(), false)));
+        for file in files {
+            let bytes = fs::read(dir.join(file)).unwrap();
+            let format = ImageFormat::sniff(&bytes).unwrap();
+            assert!(
+                file.ends_with(format.extension()),
+                "{file} holds a {}",
+                format.name()
+            );
+        }
+        let meta: SessionMeta = serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
+        assert_eq!(meta.screenshots, 3);
+    }
+
+    #[test]
+    fn an_unchanged_screenshot_names_the_last_one_saved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        store.handle(shot(WEBP, "start")).unwrap();
+        store.handle(unchanged_shot("after click")).unwrap();
+        store
+            .handle(unchanged_shot("after click https://app.test/?token=label-secret"))
+            .unwrap();
+        store.handle(shot(JPEG, "after input")).unwrap();
+        store.handle(unchanged_shot("after submit")).unwrap();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        assert_eq!(
+            shot_records(&dir),
+            [
+                ("shots/0001.webp", false),
+                ("shots/0001.webp", true),
+                ("shots/0001.webp", true),
+                ("shots/0002.jpg", false),
+                ("shots/0002.jpg", true),
+            ]
+            .map(|(file, unchanged)| (file.to_string(), unchanged))
+        );
+        assert!(
+            !fs::read_to_string(dir.join(EVENTS_FILE))
+                .unwrap()
+                .contains("label-secret")
+        );
+        assert_eq!(fs::read_dir(dir.join("shots")).unwrap().count(), 2);
+        let meta: SessionMeta = serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
+        // The start's address has a token too.
+        assert_eq!((meta.screenshots, meta.redactions, meta.dropped), (2, 2, 0));
+    }
+
+    #[test]
+    fn a_step_screenshot_keeps_how_it_waited_whole_or_unchanged() {
+        use crate::protocol::{Busy, WaitOutcome};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        let settled = ShotWait {
+            step: 0.5,
+            ms: 480,
+            outcome: WaitOutcome::Settled,
+            busy: vec![],
+        };
+        let busy = ShotWait {
+            step: 0.8,
+            ms: 3000,
+            outcome: WaitOutcome::Timeout,
+            busy: vec![Busy::Network],
+        };
+        let with_wait = |mut message: FromExtension, with: &ShotWait| {
+            if let FromExtension::Shot { wait, .. } = &mut message {
+                *wait = Some(with.clone());
+            }
+            message
+        };
+        store.handle(start("s1")).unwrap();
+        store.handle(shot(WEBP, "start")).unwrap();
+        store
+            .handle(with_wait(shot(JPEG, "after click"), &settled))
+            .unwrap();
+        store
+            .handle(with_wait(unchanged_shot("after input"), &busy))
+            .unwrap();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        let waits: Vec<Option<ShotWait>> = read_records(&dir)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r {
+                Record::Shot { wait, .. } => Some(wait),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(waits, [None, Some(settled), Some(busy)]);
+    }
+
+    #[test]
+    fn an_unchanged_screenshot_needs_a_saved_one_before_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        assert!(
+            store.handle(unchanged_shot("after click")).is_err(),
+            "none before it"
+        );
+        store.handle(shot(WEBP, "start")).unwrap();
+        assert!(store.handle(shot("PGh0bWw+", "after click")).is_err());
+        assert!(
+            store.handle(unchanged_shot("after input")).is_err(),
+            "the one before it was refused, so it is not the one this repeats"
+        );
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        assert_eq!(shot_records(&dir), [("shots/0001.webp".to_string(), false)]);
+    }
+
+    #[test]
+    fn an_unchanged_screenshot_is_dropped_with_the_one_it_repeats() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Room for every record and the small pictures, not for the big one.
+        let mut store = SessionStore::new(tmp.path()).with_size_limit(1000);
+        let big = [&b"RIFF\0\0\0\0WEBP"[..], &[0; 2000]].concat();
+        let big = base64::engine::general_purpose::STANDARD.encode(big);
+        store.handle(start("s1")).unwrap();
+        store.handle(shot(WEBP, "a")).unwrap();
+        store.handle(shot(&big, "b")).unwrap();
+        // Repeats b, which was not saved: it must not name a's picture.
+        store.handle(unchanged_shot("c")).unwrap();
+        store.handle(shot(WEBP, "d")).unwrap();
+        store.handle(unchanged_shot("e")).unwrap();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        assert_eq!(
+            shot_records(&dir),
+            [
+                ("shots/0001.webp", false),
+                ("shots/0002.webp", false),
+                ("shots/0002.webp", true),
+            ]
+            .map(|(file, unchanged)| (file.to_string(), unchanged))
+        );
+        let meta: SessionMeta = serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
+        assert_eq!((meta.screenshots, meta.dropped), (2, 2), "b, and c with it");
     }
 
     #[test]
@@ -915,6 +1308,8 @@ mod tests {
                 t: 1.0,
                 label: "x".into(),
                 data: JPEG.into(),
+                unchanged: false,
+                wait: None,
             })
             .unwrap();
         let dir = store.handle(end("s1")).unwrap().unwrap();
@@ -1015,6 +1410,98 @@ mod tests {
         let meta: SessionMeta = serde_json::from_slice(&fs::read(dir.join(META_FILE)).unwrap()).unwrap();
         assert!(meta.replay.unwrap().stopped_at.is_some());
         assert!(fs::metadata(dir.join(EVENTS_FILE)).unwrap().len() < 400);
+    }
+
+    fn video_start(id: &str) -> FromExtension {
+        FromExtension::VideoStart {
+            session: id.into(),
+            t: 1.5,
+            source: VideoSource::Tab,
+            mime: "video/webm;codecs=vp9<b>".into(),
+        }
+    }
+
+    #[test]
+    fn a_session_has_one_video_and_odd_mime_types_are_not_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        store.handle(video_start("s1")).unwrap();
+        assert!(store.handle(video_start("s1")).is_err());
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        let videos: Vec<_> = read_records(&dir)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r {
+                Record::Video { mime, .. } => Some(mime),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(videos, ["video/webm"]);
+    }
+
+    #[test]
+    fn a_video_file_that_cannot_be_created_ends_the_video_with_why() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        // Something is in the way of the file.
+        fs::create_dir(tmp.path().join("s1").join(VIDEO_FILE)).unwrap();
+        let stopped = store
+            .start_video("s1", 1.5, VideoSource::Tab, "video/webm")
+            .unwrap()
+            .expect("the video stops");
+        assert!(stopped.contains(VIDEO_FILE), "{stopped}");
+        // Its pieces and its end from the extension are ignored.
+        let piece = base64::engine::general_purpose::STANDARD.encode([0x1a, 0x45, 0xdf, 0xa3]);
+        assert_eq!(store.add_video("s1", 2.0, 0, &piece).unwrap(), None);
+        store
+            .handle(FromExtension::VideoEnd {
+                session: "s1".into(),
+                t: 3.0,
+                reason: "stopped".into(),
+            })
+            .unwrap();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        let ends: Vec<_> = read_records(&dir)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r {
+                Record::VideoEnd { reason, .. } => Some(reason),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, [stopped]);
+    }
+
+    #[test]
+    fn a_video_that_never_started_says_why() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        let failed = FromExtension::VideoEnd {
+            session: "s1".into(),
+            t: 1.2,
+            reason: "could not capture https://app.test/?token=abc".into(),
+        };
+        store.handle(failed.clone()).unwrap();
+        // Told twice, it is recorded once; and a video cannot start after it.
+        store.handle(failed).unwrap();
+        store.handle(video_start("s1")).unwrap_err();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        assert!(!dir.join(VIDEO_FILE).exists());
+        let ends: Vec<_> = read_records(&dir)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r {
+                Record::VideoEnd { reason, bytes, .. } => Some((reason, bytes)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ends,
+            [(format!("could not capture https://app.test/?token={MASK}"), 0)]
+        );
     }
 
     #[test]

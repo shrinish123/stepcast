@@ -8,7 +8,7 @@
 use crate::cli::sessions;
 use crate::host::store::EVENTS_FILE;
 use crate::paths::Paths;
-use crate::protocol::{Element, Millis, Record, StepKind};
+use crate::protocol::{Element, Millis, Record, ShotWait, StepKind};
 use crate::redact::MASK;
 use crate::report;
 use crate::report::model::{
@@ -105,8 +105,21 @@ pub struct Loaded {
     pub name: String,
     pub dir: PathBuf,
     pub recording: Recording,
-    /// Screenshots in time order: (time, label, file inside the session folder).
-    pub screenshots: Vec<(Millis, String, String)>,
+    /// Screenshots in time order.
+    pub screenshots: Vec<Screenshot>,
+}
+
+/// One screenshot of a [`Loaded`] session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Screenshot {
+    pub at: Millis,
+    pub label: String,
+    /// The file inside the session folder.
+    pub file: String,
+    /// It looked the same as the screenshot before it, whose file it names.
+    pub unchanged: bool,
+    /// How a step's screenshot waited for the page; see [`wait_json`].
+    pub wait: Option<ShotWait>,
 }
 
 /// Reads a session folder into the report's [`Recording`], the way the
@@ -121,7 +134,19 @@ pub fn load(name: &str, dir: &Path) -> Result<Loaded> {
         .timeline
         .iter()
         .filter_map(|entry| match entry {
-            Entry::Screenshot { at, label, file } => Some((*at, label.clone(), file.clone())),
+            Entry::Screenshot {
+                at,
+                label,
+                file,
+                unchanged,
+                wait,
+            } => Some(Screenshot {
+                at: *at,
+                label: label.clone(),
+                file: file.clone(),
+                unchanged: *unchanged,
+                wait: wait.clone(),
+            }),
             _ => None,
         })
         .collect();
@@ -198,6 +223,23 @@ fn round(ms: Millis) -> i64 {
     ms.round() as i64
 }
 
+/// How a step's screenshot waited for the page to settle after the step:
+/// `outcome` is `settled` (the network and the page went quiet), `timeout`
+/// (still busy when the wait ran out) or `next-step` (the next step came
+/// first, so it shows what this step left then); `busy` says what was still
+/// busy, and is left out when nothing was.
+pub fn wait_json(loaded: &Loaded, wait: &ShotWait) -> Value {
+    let mut json = json!({
+        "step_t_ms": offset(loaded, wait.step),
+        "waited_ms": wait.ms,
+        "outcome": wait.outcome,
+    });
+    if !wait.busy.is_empty() {
+        json["busy"] = json!(wait.busy);
+    }
+    json
+}
+
 /// Longest console text in a summary's first errors, in bytes.
 const SUMMARY_TEXT: usize = 500;
 
@@ -255,9 +297,34 @@ pub fn summary(loaded: &Loaded, report: Option<&Path>, first: usize) -> Value {
             "stopped_at_ms": replay.stopped_at.map(|at| offset(loaded, at)),
             "broken_segments": replay.broken_segments,
         })),
+        "video": video(loaded),
         "first_failed_requests": failed,
         "first_console_errors": errors,
         "note": UNTRUSTED_NOTE,
+    })
+}
+
+/// The session's video, why one that was asked for did not record, or null.
+/// Times are in milliseconds after the recording started, as elsewhere.
+fn video(loaded: &Loaded) -> Value {
+    let rec = &loaded.recording;
+    let Some(video) = &rec.video else {
+        return match &rec.video_failed {
+            Some(reason) => json!({"recorded": false, "error": reason}),
+            None => Value::Null,
+        };
+    };
+    let file = crate::report::embed::video(&loaded.dir, &video.file);
+    let end = video.ended_at.unwrap_or(rec.ended_at);
+    json!({
+        "recorded": true,
+        "file": file.as_ref().map(|_| loaded.dir.join(&video.file).display().to_string()),
+        "bytes": file.as_ref().map(crate::report::embed::Webm::size),
+        "source": video.source.label(),
+        "mime": video.mime,
+        "starts_at_ms": round(video.started_at - rec.started_at),
+        "duration_ms": round((end - video.started_at).max(0.0)),
+        "end_reason": video.end_reason,
     })
 }
 
@@ -267,6 +334,8 @@ pub fn summary(loaded: &Loaded, report: Option<&Path>, first: usize) -> Value {
 pub fn steps(loaded: &Loaded) -> Vec<Value> {
     let mut items: Vec<Value> = Vec::new();
     let mut shot = 0;
+    // The item index and time of each step, for screenshots that name their step.
+    let mut step_items: Vec<(usize, Millis)> = Vec::new();
     for entry in &loaded.recording.timeline {
         let item = match entry {
             Entry::Step {
@@ -289,6 +358,7 @@ pub fn steps(loaded: &Loaded) -> Vec<Value> {
                 if let Some(locator) = suggest_locator(element) {
                     item["suggested_locator"] = json!(locator);
                 }
+                step_items.push((items.len(), *at));
                 item
             }
             Entry::Note { at, text } => json!({
@@ -320,11 +390,27 @@ pub fn steps(loaded: &Loaded) -> Vec<Value> {
                 }
                 item
             }
-            Entry::Screenshot { .. } => {
-                if let Some(last) = items.last_mut()
-                    && last.get("screenshot").is_none()
+            Entry::Screenshot { wait, .. } => {
+                // A step's screenshot belongs to its step, even when a page
+                // change it waited for came between them; others, and those
+                // of older sessions, to the item just before them.
+                // A wait whose step is not listed says nothing about the
+                // item the screenshot falls back to.
+                let own = wait.as_ref().and_then(|wait| {
+                    step_items
+                        .iter()
+                        .rev()
+                        .find(|(_, at)| *at == wait.step)
+                        .map(|(index, _)| (*index, wait))
+                });
+                let owner = own.map(|(index, _)| index).or_else(|| items.len().checked_sub(1));
+                if let Some(item) = owner.map(|index| &mut items[index])
+                    && item.get("screenshot").is_none()
                 {
-                    last["screenshot"] = json!(shot);
+                    item["screenshot"] = json!(shot);
+                    if let Some((_, wait)) = own {
+                        item["screenshot_wait"] = wait_json(loaded, wait);
+                    }
                 }
                 shot += 1;
                 continue;
@@ -615,6 +701,9 @@ pub(crate) mod tests {
     /// The smallest valid JPEG (1x1 pixel), base64.
     pub const PIXEL_JPEG: &str = "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=";
 
+    /// The smallest valid WebP (1x1 pixel, lossless), base64.
+    pub const PIXEL_WEBP: &str = "UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==";
+
     pub const SESSION: &str = "2026-12-24T10-00-00-000-t1";
 
     /// Records a session through the host's store, so it is redacted and
@@ -648,6 +737,8 @@ pub(crate) mod tests {
                 t: 1_766_570_400_150.0,
                 label: "after click".into(),
                 data: PIXEL_JPEG.into(),
+                unchanged: false,
+                wait: None,
             },
             FromExtension::Cdp {
                 session: id.into(),

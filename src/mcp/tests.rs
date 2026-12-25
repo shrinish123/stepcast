@@ -1,11 +1,16 @@
 //! Tests of the MCP tools against sessions recorded through the host's store,
 //! and of the recording tools against a stand-in for the host's control socket.
 
-use super::session_view::tests::{SESSION, record_sample};
+use super::session_view::tests::{PIXEL_WEBP, SESSION, record_sample};
 use super::tools::{Output, ToolResult, Tools, definitions};
 use super::{to_result, tool_list};
+use crate::host::store::SessionStore;
+use crate::image::ImageFormat;
 use crate::paths::Paths;
-use crate::protocol::{ControlRequest, ControlResponse, FailedSession};
+use crate::protocol::{
+    Busy, ControlRequest, ControlResponse, Element, FailedSession, FromExtension, ShotWait, StepKind,
+    WaitOutcome,
+};
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -193,6 +198,49 @@ fn get_summary_defaults_to_the_newest_session() {
 }
 
 #[test]
+fn get_summary_says_whether_the_session_has_a_video() {
+    let (_tmp, paths, tools) = setup();
+    assert_eq!(ok(&tools, "get_summary", json!({}))["video"], Value::Null);
+
+    let dir = paths.session(NEWER);
+    fs::create_dir_all(&dir).unwrap();
+    let events = [
+        json!({"type": "session-start", "t": 1000.0, "url": "https://app.test/", "title": "Video"}),
+        json!({"type": "video", "t": 1200.0, "file": "video.webm", "source": "screencast", "mime": "video/webm;codecs=vp9"}),
+        json!({"type": "video-end", "t": 4200.0, "reason": "stopped", "bytes": 4}),
+        json!({"type": "session-end", "t": 4500.0, "reason": "stopped"}),
+    ];
+    let text: String = events.iter().map(|l| format!("{l}\n")).collect();
+    fs::write(dir.join("events.jsonl"), text).unwrap();
+    fs::write(dir.join("video.webm"), [0x1a, 0x45, 0xdf, 0xa3]).unwrap();
+    let video = &ok(&tools, "get_summary", json!({}))["video"];
+    assert_eq!(
+        *video,
+        json!({
+            "recorded": true,
+            "file": dir.join("video.webm").display().to_string(),
+            "bytes": 4,
+            "source": "screencast",
+            "mime": "video/webm;codecs=vp9",
+            "starts_at_ms": 200,
+            "duration_ms": 3000,
+            "end_reason": "stopped",
+        })
+    );
+
+    let failed = [
+        json!({"type": "session-start", "t": 1000.0, "url": "https://app.test/", "title": "Video"}),
+        json!({"type": "video-end", "t": 1100.0, "reason": "no frames came", "bytes": 0}),
+    ];
+    let text: String = failed.iter().map(|l| format!("{l}\n")).collect();
+    fs::write(dir.join("events.jsonl"), text).unwrap();
+    assert_eq!(
+        ok(&tools, "get_summary", json!({}))["video"],
+        json!({"recorded": false, "error": "no frames came"})
+    );
+}
+
+#[test]
 fn get_steps_pages_through_the_timeline() {
     let (_tmp, _paths, tools) = setup();
     let page = ok(&tools, "get_steps", json!({"limit": 2}));
@@ -283,20 +331,27 @@ fn export_har_writes_into_the_session_folder() {
     assert_eq!(har["log"]["version"], "1.2");
 }
 
-#[test]
-fn get_screenshot_returns_the_jpeg() {
-    let (_tmp, paths, tools) = setup();
-    let by = |args: Value| match call(&tools, "get_screenshot", args) {
-        Ok(Output::Image { info, jpeg }) => {
+/// The picture `get_screenshot` returns for `args`, checked against its schema.
+fn screenshot(tools: &Tools, args: Value) -> (Value, Vec<u8>, ImageFormat) {
+    match call(tools, "get_screenshot", args) {
+        Ok(Output::Image { info, bytes, format }) => {
             conforms("get_screenshot", &info);
-            (info, jpeg)
+            (info, bytes, format)
         }
         other => panic!("expected an image, got {other:?}"),
-    };
-    let (info, jpeg) = by(json!({"index": 0}));
+    }
+}
+
+#[test]
+fn get_screenshot_returns_the_jpeg_of_an_older_session() {
+    let (_tmp, paths, tools) = setup();
+    let by = |args: Value| screenshot(&tools, args);
+    let (info, jpeg, format) = by(json!({"index": 0}));
     assert!(jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
+    assert_eq!(format, ImageFormat::Jpeg);
     assert_eq!(info["label"], "after click");
     assert_eq!(info["t_ms"], 150);
+    assert_eq!(info["unchanged"], false);
     assert_eq!(by(json!({"step": 0})).1, jpeg);
     assert_eq!(by(json!({})).1, jpeg, "the last screenshot by default");
 
@@ -314,6 +369,205 @@ fn get_screenshot_returns_the_jpeg() {
         .replace("shots/0001.jpg", "../../secret.jpg");
     fs::write(&events, text).unwrap();
     assert!(err(&tools, "get_screenshot", json!({"index": 0})).contains("missing"));
+}
+
+/// A click on the button `name` in session [`NEWER`].
+fn click(t: f64, name: &str) -> FromExtension {
+    FromExtension::Step {
+        session: NEWER.into(),
+        t,
+        kind: StepKind::Click,
+        element: Element {
+            role: "button".into(),
+            name: name.into(),
+            ..Element::default()
+        },
+        url: "https://app.test/".into(),
+        value: None,
+    }
+}
+
+/// A WebP screenshot after a click in session [`NEWER`], or an unchanged one.
+fn shot_after_click(t: f64, unchanged: bool, wait: Option<ShotWait>) -> FromExtension {
+    FromExtension::Shot {
+        session: NEWER.into(),
+        t,
+        label: "after click".into(),
+        data: if unchanged {
+            String::new()
+        } else {
+            PIXEL_WEBP.into()
+        },
+        unchanged,
+        wait,
+    }
+}
+
+/// Records session [`NEWER`] from `msgs`, between its start at 1000 and its end at 3000.
+fn record_newer(paths: &Paths, msgs: Vec<FromExtension>) {
+    let mut store = SessionStore::new(paths.sessions());
+    let start = FromExtension::SessionStart {
+        session: NEWER.into(),
+        t: 1000.0,
+        url: "https://app.test/".into(),
+        title: "App".into(),
+        request: None,
+    };
+    let end = FromExtension::SessionEnd {
+        session: NEWER.into(),
+        t: 3000.0,
+        reason: "stopped".into(),
+    };
+    for msg in std::iter::once(start).chain(msgs).chain([end]) {
+        store.handle(msg).unwrap();
+    }
+}
+
+/// Records a session with a WebP after a click and an unchanged screenshot
+/// after the next one, as the extension sends them.
+fn record_webp_session(paths: &Paths) {
+    record_newer(
+        paths,
+        vec![
+            click(1100.0, "Open"),
+            shot_after_click(1500.0, false, None),
+            click(2100.0, "Open again"),
+            shot_after_click(2500.0, true, None),
+        ],
+    );
+}
+
+#[test]
+fn a_click_that_opens_a_page_keeps_its_screenshot() {
+    let (_tmp, paths, tools) = setup();
+    let navigated = FromExtension::Cdp {
+        session: NEWER.into(),
+        t: 1400.0,
+        method: "Page.frameNavigated".into(),
+        params: json!({"frame": {"id": "top", "url": "https://app.test/next"}}),
+    };
+    let wait = ShotWait {
+        step: 1100.0,
+        ms: 900,
+        outcome: WaitOutcome::Settled,
+        busy: vec![],
+    };
+    // The screenshot waited for the new page, so it comes after the page change.
+    record_newer(
+        &paths,
+        vec![
+            click(1100.0, "Next"),
+            navigated,
+            shot_after_click(2000.0, false, Some(wait)),
+        ],
+    );
+    let steps = ok(&tools, "get_steps", json!({"session": NEWER}));
+    let items = steps["items"].as_array().unwrap();
+    let kinds: Vec<_> = items.iter().map(|item| item["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["click", "navigation"]);
+    assert_eq!(items[0]["screenshot"], 0);
+    assert_eq!(items[0]["screenshot_wait"]["outcome"], "settled");
+    assert!(items[1].get("screenshot").is_none());
+    let (info, _, _) = screenshot(&tools, json!({"session": NEWER, "step": 0}));
+    assert_eq!(info["index"], 0);
+}
+
+#[test]
+fn screenshots_say_how_they_waited_for_the_page_and_belong_to_their_own_step() {
+    let (_tmp, paths, tools) = setup();
+    let wait = |step: f64, ms: u64, outcome: WaitOutcome, busy: Vec<Busy>| {
+        Some(ShotWait {
+            step,
+            ms,
+            outcome,
+            busy,
+        })
+    };
+    // The second click came 200 ms after the first, before its page
+    // settled, so the first one's screenshot was taken just after it.
+    record_newer(
+        &paths,
+        vec![
+            click(1100.0, "Open"),
+            click(1300.0, "Save"),
+            shot_after_click(
+                1310.0,
+                false,
+                wait(1100.0, 210, WaitOutcome::NextStep, vec![Busy::Network]),
+            ),
+            shot_after_click(1900.0, true, wait(1300.0, 600, WaitOutcome::Settled, vec![])),
+        ],
+    );
+    let steps = ok(&tools, "get_steps", json!({"session": NEWER}));
+    let items = steps["items"].as_array().unwrap();
+    let linked: Vec<_> = items
+        .iter()
+        .map(|item| {
+            (
+                item["element"]["name"].clone(),
+                item["screenshot"].clone(),
+                item["screenshot_wait"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        linked,
+        [
+            (
+                json!("Open"),
+                json!(0),
+                json!({"step_t_ms": 100, "waited_ms": 210, "outcome": "next-step", "busy": ["network"]})
+            ),
+            (
+                json!("Save"),
+                json!(1),
+                json!({"step_t_ms": 300, "waited_ms": 600, "outcome": "settled"})
+            ),
+        ]
+    );
+    let (info, _, _) = screenshot(&tools, json!({"session": NEWER, "step": 1}));
+    assert_eq!(info["index"], 1);
+    assert_eq!(info["unchanged"], true);
+    assert_eq!(info["t_ms"], 900);
+    assert_eq!(
+        info["wait"],
+        json!({"step_t_ms": 300, "waited_ms": 600, "outcome": "settled"})
+    );
+}
+
+#[test]
+fn get_screenshot_returns_webp_and_says_which_are_unchanged() {
+    let (_tmp, paths, tools) = setup();
+    record_webp_session(&paths);
+    let by = |args: Value| screenshot(&tools, args);
+    let (info, webp, format) = by(json!({"session": NEWER, "step": 0}));
+    assert_eq!(format, ImageFormat::Webp);
+    assert!(webp.starts_with(b"RIFF"));
+    assert_eq!(
+        (info["index"].clone(), info["unchanged"].clone()),
+        (json!(0), json!(false))
+    );
+    let (info, repeated, format) = by(json!({"session": NEWER, "step": 1}));
+    assert_eq!(
+        (info["index"].clone(), info["unchanged"].clone()),
+        (json!(1), json!(true))
+    );
+    assert_eq!(
+        (repeated, format),
+        (webp, ImageFormat::Webp),
+        "the picture it repeats"
+    );
+    assert_eq!(info["t_ms"], 1500);
+    assert_eq!(info["screenshots"], 2);
+    assert!(info.get("wait").is_none(), "recorded without one: {info}");
+
+    // The MIME type comes from the bytes, which the client decodes.
+    let shot = paths.session(NEWER).join("shots/0001.webp");
+    fs::write(&shot, [0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
+    assert_eq!(by(json!({"session": NEWER, "index": 0})).2, ImageFormat::Jpeg);
+    fs::write(&shot, b"<html>").unwrap();
+    let message = err(&tools, "get_screenshot", json!({"session": NEWER, "index": 0}));
+    assert!(message.contains("neither a WebP nor a JPEG"), "{message}");
 }
 
 #[test]
@@ -383,13 +637,21 @@ fn results_become_mcp_tool_results() {
 
     let result = to_result(Ok(Output::Image {
         info: json!({"index": 0}),
-        jpeg: vec![0xFF, 0xD8, 0xFF],
+        bytes: vec![0xFF, 0xD8, 0xFF],
+        format: ImageFormat::Jpeg,
     }));
     let value = serde_json::to_value(&result).unwrap();
     assert_eq!(
         value["content"][1],
         json!({"type": "image", "data": "/9j/", "mimeType": "image/jpeg"})
     );
+    let result = to_result(Ok(Output::Image {
+        info: json!({"index": 0}),
+        bytes: b"RIFF\0\0\0\0WEBP".to_vec(),
+        format: ImageFormat::Webp,
+    }));
+    let value = serde_json::to_value(&result).unwrap();
+    assert_eq!(value["content"][1]["mimeType"], "image/webp");
 
     let value = serde_json::to_value(to_result(Err("no session".into()))).unwrap();
     assert_eq!(value["isError"], true);
@@ -430,11 +692,28 @@ fn start_recording_names_the_new_session() {
     assert_eq!(
         host.join().unwrap(),
         ControlRequest::Start {
-            url_match: Some("localhost:3000".into())
+            url_match: Some("localhost:3000".into()),
+            video: false
         }
     );
     assert_eq!(out["recording"], true);
     assert_eq!(out["sessions"], json!([NEWER]));
+}
+
+#[test]
+fn start_recording_asks_for_video_only_when_told_to() {
+    let (_tmp, paths, tools) = setup();
+    let host = fake_host(&paths, ControlResponse::Ok, || {});
+    let out = ok(&tools, "start_recording", json!({"video": true}));
+    assert_eq!(
+        host.join().unwrap(),
+        ControlRequest::Start {
+            url_match: None,
+            video: true
+        }
+    );
+    assert_eq!(out["video"], true);
+    assert!(err(&tools, "start_recording", json!({"video": "yes"})).contains("true or false"));
 }
 
 #[test]
@@ -454,7 +733,8 @@ fn start_recording_relays_the_extension_error() {
     assert_eq!(
         host.join().unwrap(),
         ControlRequest::Start {
-            url_match: Some("localhost:9".into())
+            url_match: Some("localhost:9".into()),
+            video: false
         }
     );
 }

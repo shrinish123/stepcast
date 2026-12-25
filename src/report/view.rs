@@ -3,15 +3,17 @@
 //! The model has already cut long values to what the report keeps; this cuts
 //! them further where a row only has room for a line.
 
-use super::embed::Jpeg;
+use super::embed::{Image, Webm};
 use super::model::{self, ConsoleMessage, ConsoleSource, Entry, Headers, Recording, Request, RequestDetail};
 use super::replay::{self, Packed, Replay};
 use super::text::{count, truncate};
-use crate::protocol::{Element, Millis, StepKind};
+use crate::host::video::{SESSION_ENDED, VIDEO_FILE};
+use crate::protocol::{Busy, Element, Millis, ShotWait, StepKind, WaitOutcome};
 use askama::Template;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 /// Characters of a URL shown on one line; the details show all that was kept.
@@ -28,8 +30,22 @@ const NONE: &str = "—";
 
 /// Screenshot bytes embedded in one report. Past this, screenshots spread
 /// evenly over the session are left out until the rest fit, so a long
-/// session's report still opens.
-pub const MAX_SCREENSHOT_BYTES: u64 = 100 << 20;
+/// session's report still opens. 12 MiB keeps every screenshot of a
+/// 15-minute session (about 9 MB of WebP); embedded as base64 it is about
+/// 16 MB of the page, so a report without an embedded video stays under the
+/// 25 MB attachment limit of email and GitHub.
+pub const MAX_SCREENSHOT_BYTES: u64 = 12 << 20;
+
+/// The largest video embedded in a report by default. A busy tab costs
+/// about 2.5 MB a minute (and at most 7.5), so this holds the video of a
+/// session of ten minutes or more; a longer one is played from
+/// `video.webm` beside the report, unless [`VideoMode::Embed`] asks for one
+/// file whatever its size. Embedded, it grows by a third, as base64.
+pub const EMBED_VIDEO_BYTES: u64 = 32 << 20;
+
+/// How long before the end of the recording a video may stop and still be
+/// taken to have run to the end: the last piece takes a moment to arrive.
+const VIDEO_END_SLACK_MS: Millis = 2000.0;
 
 /// The page's script, written into it as is.
 const SCRIPT: &str = include_str!("../../templates/report.js");
@@ -44,22 +60,61 @@ fn script_hash(script: &str) -> String {
     format!("'sha256-{}'", STANDARD.encode(Sha256::digest(script.as_bytes())))
 }
 
-/// The report loads nothing and runs only its own scripts, so text from a
-/// recorded page that slipped past escaping still could not run or send
-/// anything anywhere. The replay's page runs in a frame the replayer makes,
-/// which keeps this policy: nothing in it loads from the network either.
-fn policy(scripts: &[&str]) -> String {
-    let hashes: Vec<String> = scripts.iter().map(|script| script_hash(script)).collect();
-    format!(
-        "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src {}; \
-         base-uri 'none'; form-action 'none'",
-        hashes.join(" ")
-    )
+/// The scripts the report runs: its own, and with a replay, rrweb's
+/// replayer and the player that drives it, by their hashes for the policy.
+static SCRIPT_HASHES: LazyLock<String> = LazyLock::new(|| script_hash(SCRIPT));
+static SCRIPT_HASHES_WITH_REPLAY: LazyLock<String> =
+    LazyLock::new(|| [SCRIPT, RRWEB_REPLAY, PLAYER_SCRIPT].map(script_hash).join(" "));
+
+/// What a report does with the session's video.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VideoMode {
+    /// Embedded when it takes at most [`EMBED_VIDEO_BYTES`], so the report
+    /// stays one file; otherwise played from `video.webm` beside it.
+    #[default]
+    Auto,
+    /// Embedded whatever its size, for one file to share.
+    Embed,
+    /// Left out, for sharing a report without it.
+    Omit,
 }
 
-static CONTENT_SECURITY_POLICY: LazyLock<String> = LazyLock::new(|| policy(&[SCRIPT]));
-static CONTENT_SECURITY_POLICY_WITH_REPLAY: LazyLock<String> =
-    LazyLock::new(|| policy(&[SCRIPT, RRWEB_REPLAY, PLAYER_SCRIPT]));
+/// The video beside the steps.
+pub struct VideoView {
+    pub src: VideoSrc,
+    /// When the video's first frame was recorded, in milliseconds after the
+    /// recording started: a step at `at` is at `at - offset` in the video.
+    pub offset: i64,
+    /// "4:05, by tab capture".
+    pub caption: String,
+}
+
+impl VideoView {
+    /// Whether the video is inside the page, not in a file beside it.
+    pub fn embedded(&self) -> bool {
+        matches!(self.src, VideoSrc::Embedded(_))
+    }
+}
+
+/// Where the page plays the video from.
+pub enum VideoSrc {
+    /// A `data:` URL, written out while the page renders.
+    Embedded(Webm),
+    /// A file beside the report, by its name.
+    Beside(&'static str),
+}
+
+impl std::fmt::Display for VideoSrc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Embedded(webm) => webm.fmt(f),
+            Self::Beside(file) => f.write_str(file),
+        }
+    }
+}
+
+/// A `data:` URL or a plain file name, neither of which HTML escapes.
+impl askama::filters::HtmlSafe for VideoSrc {}
 
 #[derive(Template)]
 #[template(path = "report.html", whitespace = "minimize")]
@@ -77,8 +132,13 @@ pub struct ReportPage<'a> {
     pub timeline: Vec<TimelineRow>,
     pub requests: Vec<RequestRow<'a>>,
     pub console: Vec<ConsoleRow<'a>>,
+    /// When recording started, in whole milliseconds since the Unix epoch:
+    /// the replay's events are timed that way, the rows from the start.
+    pub start_ms: i64,
     /// The page replay, packed, when the report has one.
     pub replay: Option<Packed>,
+    /// Shown beside the steps; see [`ReportPage::with_video`].
+    pub video: Option<VideoView>,
 }
 
 pub struct Stat {
@@ -92,12 +152,16 @@ pub struct Stat {
 }
 
 pub struct TimelineRow {
-    /// When it happened, in whole milliseconds since the Unix epoch, for the
-    /// replay to seek to.
+    /// When it happened, in whole milliseconds after the recording started,
+    /// for seeking the replay and the video.
     pub at: i64,
-    /// The `id` of the network or console row with the details, for a problem.
+    /// Element `id`, for a screenshot that later unchanged ones link to.
+    pub id: Option<String>,
+    /// The `id` of the network or console row with the details, for a
+    /// problem; of the screenshot it repeats, for an unchanged one.
     pub target: Option<String>,
-    /// What the details link leads to, for screen readers: "request 3".
+    /// What the details link leads to, for screen readers: "request 3", or
+    /// the time of the screenshot an unchanged one repeats.
     pub target_label: String,
     pub time: String,
     /// The step number, or a symbol for navigations and problems.
@@ -110,7 +174,7 @@ pub struct TimelineRow {
     /// Empty when there is nothing more to say.
     pub detail: String,
     /// Written out as a `data:` URL while the page renders.
-    pub image: Option<Jpeg>,
+    pub image: Option<Image>,
 }
 
 pub struct RequestRow<'a> {
@@ -154,7 +218,7 @@ pub struct ConsoleRow<'a> {
 
 impl<'a> ReportPage<'a> {
     /// `image` finds the screenshot a record names; `None` when it is missing.
-    pub fn new(rec: &'a Recording, image: &dyn Fn(&str) -> Option<Jpeg>) -> Self {
+    pub fn new(rec: &'a Recording, image: &dyn Fn(&str) -> Option<Image>) -> Self {
         let start = rec.started_at;
         let title = if rec.title.is_empty() {
             &rec.url
@@ -164,6 +228,7 @@ impl<'a> ReportPage<'a> {
         let mut timeline = timeline(rec, image);
         let mut notices = notices(rec);
         notices.extend(limit_screenshots(&mut timeline, MAX_SCREENSHOT_BYTES));
+        unlink_pictureless(&mut timeline);
         Self {
             title: truncate(title, MAX_TITLE),
             url: truncate(&rec.url, MAX_HEADER_URL),
@@ -188,7 +253,9 @@ impl<'a> ReportPage<'a> {
                 .enumerate()
                 .map(|(i, m)| console_row(i, m, start))
                 .collect(),
+            start_ms: rec.started_at.round() as i64,
             replay: None,
+            video: None,
         }
     }
 
@@ -211,6 +278,54 @@ impl<'a> ReportPage<'a> {
                 .notices
                 .push(format!("The page replay is not included: {why}.")),
         }
+        self
+    }
+
+    /// Adds the session's video, `found` in its folder, as `mode` says, and
+    /// the notices that explain a video left out, missing or cut short.
+    pub fn with_video(mut self, rec: &Recording, found: Option<Webm>, mode: VideoMode) -> Self {
+        if let Some(reason) = &rec.video_failed {
+            self.notices
+                .push(format!("A video was asked for, but it did not record: {reason}."));
+        }
+        let Some(video) = &rec.video else {
+            return self;
+        };
+        let src = match (found, mode) {
+            (_, VideoMode::Omit) => {
+                self.notices.push(format!(
+                    "This report was built without the session's video. It is in the session folder as {VIDEO_FILE}."
+                ));
+                return self;
+            }
+            (None, _) => {
+                self.notices.push(format!(
+                    "A video was recorded, but {VIDEO_FILE} is missing from the session folder or empty."
+                ));
+                return self;
+            }
+            (Some(webm), VideoMode::Embed) => VideoSrc::Embedded(webm),
+            (Some(webm), VideoMode::Auto) if webm.size() <= EMBED_VIDEO_BYTES => VideoSrc::Embedded(webm),
+            (Some(webm), VideoMode::Auto) => VideoSrc::Beside(webm.file_name()),
+        };
+        let start = rec.started_at;
+        let end = video.ended_at.unwrap_or(rec.ended_at);
+        let stopped_early = end < rec.ended_at - VIDEO_END_SLACK_MS;
+        let stop_reason = video
+            .end_reason
+            .as_deref()
+            .filter(|reason| stopped_early && !reason.is_empty() && *reason != SESSION_ENDED);
+        if let Some(reason) = stop_reason {
+            self.notices.push(format!(
+                "The video stops at {}, before the recording ended: {reason}.",
+                relative(end, start)
+            ));
+        }
+        self.video = Some(VideoView {
+            src,
+            offset: (video.started_at - start).round() as i64,
+            caption: format!("{}, by {}", seconds(end - video.started_at), video.source.label()),
+        });
         self
     }
 }
@@ -253,6 +368,29 @@ impl ReportPage<'_> {
         SCRIPT
     }
 
+    /// Whether the steps have a replay or a video beside them to seek.
+    fn has_media(&self) -> bool {
+        self.replay.is_some() || self.video.is_some()
+    }
+
+    /// What is beside the steps, for its heading and the section link.
+    fn media_title(&self) -> &'static str {
+        match (self.replay.is_some(), self.video.is_some()) {
+            (true, true) => "Replay and video",
+            (true, false) => "Replay",
+            _ => "Video",
+        }
+    }
+
+    /// What a step's time shows: "Show the replay at 1.5s".
+    fn media_name(&self) -> &'static str {
+        match (self.replay.is_some(), self.video.is_some()) {
+            (true, true) => "the replay and the video",
+            (true, false) => "the replay",
+            _ => "the video",
+        }
+    }
+
     fn replay_scripts(&self) -> [&'static str; 2] {
         [RRWEB_REPLAY, PLAYER_SCRIPT]
     }
@@ -261,12 +399,30 @@ impl ReportPage<'_> {
         RRWEB_STYLE
     }
 
-    fn content_security_policy(&self) -> &'static str {
-        if self.replay.is_some() {
-            &CONTENT_SECURITY_POLICY_WITH_REPLAY
+    /// The report loads nothing and runs only its own scripts, so text from a
+    /// recorded page that slipped past escaping still could not run or send
+    /// anything anywhere. The replay's page runs in a frame the replayer
+    /// makes, which keeps this policy: nothing in it loads from the network
+    /// either. Media may come only from the page itself or, for a video
+    /// played from beside it, from its folder.
+    fn content_security_policy(&self) -> String {
+        let media = match &self.video {
+            Some(video) if video.embedded() => " media-src data:;",
+            // 'self' is the report's folder; some browsers give a file://
+            // page no origin to match, so file: is allowed too. Nothing else
+            // may load, so a page cannot send any file anywhere.
+            Some(_) => " media-src 'self' file:;",
+            None => "",
+        };
+        let scripts: &str = if self.replay.is_some() {
+            &SCRIPT_HASHES_WITH_REPLAY
         } else {
-            &CONTENT_SECURITY_POLICY
-        }
+            &SCRIPT_HASHES
+        };
+        format!(
+            "default-src 'none'; img-src data:;{media} style-src 'unsafe-inline'; script-src {scripts}; \
+             base-uri 'none'; form-action 'none'"
+        )
     }
 }
 
@@ -389,6 +545,11 @@ fn console_id(index: usize) -> String {
     format!("console-{}", index + 1)
 }
 
+/// The id of the `number`th screenshot shown, from 1.
+fn shot_id(number: usize) -> String {
+    format!("shot-{number}")
+}
+
 fn stats(rec: &Recording) -> Vec<Stat> {
     let failed = rec.failed_requests();
     let errors = rec.console_errors();
@@ -421,16 +582,21 @@ fn stats(rec: &Recording) -> Vec<Stat> {
     ]
 }
 
-fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Jpeg>) -> Vec<TimelineRow> {
+fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<TimelineRow> {
     let start = rec.started_at;
     let mut number = 0;
     // A step shows its page only when it is not the one already shown.
     let mut page = rec.url.as_str();
+    // The row id and time of each screenshot shown, by file, for the
+    // unchanged ones that repeat it.
+    let mut shown: HashMap<&str, (String, String)> = HashMap::new();
+    let mut shots = 0;
     let mut rows = Vec::with_capacity(rec.timeline.len());
     for entry in &rec.timeline {
         let time = relative(entry.at(), start);
         let plain = |marker: &str, class, title: String, detail: String| TimelineRow {
-            at: entry.at().round() as i64,
+            at: (entry.at() - start).round() as i64,
+            id: None,
             target: None,
             target_label: String::new(),
             time: time.clone(),
@@ -492,21 +658,46 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Jpeg>) -> Vec<Timeli
                     _ => plain("→", "nav", "Opened page".into(), truncate(url, MAX_URL)),
                 }
             }
-            Entry::Screenshot { label, file, .. } => {
-                let image = image(file);
-                let title = if image.is_some() {
-                    "Screenshot"
-                } else {
-                    "Screenshot missing"
-                };
-                let detail = if label.is_empty() {
+            Entry::Screenshot {
+                label,
+                file,
+                unchanged,
+                wait,
+                ..
+            } => {
+                let mut detail = if label.is_empty() {
                     format!("at {time}")
                 } else {
                     label.clone()
                 };
-                TimelineRow {
-                    image,
-                    ..plain("", "shot", title.into(), detail)
+                if let Some(wait) = wait {
+                    detail = format!("{detail} · {}", describe_wait(wait));
+                }
+                // Not embedded again: the row links to the one it repeats.
+                if *unchanged {
+                    match shown.get(file.as_str()) {
+                        Some((id, at)) => TimelineRow {
+                            target: Some(id.clone()),
+                            target_label: at.clone(),
+                            ..plain("", "shot", format!("Screenshot unchanged since {at}"), detail)
+                        },
+                        None => plain("", "shot", "Screenshot unchanged".into(), detail),
+                    }
+                } else {
+                    let image = image(file);
+                    let title = if image.is_some() {
+                        "Screenshot"
+                    } else {
+                        "Screenshot missing"
+                    };
+                    shots += 1;
+                    let id = shot_id(shots);
+                    shown.insert(file, (id.clone(), time.clone()));
+                    TimelineRow {
+                        id: Some(id),
+                        image,
+                        ..plain("", "shot", title.into(), detail)
+                    }
                 }
             }
             Entry::ConsoleError { index, .. } => TimelineRow {
@@ -536,6 +727,34 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Jpeg>) -> Vec<Timeli
         rows.push(row);
     }
     rows
+}
+
+/// How a step's screenshot waited for the page, as its row says it:
+/// `settled after 1.2s`, `page still busy after 3.0s (network)`.
+fn describe_wait(wait: &ShotWait) -> String {
+    let after = seconds(wait.ms as Millis);
+    let busy = || {
+        let reasons: Vec<&str> = wait
+            .busy
+            .iter()
+            .map(|busy| match busy {
+                Busy::Navigation => "new page loading",
+                Busy::Network => "network",
+                Busy::Dom => "page changing",
+                Busy::Animation => "animations",
+            })
+            .collect();
+        if reasons.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", reasons.join(", "))
+        }
+    };
+    match wait.outcome {
+        WaitOutcome::Settled => format!("settled after {after}"),
+        WaitOutcome::Timeout => format!("page still busy after {after}{}", busy()),
+        WaitOutcome::NextStep => format!("taken at the next step, after {after}{}", busy()),
+    }
 }
 
 /// Leaves screenshots out, spread evenly over the session, until those left
@@ -577,6 +796,22 @@ fn limit_screenshots(rows: &mut [TimelineRow], budget: u64) -> Option<String> {
         count(kept),
         count(sizes.len())
     ))
+}
+
+/// Takes the link off unchanged screenshots whose earlier screenshot has no
+/// picture in the report (left out, or missing), so none leads to a row
+/// without one; they still say when the page last looked that way.
+fn unlink_pictureless(rows: &mut [TimelineRow]) {
+    let pictureless: HashSet<String> = rows
+        .iter()
+        .filter(|row| row.image.is_none())
+        .filter_map(|row| row.id.clone())
+        .collect();
+    for row in rows {
+        if row.class == "shot" && row.target.as_ref().is_some_and(|id| pictureless.contains(id)) {
+            row.target = None;
+        }
+    }
 }
 
 fn request_row(index: usize, r: &Request, start: Millis) -> RequestRow<'_> {
@@ -993,11 +1228,15 @@ mod tests {
                 t: 1.0,
                 label: "after save".into(),
                 file: "shots/0001.jpg".into(),
+                unchanged: false,
+                wait: None,
             },
             Record::Shot {
                 t: 1500.0,
                 label: String::new(),
                 file: "shots/0002.jpg".into(),
+                unchanged: false,
+                wait: None,
             },
         ];
         let (rec, html) = page(&records, None);
@@ -1007,6 +1246,178 @@ mod tests {
         assert_eq!(page.timeline[1].detail, "at 1.5s", "never empty");
         assert!(html.contains("Screenshot missing"));
         assert!(!html.contains("<img"));
+    }
+
+    #[test]
+    fn step_screenshots_say_how_long_they_waited_for_the_page() {
+        let shot = |t: f64, label: &str, wait: Option<ShotWait>| Record::Shot {
+            t,
+            label: label.into(),
+            file: "shots/0001.webp".into(),
+            unchanged: false,
+            wait,
+        };
+        let wait = |ms: u64, outcome: WaitOutcome, busy: Vec<Busy>| {
+            Some(ShotWait {
+                step: 0.0,
+                ms,
+                outcome,
+                busy,
+            })
+        };
+        let records = [
+            shot(0.0, "start", None),
+            shot(1.0, "after click", wait(1234, WaitOutcome::Settled, vec![])),
+            shot(
+                2.0,
+                "after submit",
+                wait(3000, WaitOutcome::Timeout, vec![Busy::Network, Busy::Dom]),
+            ),
+            shot(
+                3.0,
+                "after click",
+                wait(
+                    10000,
+                    WaitOutcome::Timeout,
+                    vec![Busy::Navigation, Busy::Animation],
+                ),
+            ),
+            shot(
+                4.0,
+                "after input",
+                wait(80, WaitOutcome::NextStep, vec![Busy::Network]),
+            ),
+        ];
+        let (rec, html) = page(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        let details: Vec<&str> = page.timeline.iter().map(|row| row.detail.as_str()).collect();
+        assert_eq!(
+            details,
+            [
+                "start",
+                "after click · settled after 1.2s",
+                "after submit · page still busy after 3.0s (network, page changing)",
+                "after click · page still busy after 10.0s (new page loading, animations)",
+                "after input · taken at the next step, after 0.1s (network)",
+            ]
+        );
+        assert!(html.contains("after click · settled after 1.2s"));
+    }
+
+    #[test]
+    fn unchanged_screenshots_link_to_the_one_they_repeat() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("shots")).unwrap();
+        std::fs::write(tmp.path().join("shots/0001.webp"), b"RIFF\x04\0\0\0WEBP").unwrap();
+        std::fs::write(tmp.path().join("shots/0002.jpg"), [0xff, 0xd8, 0xff]).unwrap();
+        let shot = |t: f64, label: &str, file: &str, unchanged| Record::Shot {
+            t,
+            label: label.into(),
+            file: file.into(),
+            unchanged,
+            wait: None,
+        };
+        let records = [
+            shot(1000.0, "start", "shots/0001.webp", false),
+            shot(2000.0, "after click", "shots/0001.webp", true),
+            shot(3000.0, "after input", "shots/0002.jpg", false),
+            shot(4000.0, "after submit", "shots/0002.jpg", true),
+            // Names a screenshot no row shows (an edited events file).
+            shot(5000.0, "after click", "shots/0009.webp", true),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let shots = crate::report::embed::Screenshots::new(tmp.path());
+        let page = ReportPage::new(&rec, &|file| shots.get(file));
+        let rows: Vec<_> = page
+            .timeline
+            .iter()
+            .map(|r| {
+                (
+                    r.id.as_deref(),
+                    r.title.as_str(),
+                    r.target.as_deref(),
+                    r.image.is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (Some("shot-1"), "Screenshot", None, true),
+                (None, "Screenshot unchanged since 0.0s", Some("shot-1"), false),
+                (Some("shot-2"), "Screenshot", None, true),
+                (None, "Screenshot unchanged since 2.0s", Some("shot-2"), false),
+                (None, "Screenshot unchanged", None, false),
+            ]
+        );
+        assert_eq!(page.timeline[1].detail, "after click");
+
+        let html = page.render().unwrap();
+        assert_eq!(html.matches("<img").count(), 2, "each picture is embedded once");
+        assert!(html.contains("data:image/webp;base64,"));
+        assert!(html.contains("data:image/jpeg;base64,"));
+        assert!(html.contains(r#"<li class="shot" id="shot-1">"#));
+        assert!(html.contains(
+            r##"<a class="jump" href="#shot-1" aria-label="Show the screenshot from 0.0s">Show screenshot</a>"##
+        ));
+        assert!(html.contains("Screenshot unchanged since 2.0s"));
+    }
+
+    #[test]
+    fn unchanged_screenshots_do_not_link_to_a_row_without_a_picture() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("shots")).unwrap();
+        std::fs::write(tmp.path().join("shots/0002.webp"), vec![0; 100]).unwrap();
+        let shot = |t: f64, file: &str, unchanged| Record::Shot {
+            t,
+            label: "after click".into(),
+            file: file.into(),
+            unchanged,
+            wait: None,
+        };
+        let records = [
+            // Missing from the folder.
+            shot(1000.0, "shots/0001.webp", false),
+            shot(2000.0, "shots/0001.webp", true),
+            shot(3000.0, "shots/0002.webp", false),
+            shot(4000.0, "shots/0002.webp", true),
+            // The same file twice (an edited events file) gets two ids.
+            shot(5000.0, "shots/0002.webp", false),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let shots = crate::report::embed::Screenshots::new(tmp.path());
+        let page = ReportPage::new(&rec, &|file| shots.get(file));
+        let ids: Vec<_> = page.timeline.iter().map(|r| r.id.as_deref()).collect();
+        assert_eq!(ids, [Some("shot-1"), None, Some("shot-2"), None, Some("shot-3")]);
+        let targets: Vec<_> = page.timeline.iter().map(|r| r.target.as_deref()).collect();
+        assert_eq!(targets, [None, None, None, Some("shot-2"), None]);
+        assert_eq!(page.timeline[1].title, "Screenshot unchanged since 0.0s");
+
+        // Left out by the budget: no link either.
+        let mut rows = timeline(&rec, &|file| shots.get(file));
+        limit_screenshots(&mut rows, 0).unwrap();
+        unlink_pictureless(&mut rows);
+        assert!(rows.iter().all(|r| r.target.is_none()));
+    }
+
+    #[test]
+    fn unchanged_screenshots_take_nothing_from_the_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("shots")).unwrap();
+        std::fs::write(tmp.path().join("shots/0001.webp"), vec![0; 100]).unwrap();
+        let records: Vec<_> = (0..10)
+            .map(|i| Record::Shot {
+                t: f64::from(i),
+                label: format!("shot {i}"),
+                file: "shots/0001.webp".into(),
+                unchanged: i > 0,
+                wait: None,
+            })
+            .collect();
+        let rec = Recording::from_records(&records, None);
+        let shots = crate::report::embed::Screenshots::new(tmp.path());
+        let mut rows = timeline(&rec, &|file| shots.get(file));
+        assert_eq!(limit_screenshots(&mut rows, 100), None, "one picture, shown once");
     }
 
     #[test]
@@ -1233,9 +1644,14 @@ mod tests {
             }
         }
         assert_eq!(scripts, 3, "the report's, rrweb's replayer and the player");
-        assert!(html.contains(r##"<a href="#replay">Replay</a>"##));
-        assert!(html.contains(r#"data-t="1766570400500""#));
-        assert!(html.contains(r#"class="time seek-to""#));
+        assert!(html.contains(r##"<a href="#media">Replay</a>"##));
+        // Rows are timed from the recording's start, which the replay is told.
+        assert!(html.contains(r#"data-at="500""#));
+        assert!(html.contains(r#"data-start="1766570400000""#));
+        assert!(html.contains(r#"<button type="button" class="seek" aria-label="Show the replay at 0.5s">"#));
+        // Without a video, nothing to switch between, and no media allowed.
+        assert!(!html.contains(r#"class="media-switch""#));
+        assert!(!policy.contains("media-src"), "{policy}");
         assert!(html.contains(".replayer-mouse"), "rrweb's styles");
     }
 
@@ -1248,10 +1664,13 @@ mod tests {
             .unwrap();
         for absent in [
             r#"id="replay""#,
+            r#"id="media""#,
             "replay-events",
-            "#replay",
-            "data-t=",
-            r#"class="time seek-to""#,
+            "#media",
+            "data-at=",
+            "data-start=",
+            r#"class="seek""#,
+            r#"class="has-media""#,
             ".replayer-mouse",
         ] {
             assert!(!html.contains(absent), "{absent}");
@@ -1330,6 +1749,8 @@ mod tests {
                 t: f64::from(i),
                 label: format!("shot {i}"),
                 file,
+                unchanged: false,
+                wait: None,
             });
         }
         let rec = Recording::from_records(&records, None);

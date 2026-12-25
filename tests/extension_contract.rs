@@ -56,9 +56,12 @@ fn from_extension_type(msg: &FromExtension) -> &'static str {
         FromExtension::Shot { .. } => "shot",
         FromExtension::Replay { .. } => "replay",
         FromExtension::SessionEnd { .. } => "session-end",
+        FromExtension::VideoStart { .. } => "video-start",
+        FromExtension::VideoChunk { .. } => "video-chunk",
+        FromExtension::VideoEnd { .. } => "video-end",
     }
 }
-const FROM_EXTENSION_TYPES: [&str; 9] = [
+const FROM_EXTENSION_TYPES: [&str; 12] = [
     "hello",
     "error",
     "session-start",
@@ -68,6 +71,9 @@ const FROM_EXTENSION_TYPES: [&str; 9] = [
     "shot",
     "replay",
     "session-end",
+    "video-start",
+    "video-chunk",
+    "video-end",
 ];
 
 fn to_extension_type(msg: &ToExtension) -> &'static str {
@@ -77,9 +83,10 @@ fn to_extension_type(msg: &ToExtension) -> &'static str {
         ToExtension::Mark { .. } => "mark",
         ToExtension::Report { .. } => "report",
         ToExtension::ReportFailed { .. } => "report-failed",
+        ToExtension::VideoStop { .. } => "video-stop",
     }
 }
-const TO_EXTENSION_TYPES: [&str; 5] = ["start", "stop", "mark", "report", "report-failed"];
+const TO_EXTENSION_TYPES: [&str; 6] = ["start", "stop", "mark", "report", "report-failed", "video-stop"];
 
 #[test]
 fn every_recorded_event_has_a_redaction_rule() {
@@ -142,9 +149,33 @@ fn the_fixture_carries_the_start_request_both_ways() {
     );
     assert!(carries("fromExtension", "error"), "no error echoing a request");
     assert!(
+        fixture("toExtension")
+            .iter()
+            .any(|m| m["type"] == "start" && m["video"] == true),
+        "no start asking for video"
+    );
+    assert!(
         fixture("fromExtension")
             .iter()
             .any(|m| m["type"] == "hello" && m["requests"] == true),
         "no hello saying the extension echoes requests"
+    );
+}
+
+/// `unchanged` is optional too, and is left out when false, so the round
+/// trip above would pass without it; the fixture must carry it.
+#[test]
+fn the_fixture_carries_an_unchanged_screenshot() {
+    let shots: Vec<Value> = fixture("fromExtension")
+        .into_iter()
+        .filter(|m| m["type"] == "shot")
+        .collect();
+    assert!(
+        shots.iter().any(|m| m["unchanged"] == true && m["data"] == ""),
+        "no unchanged screenshot"
+    );
+    assert!(
+        shots.iter().any(|m| m.get("unchanged").is_none()),
+        "no screenshot sent whole"
     );
 }

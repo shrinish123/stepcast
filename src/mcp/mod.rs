@@ -169,10 +169,10 @@ fn schema(value: Value) -> Map<String, Value> {
 fn to_result(outcome: tools::ToolResult) -> CallToolResult {
     match outcome {
         Ok(Output::Json(value)) => CallToolResult::structured(value),
-        Ok(Output::Image { info, jpeg }) => {
-            let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+        Ok(Output::Image { info, bytes, format }) => {
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
             let mut result = CallToolResult::structured(info);
-            result.content.push(ContentBlock::image(data, "image/jpeg"));
+            result.content.push(ContentBlock::image(data, format.mime_type()));
             result
         }
         Err(message) => CallToolResult::error(vec![ContentBlock::text(message)]),

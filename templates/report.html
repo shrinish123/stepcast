@@ -105,6 +105,7 @@
   tr.bad td { background: var(--color-error-container); color: var(--color-on-error-container); }
   tr.canceled td { color: var(--color-on-surface-muted); }
   tr:target td:first-child { box-shadow: inset 3px 0 0 var(--color-primary); }
+  .timeline li:target { box-shadow: inset 3px 0 0 var(--color-primary); }
   summary { cursor: pointer; overflow-wrap: anywhere; }
   .label { display: block; font-size: 12.5px; font-weight: 500; margin-top: 8px; }
   .cut { color: var(--color-on-surface-muted); font-size: 12.5px; margin-top: 4px; }
@@ -114,14 +115,21 @@
   .button { height: 32px; padding: 0 14px; font: inherit; font-size: 13px; font-weight: 500; color: var(--color-on-surface); background: var(--color-surface-container); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-md); cursor: pointer; transition: border-color 150ms; }
   .button:hover { border-color: var(--color-outline); }
   .button.primary { min-width: 72px; color: var(--color-on-primary); background: var(--color-primary); border-color: var(--color-primary); }
-  .with-replay { display: grid; gap: 24px; margin-bottom: 24px; }
-  .with-replay > .panel { margin-bottom: 0; }
+  /* The replay and the video beside the steps: above them on a narrow screen. */
+  .with-media { display: grid; gap: 24px; margin-bottom: 24px; }
+  .with-media > .panel, .media > .panel { margin-bottom: 0; }
+  .media { display: grid; gap: 12px; align-content: start; min-width: 0; }
   @media (min-width: 1100px) {
-    main.has-replay { max-width: 1440px; }
-    .with-replay { grid-template-columns: minmax(0, 3fr) minmax(360px, 2fr); align-items: start; }
-    .with-replay > .replay { position: sticky; top: 16px; }
-    .with-replay > #steps { max-height: calc(100vh - 32px); overflow-y: auto; }
+    main.has-media { max-width: 1440px; }
+    .with-media { grid-template-columns: minmax(0, 3fr) minmax(360px, 2fr); align-items: start; }
+    .media { position: sticky; top: 16px; }
+    .with-media > #steps { max-height: calc(100vh - 32px); overflow-y: auto; }
   }
+  .media-switch { display: inline-flex; justify-self: start; padding: 2px; gap: 2px; background: var(--color-surface-container-high); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-md); }
+  .media-switch[hidden], .media > .panel[hidden] { display: none; }
+  .media-tab { height: 28px; padding: 0 14px; font: inherit; font-size: 13px; font-weight: 500; color: var(--color-on-surface-variant); background: none; border: 0; border-radius: calc(var(--radius-md) - 2px); cursor: pointer; transition: color 150ms; }
+  .media-tab:hover { color: var(--color-on-surface); }
+  .media-tab[aria-selected="true"] { color: var(--color-on-surface); background: var(--color-surface-container); box-shadow: 0 0 0 1px var(--color-outline-variant); }
   .replay-status:empty { display: none; }
   .replay-stage { position: relative; overflow: hidden; min-height: 160px; background: var(--color-surface-container-high); }
   .replay-stage .replayer-wrapper { transform-origin: 0 0; }
@@ -135,14 +143,21 @@
   .replay-mark.problem { background: var(--color-error); }
   .replay-time { color: var(--color-on-surface-variant); font-size: 13px; }
   .replay-speed { font: inherit; font-size: 13px; height: 32px; padding: 0 6px; color: var(--color-on-surface); background: var(--color-surface-container); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-md); }
-  .seek-to { font: inherit; color: inherit; background: none; border: 0; padding: 0; text-align: left; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
-  .seek-to:hover { color: var(--color-on-surface); }
+  .video-panel video { display: block; width: 100%; height: auto; max-height: 70vh; background: #000; }
+  .video-caption { color: var(--color-on-surface-variant); font-size: 13px; font-variant-numeric: tabular-nums; }
+  .video-note { color: var(--color-on-surface-variant); font-size: 13px; line-height: 18px; margin: 0; padding: 8px 16px; }
+  .video-note[hidden] { display: none; }
+  .seek { font: inherit; color: var(--color-on-surface-muted); font-variant-numeric: tabular-nums; background: none; border: 0; padding: 0; text-align: left; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
+  .seek:hover { color: var(--color-on-surface); }
+  .timeline li.problem .seek { color: var(--color-on-error-container); }
+  .with-media .timeline li[data-at] { cursor: pointer; }
   .timeline li.current { box-shadow: inset 3px 0 0 var(--color-primary); }
+  .timeline li.current:not(.problem) { background: var(--color-surface-container-low); }
   {% if replay.is_some() %}{{ self.replay_style()|safe }}{% endif %}
 </style>
 </head>
 <body>
-<main{% if replay.is_some() %} class="has-replay"{% endif %}>
+<main{% if self.has_media() %} class="has-media"{% endif %}>
 <header>
   <h1>{{ title }}</h1>
   <div class="meta">{{ url }}</div>
@@ -158,19 +173,32 @@
 {% endfor %}
 </ul>
 
-<nav class="tabs" aria-label="Sections">{% if replay.is_some() %}<a href="#replay">Replay</a>{% endif %}<a href="#steps">Steps</a><a href="#network">Network</a><a href="#console">Console</a></nav>
+<nav class="tabs" aria-label="Sections">{% if self.has_media() %}<a href="#media">{{ self.media_title() }}</a>{% endif %}<a href="#steps">Steps</a><a href="#network">Network</a><a href="#console">Console</a></nav>
 
-{% if replay.is_some() %}
-<div class="with-replay">
-<section class="panel replay" id="replay" aria-labelledby="replay-title">
-  <div class="panel-header"><h2 id="replay-title">Replay</h2><span class="replay-status meta" role="status">Loading the replay…</span></div>
-  <div class="replay-stage"><noscript><p class="empty">Turn on JavaScript to play the replay.</p></noscript></div>
-  <div class="replay-controls" hidden>
-    <button type="button" class="button primary replay-play">Play</button>
-    <div class="replay-track"><input type="range" class="replay-seek" min="0" max="0" step="100" value="0" aria-label="Replay position"><div class="replay-marks" aria-hidden="true"></div></div>
-    <span class="replay-time num">0:00 / 0:00</span>
-    <select class="replay-speed" aria-label="Playback speed"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select>
-  </div>
+{% if self.has_media() %}
+<div class="with-media">
+<section class="media" id="media" aria-label="{{ self.media_title() }}">
+  {% if replay.is_some() && video.is_some() %}<div class="media-switch" role="tablist" aria-label="Show" hidden><button type="button" role="tab" class="media-tab" id="media-tab-replay" aria-controls="replay" aria-selected="true">Replay</button><button type="button" role="tab" class="media-tab" id="media-tab-video" aria-controls="video" aria-selected="false" tabindex="-1">Video</button></div>{% endif %}
+  {% if replay.is_some() %}
+  <section class="panel replay" id="replay" aria-labelledby="replay-title" data-start="{{ start_ms }}">
+    <div class="panel-header"><h2 id="replay-title">Replay</h2><span class="replay-status meta" role="status">Loading the replay…</span></div>
+    <div class="replay-stage"><noscript><p class="empty">Turn on JavaScript to play the replay.</p></noscript></div>
+    <div class="replay-controls" hidden>
+      <button type="button" class="button primary replay-play">Play</button>
+      <div class="replay-track"><input type="range" class="replay-seek" min="0" max="0" step="100" value="0" aria-label="Replay position"><div class="replay-marks" aria-hidden="true"></div></div>
+      <span class="replay-time num">0:00 / 0:00</span>
+      <select class="replay-speed" aria-label="Playback speed"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select>
+    </div>
+  </section>
+  {% endif %}
+  {% if let Some(video) = video %}
+  <section class="panel video-panel" id="video" aria-labelledby="video-title">
+    <div class="panel-header"><h2 id="video-title">Video</h2><span class="video-caption">{{ video.caption }}</span></div>
+    <video id="session-video" controls preload="metadata" playsinline src="{{ video.src }}" data-offset="{{ video.offset }}" aria-label="Video of the recorded tab"></video>
+    <p class="video-note">The video isn't redacted: it shows everything that was on screen. Click a step to see that moment.</p>
+    {% if !video.embedded() %}<p class="video-note video-missing" role="alert" hidden>The video plays from {{ video.src }} beside this report, and it isn't there. Keep the two files in one folder, or rebuild the report with <code>stepcast report --embed-video</code> to put the video inside it.</p>{% endif %}
+  </section>
+  {% endif %}
 </section>
 {% endif %}
 <section class="panel" id="steps" aria-labelledby="steps-title">
@@ -178,8 +206,8 @@
   {% if timeline.is_empty() %}<p class="empty">Nothing was recorded.</p>{% else %}
   <ol class="timeline">
   {% for row in timeline %}
-    <li class="{{ row.class }}"{% if replay.is_some() %} data-t="{{ row.at }}"{% endif %}>
-      {% if replay.is_some() %}<button type="button" class="time seek-to" aria-label="Play the replay from {{ row.time }}">{{ row.time }}</button>{% else %}<span class="time">{{ row.time }}</span>{% endif %}
+    <li class="{{ row.class }}"{% if let Some(id) = row.id %} id="{{ id }}"{% endif %}{% if self.has_media() %} data-at="{{ row.at }}"{% endif %}>
+      {% if self.has_media() %}<button type="button" class="seek" aria-label="Show {{ self.media_name() }} at {{ row.time }}">{{ row.time }}</button>{% else %}<span class="time">{{ row.time }}</span>{% endif %}
       {% if row.numbered %}<span class="marker"><span class="visually-hidden">Step </span>{{ row.marker }}</span>{% else %}<span class="marker" aria-hidden="true">{{ row.marker }}</span>{% endif %}
       <div>
         {% if let Some(image) = row.image %}
@@ -189,14 +217,14 @@
         <div class="row-title">{{ row.title }}</div>
         {% if !row.detail.is_empty() %}<div class="detail">{{ row.detail }}</div>{% endif %}
         {% endif %}
-        {% if let Some(target) = row.target %}<a class="jump" href="#{{ target }}" aria-label="Show details of {{ row.target_label }}">Show details</a>{% endif %}
+        {% if let Some(target) = row.target %}{% if row.class == "shot" %}<a class="jump" href="#{{ target }}" aria-label="Show the screenshot from {{ row.target_label }}">Show screenshot</a>{% else %}<a class="jump" href="#{{ target }}" aria-label="Show details of {{ row.target_label }}">Show details</a>{% endif %}{% endif %}
       </div>
     </li>
   {% endfor %}
   </ol>
   {% endif %}
 </section>
-{% if replay.is_some() %}</div>{% endif %}
+{% if self.has_media() %}</div>{% endif %}
 
 <section class="panel" id="network" aria-labelledby="network-title">
   <div class="panel-header">
@@ -266,7 +294,7 @@
   {% endif %}
 </section>
 
-<footer>Recorded locally by stepcast. Secrets in headers, URLs, bodies and console text were redacted before anything was saved.{% if replay.is_some() %} The replay masks what was typed and is redacted the same way, as best it can; it shows the page's text.{% endif %} Screenshots show the page as it looked and are not redacted.</footer>
+<footer>Recorded locally by stepcast. Secrets in headers, URLs, bodies and console text were redacted before anything was saved.{% if replay.is_some() %} The replay masks what was typed and is redacted the same way, as best it can; it shows the page's text.{% endif %} Screenshots{% if video.is_some() %} and the video{% endif %} show the page as it looked and are not redacted.</footer>
 </main>
 <script>{{ self.script()|safe }}</script>
 {% if let Some(events) = replay %}<script type="application/octet-stream" id="replay-events">{{ events }}</script>{% for script in self.replay_scripts() %}<script>{{ script|safe }}</script>{% endfor %}{% endif %}

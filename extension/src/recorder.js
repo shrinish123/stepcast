@@ -17,6 +17,10 @@
 // they are. A session stops taking them once they reach REPLAY_BUDGET_UNITS,
 // and its later documents are not recorded for the replay.
 //
+// A recording can include a video of the tab (src/video.js). Its session
+// ends only once the video has: the host takes no piece of video after the
+// session-end.
+//
 // Every start ends in exactly one answer: a session-start sent to the host,
 // or an error thrown to the caller. background.js sends that error to the
 // host when the start came from the host (`stepcast start` waits for one of
@@ -26,7 +30,10 @@
 
 import * as messages from './messages.js';
 import { RECORDED_EVENTS } from './recorded-events.js';
-import { shrinkScreenshot } from './screenshots.js';
+import { captureParams, looksUnchanged, prepareScreenshot } from './screenshots.js';
+import { PAGE_STATES, Settler } from './settle.js';
+import { TimeoutError, withTimeout } from './timing.js';
+import { VideoCapture } from './video.js';
 
 /** The domains to enable, and how. */
 const DOMAINS = [
@@ -53,6 +60,8 @@ export const REPLAY_RECORDER = Object.freeze(['vendor/rrweb/record.min.js', 'con
  * page is no longer recorded for nothing.
  */
 export const REPLAY_BUDGET_UNITS = 80 * 1024 * 1024;
+/** Injected with the step listener; tells when the page settled after a step (see src/settle.js). */
+const SETTLE_WATCHER = 'content/settle.js';
 
 // Attaching and enabling the domains wait for the page, which can be stuck in
 // a long script. Give up before the host stops waiting for the answer
@@ -64,13 +73,10 @@ const SCRIPT_TIMEOUT_MS = 3000;
 // often, so one injection serves every frame that navigates in this time.
 const SUBFRAME_INJECT_DELAY_MS = 500;
 
-const SCREENSHOT_QUALITY = 70;
 // Chrome does not paint hidden tabs, and captureScreenshot then waits until
 // the tab is shown again. Give up rather than hold up a start or a stop.
+// (When a step's screenshot is taken is up to src/settle.js.)
 const SCREENSHOT_TIMEOUT_MS = 3000;
-// Give the page a moment to react before the screenshot after a step. Steps
-// that come while one is pending share it.
-const SCREENSHOT_AFTER_STEP_MS = 400;
 
 /**
  * A session ID that is also a safe folder name for the host, e.g.
@@ -81,15 +87,14 @@ export function newSessionId(tabId, now = new Date()) {
   return `${now.toISOString().replace(/[:.]/g, '-').replace('Z', '')}-t${tabId}`;
 }
 
-class TimeoutError extends Error {}
-
-/** `promise`, or a TimeoutError with the message `what` after `ms`. */
-function withTimeout(promise, ms, what) {
-  let timer;
-  const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new TimeoutError(what)), ms);
-  });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+/** The origin of `url`, or null for none (about:blank, a value that is not a URL). */
+function origin(url) {
+  try {
+    const { origin } = new URL(url);
+    return origin === 'null' ? null : origin;
+  } catch {
+    return null;
+  }
 }
 
 /** The chrome.storage.session key that notes this extension debugs a tab. */
@@ -119,12 +124,24 @@ async function detachQuietly(target) {
 
 /**
  * Run in every frame of a tab when its recording ends: stops the step
- * listener (see content/steps.js) and, in the top document, the replay
- * recorder, whose events not sent yet come back as the result.
+ * listener (see content/steps.js), the settle watcher (content/settle.js)
+ * and, in the top document, the replay recorder, whose events not sent yet
+ * come back as the result.
  */
 function disarmPage() {
   globalThis.__stepcastDisarm?.();
+  globalThis.__stepcastSettle?.unwatch();
   return globalThis.__stepcastReplayDisarm?.() ?? null;
+}
+
+/** Run in the top frame: watches the page for a step's screenshot (see content/settle.js). */
+function watchSettle(watch, quietMs, forMs) {
+  return globalThis.__stepcastSettle?.watch(watch, quietMs, forMs) ?? false;
+}
+
+/** Run in the top frame once the step's wait is over: stops watch `watch`, not a later one. */
+function unwatchSettle(watch) {
+  globalThis.__stepcastSettle?.unwatch(watch);
 }
 
 /**
@@ -157,7 +174,13 @@ async function disarmTab(tabId, ms = SCRIPT_TIMEOUT_MS) {
 }
 
 const HOST_GONE = 'the stepcast app disconnected, so nothing could be saved';
+const STILL_SAVING = 'this tab is still saving its last recording; try again in a moment';
 const ENDED_EARLY = 'recording ended before it began: the tab closed or a stop came in';
+
+/** Why a video stopped, from why its session ended. */
+function videoEndReason(reason) {
+  return reason === 'stopped' ? 'stopped' : (DETACH_REASONS[reason] ?? reason);
+}
 
 /** Why Chrome detached the debugger, as the popup says it. */
 const DETACH_REASONS = {
@@ -200,27 +223,48 @@ class Session {
     this.stopping = false;
     /** Whether the step listener was told to stop. */
     this.disarmed = false;
-    this.pendingShot = null;
     this.pendingInject = null;
     /** Replay events sent, in UTF-16 units of JSON. */
     this.replayUnits = 0;
     /** Whether the replay reached REPLAY_BUDGET_UNITS. */
     this.replayFull = false;
+    /** Times each step's screenshot; set by the recorder. */
+    this.settler = null;
+    /**
+     * The ID of the tab's top frame and the origin of its document, once
+     * known, to tell its new documents from those of frames inside it, and
+     * frames of the page's own origin from others (see src/settle.js).
+     */
+    this.topFrame = null;
+    this.topOrigin = null;
+    /** Counts the top-level documents the tab loaded while recorded. */
+    this.document = 0;
+    /**
+     * The fingerprint of the last screenshot sent, and the document it shows;
+     * a step's screenshot that looks the same is sent as unchanged.
+     */
+    this.lastShot = null;
+    /** Settles once the screenshots taken so far are sent, in the order they were taken. */
+    this.shotsSent = Promise.resolve();
   }
 }
 
 export class Recorder {
   /**
    * @param {import('./native-host.js').NativeHost} host
-   * @param {{startTimeoutMs?: number, scriptTimeoutMs?: number, shotTimeoutMs?: number}} [timeouts] for tests
+   * @param {{startTimeoutMs?: number, scriptTimeoutMs?: number, shotTimeoutMs?: number, settle?: object}} [timeouts]
+   *   for tests; `settle` is the Settler's options (src/settle.js)
+   * @param {VideoCapture} [video] films the tabs whose recordings ask for it
    */
-  constructor(host, timeouts = {}) {
+  constructor(host, timeouts = {}, video = new VideoCapture()) {
     this.host = host;
+    this.video = video;
     this.timeouts = {
       start: timeouts.startTimeoutMs ?? START_TIMEOUT_MS,
       script: timeouts.scriptTimeoutMs ?? SCRIPT_TIMEOUT_MS,
       shot: timeouts.shotTimeoutMs ?? SCREENSHOT_TIMEOUT_MS,
     };
+    this.settleOptions = timeouts.settle ?? {};
     /** @type {Map<number, Session>} */
     this.sessions = new Map();
     /**
@@ -236,13 +280,20 @@ export class Recorder {
      * @type {Map<number, Promise<void>>}
      */
     this.lingering = new Map();
+    /**
+     * Tabs whose stopped session is ending: waiting for the last piece of its
+     * video, then detaching. The tab is not started again until then, as
+     * its debugger is still attached.
+     * @type {Map<number, Promise<void>>}
+     */
+    this.closing = new Map();
     /** Why the last recording ended without a stop, for the popup. */
     this.notice = null;
     /** Counts stopAll calls, so a start that waited through one gives up. */
     this.stops = 0;
     chrome.debugger.onEvent.addListener((source, method, params) => this.onDebuggerEvent(source, method, params));
     chrome.debugger.onDetach.addListener((source, reason) => this.onDetach(source, reason));
-    this.ready = Recorder.releaseOrphanedTabs();
+    this.ready = Promise.all([Recorder.releaseOrphanedTabs(), video.closeOrphans()]);
   }
 
   /**
@@ -289,8 +340,10 @@ export class Recorder {
    * @param {chrome.tabs.Tab} tab
    * @param {number | null} [request] the host's start this answers, echoed in
    *   the session-start; none for a start from the popup
+   * @param {{video?: boolean}} [options] `video` films the tab too, once the
+   *   session has started; a video that cannot start does not fail the start
    */
-  async start(tab, request = null) {
+  async start(tab, request = null, { video = false } = {}) {
     // A stop that comes while this start waits below ends it too.
     const stops = this.stops;
     await this.ready;
@@ -299,11 +352,12 @@ export class Recorder {
     while (this.starting.has(tab.id)) await this.starting.get(tab.id).promise.catch(() => {});
     if (this.stops !== stops) throw new Error(ENDED_EARLY);
     const current = this.sessions.get(tab.id);
-    if (current?.stopping) throw new Error('this tab is still saving its last recording; try again in a moment');
+    if (current?.stopping || this.closing.has(tab.id)) throw new Error(STILL_SAVING);
     if (current) throw new Error('already recording this tab');
     if (this.lingering.has(tab.id)) throw new Error(NOT_ANSWERING);
     if (!this.host.connected) throw new Error('the stepcast app is not connected, so nothing could be saved');
     const session = new Session(tab.id, this.host.generation);
+    session.settler = this.newSettler(session);
     const promise = this.begin(session, tab, request);
     this.starting.set(tab.id, { session, promise });
     try {
@@ -313,8 +367,46 @@ export class Recorder {
     }
     // The host has its answer; nothing from here on throws.
     await this.injectStepListener(session);
+    await this.findTopFrame(session);
     await this.injectReplayRecorder(session);
     await this.screenshot(session, 'start');
+    if (video && this.isCurrent(session) && !session.stopping) {
+      await this.video.start(session, (message) => this.post(session, message));
+    }
+  }
+
+  /** Times the screenshots of `session`'s steps. */
+  newSettler(session) {
+    return new Settler(
+      {
+        shoot: (step, wait) => this.screenshot(session, `after ${step.kind}`, { mayBeUnchanged: true, wait }),
+        watchPage: (watch, { quietMs, forMs }) => this.watchPage(session, watch, quietMs, forMs),
+        unwatchPage: (watch) => this.unwatchPage(session, watch),
+      },
+      this.settleOptions,
+    );
+  }
+
+  /**
+   * Learns the ID of the tab's top frame, so a request for a new top-level
+   * document is told from one for a frame inside it. Without it, a click on
+   * a link is waited for like any other request, without the longer cap.
+   */
+  async findTopFrame(session) {
+    try {
+      const { frameTree } = await withTimeout(
+        chrome.debugger.sendCommand(session.target, 'Page.getFrameTree'),
+        this.timeouts.script,
+        'reading the frame tree timed out',
+      );
+      // A new top document that came meanwhile has told it already.
+      if (session.topFrame === null && frameTree?.frame) {
+        session.topFrame = frameTree.frame.id ?? null;
+        session.topOrigin = origin(frameTree.frame.url);
+      }
+    } catch {
+      // Learnt from the next top-level navigation instead.
+    }
   }
 
   /** Attaches and enables the domains, within the start timeout, then sends the session-start. */
@@ -413,8 +505,15 @@ export class Recorder {
     // The tab may have closed meanwhile, which ended the session already;
     // the tab may even be recorded again by now, so leave its debugger be.
     if (!this.isCurrent(session)) return;
-    this.end(session, reason);
-    await detachQuietly(session.target);
+    // The screencast needs the debugger until the video has ended.
+    const { tabId } = session.target;
+    const closing = this.end(session, reason).then(() => detachQuietly(session.target));
+    this.closing.set(tabId, closing);
+    try {
+      await closing;
+    } finally {
+      if (this.closing.get(tabId) === closing) this.closing.delete(tabId);
+    }
   }
 
   /**
@@ -431,6 +530,7 @@ export class Recorder {
     this.sessions.delete(session.target.tabId);
     // A start that never began is answered with an error instead.
     if (session.announced) this.notice = `The last recording ended because ${reason}.`;
+    this.video.discard(session.id);
     this.disarmPage(session);
     detachQuietly(session.target);
   }
@@ -453,20 +553,40 @@ export class Recorder {
     const message = messages.step(session.id, step);
     if (!message || !this.post(session, message)) return;
     // The end screenshot is the last one.
-    if (session.stopping || session.pendingShot !== null) return;
-    session.pendingShot = setTimeout(() => {
-      session.pendingShot = null;
-      this.screenshot(session, `after ${message.kind}`);
-    }, SCREENSHOT_AFTER_STEP_MS);
+    if (session.stopping) return;
+    session.settler.step({ t: message.t, kind: message.kind });
+  }
+
+  /** What content/settle.js in the top frame of `tabId` said about the page, for watch `watch`. */
+  onPageSettle(tabId, watch, state) {
+    const session = this.sessions.get(tabId);
+    if (!session || session.stopping || !PAGE_STATES.has(state)) return;
+    session.settler.pageState(watch, state);
   }
 
   onDebuggerEvent(source, method, params) {
     const session = this.sessions.get(source.tabId);
     if (!session) return;
-    if (method === 'Page.loadEventFired' || (method === 'Page.frameNavigated' && !params?.frame?.parentId)) {
+    if (method === 'Page.screencastFrame') {
+      this.video.onScreencastFrame(session.id, params);
+      return;
+    }
+    const newDocument = method === 'Page.frameNavigated' && !params?.frame?.parentId;
+    this.trackForSettling(session, method, params, newDocument);
+    if (newDocument) session.document += 1;
+    if (newDocument) {
       // A new top document replaced the step listener and the replay
       // recorder. Injection waits for the document to be idle, so
-      // frameNavigated is early enough.
+      // frameNavigated is early enough; the step's screenshot can watch the
+      // document from then on, unless a later document replaced it
+      // meanwhile (a redirect), which is watched once its own injection is
+      // done.
+      const injectedInto = session.document;
+      this.injectStepListener(session).then(() => {
+        if (session.document === injectedInto) session.settler.documentReady();
+      });
+      this.injectReplayRecorder(session);
+    } else if (method === 'Page.loadEventFired') {
       this.injectStepListener(session);
       this.injectReplayRecorder(session);
     } else if (method === 'Page.frameNavigated') {
@@ -474,6 +594,34 @@ export class Recorder {
     }
     if (RECORDED_EVENTS.has(method)) {
       this.post(session, messages.cdp(session.id, Date.now(), method, params));
+    }
+  }
+
+  /** Tells the session's Settler of the requests and top-level documents it waits for. */
+  trackForSettling(session, method, params, newDocument) {
+    const { settler } = session;
+    switch (method) {
+      case 'Network.requestWillBeSent': {
+        const top = params?.frameId != null && params.frameId === session.topFrame;
+        // A frame's requests are for its document, documentURL, and so is a
+        // frame's own document request. A frame with no origin of its own
+        // (about:blank, srcdoc: an editor's frame) shares the page's.
+        const frameOrigin = origin(params?.documentURL);
+        const foreign = !top && session.topOrigin !== null && frameOrigin !== null && frameOrigin !== session.topOrigin;
+        settler.requestStarted(params?.requestId, { type: params?.type, document: top && params.type === 'Document', foreign });
+        break;
+      }
+      case 'Network.loadingFinished':
+      case 'Network.loadingFailed':
+        settler.requestEnded(params?.requestId);
+        break;
+      case 'Page.frameNavigated':
+        if (newDocument) {
+          session.topFrame = params.frame?.id ?? session.topFrame;
+          session.topOrigin = origin(params.frame?.url);
+          settler.documentChanged();
+        }
+        break;
     }
   }
 
@@ -515,20 +663,46 @@ export class Recorder {
     if (session?.announced && !session.stopping) this.injectSoon(session);
   }
 
-  /** Forgets `session` and tells the host it ended. */
+  /**
+   * Forgets `session` and tells the host it ended, after its video has, so
+   * the last piece of video is saved. Resolves once the host has been told.
+   */
   end(session, reason) {
-    if (!this.isCurrent(session)) return;
+    if (!this.isCurrent(session)) return Promise.resolve();
+    const t = Date.now();
     this.cancelTimers(session);
     this.sessions.delete(session.target.tabId);
     this.disarmPage(session);
-    if (session.announced && this.hostKnows(session)) {
-      this.host.send(messages.sessionEnd(session.id, Date.now(), reason));
+    const tellHost = () => {
+      if (session.announced && this.hostKnows(session)) {
+        this.host.send(messages.sessionEnd(session.id, t, reason));
+      }
+    };
+    if (!this.video.has(session.id)) {
+      tellHost();
+      return Promise.resolve();
     }
+    return this.video.stop(session.id, videoEndReason(reason)).then(tellHost);
+  }
+
+  /** Whether the recording of `tabId` includes a video. */
+  hasVideo(tabId) {
+    const session = this.sessions.get(tabId);
+    return session !== undefined && this.video.has(session.id);
+  }
+
+  /** The host saves no more of a session's video (its size limit, a lost piece): stop encoding it. */
+  stopVideo(sessionId, reason) {
+    return this.video.stop(sessionId, reason);
+  }
+
+  /** A piece of video, or the end of one, from the offscreen document. */
+  onVideoMessage(message) {
+    this.video.onDocumentMessage(message);
   }
 
   cancelTimers(session) {
-    clearTimeout(session.pendingShot);
-    session.pendingShot = null;
+    session.settler.cancel();
     clearTimeout(session.pendingInject);
     session.pendingInject = null;
   }
@@ -566,7 +740,7 @@ export class Recorder {
     const { tabId } = session.target;
     const inject = (target) =>
       withTimeout(
-        chrome.scripting.executeScript({ target, files: [STEP_LISTENER] }),
+        chrome.scripting.executeScript({ target, files: [STEP_LISTENER, SETTLE_WATCHER] }),
         this.timeouts.script,
         'injecting the step listener timed out',
       );
@@ -615,6 +789,52 @@ export class Recorder {
   }
 
   /**
+   * Has content/settle.js in the top frame watch the page for a step's
+   * screenshot. A page that cannot be scripted, or has no watcher, is
+   * taken as quiet, so only its network is waited for; one too busy to run
+   * the call in time reports when it gets to it.
+   */
+  async watchPage(session, watch, quietMs, forMs) {
+    if (!this.isCurrent(session) || session.stopping) return;
+    let watching = false;
+    try {
+      const [frame] = await withTimeout(
+        chrome.scripting.executeScript({
+          target: { tabId: session.target.tabId, frameIds: [0] },
+          func: watchSettle,
+          args: [watch, quietMs, forMs],
+        }),
+        this.timeouts.script,
+        'watching the page timed out',
+      );
+      watching = frame?.result === true;
+    } catch (error) {
+      if (error instanceof TimeoutError) return;
+    }
+    if (!watching) session.settler.pageUnwatchable(watch);
+  }
+
+  /**
+   * Stops content/settle.js watching the page once watch `watch` is over.
+   * It is not waited for, and should it land after the next step's watch,
+   * it leaves that one be.
+   */
+  unwatchPage(session, watch) {
+    if (!this.isCurrent(session) || session.stopping) return;
+    withTimeout(
+      chrome.scripting.executeScript({
+        target: { tabId: session.target.tabId, frameIds: [0] },
+        func: unwatchSettle,
+        args: [watch],
+      }),
+      this.timeouts.script,
+      'unwatching the page timed out',
+    ).catch(() => {
+      // The page went away, or runs it when it gets to it; it stops by itself anyway.
+    });
+  }
+
+  /**
    * Stops the step listener in every frame and the replay recorder, once
    * per session. The replay events the page had not sent yet come back with
    * the disarm, and are sent now, before the session ends.
@@ -626,18 +846,23 @@ export class Recorder {
     if (rest && this.isCurrent(session)) this.onReplay(session.target.tabId, 0, rest);
   }
 
-  async screenshot(session, label) {
+  /**
+   * Takes a screenshot and sends it to the host. With `mayBeUnchanged` (a
+   * step's screenshot), one that looks the same as the last screenshot sent
+   * of the same document is sent as unchanged, without its picture; the
+   * start, end and note screenshots are always sent whole. A step's
+   * screenshot carries `wait`, how its Settler timed it.
+   */
+  async screenshot(session, label, { mayBeUnchanged = false, wait = null } = {}) {
     // Once a stop began, only its own screenshot is taken, and it is the last.
     const wanted = () => this.isCurrent(session) && (label === 'end' || !session.stopping);
     if (!wanted()) return;
     const t = Date.now();
+    const documentBefore = session.document;
     let data;
     try {
       ({ data } = await withTimeout(
-        chrome.debugger.sendCommand(session.target, 'Page.captureScreenshot', {
-          format: 'jpeg',
-          quality: SCREENSHOT_QUALITY,
-        }),
+        chrome.debugger.sendCommand(session.target, 'Page.captureScreenshot', captureParams()),
         this.timeouts.shot,
         'screenshot timed out',
       ));
@@ -645,7 +870,35 @@ export class Recorder {
       // The tab is hidden or closing; skip this screenshot.
       return;
     }
-    data = await shrinkScreenshot(data, SCREENSHOT_QUALITY / 100).catch(() => data);
-    if (wanted()) this.post(session, messages.shot(session.id, t, label, data));
+    // A new page that came during the capture may or may not be in it:
+    // such a screenshot is never taken for unchanged.
+    const documentNumber = session.document;
+    const sameDocument = documentNumber === documentBefore;
+    // A capture that cannot be prepared in time is sent as captured, so it
+    // never holds up the screenshots after it, or the stop. It is then a
+    // JPEG at the capture quality, larger than usual, but this is rare.
+    const preparing = withTimeout(prepareScreenshot(data), this.timeouts.shot, 'preparing the screenshot timed out');
+    const prepared = preparing.catch(() => ({ data, fingerprint: null }));
+    // Prepared side by side, but compared and sent in the order taken, so
+    // each is compared with the one sent just before it.
+    const sent = session.shotsSent.then(async () => {
+      // A stop does not wait for a screenshot it would not send.
+      if (!wanted()) return;
+      const { data: picture, fingerprint } = await prepared;
+      if (!wanted()) return;
+      const last = session.lastShot;
+      const comparable = mayBeUnchanged && sameDocument && last?.document === documentNumber;
+      if (comparable && looksUnchanged(last.fingerprint, fingerprint)) {
+        this.post(session, messages.unchangedShot(session.id, t, label, wait));
+      } else if (this.post(session, messages.shot(session.id, t, label, picture, wait))) {
+        // One sent without a fingerprint is never repeated as unchanged.
+        session.lastShot = fingerprint ? { fingerprint, document: documentNumber } : null;
+      }
+      // One the host was not sent leaves the last one sent as it was: an
+      // unchanged one after it stands for that one, as on the host.
+    });
+    // One that failed must not hold up the screenshots after it.
+    session.shotsSent = sent.catch(() => {});
+    await session.shotsSent;
   }
 }
