@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 #[cfg(test)]
 use serde_json::Value;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
 #[cfg(test)]
@@ -29,11 +29,17 @@ pub fn build(loaded: &Loaded) -> Value {
 pub fn write(loaded: &Loaded) -> Result<PathBuf> {
     let path = loaded.dir.join(HAR_FILE);
     let partial = loaded.dir.join(format!("{HAR_FILE}.partial"));
-    let bytes = serde_json::to_vec_pretty(&crate::report::har::Har(&loaded.recording))?;
     // Left over from an export that was cut short.
     let _ = fs::remove_file(&partial);
+    // Written as it is serialized: a large session is never held whole.
     let written = File::create_new(&partial)
-        .and_then(|mut file| file.write_all(&bytes))
+        .map_err(anyhow::Error::from)
+        .and_then(|file| {
+            let mut out = BufWriter::new(file);
+            serde_json::to_writer_pretty(&mut out, &crate::report::har::Har(&loaded.recording))?;
+            out.flush()?;
+            Ok(())
+        })
         .with_context(|| format!("writing {}", partial.display()))
         .and_then(|()| {
             fs::rename(&partial, &path).with_context(|| format!("moving it to {}", path.display()))
