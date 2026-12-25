@@ -498,8 +498,10 @@ pub struct RecordingBuilder {
     /// Listed requests that kept their detail, by Chrome request ID, for a
     /// response body that comes after the request finished.
     listed_ids: HashMap<String, usize>,
-    /// Characters of bodies kept so far; see [`MAX_BODIES`].
+    /// Bytes of bodies kept so far; see [`MAX_BODIES`].
     body_chars: usize,
+    /// The response bodies kept so far, by hash: one kept again costs nothing.
+    body_hashes: std::collections::HashSet<u64>,
     /// Open `console.group`s.
     group_depth: usize,
     /// Wire headers that came before their request, by request ID.
@@ -1138,25 +1140,31 @@ impl RecordingBuilder {
         };
         let room = MAX_BODIES.saturating_sub(self.body_chars);
         let body = match (params["body"].as_str(), params["omitted"].as_str()) {
-            (Some(text), _) if text.len() > room => ResponseBody::Omitted(format!(
-                "the report keeps {} MiB of bodies in all, and this one came after they were used up",
-                MAX_BODIES >> 20
-            )),
             (Some(text), _) => {
                 let base64 = params["base64Encoded"].as_bool().unwrap_or(false);
                 // A cut image is no image.
-                let (text, cut) = if base64 && text.len() > MAX_BODY {
+                if base64 && text.len() > MAX_BODY {
                     return self
                         .set_response_body(id, ResponseBody::Omitted("image too large to show".into()));
+                }
+                let (text, cut) = clipped(text, MAX_BODY);
+                // The extension sends only the first part of a long body.
+                let cut = cut || params["truncated"].as_bool().unwrap_or(false);
+                // What the report keeps counts, and a body it has already
+                // kept is written once (see har::BodyTable).
+                if text.len() > room && !self.body_hashes.contains(&body_hash(&text)) {
+                    ResponseBody::Omitted(format!(
+                        "the report keeps {} MiB of bodies in all, and this one came after they were used up",
+                        MAX_BODIES >> 20
+                    ))
                 } else {
-                    clipped(text, MAX_BODY)
-                };
-                ResponseBody::Kept {
-                    text,
-                    base64,
-                    mime: short_text(&params["mimeType"]),
-                    cut,
-                    size: params["size"].as_u64(),
+                    ResponseBody::Kept {
+                        text,
+                        base64,
+                        mime: short_text(&params["mimeType"]),
+                        cut,
+                        size: params["size"].as_u64(),
+                    }
                 }
             }
             (None, Some(reason)) => ResponseBody::Omitted(truncate(reason, MAX_NAME)),
@@ -1168,7 +1176,9 @@ impl RecordingBuilder {
     fn set_response_body(&mut self, id: &str, body: ResponseBody) {
         let size = match &body {
             ResponseBody::Kept { text, size, .. } => {
-                self.body_chars += text.len();
+                if self.body_hashes.insert(body_hash(text)) {
+                    self.body_chars += text.len();
+                }
                 *size
             }
             ResponseBody::Omitted(_) => None,
@@ -1290,6 +1300,13 @@ fn wire_headers(detail: &mut RequestDetail, request: bool, wire: Headers) {
     } else {
         detail.wire_response_headers = Some(wire);
     }
+}
+
+fn body_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// What a console message has beside its text.

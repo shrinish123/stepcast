@@ -13,6 +13,8 @@ use super::model::{Headers, Recording, Request, ResponseBody};
 use crate::mcp::session_view::iso8601;
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 pub const PAGE_ID: &str = "page_1";
 
@@ -28,17 +30,56 @@ pub struct Har<'a>(pub &'a Recording);
 
 impl Serialize for Har<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        SharedHar {
+            rec: self.0,
+            bodies: None,
+        }
+        .serialize(serializer)
+    }
+}
+
+/// The response bodies of a HAR written once each: an entry whose body is
+/// one written before carries `_bodyRef`, its index in [`BodyTable::bodies`],
+/// in place of `content.text`. The report's script puts the text back.
+#[derive(Default)]
+pub struct BodyTable<'a> {
+    index: HashMap<&'a str, usize>,
+    pub bodies: Vec<&'a str>,
+}
+
+/// Bodies shorter than this are written where they are: a reference would
+/// save little.
+const SHARED_BODY: usize = 256;
+
+impl<'a> BodyTable<'a> {
+    fn index_of(&mut self, text: &'a str) -> usize {
+        let next = self.bodies.len();
+        *self.index.entry(text).or_insert_with(|| {
+            self.bodies.push(text);
+            next
+        })
+    }
+}
+
+/// [`Har`], with bodies in a table when one is given.
+pub struct SharedHar<'a, 'b> {
+    pub rec: &'a Recording,
+    pub bodies: Option<&'b RefCell<BodyTable<'a>>>,
+}
+
+impl Serialize for SharedHar<'_, '_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(1))?;
-        map.serialize_entry("log", &Log(self.0))?;
+        map.serialize_entry("log", &Log(self))?;
         map.end()
     }
 }
 
-struct Log<'a>(&'a Recording);
+struct Log<'s, 'a, 'b>(&'s SharedHar<'a, 'b>);
 
-impl Serialize for Log<'_> {
+impl Serialize for Log<'_, '_, '_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let head = head(self.0);
+        let head = head(self.0.rec);
         let mut map = serializer.serialize_map(None)?;
         for (key, value) in head.as_object().into_iter().flatten() {
             if key == "comment" {
@@ -50,15 +91,34 @@ impl Serialize for Log<'_> {
     }
 }
 
-struct Entries<'a>(&'a Recording);
+struct Entries<'s, 'a, 'b>(&'s SharedHar<'a, 'b>);
 
-impl Serialize for Entries<'_> {
+impl Serialize for Entries<'_, '_, '_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(Some(self.0.requests.len()))?;
-        for request in &self.0.requests {
-            seq.serialize_element(&entry(request))?;
+        let rec = self.0.rec;
+        let mut seq = serializer.serialize_seq(Some(rec.requests.len()))?;
+        for request in &rec.requests {
+            let mut entry = entry(request);
+            if let (Some(table), Some(text)) = (self.0.bodies, kept_body(request))
+                && text.len() >= SHARED_BODY
+            {
+                let content = &mut entry["response"]["content"];
+                if let Some(fields) = content.as_object_mut() {
+                    fields.remove("text");
+                    fields.insert("_bodyRef".into(), json!(table.borrow_mut().index_of(text)));
+                }
+            }
+            seq.serialize_element(&entry)?;
         }
         seq.end()
+    }
+}
+
+/// The text of a request's response body, when the report kept it.
+fn kept_body(request: &Request) -> Option<&str> {
+    match request.detail.as_ref()?.response_body.as_ref()? {
+        ResponseBody::Kept { text, .. } => Some(text),
+        ResponseBody::Omitted(_) => None,
     }
 }
 

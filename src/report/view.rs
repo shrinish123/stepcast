@@ -163,9 +163,9 @@ pub struct ReportPage<'a> {
     pub notices: Vec<String>,
     pub stats: Vec<Stat>,
     pub timeline: Vec<TimelineRow>,
-    /// The network panel's data as JSON; see [`panels::network_json`].
+    /// The network panel's data, packed; see [`panels::network_packed`].
     pub network: String,
-    /// The console panel's data as JSON; see [`panels::console_json`].
+    /// The console panel's data, packed; see [`panels::console_packed`].
     pub console: String,
     /// Failed requests and console problems, for the dots on the tabs.
     pub failed_requests: usize,
@@ -243,8 +243,8 @@ impl<'a> ReportPage<'a> {
             notices,
             stats: stats(rec),
             timeline,
-            network: panels::network_json(rec),
-            console: panels::console_json(rec),
+            network: panels::network_packed(rec),
+            console: panels::console_packed(rec),
             failed_requests: rec.requests.iter().filter(|r| r.failed()).count(),
             console_problems: rec.console.iter().filter(|m| m.is_problem()).count(),
             request_count: rec.requests.len(),
@@ -1013,8 +1013,8 @@ mod tests {
     use serde_json::json;
 
     /// A panel's data as a value.
-    fn data(json: &str) -> serde_json::Value {
-        serde_json::from_str(json).unwrap()
+    fn data(packed: &str) -> serde_json::Value {
+        panels::unpack(packed)
     }
 
     fn element(role: &str, name: &str) -> Element {
@@ -1271,7 +1271,7 @@ mod tests {
         assert!(html.contains(r#"aria-label="Show details of request 1""#));
         assert!(html.contains(r#"aria-label="Show details of console message 1""#));
         assert!(html.contains(r#"id="network-data""#));
-        assert!(html.contains(r#""id":"console-1""#));
+        assert!(html.contains(r#"id="console-data""#));
     }
 
     #[test]
@@ -1609,7 +1609,7 @@ mod tests {
             Some(rec.requests[0].url.as_str())
         );
         assert_eq!(data(&page.network)["rows"][0]["urlCut"], true);
-        assert!(html.contains("https://a.test/ppp"));
+        assert!(html.contains("network-data"));
     }
 
     #[test]
@@ -1692,7 +1692,7 @@ mod tests {
                 assert!(policy.contains(&format!("'sha256-{hash}'")), "{policy}");
             } else {
                 assert!(
-                    attributes.starts_with(r#" type="application/json""#),
+                    attributes.starts_with(r#" type="application/octet-stream""#),
                     "{attributes}"
                 );
                 assert!(!policy.contains(&hash));
@@ -1758,8 +1758,8 @@ mod tests {
                 assert!(
                     [
                         r#" type="application/octet-stream" id="replay-events""#,
-                        r#" type="application/json" id="network-data""#,
-                        r#" type="application/json" id="console-data""#,
+                        r#" type="application/octet-stream" id="network-data""#,
+                        r#" type="application/octet-stream" id="console-data""#,
                     ]
                     .contains(&attributes),
                     "{attributes}"

@@ -8,21 +8,49 @@
 use super::har;
 use super::model::{ConsoleMessage, ConsoleSource, Recording, Request, ResponseBody};
 use crate::protocol::Millis;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::{self, Write};
 
-/// The network panel's data, `{page, har, rows, total}`, as JSON ready to
-/// write inside a `<script>` element (see [`script_json`]).
-pub fn network_json(rec: &Recording) -> String {
-    script_json(&Network(rec))
+/// The network panel's data, `{page, har, rows, total, bodies}`, as
+/// gzip-compressed JSON in base64, which the report's script inflates
+/// (with `DecompressionStream`, as the replay's events). Response bodies are
+/// written once each (see [`har::BodyTable`]).
+pub fn network_packed(rec: &Recording) -> String {
+    packed(&Network(rec))
 }
 
-/// The console panel's data, `{rows, total, fromExtensions}`, as JSON ready
-/// to write inside a `<script>` element.
-pub fn console_json(rec: &Recording) -> String {
-    script_json(&Console(rec))
+/// The console panel's data, `{rows, total, fromExtensions}`, packed the
+/// same way.
+pub fn console_packed(rec: &Recording) -> String {
+    packed(&Console(rec))
+}
+
+/// `value` as JSON, gzip-compressed as it is written, in base64: the text
+/// is never held whole, and base64 has nothing HTML would read.
+fn packed(value: &impl Serialize) -> String {
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+    // Writing to memory cannot fail, nor can serializing these values.
+    let _ = serde_json::to_writer(&mut gzip, value);
+    let bytes = gzip.finish().unwrap_or_default();
+    STANDARD.encode(bytes)
+}
+
+/// Packed data as a value again, for tests.
+#[cfg(test)]
+pub fn unpack(packed: &str) -> Value {
+    use std::io::Read;
+    let bytes = STANDARD.decode(packed).unwrap();
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(&bytes[..])
+        .read_to_string(&mut text)
+        .unwrap();
+    serde_json::from_str(&text).unwrap()
 }
 
 /// The network panel's data as a value, for tests.
@@ -40,11 +68,19 @@ struct Network<'a>(&'a Recording);
 impl Serialize for Network<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let rec = self.0;
-        let mut map = serializer.serialize_map(Some(4))?;
+        let bodies = RefCell::new(har::BodyTable::default());
+        let mut map = serializer.serialize_map(Some(5))?;
         map.serialize_entry("page", &rec.url)?;
-        map.serialize_entry("har", &har::Har(rec))?;
+        map.serialize_entry(
+            "har",
+            &har::SharedHar {
+                rec,
+                bodies: Some(&bodies),
+            },
+        )?;
         map.serialize_entry("rows", &NetworkRows(rec))?;
         map.serialize_entry("total", &rec.totals.requests)?;
+        map.serialize_entry("bodies", &bodies.borrow().bodies)?;
         map.end()
     }
 }
@@ -249,49 +285,53 @@ fn console_row(index: usize, m: &ConsoleMessage, start: Millis, requests: &HashM
     })
 }
 
-/// JSON to write inside `<script type="application/json">`: a `<` could
-/// end the element (`</script>`) or open a comment, so every one is
-/// written as `\u003c`, which JSON reads back as the same character. It
-/// is escaped as it is written, so the text is held once.
-pub fn script_json(value: &impl Serialize) -> String {
-    let mut out = ScriptSafe(Vec::new());
-    // Writing to memory cannot fail, nor can serializing these values.
-    let _ = serde_json::to_writer(&mut out, value);
-    // serde_json writes UTF-8, and `<` is never part of a longer character.
-    String::from_utf8(out.0).unwrap_or_default()
-}
-
-/// Writes bytes as they come, with each `<` as `\u003c`.
-struct ScriptSafe(Vec<u8>);
-
-impl Write for ScriptSafe {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let mut rest = buf;
-        while let Some(at) = rest.iter().position(|&b| b == b'<') {
-            self.0.extend_from_slice(&rest[..at]);
-            self.0.extend_from_slice(b"\\u003c");
-            rest = &rest[at + 1..];
-        }
-        self.0.extend_from_slice(rest);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::report::model::tests::cdp;
 
     #[test]
-    fn json_cannot_close_its_script_element() {
-        let text = script_json(&json!({"a": "</script><!-- x"}));
+    fn packed_data_comes_back_the_same() {
+        let value = json!({"a": "</script><!-- x", "b": [1, 2]});
+        let text = packed(&value);
         assert!(!text.contains('<'));
-        let back: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(back["a"], "</script><!-- x");
+        assert_eq!(unpack(&text), value);
+    }
+
+    #[test]
+    fn identical_bodies_are_written_once() {
+        let body = "x".repeat(500);
+        let mut records = Vec::new();
+        for id in ["1", "2"] {
+            records.push(cdp(
+                1.0,
+                "Network.requestWillBeSent",
+                json!({"requestId": id, "type": "Fetch",
+                "request": {"method": "GET", "url": "https://a.test/poll", "headers": {}}}),
+            ));
+            records.push(cdp(
+                2.0,
+                "Network.responseReceived",
+                json!({"requestId": id,
+                "response": {"status": 200, "headers": {}, "mimeType": "text/plain"}}),
+            ));
+            records.push(cdp(3.0, "Network.loadingFinished", json!({"requestId": id})));
+            records.push(cdp(
+                3.5,
+                "Network.responseBody",
+                json!({"requestId": id, "mimeType": "text/plain",
+                "base64Encoded": false, "body": body}),
+            ));
+        }
+        let data = unpack(&network_packed(&Recording::from_records(&records, None)));
+        assert_eq!(data["bodies"].as_array().unwrap().len(), 1);
+        let entries = data["har"]["log"]["entries"].as_array().unwrap();
+        assert!(entries.iter().all(|e| e["response"]["content"]["_bodyRef"] == 0));
+        assert!(
+            entries
+                .iter()
+                .all(|e| e["response"]["content"].get("text").is_none())
+        );
     }
 
     #[test]

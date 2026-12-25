@@ -792,16 +792,24 @@
     };
     const built = inChunks(requests, buildRow, tbody);
 
+    // The short fields are kept lowercased for search; bodies are searched
+    // where they are, so the page never holds a second copy of each.
     const haystack = (r) => {
       if (r.haystack === null) {
         const e = r.entry;
         const parts = [e.request.url, e.request.method, String(r.status), e.response.statusText, e._resourceType, r.row.failure ?? ''];
         for (const h of [...e.request.headers, ...e.response.headers]) parts.push(`${h.name}: ${h.value}`);
-        if (e.request.postData?.text) parts.push(e.request.postData.text);
-        if (e.response.content?.text && e.response.content.encoding !== 'base64') parts.push(e.response.content.text);
         r.haystack = parts.join('\n').toLowerCase();
       }
       return r.haystack;
+    };
+    const matches = (r, q, pattern) => {
+      if (haystack(r).includes(q)) return true;
+      const e = r.entry;
+      const body = e.request.postData?.text;
+      if (body && pattern.test(body)) return true;
+      const content = e.response.content;
+      return Boolean(content?.text && content.encoding !== 'base64' && pattern.test(content.text));
     };
 
     const apply = () => {
@@ -810,13 +818,15 @@
         return;
       }
       const q = state.query.trim().toLowerCase();
+      // Case-insensitive, without lowercasing the bodies.
+      const pattern = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
       let count = 0;
       for (const r of requests) {
         const st = statusOf(r);
         const show = (state.type === 'all' || r.row.cat === state.type)
           && (state.statuses.size === 0 || [...state.statuses].some((key) => st[key]))
           && (!state.ownSite || r.site === pageSite)
-          && (q === '' || haystack(r).includes(q));
+          && (q === '' || matches(r, q, pattern));
         r.tr.hidden = !show;
         count += show ? 1 : 0;
       }
@@ -1444,24 +1454,46 @@
 
   // ── Mounting ──
 
+  /** The data the report packed for a panel: gzip-compressed JSON in base64. */
+  async function unpack(source) {
+    const text = atob(source.textContent.trim());
+    const bytes = new Uint8Array(text.length);
+    for (let i = 0; i < text.length; i += 1) bytes[i] = text.charCodeAt(i);
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+    return JSON.parse(await new Response(stream).text());
+  }
+
+  /** Response bodies the report wrote once each go back into their entries. */
+  function restoreBodies(data) {
+    const bodies = data.bodies ?? [];
+    for (const entry of data.har?.log?.entries ?? []) {
+      const content = entry.response?.content;
+      if (content && content._bodyRef !== undefined) {
+        content.text = bodies[content._bodyRef] ?? '';
+        delete content._bodyRef;
+      }
+    }
+    delete data.bodies;
+    return data;
+  }
+
   const panels = [];
   // Timed, for anyone measuring how long a large report takes to open.
   performance.mark('stepcast panels start');
-  for (const root of document.querySelectorAll('[data-stepcast-panel]')) {
+  const mounted = Promise.all(Array.from(document.querySelectorAll('[data-stepcast-panel]'), async (root) => {
     const source = document.getElementById(root.dataset.source);
-    if (!source) continue;
+    if (!source) return;
     let data;
     try {
-      data = JSON.parse(source.textContent);
+      data = restoreBodies(await unpack(source));
     } catch {
-      root.textContent = 'The report data could not be read.';
-      continue;
+      root.textContent = 'The report data could not be read: this browser may be too old to open it.';
+      return;
     }
     const kind = root.dataset.stepcastPanel;
     const panel = kind === 'network' ? networkPanel(root, data) : kind === 'console' ? consolePanel(root, data) : null;
     if (panel) panels.push({ kind, root, panel });
-  }
-  performance.measure('stepcast panels', 'stepcast panels start');
+  })).then(() => performance.measure('stepcast panels', 'stepcast panels start'));
 
   /** Opens the request or console message the address points to, in its pane. */
   const reveal = () => {
@@ -1476,11 +1508,11 @@
     }
   };
 
-  whenReady(() => {
+  whenReady(() => mounted.then(() => {
     for (const { panel } of panels) panel.registerRows();
     window.addEventListener('hashchange', reveal);
     reveal();
-  });
+  }));
 
   // The failed requests and console errors tiles show only those; the
   // requests tile shows every request again.

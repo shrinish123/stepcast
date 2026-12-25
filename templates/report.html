@@ -460,8 +460,8 @@
 
 <footer><span class="icon i-lock" aria-hidden="true"></span><p class="footer-text">Recorded locally by stepcast. Secrets in headers, URLs, request and response bodies and console text were redacted before anything was saved.{% if replay.is_some() %} The replay masks what was typed and is redacted the same way, as best it can; it shows the page's text.{% endif %} Screenshots{% if video.is_some() %} and the video{% endif %} show the page as it looked and are not redacted, nor are images the page loaded.</p></footer>
 </main>
-<script type="application/json" id="network-data">{{ network|safe }}</script>
-<script type="application/json" id="console-data">{{ console|safe }}</script>
+<script type="application/octet-stream" id="network-data">{{ network|safe }}</script>
+<script type="application/octet-stream" id="console-data">{{ console|safe }}</script>
 <script>{{ self.panels_script()|safe }}</script>
 <script>{{ self.script()|safe }}</script>
 {% if let Some(events) = replay %}<script type="application/octet-stream" id="replay-events">{{ events }}</script>{% for script in self.replay_scripts() %}<script>{{ script|safe }}</script>{% endfor %}{% endif %}
