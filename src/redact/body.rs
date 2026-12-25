@@ -28,6 +28,10 @@ impl Redactor {
         let trimmed = body.trim();
 
         if trimmed.starts_with(['{', '[']) {
+            // Most bodies have nothing to mask, which is told without a `Value`.
+            if self.json_kept_as_is(trimmed) {
+                return body.to_string();
+            }
             if let Ok(mut value) = serde_json::from_str::<Value>(trimmed) {
                 let before = self.count;
                 self.redact_json(&mut value);

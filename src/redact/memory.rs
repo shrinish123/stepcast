@@ -109,6 +109,8 @@ pub struct SecretMemory {
     settled: Tier,
     /// The newest values, in the small tier.
     recent: Tier,
+    /// How many values were remembered so far.
+    remembered: u64,
 }
 
 impl Default for SecretMemory {
@@ -120,11 +122,19 @@ impl Default for SecretMemory {
             // Changed on every insert: short texts are searched value by value,
             // and the automaton is built only for long ones.
             recent: Tier::new(DIRECT_SEARCH_WORK),
+            remembered: 0,
         }
     }
 }
 
 /// A list of values and the automaton that finds them, built on first use.
+/// See [`SecretMemory::search_state`].
+#[derive(Debug, Clone, Copy)]
+pub struct SearchState {
+    tiers: [(bool, usize); 2],
+    remembered: u64,
+}
+
 #[derive(Debug)]
 struct Tier {
     values: VecDeque<String>,
@@ -255,6 +265,7 @@ impl SecretMemory {
             return false;
         }
         self.known.insert(value.to_string());
+        self.remembered += 1;
         self.recent.push(value.to_string());
         if self.recent.values.len() >= RECENT_BATCH {
             self.settle_recent();
@@ -273,6 +284,32 @@ impl SecretMemory {
             }
         }
         self.settled.invalidate();
+    }
+
+    /// How the tiers will search next: whether each has built its automaton,
+    /// and how much direct searching each has left. Searching changes it,
+    /// and with it how later searches run (and, in text that exhausts the
+    /// budget, what they find), so a dry run puts it back.
+    pub fn search_state(&self) -> SearchState {
+        SearchState {
+            tiers: [&self.settled, &self.recent]
+                .map(|tier| (tier.matcher.is_some(), tier.direct_search_left)),
+            remembered: self.remembered,
+        }
+    }
+
+    /// Puts back a [`SecretMemory::search_state`] taken since which nothing
+    /// was remembered: an automaton built since is dropped, to be built again
+    /// when next needed, as it would have been.
+    pub fn restore_search_state(&mut self, state: SearchState) {
+        assert_eq!(self.remembered, state.remembered, "nothing was remembered since");
+        for (tier, (had_matcher, left)) in [&mut self.settled, &mut self.recent].into_iter().zip(state.tiers)
+        {
+            if !had_matcher {
+                tier.matcher = None;
+            }
+            tier.direct_search_left = left;
+        }
     }
 
     pub fn contains(&self, value: &str) -> bool {

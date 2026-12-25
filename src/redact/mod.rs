@@ -29,6 +29,7 @@ mod body;
 mod cdp;
 mod cookies;
 mod fields;
+mod json_check;
 mod memory;
 mod replay;
 mod rules;
@@ -77,6 +78,10 @@ pub struct Redactor {
     known_query_keys: HashMap<String, rules::KeyFacts>,
     /// The same for header names ([`Redactor::header_rule`]).
     known_headers: HashMap<String, HeaderRule>,
+    /// Set while [`Redactor::json_kept_as_is`] walks a body: masks are
+    /// counted and noted in `dry_hit`, not remembered (see [`json_check`]).
+    dry_run: bool,
+    dry_hit: bool,
 }
 
 /// How the values of a header are redacted, by its name: in this order,
@@ -149,6 +154,11 @@ impl Redactor {
 
     /// Counts one masked value and remembers it as `recall` allows.
     fn mask_as(&mut self, secret: &str, recall: Recall) -> String {
+        if self.dry_run {
+            self.dry_hit = true;
+            self.count += 1;
+            return MASK.to_string();
+        }
         if secret.contains(MASK) {
             // Part of the value was masked by an earlier rule (`AKIA…:[redacted]`);
             // remember the rest on its own.
@@ -531,15 +541,6 @@ pub(super) fn is_masked(value: &str) -> bool {
 /// console property `{"name": "password", "value": "hunter2"}`, or a console
 /// Map entry `{"key": {"description": "password"}, "value": {…}}`.
 fn secret_name_of_field(map: &Map<String, Value>) -> Option<String> {
-    const NAME_FIELDS: [&str; 7] = [
-        "name",
-        "key",
-        "field",
-        "param",
-        "parameter",
-        "fieldName",
-        "paramName",
-    ];
     if !map.contains_key("value") && !map.contains_key("valuePreview") {
         return None;
     }
@@ -549,6 +550,17 @@ fn secret_name_of_field(map: &Map<String, Value>) -> Option<String> {
         .or_else(|| map.get("key")?.get("description")?.as_str())?;
     rules::is_sensitive_key(name, KeyContext::Data).then(|| name.to_string())
 }
+
+/// The fields that may name the value next to them ([`secret_name_of_field`]).
+const NAME_FIELDS: [&str; 7] = [
+    "name",
+    "key",
+    "field",
+    "param",
+    "parameter",
+    "fieldName",
+    "paramName",
+];
 
 /// The sensitive name of a two-element array `[name, value]`, as FormData,
 /// URLSearchParams and `Object.entries` list their pairs.
@@ -568,23 +580,6 @@ fn secret_name_of_pair(items: &[Value]) -> Option<String> {
 /// (Firebase's `{"sessionInfo": …, "code": "482913"}`, Stytch's `method_id`);
 /// `{"code": 404, "message": …}` and a `code` alone are not.
 fn holds_secret_code(map: &Map<String, Value>) -> bool {
-    const OAUTH_FIELDS: [&str; 5] = [
-        "grant_type",
-        "redirect_uri",
-        "redirectUri",
-        "code_verifier",
-        "codeVerifier",
-    ];
-    const OTP_FIELDS: [&str; 8] = [
-        "sessionInfo",
-        "verificationId",
-        "phone",
-        "phoneNumber",
-        "phone_number",
-        "mobile",
-        "email",
-        "method_id",
-    ];
     let Some(code) = map.get("code") else {
         return false;
     };
@@ -599,6 +594,26 @@ fn holds_secret_code(map: &Map<String, Value>) -> bool {
         || (map.contains_key("state") && code.as_str().is_some_and(memory::is_token_like))
         || (one_time_code && OTP_FIELDS.iter().any(|field| map.contains_key(*field)))
 }
+
+/// Fields next to an OAuth authorization code ([`holds_secret_code`]).
+const OAUTH_FIELDS: [&str; 5] = [
+    "grant_type",
+    "redirect_uri",
+    "redirectUri",
+    "code_verifier",
+    "codeVerifier",
+];
+/// Fields next to a one-time code ([`holds_secret_code`]).
+const OTP_FIELDS: [&str; 8] = [
+    "sessionInfo",
+    "verificationId",
+    "phone",
+    "phoneNumber",
+    "phone_number",
+    "mobile",
+    "email",
+    "method_id",
+];
 
 /// Whether a value starts with a known auth scheme and a space: `Bearer …`, `Basic …`.
 fn starts_with_auth_scheme(value: &str) -> bool {

@@ -124,14 +124,23 @@ impl Redactor {
         if query.is_none() && fragment.is_none() {
             return redacted_base;
         }
-        let mut out = redacted_base.unwrap_or_else(|| base.to_string());
-        if let Some(query) = query {
-            out.push('?');
-            out.push_str(&self.redact_query(query));
+        let redacted_query = query.map(|query| self.redact_query(query));
+        let redacted_fragment = fragment.map(|fragment| self.redact_fragment(fragment));
+        // Most URLs with a query come out as they went in.
+        if redacted_base.is_none()
+            && redacted_query.as_deref() == query
+            && redacted_fragment.as_deref() == fragment
+        {
+            return None;
         }
-        if let Some(fragment) = fragment {
+        let mut out = redacted_base.unwrap_or_else(|| base.to_string());
+        if let Some(query) = redacted_query {
+            out.push('?');
+            out.push_str(&query);
+        }
+        if let Some(fragment) = redacted_fragment {
             out.push('#');
-            out.push_str(&self.redact_fragment(fragment));
+            out.push_str(&fragment);
         }
         Some(out)
     }
