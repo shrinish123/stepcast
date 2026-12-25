@@ -27,6 +27,7 @@ const builders = {
   'video-end': (m) => messages.videoEnd(m.session, m.t, m.reason),
   'shot-skipped': (m) => messages.shotSkipped(m.session, m.t, m.label, m.reason),
   'capture-mode': (m) => messages.captureMode(m.session, m.t, m.mode, m.reason),
+  environment: (m) => messages.environment(m.session, m.t, m.phase, m.info),
 };
 
 test('every message type the extension sends is in the fixture', () => {

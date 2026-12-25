@@ -17,8 +17,10 @@ function fakePort(hostProtocol = PROTOCOL) {
     disconnectListeners: [],
     onMessage: { addListener: (listener) => port.messageListeners.push(listener) },
     onDisconnect: { addListener: (listener) => port.disconnectListeners.push(listener) },
+    /** The environment readings, kept apart: these tests are about the rest. */
+    environments: [],
     postMessage(message) {
-      port.posted.push(message);
+      (message.type === 'environment' ? port.environments : port.posted).push(message);
       if (message.type === 'hello' && hostProtocol !== null) port.deliver({ type: 'hello', protocol: hostProtocol, version: '0.1.0' });
     },
     deliver(message) {

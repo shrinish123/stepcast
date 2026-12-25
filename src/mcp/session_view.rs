@@ -299,6 +299,7 @@ pub fn summary(loaded: &Loaded, report: Option<&Path>, first: usize) -> Value {
         })),
         "video": video(loaded),
         "debugger_free": debugger_free(rec),
+        "environment": environment(rec),
         "screenshots_skipped": rec
             .skipped_shots
             .iter()
@@ -307,6 +308,61 @@ pub fn summary(loaded: &Loaded, report: Option<&Path>, first: usize) -> Value {
         "first_failed_requests": failed,
         "first_console_errors": errors,
         "note": UNTRUSTED_NOTE,
+    })
+}
+
+/// Where the session was recorded: the browser, the platform and the page,
+/// as the extension read them (null parts were not recorded: an older
+/// extension, or a page that could not be scripted), with the start and end
+/// in the recorder's own time zone and each change of the view.
+fn environment(rec: &Recording) -> Value {
+    let env = &rec.environment;
+    let any = env.any();
+    let software = |s: Option<&crate::protocol::Software>| {
+        s.map(|s| json!({"name": clip(&s.name, MAX_TEXT), "version": clip(&s.version, MAX_TEXT)}))
+    };
+    let size = |s: Option<crate::protocol::Size>| s.map(|s| json!({"width": s.width, "height": s.height}));
+    let page = |e: Option<&crate::protocol::Environment>, url: &str, title: &str| {
+        json!({
+            "url": clip(e.and_then(|e| e.url.as_deref()).unwrap_or(url), MAX_URL),
+            "title": clip(e.and_then(|e| e.title.as_deref()).unwrap_or(title), MAX_TEXT),
+        })
+    };
+    let first = env.first.as_ref().map(|(_, e)| e);
+    let last = env
+        .last
+        .as_ref()
+        .filter(|(_, phase, _)| *phase != crate::protocol::EnvironmentPhase::Start)
+        .map(|(_, _, e)| e);
+    let end_url = rec.final_url.as_deref().unwrap_or(&rec.url);
+    let offset = any.and_then(|e| e.utc_offset_minutes);
+    json!({
+        "browser": software(any.and_then(|e| e.browser.as_ref())),
+        "os": software(any.and_then(|e| e.os.as_ref())),
+        "viewport": size(any.and_then(|e| e.viewport)),
+        "screen": size(any.and_then(|e| e.screen)),
+        "device_pixel_ratio": any.and_then(|e| e.device_pixel_ratio),
+        "zoom": any.and_then(|e| e.zoom),
+        "language": any.and_then(|e| e.language.clone()),
+        "timezone": any.and_then(|e| e.timezone.clone()),
+        "utc_offset_minutes": offset,
+        "connection": any.and_then(|e| e.connection.as_ref()).map(|c| json!({
+            "effective_type": c.effective_type,
+            "downlink_mbps": c.downlink,
+            "rtt_ms": c.rtt,
+        })),
+        "start": page(first, &rec.url, &rec.title),
+        "end": page(last, end_url, ""),
+        "started_local": report::info::local_time(rec.started_at, offset),
+        "ended_local": report::info::local_time(rec.ended_at, offset),
+        "view_changes": env.changes.iter().map(|c| json!({
+            "t_ms": round((c.at - rec.started_at).max(0.0)),
+            "viewport": size(c.viewport),
+            "zoom": c.zoom,
+            "device_pixel_ratio": c.device_pixel_ratio,
+        })).collect::<Vec<_>>(),
+        "extension_version": any.and_then(|e| e.extension_version.clone()),
+        "host_version": env.host,
     })
 }
 
@@ -740,6 +796,19 @@ pub(crate) mod tests {
                 title: "Login".into(),
                 request: None,
             },
+            FromExtension::Environment {
+                session: id.into(),
+                t: 1_766_570_400_010.0,
+                phase: crate::protocol::EnvironmentPhase::Start,
+                info: serde_json::from_value(json!({
+                    "browser": {"name": "Google Chrome", "version": "143.0.7499.40"},
+                    "os": {"name": "macOS", "version": "15.6.1"},
+                    "viewport": {"width": 1280, "height": 720},
+                    "utcOffsetMinutes": 330, "timezone": "Asia/Kolkata",
+                    "url": "https://app.test/login?token=abc", "title": "Login", "extensionVersion": "0.1.2"
+                }))
+                .unwrap(),
+            },
             FromExtension::Step {
                 session: id.into(),
                 t: 1_766_570_400_100.0,
@@ -969,6 +1038,17 @@ pub(crate) mod tests {
         );
         assert_eq!(value["first_failed_requests"][0]["status"], 500);
         assert_eq!(value["first_console_errors"][0]["text"], "login failed: 500");
+        let env = &value["environment"];
+        assert_eq!(
+            env["browser"],
+            json!({"name": "Google Chrome", "version": "143.0.7499.40"})
+        );
+        assert_eq!(env["os"]["version"], "15.6.1");
+        assert_eq!(env["viewport"], json!({"width": 1280, "height": 720}));
+        assert_eq!(env["started_local"], "2025-12-24 15:30:00 (UTC+05:30)");
+        assert_eq!(env["extension_version"], "0.1.2");
+        assert_eq!(env["host_version"], env!("CARGO_PKG_VERSION"));
+        assert!(!env["start"]["url"].as_str().unwrap().contains("abc"), "{env}");
         assert!(
             !value["url"].as_str().unwrap().contains("abc"),
             "the token was redacted"

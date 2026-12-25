@@ -124,6 +124,8 @@ function fakeChrome() {
     },
     scripting: {
       async executeScript(injection) {
+        // The environment reading (src/environment.js) is tested on its own.
+        if (injection.func?.name === 'readPage') return state.pageEnvironment ? [{ result: state.pageEnvironment }] : [];
         state.scripts.push(injection);
         if (state.closed.has(injection.target.tabId)) throw new Error(`No tab with id: ${injection.target.tabId}.`);
         if (state.scriptGate) await state.scriptGate(injection);
@@ -164,9 +166,14 @@ function fakeHost() {
     connected: true,
     generation: 1,
     sent: [],
+    /** The environment readings, kept apart: the other tests are about the rest. */
+    environments: [],
+    /** Every message, in order. */
+    all: [],
     send(message) {
       if (!this.connected) return false;
-      this.sent.push(message);
+      this.all.push(message);
+      (message.type === 'environment' ? this.environments : this.sent).push(message);
       return true;
     },
     types() {
@@ -2246,4 +2253,37 @@ test('a cut-off past the wait’s cap, with a page on its way, still waits for t
   for (const listener of fake.updated) listener(7, { status: 'loading', url: 'https://app.test/next' }, { id: 7 });
   await until(() => stepShots(host).length === 1 || watches().length === 2);
   await recorder.stopAll();
+});
+
+test('where the tab is recorded is read at the start, at a page load that changed it, and at a stop', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  fake.pageEnvironment = { viewport: { width: 1280, height: 720 }, screen: { width: 1512, height: 982 }, devicePixelRatio: 2 };
+  await recorder.start(tab());
+  assert.deepEqual(host.environments.map((m) => m.phase), ['start']);
+  const [start] = host.environments;
+  assert.equal(start.session, host.sent[0].session);
+  assert.deepEqual(start.info.viewport, { width: 1280, height: 720 });
+  assert.equal(start.info.url, 'https://app.test/');
+  // A page load that changed nothing is not sent again; one that did is.
+  emit('Page.loadEventFired', {});
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(host.environments.length, 1);
+  fake.pageEnvironment = { ...fake.pageEnvironment, viewport: { width: 800, height: 600 } };
+  emit('Page.loadEventFired', {});
+  await until(() => host.environments.length === 2);
+  assert.equal(host.environments[1].phase, 'change');
+  await recorder.stopAll();
+  assert.deepEqual(host.environments.map((m) => m.phase), ['start', 'change', 'end']);
+  // The end's reading reaches the host before the session-end.
+  assert.deepEqual(host.all.slice(-2).map((m) => m.phase ?? m.type), ['end', 'session-end']);
+});
+
+test('a closed tab ends its session at once, without reading where it was', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  closeTab(7);
+  assert.equal(host.sent.at(-1).type, 'session-end');
+  assert.deepEqual(host.environments.map((m) => m.phase), ['start']);
 });

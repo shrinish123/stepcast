@@ -40,8 +40,8 @@ pub type RequestId = u64;
 /// record nothing but its screenshots, without an error anywhere.
 ///
 /// 1 is every extension from before the field existed (version 0.1.0),
-/// whose `hello` has no `protocol`.
-pub const PROTOCOL: u32 = 2;
+/// whose `hello` has no `protocol`. 3 added the `environment` message.
+pub const PROTOCOL: u32 = 3;
 
 /// For `skip_serializing_if`: a `false` flag is left out, so messages and
 /// records without it look as they did before it existed (`video`,
@@ -230,6 +230,100 @@ pub enum FromExtension {
         #[serde(default, deserialize_with = "null_as_default")]
         reason: String,
     },
+    /// The browser and the page the session is recorded in, at its start,
+    /// when it changed (a new page), and at its end.
+    Environment {
+        session: String,
+        t: Millis,
+        phase: EnvironmentPhase,
+        #[serde(default)]
+        info: Environment,
+    },
+}
+
+/// When an [`Environment`] was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EnvironmentPhase {
+    Start,
+    Change,
+    End,
+}
+
+/// What a report says of where it was recorded, and nothing more: no
+/// fingerprint beyond these. Each part is left out when it could not be read
+/// (a page that cannot be scripted has no viewport; a browser without
+/// `navigator.connection` has no connection).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Environment {
+    /// The browser's brand and its full version (`Google Chrome`, `143.0.7499.40`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser: Option<Software>,
+    /// The platform and its version, as the browser reports them (`macOS`,
+    /// `15.6.1`; Windows 11 reports 13 or more).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os: Option<Software>,
+    /// The page's viewport, in CSS pixels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub viewport: Option<Size>,
+    /// The screen, in CSS pixels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen: Option<Size>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_pixel_ratio: Option<f64>,
+    /// The tab's zoom: 1 is 100 %.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zoom: Option<f64>,
+    /// The browser's language (`en-US`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// The IANA time zone (`Asia/Kolkata`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    /// Minutes ahead of UTC then (330 for India).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub utc_offset_minutes: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection: Option<Connection>,
+    /// The tab's address and title.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The extension's manifest version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extension_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Software {
+    #[serde(deserialize_with = "null_as_default")]
+    pub name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Size {
+    pub width: u32,
+    pub height: u32,
+}
+
+/// `navigator.connection`: the browser's estimate of the network.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Connection {
+    /// `4g`, `3g`, `2g` or `slow-2g`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_type: Option<String>,
+    /// Megabits a second.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downlink: Option<f64>,
+    /// Round-trip time in milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt: Option<f64>,
 }
 
 /// Sent by the native host to the extension.
@@ -431,6 +525,15 @@ pub enum Record {
         t: Millis,
         label: String,
         reason: String,
+    },
+    /// Where the session was recorded, redacted; `host` is the version of
+    /// the stepcast that saved it.
+    Environment {
+        t: Millis,
+        phase: EnvironmentPhase,
+        info: Environment,
+        #[serde(default)]
+        host: String,
     },
 }
 

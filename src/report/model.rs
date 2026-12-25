@@ -12,7 +12,10 @@ use super::console;
 use super::text::{clip, cut, truncate};
 use crate::host::replay::ReplayMeta;
 use crate::host::store::SessionMeta;
-use crate::protocol::{CaptureMode, Element, Millis, Record, ShotWait, StepKind, VideoSource};
+use crate::protocol::{
+    CaptureMode, Element, Environment, EnvironmentPhase, Millis, Record, ShotWait, Size, StepKind,
+    VideoSource,
+};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -56,6 +59,8 @@ const MAX_OPEN_DETAILED: usize = 5_000;
 /// Stretches recorded without the debugger kept; the extension makes a few
 /// at most, so more are not expected.
 pub const MAX_DEBUGGER_FREE: usize = 100;
+/// Changes of the viewport, zoom or pixel ratio kept; the rest are counted.
+pub const MAX_ENVIRONMENT_CHANGES: usize = 50;
 /// Reasons kept for screenshots that were not taken; past this, a skipped
 /// screenshot with a new reason is counted under the last one kept.
 pub const MAX_SKIP_REASONS: usize = 20;
@@ -96,6 +101,98 @@ pub struct Recording {
     pub debugger_free: Vec<DebuggerFree>,
     /// Screenshots that were not taken, by reason, in the order the reasons came.
     pub skipped_shots: Vec<SkippedShots>,
+    /// Where the session was recorded, as the extension read it.
+    pub environment: Environments,
+    /// The tab's address at the end, as far as the records tell: the last
+    /// page its top frame opened.
+    pub final_url: Option<String>,
+}
+
+/// What the extension read of the browser and the page during a session.
+/// Sessions recorded before it did have none.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Environments {
+    /// The first reading, at the start.
+    pub first: Option<(Millis, Environment)>,
+    /// The last reading: the end's, or the last change before the host stopped.
+    pub last: Option<(Millis, EnvironmentPhase, Environment)>,
+    /// Each reading whose viewport, zoom or pixel ratio differs from the one
+    /// before, after the first, up to [`MAX_ENVIRONMENT_CHANGES`].
+    pub changes: Vec<ViewChange>,
+    /// Changes past [`MAX_ENVIRONMENT_CHANGES`].
+    pub changes_omitted: usize,
+    /// The version of the stepcast host that saved it.
+    pub host: Option<String>,
+}
+
+/// The viewport, zoom and pixel ratio from `at` on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewChange {
+    pub at: Millis,
+    pub viewport: Option<Size>,
+    pub zoom: Option<f64>,
+    pub device_pixel_ratio: Option<f64>,
+}
+
+impl Environments {
+    /// What the first reading says, else the last: the parts that do not
+    /// change during a session (browser, platform, language).
+    pub fn any(&self) -> Option<&Environment> {
+        self.first
+            .as_ref()
+            .map(|(_, e)| e)
+            .or(self.last.as_ref().map(|(_, _, e)| e))
+    }
+
+    fn add(&mut self, t: Millis, phase: EnvironmentPhase, info: &Environment, host: &str) {
+        if self.host.is_none() && !host.is_empty() {
+            self.host = Some(truncate(host, MAX_NAME));
+        }
+        let info = clip_environment(info);
+        let view = |e: &Environment| (e.viewport, e.zoom, e.device_pixel_ratio);
+        let before = self
+            .last
+            .as_ref()
+            .map(|(_, _, e)| view(e))
+            .or(self.first.as_ref().map(|(_, e)| view(e)));
+        if let Some(before) = before
+            && before != view(&info)
+        {
+            if self.changes.len() < MAX_ENVIRONMENT_CHANGES {
+                self.changes.push(ViewChange {
+                    at: t,
+                    viewport: info.viewport,
+                    zoom: info.zoom,
+                    device_pixel_ratio: info.device_pixel_ratio,
+                });
+            } else {
+                self.changes_omitted += 1;
+            }
+        }
+        if self.first.is_none() && phase == EnvironmentPhase::Start {
+            self.first = Some((t, info.clone()));
+        }
+        self.last = Some((t, phase, info));
+    }
+}
+
+/// An environment with its text cut to what the report keeps.
+fn clip_environment(info: &Environment) -> Environment {
+    let short = |v: &Option<String>| v.as_deref().map(|v| truncate(v, MAX_NAME));
+    let mut info = info.clone();
+    info.url = info.url.as_deref().map(|v| truncate(v, MAX_TEXT));
+    info.title = short(&info.title);
+    info.language = short(&info.language);
+    info.timezone = short(&info.timezone);
+    info.extension_version = short(&info.extension_version);
+    for software in [&mut info.browser, &mut info.os].into_iter().flatten() {
+        software.name = truncate(&software.name, MAX_NAME);
+        software.version = truncate(&software.version, MAX_NAME);
+    }
+    if let Some(connection) = &mut info.connection {
+        connection.effective_type = short(&connection.effective_type);
+    }
+    info
 }
 
 /// A stretch of a session recorded without Chrome's debugger: network
@@ -545,6 +642,9 @@ impl RecordingBuilder {
             },
             Record::CaptureMode { t, mode, reason } => self.capture_mode(*t, *mode, reason),
             Record::ShotSkipped { reason, .. } => self.shot_skipped(reason),
+            Record::Environment { t, phase, info, host } => {
+                self.recording.environment.add(*t, *phase, info, host)
+            }
         }
     }
 
@@ -968,6 +1068,7 @@ impl RecordingBuilder {
         // A session cut short has no start or end record: use the events it has.
         rec.started_at = self.started.or(self.first_seen).unwrap_or_default();
         rec.ended_at = self.ended.or(self.last_seen).unwrap_or(rec.started_at);
+        rec.final_url = self.page_url.take();
         self.recording
     }
 }
@@ -1019,7 +1120,8 @@ fn record_time(record: &Record) -> Millis {
         | Record::Video { t, .. }
         | Record::VideoEnd { t, .. }
         | Record::CaptureMode { t, .. }
-        | Record::ShotSkipped { t, .. } => *t,
+        | Record::ShotSkipped { t, .. }
+        | Record::Environment { t, .. } => *t,
     }
 }
 
