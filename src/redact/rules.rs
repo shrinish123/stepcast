@@ -909,13 +909,41 @@ pub const SHAPE_SET_MAX_LEN: usize = 256;
 pub static TOKEN_SHAPE_CHECKS: LazyLock<Option<RegexSet>> =
     LazyLock::new(|| RegexSet::new(TOKEN_SHAPES.iter().map(|shape| shape.first_check().as_str())).ok());
 
-/// Which of the [`TOKEN_SHAPES`] may hold a secret in `text`: `None` means
-/// any of them (the text is long, so each shape checks for itself).
-pub fn token_shape_candidates(text: &str) -> Option<SetMatches> {
-    if text.len() > SHAPE_SET_MAX_LEN {
-        return None;
+/// Which of the [`TOKEN_SHAPES`] may hold a secret in a text.
+pub enum ShapeCandidates {
+    /// Any of them: the text is long, so each shape checks for itself.
+    Any,
+    /// These.
+    Only(SetMatches),
+    /// None: most texts.
+    No,
+}
+
+impl ShapeCandidates {
+    /// Whether the shape at `index` in [`TOKEN_SHAPES`] may hold a secret.
+    pub fn may_match(&self, index: usize) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Only(matches) => matches.matched(index),
+            Self::No => false,
+        }
     }
-    TOKEN_SHAPE_CHECKS.as_ref().map(|set| set.matches(text))
+}
+
+/// Which of the [`TOKEN_SHAPES`] may hold a secret in `text`. Most texts
+/// match none, which one search that stops at the first match tells; only
+/// a text that matches one is searched for which.
+pub fn token_shape_candidates(text: &str) -> ShapeCandidates {
+    match TOKEN_SHAPE_CHECKS.as_ref() {
+        Some(set) if text.len() <= SHAPE_SET_MAX_LEN => {
+            if set.is_match(text) {
+                ShapeCandidates::Only(set.matches(text))
+            } else {
+                ShapeCandidates::No
+            }
+        }
+        _ => ShapeCandidates::Any,
+    }
 }
 
 /// Where a token can start, as a pattern prefix that is not captured: at the
@@ -1214,12 +1242,22 @@ mod tests {
                     "shape {index} on {text:?}"
                 );
             }
-            match token_shape_candidates(&text) {
-                Some(candidates) => assert_eq!(
-                    candidates.iter().collect::<Vec<_>>(),
-                    matches.iter().collect::<Vec<_>>()
-                ),
-                None => assert!(text.len() > SHAPE_SET_MAX_LEN),
+            let candidates = token_shape_candidates(&text);
+            if text.len() > SHAPE_SET_MAX_LEN {
+                assert!(matches!(candidates, ShapeCandidates::Any));
+            }
+            for index in 0..TOKEN_SHAPES.len() {
+                assert!(
+                    candidates.may_match(index) || !matches.matched(index),
+                    "shape {index} on {text:?}"
+                );
+                if text.len() <= SHAPE_SET_MAX_LEN {
+                    assert_eq!(
+                        candidates.may_match(index),
+                        matches.matched(index),
+                        "shape {index} on {text:?}"
+                    );
+                }
             }
         }
     }

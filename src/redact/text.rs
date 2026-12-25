@@ -141,7 +141,7 @@ impl Redactor {
     /// [`Redactor::redact_text_as`], or `None` when the text comes out as it
     /// went in. Each pass hands on the text it was given unless it changed
     /// something, so text without secrets, most of it, is not copied.
-    fn redact_text_changed(&mut self, text: &str, kind: TextKind) -> Option<String> {
+    pub(super) fn redact_text_changed(&mut self, text: &str, kind: TextKind) -> Option<String> {
         if let Some(out) = self.redact_text_as_json(text) {
             return out;
         }
@@ -259,10 +259,7 @@ impl Redactor {
         let mut out: Option<String> = None;
         let mut candidates = rules::token_shape_candidates(text);
         for (index, shape) in rules::TOKEN_SHAPES.iter().enumerate() {
-            if candidates
-                .as_ref()
-                .is_some_and(|candidates| !candidates.matched(index))
-            {
+            if !candidates.may_match(index) {
                 continue;
             }
             let current = out.as_deref().unwrap_or(text);
