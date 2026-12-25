@@ -395,6 +395,33 @@ impl ReportPage<'_> {
         SCRIPT
     }
 
+    /// A summary tile's value, by its label: "1:40.5" for "Duration".
+    fn stat(&self, label: &str) -> &str {
+        self.stats
+            .iter()
+            .find(|stat| stat.label == label)
+            .map_or(NONE, |stat| stat.value.as_str())
+    }
+
+    fn duration(&self) -> &str {
+        self.stat("Duration")
+    }
+
+    /// The count on the Steps tab of the panel beside the player.
+    fn step_count(&self) -> &str {
+        self.stat("Steps")
+    }
+
+    /// Console rows marked as problems, for the dot on the Console tab.
+    fn console_problems(&self) -> usize {
+        self.console.iter().filter(|m| m.problem).count()
+    }
+
+    /// Failed requests, for the dot on the Network tab.
+    fn network_problems(&self) -> usize {
+        self.requests.iter().filter(|r| r.class == "bad").count()
+    }
+
     /// The icon class of a timeline row that has no step number.
     fn marker_icon(&self, class: &str) -> &'static str {
         match class {
@@ -1814,7 +1841,11 @@ mod tests {
             scripts, 4,
             "the theme's, the report's, rrweb's replayer and the player"
         );
-        assert!(html.contains(r##"<a href="#media">Replay</a>"##));
+        assert!(html.contains(r#"<section class="media" id="media" aria-label="Replay">"#));
+        // The devtools panel is beside it, with a tab for each pane.
+        for pane in ["steps", "console", "network", "info"] {
+            assert!(html.contains(&format!(r#"aria-controls="{pane}""#)), "{pane}");
+        }
         // Rows are timed from the recording's start, which the replay is told.
         assert!(html.contains(r#"data-at="500""#));
         assert!(html.contains(r#"data-start="1766570400000""#));

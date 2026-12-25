@@ -95,37 +95,425 @@
   }
   const filterOf = (element) => filters.find(({ section }) => section.contains(element));
 
-  // Marks the tab of the section the address points into.
-  const tabs = Array.from(document.querySelectorAll('.tabs a'));
-  const markTab = () => {
-    const target = location.hash ? document.getElementById(location.hash.slice(1)) : null;
-    // The replay and the video are under one link.
-    const section = target?.closest('#media') ?? target?.closest('section');
-    for (const tab of tabs) {
-      if (section && tab.hash === `#${section.id}`) {
-        tab.setAttribute('aria-current', 'true');
+
+  // The devtools panel beside the player: Steps, Console, Network and Info,
+  // one pane at a time under tabs. Without scripts every pane shows, one
+  // below the other. Each pane is a section the tabs control by its id.
+  const devtools = document.getElementById('devtools');
+  const devtoolsTabs = Array.from(document.querySelectorAll('.devtools-tabs > [role="tab"]'));
+  const panes = new Map();
+  let shownPane = null;
+
+  /** Shows the pane `name` (a pane's id) under its tab. */
+  const selectPane = (name) => {
+    if (!panes.has(name) || name === shownPane) {
+      return;
+    }
+    shownPane = name;
+    for (const tab of devtoolsTabs) {
+      const selected = tab.getAttribute('aria-controls') === name;
+      tab.setAttribute('aria-selected', String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+    }
+    for (const [id, pane] of panes) {
+      pane.element.hidden = id !== name;
+    }
+    // The row the playhead is at, in sight in the pane just shown.
+    follow(panes.get(name), false);
+  };
+
+  /** The pane holding `element`, if any. */
+  const paneOf = (element) => {
+    for (const pane of panes.values()) {
+      if (pane.element.contains(element)) {
+        return pane;
+      }
+    }
+    return null;
+  };
+
+  /** Keyboard for a row of tabs: arrows, Home and End. */
+  const tabKeys = (list, tabs, current, choose) => {
+    list.addEventListener('keydown', (event) => {
+      const at = tabs.findIndex((tab) => tab.getAttribute('aria-controls') === current());
+      const step = { ArrowLeft: tabs.length - 1, ArrowRight: 1 }[event.key];
+      let next;
+      if (step !== undefined) {
+        next = tabs[(at + step) % tabs.length];
+      } else if (event.key === 'Home' || event.key === 'End') {
+        next = event.key === 'Home' ? tabs[0] : tabs[tabs.length - 1];
       } else {
-        tab.removeAttribute('aria-current');
+        return;
+      }
+      choose(next.getAttribute('aria-controls'));
+      next.focus();
+      event.preventDefault();
+    });
+  };
+
+  // ── Playback sync. Every pane's rows with data-at (ms after the recording
+  // started) are marked as the playhead passes them: .past for rows at or
+  // before it, .current (and aria-current) for the last of those. The list
+  // in sight follows playback, unless the reader scrolled it in the last few
+  // seconds. A .seek button in a row shows that moment in the player; a
+  // click anywhere on a step's row does too.
+  const FOLLOW_PAUSE_MS = 4000;
+
+  /** Reads a pane's rows: elements with data-at, in time order. */
+  const readRows = (pane, rows) => {
+    for (const row of pane.rows) {
+      row.classList.remove('past', 'current');
+      row.removeAttribute('aria-current');
+    }
+    const list = Array.from(rows ?? pane.element.querySelectorAll('[data-at]'))
+      .filter((row) => Number.isFinite(Number(row.dataset.at)));
+    // Stable: rows at one moment keep their order.
+    list.sort((a, b) => Number(a.dataset.at) - Number(b.dataset.at));
+    pane.rows = list;
+    pane.times = list.map((row) => Number(row.dataset.at));
+    pane.index = -1;
+    pane.current = null;
+  };
+
+  /** The index of the last of `times` at or before `at`; -1 for none. */
+  const lastAtOrBefore = (times, at) => {
+    let low = 0;
+    let high = times.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      // Half a millisecond of slack for a time read back from the player.
+      if (times[middle] <= at + 0.5) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
+    }
+    return low - 1;
+  };
+
+  /** Keeps the pane's current row in sight, if the pane scrolls and is shown. */
+  function follow(pane, smooth) {
+    const row = pane?.current;
+    if (!row || pane.element.hidden || Date.now() - pane.scrolledAt < FOLLOW_PAUSE_MS) {
+      return;
+    }
+    const box = pane.element;
+    if (box.scrollHeight <= box.clientHeight) {
+      return;
+    }
+    const header = box.querySelector(':scope > .panel-header');
+    const top = row.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop;
+    const covered = header && getComputedStyle(header).position === 'sticky' ? header.offsetHeight : 0;
+    if (top < box.scrollTop + covered || top + row.offsetHeight > box.scrollTop + box.clientHeight) {
+      box.scrollTo({ top: top - covered - box.clientHeight / 3, behavior: smooth ? 'smooth' : 'auto' });
+    }
+  }
+
+  /** Marks `row` as the pane's current one. */
+  const setCurrent = (pane, row) => {
+    if (row === pane.current) {
+      return;
+    }
+    pane.current?.classList.remove('current');
+    pane.current?.removeAttribute('aria-current');
+    pane.current = row;
+    if (row) {
+      row.classList.add('current');
+      row.setAttribute('aria-current', pane.element.id === 'steps' ? 'step' : 'true');
+    }
+  };
+
+  /** Marks the rows of `pane` at `at`. */
+  const markPane = (pane, at, smooth) => {
+    const index = lastAtOrBefore(pane.times, at);
+    if (index !== pane.index) {
+      const [from, to] = index > pane.index ? [pane.index + 1, index] : [index + 1, pane.index];
+      for (let i = Math.max(from, 0); i <= to; i += 1) {
+        pane.rows[i].classList.toggle('past', i <= index);
+      }
+      pane.index = index;
+    }
+    setCurrent(pane, pane.rows[index] ?? null);
+    if (smooth !== null) {
+      follow(pane, smooth);
+    }
+  };
+
+  const markAll = (at, smooth) => {
+    for (const pane of panes.values()) {
+      markPane(pane, at, smooth);
+    }
+  };
+
+  /**
+   * Adds a pane to the panel, or reads its rows again after they changed.
+   * `name` is the id of its tab's aria-controls; `rows` defaults to the
+   * elements with data-at inside it.
+   */
+  const registerPanel = (name, element, rows) => {
+    let pane = panes.get(name);
+    if (!pane) {
+      pane = { element, rows: [], times: [], index: -1, current: null, scrolledAt: 0 };
+      panes.set(name, pane);
+      // The reader's own scrolling pauses following for a moment.
+      const scrolled = () => {
+        pane.scrolledAt = Date.now();
+      };
+      element.addEventListener('wheel', scrolled, { passive: true });
+      element.addEventListener('touchmove', scrolled, { passive: true });
+      element.addEventListener('keydown', (event) => {
+        if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) {
+          scrolled();
+        }
+      });
+    }
+    pane.element = element;
+    readRows(pane, rows);
+    if (lastAt !== null) {
+      markPane(pane, lastAt, null);
+    }
+  };
+
+  // The players: the replay and the video. Each is an object the media
+  // panel holds: show(at, inSight), now() and pause(), with `at` in ms after
+  // the recording started; it tells where it is with moved(at, playing).
+  // The video's player is below; the replay's comes from replay.js, with a
+  // `stepcast:player` event, once its events are unpacked. With both, a
+  // switch above them shows one at a time, at the moment the other was at.
+  const media = document.getElementById('media');
+  const mediaPanels = media ? Array.from(media.querySelectorAll(':scope > .panel')) : [];
+  const mediaTabs = media ? Array.from(media.querySelectorAll('.media-tab')) : [];
+  const players = new Map();
+  // The media panel in sight; without the switch, every panel is.
+  let shown = mediaPanels[0]?.id ?? null;
+  // The moment a row asked for, for a player that comes later.
+  let wanted = null;
+  // Where the player in sight is, once it has said.
+  let lastAt = null;
+  // A row chosen from a list stays marked until the player gets to it, as
+  // the replay plays from a moment before it.
+  let pinnedUntil = null;
+  const listeners = new Set();
+
+  /**
+   * A player is at `at`, `playing` or not (it was moved, or paused). Only
+   * the one in sight moves the marks, and it keeps the current row in sight
+   * as it plays. A pinned row stays marked while the player plays up to it,
+   * or stands at its moment (another row may share it).
+   */
+  const moved = (id, at, playing) => {
+    if (id !== shown || !Number.isFinite(at)) {
+      return;
+    }
+    lastAt = at;
+    for (const listener of listeners) {
+      listener(at, playing);
+    }
+    if (pinnedUntil !== null) {
+      const before = playing ? at < pinnedUntil : Math.abs(at - pinnedUntil) <= 0.5;
+      if (before) {
+        return;
+      }
+      pinnedUntil = null;
+    }
+    markAll(at, playing ? true : null);
+  };
+
+  const register = (id, player) => {
+    if (!id || players.has(id)) {
+      return;
+    }
+    players.set(id, player);
+    player.moved = (at, playing) => moved(id, at, playing);
+    // A row chosen before this player came is shown, paused.
+    if (wanted !== null) {
+      player.show(wanted, false);
+    } else {
+      moved(id, player.now() ?? NaN, false);
+    }
+  };
+
+  /**
+   * Shows the moment `at` in every player, playing the one in sight (from
+   * just before, for the replay) unless `play` is false. `row`, when given,
+   * is marked as the current one of its pane until the player gets there.
+   */
+  const seek = (at, { play = true, row = null } = {}) => {
+    if (!Number.isFinite(at)) {
+      return;
+    }
+    wanted = at;
+    pinnedUntil = at;
+    markAll(at, null);
+    const pane = row ? paneOf(row) : null;
+    if (pane) {
+      setCurrent(pane, row);
+    }
+    for (const [id, player] of players) {
+      player.show(at, play && id === shown);
+    }
+    // Stacked, the player is above the lists: bring it into sight.
+    if (media) {
+      const box = media.getBoundingClientRect();
+      if (box.bottom < 0 || box.top > window.innerHeight) {
+        media.scrollIntoView({ block: 'start', behavior: 'smooth' });
       }
     }
   };
 
-  // Opens the row the address points to, even if a filter hid it. A
-  // timeline row (a screenshot an unchanged one links to) is only shown.
-  const reveal = () => {
-    markTab();
-    const row = location.hash ? document.getElementById(location.hash.slice(1)) : null;
-    if (!row || (row.tagName !== 'TR' && row.tagName !== 'LI')) {
+  /** Shows the media panel `id`, at the moment the one in sight was at. */
+  const selectMedia = (id) => {
+    if (id === shown) {
       return;
     }
+    const from = players.get(shown);
+    const at = from?.now() ?? null;
+    from?.pause();
+    shown = id;
+    for (const tab of mediaTabs) {
+      const selected = tab.getAttribute('aria-controls') === id;
+      tab.setAttribute('aria-selected', String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+    }
+    for (const panel of mediaPanels) {
+      panel.hidden = panel.id !== id;
+    }
+    if (at !== null) {
+      // Also for a player still on its way.
+      wanted = at;
+      pinnedUntil = null;
+      players.get(id)?.show(at, false);
+      lastAt = at;
+      markAll(at, false);
+    }
+  };
+
+  if (mediaTabs.length > 1) {
+    for (const panel of mediaPanels) {
+      panel.setAttribute('role', 'tabpanel');
+      const tab = mediaTabs.find((t) => t.getAttribute('aria-controls') === panel.id);
+      if (tab) {
+        panel.setAttribute('aria-labelledby', tab.id);
+      }
+      panel.hidden = panel.id !== shown;
+    }
+    const switcher = media.querySelector('.media-switch');
+    switcher.hidden = false;
+    switcher.addEventListener('click', (event) => {
+      const tab = event.target.closest('.media-tab');
+      if (tab) {
+        selectMedia(tab.getAttribute('aria-controls'));
+      }
+    });
+    tabKeys(switcher, mediaTabs, () => shown, selectMedia);
+  }
+
+  if (media) {
+    media.addEventListener('stepcast:player', (event) => {
+      register(event.target.closest('.panel')?.id, event.detail);
+    });
+  }
+
+  // The panes and their tabs.
+  if (devtools) {
+    for (const tab of devtoolsTabs) {
+      const element = document.getElementById(tab.getAttribute('aria-controls'));
+      if (element) {
+        element.setAttribute('role', 'tabpanel');
+        element.setAttribute('aria-labelledby', tab.id);
+        element.tabIndex = -1;
+        registerPanel(element.id, element);
+      }
+    }
+    devtools.classList.add('tabbed');
+    devtools.querySelector('.devtools-bar').hidden = false;
+    shownPane = null;
+    selectPane(devtoolsTabs[0]?.getAttribute('aria-controls'));
+    const tabList = devtools.querySelector('.devtools-tabs');
+    tabList.addEventListener('click', (event) => {
+      const tab = event.target.closest('[role="tab"]');
+      if (tab) {
+        selectPane(tab.getAttribute('aria-controls'));
+      }
+    });
+    tabKeys(tabList, devtoolsTabs, () => shownPane, selectPane);
+
+    // Full width below the player, or beside it.
+    const widen = devtools.querySelector('.devtools-widen');
+    if (widen) {
+      widen.addEventListener('click', () => {
+        const wide = widen.getAttribute('aria-pressed') !== 'true';
+        widen.setAttribute('aria-pressed', String(wide));
+        widen.setAttribute('aria-label', wide ? 'Show the panel beside the player' : 'Show the panel at full width, below the player');
+        widen.title = wide ? 'Beside the player' : 'Full width';
+        widen.querySelector('.icon').className = `icon ${wide ? 'i-close-fullscreen' : 'i-open-in-full'}`;
+        devtools.parentElement.classList.toggle('wide', wide);
+      });
+    }
+
+    devtools.addEventListener('click', (event) => {
+      const row = event.target.closest('[data-at]');
+      if (!row || !devtools.contains(row)) {
+        return;
+      }
+      // A row's time seeks; so does a click anywhere on a step's row, apart
+      // from its links and the screenshot buttons.
+      const onSeek = event.target.closest('.seek');
+      const onStep = row.matches('.timeline li') && !event.target.closest('a, button, summary, input, label');
+      if (onSeek || onStep) {
+        seek(Number(row.dataset.at), { row });
+      }
+    });
+  }
+
+  /** Shows the pane holding `row`, scrolls to it and shows its moment. */
+  const selectRow = (row) => {
+    const pane = paneOf(row);
+    if (!pane) {
+      return;
+    }
+    selectPane(pane.element.id);
     if (row.hidden) {
       filterOf(row)?.set(false);
     }
-    const details = row.querySelector('details');
+    pane.scrolledAt = Date.now();
+    row.scrollIntoView({ block: 'center' });
+    if (row.dataset.at !== undefined) {
+      seek(Number(row.dataset.at), { row });
+    }
+  };
+
+  // Opens the row the address points to, even if a filter hid it, showing
+  // its pane first. A timeline row (a screenshot an unchanged one links to)
+  // is only shown. A link to a pane shows it; to a media panel the switch
+  // hides, that one.
+  const reveal = () => {
+    const target = location.hash ? document.getElementById(location.hash.slice(1)) : null;
+    if (!target) {
+      return;
+    }
+    if (mediaPanels.includes(target)) {
+      selectMedia(target.id);
+      return;
+    }
+    const pane = paneOf(target);
+    if (pane) {
+      selectPane(pane.element.id);
+    }
+    if (target.tagName !== 'TR' && target.tagName !== 'LI') {
+      return;
+    }
+    if (target.hidden) {
+      filterOf(target)?.set(false);
+    }
+    const details = target.querySelector('details');
     if (details) {
       details.open = true;
     }
-    row.scrollIntoView({ block: 'center' });
+    if (pane) {
+      pane.scrolledAt = Date.now();
+    }
+    target.scrollIntoView({ block: 'center' });
   };
 
   document.addEventListener('click', (event) => {
@@ -146,200 +534,62 @@
     const tile = event.target.closest('a.stat');
     if (tile) {
       filterOf(document.getElementById(tile.hash.slice(1)))?.set(tile.hasAttribute('data-problems'));
+      if (location.hash === tile.hash) {
+        reveal();
+      }
     }
   });
   window.addEventListener('hashchange', reveal);
   reveal();
 
-  // The replay and the video beside the steps. A click on a step's row, or
-  // on its time, shows that moment in each of them, and the step on screen
-  // is marked as the one in sight plays. With both, a switch above them
-  // shows one at a time, at the moment the other was at. Each is a player
-  // the panel holds: show(at, inSight), now() and pause(), with `at` in ms
-  // after the recording started; it tells where it is with moved(). The
-  // video's player is below; the replay's comes from replay.js, with a
-  // `stepcast:player` event, once its events are unpacked.
-  const media = document.getElementById('media');
+  /**
+   * window.stepcast, for the panes' own code (a pane is a section in
+   * #devtools whose id a tab's aria-controls names: steps, console,
+   * network, info). Times are ms after the recording started, as in the
+   * rows' data-at.
+   *
+   * - registerPanel(name, element, rows?): adds a pane, or reads its rows
+   *   again after they were rendered. `rows` defaults to the elements with
+   *   data-at inside `element`. Those rows get .past and .current as the
+   *   playhead passes them, the list follows playback, and a .seek button
+   *   in a row seeks the player.
+   * - onTime(callback): calls back with (at, playing) whenever the
+   *   playhead moves; returns a function that stops it.
+   * - seek(at, { play = true, row }): shows `at` in the players; `row`
+   *   stays marked as current until the player gets there.
+   * - selectPane(name), selectRow(row): show a pane; show a row in its
+   *   pane, scroll to it and seek to it.
+   * - setCount(name, count, problems): the numbers on a pane's tab.
+   * - now(): where the player in sight is, or null before it says.
+   *
+   * A `stepcast:ready` event on document says it is there.
+   */
+  window.stepcast = {
+    registerPanel,
+    onTime(callback) {
+      listeners.add(callback);
+      return () => listeners.delete(callback);
+    },
+    seek,
+    selectPane,
+    selectRow,
+    setCount(name, count, problems = 0) {
+      const tab = devtoolsTabs.find((t) => t.getAttribute('aria-controls') === name);
+      const total = tab?.querySelector('[data-count]');
+      if (total) {
+        total.textContent = Number(count).toLocaleString('en-US');
+      }
+      const bad = tab?.querySelector('[data-problems]');
+      if (bad) {
+        bad.textContent = Number(problems).toLocaleString('en-US');
+        bad.hidden = !problems;
+      }
+    },
+    now: () => lastAt,
+  };
+  document.dispatchEvent(new Event('stepcast:ready'));
+
   if (media) {
-    const steps = document.getElementById('steps');
-    const rows = Array.from(document.querySelectorAll('.timeline li[data-at]'));
-    const times = rows.map((row) => Number(row.dataset.at));
-    const panels = Array.from(media.querySelectorAll(':scope > .panel'));
-    const mediaTabs = Array.from(media.querySelectorAll('.media-tab'));
-    const players = new Map();
-    // The panel in sight; without the switch, every panel is.
-    let shown = panels[0]?.id ?? null;
-    // The moment a step asked for, for a player that comes later.
-    let wanted = null;
-    let current = null;
-    // A step chosen from the list stays marked until the player gets to it,
-    // as the replay plays from a moment before it.
-    let pinnedUntil = null;
-
-    // The last step at or before `at`.
-    const rowAt = (at) => {
-      let low = 0;
-      let high = times.length;
-      while (low < high) {
-        const middle = (low + high) >> 1;
-        // Half a millisecond of slack for a time read back from the player.
-        if (times[middle] <= at + 0.5) {
-          low = middle + 1;
-        } else {
-          high = middle;
-        }
-      }
-      return rows[low - 1] ?? null;
-    };
-
-    /** Marks `row`, keeping it in sight in the steps list when that scrolls on its own. */
-    const mark = (row, follow) => {
-      if (row === current) {
-        return;
-      }
-      current?.classList.remove('current');
-      current?.removeAttribute('aria-current');
-      current = row;
-      if (!current) {
-        return;
-      }
-      current.classList.add('current');
-      current.setAttribute('aria-current', 'step');
-      if (follow && steps && steps.scrollHeight > steps.clientHeight) {
-        const top = current.offsetTop - steps.offsetTop;
-        if (top < steps.scrollTop || top + current.offsetHeight > steps.scrollTop + steps.clientHeight) {
-          steps.scrollTo({ top: top - steps.clientHeight / 3, behavior: 'smooth' });
-        }
-      }
-    };
-
-    /**
-     * A player is at `at`, `playing` or not (it was moved, or paused). Only
-     * the one in sight moves the mark, and it keeps the step in sight as it
-     * plays. A pinned step stays marked while the player plays up to it, or
-     * stands at its moment (another step may share it).
-     */
-    const moved = (id, at, playing) => {
-      if (id !== shown || !Number.isFinite(at)) {
-        return;
-      }
-      if (pinnedUntil !== null) {
-        const before = playing ? at < pinnedUntil : Math.abs(at - pinnedUntil) <= 0.5;
-        if (before) {
-          return;
-        }
-        pinnedUntil = null;
-      }
-      mark(rowAt(at), playing);
-    };
-
-    const register = (id, player) => {
-      if (!id || players.has(id)) {
-        return;
-      }
-      players.set(id, player);
-      player.moved = (at, playing) => moved(id, at, playing);
-      // A step chosen before this player came is shown, paused.
-      if (wanted !== null) {
-        player.show(wanted, false);
-      } else {
-        moved(id, player.now() ?? NaN, false);
-      }
-    };
-
-    /** Shows the panel `id`, at the moment the one in sight was at. */
-    const select = (id) => {
-      if (id === shown) {
-        return;
-      }
-      const from = players.get(shown);
-      const at = from?.now() ?? null;
-      from?.pause();
-      shown = id;
-      for (const tab of mediaTabs) {
-        const selected = tab.getAttribute('aria-controls') === id;
-        tab.setAttribute('aria-selected', String(selected));
-        tab.tabIndex = selected ? 0 : -1;
-      }
-      for (const panel of panels) {
-        panel.hidden = panel.id !== id;
-      }
-      if (at !== null) {
-        // Also for a player still on its way.
-        wanted = at;
-        pinnedUntil = null;
-        players.get(id)?.show(at, false);
-        mark(rowAt(at), false);
-      }
-    };
-
-    if (mediaTabs.length > 1) {
-      for (const panel of panels) {
-        panel.setAttribute('role', 'tabpanel');
-        const tab = mediaTabs.find((t) => t.getAttribute('aria-controls') === panel.id);
-        if (tab) {
-          panel.setAttribute('aria-labelledby', tab.id);
-        }
-        panel.hidden = panel.id !== shown;
-      }
-      media.querySelector('.media-switch').hidden = false;
-      media.addEventListener('click', (event) => {
-        const tab = event.target.closest('.media-tab');
-        if (tab) {
-          select(tab.getAttribute('aria-controls'));
-        }
-      });
-      media.querySelector('.media-switch').addEventListener('keydown', (event) => {
-        const at = mediaTabs.findIndex((tab) => tab.getAttribute('aria-controls') === shown);
-        const step = { ArrowLeft: mediaTabs.length - 1, ArrowRight: 1 }[event.key];
-        let next;
-        if (step !== undefined) {
-          next = mediaTabs[(at + step) % mediaTabs.length];
-        } else if (event.key === 'Home' || event.key === 'End') {
-          next = event.key === 'Home' ? mediaTabs[0] : mediaTabs[mediaTabs.length - 1];
-        } else {
-          return;
-        }
-        select(next.getAttribute('aria-controls'));
-        next.focus();
-        event.preventDefault();
-      });
-    }
-
-    // A section link to a panel the switch hides shows it.
-    const showLinked = () => {
-      const target = location.hash ? document.getElementById(location.hash.slice(1)) : null;
-      if (target && panels.includes(target)) {
-        select(target.id);
-      }
-    };
-    window.addEventListener('hashchange', showLinked);
-    showLinked();
-
-    media.addEventListener('stepcast:player', (event) => {
-      register(event.target.closest('.panel')?.id, event.detail);
-    });
-
-    document.querySelector('.timeline')?.addEventListener('click', (event) => {
-      const row = event.target.closest('li[data-at]');
-      // Links and the screenshot buttons do their own thing.
-      if (!row || (event.target.closest('a, button') && !event.target.closest('.seek'))) {
-        return;
-      }
-      const at = Number(row.dataset.at);
-      wanted = at;
-      pinnedUntil = at;
-      mark(row, false);
-      for (const [id, player] of players) {
-        player.show(at, id === shown);
-      }
-      // Stacked, the panels are above the list: bring them into sight.
-      const box = media.getBoundingClientRect();
-      if (box.bottom < 0 || box.top > window.innerHeight) {
-        media.scrollIntoView({ block: 'start', behavior: 'smooth' });
-      }
-    });
-
     const video = document.getElementById('session-video');
     if (video) {
       // When the video's first frame was recorded, in ms after the recording started.

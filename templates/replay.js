@@ -86,6 +86,9 @@
       const mark = document.createElement('span');
       mark.className = row.classList.contains('problem') ? 'replay-mark problem' : 'replay-mark';
       mark.style.left = `${(offset / Math.max(totalTime, 1)) * 100}%`;
+      // A click on a mark shows its row in the steps, and plays it.
+      mark.title = row.querySelector('.row-title')?.textContent ?? '';
+      mark.addEventListener('click', () => window.stepcast?.selectRow(row));
       marks.append(mark);
     }
 

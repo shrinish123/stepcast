@@ -57,8 +57,6 @@
     --space-row-y: 12px;
     --space-panel-x: 16px;
     --space-page-gap: 24px;
-    /* The section bar stays at the top as the page scrolls. */
-    --nav-h: 48px;
     /* A soft red behind a problem row, readable in both themes. */
     --problem-fill: color-mix(in srgb, var(--color-error) 8%, var(--color-surface-container));
   }
@@ -67,7 +65,6 @@
 
   /* ── Base ── */
   * { box-sizing: border-box; }
-  html { scroll-padding-top: calc(var(--nav-h) + 8px); }
   body { margin: 0; font: 400 14px/20px var(--font-body); background: var(--color-background); color: var(--color-on-surface); -webkit-font-smoothing: antialiased; }
   ::selection { background: color-mix(in srgb, var(--color-primary) 30%, transparent); }
   main { max-width: 1200px; margin: 0 auto; padding: 0 24px 48px; }
@@ -103,6 +100,8 @@
   .i-bolt::before { content: "\ea0b"; } .i-sync-alt::before { content: "\ea18"; } .i-computer::before { content: "\e31e"; }
   .i-calendar::before { content: "\e935"; } .i-keyboard::before { content: "\e312"; } .i-mouse::before { content: "\e323"; }
   .i-arrow-upward::before { content: "\e5d8"; } .i-arrow-back::before { content: "\e5c4"; } .i-hourglass::before { content: "\e88b"; }
+  .i-open-in-full::before { content: "\f1ce"; } .i-close-fullscreen::before { content: "\f1cf"; } .i-right-panel::before { content: "\f704"; }
+  .i-bottom-panel::before { content: "\f729"; }
 
   /* ── Shared components, for every panel ── */
   /* Buttons: one control height; the one main action per view is ink. */
@@ -210,15 +209,6 @@
   .stat.alert .stat-value { color: var(--color-error); }
   .stat.alert .stat-label::after { content: "\f8b6" / ""; margin-left: 4px; font-family: "Material Symbols Outlined"; font-weight: 200; font-size: 14px; vertical-align: -2px; color: var(--color-error); }
 
-  /* ── Section bar, kept at the top ── */
-  .tabs { position: sticky; top: 0; z-index: 5; display: flex; gap: 4px; height: var(--nav-h); align-items: stretch; margin: 12px 0 var(--space-page-gap); overflow-x: auto; background: var(--color-background); border-bottom: 1px solid var(--color-outline-variant); scrollbar-width: none; }
-  .tabs a { display: inline-flex; align-items: center; gap: 6px; padding: 0 10px; color: var(--color-on-surface-variant); text-decoration: none; font-size: 13.5px; font-weight: 500; white-space: nowrap; transition: color 150ms, box-shadow 150ms; }
-  .tabs a:first-child { padding-left: 0; }
-  .tabs a:hover, .tabs a[aria-current] { color: var(--color-on-surface); }
-  .tabs a[aria-current] { box-shadow: inset 0 -2px 0 var(--color-on-surface); }
-  .tabs .chip { height: 18px; padding: 0 5px; font-size: 11px; }
-  .tabs .chip.bad { margin-left: -2px; }
-
   /* ── Steps ── */
   ol.timeline { list-style: none; margin: 0; padding: 0; }
   .timeline li { position: relative; display: grid; grid-template-columns: 52px 24px minmax(0, 1fr); gap: 4px 12px; padding: 10px var(--space-panel-x); border-top: 1px solid var(--color-outline-variant); align-items: start; transition: background-color 150ms; }
@@ -245,22 +235,59 @@
   .timeline li:target { box-shadow: inset 3px 0 0 var(--color-primary); }
   .seek { font: inherit; font-size: 13px; color: var(--color-on-surface-muted); font-variant-numeric: tabular-nums; background: none; border: 0; padding: 1px 0 0; text-align: left; cursor: pointer; border-radius: var(--radius-chip); transition: color 150ms; }
   .seek:hover { color: var(--color-on-surface); text-decoration: underline; text-underline-offset: 3px; }
-  .with-media .timeline li[data-at] { cursor: pointer; }
-  .with-media .timeline li[data-at]:not(.problem):hover { background: var(--color-surface-container-low); }
+  .timeline li[data-at] { cursor: pointer; }
+  .timeline li[data-at]:not(.problem):hover { background: var(--color-surface-container-low); }
   .timeline li.current { box-shadow: inset 3px 0 0 var(--color-primary); }
   .timeline li.current:not(.problem) { background: color-mix(in srgb, var(--color-primary) 6%, var(--color-surface-container)); }
   .timeline li.current .seek { color: var(--color-primary); font-weight: 600; }
 
-  /* ── The replay and the video beside the steps; above them on a narrow screen ── */
-  .with-media { display: grid; gap: var(--space-page-gap); margin-bottom: var(--space-page-gap); }
-  .with-media > .panel, .media > .panel { margin-bottom: 0; }
+  /* ── The player (replay and video) with the devtools panel beside it; on a
+     narrow screen, or widened, the panel is below the player ── */
+  .with-media, .workspace { display: grid; gap: var(--space-page-gap); margin: var(--space-page-gap) 0; }
+  .media > .panel { margin-bottom: 0; }
   .media { display: grid; gap: 12px; align-content: start; min-width: 0; }
   @media (min-width: 1100px) {
-    .with-media { grid-template-columns: minmax(0, 3fr) minmax(380px, 2fr); align-items: start; }
-    .media { position: sticky; top: calc(var(--nav-h) + 16px); }
-    .with-media > #steps { position: sticky; top: calc(var(--nav-h) + 16px); max-height: calc(100vh - var(--nav-h) - 32px); overflow-y: auto; }
-    .with-media > #steps > .panel-header { position: sticky; top: 0; z-index: 1; background: var(--color-surface-container); }
+    .with-media:not(.wide) { grid-template-columns: minmax(0, 3fr) minmax(400px, 2fr); align-items: start; }
+    .with-media:not(.wide) > .media { position: sticky; top: 16px; }
+    .with-media:not(.wide) > .devtools.tabbed { position: sticky; top: 16px; height: calc(100vh - 32px); }
+    .with-media.wide > .devtools.tabbed { height: calc(100vh - 32px); }
   }
+
+  /* ── Devtools panel: Steps, Console, Network and Info, one at a time once
+     the script runs (all of them, one below the other, without it). Each
+     pane is a .panel; in the panel it loses its frame. ── */
+  .devtools { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .devtools > .panel { margin-bottom: var(--space-page-gap); }
+  .devtools.tabbed { background: var(--color-surface-container); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-lg); overflow: hidden; }
+  .devtools.tabbed > .panel { flex: 1 1 auto; min-height: 0; margin: 0; border: 0; border-radius: 0; overflow: auto; }
+  .devtools.tabbed > .panel[hidden] { display: none; }
+  .devtools.tabbed > .panel > .panel-header { position: sticky; top: 0; z-index: 2; background: var(--color-surface-container); }
+  /* The tab says what the pane is: its heading stays for screen readers, and
+     a header with nothing else in it goes. */
+  .devtools.tabbed > .panel > .panel-header > h2 { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .devtools.tabbed > .panel > .panel-header:not(:has(> :not(h2))) { display: none; }
+  .devtools-bar { display: flex; align-items: center; gap: 8px; min-height: var(--panel-header-h); padding: 0 8px 0 4px; border-bottom: 1px solid var(--color-outline-variant); background: var(--color-surface-container-low); }
+  .devtools-bar[hidden] { display: none; }
+  .devtools-tabs { display: flex; align-self: stretch; gap: 2px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+  .devtools-tabs > button { display: inline-flex; align-items: center; gap: 6px; padding: 0 12px; font: inherit; font-size: 13.5px; font-weight: 500; color: var(--color-on-surface-variant); background: none; border: 0; cursor: pointer; white-space: nowrap; transition: color 150ms, box-shadow 150ms; }
+  .devtools-tabs > button:hover { color: var(--color-on-surface); }
+  .devtools-tabs > button[aria-selected="true"] { color: var(--color-on-surface); box-shadow: inset 0 -2px 0 var(--color-on-surface); }
+  .devtools-tabs > button:focus-visible { outline-offset: -2px; }
+  .devtools-tabs .chip { height: 18px; padding: 0 5px; font-size: 11px; }
+  .devtools-tabs .chip[hidden] { display: none; }
+  .devtools-tabs .chip + .chip { margin-left: -2px; }
+  .devtools-widen { margin-left: auto; }
+  /* Rows the playhead has passed, and the one it is at, in every pane:
+     rows with data-at get .past and .current from the script. */
+  .devtools [data-at].past > :first-child, .devtools tr[data-at].past > td:first-child { color: var(--color-on-surface-variant); }
+  .devtools tr[data-at].current > td { background: color-mix(in srgb, var(--color-primary) 6%, var(--color-surface-container)); }
+  .devtools tr[data-at].current > td:first-child { box-shadow: inset 3px 0 0 var(--color-primary); }
+  /* Key and value rows, for Info and any details list. */
+  .kv { margin: 0; }
+  .kv > div { display: grid; grid-template-columns: minmax(96px, 160px) minmax(0, 1fr); gap: 4px 16px; padding: 10px var(--space-panel-x); border-top: 1px solid var(--color-outline-variant); }
+  .kv > div:first-child { border-top: 0; }
+  .kv dt { color: var(--color-on-surface-variant); font-size: 13px; }
+  .kv dd { margin: 0; overflow-wrap: anywhere; }
   .media-switch { justify-self: start; }
   .media > .panel[hidden] { display: none; }
   .replay-status:empty { display: none; }
@@ -272,9 +299,12 @@
   .replay-play { min-width: 88px; }
   .replay-track { position: relative; flex: 1 1 200px; padding-bottom: 8px; }
   .replay-seek { display: block; width: 100%; margin: 0; accent-color: var(--color-on-surface); }
-  .replay-marks { position: absolute; left: 0; right: 0; bottom: 0; height: 6px; pointer-events: none; }
-  .replay-mark { position: absolute; top: 0; width: 2px; height: 6px; margin-left: -1px; border-radius: 1px; background: var(--color-outline); }
-  .replay-mark.problem { background: var(--color-error); }
+  .replay-marks { position: absolute; left: 0; right: 0; bottom: -2px; height: 10px; pointer-events: none; }
+  /* Each mark is a 2px line with a wider area to click. */
+  .replay-mark { position: absolute; top: 0; width: 10px; height: 10px; margin-left: -5px; pointer-events: auto; cursor: pointer; }
+  .replay-mark::before { content: ""; position: absolute; left: 4px; top: 2px; width: 2px; height: 6px; border-radius: 1px; background: var(--color-outline); }
+  .replay-mark:hover::before { background: var(--color-on-surface); height: 8px; top: 1px; }
+  .replay-mark.problem::before { background: var(--color-error); }
   .replay-time { color: var(--color-on-surface-variant); font-size: 13px; }
   .replay-speed { height: var(--control-h); padding: 0 6px; }
   .video-panel video { display: block; width: 100%; height: auto; max-height: 70vh; background: #000; }
@@ -326,10 +356,9 @@
   </ul>
 </header>
 
-<nav class="tabs" aria-label="Sections">{% if self.has_media() %}<a href="#media">{{ self.media_title() }}</a>{% endif %}<a href="#steps">Steps</a><a href="#network">Network{% if !requests.is_empty() %} <span class="chip count">{{ requests.len() }}</span>{% endif %}</a><a href="#console">Console{% if !console.is_empty() %} <span class="chip count">{{ console.len() }}</span>{% endif %}</a></nav>
 
+{% if self.has_media() %}<div class="with-media">{% else %}<div class="workspace">{% endif %}
 {% if self.has_media() %}
-<div class="with-media">
 <section class="media" id="media" aria-label="{{ self.media_title() }}">
   {% if replay.is_some() && video.is_some() %}<div class="media-switch" role="tablist" aria-label="Show" hidden><button type="button" role="tab" class="media-tab" id="media-tab-replay" aria-controls="replay" aria-selected="true"><span class="icon i-play-circle" aria-hidden="true"></span>Replay</button><button type="button" role="tab" class="media-tab" id="media-tab-video" aria-controls="video" aria-selected="false" tabindex="-1"><span class="icon i-videocam" aria-hidden="true"></span>Video</button></div>{% endif %}
   {% if replay.is_some() %}
@@ -354,6 +383,16 @@
   {% endif %}
 </section>
 {% endif %}
+<section class="devtools" id="devtools" aria-label="Session details">
+  <div class="devtools-bar" hidden>
+    <div class="devtools-tabs" role="tablist" aria-label="Session details">
+      <button type="button" role="tab" id="devtools-tab-steps" aria-controls="steps" aria-selected="true">Steps<span class="chip count" data-count>{{ self.step_count() }}</span></button>
+      <button type="button" role="tab" id="devtools-tab-console" aria-controls="console" aria-selected="false" tabindex="-1">Console<span class="chip count" data-count>{{ console.len() }}</span><span class="chip count bad" data-problems title="Errors"{% if self.console_problems() == 0 %} hidden{% endif %}>{{ self.console_problems() }}</span></button>
+      <button type="button" role="tab" id="devtools-tab-network" aria-controls="network" aria-selected="false" tabindex="-1">Network<span class="chip count" data-count>{{ requests.len() }}</span><span class="chip count bad" data-problems title="Failed"{% if self.network_problems() == 0 %} hidden{% endif %}>{{ self.network_problems() }}</span></button>
+      <button type="button" role="tab" id="devtools-tab-info" aria-controls="info" aria-selected="false" tabindex="-1">Info</button>
+    </div>
+    {% if self.has_media() %}<button type="button" class="button ghost sm icon-only devtools-widen" aria-pressed="false" aria-label="Show the panel at full width, below the player" title="Full width"><span class="icon i-open-in-full" aria-hidden="true"></span></button>{% endif %}
+  </div>
 <section class="panel" id="steps" aria-labelledby="steps-title">
   <div class="panel-header"><h2 id="steps-title">Steps</h2></div>
   {% if timeline.is_empty() %}<p class="empty">Nothing was recorded.</p>{% else %}
@@ -377,7 +416,31 @@
   </ol>
   {% endif %}
 </section>
-{% if self.has_media() %}</div>{% endif %}
+
+<section class="panel" id="console" aria-labelledby="console-title">
+  <div class="panel-header">
+    <h2 id="console-title">Console</h2>
+    {% if !console.is_empty() %}
+    <div class="filters" data-rows="console-rows" hidden>
+      <input type="search" class="filter-text" placeholder="Filter messages" aria-label="Filter console messages">
+      <label class="filter-check" title="Errors, apart from failed loads already listed under Network"><input type="checkbox" class="filter-problems"> Problems only</label>
+      <span class="filter-count" aria-live="polite"></span>
+    </div>
+    {% endif %}
+  </div>
+  {% if console.is_empty() %}<p class="empty">No console messages.</p>{% else %}
+  <div class="table-scroll" tabindex="0" role="region" aria-label="Console messages">
+  <table>
+    <thead><tr><th scope="col">Time</th><th scope="col">Level</th><th scope="col">Source</th><th scope="col">Message</th></tr></thead>
+    <tbody id="console-rows">
+    {% for m in console %}
+    <tr id="{{ m.id }}"{% if m.problem %} class="bad"{% endif %}><td class="num">{{ m.time }}</td><td class="s">{{ m.level }}</td><td class="s">{{ m.source }}</td><td><div class="console-text s">{{ m.text }}</div>{% if m.cut %}<div class="cut">Cut at {{ self.kept_chars() }} characters.</div>{% endif %}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% endif %}
+</section>
 
 <section class="panel" id="network" aria-labelledby="network-title">
   <div class="panel-header">
@@ -422,30 +485,20 @@
   {% endif %}
 </section>
 
-<section class="panel" id="console" aria-labelledby="console-title">
-  <div class="panel-header">
-    <h2 id="console-title">Console</h2>
-    {% if !console.is_empty() %}
-    <div class="filters" data-rows="console-rows" hidden>
-      <input type="search" class="filter-text" placeholder="Filter messages" aria-label="Filter console messages">
-      <label class="filter-check" title="Errors, apart from failed loads already listed under Network"><input type="checkbox" class="filter-problems"> Problems only</label>
-      <span class="filter-count" aria-live="polite"></span>
-    </div>
-    {% endif %}
-  </div>
-  {% if console.is_empty() %}<p class="empty">No console messages.</p>{% else %}
-  <div class="table-scroll" tabindex="0" role="region" aria-label="Console messages">
-  <table>
-    <thead><tr><th scope="col">Time</th><th scope="col">Level</th><th scope="col">Source</th><th scope="col">Message</th></tr></thead>
-    <tbody id="console-rows">
-    {% for m in console %}
-    <tr id="{{ m.id }}"{% if m.problem %} class="bad"{% endif %}><td class="num">{{ m.time }}</td><td class="s">{{ m.level }}</td><td class="s">{{ m.source }}</td><td><div class="console-text s">{{ m.text }}</div>{% if m.cut %}<div class="cut">Cut at {{ self.kept_chars() }} characters.</div>{% endif %}</td></tr>
-    {% endfor %}
-    </tbody>
-  </table>
-  </div>
-  {% endif %}
+<section class="panel" id="info" aria-labelledby="info-title">
+  <div class="panel-header"><h2 id="info-title">Info</h2></div>
+  <dl class="kv">
+    <div><dt>Page</dt><dd>{{ title }}</dd></div>
+    <div><dt>Address</dt><dd>{{ url }}</dd></div>
+    {% if let Some((iso, text)) = recorded %}<div><dt>Recorded</dt><dd><time datetime="{{ iso }}" title="{{ text }}">{{ text }}</time></dd></div>{% endif %}
+    <div><dt>Duration</dt><dd class="num">{{ self.duration() }}</dd></div>
+    {% if let Some(reason) = ended %}<div><dt>Ended early</dt><dd>{{ reason }}</dd></div>{% endif %}
+  </dl>
 </section>
+</section>
+</div>
+
+
 
 <footer><span class="icon i-lock" aria-hidden="true"></span><p class="footer-text">Recorded locally by stepcast. Secrets in headers, URLs, bodies and console text were redacted before anything was saved.{% if replay.is_some() %} The replay masks what was typed and is redacted the same way, as best it can; it shows the page's text.{% endif %} Screenshots{% if video.is_some() %} and the video{% endif %} show the page as it looked and are not redacted.</p></footer>
 </main>

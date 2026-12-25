@@ -76,6 +76,10 @@ e323 mouse
 e5d8 arrow_upward
 e5c4 arrow_back
 e88b hourglass_empty
+f1ce open_in_full
+f1cf close_fullscreen
+f704 right_panel_open
+f729 bottom_panel_open
 "
 UNICODES=$(printf '%s\n' "$ICONS" | awk 'NF { printf "%sU+%s", sep, $1; sep = "," }')
 

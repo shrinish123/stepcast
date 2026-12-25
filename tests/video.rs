@@ -445,7 +445,7 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
     // One column beside the steps holds both, with a switch between them.
     assert_eq!(html.matches(r#"<div class="with-media">"#).count(), 1);
     assert!(html.contains(r#"<main class="has-media">"#));
-    assert!(html.contains(r##"<a href="#media">Replay and video</a>"##));
+    assert!(html.contains(r#"<section class="media" id="media" aria-label="Replay and video">"#));
     assert!(html.contains(r#"<div class="media-switch" role="tablist""#));
     let replay = html.find(r#"<section class="panel replay" id="replay""#).unwrap();
     let video = html
@@ -524,7 +524,7 @@ fn a_report_with_only_a_video_has_no_replay_scripts() {
     let dir = record(&mut store, &[WEBM_START], Some("stopped"));
     let html = build(&dir, VideoMode::Auto);
     assert!(html.contains(r#"<div class="with-media">"#));
-    assert!(html.contains(r##"<a href="#media">Video</a>"##));
+    assert!(html.contains(r#"<section class="media" id="media" aria-label="Video">"#));
     assert!(!html.contains(r#"class="media-switch""#));
     assert!(!html.contains(r#"id="replay""#));
     assert!(!html.contains("data-start="));
