@@ -134,8 +134,8 @@ pub(super) enum TextKind {
 /// one. Digits are told by their bytes, so a card glued to a letter of any
 /// script (`卡号4111…`, `card_4111…`) is found. One in ten windows passes
 /// the Luhn check by chance; the network's start rules out millisecond
-/// timestamps (1…). Each window is checked in constant time from running
-/// sums, so a long run of short groups costs no more than its length.
+/// timestamps (1…). Each window is checked in constant time from sums kept
+/// as it grows, so a long run of short groups costs no more than its length.
 fn card_spans(text: &str) -> Vec<Range<usize>> {
     let bytes = text.as_bytes();
     // Fewer than 13 digits in all: no card. Most text stops here.
@@ -202,23 +202,10 @@ fn separator_len(bytes: &[u8], i: usize) -> Option<usize> {
     }
 }
 
-/// Runs of more groups than this have their Luhn sums kept running, so each
-/// window is checked in constant time; shorter ones check each window's
-/// digits, which costs less than keeping the sums.
-const DIRECT_LUHN_GROUPS: usize = 24;
-
-/// One run of digit groups (their bytes in the text), with running sums for
-/// the Luhn check of any window of a long run: by the parity of each digit's
-/// index in the run, the sum of the digits as they are and as the Luhn check
-/// doubles them.
+/// One run of digit groups: their bytes in the text.
 #[derive(Default)]
 struct DigitRun {
     groups: Vec<Range<usize>>,
-    /// The index in the run of each group's first digit, for a long run.
-    first_digits: Vec<usize>,
-    /// `plain[p][k]`: the sum of the digits before index `k` whose index has parity `p`.
-    plain: [Vec<u32>; 2],
-    doubled: [Vec<u32>; 2],
 }
 
 /// A digit as the Luhn check doubles it.
@@ -231,91 +218,46 @@ fn luhn_doubled(digit: u32) -> u32 {
 
 impl DigitRun {
     /// Adds the span of each window of whole groups that holds a card
-    /// number to `spans`, joining overlapping ones.
-    fn card_windows(&mut self, bytes: &[u8], spans: &mut Vec<Range<usize>>) {
-        let running = self.groups.len() > DIRECT_LUHN_GROUPS;
-        if running {
-            self.keep_sums(bytes);
-        }
+    /// number to `spans`, joining overlapping ones. From each group that
+    /// starts as a card does, the window grows a group at a time, keeping
+    /// the Luhn sums of its digits by the parity of their place from its
+    /// start, as they are and doubled: each window is checked in constant
+    /// time, and each digit is read at most 19 times however short the
+    /// groups.
+    fn card_windows(&self, bytes: &[u8], spans: &mut Vec<Range<usize>>) {
         for first in 0..self.groups.len() {
             let start = self.groups[first].start;
             if !starts_as_card(&bytes[start..]) {
                 continue;
             }
-            let mut count = 0;
+            let mut plain = [0u32; 2];
+            let mut doubled = [0u32; 2];
+            let mut count = 0usize;
             for last in first..self.groups.len() {
-                count += self.groups[last].len();
-                if count > 19 {
+                let group = &self.groups[last];
+                if count + group.len() > 19 {
                     break;
+                }
+                for &b in &bytes[group.clone()] {
+                    let digit = u32::from(b - b'0');
+                    plain[count % 2] += digit;
+                    doubled[count % 2] += luhn_doubled(digit);
+                    count += 1;
                 }
                 if count < 13 {
                     continue;
                 }
-                let valid = if running {
-                    let from = self.first_digits[first];
-                    let end = self.first_digits[last] + self.groups[last].len();
-                    // From the right, the last digit counts as it is, the one
-                    // before it doubled, and so on.
-                    let kept = (end - 1) % 2;
-                    let sum = self.plain[kept][end] - self.plain[kept][from] + self.doubled[1 - kept][end]
-                        - self.doubled[1 - kept][from];
-                    sum.is_multiple_of(10)
-                } else {
-                    self.groups[first..=last]
-                        .iter()
-                        .rev()
-                        .flat_map(|group| bytes[group.clone()].iter().rev())
-                        .enumerate()
-                        .map(|(position, &b)| {
-                            let digit = u32::from(b - b'0');
-                            if position % 2 == 1 {
-                                luhn_doubled(digit)
-                            } else {
-                                digit
-                            }
-                        })
-                        .sum::<u32>()
-                        .is_multiple_of(10)
-                };
-                if !valid {
+                // From the right, the last digit counts as it is, the one
+                // before it doubled, and so on.
+                let kept = (count - 1) % 2;
+                if !(plain[kept] + doubled[1 - kept]).is_multiple_of(10) {
                     continue;
                 }
-                let span = start..self.groups[last].end;
+                let span = start..group.end;
                 match spans.last_mut() {
                     Some(previous) if previous.end >= span.start => previous.end = previous.end.max(span.end),
                     _ => spans.push(span),
                 }
-            }
-        }
-    }
-
-    /// Fills the running sums for the run's digits.
-    fn keep_sums(&mut self, bytes: &[u8]) {
-        self.first_digits.clear();
-        for parity in 0..2 {
-            self.plain[parity].clear();
-            self.doubled[parity].clear();
-            self.plain[parity].push(0);
-            self.doubled[parity].push(0);
-        }
-        let mut index = 0;
-        for group in &self.groups {
-            self.first_digits.push(index);
-            for &b in &bytes[group.clone()] {
-                let digit = u32::from(b - b'0');
-                let parity = index % 2;
-                for p in 0..2 {
-                    let (plain, twice) = if p == parity {
-                        (digit, luhn_doubled(digit))
-                    } else {
-                        (0, 0)
-                    };
-                    let next_plain = self.plain[p][index] + plain;
-                    let next_twice = self.doubled[p][index] + twice;
-                    self.plain[p].push(next_plain);
-                    self.doubled[p].push(next_twice);
-                }
-                index += 1;
             }
         }
     }
