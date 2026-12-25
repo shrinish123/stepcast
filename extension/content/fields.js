@@ -203,6 +203,14 @@
     return Boolean(field) && isSecretField(field);
   }
 
+  /**
+   * Whether the value of the field `el` is masked: it is secret, or it is a
+   * select holding an option the app marked (its step says [redacted]).
+   */
+  function isSecretValue(el) {
+    return isSecretField(el) || (el.tagName === 'SELECT' && holdsMask(el));
+  }
+
   /** Notes `el` as secret from now on, whatever it looks like later. */
   function markSecret(el) {
     secretOnce.add(el);
@@ -226,6 +234,7 @@
     holdsMask,
     touchesMask,
     isSecretField,
+    isSecretValue,
     isSecretEditor,
     markSecret,
   });

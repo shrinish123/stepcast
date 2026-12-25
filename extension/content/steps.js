@@ -48,8 +48,7 @@
   // What an element is called and whether its value is secret, shared with
   // content/replay.js so the steps and the replay mask the same fields.
   const fields = globalThis.__stepcastFields;
-  const { attr, clip, inputType, accessibleName, editingHost, isMasked, holdsMask, touchesMask } = fields;
-  const { isSecretField, isSecretEditor } = fields;
+  const { attr, clip, inputType, accessibleName, editingHost, isMasked, touchesMask, isSecretEditor } = fields;
 
   const MAX_VALUE = 200;
   const REDACTED = '[redacted]';
@@ -97,11 +96,10 @@
 
   /** The value to report for a changed field, or undefined for none. */
   function changedValue(el) {
-    if (isSecretField(el)) return REDACTED;
+    // A select holding an option the app marked is secret too.
+    if (fields.isSecretValue(el)) return REDACTED;
     const type = inputType(el);
     if (el.tagName === 'SELECT') {
-      // An option the app marked is no value to report.
-      if (holdsMask(el)) return REDACTED;
       return clip([...el.selectedOptions].map((option) => option.label).join(', '), MAX_VALUE);
     }
     // The path of a picked file names local folders; the count is enough.

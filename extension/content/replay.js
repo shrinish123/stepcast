@@ -124,7 +124,7 @@
   }
   const MASKING = {
     maskTextSelector: '[data-stepcast-mask],[contenteditable]:not([contenteditable=false])',
-    maskInputFn: (text, element) => (fields && element && !fields.isSecretField(element) ? text : '*'.repeat(text.length)),
+    maskInputFn: (text, element) => (fields && element && !fields.isSecretValue(element) ? text : '*'.repeat(text.length)),
     maskTextFn: (text, element) => {
       if (!fields || !element || fields.isMasked(element)) return stars(text);
       const host = fields.editingHost(element);
