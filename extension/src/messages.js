@@ -140,6 +140,21 @@ export function unchangedShot(session, t, label, wait) {
   return waited({ type: 'shot', session, t: time(t), label: text(label), data: '', unchanged: true }, wait);
 }
 
+/** What content/replay.js names a segment with: letters, digits and dashes. */
+const SEGMENT = /^[A-Za-z0-9-]{1,64}$/;
+
+/**
+ * A batch of rrweb events from content/replay.js, or null when the batch is
+ * malformed. The events go to the host as they are: it rebuilds each one
+ * from the fields it knows, redacted, and drops the rest.
+ * @param {{segment?: unknown, seq?: unknown, events?: unknown}} batch
+ */
+export function replay(session, { segment, seq, events }) {
+  if (typeof segment !== 'string' || !SEGMENT.test(segment)) return null;
+  if (!Number.isSafeInteger(seq) || seq < 0 || !Array.isArray(events)) return null;
+  return { type: 'replay', session, segment, seq, events };
+}
+
 export function sessionEnd(session, t, reason) {
   return { type: 'session-end', session, t: time(t), reason: text(reason) };
 }

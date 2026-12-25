@@ -1,0 +1,88 @@
+[
+  { "type": 4, "data": { "href": "https://app.test/settings?tab=KEEP_tab&token=SECRET_META_HREF", "width": 1280, "height": 720 }, "timestamp": 1766568600000 },
+  { "type": 2, "timestamp": 1766568600010, "data": { "initialOffset": { "left": 0, "top": 0 }, "node": {
+    "type": 0, "id": 1, "compatMode": "CSS1Compat", "childNodes": [
+      { "type": 1, "id": 2, "name": "html", "publicId": "", "systemId": "" },
+      { "type": 2, "id": 3, "tagName": "html", "attributes": { "lang": "en" }, "childNodes": [
+        { "type": 2, "id": 4, "tagName": "head", "attributes": {}, "childNodes": [
+          { "type": 2, "id": 6, "tagName": "meta", "attributes": { "name": "csrf-token", "content": "SECRET_META_CONTENT" }, "childNodes": [] },
+          { "type": 2, "id": 7, "tagName": "meta", "attributes": { "http-equiv": "refresh", "content": "0;url=https://evil.test/?t=SECRET_REFRESH" }, "childNodes": [] },
+          { "type": 2, "id": 8, "tagName": "title", "attributes": {}, "childNodes": [ { "type": 3, "id": 9, "textContent": "KEEP_title Settings" } ] },
+          { "type": 2, "id": 10, "tagName": "link", "attributes": { "_cssText": ".KEEP_rule { color: red; } .hero { background: url(\"https://cdn.app.test/hero.png?X-Amz-Signature=SECRET_CSS_SIG&X-Amz-Expires=300\"); } :root { --KEEP_var: 1px; --token-color: #047857; }" }, "childNodes": [] },
+          { "type": 2, "id": 11, "tagName": "style", "attributes": { "_cssText": ".pin:focus { outline: 0; } .bg { background-image: url(/img/bg.png?access_token=SECRET_STYLE_TOKEN); } .key::after { content: \"sk_live_51SECRETabcdefghijklmnopq\"; }" }, "childNodes": [ { "type": 3, "id": 12, "textContent": "" } ] },
+          { "type": 2, "id": 13, "tagName": "script", "attributes": { "src": "https://app.test/app.js?sig=SECRET_SCRIPT_SRC" }, "childNodes": [ { "type": 3, "id": 14, "textContent": "window.__CONFIG__ = { apiKey: 'SECRET_SCRIPT_TEXT' }" } ] }
+        ] },
+        { "type": 2, "id": 5, "tagName": "body", "attributes": { "class": "KEEP_body", "data-session": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJTRUNSRVRfSldUIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "onload": "track('SECRET_ONLOAD')" }, "childNodes": [
+          { "type": 5, "id": 15, "textContent": " build SECRET_COMMENT " },
+          { "type": 2, "id": 16, "tagName": "h1", "attributes": { "title": "KEEP_heading_title" }, "childNodes": [ { "type": 3, "id": 17, "textContent": "KEEP_heading Your settings" } ] },
+          { "type": 2, "id": 18, "tagName": "p", "attributes": {}, "childNodes": [ { "type": 3, "id": 19, "textContent": "Personal access token: ghp_SECRETabcdefghijklmnopqrstuvwxyz0123" } ] },
+          { "type": 2, "id": 20, "tagName": "p", "attributes": {}, "childNodes": [ { "type": 3, "id": 21, "textContent": "Authorization: Bearer SECRET_BEARER_IN_TEXT" } ] },
+          { "type": 2, "id": 22, "tagName": "a", "attributes": { "href": "https://app.test/oauth/callback?code=SECRET_OAUTH_CODE&state=KEEP_state", "class": "KEEP_link" }, "childNodes": [ { "type": 3, "id": 23, "textContent": "KEEP_link_text Reconnect" } ] },
+          { "type": 2, "id": 24, "tagName": "div", "attributes": { "data-api-key": "SECRET_DATA_API_KEY", "data-testid": "KEEP_testid", "aria-label": "KEEP_label API key panel" }, "childNodes": [] },
+          { "type": 2, "id": 25, "tagName": "img", "attributes": { "src": "https://cdn.app.test/avatar.png?token=SECRET_IMG_TOKEN", "srcset": "https://cdn.app.test/a1.png?sig=SECRET_SRCSET1 1x, https://cdn.app.test/a2.png?sig=SECRET_SRCSET2 2x", "alt": "KEEP_alt Avatar" }, "childNodes": [] },
+          { "type": 2, "id": 26, "tagName": "div", "attributes": { "style": "background: url('https://cdn.app.test/b.png?token=SECRET_INLINE_STYLE'); color: KEEP_color" }, "childNodes": [] },
+          { "type": 2, "id": 27, "tagName": "form", "attributes": { "action": "/session?redirect_token=SECRET_FORM_ACTION" }, "childNodes": [
+            { "type": 2, "id": 28, "tagName": "input", "attributes": { "type": "hidden", "name": "authenticity_token", "value": "SECRET_HIDDEN_CSRF" }, "childNodes": [] },
+            { "type": 2, "id": 29, "tagName": "input", "attributes": { "type": "text", "name": "card", "value": "4111 1111 1111 1111" }, "childNodes": [] },
+            { "type": 2, "id": 30, "tagName": "input", "attributes": { "type": "password", "value": "SECRET_PASSWORD_VALUE" }, "childNodes": [] },
+            { "type": 2, "id": 31, "tagName": "textarea", "attributes": { "value": "SECRET_TEXTAREA_VALUE" }, "childNodes": [ { "type": 3, "id": 32, "textContent": "SECRET_TEXTAREA_TEXT" } ] },
+            { "type": 2, "id": 33, "tagName": "select", "attributes": { "value": "SECRET_SELECT_VALUE" }, "childNodes": [
+              { "type": 2, "id": 34, "tagName": "option", "attributes": { "value": "in", "selected": true }, "childNodes": [ { "type": 3, "id": 35, "textContent": "KEEP_option India" } ] }
+            ] },
+            { "type": 2, "id": 36, "tagName": "input", "attributes": { "type": "submit", "value": "KEEP_button Save" }, "childNodes": [] }
+          ] },
+          { "type": 2, "id": 37, "tagName": "iframe", "attributes": { "srcdoc": "<p>SECRET_SRCDOC</p>", "rr_src": "https://widgets.test/embed?session=SECRET_IFRAME_SRC" }, "childNodes": [] },
+          { "type": 2, "id": 38, "tagName": "canvas", "attributes": { "rr_dataURL": "data:image/png;base64,SECRET_CANVAS" }, "childNodes": [] },
+          { "type": 2, "id": 39, "tagName": "div", "attributes": { "bad attribute": "SECRET_BAD_NAME", "x\"onmouseover": "SECRET_INJECTED" }, "childNodes": [] },
+          { "type": 2, "id": 40, "tagName": "ul", "attributes": {}, "childNodes": [] },
+          { "type": 2, "id": 46, "tagName": "div", "attributes": { "contenteditable": "true", "class": "KEEP_editor" }, "childNodes": [
+            { "type": 2, "id": 47, "tagName": "p", "attributes": {}, "childNodes": [ { "type": 3, "id": 48, "textContent": "KEEP_editor_text Meeting notes api_key=SECRET_EDITOR_KEY" } ] }
+          ] },
+          { "type": 2, "id": 49, "tagName": "div", "attributes": { "data-stepcast-mask": "" }, "childNodes": [
+            { "type": 2, "id": 50, "tagName": "span", "attributes": {}, "childNodes": [ { "type": 3, "id": 51, "textContent": "SECRET_MASKED_TEXT" } ] }
+          ] },
+          { "type": 2, "id": 52, "tagName": "div", "attributes": { "contenteditable": "true" }, "childNodes": [ { "type": 3, "id": 53, "textContent": "KEEP_before_mask Draft" } ] }
+        ] }
+      ] }
+    ] } } },
+  { "type": 3, "timestamp": 1766568601000, "data": { "source": 0,
+    "adds": [
+      { "parentId": 40, "nextId": null, "node": { "type": 2, "id": 41, "tagName": "li", "attributes": { "data-invite-url": "https://app.test/invite/SECRETinvitetoken9f8e7d6c5b4a" }, "childNodes": [ { "type": 3, "id": 42, "textContent": "KEEP_added_item token=SECRET_ADDED_TEXT" } ] } },
+      { "parentId": 4, "nextId": null, "node": { "type": 2, "id": 43, "tagName": "script", "attributes": {}, "childNodes": [ { "type": 3, "id": 44, "textContent": "fetch('/x', { headers: { Authorization: 'Bearer SECRET_ADDED_SCRIPT' } })" } ] } },
+      { "parentId": 9999, "nextId": null, "node": { "type": 3, "id": 45, "textContent": "SECRET_ORPHAN_ADD" } }
+    ],
+    "texts": [
+      { "id": 21, "value": "password: SECRET_TEXT_CHANGE" },
+      { "id": 32, "value": "SECRET_TEXTAREA_CHANGE" },
+      { "id": 14, "value": "SECRET_SCRIPT_CHANGE" },
+      { "id": 48, "value": "KEEP_editor_edit Meeting notes, typed" },
+      { "id": 53, "value": "SECRET_AFTER_MASK typed" },
+      { "id": 4040, "value": "SECRET_UNKNOWN_TEXT" }
+    ],
+    "attributes": [
+      { "id": 22, "attributes": { "href": "https://app.test/cb#access_token=SECRET_ATTR_FRAGMENT&KEEP_frag=1", "data-otp": "SECRET_ATTR_OTP" } },
+      { "id": 29, "attributes": { "value": "5555555555554444" } },
+      { "id": 26, "attributes": { "style": { "background-image": "url(https://cdn.app.test/c.png?token=SECRET_STYLE_DIFF)", "color": ["KEEP_diff_color", "important"], "border": false } } },
+      { "id": 4041, "attributes": { "title": "SECRET_UNKNOWN_NODE" } },
+      { "id": 52, "attributes": { "data-stepcast-mask": "" } }
+    ],
+    "removes": [ { "parentId": 5, "id": 39 } ]
+  } },
+  { "type": 3, "timestamp": 1766568601100, "data": { "source": 5, "id": 29, "text": "4242 4242 4242 4242", "isChecked": false, "userTriggered": true } },
+  { "type": 3, "timestamp": 1766568601200, "data": { "source": 5, "id": 30, "text": "SECRET_TYPED_PASSWORD", "isChecked": false } },
+  { "type": 3, "timestamp": 1766568601300, "data": { "source": 8, "id": 11, "adds": [ { "rule": ".KEEP_inserted { background: url(\"/x.png?sig=SECRET_CSSOM_RULE\") }", "index": 3 } ], "removes": [ { "index": 1 } ] } },
+  { "type": 3, "timestamp": 1766568601400, "data": { "source": 13, "id": 11, "index": [0], "set": { "property": "background", "value": "url(https://cdn.app.test/d.png?token=SECRET_DECLARATION)", "priority": "" } } },
+  { "type": 3, "timestamp": 1766568601500, "data": { "source": 15, "id": 1, "styleIds": [1], "styles": [ { "styleId": 1, "rules": [ { "rule": ".KEEP_adopted { mask: url(https://cdn.app.test/m.svg?token=SECRET_ADOPTED) }" } ] } ] } },
+  { "type": 3, "timestamp": 1766568601600, "data": { "source": 1, "positions": [ { "x": 100, "y": 200, "id": 22, "timeOffset": -40 } ] } },
+  { "type": 3, "timestamp": 1766568601700, "data": { "source": 2, "type": 2, "id": 22, "x": 100, "y": 200, "pointerType": 0 } },
+  { "type": 3, "timestamp": 1766568601800, "data": { "source": 3, "id": 1, "x": 0, "y": 480 } },
+  { "type": 3, "timestamp": 1766568601900, "data": { "source": 14, "ranges": [ { "start": 19, "startOffset": 0, "end": 19, "endOffset": 12 } ] } },
+  { "type": 3, "timestamp": 1766568602000, "data": { "source": 9, "id": 38, "type": 0, "commands": [ { "property": "fillText", "args": ["SECRET_CANVAS_TEXT", 0, 0] } ] } },
+  { "type": 3, "timestamp": 1766568602100, "data": { "source": 10, "family": "Brand", "fontSource": "https://fonts.app.test/brand.woff2?token=SECRET_FONT", "buffer": false } },
+  { "type": 3, "timestamp": 1766568602150, "data": { "source": 11, "level": "log", "payload": ["SECRET_LOG_PLUGIN"] } },
+  { "type": 5, "timestamp": 1766568602200, "data": { "tag": "identify", "payload": { "email": "sam@app.test", "token": "SECRET_CUSTOM_EVENT" } } },
+  { "type": 6, "timestamp": 1766568602300, "data": { "plugin": "rrweb/network@1", "payload": { "requests": [ { "name": "https://app.test/api?token=SECRET_PLUGIN" } ] } } },
+  { "type": 7, "timestamp": 1766568602400, "data": { "url": "https://app.test/a.css?token=SECRET_ASSET", "payload": { "rr_type": "CssText", "cssTexts": ["SECRET_ASSET_CSS"] } } },
+  { "type": 3, "timestamp": 1766568602500, "data": { "source": 4, "width": 1024, "height": 768 } },
+  { "type": 4, "data": { "href": "https://app.test/next?code=SECRET_SECOND_META", "width": 1024, "height": 768 }, "timestamp": 1766568603000 }
+]

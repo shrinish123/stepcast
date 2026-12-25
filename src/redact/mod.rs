@@ -11,9 +11,11 @@
 //!
 //! Where each kind of input goes: [`url`] for URLs, [`body`] for request
 //! bodies, [`text`] for free text, [`cookies`] for cookie headers and
-//! strings, and the JSON and header walks here. Event types the redactor does
-//! not know are dropped rather than kept ([`Verdict::Drop`]), so adding a new
-//! event to the recorder needs a matching rule in [`cdp`].
+//! strings, [`replay`] for the page replay's rrweb events, and the JSON and
+//! header walks here. Event types the redactor does not know are dropped
+//! rather than kept ([`Verdict::Drop`]), so adding a new event to the
+//! recorder needs a matching rule in [`cdp`]; the replay is rebuilt from the
+//! fields [`replay`] knows, so the same holds there.
 //!
 //! Conventions: methods that take `&str` return the redacted copy; methods that
 //! take `&mut Value` redact in place.
@@ -27,11 +29,13 @@ mod body;
 mod cdp;
 mod cookies;
 mod memory;
+mod replay;
 mod rules;
 mod text;
 mod url;
 
 use memory::{Recall, SecretMemory};
+pub use replay::ReplayPage;
 use rules::KeyContext;
 use serde_json::{Map, Value};
 use std::collections::HashMap;

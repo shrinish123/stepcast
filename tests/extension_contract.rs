@@ -54,13 +54,14 @@ fn from_extension_type(msg: &FromExtension) -> &'static str {
         FromExtension::Step { .. } => "step",
         FromExtension::Mark { .. } => "mark",
         FromExtension::Shot { .. } => "shot",
+        FromExtension::Replay { .. } => "replay",
         FromExtension::SessionEnd { .. } => "session-end",
         FromExtension::VideoStart { .. } => "video-start",
         FromExtension::VideoChunk { .. } => "video-chunk",
         FromExtension::VideoEnd { .. } => "video-end",
     }
 }
-const FROM_EXTENSION_TYPES: [&str; 11] = [
+const FROM_EXTENSION_TYPES: [&str; 12] = [
     "hello",
     "error",
     "session-start",
@@ -68,6 +69,7 @@ const FROM_EXTENSION_TYPES: [&str; 11] = [
     "step",
     "mark",
     "shot",
+    "replay",
     "session-end",
     "video-start",
     "video-chunk",

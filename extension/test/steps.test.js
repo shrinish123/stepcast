@@ -40,6 +40,7 @@ function eventTarget() {
 /** An open shadow root attached to `host`. */
 class FakeShadowRoot {
   constructor(host) {
+    this.nodeType = 11;
     this.host = host;
     this.mode = 'open';
     Object.assign(this, eventTarget());
@@ -490,6 +491,203 @@ test('an editor inside a custom field that looks secret is redacted', () => {
   page.fire('input', box);
   page.fire('focusout', box);
   assert.equal(page.sent[0].value, '[redacted]');
+});
+
+/** Makes `el` hold `marked`, as querySelector('[data-stepcast-mask]') finds it. */
+function holding(el, marked) {
+  el.querySelector = (selector) => (selector === '[data-stepcast-mask]' ? marked : null);
+  return el;
+}
+
+test('an editor or field marked data-stepcast-mask, or inside a marked element, is redacted', () => {
+  const page = loadPage();
+  const box = editor('my private note', { 'data-stepcast-mask': '' });
+  page.fire('input', box);
+  page.fire('focusout', box);
+  assert.equal(page.sent[0].value, '[redacted]');
+  const panel = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
+  const field = new FakeElement('input', { attrs: { name: 'title' }, parent: panel, props: { value: 'Q3 plan' } });
+  page.fire('change', field);
+  assert.equal(page.sent[1].value, '[redacted]');
+  const inner = editor('draft');
+  inner.parentElement = panel;
+  inner.parentNode = panel;
+  page.fire('input', inner);
+  page.fire('focusout', inner);
+  assert.equal(page.sent[2].value, '[redacted]');
+});
+
+test('an editor holding a marked part is redacted whole', () => {
+  const page = loadPage();
+  const host = editor('hello Sam Jones');
+  // A mention chip: a plain element inside the editor.
+  const chip = new FakeElement('span', { text: 'Sam Jones', parent: host, attrs: { 'data-stepcast-mask': '' } });
+  holding(host, chip);
+  page.fire('input', host);
+  page.fire('focusout', host);
+  assert.equal(page.sent[0].value, '[redacted]');
+});
+
+test('whether an editor or field is marked is noted when typed in, not when sent', () => {
+  // A chat box holding a marked chip, sent with Enter and cleared by the page.
+  const chat = loadPage();
+  const box = editor();
+  box.textContent = 'hello Sam Jones';
+  holding(box, new FakeElement('span', { text: 'Sam Jones', parent: box, attrs: { 'data-stepcast-mask': '' } }));
+  chat.fire('input', box);
+  chat.fire('keydown', box, { key: 'Enter' });
+  box.textContent = '';
+  holding(box, null);
+  chat.fire('focusout', box);
+  assert.deepEqual(chat.sent.map((m) => m.value), ['[redacted]']);
+
+  // An editor in a marked panel, taken out of it before its typing is sent.
+  const page = loadPage();
+  const panel = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
+  const draft = editor('private draft');
+  draft.parentElement = panel;
+  draft.parentNode = panel;
+  page.fire('input', draft);
+  draft.parentElement = null;
+  draft.parentNode = null;
+  page.context.__stepcastDisarm();
+  assert.deepEqual(page.sent.map((m) => m.value), ['[redacted]']);
+
+  // A focused field in a marked panel, taken out of it before the page goes away.
+  const form = loadPage();
+  const field = new FakeElement('input', { attrs: { name: 'title' }, parent: panel, props: { value: '' } });
+  form.fire('focusin', field);
+  field.value = 'private title';
+  field.parentElement = null;
+  field.parentNode = null;
+  form.window.dispatch('pagehide', {});
+  assert.deepEqual(form.sent.map((m) => m.value), ['[redacted]']);
+});
+
+test('a field marked when it got focus is redacted at its change, after the mark is gone', () => {
+  const page = loadPage();
+  const panel = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
+  const field = new FakeElement('input', { attrs: { name: 'title' }, parent: panel, props: { value: '' } });
+  page.fire('focusin', field);
+  field.value = 'private title';
+  delete panel.attrs['data-stepcast-mask'];
+  page.fire('change', field);
+  assert.deepEqual(page.sent.map((m) => m.value), ['[redacted]']);
+});
+
+test('in a chat box, a marked message sent with Enter does not mark the next one', () => {
+  const page = loadPage();
+  const box = editor();
+  box.textContent = 'hi Sam';
+  holding(box, new FakeElement('span', { text: 'Sam', parent: box, attrs: { 'data-stepcast-mask': '' } }));
+  page.fire('input', box);
+  page.fire('keydown', box, { key: 'Enter' });
+  // The page sends it and clears the box, chip and all.
+  box.textContent = 'n';
+  holding(box, null);
+  page.fire('input', box);
+  box.textContent = 'next msg';
+  page.fire('input', box);
+  page.fire('focusout', box);
+  assert.deepEqual(page.sent.map((m) => m.value), ['[redacted]', 'next msg']);
+});
+
+test('a document whose `host` names one of its elements is not taken for a shadow root', () => {
+  const page = loadPage();
+  const panel = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
+  const frame = new FakeElement('iframe', { parent: panel });
+  const form = new FakeElement('form', { attrs: { name: 'host' } });
+  const field = new FakeElement('input', { attrs: { name: 'title' }, props: { value: 'framed', ownerDocument: { defaultView: { frameElement: frame } } } });
+  field.getRootNode = () => ({ host: form, getElementById: () => null });
+  page.fire('change', field);
+  assert.equal(page.sent[0].value, '[redacted]');
+});
+
+test("a mark around a shadow host in the parent frame is seen, though its root is of the parent's realm", () => {
+  const page = loadPage();
+  const panel = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
+  const widget = new FakeElement('x-widget', { parent: panel });
+  // The parent frame's shadow root: not an instance of this frame's ShadowRoot.
+  const parentRealmRoot = { nodeType: 11, host: widget, getElementById: () => null };
+  const frame = new FakeElement('iframe', { parent: parentRealmRoot });
+  frame.getRootNode = () => parentRealmRoot;
+  const field = new FakeElement('input', {
+    attrs: { name: 'title' },
+    props: { value: 'framed', ownerDocument: { defaultView: { frameElement: frame } } },
+  });
+  page.fire('change', field);
+  assert.equal(page.sent[0].value, '[redacted]');
+});
+
+test('a mark is seen around the frame a field is in, when the frame can read its parent', () => {
+  const page = loadPage();
+  const panel = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
+  const frame = new FakeElement('iframe', { parent: panel });
+  const inFrame = (frameElement) =>
+    new FakeElement('input', { attrs: { name: 'title' }, props: { value: 'framed', ownerDocument: { defaultView: frameElement } } });
+  page.fire('change', inFrame({ frameElement: frame }));
+  assert.equal(page.sent[0].value, '[redacted]');
+  const crossOrigin = {
+    get frameElement() {
+      throw new Error('SecurityError');
+    },
+  };
+  page.fire('change', inFrame(crossOrigin));
+  assert.equal(page.sent[1].value, 'framed', 'a parent of another origin cannot be read');
+});
+
+test('a select holding a marked option reports no option', () => {
+  const page = loadPage();
+  const option = new FakeElement('option', { attrs: { 'data-stepcast-mask': '' }, props: { label: 'Sam Jones' } });
+  const select = new FakeElement('select', { attrs: { name: 'assignee' }, props: { value: 'u1', selectedOptions: [option] } });
+  holding(select, option);
+  page.fire('change', select);
+  assert.equal(page.sent[0].value, '[redacted]');
+});
+
+test('a field in a shadow root under a marked element is redacted', () => {
+  const page = loadPage();
+  const panel = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
+  const root = new FakeShadowRoot(new FakeElement('my-field', { parent: panel }));
+  const input = new FakeElement('input', { attrs: { name: 'title' }, parent: root, props: { value: 'shadow text' } });
+  page.fire('focusin', input);
+  page.fire('change', input);
+  assert.equal(page.sent.at(-1).value, '[redacted]');
+});
+
+test('an element is not named by marked text', () => {
+  const page = loadPage();
+  const panel = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
+  const name = () => page.sent.at(-1).element.name;
+  page.fire('click', new FakeElement('button', { text: 'Pay Sam 500', parent: panel }));
+  assert.equal(name(), '');
+  page.fire('click', new FakeElement('button', { attrs: { 'aria-label': 'Pay Sam', placeholder: 'Sam' }, parent: panel }));
+  assert.equal(name(), '');
+  assert.equal(page.sent.at(-1).element.placeholder, '');
+  const label = new FakeElement('label', { text: 'Salary 9000', parent: panel });
+  page.fire('click', new FakeElement('input', { attrs: { type: 'checkbox', name: 'opt' }, props: { labels: [label] } }));
+  assert.equal(name(), 'opt', 'a label inside a marked element does not name');
+  const button = new FakeElement('button', { text: 'Pay Sam 500' });
+  const amount = new FakeElement('span', { text: 'Sam 500', parent: button, attrs: { 'data-stepcast-mask': '' } });
+  holding(button, amount);
+  page.fire('click', amount);
+  assert.equal(name(), '', 'a button holding marked text is not named by it');
+  const marked = new FakeElement('span', { text: 'Sam 500', attrs: { 'data-stepcast-mask': '' } });
+  const holder = holding(new FakeElement('span', { text: 'Pay Sam 500' }), marked);
+  const plain = new FakeElement('span', { text: 'Pay now' });
+  const labelled = (id) => {
+    const el = new FakeElement('button', { attrs: { 'aria-labelledby': id, name: 'pay' } });
+    el.getRootNode = () => ({ getElementById: (wanted) => ({ marked, holder, plain })[wanted] ?? null });
+    return el;
+  };
+  page.fire('click', labelled('marked'));
+  assert.equal(name(), 'pay', 'a marked labelling element does not name');
+  page.fire('click', labelled('holder'));
+  assert.equal(name(), 'pay', 'nor one holding a mark');
+  page.fire('click', labelled('plain'));
+  assert.equal(name(), 'Pay now');
+  page.fire('click', new FakeElement('button', { text: 'Save' }));
+  assert.equal(name(), 'Save', 'unmarked text still names');
 });
 
 test('typing in a focused field with no change event yet is sent when disarmed or the page goes away', () => {

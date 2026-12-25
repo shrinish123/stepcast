@@ -21,7 +21,11 @@ export default [
     languageOptions: { sourceType: 'script' },
   },
   {
-    files: ['test/**/*.js'],
+    files: ['test/**/*.js', 'scripts/**/*.js'],
     languageOptions: { globals: { ...globals.node } },
+  },
+  {
+    // rrweb's own build, copied as it is (see scripts/vendor-rrweb.js).
+    ignores: ['vendor/**'],
   },
 ];

@@ -10,6 +10,7 @@
 
 use super::console;
 use super::text::{clip, cut, truncate};
+use crate::host::replay::ReplayMeta;
 use crate::host::store::SessionMeta;
 use crate::protocol::{Element, Millis, Record, ShotWait, StepKind, VideoSource};
 use serde_json::Value;
@@ -78,6 +79,9 @@ pub struct Recording {
     /// Why the session ended (`stopped`, `target_closed`, ...); `None` when it
     /// has no end record because the host or browser stopped first.
     pub end_reason: Option<String>,
+    /// What `meta.json` says of the page replay; `None` when none was
+    /// recorded, or the session has no readable `meta.json`.
+    pub replay: Option<ReplayMeta>,
     /// The tab's video, when one was recorded.
     pub video: Option<Video>,
     /// Why a video that was asked for did not start.
@@ -884,6 +888,7 @@ impl RecordingBuilder {
         rec.requests.sort_by(|a, b| a.started_at.total_cmp(&b.started_at));
         rec.redactions = meta.map(|m| m.redactions);
         rec.dropped = meta.map_or(0, |m| m.dropped);
+        rec.replay = meta.and_then(|m| m.replay.clone());
         for (index, request) in rec.requests.iter().enumerate() {
             if request.failed() {
                 rec.timeline.push(Entry::FailedRequest {

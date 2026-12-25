@@ -22,6 +22,13 @@
     { "type": "shot", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568603100.5, "label": "after click", "data": "", "unchanged": true,
       "wait": { "step": 1766568602900.5, "ms": 200, "outcome": "next-step", "busy": ["network", "dom"] } },
     { "type": "shot", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568603200.5, "label": "note", "data": "/9j/4AAQ" },
+    {
+      "type": "replay", "session": "2026-12-24T09-30-00-123-t42", "segment": "mj3x9k2a-4f7a1c", "seq": 0,
+      "events": [
+        { "type": 4, "data": { "href": "https://app.test/login", "width": 1280, "height": 720 }, "timestamp": 1766568600150 },
+        { "type": 3, "data": { "source": 3, "id": 1, "x": 0, "y": 240 }, "timestamp": 1766568600900 }
+      ]
+    },
     { "type": "video-start", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568600300.5, "source": "tab", "mime": "video/webm;codecs=vp9" },
     { "type": "video-chunk", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568601300.5, "seq": 0, "data": "GkXfow==" },
     { "type": "video-end", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568603900.5, "reason": "stopped" },

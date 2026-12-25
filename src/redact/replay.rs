@@ -1,0 +1,1758 @@
+//! Redaction for the page replay: rrweb events, which carry the page's DOM
+//! (a full snapshot of each document, then its mutations) and what was done
+//! in it (typing, clicks, scrolls, pointer moves).
+//!
+//! Fail closed: each event is rebuilt from the fields listed here, each
+//! redacted by what it holds, and everything else is left out. An event
+//! type, incremental source, node type or field this module does not know
+//! never reaches the disk, and neither does a node or attribute whose name is
+//! not a plain tag or attribute name. rrweb masks in the page too (every
+//! input, and text inside `data-stepcast-mask`); nothing here relies on that.
+//!
+//! What each part goes through:
+//! - text nodes: the text pass ([`Redactor::redact_text`]), the text of rich
+//!   text editors (`contenteditable`) included, as the page shows it. The
+//!   text of a `<script>` is never kept, the text of a `<textarea>` (what was
+//!   typed) is masked, and so is any page text (a stylesheet's aside) inside
+//!   an element marked `data-stepcast-mask`, at any depth, shadow roots and
+//!   frames included.
+//!   CSS (in `<style>`, `style` and `_cssText`, stylesheet rules) gets a pass
+//!   of its own: URLs in `url(…)` get the URL pass, and token shapes and
+//!   secrets seen before are masked anywhere; comments are emptied;
+//! - attributes, by name: URL attributes (`href`, `src`, `action`, ...) get
+//!   the URL pass; event handlers (`onclick`), `srcdoc`, `nonce` and inlined
+//!   images or canvases (`rr_dataURL`) are dropped; the `value` of a field is
+//!   masked (hidden fields too: CSRF tokens live there), and so is whether an
+//!   option is selected; a `<meta>` element's `content` is dropped; every
+//!   other attribute goes through the key rules by its name, without `data-`
+//!   (`data-api-key`, `data-token`), then the text pass;
+//! - typed text (input events) is masked whatever it holds;
+//! - pointer, scroll, viewport, media and selection events keep their
+//!   numbers only.
+//!
+//! A mutation names the nodes it changes by id. [`ReplayPage`] remembers what
+//! each node of the current document is and which node it is in, so text
+//! added inside a `<script>`, a `<textarea>` or a masked element, or a
+//! `value` set on a field, is redacted by where it is, and a change to a node
+//! it does not know is left out. An element marked `data-stepcast-mask` by a
+//! later mutation masks the text already in it from then on, and stays
+//! marked if the attribute is taken away again or the element is moved,
+//! until the next full snapshot.
+
+use super::{MASK, Redactor, url};
+use regex::Regex;
+use serde_json::{Map, Number, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
+/// rrweb's event types (`EventType` in `@rrweb/types`). Custom, plugin,
+/// asset and annotation events are not recorded and so not kept.
+const DOM_CONTENT_LOADED: u64 = 0;
+const LOAD: u64 = 1;
+const FULL_SNAPSHOT: u64 = 2;
+const INCREMENTAL_SNAPSHOT: u64 = 3;
+const META: u64 = 4;
+
+/// rrweb's sources of incremental snapshots (`IncrementalSource`). Canvas,
+/// font and log events are not recorded and so not kept.
+const MUTATION: u64 = 0;
+const MOUSE_MOVE: u64 = 1;
+const MOUSE_INTERACTION: u64 = 2;
+const SCROLL: u64 = 3;
+const VIEWPORT_RESIZE: u64 = 4;
+const INPUT: u64 = 5;
+const TOUCH_MOVE: u64 = 6;
+const MEDIA_INTERACTION: u64 = 7;
+const STYLE_SHEET_RULE: u64 = 8;
+const DRAG: u64 = 12;
+const STYLE_DECLARATION: u64 = 13;
+const SELECTION: u64 = 14;
+const ADOPTED_STYLE_SHEET: u64 = 15;
+const CUSTOM_ELEMENT: u64 = 16;
+
+/// rrweb-snapshot's node types (`NodeType`).
+const DOCUMENT_NODE: u64 = 0;
+const DOCUMENT_TYPE_NODE: u64 = 1;
+const ELEMENT_NODE: u64 = 2;
+const TEXT_NODE: u64 = 3;
+const CDATA_NODE: u64 = 4;
+const COMMENT_NODE: u64 = 5;
+
+/// A URL in CSS: `url(…)`, quoted or not, or an `@import` string. One of
+/// groups 1 to 4 is the URL.
+static CSS_URL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]*))\s*\)|@import\s+(?:"([^"]*)"|'([^']*)')"#)
+        .expect("CSS URL pattern is valid")
+});
+
+/// A quoted string in CSS, escapes and all; group 1 or 2 is its text. A
+/// comment matches too, with neither group, so quotes in it are not paired.
+static CSS_STRING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"/\*(?s:.*?)\*/|"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'"#)
+        .expect("CSS string pattern is valid")
+});
+
+/// What rrweb writes for the text of a `<script>`.
+const SCRIPT_TEXT: &str = "SCRIPT_PLACEHOLDER";
+
+/// Attributes that hold one URL.
+const URL_ATTRIBUTES: [&str; 16] = [
+    "href",
+    "src",
+    "rr_src",
+    "action",
+    "formaction",
+    "poster",
+    "data",
+    "cite",
+    "background",
+    "longdesc",
+    "manifest",
+    "codebase",
+    "xlink:href",
+    "itemid",
+    "lowsrc",
+    "dynsrc",
+];
+
+/// Input types whose `value` is the label the button shows, not something typed.
+const BUTTON_INPUT_TYPES: [&str; 4] = ["button", "submit", "reset", "image"];
+
+/// The attribute that marks an element whose text is kept out of the replay.
+const MASK_ATTRIBUTE: &str = "data-stepcast-mask";
+
+/// How many nodes up a lookup of whether text is masked goes before it calls
+/// it masked: a malformed event can make the ids a loop.
+const MAX_DEPTH: usize = 4096;
+
+/// What an element is, as far as redacting its text and attributes goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tag {
+    /// Its text is code, never kept.
+    Script,
+    /// Its text is CSS.
+    Style,
+    /// Its text and `value` are what was typed.
+    Textarea,
+    /// `<input>` or `<select>`: its `value` is what was typed or picked,
+    /// except for a button's label.
+    Field {
+        label: bool,
+    },
+    /// Whether it is `selected` is what was picked.
+    Option,
+    /// Its `content` can be a CSRF token, and the replay needs none of it.
+    Meta,
+    /// `<link>`: only a stylesheet's is of use to the replay. Any other
+    /// (`dns-prefetch`, `preconnect`, `prefetch`) would reach out to the
+    /// recorded page's servers when the report is opened.
+    Link {
+        stylesheet: bool,
+    },
+    Other,
+}
+
+impl Tag {
+    /// What an element is, by its tag name and attributes.
+    fn of(tag_name: &str, attributes: &Map<String, Value>) -> Self {
+        let attribute = |name: &str| attributes.get(name).and_then(Value::as_str);
+        match tag_name.to_ascii_lowercase().as_str() {
+            "script" => Self::Script,
+            "style" => Self::Style,
+            "textarea" => Self::Textarea,
+            "select" => Self::Field { label: false },
+            "input" => Self::input(attribute("type")),
+            "option" => Self::Option,
+            "meta" => Self::Meta,
+            "link" => Self::Link {
+                stylesheet: attribute("rel").is_some_and(is_stylesheet_rel),
+            },
+            _ => Self::Other,
+        }
+    }
+
+    /// An `<input>` of type `input_type`.
+    fn input(input_type: Option<&str>) -> Self {
+        Self::Field {
+            label: input_type.is_some_and(|t| BUTTON_INPUT_TYPES.iter().any(|b| t.eq_ignore_ascii_case(b))),
+        }
+    }
+}
+
+/// Whether `attributes` hold `data-stepcast-mask`, as `[data-stepcast-mask]`
+/// matches it: with any value. A `null` value (in a mutation) takes the
+/// attribute away, so it does not count.
+fn has_mask_attribute(attributes: &Map<String, Value>) -> bool {
+    attributes
+        .iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case(MASK_ATTRIBUTE) && !value.is_null())
+}
+
+/// Whether a `<link>`'s `rel` makes it a stylesheet.
+fn is_stylesheet_rel(rel: &str) -> bool {
+    rel.split_ascii_whitespace()
+        .any(|word| word.eq_ignore_ascii_case("stylesheet"))
+}
+
+/// What a node of the replayed document is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Node {
+    Element(Tag),
+    /// A text node, by the element it is in.
+    Text(Tag),
+    /// A document, doctype, comment or CDATA section.
+    Other,
+}
+
+/// A node of the replayed document: what it is and where it is.
+#[derive(Debug, Clone, Copy)]
+struct Placed {
+    node: Node,
+    /// The node it is in; `None` for the top document.
+    parent: Option<u64>,
+}
+
+/// What is known of the document being replayed: each node rrweb has
+/// described, by id, from the last full snapshot on. A new full snapshot
+/// starts it again; until the first, there is no document for incremental
+/// events to change, so they are left out.
+#[derive(Debug, Default)]
+pub struct ReplayPage {
+    nodes: HashMap<u64, Placed>,
+    /// The elements marked `data-stepcast-mask`, now or before: a mark stays
+    /// when the attribute is taken away or the element is moved.
+    marked: HashSet<u64>,
+    has_snapshot: bool,
+}
+
+impl ReplayPage {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Forgets the document, for when events of it were lost: the changes
+    /// that follow cannot be placed until the next full snapshot.
+    pub fn lose_track(&mut self) {
+        self.nodes = HashMap::new();
+        self.marked = HashSet::new();
+        self.has_snapshot = false;
+    }
+
+    /// Whether a full snapshot was read, so changes to it can be.
+    pub fn has_snapshot(&self) -> bool {
+        self.has_snapshot
+    }
+
+    fn place(&mut self, id: u64, node: Node, parent: Option<u64>, marked: bool) {
+        self.nodes.insert(id, Placed { node, parent });
+        if marked {
+            self.marked.insert(id);
+        }
+    }
+
+    /// What the element `id` is, for the nodes in it; `Other` for a document.
+    fn tag(&self, id: Option<u64>) -> Tag {
+        match id.and_then(|id| self.nodes.get(&id)) {
+            Some(Placed {
+                node: Node::Element(tag),
+                ..
+            }) => *tag,
+            _ => Tag::Other,
+        }
+    }
+
+    /// Whether text in the node `id` is masked: it, or a node it is in, is
+    /// marked `data-stepcast-mask`. A node cut off from the document (a node
+    /// it is in was removed) counts as masked, and so does one whose chain of
+    /// parents is too long to be a page's.
+    fn masked(&self, id: u64) -> bool {
+        let mut id = id;
+        for _ in 0..MAX_DEPTH {
+            if self.marked.contains(&id) {
+                return true;
+            }
+            let Some(placed) = self.nodes.get(&id) else {
+                return true;
+            };
+            let Some(parent) = placed.parent else {
+                return false;
+            };
+            id = parent;
+        }
+        true
+    }
+
+    /// Marks the element `id` masked if `attributes` set `data-stepcast-mask`
+    /// on it, also before it is placed (a node added in the same mutation).
+    /// Taking the attribute away (`null`) leaves it marked.
+    fn note_mask(&mut self, id: u64, attributes: &Map<String, Value>) {
+        if has_mask_attribute(attributes) {
+            self.marked.insert(id);
+        }
+    }
+}
+
+impl Redactor {
+    /// Redacts one rrweb event of `page`, rebuilt from the fields this module
+    /// knows; `None` drops it (an unknown or malformed event, or a change to a
+    /// document that has no full snapshot). See the [module docs](self).
+    pub fn redact_replay_event(&mut self, page: &mut ReplayPage, event: Value) -> Option<Value> {
+        let Value::Object(mut event) = event else {
+            return None;
+        };
+        let kind = event.get("type")?.as_u64()?;
+        let timestamp = number(event.get("timestamp"))?;
+        let Some(Value::Object(data)) = event.remove("data") else {
+            return None;
+        };
+        let data = match kind {
+            DOM_CONTENT_LOADED | LOAD => Map::new(),
+            META => self.replay_meta(&data)?,
+            FULL_SNAPSHOT => self.full_snapshot(page, data)?,
+            INCREMENTAL_SNAPSHOT if page.has_snapshot => self.incremental(page, data)?,
+            _ => return None,
+        };
+        let mut out = Map::new();
+        out.insert("type".into(), kind.into());
+        out.insert("data".into(), Value::Object(data));
+        out.insert("timestamp".into(), timestamp);
+        Some(Value::Object(out))
+    }
+
+    /// The page's address and the size of its viewport.
+    fn replay_meta(&mut self, data: &Map<String, Value>) -> Option<Map<String, Value>> {
+        let href = data.get("href")?.as_str()?;
+        let mut out = Map::new();
+        out.insert("href".into(), self.redact_url(href).into());
+        copy_numbers(&mut out, data, &["width", "height"])?;
+        Some(out)
+    }
+
+    fn full_snapshot(
+        &mut self,
+        page: &mut ReplayPage,
+        mut data: Map<String, Value>,
+    ) -> Option<Map<String, Value>> {
+        page.lose_track();
+        let node = self.replay_node(page, data.remove("node")?, None)?;
+        let mut offset = Map::new();
+        if let Some(Value::Object(initial)) = data.get("initialOffset") {
+            copy_optional_numbers(&mut offset, initial, &["top", "left"]);
+        }
+        page.has_snapshot = true;
+        let mut out = Map::new();
+        out.insert("node".into(), node);
+        out.insert("initialOffset".into(), Value::Object(offset));
+        Some(out)
+    }
+
+    /// One serialized node and its children, in the node `parent` (`None`
+    /// for the top document). Each node kept is noted in `page`.
+    fn replay_node(&mut self, page: &mut ReplayPage, node: Value, parent: Option<u64>) -> Option<Value> {
+        let Value::Object(mut node) = node else {
+            return None;
+        };
+        let id = node.get("id")?.as_u64()?;
+        let kind = node.get("type")?.as_u64()?;
+        let mut out = Map::new();
+        out.insert("type".into(), kind.into());
+        match kind {
+            DOCUMENT_NODE => {
+                if let Some(mode) = node.get("compatMode").and_then(Value::as_str)
+                    && matches!(mode, "BackCompat" | "CSS1Compat")
+                {
+                    out.insert("compatMode".into(), mode.into());
+                }
+                // Noted before its children, which are in it.
+                page.place(id, Node::Other, parent, false);
+                let children = self.replay_children(page, node.remove("childNodes"), id);
+                out.insert("childNodes".into(), children);
+            }
+            DOCUMENT_TYPE_NODE => {
+                let name = node.get("name")?.as_str()?;
+                if !is_tag_name(name) {
+                    return None;
+                }
+                out.insert("name".into(), name.into());
+                for field in ["publicId", "systemId"] {
+                    let text = node.get(field).and_then(Value::as_str).unwrap_or_default();
+                    out.insert(field.into(), self.redact_text(text).into());
+                }
+                page.place(id, Node::Other, parent, false);
+            }
+            ELEMENT_NODE => {
+                let (tag, marked) = self.replay_element(&mut out, &mut node)?;
+                page.place(id, Node::Element(tag), parent, marked);
+                let children = self.replay_children(page, node.remove("childNodes"), id);
+                out.insert("childNodes".into(), children);
+            }
+            TEXT_NODE => {
+                let text = match node.remove("textContent") {
+                    Some(Value::String(text)) => text,
+                    _ => String::new(),
+                };
+                let tag = page.tag(parent);
+                page.place(id, Node::Text(tag), parent, false);
+                let text = self.text_in(tag, page.masked(id), text);
+                out.insert("textContent".into(), text.into());
+                if node.get("isStyle") == Some(&Value::Bool(true)) {
+                    out.insert("isStyle".into(), true.into());
+                }
+            }
+            CDATA_NODE | COMMENT_NODE => {
+                // Comments are no part of what the page shows.
+                out.insert("textContent".into(), "".into());
+                page.place(id, Node::Other, parent, false);
+            }
+            _ => return None,
+        }
+        if let Some(root) = node.get("rootId").and_then(Value::as_u64) {
+            out.insert("rootId".into(), root.into());
+        }
+        copy_flags(&mut out, &node, &["isShadowHost", "isShadow"]);
+        out.insert("id".into(), id.into());
+        Some(Value::Object(out))
+    }
+
+    fn replay_children(&mut self, page: &mut ReplayPage, children: Option<Value>, parent: u64) -> Value {
+        let Some(Value::Array(children)) = children else {
+            return Value::Array(Vec::new());
+        };
+        Value::Array(
+            children
+                .into_iter()
+                .filter_map(|child| self.replay_node(page, child, Some(parent)))
+                .collect(),
+        )
+    }
+
+    /// The tag name, attributes and flags of an element node, into `out`.
+    /// Returns what the element is and whether it is marked
+    /// `data-stepcast-mask`, or `None` for a tag name that is not one.
+    fn replay_element(
+        &mut self,
+        out: &mut Map<String, Value>,
+        node: &mut Map<String, Value>,
+    ) -> Option<(Tag, bool)> {
+        let name = node.get("tagName")?.as_str()?.to_string();
+        if !is_tag_name(&name) {
+            return None;
+        }
+        let attributes = match node.remove("attributes") {
+            Some(Value::Object(attributes)) => attributes,
+            None => Map::new(),
+            Some(_) => return None,
+        };
+        let tag = Tag::of(&name, &attributes);
+        let marked = has_mask_attribute(&attributes);
+        out.insert("tagName".into(), name.into());
+        out.insert(
+            "attributes".into(),
+            Value::Object(self.attributes(tag, attributes)),
+        );
+        copy_flags(out, node, &["isSVG", "needBlock", "isCustom"]);
+        Some((tag, marked))
+    }
+
+    fn attributes(&mut self, tag: Tag, attributes: Map<String, Value>) -> Map<String, Value> {
+        attributes
+            .into_iter()
+            .filter_map(|(name, value)| {
+                let value = self.attribute(tag, &name, value)?;
+                Some((name, value))
+            })
+            .collect()
+    }
+
+    /// One attribute of an element of kind `tag`; `None` leaves it out. A
+    /// `null` value, which removes the attribute in a mutation, is kept.
+    fn attribute(&mut self, tag: Tag, name: &str, value: Value) -> Option<Value> {
+        if !is_attribute_name(name) {
+            return None;
+        }
+        let lower = name.to_ascii_lowercase();
+        if is_event_handler(&lower) || matches!(lower.as_str(), "srcdoc" | "nonce" | "rr_dataurl") {
+            return None;
+        }
+        // What was picked, what a `<meta>` holds, and where a `<link>` that
+        // is not a stylesheet points (the replay needs none of it).
+        if matches!(
+            (tag, lower.as_str()),
+            (Tag::Option, "selected")
+                | (Tag::Meta, "content" | "http-equiv")
+                | (Tag::Link { stylesheet: false }, "href" | "imagesrcset")
+        ) {
+            return None;
+        }
+        match value {
+            Value::Null => Some(Value::Null),
+            Value::Bool(flag) => Some(Value::Bool(flag)),
+            // rrweb's own numbers: scroll positions and media state.
+            Value::Number(n) if lower.starts_with("rr_") => Some(Value::Number(n)),
+            Value::Number(n) => self.attribute_text(tag, &lower, n.to_string()).map(Value::String),
+            Value::String(text) => self.attribute_text(tag, &lower, text).map(Value::String),
+            Value::Object(declarations) if lower == "style" => {
+                Some(Value::Object(self.style_change(declarations)))
+            }
+            _ => None,
+        }
+    }
+
+    /// The text of an attribute, by its lowercase name `name`.
+    fn attribute_text(&mut self, tag: Tag, name: &str, text: String) -> Option<String> {
+        match (tag, name) {
+            (Tag::Field { label: false } | Tag::Textarea, "value") => Some(self.mask_typed(&text)),
+            _ if text.is_empty() => Some(text),
+            (_, "style" | "_csstext") => Some(self.redact_css(&text)),
+            // A `javascript:` URL is code.
+            _ if URL_ATTRIBUTES.contains(&name) && is_javascript_url(&text) => None,
+            _ if URL_ATTRIBUTES.contains(&name) => Some(self.redact_url(&text)),
+            _ => {
+                // `data-api-key` is read as the key `api-key`.
+                let key = name.strip_prefix("data-").unwrap_or(name);
+                let mut value = Value::String(text);
+                self.redact_field(key, &mut value);
+                match value {
+                    Value::String(text) => Some(text),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    /// The `style` of an element changed in a mutation: each property's new
+    /// value, a value and its priority, or `false` for a property removed.
+    fn style_change(&mut self, declarations: Map<String, Value>) -> Map<String, Value> {
+        declarations
+            .into_iter()
+            .filter(|(property, _)| is_css_property(property))
+            .filter_map(|(property, value)| {
+                let value = match value {
+                    Value::String(css) => self.redact_css(&css).into(),
+                    Value::Array(pair) => match pair.as_slice() {
+                        [Value::String(css), Value::String(priority)] => {
+                            Value::Array(vec![self.redact_css(css).into(), css_priority(priority).into()])
+                        }
+                        _ => return None,
+                    },
+                    Value::Bool(false) => Value::Bool(false),
+                    _ => return None,
+                };
+                Some((property, value))
+            })
+            .collect()
+    }
+
+    /// The text of a text node in an element of kind `parent`, `masked` if
+    /// it is inside an element marked `data-stepcast-mask`.
+    fn text_in(&mut self, parent: Tag, masked: bool, text: String) -> String {
+        match parent {
+            Tag::Script => SCRIPT_TEXT.into(),
+            Tag::Textarea => self.mask_typed(&text),
+            // Most text nodes are the whitespace between elements.
+            _ if text.trim().is_empty() => text,
+            // A stylesheet's text is no text the page shows; rrweb does not
+            // mask it either.
+            Tag::Style => self.redact_css(&text),
+            _ if masked => self.mask_text(&text),
+            _ => self.redact_text(&text),
+        }
+    }
+
+    /// CSS: stylesheets, `style` attributes and rules. Secrets in CSS sit
+    /// in URLs (`url(https://…?X-Amz-Signature=…)`), which get the URL pass,
+    /// or have the shape of a token or were seen before, which is looked for
+    /// everywhere. The text pass is not used: it reads `.pin:focus{…}` and
+    /// `--token-color:#fff` as secrets named by their keys, which would break
+    /// the page's styles for nothing.
+    fn redact_css(&mut self, css: &str) -> String {
+        if css.trim().is_empty() {
+            return css.to_string();
+        }
+        let urls_redacted = CSS_URL.replace_all(css, |caps: &regex::Captures| {
+            let whole = caps.get(0).expect("group 0");
+            let url = (1..=5)
+                .find_map(|group| caps.get(group))
+                .expect("one URL group matches");
+            format!(
+                "{}{}{}",
+                &whole.as_str()[..url.start() - whole.start()],
+                self.redact_url(url.as_str()),
+                &whole.as_str()[url.end() - whole.start()..]
+            )
+        });
+        // URLs in other strings: `image-set("…" 1x)`, custom properties.
+        let strings_redacted = CSS_STRING.replace_all(&urls_redacted, |caps: &regex::Captures| {
+            let whole = caps.get(0).expect("group 0");
+            let Some(text) = caps.get(1).or_else(|| caps.get(2)) else {
+                // A comment.
+                return whole.as_str().to_string();
+            };
+            if !url::looks_like_url(text.as_str()) {
+                return whole.as_str().to_string();
+            }
+            let quote = &whole.as_str()[..1];
+            format!("{quote}{}{quote}", self.redact_url(text.as_str()))
+        });
+        let (masked, hits) = self.memory.mask_in(&strings_redacted, MASK);
+        self.count += hits;
+        self.mask_token_shapes(&masked)
+    }
+
+    /// Text inside a masked element, as stars, keeping its spaces and line
+    /// breaks, as rrweb masks text. Text that is stars already is not counted.
+    fn mask_text(&mut self, text: &str) -> String {
+        if text.chars().any(|c| c != '*' && !c.is_whitespace()) {
+            self.count += 1;
+        }
+        text.chars()
+            .map(|c| if c.is_whitespace() { c } else { '*' })
+            .collect()
+    }
+
+    /// What was typed, as stars, one per character, as rrweb masks it. A
+    /// value that is not stars already counts as a redaction.
+    fn mask_typed(&mut self, text: &str) -> String {
+        if text.chars().any(|c| c != '*') {
+            self.count += 1;
+        }
+        "*".repeat(text.chars().count())
+    }
+
+    fn incremental(&mut self, page: &mut ReplayPage, data: Map<String, Value>) -> Option<Map<String, Value>> {
+        let source = data.get("source")?.as_u64()?;
+        let mut out = Map::new();
+        out.insert("source".into(), source.into());
+        match source {
+            MUTATION => self.mutation(page, data, &mut out),
+            MOUSE_MOVE | TOUCH_MOVE | DRAG => {
+                let positions = each_object(data.get("positions"), |position| {
+                    let mut kept = Map::new();
+                    copy_numbers(&mut kept, position, &["x", "y", "id", "timeOffset"])?;
+                    Some(kept)
+                });
+                out.insert("positions".into(), positions);
+            }
+            MOUSE_INTERACTION => {
+                copy_numbers(&mut out, &data, &["type", "id"])?;
+                copy_optional_numbers(&mut out, &data, &["x", "y", "pointerType"]);
+            }
+            SCROLL => copy_numbers(&mut out, &data, &["id", "x", "y"])?,
+            VIEWPORT_RESIZE => copy_numbers(&mut out, &data, &["width", "height"])?,
+            INPUT => {
+                copy_numbers(&mut out, &data, &["id"])?;
+                let text = data.get("text").and_then(Value::as_str).unwrap_or_default();
+                out.insert("text".into(), self.mask_typed(text).into());
+                out.insert(
+                    "isChecked".into(),
+                    data.get("isChecked")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        .into(),
+                );
+                copy_flags(&mut out, &data, &["userTriggered"]);
+            }
+            MEDIA_INTERACTION => {
+                copy_numbers(&mut out, &data, &["type", "id"])?;
+                copy_optional_numbers(&mut out, &data, &["currentTime", "volume", "playbackRate"]);
+                copy_flags(&mut out, &data, &["muted", "loop"]);
+            }
+            STYLE_SHEET_RULE => self.style_sheet_rule(&data, &mut out),
+            STYLE_DECLARATION => self.style_declaration(&data, &mut out)?,
+            SELECTION => {
+                let ranges = each_object(data.get("ranges"), |range| {
+                    let mut kept = Map::new();
+                    copy_numbers(&mut kept, range, &["start", "startOffset", "end", "endOffset"])?;
+                    Some(kept)
+                });
+                out.insert("ranges".into(), ranges);
+            }
+            ADOPTED_STYLE_SHEET => {
+                copy_numbers(&mut out, &data, &["id"])?;
+                out.insert("styleIds".into(), ids(data.get("styleIds")));
+                if data.contains_key("styles") {
+                    let styles = each_object(data.get("styles"), |style| {
+                        let mut kept = Map::new();
+                        copy_numbers(&mut kept, style, &["styleId"])?;
+                        kept.insert("rules".into(), self.added_rules(style.get("rules")));
+                        Some(kept)
+                    });
+                    out.insert("styles".into(), styles);
+                }
+            }
+            CUSTOM_ELEMENT => {
+                if let Some(name) = data
+                    .get("define")
+                    .and_then(|d| d.get("name"))
+                    .and_then(Value::as_str)
+                {
+                    if !is_tag_name(name) {
+                        return None;
+                    }
+                    let mut define = Map::new();
+                    define.insert("name".into(), name.into());
+                    out.insert("define".into(), Value::Object(define));
+                }
+            }
+            _ => return None,
+        }
+        Some(out)
+    }
+
+    /// A mutation, in the order rrweb's replayer applies it: nodes removed,
+    /// nodes added, text changed, attributes changed. A change to a node the
+    /// page does not know is left out, and so is a node added under one.
+    fn mutation(
+        &mut self,
+        page: &mut ReplayPage,
+        mut data: Map<String, Value>,
+        out: &mut Map<String, Value>,
+    ) {
+        // An element marked `data-stepcast-mask` in this mutation masks the
+        // text added to it and changed in it in the same mutation.
+        if let Some(Value::Array(changes)) = data.get("attributes") {
+            for change in changes {
+                if let Some(id) = change.get("id").and_then(Value::as_u64)
+                    && let Some(Value::Object(attributes)) = change.get("attributes")
+                {
+                    page.note_mask(id, attributes);
+                }
+            }
+        }
+        let removes = each_object(data.get("removes"), |remove| {
+            let mut kept = Map::new();
+            copy_numbers(&mut kept, remove, &["parentId", "id"])?;
+            copy_flags(&mut kept, remove, &["isShadow"]);
+            if let Some(id) = remove.get("id").and_then(Value::as_u64) {
+                page.nodes.remove(&id);
+            }
+            Some(kept)
+        });
+        let adds = match data.remove("adds") {
+            Some(Value::Array(adds)) => self.added_nodes(page, adds),
+            _ => Vec::new(),
+        };
+        let texts = each_object(data.get("texts"), |change| {
+            let id = change.get("id")?.as_u64()?;
+            let Some(Placed {
+                node: Node::Text(parent),
+                ..
+            }) = page.nodes.get(&id).copied()
+            else {
+                return None;
+            };
+            let mut kept = Map::new();
+            copy_numbers(&mut kept, change, &["id"])?;
+            let value = match change.get("value")? {
+                Value::String(text) => Value::String(self.text_in(parent, page.masked(id), text.clone())),
+                Value::Null => Value::Null,
+                _ => return None,
+            };
+            kept.insert("value".into(), value);
+            Some(kept)
+        });
+        let attributes = match data.remove("attributes") {
+            Some(Value::Array(changes)) => self.attribute_changes(page, changes),
+            _ => Vec::new(),
+        };
+        out.insert("texts".into(), texts);
+        out.insert("attributes".into(), Value::Array(attributes));
+        out.insert("removes".into(), removes);
+        out.insert("adds".into(), Value::Array(adds));
+        copy_flags(out, &data, &["isAttachIframe"]);
+    }
+
+    /// Nodes added in a mutation. rrweb lists a parent before the nodes added
+    /// to it; an add whose parent comes later in the list is still placed, in
+    /// a later pass, and one whose parent never comes is left out.
+    fn added_nodes(&mut self, page: &mut ReplayPage, adds: Vec<Value>) -> Vec<Value> {
+        let mut kept = Vec::with_capacity(adds.len());
+        let mut waiting: Vec<Map<String, Value>> = adds
+            .into_iter()
+            .filter_map(|add| match add {
+                Value::Object(add) => Some(add),
+                _ => None,
+            })
+            .collect();
+        loop {
+            let before = waiting.len();
+            let mut still_waiting = Vec::new();
+            for mut add in waiting {
+                let Some(parent) = add.get("parentId").and_then(Value::as_u64) else {
+                    continue;
+                };
+                match page.nodes.get(&parent).map(|placed| placed.node) {
+                    Some(Node::Element(_) | Node::Other) => {}
+                    // A text node has no children.
+                    Some(Node::Text(_)) => continue,
+                    None => {
+                        still_waiting.push(add);
+                        continue;
+                    }
+                }
+                let Some(node) = add
+                    .remove("node")
+                    .and_then(|node| self.replay_node(page, node, Some(parent)))
+                else {
+                    continue;
+                };
+                let mut out = Map::new();
+                out.insert("parentId".into(), add["parentId"].clone());
+                for sibling in ["nextId", "previousId"] {
+                    let id = match add.get(sibling) {
+                        Some(id) if id.is_u64() => id.clone(),
+                        // The replayer reads no next sibling as "append".
+                        _ if sibling == "nextId" => Value::Null,
+                        _ => continue,
+                    };
+                    out.insert(sibling.into(), id);
+                }
+                out.insert("node".into(), node);
+                kept.push(Value::Object(out));
+            }
+            if still_waiting.is_empty() || still_waiting.len() == before {
+                return kept;
+            }
+            waiting = still_waiting;
+        }
+    }
+
+    fn attribute_changes(&mut self, page: &mut ReplayPage, changes: Vec<Value>) -> Vec<Value> {
+        changes
+            .into_iter()
+            .filter_map(|change| {
+                let Value::Object(mut change) = change else {
+                    return None;
+                };
+                let id = change.get("id")?.as_u64()?;
+                let Some(Placed {
+                    node: Node::Element(tag),
+                    ..
+                }) = page.nodes.get(&id).copied()
+                else {
+                    return None;
+                };
+                let Some(Value::Object(attributes)) = change.remove("attributes") else {
+                    return None;
+                };
+                // A field that becomes a button, or a button that becomes a
+                // field, is redacted as what it is now.
+                let tag = match (tag, attributes.get("type")) {
+                    // A `type` removed (`null`) makes a text field.
+                    (Tag::Field { .. }, Some(input_type @ (Value::String(_) | Value::Null))) => {
+                        let tag = Tag::input(input_type.as_str());
+                        if let Some(placed) = page.nodes.get_mut(&id) {
+                            placed.node = Node::Element(tag);
+                        }
+                        tag
+                    }
+                    _ => tag,
+                };
+                let mut out = Map::new();
+                out.insert("id".into(), id.into());
+                out.insert(
+                    "attributes".into(),
+                    Value::Object(self.attributes(tag, attributes)),
+                );
+                Some(Value::Object(out))
+            })
+            .collect()
+    }
+
+    /// Rules inserted into or deleted from a stylesheet, or all of its text replaced.
+    fn style_sheet_rule(&mut self, data: &Map<String, Value>, out: &mut Map<String, Value>) {
+        copy_optional_numbers(out, data, &["id", "styleId"]);
+        if data.contains_key("removes") {
+            let removes = each_object(data.get("removes"), |remove| {
+                let mut kept = Map::new();
+                kept.insert("index".into(), rule_index(remove.get("index"))?);
+                Some(kept)
+            });
+            out.insert("removes".into(), removes);
+        }
+        if data.contains_key("adds") {
+            out.insert("adds".into(), self.added_rules(data.get("adds")));
+        }
+        for field in ["replace", "replaceSync"] {
+            if let Some(css) = data.get(field).and_then(Value::as_str) {
+                out.insert(field.into(), self.redact_css(css).into());
+            }
+        }
+    }
+
+    /// `[{rule, index?}]`, as stylesheet rules are added.
+    fn added_rules(&mut self, rules: Option<&Value>) -> Value {
+        each_object(rules, |rule| {
+            let css = rule.get("rule")?.as_str()?;
+            let mut kept = Map::new();
+            kept.insert("rule".into(), self.redact_css(css).into());
+            if rule.contains_key("index") {
+                kept.insert("index".into(), rule_index(rule.get("index"))?);
+            }
+            Some(kept)
+        })
+    }
+
+    /// One declaration of a rule set or removed.
+    fn style_declaration(&mut self, data: &Map<String, Value>, out: &mut Map<String, Value>) -> Option<()> {
+        copy_optional_numbers(out, data, &["id", "styleId"]);
+        out.insert("index".into(), ids(data.get("index")));
+        if let Some(Value::Object(set)) = data.get("set") {
+            let property = set.get("property")?.as_str()?;
+            if !is_css_property(property) {
+                return None;
+            }
+            let mut kept = Map::new();
+            kept.insert("property".into(), property.into());
+            let value = match set.get("value") {
+                Some(Value::String(css)) => self.redact_css(css).into(),
+                _ => Value::Null,
+            };
+            kept.insert("value".into(), value);
+            if let Some(priority) = set.get("priority").and_then(Value::as_str) {
+                kept.insert("priority".into(), css_priority(priority).into());
+            }
+            out.insert("set".into(), Value::Object(kept));
+        }
+        if let Some(Value::Object(remove)) = data.get("remove") {
+            let property = remove.get("property")?.as_str()?;
+            if !is_css_property(property) {
+                return None;
+            }
+            let mut kept = Map::new();
+            kept.insert("property".into(), property.into());
+            out.insert("remove".into(), Value::Object(kept));
+        }
+        Some(())
+    }
+}
+
+/// A number, as rrweb's times, positions and sizes are.
+fn number(value: Option<&Value>) -> Option<Value> {
+    match value? {
+        Value::Number(n) => Some(Value::Number(n.clone())),
+        _ => None,
+    }
+}
+
+/// Copies the numbers `fields` from `from` into `to`; `None` if one is missing
+/// or is not a number.
+fn copy_numbers(to: &mut Map<String, Value>, from: &Map<String, Value>, fields: &[&str]) -> Option<()> {
+    for field in fields {
+        to.insert((*field).into(), number(from.get(*field))?);
+    }
+    Some(())
+}
+
+/// Copies those of the numbers `fields` that `from` has.
+fn copy_optional_numbers(to: &mut Map<String, Value>, from: &Map<String, Value>, fields: &[&str]) {
+    for field in fields {
+        if let Some(n) = number(from.get(*field)) {
+            to.insert((*field).into(), n);
+        }
+    }
+}
+
+/// Copies those of the booleans `fields` that `from` has.
+fn copy_flags(to: &mut Map<String, Value>, from: &Map<String, Value>, fields: &[&str]) {
+    for field in fields {
+        if let Some(Value::Bool(flag)) = from.get(*field) {
+            to.insert((*field).into(), Value::Bool(*flag));
+        }
+    }
+}
+
+/// The objects of an array, each rebuilt by `keep`, which drops those it
+/// returns `None` for. Anything but an array is an empty one.
+fn each_object(
+    items: Option<&Value>,
+    mut keep: impl FnMut(&Map<String, Value>) -> Option<Map<String, Value>>,
+) -> Value {
+    let Some(Value::Array(items)) = items else {
+        return Value::Array(Vec::new());
+    };
+    Value::Array(
+        items
+            .iter()
+            .filter_map(|item| keep(item.as_object()?).map(Value::Object))
+            .collect(),
+    )
+}
+
+/// The ids in an array of ids; anything else is left out.
+fn ids(items: Option<&Value>) -> Value {
+    let Some(Value::Array(items)) = items else {
+        return Value::Array(Vec::new());
+    };
+    Value::Array(
+        items
+            .iter()
+            .filter_map(|id| id.as_u64().map(|id| Value::Number(Number::from(id))))
+            .collect(),
+    )
+}
+
+/// Where a rule sits: an index, or a path of indexes into nested rules.
+fn rule_index(index: Option<&Value>) -> Option<Value> {
+    match index? {
+        Value::Number(n) if n.is_u64() => Some(Value::Number(n.clone())),
+        Value::Array(path) if path.iter().all(Value::is_u64) => Some(Value::Array(path.clone())),
+        _ => None,
+    }
+}
+
+/// `important` or nothing.
+fn css_priority(priority: &str) -> &'static str {
+    if priority.eq_ignore_ascii_case("important") {
+        "important"
+    } else {
+        ""
+    }
+}
+
+/// An element or doctype name: `div`, `my-widget`, `svg:path`, `foreignObject`.
+fn is_tag_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    name.len() <= 64
+        && chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+}
+
+/// An attribute name as pages write them, frameworks' (`@click`, `:value`,
+/// `v-bind:x`) included. Anything else is not a name a page could have meant.
+fn is_attribute_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    name.len() <= 128
+        && chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '_' | ':' | '@'))
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.' | '@'))
+}
+
+/// `javascript:…`, as browsers read it: case and leading spaces aside.
+fn is_javascript_url(url: &str) -> bool {
+    // Browsers drop leading controls and spaces, and tabs and line breaks anywhere.
+    let scheme: String = url
+        .trim_start_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .take(11)
+        .collect();
+    scheme.eq_ignore_ascii_case("javascript:")
+}
+
+/// `onclick`, `onload`: code.
+fn is_event_handler(lower: &str) -> bool {
+    lower.len() > 2 && lower.starts_with("on") && lower[2..].bytes().all(|b| b.is_ascii_lowercase())
+}
+
+/// A CSS property name: `color`, `-webkit-mask`, `--brand-color`.
+fn is_css_property(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::redact::MASK;
+    use serde_json::json;
+
+    fn element(id: u64, tag: &str, attributes: Value, children: Vec<Value>) -> Value {
+        json!({"type": 2, "tagName": tag, "attributes": attributes, "childNodes": children, "id": id})
+    }
+
+    fn text(id: u64, content: &str) -> Value {
+        json!({"type": 3, "textContent": content, "id": id})
+    }
+
+    /// A full snapshot of `body_children` in `<html><head/><body>`, with ids
+    /// 1 (document) to 4 (body).
+    fn snapshot(body_children: Vec<Value>) -> Value {
+        json!({"type": 2, "timestamp": 1000, "data": {"node": {"type": 0, "id": 1, "childNodes": [
+            {"type": 1, "name": "html", "publicId": "", "systemId": "", "id": 2},
+            element(3, "html", json!({}), vec![
+                element(5, "head", json!({}), vec![]),
+                element(4, "body", json!({}), body_children),
+            ]),
+        ]}, "initialOffset": {"top": 0, "left": 0}}})
+    }
+
+    fn mutation(data: Value) -> Value {
+        let mut data = data;
+        data["source"] = json!(MUTATION);
+        json!({"type": 3, "timestamp": 2000, "data": data})
+    }
+
+    fn redact(r: &mut Redactor, page: &mut ReplayPage, event: Value) -> Value {
+        r.redact_replay_event(page, event).expect("kept")
+    }
+
+    #[test]
+    fn snapshot_text_and_attributes_are_redacted() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let out = redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![
+                element(
+                    10,
+                    "a",
+                    json!({"href": "https://app.test/cb?code=SECRET_CODE1&state=ok", "data-api-key": "SECRET_KEY1",
+                        "onclick": "steal('SECRET_JS1')", "class": "nav-link", "title": "Open"}),
+                    vec![text(11, "Your token: Bearer SECRET_BEARER_TOKEN1")],
+                ),
+                element(
+                    12,
+                    "script",
+                    json!({"src": "/app.js?sig=SECRET_SIG1"}),
+                    vec![text(13, "var k='SECRET_JS2'")],
+                ),
+                element(
+                    14,
+                    "textarea",
+                    json!({"value": "SECRET_TYPED"}),
+                    vec![text(15, "SECRET_TYPED")],
+                ),
+                json!({"type": 5, "textContent": "SECRET_COMMENT", "id": 16}),
+            ]),
+        );
+        let raw = out.to_string();
+        assert!(!raw.contains("SECRET"), "{raw}");
+        let body = &out["data"]["node"]["childNodes"][1]["childNodes"][1]["childNodes"];
+        assert_eq!(body[0]["attributes"]["class"], "nav-link");
+        assert_eq!(body[0]["attributes"]["title"], "Open");
+        assert_eq!(body[0]["attributes"]["data-api-key"], MASK);
+        assert_eq!(body[0]["attributes"].get("onclick"), None);
+        assert_eq!(
+            body[0]["attributes"]["href"],
+            "https://app.test/cb?code=[redacted]&state=ok"
+        );
+        assert_eq!(body[1]["childNodes"][0]["textContent"], SCRIPT_TEXT);
+        assert_eq!(body[2]["attributes"]["value"], "************");
+        assert_eq!(body[2]["childNodes"][0]["textContent"], "************");
+        assert_eq!(body[3]["textContent"], "");
+        assert!(page.has_snapshot());
+    }
+
+    #[test]
+    fn field_values_are_masked_but_button_labels_are_not() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let out = redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![
+                element(
+                    10,
+                    "input",
+                    json!({"type": "hidden", "name": "csrf", "value": "c5f1a9e2"}),
+                    vec![],
+                ),
+                element(11, "input", json!({"type": "submit", "value": "Sign in"}), vec![]),
+                element(
+                    12,
+                    "select",
+                    json!({"value": "IN"}),
+                    vec![element(
+                        13,
+                        "option",
+                        json!({"value": "IN", "selected": true}),
+                        vec![text(14, "India")],
+                    )],
+                ),
+                element(
+                    15,
+                    "meta",
+                    json!({"name": "csrf-token", "content": "c5f1a9e2"}),
+                    vec![],
+                ),
+            ]),
+        );
+        let body = &out["data"]["node"]["childNodes"][1]["childNodes"][1]["childNodes"];
+        assert_eq!(body[0]["attributes"]["value"], "********");
+        assert_eq!(body[1]["attributes"]["value"], "Sign in");
+        assert_eq!(body[2]["attributes"]["value"], "**");
+        assert_eq!(body[2]["childNodes"][0]["attributes"].get("selected"), None);
+        assert_eq!(body[2]["childNodes"][0]["childNodes"][0]["textContent"], "India");
+        assert_eq!(body[3]["attributes"], json!({"name": "csrf-token"}));
+    }
+
+    #[test]
+    fn mutations_are_redacted_by_where_they_happen() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(10, "textarea", json!({}), vec![text(11, "")])]),
+        );
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({
+                "adds": [
+                    // The child comes before its parent in the list.
+                    {"parentId": 20, "nextId": null, "node": text(21, "var k='SECRET_JS3'")},
+                    {"parentId": 4, "nextId": null, "node": element(20, "script", json!({}), vec![])},
+                    {"parentId": 4, "nextId": null, "node": element(22, "input", json!({"type": "text"}), vec![])},
+                    {"parentId": 999, "nextId": null, "node": text(23, "SECRET_ORPHAN")},
+                ],
+                "texts": [{"id": 11, "value": "SECRET_TYPED2"}, {"id": 21, "value": "SECRET_JS4"}, {"id": 404, "value": "x"}],
+                "attributes": [
+                    {"id": 22, "attributes": {"value": "SECRET_TYPED3", "data-token": "SECRET_TOKEN2", "style": {"color": "red", "background": ["url(https://cdn.test/a.png?token=SECRET_URL1)", "important"]}}},
+                    {"id": 404, "attributes": {"title": "x"}}
+                ],
+                "removes": [{"parentId": 4, "id": 10}]
+            })),
+        );
+        let raw = out.to_string();
+        assert!(!raw.contains("SECRET"), "{raw}");
+        let data = &out["data"];
+        assert_eq!(
+            data["adds"].as_array().unwrap().len(),
+            3,
+            "the orphan is left out: {data}"
+        );
+        assert_eq!(
+            data["adds"][2]["node"]["textContent"], SCRIPT_TEXT,
+            "placed after its parent"
+        );
+        assert_eq!(data["texts"].as_array().unwrap().len(), 2);
+        assert_eq!(data["attributes"].as_array().unwrap().len(), 1);
+        let style = &data["attributes"][0]["attributes"]["style"];
+        assert_eq!(style["color"], "red");
+        assert_eq!(style["background"][1], "important");
+        assert_eq!(data["removes"], json!([{"parentId": 4, "id": 10}]));
+    }
+
+    #[test]
+    fn typed_text_is_always_masked() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(&mut r, &mut page, snapshot(vec![]));
+        let input = |text: &str| json!({"type": 3, "timestamp": 3000, "data": {"source": INPUT, "id": 4, "text": text, "isChecked": false, "extra": "SECRET"}});
+        let out = redact(&mut r, &mut page, input("4111 1111 1111 1111"));
+        assert_eq!(
+            out["data"],
+            json!({"source": INPUT, "id": 4, "text": "*******************", "isChecked": false})
+        );
+        let before = r.count();
+        redact(&mut r, &mut page, input("****"));
+        assert_eq!(r.count(), before, "rrweb's own mask is not counted again");
+    }
+
+    #[test]
+    fn changes_before_any_snapshot_are_dropped() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let scroll = json!({"type": 3, "timestamp": 1, "data": {"source": SCROLL, "id": 1, "x": 0, "y": 10}});
+        assert_eq!(r.redact_replay_event(&mut page, scroll.clone()), None);
+        redact(&mut r, &mut page, snapshot(vec![]));
+        assert!(r.redact_replay_event(&mut page, scroll.clone()).is_some());
+        page.lose_track();
+        assert_eq!(r.redact_replay_event(&mut page, scroll), None);
+    }
+
+    #[test]
+    fn unknown_events_sources_and_nodes_are_dropped() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(&mut r, &mut page, snapshot(vec![]));
+        for event in [
+            json!({"type": 5, "timestamp": 1, "data": {"tag": "x", "payload": {"token": "SECRET"}}}),
+            json!({"type": 6, "timestamp": 1, "data": {"plugin": "rrweb/console@1", "payload": {}}}),
+            json!({"type": 99, "timestamp": 1, "data": {}}),
+            json!({"type": 3, "timestamp": 1, "data": {"source": 9, "id": 1, "commands": []}}),
+            json!({"type": 3, "timestamp": 1, "data": {"source": 10, "family": "x", "fontSource": "https://a.test/?t=1"}}),
+            json!({"type": 3, "timestamp": 1, "data": {"source": 77}}),
+            json!({"type": 4, "data": {"href": "https://a.test/", "width": 1, "height": 1}}),
+            json!({"type": 4, "timestamp": "soon", "data": {"href": "https://a.test/", "width": 1, "height": 1}}),
+            json!([1, 2]),
+        ] {
+            assert_eq!(r.redact_replay_event(&mut page, event.clone()), None, "{event}");
+        }
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({"adds": [
+                {"parentId": 4, "nextId": null, "node": {"type": 9, "id": 30, "secret": "SECRET"}},
+                {"parentId": 4, "nextId": null, "node": element(31, "div><img src=x", json!({}), vec![])},
+                {"parentId": 4, "nextId": null, "node": element(32, "div", json!({"bad name": "SECRET", "x\"y": "SECRET"}), vec![])},
+            ]})),
+        );
+        assert!(!out.to_string().contains("SECRET"), "{out}");
+        assert_eq!(out["data"]["adds"].as_array().unwrap().len(), 1);
+        assert_eq!(out["data"]["adds"][0]["node"]["attributes"], json!({}));
+    }
+
+    #[test]
+    fn unknown_fields_are_left_out() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let meta = json!({"type": 4, "timestamp": 5, "delay": 3, "secret": "SECRET",
+            "data": {"href": "https://app.test/?token=SECRET_T", "width": 1280, "height": 720, "extra": "SECRET"}});
+        let out = redact(&mut r, &mut page, meta);
+        assert_eq!(
+            out,
+            json!({"type": 4, "data": {"href": "https://app.test/?token=[redacted]", "width": 1280, "height": 720}, "timestamp": 5})
+        );
+        redact(&mut r, &mut page, snapshot(vec![]));
+        let moved = json!({"type": 3, "timestamp": 6, "data": {"source": MOUSE_MOVE, "positions": [
+            {"x": 1, "y": 2, "id": 4, "timeOffset": -5, "debug": "SECRET"}, {"x": "1"}
+        ]}});
+        assert_eq!(
+            redact(&mut r, &mut page, moved)["data"],
+            json!({"source": MOUSE_MOVE, "positions": [{"x": 1, "y": 2, "id": 4, "timeOffset": -5}]})
+        );
+    }
+
+    #[test]
+    fn stylesheet_rules_are_redacted_as_css() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(&mut r, &mut page, snapshot(vec![]));
+        let rule = json!({"type": 3, "timestamp": 7, "data": {"source": STYLE_SHEET_RULE, "id": 5,
+            "adds": [{"rule": ".a { background: url(\"https://cdn.test/x.png?X-Amz-Signature=SECRETSIG\") }", "index": [0, 1]}],
+            "removes": [{"index": 2}, {"index": "x"}]}});
+        let out = redact(&mut r, &mut page, rule);
+        assert!(!out.to_string().contains("SECRETSIG"), "{out}");
+        assert!(
+            out["data"]["adds"][0]["rule"]
+                .as_str()
+                .unwrap()
+                .starts_with(".a { background: url(\"https://cdn.test/x.png?")
+        );
+        assert_eq!(out["data"]["removes"], json!([{"index": 2}]));
+    }
+
+    #[test]
+    fn css_keeps_its_rules_and_loses_its_secrets() {
+        let mut r = Redactor::new();
+        let ordinary =
+            ":root{--token-color-primary:#047857}.pin:focus{outline:0}input[name=password]{border:0}";
+        assert_eq!(r.redact_css(ordinary), ordinary);
+        assert_eq!(
+            r.redact_css(".a{background:url(https://cdn.test/a.png?token=SECRET1)}.b{color:red}"),
+            ".a{background:url(https://cdn.test/a.png?token=[redacted])}.b{color:red}"
+        );
+        assert_eq!(
+            r.redact_css("@import 'https://cdn.test/x.css?sig=SECRET2'; a{content:'sk_live_51HxyzABCDEF0123456789abcd'}"),
+            "@import 'https://cdn.test/x.css?sig=[redacted]'; a{content:'[redacted]'}"
+        );
+        let font = "@font-face{src:url(data:font/woff2;base64,d09GMgABAAAAeyJhbGciOiJIUzI1NiJ9AAAA)}";
+        assert_eq!(r.redact_css(font), font, "inlined fonts are not scanned");
+    }
+
+    #[test]
+    fn urls_in_other_css_strings_are_redacted() {
+        let mut r = Redactor::new();
+        assert_eq!(
+            r.redact_css(
+                r#"a{background-image:image-set("https://cdn.test/a.png?X-Amz-Signature=SECRET1" 1x)}"#
+            ),
+            r#"a{background-image:image-set("https://cdn.test/a.png?X-Amz-Signature=[redacted]" 1x)}"#
+        );
+        assert_eq!(
+            r.redact_css(".a{--u:'/p?access_token=SECRET2';content:\"KEEP: a/b\"}"),
+            ".a{--u:'/p?access_token=[redacted]';content:\"KEEP: a/b\"}"
+        );
+    }
+
+    #[test]
+    fn css_strings_with_escapes_and_comments_are_paired_right() {
+        let mut r = Redactor::new();
+        let icons =
+            r#".a:before{content:"\e900";background:url(/i.png?sig=abc123)}.b:before{content:"\e901"}"#;
+        assert_eq!(
+            r.redact_css(icons),
+            r#".a:before{content:"\e900";background:url(/i.png?sig=[redacted])}.b:before{content:"\e901"}"#
+        );
+        let commented = "/* it's */ .a{--u:\"https://x.test/a?token=abc\\\"def\"}";
+        assert!(
+            !r.redact_css(commented).contains("token=abc"),
+            "{}",
+            r.redact_css(commented)
+        );
+        assert!(
+            r.redact_css(commented)
+                .starts_with("/* it's */ .a{--u:\"https://x.test/a?token=")
+        );
+        assert!(is_javascript_url("java\tscript:alert(1)"));
+        assert!(is_javascript_url("\u{1}javascript:x"));
+        assert!(!is_javascript_url("/javascript:x"));
+    }
+
+    #[test]
+    fn what_could_load_or_run_from_the_report_is_dropped() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let out = redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![
+                element(
+                    10,
+                    "link",
+                    json!({"rel": "dns-prefetch", "href": "https://internal.corp.test"}),
+                    vec![],
+                ),
+                element(
+                    11,
+                    "link",
+                    json!({"rel": "preconnect stylesheet", "href": "https://cdn.test/a.css"}),
+                    vec![],
+                ),
+                element(
+                    12,
+                    "a",
+                    json!({"href": " JavaScript:login('x')", "title": "Go"}),
+                    vec![],
+                ),
+            ]),
+        );
+        let body = &out["data"]["node"]["childNodes"][1]["childNodes"][1]["childNodes"];
+        assert_eq!(body[0]["attributes"], json!({"rel": "dns-prefetch"}));
+        assert_eq!(
+            body[1]["attributes"]["href"], "https://cdn.test/a.css",
+            "a stylesheet keeps its address"
+        );
+        assert_eq!(body[2]["attributes"], json!({"title": "Go"}));
+    }
+
+    #[test]
+    fn editor_text_is_kept_but_its_secrets_are_not() {
+        let mut r = Redactor::new();
+        let mut headers = json!({"Authorization": "Bearer tok-1234567890abcdef"});
+        r.redact_headers(&mut headers);
+        let mut page = ReplayPage::new();
+        let out = redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                10,
+                "div",
+                json!({"contenteditable": "true"}),
+                vec![element(
+                    11,
+                    "p",
+                    json!({}),
+                    vec![text(12, "Meeting notes: ship on Friday")],
+                )],
+            )]),
+        );
+        let editor = &out["data"]["node"]["childNodes"][1]["childNodes"][1]["childNodes"][0];
+        assert_eq!(
+            editor["childNodes"][0]["childNodes"][0]["textContent"],
+            "Meeting notes: ship on Friday"
+        );
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({
+                "adds": [{"parentId": 11, "nextId": null, "node": text(13, " and the password: hunter2")}],
+                "texts": [{"id": 12, "value": "Signed in with tok-1234567890abcdef, key sk_live_51HxyzABCDEF0123456789abcd"}]
+            })),
+        );
+        let added = out["data"]["adds"][0]["node"]["textContent"].as_str().unwrap();
+        assert!(added.starts_with(" and the password"), "{added}");
+        assert!(!added.contains("hunter2"), "{added}");
+        let changed = out["data"]["texts"][0]["value"].as_str().unwrap();
+        assert!(changed.starts_with("Signed in with "), "{changed}");
+        assert!(!changed.contains("tok-1234567890abcdef"), "{changed}");
+        assert!(!changed.contains("sk_live_"), "{changed}");
+    }
+
+    #[test]
+    fn text_in_a_masked_element_is_masked_at_any_depth() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let out = redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                10,
+                "div",
+                json!({"contenteditable": "true", "data-stepcast-mask": ""}),
+                vec![
+                    element(11, "p", json!({}), vec![text(12, "my note")]),
+                    // A shadow root's nodes are recorded as the host's children.
+                    json!({"type": 2, "tagName": "span", "attributes": {}, "isShadow": true, "id": 13,
+                        "childNodes": [text(14, "in the shadow")]}),
+                    element(15, "style", json!({}), vec![text(16, ".a{color:red}")]),
+                    element(17, "textarea", json!({}), vec![text(18, "two words")]),
+                    element(19, "iframe", json!({}), vec![]),
+                ],
+            )]),
+        );
+        let raw = out.to_string();
+        let editor = &out["data"]["node"]["childNodes"][1]["childNodes"][1]["childNodes"][0];
+        assert_eq!(
+            editor["childNodes"][0]["childNodes"][0]["textContent"], "** ****",
+            "{raw}"
+        );
+        assert_eq!(
+            editor["childNodes"][1]["childNodes"][0]["textContent"],
+            "** *** ******"
+        );
+        assert_eq!(
+            editor["childNodes"][2]["childNodes"][0]["textContent"], ".a{color:red}",
+            "a stylesheet is not text the page shows"
+        );
+        assert_eq!(
+            editor["childNodes"][3]["childNodes"][0]["textContent"], "*********",
+            "a textarea is masked as a field, its spaces too"
+        );
+        // Text added deeper, a text changed, and a frame's document attached inside.
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({
+                "adds": [
+                    {"parentId": 11, "nextId": null, "node": element(20, "b", json!({}), vec![text(21, "more text")])},
+                    {"parentId": 19, "nextId": null, "node": {"type": 0, "id": 30, "childNodes": [
+                        element(31, "html", json!({}), vec![element(32, "body", json!({}), vec![text(33, "framed note")])])
+                    ]}},
+                ],
+                "texts": [{"id": 12, "value": "edited note"}, {"id": 14, "value": "shadow edit"}],
+                "isAttachIframe": true
+            })),
+        );
+        let data = &out["data"];
+        assert_eq!(
+            data["adds"][0]["node"]["childNodes"][0]["textContent"],
+            "**** ****"
+        );
+        assert_eq!(
+            data["adds"][1]["node"]["childNodes"][0]["childNodes"][0]["childNodes"][0]["textContent"],
+            "****** ****"
+        );
+        assert_eq!(
+            data["texts"],
+            json!([{"id": 12, "value": "****** ****"}, {"id": 14, "value": "****** ****"}])
+        );
+    }
+
+    #[test]
+    fn an_element_marked_later_masks_the_text_already_in_it() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                10,
+                "div",
+                json!({"contenteditable": "true"}),
+                vec![element(11, "p", json!({}), vec![text(12, "draft")])],
+            )]),
+        );
+        // Marked in the same mutation that changes and adds text in it.
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({
+                "adds": [{"parentId": 11, "nextId": null, "node": text(13, "added")}],
+                "texts": [{"id": 12, "value": "private"}],
+                "attributes": [{"id": 10, "attributes": {"DATA-STEPCAST-MASK": ""}}]
+            })),
+        );
+        assert_eq!(out["data"]["adds"][0]["node"]["textContent"], "*****");
+        assert_eq!(out["data"]["texts"][0]["value"], "*******");
+        // Taking the attribute away again leaves the element masked.
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({
+                "texts": [{"id": 12, "value": "still private"}],
+                "attributes": [{"id": 10, "attributes": {"data-stepcast-mask": null}}]
+            })),
+        );
+        assert_eq!(out["data"]["texts"][0]["value"], "***** *******");
+        // A `null` on an element never marked does not mark it.
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(10, "div", json!({}), vec![text(11, "page text")])]),
+        );
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({
+                "texts": [{"id": 11, "value": "new text"}],
+                "attributes": [{"id": 10, "attributes": {"data-stepcast-mask": null}}]
+            })),
+        );
+        assert_eq!(out["data"]["texts"][0]["value"], "new text");
+    }
+
+    #[test]
+    fn text_cut_off_from_the_document_or_in_a_loop_counts_as_masked() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                10,
+                "div",
+                json!({}),
+                vec![element(11, "p", json!({}), vec![text(12, "note")])],
+            )]),
+        );
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({"removes": [{"parentId": 4, "id": 10}], "texts": [{"id": 12, "value": "gone"}]})),
+        );
+        assert_eq!(out["data"]["texts"][0]["value"], "****");
+        // A malformed event: 20 in 21 in 20.
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({"adds": [
+                {"parentId": 4, "nextId": null, "node": element(20, "div", json!({}), vec![])},
+                {"parentId": 20, "nextId": null, "node": element(21, "div", json!({}), vec![])},
+                {"parentId": 21, "nextId": null, "node": element(20, "div", json!({}), vec![text(22, "loop")])},
+            ]})),
+        );
+        assert_eq!(
+            out["data"]["adds"][2]["node"]["childNodes"][0]["textContent"],
+            "****"
+        );
+    }
+
+    #[test]
+    fn a_node_added_and_marked_in_one_mutation_is_masked() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(&mut r, &mut page, snapshot(vec![]));
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({
+                "adds": [{"parentId": 4, "nextId": null, "node": element(10, "div", json!({}), vec![text(11, "private one")])}],
+                "attributes": [{"id": 10, "attributes": {"data-stepcast-mask": "true"}}]
+            })),
+        );
+        assert_eq!(
+            out["data"]["adds"][0]["node"]["childNodes"][0]["textContent"],
+            "******* ***"
+        );
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({"texts": [{"id": 11, "value": "private two"}]})),
+        );
+        assert_eq!(out["data"]["texts"][0]["value"], "******* ***");
+    }
+
+    #[test]
+    fn a_mark_taken_away_stays_when_the_element_is_moved() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![
+                element(
+                    10,
+                    "div",
+                    json!({"data-stepcast-mask": ""}),
+                    vec![text(11, "note")],
+                ),
+                element(12, "section", json!({}), vec![]),
+            ]),
+        );
+        redact(
+            &mut r,
+            &mut page,
+            mutation(json!({"attributes": [{"id": 10, "attributes": {"data-stepcast-mask": null}}]})),
+        );
+        // rrweb moves a node as a remove, then an add of it with the same id.
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({
+                "removes": [{"parentId": 4, "id": 10}],
+                "adds": [{"parentId": 12, "nextId": null, "node": element(10, "div", json!({}), vec![])},
+                    {"parentId": 10, "nextId": null, "node": text(11, "moved note")}],
+                "texts": [{"id": 11, "value": "after move"}]
+            })),
+        );
+        assert_eq!(out["data"]["adds"][1]["node"]["textContent"], "***** ****");
+        assert_eq!(out["data"]["texts"][0]["value"], "***** ****");
+        // A new full snapshot starts again.
+        let out = redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(10, "div", json!({}), vec![text(11, "page text")])]),
+        );
+        assert_eq!(
+            out["data"]["node"]["childNodes"][1]["childNodes"][1]["childNodes"][0]["childNodes"][0]["textContent"],
+            "page text"
+        );
+    }
+
+    #[test]
+    fn a_button_whose_type_is_removed_becomes_a_field() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                10,
+                "input",
+                json!({"type": "submit", "value": "Go"}),
+                vec![],
+            )]),
+        );
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(
+                json!({"attributes": [{"id": 10, "attributes": {"type": null, "value": "typedpassword123"}}]}),
+            ),
+        );
+        assert_eq!(
+            out["data"]["attributes"][0]["attributes"]["value"],
+            "****************"
+        );
+    }
+
+    #[test]
+    fn secrets_seen_elsewhere_in_the_session_are_masked_in_the_page() {
+        let mut r = Redactor::new();
+        let mut headers = json!({"Authorization": "Bearer tok-1234567890abcdef"});
+        r.redact_headers(&mut headers);
+        let mut page = ReplayPage::new();
+        let out = redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![text(10, "Signed in with tok-1234567890abcdef")]),
+        );
+        assert!(!out.to_string().contains("tok-1234567890abcdef"), "{out}");
+    }
+
+    #[test]
+    fn names_are_checked() {
+        assert!(is_tag_name("my-widget"));
+        assert!(is_tag_name("foreignObject"));
+        assert!(!is_tag_name("1div"));
+        assert!(!is_tag_name("div onload"));
+        assert!(is_attribute_name("@click"));
+        assert!(is_attribute_name("v-bind:href"));
+        assert!(is_attribute_name("data-x"));
+        assert!(!is_attribute_name("a b"));
+        assert!(!is_attribute_name(""));
+        assert!(is_event_handler("onclick"));
+        assert!(!is_event_handler("on"));
+        assert!(!is_event_handler("one-time"));
+    }
+}

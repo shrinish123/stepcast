@@ -10,11 +10,13 @@
 //! still in flight. What is kept can still reach some tens of megabytes for
 //! a session that hits every limit with the longest values. Screenshots are
 //! read one at a time while the page is written, and past
-//! [`view::MAX_SCREENSHOT_BYTES`] some are left out.
+//! [`view::MAX_SCREENSHOT_BYTES`] some are left out. The page replay is
+//! packed in memory, compressed, up to [`replay::MAX_EMBEDDED_BYTES`].
 
 mod console;
 pub mod embed;
 pub mod model;
+pub mod replay;
 mod text;
 pub mod view;
 
@@ -69,7 +71,9 @@ pub fn build_with(session_dir: &Path, video: VideoMode) -> Result<PathBuf> {
         .video
         .as_ref()
         .and_then(|v| embed::video(session_dir, &v.file));
-    let page = ReportPage::new(&recording, &|file| shots.get(file)).with_video(&recording, found, video);
+    let page = ReportPage::new(&recording, &|file| shots.get(file))
+        .with_replay(&recording, replay::load(session_dir))
+        .with_video(&recording, found, video);
 
     remove_stale_partials(session_dir, SystemTime::now());
     let file = match video {
@@ -159,7 +163,8 @@ fn for_each_record(mut reader: impl BufRead, mut add: impl FnMut(Record)) -> Res
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        match serde_json::from_slice(&line) {
+        // As deep as the host reads what it writes (see `crate::json`).
+        match crate::json::from_slice(&line) {
             Ok(record) => add(record),
             Err(_) if line.last() != Some(&b'\n') => return Ok(()),
             Err(err) => return Err(anyhow!("{EVENTS_FILE} line {number}: {}", describe(&err))),

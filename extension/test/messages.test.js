@@ -19,6 +19,8 @@ const builders = {
   mark: (m) => messages.mark(m.session, m.t, m.text),
   shot: (m) =>
     m.unchanged ? messages.unchangedShot(m.session, m.t, m.label, m.wait) : messages.shot(m.session, m.t, m.label, m.data, m.wait),
+  // content/replay.js sends its batch with how large it is, which stays here.
+  replay: (m) => messages.replay(m.session, { segment: m.segment, seq: m.seq, events: m.events, units: 100 }),
   'session-end': (m) => messages.sessionEnd(m.session, m.t, m.reason),
   'video-start': (m) => messages.videoStart(m.session, m.t, m.source, m.mime),
   'video-chunk': (m) => messages.videoChunk(m.session, m.t, m.seq, m.data),

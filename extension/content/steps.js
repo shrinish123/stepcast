@@ -1,8 +1,9 @@
 // Injected into every frame of the recorded tab. Reports clicks, inputs and
 // submits as steps, with what the page says about the element (role,
 // accessible name, test id), so a step reads as "Clicked button “Create
-// project”". Values typed into fields that look secret are never sent; the
-// host redacts the rest again before anything is stored.
+// project”". Values typed into fields that look secret, or into anything the
+// app marked `data-stepcast-mask`, are never sent, and an element in a marked
+// one is not named; the host redacts the rest again before anything is stored.
 //
 // A classic script, run with chrome.scripting.executeScript in the
 // extension's isolated world. The listeners are armed only while the tab is
@@ -37,6 +38,10 @@
   const MAX_NAME = 80;
   const MAX_VALUE = 200;
   const REDACTED = '[redacted]';
+  /** What an app marks an element with to keep its text out. */
+  const MASK = '[data-stepcast-mask]';
+  /** Node.DOCUMENT_FRAGMENT_NODE: what a shadow root is. */
+  const DOCUMENT_FRAGMENT_NODE = 11;
   // A rich editor (contenteditable) fires no change event, so what was typed
   // is reported when the person leaves it, sends it (a chat box cleared after
   // Enter), acts elsewhere, leaves the page, or pauses this long.
@@ -105,24 +110,32 @@
   }
 
   function accessibleName(el) {
+    // A marked element's names are page text the app keeps out.
+    if (isMasked(el)) return '';
     const label = attr(el, 'aria-label');
     if (label) return clip(label);
     const labelledBy = attr(el, 'aria-labelledby');
     if (labelledBy) {
       // The labelling elements share the element's document or shadow root.
       const root = el.getRootNode();
-      const text = clip(labelledBy.split(/\s+/).map((id) => root.getElementById?.(id)?.innerText ?? '').join(' '));
+      const text = clip(
+        labelledBy
+          .split(/\s+/)
+          .map((id) => root.getElementById?.(id))
+          .map((labelling) => (labelling && !touchesMask(labelling) ? labelling.innerText : ''))
+          .join(' '),
+      );
       if (text) return text;
     }
     const labels = FORM_CONTROL.has(el.tagName) ? [...(el.labels ?? [])] : [];
-    const labelText = clip(labels.map((l) => l.innerText).join(' '));
+    const labelText = clip(labels.map((l) => (touchesMask(l) ? '' : l.innerText)).join(' '));
     if (labelText) return labelText;
     if (el.tagName === 'INPUT' && ['button', 'submit', 'reset'].includes(inputType(el))) return clip(el.value);
     // Own text only for something one acts on, such as a button: innerText of
     // anything else (a form, a page-wide wrapper) can be the whole page, which
     // costs a layout and would carry the page's text out as a name. A field's
     // own text is its value (or, for a select, every option): never its name.
-    const ownText = !isField(el) && el.matches(ACTIONABLE) && !isLarge(el) ? clip(el.innerText) : '';
+    const ownText = !isField(el) && el.matches(ACTIONABLE) && !isLarge(el) && !holdsMask(el) ? clip(el.innerText) : '';
     return ownText || clip(attr(el, 'placeholder')) || clip(attr(el, 'title')) || clip(attr(el, 'alt')) || clip(attr(el, 'name'));
   }
 
@@ -152,7 +165,7 @@
       testid: attr(el, 'data-testid') || attr(el, 'data-test'),
       id: attr(el, 'id'),
       inputType: inputType(el),
-      placeholder: attr(el, 'placeholder'),
+      placeholder: isMasked(el) ? '' : attr(el, 'placeholder'),
     };
   }
 
@@ -180,8 +193,49 @@
     }
   }
 
+  /**
+   * Whether the app marked the element, or one it is in, to be kept out
+   * (`data-stepcast-mask`), looking out of shadow roots and of frames whose
+   * parent this frame can read.
+   */
+  function isMasked(el) {
+    let node = el;
+    for (let hops = 0; node; hops += 1) {
+      // A chain this long is no page's: count it as marked.
+      if (hops === 64) return true;
+      if (node.closest?.(MASK)) return true;
+      // A shadow root, told by its node type, which works for the parent
+      // frame's nodes too (instanceof does not) and which a document's
+      // elements cannot stand in for, as they can for its `host`
+      // (`<form name="host">`).
+      const root = node.getRootNode?.();
+      if (root?.nodeType === DOCUMENT_FRAGMENT_NODE) {
+        node = root.host ?? null;
+        continue;
+      }
+      try {
+        node = node.ownerDocument?.defaultView?.frameElement ?? null;
+      } catch {
+        // A frame of another origin: its parent cannot be read (Chrome gives
+        // null; other engines may throw).
+        node = null;
+      }
+    }
+    return false;
+  }
+
+  /** Whether a marked element is inside `el` (not looking into shadow roots). */
+  function holdsMask(el) {
+    return Boolean(el.querySelector?.(MASK));
+  }
+
+  /** Whether `el` is marked, is in a marked element, or holds one. */
+  function touchesMask(el) {
+    return isMasked(el) || holdsMask(el);
+  }
+
   function isSecretField(el) {
-    if (inputType(el) === 'password') return true;
+    if (inputType(el) === 'password' || isMasked(el)) return true;
     if (SECRET_AUTOCOMPLETE.test(attr(el, 'autocomplete'))) return true;
     if (isCodeBox(el) || masksText(el)) return true;
     const hints = [attr(el, 'name'), attr(el, 'id'), attr(el, 'placeholder'), attr(el, 'aria-label'), accessibleName(el)].join(' ');
@@ -191,7 +245,8 @@
 
   /** Whether an editor's text is secret: the editor, or the custom field it is part of, looks secret. */
   function isSecretEditor(host) {
-    if (isSecretField(host)) return true;
+    // Its text is all of it, a marked paragraph inside included.
+    if (isSecretField(host) || holdsMask(host)) return true;
     const field = host.parentElement?.closest(FIELD_ROLE);
     return Boolean(field) && isSecretField(field);
   }
@@ -201,6 +256,8 @@
     if (isSecretField(el)) return REDACTED;
     const type = inputType(el);
     if (el.tagName === 'SELECT') {
+      // An option the app marked is no value to report.
+      if (holdsMask(el)) return REDACTED;
       return clip([...el.selectedOptions].map((option) => option.label).join(', '), MAX_VALUE);
     }
     // The path of a picked file names local folders; the count is enough.
@@ -241,14 +298,18 @@
   /**
    * The editor being typed in, until it is reported. Its text is read when
    * it is reported, not at every keystroke, and at Enter (`atEnter`), which
-   * may send it.
+   * may send it. Whether it is marked `data-stepcast-mask` is noted as
+   * `secret` at each keystroke and at Enter, and as `atEnterSecret` for the
+   * text at Enter: by the time the text is sent, the page may have cleared
+   * the editor of its marked part or taken it out of the marked element it
+   * was in. A message sent with Enter takes its mark with it.
    */
   let edit = null;
 
   const normalized = (text) => text.replace(/\s+/g, ' ').trim();
 
-  function sendEdit(host, text, t) {
-    send('input', host, isSecretEditor(host) ? REDACTED : clip(text, MAX_VALUE), t);
+  function sendEdit(host, text, t, secret) {
+    send('input', host, secret || isSecretEditor(host) ? REDACTED : clip(text, MAX_VALUE), t);
   }
 
   /**
@@ -261,13 +322,13 @@
 
   function flushEdit() {
     if (!edit) return;
-    const { host, t, timer } = edit;
+    const { host, t, timer, secret, atEnterSecret } = edit;
     clearTimeout(timer);
     // textContent, not innerText: it costs no layout.
     const text = host.textContent ?? '';
-    if (sentAtEnter(text)) sendEdit(host, edit.atEnter, t);
+    if (sentAtEnter(text)) sendEdit(host, edit.atEnter, t, atEnterSecret);
     edit = null;
-    if (normalized(text)) sendEdit(host, text, t);
+    if (normalized(text)) sendEdit(host, text, t, secret);
   }
 
   function report(kind, el, value) {
@@ -279,9 +340,15 @@
   function onEdit(host) {
     if (edit && edit.host !== host) flushEdit();
     // The first keystroke after an Enter tells whether the Enter sent the text.
-    if (edit?.atEnter !== undefined && sentAtEnter(host.textContent ?? '')) sendEdit(host, edit.atEnter, edit.t);
+    let carried = Boolean(edit?.secret);
+    if (edit?.atEnter !== undefined && sentAtEnter(host.textContent ?? '')) {
+      sendEdit(host, edit.atEnter, edit.t, edit.atEnterSecret);
+      // That message, and its marked part, are gone from the editor.
+      carried = false;
+    }
     clearTimeout(edit?.timer);
-    edit = { host, t: Date.now(), timer: setTimeout(flushEdit, EDIT_PAUSE_MS) };
+    const secret = carried || touchesMask(host);
+    edit = { host, t: Date.now(), timer: setTimeout(flushEdit, EDIT_PAUSE_MS), secret };
   }
 
   // Enter may send what was typed (a chat box), and the page clears the
@@ -290,7 +357,10 @@
     if (!event.isTrusted || event.key !== 'Enter' || event.shiftKey || event.isComposing || !edit) return;
     if (editingHost(eventElement(event)) !== edit.host) return;
     const text = normalized(edit.host.textContent ?? '');
-    if (text) edit.atEnter = text;
+    if (!text) return;
+    edit.atEnter = text;
+    edit.secret ||= touchesMask(edit.host);
+    edit.atEnterSecret = edit.secret || isSecretEditor(edit.host);
   }
 
   /** The plain text field that has focus and its value then, for typing that has no change event yet. */
@@ -299,14 +369,17 @@
   function onFocusIn(event) {
     watchShadowRoots(event);
     const el = eventElement(event);
-    focused = el && el.matches(TEXT_INPUT) && typeof el.value === 'string' ? { el, value: el.value } : null;
+    // Whether it is marked is noted now: the page may take it out of the
+    // marked element before its typing is reported.
+    focused =
+      el && el.matches(TEXT_INPUT) && typeof el.value === 'string' ? { el, value: el.value, masked: isMasked(el) } : null;
   }
 
   /** Reports the focused field's typing, which its change event would report later. */
   function flushField() {
     if (!focused || focused.el.value === focused.value) return;
     focused.value = focused.el.value;
-    report('input', focused.el, changedValue(focused.el));
+    report('input', focused.el, focused.masked ? REDACTED : changedValue(focused.el));
   }
 
   /** Typing not yet reported, in an editor or a field. */
@@ -357,11 +430,13 @@
     if (!event.isTrusted || !firstSight(event)) return;
     const el = eventElement(event);
     if (!el) return;
+    // Marked when it got focus, even if the page took the mark away since.
+    const masked = focused?.el === el && focused.masked;
     // Reported now; typing after this is new.
     if (focused?.el === el) focused.value = el.value;
     // A checkbox or radio change is already its click.
     if (['checkbox', 'radio'].includes(inputType(el))) return;
-    report('input', el, changedValue(el));
+    report('input', el, masked ? REDACTED : changedValue(el));
   }
 
   function onInput(event) {

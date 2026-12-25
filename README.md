@@ -1,8 +1,9 @@
 # stepcast
 
 Record a browser session as a local, redacted, step-by-step report: the steps,
-screenshots, network requests and console errors, and a video of the tab synced
-with the steps, in one HTML file you open with a click. Nothing is uploaded.
+screenshots, a replay of the page, network requests and console errors, and a
+video of the tab synced with the steps, in one HTML file you open with a click.
+Nothing is uploaded.
 
 It works the same whether a person is clicking or an AI agent is driving the
 browser (Claude in Chrome, Playwright MCP, or any other tool): stepcast only
@@ -15,15 +16,17 @@ records, it never drives.
 ```
 Chrome tab ──► stepcast extension ──native messaging──► stepcast binary ──► ~/.stepcast/sessions/<id>/
               (captures steps,                          (redacts secrets,      events.jsonl
-               network, console,                         stores the session,   shots/*.webp
-               screenshots, video)                       builds the report)    video.webm
+               network, console,                         stores the session,   replay.jsonl
+               screenshots, page                         builds the report)    shots/*.webp
+               replay, video)                                                  video.webm
                                                                                report.html
                                          ▲
                      stepcast start / mark / stop (CLI or agent, over a local socket)
 ```
 
 - **Extension** (`extension/`, JavaScript, Manifest V3): attaches to the tab you
-  record and turns clicks and typing into steps.
+  record, turns clicks and typing into steps, and records the page with
+  [rrweb](https://github.com/rrweb-io/rrweb) for the replay.
 - **Binary** (`src/`, Rust): the native messaging host. It redacts secrets
   (auth headers, cookies, password and token fields, tokens in URLs and console
   text) before anything is written to disk, then builds the report.
@@ -169,8 +172,8 @@ when it closes, the next one takes over. Record in the other profiles from their
 popup, and stop those recordings there too.
 
 Sessions are saved in `~/.stepcast/sessions/<id>/` (`report.html`,
-`events.jsonl`, `shots/`, and `video.webm` when a video was recorded), and the
-host logs to `~/.stepcast/host.log`.
+`events.jsonl`, `replay.jsonl`, `shots/`, and `video.webm` when a video was
+recorded), and the host logs to `~/.stepcast/host.log`.
 `STEPCAST_HOME` moves this folder, but the host only sees it if the browser
 itself was started with it set; otherwise the CLI and the host look in
 different folders, and `stepcast start` says the host is not running. On macOS,
@@ -221,7 +224,8 @@ printed on the page is in the video). So:
 - From the CLI or an agent, video is off unless asked for: `stepcast start
   --video`, or `video: true` on the MCP `start_recording` tool.
 - `stepcast report --no-video <session>` writes `report-no-video.html`, a copy
-  of the report without the video, for sharing. `report.html` keeps its video,
+  of the report without the video, for sharing; it keeps the page replay, which
+  shows the page's text (see [Replay](#replay)). `report.html` keeps its video,
   and `video.webm` stays in the session folder. (Before this, `--no-video`
   rebuilt `report.html` itself; `stepcast report <session>` puts the video
   back.)
@@ -263,6 +267,81 @@ The report plays a video of up to 32 MiB from inside itself, so it stays one
 file. A larger video plays from `video.webm` beside `report.html`: keep the two
 together (the report says so if the video is missing), or build one file with
 `stepcast report --embed-video <session>`.
+
+## Replay
+
+The report plays back what the page did between screenshots: a replay of the
+page recorded with rrweb, which writes down the page's DOM and its changes, not
+pixels. Press Play or drag the position bar; click a step (or its time) to play
+from just before it. The step the replay is at is marked as it plays. A
+recording always has a replay, with or without a video, except of pages Chrome
+does not let extensions script (`chrome://` pages, the Web Store).
+
+With both, the report shows one at a time beside the steps, the replay first,
+with a switch above them: a step shows its moment in both, and switching shows
+the other at the moment the first was at. The replay is redacted (below); the
+video is not. `report-no-video.html` keeps the replay.
+
+What it keeps out:
+
+- Form fields are always masked: what is typed in an `<input>` or a
+  `<textarea>`, or picked in a `<select>` (passwords and hidden fields
+  included), is masked in the page, before it leaves it, and masked again by
+  the host. A replay shows that something was typed and how long it was,
+  never what. Whether a checkbox or radio button is checked is recorded.
+- Rich text editors (`contenteditable`, as in Notion, Confluence or Jira) are
+  recorded as page text, so a document app replays its content readably. Their
+  text goes through the host's redaction as all page text does (below), which
+  catches secrets by name and shape, not private prose.
+- Mark elements in your app to keep them out: page text inside an element
+  with a `data-stepcast-mask` attribute (any value, at any depth) is replaced
+  by stars, and an element with a `data-stepcast-block` attribute is recorded
+  as an empty box of its size. Mark an editor `data-stepcast-mask` to mask
+  what is written in it: its text is masked in the replay, and what is typed
+  in it is `[redacted]` in the step list. So is what is typed in a field
+  inside a marked element or in an editor that holds a marked part (a
+  mention chip), and a `<select>` holding a marked option; marked text never
+  names a step's element (a button whose text holds a marked part is named
+  by its other attributes). The host masks text under `data-stepcast-mask`
+  again itself, from the moment the attribute appears (text recorded before
+  stays as it was), and keeps it masked if the attribute is taken away, until
+  the page's next full snapshot. In the replay the attribute masks text, not
+  attributes: a placeholder, a `title` or a button's label (`<input
+  type="submit" value>`) inside a marked element is still recorded; use
+  `data-stepcast-block` for those. It does not change the
+  screenshots either, which show the page as it was on screen. The step list
+  cannot see a mark around a frame from another origin, nor a marked part
+  inside a component's own shadow root. A mark inside a component's shadow
+  root does not cover content slotted into it (`<slot>`), in the replay or
+  the step list: mark the slotted elements or the component itself.
+- Scripts, comments, event handlers, `javascript:` links and `<meta>`
+  contents are not recorded, nor the addresses of `<link>` elements other
+  than stylesheets (`preconnect`, `dns-prefetch`), so opening a report never
+  reaches out to the recorded site.
+- The host runs the page's text and attributes through the same redaction as
+  the rest (URLs, `data-*` attributes by name, tokens by shape, and secrets
+  seen elsewhere in the session), and drops any part of an rrweb event it does
+  not know. It cannot know which plain text on a page is private (a name, an
+  address, an account balance), so the replay shows the page's text as the
+  page showed it, as the screenshots do.
+
+Limits:
+
+- The report loads nothing from the network, so the replay shows images,
+  fonts and stylesheets only if they came with the page's DOM. Stylesheets
+  from the page's own origin are included; ones from other origins (a CDN)
+  that the page loads without CORS cannot be read, and the replay shows the
+  page without them. Images from the network show as empty boxes.
+- The recorder runs in the extension's own world, apart from the page's
+  scripts, so it changes nothing the page sees. Stylesheet rules that page
+  scripts insert (CSS-in-JS libraries do) are picked up by checking the page's
+  stylesheets every two seconds, when their number of top-level rules
+  changes; a rule replaced in place, rules inside `@media` blocks, and
+  constructed stylesheets (`adoptedStyleSheets`) changed later are not.
+- Frames from other origins, canvases and video content are not recorded.
+- A replay keeps up to 64 MB a session (an hour or so of a busy page), and a
+  report embeds up to 32 MB of it compressed; past either, the report says so
+  and `replay.jsonl` in the session folder has what was kept.
 
 ## Use with AI agents (MCP)
 
@@ -317,7 +396,7 @@ Tools:
 | `add_note` | Adds a note to the step list (`stepcast mark`) |
 | `stop_recording` | Stops, builds the reports, returns their paths, the sessions saved without one (name, folder and reason), and each session's counts |
 | `list_sessions` | Saved sessions, newest first, with start time, URL, title, report and whether each is complete |
-| `get_summary` | Title, URL, duration, counts, end reason, what was dropped or not kept, the video (file, how it was filmed, when it starts, how long), first failed requests and console errors |
+| `get_summary` | Title, URL, duration, counts, end reason, what was dropped or not kept, whether the report has a replay, the video (file, how it was filmed, when it starts, how long), first failed requests and console errors |
 | `get_steps` | Clicks, inputs, submits, notes and navigations, with a suggested Playwright locator |
 | `get_network` | Requests, filtered by `failed_only`, `url_contains`, `resource_type`, `method` |
 | `get_request` | One request: headers, request body, status, timing (headers and body are kept for a session's first 2,000 failed and 2,000 other requests; very long headers are cut to keep the result small, and `export_har` has them in full) |
@@ -348,7 +427,15 @@ runs anything in the page.
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cd extension && npm ci && npm run lint && npm test
 ```
+
+rrweb is pinned to one exact version in `extension/package.json`, and its
+built files are kept in `extension/vendor/rrweb` (the recorder) and
+`templates/vendor/rrweb` (the replayer), with their licences. To update it,
+change both pins, run `npm install` and `npm run vendor:rrweb` in
+`extension/`, and review the diff; the extension's tests fail while the
+copies differ from the pinned packages.
 
 ## License
 

@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
-import { Recorder } from '../src/recorder.js';
+import { REPLAY_BUDGET_UNITS, REPLAY_RECORDER, Recorder } from '../src/recorder.js';
 import { NAVIGATION_CAP_MS, NETWORK_QUIET_MS, SETTLE_CAP_MS } from '../src/settle.js';
 import { capture, installFakeCanvas } from './fake-canvas.js';
 import { FakeClock } from './fake-clock.js';
@@ -125,19 +125,26 @@ async function called(call) {
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 /** What a script run in the tab does, by the function it runs. */
-const SCRIPT_FUNCTIONS = { disarmSteps: 'disarm', watchSettle: 'watch', unwatchSettle: 'unwatch' };
+const SCRIPT_FUNCTIONS = { disarmPage: 'disarm', watchSettle: 'watch', unwatchSettle: 'unwatch' };
 
-/** What `script` does: 'inject' for the step listener, 'disarm' for its stop, 'watch' and 'unwatch' for settling. */
-const scriptKind = (script) => (script.files ? 'inject' : SCRIPT_FUNCTIONS[script.func.name]);
+/**
+ * What `script` does: 'inject' for the step listener, 'replay' for the replay
+ * recorder, 'disarm' for their stop, 'watch' and 'unwatch' for settling.
+ */
+const scriptKind = (script) => {
+  if (!script.files) return SCRIPT_FUNCTIONS[script.func.name];
+  return script.files.includes('content/replay.js') ? 'replay' : 'inject';
+};
 
-/** The scripts run in the tab for the step listener: 'inject' and 'disarm'. */
-const scriptKinds = () => fake.scripts.map(scriptKind).filter((kind) => kind === 'inject' || kind === 'disarm');
+/** Whether `script` is about the step listener or the replay recorder, not settling. */
+const isListenerScript = (script) => ['inject', 'replay', 'disarm'].includes(scriptKind(script));
+
+/** The scripts run in the tab for the step listener and the replay: 'inject', 'replay' and 'disarm'. */
+const scriptKinds = () => fake.scripts.filter(isListenerScript).map(scriptKind);
 
 /** The same, with the frames each went to: 'inject(all)' or 'inject(top)'. */
 const scriptTargets = () =>
-  fake.scripts
-    .filter((script) => ['inject', 'disarm'].includes(scriptKind(script)))
-    .map((script) => `${scriptKind(script)}(${script.target.allFrames ? 'all' : 'top'})`);
+  fake.scripts.filter(isListenerScript).map((script) => `${scriptKind(script)}(${script.target.allFrames ? 'all' : 'top'})`);
 
 const tab = (id = 7) => ({ id, url: 'https://app.test/', title: 'App' });
 
@@ -397,13 +404,14 @@ test('the step listener is armed when recording begins and disarmed in every fra
   const host = fakeHost();
   const recorder = new Recorder(host);
   await recorder.start(tab());
-  assert.deepEqual(scriptKinds(), ['inject']);
+  assert.deepEqual(scriptKinds(), ['inject', 'replay']);
   assert.deepEqual(fake.scripts[0].target, { tabId: 7, allFrames: true });
   await recorder.stopAll();
-  assert.deepEqual(scriptKinds(), ['inject', 'disarm']);
-  assert.deepEqual(fake.scripts[1].target, { tabId: 7, allFrames: true });
+  assert.deepEqual(scriptKinds(), ['inject', 'replay', 'disarm']);
+  assert.deepEqual(fake.scripts[2].target, { tabId: 7, allFrames: true });
   // The function runs in the page, so it must stand alone.
-  assert.match(String(fake.scripts[1].func), /__stepcastDisarm/);
+  assert.match(String(fake.scripts[2].func), /__stepcastDisarm/);
+  assert.match(String(fake.scripts[2].func), /__stepcastReplayDisarm/);
 });
 
 test('typing the listener reports as it is disarmed still reaches the host', async () => {
@@ -441,7 +449,7 @@ test('the step listener is injected again for a new top document, and once for a
   fake.scripts = [];
   send('Page.frameNavigated', { frame: { id: 'main' } });
   send('Page.loadEventFired', {});
-  assert.deepEqual(scriptKinds(), ['inject', 'inject']);
+  assert.deepEqual(scriptKinds(), ['inject', 'replay', 'inject', 'replay']);
   fake.scripts = [];
   for (const id of ['ad1', 'ad2', 'ad3']) send('Page.frameNavigated', { frame: { id, parentId: 'main' } });
   assert.deepEqual(scriptKinds(), []);
@@ -554,7 +562,7 @@ test('an injection that fails in some frame is tried again in the top frame whil
     if (injection.files && injection.target.allFrames) throw new Error('Cannot access contents of the page');
   };
   await recorder.start(tab());
-  assert.deepEqual(scriptTargets(), ['inject(all)', 'inject(top)']);
+  assert.deepEqual(scriptTargets(), ['inject(all)', 'inject(top)', 'replay(top)']);
   await recorder.stopAll();
 });
 
@@ -631,6 +639,59 @@ test('the tabs being recorded are the ones the host was told of', async () => {
   fake.commandGates['Runtime.enable'].resolve();
   await started;
   assert.deepEqual(recorder.recordedTabIds, [1, 2]);
+});
+
+/** A batch as content/replay.js sends it. */
+const batch = (seq, units = 100, segment = 'seg-1') => ({ segment, seq, events: [{ type: 3, timestamp: seq }], units });
+
+test('the replay recorder runs in the top document only, rrweb first', async () => {
+  const recorder = new Recorder(fakeHost());
+  await recorder.start(tab());
+  const replay = fake.scripts.find((script) => scriptKind(script) === 'replay');
+  assert.deepEqual(replay.target, { tabId: 7 });
+  assert.deepEqual(replay.files, REPLAY_RECORDER);
+  assert.deepEqual(REPLAY_RECORDER, ['vendor/rrweb/record.min.js', 'content/replay.js']);
+  await recorder.stopAll();
+});
+
+test('replay batches from the top document reach the host; others are refused', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  assert.deepEqual(recorder.onReplay(7, 0, batch(0)), { recording: true, replay: true });
+  assert.deepEqual(recorder.onReplay(7, 3, batch(1)), { recording: true, replay: false }, 'a subframe');
+  assert.deepEqual(recorder.onReplay(8, 0, batch(0)), { recording: false, replay: false }, 'a tab not recorded');
+  recorder.onReplay(7, 0, { segment: '../x', seq: 1, events: [] });
+  const replays = host.sent.filter((message) => message.type === 'replay');
+  assert.deepEqual(replays, [{ type: 'replay', session: recorder.sessions.get(7).id, segment: 'seg-1', seq: 0, events: [{ type: 3, timestamp: 0 }] }]);
+  await recorder.stopAll();
+});
+
+test('the replay events a page had not sent come back with the disarm, before the session ends', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  fake.chrome.scripting.executeScript = async (injection) => {
+    fake.scripts.push(injection);
+    return injection.func ? [{ frameId: 2, result: batch(9) }, { frameId: 0, result: batch(4) }] : [];
+  };
+  await recorder.stopAll();
+  assert.deepEqual(host.types(), ['session-start', 'shot', 'replay', 'shot', 'session-end']);
+  assert.equal(host.sent[2].seq, 4);
+});
+
+test('a session stops taking replay events at its budget, and its next documents are not recorded', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  assert.equal(recorder.onReplay(7, 0, batch(0, REPLAY_BUDGET_UNITS - 10)).replay, true);
+  assert.deepEqual(recorder.onReplay(7, 0, batch(1, 20)), { recording: true, replay: false });
+  assert.equal(recorder.onReplay(7, 0, batch(2, 1)).replay, false);
+  assert.deepEqual(host.sent.filter((message) => message.type === 'replay').map((message) => message.seq), [0]);
+  fake.scripts = [];
+  for (const listener of fake.events) listener({ tabId: 7 }, 'Page.frameNavigated', { frame: { id: 'main' } });
+  assert.deepEqual(scriptKinds(), ['inject']);
+  await recorder.stopAll();
 });
 
 /** Stands in for src/video.js: records what the recorder asks of it. */
@@ -1110,7 +1171,7 @@ test('in a redirect chain only the last document is watched', async () => {
   await until(() => watches().length === 1);
   const injections = [deferred(), deferred()];
   let injection = 0;
-  fake.scriptGate = (script) => (script.files ? injections[injection++]?.promise : null);
+  fake.scriptGate = (script) => (scriptKind(script) === 'inject' ? injections[injection++]?.promise : null);
   emit('Page.frameNavigated', { frame: { id: 'top', url: 'https://app.test/a' } });
   emit('Page.frameNavigated', { frame: { id: 'top', url: 'https://app.test/b' } });
   // The injection into the first document ends after the second replaced it.
@@ -1267,4 +1328,99 @@ test("screencast frames go to the video and leave a step's wait as it was", asyn
   assert.equal(video.calls.filter(([call]) => call === 'frame').length, 5);
   assert.equal(host.sent.some((m) => m.method === 'Page.screencastFrame'), false);
   await recorder.stopAll();
+});
+
+// --- The replay with settled screenshots and the video -----------------------
+
+test('a stop with a replay, a video and a step waiting: last batch, end screenshot, video, session; then nothing', async () => {
+  const video = fakeVideo();
+  const { clock, host, recorder } = await settlingRecorder(video);
+  const id = host.sent[0].session;
+  // The replay recorder ran in the top document, after the step listener.
+  assert.deepEqual(scriptKinds(), ['inject', 'replay']);
+  assert.deepEqual(recorder.onReplay(7, 0, batch(0)), { recording: true, replay: true });
+  recorder.onStep(7, { kind: 'click', element: { tag: 'button' }, url: 'https://app.test/', t: 1 });
+  emit('Network.requestWillBeSent', { requestId: 'r1', type: 'Fetch', frameId: 'top' });
+  await until(() => watches().length === 1);
+  const [[watch]] = watches();
+  // The disarm hands back the batch the page had not sent yet.
+  fake.scriptResult = (injection) => (injection.func?.name === 'disarmPage' ? [{ frameId: 0, result: batch(1) }] : []);
+  video.stopGate = deferred();
+  const stopping = recorder.stopAll();
+  await until(() => video.calls.some(([call]) => call === 'stop'));
+  assert.deepEqual(video.calls.at(-1), ['stop', id, 'stopped']);
+  assert.deepEqual(host.types().slice(1), ['shot', 'video-start', 'replay', 'step', 'cdp', 'replay', 'shot']);
+  assert.deepEqual(
+    host.sent.filter((m) => m.type === 'replay').map((m) => m.seq),
+    [0, 1],
+  );
+  assert.equal(host.sent.at(-1).label, 'end');
+  // While the video ends, the step's wait would end, and the page sends a late batch.
+  const sent = host.sent.length;
+  emit('Network.loadingFinished', { requestId: 'r1' });
+  recorder.onPageSettle(7, watch, 'quiet');
+  clock.advance(NAVIGATION_CAP_MS);
+  assert.deepEqual(recorder.onReplay(7, 0, batch(2)), { recording: false, replay: false });
+  for (let i = 0; i < 20; i += 1) await tick();
+  assert.equal(host.sent.length, sent);
+  video.stopGate.resolve();
+  await stopping;
+  assert.equal(host.types().at(-1), 'session-end');
+  // After the session-end, nothing more is sent.
+  recorder.onReplay(7, 0, batch(3));
+  recorder.onStep(7, { kind: 'click', element: { tag: 'button' }, url: 'https://app.test/', t: 2 });
+  for (let i = 0; i < 20; i += 1) await tick();
+  assert.equal(host.types().at(-1), 'session-end');
+  assert.deepEqual(stepShots(host), []);
+  assert.equal(clock.pending, 0);
+});
+
+test('a new top document gets the step listener, the settle watcher and the replay recorder again', async () => {
+  const { recorder } = await settlingRecorder();
+  fake.scripts = [];
+  emit('Page.frameNavigated', { frame: { id: 'top', url: 'https://app.test/next' } });
+  await until(() => scriptKinds().length === 2);
+  assert.deepEqual(scriptKinds(), ['inject', 'replay']);
+  assert.ok(fake.scripts[0].files.includes('content/settle.js'));
+  await recorder.stopAll();
+});
+
+test('a closed tab with a replay and a video ends the video, then the session; a late batch is refused', async () => {
+  const video = fakeVideo();
+  const { host, recorder } = await settlingRecorder(video);
+  const id = host.sent[0].session;
+  recorder.onReplay(7, 0, batch(0));
+  video.stopGate = deferred();
+  fake.detaches.forEach((listener) => listener({ tabId: 7 }, 'target_closed'));
+  assert.deepEqual(video.calls.at(-1), ['stop', id, 'its tab was closed']);
+  // The page's last batch, or the disarm's, comes while the video ends: the session is over.
+  assert.deepEqual(recorder.onReplay(7, 0, batch(1)), { recording: false, replay: false });
+  for (let i = 0; i < 20; i += 1) await tick();
+  assert.equal(host.types().includes('session-end'), false, 'the last piece of video comes first');
+  video.stopGate.resolve();
+  for (let i = 0; i < 20; i += 1) await tick();
+  assert.deepEqual(
+    host.sent.filter((m) => m.type === 'replay').map((m) => m.seq),
+    [0],
+  );
+  assert.equal(host.types().at(-1), 'session-end');
+  assert.equal(host.sent.at(-1).reason, 'target_closed');
+});
+
+test('a replay recorder that arms after the page disarm is told to stop at its first batch', async () => {
+  const video = fakeVideo();
+  const { host, recorder } = await settlingRecorder(video);
+  const capturing = deferred();
+  fake.shotGate = () => capturing.promise;
+  const stopping = recorder.stopAll();
+  // The disarm ran; the end screenshot is being taken.
+  await until(() => fake.scripts.some((script) => script.func?.name === 'disarmPage'));
+  await until(() => fake.calls.filter(([call]) => call === 'Page.captureScreenshot').length === 2);
+  // A late injection armed a recorder in the page after the disarm: its
+  // batch is still saved, before the session ends, but it is told to stop.
+  assert.deepEqual(recorder.onReplay(7, 0, batch(0)), { recording: false, replay: true });
+  capturing.resolve();
+  await stopping;
+  assert.deepEqual(host.types().slice(-3), ['replay', 'shot', 'session-end']);
+  assert.equal(host.sent.at(-2).label, 'end');
 });

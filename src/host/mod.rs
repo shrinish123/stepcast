@@ -32,6 +32,7 @@ pub mod control;
 mod files;
 pub mod framing;
 mod log;
+pub mod replay;
 mod signals;
 pub mod store;
 pub mod video;
@@ -145,6 +146,7 @@ impl About {
             FromExtension::Step { session, .. } => ("step", Some(session), None),
             FromExtension::Mark { session, .. } => ("mark", Some(session), None),
             FromExtension::Shot { session, .. } => ("shot", Some(session), None),
+            FromExtension::Replay { session, .. } => ("replay", Some(session), None),
             FromExtension::SessionEnd { session, .. } => ("session-end", Some(session), None),
             FromExtension::VideoStart { session, .. } => ("video-start", Some(session), None),
             FromExtension::VideoChunk { session, .. } => ("video-chunk", Some(session), None),
@@ -933,7 +935,8 @@ fn parse(frame: Frame) -> Option<FromExtension> {
             return None;
         }
     };
-    serde_json::from_slice::<FromExtension>(&body)
+    // A replay batch carries the page's DOM, which nests deeper than plain JSON.
+    crate::json::from_slice::<FromExtension>(&body)
         .map_err(|err| log::info(&describe_unreadable(&body, &err)))
         .ok()
 }
@@ -1040,6 +1043,48 @@ mod tests {
                 .iter()
                 .any(|r| matches!(r, Record::Mark { text, .. } if text == "kept"))
         );
+    }
+
+    /// A replay batch whose page nests elements `levels` deep, with a secret at the bottom.
+    fn deep_replay(levels: usize) -> Vec<u8> {
+        let mut node = r#"{"type":3,"id":9999,"textContent":"Bearer abc123def456ghi789"}"#.to_string();
+        for id in (2..levels + 2).rev() {
+            node =
+                format!(r#"{{"type":2,"id":{id},"tagName":"div","attributes":{{}},"childNodes":[{node}]}}"#);
+        }
+        let message = format!(
+            r#"{{"type":"replay","session":"s1","segment":"seg","seq":0,"events":[{{"type":2,"timestamp":1,"data":{{"node":{{"type":0,"id":1,"childNodes":[{node}]}},"initialOffset":{{"top":0,"left":0}}}}}}]}}"#
+        );
+        let mut frame = (message.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(message.as_bytes());
+        frame
+    }
+
+    #[test]
+    fn a_replay_of_a_deeply_nested_page_is_read_on_the_host_s_stack() {
+        // About as deep as `json::MAX_DEPTH` allows, on a stack the size of
+        // the main thread's, in a debug build.
+        let levels = (crate::json::MAX_DEPTH - 12) / 2;
+        let (_tmp, paths, host, outbox) = setup();
+        let host = Mutex::new(host);
+        let mut input = frames(&[json!({"type": "session-start", "session": "s1", "t": 1.0, "url": "u"})]);
+        input.extend(deep_replay(levels));
+        input.extend(deep_replay(crate::json::MAX_DEPTH));
+        input.extend(frames(&[
+            json!({"type": "session-end", "session": "s1", "t": 2.0}),
+        ]));
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(8 << 20)
+                .spawn_scoped(scope, || serve(input, &host, &outbox).unwrap())
+                .unwrap()
+                .join()
+                .unwrap();
+        });
+        let replay = fs::read_to_string(paths.session("s1").join(replay::REPLAY_FILE)).unwrap();
+        assert_eq!(replay.lines().count(), 1, "the deeper one is left out");
+        assert!(!replay.contains("abc123def456ghi789"));
+        assert_eq!(replay.matches(r#""tagName":"div""#).count(), levels);
     }
 
     #[test]

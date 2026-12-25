@@ -136,6 +136,13 @@ async function recordedTabs() {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if (message?.stepcast === 'replay') {
+    const tabId = sender.tab?.id;
+    if (tabId === undefined) return false;
+    // A recorder in a tab that is not recorded, or whose replay is full, stops itself.
+    reply(recorder.onReplay(tabId, sender.frameId, message));
+    return false;
+  }
   // content/settle.js watches the top document only; a report from a frame inside it is not about the page.
   if (message?.stepcast === 'settle') {
     if (sender.tab?.id !== undefined && sender.frameId === 0) recorder.onPageSettle(sender.tab.id, message.watch, message.state);
