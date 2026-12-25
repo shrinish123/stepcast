@@ -11,7 +11,7 @@ const MESSAGES_JS: &str = include_str!("../extension/src/messages.js");
 
 /// The protocol and the fixture as they were when the protocol was last
 /// raised; see [`a_changed_fixture_is_a_reason_to_raise_the_protocol`].
-const PINNED_FIXTURE: (u32, u64) = (3, 7131466692044944878);
+const PINNED_FIXTURE: (u32, u64) = (4, 642280681679607452);
 
 /// The names in `RECORDED_EVENTS`. Every entry must be a plain quoted string,
 /// so a list this parser cannot read fails the test instead of shrinking it.
@@ -66,9 +66,10 @@ fn from_extension_type(msg: &FromExtension) -> &'static str {
         FromExtension::VideoEnd { .. } => "video-end",
         FromExtension::CaptureMode { .. } => "capture-mode",
         FromExtension::ShotSkipped { .. } => "shot-skipped",
+        FromExtension::Environment { .. } => "environment",
     }
 }
-const FROM_EXTENSION_TYPES: [&str; 14] = [
+const FROM_EXTENSION_TYPES: [&str; 15] = [
     "hello",
     "error",
     "session-start",
@@ -83,6 +84,7 @@ const FROM_EXTENSION_TYPES: [&str; 14] = [
     "video-end",
     "capture-mode",
     "shot-skipped",
+    "environment",
 ];
 
 fn to_extension_type(msg: &ToExtension) -> &'static str {

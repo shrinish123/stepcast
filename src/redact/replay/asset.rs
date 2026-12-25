@@ -20,9 +20,11 @@
 //!   the report could not tell which of them an asset is;
 //! - an image or font is kept only if its bytes are one of the formats
 //!   [`sniff`] knows, whatever the page called it, and at most
-//!   [`MAX_ASSET_BYTES`]. An SVG is text, and gets the text pass, as the
-//!   page's text does; one that is no longer an SVG after it is dropped. A
-//!   stylesheet gets the CSS pass;
+//!   [`MAX_ASSET_BYTES`]. An SVG is text: its text gets the text pass, as
+//!   the page's text does, its URLs the URL pass, its styles the CSS pass,
+//!   and its other attributes the text pass, but its geometry (path data,
+//!   coordinates, sizes), which is numbers; one that is no longer an SVG
+//!   after it is dropped. A stylesheet gets the CSS pass;
 //! - nothing else of the event is kept.
 //!
 //! Images and fonts are binary and are kept as they are: like the step
@@ -31,7 +33,9 @@
 use super::{Redactor, ReplayPage};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use regex::Regex;
 use serde_json::{Map, Value};
+use std::sync::LazyLock;
 
 /// The tag of stepcast's asset events, as `content/replay-assets.js` sends them.
 pub const ASSET_TAG: &str = "stepcast-asset";
@@ -118,7 +122,7 @@ impl Redactor {
                     if !is_svg(&bytes) {
                         return None;
                     }
-                    let text = self.redact_text(std::str::from_utf8(&bytes).ok()?);
+                    let text = self.redact_svg(std::str::from_utf8(&bytes).ok()?);
                     if !is_svg(text.as_bytes()) {
                         return None;
                     }
@@ -136,6 +140,119 @@ impl Redactor {
 }
 
 const SVG: &str = "image/svg+xml";
+
+/// A tag (or comment, declaration) in an SVG document.
+static SVG_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]*>").expect("SVG tag pattern is valid"));
+/// An attribute in an SVG tag; group 1 is its name, group 2 or 3 its value.
+static SVG_ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"([A-Za-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')"#)
+        .expect("SVG attribute pattern is valid")
+});
+
+/// SVG attributes that hold geometry, numbers and path commands, which no
+/// pass reads right (a path's run of numbers is no card number).
+const SVG_GEOMETRY: [&str; 37] = [
+    "d",
+    "points",
+    "transform",
+    "viewbox",
+    "x",
+    "y",
+    "x1",
+    "x2",
+    "y1",
+    "y2",
+    "cx",
+    "cy",
+    "r",
+    "rx",
+    "ry",
+    "fx",
+    "fy",
+    "dx",
+    "dy",
+    "width",
+    "height",
+    "offset",
+    "rotate",
+    "path",
+    "values",
+    "keytimes",
+    "keysplines",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "stroke-width",
+    "opacity",
+    "fill-opacity",
+    "stroke-opacity",
+    "font-size",
+    "gradienttransform",
+    "patterntransform",
+    "preserveaspectratio",
+];
+
+impl Redactor {
+    /// An SVG document's text, redacted by what each part of it is.
+    fn redact_svg(&mut self, svg: &str) -> String {
+        let mut out = String::with_capacity(svg.len());
+        let mut last = 0;
+        let mut in_style = false;
+        for tag in SVG_TAG.find_iter(svg) {
+            let text = &svg[last..tag.start()];
+            if in_style {
+                out.push_str(&self.redact_css(text));
+            } else if text.trim().is_empty() {
+                out.push_str(text);
+            } else {
+                out.push_str(&self.redact_text(text));
+            }
+            let raw = tag.as_str();
+            let lower = raw.to_ascii_lowercase();
+            if lower.starts_with("</style") {
+                in_style = false;
+            } else if lower.starts_with("<style") && !lower.ends_with("/>") {
+                in_style = true;
+            }
+            if raw.starts_with("<!--") {
+                // A comment is no part of what the image shows.
+                out.push_str("<!---->");
+            } else if raw.starts_with("<?") || raw.starts_with("<!") {
+                out.push_str(raw);
+            } else {
+                let tag = SVG_ATTRIBUTE.replace_all(raw, |caps: &regex::Captures| {
+                    let name = &caps[1];
+                    let (value, quote) = match (caps.get(2), caps.get(3)) {
+                        (Some(value), _) => (value.as_str(), '"'),
+                        (_, Some(value)) => (value.as_str(), '\''),
+                        _ => return caps[0].to_string(),
+                    };
+                    let lower = name.to_ascii_lowercase();
+                    let local = lower.rsplit(':').next().unwrap_or(&lower);
+                    let redacted =
+                        if SVG_GEOMETRY.contains(&local) || value.is_empty() || value.starts_with('#') {
+                            value.to_string()
+                        } else if matches!(local, "href" | "src") {
+                            self.redact_url(value)
+                        } else if local == "style" {
+                            self.redact_css(value)
+                        } else {
+                            self.redact_text(value)
+                        };
+                    format!("{name}={quote}{redacted}{quote}")
+                });
+                out.push_str(&tag);
+            }
+            last = tag.end();
+        }
+        let tail = &svg[last..];
+        if tail.trim().is_empty() {
+            out.push_str(tail);
+        } else {
+            out.push_str(&self.redact_text(tail));
+        }
+        out
+    }
+}
 
 /// Whether `text` is standard base64: whole groups of four characters of
 /// its alphabet, padded with `=` at the end only.

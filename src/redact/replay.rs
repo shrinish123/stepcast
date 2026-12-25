@@ -6,30 +6,43 @@
 //! redacted by what it holds, and everything else is left out. An event
 //! type, incremental source, node type or field this module does not know
 //! never reaches the disk, and neither does a node or attribute whose name is
-//! not a plain tag or attribute name. rrweb masks in the page too (every
-//! input, and text inside `data-stepcast-mask`); nothing here relies on that.
+//! not a plain tag or attribute name. rrweb masks in the page too (secret
+//! fields, and text inside `data-stepcast-mask`); nothing here relies on that.
 //!
 //! What each part goes through:
 //! - text nodes: the text pass ([`Redactor::redact_text`]), the text of rich
 //!   text editors (`contenteditable`) included, as the page shows it. The
 //!   text of a `<script>` is never kept, the text of a `<textarea>` (what was
-//!   typed) is masked, and so is any page text (a stylesheet's aside) inside
-//!   an element marked `data-stepcast-mask`, at any depth, shadow roots and
-//!   frames included.
+//!   typed) is treated as typed text (below), and any page text (a
+//!   stylesheet's aside) inside an element marked `data-stepcast-mask`, at
+//!   any depth, shadow roots and frames included, is masked.
 //!   CSS (in `<style>`, `style` and `_cssText`, stylesheet rules) gets a pass
 //!   of its own: URLs in `url(…)` get the URL pass, and token shapes and
 //!   secrets seen before are masked anywhere; comments are emptied;
 //! - attributes, by name: URL attributes (`href`, `src`, `action`, ...) get
 //!   the URL pass; event handlers (`onclick`), `srcdoc`, `nonce` and inlined
 //!   images or canvases (`rr_dataURL`) are dropped; the `value` of a field is
-//!   masked (hidden fields too: CSRF tokens live there), and so is whether an
-//!   option is selected; a `<meta>` element's `content` is dropped; every
+//!   typed text (below), but a hidden field's is always masked (CSRF tokens
+//!   live there); whether an option is selected is dropped; a `<meta>`
+//!   element's `content` is dropped; every
 //!   other attribute goes through the key rules by its name, without `data-`
 //!   (`data-api-key`, `data-token`), then the text pass;
 //!   Inside an element marked `data-stepcast-mask` the images go too: the
 //!   `src`, `srcset` and `poster` of its elements, the `href` of an SVG
 //!   `<image>`, and the URLs in their `style`;
-//! - typed text (input events) is masked whatever it holds;
+//! - a field's `value` changed in a mutation, and a textarea's text changed
+//!   in one, are always masked: scripts that keep them in step with the
+//!   field (React) would show every keystroke, a token's first letters
+//!   among them, before the text pass can tell it is one;
+//! - typed text (input events, and a field's `value` in a snapshot or a
+//!   node added) is masked when the field is secret: it looks secret by its attributes now or did before
+//!   ([`super::fields`], the rules the extension uses for the steps), it is
+//!   in a marked element, a `<select>` holds a marked option, it took the
+//!   place of a secret field removed in the same mutation (a show-password
+//!   button that swaps the field), it is hidden or a file picker, or it is
+//!   no field this module knows. Other typed text gets the text pass, as the
+//!   value its step shows does, so the replay shows what the step list
+//!   prints and masks what it says `[redacted]`;
 //! - pointer, scroll, viewport, media and selection events keep their
 //!   numbers only;
 //! - the images, fonts and stylesheets the page showed, which the extension
@@ -49,6 +62,7 @@ mod asset;
 
 pub use asset::{MAX_ASSET_BYTES, asset_parts, asset_url};
 
+use super::fields::{Control, FieldHints};
 use super::{MASK, Redactor, url};
 use regex::Regex;
 use serde_json::{Map, Number, Value};
@@ -116,6 +130,17 @@ static CSS_STRING: LazyLock<Regex> = LazyLock::new(|| {
         .expect("CSS string pattern is valid")
 });
 
+/// The start of a word that is a known token being typed: Stripe, OpenAI and
+/// Anthropic (`sk-`), Hugging Face, npm, GitHub, GitLab
+/// and Slack prefixes from their first letters on, and AWS key ids, JWTs and
+/// Google API keys (whose prefixes are also words) once a letter follows.
+static TOKEN_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?-u:\b)(?:(?:sk_live_|sk_test_|sk-|hf_|npm_|rk_live_|rk_test_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-|xox[abposr]-)[A-Za-z0-9_\-]*|(?:AKIA|ASIA|AIza|eyJ)[A-Za-z0-9_\-./+=]+)",
+    )
+    .expect("token prefix pattern is valid")
+});
+
 /// What rrweb writes for the text of a `<script>`.
 const SCRIPT_TEXT: &str = "SCRIPT_PLACEHOLDER";
 
@@ -175,6 +200,7 @@ enum Tag {
     /// except for a button's label.
     Field {
         label: bool,
+        select: bool,
     },
     /// Whether it is `selected` is what was picked.
     Option,
@@ -203,7 +229,10 @@ impl Tag {
             "script" => Self::Script,
             "style" => Self::Style,
             "textarea" => Self::Textarea,
-            "select" => Self::Field { label: false },
+            "select" => Self::Field {
+                label: false,
+                select: true,
+            },
             "input" => Self::input(attribute("type")),
             "option" => Self::Option,
             "meta" => Self::Meta,
@@ -221,6 +250,17 @@ impl Tag {
     fn input(input_type: Option<&str>) -> Self {
         Self::Field {
             label: input_type.is_some_and(|t| BUTTON_INPUT_TYPES.iter().any(|b| t.eq_ignore_ascii_case(b))),
+            select: false,
+        }
+    }
+
+    /// What kind of form field it is, for [`FieldHints`]; `None` for anything else.
+    fn control(self) -> Option<Control> {
+        match self {
+            Self::Field { select: true, .. } => Some(Control::Select),
+            Self::Field { select: false, .. } => Some(Control::Input),
+            Self::Textarea => Some(Control::Textarea),
+            _ => None,
         }
     }
 }
@@ -232,6 +272,38 @@ fn has_mask_attribute(attributes: &Map<String, Value>) -> bool {
     attributes
         .iter()
         .any(|(name, value)| name.eq_ignore_ascii_case(MASK_ATTRIBUTE) && !value.is_null())
+}
+
+/// Whether a serialized node among `children`, at any depth, is marked
+/// `data-stepcast-mask`, as `holdsMask` in the extension looks for one. A
+/// tree too deep to be a page's counts as holding one.
+fn holds_marked_element(children: Option<&Value>, depth: usize) -> bool {
+    let Some(Value::Array(children)) = children else {
+        return false;
+    };
+    if depth >= 64 {
+        return !children.is_empty();
+    }
+    children.iter().any(|child| {
+        child
+            .get("attributes")
+            .and_then(Value::as_object)
+            .is_some_and(has_mask_attribute)
+            || holds_marked_element(child.get("childNodes"), depth + 1)
+    })
+}
+
+/// Whether `attributes` make an element an editor: `contenteditable` with
+/// any value but `false` (`""`, `true`, `plaintext-only`).
+fn is_editor(attributes: &Map<String, Value>) -> bool {
+    attributes.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("contenteditable")
+            && match value {
+                Value::String(v) => !v.trim().eq_ignore_ascii_case("false"),
+                Value::Bool(v) => *v,
+                _ => false,
+            }
+    })
 }
 
 /// Whether a `<link>`'s `rel` makes it a stylesheet.
@@ -268,6 +340,22 @@ pub struct ReplayPage {
     /// The elements marked `data-stepcast-mask`, now or before: a mark stays
     /// when the attribute is taken away or the element is moved.
     marked: HashSet<u64>,
+    /// The form fields, buttons among them: what their attributes say, and
+    /// whether what is typed into them is secret.
+    fields: HashMap<u64, Field>,
+    /// The ids of the fields known to be secret, so a removal looks at them
+    /// only.
+    secret_ids: HashSet<u64>,
+    /// The secret fields the page removed in the last [`REPLACE_WINDOW_MS`]:
+    /// a field added with one's name or id, or where one was, takes its place
+    /// (a show-password button that swaps the field), and is secret too.
+    replaced: Vec<Replaced>,
+    /// The time of the event being read, in the page's milliseconds.
+    now: f64,
+    /// A node being added goes where a secret field was removed.
+    adding_in_place: bool,
+    /// The editors (`contenteditable`, not `false`), whose text is typed.
+    editors: HashSet<u64>,
     has_snapshot: bool,
     /// The URLs the page shows something from outside masked elements,
     /// redacted, by their hash ([`url_key`]): in attributes and in CSS. An
@@ -276,6 +364,31 @@ pub struct ReplayPage {
     /// The node each constructed stylesheet (rrweb's `styleId`) was adopted
     /// by, so the URLs of one a masked element adopts are not counted.
     style_owners: HashMap<u64, u64>,
+}
+
+/// How long after a secret field is removed a field added in its place
+/// counts as taking it: a swap is one mutation, or two in a row.
+const REPLACE_WINDOW_MS: f64 = 1000.0;
+/// Removed secret fields remembered at once.
+const MAX_REPLACED: usize = 64;
+
+/// A secret field the page removed.
+#[derive(Debug, Clone)]
+struct Replaced {
+    name: String,
+    id: String,
+    /// The node it was removed from (the removed node's parent).
+    place: Option<u64>,
+    at: f64,
+}
+
+/// A form field of the replayed document.
+#[derive(Debug, Clone)]
+struct Field {
+    hints: FieldHints,
+    /// What is typed into it is masked: it looked secret, now or before, or
+    /// it is a `<select>` that held a marked option. Never taken back.
+    secret: bool,
 }
 
 impl ReplayPage {
@@ -289,6 +402,10 @@ impl ReplayPage {
     pub fn lose_track(&mut self) {
         self.nodes = HashMap::new();
         self.marked = HashSet::new();
+        self.fields = HashMap::new();
+        self.secret_ids = HashSet::new();
+        self.replaced = Vec::new();
+        self.editors = HashSet::new();
         self.has_snapshot = false;
         self.urls = HashSet::new();
         self.style_owners = HashMap::new();
@@ -344,6 +461,131 @@ impl ReplayPage {
     fn note_mask(&mut self, id: u64, attributes: &Map<String, Value>) {
         if has_mask_attribute(attributes) {
             self.marked.insert(id);
+            self.mark_select_around(id);
+        }
+    }
+
+    /// Whether what is typed into the node `id` is masked: see [`Field::secret`];
+    /// a field in a marked element, a hidden field and a node that is no
+    /// field this page knows are masked too.
+    fn typed_secret(&self, id: u64) -> bool {
+        self.masked(id)
+            || self
+                .fields
+                .get(&id)
+                .is_none_or(|field| field.secret || field.hints.never_shown())
+    }
+
+    /// Notes the field `id`; `secret_by_place` says a marked element is
+    /// inside it, or it took the place of a secret field.
+    fn note_field(&mut self, id: u64, hints: FieldHints, secret_by_place: bool) {
+        let secret = hints.looks_secret() || secret_by_place;
+        if secret {
+            self.secret_ids.insert(id);
+        } else {
+            self.secret_ids.remove(&id);
+        }
+        self.fields.insert(id, Field { hints, secret });
+    }
+
+    /// Notes the secret fields that the nodes `removed` (by id, with the
+    /// node each was removed from) take away, themselves or inside them,
+    /// before they are forgotten, and forgets the removed fields; see
+    /// [`ReplayPage::replaced`]. Only the secret fields are looked at.
+    fn note_replaced(&mut self, removed: &HashMap<u64, Option<u64>>) {
+        let now = self.now;
+        self.replaced.retain(|r| (now - r.at).abs() <= REPLACE_WINDOW_MS);
+        let mut gone = Vec::new();
+        for &id in &self.secret_ids {
+            let mut node = Some(id);
+            for _ in 0..MAX_DEPTH {
+                let Some(current) = node else { break };
+                if let Some(&place) = removed.get(&current) {
+                    if let Some(field) = self.fields.get(&id) {
+                        let (name, field_id) = field.hints.identity();
+                        self.replaced.push(Replaced {
+                            name: name.to_string(),
+                            id: field_id.to_string(),
+                            place,
+                            at: now,
+                        });
+                    }
+                    gone.push(id);
+                    break;
+                }
+                node = self.nodes.get(&current).and_then(|placed| placed.parent);
+            }
+        }
+        for id in gone {
+            self.secret_ids.remove(&id);
+            self.fields.remove(&id);
+        }
+        for id in removed.keys() {
+            self.fields.remove(id);
+        }
+        if self.replaced.len() > MAX_REPLACED {
+            let excess = self.replaced.len() - MAX_REPLACED;
+            self.replaced.drain(..excess);
+        }
+    }
+
+    /// Whether a field with this `name` and `id` takes the place of a secret
+    /// field removed lately: it has its name or id, or it goes where one was.
+    fn takes_place(&self, name: &str, id: &str) -> bool {
+        self.adding_in_place
+            || self.replaced.iter().any(|r| {
+                (self.now - r.at).abs() <= REPLACE_WINDOW_MS
+                    && ((!name.is_empty() && name == r.name) || (!id.is_empty() && id == r.id))
+            })
+    }
+
+    /// Whether text in the node `id` is in an editor (`contenteditable`).
+    fn in_editor(&self, id: u64) -> bool {
+        if self.editors.is_empty() {
+            return false;
+        }
+        let mut node = Some(id);
+        for _ in 0..MAX_DEPTH {
+            let Some(current) = node else { return false };
+            if self.editors.contains(&current) {
+                return true;
+            }
+            node = self.nodes.get(&current).and_then(|placed| placed.parent);
+        }
+        false
+    }
+
+    /// Takes in changed attributes of the field `id`. Once secret, it stays so.
+    fn update_field(&mut self, id: u64, attributes: &Map<String, Value>) {
+        if let Some(field) = self.fields.get_mut(&id) {
+            field.hints.update(attributes);
+            field.secret = field.secret || field.hints.looks_secret();
+            if field.secret {
+                self.secret_ids.insert(id);
+            }
+        }
+    }
+
+    /// A marked element inside a `<select>` (an option, or a group of them)
+    /// makes what is picked in it secret, as the extension finds it.
+    fn mark_select_around(&mut self, id: u64) {
+        let mut id = id;
+        // An option, then its group, then the select.
+        for _ in 0..3 {
+            let Some(parent) = self.nodes.get(&id).and_then(|placed| placed.parent) else {
+                return;
+            };
+            if let Some(Placed {
+                node: Node::Element(Tag::Field { select: true, .. }),
+                ..
+            }) = self.nodes.get(&parent)
+                && let Some(field) = self.fields.get_mut(&parent)
+            {
+                field.secret = true;
+                self.secret_ids.insert(parent);
+                return;
+            }
+            id = parent;
         }
     }
 }
@@ -358,6 +600,7 @@ impl Redactor {
         };
         let kind = event.get("type")?.as_u64()?;
         let timestamp = number(event.get("timestamp"))?;
+        page.now = timestamp.as_f64().unwrap_or(page.now);
         let Some(Value::Object(data)) = event.remove("data") else {
             return None;
         };
@@ -440,9 +683,19 @@ impl Redactor {
                 page.place(id, Node::Other, parent, false);
             }
             ELEMENT_NODE => {
-                let in_masked = parent.is_some_and(|parent| page.masked(parent));
-                let (tag, marked) = self.replay_element(&mut out, &mut node, in_masked)?;
+                let in_marked = parent.is_some_and(|parent| page.masked(parent));
+                let (tag, marked, field, editor) =
+                    self.replay_element(&mut out, &mut node, in_marked, page)?;
+                if editor {
+                    page.editors.insert(id);
+                }
                 page.place(id, Node::Element(tag), parent, marked);
+                if let Some((hints, holds_mark)) = field {
+                    page.note_field(id, hints, holds_mark);
+                }
+                if marked {
+                    page.mark_select_around(id);
+                }
                 let children = self.replay_children(page, node.remove("childNodes"), id);
                 out.insert("childNodes".into(), children);
             }
@@ -453,7 +706,9 @@ impl Redactor {
                 };
                 let tag = page.tag(parent);
                 page.place(id, Node::Text(tag), parent, false);
-                let text = self.text_in(tag, page.masked(id), text);
+                let typed_secret = parent.is_none_or(|parent| page.typed_secret(parent));
+                let editor = page.in_editor(id);
+                let text = self.text_in(tag, page.masked(id), typed_secret, editor, text);
                 out.insert("textContent".into(), text.into());
                 if node.get("isStyle") == Some(&Value::Bool(true)) {
                     out.insert("isStyle".into(), true.into());
@@ -487,15 +742,18 @@ impl Redactor {
     }
 
     /// The tag name, attributes and flags of an element node, into `out`;
-    /// `in_masked` if it is inside a masked element. Returns what the
-    /// element is and whether it is marked `data-stepcast-mask`, or `None`
-    /// for a tag name that is not one.
+    /// `in_marked` says it is inside an element marked `data-stepcast-mask`.
+    /// Returns what the element is, whether it is marked itself, and for a
+    /// form field what its attributes say and whether a marked element is
+    /// inside it; `None` for a tag name that is not one.
+    #[allow(clippy::type_complexity)]
     fn replay_element(
         &mut self,
         out: &mut Map<String, Value>,
         node: &mut Map<String, Value>,
-        in_masked: bool,
-    ) -> Option<(Tag, bool)> {
+        in_marked: bool,
+        page: &ReplayPage,
+    ) -> Option<(Tag, bool, Option<(FieldHints, bool)>, bool)> {
         let name = node.get("tagName")?.as_str()?.to_string();
         if !is_tag_name(&name) {
             return None;
@@ -507,22 +765,44 @@ impl Redactor {
         };
         let tag = Tag::of(&name, &attributes);
         let marked = has_mask_attribute(&attributes);
+        let editor = is_editor(&attributes);
+        // A field's value is masked or not by what the field is, which its
+        // attributes and its options (a marked one) say.
+        let field = tag.control().map(|control| {
+            let hints = FieldHints::new(control, &attributes);
+            let (name, id) = hints.identity();
+            let secret_by_place =
+                page.takes_place(name, id) || holds_marked_element(node.get("childNodes"), 0);
+            (hints, secret_by_place)
+        });
+        let typed_secret = in_marked
+            || marked
+            || field
+                .as_ref()
+                .is_none_or(|(hints, holds_mark)| *holds_mark || hints.never_shown() || hints.looks_secret());
         out.insert("tagName".into(), name.into());
         out.insert(
             "attributes".into(),
-            Value::Object(self.attributes(tag, attributes, in_masked || marked)),
+            Value::Object(self.attributes(tag, attributes, typed_secret, in_marked || marked)),
         );
         copy_flags(out, node, &["isSVG", "needBlock", "isCustom"]);
-        Some((tag, marked))
+        Some((tag, marked, field, editor))
     }
 
-    /// The attributes of an element of kind `tag`, `masked` if it is marked
-    /// `data-stepcast-mask` or inside such an element.
-    fn attributes(&mut self, tag: Tag, attributes: Map<String, Value>, masked: bool) -> Map<String, Value> {
+    /// The attributes of an element of kind `tag`; `typed_secret` masks
+    /// what was typed into a field (its `value`), and `masked` (it is marked
+    /// `data-stepcast-mask` or inside such an element) keeps its images out.
+    fn attributes(
+        &mut self,
+        tag: Tag,
+        attributes: Map<String, Value>,
+        typed_secret: bool,
+        masked: bool,
+    ) -> Map<String, Value> {
         attributes
             .into_iter()
             .filter_map(|(name, value)| {
-                let value = self.attribute(tag, &name, value, masked)?;
+                let value = self.attribute(tag, &name, value, typed_secret, masked)?;
                 Some((name, value))
             })
             .collect()
@@ -530,7 +810,14 @@ impl Redactor {
 
     /// One attribute of an element of kind `tag`; `None` leaves it out. A
     /// `null` value, which removes the attribute in a mutation, is kept.
-    fn attribute(&mut self, tag: Tag, name: &str, value: Value, masked: bool) -> Option<Value> {
+    fn attribute(
+        &mut self,
+        tag: Tag,
+        name: &str,
+        value: Value,
+        typed_secret: bool,
+        masked: bool,
+    ) -> Option<Value> {
         if !is_attribute_name(name) {
             return None;
         }
@@ -560,9 +847,11 @@ impl Redactor {
             // rrweb's own numbers: scroll positions and media state.
             Value::Number(n) if lower.starts_with("rr_") => Some(Value::Number(n)),
             Value::Number(n) => self
-                .attribute_text(tag, &lower, n.to_string(), masked)
+                .attribute_text(tag, &lower, n.to_string(), typed_secret, masked)
                 .map(Value::String),
-            Value::String(text) => self.attribute_text(tag, &lower, text, masked).map(Value::String),
+            Value::String(text) => self
+                .attribute_text(tag, &lower, text, typed_secret, masked)
+                .map(Value::String),
             Value::Object(declarations) if lower == "style" => {
                 Some(Value::Object(self.style_change(declarations, masked)))
             }
@@ -572,9 +861,18 @@ impl Redactor {
 
     /// The text of an attribute, by its lowercase name `name`, of an
     /// element that is `masked` or not.
-    fn attribute_text(&mut self, tag: Tag, name: &str, text: String, masked: bool) -> Option<String> {
+    fn attribute_text(
+        &mut self,
+        tag: Tag,
+        name: &str,
+        text: String,
+        typed_secret: bool,
+        masked: bool,
+    ) -> Option<String> {
         match (tag, name) {
-            (Tag::Field { label: false } | Tag::Textarea, "value") => Some(self.mask_typed(&text)),
+            (Tag::Field { label: false, .. } | Tag::Textarea, "value") => {
+                Some(self.typed(&text, typed_secret))
+            }
             _ if text.is_empty() => Some(text),
             // A stylesheet inside a masked element styles the whole page; an
             // element's own style shows images in it.
@@ -635,21 +933,50 @@ impl Redactor {
     }
 
     /// The text of a text node in an element of kind `parent`, `masked` if
-    /// it is inside an element marked `data-stepcast-mask`.
-    fn text_in(&mut self, parent: Tag, masked: bool, text: String) -> String {
+    /// it is inside an element marked `data-stepcast-mask`; `typed_secret`
+    /// says what is typed into the parent is secret, for a `<textarea>`.
+    ///
+    /// Text in an editor (`editor`) is typed: rrweb records it at each
+    /// keystroke, so a token being typed shows its first letters before the
+    /// text pass can tell it is one. There a word that starts as a known
+    /// token does ([`TOKEN_PREFIX`]) is masked whatever its length (issue
+    /// #41).
+    fn text_in(
+        &mut self,
+        parent: Tag,
+        masked: bool,
+        typed_secret: bool,
+        editor: bool,
+        text: String,
+    ) -> String {
         match parent {
             Tag::Script => SCRIPT_TEXT.into(),
-            Tag::Textarea => self.mask_typed(&text),
+            Tag::Textarea => self.typed(&text, typed_secret),
             // Most text nodes are the whitespace between elements.
             _ if text.trim().is_empty() => text,
             // A stylesheet's text is no text the page shows; rrweb does not
             // mask it either.
             Tag::Style => self.counting(!masked, |r| r.redact_css(&text)),
             _ if masked => self.mask_text(&text),
+            _ if editor => {
+                let text = self.mask_token_prefixes(&text);
+                self.redact_text_changed(&text, super::text::TextKind::Free)
+                    .unwrap_or(text)
+            }
             _ => self
                 .redact_text_changed(&text, super::text::TextKind::Free)
                 .unwrap_or(text),
         }
+    }
+
+    /// `text` with every word that starts as a known token masked.
+    fn mask_token_prefixes(&mut self, text: &str) -> String {
+        if !TOKEN_PREFIX.is_match(text) {
+            return text.to_string();
+        }
+        TOKEN_PREFIX
+            .replace_all(text, |caps: &regex::Captures| self.mask_only(&caps[0]))
+            .into_owned()
     }
 
     /// CSS: stylesheets, `style` attributes and rules. Secrets in CSS sit
@@ -797,6 +1124,16 @@ impl Redactor {
             .collect()
     }
 
+    /// What was typed into a field: masked when the field is secret,
+    /// otherwise through the text pass, as the value of its step is.
+    fn typed(&mut self, text: &str, secret: bool) -> String {
+        if secret {
+            self.mask_typed(text)
+        } else {
+            self.redact_text(text)
+        }
+    }
+
     /// What was typed, as stars, one per character, as rrweb masks it. A
     /// value that is not stars already counts as a redaction.
     fn mask_typed(&mut self, text: &str) -> String {
@@ -829,7 +1166,15 @@ impl Redactor {
             INPUT => {
                 copy_numbers(&mut out, &data, &["id"])?;
                 let text = data.get("text").and_then(Value::as_str).unwrap_or_default();
-                out.insert("text".into(), self.mask_typed(text).into());
+                let id = data.get("id").and_then(Value::as_u64);
+                let field = id.is_some_and(|id| {
+                    matches!(
+                        page.nodes.get(&id).map(|placed| placed.node),
+                        Some(Node::Element(Tag::Field { label: false, .. } | Tag::Textarea))
+                    )
+                });
+                let secret = !field || id.is_none_or(|id| page.typed_secret(id));
+                out.insert("text".into(), self.typed(text, secret).into());
                 out.insert(
                     "isChecked".into(),
                     data.get("isChecked")
@@ -925,6 +1270,20 @@ impl Redactor {
                 }
             }
         }
+        // Secret fields this mutation removes, for a field it adds in their place.
+        let removed: HashMap<u64, Option<u64>> = match data.get("removes") {
+            Some(Value::Array(removes)) => removes
+                .iter()
+                .filter_map(|remove| {
+                    let id = remove.get("id").and_then(Value::as_u64)?;
+                    Some((id, remove.get("parentId").and_then(Value::as_u64)))
+                })
+                .collect(),
+            _ => HashMap::new(),
+        };
+        if !removed.is_empty() {
+            page.note_replaced(&removed);
+        }
         let removes = each_object(data.get("removes"), |remove| {
             let mut kept = Map::new();
             copy_numbers(&mut kept, remove, &["parentId", "id"])?;
@@ -949,8 +1308,17 @@ impl Redactor {
             };
             let mut kept = Map::new();
             copy_numbers(&mut kept, change, &["id"])?;
+            // A textarea's text changed by a script follows what is typed,
+            // keystroke by keystroke: masked always; the input event at the
+            // change carries the value, as its step does.
             let value = match change.get("value")? {
-                Value::String(text) => Value::String(self.text_in(parent, page.masked(id), text.clone())),
+                Value::String(text) => Value::String(self.text_in(
+                    parent,
+                    page.masked(id),
+                    true,
+                    page.in_editor(id),
+                    text.clone(),
+                )),
                 Value::Null => Value::Null,
                 _ => return None,
             };
@@ -980,6 +1348,10 @@ impl Redactor {
                 _ => None,
             })
             .collect();
+        // The nodes this mutation added in a secret field's place: rrweb
+        // lists an added subtree flat, one add per node, so a node added under
+        // one of them is in that place too.
+        let mut in_place: HashSet<u64> = HashSet::new();
         loop {
             let before = waiting.len();
             let mut still_waiting = Vec::new();
@@ -996,10 +1368,27 @@ impl Redactor {
                         continue;
                     }
                 }
-                let Some(node) = add
+                // A node added where a secret field was removed lately takes
+                // its place, with every field inside it.
+                page.adding_in_place = in_place.contains(&parent)
+                    || page
+                        .replaced
+                        .iter()
+                        .any(|r| r.place == Some(parent) && (page.now - r.at).abs() <= REPLACE_WINDOW_MS);
+                let id = add
+                    .get("node")
+                    .and_then(|node| node.get("id"))
+                    .and_then(Value::as_u64);
+                if page.adding_in_place
+                    && let Some(id) = id
+                {
+                    in_place.insert(id);
+                }
+                let node = add
                     .remove("node")
-                    .and_then(|node| self.replay_node(page, node, Some(parent)))
-                else {
+                    .and_then(|node| self.replay_node(page, node, Some(parent)));
+                page.adding_in_place = false;
+                let Some(node) = node else {
                     continue;
                 };
                 let mut out = Map::new();
@@ -1045,7 +1434,10 @@ impl Redactor {
                 // field, is redacted as what it is now.
                 let tag = match (tag, attributes.get("type")) {
                     // A `type` removed (`null`) makes a text field.
-                    (Tag::Field { .. }, Some(input_type @ (Value::String(_) | Value::Null))) => {
+                    (
+                        Tag::Field { select: false, .. },
+                        Some(input_type @ (Value::String(_) | Value::Null)),
+                    ) => {
                         let tag = Tag::input(input_type.as_str());
                         if let Some(placed) = page.nodes.get_mut(&id) {
                             placed.node = Node::Element(tag);
@@ -1054,12 +1446,20 @@ impl Redactor {
                     }
                     _ => tag,
                 };
+                page.update_field(id, &attributes);
+                if is_editor(&attributes) {
+                    page.editors.insert(id);
+                }
+                // A `value` changed by a script follows what is typed (React
+                // keeps the attribute in step with every keystroke): masked
+                // always. The input event at the change carries the value, as
+                // its step does.
                 let mut out = Map::new();
                 out.insert("id".into(), id.into());
                 let masked = page.masked(id);
                 out.insert(
                     "attributes".into(),
-                    Value::Object(self.attributes(tag, attributes, masked)),
+                    Value::Object(self.attributes(tag, attributes, true, masked)),
                 );
                 Some(Value::Object(out))
             })
@@ -1149,7 +1549,7 @@ fn url_key(url: &str) -> u64 {
 fn shows_image(tag: Tag, name: &str) -> bool {
     matches!(
         (tag, name),
-        (Tag::Image | Tag::Field { label: true }, "src")
+        (Tag::Image | Tag::Field { label: true, .. }, "src")
             | (Tag::Video, "poster")
             | (Tag::Graphic, "href" | "xlink:href")
             | (Tag::Link { stylesheet: true }, "href")
@@ -1366,7 +1766,7 @@ mod tests {
                 element(
                     14,
                     "textarea",
-                    json!({"value": "SECRET_TYPED"}),
+                    json!({"aria-label": "Recovery code", "value": "SECRET_TYPED"}),
                     vec![text(15, "SECRET_TYPED")],
                 ),
                 json!({"type": 5, "textContent": "SECRET_COMMENT", "id": 16}),
@@ -1427,7 +1827,8 @@ mod tests {
         let body = &out["data"]["node"]["childNodes"][1]["childNodes"][1]["childNodes"];
         assert_eq!(body[0]["attributes"]["value"], "********");
         assert_eq!(body[1]["attributes"]["value"], "Sign in");
-        assert_eq!(body[2]["attributes"]["value"], "**");
+        // Picked in a plain select: shown, as its step shows it.
+        assert_eq!(body[2]["attributes"]["value"], "IN");
         assert_eq!(body[2]["childNodes"][0]["attributes"].get("selected"), None);
         assert_eq!(body[2]["childNodes"][0]["childNodes"][0]["textContent"], "India");
         assert_eq!(body[3]["attributes"], json!({"name": "csrf-token"}));
@@ -1440,7 +1841,12 @@ mod tests {
         redact(
             &mut r,
             &mut page,
-            snapshot(vec![element(10, "textarea", json!({}), vec![text(11, "")])]),
+            snapshot(vec![element(
+                10,
+                "textarea",
+                json!({"name": "secret"}),
+                vec![text(11, "")],
+            )]),
         );
         let out = redact(
             &mut r,
@@ -1450,7 +1856,7 @@ mod tests {
                     // The child comes before its parent in the list.
                     {"parentId": 20, "nextId": null, "node": text(21, "var k='SECRET_JS3'")},
                     {"parentId": 4, "nextId": null, "node": element(20, "script", json!({}), vec![])},
-                    {"parentId": 4, "nextId": null, "node": element(22, "input", json!({"type": "text"}), vec![])},
+                    {"parentId": 4, "nextId": null, "node": element(22, "input", json!({"type": "text", "autocomplete": "cc-number"}), vec![])},
                     {"parentId": 999, "nextId": null, "node": text(23, "SECRET_ORPHAN")},
                 ],
                 "texts": [{"id": 11, "value": "SECRET_TYPED2"}, {"id": 21, "value": "SECRET_JS4"}, {"id": 404, "value": "x"}],
@@ -1482,7 +1888,7 @@ mod tests {
     }
 
     #[test]
-    fn typed_text_is_always_masked() {
+    fn typed_text_into_no_known_field_is_masked() {
         let mut r = Redactor::new();
         let mut page = ReplayPage::new();
         redact(&mut r, &mut page, snapshot(vec![]));
@@ -1495,6 +1901,604 @@ mod tests {
         let before = r.count();
         redact(&mut r, &mut page, input("****"));
         assert_eq!(r.count(), before, "rrweb's own mask is not counted again");
+    }
+
+    /// An input event: `text` typed into the node `id`.
+    fn typed(id: u64, text: &str) -> Value {
+        json!({"type": 3, "timestamp": 3000, "data": {"source": INPUT, "id": id, "text": text, "isChecked": false}})
+    }
+
+    #[test]
+    fn typed_text_shows_as_its_step_does_unless_the_field_is_secret() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let out = redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![
+                element(
+                    10,
+                    "input",
+                    json!({"type": "search", "name": "q", "value": "TE-12"}),
+                    vec![],
+                ),
+                element(
+                    11,
+                    "input",
+                    json!({"type": "password", "value": "hunter2"}),
+                    vec![],
+                ),
+                element(12, "input", json!({"name": "otp"}), vec![]),
+                element(13, "input", json!({"autocomplete": "cc-number"}), vec![]),
+                element(
+                    14,
+                    "input",
+                    json!({"type": "hidden", "value": "c5f1a9e2"}),
+                    vec![],
+                ),
+                element(
+                    15,
+                    "textarea",
+                    json!({"name": "notes"}),
+                    vec![text(16, "Ship it")],
+                ),
+                element(
+                    17,
+                    "div",
+                    json!({"data-stepcast-mask": ""}),
+                    vec![element(
+                        18,
+                        "input",
+                        json!({"name": "nickname", "value": "Sam"}),
+                        vec![],
+                    )],
+                ),
+            ]),
+        );
+        let body = &out["data"]["node"]["childNodes"][1]["childNodes"][1]["childNodes"];
+        assert_eq!(body[0]["attributes"]["value"], "TE-12");
+        assert_eq!(body[1]["attributes"]["value"], "*******");
+        assert_eq!(
+            body[4]["attributes"]["value"], "********",
+            "a hidden field's value is the page's"
+        );
+        assert_eq!(body[5]["childNodes"][0]["textContent"], "Ship it");
+        assert_eq!(body[6]["childNodes"][0]["attributes"]["value"], "***");
+        let text = |r: &mut Redactor, page: &mut ReplayPage, id: u64, value: &str| {
+            redact(r, page, typed(id, value))["data"]["text"].clone()
+        };
+        assert_eq!(text(&mut r, &mut page, 10, "TE-1234"), "TE-1234");
+        assert_eq!(text(&mut r, &mut page, 15, "Ship it now"), "Ship it now");
+        for id in [11, 12, 13, 14, 18] {
+            assert_eq!(text(&mut r, &mut page, id, "4242"), "****", "field {id}");
+        }
+        // The text pass still finds secrets in what a plain field holds.
+        let token = text(&mut r, &mut page, 10, "Bearer sk_live_51HxYzAbCdEfGhIjKlMnOpQr");
+        assert!(!token.to_string().contains("sk_live"), "{token}");
+    }
+
+    /// What the host keeps of `value` typed into a fresh field with `attributes`.
+    fn kept_typed(attributes: Value, value: &str) -> String {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(10, "input", attributes, vec![])]),
+        );
+        redact(&mut r, &mut page, typed(10, value))["data"]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    // The review of #37's adversarial cases, each now masked.
+
+    #[test]
+    fn adv_file_input_path_is_masked() {
+        let path = r"C:\fakepath\SECRETFILE_salary_JohnDoe.pdf";
+        let kept = kept_typed(json!({"type": "file", "name": "attachment"}), path);
+        assert!(!kept.contains("SECRETFILE"), "{kept}");
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let out = redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                10,
+                "input",
+                json!({"type": "file", "value": path}),
+                vec![],
+            )]),
+        );
+        assert!(!out.to_string().contains("SECRETFILE"), "{out}");
+    }
+
+    #[test]
+    fn adv_names_with_secrets_inside_are_masked() {
+        for name in [
+            "userpassword",
+            "newpassword",
+            "confirmpassword",
+            "loginpassword",
+            "pw",
+            "pword",
+            "passwort",
+            "kennwort",
+            "senha",
+            "contrasena",
+            "motdepasse",
+            "authtoken",
+            "apitoken",
+            "accesstoken",
+            "refreshtoken",
+            "clientsecret",
+            "secretkey",
+            "otpcode",
+            "smscode",
+            "verifycode",
+            "mfacode",
+            "twofactor",
+            "two_factor_code",
+            "ccv",
+            "creditcardnumber",
+            "cardcvc",
+            "securitycode",
+            "privatekey",
+            "mnemonic",
+            "recovery_phrase",
+            "license_key",
+            "credential",
+        ] {
+            let kept = kept_typed(json!({"type": "text", "name": name}), "LEAKVALUE");
+            assert!(!kept.contains("LEAKVALUE"), "{name}: {kept}");
+        }
+        // A short numeric code is a one-time code.
+        let otp = kept_typed(
+            json!({"name": "code", "inputmode": "numeric", "maxlength": "6"}),
+            "481516",
+        );
+        assert_eq!(otp, "******");
+    }
+
+    #[test]
+    fn adv_autocomplete_is_read_ignoring_case() {
+        for ac in [
+            "CC-NUMBER",
+            "One-Time-Code",
+            "cc-number",
+            "section-pay billing cc-number",
+        ] {
+            assert_eq!(
+                kept_typed(json!({"type": "text", "autocomplete": ac}), "LEAKVALUE"),
+                "*********",
+                "{ac}"
+            );
+        }
+    }
+
+    #[test]
+    fn adv_rrweb_password_marker_is_honoured() {
+        let kept = kept_typed(
+            json!({"type": "text", "name": "p3", "data-rr-is-password": "true"}),
+            "PWSECRET",
+        );
+        assert_eq!(kept, "********");
+    }
+
+    #[test]
+    fn adv_password_field_replaced_by_a_text_field_stays_masked() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                20,
+                "div",
+                json!({}),
+                vec![element(
+                    10,
+                    "input",
+                    json!({"type": "password", "name": "p3"}),
+                    vec![],
+                )],
+            )]),
+        );
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({
+                "removes": [{"parentId": 20, "id": 10}],
+                "adds": [{"parentId": 20, "nextId": null, "node": element(11, "input", json!({"type": "text", "name": "p3", "value": "PWSWAP_secret3"}), vec![])}],
+            })),
+        );
+        assert!(!out.to_string().contains("PWSWAP"), "{out}");
+        let typed_out = redact(&mut r, &mut page, typed(11, "PWSWAP_secret3X"))["data"]["text"].clone();
+        assert_eq!(typed_out, "***************");
+        // A wrapper swapped with the field inside it counts too, by id.
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({
+                "removes": [{"parentId": 4, "id": 20}],
+                "adds": [{"parentId": 4, "nextId": null, "node": element(30, "div", json!({}), vec![
+                    element(31, "input", json!({"type": "text", "id": "x", "name": "p3", "value": "PWWRAP_secret"}), vec![])
+                ])}],
+            })),
+        );
+        assert!(!out.to_string().contains("PWWRAP"), "{out}");
+        // A field added long after, with nothing removed, is what it looks like.
+        let mut later = mutation(json!({
+            "adds": [{"parentId": 4, "nextId": null, "node": element(40, "input", json!({"type": "text", "name": "p3", "value": "PLAIN"}), vec![])}],
+        }));
+        later["timestamp"] = json!(60_000);
+        let out = redact(&mut r, &mut page, later);
+        assert!(out.to_string().contains("PLAIN"), "{out}");
+    }
+
+    #[test]
+    fn adv_value_kept_in_step_with_typing_is_never_shown_keystroke_by_keystroke() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![
+                element(
+                    10,
+                    "input",
+                    json!({"type": "search", "name": "q", "value": "prefilled"}),
+                    vec![],
+                ),
+                element(12, "textarea", json!({"name": "notes"}), vec![text(13, "draft")]),
+            ]),
+        );
+        for prefix in ["g", "gh", "ghp_", "ghp_abcdefghijklmnopqrstuvwxyz0123456789"] {
+            let out = redact(
+                &mut r,
+                &mut page,
+                mutation(
+                    json!({"attributes": [{"id": 10, "attributes": {"value": prefix}}], "texts": [{"id": 13, "value": prefix}]}),
+                ),
+            );
+            assert!(!out.to_string().contains('g'), "{prefix}: {out}");
+        }
+        // The input event at the change carries the value, through the text pass.
+        let typed_out = redact(&mut r, &mut page, typed(10, "TE-1234"))["data"]["text"].clone();
+        assert_eq!(typed_out, "TE-1234");
+    }
+
+    #[test]
+    fn adv_text_pass_on_plain_fields_masks_card_numbers_and_token_shapes() {
+        for value in [
+            "4111 1111 1111 1111",
+            "4242424242424242",
+            "AKIAIOSFODNN7EXAMPLE",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+            "sk_live_51HxYzAbCdEfGhIjKlMnOpQr",
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+        ] {
+            let kept = kept_typed(json!({"type": "search", "name": "q"}), value);
+            assert!(!kept.contains(&value[4..12]), "{value} -> {kept}");
+        }
+        // Ordinary text stays, as in its step.
+        for value in ["sam@example.test", "TE-1234", "+91 98765 43210"] {
+            assert_eq!(kept_typed(json!({"type": "search", "name": "q"}), value), value);
+        }
+    }
+
+    // The second review of #37's cases, each now masked.
+
+    #[test]
+    fn adv2_swapped_fields_stay_masked_across_batches_parents_and_without_names() {
+        let typed_after = |r: &mut Redactor, page: &mut ReplayPage, id: u64| {
+            redact(r, page, typed(id, "PWSWAP_X"))["data"]["text"].clone()
+        };
+        // (a) Removed in one mutation, added in the next.
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                10,
+                "input",
+                json!({"type": "password", "name": "p3"}),
+                vec![],
+            )]),
+        );
+        redact(
+            &mut r,
+            &mut page,
+            mutation(json!({"removes": [{"parentId": 4, "id": 10}]})),
+        );
+        let add = redact(
+            &mut r,
+            &mut page,
+            mutation(
+                json!({"adds": [{"parentId": 4, "nextId": null, "node": element(11, "input", json!({"type": "text", "name": "p3", "value": "PWSWAP_a"}), vec![])}]}),
+            ),
+        );
+        assert!(!add.to_string().contains("PWSWAP"), "{add}");
+        assert_eq!(typed_after(&mut r, &mut page, 11), "********");
+        // (b) In one mutation, under another parent, by name.
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![
+                element(
+                    20,
+                    "div",
+                    json!({}),
+                    vec![element(
+                        10,
+                        "input",
+                        json!({"type": "password", "name": "p3"}),
+                        vec![],
+                    )],
+                ),
+                element(21, "div", json!({}), vec![]),
+            ]),
+        );
+        let add = redact(
+            &mut r,
+            &mut page,
+            mutation(
+                json!({"removes": [{"parentId": 20, "id": 10}], "adds": [{"parentId": 21, "nextId": null, "node": element(11, "input", json!({"type": "text", "name": "p3", "value": "PWSWAP_b"}), vec![])}]}),
+            ),
+        );
+        assert!(!add.to_string().contains("PWSWAP"), "{add}");
+        assert_eq!(typed_after(&mut r, &mut page, 11), "********");
+        // (c) No name and no id: by place.
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(10, "input", json!({"type": "password"}), vec![])]),
+        );
+        let add = redact(
+            &mut r,
+            &mut page,
+            mutation(
+                json!({"removes": [{"parentId": 4, "id": 10}], "adds": [{"parentId": 4, "nextId": null, "node": element(11, "input", json!({"type": "text", "value": "PWSWAP_c"}), vec![])}]}),
+            ),
+        );
+        assert!(!add.to_string().contains("PWSWAP"), "{add}");
+        assert_eq!(typed_after(&mut r, &mut page, 11), "********");
+        // (d) The wrapper swapped, the field inside it.
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                20,
+                "div",
+                json!({}),
+                vec![element(10, "input", json!({"type": "password"}), vec![])],
+            )]),
+        );
+        let add = redact(
+            &mut r,
+            &mut page,
+            mutation(
+                json!({"removes": [{"parentId": 4, "id": 20}], "adds": [{"parentId": 4, "nextId": null, "node": element(22, "div", json!({}), vec![element(11, "input", json!({"type": "text", "value": "PWSWAP_d"}), vec![])])}]}),
+            ),
+        );
+        assert!(!add.to_string().contains("PWSWAP"), "{add}");
+        assert_eq!(typed_after(&mut r, &mut page, 11), "********");
+        // Long after, a field put there is what it looks like.
+        let late = json!({"type": 3, "timestamp": 9000, "data": {"source": MUTATION, "adds": [{"parentId": 4, "nextId": null, "node": element(30, "input", json!({"type": "text", "value": "PLAIN"}), vec![])}], "removes": [], "texts": [], "attributes": []}});
+        assert!(redact(&mut r, &mut page, late).to_string().contains("PLAIN"));
+    }
+
+    #[test]
+    fn adv3_a_swap_into_a_wrapper_sent_flat_stays_masked() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                20,
+                "div",
+                json!({}),
+                vec![element(10, "input", json!({"type": "password"}), vec![])],
+            )]),
+        );
+        // rrweb lists the added subtree one node per add, children after parents.
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({"removes": [{"parentId": 20, "id": 10}], "adds": [
+                {"parentId": 31, "nextId": null, "node": element(32, "input", json!({"type": "text", "value": "DEEP_PW"}), vec![])},
+                {"parentId": 20, "nextId": null, "node": element(30, "div", json!({}), vec![])},
+                {"parentId": 30, "nextId": null, "node": element(31, "span", json!({}), vec![])},
+            ]})),
+        );
+        assert!(!out.to_string().contains("DEEP_PW"), "{out}");
+        assert_eq!(
+            redact(&mut r, &mut page, typed(32, "DEEP_PWx"))["data"]["text"],
+            "********"
+        );
+    }
+
+    #[test]
+    fn adv2_password_marks_and_type_case() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(&mut r, &mut page, snapshot(vec![]));
+        let add = redact(
+            &mut r,
+            &mut page,
+            mutation(
+                json!({"adds": [{"parentId": 4, "nextId": null, "node": element(11, "input", json!({"type": "text", "data-rr-is-password": "true", "value": "RRPW_1"}), vec![])}]}),
+            ),
+        );
+        assert!(!add.to_string().contains("RRPW"), "{add}");
+        redact(
+            &mut r,
+            &mut page,
+            mutation(
+                json!({"attributes": [{"id": 11, "attributes": {"data-rr-is-password": null, "type": "search"}}]}),
+            ),
+        );
+        assert_eq!(
+            redact(&mut r, &mut page, typed(11, "RRPW_2"))["data"]["text"],
+            "******"
+        );
+        assert_eq!(kept_typed(json!({"type": "PASSWORD"}), "UPPW"), "****");
+        assert_eq!(
+            kept_typed(json!({"type": "text", "AUTOCOMPLETE": "CC-NUMBER"}), "UPAC"),
+            "****"
+        );
+        assert_eq!(
+            kept_typed(
+                json!({"type": "text", "autocomplete": "section-x shipping cc-csc"}),
+                "CSC"
+            ),
+            "***"
+        );
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let out = redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                10,
+                "input",
+                json!({"type": "password", "value": 123456}),
+                vec![],
+            )]),
+        );
+        assert!(!out.to_string().contains("123456"), "{out}");
+    }
+
+    #[test]
+    fn adv2_editor_keystrokes_never_show_a_token_prefix() {
+        for token in [
+            "sk_live_51HxYzAbCdEfGhIjKlMnOpQr",
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            "github_pat_11ABCDEFG0123456789_abcdefghijklmnop",
+            "AKIAIOSFODNN7EXAMPLE",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+            "xoxb-123456789012-1234567890123-AbCdEfGhIjKlMnOpQrStUvWx",
+            "AIzaSyD-abcdefghijklmnopqrstuvwxyz12345",
+        ] {
+            let mut r = Redactor::new();
+            let mut page = ReplayPage::new();
+            redact(
+                &mut r,
+                &mut page,
+                snapshot(vec![element(
+                    14,
+                    "div",
+                    json!({"contenteditable": "true"}),
+                    vec![text(15, "")],
+                )]),
+            );
+            // The prefix itself is public; what follows it never shows.
+            let prefix = ["sk_live_", "ghp_", "github_pat_", "AKIA", "eyJ", "xoxb-", "AIza"]
+                .into_iter()
+                .find(|p| token.starts_with(p))
+                .unwrap();
+            let secret_from = prefix.len() + usize::from(prefix.chars().all(char::is_alphanumeric));
+            for end in secret_from..=token.len() {
+                let typed_so_far = format!("note {}", &token[..end]);
+                let out = redact(
+                    &mut r,
+                    &mut page,
+                    mutation(json!({"texts": [{"id": 15, "value": typed_so_far}]})),
+                );
+                let value = out["data"]["texts"][0]["value"].as_str().unwrap();
+                assert!(
+                    !value.contains(&token[..secret_from.min(end)]) && value.starts_with("note "),
+                    "{typed_so_far} -> {value}"
+                );
+            }
+        }
+        // Outside editors, and words that only look like a prefix, are left.
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let out = redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![
+                element(
+                    14,
+                    "div",
+                    json!({"contenteditable": "true"}),
+                    vec![text(15, "Sales in ASIA grew; eyJ is a JWT's start")],
+                ),
+                element(16, "p", json!({}), vec![text(17, "docs: ghp_ tokens")]),
+            ]),
+        );
+        let raw = out.to_string();
+        assert!(raw.contains("Sales in ASIA grew; eyJ is"), "{raw}");
+        assert!(raw.contains("docs: ghp_ tokens"), "{raw}");
+    }
+
+    #[test]
+    fn a_field_found_secret_stays_masked() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(10, "input", json!({"name": "q"}), vec![])]),
+        );
+        redact(
+            &mut r,
+            &mut page,
+            mutation(json!({"attributes": [{"id": 10, "attributes": {"type": "password"}}]})),
+        );
+        // A show-password toggle makes it a text field again.
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(
+                json!({"attributes": [{"id": 10, "attributes": {"type": "text", "value": "hunter22"}}]}),
+            ),
+        );
+        assert_eq!(out["data"]["attributes"][0]["attributes"]["value"], "********");
+        assert_eq!(
+            redact(&mut r, &mut page, typed(10, "hunter22"))["data"]["text"],
+            "********"
+        );
+    }
+
+    #[test]
+    fn a_select_holding_a_marked_option_is_masked() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let option = |id: u64, attributes: Value| element(id, "option", attributes, vec![]);
+        let out = redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![
+                element(
+                    10,
+                    "select",
+                    json!({"value": "acme"}),
+                    vec![option(11, json!({"data-stepcast-mask": ""}))],
+                ),
+                element(12, "select", json!({"value": "IN"}), vec![option(13, json!({}))]),
+            ]),
+        );
+        let body = &out["data"]["node"]["childNodes"][1]["childNodes"][1]["childNodes"];
+        assert_eq!(body[0]["attributes"]["value"], "****");
+        assert_eq!(body[1]["attributes"]["value"], "IN");
+        // An option marked later masks what is picked from then on.
+        redact(
+            &mut r,
+            &mut page,
+            mutation(json!({"attributes": [{"id": 13, "attributes": {"data-stepcast-mask": ""}}]})),
+        );
+        assert_eq!(redact(&mut r, &mut page, typed(12, "US"))["data"]["text"], "**");
     }
 
     #[test]
@@ -1959,7 +2963,7 @@ mod tests {
             snapshot(vec![element(
                 10,
                 "input",
-                json!({"type": "submit", "value": "Go"}),
+                json!({"type": "submit", "name": "pin", "value": "Go"}),
                 vec![],
             )]),
         );
@@ -2004,5 +3008,44 @@ mod tests {
         assert!(is_event_handler("onclick"));
         assert!(!is_event_handler("on"));
         assert!(!is_event_handler("one-time"));
+    }
+
+    #[test]
+    #[ignore = "a measurement: cargo test --release -- --ignored perf_removals --nocapture"]
+    fn perf_removals_with_many_fields() {
+        use std::time::Instant;
+        for n in [0u64, 500, 5000] {
+            let mut r = Redactor::new();
+            let mut page = ReplayPage::new();
+            let rows: Vec<Value> = (0..n)
+                .map(|i| {
+                    let field = element(
+                        1001 + 2 * i,
+                        "input",
+                        json!({"type": "text", "name": format!("cell_{i}")}),
+                        vec![],
+                    );
+                    element(1000 + 2 * i, "div", json!({}), vec![field])
+                })
+                .collect();
+            redact(&mut r, &mut page, snapshot(rows));
+            let m = 2000u64;
+            let mut removing = 0.0;
+            for k in 0..m {
+                let id = 900_000 + k;
+                let add = mutation(
+                    json!({"adds": [{"parentId": 4, "nextId": null, "node": element(id, "span", json!({}), vec![text(id + 500_000, "x")])}]}),
+                );
+                redact(&mut r, &mut page, add);
+                let remove = mutation(json!({"removes": [{"parentId": 4, "id": id}]}));
+                let t = Instant::now();
+                redact(&mut r, &mut page, remove);
+                removing += t.elapsed().as_secs_f64();
+            }
+            println!(
+                "PERF removals: {n} fields: {:.1} us per removal mutation",
+                removing * 1e6 / m as f64
+            );
+        }
     }
 }

@@ -163,7 +163,7 @@ fn no_planted_secret_survives_in_the_replay() {
         2,
         "{kept_types:?}"
     );
-    assert_eq!(kept_types.len(), 16, "{kept_types:?}");
+    assert_eq!(kept_types.len(), 17, "{kept_types:?}");
     let svg = output
         .lines()
         .find(|line| line.contains("image/svg+xml"))

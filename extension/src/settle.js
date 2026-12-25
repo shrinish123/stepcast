@@ -125,7 +125,9 @@ export class Settler {
    * any, and waits for this one's.
    * @param {{t: number, kind: string}} step
    */
-  step(step) {
+  step(taken) {
+    // When it was reported, which for typing is long after its `t`.
+    const step = { ...taken, at: taken.at ?? this.clock.now() };
     if (this.wait && this.sameAction(this.wait.step, step)) {
       this.wait.step = step;
       return;
@@ -161,10 +163,16 @@ export class Settler {
     this.update();
   }
 
-  /** Whether `next` is part of the action that took `step`. */
+  /**
+   * Whether `next` is part of the action that took `step`. An input step is
+   * timed at its first keystroke, long before the submit its Enter makes, so
+   * that pair goes by when each was reported (`at`).
+   */
   sameAction(step, next) {
+    const within = (ms) => ms >= 0 && ms <= this.limits.sameActionMs;
     const after = next.t - step.t;
-    return after === 0 || (next.kind === 'submit' && after >= 0 && after <= this.limits.sameActionMs);
+    if (next.kind !== 'submit') return after === 0;
+    return after === 0 || within(after) || (step.kind === 'input' && within(next.at - step.at));
   }
 
   /**
