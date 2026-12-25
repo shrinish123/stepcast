@@ -125,6 +125,12 @@ fn apply_rules(
             &[]
         }
         "Runtime.exceptionThrown" => &[],
+        // Not a DevTools event: the extension sends it after a request
+        // finished, with the body Network.getResponseBody gave.
+        "Network.responseBody" => {
+            response_body(r, params);
+            &["/body"]
+        }
         _ => return None,
     };
     Some(handled)
@@ -332,6 +338,56 @@ fn response_fields(r: &mut Redactor, response: &mut Map<String, Value>) {
     // Raw header text and TLS details duplicate the maps above or add nothing to a report.
     for key in ["headersText", "requestHeadersText", "securityDetails"] {
         response.remove(key);
+    }
+}
+
+/// Raster image types whose bytes are kept as they came, base64, for the
+/// report to show: a picture is not text to redact, as a screenshot is not.
+/// SVG is text, and is redacted as text.
+const KEPT_IMAGES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/avif",
+    "image/x-icon",
+    "image/vnd.microsoft.icon",
+];
+
+/// A response body: text is redacted as a request body is, by its type and
+/// shape; a raster image is kept if it is base64; any other binary body is
+/// dropped, as there is no telling what it holds.
+fn response_body(r: &mut Redactor, params: &mut Map<String, Value>) {
+    let mime = params
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .map(|m| {
+            m.split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_default();
+    let base64 = params
+        .get("base64Encoded")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let Some(Value::String(body)) = params.get_mut("body") else {
+        params.remove("body");
+        return;
+    };
+    if !base64 {
+        *body = r.redact_body(body, Some(&mime));
+        return;
+    }
+    let image = KEPT_IMAGES.contains(&mime.as_str())
+        && base64::engine::general_purpose::STANDARD
+            .decode(body.as_bytes())
+            .is_ok();
+    if !image {
+        params.remove("body");
+        params.insert("omitted".into(), Value::String("binary body".into()));
     }
 }
 
@@ -620,5 +676,45 @@ mod tests {
                 "value": {"type": "string", "description": "hunter2", "overflow": false, "properties": []}}]}}]});
         let _ = r.redact_cdp_event("Runtime.consoleAPICalled", &mut p);
         assert!(!p.to_string().contains("hunter2"), "{p}");
+    }
+
+    #[test]
+    fn response_bodies_are_redacted_by_their_type() {
+        let mut r = Redactor::new();
+        let mut p = json!({"requestId": "1", "mimeType": "application/json", "base64Encoded": false,
+            "body": "{\"user\":\"sam\",\"access_token\":\"9fK2mQ7xL4pR8sV1wZ3yT6uN\"}", "size": 52});
+        assert!(matches!(
+            r.redact_cdp_event("Network.responseBody", &mut p),
+            Verdict::Keep
+        ));
+        assert!(!p.to_string().contains("9fK2mQ7xL4pR8sV1wZ3yT6uN"), "{p}");
+        assert!(p["body"].as_str().unwrap().contains("sam"), "{p}");
+        // What a body held is remembered, as a request body's is.
+        let mut later =
+            json!({"request": {"url": "https://x.test/?t=9fK2mQ7xL4pR8sV1wZ3yT6uN", "headers": {}}});
+        let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut later);
+        assert!(!later.to_string().contains("9fK2mQ7xL4pR8sV1wZ3yT6uN"), "{later}");
+
+        let mut html = json!({"requestId": "2", "mimeType": "text/html; charset=utf-8", "base64Encoded": false,
+            "body": "<p>password: hunter2hunter2</p>"});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut html);
+        assert!(!html.to_string().contains("hunter2hunter2"), "{html}");
+    }
+
+    #[test]
+    fn response_images_are_kept_and_other_binary_bodies_dropped() {
+        let mut r = Redactor::new();
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let mut p = json!({"requestId": "1", "mimeType": "image/png", "base64Encoded": true, "body": png});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut p);
+        assert_eq!(p["body"], png);
+        let mut zip = json!({"requestId": "2", "mimeType": "application/zip", "base64Encoded": true, "body": "UEsDBBQAAAAI"});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut zip);
+        assert!(zip.get("body").is_none(), "{zip}");
+        assert_eq!(zip["omitted"], "binary body");
+        // An image that is not base64 is not an image.
+        let mut fake = json!({"requestId": "3", "mimeType": "image/png", "base64Encoded": true, "body": "password=hunter2!"});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut fake);
+        assert!(!fake.to_string().contains("hunter2"), "{fake}");
     }
 }
