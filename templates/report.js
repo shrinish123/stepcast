@@ -1,4 +1,41 @@
 (() => {
+  // System, light or dark, as the reader picks; the choice is kept for the
+  // next report (templates/theme.js puts it back before the page is drawn).
+  const themeSwitch = document.querySelector('.theme-switch');
+  if (themeSwitch) {
+    const root = document.documentElement;
+    const showTheme = () => {
+      const theme = root.dataset.theme ?? 'system';
+      for (const button of themeSwitch.querySelectorAll('button[value]')) {
+        button.setAttribute('aria-pressed', String(button.value === theme));
+      }
+    };
+    themeSwitch.addEventListener('click', (event) => {
+      const button = event.target.closest('button[value]');
+      if (!button) {
+        return;
+      }
+      const theme = button.value;
+      if (theme === 'system') {
+        delete root.dataset.theme;
+      } else {
+        root.dataset.theme = theme;
+      }
+      try {
+        if (theme === 'system') {
+          localStorage.removeItem('stepcast-theme');
+        } else {
+          localStorage.setItem('stepcast-theme', theme);
+        }
+      } catch {
+        // No storage for this page: the choice lasts until it is closed.
+      }
+      showTheme();
+    });
+    showTheme();
+    themeSwitch.hidden = false;
+  }
+
   // Click a screenshot to see it at full width; click again to shrink it.
   document.addEventListener('click', (event) => {
     const button = event.target.closest('.shot-button');
