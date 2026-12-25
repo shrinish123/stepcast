@@ -191,6 +191,18 @@ function statsDelta(before, after) {
   return { messages: after.messages - before.messages, bytes: after.bytes - before.bytes, byType };
 }
 
+/** CPU time `pid` has used, in ms, from ps (to 10 ms); null when it cannot be read. */
+function cpuMsOf(pid) {
+  return new Promise((done) => {
+    if (!pid) return done(null);
+    execFile('ps', ['-o', 'time=', '-p', String(pid)], (error, stdout) => {
+      const match = /(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)/.exec(stdout ?? '');
+      if (error || !match) return done(null);
+      done(((Number(match[1] ?? 0) * 60 + Number(match[2])) * 60 + Number(match[3])) * 1000);
+    });
+  });
+}
+
 /** Resident memory of `pid` in MB, from ps. */
 function rssMb(pid) {
   return new Promise((done) => {
@@ -313,12 +325,14 @@ async function measure(context, { options, scenario }) {
   }
   const before = await metrics(page);
   const hostBefore = readStats(context.statsFile);
+  const hostCpuBefore = await cpuMsOf(hostBefore?.hostPid);
   const load = loadavg()[0];
   const t0 = Date.now();
   await SCENARIOS[scenario].drive(page, options.seconds * 1000);
   const wallMs = Date.now() - t0;
   const after = await metrics(page);
   const hostAfter = readStats(context.statsFile);
+  const hostCpuAfter = await cpuMsOf(hostAfter?.hostPid);
   if (options.profile) {
     for (const [name, target] of [['page', page], ['worker', sw]]) {
       if (!target) continue;
@@ -384,6 +398,8 @@ async function measure(context, { options, scenario }) {
     counted,
     // What the host was sent while the scenario ran (the tap saves its counts every 250 ms).
     window: hostBefore && hostAfter ? statsDelta(hostBefore, hostAfter) : null,
+    // The native host's own CPU time meanwhile (user and system, from ps).
+    hostCpuMs: hostCpuBefore !== null && hostCpuAfter !== null ? hostCpuAfter - hostCpuBefore : null,
     page: {
       scriptMs: (after.ScriptDuration - before.ScriptDuration) * 1000,
       taskMs: (after.TaskDuration - before.TaskDuration) * 1000,

@@ -18,6 +18,7 @@ const COLUMNS = {
   'extension process CPU ms/s': (r) => r.cpu?.extensionProcess / (r.wallMs / 1000),
   'browser CPU ms/s': (r) => r.cpu?.browser / (r.wallMs / 1000),
   'GPU CPU ms/s': (r) => r.cpu?.gpu / (r.wallMs / 1000),
+  'host CPU ms/s': (r) => (r.hostCpuMs ?? NaN) / (r.wallMs / 1000),
   'all CPU ms/s': (r) => r.cpu?.all / (r.wallMs / 1000),
   'page script ms/s': (r) => r.page?.scriptMs / (r.wallMs / 1000),
   'input delay p50 ms': (r) => r.page?.inputDelayP50,
