@@ -69,9 +69,6 @@
   [aria-sort="ascending"] .dt-sort::after { content: " ▲"; font-size: 9px; }
   [aria-sort="descending"] .dt-sort::after { content: " ▼"; font-size: 9px; }
   .dt-body > .dt-row:hover > * { background: var(--color-surface-container-low); }
-  .dt-row.current > * { background: color-mix(in srgb, var(--color-primary) 6%, var(--color-surface-container)); }
-  .dt-row.current > :first-child { box-shadow: inset 3px 0 0 var(--color-primary); }
-  .dt-row.past > .dt-col-at .dt-time { color: var(--color-on-surface-variant); }
   .dt-row.selected > * { background: var(--color-primary-container, var(--color-surface-container-high)); }
   .dt-row.selected > :first-child { box-shadow: inset 3px 0 0 var(--color-primary); }
   .dt-row.bad > * { background: var(--problem-fill, var(--color-error-container)); }
@@ -150,7 +147,6 @@
   .dt-entry.level-debug { color: var(--color-on-surface-variant); }
   .dt-entry[hidden] { display: none; }
   .dt-log > .dt-entry { content-visibility: auto; contain-intrinsic-size: auto 44px; }
-  .dt-entry.current { box-shadow: inset 3px 0 0 var(--color-primary); }
   .dt-entry.selected, .dt-entry:target { box-shadow: inset 3px 0 0 var(--color-primary); }
   .dt-entry.group .dt-msg { font-weight: 600; }
   .dt-entry-main { min-width: 0; }

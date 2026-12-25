@@ -1,7 +1,8 @@
 #!/bin/sh
 # Rebuilds the two fonts the report embeds, as small subsets, from Google's
-# sources at the pinned commits below. Needs fonttools and brotli
-# (`pip install fonttools brotli`). Run it from anywhere; it writes
+# sources at the pinned commits below. Needs fonttools 4.69.1 and brotli
+# (`pip install fonttools==4.69.1 brotli`): another version may write other
+# bytes. Run it from anywhere; it writes
 # manrope.woff2 and icons.woff2 beside itself. Review the diff in size: the
 # report carries both, as base64, in every file.
 #
@@ -9,6 +10,11 @@
 # in google/material-design-icons, add it to ICONS below with its name, run
 # this, and give it a class in templates/report.html (`.i-name::before`).
 set -eu
+
+# The same bytes on every run: fonttools takes the fonts' dates from this.
+export SOURCE_DATE_EPOCH=1798156800
+FONTTOOLS=$(python3 -c 'import fontTools; print(fontTools.version)')
+[ "$FONTTOOLS" = 4.69.1 ] || echo "warning: fonttools $FONTTOOLS, not 4.69.1; review the bytes" >&2
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=$(mktemp -d)
@@ -100,5 +106,18 @@ pyftsubset "$WORK/manrope-400-600.ttf" \
 fonttools varLib.instancer -q "$WORK/symbols.ttf" FILL=0 wght=200 GRAD=0 opsz=24 -o "$WORK/symbols-static.ttf"
 pyftsubset "$WORK/symbols-static.ttf" --unicodes="$UNICODES" --layout-features='' \
   --name-IDs='*' --no-hinting --flavor=woff2 --output-file="$HERE/icons.woff2"
+
+# Google's font carries no licence record; write Apache 2.0 into it, so the
+# file says its licence wherever it goes.
+python3 - "$HERE/icons.woff2" <<'PY'
+import sys
+from fontTools.ttLib import TTFont
+path = sys.argv[1]
+font = TTFont(path)
+names = font["name"]
+names.setName("Licensed under the Apache License, Version 2.0.", 13, 3, 1, 0x409)
+names.setName("https://www.apache.org/licenses/LICENSE-2.0", 14, 3, 1, 0x409)
+font.save(path)
+PY
 
 ls -l "$HERE/manrope.woff2" "$HERE/icons.woff2"

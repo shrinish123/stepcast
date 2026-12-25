@@ -764,7 +764,10 @@
         return;
       }
       const section = root.closest('.panel') ?? root;
-      window.stepcast?.registerPanel(section.id, section, requests.filter((r) => !r.tr.hidden).map((r) => r.tr));
+      // The report follows playback down a list in time order; sorted
+      // another way, the rows are not followed.
+      const inTime = state.sort === 'at' && !state.desc;
+      window.stepcast?.registerPanel(section.id, section, inTime ? requests.filter((r) => !r.tr.hidden).map((r) => r.tr) : []);
     };
 
     const sortValue = {
@@ -790,6 +793,7 @@
         return state.desc ? -c : c;
       });
       tbody.append(...ordered.map((r) => r.tr));
+      registerRows();
       for (const th of headCells) {
         const key = th.querySelector('.dt-sort')?.dataset.key;
         if (key) th.setAttribute('aria-sort', key === state.sort ? (state.desc ? 'descending' : 'ascending') : 'none');
@@ -828,7 +832,7 @@
     });
     list.addEventListener('keydown', (event) => {
       if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
-      const visible = Array.from(tbody.children).filter((tr) => !tr.hidden);
+      const visible = requests.map((r) => r.tr).filter((tr) => !tr.hidden).sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
       if (visible.length === 0) return;
       const at = visible.findIndex((tr) => tr === state.selected?.tr);
       const next = visible[Math.min(visible.length - 1, Math.max(0, at + (event.key === 'ArrowDown' ? 1 : -1)))];

@@ -67,8 +67,9 @@ static FONT_FACES: LazyLock<String> = LazyLock::new(|| {
             STANDARD.encode(font)
         )
     };
-    // Manrope: SIL Open Font License 1.1; Material Symbols: Apache License 2.0.
     [
+        "/* Manrope: SIL Open Font License 1.1. Material Symbols Outlined: Apache License 2.0. */"
+            .to_string(),
         face("Manrope", "400 600", MANROPE),
         face("Material Symbols Outlined", "200", ICONS),
     ]
