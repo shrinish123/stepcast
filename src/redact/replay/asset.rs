@@ -38,7 +38,7 @@ pub const ASSET_TAG: &str = "stepcast-asset";
 
 /// The largest asset kept, in bytes: decoded, or a stylesheet's text. The
 /// extension sends none larger (MAX_ASSET_BYTES in content/replay-assets.js).
-pub const MAX_ASSET_BYTES: usize = 2 << 20;
+pub const MAX_ASSET_BYTES: usize = 1 << 20;
 
 /// The longest URL an asset is kept for.
 const MAX_URL: usize = 4096;

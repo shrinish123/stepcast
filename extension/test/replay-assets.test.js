@@ -336,7 +336,7 @@ test('a stopped collector reads and sends nothing more', async () => {
 });
 
 test('an asset larger than the limit is not sent', async () => {
-  const c = collector({ answers: { 'https://app.test/a.png': { token: 1, size: 2 * 1024 * 1024 + 1 } } });
+  const c = collector({ answers: { 'https://app.test/a.png': { token: 1, size: 1024 * 1024 + 1 } } });
   c.nodes.set(2, loadedImage('https://app.test/a.png'));
   c.assets.scan(snapshot({ type: 2, id: 2, tagName: 'img', attributes: { src: 'https://app.test/a.png' } }));
   await settle();

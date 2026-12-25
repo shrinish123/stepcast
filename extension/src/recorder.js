@@ -113,7 +113,7 @@ export const REPLAY_BUDGET_UNITS = 80 * 1024 * 1024;
  * most (see src/replay-assets.js): the host's MAX_ASSET_BYTES
  * (src/host/replay.rs), which saves no more.
  */
-export const ASSET_BUDGET_UNITS = 16 * 1024 * 1024;
+export const ASSET_BUDGET_UNITS = 8 * 1024 * 1024;
 /** Responses the page received that a session remembers, for their bodies (see replayAsset). */
 const KEPT_RESPONSES = 2000;
 /** Assets read and not sent yet that a session keeps, at most. */

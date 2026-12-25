@@ -54,9 +54,9 @@
   /** The tag of the custom events that carry an asset. src/redact/replay/asset.rs reads it. */
   const TAG = 'stepcast-asset';
   /** The largest asset sent, in bytes. The host has the same limit (MAX_ASSET_BYTES). */
-  const MAX_ASSET_BYTES = 2 * 1024 * 1024;
+  const MAX_ASSET_BYTES = 1024 * 1024;
   /** The most bytes of assets one document sends. */
-  const DOCUMENT_BUDGET_BYTES = 12 * 1024 * 1024;
+  const DOCUMENT_BUDGET_BYTES = 6 * 1024 * 1024;
   /** Assets asked for at once; the worker reads one at a time. */
   const MAX_READS = 2;
   /** An image of at most this many pixels is a tracking pixel, of no use to the replay. */

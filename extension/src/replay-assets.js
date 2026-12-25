@@ -16,7 +16,7 @@
 // on as it is.
 
 /** The largest asset read, in bytes. content/replay-assets.js and the host have the same limit. */
-export const MAX_ASSET_BYTES = 2 * 1024 * 1024;
+export const MAX_ASSET_BYTES = 1024 * 1024;
 /** How long one read from the debugger may take. */
 export const READ_TIMEOUT_MS = 10_000;
 

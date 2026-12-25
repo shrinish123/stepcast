@@ -40,9 +40,9 @@ pub const REPLAY_FILE: &str = "replay.jsonl";
 pub const MAX_REPLAY_BYTES: u64 = 64 << 20;
 
 /// The most of the replay a session's assets take on disk, base64 and all:
-/// about 12 MB of images and fonts, a quarter of the replay's limit, so the
+/// about 6 MB of images and fonts, an eighth of the replay's limit, so the
 /// page's own changes keep room.
-pub const MAX_ASSET_BYTES: u64 = 16 << 20;
+pub const MAX_ASSET_BYTES: u64 = 8 << 20;
 
 /// What the replay of a session holds, in `meta.json`.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
