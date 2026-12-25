@@ -3,7 +3,7 @@
 # whether the command ran (curl is a function that prints CURLRAN) and
 # which PWNED-* files appeared in `dir`.
 # Usage: python3 paste.py <command file> <bash|zsh> <on|off: bracketed paste> <dir>
-import glob, json, os, pty, select, sys, time
+import fcntl, glob, json, os, pty, select, sys, time
 
 cmdfile, shell, bracket, folder = sys.argv[1], sys.argv[2], sys.argv[3] == 'on', sys.argv[4]
 cmd = open(cmdfile, encoding='utf-8', errors='surrogateescape').read()
@@ -15,36 +15,44 @@ if pid == 0:
     os.execve('/bin/zsh', ['zsh', '-f', '-i'], env)
 
 
-def drain(seconds):
-    end = time.time() + seconds
+# The pty is non-blocking: a write that would fill it waits while what the
+# shell printed is read, so a large paste cannot deadlock with a shell that
+# is blocked writing its echo.
+fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_NONBLOCK)
+
+
+def pump(data=b'', seconds=0.0):
+    """Writes `data` while reading, then reads for `seconds` more; returns what was read."""
     out = b''
-    while time.time() < end:
-        ready, _, _ = select.select([fd], [], [], 0.05)
-        if ready:
+    end = None if data else time.time() + seconds
+    while end is None or time.time() < end:
+        readable, writable, _ = select.select([fd], [fd] if data else [], [], 0.05)
+        if readable:
             try:
                 out += os.read(fd, 65536)
-            except OSError:
-                break
+            except (BlockingIOError, OSError):
+                pass
+        if writable and data:
+            try:
+                data = data[os.write(fd, data[:1024]):]
+            except BlockingIOError:
+                pass
+        if end is None and not data:
+            end = time.time() + seconds
     return out
 
 
-drain(1.0)
+pump(seconds=1.0)
 setup = 'curl() { echo CURLRAN; }\n'
 if shell == 'zsh' and not bracket:
     setup += 'unset zle_bracketed_paste\n'
-os.write(fd, setup.encode())
-drain(0.5)
+pump(setup.encode(), 0.5)
 data = cmd.encode('utf-8', 'surrogateescape')
 if bracket:
     data = b'\x1b[200~' + data + b'\x1b[201~'
-for i in range(0, len(data), 4096):
-    os.write(fd, data[i:i + 4096])
-    drain(0.05)
-drain(1.0)
-os.write(fd, b'\n')
-out = drain(1.5)
-os.write(fd, b'\x03exit\n')
-drain(0.5)
+pump(data, 1.0)
+out = pump(b'\n', 1.5)
+pump(b'\x03exit\n', 0.5)
 try:
     os.kill(pid, 9)
 except OSError:

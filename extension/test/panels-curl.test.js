@@ -70,6 +70,19 @@ test('control characters never reach the terminal raw, and run back as the same 
   }
 });
 
+test('half a surrogate pair is written as U+FFFD', () => {
+  for (const value of ['a\ud800b', 'a\udfffb', 'x\ude00']) {
+    const entry = { request: { method: 'GET', url: 'https://a.test/p', headers: [{ name: 'X-V', value }] } };
+    const command = curlCommand(entry);
+    assert.match(command, /\\xef\\xbf\\xbd/, command);
+    assert.doesNotMatch(command, /\\xed\\x[ab]/, command);
+    const words = execFileSync('bash', ['-c', `curl() { printf '%s\\0' "$@"; }; ${command}`], { encoding: 'utf8' }).split('\0').slice(0, -1);
+    assert.deepEqual(words, ['https://a.test/p', '-H', `X-V: ${value.replace(/[\ud800-\udfff]/gu, '\ufffd')}`]);
+  }
+  // A whole pair is one character, written as its four bytes.
+  assert.match(curlCommand({ request: { method: 'GET', url: 'https://a.test/p', headers: [{ name: 'X-E', value: "\u{1f600}'" }] } }), /\\xf0\\x9f\\x98\\x80/);
+});
+
 // What a person does with a copied command: paste it into an interactive
 // shell. Interactive bash does history expansion (!), also inside $'…', and
 // a raw control character acts before the line is read.

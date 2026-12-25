@@ -431,15 +431,17 @@
    * Characters that make a value need $'…': control characters and line
    * separators (pasted raw they act before the shell reads the line), and
    * ' and ! (a quote to escape, and history expansion, which interactive
-   * bash also does inside $'…').
+   * bash also does inside $'…'), and half a surrogate pair (no character:
+   * it is written as U+FFFD, as a browser shows it).
    */
-  const NEEDS_ESCAPES = /[\u0000-\u001f\u007f-\u009f\u2028\u2029'!]/;
+  const NEEDS_ESCAPES = /[\u0000-\u001f\u007f-\u009f\u2028\u2029'!\ud800-\udfff]/u;
   /** Characters written as themselves inside $'…'; every other byte is \xHH. */
   const PLAIN = /[A-Za-z0-9 ,./:=_@%+-]/;
 
-  /** The bytes of `char` (one code point) in UTF-8. */
+  /** The bytes of `char` (one code point) in UTF-8; half a surrogate pair is U+FFFD. */
   function utf8(char) {
-    const code = char.codePointAt(0);
+    let code = char.codePointAt(0);
+    if (code >= 0xd800 && code <= 0xdfff) code = 0xfffd;
     if (code < 0x80) return [code];
     if (code < 0x800) return [0xc0 | (code >> 6), 0x80 | (code & 0x3f)];
     if (code < 0x10000) return [0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f)];
