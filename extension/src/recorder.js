@@ -383,7 +383,7 @@ class Session {
      * a step's screenshot that looks the same is sent as unchanged.
      */
     this.lastShot = null;
-    /** The last environment reading sent to the host, as JSON, so an unchanged one is not sent again. */
+    /** The last environment reading sent to the host, without its address, as JSON: an unchanged one is not sent again. */
     this.environment = null;
     /** Settles once the screenshots taken so far are sent, in the order they were taken. */
     this.shotsSent = Promise.resolve();
@@ -1324,7 +1324,10 @@ export class Recorder {
     const info = await readEnvironment(session.target.tabId, wait).catch(() => null);
     if (!info || !this.hostKnows(session)) return;
     const message = messages.environment(session.id, t, phase, info);
-    const reading = JSON.stringify(message.info);
+    // A change is sent when the view or the title changed: the address has
+    // its own records (an address changed in the page reads as a load
+    // without the debugger), and the network estimate moves all the time.
+    const reading = JSON.stringify({ ...message.info, url: undefined, connection: undefined });
     if (phase === 'change' && reading === session.environment) return;
     session.environment = reading;
     // The end is read once the session is no longer current.

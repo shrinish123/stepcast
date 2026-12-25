@@ -46,7 +46,7 @@ pub fn groups(rec: &Recording) -> Vec<InfoGroup> {
     let any = env.any();
     vec![
         InfoGroup {
-            title: "Browser",
+            title: "Environment",
             rows: browser_rows(rec, env, any),
         },
         InfoGroup {

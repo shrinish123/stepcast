@@ -81,7 +81,7 @@ function fakeChrome() {
     tabs: {
       async get(id) {
         if (state.closed.has(id)) throw new Error(`No tab with id: ${id}.`);
-        return { id, windowId: 1, active: !state.hidden.has(id), url: 'https://app.test/' };
+        return { id, windowId: 1, active: !state.hidden.has(id), url: state.tabUrl ?? 'https://app.test/' };
       },
       async captureVisibleTab(windowId, options) {
         state.calls.push(['captureVisibleTab', windowId, options]);
@@ -2265,7 +2265,8 @@ test('where the tab is recorded is read at the start, at a page load that change
   assert.equal(start.session, host.sent[0].session);
   assert.deepEqual(start.info.viewport, { width: 1280, height: 720 });
   assert.equal(start.info.url, 'https://app.test/');
-  // A page load that changed nothing is not sent again; one that did is.
+  // A page load that changed nothing but the address is not sent again; one that did is.
+  fake.tabUrl = 'https://app.test/?q=1';
   emit('Page.loadEventFired', {});
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(host.environments.length, 1);
