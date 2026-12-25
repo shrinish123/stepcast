@@ -248,7 +248,7 @@
        tables need the whole width. */
     .with-media:not(.wide):has(> .devtools.tabbed) { grid-template-columns: minmax(0, 3fr) minmax(400px, 2fr); align-items: start; }
     .with-media:not(.wide):has(> .devtools.tabbed) > .media { position: sticky; top: 16px; }
-    .with-media:not(.wide) > .devtools.tabbed { position: sticky; top: 16px; height: clamp(480px, var(--media-h, 100vh), calc(100vh - 32px)); }
+    .with-media:not(.wide) > .devtools.tabbed { position: sticky; top: 16px; height: clamp(min(480px, calc(100vh - 32px)), var(--media-h, 100vh), calc(100vh - 32px)); }
     .with-media.wide > .devtools.tabbed { height: calc(100vh - 32px); }
   }
 
@@ -407,7 +407,7 @@
 <section class="panel" id="steps" aria-labelledby="steps-title">
   <div class="panel-header"><h2 id="steps-title">Steps</h2></div>
   {% if timeline.is_empty() %}<p class="empty">Nothing was recorded.</p>{% else %}
-  <ol class="timeline">
+  <div class="timeline-box"><ol class="timeline">
   {% for row in timeline %}
     <li class="{{ row.class }}"{% if let Some(id) = row.id %} id="{{ id }}"{% endif %}{% if self.has_media() %} data-at="{{ row.at }}"{% endif %}>
       {% if self.has_media() %}<button type="button" class="seek" aria-label="Show {{ self.media_name() }} at {{ row.time }}">{{ row.time }}</button>{% else %}<span class="time">{{ row.time }}</span>{% endif %}
@@ -424,7 +424,7 @@
       </div>
     </li>
   {% endfor %}
-  </ol>
+  </ol></div>
   {% endif %}
 </section>
 

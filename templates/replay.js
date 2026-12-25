@@ -66,7 +66,13 @@
       viewport = size;
       fit();
     });
-    new ResizeObserver(fit).observe(stage);
+    // Fitted in the next frame, not in the observer's callback: the stage's
+    // new height changes the boxes around it, which have observers too.
+    let fitting = 0;
+    new ResizeObserver(() => {
+      cancelAnimationFrame(fitting);
+      fitting = requestAnimationFrame(fit);
+    }).observe(stage);
 
     // Where the replay is, and where a step is in it, in ms from its start.
     const toReplay = (at) => at + recordingStart - startTime;
