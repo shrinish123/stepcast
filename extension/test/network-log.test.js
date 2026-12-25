@@ -171,3 +171,11 @@ test('headers keep repeats, and leave out what is not text', () => {
   );
   assert.deepEqual(headerObject(undefined), {});
 });
+
+test('a page Chrome prerenders is not the tab’s, and does not make the next page change a new document', () => {
+  const { log, events } = recording();
+  fire('onBeforeRequest', { requestId: '30', url: 'https://a.test/b', type: 'main_frame', frameId: 7, documentLifecycle: 'prerender' });
+  fire('onSendHeaders', { requestId: '30', url: 'https://a.test/b', type: 'main_frame', frameId: 7, documentLifecycle: 'prerender', requestHeaders: [] });
+  assert.deepEqual(events, []);
+  assert.equal(log.takeDocument('https://a.test/b'), false);
+});

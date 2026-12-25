@@ -27,11 +27,14 @@ const TEXT_FIELDS =
   ':not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]):not([type=file])' +
   ':not([type=date]):not([type=datetime-local]):not([type=month]):not([type=time]):not([type=week])';
 const PICKED_FIELDS = 'select, input[type=date], input[type=datetime-local], input[type=month], input[type=time], input[type=week]';
-/** A page's own transitions would fade the covering in over the capture. */
-const NO_FADE = 'transition: none !important; animation: none !important;';
+/**
+ * A page's own transitions would fade a colour change in over the capture
+ * (an important user declaration outranks animations, but not transitions).
+ */
+const NO_FADE = 'transition: none !important;';
 
 export const MASK_CSS =
-  `${TEXT_FIELDS}, textarea { -webkit-text-security: disc !important; ${NO_FADE} }\n` +
+  `${TEXT_FIELDS}, textarea { -webkit-text-security: disc !important; }\n` +
   // A placeholder is the page's text, not the person's.
   `${TEXT_FIELDS}::placeholder, textarea::placeholder { -webkit-text-security: none !important; }\n` +
   `${PICKED_FIELDS} { color: transparent !important; text-shadow: none !important; ${NO_FADE} }`;
@@ -70,6 +73,20 @@ async function cover(tabId) {
 /** Takes the covering off every frame, and off the top document on its own, so no refusing frame keeps it there. */
 function uncover(tabId) {
   return Promise.allSettled([chrome.scripting.removeCSS(injection(tabId)), chrome.scripting.removeCSS(injection(tabId, false))]);
+}
+
+/**
+ * Whether `tabId` shows a page no extension may script (chrome://, the Web
+ * Store, another extension), which has no typed values of the person's to
+ * hide; a page the person did not give this extension access to is not one.
+ */
+async function restricted(tabId) {
+  try {
+    const { url = '' } = await chrome.tabs.get(tabId);
+    return /^(chrome|chrome-extension|devtools|chrome-untrusted|edge|about):/i.test(url) || /^https:\/\/(chromewebstore\.google\.com|chrome\.google\.com\/webstore)/i.test(url);
+  } catch {
+    return false;
+  }
 }
 
 /** Run in the top document: resolves once a frame has been painted since it was called. */
@@ -149,11 +166,12 @@ export class FieldMask {
     }
     try {
       const covered = await withTimeout(covering.covered, this.timeoutMs, 'covering the fields timed out').catch(() => TIMED_OUT);
-      if (covered === TIMED_OUT || (required && covered !== COVERED)) {
+      if (covered === TIMED_OUT || (covered === UNSCRIPTABLE && (required || !(await restricted(tabId))))) {
         throw new FieldsUncovered('the typed values could not be hidden in time, so the tab was not captured');
       }
       if (waitForPaint && covered === COVERED) {
-        const painted = chrome.scripting.executeScript({ target: { tabId }, func: nextPaint });
+        // At once, not at the document's idle time: a loading page paints too.
+        const painted = chrome.scripting.executeScript({ target: { tabId }, func: nextPaint, injectImmediately: true });
         const shown = await withTimeout(painted, this.paintTimeoutMs, 'no frame was painted in time').then(
           () => true,
           () => false,

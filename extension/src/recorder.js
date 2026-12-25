@@ -245,7 +245,7 @@ export function refusalReason(error) {
 export function detachReason(reason) {
   switch (reason) {
     case 'target_closed':
-      return `Chrome cut off the debugger while the tab stayed open, as it does when ${OTHER_EXTENSION_FRAME.replace('is in', 'comes into')}`;
+      return `Chrome cut off the debugger while the tab stayed open, as it does when, for example, ${OTHER_EXTENSION_FRAME.replace('is in', 'comes into')}`;
     case 'replaced_with_devtools':
       return 'DevTools was opened on the tab and took over the debugger';
     default:
@@ -400,7 +400,7 @@ class Session {
     this.consoleDraining = 0;
     /** Arming and disarming the page console script, one after another. */
     this.consoleQueue = Promise.resolve();
-    /** The address of a top-level document the debugger saw requested, until it arrived. */
+    /** The top-level document the debugger saw requested ({id, url}), until it arrived or ended. */
     this.documentRequested = null;
     /** IDs of requests the debugger reported that are left out, with their later events. */
     this.noise = new Set();
@@ -823,8 +823,12 @@ export class Recorder {
     // A new top document on its way, which the tab's page change tells of
     // if the debugger is cut off before it arrives (see goWithoutDebugger).
     if (method === 'Network.requestWillBeSent' && params?.type === 'Document' && params.frameId != null && params.frameId === session.topFrame) {
-      session.documentRequested = params.request?.url ?? null;
-    } else if (newDocument) {
+      session.documentRequested = typeof params.request?.url === 'string' ? { id: params.requestId, url: params.request.url } : null;
+    } else if (
+      newDocument ||
+      // One that ended without replacing the page: a download, a 204.
+      ((method === 'Network.loadingFinished' || method === 'Network.loadingFailed') && params?.requestId === session.documentRequested?.id)
+    ) {
       session.documentRequested = null;
     }
     this.trackForSettling(session, method, params, newDocument);
@@ -860,12 +864,23 @@ export class Recorder {
     const id = params?.requestId;
     if (typeof id !== 'string') return false;
     if (method === 'Network.requestWillBeSent' && isNoiseEvent(params)) {
+      // A redirect to noise (an ad blocker's stand-in script): the hop
+      // before it, already recorded, ends with its redirect.
+      if (params.redirectResponse && !session.noise.has(id)) this.endRedirectedHop(session, id, params.redirectResponse);
       if (session.noise.size < MAX_NOISE_IDS) session.noise.add(id);
       return true;
     }
     if (!session.noise.has(id)) return false;
     if (method === 'Network.loadingFinished' || method === 'Network.loadingFailed') session.noise.delete(id);
     return true;
+  }
+
+  /** Ends a recorded request at its `redirect` to noise, as its next hop is left out. */
+  endRedirectedHop(session, id, redirect) {
+    session.settler.requestEnded(id);
+    const now = Date.now();
+    this.post(session, messages.cdp(session.id, now, 'Network.responseReceived', { requestId: id, response: redirect }));
+    this.post(session, messages.cdp(session.id, now, 'Network.loadingFinished', { requestId: id }));
   }
 
   /**
@@ -1035,7 +1050,7 @@ export class Recorder {
     session.network.start();
     // The load the debugger saw start (often the one that brought the other
     // extension's frame) is a new page when the tab says it arrived.
-    session.network.documentRequested(session.documentRequested);
+    session.network.documentRequested(session.documentRequested?.url);
     session.documentRequested = null;
     this.keepNoted(session);
     if (session.topFrame === null) {

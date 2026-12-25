@@ -126,10 +126,14 @@ test('a page that does not answer in time is not captured, and is uncovered once
   assert.deepEqual(fake.log.map(([what]) => what), ['insert', 'remove', 'remove']);
 });
 
-test('a page that cannot be scripted is captured as it is', async () => {
+test('a page no extension may script is captured as it is; one this extension was not given access to is not', async () => {
   const mask = new FieldMask();
   fake.insertError = new Error('Cannot access a chrome:// URL');
+  fake.tab.url = 'chrome://settings/';
   assert.equal(await mask.around(3, async () => 'captured'), 'captured');
+  fake.tab.url = 'https://shop.test/checkout';
+  fake.insertError = new Error('Cannot access contents of the page. Extension manifest must request permission to access the respective host.');
+  await assert.rejects(mask.around(3, async () => 'captured'), (error) => error instanceof FieldsUncovered);
 });
 
 test('the tab on screen is captured as a JPEG at the quality asked for', async () => {
@@ -184,12 +188,12 @@ test('the capture runs inside the covering, after its turn came', async () => {
 test('the capture can wait for a frame painted with the fields covered', async () => {
   const painted = [];
   chrome.scripting.executeScript = async (injection) => {
-    painted.push([injection.target, injection.func.name, fake.sheets]);
+    painted.push([injection.target, injection.func.name, fake.sheets, injection.injectImmediately]);
     return [{ result: true }];
   };
   const mask = new FieldMask();
   await mask.around(3, async () => 'captured', { waitForPaint: true });
-  assert.deepEqual(painted, [[{ tabId: 3 }, 'nextPaint', 1]]);
+  assert.deepEqual(painted, [[{ tabId: 3 }, 'nextPaint', 1, true]]);
   // A page that never paints (hidden) holds the capture only briefly.
   chrome.scripting.executeScript = () => new Promise(() => {});
   const quick = new FieldMask({ paintTimeoutMs: 10 });
@@ -242,6 +246,9 @@ test('a capture that needs a frame painted with the fields covered is refused wh
   assert.equal(fake.sheets, 0);
 });
 
-test('the covering turns off the page’s own transitions, so it is not faded in over the capture', () => {
-  for (const rule of [MASK_CSS.split('\n')[0], MASK_CSS.split('\n')[2]]) assert.match(rule, /transition: none !important; animation: none !important;/);
+test('the covering turns off the page’s own colour transitions, and leaves its animations be', () => {
+  const [text, , picked] = MASK_CSS.split('\n');
+  assert.match(picked, /transition: none !important;/);
+  assert.doesNotMatch(MASK_CSS, /animation/);
+  assert.doesNotMatch(text, /transition/);
 });

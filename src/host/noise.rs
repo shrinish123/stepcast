@@ -17,9 +17,14 @@ use std::collections::HashSet;
 /// the report and the MCP tools ignore them.
 const MAX_REMEMBERED: usize = 10_000;
 
+/// The scheme of `url`, `data` of `data:...`, or "" without one.
+fn scheme_of(url: &str) -> &str {
+    url.split_once(':').map_or("", |(scheme, _)| scheme)
+}
+
 /// Whether `url` is a `data:`, `blob:` or `chrome-extension:` address.
 pub fn is_noise_url(url: &str) -> bool {
-    let scheme = url.split_once(':').map_or("", |(scheme, _)| scheme);
+    let scheme = scheme_of(url);
     ["data", "blob", "chrome-extension"]
         .iter()
         .any(|noise| scheme.eq_ignore_ascii_case(noise))
@@ -46,7 +51,7 @@ impl NoiseFilter {
                 let noise = params["request"]["url"].as_str().is_some_and(is_noise_url)
                     || from.iter().any(|url| {
                         url.as_str()
-                            .is_some_and(|url| url.starts_with("chrome-extension:"))
+                            .is_some_and(|url| scheme_of(url).eq_ignore_ascii_case("chrome-extension"))
                     });
                 if noise && self.left_out.len() < MAX_REMEMBERED {
                     self.left_out.insert(id.to_string());
@@ -111,7 +116,7 @@ mod tests {
     #[test]
     fn requests_an_extension_frame_makes_are_left_out() {
         let mut filter = NoiseFilter::default();
-        let from_frame = json!({"requestId": "3", "documentURL": "chrome-extension://abc/frame.html",
+        let from_frame = json!({"requestId": "3", "documentURL": "Chrome-Extension://abc/frame.html",
             "request": {"url": "https://vault.test/sync"}});
         assert!(!filter.keep("Network.requestWillBeSent", &from_frame));
         let by_script = json!({"requestId": "4", "initiator": {"type": "script", "url": "chrome-extension://abc/inject.js"},

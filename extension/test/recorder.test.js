@@ -2193,3 +2193,32 @@ test('with the debugger a screenshot whose fields could not be covered in time i
   fake.chrome.scripting.insertCSS = async () => {};
   await recorder.stopAll();
 });
+
+test('a redirect to another extension’s file ends the hop before it, which is recorded, and the step settles', async () => {
+  const clock = new FakeClock();
+  const host = fakeHost();
+  const recorder = new Recorder(host, { settle: { clock } });
+  fake.scriptResult = (injection) => (injection.func?.name === 'watchSettle' ? [{ result: true }] : []);
+  fake.commandResults['Page.getFrameTree'] = { frameTree: { frame: { id: 'top', url: 'https://app.test/' } } };
+  await recorder.start(tab());
+  recorder.onStep(7, { kind: 'click', element: { tag: 'button' }, url: 'https://app.test/', t: 1 });
+  emit('Network.requestWillBeSent', { requestId: 'ad', type: 'Script', frameId: 'top', request: { method: 'GET', url: 'https://ads.test/ad.js' } });
+  // An ad blocker sends it to its stand-in script.
+  emit('Network.requestWillBeSent', {
+    requestId: 'ad',
+    type: 'Script',
+    frameId: 'top',
+    request: { method: 'GET', url: 'chrome-extension://blocker/noop.js' },
+    redirectResponse: { url: 'https://ads.test/ad.js', status: 307, headers: {} },
+  });
+  emit('Network.loadingFinished', { requestId: 'ad' });
+  const events = host.sent.filter((m) => m.params?.requestId === 'ad').map((m) => m.method);
+  assert.deepEqual(events, ['Network.requestWillBeSent', 'Network.responseReceived', 'Network.loadingFinished']);
+  assert.equal(host.sent.find((m) => m.method === 'Network.responseReceived').params.response.status, 307);
+  await until(() => watches().length === 1);
+  recorder.onPageSettle(7, watches()[0][0], 'quiet');
+  clock.advance(NETWORK_QUIET_MS);
+  await until(() => stepShots(host).length === 1);
+  assert.equal(stepShots(host)[0].wait.outcome, 'settled');
+  await recorder.stopAll();
+});

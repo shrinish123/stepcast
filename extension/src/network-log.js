@@ -258,8 +258,10 @@ export class NetworkLog {
     if (details?.tabId !== this.tabId) return;
     const id = String(details.requestId);
     const request = this.requests.get(id);
+    // A page Chrome prerenders (speculation rules) is not the tab's page until it is shown.
+    if (details.documentLifecycle === 'prerender') return;
     if (name === 'onBeforeRequest') {
-      if (details.type === 'main_frame') this.documentUrl = details.url;
+      if (details.type === 'main_frame' && details.frameId === 0) this.documentUrl = details.url;
       if (isNoise(details.url, details.initiator)) {
         // A redirect to noise: the hop before it ends with its redirect.
         if (request) {
