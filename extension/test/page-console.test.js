@@ -187,3 +187,23 @@ test('what the page reports is checked and kept to what the host reads', () => {
   });
   assert.match(droppedEvent(1)[1].args[0].value, /1 more console message was/);
 });
+
+test('a large typed array or array is described by its first items, quickly', () => {
+  const started = performance.now();
+  p.run('const big = new Uint8Array(3e7); big[0] = 7; console.log(big, new Array(1e7).fill(1), new DataView(new ArrayBuffer(8)))');
+  assert.ok(performance.now() - started < 500, `${performance.now() - started} ms`);
+  const [typed, array, view] = p.entries[0].args;
+  assert.equal(typed.description, 'Uint8Array(30000000)');
+  assert.equal(typed.subtype, 'array');
+  assert.equal(typed.preview.overflow, true);
+  assert.deepEqual(typed.preview.properties[0], { name: '0', type: 'number', value: '7' });
+  assert.equal(typed.preview.properties.length, 5);
+  assert.equal(array.description, 'Array(10000000)');
+  assert.equal(view.description, 'DataView(0)');
+});
+
+test('when the relay stops on its own, the page script stops too', () => {
+  p.window.dispatchEvent(new Event('__stepcast-console-disarm'));
+  for (const name of Object.keys(p.originals)) assert.equal(p.console[name], p.originals[name], name);
+  assert.equal(p.run('globalThis.__stepcastConsole'), undefined);
+});

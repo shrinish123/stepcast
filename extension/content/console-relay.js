@@ -21,6 +21,8 @@
   previous?.disarm();
 
   const EVENT = '__stepcast-console';
+  /** Tells content/page-console.js that nothing listens any more, so it stops too. */
+  const RELAY_GONE = '__stepcast-console-disarm';
   const BATCH_MS = 250;
   const MAX_BATCH = 200;
   /** Longest entry passed on, in UTF-16 units of its JSON. */
@@ -73,11 +75,16 @@
     window.addEventListener(EVENT, onEntry, true);
   }
 
-  /** Sends what is waiting, then stops listening. */
+  /**
+   * Sends what is waiting, then stops listening, and stops the page script:
+   * when the service worker or its extension let the relay go on its own,
+   * nothing else would.
+   */
   function disarm() {
     if (!armed) return;
     armed = false;
     window.removeEventListener(EVENT, onEntry, true);
+    window.dispatchEvent(new CustomEvent(RELAY_GONE));
     clearTimeout(timer);
     if (live()) flush();
     else timer = null;

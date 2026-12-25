@@ -11,8 +11,9 @@
 // replaced one before keeps its own, wrapped. Arguments are described the
 // way the DevTools Protocol does (Runtime.RemoteObject), so the host's
 // redaction and the report treat them as they treat the debugger's. Only
-// what is cheap and has no side effects is read: own data properties, never
-// getters, a few of them, and no deeper than one level.
+// what is cheap is read: a few own data properties, not their getters, no
+// deeper than one level. (A proxy's traps or a constructor's name can still
+// run the page's code, in the page's own world.)
 //
 // The page can see and call this script, as it shares its world: what it
 // reports is no more than what the page could log itself. A disarm, from the
@@ -28,6 +29,8 @@
 
   /** The event the relay listens for, with the entry as JSON in `detail`. */
   const EVENT = '__stepcast-console';
+  /** The event the relay fires when it stops on its own (its extension is gone): this stops too. */
+  const RELAY_GONE = '__stepcast-console-disarm';
   const METHODS = ['log', 'info', 'warn', 'error', 'debug', 'trace', 'dir', 'dirxml', 'table', 'assert', 'clear', 'group', 'groupCollapsed', 'groupEnd'];
   const MAX_ARGS = 20;
   const MAX_STRING = 4000;
@@ -39,8 +42,9 @@
   const Custom = CustomEvent;
   const toString = Object.prototype.toString;
   const describeProperty = Object.getOwnPropertyDescriptor;
-  const ownKeys = Object.keys;
+  const hasOwn = Object.prototype.hasOwnProperty;
   const isArray = Array.isArray;
+  const isView = ArrayBuffer.isView;
   const now = Date.now;
 
   let armed = true;
@@ -105,13 +109,16 @@
     if (value instanceof Error) {
       return { type: 'object', subtype: 'error', className: tag, description: errorText(value) };
     }
-    if (isArray(value)) {
-      return { type: 'object', subtype: 'array', className: 'Array', description: `Array(${value.length})`, preview: preview(value, true) };
+    if (isArray(value) || isView(value)) {
+      // A typed array, or a DataView, which has no indices: its first items, never all its keys.
+      const length = typeof value.length === 'number' ? value.length : 0;
+      const name = isArray(value) ? 'Array' : tag;
+      return { type: 'object', subtype: 'array', className: name, description: `${name}(${length})`, preview: items(value, length) };
     }
     if (value instanceof Node) {
       return { type: 'object', subtype: 'node', className: tag, description: safeString(value.nodeName).toLowerCase() };
     }
-    return { type: 'object', className: tag, description: tag, preview: preview(value, false) };
+    return { type: 'object', className: tag, description: tag, preview: preview(value) };
   }
 
   /** `name: message` and the stack, read as data, never through a getter. */
@@ -123,30 +130,45 @@
     return typeof message?.value === 'string' ? clip(`${name}: ${message.value}`) : name;
   }
 
-  /** The first own data properties of an object or array, each as one short value. */
-  function preview(value, array) {
-    let keys;
-    try {
-      keys = ownKeys(value);
-    } catch {
-      return undefined;
-    }
+  /** One property of `value` as a preview entry, read as data, never through a getter. */
+  function property(value, name) {
+    const found = describeProperty(value, name);
+    if (!found || !('value' in found)) return { name, type: 'accessor', value: '(...)' };
+    return { name, ...short(found.value) };
+  }
+
+  /**
+   * The first own enumerable properties of an object. Found one at a time
+   * and no more than needed: listing every key of a large object first
+   * would cost the page time for each call.
+   */
+  function preview(value) {
     const properties = [];
-    for (const name of keys) {
-      if (properties.length === MAX_PROPERTIES) break;
-      let property;
-      try {
-        property = describeProperty(value, name);
-      } catch {
-        continue;
+    let overflow = false;
+    try {
+      for (const name in value) {
+        if (!hasOwn.call(value, name)) continue;
+        if (properties.length === MAX_PROPERTIES) {
+          overflow = true;
+          break;
+        }
+        properties.push(property(value, name));
       }
-      if (!property || !('value' in property)) {
-        properties.push({ name, type: 'accessor', value: '(...)' });
-        continue;
-      }
-      properties.push({ name, ...short(property.value) });
+    } catch {
+      // A proxy that throws: what was read so far.
     }
-    return { type: 'object', subtype: array ? 'array' : undefined, overflow: keys.length > MAX_PROPERTIES, properties };
+    return { type: 'object', overflow, properties };
+  }
+
+  /** The first items of an array or typed array, by index: its keys are never listed. */
+  function items(value, length) {
+    const properties = [];
+    try {
+      for (let i = 0; i < Math.min(length, MAX_PROPERTIES); i += 1) properties.push(property(value, String(i)));
+    } catch {
+      // A proxy that throws: what was read so far.
+    }
+    return { type: 'object', subtype: 'array', overflow: length > MAX_PROPERTIES, properties };
   }
 
   function short(value) {
@@ -209,6 +231,7 @@
     for (const name of METHODS) wrap(name);
     window.addEventListener('error', onError, true);
     window.addEventListener('unhandledrejection', onRejection, true);
+    window.addEventListener(RELAY_GONE, disarm, true);
   }
 
   function disarm() {
@@ -224,6 +247,7 @@
     wrapped.clear();
     window.removeEventListener('error', onError, true);
     window.removeEventListener('unhandledrejection', onRejection, true);
+    window.removeEventListener(RELAY_GONE, disarm, true);
     delete globalThis[KEY];
   }
 

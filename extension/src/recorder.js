@@ -206,6 +206,8 @@ export function detachReason(reason) {
 
 const REATTACHED = 'Chrome let stepcast debug the tab again';
 const SHOT_TOO_SLOW = 'Chrome did not capture the tab in time';
+/** How long after the console script was stopped what it sent is still taken. */
+const CONSOLE_DRAIN_MS = 1000;
 const NO_SCREENCAST =
   'the tab is recorded without the debugger, and without it only tab capture, for a recording started from the popup, can film it';
 const SCREENCAST_LOST = 'Chrome cut off the debugger, which films the video of a recording an agent starts';
@@ -497,7 +499,11 @@ export class Recorder {
     session.announced = true;
     this.notice = null;
     this.host.send(messages.sessionStart(session.id, Date.now(), tab, request));
-    if (session.debuggerFree) this.goWithoutDebugger(session, session.noDebuggerReason);
+    if (session.debuggerFree) {
+      this.goWithoutDebugger(session, session.noDebuggerReason);
+      // A page that never loads another (a single-page app) gets one try too.
+      this.scheduleReattach(session, this.timeouts.reattach);
+    }
   }
 
   /**
@@ -873,7 +879,10 @@ export class Recorder {
     session.consoleArmed = false;
     session.consoleDraining += 1;
     return this.consoleStep(session, () => disarmConsole(session.target.tabId, this.timeouts.script)).finally(() => {
-      session.consoleDraining -= 1;
+      // The relay's last batch is a message of its own, which can come just after.
+      setTimeout(() => {
+        session.consoleDraining -= 1;
+      }, CONSOLE_DRAIN_MS);
     });
   }
 

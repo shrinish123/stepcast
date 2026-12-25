@@ -95,8 +95,7 @@ export function withoutFragment(url) {
  */
 export function isNoiseEvent(params) {
   const url = params?.request?.url;
-  const from = [params?.documentURL, params?.initiator?.url].find((address) => typeof address === 'string') ?? '';
-  return isNoise(url, from);
+  return isNoise(url) || [params?.documentURL, params?.initiator?.url].some((from) => isNoise('', from));
 }
 
 /**
