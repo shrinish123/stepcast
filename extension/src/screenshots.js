@@ -153,8 +153,10 @@ export function looksUnchanged(previous, next) {
  * A captured screenshot (`base64`, a JPEG), decoded and scaled down to
  * MAX_SHOT_WIDTH, with the fingerprint of that picture, but not yet encoded:
  * `encode()` encodes it as SHOT_TYPE (or FALLBACK_SHOT_TYPE), once, and is
- * called only for a screenshot that is sent whole, as encoding is most of
- * what preparing one costs (a WebP of 1600 pixels across takes about 60 ms).
+ * called only for a screenshot that is sent whole, as encoding is the
+ * largest part of what preparing one costs: a WebP of 1600 pixels across
+ * takes about 45-50 ms of CPU time in the service worker, decoding and
+ * reading the capture about 30 ms (measured with extension/bench/shots.js).
  * `release()` lets go of the picture without encoding it. Where it cannot be
  * encoded again here, `encode()` gives `base64` itself, with no fingerprint.
  * @param {string} base64
@@ -190,16 +192,4 @@ export async function readScreenshot(base64) {
     },
     release,
   };
-}
-
-/**
- * A captured screenshot (`base64`, a JPEG) made ready to send: read (see
- * readScreenshot) and encoded at once. Where it cannot be encoded again
- * here, it is `base64` itself, with no fingerprint.
- * @param {string} base64
- * @returns {Promise<{data: string, fingerprint: {width: number, height: number, rgb: Uint8Array} | null}>}
- */
-export async function prepareScreenshot(base64) {
-  const read = await readScreenshot(base64);
-  return { data: await read.encode(), fingerprint: read.fingerprint };
 }

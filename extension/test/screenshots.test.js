@@ -14,7 +14,6 @@ import {
   forgetEncoderSupport,
   fingerprintFromPixels,
   looksUnchanged,
-  prepareScreenshot,
   readScreenshot,
   scaledSize,
 } from '../src/screenshots.js';
@@ -62,16 +61,22 @@ test('base64 survives the trip through bytes, also past one chunk', () => {
   assert.deepEqual(base64ToBytes(base64), bytes);
 });
 
+/** A capture read and then encoded, as the recorder does with one it sends whole. */
+async function prepare(base64) {
+  const read = await readScreenshot(base64);
+  return { data: await read.encode(), fingerprint: read.fingerprint };
+}
+
 test('without a canvas the screenshot is sent as captured, at the quality it is sent at', async () => {
   assert.deepEqual(captureParams(), { format: 'jpeg', quality: Math.round(SHOT_QUALITY * 100) });
-  assert.deepEqual(await prepareScreenshot('/9j/AA=='), { data: '/9j/AA==', fingerprint: null });
+  assert.deepEqual(await prepare('/9j/AA=='), { data: '/9j/AA==', fingerprint: null });
 });
 
 test('with a canvas, Chrome captures a JPEG at high quality and it is sent as a WebP', async () => {
   canvas = installFakeCanvas();
   assert.deepEqual(captureParams(), { format: 'jpeg', quality: CAPTURE_QUALITY });
   assert.ok(CAPTURE_QUALITY > SHOT_QUALITY * 100);
-  const { data, fingerprint } = await prepareScreenshot(capture(40));
+  const { data, fingerprint } = await prepare(capture(40));
   assert.equal(typeOf(data), 'image/webp');
   assert.deepEqual(canvas.encoded, [{ type: 'image/webp', width: MAX_SHOT_WIDTH, height: 911 }]);
   // The fingerprint is the picture sent, so its detail does not shrink as the window grows.
@@ -95,7 +100,7 @@ test('a screenshot read is encoded only when asked, once, and a released one nev
 
 test('a narrow screenshot keeps its size but is still sent as a WebP', async () => {
   canvas = installFakeCanvas({ width: 1280, height: 720 });
-  const { data, fingerprint } = await prepareScreenshot(capture(40));
+  const { data, fingerprint } = await prepare(capture(40));
   assert.equal(typeOf(data), 'image/webp');
   assert.deepEqual(canvas.encoded, [{ type: 'image/webp', width: 1280, height: 720 }]);
   assert.deepEqual([fingerprint.width, fingerprint.height], [1280, 720]);
@@ -103,7 +108,7 @@ test('a narrow screenshot keeps its size but is still sent as a WebP', async () 
 
 test('where Chrome cannot encode WebP the screenshot is a JPEG', async () => {
   canvas = installFakeCanvas({ webp: false });
-  const { data, fingerprint } = await prepareScreenshot(capture(40));
+  const { data, fingerprint } = await prepare(capture(40));
   assert.equal(typeOf(data), 'image/jpeg');
   // convertToBlob made a PNG for WebP; it is never sent.
   assert.deepEqual(
