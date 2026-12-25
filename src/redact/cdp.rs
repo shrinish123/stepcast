@@ -11,6 +11,7 @@ use super::rules::{self, KeyContext};
 use super::{Redactor, Verdict};
 use base64::Engine;
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 
 pub(super) fn redact(r: &mut Redactor, method: &str, params: &mut Value) -> Verdict {
     let Some(fields) = params.as_object_mut() else {
@@ -358,6 +359,26 @@ const KEPT_IMAGES: &[&str] = &[
     "image/vnd.microsoft.icon",
 ];
 
+/// Characters a run of a token can be made of: base64 and its URL form,
+/// hex, JWT dots, percent escapes.
+fn in_token(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'+' | b'/' | b'=' | b'.' | b'%' | b'~')
+}
+
+/// Where a body cut short should end: before the run of token characters
+/// at its end, searched back at most 4 KiB.
+fn cut_at_delimiter(body: &str) -> usize {
+    const MAX_RUN: usize = 4096;
+    let bytes = body.as_bytes();
+    let floor = bytes.len().saturating_sub(MAX_RUN);
+    let mut end = bytes.len();
+    while end > floor && in_token(bytes[end - 1]) {
+        end -= 1;
+    }
+    // Token characters are ASCII, so `end` is a character boundary.
+    end
+}
+
 /// Whether `bytes` start as a PNG, JPEG, GIF, WebP, AVIF or ICO file does.
 fn is_picture(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\x89PNG\r\n\x1a\n")
@@ -388,15 +409,26 @@ fn response_body(r: &mut Redactor, params: &mut Map<String, Value>) {
         .get("base64Encoded")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let truncated = params.get("truncated").and_then(Value::as_bool).unwrap_or(false);
     let Some(Value::String(body)) = params.get_mut("body") else {
         params.remove("body");
         return;
     };
     if !base64 {
+        // A body sent only in part may end inside a secret, and a piece of
+        // a token is not shaped like one: what follows the last delimiter
+        // goes, so no half-token is left to read.
+        if truncated {
+            let keep = cut_at_delimiter(body);
+            body.truncate(keep);
+        }
         // Form fields and meta tags first: the text passes would not see a
-        // CSRF token in a `value` attribute.
-        if super::html::is_html(&mime, body) {
-            *body = r.redact_html_fields(body);
+        // CSRF token in a `value` attribute. Also an HTML fragment inside
+        // JSON or a script.
+        if (super::html::is_html(&mime, body) || super::html::has_fields(body))
+            && let Cow::Owned(masked) = r.redact_html_fields(body)
+        {
+            *body = masked;
         }
         *body = r.redact_body(body, Some(&mime));
         return;
@@ -720,6 +752,45 @@ mod tests {
             "body": "<p>password: hunter2hunter2</p>"});
         let _ = r.redact_cdp_event("Network.responseBody", &mut html);
         assert!(!html.to_string().contains("hunter2hunter2"), "{html}");
+    }
+
+    #[test]
+    fn a_secret_cut_by_the_end_of_a_truncated_body_is_left_out() {
+        let jwt_start = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.Sfl";
+        for (mime, body, secret) in [
+            (
+                "application/json",
+                r#"{"items":[1,2],"access_token":"q8Zr4LmN2pXv"#.to_string(),
+                "q8Zr4LmN2pXv",
+            ),
+            (
+                "text/html",
+                r#"<input type="hidden" name="authenticity_token" value="Zk3mQ9xL2p"#.to_string(),
+                "Zk3mQ9xL2p",
+            ),
+            ("text/plain", format!("see {jwt_start}"), "Sfl"),
+        ] {
+            let mut r = Redactor::new();
+            let mut p = json!({"requestId": "1", "mimeType": mime, "base64Encoded": false, "body": body, "truncated": true});
+            let _ = r.redact_cdp_event("Network.responseBody", &mut p);
+            assert!(!p["body"].as_str().unwrap().contains(secret), "{mime}: {p}");
+        }
+        // Not truncated: the end is the end, and nothing is cut.
+        let mut r = Redactor::new();
+        let mut p =
+            json!({"requestId": "1", "mimeType": "text/plain", "base64Encoded": false, "body": "total 42"});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut p);
+        assert_eq!(p["body"], "total 42");
+    }
+
+    #[test]
+    fn html_fragments_in_json_bodies_are_masked() {
+        let mut r = Redactor::new();
+        let body = r#"{"html":"<form><input type=\"hidden\" name=\"csrf_token\" value=\"q8Zr4LmN2pXv7TkW9sYb\"></form>"}"#;
+        let mut p =
+            json!({"requestId": "1", "mimeType": "application/json", "base64Encoded": false, "body": body});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut p);
+        assert!(!p.to_string().contains("q8Zr4LmN2pXv7TkW9sYb"), "{p}");
     }
 
     #[test]
