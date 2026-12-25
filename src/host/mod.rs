@@ -887,13 +887,17 @@ const MAX_LIMITS: usize = 4;
 const MAX_LIMIT_CHARS: usize = 600;
 
 /// The limits of a session-start to pass on: blank ones dropped, at most
-/// [`MAX_LIMITS`], each cut to [`MAX_LIMIT_CHARS`] and to one line.
+/// [`MAX_LIMITS`], each cut to [`MAX_LIMIT_CHARS`], to one line and to
+/// printable characters (no terminal escapes).
 fn said_limits(limits: &[String]) -> Vec<String> {
     limits
         .iter()
         .map(|limit| {
             let line: String = limit.split_whitespace().collect::<Vec<_>>().join(" ");
-            line.chars().take(MAX_LIMIT_CHARS).collect::<String>()
+            line.chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_LIMIT_CHARS)
+                .collect::<String>()
         })
         .filter(|limit| !limit.is_empty())
         .take(MAX_LIMITS)

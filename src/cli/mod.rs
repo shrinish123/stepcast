@@ -140,8 +140,10 @@ pub fn run() -> Result<()> {
             eprintln!("Recording started. Run `stepcast stop` to finish and build the report.");
             // What Chrome will not let the recording capture, said before
             // the work begins rather than found in the report afterwards.
+            // Printable characters only, whatever the host sent.
             for limit in &limits {
-                eprintln!("Limited: {limit}");
+                let line: String = limit.chars().filter(|c| !c.is_control()).collect();
+                eprintln!("Limited: {line}");
             }
             Ok(())
         }

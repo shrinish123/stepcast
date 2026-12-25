@@ -240,10 +240,11 @@ loads, and, for a tab that is not the one showing in its window, before each
 screenshot (a password manager's menu may have closed meanwhile). Attempts
 Chrome refuses show nothing and are not counted; once Chrome has let the
 debugger in three times and cut it off again, stepcast stops asking, as each
-time shows and hides Chrome's debugging banner, which resizes the page. Any other refusal on a page that can be scripted
-(another debugger already attached, say) is handled the same way; a page that
-cannot be scripted at all, such as `chrome://` pages, still cannot be recorded. The recording only ends when you stop it, close the
-tab, or cancel Chrome's debugging banner.
+time shows and hides Chrome's debugging banner, which resizes the page. Any
+other refusal on a page that can be scripted (another debugger already
+attached, say) is handled the same way; a page that cannot be scripted at all,
+such as `chrome://` pages, still cannot be recorded. The recording only ends
+when you stop it, close the tab, or cancel Chrome's debugging banner.
 
 Without the debugger:
 
@@ -348,9 +349,10 @@ How the tab is filmed:
   agent started the recording through the CLI or MCP, as tab capture refuses a
   tab nobody invoked the extension on: a frame each time the page changes, at
   most 5 a second. Chrome sends no screencast frames for a tab that is not the
-  one showing in its window, which is where an agent's tab usually is, so for
-  such a tab the extension captures the frames itself through the debugger, 2 a
-  second, for as long as it stays hidden. (A video that still gets no first
+  one showing in its window (or whose window is minimised), which is where an
+  agent's tab usually is, so for such a tab the extension asks for frames
+  itself through the debugger, up to 2 a second while the picture changes and
+  less and less often, down to one every 8 seconds, while it stays the same. (A video that still gets no first
   frame within 5 seconds does not start; the report says why.) The screencast
   and those frames come through the debugger, so the video stops on [pages
   where Chrome refuses it](#pages-where-chrome-refuses-the-debugger), and does

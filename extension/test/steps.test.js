@@ -119,10 +119,11 @@ function fakeRuntime(id = 'extension-id') {
   return runtime;
 }
 
-/** Runs steps.js in a fresh page; returns the page and what it sent. */
-function loadPage() {
+/** Runs steps.js in a fresh page (a frame inside one with `frame`); returns the page and what it sent. */
+function loadPage({ frame = false } = {}) {
   const document = { ...eventTarget(), visibilityState: 'visible' };
   const window = eventTarget();
+  window.top = frame ? eventTarget() : window;
   const page = {
     document,
     window,
@@ -358,6 +359,14 @@ test('typing sent as the page goes away says so; other steps do not', () => {
   // Once the page is shown again (the back/forward cache), steps are ordinary again.
   page.fire('click', new FakeElement('button', { text: 'Search' }));
   assert.equal(page.sent.at(-1).leaving, undefined);
+  // A frame inside the page that navigates leaves the page where it is.
+  const inner = loadPage({ frame: true });
+  const box = new FakeElement('input', { attrs: { name: 'query' }, props: { value: '' } });
+  inner.fire('focusin', box);
+  box.value = 'socks';
+  inner.window.dispatch('pagehide', {});
+  assert.equal(inner.sent.length, 1);
+  assert.equal(inner.sent[0].leaving, undefined);
 });
 
 test('disarming sends pending typing, then nothing more leaves the page', () => {

@@ -293,6 +293,9 @@ const HOST_GONE = 'the stepcast app disconnected, so nothing could be saved';
 const STILL_SAVING = 'this tab is still saving its last recording; try again in a moment';
 const ENDED_EARLY = 'recording ended before it began: the tab closed or a stop came in';
 
+/** Chrome's refusal while a client is attached to the tab already. */
+const ALREADY_ATTACHED = /Another debugger is already attached/i;
+
 /** Whether a debugger command failed because Chrome detached the debugger meanwhile. */
 function isDetachError(error) {
   return /Detached while handling command|Debugger is not attached/i.test(messages.errorText(error));
@@ -308,10 +311,16 @@ async function tabExists(tabId) {
   }
 }
 
-/** Whether `tabId` is the tab its window shows: the only one chrome.tabs.captureVisibleTab can capture. */
+/**
+ * Whether `tabId` is the tab its window shows, in a window that is not
+ * minimised: the only kind chrome.tabs.captureVisibleTab can capture.
+ */
 async function tabShown(tabId) {
   try {
-    return (await chrome.tabs.get(tabId)).active === true;
+    const tab = await chrome.tabs.get(tabId);
+    if (tab.active !== true) return false;
+    const window = await chrome.windows?.get(tab.windowId);
+    return window?.state !== 'minimized';
   } catch {
     return false;
   }
@@ -427,6 +436,8 @@ class Session {
     /** Attempts made to attach the debugger again. */
     this.reattaches = 0;
     this.pendingReattach = null;
+    /** The attempt to attach the debugger again under way, if any (see reattach). */
+    this.reattaching = null;
     /** The tab's requests from chrome.webRequest, while without the debugger. */
     this.network = null;
     /** Whether the page console script is wanted in the tab (injected, or about to be). */
@@ -1240,9 +1251,20 @@ export class Recorder {
    * through it once its domains are enabled. If Chrome refuses, cuts it off
    * meanwhile, or the recording stops, the tab stays as it was. An attach
    * Chrome lets through counts towards REATTACH_LIMIT, even one that came
-   * too late and is undone; a refused one does not.
+   * too late and is undone; a refused one does not. One attempt at a time:
+   * a second call while one is under way gets that one's promise.
    */
-  async reattach(session) {
+  reattach(session) {
+    if (session.reattaching) return session.reattaching;
+    const attempt = this.reattachNow(session);
+    session.reattaching = attempt;
+    attempt.finally(() => {
+      if (session.reattaching === attempt) session.reattaching = null;
+    });
+    return attempt;
+  }
+
+  async reattachNow(session) {
     const { tabId } = session.target;
     if (!this.isCurrent(session) || session.stopping || session.debugger !== 'detached' || this.lingering.has(tabId)) return;
     if (session.reattaches >= REATTACH_LIMIT) return;
@@ -1250,7 +1272,18 @@ export class Recorder {
     const stillWanted = () => this.isCurrent(session) && !session.stopping && session.debugger === 'attaching';
     let gaveUp = false;
     const attempt = (async () => {
-      await chrome.debugger.attach(session.target, DEBUGGER_VERSION);
+      try {
+        await chrome.debugger.attach(session.target, DEBUGGER_VERSION);
+      } catch (error) {
+        if (!ALREADY_ATTACHED.test(messages.errorText(error))) throw error;
+        // Chrome can keep this extension's own client of an attach it cut
+        // off as the other extension's frame came in, and then refuses
+        // every attach as if another debugger held the tab, until the next
+        // page. Letting that client go (a detach touches only this
+        // extension's) and asking once more gets the debugger back.
+        await chrome.debugger.detach(session.target).catch(() => {});
+        await chrome.debugger.attach(session.target, DEBUGGER_VERSION);
+      }
       session.reattaches += 1;
       noteAttached(tabId, true);
       if (gaveUp || !stillWanted()) {
@@ -1567,14 +1600,25 @@ export class Recorder {
    * without it that is not the one showing in its window, which
    * captureVisibleTab cannot capture and nothing else can either: Chrome is
    * asked again first, as the frame that kept it out may have gone (a
-   * password manager's menu that closed). Not while the recording stops,
-   * nor while an attempt is under way already.
+   * password manager's menu that closed). An attempt under way already
+   * (after a new page) is waited for instead. Either is waited for no longer
+   * than a capture is, so the screenshot is still of the moment it was
+   * wanted; an attempt that takes longer goes on, for the next one. Not
+   * while the recording stops.
    */
   async debuggerForShot(session) {
-    if (session.debugger !== 'detached' || session.stopping || session.reattaches >= REATTACH_LIMIT) return false;
+    if (session.stopping) return false;
     if (await tabShown(session.target.tabId)) return false;
-    await this.reattach(session);
-    return session.debugger === 'attached' && this.isCurrent(session);
+    let attempt = null;
+    if (session.debugger === 'attaching') attempt = session.reattaching;
+    else if (session.debugger === 'detached' && session.reattaches < REATTACH_LIMIT) attempt = this.reattach(session);
+    if (!attempt) return false;
+    try {
+      await withTimeout(attempt, this.timeouts.shot, 'attaching the debugger again for the screenshot timed out');
+    } catch {
+      return false;
+    }
+    return session.debugger === 'attached' && this.isCurrent(session) && !session.stopping;
   }
 
   /**

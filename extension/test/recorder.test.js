@@ -55,6 +55,9 @@ function fakeChrome() {
     closed: new Set(),
     /** Tabs that are not the one their window shows. */
     hidden: new Set(),
+    /** chrome.tabs.get calls, and what each waits for, by its number, when set. */
+    tabGets: 0,
+    tabsGetGate: null,
     /** chrome.tabs.onRemoved and onUpdated listeners. */
     removed: [],
     updated: [],
@@ -80,6 +83,8 @@ function fakeChrome() {
     runtime: { getURL: (path) => `chrome-extension://stepcast/${path}` },
     tabs: {
       async get(id) {
+        state.tabGets += 1;
+        if (state.tabsGetGate) await state.tabsGetGate(state.tabGets);
         if (state.closed.has(id)) throw new Error(`No tab with id: ${id}.`);
         return { id, windowId: 1, active: !state.hidden.has(id), url: 'https://app.test/' };
       },
@@ -1306,6 +1311,109 @@ test('a hidden tab without the debugger asks Chrome again before a screenshot, a
   assert.equal(host.sent.at(-1).label, 'note');
   assert.deepEqual(fake.visibleCaptures, [], 'never captureVisibleTab, which cannot capture a hidden tab');
   assert.deepEqual(fake.debuggerCaptures, [{ masked: true }], 'through the debugger, with the fields covered');
+  assert.equal(recorder.isDebuggerFree(7), false);
+  await recorder.stopAll();
+});
+
+test('a stop while a screenshot waits for the debugger ends the recording, and the late attach is undone', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000, visibleTabIntervalMs: 0 });
+  fake.attachError = new Error(REFUSED);
+  fake.hidden.add(7);
+  await recorder.start(tab());
+  fake.attachError = null;
+  fake.attachGate = deferred();
+  recorder.mark('waiting for the debugger');
+  await calledTimes('attach', 3);
+  await recorder.stopAll();
+  fake.attachGate.resolve();
+  for (let i = 0; i < 20; i += 1) await tick();
+  assert.equal(host.types().at(-1), 'session-end');
+  assert.deepEqual(modes(host), ['no-debugger'], 'never back to the debugger');
+  assert.deepEqual(fake.calls.at(-1), ['detach', 7], 'the late attach is undone');
+  assert.deepEqual(fake.debuggerCaptures, []);
+  assert.equal(recorder.recording, false);
+});
+
+test('two screenshots while the debugger is asked for again share one attempt, and both are taken through it', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000, visibleTabIntervalMs: 0 });
+  fake.attachError = new Error(REFUSED);
+  fake.hidden.add(7);
+  await recorder.start(tab());
+  fake.attachError = null;
+  fake.attachGate = deferred();
+  recorder.mark('one');
+  recorder.mark('two');
+  await calledTimes('attach', 3);
+  for (let i = 0; i < 10; i += 1) await tick();
+  fake.attachGate.resolve();
+  await until(() => host.types().filter((type) => type === 'shot').length === 2);
+  assert.equal(fake.calls.filter(([call]) => call === 'attach').length, 3, 'the start, its screenshot, and one for both notes');
+  assert.deepEqual(fake.debuggerCaptures, [{ masked: true }, { masked: true }]);
+  assert.deepEqual(modes(host), ['no-debugger', 'debugger']);
+  await recorder.stopAll();
+});
+
+test('a screenshot waits for the debugger no longer than a capture may take', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000, visibleTabIntervalMs: 0, shotTimeoutMs: 50 });
+  fake.attachError = new Error(REFUSED);
+  fake.hidden.add(7);
+  await recorder.start(tab());
+  fake.attachError = null;
+  fake.attachGate = deferred();
+  const asked = Date.now();
+  recorder.mark('the attach hangs');
+  // Real time: the wait is a timer.
+  for (let i = 0; i < 200 && host.types().filter((type) => type === 'shot-skipped').length < 2; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(host.types().filter((type) => type === 'shot-skipped').length, 2);
+  assert.ok(Date.now() - asked < 1000, `skipped after ${Date.now() - asked} ms`);
+  assert.match(host.sent.at(-1).reason, /not the one showing in its window/);
+  // The attempt goes on, and the next screenshot has the debugger.
+  fake.attachGate.resolve();
+  await until(() => recorder.isDebuggerFree(7) === false);
+  recorder.mark('now');
+  await until(() => host.types().includes('shot'));
+  await recorder.stopAll();
+});
+
+test('a stop while a start looks up what it will lack sends the host nothing', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000 });
+  fake.attachError = new Error(REFUSED);
+  const gate = deferred();
+  // The second tabs.get is limitsOf's (the first, readyWithoutDebugger's).
+  fake.tabsGetGate = (n) => (n === 2 ? gate.promise : null);
+  const started = recorder.start(tab(), 5);
+  await until(() => fake.tabGets === 2);
+  const stopped = recorder.stopAll();
+  gate.resolve();
+  await assert.rejects(started, /recording ended before it began/);
+  await stopped;
+  assert.deepEqual(host.sent, []);
+  assert.equal(recorder.recording, false);
+  assert.deepEqual(fake.stored, {});
+});
+
+test('an attach refused as if another debugger held the tab lets go of the extension’s own client and asks once more', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000, visibleTabIntervalMs: 0 });
+  fake.attachError = new Error(REFUSED);
+  fake.hidden.add(7);
+  await recorder.start(tab());
+  fake.attachError = new Error('Another debugger is already attached to the tab with id: 7.');
+  // Chrome lets the extension's stale client go at its detach; the next attach goes through.
+  const realAttach = fake.chrome.debugger.attach;
+  fake.chrome.debugger.attach = (target, version) => {
+    if (fake.calls.at(-1)?.[0] === 'detach') fake.attachError = null;
+    return realAttach(target, version);
+  };
+  recorder.mark('after the cut-off');
+  await until(() => host.types().includes('shot'));
+  assert.deepEqual(fake.calls.filter(([call]) => call === 'attach' || call === 'detach').slice(-3), [['attach', 7], ['detach', 7], ['attach', 7]]);
   assert.equal(recorder.isDebuggerFree(7), false);
   await recorder.stopAll();
 });

@@ -793,7 +793,7 @@ mod tests {
             title,
             request,
             limits: vec![
-                "Chrome refused the debugger:\n screenshots are   skipped.".into(),
+                "Chrome refused the debugger:\n screenshots are   skipped.\u{1b}[2J".into(),
                 "  ".into(),
                 long,
                 "No video.".into(),
@@ -806,7 +806,11 @@ mod tests {
         };
         // One line each, blank ones dropped, long ones cut, four at most.
         assert_eq!(limits.len(), 4);
-        assert_eq!(limits[0], "Chrome refused the debugger: screenshots are skipped.");
+        // The escape character goes; what it would have done (clear the terminal) cannot.
+        assert_eq!(
+            limits[0],
+            "Chrome refused the debugger: screenshots are skipped.[2J"
+        );
         assert_eq!(limits[1].chars().count(), 600);
         assert_eq!(limits[2..], ["No video.", "four"]);
     }

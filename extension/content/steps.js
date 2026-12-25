@@ -490,7 +490,9 @@
   let armsAtHide = -1;
 
   function onPageHide(event) {
-    leaving = true;
+    // Only the top document leaving takes the page away from the step's
+    // screenshot; a frame inside it that navigates does not.
+    leaving = window === window.top;
     try {
       flushTyping();
     } finally {
