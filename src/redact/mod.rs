@@ -31,6 +31,7 @@ mod cookies;
 mod fields;
 mod html;
 mod memory;
+mod repair;
 mod replay;
 mod rules;
 mod text;

@@ -479,6 +479,16 @@ fn response_body(r: &mut Redactor, params: &mut Map<String, Value>) {
                 body.truncate(start);
                 body.push_str(&masked);
             }
+            // A JSON body is closed again where its last complete value
+            // ended, so the JSON rules read it (nested keys, name and value
+            // pairs); one that cannot be is left to the text passes.
+            // (One nested past the parser's depth limit falls through too:
+            // the closers it gained do not change what those passes find.)
+            if body.trim_start().starts_with(['{', '['])
+                && let Some(closed) = super::repair::close_json(body)
+            {
+                *body = closed;
+            }
         }
         // Form fields and meta tags first: the text passes would not see a
         // CSRF token in a `value` attribute.
@@ -858,6 +868,40 @@ mod tests {
             json!({"requestId": "1", "mimeType": "text/plain", "base64Encoded": false, "body": "total 42"});
         let _ = r.redact_cdp_event("Network.responseBody", &mut p);
         assert_eq!(p["body"], "total 42");
+    }
+
+    #[test]
+    fn a_cut_json_body_is_closed_so_its_pairs_and_nested_keys_are_read() {
+        let pair = |i: usize| {
+            format!(
+                r#"{{"id":{i},"name":"api_key","value":"Q1w2E3r4T5y6U7i8O9p{i:04}","note":"plain text {i}"}}"#
+            )
+        };
+        let mut list = String::from("[");
+        while list.len() < 300 * 1024 {
+            let i = list.len();
+            list.push_str(&pair(i));
+            list.push(',');
+        }
+        for cut in [
+            format!("{list}{{\"id\":1,\"name\":\"api_key\",\"value\":\"Zz9Yy8Xx7Ww6"),
+            format!("{list}{{\"cfg\":{{\"auth\":{{\"password\":\"Hunter2Hunter2!\",\"more\":{{\"x\":"),
+            format!("{list}{{\"s\":\"esc \\\" quote and \\u0041 then"),
+            format!("{list}{{\"n\":12345"),
+        ] {
+            let mut r = Redactor::new();
+            let mut p = json!({"requestId": "1", "mimeType": "application/json", "base64Encoded": false, "body": cut, "truncated": true});
+            let _ = r.redact_cdp_event("Network.responseBody", &mut p);
+            let out = p["body"].as_str().unwrap();
+            assert!(
+                !out.contains("Q1w2E3r4T5y6U7i8O9p"),
+                "a pair before the cut is masked"
+            );
+            assert!(!out.contains("Hunter2Hunter2!") && !out.contains("Zz9Yy8Xx7Ww6"));
+            let value: serde_json::Value = serde_json::from_str(out).expect("the stored body is JSON again");
+            assert!(value.as_array().unwrap().len() > 1000);
+            assert!(out.contains("plain text"), "ordinary values stay");
+        }
     }
 
     #[test]
