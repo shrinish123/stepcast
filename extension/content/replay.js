@@ -15,13 +15,17 @@
 // recorded or the replay is full, and when one event is too large to send.
 //
 // Privacy, in the page, before the host redacts again: what is typed or
-// picked in a form field (<input>, <textarea>, <select>) is masked (whether
-// a checkbox or radio button is checked is kept), the text of elements marked
-// `data-stepcast-mask` is masked, an element marked `data-stepcast-block` is
-// recorded as an empty box of its size, and scripts and comments are left out.
-// The text of rich text editors (contenteditable) is recorded as the page
-// shows it, as other page text is, so a document app replays readably; an app
-// masks an editor by marking it `data-stepcast-mask`.
+// picked in a form field (<input>, <textarea>, <select>) that looks secret
+// (a password, a card number, a one-time code: content/fields.js decides, as
+// it does for the steps) is masked, and so is every field when fields.js is
+// not there; what is typed into other fields is kept, as its step shows it
+// (whether a checkbox or radio button is checked is kept). The text of
+// elements marked `data-stepcast-mask` is masked, an element marked
+// `data-stepcast-block` is recorded as an empty box of its size, and scripts
+// and comments are left out. The text of rich text editors (contenteditable)
+// is recorded as the page shows it, as other page text is, so a document app
+// replays readably, unless the editor looks secret (its step is [redacted]);
+// an app masks an editor by marking it `data-stepcast-mask`.
 //
 // This runs in the extension's isolated world, so the page can neither see
 // nor feed the recorder, and the recorder changes nothing the page sees. The
@@ -92,6 +96,41 @@
     collectFonts: false,
     recordCrossOriginIframes: false,
     sampling: { mousemove: 50, scroll: 150, media: 800, input: 'last' },
+  };
+
+  /**
+   * Which fields and editors are masked: rrweb hands every field's value
+   * (maskAllInputs) and the text of every editor and marked element
+   * (maskTextSelector) to these, which mask what content/fields.js finds
+   * secret, so the replay agrees with the steps. Without fields.js
+   * everything is masked.
+   */
+  const fields = globalThis.__stepcastFields;
+  const stars = (text) => text.replace(/[\S]/g, '*');
+  /**
+   * Whether each editor's text is secret, as last found, and when: rrweb
+   * asks for every text node in it, and an editor with a marked part inside
+   * looks for it through all of its text, so the answer is kept a moment.
+   */
+  const editors = new WeakMap();
+  const EDITOR_CHECK_MS = 1000;
+  function secretEditor(host) {
+    const now = Date.now();
+    const known = editors.get(host);
+    if (known && now - known.at < EDITOR_CHECK_MS) return known.secret;
+    const secret = fields.isSecretEditor(host);
+    editors.set(host, { secret, at: now });
+    return secret;
+  }
+  const MASKING = {
+    maskTextSelector: '[data-stepcast-mask],[contenteditable]:not([contenteditable=false])',
+    maskInputFn: (text, element) => (fields && element && !fields.isSecretField(element) ? text : '*'.repeat(text.length)),
+    maskTextFn: (text, element) => {
+      if (!fields || !element || fields.isMasked(element)) return stars(text);
+      const host = fields.editingHost(element);
+      // Text inside an editor's non-editable part is page text.
+      return host && secretEditor(host) ? stars(text) : text;
+    },
   };
 
   /** Counts arm() calls: an answer that comes after a newer arm does not stop it. */
@@ -290,7 +329,7 @@
     starting = true;
     stoppedWhileStarting = false;
     try {
-      stopRecording = record({ ...OPTIONS, emit: onEvent }) ?? null;
+      stopRecording = record({ ...OPTIONS, ...MASKING, emit: onEvent }) ?? null;
     } catch {
       stopRecording = null;
     }

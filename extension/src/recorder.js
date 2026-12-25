@@ -82,9 +82,11 @@ const DOMAINS = [
   ['Page', {}],
 ];
 const DEBUGGER_VERSION = '1.3';
+/** Whether a field is secret, for the step listener and the replay recorder alike (see content/fields.js). */
+const FIELDS = 'content/fields.js';
 const STEP_LISTENER = 'content/steps.js';
-/** rrweb's recorder, then the script that runs it. */
-export const REPLAY_RECORDER = Object.freeze(['vendor/rrweb/record.min.js', 'content/replay.js']);
+/** The fields' classifier, rrweb's recorder, then the script that runs it. */
+export const REPLAY_RECORDER = Object.freeze([FIELDS, 'vendor/rrweb/record.min.js', 'content/replay.js']);
 /**
  * Replay events a session sends at most, in UTF-16 units of JSON. A backstop
  * above the host's own limit for the replay (MAX_REPLAY_BYTES, 64 MiB, in
@@ -1354,7 +1356,7 @@ export class Recorder {
     const { tabId } = session.target;
     const inject = (target) =>
       withTimeout(
-        chrome.scripting.executeScript({ target, files: [STEP_LISTENER, SETTLE_WATCHER] }),
+        chrome.scripting.executeScript({ target, files: [FIELDS, STEP_LISTENER, SETTLE_WATCHER] }),
         this.timeouts.script,
         'injecting the step listener timed out',
       );

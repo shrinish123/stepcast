@@ -723,13 +723,13 @@ test('the tabs being recorded are the ones the host was told of', async () => {
 /** A batch as content/replay.js sends it. */
 const batch = (seq, units = 100, segment = 'seg-1') => ({ segment, seq, events: [{ type: 3, timestamp: seq }], units });
 
-test('the replay recorder runs in the top document only, rrweb first', async () => {
+test('the replay recorder runs in the top document only, the fields classifier and rrweb first', async () => {
   const recorder = new Recorder(fakeHost());
   await recorder.start(tab());
   const replay = fake.scripts.find((script) => scriptKind(script) === 'replay');
   assert.deepEqual(replay.target, { tabId: 7 });
   assert.deepEqual(replay.files, REPLAY_RECORDER);
-  assert.deepEqual(REPLAY_RECORDER, ['vendor/rrweb/record.min.js', 'content/replay.js']);
+  assert.deepEqual(REPLAY_RECORDER, ['content/fields.js', 'vendor/rrweb/record.min.js', 'content/replay.js']);
   await recorder.stopAll();
 });
 
@@ -1467,7 +1467,7 @@ test('without the debugger, page changes come from the tab: a requested document
   fake.scripts = [];
   update({ status: 'complete' });
   await until(() => fake.scripts.length >= 3);
-  assert.ok(fake.scripts.some((script) => script.files?.[0] === 'content/steps.js'));
+  assert.ok(fake.scripts.some((script) => script.files?.[0] === 'content/fields.js' && script.files?.[1] === 'content/steps.js'));
   assert.ok(pageScripts().includes('MAIN:content/page-console.js'));
   await recorder.stopAll();
 });

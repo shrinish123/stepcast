@@ -8,6 +8,8 @@ import vm from 'node:vm';
 import { PROTOCOL } from '../src/messages.js';
 
 const SOURCE = readFileSync(new URL('../content/steps.js', import.meta.url), 'utf8');
+/** Injected before steps.js, as the recorder does. */
+const FIELDS = readFileSync(new URL('../content/fields.js', import.meta.url), 'utf8');
 
 /** Matches one compound selector such as `input:not([type])` or `[role=button]`. */
 function matchesCompound(el, selector) {
@@ -128,8 +130,11 @@ function loadPage() {
     window,
     runtime: fakeRuntime(),
     context: null,
+    /** What Date.now() says in the page, when set. */
+    now: undefined,
     /** Runs steps.js again in the same document, as an injection would. */
     inject() {
+      vm.runInContext(FIELDS, page.context);
       vm.runInContext(SOURCE, page.context);
     },
     /**
@@ -163,7 +168,8 @@ function loadPage() {
     setTimeout: (fn, ms) => setTimeout(fn, ms).unref(),
     clearTimeout,
     AbortController,
-    Date,
+    // The page's clock: real time unless a test sets `page.now`.
+    Date: { now: () => page.now ?? Date.now() },
   });
   page.inject();
   return page;
@@ -791,4 +797,96 @@ test('a large actionable element is not named by its text', () => {
   });
   page.fire('click', big);
   assert.equal(page.sent[0].element.name, 'Card');
+});
+
+test('an input step is timed at its first keystroke, not when the field is left', () => {
+  const page = loadPage();
+  const search = new FakeElement('input', { attrs: { type: 'search', name: 'q' }, props: { value: '' } });
+  page.now = 20_000;
+  page.fire('focusin', search);
+  search.value = 'T';
+  page.fire('input', search);
+  page.now = 20_400;
+  search.value = 'TE-1234';
+  page.fire('input', search);
+  // The page searched as it went; the person clicks elsewhere much later.
+  page.now = 29_300;
+  page.fire('change', search);
+  page.fire('focusout', search);
+  page.fire('click', new FakeElement('button', { text: 'Open build' }));
+  assert.deepEqual(page.sent.map((m) => [m.kind, m.t, m.value ?? null]), [
+    ['input', 20_000, 'TE-1234'],
+    ['click', 29_300, null],
+  ]);
+  // Typing into it again is a new step, timed by its own first keystroke.
+  page.now = 31_000;
+  page.fire('focusin', search);
+  search.value = 'TE-9';
+  page.fire('input', search);
+  page.now = 33_000;
+  page.fire('change', search);
+  assert.deepEqual([page.sent[2].t, page.sent[2].value], [31_000, 'TE-9']);
+});
+
+test('a field never typed into is timed when it changes, and a select when it is picked', () => {
+  const page = loadPage();
+  page.now = 5_000;
+  const field = new FakeElement('input', { attrs: { name: 'email' }, props: { value: 'sam@app.test' } });
+  // Autofilled: no input event the listener saw.
+  page.fire('change', field);
+  assert.equal(page.sent[0].t, 5_000);
+  const select = new FakeElement('select', { attrs: { name: 'plan' }, props: { value: 'pro', selectedOptions: [{ label: 'Pro' }] } });
+  page.now = 6_000;
+  page.fire('input', select);
+  page.now = 6_001;
+  page.fire('change', select);
+  assert.deepEqual([page.sent[1].t, page.sent[1].value], [6_000, 'Pro']);
+});
+
+test('typing a page script reports first is still timed at its first keystroke', () => {
+  const page = loadPage();
+  const field = new FakeElement('input', { attrs: { name: 'title' }, props: { value: '' } });
+  page.now = 1_000;
+  page.fire('focusin', field);
+  field.value = 'Draft';
+  page.fire('input', field);
+  page.now = 4_000;
+  page.window.dispatch('pagehide', {});
+  assert.deepEqual(page.sent.map((m) => [m.kind, m.t, m.value]), [['input', 1_000, 'Draft']]);
+});
+
+test('typing in an editor is timed at its first keystroke, and a message sent with Enter starts the next', () => {
+  const page = loadPage();
+  const box = editor('', { 'aria-label': 'Message' });
+  page.now = 1_000;
+  box.textContent = 'h';
+  page.fire('input', box);
+  page.now = 1_800;
+  box.textContent = 'hello';
+  page.fire('input', box);
+  page.fire('keydown', box, { key: 'Enter' });
+  // The chat box sent it and cleared itself; the next message begins.
+  page.now = 2_500;
+  box.textContent = 'n';
+  page.fire('input', box);
+  page.now = 3_000;
+  box.textContent = 'next';
+  page.fire('input', box);
+  page.fire('focusout', box);
+  assert.deepEqual(page.sent.map((m) => [m.t, m.value]), [[1_000, 'hello'], [2_500, 'next']]);
+});
+
+test('a field marked when it got focus is noted secret for the replay too', () => {
+  const page = loadPage();
+  const marked = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
+  const field = new FakeElement('input', { parent: marked, attrs: { name: 'note' }, props: { value: '' } });
+  page.fire('focusin', field);
+  // The page moves the field out of the marked element.
+  field.parentNode = null;
+  field.parentElement = null;
+  field.value = 'private';
+  page.fire('input', field);
+  page.fire('change', field);
+  assert.equal(page.sent[0].value, '[redacted]');
+  assert.equal(page.context.__stepcastFields.isSecretField(field), true, 'the replay asks the same classifier');
 });

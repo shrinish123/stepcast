@@ -185,6 +185,17 @@ test('steps the page reported in the same millisecond share the later one\'s scr
   assert.deepEqual(calls.shots.map((shot) => [shot.kind, shot.step, shot.ms, shot.outcome]), [['submit', 500, NETWORK_QUIET_MS, SETTLED]]);
 });
 
+test('an input step timed at its first keystroke and the submit its Enter makes are one action', () => {
+  const { s, clock, calls, quiet } = settler();
+  // Typed from t = 500 on; the change and the submit come together at 9000.
+  s.step({ t: 500, kind: 'input', at: 9000 });
+  s.step({ t: 9000, kind: 'submit', at: 9001 });
+  assert.deepEqual(calls.shots, [], 'no screenshot of the input alone');
+  quiet();
+  clock.advance(NETWORK_QUIET_MS);
+  assert.deepEqual(calls.shots.map((shot) => [shot.kind, shot.step, shot.outcome]), [['submit', 9000, SETTLED]]);
+});
+
 test('a submit soon after a click is the same action; a later one, or another click, is not', () => {
   const { s, clock, calls, quiet } = settler();
   s.step({ t: 500, kind: 'click' });
