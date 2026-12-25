@@ -915,6 +915,8 @@ export class Recorder {
         if (newDocument) {
           session.topFrame = params.frame?.id ?? session.topFrame;
           session.topOrigin = origin(params.frame?.url);
+          // The page that stood in since a cut-off has come, whoever told of it.
+          settler.requestEnded(DOCUMENT_ON_ITS_WAY);
           settler.documentChanged();
         }
         break;
@@ -929,7 +931,12 @@ export class Recorder {
   onDetach(source, reason) {
     noteAttached(source.tabId, false);
     const session = this.sessions.get(source.tabId);
-    if (!session || session.debugger === 'detached') return;
+    if (!session) return;
+    if (session.debugger === 'detached') {
+      // Already without it (the command's error came first): still noted.
+      this.keepNoted(session);
+      return;
+    }
     const was = session.debugger;
     session.debugger = 'detached';
     session.detachReason = reason;
@@ -961,10 +968,15 @@ export class Recorder {
     // The ends of the requests the debugger saw start will not come. A new
     // page on its way still holds a step's screenshot, until the tab says it
     // arrived (or the wait's cap).
-    session.settler.forgetRequests();
+    // It stands in before the others go, so the wait never finds nothing holding it meanwhile.
     if (session.documentRequested) session.settler.requestStarted(DOCUMENT_ON_ITS_WAY, { type: 'Document', document: true });
-    // A stop under way ends it; its last screenshot is taken without the debugger.
-    if (session.stopping) return;
+    session.settler.forgetRequests(DOCUMENT_ON_ITS_WAY);
+    // A stop under way ends it; its last screenshot is taken without the
+    // debugger, which the host is told.
+    if (session.stopping) {
+      this.post(session, messages.captureMode(session.id, t, 'no-debugger', detachReason(reason)));
+      return;
+    }
     this.goWithoutDebugger(session, detachReason(reason), t);
     this.armPageConsole(session);
     this.scheduleReattach(session, this.timeouts.reattach);
@@ -1023,7 +1035,6 @@ export class Recorder {
     const frameId = session.topFrame ?? undefined;
     if (newDocument) {
       const params = { frame: { id: frameId, url } };
-      session.settler.requestEnded(DOCUMENT_ON_ITS_WAY);
       this.trackForSettling(session, 'Page.frameNavigated', params, true);
       session.document += 1;
       this.post(session, messages.cdp(session.id, Date.now(), 'Page.frameNavigated', params));

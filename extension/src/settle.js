@@ -196,11 +196,12 @@ export class Settler {
   }
 
   /**
-   * Forgets every request in flight, as their ends will not be heard (the
-   * debugger that reported them was cut off), so no wait holds out for them.
+   * Forgets every request in flight but `keep`, as their ends will not be
+   * heard (the debugger that reported them was cut off), so no wait holds
+   * out for them.
    */
-  forgetRequests() {
-    for (const id of [...this.requests.keys()]) this.requestEnded(id);
+  forgetRequests(keep = null) {
+    for (const id of [...this.requests.keys()]) if (id !== keep) this.requestEnded(id);
   }
 
   /**

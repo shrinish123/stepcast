@@ -79,11 +79,13 @@ function uncover(tabId) {
  * Whether `tabId` shows a page no extension may script (chrome://, the Web
  * Store, another extension), which has no typed values of the person's to
  * hide; a page the person did not give this extension access to is not one.
+ * (Chrome may not name such a page's address to the extension at all: it is
+ * then not taken for one, and its screenshot is skipped.)
  */
 async function restricted(tabId) {
   try {
     const { url = '' } = await chrome.tabs.get(tabId);
-    return /^(chrome|chrome-extension|devtools|chrome-untrusted|edge|about):/i.test(url) || /^https:\/\/(chromewebstore\.google\.com|chrome\.google\.com\/webstore)/i.test(url);
+    return /^(chrome|chrome-extension|devtools|chrome-untrusted|edge):/i.test(url) || /^https:\/\/(chromewebstore\.google\.com|chrome\.google\.com\/webstore)/i.test(url);
   } catch {
     return false;
   }
@@ -166,8 +168,9 @@ export class FieldMask {
     }
     try {
       const covered = await withTimeout(covering.covered, this.timeoutMs, 'covering the fields timed out').catch(() => TIMED_OUT);
-      if (covered === TIMED_OUT || (covered === UNSCRIPTABLE && (required || !(await restricted(tabId))))) {
-        throw new FieldsUncovered('the typed values could not be hidden in time, so the tab was not captured');
+      if (covered === TIMED_OUT) throw new FieldsUncovered('the typed values could not be hidden in time, so the tab was not captured');
+      if (covered === UNSCRIPTABLE && (required || !(await restricted(tabId)))) {
+        throw new FieldsUncovered('stepcast may not script this page, so it could not hide the typed values and did not capture the tab');
       }
       if (waitForPaint && covered === COVERED) {
         // At once, not at the document's idle time: a loading page paints too.

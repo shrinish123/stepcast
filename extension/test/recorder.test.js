@@ -1994,7 +1994,7 @@ test('without the debugger a screenshot whose fields could not be covered is ski
   };
   await recorder.start(tab());
   assert.deepEqual(host.types(), ['session-start', 'capture-mode', 'shot-skipped']);
-  assert.match(host.sent[2].reason, /typed values could not be hidden/);
+  assert.match(host.sent[2].reason, /could not hide the typed values/);
   assert.deepEqual(fake.visibleCaptures, []);
   await recorder.stopAll();
 });
@@ -2220,5 +2220,30 @@ test('a redirect to another extension’s file ends the hop before it, which is 
   clock.advance(NETWORK_QUIET_MS);
   await until(() => stepShots(host).length === 1);
   assert.equal(stepShots(host)[0].wait.outcome, 'settled');
+  await recorder.stopAll();
+});
+
+test('a cut-off past the wait’s cap, with a page on its way, still waits for that page', async () => {
+  const clock = new FakeClock();
+  const host = fakeHost();
+  const recorder = new Recorder(host, { settle: { clock }, visibleTabIntervalMs: 0, reattachDelayMs: 60_000 });
+  fake.scriptResult = (injection) => (injection.func?.name === 'watchSettle' ? [{ result: true }] : []);
+  fake.commandResults['Page.getFrameTree'] = { frameTree: { frame: { id: 'top', url: 'https://app.test/' } } };
+  await recorder.start(tab());
+  recorder.onStep(7, { kind: 'submit', element: { tag: 'form' }, url: 'https://app.test/', t: 1 });
+  emit('Network.requestWillBeSent', { requestId: 'doc', type: 'Document', frameId: 'top', request: { method: 'POST', url: 'https://app.test/next' } });
+  await until(() => watches().length === 1);
+  recorder.onPageSettle(7, watches()[0][0], 'quiet');
+  // Past the cap: only the page on its way holds the screenshot now.
+  clock.advance(SETTLE_CAP_MS + 100);
+  for (let i = 0; i < 20; i += 1) await tick();
+  assert.deepEqual(stepShots(host), []);
+  fake.attachError = new Error(REFUSED);
+  cutOff();
+  await until(() => modes(host).length === 1);
+  for (let i = 0; i < 20; i += 1) await tick();
+  assert.deepEqual(stepShots(host), [], 'not the old page');
+  for (const listener of fake.updated) listener(7, { status: 'loading', url: 'https://app.test/next' }, { id: 7 });
+  await until(() => stepShots(host).length === 1 || watches().length === 2);
   await recorder.stopAll();
 });
