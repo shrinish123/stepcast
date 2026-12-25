@@ -61,6 +61,14 @@ is: if you move or delete it, load the extension again from its new place.
 After `cargo install` replaces the binary, a host that is already running keeps
 the old code until it is restarted: reload the extension, or restart the browser.
 
+Update the binary and the extension together, from the same checkout. They say
+their protocol to each other when they connect, and with a pair that does not
+match, `stepcast start`, the MCP `start_recording` and the popup refuse to
+record and say which one to update: a mismatched pair would lose most of a
+session without a word. A session the popup records with an extension that is
+out of date anyway starts with a note that says so, and the host log
+(`host.log` in the data folder) has a line for it too.
+
 ### Browsers started with `--user-data-dir`
 
 A browser started with `--user-data-dir <DIR>` looks for native hosts in
@@ -503,6 +511,27 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cd extension && npm ci && npm run lint && npm test
 ```
+
+After you update an unpacked build of the extension (a `git pull`, or your own
+change), open `chrome://extensions` and click Reload on stepcast. Chrome keeps
+running the background service worker it registered for an unpacked extension,
+across browser restarts, until the extension is reloaded or its manifest
+version changes, while it reads the page scripts and the manifest from disk
+afresh. The two then disagree, and a recording keeps little more than its first
+and last screenshots. stepcast notices: the host refuses an extension whose
+hello is of another protocol, and the service worker stops recording when a
+page script of another protocol talks to it (`stepcast start` and the popup say
+to reload).
+
+`PROTOCOL` in `src/protocol.rs` versions every message between the extension
+and the host, and between the page scripts and the service worker. Raise it by
+one when any of them changes, in `src/protocol.rs`, `extension/src/messages.js`,
+`extension/content/*.js` and the hellos in
+`tests/fixtures/extension-protocol.json`; the tests fail until every copy
+agrees, and a change to that fixture fails one test until you look at whether
+the protocol should be raised. Bump the extension's `version` in
+`extension/manifest.json` with it, so that Chrome registers the new worker
+even where nobody clicks Reload.
 
 rrweb is pinned to one exact version in `extension/package.json`, and its
 built files are kept in `extension/vendor/rrweb` (the recorder) and

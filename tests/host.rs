@@ -9,7 +9,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 use stepcast::host::{control, framing};
-use stepcast::protocol::{ControlRequest, ControlResponse, Record};
+use stepcast::protocol::{ControlRequest, ControlResponse, PROTOCOL, Record};
 
 struct Host {
     child: Child,
@@ -113,8 +113,16 @@ fn records(dir: &Path) -> Vec<Record> {
     stepcast::host::store::read_records(dir).unwrap()
 }
 
+/// Says hello as the extension does, and reads the host's answer.
+fn say_hello(host: &mut Host) {
+    host.send(json!({"type": "hello", "version": "test", "protocol": PROTOCOL, "requests": true}));
+    assert_eq!(
+        host.receive(),
+        json!({"type": "hello", "protocol": PROTOCOL, "version": env!("CARGO_PKG_VERSION")})
+    );
+}
+
 fn start_session(host: &mut Host, id: &str, marks: usize) {
-    host.send(json!({"type": "hello", "version": "test"}));
     host.send(json!({"type": "session-start", "session": id, "t": 1.0, "url": "https://app.test/"}));
     for i in 0..marks {
         host.send(json!({"type": "mark", "session": id, "t": 2.0, "text": format!("note {i}")}));
@@ -132,6 +140,7 @@ fn wait_for_marks(host: &Host, id: &str, marks: usize) {
 #[test]
 fn a_recording_stopped_from_the_cli_is_saved_and_the_host_exits_cleanly() {
     let mut host = Host::start();
+    say_hello(&mut host);
     start_session(&mut host, "s1", 3);
     let socket = host.socket();
     wait_until("the socket is served", || socket.exists());
@@ -165,6 +174,7 @@ fn a_recording_stopped_from_the_cli_is_saved_and_the_host_exits_cleanly() {
 #[test]
 fn a_killed_host_has_already_written_its_events() {
     let mut host = Host::start();
+    say_hello(&mut host);
     start_session(&mut host, "s1", 50);
     wait_for_marks(&host, "s1", 50);
     host.signal(libc::SIGKILL);
@@ -177,6 +187,7 @@ fn a_killed_host_has_already_written_its_events() {
 #[test]
 fn sigterm_saves_open_sessions() {
     let mut host = Host::start();
+    say_hello(&mut host);
     start_session(&mut host, "s1", 5);
     wait_for_marks(&host, "s1", 5);
     let socket = host.socket();
@@ -220,6 +231,7 @@ fn an_extension_error_cannot_forge_or_flood_log_lines() {
 #[test]
 fn sigint_saves_open_sessions_and_exits_with_its_status() {
     let mut host = Host::start();
+    say_hello(&mut host);
     start_session(&mut host, "s1", 2);
     wait_for_marks(&host, "s1", 2);
     host.signal(libc::SIGINT);
@@ -235,6 +247,7 @@ fn sigint_saves_open_sessions_and_exits_with_its_status() {
 #[test]
 fn a_browser_that_stops_reading_does_not_keep_the_host_from_saving_and_exiting() {
     let mut host = Host::start();
+    say_hello(&mut host);
     start_session(&mut host, "s1", 0);
     start_session(&mut host, "s2", 1);
     wait_for_marks(&host, "s2", 1);
@@ -273,6 +286,7 @@ fn a_browser_that_stops_reading_does_not_keep_the_host_from_saving_and_exiting()
 fn closing_the_connection_and_a_stop_signal_together_exit_once() {
     for delay in [0, 1, 10] {
         let mut host = Host::start();
+        say_hello(&mut host);
         start_session(&mut host, "s1", 1);
         wait_for_marks(&host, "s1", 1);
         host.close_stdin();
@@ -286,4 +300,39 @@ fn closing_the_connection_and_a_stop_signal_together_exit_once() {
         assert!(host.path("sessions/s1/meta.json").exists(), "delay {delay} ms");
         assert!(!host.socket().exists(), "delay {delay} ms");
     }
+}
+
+#[test]
+fn an_out_of_date_extension_is_logged_and_stepcast_start_refuses_it() {
+    let mut host = Host::start();
+    // The hello of extension 0.1.0, from before the protocol.
+    host.send(json!({"type": "hello", "version": "0.1.0", "requests": true}));
+    let socket = host.socket();
+    wait_until("the socket is served", || socket.exists());
+    let start = Command::new(env!("CARGO_BIN_EXE_stepcast"))
+        .arg("start")
+        .env("STEPCAST_HOME", host.path(""))
+        .output()
+        .unwrap();
+    assert_eq!(start.status.code(), Some(1));
+    let stderr = String::from_utf8(start.stderr).unwrap();
+    assert!(
+        stderr.starts_with(
+            "stepcast: the stepcast extension running in the browser is out of date (protocol 1; \
+             this stepcast app needs "
+        ) && stderr.contains("open chrome://extensions and click Reload on stepcast"),
+        "{stderr}"
+    );
+    let log = host.log();
+    assert!(
+        log.contains("extension \"0.1.0\" (no protocol) connected"),
+        "{log}"
+    );
+    assert!(log.contains("error: the stepcast extension running in the browser is out of date"));
+    host.close_stdin();
+    host.wait_for_exit();
+    // Nothing went to the extension: no hello it would not know, and no start.
+    let mut rest = Vec::new();
+    host.stdout.read_to_end(&mut rest).unwrap();
+    assert!(rest.is_empty());
 }

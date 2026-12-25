@@ -89,7 +89,7 @@ test('an answer to a start echoes its request; any other message has none', () =
 });
 
 test('malformed host messages are refused', () => {
-  for (const message of [null, 'stop', {}, { type: 'mark' }, { type: 'start', match: 3 }, { type: 'start', request: -1 }, { type: 'start', request: '1' }, { type: 'start', request: 1.5 }, { type: 'report', path: 1 }, { type: 'report-failed', session: 's' }, { type: 'report-failed', reason: 'x' }, { type: 'start', video: 'yes' }, { type: 'video-stop', session: 's' }, { type: 'drive' }]) {
+  for (const message of [null, 'stop', {}, { type: 'mark' }, { type: 'start', match: 3 }, { type: 'start', request: -1 }, { type: 'start', request: '1' }, { type: 'start', request: 1.5 }, { type: 'report', path: 1 }, { type: 'report-failed', session: 's' }, { type: 'report-failed', reason: 'x' }, { type: 'start', video: 'yes' }, { type: 'video-stop', session: 's' }, { type: 'hello' }, { type: 'hello', protocol: '2' }, { type: 'hello', protocol: 1.5 }, { type: 'drive' }]) {
     assert.equal(messages.parseHostMessage(message), null, JSON.stringify(message));
   }
 });

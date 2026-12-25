@@ -42,6 +42,10 @@
   // Kept from when this copy ran, as in content/steps.js.
   const runtime = chrome.runtime;
   const live = () => Boolean(runtime?.id);
+  // PROTOCOL in src/messages.js, which this classic script cannot import:
+  // sent with each message, so a service worker older than this file is
+  // found out. test/protocol.test.js keeps the copies equal.
+  const PROTOCOL = 2;
   // vendor/rrweb/record.min.js defines rrwebRecord, whose record() starts recording.
   const record = globalThis.rrwebRecord?.record;
 
@@ -152,7 +156,7 @@
   function post(batch) {
     const armsAtSend = arms;
     try {
-      runtime.sendMessage({ stepcast: 'replay', ...batch }).then(
+      runtime.sendMessage({ stepcast: 'replay', ...batch, protocol: PROTOCOL }).then(
         (reply) => {
           if (arms === armsAtSend && (reply?.recording === false || reply?.replay === false)) stop();
         },

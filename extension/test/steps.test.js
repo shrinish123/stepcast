@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
+import { PROTOCOL } from '../src/messages.js';
 
 const SOURCE = readFileSync(new URL('../content/steps.js', import.meta.url), 'utf8');
 
@@ -469,7 +470,7 @@ test('a frame that loads asks the service worker for a listener; other loads do 
   const frame = new FakeElement('iframe', { parent: root });
   page.fire('focusin', new FakeElement('input', { parent: root }));
   page.fire('load', frame);
-  assert.deepEqual(page.sent.map((m) => ({ ...m })), [{ stepcast: 'frame' }, { stepcast: 'frame' }]);
+  assert.deepEqual(page.sent.map((m) => ({ ...m })), [{ stepcast: 'frame', protocol: PROTOCOL }, { stepcast: 'frame', protocol: PROTOCOL }]);
 });
 
 test('custom text fields are fields: no click step, never named by what they show', () => {

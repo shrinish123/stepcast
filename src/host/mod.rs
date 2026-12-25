@@ -40,10 +40,11 @@ pub mod video;
 mod waiting;
 
 use crate::paths::Paths;
-use crate::protocol::{ControlResponse, FailedSession, FromExtension, Millis, ToExtension};
+use crate::protocol::{ControlResponse, FailedSession, FromExtension, Millis, PROTOCOL, ToExtension};
 use crate::redact::Redactor;
 use anyhow::{Result, anyhow, bail};
 use framing::Frame;
+use std::cmp::Ordering as Order;
 use std::collections::HashMap;
 use std::io::{self, BufReader, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
@@ -211,6 +212,37 @@ impl Failures {
     }
 }
 
+/// What the extension said about itself in its `hello`.
+#[derive(Debug, Clone, PartialEq)]
+enum Extension {
+    /// It has not said hello yet.
+    Unknown,
+    /// Its [`FromExtension::Hello`]; `protocol` is `None` for an extension
+    /// from before the field.
+    Introduced { protocol: Option<u32> },
+}
+
+/// What is wrong with an extension of `protocol`, for people: `None` when
+/// it is this host's [`PROTOCOL`]. An extension without one is protocol 1.
+pub(crate) fn protocol_mismatch(protocol: Option<u32>) -> Option<String> {
+    let theirs = protocol.unwrap_or(1);
+    match theirs.cmp(&PROTOCOL) {
+        Order::Equal => None,
+        Order::Less => Some(format!(
+            "the stepcast extension running in the browser is out of date (protocol {theirs}; \
+             this stepcast app needs {PROTOCOL}): open chrome://extensions and click Reload on \
+             stepcast. Chrome keeps running the old background code of an unpacked extension, \
+             even after a restart, until it is reloaded or its version changes"
+        )),
+        Order::Greater => Some(format!(
+            "this stepcast app is older than the extension in the browser (protocol {PROTOCOL}; \
+             the extension speaks {theirs}): update the app (`cargo install --path .` in the \
+             stepcast checkout), then reload the extension on chrome://extensions or restart \
+             the browser"
+        )),
+    }
+}
+
 /// Shared state of a running host.
 pub(crate) struct Host {
     paths: Paths,
@@ -225,6 +257,7 @@ pub(crate) struct Host {
     /// Redacts the extension's error messages before they go to the host log.
     log_redactor: Redactor,
     failures: Failures,
+    extension: Extension,
 }
 
 impl Host {
@@ -238,7 +271,18 @@ impl Host {
             gone: None,
             log_redactor: Redactor::new(),
             failures: Failures::default(),
+            extension: Extension::Unknown,
         }
+    }
+
+    /// A host whose extension has said hello, of this host's protocol.
+    #[cfg(test)]
+    pub fn introduced(paths: Paths) -> Self {
+        let mut host = Self::new(paths);
+        host.extension = Extension::Introduced {
+            protocol: Some(PROTOCOL),
+        };
+        host
     }
 
     pub fn is_recording(&self) -> bool {
@@ -250,6 +294,20 @@ impl Host {
         match &self.gone {
             Some(gone) => bail!("{gone}"),
             None => Ok(()),
+        }
+    }
+
+    /// Whether the extension can record for this host: `None` until it has
+    /// said hello, then an error saying what to do when it speaks another
+    /// [`PROTOCOL`] (an out-of-date extension would record only part of a
+    /// session, without a word).
+    pub fn check_extension(&self) -> Option<Result<()>> {
+        match &self.extension {
+            Extension::Unknown => None,
+            Extension::Introduced { protocol } => Some(match protocol_mismatch(*protocol) {
+                Some(mismatch) => Err(anyhow!("{mismatch}")),
+                None => Ok(()),
+            }),
         }
     }
 
@@ -433,11 +491,30 @@ impl Host {
             return Ok(None);
         }
         match msg {
-            FromExtension::Hello { version, requests } => {
-                log::info(&format!("extension {} connected", log::quote(&version)));
+            FromExtension::Hello {
+                version,
+                protocol,
+                requests,
+            } => {
+                let speaks = protocol.map_or_else(|| "no protocol".to_string(), |p| format!("protocol {p}"));
+                log::info(&format!(
+                    "extension {} ({speaks}) connected",
+                    log::quote(&version)
+                ));
+                if let Some(mismatch) = protocol_mismatch(protocol) {
+                    log::info(&format!("error: {mismatch}"));
+                }
                 if requests {
                     self.waiting.expect_echoes();
                 }
+                // An extension without the field would not know the answer.
+                if protocol.is_some() {
+                    self.outgoing.push(ToExtension::Hello {
+                        protocol: PROTOCOL,
+                        version: env!("CARGO_PKG_VERSION").into(),
+                    });
+                }
+                self.extension = Extension::Introduced { protocol };
                 Ok(None)
             }
             FromExtension::Error { error, request } => {
@@ -445,12 +522,16 @@ impl Host {
                 Ok(None)
             }
             FromExtension::SessionStart {
-                ref session, request, ..
+                ref session,
+                request,
+                t,
+                ..
             } => {
                 let session = session.clone();
                 let started = self.store.handle(msg).map(drop);
                 let response = match &started {
                     Ok(()) => {
+                        self.note_mismatch(&session, t);
                         self.waiting.session_started(&session);
                         ControlResponse::Ok
                     }
@@ -491,6 +572,42 @@ impl Host {
                 Ok(None)
             }
             _ => self.store.handle(msg).map(|_| None),
+        }
+    }
+
+    /// Says, at the start of `session`, that the extension recording it
+    /// speaks another [`PROTOCOL`], as one that is out of date records only
+    /// part of a session (its screenshots, say) and says nothing about it.
+    /// `stepcast start` refuses such an extension; the popup's start does
+    /// not reach the host first, so the session is kept, with a note at its
+    /// start that its report shows.
+    fn note_mismatch(&mut self, session: &str, t: Millis) {
+        let Extension::Introduced { protocol } = self.extension else {
+            return;
+        };
+        // Short enough for the report's step list, which cuts long notes.
+        let text = match protocol.unwrap_or(1).cmp(&PROTOCOL) {
+            Order::Equal => return,
+            Order::Less => {
+                "Recorded by an out-of-date stepcast extension, so steps, requests, console messages \
+                 and the replay may be missing: open chrome://extensions and click Reload on stepcast."
+            }
+            Order::Greater => {
+                "Recorded by a stepcast extension newer than the stepcast app, which may have lost \
+                 part of it: update the app (`cargo install --path .` in the stepcast checkout)."
+            }
+        };
+        log::info(&format!(
+            "session {}: recorded by an extension of another protocol",
+            log::quote(session)
+        ));
+        let note = FromExtension::Mark {
+            session: session.to_string(),
+            t,
+            text: text.to_string(),
+        };
+        if let Err(err) = self.store.handle(note) {
+            log::info(&format!("error: noting the mismatch: {err:#}"));
         }
     }
 
@@ -1822,6 +1939,7 @@ mod tests {
         host.wait_for_start(reply);
         host.receive(FromExtension::Hello {
             version: "1".into(),
+            protocol: Some(PROTOCOL),
             requests: true,
         })
         .unwrap();
@@ -1856,6 +1974,7 @@ mod tests {
         host.on_extension_message(
             FromExtension::Hello {
                 version: "1".into(),
+                protocol: Some(PROTOCOL),
                 requests: true,
             },
             &outbox,
@@ -1866,6 +1985,107 @@ mod tests {
         // Started from the popup while the CLI's start is on its way.
         host.on_extension_message(start("popup"), &outbox).unwrap();
         assert!(started.try_recv().is_err());
+    }
+
+    fn hello(protocol: Option<u32>) -> FromExtension {
+        FromExtension::Hello {
+            version: "0.1.0".into(),
+            protocol,
+            requests: true,
+        }
+    }
+
+    /// The notes in a saved session's events.
+    fn notes(dir: &Path) -> Vec<String> {
+        store::read_records(dir)
+            .unwrap()
+            .into_iter()
+            .filter_map(|record| match record {
+                crate::protocol::Record::Mark { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_extension_is_checked_once_it_said_hello() {
+        let (_tmp, _paths, mut host, _outbox) = setup();
+        assert!(host.check_extension().is_none());
+        host.receive(hello(Some(PROTOCOL))).unwrap();
+        assert!(matches!(host.check_extension(), Some(Ok(()))));
+    }
+
+    #[test]
+    fn an_extension_without_a_protocol_is_out_of_date() {
+        let (_tmp, _paths, mut host, _outbox) = setup();
+        // The hello of every extension before the field, and of one too old to say much.
+        let bare: FromExtension = serde_json::from_value(json!({"type": "hello"})).unwrap();
+        for old in [hello(None), bare] {
+            host.receive(old).unwrap();
+            let Some(Err(err)) = host.check_extension() else {
+                panic!("an extension without a protocol was accepted")
+            };
+            let message = format!("{err:#}");
+            assert!(
+                message.contains("extension running in the browser is out of date (protocol 1;"),
+                "{message}"
+            );
+            assert!(
+                message.contains("open chrome://extensions and click Reload on stepcast"),
+                "{message}"
+            );
+        }
+        // Nothing is sent to an extension that would not know it.
+        assert!(host.take_outgoing().is_empty());
+    }
+
+    #[test]
+    fn an_extension_older_or_newer_than_the_host_is_refused() {
+        let (_tmp, _paths, mut host, _outbox) = setup();
+        host.receive(hello(Some(PROTOCOL - 1))).unwrap();
+        let older = format!("{:#}", host.check_extension().unwrap().unwrap_err());
+        assert!(older.contains("is out of date"), "{older}");
+        host.receive(hello(Some(PROTOCOL + 1))).unwrap();
+        let newer = format!("{:#}", host.check_extension().unwrap().unwrap_err());
+        assert!(
+            newer.contains("this stepcast app is older than the extension"),
+            "{newer}"
+        );
+        assert!(newer.contains("cargo install"), "{newer}");
+    }
+
+    #[test]
+    fn a_hello_with_a_protocol_is_answered_with_the_hosts() {
+        let (_tmp, _paths, mut host, _outbox) = setup();
+        // Answered even when they differ, so the extension can say which side is out of date.
+        for protocol in [PROTOCOL, PROTOCOL + 1] {
+            host.receive(hello(Some(protocol))).unwrap();
+            assert_eq!(
+                host.take_outgoing(),
+                [ToExtension::Hello {
+                    protocol: PROTOCOL,
+                    version: env!("CARGO_PKG_VERSION").into(),
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_an_out_of_date_extension_records_says_so_at_its_start() {
+        let (_tmp, paths, mut host, outbox) = setup();
+        host.on_extension_message(hello(None), &outbox).unwrap();
+        host.on_extension_message(start("s1"), &outbox).unwrap();
+        host.on_extension_message(end("s1"), &outbox).unwrap();
+        let notes_s1 = notes(&paths.session("s1"));
+        assert!(
+            matches!(notes_s1.as_slice(), [note] if note.contains("open chrome://extensions and click Reload on stepcast")),
+            "{notes_s1:?}"
+        );
+        // An extension of the host's protocol gets no such note.
+        host.on_extension_message(hello(Some(PROTOCOL)), &outbox).unwrap();
+        host.on_extension_message(start("s2"), &outbox).unwrap();
+        host.on_extension_message(end("s2"), &outbox).unwrap();
+        assert!(notes(&paths.session("s2")).is_empty());
     }
 
     #[test]

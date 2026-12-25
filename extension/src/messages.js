@@ -9,6 +9,22 @@
 // never pass through a value of the wrong type: strings stay strings, and
 // anything else becomes ''.
 
+/**
+ * The version of the messages exchanged with the host, and of those the
+ * page scripts (content/*.js, which keep a copy of it) and the offscreen
+ * document send the service worker: PROTOCOL in src/protocol.rs, which says
+ * when to raise it. The hello carries it, and the host records only for an
+ * extension of its own protocol.
+ *
+ * Chrome keeps running the service worker it registered for an unpacked
+ * extension until the extension is reloaded or its version changes, even
+ * across browser restarts, while it reads the page scripts from disk each
+ * time it injects them. So a worker older than its files is told by the
+ * host (the worker's hello is old), and from this version on also by the
+ * page scripts, whose messages carry their copy (see background.js).
+ */
+export const PROTOCOL = 2;
+
 export const STEP_KINDS = Object.freeze(['click', 'input', 'submit']);
 
 /** The fields of `Element` in src/protocol.rs, all strings. */
@@ -43,12 +59,13 @@ export function errorText(error) {
 }
 
 /**
- * The first message on a connection. `requests: true` tells the host that
- * this extension echoes the `request` of each start it answers, so the host
+ * The first message on a connection: the manifest version, for the host's
+ * log, and the PROTOCOL. `requests: true` tells the host that this
+ * extension echoes the `request` of each start it answers, so the host
  * never takes a recording started from the popup as the answer to a start.
  */
 export function hello(version) {
-  return { type: 'hello', version: text(version), requests: true };
+  return { type: 'hello', version: text(version), protocol: PROTOCOL, requests: true };
 }
 
 /**
@@ -220,7 +237,8 @@ export function videoEnd(session, t, reason) {
 /**
  * Checks a message from the host (ToExtension in src/protocol.rs). Returns
  * the command in a normalised form, or null for anything unknown or malformed.
- * @returns {null | {type: 'start', match: string | null, request: number | null, video: boolean} | {type: 'stop'}
+ * @returns {null | {type: 'hello', protocol: number, version: string}
+ *   | {type: 'start', match: string | null, request: number | null, video: boolean} | {type: 'stop'}
  *   | {type: 'mark', text: string} | {type: 'report', session: string, path: string}
  *   | {type: 'report-failed', session: string, reason: string}
  *   | {type: 'video-stop', session: string, reason: string}}
@@ -228,6 +246,10 @@ export function videoEnd(session, t, reason) {
 export function parseHostMessage(message) {
   if (!message || typeof message !== 'object') return null;
   switch (message.type) {
+    case 'hello':
+      // The host's answer to the extension's hello (see native-host.js).
+      if (!Number.isSafeInteger(message.protocol)) return null;
+      return { type: 'hello', protocol: message.protocol, version: text(message.version) };
     case 'start':
       if (message.match != null && typeof message.match !== 'string') return null;
       if (message.request != null && !isRequestId(message.request)) return null;

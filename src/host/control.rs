@@ -29,8 +29,20 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+/// How long `start` waits for the extension's `hello`, which the host reads
+/// as it starts: only a start in the first moments of a host waits for it.
+const HELLO_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(2)
+};
+/// How often `start` looks for the `hello` meanwhile.
+const HELLO_POLL: Duration = Duration::from_millis(20);
+/// What `start` is told when the extension never said hello.
+pub(crate) const NO_HELLO: &str = "the stepcast extension has not introduced itself to the stepcast app; \
+     if this goes on, open chrome://extensions and click Reload on stepcast";
 /// How long `start` waits for the extension to begin recording.
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long `stop` waits for the extension to end the recorded sessions.
@@ -424,6 +436,10 @@ fn respond(request: ControlRequest, host: &Mutex<Host>, outbox: &Outbox) -> Cont
 /// request's ID goes with the command, so the extension's answer reaches
 /// this request and no other `start` waiting. `video` asks the extension to
 /// film the tab too.
+///
+/// An extension that speaks another protocol is refused before it is asked
+/// (see [`crate::protocol::PROTOCOL`]); one that has not said hello yet, a
+/// host that has only just started, is waited for a moment.
 fn start(
     host: &Mutex<Host>,
     outbox: &Outbox,
@@ -431,10 +447,21 @@ fn start(
     video: bool,
 ) -> Result<ControlResponse> {
     let (reply, answer) = mpsc::channel();
-    let id = {
-        let mut host = lock(host, "host");
-        host.check_connected()?;
-        host.wait_for_start(reply)
+    let deadline = Instant::now() + HELLO_WAIT;
+    let id = loop {
+        {
+            let mut host = lock(host, "host");
+            host.check_connected()?;
+            match host.check_extension() {
+                Some(compatible) => {
+                    compatible?;
+                    break host.wait_for_start(reply);
+                }
+                None if Instant::now() >= deadline => bail!("{NO_HELLO}"),
+                None => {}
+            }
+        }
+        thread::sleep(HELLO_POLL);
     };
     // The host lock is released first, so the answer can arrive.
     let msg = ToExtension::Start {
@@ -669,11 +696,16 @@ mod tests {
     }
 
     impl Fixture {
+        /// A host whose extension has said hello, of the host's protocol.
         fn new() -> Self {
+            Self::with(Host::introduced)
+        }
+
+        fn with(make_host: fn(Paths) -> Host) -> Self {
             let tmp = tempfile::tempdir().unwrap();
             let paths = Paths::new(tmp.path());
             fs::create_dir_all(paths.sessions()).unwrap();
-            let host = Arc::new(Mutex::new(Host::new(paths.clone())));
+            let host = Arc::new(Mutex::new(make_host(paths.clone())));
             let captured = Captured::default();
             let outbox: Outbox = Arc::new(Mutex::new(captured.clone()));
             let socket = paths.control_socket();
@@ -731,6 +763,78 @@ mod tests {
         assert_eq!(f.captured.wait_for_start().0.as_deref(), Some("app"));
         f.extension_sends(session_start("s1"));
         assert_eq!(client.join().unwrap(), ControlResponse::Ok);
+    }
+
+    fn hello(protocol: Option<u32>) -> FromExtension {
+        FromExtension::Hello {
+            version: "0.1.0".into(),
+            protocol,
+            requests: true,
+        }
+    }
+
+    #[test]
+    fn start_refuses_an_extension_out_of_date() {
+        let f = Fixture::with(Host::new);
+        f.extension_sends(hello(None));
+        let reply = request(
+            &f.socket,
+            &ControlRequest::Start {
+                url_match: None,
+                video: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(&reply, ControlResponse::Error { message }
+                if message.contains("out of date") && message.contains("click Reload on stepcast")),
+            "{reply:?}"
+        );
+        // The extension is not asked: it would record only part of the session.
+        assert!(f.captured.messages().is_empty());
+    }
+
+    #[test]
+    fn start_waits_a_moment_for_the_hello_of_a_host_just_started() {
+        let f = Fixture::with(Host::new);
+        let client = f.request_in_background(ControlRequest::Start {
+            url_match: None,
+            video: false,
+        });
+        thread::sleep(HELLO_WAIT / 3);
+        f.extension_sends(hello(Some(crate::protocol::PROTOCOL)));
+        let (_, id) = f.captured.wait_for_start();
+        // The hello promised echoes: only the session-start that echoes the request answers it.
+        f.extension_sends(FromExtension::SessionStart {
+            session: "s1".into(),
+            t: 1.0,
+            url: "https://app.test".into(),
+            title: String::new(),
+            request: Some(id),
+        });
+        assert_eq!(client.join().unwrap(), ControlResponse::Ok);
+    }
+
+    #[test]
+    fn start_without_a_hello_gives_up() {
+        let f = Fixture::with(Host::new);
+        let began = Instant::now();
+        let reply = request(
+            &f.socket,
+            &ControlRequest::Start {
+                url_match: None,
+                video: false,
+            },
+        )
+        .unwrap();
+        assert!(began.elapsed() >= HELLO_WAIT);
+        assert_eq!(
+            reply,
+            ControlResponse::Error {
+                message: NO_HELLO.into()
+            }
+        );
+        assert!(f.captured.messages().is_empty());
     }
 
     #[test]
@@ -839,7 +943,7 @@ mod tests {
     fn a_command_the_extension_cannot_get_says_it_disconnected() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::new(tmp.path());
-        let host = Arc::new(Mutex::new(Host::new(paths.clone())));
+        let host = Arc::new(Mutex::new(Host::introduced(paths.clone())));
         let outbox: Outbox = Arc::new(Mutex::new(Gone));
         let _server = serve(&paths.control_socket(), host.clone(), outbox).unwrap();
         let reply = request(
@@ -892,7 +996,7 @@ mod tests {
     fn a_socket_path_too_long_is_refused_plainly() {
         let tmp = tempfile::tempdir().unwrap();
         let long = tmp.path().join("x".repeat(120)).join("host.sock");
-        let host = Arc::new(Mutex::new(Host::new(Paths::new(tmp.path()))));
+        let host = Arc::new(Mutex::new(Host::introduced(Paths::new(tmp.path()))));
         let outbox: Outbox = Arc::new(Mutex::new(Captured::default()));
         let err = format!("{:#}", serve(&long, host, outbox).err().unwrap());
         assert!(err.contains("set STEPCAST_HOME to a shorter folder"), "{err}");
@@ -1282,7 +1386,7 @@ mod tests {
     fn commands_after_a_panic_writing_to_the_extension_say_it_disconnected() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::new(tmp.path());
-        let host = Arc::new(Mutex::new(Host::new(paths.clone())));
+        let host = Arc::new(Mutex::new(Host::introduced(paths.clone())));
         let outbox: Outbox = Arc::new(Mutex::new(PanicsOnce::default()));
         let _server = serve(&paths.control_socket(), host.clone(), outbox.clone()).unwrap();
         let disconnected = ControlResponse::Error {
@@ -1332,7 +1436,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::new(tmp.path());
         fs::create_dir_all(paths.sessions()).unwrap();
-        let host = Arc::new(Mutex::new(Host::new(paths.clone())));
+        let host = Arc::new(Mutex::new(Host::introduced(paths.clone())));
         host.lock().unwrap().receive(session_start("s1")).unwrap();
         let outbox: Outbox = Arc::new(Mutex::new(LeavesWhileWritten(host.clone())));
         let _server = serve(&paths.control_socket(), host.clone(), outbox).unwrap();

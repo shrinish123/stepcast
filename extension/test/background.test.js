@@ -2,19 +2,28 @@
 // recorder, and every start the host asks for is answered.
 
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { beforeEach, test } from 'node:test';
+import { PROTOCOL } from '../src/messages.js';
 
 let browser;
 let loads = 0;
 
-function fakePort() {
+/** A port to a host that answers the hello with its protocol, `hostProtocol`, unless it is null (a host from before the field). */
+function fakePort(hostProtocol = PROTOCOL) {
   const port = {
     posted: [],
     messageListeners: [],
     disconnectListeners: [],
     onMessage: { addListener: (listener) => port.messageListeners.push(listener) },
     onDisconnect: { addListener: (listener) => port.disconnectListeners.push(listener) },
-    postMessage: (message) => port.posted.push(message),
+    postMessage(message) {
+      port.posted.push(message);
+      if (message.type === 'hello' && hostProtocol !== null) port.deliver({ type: 'hello', protocol: hostProtocol, version: '0.1.0' });
+    },
+    deliver(message) {
+      for (const listener of port.messageListeners) listener(message);
+    },
     disconnect() {},
     types: () => port.posted.map((message) => message.type),
   };
@@ -24,6 +33,10 @@ function fakePort() {
 function fakeBrowser(tabs) {
   const state = {
     ports: [],
+    /** Extension files that differ from the ones in this checkout, by path. */
+    files: {},
+    /** What the host answers the hello with (see fakePort). */
+    hostProtocol: PROTOCOL,
     tabs,
     storage: {},
     scripts: [],
@@ -45,7 +58,7 @@ function fakeBrowser(tabs) {
         return message.type === 'start' ? { ok: true, t: 5, mime: 'video/webm;codecs=vp9' } : undefined;
       },
       connectNative() {
-        const port = fakePort();
+        const port = fakePort(state.hostProtocol);
         state.ports.push(port);
         return port;
       },
@@ -123,6 +136,11 @@ beforeEach(() => {
     { id: 2, url: 'https://app.test/board', title: 'Board', active: true },
   ]);
   globalThis.chrome = browser.chrome;
+  // The extension's own files, as the worker reads them from disk.
+  globalThis.fetch = async (url) => {
+    const file = url.replace('chrome-extension://stepcast/', '');
+    return { text: async () => browser.files[file] ?? readFileSync(new URL(`../${file}`, import.meta.url), 'utf8') };
+  };
 });
 
 test('the worker connects to the host as it starts', async () => {
@@ -263,7 +281,7 @@ test('steps from a recorded tab reach the host; steps from elsewhere do not', as
   const worker = await startWorker();
   await worker.onHostMessage({ type: 'start' });
   const [listener] = browser.listeners.message;
-  const step = { stepcast: 'step', kind: 'click', element: { tag: 'button' }, url: 'https://app.test/board', t: 1 };
+  const step = { stepcast: 'step', kind: 'click', element: { tag: 'button' }, url: 'https://app.test/board', t: 1, protocol: PROTOCOL };
   const replies = [];
   assert.equal(listener(step, { tab: { id: 2 } }, (reply) => replies.push(reply)), false);
   listener(step, { tab: { id: 1 } }, (reply) => replies.push(reply));
@@ -282,7 +300,7 @@ test("reports about the page reach the recorder from a tab's top frame only", as
   const onPageSettle = worker.recorder.onPageSettle;
   worker.recorder.onPageSettle = (...args) => seen.push(args);
   try {
-    const report = { stepcast: 'settle', watch: 3, state: 'quiet' };
+    const report = { stepcast: 'settle', watch: 3, state: 'quiet', protocol: PROTOCOL };
     assert.equal(listener(report, { tab: { id: 1 }, frameId: 0 }, () => {}), false);
     listener(report, { tab: { id: 1 }, frameId: 5 }, () => {});
     listener(report, { frameId: 0 }, () => {});
@@ -299,8 +317,8 @@ test('a frame that loads in a recorded tab gets the step listener', async () => 
   const [listener] = browser.listeners.message;
   browser.scripts = [];
   const replies = [];
-  assert.equal(listener({ stepcast: 'frame' }, { tab: { id: 2 } }, (reply) => replies.push(reply)), false);
-  listener({ stepcast: 'frame' }, { tab: { id: 1 } }, (reply) => replies.push(reply));
+  assert.equal(listener({ stepcast: 'frame', protocol: PROTOCOL }, { tab: { id: 2 } }, (reply) => replies.push(reply)), false);
+  listener({ stepcast: 'frame', protocol: PROTOCOL }, { tab: { id: 1 } }, (reply) => replies.push(reply));
   assert.deepEqual(replies, [{ recording: true }, { recording: false }]);
   await new Promise((resolve) => setTimeout(resolve, 600));
   assert.deepEqual(browser.scripts.map((script) => [script.target.tabId, Boolean(script.files)]), [[2, true]]);
@@ -406,7 +424,7 @@ test('pieces of video reach the host only from the offscreen document', async ()
   await worker.onHostMessage({ type: 'start', video: true });
   const session = port().posted[1].session;
   const [listener] = browser.listeners.message;
-  const piece = { stepcast: 'video', type: 'chunk', session, t: 6, seq: 0, data: 'GkXfow==' };
+  const piece = { stepcast: 'video', type: 'chunk', session, t: 6, seq: 0, data: 'GkXfow==', protocol: PROTOCOL };
   const replies = [];
   assert.equal(listener(piece, { url: 'chrome-extension://stepcast/offscreen/video.html' }, (r) => replies.push(r)), false);
   listener(piece, { tab: { id: 2 }, url: 'https://app.test/board' }, (r) => replies.push(r));
@@ -428,9 +446,112 @@ test('a video the host stops saving is stopped in the document', async () => {
   });
   // The document hands over its last piece and ends.
   const [listener] = browser.listeners.message;
-  const ended = { stepcast: 'video', type: 'ended', session, t: 9, reason: 'the video reached its size limit' };
+  const ended = { stepcast: 'video', type: 'ended', session, t: 9, reason: 'the video reached its size limit', protocol: PROTOCOL };
   listener(ended, { url: 'chrome-extension://stepcast/offscreen/video.html' }, () => {});
   await stopped;
   assert.deepEqual(port().posted.at(-1), { type: 'video-end', session, t: 9, reason: 'the video reached its size limit' });
   assert.equal(worker.recorder.recording, true, 'the recording goes on without the video');
+});
+
+test('a host from before the protocol, which never answers the hello, records nothing', async (t) => {
+  browser.hostProtocol = null;
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  const worker = await startWorker();
+  const { NO_HOST_HELLO } = await import('../src/native-host.js');
+  const started = worker.onHostMessage({ type: 'start', request: 3 });
+  // The start waits for the hello a moment, as a host just started may still answer.
+  for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(port().types(), ['hello']);
+  t.mock.timers.tick(2000);
+  await started;
+  // The old host passes the error on to `stepcast start`.
+  assert.deepEqual(port().posted.at(-1), { type: 'error', error: NO_HOST_HELLO, request: 3 });
+  assert.match(NO_HOST_HELLO, /stepcast app is older than this extension/);
+  assert.equal(worker.recorder.recording, false);
+  assert.equal((await worker.onPopupMessage({ popup: 'status' })).mismatch, NO_HOST_HELLO);
+  assert.deepEqual(await worker.onPopupMessage({ popup: 'start', tabId: 2 }), { ok: false, error: NO_HOST_HELLO });
+});
+
+test('a host of another protocol records nothing, and the popup says which side to update', async () => {
+  browser.hostProtocol = PROTOCOL + 1;
+  const worker = await startWorker();
+  await worker.onHostMessage({ type: 'start', request: 4 });
+  const refused = port().posted.at(-1);
+  assert.equal(refused.request, 4);
+  assert.match(refused.error, /this stepcast extension is out of date .*click Reload on stepcast/);
+  const status = await worker.onPopupMessage({ popup: 'status' });
+  assert.equal(status.mismatch, refused.error);
+  assert.deepEqual(await worker.onPopupMessage({ popup: 'start', tabId: 2 }), { ok: false, error: refused.error });
+  assert.equal(worker.recorder.recording, false);
+});
+
+test('the popup has no mismatch to show with a host of the same protocol', async () => {
+  const worker = await startWorker();
+  assert.equal((await worker.onPopupMessage({ popup: 'status' })).mismatch, null);
+});
+
+test('a page script of another protocol, read from newer files, stops the recording and every start after it', async () => {
+  const worker = await startWorker();
+  await worker.onHostMessage({ type: 'start' });
+  const [listener] = browser.listeners.message;
+  const replies = [];
+  // From a page script of before the field: it sends no protocol.
+  const step = { stepcast: 'step', kind: 'click', element: { tag: 'button' }, url: 'https://app.test/board', t: 1 };
+  assert.equal(listener(step, { tab: { id: 2 } }, (reply) => replies.push(reply)), false);
+  // The page script stops itself.
+  assert.deepEqual(replies, [{ recording: false, replay: false }]);
+  const mismatch = worker.workerMismatch(1);
+  assert.match(mismatch, /files \(protocol 1\) do not match the code Chrome runs for it .*click Reload on stepcast/);
+  // The host is told, the step is not passed on, and the recording is saved with why it ended.
+  assert.deepEqual(port().posted[3], { type: 'error', error: mismatch });
+  while (worker.recorder.recording) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(port().posted.at(-1).type, 'session-end');
+  assert.equal(port().posted.at(-1).reason, mismatch);
+  assert.ok(!port().types().includes('step'));
+  // Only once.
+  listener({ ...step, protocol: PROTOCOL + 1 }, { tab: { id: 2 } }, () => {});
+  assert.equal(port().types().filter((type) => type === 'error').length, 1);
+  await worker.onHostMessage({ type: 'start', request: 5 });
+  assert.deepEqual(port().posted.at(-1), { type: 'error', error: mismatch, request: 5 });
+  assert.equal((await worker.onPopupMessage({ popup: 'status' })).mismatch, mismatch);
+});
+
+test('the offscreen document of another protocol is not listened to', async () => {
+  const worker = await startWorker();
+  await worker.onHostMessage({ type: 'start', video: true });
+  const session = port().posted[1].session;
+  const [listener] = browser.listeners.message;
+  const replies = [];
+  const piece = { stepcast: 'video', type: 'chunk', session, t: 6, seq: 0, data: 'GkXfow==', protocol: PROTOCOL + 1 };
+  listener(piece, { url: 'chrome-extension://stepcast/offscreen/video.html' }, (reply) => replies.push(reply));
+  // Answered, so the document goes on to its end.
+  assert.deepEqual(replies, [{ ok: true }]);
+  assert.ok(!port().types().includes('video-chunk'));
+  assert.equal(port().posted.find((message) => message.type === 'error').error, worker.workerMismatch(PROTOCOL + 1));
+  // Its end comes through the same way; the recording ends without it waiting for good.
+  listener({ ...piece, type: 'ended', reason: 'stopped' }, { url: 'chrome-extension://stepcast/offscreen/video.html' }, () => {});
+});
+
+test('files on disk of another protocol than the running worker are found before a start', async () => {
+  const worker = await startWorker();
+  // The folder was updated while Chrome kept running the old worker.
+  browser.files['src/messages.js'] = `// newer\nexport const PROTOCOL = ${PROTOCOL + 1};\n`;
+  await worker.onHostMessage({ type: 'start', request: 6 });
+  const mismatch = worker.workerMismatch(PROTOCOL + 1);
+  assert.deepEqual(port().posted.slice(1), [
+    { type: 'error', error: mismatch },
+    { type: 'error', error: mismatch, request: 6 },
+  ]);
+  assert.equal(worker.recorder.recording, false);
+  assert.deepEqual(await worker.onPopupMessage({ popup: 'start', tabId: 2 }), { ok: false, error: mismatch });
+});
+
+test('files that cannot be read do not keep a start from recording', async () => {
+  const worker = await startWorker();
+  globalThis.fetch = async () => {
+    throw new TypeError('Failed to fetch');
+  };
+  await worker.onHostMessage({ type: 'start' });
+  assert.deepEqual(port().types(), ['hello', 'session-start', 'shot']);
+  await worker.recorder.stopAll();
 });

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
-import { MAX_MESSAGE_UNITS, NativeHost, fitsHost } from '../src/native-host.js';
+import { PROTOCOL } from '../src/messages.js';
+import { HOST_HELLO_WAIT_MS, MAX_MESSAGE_UNITS, NO_HOST_HELLO, NativeHost, fitsHost, hostMismatch } from '../src/native-host.js';
 
 test('messages too large for the host are refused', () => {
   assert.equal(fitsHost({ type: 'shot', data: 'x'.repeat(100) }), true);
@@ -79,7 +80,7 @@ test('connecting says hello, and connecting again while connected does nothing',
   host.connect();
   host.connect();
   assert.equal(ports.length, 1);
-  assert.deepEqual(ports[0].posted, [{ type: 'hello', version: '0.1.0', requests: true }]);
+  assert.deepEqual(ports[0].posted, [{ type: 'hello', version: '0.1.0', protocol: PROTOCOL, requests: true }]);
   assert.equal(host.connected, true);
   assert.equal(host.generation, 1);
 });
@@ -191,4 +192,69 @@ test('a message too large for the host is dropped, and the port stays open', () 
   }
   assert.equal(host.connected, true);
   assert.equal(ports[0].posted.length, 1);
+});
+
+test("the host's hello is kept for the connection, not handed on", () => {
+  const { host, seen } = newHost();
+  host.connect();
+  assert.equal(host.mismatch, null, 'it may still answer');
+  ports[0].deliver({ type: 'hello', protocol: PROTOCOL, version: '0.1.0' });
+  assert.deepEqual(seen.messages, []);
+  assert.equal(host.mismatch, null);
+  // A new connection is a new host, which has to say hello again.
+  ports[0].exit();
+  host.connect();
+  assert.equal(host.hostHello, null);
+});
+
+test('a host of another protocol does not match, and the words say which side to update', () => {
+  const { host } = newHost();
+  host.connect();
+  ports[0].deliver({ type: 'hello', protocol: PROTOCOL - 1, version: '0.0.9' });
+  assert.equal(host.mismatch, hostMismatch(PROTOCOL - 1));
+  assert.match(host.mismatch, /stepcast app is older than this extension .*cargo install --path \./);
+  ports[0].deliver({ type: 'hello', protocol: PROTOCOL + 1, version: '0.3.0' });
+  assert.match(host.mismatch, /this stepcast extension is out of date .*click Reload on stepcast/);
+  // One this extension cannot read is from a host it does not match either.
+  ports[0].deliver({ type: 'hello', protocol: 'two' });
+  assert.equal(host.mismatch, hostMismatch(0));
+});
+
+test('a host that has not answered the hello in time is older than the field', async (t) => {
+  const { host } = newHost();
+  host.connect();
+  const why = host.whyIncompatible();
+  t.mock.timers.tick(HOST_HELLO_WAIT_MS - 1);
+  assert.equal(host.mismatch, null);
+  t.mock.timers.tick(1);
+  assert.equal(await why, NO_HOST_HELLO);
+  assert.equal(host.helloWaiters.length, 0);
+  // Its hello, should it come late after all, settles it.
+  ports[0].deliver({ type: 'hello', protocol: PROTOCOL, version: '0.1.0' });
+  assert.equal(await host.whyIncompatible(), null);
+});
+
+test('a start waiting for the hello goes on as soon as it comes, or the connection ends', async () => {
+  const { host } = newHost();
+  host.connect();
+  const why = host.whyIncompatible();
+  ports[0].deliver({ type: 'hello', protocol: PROTOCOL, version: '0.1.0' });
+  assert.equal(await why, null);
+  ports[0].exit();
+  host.connect();
+  const ended = host.whyIncompatible();
+  ports[1].exit();
+  // Nothing is connected: the recorder says so itself.
+  assert.equal(await ended, null);
+  assert.equal(host.helloWaiters.length, 0);
+});
+
+test('a hello from an old port is not taken for the new connection', (t) => {
+  const { host } = newHost();
+  host.connect();
+  ports[0].exit();
+  t.mock.timers.tick(1000);
+  assert.equal(ports.length, 2);
+  ports[0].deliver({ type: 'hello', protocol: PROTOCOL, version: '0.1.0' });
+  assert.equal(host.hostHello, null);
 });
