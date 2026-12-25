@@ -155,24 +155,52 @@
   }
 
   // <curl> (extension/test/panels-curl.test.js runs this part on its own)
-  /** `text` as one POSIX shell word: single-quoted, so nothing in it is expanded. */
+  /** Characters a terminal or a shell reads as more than text when pasted: control characters and line separators. */
+  const UNSAFE_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+
+  /**
+   * `text` as one POSIX shell word. Plain text is single-quoted, so nothing
+   * in it is expanded. Text with a control character is written as $'…',
+   * every such character as escapes of its bytes (\xHH), so none reaches the
+   * terminal raw: pasted, a raw ^C or ESC would act before the shell reads
+   * the line, as DevTools also guards against. A NUL ends a shell word, so
+   * the value stops there when run.
+   */
   function shellQuote(text) {
-    return `'${String(text).replace(/'/g, `'\\''`)}'`;
+    const value = String(text);
+    if (!UNSAFE_CHARS.test(value)) return `'${value.replace(/'/g, `'\\''`)}'`;
+    // As the bytes of the character in UTF-8, \xHH each: the one escape
+    // every shell with $'…' reads (bash 3.2, which macOS has, lacks \u).
+    const hex = (byte) => `\\x${byte.toString(16).padStart(2, '0')}`;
+    const escaped = value.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (c) => {
+      const code = c.charCodeAt(0);
+      if (code < 0x80) return hex(code);
+      if (code < 0x800) return hex(0xc0 | (code >> 6)) + hex(0x80 | (code & 0x3f));
+      return hex(0xe0 | (code >> 12)) + hex(0x80 | ((code >> 6) & 0x3f)) + hex(0x80 | (code & 0x3f));
+    });
+    return `$'${escaped}'`;
   }
 
   /**
    * A cURL command for a HAR entry. Every part the page chose (method, URL,
-   * headers, body) is quoted: a page can send a method like GET`id`.
+   * headers, body) is quoted: a page can send a method like GET`id`, or a
+   * header holding control characters.
    */
   function curlCommand(entry) {
-    const lines = [`curl ${shellQuote(entry.request.url)}`];
-    if (entry.request.method !== 'GET' || entry.request.postData?.text) lines.push(`-X ${shellQuote(entry.request.method)}`);
-    for (const h of entry.request.headers) {
+    const { method, url, headers, postData } = entry.request;
+    const lines = [`curl ${shellQuote(url)}`];
+    if (method === 'HEAD') lines.push('--head');
+    else if (method !== 'GET' || postData?.text) lines.push(`-X ${shellQuote(method)}`);
+    let compressed = false;
+    for (const h of headers) {
       // HTTP/2 pseudo-headers and what curl works out itself.
       if (h.name.startsWith(':') || /^(content-length|host|connection)$/i.test(h.name)) continue;
+      if (/^accept-encoding$/i.test(h.name)) compressed = true;
       lines.push(`-H ${shellQuote(`${h.name}: ${h.value}`)}`);
     }
-    if (entry.request.postData?.text !== undefined) lines.push(`--data-raw ${shellQuote(entry.request.postData.text)}`);
+    if (postData?.text !== undefined) lines.push(`--data-raw ${shellQuote(postData.text)}`);
+    // The response came compressed; curl then decompresses it, as the browser did.
+    if (compressed) lines.push('--compressed');
     return lines.join(' \\\n  ');
   }
   // </curl>
@@ -190,7 +218,8 @@
   }
 
   async function copy(text, done) {
-    const note = text.includes(MASK) ? ' Redacted values stay [redacted]: put real ones in before using it.' : '';
+    let note = text.includes(MASK) ? ' Redacted values stay [redacted]: put real ones in before using it.' : '';
+    if (text.includes('\\x00')) note += ' A NUL byte cannot be passed through a shell, so a value holding one stops there.';
     try {
       await navigator.clipboard.writeText(text);
     } catch {
