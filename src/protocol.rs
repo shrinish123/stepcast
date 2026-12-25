@@ -111,7 +111,8 @@ pub enum FromExtension {
     },
     /// A screenshot, base64-encoded: a WebP, or a JPEG where the browser
     /// cannot encode WebP. `unchanged` says it looks the same as the last
-    /// screenshot sent, which then stands for it; `data` is empty.
+    /// screenshot sent, which then stands for it; `data` is empty. A step's
+    /// screenshot says how it waited for the page in `wait`.
     Shot {
         session: String,
         t: Millis,
@@ -119,6 +120,8 @@ pub enum FromExtension {
         data: String,
         #[serde(default, skip_serializing_if = "is_false")]
         unchanged: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait: Option<ShotWait>,
     },
     SessionEnd {
         session: String,
@@ -210,6 +213,48 @@ pub enum StepKind {
     Submit,
 }
 
+/// How a step's screenshot waited for the page to settle after the step
+/// (extension/src/settle.js): taken once the network and the page were
+/// quiet, at the cap, or at once because the next step came first.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct ShotWait {
+    /// The `t` of the step the screenshot was taken after.
+    pub step: Millis,
+    /// Milliseconds from the step to the screenshot.
+    pub ms: u64,
+    pub outcome: WaitOutcome,
+    /// What was still busy when the screenshot was taken; empty once the
+    /// page settled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub busy: Vec<Busy>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WaitOutcome {
+    /// The network and the page were quiet.
+    Settled,
+    /// The page was still busy when the wait ran out.
+    Timeout,
+    /// The next step came first, so the screenshot shows what this step
+    /// left at that moment.
+    NextStep,
+}
+
+/// What kept the page busy while a step's screenshot waited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Busy {
+    /// A new top-level document was on its way, or not yet watched.
+    Navigation,
+    /// Requests were in flight, or had only just finished.
+    Network,
+    /// The DOM was still changing.
+    Dom,
+    /// Animations were still running.
+    Animation,
+}
+
 /// What the page told us about the element a step acted on.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -257,13 +302,17 @@ pub enum Record {
         text: String,
     },
     /// A screenshot saved next to the events file. An `unchanged` one looked
-    /// the same as the screenshot before it, and names that one's file.
+    /// the same as the screenshot before it, and names that one's file. A
+    /// step's screenshot says how it waited for the page in `wait`; the
+    /// others, and those of sessions recorded before it existed, have none.
     Shot {
         t: Millis,
         label: String,
         file: String,
         #[serde(default, skip_serializing_if = "is_false")]
         unchanged: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait: Option<ShotWait>,
     },
     SessionEnd {
         t: Millis,
@@ -549,8 +598,61 @@ mod tests {
             label: "after click".into(),
             file: "shots/0001.jpg".into(),
             unchanged: true,
+            wait: None,
         };
         assert_eq!(serde_json::to_value(&repeat).unwrap()["unchanged"], true);
+    }
+
+    #[test]
+    fn a_step_screenshot_says_how_it_waited_and_others_say_nothing() {
+        let settled: FromExtension = serde_json::from_value(json!({
+            "type": "shot", "session": "s1", "t": 9.0, "label": "after click", "data": "UklGR",
+            "wait": {"step": 1.5, "ms": 480, "outcome": "settled"}
+        }))
+        .unwrap();
+        let FromExtension::Shot { wait: Some(wait), .. } = settled else {
+            panic!("no wait: {settled:?}")
+        };
+        assert_eq!(
+            wait,
+            ShotWait {
+                step: 1.5,
+                ms: 480,
+                outcome: WaitOutcome::Settled,
+                busy: vec![],
+            }
+        );
+        // Nothing busy is left out, as `unchanged: false` is.
+        assert_eq!(
+            serde_json::to_value(&wait).unwrap(),
+            json!({"step": 1.5, "ms": 480, "outcome": "settled"})
+        );
+
+        let busy: ShotWait = serde_json::from_value(json!({
+            "step": 1.5, "ms": 3000, "outcome": "timeout", "busy": ["navigation", "network", "dom", "animation"]
+        }))
+        .unwrap();
+        assert_eq!(busy.outcome, WaitOutcome::Timeout);
+        assert_eq!(
+            busy.busy,
+            [Busy::Navigation, Busy::Network, Busy::Dom, Busy::Animation]
+        );
+        let next: ShotWait =
+            serde_json::from_value(json!({"step": 1.5, "ms": 20, "outcome": "next-step", "busy": ["dom"]}))
+                .unwrap();
+        assert_eq!(next.outcome, WaitOutcome::NextStep);
+
+        // Records written before `wait` existed read without one, and
+        // records without one are written as before.
+        let old: Record = serde_json::from_value(
+            json!({"type": "shot", "t": 1.0, "label": "after click", "file": "shots/0001.webp"}),
+        )
+        .unwrap();
+        assert!(matches!(old, Record::Shot { wait: None, .. }));
+        assert_eq!(
+            serde_json::to_value(&old).unwrap(),
+            json!({"type": "shot", "t": 1.0, "label": "after click", "file": "shots/0001.webp"})
+        );
     }
 
     #[test]

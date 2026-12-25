@@ -270,6 +270,25 @@ test('steps from a recorded tab reach the host; steps from elsewhere do not', as
   await worker.recorder.stopAll();
 });
 
+test("reports about the page reach the recorder from a tab's top frame only", async () => {
+  const worker = await startWorker();
+  await worker.onHostMessage({ type: 'start' });
+  const [listener] = browser.listeners.message;
+  const seen = [];
+  const onPageSettle = worker.recorder.onPageSettle;
+  worker.recorder.onPageSettle = (...args) => seen.push(args);
+  try {
+    const report = { stepcast: 'settle', watch: 3, state: 'quiet' };
+    assert.equal(listener(report, { tab: { id: 1 }, frameId: 0 }, () => {}), false);
+    listener(report, { tab: { id: 1 }, frameId: 5 }, () => {});
+    listener(report, { frameId: 0 }, () => {});
+    assert.deepEqual(seen, [[1, 3, 'quiet']]);
+  } finally {
+    worker.recorder.onPageSettle = onPageSettle;
+  }
+  await worker.recorder.stopAll();
+});
+
 test('a frame that loads in a recorded tab gets the step listener', async () => {
   const worker = await startWorker();
   await worker.onHostMessage({ type: 'start' });

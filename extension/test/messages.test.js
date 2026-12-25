@@ -17,7 +17,8 @@ const builders = {
   // content/steps.js sends no value for a click.
   step: (m) => messages.step(m.session, { kind: m.kind, element: m.element, url: m.url, t: m.t, value: m.value ?? undefined }),
   mark: (m) => messages.mark(m.session, m.t, m.text),
-  shot: (m) => (m.unchanged ? messages.unchangedShot(m.session, m.t, m.label) : messages.shot(m.session, m.t, m.label, m.data)),
+  shot: (m) =>
+    m.unchanged ? messages.unchangedShot(m.session, m.t, m.label, m.wait) : messages.shot(m.session, m.t, m.label, m.data, m.wait),
   'session-end': (m) => messages.sessionEnd(m.session, m.t, m.reason),
   'video-start': (m) => messages.videoStart(m.session, m.t, m.source, m.mime),
   'video-chunk': (m) => messages.videoChunk(m.session, m.t, m.seq, m.data),
@@ -155,4 +156,22 @@ test('long step fields are cut short, and a data: URL keeps only its type', () =
   assert.equal(built.value.length, 1000);
   assert.equal(messages.step('s', { kind: 'click', url: `data:text/html;base64,${long}` }).url, 'data:text/html;base64,…');
   assert.equal(messages.step('s', { kind: 'click', url: `data:${long}` }).url, 'data:,…');
+});
+
+test("a step screenshot's wait is sent only when it is one, with whole milliseconds and known reasons", () => {
+  const wait = { step: 5, ms: 1234.6, outcome: 'timeout', busy: ['dom', 'sleep', 'network'] };
+  assert.deepEqual(messages.shot('s', 1, 'after click', 'UklGR', wait).wait, {
+    step: 5,
+    ms: 1235,
+    outcome: 'timeout',
+    busy: ['network', 'dom'],
+  });
+  assert.deepEqual(messages.unchangedShot('s', 1, 'after click', { step: 5, ms: -2, outcome: 'settled', busy: [] }).wait, {
+    step: 5,
+    ms: 0,
+    outcome: 'settled',
+  });
+  for (const bad of [null, undefined, {}, { step: 5, ms: 1, outcome: 'done' }, { step: '5', ms: 1, outcome: 'settled' }, { step: 5, ms: NaN, outcome: 'settled' }]) {
+    assert.equal('wait' in messages.shot('s', 1, 'start', 'UklGR', bad), false, JSON.stringify(bad));
+  }
 });

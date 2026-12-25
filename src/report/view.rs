@@ -7,7 +7,7 @@ use super::embed::{Image, Webm};
 use super::model::{self, ConsoleMessage, ConsoleSource, Entry, Headers, Recording, Request, RequestDetail};
 use super::text::{count, truncate};
 use crate::host::video::{SESSION_ENDED, VIDEO_FILE};
-use crate::protocol::{Element, Millis, StepKind};
+use crate::protocol::{Busy, Element, Millis, ShotWait, StepKind, WaitOutcome};
 use askama::Template;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -554,13 +554,17 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<Timel
                 label,
                 file,
                 unchanged,
+                wait,
                 ..
             } => {
-                let detail = if label.is_empty() {
+                let mut detail = if label.is_empty() {
                     format!("at {time}")
                 } else {
                     label.clone()
                 };
+                if let Some(wait) = wait {
+                    detail = format!("{detail} · {}", describe_wait(wait));
+                }
                 // Not embedded again: the row links to the one it repeats.
                 if *unchanged {
                     match shown.get(file.as_str()) {
@@ -615,6 +619,34 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<Timel
         rows.push(row);
     }
     rows
+}
+
+/// How a step's screenshot waited for the page, as its row says it:
+/// `settled after 1.2s`, `page still busy after 3.0s (network)`.
+fn describe_wait(wait: &ShotWait) -> String {
+    let after = seconds(wait.ms as Millis);
+    let busy = || {
+        let reasons: Vec<&str> = wait
+            .busy
+            .iter()
+            .map(|busy| match busy {
+                Busy::Navigation => "new page loading",
+                Busy::Network => "network",
+                Busy::Dom => "page changing",
+                Busy::Animation => "animations",
+            })
+            .collect();
+        if reasons.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", reasons.join(", "))
+        }
+    };
+    match wait.outcome {
+        WaitOutcome::Settled => format!("settled after {after}"),
+        WaitOutcome::Timeout => format!("page still busy after {after}{}", busy()),
+        WaitOutcome::NextStep => format!("taken at the next step, after {after}{}", busy()),
+    }
 }
 
 /// Leaves screenshots out, spread evenly over the session, until those left
@@ -1089,12 +1121,14 @@ mod tests {
                 label: "after save".into(),
                 file: "shots/0001.jpg".into(),
                 unchanged: false,
+                wait: None,
             },
             Record::Shot {
                 t: 1500.0,
                 label: String::new(),
                 file: "shots/0002.jpg".into(),
                 unchanged: false,
+                wait: None,
             },
         ];
         let (rec, html) = page(&records, None);
@@ -1104,6 +1138,62 @@ mod tests {
         assert_eq!(page.timeline[1].detail, "at 1.5s", "never empty");
         assert!(html.contains("Screenshot missing"));
         assert!(!html.contains("<img"));
+    }
+
+    #[test]
+    fn step_screenshots_say_how_long_they_waited_for_the_page() {
+        let shot = |t: f64, label: &str, wait: Option<ShotWait>| Record::Shot {
+            t,
+            label: label.into(),
+            file: "shots/0001.webp".into(),
+            unchanged: false,
+            wait,
+        };
+        let wait = |ms: u64, outcome: WaitOutcome, busy: Vec<Busy>| {
+            Some(ShotWait {
+                step: 0.0,
+                ms,
+                outcome,
+                busy,
+            })
+        };
+        let records = [
+            shot(0.0, "start", None),
+            shot(1.0, "after click", wait(1234, WaitOutcome::Settled, vec![])),
+            shot(
+                2.0,
+                "after submit",
+                wait(3000, WaitOutcome::Timeout, vec![Busy::Network, Busy::Dom]),
+            ),
+            shot(
+                3.0,
+                "after click",
+                wait(
+                    10000,
+                    WaitOutcome::Timeout,
+                    vec![Busy::Navigation, Busy::Animation],
+                ),
+            ),
+            shot(
+                4.0,
+                "after input",
+                wait(80, WaitOutcome::NextStep, vec![Busy::Network]),
+            ),
+        ];
+        let (rec, html) = page(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        let details: Vec<&str> = page.timeline.iter().map(|row| row.detail.as_str()).collect();
+        assert_eq!(
+            details,
+            [
+                "start",
+                "after click · settled after 1.2s",
+                "after submit · page still busy after 3.0s (network, page changing)",
+                "after click · page still busy after 10.0s (new page loading, animations)",
+                "after input · taken at the next step, after 0.1s (network)",
+            ]
+        );
+        assert!(html.contains("after click · settled after 1.2s"));
     }
 
     #[test]
@@ -1117,6 +1207,7 @@ mod tests {
             label: label.into(),
             file: file.into(),
             unchanged,
+            wait: None,
         };
         let records = [
             shot(1000.0, "start", "shots/0001.webp", false),
@@ -1174,6 +1265,7 @@ mod tests {
             label: "after click".into(),
             file: file.into(),
             unchanged,
+            wait: None,
         };
         let records = [
             // Missing from the folder.
@@ -1211,6 +1303,7 @@ mod tests {
                 label: format!("shot {i}"),
                 file: "shots/0001.webp".into(),
                 unchanged: i > 0,
+                wait: None,
             })
             .collect();
         let rec = Recording::from_records(&records, None);
@@ -1405,6 +1498,7 @@ mod tests {
                 label: format!("shot {i}"),
                 file,
                 unchanged: false,
+                wait: None,
             });
         }
         let rec = Recording::from_records(&records, None);

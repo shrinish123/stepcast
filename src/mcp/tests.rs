@@ -7,7 +7,10 @@ use super::{to_result, tool_list};
 use crate::host::store::SessionStore;
 use crate::image::ImageFormat;
 use crate::paths::Paths;
-use crate::protocol::{ControlRequest, ControlResponse, Element, FailedSession, FromExtension, StepKind};
+use crate::protocol::{
+    Busy, ControlRequest, ControlResponse, Element, FailedSession, FromExtension, ShotWait, StepKind,
+    WaitOutcome,
+};
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -368,11 +371,9 @@ fn get_screenshot_returns_the_jpeg_of_an_older_session() {
     assert!(err(&tools, "get_screenshot", json!({"index": 0})).contains("missing"));
 }
 
-/// Records a session with a WebP after a click and an unchanged screenshot
-/// after the next one, as the extension sends them.
-fn record_webp_session(paths: &Paths) {
-    let mut store = SessionStore::new(paths.sessions());
-    let step = |t: f64, name: &str| FromExtension::Step {
+/// A click on the button `name` in session [`NEWER`].
+fn click(t: f64, name: &str) -> FromExtension {
+    FromExtension::Step {
         session: NEWER.into(),
         t,
         kind: StepKind::Click,
@@ -383,8 +384,12 @@ fn record_webp_session(paths: &Paths) {
         },
         url: "https://app.test/".into(),
         value: None,
-    };
-    let shot = |t: f64, unchanged: bool| FromExtension::Shot {
+    }
+}
+
+/// A WebP screenshot after a click in session [`NEWER`], or an unchanged one.
+fn shot_after_click(t: f64, unchanged: bool, wait: Option<ShotWait>) -> FromExtension {
+    FromExtension::Shot {
         session: NEWER.into(),
         t,
         label: "after click".into(),
@@ -394,28 +399,140 @@ fn record_webp_session(paths: &Paths) {
             PIXEL_WEBP.into()
         },
         unchanged,
+        wait,
+    }
+}
+
+/// Records session [`NEWER`] from `msgs`, between its start at 1000 and its end at 3000.
+fn record_newer(paths: &Paths, msgs: Vec<FromExtension>) {
+    let mut store = SessionStore::new(paths.sessions());
+    let start = FromExtension::SessionStart {
+        session: NEWER.into(),
+        t: 1000.0,
+        url: "https://app.test/".into(),
+        title: "App".into(),
+        request: None,
     };
-    let msgs = [
-        FromExtension::SessionStart {
-            session: NEWER.into(),
-            t: 1000.0,
-            url: "https://app.test/".into(),
-            title: "App".into(),
-            request: None,
-        },
-        step(1100.0, "Open"),
-        shot(1500.0, false),
-        step(2100.0, "Open again"),
-        shot(2500.0, true),
-        FromExtension::SessionEnd {
-            session: NEWER.into(),
-            t: 3000.0,
-            reason: "stopped".into(),
-        },
-    ];
-    for msg in msgs {
+    let end = FromExtension::SessionEnd {
+        session: NEWER.into(),
+        t: 3000.0,
+        reason: "stopped".into(),
+    };
+    for msg in std::iter::once(start).chain(msgs).chain([end]) {
         store.handle(msg).unwrap();
     }
+}
+
+/// Records a session with a WebP after a click and an unchanged screenshot
+/// after the next one, as the extension sends them.
+fn record_webp_session(paths: &Paths) {
+    record_newer(
+        paths,
+        vec![
+            click(1100.0, "Open"),
+            shot_after_click(1500.0, false, None),
+            click(2100.0, "Open again"),
+            shot_after_click(2500.0, true, None),
+        ],
+    );
+}
+
+#[test]
+fn a_click_that_opens_a_page_keeps_its_screenshot() {
+    let (_tmp, paths, tools) = setup();
+    let navigated = FromExtension::Cdp {
+        session: NEWER.into(),
+        t: 1400.0,
+        method: "Page.frameNavigated".into(),
+        params: json!({"frame": {"id": "top", "url": "https://app.test/next"}}),
+    };
+    let wait = ShotWait {
+        step: 1100.0,
+        ms: 900,
+        outcome: WaitOutcome::Settled,
+        busy: vec![],
+    };
+    // The screenshot waited for the new page, so it comes after the page change.
+    record_newer(
+        &paths,
+        vec![
+            click(1100.0, "Next"),
+            navigated,
+            shot_after_click(2000.0, false, Some(wait)),
+        ],
+    );
+    let steps = ok(&tools, "get_steps", json!({"session": NEWER}));
+    let items = steps["items"].as_array().unwrap();
+    let kinds: Vec<_> = items.iter().map(|item| item["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["click", "navigation"]);
+    assert_eq!(items[0]["screenshot"], 0);
+    assert_eq!(items[0]["screenshot_wait"]["outcome"], "settled");
+    assert!(items[1].get("screenshot").is_none());
+    let (info, _, _) = screenshot(&tools, json!({"session": NEWER, "step": 0}));
+    assert_eq!(info["index"], 0);
+}
+
+#[test]
+fn screenshots_say_how_they_waited_for_the_page_and_belong_to_their_own_step() {
+    let (_tmp, paths, tools) = setup();
+    let wait = |step: f64, ms: u64, outcome: WaitOutcome, busy: Vec<Busy>| {
+        Some(ShotWait {
+            step,
+            ms,
+            outcome,
+            busy,
+        })
+    };
+    // The second click came 200 ms after the first, before its page
+    // settled, so the first one's screenshot was taken just after it.
+    record_newer(
+        &paths,
+        vec![
+            click(1100.0, "Open"),
+            click(1300.0, "Save"),
+            shot_after_click(
+                1310.0,
+                false,
+                wait(1100.0, 210, WaitOutcome::NextStep, vec![Busy::Network]),
+            ),
+            shot_after_click(1900.0, true, wait(1300.0, 600, WaitOutcome::Settled, vec![])),
+        ],
+    );
+    let steps = ok(&tools, "get_steps", json!({"session": NEWER}));
+    let items = steps["items"].as_array().unwrap();
+    let linked: Vec<_> = items
+        .iter()
+        .map(|item| {
+            (
+                item["element"]["name"].clone(),
+                item["screenshot"].clone(),
+                item["screenshot_wait"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        linked,
+        [
+            (
+                json!("Open"),
+                json!(0),
+                json!({"step_t_ms": 100, "waited_ms": 210, "outcome": "next-step", "busy": ["network"]})
+            ),
+            (
+                json!("Save"),
+                json!(1),
+                json!({"step_t_ms": 300, "waited_ms": 600, "outcome": "settled"})
+            ),
+        ]
+    );
+    let (info, _, _) = screenshot(&tools, json!({"session": NEWER, "step": 1}));
+    assert_eq!(info["index"], 1);
+    assert_eq!(info["unchanged"], true);
+    assert_eq!(info["t_ms"], 900);
+    assert_eq!(
+        info["wait"],
+        json!({"step_t_ms": 300, "waited_ms": 600, "outcome": "settled"})
+    );
 }
 
 #[test]
@@ -442,6 +559,7 @@ fn get_screenshot_returns_webp_and_says_which_are_unchanged() {
     );
     assert_eq!(info["t_ms"], 1500);
     assert_eq!(info["screenshots"], 2);
+    assert!(info.get("wait").is_none(), "recorded without one: {info}");
 
     // The MIME type comes from the bytes, which the client decodes.
     let shot = paths.session(NEWER).join("shots/0001.webp");
