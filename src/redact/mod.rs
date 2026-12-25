@@ -263,8 +263,17 @@ impl Redactor {
         let secret_code = holds_secret_code(map);
         // An LLM's log probabilities: `{"token": "Hello", "logprob": -0.1}`.
         let logprob = map.contains_key("logprob");
+        // An AWS access key ID beside it: a secret access key's shape is a secret.
+        let aws_pair = map.values().any(|v| v.as_str().is_some_and(is_aws_key_id));
         self.mask_preview_of_pair(map);
         for (key, child) in map.iter_mut() {
+            if let Value::String(text) = child
+                && is_aws_secret_shape(text)
+                && (aws_pair || key.to_ascii_lowercase().contains("aws"))
+            {
+                *text = self.mask_key("aws_secret_access_key", text);
+                continue;
+            }
             if let (Some(name), "value" | "valuePreview") = (secret_name.as_deref(), key.as_str()) {
                 self.mask_preview(child, rules::recall_for(name));
                 continue;
@@ -519,6 +528,23 @@ impl Redactor {
 
 /// Whether a value is exactly what this module writes in place of a secret:
 /// the mask, or an auth scheme followed by it (`Bearer [redacted]`).
+/// `AKIA…` or `ASIA…`: an AWS access key ID (20 characters).
+fn is_aws_key_id(value: &str) -> bool {
+    value.len() == 20
+        && (value.starts_with("AKIA") || value.starts_with("ASIA"))
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+/// The shape of an AWS secret access key: 40 characters of base64.
+fn is_aws_secret_shape(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+' | b'='))
+}
+
 pub(super) fn is_masked(value: &str) -> bool {
     value == MASK
         || value
@@ -676,6 +702,22 @@ fn is_url_key(key: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn aws_secret_keys_beside_their_id_or_under_an_aws_name() {
+        let mut r = Redactor::new();
+        let mut v = json!({"k": "AKIAIOSFODNN7EXAMPLE", "v": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "n": "plain"});
+        r.redact_json(&mut v);
+        assert!(!v.to_string().contains("wJalrXUtnFEMI"), "{v}");
+        assert_eq!(v["n"], "plain");
+        let mut named = json!({"awsKey": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"});
+        r.redact_json(&mut named);
+        assert!(!named.to_string().contains("wJalrXUtnFEMI"), "{named}");
+        // Forty characters alone, under an ordinary name, are left: a hash, an ID.
+        let mut alone = json!({"sha": "0123456789abcdef0123456789abcdef01234567"});
+        r.redact_json(&mut alone);
+        assert_eq!(alone["sha"], "0123456789abcdef0123456789abcdef01234567");
+    }
 
     #[test]
     fn json_masks_nested_secret_objects() {
