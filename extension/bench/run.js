@@ -87,7 +87,7 @@ const killBrowsers = () => {
   for (const child of browsers) child.kill('SIGKILL');
 };
 process.on('exit', killBrowsers);
-for (const signal of ['SIGINT', 'SIGTERM']) {
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   process.on(signal, () => {
     killBrowsers();
     process.exit(1);
@@ -210,7 +210,17 @@ function statsDelta(before, after) {
     const was = before.byType[type] ?? { messages: 0, bytes: 0 };
     if (entry.messages > was.messages) byType[type] = { messages: entry.messages - was.messages, bytes: entry.bytes - was.bytes };
   }
-  return { messages: after.messages - before.messages, bytes: after.bytes - before.bytes, byType };
+  const ms = Number.isFinite(after.savedAt) && Number.isFinite(before.savedAt) ? after.savedAt - before.savedAt : null;
+  return { messages: after.messages - before.messages, bytes: after.bytes - before.bytes, byType, ms };
+}
+
+/**
+ * The CPU time each of Chrome's processes has used so far, in ms, by pid,
+ * as the system counts it (SystemInfo.getProcessInfo), with when it was read.
+ */
+async function processCpuTimes(cdp) {
+  const { processInfo } = await cdp.send('SystemInfo.getProcessInfo');
+  return { at: Date.now(), ms: new Map(processInfo.map((p) => [p.id, { type: p.type, ms: p.cpuTime * 1000 }])) };
 }
 
 /** CPU time `pid` has used, in ms, from ps (to 10 ms); null when it cannot be read. */
@@ -349,18 +359,22 @@ async function measure(context, { options, scenario }) {
   }
   const atStart = await page.evaluate('window.__benchReset()');
   const before = await metrics(page);
-  const hostBefore = readStats(context.statsFile);
-  const hostCpuBefore = await cpuMsOf(hostBefore?.hostPid);
   const load = loadavg()[0];
   // The trace counts only what ran between these marks, and CPU rates divide by the time between them.
   await page.evaluate(`console.timeStamp(${JSON.stringify(START_MARK)})`);
   const t0 = Date.now();
+  // The host's counts and CPU, read just inside the marks; the tap's own
+  // save times say what span its counts cover.
+  const hostBefore = readStats(context.statsFile);
+  const hostCpuBefore = await cpuMsOf(hostBefore?.hostPid);
+  const processesBefore = await processCpuTimes(cdp);
   await SCENARIOS[scenario].drive(page, options.seconds * 1000);
+  const processesAfter = await processCpuTimes(cdp);
+  const hostAfter = readStats(context.statsFile);
+  const hostCpuAfter = await cpuMsOf(hostAfter?.hostPid);
   await page.evaluate(`console.timeStamp(${JSON.stringify(END_MARK)})`);
   let wallMs = Date.now() - t0;
   const after = await metrics(page);
-  const hostAfter = readStats(context.statsFile);
-  const hostCpuAfter = await cpuMsOf(hostAfter?.hostPid);
   if (options.profile) {
     for (const [name, target] of [['page', page], ['worker', sw]]) {
       if (!target) continue;
@@ -417,8 +431,28 @@ async function measure(context, { options, scenario }) {
       gpu: gpuPid ? processCpu(threads, gpuPid) : 0,
       all,
     };
-    context.pids = { page: pagePid, extension: extPid, browser: browserPid };
+    context.pids = { page: pagePid, extension: extPid, browser: browserPid, gpu: gpuPid };
   }
+  // The same processes, as the system counts their CPU: every thread, which
+  // the trace's task events do not all show (a worker's own JavaScript and
+  // what it waits on synchronously, such as encoding a canvas, are missing
+  // from them). Per second of the time between the two readings.
+  const pids = context.pids ?? {};
+  const spent = (pid) => {
+    const was = processesBefore.ms.get(pid);
+    const now = processesAfter.ms.get(pid);
+    return was && now ? now.ms - was.ms : null;
+  };
+  let allOs = 0;
+  for (const [pid, now] of processesAfter.ms) allOs += now.ms - (processesBefore.ms.get(pid)?.ms ?? 0);
+  const osCpu = {
+    spanMs: processesAfter.at - processesBefore.at,
+    page: spent(pids.page),
+    extension: spent(pids.extension),
+    browser: spent(pids.browser),
+    gpu: spent(pids.gpu),
+    all: allOs,
+  };
   const counted = options.countEvents && sw ? await sw.evaluate('globalThis.__benchCounts') : undefined;
   const probe = await page.evaluate('window.__bench');
   const inputs = probe?.inputs ?? [];
@@ -427,6 +461,7 @@ async function measure(context, { options, scenario }) {
     load,
     wallMs,
     cpu,
+    osCpu,
     counted,
     // What the host was sent while the scenario ran (the tap saves its counts every 250 ms).
     window: hostBefore && hostAfter ? statsDelta(hostBefore, hostAfter) : null,
@@ -578,25 +613,28 @@ async function main() {
       await soak(options, server);
       return;
     }
-    // Interleaved: run 1 of every combination, then run 2, and so on. Each
-    // run rotates the order of the modes and variants within a scenario, so
-    // none of them always goes first (or last) after the previous browser.
+    // Interleaved: run 1 of every combination, then run 2, and so on.
+    // Within a scenario, each run rotates the order of the modes, and the
+    // variants of a mode run back to back in alternating order (A B, then
+    // B A: ABBA), so a variant compared with another never always goes
+    // first, or always follows the same mode.
     const plans = [];
     for (let run = 1; run <= options.runs; run += 1) {
       for (const scenario of options.scenarios) {
-        const combinations = [];
-        for (const mode of options.modes) {
+        const shift = (run - 1) % options.modes.length;
+        const modes = [...options.modes.slice(shift), ...options.modes.slice(0, shift)];
+        for (const mode of modes) {
           const variants = mode === 'none' ? [{ name: '-', dir: '' }] : options.variants;
-          for (const variant of variants) combinations.push({ scenario, mode, variant, run });
+          const ordered = run % 2 === 1 ? variants : [...variants].reverse();
+          for (const variant of ordered) plans.push({ scenario, mode, variant, run });
         }
-        const shift = (run - 1) % combinations.length;
-        plans.push(...combinations.slice(shift), ...combinations.slice(0, shift));
       }
     }
     // A file of this invocation's own, so runs of another one never mix in.
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     const results = join(options.out, `results-${stamp}.jsonl`);
     console.log(`results go to ${results}`);
+    let failed = 0;
     for (const [index, plan] of plans.entries()) {
       try {
         const result = await oneRun(options, server, plan, index);
@@ -607,11 +645,16 @@ async function main() {
             `host ${result.host?.messages ?? 0} msgs ${((result.host?.bytes ?? 0) / 1e6).toFixed(2)} MB, load ${result.load.toFixed(0)}`,
         );
       } catch (error) {
+        failed += 1;
         console.error(`${plan.scenario} ${plan.variant.name} ${plan.mode} #${plan.run} failed: ${error.stack}`);
         appendFileSync(results, `${JSON.stringify({ ...plan, variant: plan.variant.name, error: String(error) })}\n`);
       }
     }
     console.log(`results in ${results}`);
+    if (failed > 0) {
+      console.error(`${failed} of ${plans.length} runs failed`);
+      process.exitCode = 1;
+    }
   } finally {
     server.close();
   }

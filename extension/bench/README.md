@@ -25,9 +25,12 @@ native host is registered in that profile only, through `bench/host-tap.js`,
 which passes every byte through to `target/release/stepcast` and counts the
 messages and bytes the extension sends it. Nothing is installed for your own
 Chrome, and `~/.stepcast` is not touched. A run's profile and
-`STEPCAST_HOME` are removed when it ends, unless `--keep`; the browsers (and
-with them their hosts) are killed however the benchmark ends. Recording starts and stops with
-the CLI (`stepcast start --match`, `stepcast stop`), as an agent would.
+`STEPCAST_HOME` are removed when it ends, unless `--keep`. The benchmark
+talks to Chrome over `--remote-debugging-pipe`, so a browser (and with it
+its host) exits with the benchmark however that ends, `kill -9` included.
+Recording starts and stops with the CLI (`stepcast start --match`,
+`stepcast stop`), as an agent would. The benchmark exits non-zero when a
+run fails, and the summary lists the failed runs.
 
 Options:
 
@@ -35,10 +38,14 @@ Options:
   `none` is Chrome without the extension, `off` the extension loaded and
   connected but not recording, `on` recording, `video` recording with
   `--video` (a screencast).
-- `--variant name=dir`, more than once, compares extension folders, e.g. a
-  copy of `main` (`git archive origin/main extension | tar -x -C /tmp/base`)
-  against this checkout. Runs of every variant and mode are interleaved, and
-  each round of runs rotates their order.
+- `--variant name=folder`, more than once, compares extension folders: the
+  folder that holds `manifest.json`. For a copy of `main`,
+  `mkdir /tmp/base && git archive origin/main extension | tar -x -C /tmp/base`
+  makes `/tmp/base/extension`, so pass `--variant main=/tmp/base/extension
+  --variant mine=.` from `extension/`. Without `--variant`, this checkout's
+  extension is measured, named `current`. Runs of every variant and mode are
+  interleaved: each round rotates the order of the modes, and runs the
+  variants of a mode back to back, in turn first and last (A B, then B A).
 - `--runs`, `--seconds`: how many runs of each, and how long each records.
 - `--profile` saves a sampled CPU profile of the page and the worker next to
   each run (read it with `node bench/profile-summary.js <file>`);
@@ -47,7 +54,8 @@ Options:
 - `--soak --minutes 30` records one page for that long and samples memory
   once a minute, to find leaks.
 - `node bench/shots.js` times one step screenshot stage by stage: Chrome's
-  capture, then each stage of `src/screenshots.js`, in a worker.
+  capture, then each stage of `src/screenshots.js`, in a worker, as wall
+  time and as the CPU time of the processes doing it.
 
 ## Scenarios
 
@@ -67,19 +75,27 @@ Pages in `bench/pages/`, served from 127.0.0.1 with their API by
 ## What is measured
 
 The machine these numbers come from is shared and often heavily loaded, so
-the CPU measures are ones load inflates the least, and each run records the
-load average. The scenario is marked in the trace (`console.timeStamp` in
-the page when it starts and ends); only what ran between the marks counts,
-a task across a mark by its share, and rates are per second of the marked
-span.
+the CPU measures are CPU time, not wall time, and each run records the load
+average.
 
-- CPU as thread time (`tdur` of each thread's top-level tasks in a Chrome
-  trace), per second of the scenario: the page's main thread, its whole
-  renderer, the extension's service worker, the offscreen document (the
-  extension process's main thread), the browser process and the GPU process.
+- CPU per process, as the system counts it ("(OS)" columns): the CPU time
+  of the page's renderer, the extension's process (its worker, the offscreen
+  document, and the threads that encode screenshots and video), the browser
+  and the GPU process, from `SystemInfo.getProcessInfo` at the start and the
+  end of the scenario, per second between the two. This is the measure to
+  read for what recording costs: it counts every thread.
+- CPU per thread, from a Chrome trace: thread time (`tdur`) of each
+  thread's top-level tasks, counted between `console.timeStamp` marks the
+  page puts at the scenario's start and end (a task across a mark by its
+  share), per second of the marked span. It tells which thread does the
+  work, but it misses some: a worker's own JavaScript, and what it waits on
+  in the same task (encoding a canvas), do not all show as tasks in the
+  trace, so the worker and the extension process come out several times too
+  low there (on `static`, 9 ms/s against 62 ms/s counted by the system).
   "Extension scripts in page" is the thread time of the outermost script
   calls on the page's main thread that run the extension's own scripts
-  (rrweb, the step listener, the settle watcher).
+  (rrweb, the step listener, the settle watcher); the page's main thread
+  does show them.
 - Input, from a probe in the page: how long a click or key waits before its
   first listener runs (input delay), and how long all its listeners take
   ("handler max", which includes the rrweb work a click's DOM changes cause:
@@ -97,8 +113,8 @@ span.
 - What reaches the host: messages and bytes a second, by type, and the size
   of the saved session.
 
-Other wall-clock times (the screenshot stages, `stop ms`) are medians, and
-move with the load.
+Other wall-clock times (`stop ms`, the screenshot stages' wall column) are
+medians, and move with the load.
 
 ## Baseline
 

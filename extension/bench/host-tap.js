@@ -86,6 +86,7 @@ process.stdin.on('data', (chunk) => {
 
 function save() {
   try {
+    stats.savedAt = Date.now();
     writeFileSync(statsFile, JSON.stringify(stats, null, 1));
   } catch {
     // The run's folder is gone.
