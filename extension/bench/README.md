@@ -182,16 +182,19 @@ memory-infra dumps of the page's renderer one minute into a recording and
 PartitionAlloc" columns of a run, or of each minute of a `--soak`, read the
 same dump):
 
-| page, minutes | without the extension | recording, main | recording, body buffer capped | Network domain off | Network domain reset each minute |
+| page, minutes | without the extension | recording, main | recording, bodies capped at 64 MiB / 1 MiB | Network domain off | Network domain reset each minute |
 | --- | --- | --- | --- | --- | --- |
-| json, PartitionAlloc, 1 → 5 | 1.5 → 1.8 MB | 116 → 213 MB | 22 → 21 MB | – | – |
-| spa, Blink heap growth in 8 | +13 MB | +25 to +33 MB | +29 MB | +18 MB | +16 MB |
-| spa, PartitionAlloc growth in 8 | −0.5 MB | +4.6 to +6.2 MB | +4.9 MB (capped at 16) | +0.4 MB | +0.3 MB |
+| json, PartitionAlloc, 1 → 5 | 1.5 → 1.8 MB | 116 → 213 MB | 47 → 78 MB | – | – |
+| spa, Blink heap growth in 8 | +13 MB | +25 to +33 MB | +29 MB (16 MiB / 2 MiB) | +18 MB | +16 MB |
+| spa, PartitionAlloc growth in 8 | −0.5 MB | +4.6 to +6.2 MB | +4.9 MB (16 MiB / 2 MiB) | +0.4 MB | +0.3 MB |
 
 - With the Network domain on, the page's renderer kept the body of every
   response, up to Chrome's default buffer of hundreds of MB: 213 MB after
   5 minutes of a page fetching 2 MB of JSON every 2 s. The recorder now caps
-  it at 16 MB (2 MB a body); bodies are read as their requests end.
+  it at 64 MiB in all and 1 MiB a body (78 MB on that page, where the 2 MB
+  answers are no longer kept); 64 MiB holds a burst of large bodies until
+  they are read, where 16 MiB lost some (the spa rows were measured at
+  16 MiB / 2 MiB, which the Blink heap growth does not depend on).
 - The Network domain also keeps a record of every request until the page
   navigates: about 1.5 MB a minute more of Blink's heap on a page that
   makes three requests a second and never navigates. Only switching the
