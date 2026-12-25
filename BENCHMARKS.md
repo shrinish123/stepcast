@@ -64,7 +64,9 @@ phase also reports measures that do not depend on the load:
   kernel's work for the process, so they still rise a few percent on a very
   busy machine.
 - **allocs / MB allocated**: every allocation and the bytes asked for, from a
-  counting global allocator in the bench.
+  counting global allocator in the bench. A `realloc` counts as one
+  allocation of its new size (and frees the old one), so a vector grown by
+  doubling counts once per growth, and its bytes once per copy.
 - **peak heap MB**: the most live heap at once during the phase.
 - **peak RSS MB**: `/usr/bin/time -l`'s maximum resident set size of the
   child process.

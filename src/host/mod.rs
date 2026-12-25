@@ -14,10 +14,12 @@
 //! large session, is built without the host lock too (see [`Ended`]).
 //!
 //! Losing little: events are written to disk each time the host has handled
-//! all the input it has read, so a host that is killed loses at most the
-//! messages still on their way. A panic while handling one message is
-//! logged and that message skipped; the CLI requests waiting on it are
-//! answered.
+//! all the input it has read, and while it is kept busy, whenever 8 KiB wait
+//! in a file's buffer or a quarter of a second has passed since it was last
+//! written ([`store::FLUSH_BYTES`], [`store::FLUSH_AGE`]), so a host that is
+//! killed loses at most that, and the messages still on their way. A panic
+//! while handling one message is logged and that message skipped; the CLI
+//! requests waiting on it are answered.
 //!
 //! Exiting: when the browser closes the connection, or the host receives
 //! SIGTERM or SIGINT, the host gives up the control socket (so the CLI
@@ -453,14 +455,23 @@ impl Host {
     }
 
     /// Writes the events of the open sessions to disk.
-    // Written before the bump to Rust 1.88 (which rmcp needs), from which
-    // clippy suggests let-chains. Remove once the stacked PRs have landed.
-    #[allow(clippy::collapsible_if)]
     pub fn flush(&mut self) {
-        if let Err(err) = self.store.flush() {
-            if self.failures.count("", "flush") {
-                log::info(&format!("error: {err:#}"));
-            }
+        let flushed = self.store.flush();
+        self.flushed(flushed);
+    }
+
+    /// Writes the events of the open sessions whose buffers are due (see
+    /// [`store::FLUSH_BYTES`]), while more input waits.
+    pub fn flush_due(&mut self) {
+        let flushed = self.store.flush_due(Instant::now());
+        self.flushed(flushed);
+    }
+
+    fn flushed(&mut self, result: Result<()>) {
+        if let Err(err) = result
+            && self.failures.count("", "flush")
+        {
+            log::info(&format!("error: {err:#}"));
         }
     }
 
@@ -1124,6 +1135,8 @@ fn serve_extension<R: Read>(input: &mut BufReader<R>, host: &Mutex<Host>, outbox
             let ended = msg.and_then(|msg| host.handle_message(msg));
             if caught_up {
                 host.flush();
+            } else {
+                host.flush_due();
             }
             (ended, host.take_outgoing())
         };
