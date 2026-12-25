@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 
 /// Words in a field's name, id, placeholder or label that mark it secret,
 /// matched as whole words (`SECRET_WORDS` in fields.js).
-const SECRET_WORDS: [&str; 45] = [
+const SECRET_WORDS: [&str; 51] = [
     "password",
     "passwd",
     "pass",
@@ -61,25 +61,35 @@ const SECRET_WORDS: [&str; 45] = [
     "aadhaar",
     "aadhar",
     "pan",
+    "key",
+    "keys",
+    "passkey",
+    "privkey",
+    "seed",
+    "wallet",
 ];
 
 /// Parts of a word that mark it secret wherever they are in it
 /// (`userPassword`, `authtoken`, `clientsecret`, `otpcode`, `cardcvc`):
 /// `SECRET_PARTS` in fields.js.
-const SECRET_PARTS: [&str; 9] = [
+const SECRET_PARTS: [&str; 8] = [
     "password",
     "passwd",
     "token",
     "secret",
-    "otp",
     "cvv",
     "cvc",
     "creditcard",
     "cardnum",
 ];
 
+/// Parts that mark a word secret at its start or its end only (`otpcode`,
+/// `userotp`, `totp`, but not `footprint` or `hotpot`): `SECRET_EDGES` in
+/// fields.js.
+const SECRET_EDGES: [&str; 1] = ["otp"];
+
 /// `SECRET_PHRASES` in fields.js, matched in the hints as they are.
-const SECRET_PHRASES_SOURCE: &str = r"\bcc[\s_-]?(num|number|no)\b|api[\s_-]?key|one[\s_-]?time|(security|verification|verify|auth|recovery|backup|sms|mfa|2fa|otp)[\s_-]?code|two[\s_-]?factor|social[\s_-]?security|access[\s_-]?key|private[\s_-]?key|licen[cs]e[\s_-]?key|(recovery|seed|secret|backup)[\s_-]?(phrase|words?)";
+const SECRET_PHRASES_SOURCE: &str = r"\bcc[\s_-]?(num|number|no)\b|api[\s_-]?key|one[\s_-]?time|(security|verification|verify|auth|recovery|backup|sms|mfa|2fa|otp)[\s_-]?code|two[\s_-]?factor|social[\s_-]?security|access[\s_-]?(key|code)|private[\s_-]?key|licen[cs]e[\s_-]?key|(recovery|seed|secret|backup)[\s_-]?(phrase|words?)";
 /// `SECRET_WORD_PAIRS` in fields.js, matched in the hints' words.
 const SECRET_WORD_PAIRS_SOURCE: &str =
     r"\b(account|routing) (number|num|no)\b|\bsecurity (answer|question)\b";
@@ -222,7 +232,11 @@ impl FieldHints {
             || SECRET_PHRASES.is_match(&hints)
             || SECRET_WORD_PAIRS.is_match(&split.join(" "))
             || split.iter().any(|word| {
-                SECRET_WORDS.contains(&word.as_str()) || SECRET_PARTS.iter().any(|part| word.contains(part))
+                SECRET_WORDS.contains(&word.as_str())
+                    || SECRET_PARTS.iter().any(|part| word.contains(part))
+                    || SECRET_EDGES
+                        .iter()
+                        .any(|edge| word.starts_with(edge) || word.ends_with(edge))
             })
     }
 }
@@ -294,6 +308,9 @@ mod tests {
         let parts = js_constant("SECRET_PARTS");
         let js_parts: Vec<&str> = parts.split('\'').skip(1).step_by(2).collect();
         assert_eq!(SECRET_PARTS.to_vec(), js_parts);
+        let edges = js_constant("SECRET_EDGES");
+        let js_edges: Vec<&str> = edges.split('\'').skip(1).step_by(2).collect();
+        assert_eq!(SECRET_EDGES.to_vec(), js_edges);
         assert_eq!(js_regex("SECRET_PHRASES"), SECRET_PHRASES_SOURCE);
         assert!(
             js_constant("SECRET_PHRASES").ends_with("/i"),
@@ -331,6 +348,13 @@ mod tests {
             json!({"name": "two_factor_code"}),
             json!({"name": "license_key"}),
             json!({"name": "recovery_phrase"}),
+            json!({"name": "key"}),
+            json!({"name": "passkey"}),
+            json!({"name": "privKey"}),
+            json!({"name": "seed"}),
+            json!({"name": "access_code"}),
+            json!({"name": "userotp"}),
+            json!({"name": "otp_code"}),
         ] {
             assert!(input(attributes.clone()).looks_secret(), "{attributes}");
         }
@@ -386,6 +410,8 @@ mod tests {
             json!({"name": "zipcode", "inputmode": "numeric", "maxlength": "6"}),
             json!({"name": "code", "maxlength": "6"}),
             json!({"name": "promo_code", "inputmode": "numeric"}),
+            json!({"name": "footprint"}),
+            json!({"name": "hotpot"}),
             json!({}),
         ] {
             assert!(!input(attributes.clone()).looks_secret(), "{attributes}");
