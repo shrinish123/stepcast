@@ -1703,10 +1703,10 @@ export class Recorder {
     // such a screenshot is never taken for unchanged.
     const documentNumber = session.document;
     const sameDocument = documentNumber === documentBefore;
-    // A capture that cannot be read or encoded in time is sent as
-    // captured, so it never holds up the screenshots after it, or the stop.
-    // It is then a JPEG at the capture quality, larger than usual, but this
-    // is rare.
+    // A capture that cannot be read and encoded in time (one budget for
+    // both, from when the reading starts) is sent as captured, so it never
+    // holds up the screenshots after it, or the stop. It is then a JPEG at
+    // the capture quality, larger than usual, but this is rare.
     const asCaptured = { fingerprint: null, encode: async () => data, release() {} };
     // A step's screenshot captured byte for byte like the last one sent (a
     // click that changed nothing) is unchanged without being decoded; so it
@@ -1716,16 +1716,20 @@ export class Recorder {
     // is compared with the one sent just before it. A read that is not
     // needed after all is let go of unused.
     let reading = null;
-    const read = () =>
-      (reading ??= withTimeout(readScreenshot(data), this.timeouts.shot, 'reading the screenshot timed out').then(
+    let deadline = null;
+    const left = () => Math.max(0, deadline - Date.now());
+    const read = () => {
+      deadline ??= Date.now() + this.timeouts.shot;
+      return (reading ??= withTimeout(readScreenshot(data), left(), 'reading the screenshot timed out').then(
         (got) => {
           if (abandoned) got.release();
           return got;
         },
         () => asCaptured,
       ));
+    };
     let abandoned = false;
-    if (!(mayBeUnchanged && sameDocument && session.lastShot?.capture === data)) read();
+    if (!sameCapture()) read();
     const sent = session.shotsSent.then(async () => {
       try {
         // A stop does not wait for a screenshot it would not send.
@@ -1743,7 +1747,7 @@ export class Recorder {
           return;
         }
         // Encoded only now that it is sent whole: most of what a screenshot costs.
-        const picture = await withTimeout(shot.encode(), this.timeouts.shot, 'encoding the screenshot timed out').catch(() => data);
+        const picture = await withTimeout(shot.encode(), left(), 'encoding the screenshot timed out').catch(() => data);
         if (!wanted()) return;
         if (this.post(session, messages.shot(session.id, t, label, picture, wait))) {
           // One sent without a fingerprint is never repeated as unchanged.

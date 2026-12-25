@@ -1010,6 +1010,23 @@ test('a capture like the last one sent, but of a new page, is decoded and sent w
   await recorder.stopAll();
 });
 
+test('reading and encoding a screenshot share one time limit, past which it is sent as captured', async (t) => {
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  // Each stage alone fits in the limit; the two together do not.
+  const canvas = installFakeCanvas({ gate: (level) => (level === 200 ? wait(120) : null), encodeGate: (level) => (level === 200 ? wait(120) : null) });
+  t.after(canvas.uninstall);
+  const host = fakeHost();
+  const recorder = new Recorder(host, { settle: QUICK_SETTLE, shotTimeoutMs: 200 });
+  fake.shotData = capture(10);
+  await recorder.start(tab());
+  fake.shotData = capture(200);
+  await stepAndShot(recorder, host);
+  const step = host.sent.filter((m) => m.type === 'shot').at(-1);
+  assert.equal(step.label, 'after click');
+  assert.equal(step.data, capture(200), 'sent as captured');
+  await recorder.stopAll();
+});
+
 test('the start, note and end screenshots are always sent whole', async (t) => {
   const canvas = installFakeCanvas();
   t.after(canvas.uninstall);
