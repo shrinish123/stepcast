@@ -190,8 +190,6 @@ export class NetworkLog {
     this.listeners = [];
     /** The address of the last document the tab requested for its top frame, until a page change takes it. */
     this.documentUrl = null;
-    /** Whether the tab requested any document for its top frame since this log began. */
-    this.sawDocument = false;
   }
 
   /**
@@ -201,6 +199,11 @@ export class NetworkLog {
    * document restored from the back/forward cache is not requested, so it
    * counts as a change within the document.
    */
+  /** Notes that the tab requested `url` for its top frame before this log began (the debugger saw it). */
+  documentRequested(url) {
+    if (typeof url === 'string') this.documentUrl = withoutFragment(url);
+  }
+
   takeDocument(url) {
     const requested = this.documentUrl !== null && this.documentUrl === withoutFragment(url);
     if (requested) this.documentUrl = null;
@@ -256,10 +259,7 @@ export class NetworkLog {
     const id = String(details.requestId);
     const request = this.requests.get(id);
     if (name === 'onBeforeRequest') {
-      if (details.type === 'main_frame') {
-        this.documentUrl = details.url;
-        this.sawDocument = true;
-      }
+      if (details.type === 'main_frame') this.documentUrl = details.url;
       if (isNoise(details.url, details.initiator)) {
         // A redirect to noise: the hop before it ends with its redirect.
         if (request) {

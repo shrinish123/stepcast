@@ -360,6 +360,8 @@ class Session {
     this.consoleDraining = 0;
     /** Arming and disarming the page console script, one after another. */
     this.consoleQueue = Promise.resolve();
+    /** The address of a top-level document the debugger saw requested, until it arrived. */
+    this.documentRequested = null;
     /** IDs of requests the debugger reported that are left out, with their later events. */
     this.noise = new Set();
   }
@@ -420,7 +422,7 @@ export class Recorder {
     chrome.debugger.onDetach.addListener((source, reason) => this.onDetach(source, reason));
     // Without the debugger, nothing else says that the tab closed or loaded a page.
     chrome.tabs.onRemoved.addListener((tabId) => this.onTabRemoved(tabId));
-    chrome.tabs.onUpdated.addListener((tabId, change) => this.onTabUpdated(tabId, change));
+    chrome.tabs.onUpdated.addListener((tabId, change, tab) => this.onTabUpdated(tabId, change, tab));
     this.ready = Promise.all([Recorder.releaseOrphanedTabs(), video.closeOrphans()]);
   }
 
@@ -762,6 +764,13 @@ export class Recorder {
     if (session.debugger === 'attaching' && session.announced) return;
     if (method.startsWith('Network.') && this.isNoise(session, method, params)) return;
     const newDocument = method === 'Page.frameNavigated' && !params?.frame?.parentId;
+    // A new top document on its way, which the tab's page change tells of
+    // if the debugger is cut off before it arrives (see goWithoutDebugger).
+    if (method === 'Network.requestWillBeSent' && params?.type === 'Document' && params.frameId != null && params.frameId === session.topFrame) {
+      session.documentRequested = params.request?.url ?? null;
+    } else if (newDocument) {
+      session.documentRequested = null;
+    }
     this.trackForSettling(session, method, params, newDocument);
     if (newDocument) session.document += 1;
     if (newDocument) {
@@ -898,20 +907,23 @@ export class Recorder {
    * address is recorded as a page change, and once it has loaded the page
    * scripts are injected into it and the debugger is tried again.
    */
-  onTabUpdated(tabId, change) {
+  onTabUpdated(tabId, change, tab) {
     const session = this.sessions.get(tabId);
     if (!session?.announced || session.stopping || !session.debuggerFree) return;
-    if (typeof change.url === 'string') {
-      // A document requested before the log began (the load that brought
-      // the other extension's frame) is a new page too.
-      const network = session.network;
-      const requested = network?.takeDocument(change.url) === true || (change.status === 'loading' && network?.sawDocument === false);
-      this.postPageChange(session, change.url, requested);
+    const network = session.network;
+    // Chrome names the address only when it changes: a reload, or a form
+    // posted back to its own address, is a page that is loading at the
+    // tab's address, and a new page if its document was requested.
+    const url = change.url ?? (change.status === 'loading' ? tab?.url : undefined);
+    let newDocument = false;
+    if (typeof url === 'string') {
+      newDocument = network?.takeDocument(url) === true;
+      if (change.url !== undefined || newDocument) this.postPageChange(session, url, newDocument);
     }
     // The injection waits for the new document to be idle; once it has
     // loaded, it goes in again, in case the first went to the old one. A
     // step's screenshot can watch the page once it is in (see onDebuggerEvent).
-    if (change.status === 'loading' || change.status === 'complete') {
+    if (newDocument || change.status === 'loading' || change.status === 'complete') {
       const injectedInto = session.document;
       this.injectStepListener(session).then(() => {
         if (session.document === injectedInto) session.settler.documentReady();
@@ -956,11 +968,24 @@ export class Recorder {
       this.post(session, messages.cdp(session.id, Date.now(), method, params));
     });
     session.network.start();
+    // The load the debugger saw start (often the one that brought the other
+    // extension's frame) is a new page when the tab says it arrived.
+    session.network.documentRequested(session.documentRequested);
+    session.documentRequested = null;
     this.keepNoted(session);
     if (session.topFrame === null) {
       topFrameIdOf(session.target.tabId).then((id) => {
         session.topFrame ??= id;
       });
+    }
+    // The page's origin, so requests of frames from other origins are not waited for.
+    if (session.topOrigin === null) {
+      chrome.tabs.get(session.target.tabId).then(
+        (tab) => {
+          session.topOrigin ??= origin(tab.url);
+        },
+        () => {},
+      );
     }
   }
 
@@ -1308,7 +1333,9 @@ export class Recorder {
   async capture(session) {
     const { tabId } = session.target;
     const visible = () =>
-      this.visibleTab.capture(tabId, captureParams(), this.timeouts.shot, (take) => this.mask.around(tabId, take, { waitForPaint: true }));
+      this.visibleTab.capture(tabId, captureParams(), this.timeouts.shot, (take) =>
+        this.mask.around(tabId, take, { waitForPaint: true, required: true }),
+      );
     if (session.debuggerFree) return visible();
     try {
       const { data } = await this.mask.around(tabId, () =>

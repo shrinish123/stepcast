@@ -81,7 +81,7 @@ function fakeChrome() {
     tabs: {
       async get(id) {
         if (state.closed.has(id)) throw new Error(`No tab with id: ${id}.`);
-        return { id, windowId: 1, active: !state.hidden.has(id) };
+        return { id, windowId: 1, active: !state.hidden.has(id), url: 'https://app.test/' };
       },
       async captureVisibleTab(windowId, options) {
         state.calls.push(['captureVisibleTab', windowId, options]);
@@ -1862,7 +1862,13 @@ test('when the debugger is cut off, the requests it saw start are not waited for
   fake.commandResults['Page.getFrameTree'] = { frameTree: { frame: { id: 'top', url: 'https://app.test/' } } };
   await recorder.start(tab());
   recorder.onStep(7, { kind: 'click', element: { tag: 'a' }, url: 'https://app.test/', t: 1 });
-  emit('Network.requestWillBeSent', { requestId: 'doc', type: 'Document', frameId: 'top', documentURL: 'https://app.test/login' });
+  emit('Network.requestWillBeSent', {
+    requestId: 'doc',
+    type: 'Document',
+    frameId: 'top',
+    documentURL: 'https://app.test/login',
+    request: { method: 'GET', url: 'https://app.test/login' },
+  });
   emit('Network.requestWillBeSent', { requestId: 'api', type: 'Fetch', frameId: 'top' });
   await until(() => watches().length === 1);
   fake.attachError = new Error(REFUSED);
@@ -1870,6 +1876,9 @@ test('when the debugger is cut off, the requests it saw start are not waited for
   await until(() => modes(host).length === 1);
   for (const listener of fake.updated) listener(7, { status: 'loading', url: 'https://app.test/login' }, { id: 7 });
   assert.equal(host.sent.filter((m) => m.method === 'Page.frameNavigated').at(-1)?.params.frame.url, 'https://app.test/login');
+  // A route change after it is not.
+  for (const listener of fake.updated) listener(7, { status: 'loading', url: 'https://app.test/login?step=2' }, { id: 7 });
+  assert.equal(host.sent.at(-1).method, 'Page.navigatedWithinDocument');
   for (const listener of fake.updated) listener(7, { status: 'complete' }, { id: 7 });
   await until(() => watches().length === 2);
   recorder.onPageSettle(7, watches().at(-1)[0], 'quiet');
@@ -1892,5 +1901,53 @@ test('a screenshot the debugger was cut off in the middle of is taken without it
   fake.shotGate = null;
   assert.equal(host.sent.filter((m) => m.type === 'shot').at(-1).label, 'note');
   assert.deepEqual(fake.visibleCaptures, [{ masked: true }]);
+  await recorder.stopAll();
+});
+
+test('without the debugger a reload, its address unchanged, is a new page when its document was requested', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000 });
+  fake.attachError = new Error(REFUSED);
+  await recorder.start(tab());
+  host.sent = [];
+  const update = (change) => {
+    for (const listener of fake.updated) listener(7, change, { id: 7, url: 'https://app.test/login' });
+  };
+  // Loading again, with no document requested (a fragment, or the first load's last word): no page change.
+  update({ status: 'loading' });
+  assert.equal(host.sent.some((m) => m.method?.startsWith('Page.')), false);
+  // A form posted back to its own address.
+  webRequest('onBeforeRequest', { tabId: 7, requestId: '9', frameId: 0, type: 'main_frame', method: 'POST', url: 'https://app.test/login' });
+  update({ status: 'loading' });
+  const changes = host.sent.filter((m) => m.method?.startsWith('Page.'));
+  assert.deepEqual(changes.map((m) => [m.method, m.params.frame.url]), [['Page.frameNavigated', 'https://app.test/login']]);
+  await recorder.stopAll();
+});
+
+test('without the debugger a screenshot whose fields could not be covered is skipped, not taken', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { visibleTabIntervalMs: 0, reattachDelayMs: 60_000 });
+  fake.attachError = new Error(REFUSED);
+  fake.chrome.scripting.insertCSS = async () => {
+    throw new Error('Cannot access contents of the page');
+  };
+  await recorder.start(tab());
+  assert.deepEqual(host.types(), ['session-start', 'capture-mode', 'shot-skipped']);
+  assert.match(host.sent[2].reason, /typed values could not be hidden/);
+  assert.deepEqual(fake.visibleCaptures, []);
+  await recorder.stopAll();
+});
+
+test('without the debugger the page origin is known from the start, so other origins’ frames are not waited for', async () => {
+  const { clock, host, recorder } = await settlingWithoutDebugger();
+  await until(() => recorder.sessions.get(7).topOrigin === 'https://app.test');
+  recorder.onStep(7, { kind: 'click', element: { tag: 'button' }, url: 'https://app.test/', t: 1 });
+  webRequest('onBeforeRequest', { tabId: 7, requestId: '3', frameId: 4, type: 'script', method: 'GET', url: 'https://ads.test/x.js', initiator: 'https://ads.test' });
+  webRequest('onSendHeaders', { tabId: 7, requestId: '3', frameId: 4, type: 'script', url: 'https://ads.test/x.js', requestHeaders: [] });
+  await until(() => watches().length >= 1);
+  recorder.onPageSettle(7, watches().at(-1)[0], 'quiet');
+  clock.advance(NETWORK_QUIET_MS);
+  await until(() => stepShots(host).length === 1);
+  assert.equal(stepShots(host)[0].wait.outcome, 'settled');
   await recorder.stopAll();
 });

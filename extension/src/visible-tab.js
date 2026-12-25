@@ -9,6 +9,7 @@
 // captures a second, across all its tabs, and fails the rest; captures are
 // made one after another, at least MIN_INTERVAL_MS apart.
 
+import { FieldsUncovered } from './field-mask.js';
 import { withTimeout } from './timing.js';
 
 const MIN_INTERVAL_MS = 550;
@@ -63,6 +64,7 @@ export class VisibleTabCapture {
         withTimeout(chrome.tabs.captureVisibleTab(before.windowId, { format: 'jpeg', quality }), CAPTURE_TIMEOUT_MS, 'no picture in time'),
       );
     } catch (error) {
+      if (error instanceof FieldsUncovered) throw new ShotSkipped(error.message);
       throw new ShotSkipped(`Chrome could not capture the tab (${error instanceof Error ? error.message : String(error)})`);
     } finally {
       this.lastAt = Date.now();

@@ -189,9 +189,11 @@ test('what the page reports is checked and kept to what the host reads', () => {
 });
 
 test('a large typed array or array is described by its first items, quickly', () => {
+  p.run('globalThis.big = new Uint8Array(3e7); big[0] = 7; globalThis.list = new Array(1e7).fill(1)');
+  // Listing every key of these took seconds; their first items take next to nothing.
   const started = performance.now();
-  p.run('const big = new Uint8Array(3e7); big[0] = 7; console.log(big, new Array(1e7).fill(1), new DataView(new ArrayBuffer(8)))');
-  assert.ok(performance.now() - started < 500, `${performance.now() - started} ms`);
+  p.run('console.log(big, list, new DataView(new ArrayBuffer(8)))');
+  assert.ok(performance.now() - started < 200, `${performance.now() - started} ms`);
   const [typed, array, view] = p.entries[0].args;
   assert.equal(typed.description, 'Uint8Array(30000000)');
   assert.equal(typed.subtype, 'array');

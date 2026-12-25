@@ -218,3 +218,12 @@ test('where some frame refuses the stylesheet, the top document is covered', asy
     'remove top',
   ]);
 });
+
+test('a capture that needs the fields covered is refused when they could not be', async () => {
+  const mask = new FieldMask({ timeoutMs: 10 });
+  fake.insertGate = deferred();
+  await assert.rejects(mask.around(3, async () => 'captured', { required: true }), /typed values could not be hidden/);
+  fake.insertGate.resolve();
+  for (let i = 0; i < 5; i += 1) await tick();
+  assert.equal(fake.sheets, 0, 'and uncovered once the cover went in');
+});

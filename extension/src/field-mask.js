@@ -36,6 +36,12 @@ export const MASK_CSS =
 
 /** How long a capture waits for the fields to be covered before it goes ahead. */
 const COVER_TIMEOUT_MS = 1000;
+/**
+ * The fields could not be covered (the page did not take the stylesheet in
+ * time): a capture that needs them covered is not taken.
+ */
+export class FieldsUncovered extends Error {}
+
 /** How long a capture waits for a frame painted with the fields covered. */
 const PAINT_TIMEOUT_MS = 300;
 
@@ -81,9 +87,9 @@ class Covering {
     this.covered = Promise.resolve();
   }
 
-  /** Runs `step` after the steps before it; never rejects. */
+  /** Runs `step` after the steps before it; never rejects (a failed step settles to false). */
   enqueue(step) {
-    this.queue = this.queue.then(step).catch(() => {});
+    this.queue = this.queue.then(step).catch(() => false);
     return this.queue;
   }
 }
@@ -105,23 +111,31 @@ export class FieldMask {
    *
    * With `waitForPaint`, the capture also waits (briefly) for a frame painted
    * with the fields covered: chrome.tabs.captureVisibleTab takes the last
-   * frame drawn, while the debugger's capture draws a new one.
+   * frame drawn, while the debugger's capture draws a new one. With
+   * `required`, a page whose fields could not be covered is not captured:
+   * it rejects with a FieldsUncovered.
    * @template T
    * @param {number} tabId
    * @param {() => Promise<T>} capture
-   * @param {{waitForPaint?: boolean}} [options]
+   * @param {{waitForPaint?: boolean, required?: boolean}} [options]
    * @returns {Promise<T>}
    */
-  async around(tabId, capture, { waitForPaint = false } = {}) {
+  async around(tabId, capture, { waitForPaint = false, required = false } = {}) {
     let covering = this.tabs.get(tabId);
     if (!covering) {
       covering = new Covering();
       this.tabs.set(tabId, covering);
     }
     covering.users += 1;
-    if (covering.users === 1) covering.covered = covering.enqueue(() => cover(tabId));
+    if (covering.users === 1) {
+      covering.covered = covering.enqueue(async () => {
+        await cover(tabId);
+        return true;
+      });
+    }
     try {
-      await withTimeout(covering.covered, this.timeoutMs, 'covering the fields timed out').catch(() => {});
+      const covered = await withTimeout(covering.covered, this.timeoutMs, 'covering the fields timed out').catch(() => false);
+      if (required && covered !== true) throw new FieldsUncovered('the typed values could not be hidden in time, so the tab was not captured');
       if (waitForPaint) {
         const painted = chrome.scripting.executeScript({ target: { tabId }, func: nextPaint });
         await withTimeout(painted, this.paintTimeoutMs, 'no frame was painted in time').catch(() => {});
