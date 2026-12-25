@@ -43,7 +43,7 @@ use crate::paths::Paths;
 use crate::protocol::{ControlResponse, FailedSession, FromExtension, Millis, PROTOCOL, ToExtension};
 use crate::redact::Redactor;
 use anyhow::{Result, anyhow, bail};
-use framing::Frame;
+use framing::Framed;
 use std::cmp::Ordering as Order;
 use std::collections::HashMap;
 use std::io::{self, BufReader, Read, Write};
@@ -1110,8 +1110,10 @@ fn catch<T>(what: impl FnOnce() -> String, f: impl FnOnce() -> Result<T>) -> Res
 /// still written in large pieces. What the host has for the extension is
 /// sent after the host lock is released.
 fn serve_extension<R: Read>(input: &mut BufReader<R>, host: &Mutex<Host>, outbox: &Outbox) -> Result<()> {
-    while let Some(frame) = framing::read_frame(input)? {
-        let msg = parse(frame);
+    // One buffer for every message (see [`framing::read_frame_into`]).
+    let mut body = Vec::new();
+    while let Some(framed) = framing::read_frame_into(input, &mut body)? {
+        let msg = parse(framed, &body);
         let caught_up = input.buffer().is_empty();
         if msg.is_none() && !caught_up {
             continue;
@@ -1144,11 +1146,11 @@ fn serve_extension<R: Read>(input: &mut BufReader<R>, host: &Mutex<Host>, outbox
     Ok(())
 }
 
-/// The message in `frame`, or `None`, logged, when it cannot be read.
-fn parse(frame: Frame) -> Option<FromExtension> {
-    let body = match frame {
-        Frame::Body(body) => body,
-        Frame::TooLarge(len) => {
+/// The message read into `body`, or `None`, logged, when it cannot be read.
+fn parse(framed: Framed, body: &[u8]) -> Option<FromExtension> {
+    match framed {
+        Framed::Body => {}
+        Framed::TooLarge(len) => {
             log::info(&format!(
                 "ignored a message of {len} bytes, more than the {} the host reads",
                 framing::MAX_INCOMING
@@ -1157,8 +1159,8 @@ fn parse(frame: Frame) -> Option<FromExtension> {
         }
     };
     // A replay batch carries the page's DOM, which nests deeper than plain JSON.
-    crate::json::from_slice::<FromExtension>(&body)
-        .map_err(|err| log::info(&describe_unreadable(&body, &err)))
+    FromExtension::from_json(body)
+        .map_err(|err| log::info(&describe_unreadable(body, &err)))
         .ok()
 }
 

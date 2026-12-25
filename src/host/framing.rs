@@ -25,9 +25,37 @@ pub enum Frame {
     TooLarge(usize),
 }
 
+/// A buffer [`read_frame_into`] keeps from one message to the next is let go
+/// once a message larger than this has passed, so one large replay batch
+/// does not hold its size for the rest of the session.
+pub const KEPT_BUFFER: usize = 4 * 1024 * 1024;
+
+/// What [`read_frame_into`] read.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Framed {
+    /// A message, now in the buffer.
+    Body,
+    /// See [`Frame::TooLarge`].
+    TooLarge(usize),
+}
+
 /// Reads one message; `Ok(None)` when the browser closed the connection
 /// between messages. An error means the stream can no longer be read.
 pub fn read_frame(input: &mut impl Read) -> Result<Option<Frame>> {
+    let mut body = Vec::new();
+    Ok(read_frame_into(input, &mut body)?.map(|read| match read {
+        Framed::Body => Frame::Body(body),
+        Framed::TooLarge(len) => Frame::TooLarge(len),
+    }))
+}
+
+/// [`read_frame`] into `body`, which is reused from one message to the next,
+/// so reading a stream does not allocate (and zero) a buffer per message.
+pub fn read_frame_into(input: &mut impl Read, body: &mut Vec<u8>) -> Result<Option<Framed>> {
+    if body.capacity() > KEPT_BUFFER {
+        *body = Vec::new();
+    }
+    body.clear();
     let mut len = [0u8; 4];
     match input.read_exact(&mut len) {
         Ok(()) => {}
@@ -41,11 +69,11 @@ pub fn read_frame(input: &mut impl Read) -> Result<Option<Frame>> {
         if skipped < len as u64 {
             bail!("reading message body: the stream ended {skipped} bytes into a {len}-byte message");
         }
-        return Ok(Some(Frame::TooLarge(len)));
+        return Ok(Some(Framed::TooLarge(len)));
     }
-    let mut body = vec![0u8; len];
-    input.read_exact(&mut body).context("reading message body")?;
-    Ok(Some(Frame::Body(body)))
+    body.resize(len, 0);
+    input.read_exact(body).context("reading message body")?;
+    Ok(Some(Framed::Body))
 }
 
 /// Reads and parses one message; `Ok(None)` when the browser closed the
@@ -137,6 +165,48 @@ mod tests {
         assert!(serde_json::from_slice::<Value>(&bad).is_err());
         let next: Value = read(&mut input).unwrap().unwrap();
         assert_eq!(next["type"], "stop");
+    }
+
+    #[test]
+    fn one_buffer_reads_every_message() {
+        let mut buf = Vec::new();
+        write(
+            &mut buf,
+            &json!({"type": "hello", "version": "a longer message first"}),
+        )
+        .unwrap();
+        write(&mut buf, &json!({"type": "stop"})).unwrap();
+        let big = KEPT_BUFFER + 1;
+        buf.extend_from_slice(&(big as u32).to_le_bytes());
+        buf.resize(buf.len() + big, b' ');
+        write(&mut buf, &json!({"type": "stop"})).unwrap();
+        let mut input = Cursor::new(buf);
+        let mut body = Vec::new();
+        assert_eq!(
+            read_frame_into(&mut input, &mut body).unwrap(),
+            Some(Framed::Body)
+        );
+        assert_eq!(body, br#"{"type":"hello","version":"a longer message first"}"#);
+        assert_eq!(
+            read_frame_into(&mut input, &mut body).unwrap(),
+            Some(Framed::Body)
+        );
+        assert_eq!(
+            body, br#"{"type":"stop"}"#,
+            "nothing of the longer message is left"
+        );
+        assert_eq!(
+            read_frame_into(&mut input, &mut body).unwrap(),
+            Some(Framed::Body)
+        );
+        assert_eq!(body.len(), big);
+        assert_eq!(
+            read_frame_into(&mut input, &mut body).unwrap(),
+            Some(Framed::Body)
+        );
+        assert_eq!(body, br#"{"type":"stop"}"#);
+        assert!(body.capacity() <= KEPT_BUFFER, "a large buffer is let go");
+        assert_eq!(read_frame_into(&mut input, &mut body).unwrap(), None);
     }
 
     #[test]

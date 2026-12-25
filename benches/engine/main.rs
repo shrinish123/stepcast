@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
-use stepcast::host::framing::{self, Frame};
+use stepcast::host::framing::{self, Framed};
 use stepcast::host::store::SessionStore;
 use stepcast::protocol::FromExtension;
 
@@ -192,13 +192,11 @@ fn percentiles(mut v: Vec<f64>) -> [f64; 3] {
 /// Reads every frame of `frames` as the host does, handing each message to `each`.
 fn for_each_message(frames: &Path, mut each: impl FnMut(FromExtension, bool)) -> u64 {
     let mut input = BufReader::with_capacity(64 * 1024, File::open(frames).unwrap());
+    let mut body = Vec::new();
     let mut n = 0;
-    while let Some(frame) = framing::read_frame(&mut input).unwrap() {
-        let Frame::Body(body) = frame else {
-            panic!("a frame too large")
-        };
-        let msg = stepcast::json::from_slice::<FromExtension>(&body).expect("a message that parses");
-        drop(body);
+    while let Some(framed) = framing::read_frame_into(&mut input, &mut body).unwrap() {
+        assert_eq!(framed, Framed::Body, "a frame too large");
+        let msg = FromExtension::from_json(&body).expect("a message that parses");
         each(msg, input.buffer().is_empty());
         n += 1;
     }
