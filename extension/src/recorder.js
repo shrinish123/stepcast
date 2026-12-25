@@ -370,7 +370,10 @@ export class Recorder {
     // The host has its answer; nothing from here on throws.
     await this.injectStepListener(session);
     await this.findTopFrame(session);
-    // Waited for, so a start returns with the page recorded for the replay.
+    // Waited for, as before the merge: the recorder's start resolves with
+    // the page recorded for the replay. (`stepcast start` is answered at the
+    // session-start, before this.) On a page slow to snapshot, this holds
+    // the start screenshot and the video back by up to the script timeout.
     await this.injectReplayRecorder(session);
     await this.screenshot(session, 'start');
     if (video && this.isCurrent(session) && !session.stopping) {
