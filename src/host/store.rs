@@ -69,6 +69,8 @@ struct OpenSession {
     video: VideoState,
     max_video_bytes: u64,
     noise: NoiseFilter,
+    /// The line being written, reused from one record to the next.
+    line: Vec<u8>,
 }
 
 /// Where a session's video is.
@@ -92,11 +94,29 @@ enum LastShot {
     Dropped,
 }
 
+/// How much the files a session writes line by line buffer: a busy page
+/// sends a few hundred events a second, written in a few large writes.
+pub(super) const WRITE_BUFFER: usize = 64 * 1024;
+/// A line buffer kept from one record to the next is let go once a record
+/// larger than this has passed, so one large body does not hold its size.
+pub(super) const KEPT_LINE: usize = 2 * 1024 * 1024;
+
 /// A record as one line of `events.jsonl`.
 fn encode(record: &Record) -> Result<Vec<u8>> {
-    let mut line = serde_json::to_vec(record)?;
-    line.push(b'\n');
+    let mut line = Vec::new();
+    encode_into(&mut line, record)?;
     Ok(line)
+}
+
+/// [`encode`] into `line`, which is reused from one record to the next.
+pub(super) fn encode_into(line: &mut Vec<u8>, record: &impl Serialize) -> Result<()> {
+    if line.capacity() > KEPT_LINE {
+        *line = Vec::new();
+    }
+    line.clear();
+    serde_json::to_writer(&mut *line, record)?;
+    line.push(b'\n');
+    Ok(())
 }
 
 impl OpenSession {
@@ -113,11 +133,13 @@ impl OpenSession {
         let before = self.redactor.count();
         let saved = match redact(&mut self.redactor) {
             Some(record) => {
-                let line = encode(&record)?;
+                let mut line = std::mem::take(&mut self.line);
+                encode_into(&mut line, &record)?;
                 let fits = self.reserve(line.len() as u64);
                 if fits {
                     self.write_line(&line)?;
                 }
+                self.line = line;
                 fits
             }
             None => false,
@@ -635,7 +657,7 @@ impl SessionStore {
             id: id.to_string(),
             started: self.started,
             dir: dir.to_path_buf(),
-            events: BufWriter::new(events),
+            events: BufWriter::with_capacity(WRITE_BUFFER, events),
             redactor: Redactor::new(),
             unsaved_redactions: 0,
             screenshots: 0,
@@ -647,6 +669,7 @@ impl SessionStore {
             video: VideoState::None,
             max_video_bytes: self.max_video_bytes,
             noise: NoiseFilter::default(),
+            line: Vec::new(),
         };
         let url = session.redactor.redact_url(url);
         let title = session.redactor.redact_text(title);

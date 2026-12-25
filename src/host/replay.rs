@@ -141,6 +141,8 @@ struct Writer {
     file: Option<BufWriter<File>>,
     max_bytes: u64,
     meta: ReplayMeta,
+    /// The line being written, reused from one event to the next.
+    line: Vec<u8>,
 }
 
 impl Writer {
@@ -163,9 +165,8 @@ impl Writer {
                 *unsaved += redactor.count() - before;
                 continue;
             };
-            let mut line = serde_json::to_vec(&event)?;
-            line.push(b'\n');
-            let len = line.len() as u64;
+            super::store::encode_into(&mut self.line, &event)?;
+            let len = self.line.len() as u64;
             if self.meta.bytes + len > self.max_bytes || written + len > room {
                 *unsaved += redactor.count() - before;
                 self.meta.stopped_at = Some(timestamp.unwrap_or_default());
@@ -177,11 +178,12 @@ impl Writer {
             }
             let file = match &mut self.file {
                 Some(file) => file,
-                None => self.file.insert(BufWriter::new(
+                None => self.file.insert(BufWriter::with_capacity(
+                    super::store::WRITE_BUFFER,
                     File::create_new(&self.path).context("creating replay.jsonl")?,
                 )),
             };
-            file.write_all(&line).context("writing replay.jsonl")?;
+            file.write_all(&self.line).context("writing replay.jsonl")?;
             self.meta.bytes += len;
             self.meta.events += 1;
             written += len;
@@ -207,6 +209,7 @@ impl ReplayLog {
                 file: None,
                 max_bytes,
                 meta: ReplayMeta::default(),
+                line: Vec::new(),
             },
             received: false,
             segments: VecDeque::new(),
