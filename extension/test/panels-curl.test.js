@@ -3,8 +3,8 @@
 // exactly those words and nothing else.
 
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -66,6 +66,40 @@ test('control characters never reach the terminal raw, and run back as the same 
     for (const shell of ['bash', 'zsh']) {
       const words = execFileSync(shell, ['-c', `curl() { printf '%s\\0' "$@"; }; ${command}`], { encoding: 'utf8' }).split('\0').slice(0, -1);
       assert.deepEqual(words, ['https://a.test/p', '-X', 'POST', '-H', `X-V: ${value}`, '--data-raw', value], `${name} in ${shell}`);
+    }
+  }
+});
+
+// What a person does with a copied command: paste it into an interactive
+// shell. Interactive bash does history expansion (!), also inside $'…', and
+// a raw control character acts before the line is read.
+const shells = ['/bin/bash', '/bin/zsh'].filter((path) => existsSync(path));
+const python = spawnSync('python3', ['--version']).status === 0;
+// Bracketed paste came with bash 4.4 (readline 7).
+const bashBrackets = existsSync('/bin/bash') && Number(spawnSync('/bin/bash', ['-c', 'echo ${BASH_VERSINFO[0]}${BASH_VERSINFO[1]}'], { encoding: 'utf8' }).stdout.trim()) >= 44;
+test('pasted into interactive bash and zsh, a command runs curl and nothing else', { skip: !python || shells.length === 0 }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'stepcast-paste-'));
+  const pwned = (name) => join(dir, `PWNED-${name}`);
+  const values = {
+    histbang: `\u0001'!#;touch ${pwned('histbang')} #`,
+    histbangHeader: `\t'!#;touch ${pwned('histbangHeader')} #`,
+    histplain: `it's !# ok; touch ${pwned('histplain')}`,
+    zshBang: `\u0001'!!:s/x/';touch ${pwned('zshBang')};'/`,
+    ctrl: `a\u0003touch ${pwned('ctrl')}\nb\u001b[201~\u0003touch ${pwned('ctrl2')}\n`,
+    newline: `a\n touch ${pwned('newline')}\r\nc`,
+  };
+  const helper = new URL('./fixtures/paste.py', import.meta.url).pathname;
+  for (const [name, value] of Object.entries(values)) {
+    const file = join(dir, `${name}.sh`);
+    writeFileSync(file, curlCommand({ request: { method: 'POST', url: 'https://a.test/p', headers: [{ name: 'X-V', value }], postData: { text: value } } }));
+    for (const shell of shells) {
+      for (const bracket of ['on', 'off']) {
+        const result = JSON.parse(execFileSync('python3', [helper, file, shell.endsWith('bash') ? 'bash' : 'zsh', bracket, dir], { encoding: 'utf8' }));
+        assert.deepEqual(result.pwned, [], `${name} in ${shell}, bracketed paste ${bracket}`);
+        // bash 3.2 (macOS) knows no bracketed paste: the markers garble any pasted line, a plain one too.
+        const garbled = shell.endsWith('bash') && bracket === 'on' && !bashBrackets;
+        if (!garbled) assert.equal(result.ran, true, `${name} in ${shell}, bracketed paste ${bracket}: curl ran`);
+      }
     }
   }
 });

@@ -399,29 +399,42 @@
   }
 
   // <curl> (extension/test/panels-curl.test.js runs this part on its own)
-  /** Characters a terminal or a shell reads as more than text when pasted: control characters and line separators. */
-  const UNSAFE_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+  /**
+   * Characters that make a value need $'…': control characters and line
+   * separators (pasted raw they act before the shell reads the line), and
+   * ' and ! (a quote to escape, and history expansion, which interactive
+   * bash also does inside $'…').
+   */
+  const NEEDS_ESCAPES = /[\u0000-\u001f\u007f-\u009f\u2028\u2029'!]/;
+  /** Characters written as themselves inside $'…'; every other byte is \xHH. */
+  const PLAIN = /[A-Za-z0-9 ,./:=_@%+-]/;
+
+  /** The bytes of `char` (one code point) in UTF-8. */
+  function utf8(char) {
+    const code = char.codePointAt(0);
+    if (code < 0x80) return [code];
+    if (code < 0x800) return [0xc0 | (code >> 6), 0x80 | (code & 0x3f)];
+    if (code < 0x10000) return [0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f)];
+    return [0xf0 | (code >> 18), 0x80 | ((code >> 12) & 0x3f), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f)];
+  }
 
   /**
-   * `text` as one POSIX shell word. Plain text is single-quoted, so nothing
-   * in it is expanded. Text with a control character is written as $'…',
-   * every such character as escapes of its bytes (\xHH), so none reaches the
-   * terminal raw: pasted, a raw ^C or ESC would act before the shell reads
-   * the line, as DevTools also guards against. A NUL ends a shell word, so
-   * the value stops there when run.
+   * `text` as one POSIX shell word. Text without a control character, a
+   * quote or a ! is single-quoted, where nothing is expanded. Other text is
+   * written as $'…' in which every character outside a small safe set is
+   * the \xHH escapes of its UTF-8 bytes, so no quote, !, `, $, \ or control
+   * character is ever in the command itself: pasted into an interactive
+   * bash 3.2 or zsh, or run, it gives back exactly the value. (bash 3.2,
+   * which macOS has, knows no \u.) A NUL ends a shell word, so the value
+   * stops there when run.
    */
   function shellQuote(text) {
     const value = String(text);
-    if (!UNSAFE_CHARS.test(value)) return `'${value.replace(/'/g, `'\\''`)}'`;
-    // As the bytes of the character in UTF-8, \xHH each: the one escape
-    // every shell with $'…' reads (bash 3.2, which macOS has, lacks \u).
-    const hex = (byte) => `\\x${byte.toString(16).padStart(2, '0')}`;
-    const escaped = value.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (c) => {
-      const code = c.charCodeAt(0);
-      if (code < 0x80) return hex(code);
-      if (code < 0x800) return hex(0xc0 | (code >> 6)) + hex(0x80 | (code & 0x3f));
-      return hex(0xe0 | (code >> 12)) + hex(0x80 | ((code >> 6) & 0x3f)) + hex(0x80 | (code & 0x3f));
-    });
+    if (!NEEDS_ESCAPES.test(value)) return `'${value}'`;
+    let escaped = '';
+    for (const char of value) {
+      escaped += PLAIN.test(char) ? char : utf8(char).map((byte) => `\\x${byte.toString(16).padStart(2, '0')}`).join('');
+    }
     return `$'${escaped}'`;
   }
 
