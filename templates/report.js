@@ -172,55 +172,87 @@
   // Set once the reader plays or seeks: from then on rows to come are dimmed.
   let engaged = false;
 
-  /** The element the overlays go in: the list, or the box around a table. */
-  const hostOf = (rows) => {
-    const first = rows[0];
-    if (!first) {
+  /** The list the rows are in: their table, ol or ul, or their parent. */
+  const listOf = (rows) => rows[0]?.closest('table, ol, ul') ?? rows[0]?.parentElement ?? null;
+
+  /**
+   * The element the overlays go in: the element around the list. A list
+   * straight inside its pane (the box that scrolls) gets a wrapper, so the
+   * overlays are never inside the list itself and scroll with it.
+   */
+  const hostOf = (pane, list) => {
+    if (!list) {
       return null;
     }
-    const list = first.closest('table, ol, ul') ?? first.parentElement;
-    return list.tagName === 'TABLE' ? list.parentElement : list;
+    if (list.parentElement !== pane.element) {
+      return list.parentElement;
+    }
+    const wrapper = document.createElement('div');
+    list.before(wrapper);
+    wrapper.append(list);
+    return wrapper;
   };
 
-  /** Moves the pane's highlight to its current row, and its veil below it. */
+  /** Whether `row` takes up room on the page (a filter may hide it). */
+  const onPage = (row) => row.isConnected && row.getClientRects().length > 0;
+
+  /**
+   * Moves the pane's highlight to its current row, and its veil from below
+   * the last row shown at or before the playhead to the end of the list.
+   * Sizes come from the list's own box, never from the host's scroll size,
+   * which would count the overlays themselves.
+   */
   const place = (pane) => {
-    const { host, highlight, veil, current } = pane;
-    if (!host || pane.element.hidden) {
+    if (!pane.host || pane.element.hidden) {
       return;
     }
+    // Rows taken off the page wait for registerPanel to read the new ones;
+    // overlays taken off with the host's contents are put back.
+    if (!pane.list?.isConnected) {
+      return;
+    }
+    if (pane.highlight?.parentNode !== pane.host) {
+      overlay(pane);
+    }
+    const { host, highlight, veil, current, list } = pane;
     const origin = host.getBoundingClientRect().top;
-    const box = current && !current.hidden ? current.getBoundingClientRect() : null;
-    const width = `${host.scrollWidth}px`;
-    highlight.hidden = !box?.height;
-    if (box?.height) {
+    const listBox = list.getBoundingClientRect();
+    const width = `${listBox.width}px`;
+    const box = current && onPage(current) ? current.getBoundingClientRect() : null;
+    highlight.hidden = !box;
+    if (box) {
       highlight.style.width = width;
       highlight.style.height = `${box.height}px`;
       highlight.style.transform = `translateY(${box.top - origin}px)`;
     }
     veil.hidden = !engaged;
     if (engaged) {
-      const first = pane.rows.find((row) => !row.hidden);
-      const top = box?.height ? box.bottom - origin : (first?.getBoundingClientRect().top ?? origin) - origin;
+      let last = null;
+      for (let i = pane.index; i >= 0 && !last; i -= 1) {
+        last = onPage(pane.rows[i]) ? pane.rows[i] : null;
+      }
+      const top = (last ? last.getBoundingClientRect().bottom : listBox.top) - origin;
       veil.style.width = width;
-      veil.style.height = `${Math.max(0, host.scrollHeight - top)}px`;
+      veil.style.height = `${Math.max(0, listBox.bottom - origin - top)}px`;
       veil.style.transform = `translateY(${top}px)`;
     }
   };
 
-  /** Puts the highlight and the veil in the list the pane's rows are in. */
-  const overlay = (pane) => {
-    const host = hostOf(pane.rows);
-    if (host === pane.host) {
+  /** Puts the highlight and the veil beside the list the pane's rows are in. */
+  function overlay(pane) {
+    const list = listOf(pane.rows);
+    if (list && list === pane.list && pane.highlight?.parentNode === pane.host) {
       return;
     }
     pane.highlight?.remove();
     pane.veil?.remove();
     pane.resized?.disconnect();
-    pane.host = host;
-    if (!host) {
+    pane.list = list;
+    pane.host = hostOf(pane, list);
+    if (!pane.host) {
       return;
     }
-    host.classList.add('sync-host');
+    pane.host.classList.add('sync-host');
     const make = (className) => {
       const element = document.createElement('div');
       element.className = className;
@@ -230,12 +262,13 @@
     };
     pane.veil = make('sync-veil');
     pane.highlight = make('sync-current');
-    host.append(pane.veil, pane.highlight);
+    pane.host.append(pane.veil, pane.highlight);
     // Rows that grow or hide (details opened, a filter, a picture loaded)
-    // move the rows below them.
+    // move the rows below them. The list, not the host: the overlays are
+    // in the host, and moving them must not call this again.
     pane.resized = new ResizeObserver(() => place(pane));
-    pane.resized.observe(host);
-  };
+    pane.resized.observe(list);
+  }
 
   /** Reads a pane's rows: elements with data-at, in time order. */
   const readRows = (pane, rows) => {
@@ -281,7 +314,7 @@
   function follow(pane, force) {
     const row = pane?.current;
     const box = pane?.element;
-    if (!row || row.hidden || box.hidden) {
+    if (!row || box.hidden || !onPage(row)) {
       return;
     }
     const now = performance.now();
@@ -298,14 +331,16 @@
     if (top >= box.scrollTop + covered && top + rowBox.height <= box.scrollTop + box.clientHeight) {
       return;
     }
-    const target = Math.max(0, top - covered - (box.clientHeight - covered) / 3);
+    const target = Math.min(box.scrollHeight - box.clientHeight, Math.max(0, top - covered - (box.clientHeight - covered) / 3));
     const smooth = !reducedMotion.matches
       && Math.abs(target - box.scrollTop) <= box.clientHeight
       && now - pane.followedAt > FOLLOW_CHECK_MS;
     pane.followedAt = now;
-    // Its scroll events are not the reader's, and a smooth scroll is left to
-    // finish; `scrollend` ends both early.
+    // Its scroll events, between where it starts and where it goes, are not
+    // the reader's, and a smooth scroll is left to finish; `scrollend` ends
+    // both early.
     pane.ownScrollUntil = now + (smooth ? 1000 : 150);
+    pane.ownScrollRange = [Math.min(box.scrollTop, target) - 2, Math.max(box.scrollTop, target) + 2];
     pane.smoothUntil = smooth ? now + 1000 : 0;
     box.scrollTo({ top: target, behavior: smooth ? 'smooth' : 'auto' });
   }
@@ -400,10 +435,19 @@
     pane.watched.add(element);
     const byReader = () => {
       pane.scrolledAt = performance.now();
+      pane.ownScrollUntil = 0;
+      pane.smoothUntil = 0;
     };
-    // A scroll this did not start: a scrollbar dragged, find in page, autoscroll.
+    // A scroll this did not start: a scrollbar dragged, find in page,
+    // autoscroll, a script. Also one during its own scroll that lands
+    // outside the way that scroll goes.
     element.addEventListener('scroll', () => {
-      if (pane.element === element && performance.now() > pane.ownScrollUntil) {
+      if (pane.element !== element) {
+        return;
+      }
+      const [from, to] = pane.ownScrollRange;
+      const own = performance.now() <= pane.ownScrollUntil && element.scrollTop >= from && element.scrollTop <= to;
+      if (!own) {
         byReader();
       }
     }, { passive: true });
@@ -412,8 +456,9 @@
       pane.smoothUntil = 0;
     });
     for (const type of ['wheel', 'touchmove', 'pointerdown']) {
-      element.addEventListener(type, () => {
-        if (pane.element === element) {
+      element.addEventListener(type, (event) => {
+        // A press on a control (a row's time, a filter) is not scrolling.
+        if (pane.element === element && !(type === 'pointerdown' && event.target.closest('button, input, select, label, a, summary'))) {
           byReader();
         }
       }, { passive: true });
@@ -445,6 +490,7 @@
         placedAt: -Infinity,
         placeTimer: 0,
         ownScrollUntil: 0,
+        ownScrollRange: [0, 0],
         smoothUntil: 0,
         watched: new WeakSet(),
       };
@@ -507,7 +553,8 @@
       }
       pinnedUntil = null;
     }
-    markAll(at, playing ? 'play' : null);
+    // Moved while paused (the position bar, the other player) is a jump.
+    markAll(at, playing ? 'play' : 'jump');
   };
 
   const register = (id, player) => {
@@ -535,7 +582,9 @@
     }
     wanted = at;
     pinnedUntil = at;
-    engage();
+    if (players.size > 0) {
+      engage();
+    }
     markAll(at, row ? null : 'jump');
     const pane = row ? paneOf(row) : null;
     if (pane) {

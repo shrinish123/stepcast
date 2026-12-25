@@ -91,6 +91,12 @@ UNICODES=$(printf '%s\n' "$ICONS" | awk 'NF { printf "%sU+%s", sep, $1; sep = ",
 
 curl -sSfL -o "$WORK/manrope.ttf" "$MANROPE"
 curl -sSfL -o "$WORK/symbols.ttf" "$SYMBOLS"
+# The sources as they were at those commits; anything else stops the build.
+(cd "$WORK" && shasum -a 256 -c - <<'SUMS'
+3ae11c49db0455a3cc33e37d380f20fdb8c7f8b41dc07625c177e3d87a9d6ae6  manrope.ttf
+f7837ba8573d9a7a74931618ced8307bc81f96d49af296bf6c8052c772ed5282  symbols.ttf
+SUMS
+)
 
 # Manrope: weights 400 to 600 (the report uses no others), Latin and the
 # punctuation stepcast writes, with tabular figures. Name records are all
