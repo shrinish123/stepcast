@@ -327,6 +327,11 @@
     .filters { margin-left: 0; width: 100%; }
     .filter-text { width: 100%; }
     .topbar .kind { display: none; }
+    .devtools-tabs > button { padding: 0 8px; }
+  }
+  /* Stacked, the panel is below the player already. */
+  @media (max-width: 1099px) {
+    .devtools-widen { display: none; }
   }
   @media (prefers-reduced-motion: reduce) {
     *, *::before { transition: none !important; scroll-behavior: auto !important; }
