@@ -295,6 +295,9 @@
   .kv > div:first-child { border-top: 0; }
   .kv dt { color: var(--color-on-surface-variant); font-size: 13px; }
   .kv dd { margin: 0; overflow-wrap: anywhere; }
+  .info-group { margin: 0; padding: 14px var(--space-panel-x) 4px; font-size: 12px; font-weight: 600; letter-spacing: .02em; color: var(--color-on-surface-variant); border-top: 1px solid var(--color-outline-variant); }
+  .info-group:first-of-type { border-top: 0; }
+  .kv dd .detail { margin-top: 2px; font-size: 13px; color: var(--color-on-surface-variant); }
   .media-switch { justify-self: start; }
   /* Under the switch, the tab names the panel: no heading again, and a
      header with nothing else to say goes. */
@@ -505,20 +508,20 @@
 
 <section class="panel" id="info" aria-labelledby="info-title">
   <div class="panel-header"><h2 id="info-title">Info</h2></div>
+  {% for group in info %}
+  <h3 class="info-group">{{ group.title }}</h3>
   <dl class="kv">
-    <div><dt>Page</dt><dd>{{ title }}</dd></div>
-    <div><dt>Address</dt><dd>{{ url }}</dd></div>
-    {% if let Some((iso, text)) = recorded %}<div><dt>Recorded</dt><dd><time datetime="{{ iso }}" title="{{ text }}">{{ text }}</time></dd></div>{% endif %}
-    <div><dt>Duration</dt><dd class="num">{{ self.duration() }}</dd></div>
-    {% if let Some(reason) = ended %}<div><dt>Ended early</dt><dd>{{ reason }}</dd></div>{% endif %}
+    {% for row in group.rows %}<div><dt>{{ row.label }}</dt><dd>{{ row.value }}{% if let Some(detail) = row.detail %}<div class="detail">{{ detail }}</div>{% endif %}</dd></div>
+    {% endfor %}
   </dl>
+  {% endfor %}
 </section>
 </section>
 </div>
 
 
 
-<footer><span class="icon i-lock" aria-hidden="true"></span><p class="footer-text">Recorded locally by stepcast. Secrets in headers, URLs, bodies and console text were redacted before anything was saved.{% if replay.is_some() %} The replay masks what was typed and is redacted the same way, as best it can; it shows the page's text.{% endif %} Screenshots{% if video.is_some() %} and the video{% endif %} show the page as it looked and are not redacted.</p></footer>
+<footer><span class="icon i-lock" aria-hidden="true"></span><p class="footer-text">Recorded locally by stepcast. Secrets in headers, URLs, bodies and console text were redacted before anything was saved.{% if replay.is_some() %} The replay masks what was typed into secret fields (passwords, card numbers, one-time codes), as the steps do, and is redacted the same way, as best it can; it shows the page's text.{% endif %} Screenshots{% if video.is_some() %} and the video{% endif %} show the page as it looked and are not redacted.</p></footer>
 </main>
 <script>{{ self.script()|safe }}</script>
 {% if let Some(events) = replay %}<script type="application/octet-stream" id="replay-events">{{ events }}</script>{% for script in self.replay_scripts() %}<script>{{ script|safe }}</script>{% endfor %}{% endif %}

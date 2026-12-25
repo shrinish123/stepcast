@@ -399,11 +399,39 @@ video is not. `report-no-video.html` keeps the replay.
 
 What it keeps out:
 
-- Form fields are always masked: what is typed in an `<input>` or a
-  `<textarea>`, or picked in a `<select>` (passwords and hidden fields
-  included), is masked in the page, before it leaves it, and masked again by
-  the host. A replay shows that something was typed and how long it was,
-  never what. Whether a checkbox or radio button is checked is recorded.
+- Secret fields are masked; other typed values appear as in the step list.
+  What is typed into a field that looks secret is masked in the page, before
+  it leaves it, and masked again by the host: password fields (also once one
+  is shown as text), card fields, one-time codes (one box per digit, or a
+  short numeric "code"), fields whose name, id, placeholder, label or
+  `autocomplete` say password, token, secret, key, PIN, CVV, seed, wallet,
+  recovery phrase and the like (`userPassword`, `authtoken` and
+  `two_factor_code` included), fields styled to show dots, fields inside a
+  marked element (below), hidden fields and file pickers. Their steps say
+  `[redacted]`. What is typed into any other field (a search box, an email)
+  is shown in the replay as its step shows it, after the same redaction of
+  secrets by shape: tokens and keys, and card numbers that pass the Luhn
+  check and start as a card network's do, also with an expiry or a CVV
+  next to them. Whether a checkbox or radio button is checked is recorded.
+- A show-password button that swaps the field for a new text field is
+  followed when the new field has the old one's name or id, or is put where
+  the old one was within a second of its removal; a swap that moves the
+  field elsewhere and renames it is not. A field put in that place in that
+  second may be masked though it is not secret.
+- A value that a page script writes into a field, or that the page was served
+  with (a search box filled from the address, a prefilled name), can appear
+  in the replay, as other page text does. A value the page keeps in step
+  with each keystroke (as React does with the `value` attribute) is masked
+  until the field's change event, so the replay never shows a value one
+  letter at a time. In rich text editors a word that starts as a known token
+  does (`sk_live_`, `ghp_`, `xoxb-`, `AKIA…`, `eyJ…`) is masked from its
+  first letters on.
+- What the redaction by shape does not catch in an ordinary field: a short
+  password or a six-digit code typed into a field that does not look secret,
+  a card number run into other digits with no space (`411111111111111112/27`)
+  or longer than 19 digits, and a seed phrase with no label saying so. Mark
+  such fields `data-stepcast-mask`.
+- Screenshots still hide every field's value, secret or not.
 - Rich text editors (`contenteditable`, as in Notion, Confluence or Jira) are
   recorded as page text, so a document app replays its content readably. Their
   text goes through the host's redaction as all page text does (below), which
@@ -511,7 +539,7 @@ Tools:
 | `add_note` | Adds a note to the step list (`stepcast mark`) |
 | `stop_recording` | Stops, builds the reports, returns their paths, the sessions saved without one (name, folder and reason), and each session's counts |
 | `list_sessions` | Saved sessions, newest first, with start time, URL, title, report and whether each is complete |
-| `get_summary` | Title, URL, duration, counts, end reason, what was dropped or not kept, whether the report has a replay, the video (file, how it was filmed, when it starts, how long), the stretches recorded without the debugger and why (`debugger_free`), screenshots skipped and why, first failed requests and console errors |
+| `get_summary` | Title, URL, duration, where it was recorded (`environment`: browser and version, OS and version, viewport, screen, pixel ratio, zoom, language, time zone, connection, page at the start and end, local start and end times), counts, end reason, what was dropped or not kept, whether the report has a replay, the video (file, how it was filmed, when it starts, how long), the stretches recorded without the debugger and why (`debugger_free`), screenshots skipped and why, first failed requests and console errors |
 | `get_steps` | Clicks, inputs, submits, notes and navigations, with a suggested Playwright locator |
 | `get_network` | Requests, filtered by `failed_only`, `url_contains`, `resource_type`, `method` |
 | `get_request` | One request: headers, request body, status, timing (headers and body are kept for a session's first 2,000 failed and 2,000 other requests; very long headers are cut to keep the result small, and `export_har` has them in full) |

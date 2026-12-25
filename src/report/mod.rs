@@ -15,6 +15,7 @@
 
 mod console;
 pub mod embed;
+pub mod info;
 pub mod model;
 pub mod replay;
 mod text;

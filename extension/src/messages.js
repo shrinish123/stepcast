@@ -23,7 +23,7 @@
  * host (the worker's hello is old), and from this version on also by the
  * page scripts, whose messages carry their copy (see background.js).
  */
-export const PROTOCOL = 3;
+export const PROTOCOL = 4;
 
 export const STEP_KINDS = Object.freeze(['click', 'input', 'submit']);
 
@@ -51,6 +51,64 @@ function stepUrl(value) {
   return url.slice(0, MAX_STEP_URL);
 }
 const time = (value) => (Number.isFinite(value) ? value : Date.now());
+
+/** When an environment was read: EnvironmentPhase in src/protocol.rs. */
+export const ENVIRONMENT_PHASES = Object.freeze(['start', 'change', 'end']);
+const MAX_ENVIRONMENT_TEXT = 200;
+const MAX_ENVIRONMENT_URL = 2000;
+
+/** Copies `fields` of `source` that `keep` accepts, by what `keep` makes of them; null when none is. */
+function only(source, fields) {
+  if (!source || typeof source !== 'object') return null;
+  const out = {};
+  for (const [field, keep] of Object.entries(fields)) {
+    const value = keep(source[field]);
+    if (value !== null && value !== undefined) out[field] = value;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+const shortText = (value) => (typeof value === 'string' && value !== '' ? value.slice(0, MAX_ENVIRONMENT_TEXT) : null);
+const finite = (value) => (Number.isFinite(value) ? value : null);
+const pixels = (value) => (Number.isFinite(value) && value >= 0 && value < 2 ** 31 ? Math.round(value) : null);
+const offsetMinutes = (value) => (Number.isInteger(value) && Math.abs(value) <= 18 * 60 ? value : null);
+const size = (value) => {
+  const kept = only(value, { width: pixels, height: pixels });
+  return kept?.width !== undefined && kept?.height !== undefined ? kept : null;
+};
+const software = (value) => {
+  const kept = only(value, { name: shortText, version: shortText });
+  return kept ? { name: kept.name ?? '', version: kept.version ?? '' } : null;
+};
+
+/**
+ * Where the tab is recorded (Environment in src/protocol.rs): only the
+ * fields listed there, each of the type the host reads, and none it could
+ * not read (left out).
+ */
+export function environment(session, t, phase, info) {
+  return {
+    type: 'environment',
+    session,
+    t: time(t),
+    phase: ENVIRONMENT_PHASES.includes(phase) ? phase : 'change',
+    info:
+      only(info, {
+        browser: software,
+        os: software,
+        viewport: size,
+        screen: size,
+        devicePixelRatio: finite,
+        zoom: finite,
+        language: shortText,
+        timezone: shortText,
+        utcOffsetMinutes: offsetMinutes,
+        connection: (value) => only(value, { effectiveType: shortText, downlink: finite, rtt: finite }),
+        url: (value) => (typeof value === 'string' && value !== '' ? value.slice(0, MAX_ENVIRONMENT_URL) : null),
+        title: shortText,
+        extensionVersion: shortText,
+      }) ?? {},
+  };
+}
 
 /** A readable message for an error or rejection value. */
 export function errorText(error) {

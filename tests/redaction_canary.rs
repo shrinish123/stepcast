@@ -148,7 +148,7 @@ fn no_planted_secret_survives_in_the_replay() {
             "{kind}/{source:?} was kept"
         );
     }
-    assert_eq!(kept_types.len(), 14, "{kept_types:?}");
+    assert_eq!(kept_types.len(), 15, "{kept_types:?}");
     for kept in [
         "outline: 0".to_string(),
         "--token-color: #047857".into(),
