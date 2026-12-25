@@ -377,22 +377,10 @@ fn cut_value_start(body: &str) -> usize {
 }
 
 /// Masks the secret form fields, meta tags and textareas of an HTML body,
-/// and of HTML inside other text: in a JSON body, in each string value as
-/// the page reads it (escapes undone, an unclosed tag kept to its string);
-/// in a script or other text, also where it is written escaped (`\"`,
-/// `\u003c`).
+/// and of HTML inside other text that is not JSON (a JSON body's strings are
+/// read by [`mask_html_in_strings`]): in a script or other text, also where
+/// it is written escaped (`\"`, `\u003c`).
 fn mask_html_fields(r: &mut Redactor, mime: &str, body: &mut String) {
-    let trimmed = body.trim_start();
-    let maybe_fields = super::html::has_fields(body) || body.contains("\\u003c") || body.contains("\\u003C");
-    if trimmed.starts_with(['{', '['])
-        && maybe_fields
-        && let Ok(mut value) = serde_json::from_str::<Value>(body)
-    {
-        if mask_html_in_strings(r, &mut value) {
-            *body = value.to_string();
-        }
-        return;
-    }
     if (super::html::is_html(mime, body) || super::html::has_fields(body))
         && let Cow::Owned(masked) = r.redact_html_fields(body)
     {
@@ -404,6 +392,12 @@ fn mask_html_fields(r: &mut Redactor, mime: &str, body: &mut String) {
     {
         *body = masked;
     }
+}
+
+/// Whether a JSON body may hold HTML fields in its strings: markup, or
+/// markup written `\u003c…`.
+fn may_hold_html_fields(body: &str) -> bool {
+    super::html::has_fields(body) || body.contains("\\u003c") || body.contains("\\u003C")
 }
 
 /// Masks the HTML fields in every string of a JSON value; whether any changed.
@@ -486,6 +480,22 @@ fn response_body(r: &mut Redactor, params: &mut Map<String, Value>) {
             {
                 *body = closed;
             }
+        }
+        // A JSON body is parsed once for both passes: the HTML fields in
+        // its strings, then the JSON rules.
+        let trimmed = body.trim();
+        if trimmed.starts_with(['{', '['])
+            && let Ok(mut value) = serde_json::from_str::<Value>(trimmed)
+        {
+            let before = r.count;
+            if may_hold_html_fields(body) {
+                mask_html_in_strings(r, &mut value);
+            }
+            r.redact_value(&mut value);
+            if r.count != before {
+                *body = value.to_string();
+            }
+            return;
         }
         // Form fields and meta tags first: the text passes would not see a
         // CSRF token in a `value` attribute.
