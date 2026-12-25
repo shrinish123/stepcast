@@ -29,3 +29,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "syn
 lto = "thin"
 strip = true
 
+
+[[bench]]
+name = "engine"
+path = "benches/engine/main.rs"
+harness = false

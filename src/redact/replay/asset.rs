@@ -84,7 +84,7 @@ impl Redactor {
         if url.len() > MAX_URL || !(scheme.starts_with("http://") || scheme.starts_with("https://")) {
             return None;
         }
-        if self.redact_url(url) != url || !page.urls.contains(url) {
+        if self.url_changed(url).is_some_and(|changed| changed != url) || !page.urls.contains(url) {
             return None;
         }
         let mut kept = Map::new();

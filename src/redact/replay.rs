@@ -584,9 +584,11 @@ impl Redactor {
             // A `javascript:` URL is code.
             _ if URL_ATTRIBUTES.contains(&name) && is_javascript_url(&text) => None,
             _ if URL_ATTRIBUTES.contains(&name) && shows_image(tag, name) && !masked => {
-                Some(self.redact_page_url(&text))
+                let url = self.url_changed(&text).unwrap_or(text);
+                self.replay_urls.push(url.clone());
+                Some(url)
             }
-            _ if URL_ATTRIBUTES.contains(&name) => Some(self.redact_url(&text)),
+            _ if URL_ATTRIBUTES.contains(&name) => Some(self.url_changed(&text).unwrap_or(text)),
             _ => {
                 // `data-api-key` is read as the key `api-key`.
                 let key = name.strip_prefix("data-").unwrap_or(name);
@@ -643,7 +645,9 @@ impl Redactor {
             // mask it either.
             Tag::Style => self.counting(!masked, |r| r.redact_css(&text)),
             _ if masked => self.mask_text(&text),
-            _ => self.redact_text(&text),
+            _ => self
+                .redact_text_changed(&text, super::text::TextKind::Free)
+                .unwrap_or(text),
         }
     }
 
@@ -702,7 +706,11 @@ impl Redactor {
         }
         let (masked, hits) = self.memory.mask_in(&strings_redacted, MASK);
         self.count += hits;
-        self.mask_token_shapes(&masked)
+        let current = masked.as_deref().unwrap_or(&strings_redacted);
+        match self.token_shapes_masked(current) {
+            Some(out) => out,
+            None => masked.unwrap_or_else(|| strings_redacted.into_owned()),
+        }
     }
 
     /// Runs `f`; unless `counted`, the URLs it names let no asset through

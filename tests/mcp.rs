@@ -22,6 +22,7 @@ fn record(home: &std::path::Path) {
     let mut store = SessionStore::new(home.join("sessions"));
     let msgs = [
         FromExtension::SessionStart {
+            limits: Vec::new(),
             session: SESSION.into(),
             t: 1000.0,
             url: "https://app.test/".into(),

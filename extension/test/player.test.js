@@ -26,14 +26,25 @@ let made = 0;
 /** Plays `events` in the player and resolves to the events rrweb was given. */
 function play(events) {
   return new Promise((resolve, reject) => {
-    const stub = () => ({
-      hidden: true,
-      textContent: '',
-      style: {},
-      addEventListener() {},
-      setAttribute() {},
-      append() {},
-    });
+    // Any element the player looks up: every method answers another one.
+    const stub = () => {
+      const element = {
+        hidden: true,
+        textContent: '',
+        style: {},
+        dataset: {},
+        classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+        addEventListener() {},
+        removeEventListener() {},
+        setAttribute() {},
+        removeAttribute() {},
+        append() {},
+        replaceChildren() {},
+        querySelectorAll: () => [],
+      };
+      element.querySelector = () => stub();
+      return element;
+    };
     const parts = new Map();
     const panel = {
       dataset: { start: '0' },
@@ -60,6 +71,7 @@ function play(events) {
       }
     }
     const context = vm.createContext({
+      window: {},
       document: {
         getElementById: (id) => ({ replay: panel, 'replay-events': packed })[id] ?? null,
         querySelectorAll: () => [],

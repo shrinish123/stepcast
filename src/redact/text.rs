@@ -126,24 +126,78 @@ impl Redactor {
     }
 
     pub(super) fn redact_text_as(&mut self, text: &str, kind: TextKind) -> String {
+        self.redact_text_changed(text, kind)
+            .unwrap_or_else(|| text.to_string())
+    }
+
+    /// Redacts a string in place, leaving it untouched (and unallocated) when
+    /// nothing in it is secret.
+    pub(super) fn redact_string(&mut self, text: &mut String) {
+        if let Some(redacted) = self.redact_text_changed(text, TextKind::Free) {
+            *text = redacted;
+        }
+    }
+
+    /// [`Redactor::redact_text_as`], or `None` when the text comes out as it
+    /// went in. Each pass hands on the text it was given unless it changed
+    /// something, so text without secrets, most of it, is not copied.
+    pub(super) fn redact_text_changed(&mut self, text: &str, kind: TextKind) -> Option<String> {
         if let Some(out) = self.redact_text_as_json(text) {
             return out;
         }
-        let (mut out, hits) = self.memory.mask_in(text, MASK);
+        let (masked, hits) = self.memory.mask_in(text, MASK);
         self.count += hits;
-        out = self.redact_cookie_text(&out, kind);
-        out = self.redact_urls_in_text(&out);
-        out = self.mask_token_shapes(&out);
-        out = self.mask_encoded_json(&out);
-        out = self.mask_xml_elements(&out);
-        self.mask_key_values(&out)
+        let mut out = masked;
+        // Which bytes the text holds, to skip the passes it cannot concern:
+        // each pass below is skipped only when a byte it must find is absent.
+        let mut bytes = ByteSet::of(out.as_deref().unwrap_or(text));
+        let then = |out: &mut Option<String>, bytes: &mut ByteSet, next: Option<String>| {
+            if let Some(next) = next {
+                *bytes = ByteSet::of(&next);
+                *out = Some(next);
+            }
+        };
+        // `; ` between cookie pairs, or `cookie:`.
+        if bytes.any(b";:") {
+            let next = self.redact_cookie_text(out.as_deref().unwrap_or(text), kind);
+            then(&mut out, &mut bytes, next);
+        }
+        // `://`, or a relative URL's `/`.
+        if bytes.any(b"/") {
+            let next = self.redact_urls_in_text(out.as_deref().unwrap_or(text));
+            then(&mut out, &mut bytes, next);
+        }
+        let next = self.token_shapes_masked(out.as_deref().unwrap_or(text));
+        then(&mut out, &mut bytes, next);
+        // `eyJ`, `ew0K`, `ewog`, `W3si`, or a percent escape.
+        if bytes.all(b"eyJ")
+            || bytes.all(b"ew0K")
+            || bytes.all(b"ewog")
+            || bytes.all(b"W3si")
+            || bytes.any(b"%")
+        {
+            let next = self.mask_encoded_json(out.as_deref().unwrap_or(text));
+            then(&mut out, &mut bytes, next);
+        }
+        // A closing tag's `</`.
+        if bytes.all(b"</") {
+            let next = self.mask_xml_elements(out.as_deref().unwrap_or(text));
+            then(&mut out, &mut bytes, next);
+        }
+        // A separator.
+        if bytes.any(b":=") {
+            let next = self.mask_key_values(out.as_deref().unwrap_or(text));
+            then(&mut out, &mut bytes, next);
+        }
+        out
     }
 
     /// Text that is JSON as a whole (a stringified object in a console message,
     /// a persisted store) is redacted as JSON, so nested objects and arrays of
     /// pairs are handled as they are in bodies. It is written back only if
-    /// something was masked. Returns `None` for text that is not JSON.
-    fn redact_text_as_json(&mut self, text: &str) -> Option<String> {
+    /// something was masked. Returns `None` for text that is not JSON, and
+    /// `Some(None)` for JSON with nothing masked, which no other pass reads.
+    fn redact_text_as_json(&mut self, text: &str) -> Option<Option<String>> {
         let trimmed = text.trim();
         if !trimmed.starts_with(['{', '[']) || self.nesting >= MAX_NESTING {
             return None;
@@ -153,21 +207,17 @@ impl Redactor {
         self.nesting += 1;
         self.redact_json(&mut value);
         self.nesting -= 1;
-        Some(if self.count == before {
-            text.to_string()
-        } else {
-            value.to_string()
-        })
+        Some((self.count != before).then(|| value.to_string()))
     }
 
     /// Absolute URLs of any scheme, then relative ones: those with a query or
     /// fragment get URL redaction, other paths only the path rules (one-time
     /// tokens after `/reset/`, `;jsessionid=`).
-    fn redact_urls_in_text(&mut self, text: &str) -> String {
-        let mut out = text.to_string();
-        if out.contains("://") && rules::URL_IN_TEXT.is_match(&out) {
-            out = rules::URL_IN_TEXT
-                .replace_all(&out, |caps: &regex::Captures| {
+    fn redact_urls_in_text(&mut self, text: &str) -> Option<String> {
+        let mut out = None;
+        if text.contains("://") && rules::URL_IN_TEXT.is_match(text) {
+            let replaced = rules::URL_IN_TEXT
+                .replace_all(text, |caps: &regex::Captures| {
                     let (whole, url) = (caps.get(0).expect("group 0"), caps.get(1).expect("group 1"));
                     let prefix = &whole.as_str()[..url.start() - whole.start()];
                     // A `data://` or `javascript://` URL is redacted as text, by the
@@ -179,10 +229,12 @@ impl Redactor {
                     }
                 })
                 .into_owned();
+            out = Some(replaced);
         }
-        if out.contains('/') && rules::RELATIVE_URL_IN_TEXT.is_match(&out) {
-            out = rules::RELATIVE_URL_IN_TEXT
-                .replace_all(&out, |caps: &regex::Captures| {
+        let current = out.as_deref().unwrap_or(text);
+        if current.contains('/') && rules::RELATIVE_URL_IN_TEXT.is_match(current) {
+            let replaced = rules::RELATIVE_URL_IN_TEXT
+                .replace_all(current, |caps: &regex::Captures| {
                     let (whole, path) = (caps.get(0).expect("group 0"), caps.get(1).expect("group 1"));
                     let prefix = &whole.as_str()[..path.start() - whole.start()];
                     let redacted = if path.as_str().contains(['?', '#']) {
@@ -193,20 +245,29 @@ impl Redactor {
                     format!("{prefix}{redacted}")
                 })
                 .into_owned();
+            out = Some(replaced);
         }
         out
     }
 
     /// Masks token shapes (bearer tokens, JWTs, API keys), without the URL and
-    /// `key=value` passes. Used on URLs themselves.
-    pub(super) fn mask_token_shapes(&mut self, text: &str) -> String {
-        let mut out = text.to_string();
-        for shape in rules::TOKEN_SHAPES.iter() {
+    /// `key=value` passes, also on URLs themselves; `None` when nothing was
+    /// masked. The shapes run in order, each on what the ones before it left;
+    /// a short text is first checked against all of them at once, and checked
+    /// again only after a shape changed it.
+    pub(super) fn token_shapes_masked(&mut self, text: &str) -> Option<String> {
+        let mut out: Option<String> = None;
+        let mut candidates = rules::token_shape_candidates(text);
+        for (index, shape) in rules::TOKEN_SHAPES.iter().enumerate() {
+            if !candidates.may_match(index) {
+                continue;
+            }
+            let current = out.as_deref().unwrap_or(text);
             let secrets: Vec<Range<usize>> = shape
-                .secrets(&out)
+                .secrets(current)
                 .into_iter()
                 .filter(|span| {
-                    let secret = &out[span.clone()];
+                    let secret = &current[span.clone()];
                     secret != MASK
                         && (!shape.needs_token_like_value || rules::is_credential_after_scheme(secret))
                 })
@@ -214,15 +275,16 @@ impl Redactor {
             if secrets.is_empty() {
                 continue;
             }
-            let mut masked = String::with_capacity(out.len());
+            let mut masked = String::with_capacity(current.len());
             let mut last = 0;
             for span in secrets {
-                masked.push_str(&out[last..span.start]);
-                masked.push_str(&self.mask(&out[span.clone()]));
+                masked.push_str(&current[last..span.start]);
+                masked.push_str(&self.mask(&current[span.clone()]));
                 last = span.end;
             }
-            masked.push_str(&out[last..]);
-            out = masked;
+            masked.push_str(&current[last..]);
+            candidates = rules::token_shape_candidates(&masked);
+            out = Some(masked);
         }
         out
     }
@@ -232,13 +294,13 @@ impl Redactor {
     /// (`payload=%7B%22password%22…`) is decoded and redacted; if anything in
     /// it was secret, the whole encoded run is masked. Runs nested deeper than
     /// [`MAX_NESTING`] are masked unread.
-    fn mask_encoded_json(&mut self, text: &str) -> String {
-        let mut out = text.to_string();
+    fn mask_encoded_json(&mut self, text: &str) -> Option<String> {
+        let mut out = None;
         if ["eyJ", "ew0K", "ewog", "W3si"]
             .iter()
-            .any(|prefix| out.contains(prefix))
+            .any(|prefix| text.contains(prefix))
         {
-            out = self.mask_runs(&out, &BASE64_JSON, |r, run| {
+            out = self.mask_runs(text, &BASE64_JSON, |r, run| {
                 let after = run.end;
                 let encoded = &run.text[run.start..run.end];
                 if run.text[after..].starts_with('.') {
@@ -250,8 +312,9 @@ impl Redactor {
                 r.holds_secret_inside(|r| r.redact_json(&mut json))
             });
         }
-        if out.contains('%') {
-            out = self.mask_runs(&out, &PERCENT_RUN, |r, run| {
+        let current = out.as_deref().unwrap_or(text);
+        if current.contains('%') {
+            let masked = self.mask_runs(current, &PERCENT_RUN, |r, run| {
                 let encoded = &run.text[run.start..run.end];
                 let lower = encoded.to_ascii_lowercase();
                 if !["%7b%22", "%5b%7b", "%5b%22", "%3d"]
@@ -262,20 +325,24 @@ impl Redactor {
                 }
                 let decoded = url::decode_repeatedly(encoded);
                 r.holds_secret_inside(|r| {
-                    let _ = r.redact_text(&decoded);
+                    let _ = r.redact_text_changed(&decoded, TextKind::Free);
                 })
             });
+            if masked.is_some() {
+                out = masked;
+            }
         }
         out
     }
 
-    /// Masks the group-1 runs of `pattern` in `text` for which `holds_secret` says so.
+    /// Masks the group-1 runs of `pattern` in `text` for which `holds_secret`
+    /// says so; `None` when it masks none.
     fn mask_runs(
         &mut self,
         text: &str,
         pattern: &Regex,
         mut holds_secret: impl FnMut(&mut Self, Run) -> bool,
-    ) -> String {
+    ) -> Option<String> {
         let spans: Vec<Range<usize>> = pattern
             .captures_iter(text)
             .filter_map(|caps| caps.get(1).map(|run| run.range()))
@@ -295,10 +362,10 @@ impl Redactor {
             }
         }
         if last == 0 {
-            return text.to_string();
+            return None;
         }
         out.push_str(&text[last..]);
-        out
+        Some(out)
     }
 
     /// Runs `redact` one layer deeper and says whether it masked anything.
@@ -321,7 +388,7 @@ impl Redactor {
     /// keeping the names and `Set-Cookie` attributes. Text that is only
     /// `name=value; …` pairs counts as a cookie string only as the module docs
     /// say, and never in a header value.
-    fn redact_cookie_text(&mut self, text: &str, kind: TextKind) -> String {
+    fn redact_cookie_text(&mut self, text: &str, kind: TextKind) -> Option<String> {
         let trimmed = text.trim();
         if kind == TextKind::Free
             && trimmed.contains("; ")
@@ -330,13 +397,17 @@ impl Redactor {
         {
             let start = text.len() - text.trim_start().len();
             let cookies = self.redact_cookies("cookie", trimmed);
-            return format!("{}{cookies}{}", &text[..start], &text[start + trimmed.len()..]);
+            return Some(format!(
+                "{}{cookies}{}",
+                &text[..start],
+                &text[start + trimmed.len()..]
+            ));
         }
         let names_cookie = text.contains("ookie:") || text.contains("OOKIE:");
         if !names_cookie || !COOKIE_LINE.is_match(text) {
-            return text.to_string();
+            return None;
         }
-        COOKIE_LINE
+        let replaced = COOKIE_LINE
             .replace_all(text, |caps: &regex::Captures| {
                 let header = if caps.get(2).is_some() {
                     "set-cookie"
@@ -345,15 +416,16 @@ impl Redactor {
                 };
                 format!("{}{}", &caps[1], self.redact_cookies(header, &caps[3]))
             })
-            .into_owned()
+            .into_owned();
+        Some(replaced)
     }
 
     /// Masks the content of XML elements with sensitive names:
     /// `<password>hunter2</password>`, `<apiKey>…</apiKey>`, `<ns:Token>…</ns:Token>`.
     /// Only text content is masked, up to the element's own closing tag.
-    fn mask_xml_elements(&mut self, text: &str) -> String {
+    fn mask_xml_elements(&mut self, text: &str) -> Option<String> {
         if !text.contains("</") {
-            return text.to_string();
+            return None;
         }
         let mut out = String::new();
         let mut last = 0;
@@ -401,19 +473,19 @@ impl Redactor {
             last = start + secret.len();
         }
         if last == 0 {
-            return text.to_string();
+            return None;
         }
         out.push_str(&text[last..]);
-        out
+        Some(out)
     }
 
     /// `password=...`, `auth_token: "..."`, `"otp": "..."` and
     /// `Authorization: Basic ...` in free text. HTML-escaped and
     /// `\u0022`-escaped quotes (`{&quot;password&quot;:&quot;…&quot;}`) are read
     /// as quotes.
-    fn mask_key_values(&mut self, text: &str) -> String {
+    fn mask_key_values(&mut self, text: &str) -> Option<String> {
         if !text.contains([':', '=']) {
-            return text.to_string();
+            return None;
         }
         let has_entities =
             text.contains(['&', '\\']) && ENTITIES.iter().any(|(entity, _)| text.contains(entity));
@@ -435,7 +507,7 @@ impl Redactor {
                 .unzip()
         };
         if spans.is_empty() {
-            return text.to_string();
+            return None;
         }
         let mut out = String::with_capacity(text.len());
         let mut last = 0;
@@ -445,7 +517,36 @@ impl Redactor {
             last = span.end;
         }
         out.push_str(&text[last..]);
-        out
+        Some(out)
+    }
+}
+
+/// The ASCII bytes a text holds, found in one pass, so that a pass looking
+/// for `</` or `://` is skipped without a search when `<` or `/` is absent.
+#[derive(Clone, Copy)]
+struct ByteSet(u128);
+
+impl ByteSet {
+    fn of(text: &str) -> Self {
+        Self(
+            text.bytes()
+                .filter(u8::is_ascii)
+                .fold(0, |set, b| set | (1u128 << b)),
+        )
+    }
+
+    fn has(self, b: u8) -> bool {
+        b.is_ascii() && self.0 & (1u128 << b) != 0
+    }
+
+    /// Whether the text holds any of `bytes`.
+    fn any(self, bytes: &[u8]) -> bool {
+        bytes.iter().any(|&b| self.has(b))
+    }
+
+    /// Whether the text holds every one of `bytes`.
+    fn all(self, bytes: &[u8]) -> bool {
+        bytes.iter().all(|&b| self.has(b))
     }
 }
 
@@ -839,8 +940,227 @@ fn decode_entities(text: &str) -> (String, Vec<usize>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// Texts built from pieces of every token shape, separators, escapes and
+    /// random characters, short and long, for differential tests.
+    pub(crate) fn shape_texts(count: usize) -> Vec<String> {
+        const PIECES: &[&str] = &[
+            "Bearer ",
+            "bearer%20",
+            "Basic ",
+            "Token+",
+            "Bot ",
+            "eyJhbGciOiJIUzI1NiJ9",
+            ".eyJzdWIiOiIxIn0",
+            ".sig_abcdEFGH12",
+            "sk-proj-",
+            "sk-ant-",
+            "sk_live_",
+            "pk_test_",
+            "whsec_",
+            "ghp_",
+            "github_pat_",
+            "xoxb-",
+            "xapp-",
+            "glpat-",
+            "npm_",
+            "SG.",
+            "hf_",
+            "shpat_",
+            "GOCSPX-",
+            "sbp_",
+            "ya29.",
+            "tk.eyJ",
+            "MTIzNDU2Nzg5MDEyMzQ1Njc4",
+            ".GhIjKl.",
+            "EAA",
+            "AKIA",
+            "ASIA",
+            "AIza",
+            "123456789:AA",
+            "base64url.bearer.authorization.k8s.io.",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "-----END RSA PRIVATE KEY-----",
+            "\\n",
+            "auth_token=",
+            "Auth-Token: ",
+            "curl -u ",
+            "mysql -p",
+            "mysqldump x -p",
+            "otp is ",
+            "OTP: ",
+            "verification code ",
+            "UPI PIN ",
+            "aadhaar no ",
+            "PAN ",
+            "ABCDE1234F",
+            "1234 5678 9012",
+            "482913",
+            "%22",
+            "%7B",
+            "\\u0022",
+            "\"",
+            "'",
+            ":",
+            "=",
+            " ",
+            "\n",
+            "/",
+            "?",
+            "&",
+            "#",
+            "@",
+            "é",
+            "日本",
+            "[redacted]",
+            "0123456789abcdef0123456789abcdef",
+            "Abc123xyz789QRS456tuv",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "https://x.test/p?q=1",
+        ];
+        const CHARS: &[u8] = b"abcXYZ0189_-.+/=:% ";
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        (0..count)
+            .map(|i| {
+                let target = match i % 10 {
+                    0 => 300 + next() % 400,
+                    _ => next() % 120,
+                };
+                let mut text = String::new();
+                while text.len() < target {
+                    if next() % 3 == 0 {
+                        for _ in 0..1 + next() % 40 {
+                            text.push(CHARS[next() % CHARS.len()] as char);
+                        }
+                    } else {
+                        text.push_str(PIECES[next() % PIECES.len()]);
+                    }
+                }
+                text
+            })
+            .collect()
+    }
+
+    /// The token shapes as they ran before the combined check: every shape,
+    /// on what the shapes before it left.
+    fn token_shapes_one_by_one(r: &mut Redactor, text: &str) -> String {
+        let mut out = text.to_string();
+        for shape in rules::TOKEN_SHAPES.iter() {
+            let secrets: Vec<Range<usize>> = shape
+                .secrets(&out)
+                .into_iter()
+                .filter(|span| {
+                    let secret = &out[span.clone()];
+                    secret != MASK
+                        && (!shape.needs_token_like_value || rules::is_credential_after_scheme(secret))
+                })
+                .collect();
+            let mut masked = String::with_capacity(out.len());
+            let mut last = 0;
+            for span in secrets {
+                masked.push_str(&out[last..span.start]);
+                masked.push_str(&r.mask(&out[span.clone()]));
+                last = span.end;
+            }
+            masked.push_str(&out[last..]);
+            out = masked;
+        }
+        out
+    }
+
+    #[test]
+    fn token_shapes_mask_as_they_did_one_by_one() {
+        let (mut fast, mut slow) = (Redactor::new(), Redactor::new());
+        let mut masked = 0;
+        for text in shape_texts(4_000) {
+            let expected = token_shapes_one_by_one(&mut slow, &text);
+            let got = fast.token_shapes_masked(&text);
+            assert_eq!(got.as_deref().unwrap_or(&text), expected, "{text:?}");
+            assert_eq!(got.is_some(), expected != text, "{text:?}");
+            masked += usize::from(got.is_some());
+            assert_eq!(fast.count(), slow.count(), "{text:?}");
+        }
+        assert!(masked > 200, "the texts hold tokens: {masked}");
+    }
+
+    /// The text pipeline with every pass run, as before passes were skipped
+    /// by the bytes a text holds.
+    fn redact_text_every_pass(r: &mut Redactor, text: &str, kind: TextKind) -> String {
+        if let Some(out) = r.redact_text_as_json(text) {
+            return out.unwrap_or_else(|| text.to_string());
+        }
+        let (masked, hits) = r.memory.mask_in(text, MASK);
+        r.count += hits;
+        let mut out = masked.unwrap_or_else(|| text.to_string());
+        out = r.redact_cookie_text(&out, kind).unwrap_or(out);
+        out = r.redact_urls_in_text(&out).unwrap_or(out);
+        out = r.token_shapes_masked(&out).unwrap_or(out);
+        out = r.mask_encoded_json(&out).unwrap_or(out);
+        out = r.mask_xml_elements(&out).unwrap_or(out);
+        r.mask_key_values(&out).unwrap_or(out)
+    }
+
+    #[test]
+    fn skipped_passes_change_nothing() {
+        const PIECES: &[&str] = &[
+            "password=hunter22",
+            "token: abc123def456ghi",
+            "Cookie: sid=abcdef123456; theme=dark",
+            "sid=s3cr3tv4lu3x; _ga=GA1.2",
+            "https://x.test/cb?code=abc123&state=1",
+            "/reset/Qm9iMTIzNDU2Nzg5",
+            "<password>hunter22</password>",
+            "eyJwYXNzd29yZCI6Imh1bnRlcjIyIn0",
+            "%7B%22password%22%3A%22hunter22%22%7D",
+            "{\"otp\": \"482913\"}",
+            "&quot;secret&quot;:&quot;abc123def&quot;",
+            "Bearer abcdefgh12345678",
+            "a",
+            "1",
+            " ",
+            ";",
+            ":",
+            "=",
+            "/",
+            "<",
+            "%",
+            "e",
+            "y",
+            "J",
+            "W",
+            "3",
+            "\n",
+            "é",
+        ];
+        let mut texts = shape_texts(2_000);
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..2_000 {
+            let mut text = String::new();
+            for _ in 0..1 + seed % 6 {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                text.push_str(PIECES[(seed >> 33) as usize % PIECES.len()]);
+            }
+            texts.push(text);
+        }
+        let (mut fast, mut slow) = (Redactor::new(), Redactor::new());
+        for text in &texts {
+            for kind in [TextKind::Free, TextKind::HeaderValue] {
+                let expected = redact_text_every_pass(&mut slow, text, kind);
+                assert_eq!(fast.redact_text_as(text, kind), expected, "{text:?}");
+                assert_eq!(fast.count(), slow.count(), "{text:?}");
+            }
+        }
+    }
 
     #[test]
     fn entities_map_back_to_the_original() {

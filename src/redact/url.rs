@@ -8,9 +8,11 @@
 
 use super::memory::{self, Recall};
 use super::rules::{self, KeyContext};
+use super::text::TextKind;
 use super::{MASK, MAX_NESTING, Redactor};
 use regex::Regex;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -81,17 +83,28 @@ impl Redactor {
     /// app-scheme (`myapp://cb#…`) URLs are all handled; `data:` and
     /// `javascript:` URLs are scanned as text.
     pub fn redact_url(&mut self, url: &str) -> String {
+        self.url_changed(url).unwrap_or_else(|| url.to_string())
+    }
+
+    /// [`Redactor::redact_url`], or `None` when the URL comes out as it went
+    /// in (most do), so it need not be copied.
+    pub(super) fn url_changed(&mut self, url: &str) -> Option<String> {
         if has_opaque_scheme(url) {
-            return self.redact_opaque_url(url);
+            return self.opaque_url_changed(url);
         }
         if let Some(password) = odd_userinfo_password(url) {
-            return self.redact_url_with_odd_password(url, password);
+            return Some(self.redact_url_with_odd_password(url, password));
         }
-        self.redact_url_parts(url)
+        self.url_parts_changed(url)
     }
 
     /// [`Redactor::redact_url`] once the authority is known to be ordinary.
     fn redact_url_parts(&mut self, url: &str) -> String {
+        self.url_parts_changed(url).unwrap_or_else(|| url.to_string())
+    }
+
+    /// [`Redactor::redact_url_parts`], or `None` when nothing changed.
+    fn url_parts_changed(&mut self, url: &str) -> Option<String> {
         let (before_fragment, fragment) = match url.split_once('#') {
             Some((before, fragment)) => (before, Some(fragment)),
             None => (url, None),
@@ -100,13 +113,18 @@ impl Redactor {
             Some((base, query)) => (base, Some(query)),
             None => (before_fragment, None),
         };
-        let base = if base.contains("://") {
-            self.redact_authority_and_path(base)
+        let redacted_base = if base.contains("://") {
+            self.authority_and_path_changed(base)
         } else {
-            self.redact_path(base)
+            self.path_changed(base)
         };
         // Tokens in the path or user name: webhook URLs, `ghp_…@github.com`.
-        let mut out = self.mask_known_tokens(&base);
+        let masked = self.known_tokens_changed(redacted_base.as_deref().unwrap_or(base));
+        let redacted_base = masked.or(redacted_base);
+        if query.is_none() && fragment.is_none() {
+            return redacted_base;
+        }
+        let mut out = redacted_base.unwrap_or_else(|| base.to_string());
         if let Some(query) = query {
             out.push('?');
             out.push_str(&self.redact_query(query));
@@ -115,7 +133,7 @@ impl Redactor {
             out.push('#');
             out.push_str(&self.redact_fragment(fragment));
         }
-        out
+        Some(out)
     }
 
     /// `scheme://user:pa/ss@host/…`: a password holding `/`, `?` or `#` would
@@ -137,19 +155,27 @@ impl Redactor {
 
     /// Remembered secrets and token shapes, anywhere in a piece of a URL.
     fn mask_known_tokens(&mut self, text: &str) -> String {
-        let (masked, hits) = self.memory.mask_in(text, MASK);
-        self.count += hits;
-        self.mask_token_shapes(&masked)
+        self.known_tokens_changed(text)
+            .unwrap_or_else(|| text.to_string())
     }
 
-    /// `data:text/html,…?token=…` and `javascript:` URLs are scanned as text.
-    fn redact_opaque_url(&mut self, url: &str) -> String {
+    /// [`Redactor::mask_known_tokens`], or `None` when nothing was masked.
+    fn known_tokens_changed(&mut self, text: &str) -> Option<String> {
+        let (masked, hits) = self.memory.mask_in(text, MASK);
+        self.count += hits;
+        self.token_shapes_masked(masked.as_deref().unwrap_or(text))
+            .or(masked)
+    }
+
+    /// `data:text/html,…?token=…` and `javascript:` URLs are scanned as
+    /// text; `None` when nothing in them changed.
+    fn opaque_url_changed(&mut self, url: &str) -> Option<String> {
         let header = url.split(',').next().unwrap_or(url);
         let base64_data = header.to_ascii_lowercase().ends_with(";base64");
         if url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("blob:")) || base64_data {
-            url.to_string()
+            None
         } else {
-            self.redact_text(url)
+            self.redact_text_changed(url, TextKind::Free)
         }
     }
 
@@ -204,17 +230,26 @@ impl Redactor {
                 _ => false,
             };
             if separates {
-                out.push_str(&self.redact_pair(&query[start..i]));
+                self.push_pair(&mut out, &query[start..i]);
                 out.push(c);
                 start = i + 1;
             }
         }
-        out.push_str(&self.redact_pair(&query[start..]));
+        self.push_pair(&mut out, &query[start..]);
         out
     }
 
-    /// One `key=value` pair, or a bare value without a key (`?<token>`, `#eyJ…`).
-    fn redact_pair(&mut self, pair: &str) -> String {
+    /// Appends one pair of a query, redacted.
+    fn push_pair(&mut self, out: &mut String, pair: &str) {
+        match self.pair_changed(pair) {
+            Some(redacted) => out.push_str(&redacted),
+            None => out.push_str(pair),
+        }
+    }
+
+    /// One `key=value` pair, or a bare value without a key (`?<token>`,
+    /// `#eyJ…`), redacted; `None` when it is kept as it is.
+    fn pair_changed(&mut self, pair: &str) -> Option<String> {
         let (key, value) = match pair.split_once('=') {
             Some((key, value)) => (Some(key), value),
             None => (None, pair),
@@ -224,27 +259,29 @@ impl Redactor {
         if value.is_empty()
             || (value.starts_with(MASK) && !value[MASK.len()..].contains(char::is_alphanumeric))
         {
-            return pair.to_string();
+            return None;
         }
         let decoded = decode_repeatedly(value);
-        if key.is_some_and(|key| rules::is_ordinary_value_for(key, &decoded)) {
-            return pair.to_string();
+        let facts = key.map(|key| (key, self.query_key(key)));
+        if facts.is_some_and(|(_, facts)| facts.is_ordinary_value(&decoded)) {
+            return None;
         }
-        let masked = if key.is_some_and(|key| {
-            rules::is_sensitive_key(key, KeyContext::Url) || rules::holds_shaped_secret(key, &decoded)
-        }) || self.is_known_or_token_shaped(&decoded)
-        {
+        // `holds_shaped_secret`, with the key's facts known.
+        let named_secret = facts.is_some_and(|(key, facts)| {
+            facts.sensitive || (facts.shaped && rules::is_shaped_secret(key, decoded.trim()))
+        });
+        let masked = if named_secret || self.is_known_or_token_shaped(&decoded) {
             self.mask_key(key.unwrap_or_default(), &decoded)
         } else if self.holds_nested_secret(&decoded) {
             // The secret inside is remembered on its own; the whole value is masked.
             self.mask_only(&decoded)
         } else {
-            return pair.to_string();
+            return None;
         };
-        match key {
+        Some(match key {
             Some(key) => format!("{key}={masked}"),
             None => masked,
-        }
+        })
     }
 
     /// Whether a decoded value holds a secret inside: a URL, query string or
@@ -267,7 +304,7 @@ impl Redactor {
             if let Some(mut json) = json {
                 r.redact_json(&mut json);
             } else if looks_like_url(decoded) || decoded.contains("://") {
-                let _ = r.redact_url(decoded);
+                let _ = r.url_changed(decoded);
             } else if decoded.contains('=')
                 && !decoded.contains(char::is_whitespace)
                 && !looks_like_base64_json(decoded)
@@ -276,41 +313,53 @@ impl Redactor {
             } else {
                 // Free text, and base64 JSON (`state=eyJyZXR1cm5Ubz…`), which
                 // the text passes open.
-                let _ = r.redact_text(decoded);
+                let _ = r.redact_text_changed(decoded, TextKind::Free);
             }
         })
     }
 
     /// `scheme://user:password@host/path;params` with the password and
-    /// sensitive path parameters masked.
-    fn redact_authority_and_path(&mut self, base: &str) -> String {
-        let Some((scheme, rest)) = base.split_once("://") else {
-            return base.to_string();
-        };
+    /// sensitive path parameters masked; `None` when nothing was.
+    fn authority_and_path_changed(&mut self, base: &str) -> Option<String> {
+        let (scheme, rest) = base.split_once("://")?;
         let (authority, path) = match rest.find('/') {
             Some(i) => rest.split_at(i),
             None => (rest, ""),
         };
-        let authority = match authority.rsplit_once('@') {
+        let masked_authority = match authority.rsplit_once('@') {
             Some((userinfo, host)) => match userinfo.split_once(':') {
                 Some((user, password)) if !password.is_empty() && password != MASK => {
                     let password = rules::percent_decode(password);
-                    format!(
+                    Some(format!(
                         "{user}:{}@{host}",
                         self.mask_as(&password, Recall::IfPasswordLike)
-                    )
+                    ))
                 }
-                _ => authority.to_string(),
+                _ => None,
             },
-            None => authority.to_string(),
+            None => None,
         };
-        format!("{scheme}://{authority}{}", self.redact_path(path))
+        let redacted_path = self.path_changed(path);
+        if masked_authority.is_none() && redacted_path.is_none() {
+            return None;
+        }
+        Some(format!(
+            "{scheme}://{}{}",
+            masked_authority.as_deref().unwrap_or(authority),
+            redacted_path.as_deref().unwrap_or(path)
+        ))
     }
 
     /// Sensitive path parameters (`;jsessionid=…`) and one-time tokens in the path.
     pub(super) fn redact_path(&mut self, path: &str) -> String {
-        let path = self.redact_path_params(path);
-        self.redact_path_tokens(&path)
+        self.path_changed(path).unwrap_or_else(|| path.to_string())
+    }
+
+    /// [`Redactor::redact_path`], or `None` when nothing was masked.
+    fn path_changed(&mut self, path: &str) -> Option<String> {
+        let params = self.path_params_changed(path);
+        self.path_tokens_changed(params.as_deref().unwrap_or(path))
+            .or(params)
     }
 
     /// Masks random-looking segments that follow a reset, verification or
@@ -320,22 +369,18 @@ impl Redactor {
     /// The token may come a segment or two after the marker (`/reset/MQ/<token>`,
     /// `/email/verify/42/<token>`), but a plain lowercase word in between ends
     /// the marker's effect, so `/acme/confirm/blob/<commit>` keeps its commit.
-    fn redact_path_tokens(&mut self, path: &str) -> String {
+    fn path_tokens_changed(&mut self, path: &str) -> Option<String> {
         let mut after_token_word = false;
-        let mut changed = false;
-        let segments: Vec<String> = path
-            .split('/')
-            .map(|segment| {
-                if after_token_word && segment != MASK && is_path_token(segment) {
-                    changed = true;
-                    return self.mask(segment);
-                }
-                let word: String = segment
-                    .chars()
-                    .filter(|c| !matches!(c, '-' | '_'))
-                    .map(|c| c.to_ascii_lowercase())
-                    .collect();
-                if TOKEN_PATH_WORDS.contains(&word.as_str()) {
+        // Written only from the first masked segment on.
+        let mut out: Option<String> = None;
+        let mut offset = 0;
+        for segment in path.split('/') {
+            let segment_start = offset;
+            offset += segment.len() + 1;
+            let masked = if after_token_word && segment != MASK && is_path_token(segment) {
+                Some(self.mask(segment))
+            } else {
+                if is_token_path_word(segment) {
                     after_token_word = true;
                 } else if segment.len() >= 3
                     && segment.bytes().all(|b| b.is_ascii_lowercase())
@@ -343,21 +388,25 @@ impl Redactor {
                 {
                     after_token_word = false;
                 }
-                segment.to_string()
-            })
-            .collect();
-        if changed {
-            segments.join("/")
-        } else {
-            path.to_string()
+                None
+            };
+            match (&mut out, masked) {
+                (None, None) => {}
+                (None, Some(masked)) => out = Some(format!("{}{masked}", &path[..segment_start])),
+                (Some(out), masked) => {
+                    out.push('/');
+                    out.push_str(masked.as_deref().unwrap_or(segment));
+                }
+            }
         }
+        out
     }
 
-    fn redact_path_params(&mut self, path: &str) -> String {
+    fn path_params_changed(&mut self, path: &str) -> Option<String> {
         if !path.contains(';') {
-            return path.to_string();
+            return None;
         }
-        PATH_PARAM
+        let replaced = PATH_PARAM
             .replace_all(path, |caps: &regex::Captures| {
                 let (key, value) = (&caps[1], &caps[2]);
                 if !value.is_empty() && value != MASK && rules::is_sensitive_key(key, KeyContext::Url) {
@@ -366,8 +415,28 @@ impl Redactor {
                     caps[0].to_string()
                 }
             })
-            .into_owned()
+            .into_owned();
+        Some(replaced)
     }
+}
+
+/// Whether a path segment, without its `-` and `_` and in lowercase, is one
+/// of the [`TOKEN_PATH_WORDS`] (`reset`, `Verify-Email`).
+fn is_token_path_word(segment: &str) -> bool {
+    // Every word is ASCII and shorter than this, so a segment with more
+    // letters, or a letter that is not ASCII, is none of them.
+    let mut word = [0u8; 24];
+    let mut len = 0;
+    for b in segment.bytes().filter(|b| !matches!(b, b'-' | b'_')) {
+        if len == word.len() || !b.is_ascii() {
+            return false;
+        }
+        word[len] = b.to_ascii_lowercase();
+        len += 1;
+    }
+    TOKEN_PATH_WORDS
+        .iter()
+        .any(|candidate| candidate.as_bytes() == &word[..len])
 }
 
 /// A random-looking path segment, also when made of `:`-separated parts
@@ -380,8 +449,12 @@ fn is_path_token(segment: &str) -> bool {
 }
 
 /// Percent-decodes a value up to [`MAX_DECODES`] times while escapes remain,
-/// so a value encoded twice (`%252Freset%253Ftoken%253D…`) is read as it was meant.
-pub(super) fn decode_repeatedly(value: &str) -> String {
+/// so a value encoded twice (`%252Freset%253Ftoken%253D…`) is read as it was
+/// meant. A value without `%` or `+` decodes to itself, and is not copied.
+pub(super) fn decode_repeatedly(value: &str) -> Cow<'_, str> {
+    if !value.contains(['%', '+']) {
+        return Cow::Borrowed(value);
+    }
     let mut decoded = rules::percent_decode(value);
     for _ in 1..MAX_DECODES {
         if !rules::has_percent_escape(&decoded) {
@@ -389,7 +462,7 @@ pub(super) fn decode_repeatedly(value: &str) -> String {
         }
         decoded = rules::percent_decode(&decoded);
     }
-    decoded
+    Cow::Owned(decoded)
 }
 
 /// Whether text after a `;` starts another `name=` pair.
@@ -456,6 +529,99 @@ mod tests {
 
     fn redact(url: &str) -> String {
         Redactor::new().redact_url(url)
+    }
+
+    /// [`Redactor::redact_path_tokens`] as it was written before it stopped
+    /// copying every segment.
+    fn path_tokens_as_before(r: &mut Redactor, path: &str) -> String {
+        let mut after_token_word = false;
+        let mut changed = false;
+        let segments: Vec<String> = path
+            .split('/')
+            .map(|segment| {
+                if after_token_word && segment != MASK && is_path_token(segment) {
+                    changed = true;
+                    return r.mask(segment);
+                }
+                let word: String = segment
+                    .chars()
+                    .filter(|c| !matches!(c, '-' | '_'))
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                if TOKEN_PATH_WORDS.contains(&word.as_str()) {
+                    after_token_word = true;
+                } else if segment.len() >= 3
+                    && segment.bytes().all(|b| b.is_ascii_lowercase())
+                    && !TOKEN_PATH_SUBJECTS.contains(&segment)
+                {
+                    after_token_word = false;
+                }
+                segment.to_string()
+            })
+            .collect();
+        if changed {
+            segments.join("/")
+        } else {
+            path.to_string()
+        }
+    }
+
+    #[test]
+    fn path_words_fit_the_buffer() {
+        assert!(
+            TOKEN_PATH_WORDS
+                .iter()
+                .all(|word| word.len() < 24 && word.is_ascii())
+        );
+        for segment in ["Reset", "reset-password", "VERIFY_EMAIL", "tokens", "magic-link"] {
+            assert!(is_token_path_word(segment), "{segment}");
+        }
+        for segment in ["resets", "tokenizers", "ресет", "", "-", "reset\u{301}"] {
+            assert!(!is_token_path_word(segment), "{segment}");
+        }
+    }
+
+    #[test]
+    fn path_tokens_are_masked_as_before() {
+        let segments = [
+            "",
+            "reset",
+            "Reset-Password",
+            "VERIFY_email",
+            "verify",
+            "confirm",
+            "invite",
+            "email",
+            "user",
+            "acme",
+            "blob",
+            "42",
+            "MQ",
+            "Qm9iMTIzNDU2Nzg5YWJj",
+            "MQ:1rXyZa:AbCdEfGh123456789",
+            "[redacted]",
+            "a1b2c3d4e5f6a7b8c9d0",
+            "ÄÖÜ",
+            "résumé",
+            "x@y:Abcdef123456789xyz",
+        ];
+        let (mut fast, mut slow) = (Redactor::new(), Redactor::new());
+        let mut seed = 0x1234_5678_9ABC_DEF1u64;
+        for _ in 0..5_000 {
+            let mut path = String::new();
+            for i in 0..1 + seed % 7 {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                if i > 0 || seed.is_multiple_of(2) {
+                    path.push('/');
+                }
+                path.push_str(segments[(seed >> 33) as usize % segments.len()]);
+            }
+            let fast_out = fast.path_tokens_changed(&path).unwrap_or_else(|| path.clone());
+            assert_eq!(fast_out, path_tokens_as_before(&mut slow, &path), "{path:?}");
+            assert_eq!(fast.count(), slow.count(), "{path:?}");
+        }
     }
 
     #[test]
