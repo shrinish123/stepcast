@@ -216,7 +216,9 @@ What it keeps out:
   `data-stepcast-block` for those. It does not change the
   screenshots either, which show the page as it was on screen. The step list
   cannot see a mark around a frame from another origin, nor a marked part
-  inside a component's own shadow root.
+  inside a component's own shadow root. A mark inside a component's shadow
+  root does not cover content slotted into it (`<slot>`), in the replay or
+  the step list: mark the slotted elements or the component itself.
 - Scripts, comments, event handlers, `javascript:` links and `<meta>`
   contents are not recorded, nor the addresses of `<link>` elements other
   than stylesheets (`preconnect`, `dns-prefetch`), so opening a report never

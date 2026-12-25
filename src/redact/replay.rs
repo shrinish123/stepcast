@@ -13,8 +13,9 @@
 //! - text nodes: the text pass ([`Redactor::redact_text`]), the text of rich
 //!   text editors (`contenteditable`) included, as the page shows it. The
 //!   text of a `<script>` is never kept, the text of a `<textarea>` (what was
-//!   typed) is masked, and so is any text inside an element marked
-//!   `data-stepcast-mask`, at any depth, shadow roots and frames included.
+//!   typed) is masked, and so is any page text (a stylesheet's aside) inside
+//!   an element marked `data-stepcast-mask`, at any depth, shadow roots and
+//!   frames included.
 //!   CSS (in `<style>`, `style` and `_cssText`, stylesheet rules) gets a pass
 //!   of its own: URLs in `url(…)` get the URL pass, and token shapes and
 //!   secrets seen before are masked anywhere; comments are emptied;
@@ -179,12 +180,12 @@ impl Tag {
 }
 
 /// Whether `attributes` hold `data-stepcast-mask`, as `[data-stepcast-mask]`
-/// matches it: with any value. In a mutation (`in_snapshot` false) a `null`
-/// value takes the attribute away, so it does not count.
-fn has_mask_attribute(attributes: &Map<String, Value>, in_snapshot: bool) -> bool {
+/// matches it: with any value. A `null` value (in a mutation) takes the
+/// attribute away, so it does not count.
+fn has_mask_attribute(attributes: &Map<String, Value>) -> bool {
     attributes
         .iter()
-        .any(|(name, value)| name.eq_ignore_ascii_case(MASK_ATTRIBUTE) && (in_snapshot || !value.is_null()))
+        .any(|(name, value)| name.eq_ignore_ascii_case(MASK_ATTRIBUTE) && !value.is_null())
 }
 
 /// Whether a `<link>`'s `rel` makes it a stylesheet.
@@ -286,7 +287,7 @@ impl ReplayPage {
     /// on it, also before it is placed (a node added in the same mutation).
     /// Taking the attribute away (`null`) leaves it marked.
     fn note_mask(&mut self, id: u64, attributes: &Map<String, Value>) {
-        if has_mask_attribute(attributes, false) {
+        if has_mask_attribute(attributes) {
             self.marked.insert(id);
         }
     }
@@ -444,7 +445,7 @@ impl Redactor {
             Some(_) => return None,
         };
         let tag = Tag::of(&name, &attributes);
-        let marked = has_mask_attribute(&attributes, true);
+        let marked = has_mask_attribute(&attributes);
         out.insert("tagName".into(), name.into());
         out.insert(
             "attributes".into(),

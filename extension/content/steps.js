@@ -200,7 +200,9 @@
    */
   function isMasked(el) {
     let node = el;
-    for (let hops = 0; node && hops < 64; hops += 1) {
+    for (let hops = 0; node; hops += 1) {
+      // A chain this long is no page's: count it as marked.
+      if (hops === 64) return true;
       if (node.closest?.(MASK)) return true;
       // A shadow root, told by its node type, which works for the parent
       // frame's nodes too (instanceof does not) and which a document's
