@@ -27,13 +27,17 @@
     'senha', 'contrasena', 'motdepasse', 'secret', 'token', 'apikey', 'otp', 'totp', 'mfa', '2fa',
     'twofactor', 'pin', 'mnemonic', 'credential', 'credentials', 'card', 'cardnumber', 'cardno', 'cardnum', 'creditcard',
     'ccnumber', 'ccnum', 'cvv', 'cvv2', 'cvc', 'cvc2', 'ccv', 'csc', 'cvn', 'iban',
-    'ssn', 'acct', 'aadhaar', 'aadhar', 'pan',
+    'ssn', 'acct', 'aadhaar', 'aadhar', 'pan', 'key', 'keys', 'passkey', 'privkey', 'seed',
+    'wallet',
   ]);
   // Parts of a word that mark it secret wherever they are in it (userPassword,
-  // authtoken, clientsecret, otpcode, cardcvc).
-  const SECRET_PARTS = ['password', 'passwd', 'token', 'secret', 'otp', 'cvv', 'cvc', 'creditcard', 'cardnum'];
+  // authtoken, clientsecret, cardcvc).
+  const SECRET_PARTS = ['password', 'passwd', 'token', 'secret', 'cvv', 'cvc', 'creditcard', 'cardnum'];
+  // Parts that mark a word secret at its start or its end only (otpcode, totp;
+  // not footprint or hotpot).
+  const SECRET_EDGES = ['otp'];
   const SECRET_PHRASES =
-    /\bcc[\s_-]?(num|number|no)\b|api[\s_-]?key|one[\s_-]?time|(security|verification|verify|auth|recovery|backup|sms|mfa|2fa|otp)[\s_-]?code|two[\s_-]?factor|social[\s_-]?security|access[\s_-]?key|private[\s_-]?key|licen[cs]e[\s_-]?key|(recovery|seed|secret|backup)[\s_-]?(phrase|words?)/i;
+    /\bcc[\s_-]?(num|number|no)\b|api[\s_-]?key|one[\s_-]?time|(security|verification|verify|auth|recovery|backup|sms|mfa|2fa|otp)[\s_-]?code|two[\s_-]?factor|social[\s_-]?security|access[\s_-]?(key|code)|private[\s_-]?key|licen[cs]e[\s_-]?key|(recovery|seed|secret|backup)[\s_-]?(phrase|words?)/i;
   // Pairs of whole words, matched in the hints split into words.
   const SECRET_WORD_PAIRS = /\b(account|routing) (number|num|no)\b|\bsecurity (answer|question)\b/;
   // autocomplete tokens for passwords, one-time codes and card details.
@@ -64,6 +68,16 @@
    * show-password button that swaps the field for a text one), is secret too.
    */
   const secretNames = previous?.secretNames instanceof Map ? previous.secretNames : new Map();
+  /** The secret fields known lately (weakly), to tell when one leaves the page. */
+  const secretFields = Array.isArray(previous?.secretFields) ? previous.secretFields : [];
+  /**
+   * Where secret fields left the page lately: a field put there within
+   * REPLACE_WINDOW_MS (a show-password button that swaps a field that has
+   * no name or id) is secret too, as the host finds it.
+   */
+  const secretPlaces = Array.isArray(previous?.secretPlaces) ? previous.secretPlaces : [];
+  const REPLACE_WINDOW_MS = 1000;
+  const MAX_KEPT = 64;
 
   const clip = (text, max = MAX_NAME) => (typeof text === 'string' ? text : '').replace(/\s+/g, ' ').trim().slice(0, max);
   // Attributes, not properties: a form's `id` or `type` property can be one of
@@ -198,12 +212,42 @@
   /** The keys of `el` in secretNames. */
   const nameKeys = (el) => [attr(el, 'name') && `n:${attr(el, 'name')}`, attr(el, 'id') && `i:${attr(el, 'id')}`].filter(Boolean);
 
-  /** Whether `el` took the place of a secret field that left the page. */
+  /** Whether `el` took the place of a secret field that left the page: by its name or id, or where it was. */
   function replacesSecret(el) {
-    return nameKeys(el).some((key) => {
+    const byName = nameKeys(el).some((key) => {
       const old = secretNames.get(key)?.deref();
       return Boolean(old) && old !== el && !old.isConnected;
     });
+    if (byName) return true;
+    const now = Date.now();
+    const parent = el.parentNode;
+    return secretPlaces.some(({ place, at }) => {
+      const node = place.deref();
+      return Boolean(node) && now - at <= REPLACE_WINDOW_MS && (parent === node || parent?.parentNode === node);
+    });
+  }
+
+  /**
+   * Nodes `removed` from `target` (a MutationObserver's record): notes the
+   * place of each secret field they took away, as the host does.
+   */
+  function noteRemoved(target, removed) {
+    const now = Date.now();
+    for (let i = secretFields.length - 1; i >= 0; i -= 1) {
+      const field = secretFields[i].deref();
+      if (!field) {
+        secretFields.splice(i, 1);
+        continue;
+      }
+      if (field.isConnected) continue;
+      for (const node of removed) {
+        if (node === field || node.contains?.(field)) {
+          secretPlaces.push({ place: new WeakRef(target), at: now });
+          if (secretPlaces.length > MAX_KEPT) secretPlaces.shift();
+          break;
+        }
+      }
+    }
   }
 
   function looksSecret(el) {
@@ -221,7 +265,12 @@
     return (
       SECRET_PHRASES.test(hints) ||
       SECRET_WORD_PAIRS.test(split.join(' ')) ||
-      split.some((word) => SECRET_WORDS.has(word) || SECRET_PARTS.some((part) => word.includes(part)))
+      split.some(
+        (word) =>
+          SECRET_WORDS.has(word) ||
+          SECRET_PARTS.some((part) => word.includes(part)) ||
+          SECRET_EDGES.some((edge) => word.startsWith(edge) || word.endsWith(edge)),
+      )
     );
   }
 
@@ -245,6 +294,10 @@
 
   /** Notes `el` as secret from now on, whatever it looks like later, and the place it holds. */
   function markSecret(el) {
+    if (!secretOnce.has(el)) {
+      secretFields.push(new WeakRef(el));
+      if (secretFields.length > MAX_KEPT) secretFields.shift();
+    }
     secretOnce.add(el);
     for (const key of nameKeys(el)) secretNames.set(key, new WeakRef(el));
   }
@@ -255,6 +308,7 @@
    */
   function noteSecretFields(root) {
     try {
+      if (root?.matches?.('input[type=password i]')) markSecret(root);
       for (const el of root?.querySelectorAll?.('input[type=password i]') ?? []) markSecret(el);
     } catch {
       // A page that cannot be read now is noted field by field instead.
@@ -269,6 +323,8 @@
     FIELD_ROLE,
     secretOnce,
     secretNames,
+    secretFields,
+    secretPlaces,
     clip,
     attr,
     inputType,
@@ -284,5 +340,6 @@
     isSecretEditor,
     markSecret,
     noteSecretFields,
+    noteRemoved,
   });
 })();

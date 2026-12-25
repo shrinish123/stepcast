@@ -120,3 +120,28 @@ test('the message keeps only fields of the types the host reads', () => {
   });
   assert.deepEqual(messages.environment('s1', 5, 'start', null).info, {});
 });
+
+test('a failed read of the full versions is tried again at the next reading', async () => {
+  const { readEnvironment: fresh } = await import('../src/environment.js?retry');
+  let fail = true;
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      language: 'en',
+      userAgentData: {
+        platform: 'Windows',
+        brands: [{ brand: 'Google Chrome', version: '143' }],
+        async getHighEntropyValues() {
+          if (fail) throw new Error('not now');
+          return { platformVersion: '15.0.0', fullVersionList: [{ brand: 'Google Chrome', version: '143.0.7499.40' }] };
+        },
+      },
+    },
+  });
+  fakeChrome();
+  assert.deepEqual((await fresh(7, 1000)).browser, { name: 'Google Chrome', version: '143' });
+  fail = false;
+  const second = await fresh(7, 1000);
+  assert.deepEqual(second.browser, { name: 'Google Chrome', version: '143.0.7499.40' });
+  assert.deepEqual(second.os, { name: 'Windows', version: '15.0.0' });
+});

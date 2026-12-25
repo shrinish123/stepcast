@@ -68,6 +68,7 @@
     isSecretValue: () => true,
     markSecret: () => {},
     noteSecretFields: () => {},
+    noteRemoved: () => {},
   };
   const fields = globalThis.__stepcastFields ?? FAIL_CLOSED;
   const { attr, clip, inputType, accessibleName, editingHost, isMasked, touchesMask, isSecretEditor } = fields;
@@ -292,11 +293,42 @@
   /** Adds listeners for events that do not leave a shadow root to each open root the event passed. */
   function watchShadowRoots(event) {
     for (const node of event.composedPath()) {
-      if (!(node instanceof ShadowRoot) || watched.has(node)) continue;
+      if (!(node instanceof ShadowRoot)) continue;
+      // A password field in it shown as text before anything is typed stays masked.
+      fields.noteSecretFields(node);
+      if (watched.has(node)) continue;
       watched.add(node);
       listen(node, 'change', onChange);
       listen(node, 'submit', onSubmit);
       listen(node, 'load', onLoad);
+      watchFields(node);
+    }
+  }
+
+  /**
+   * Watches `root` (the document, or a shadow root) for password fields: one
+   * added, one whose type changes from password (a show-password button),
+   * and one removed (a button that swaps it for a text field), so the field
+   * stays masked in its step and in the replay whatever happens before it is
+   * typed into.
+   */
+  let fieldWatcher = null;
+  function watchFields(root) {
+    if (typeof MutationObserver !== 'function') return;
+    fieldWatcher ??= new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.type === 'attributes') {
+          if (/^password$/i.test(record.oldValue ?? '')) fields.markSecret(record.target);
+          continue;
+        }
+        if (record.removedNodes.length > 0) fields.noteRemoved(record.target, record.removedNodes);
+        for (const node of record.addedNodes) if (node.nodeType === 1) fields.noteSecretFields(node);
+      }
+    });
+    try {
+      fieldWatcher.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true });
+    } catch {
+      // A root that cannot be watched is classified field by field.
     }
   }
 
@@ -416,6 +448,7 @@
     watched = new WeakSet();
     handled = new WeakSet();
     typingSince = new WeakMap();
+    watchFields(document);
     listen(document, 'click', onClick);
     listen(document, 'change', onChange);
     listen(document, 'input', onInput);
@@ -436,6 +469,8 @@
     focused = null;
     controller?.abort();
     controller = null;
+    fieldWatcher?.disconnect();
+    fieldWatcher = null;
   }
 
   /** Reports typing not yet reported, then stops listening. */

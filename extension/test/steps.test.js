@@ -986,3 +986,31 @@ test('without the fields classifier, steps are still recorded with every value r
   page.fire('click', new FakeElement('button', { text: 'Go' }));
   assert.deepEqual(page.sent.map((m) => [m.kind, m.value ?? null, m.element.name]), [['input', '[redacted]', ''], ['click', null, '']]);
 });
+
+test('a field with no name or id put where a secret field was removed is secret, for a moment', () => {
+  const page = loadPage();
+  const wrap = new FakeElement('div');
+  wrap.contains = (node) => node.parentElement === wrap;
+  const old = new FakeElement('input', { parent: wrap, attrs: { type: 'password' }, props: { value: '' } });
+  page.fire('focusin', old);
+  old.isConnected = false;
+  page.now = 1_000;
+  // What the field watcher reports: the field removed from its wrapper.
+  page.context.__stepcastFields.noteRemoved(wrap, [old]);
+  const swapped = new FakeElement('input', { parent: wrap, attrs: { type: 'text' }, props: { value: 'PWSWAP_c' } });
+  page.fire('change', swapped);
+  assert.equal(page.sent[0].value, '[redacted]');
+});
+
+test('a password field in a shadow root, shown as text before anything is typed, stays secret', () => {
+  const page = loadPage();
+  const root = new FakeShadowRoot(new FakeElement('pw-field'));
+  const field = new FakeElement('input', { parent: root, attrs: { type: 'password', name: 'pw' }, props: { value: '' } });
+  root.querySelectorAll = (selector) => (selector.startsWith('input[type=password') ? [field] : []);
+  // A click inside the component (its eye button) before the field is shown as text.
+  page.fire('click', new FakeElement('button', { parent: root, text: 'show' }));
+  field.type = 'text';
+  field.attrs.type = 'text';
+  page.fire('change', field);
+  assert.equal(page.sent.at(-1).value, '[redacted]');
+});

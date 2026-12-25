@@ -761,6 +761,11 @@ fn redact_step(
 /// The longest text kept of an environment's names and versions.
 const MAX_ENVIRONMENT_TEXT: usize = 200;
 
+/// A size a viewport or a screen can have, in CSS pixels.
+fn is_size(size: &crate::protocol::Size) -> bool {
+    (1..=100_000).contains(&size.width) && (1..=100_000).contains(&size.height)
+}
+
 /// Redacts where a session was recorded: the address gets the URL pass, the
 /// title and every name the text pass, each cut to a size such a value has.
 /// Sizes and ratios that are no sizes (negative, not finite) are left out.
@@ -799,13 +804,13 @@ fn redact_environment(redactor: &mut Redactor, info: Environment) -> Environment
     Environment {
         browser,
         os,
-        viewport: info.viewport,
-        screen: info.screen,
+        viewport: info.viewport.filter(is_size),
+        screen: info.screen.filter(is_size),
         device_pixel_ratio: ratio(info.device_pixel_ratio),
         zoom: ratio(info.zoom),
         language,
         timezone,
-        utc_offset_minutes: info.utc_offset_minutes.filter(|m| m.abs() <= 18 * 60),
+        utc_offset_minutes: info.utc_offset_minutes.filter(|m| m.unsigned_abs() <= 18 * 60),
         connection,
         url,
         title,
@@ -1018,7 +1023,8 @@ mod tests {
             "browser": {"name": "Google Chrome", "version": "143.0.7499.40"},
             "os": {"name": "Windows", "version": "15.0.0"},
             "viewport": {"width": 1280, "height": 720},
-            "devicePixelRatio": 1.5, "zoom": -1.0, "utcOffsetMinutes": 5000,
+            "screen": {"width": 0, "height": 4_000_000},
+            "devicePixelRatio": 1.5, "zoom": -1.0, "utcOffsetMinutes": -2147483648i64,
             "language": "en-US", "timezone": "Asia/Kolkata",
             "connection": {"effectiveType": "4g", "downlink": -3.0, "rtt": 50.0},
             "url": "https://app.test/cb?token=env-secret-url", "title": "Reset for sam token=env-secret-title",
@@ -1051,7 +1057,8 @@ mod tests {
         );
         assert_eq!(info.device_pixel_ratio, Some(1.5));
         assert_eq!(info.zoom, None, "no zoom is negative");
-        assert_eq!(info.utc_offset_minutes, None, "no offset is 83 hours");
+        assert_eq!(info.utc_offset_minutes, None, "no offset is 35,791,394 hours");
+        assert_eq!(info.screen, None, "no screen is 0 pixels wide");
         let connection = info.connection.as_ref().unwrap();
         assert_eq!((connection.downlink, connection.rtt), (None, Some(50.0)));
         assert_eq!(info.timezone.as_deref(), Some("Asia/Kolkata"));

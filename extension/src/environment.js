@@ -30,23 +30,25 @@ export function browserBrand(list) {
   return chosen ? { name: chosen.brand, version: String(chosen.version ?? '') } : null;
 }
 
-/** What the service worker can read of the browser, once per worker: it does not change. */
+/** What the service worker read of the browser, with its full versions: it does not change. */
 let browser = null;
 
 async function browserInfo() {
   if (browser) return browser;
   const data = globalThis.navigator?.userAgentData;
-  let high = {};
+  let high = null;
   try {
-    high = (await data?.getHighEntropyValues?.(HINTS)) ?? {};
+    high = (await data?.getHighEntropyValues?.(HINTS)) ?? null;
   } catch {
-    // The low-entropy brands are still there.
+    // The low-entropy brands are still there; the next reading asks again.
   }
-  browser = {
-    browser: browserBrand(high.fullVersionList) ?? browserBrand(data?.brands),
-    os: data?.platform ? { name: data.platform, version: high.platformVersion ?? '' } : null,
+  const read = {
+    browser: browserBrand(high?.fullVersionList) ?? browserBrand(data?.brands),
+    os: data?.platform ? { name: data.platform, version: high?.platformVersion ?? '' } : null,
   };
-  return browser;
+  // Kept for the worker's life only once the full versions were read.
+  if (high) browser = read;
+  return read;
 }
 
 /** Run in the top document of the tab: what only the page knows. */

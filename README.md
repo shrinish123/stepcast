@@ -369,26 +369,35 @@ What it keeps out:
 - Secret fields are masked; other typed values appear as in the step list.
   What is typed into a field that looks secret is masked in the page, before
   it leaves it, and masked again by the host: password fields (also once one
-  is shown as text, or swapped for a text field), card fields, one-time codes
-  (one box per digit, or a short numeric "code"), fields whose name, id,
-  placeholder, label or `autocomplete` say password, token, secret, PIN, CVV,
-  API key, recovery phrase and the like (`userPassword`, `authtoken` and
+  is shown as text), card fields, one-time codes (one box per digit, or a
+  short numeric "code"), fields whose name, id, placeholder, label or
+  `autocomplete` say password, token, secret, key, PIN, CVV, seed, wallet,
+  recovery phrase and the like (`userPassword`, `authtoken` and
   `two_factor_code` included), fields styled to show dots, fields inside a
   marked element (below), hidden fields and file pickers. Their steps say
   `[redacted]`. What is typed into any other field (a search box, an email)
   is shown in the replay as its step shows it, after the same redaction of
-  secrets by shape (tokens, keys, card numbers that pass the Luhn check).
-  Whether a checkbox or radio button is checked is recorded.
+  secrets by shape: tokens and keys, and card numbers that pass the Luhn
+  check and start as a card network's do, also with an expiry or a CVV
+  next to them. Whether a checkbox or radio button is checked is recorded.
+- A show-password button that swaps the field for a new text field is
+  followed when the new field has the old one's name or id, or is put where
+  the old one was within a second of its removal; a swap that moves the
+  field elsewhere and renames it is not. A field put in that place in that
+  second may be masked though it is not secret.
 - A value that a page script writes into a field, or that the page was served
   with (a search box filled from the address, a prefilled name), can appear
   in the replay, as other page text does. A value the page keeps in step
   with each keystroke (as React does with the `value` attribute) is masked
   until the field's change event, so the replay never shows a value one
-  letter at a time.
+  letter at a time. In rich text editors a word that starts as a known token
+  does (`sk_live_`, `ghp_`, `xoxb-`, `AKIA…`, `eyJ…`) is masked from its
+  first letters on.
 - What the redaction by shape does not catch in an ordinary field: a short
   password or a six-digit code typed into a field that does not look secret,
-  and a seed phrase with no label saying so. Mark such fields
-  `data-stepcast-mask`.
+  a card number run into other digits with no space (`411111111111111112/27`)
+  or longer than 19 digits, and a seed phrase with no label saying so. Mark
+  such fields `data-stepcast-mask`.
 - Screenshots still hide every field's value, secret or not.
 - Rich text editors (`contenteditable`, as in Notion, Confluence or Jira) are
   recorded as page text, so a document app replays its content readably. Their
