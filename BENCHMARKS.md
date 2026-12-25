@@ -150,3 +150,50 @@ What the baseline says:
 - Reading a session back (report, MCP) parses every record whole, about
   100 instructions per byte of `events.jsonl`, though the model keeps little
   of most records.
+
+## After the first optimizations
+
+The stack of PRs on top of the benchmarks (text pipeline, direct parsing,
+copy-free URLs and headers, write buffers, query keys and header names)
+against the baseline above, medians of 3 interleaved rounds, load average
+57–146. Every output is byte-identical to the baseline's.
+
+| scale | phase | Ginstr | allocs | MB allocated | peak heap MB |
+|---|---|---|---|---|---|
+| 1x | parse | 1.48 → 1.30 (−12%) | 924 k → 773 k (−16%) | 199 → 129 (−35%) | 3.8 → 4.5 |
+| 1x | ingest | 5.35 → 3.09 (−42%) | 4.22 M → 1.54 M (−63%) | 356 → 228 (−36%) | 5.1 → 6.8 |
+| 1x | bodies | 3.10 → 1.75 (−44%) | 2.60 M → 0.74 M (−72%) | 128 → 69 (−46%) | 3.8 → 3.2 |
+| 1x | report | 1.26 → 1.17 (−7%) | 573 k → 504 k (−12%) | 83 → 59 (−29%) | 8.1 → 8.1 |
+| 1x | load | 0.62 → 0.54 (−13%) | 526 k → 458 k (−13%) | 74 → 50 (−32%) | 2.8 → 2.8 |
+| 1x | host | 6.51 → 4.22 (−35%) | | | |
+| 10x | parse | 14.42 → 12.72 (−12%) | 9.25 M → 7.73 M (−16%) | 1,946 → 1,222 (−37%) | 3.1 → 3.8 |
+| 10x | ingest | 53.36 → 31.61 (−41%) | 40.5 M → 14.6 M (−64%) | 3,433 → 2,124 (−38%) | 5.3 → 7.3 |
+| 10x | bodies | 35.23 → 19.84 (−44%) | 28.8 M → 7.83 M (−73%) | 1,151 → 597 (−48%) | 8.0 → 8.5 |
+| 10x | report | 11.00 → 10.14 (−8%) | 5.46 M → 4.78 M (−12%) | 764 → 522 (−32%) | 27.3 → 27.3 |
+| 10x | load | 5.89 → 5.08 (−14%) | 5.24 M → 4.55 M (−13%) | 727 → 485 (−33%) | 13.5 → 13.5 |
+| 10x | host | 63.69 → 41.60 (−35%) | | | |
+
+Wall time in the same rounds (noisy at this load): the host at 1x 7.7 s →
+3.0 s, at 10x 55.5 s → 41.7 s. The peak heap during ingest grows by about
+2 MB: the frame and line buffers kept between messages and the caches of
+what the rules say about keys and header names (bounded at 4,096 each).
+
+Per call on a fresh redactor, in instructions:
+
+| input | before | after |
+|---|---|---|
+| `redact_text("123")` | 5,342 | 970 |
+| `redact_text("fetchData3")` | 8,462 | 1,360 |
+| `redact_text` of a user agent | 17,128 | 6,303 |
+| `redact_url` of a script URL | 20,422 | 6,075 |
+| `redact_url` with three query parameters | 56,739 | 15,675 |
+| `redact_json` of one stack frame | 58,627 | 16,723 |
+| `redact_headers` of 11 response headers | 181,132 | 55,252 |
+
+Where the time goes now, at 1x: parsing ~1.3 G instructions (the replay
+batches 0.3 G, the response bodies' long strings 0.3 G, console calls
+0.2 G, video pieces 0.1 G); redaction
+~1.6 G: the replay 0.59 G, console calls with their stack frames 0.43 G,
+`requestWillBeSent` 0.39 G, `responseReceived` 0.10 G; serializing the
+records 0.15 G. Reading a session back costs ~0.5 G, mostly parsing
+records whole, and the report gzips its replay with miniz_oxide at level 6.
