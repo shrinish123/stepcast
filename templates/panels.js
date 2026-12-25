@@ -1280,7 +1280,8 @@
     const search = el('input', { type: 'search', class: 'input dt-input', placeholder: 'Filter messages', 'aria-label': 'Filter console messages' });
     const chips = LEVELS.map(([key, label]) => el('button', {
       type: 'button', class: `dt-chip dt-level-${key}`, 'data-level': key, 'aria-pressed': 'false', disabled: counts[key] === 0,
-    }, glyph(key), label, el('span', { class: 'dt-chip-count num', text: String(counts[key]) })));
+      title: label, 'aria-label': `${label}: ${counts[key]}`,
+    }, glyph(key), el('span', { class: 'dt-chip-label', text: label }), el('span', { class: 'dt-chip-count num', text: String(counts[key]) })));
     const shown = el('span', { class: 'dt-shown num', 'aria-live': 'polite' });
     const toolbar = el('div', { class: 'dt-toolbar' }, search, el('div', { class: 'dt-chips', role: 'group', 'aria-label': 'Levels' }, chips), shown);
     const log = el('div', { class: 'dt-log', role: 'list', 'aria-label': 'Console messages' });
