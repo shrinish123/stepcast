@@ -397,10 +397,15 @@
       if ((changed || (playing && now - followedAt > CHECK_MS)) && !list.inSight(index)) {
         followedAt = now;
         list.scrollToIndex(index, 'third', !matchMedia('(prefers-reduced-motion: reduce)').matches);
-        // Rows measured on the way may have moved it: look again once drawn.
-        requestAnimationFrame(() => {
-          if (last === index && !list.inSight(index) && performance.now() - readerAt >= PAUSE_MS) list.scrollToIndex(index, 'third', false);
-        });
+        // Rows measured on the way may have moved it: look again after they
+        // were (sizes are read after a frame's layout), until it is in sight.
+        let tries = 8;
+        const settle = () => {
+          if (last !== index || performance.now() - readerAt < PAUSE_MS) return;
+          if (!list.inSight(index)) list.scrollToIndex(index, 'third', false);
+          if ((tries -= 1) > 0) setTimeout(settle, 40);
+        };
+        setTimeout(settle, 40);
       }
     };
     whenReady((stepcast) => {
