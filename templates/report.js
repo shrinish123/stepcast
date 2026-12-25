@@ -839,6 +839,7 @@
    *   pane, scroll to it and seek to it.
    * - setCount(name, count, problems): the numbers on a pane's tab.
    * - now(): where the player in sight is, or null before it says.
+   * - pane(): the name of the pane in sight.
    *
    * Pane code that may run before this: use window.stepcast if it is
    * there, else wait for the `stepcast:ready` event on document. Rows must
@@ -870,6 +871,7 @@
       }
     },
     now: () => lastAt,
+    pane: () => shownPane,
   };
   document.dispatchEvent(new Event('stepcast:ready'));
 

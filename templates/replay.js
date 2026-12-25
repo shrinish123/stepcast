@@ -85,16 +85,53 @@
     const player = { moved: () => {} };
 
     // A mark under the position bar for each step, note and problem.
+    const problems = [];
+    /** The row with the details of a problem step (a request, an error), if any. */
+    const linkedRow = (row) => {
+      const hash = row.querySelector('a.jump')?.hash;
+      return hash ? document.getElementById(hash.slice(1)) : null;
+    };
+    /**
+     * A click on a mark shows its row and plays it: in the pane in sight
+     * when a problem's details are there (the failed request in Network,
+     * the error in Console), else in the steps. Problems at the same spot
+     * share one mark to click, so any of them whose details are in the pane
+     * in sight is taken.
+     */
+    const choose = (row, offset) => {
+      const api = window.stepcast;
+      if (!api) {
+        return;
+      }
+      const pane = api.pane();
+      if (pane && pane !== 'steps' && row.classList.contains('problem')) {
+        const near = Math.max(totalTime, 1) / 200;
+        for (const other of problems) {
+          const linked = Math.abs(other.offset - offset) <= near ? linkedRow(other.row) : null;
+          if (linked?.closest(`#${pane}`)) {
+            api.selectRow(linked);
+            if (linked.dataset.at === undefined) {
+              api.seek(Number(other.row.dataset.at), { row: other.row });
+            }
+            return;
+          }
+        }
+      }
+      api.selectRow(row);
+    };
     for (const { row, offset } of rows) {
       if (!row.matches('.step, .note, .problem') || offset < 0 || offset > totalTime) {
         continue;
       }
       const mark = document.createElement('span');
-      mark.className = row.classList.contains('problem') ? 'replay-mark problem' : 'replay-mark';
+      const problem = row.classList.contains('problem');
+      mark.className = problem ? 'replay-mark problem' : 'replay-mark';
       mark.style.left = `${(offset / Math.max(totalTime, 1)) * 100}%`;
-      // A click on a mark shows its row in the steps, and plays it.
       mark.title = row.querySelector('.row-title')?.textContent ?? '';
-      mark.addEventListener('click', () => window.stepcast?.selectRow(row));
+      mark.addEventListener('click', () => choose(row, offset));
+      if (problem) {
+        problems.push({ row, offset });
+      }
       marks.append(mark);
     }
 
