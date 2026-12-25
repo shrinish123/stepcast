@@ -134,11 +134,7 @@ impl Redactor {
         }
         let candidates = rules::token_shape_candidates(value);
         rules::TOKEN_SHAPES.iter().enumerate().any(|(index, shape)| {
-            !shape.needs_token_like_value
-                && candidates
-                    .as_ref()
-                    .is_none_or(|candidates| candidates.matched(index))
-                && !shape.secrets(value).is_empty()
+            !shape.needs_token_like_value && candidates.may_match(index) && !shape.secrets(value).is_empty()
         })
     }
 
@@ -155,11 +151,11 @@ impl Redactor {
         let Value::Object(map) = headers else { return };
         for (name, value) in map.iter_mut() {
             match value {
-                Value::String(text) => *text = self.redact_header_value(name, text),
+                Value::String(text) => self.redact_header_in_place(name, text),
                 Value::Array(items) => {
                     for item in items {
                         if let Value::String(text) = item {
-                            *text = self.redact_header_value(name, text);
+                            self.redact_header_in_place(name, text);
                         }
                     }
                 }
@@ -168,19 +164,28 @@ impl Redactor {
         }
     }
 
-    fn redact_header_value(&mut self, name: &str, text: &str) -> String {
+    /// One header value, replaced only when its redaction differs.
+    fn redact_header_in_place(&mut self, name: &str, text: &mut String) {
+        if let Some(redacted) = self.header_value_changed(name, text) {
+            *text = redacted;
+        }
+    }
+
+    /// A header value redacted by its header's rule, or `None` when it comes
+    /// out as it went in.
+    fn header_value_changed(&mut self, name: &str, text: &str) -> Option<String> {
         if text.is_empty() || rules::is_challenge_header(name) {
-            text.to_string()
+            None
         } else if rules::is_cookie_header(name) {
-            self.redact_cookies(name, text)
+            Some(self.redact_cookies(name, text))
         } else if rules::keeps_auth_scheme(name) {
-            self.redact_credential(name, text)
+            Some(self.redact_credential(name, text))
         } else if rules::is_sensitive_header(name) {
-            self.mask_key(name, text)
+            Some(self.mask_key(name, text))
         } else if rules::is_url_header(name) {
-            self.redact_url(text)
+            self.url_changed(text)
         } else {
-            self.redact_text_as(text, text::TextKind::HeaderValue)
+            self.redact_text_changed(text, text::TextKind::HeaderValue)
         }
     }
 
@@ -271,7 +276,11 @@ impl Redactor {
             Value::String(text) if facts.is_ordinary_value(text) => {}
             Value::Object(fields) if facts.sensitive && is_schema(fields) => self.redact_schema(fields),
             _ if facts.sensitive => self.mask_all(child, rules::recall_for(key)),
-            Value::String(text) if url => *text = self.redact_url_or_text(text),
+            Value::String(text) if url => {
+                if let Some(redacted) = self.url_or_text_changed(text) {
+                    *text = redacted;
+                }
+            }
             Value::String(text) if facts.shaped && rules::is_shaped_secret(key, text) => {
                 *text = self.mask(text)
             }
@@ -392,12 +401,13 @@ impl Redactor {
         }
     }
 
-    /// A field named like a URL may still hold something else, such as a curl command.
-    fn redact_url_or_text(&mut self, value: &str) -> String {
+    /// A field named like a URL may still hold something else, such as a
+    /// curl command. `None` when it comes out as it went in.
+    fn url_or_text_changed(&mut self, value: &str) -> Option<String> {
         if url::looks_like_url(value) {
-            self.redact_url(value)
+            self.url_changed(value)
         } else {
-            self.redact_text(value)
+            self.redact_text_changed(value, text::TextKind::Free)
         }
     }
 

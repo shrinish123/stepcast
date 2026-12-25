@@ -507,7 +507,7 @@ impl Redactor {
             (_, "style" | "_csstext") => Some(self.redact_css(&text)),
             // A `javascript:` URL is code.
             _ if URL_ATTRIBUTES.contains(&name) && is_javascript_url(&text) => None,
-            _ if URL_ATTRIBUTES.contains(&name) => Some(self.redact_url(&text)),
+            _ if URL_ATTRIBUTES.contains(&name) => Some(self.url_changed(&text).unwrap_or(text)),
             _ => {
                 // `data-api-key` is read as the key `api-key`.
                 let key = name.strip_prefix("data-").unwrap_or(name);
@@ -556,7 +556,9 @@ impl Redactor {
             // mask it either.
             Tag::Style => self.redact_css(&text),
             _ if masked => self.mask_text(&text),
-            _ => self.redact_text(&text),
+            _ => self
+                .redact_text_changed(&text, super::text::TextKind::Free)
+                .unwrap_or(text),
         }
     }
 
