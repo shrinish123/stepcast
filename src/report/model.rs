@@ -9,6 +9,8 @@
 //! in `events.jsonl`.
 
 use super::console;
+pub use super::detail::Frame as StackFrame;
+use super::detail::{self, Initiator, Timing};
 use super::text::{clip, cut, truncate};
 use crate::host::replay::ReplayMeta;
 use crate::host::store::SessionMeta;
@@ -17,8 +19,13 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
-/// Characters kept of a URL, note, console message or request body.
+/// Characters kept of a URL, note or console message.
 pub const MAX_TEXT: usize = 4000;
+/// Characters kept of one request or response body.
+pub const MAX_BODY: usize = 256 * 1024;
+/// Characters of request and response bodies one report keeps in all; past
+/// this, bodies are left out and the report says so.
+pub const MAX_BODIES: usize = 24 * 1024 * 1024;
 /// Characters kept of a header value.
 pub const MAX_HEADER_VALUE: usize = 2000;
 /// Headers kept of one request or response.
@@ -53,6 +60,8 @@ pub const MAX_OPEN: usize = 20_000;
 /// new ones start with neither, so the requests in flight take at most about
 /// `MAX_OPEN_DETAILED * MAX_TEXT + MAX_OPEN * MAX_NAME` characters of URL.
 const MAX_OPEN_DETAILED: usize = 5_000;
+/// Wire headers kept for requests not seen yet.
+const MAX_EARLY_WIRE: usize = 1_000;
 /// Stretches recorded without the debugger kept; the extension makes a few
 /// at most, so more are not expected.
 pub const MAX_DEBUGGER_FREE: usize = 100;
@@ -96,6 +105,9 @@ pub struct Recording {
     pub debugger_free: Vec<DebuggerFree>,
     /// Screenshots that were not taken, by reason, in the order the reasons came.
     pub skipped_shots: Vec<SkippedShots>,
+    /// The extension sent response bodies: a session recorded before it did
+    /// has none, which the report says differently from a body left out.
+    pub bodies_recorded: bool,
 }
 
 /// A stretch of a session recorded without Chrome's debugger: network
@@ -148,6 +160,8 @@ pub struct Totals {
     pub console: usize,
     /// Console messages that are problems; see [`ConsoleMessage::is_problem`].
     pub console_errors: usize,
+    /// Console messages other extensions' scripts logged, left out.
+    pub console_from_extensions: usize,
     /// Steps and notes.
     pub steps: usize,
     /// Steps and notes past [`LISTED_STEPS`].
@@ -242,6 +256,25 @@ pub struct Request {
     pub served_from: Option<&'static str>,
     /// Headers and body; `None` when they were not kept, to keep the report small.
     pub detail: Option<RequestDetail>,
+    /// `Not Found` of a 404.
+    pub status_text: String,
+    /// `http/1.1`, `h2`, `h3`.
+    pub protocol: String,
+    /// `93.184.216.34:443`, `[::1]:8080`.
+    pub remote_address: String,
+    /// `High`, `Low`, ...
+    pub priority: String,
+    pub initiator: Option<Initiator>,
+    pub timing: Timing,
+    /// Bytes on the wire, headers included (`encodedDataLength`).
+    pub transfer_size: Option<u64>,
+    /// Bytes of the body once decoded.
+    pub resource_size: Option<u64>,
+    /// Recorded from chrome.webRequest, without the debugger: no timing,
+    /// sizes or bodies.
+    pub debugger_free: bool,
+    /// Chrome's ID of the request, which its response body names.
+    pub id: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -249,8 +282,32 @@ pub struct RequestDetail {
     pub request_headers: Headers,
     pub response_headers: Headers,
     pub body: Option<String>,
-    /// `body` was cut at [`MAX_TEXT`] characters.
+    /// `body` was cut at [`MAX_BODY`] characters.
     pub body_cut: bool,
+    /// What the extension sent of the response body; `None` when it sent
+    /// nothing (see [`Recording::bodies_recorded`]).
+    pub response_body: Option<ResponseBody>,
+    /// The request headers as Chrome sent them on the wire, cookies
+    /// included (`Network.requestWillBeSentExtraInfo`), when recorded.
+    pub wire_request_headers: Option<Headers>,
+    /// The response headers as they came, `Set-Cookie` included.
+    pub wire_response_headers: Option<Headers>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ResponseBody {
+    Kept {
+        /// The body, or for an image its bytes as base64.
+        text: String,
+        base64: bool,
+        mime: String,
+        /// `text` was cut at [`MAX_BODY`] characters.
+        cut: bool,
+        /// Bytes of the whole body, decoded.
+        size: Option<u64>,
+    },
+    /// Why it was not kept: `larger than 1 MiB`, `binary body`, Chrome's error.
+    Omitted(String),
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -354,6 +411,17 @@ pub struct ConsoleMessage {
     pub text: String,
     /// `text` was cut at [`MAX_TEXT`] characters.
     pub cut: bool,
+    /// The console method (`log`, `table`, `trace`, `startGroup`, `assert`,
+    /// ...), `exception`, or the browser's source (`network`, `violation`).
+    pub kind: String,
+    /// The arguments, cut down by [`detail::remote_object`], for the report
+    /// to show objects to expand; the thrown value of an exception.
+    pub args: Vec<Value>,
+    pub stack: Vec<StackFrame>,
+    /// Where it was logged or thrown: `(url, line, column)`, 0-based.
+    pub location: Option<(String, u64, u64)>,
+    /// How many `console.group`s it is inside.
+    pub depth: usize,
 }
 
 impl ConsoleMessage {
@@ -417,6 +485,15 @@ pub struct RecordingBuilder {
     open_order: BTreeMap<u64, String>,
     started_requests: u64,
     listed: Listed,
+    /// Listed requests that kept their detail, by Chrome request ID, for a
+    /// response body that comes after the request finished.
+    listed_ids: HashMap<String, usize>,
+    /// Characters of bodies kept so far; see [`MAX_BODIES`].
+    body_chars: usize,
+    /// Open `console.group`s.
+    group_depth: usize,
+    /// Wire headers that came before their request, by request ID.
+    early_wire: HashMap<String, (Option<Headers>, Option<Headers>)>,
     /// The tab's top frame, once a top-frame navigation names it.
     main_frame: Option<String>,
     /// Page changes listed before the top frame was known, as their timeline
@@ -607,23 +684,57 @@ impl RecordingBuilder {
                 if let Some(request) = self.open_request(params) {
                     let response = &params["response"];
                     request.responded_at = Some(t);
-                    request.status = status(response);
-                    request.mime_type = short_text(&response["mimeType"]);
-                    request.served_from = served_from(response);
-                    if let Some(detail) = &mut request.detail {
-                        detail.response_headers = headers(&response["headers"]);
-                    }
+                    respond(request, response);
                 }
             }
             "Network.loadingFinished" => {
                 if let Some(mut request) = self.take_open_request(params) {
                     request.finished_at = Some(t);
+                    request.timing.finished = params["timestamp"].as_f64();
+                    request.transfer_size = params["encodedDataLength"]
+                        .as_f64()
+                        .filter(|n| *n >= 0.0)
+                        .map(|n| n as u64)
+                        .or(request.transfer_size);
+                    if let Some(size) = params["decodedBodyLength"].as_u64() {
+                        request.resource_size = Some(size);
+                    }
                     self.settle(request);
+                }
+            }
+            "Network.responseBody" => self.response_body(params),
+            "Network.requestWillBeSentExtraInfo" | "Network.responseReceivedExtraInfo" => {
+                let request = method == "Network.requestWillBeSentExtraInfo";
+                let wire = headers(&params["headers"]);
+                if wire.is_empty() {
+                    return;
+                }
+                match self.open_request(params) {
+                    Some(open) => {
+                        if let Some(detail) = &mut open.detail {
+                            wire_headers(detail, request, wire);
+                        }
+                    }
+                    // Chrome may send it before the request it is about.
+                    None => {
+                        let Some(id) = params["requestId"].as_str() else {
+                            return;
+                        };
+                        if self.early_wire.len() < MAX_EARLY_WIRE {
+                            let entry = self.early_wire.entry(id.to_string()).or_default();
+                            if request {
+                                entry.0 = Some(wire);
+                            } else {
+                                entry.1 = Some(wire);
+                            }
+                        }
+                    }
                 }
             }
             "Network.loadingFailed" => {
                 if let Some(mut request) = self.take_open_request(params) {
                     request.finished_at = Some(t);
+                    request.timing.finished = params["timestamp"].as_f64();
                     request.canceled = params["canceled"].as_bool().unwrap_or(false);
                     request.failure = Some(truncate(&failure_text(params), MAX_NAME));
                     self.settle(request);
@@ -634,7 +745,10 @@ impl RecordingBuilder {
                 let args = params["args"].as_array().map_or(&[][..], Vec::as_slice);
                 let text = match kind {
                     // Closing a group has nothing to show, nor has a profile without a name.
-                    "endGroup" => return,
+                    "endGroup" => {
+                        self.group_depth = self.group_depth.saturating_sub(1);
+                        return;
+                    }
                     "profile" | "profileEnd" if args.is_empty() => return,
                     "clear" => "Console was cleared".to_string(),
                     // What DevTools shows for `console.assert(false)`.
@@ -642,11 +756,47 @@ impl RecordingBuilder {
                     "assert" => format!("Assertion failed: {}", console::format_args(args)),
                     _ => console::format_args(args),
                 };
-                self.console(t, ConsoleLevel::parse(kind), ConsoleSource::Page, text);
+                let stack = detail::stack(&params["stackTrace"]);
+                let extra = Extra {
+                    kind: truncate(kind, 50),
+                    args: args
+                        .iter()
+                        .take(detail::MAX_ARGS)
+                        .map(detail::remote_object)
+                        .collect(),
+                    location: stack.first().map(|f| (f.url.clone(), f.line, f.column)),
+                    stack,
+                };
+                self.console(t, ConsoleLevel::parse(kind), ConsoleSource::Page, text, extra);
+                if kind == "startGroup" || kind == "startGroupCollapsed" {
+                    // A flood of groups never closed nests no deeper than this.
+                    self.group_depth = (self.group_depth + 1).min(32);
+                }
             }
             "Runtime.exceptionThrown" => {
-                let text = console::exception_text(&params["exceptionDetails"]);
-                self.console(t, ConsoleLevel::Error, ConsoleSource::Exception, text);
+                let details = &params["exceptionDetails"];
+                let text = console::exception_text(details);
+                let stack = detail::stack(&details["stackTrace"]);
+                let location = match details["url"].as_str().filter(|u| !u.is_empty()) {
+                    Some(url) => Some((
+                        truncate(url, MAX_TEXT),
+                        details["lineNumber"].as_u64().unwrap_or(0),
+                        details["columnNumber"].as_u64().unwrap_or(0),
+                    )),
+                    None => stack.first().map(|f| (f.url.clone(), f.line, f.column)),
+                };
+                let extra = Extra {
+                    kind: "exception".into(),
+                    args: details
+                        .get("exception")
+                        .filter(|e| e.is_object())
+                        .map(detail::remote_object)
+                        .into_iter()
+                        .collect(),
+                    stack,
+                    location,
+                };
+                self.console(t, ConsoleLevel::Error, ConsoleSource::Exception, text, extra);
             }
             "Log.entryAdded" => {
                 let entry = &params["entry"];
@@ -659,7 +809,30 @@ impl RecordingBuilder {
                     Some(url) if !url.is_empty() => format!("{} ({url})", text(&entry["text"])),
                     _ => text(&entry["text"]),
                 };
-                self.console(t, level, source, message);
+                let stack = detail::stack(&entry["stackTrace"]);
+                let location = match entry["url"].as_str().filter(|u| !u.is_empty()) {
+                    Some(url) => Some((
+                        truncate(url, MAX_TEXT),
+                        entry["lineNumber"].as_u64().unwrap_or(0),
+                        0,
+                    )),
+                    None => stack.first().map(|f| (f.url.clone(), f.line, f.column)),
+                };
+                let extra = Extra {
+                    kind: truncate(entry["source"].as_str().unwrap_or("other"), 50),
+                    args: entry["args"]
+                        .as_array()
+                        .map(|args| {
+                            args.iter()
+                                .take(detail::MAX_ARGS)
+                                .map(detail::remote_object)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    stack,
+                    location,
+                };
+                self.console(t, level, source, message, extra);
             }
             "Page.frameNavigated" if params["frame"]["parentId"].is_null() => {
                 let frame = &params["frame"];
@@ -785,12 +958,10 @@ impl RecordingBuilder {
             match redirect {
                 // A redirect reuses the request ID: the previous hop ends with the redirect status.
                 Some(redirect) => {
-                    previous.status = status(redirect);
                     previous.responded_at = Some(t);
                     previous.finished_at = Some(t);
-                    if let Some(detail) = &mut previous.detail {
-                        detail.response_headers = headers(&redirect["headers"]);
-                    }
+                    respond(&mut previous, redirect);
+                    previous.timing.finished = params["timestamp"].as_f64();
                     self.settle(previous);
                 }
                 // The same request announced again: update it rather than list it twice.
@@ -803,7 +974,15 @@ impl RecordingBuilder {
                 None => self.settle(previous),
             }
         }
-        let request = self.new_request(t, params);
+        let mut request = self.new_request(t, params);
+        if let (Some((sent, received)), Some(detail)) = (self.early_wire.remove(&id), &mut request.detail) {
+            if let Some(sent) = sent {
+                wire_headers(detail, true, sent);
+            }
+            if let Some(received) = received {
+                wire_headers(detail, false, received);
+            }
+        }
         self.insert_open(id, request);
     }
 
@@ -840,7 +1019,7 @@ impl RecordingBuilder {
         let max_url = if crowded { MAX_NAME } else { MAX_TEXT };
         let (url, url_cut) = clipped(request["url"].as_str().unwrap_or_default(), max_url);
         let detail = (!crowded && !self.listed.details_full()).then(|| {
-            let body = request["postData"].as_str().map(|b| clipped(b, MAX_TEXT));
+            let body = request["postData"].as_str().map(|b| clipped(b, MAX_BODY));
             RequestDetail {
                 request_headers: headers(&request["headers"]),
                 body_cut: body.as_ref().is_some_and(|(_, cut)| *cut),
@@ -848,6 +1027,7 @@ impl RecordingBuilder {
                 ..RequestDetail::default()
             }
         });
+        let id = params["requestId"].as_str().unwrap_or_default();
         Request {
             method: short_text(&request["method"]),
             url,
@@ -855,6 +1035,18 @@ impl RecordingBuilder {
             resource_type: short_text(&params["type"]),
             started_at: t,
             detail,
+            priority: short_text(&request["initialPriority"]),
+            initiator: if crowded {
+                None
+            } else {
+                detail::initiator(&params["initiator"])
+            },
+            timing: Timing {
+                sent: params["timestamp"].as_f64(),
+                ..Timing::default()
+            },
+            debugger_free: id.starts_with("webrequest-"),
+            id: truncate(id, MAX_NAME),
             ..Request::default()
         }
     }
@@ -903,6 +1095,14 @@ impl RecordingBuilder {
         kept.listed += 1;
         if request.detail.is_some() && kept.detailed < detailed {
             kept.detailed += 1;
+            let body = request
+                .detail
+                .as_ref()
+                .and_then(|d| d.body.as_ref())
+                .map_or(0, String::len);
+            self.body_chars += body;
+            self.listed_ids
+                .insert(request.id.clone(), self.recording.requests.len());
         } else {
             request.detail = None;
             totals.requests_without_detail += 1;
@@ -910,8 +1110,94 @@ impl RecordingBuilder {
         self.recording.requests.push(request);
     }
 
-    fn console(&mut self, at: Millis, level: ConsoleLevel, source: ConsoleSource, mut text: String) {
+    /// The body of a finished request, which the extension sends after it.
+    fn response_body(&mut self, params: &Value) {
+        self.recording.bodies_recorded = true;
+        let Some(id) = params["requestId"].as_str() else {
+            return;
+        };
+        let room = MAX_BODIES.saturating_sub(self.body_chars);
+        let body = match (params["body"].as_str(), params["omitted"].as_str()) {
+            (Some(text), _) if text.len() > room => ResponseBody::Omitted(format!(
+                "the report keeps {} MiB of bodies in all, and this one came after they were used up",
+                MAX_BODIES >> 20
+            )),
+            (Some(text), _) => {
+                let base64 = params["base64Encoded"].as_bool().unwrap_or(false);
+                // A cut image is no image.
+                let (text, cut) = if base64 && text.len() > MAX_BODY {
+                    return self
+                        .set_response_body(id, ResponseBody::Omitted("image too large to show".into()));
+                } else {
+                    clipped(text, MAX_BODY)
+                };
+                ResponseBody::Kept {
+                    text,
+                    base64,
+                    mime: short_text(&params["mimeType"]),
+                    cut,
+                    size: params["size"].as_u64(),
+                }
+            }
+            (None, Some(reason)) => ResponseBody::Omitted(truncate(reason, MAX_NAME)),
+            (None, None) => ResponseBody::Omitted("not sent".into()),
+        };
+        self.set_response_body(id, body);
+    }
+
+    fn set_response_body(&mut self, id: &str, body: ResponseBody) {
+        let size = match &body {
+            ResponseBody::Kept { text, size, .. } => {
+                self.body_chars += text.len();
+                *size
+            }
+            ResponseBody::Omitted(_) => None,
+        };
+        let request = match self.open.get_mut(id) {
+            Some((_, request)) => Some(request),
+            None => self
+                .listed_ids
+                .get(id)
+                .and_then(|&index| self.recording.requests.get_mut(index)),
+        };
+        let Some(request) = request else {
+            return;
+        };
+        if request.resource_size.is_none() {
+            request.resource_size = size;
+        }
+        if let Some(detail) = &mut request.detail {
+            detail.response_body = Some(body);
+        }
+    }
+
+    fn console(
+        &mut self,
+        at: Millis,
+        level: ConsoleLevel,
+        source: ConsoleSource,
+        mut text: String,
+        extra: Extra,
+    ) {
         let rec = &mut self.recording;
+        // Another extension's script logged it into the page (a password
+        // manager, an assistant): not the page's, as their requests are not.
+        let from_extension = |url: &str| {
+            url.get(..19)
+                .is_some_and(|s| s.eq_ignore_ascii_case("chrome-extension://"))
+        };
+        if extra
+            .location
+            .as_ref()
+            .is_some_and(|(url, ..)| from_extension(url))
+            || extra
+                .stack
+                .first()
+                .is_some_and(|frame| from_extension(&frame.url))
+        {
+            rec.totals.console_from_extensions += 1;
+            return;
+        }
         let problem = is_problem(level, source);
         rec.totals.console += 1;
         rec.totals.console_errors += usize::from(problem);
@@ -937,6 +1223,11 @@ impl RecordingBuilder {
             source,
             text,
             cut,
+            kind: extra.kind,
+            args: extra.args,
+            stack: extra.stack,
+            location: extra.location,
+            depth: self.group_depth,
         });
     }
 
@@ -969,6 +1260,57 @@ impl RecordingBuilder {
         rec.started_at = self.started.or(self.first_seen).unwrap_or_default();
         rec.ended_at = self.ended.or(self.last_seen).unwrap_or(rec.started_at);
         self.recording
+    }
+}
+
+fn wire_headers(detail: &mut RequestDetail, request: bool, wire: Headers) {
+    if request {
+        detail.wire_request_headers = Some(wire);
+    } else {
+        detail.wire_response_headers = Some(wire);
+    }
+}
+
+/// What a console message has beside its text.
+struct Extra {
+    kind: String,
+    args: Vec<Value>,
+    stack: Vec<StackFrame>,
+    location: Option<(String, u64, u64)>,
+}
+
+/// What a response (or a redirect) says of a request.
+fn respond(request: &mut Request, response: &Value) {
+    request.status = status(response);
+    request.status_text = short_text(&response["statusText"]);
+    request.mime_type = short_text(&response["mimeType"]);
+    request.served_from = served_from(response);
+    request.protocol = short_text(&response["protocol"]);
+    if let Some(ip) = response["remoteIPAddress"].as_str().filter(|ip| !ip.is_empty()) {
+        let ip = if ip.contains(':') && !ip.starts_with('[') {
+            format!("[{ip}]")
+        } else {
+            ip.to_string()
+        };
+        request.remote_address = match response["remotePort"].as_u64() {
+            Some(port) => truncate(&format!("{ip}:{port}"), MAX_NAME),
+            None => truncate(&ip, MAX_NAME),
+        };
+    }
+    if let Some(timing) = response["timing"].as_object() {
+        request.timing.response = Some(timing.clone());
+    }
+    if let Some(size) = response["encodedDataLength"].as_f64().filter(|n| *n >= 0.0) {
+        request.transfer_size = Some(size as u64);
+    }
+    if let Some(detail) = &mut request.detail {
+        detail.response_headers = headers(&response["headers"]);
+        // Chrome's request headers as sent on the wire, when it gives them:
+        // fuller than the ones the page asked for.
+        let sent = headers(&response["requestHeaders"]);
+        if !sent.is_empty() && sent.list.len() >= detail.request_headers.list.len() {
+            detail.request_headers = sent;
+        }
     }
 }
 
@@ -1838,7 +2180,7 @@ pub(crate) mod tests {
                 1.0,
                 "Network.requestWillBeSent",
                 json!({"requestId": "1", "request": {"method": "POST", "url": format!("https://a.test/?q={huge}"),
-                    "headers": many_headers, "postData": huge}}),
+                    "headers": many_headers, "postData": "y".repeat(MAX_BODY + 10)}}),
             ),
             cdp(
                 2.0,
@@ -1857,7 +2199,7 @@ pub(crate) mod tests {
         assert_eq!(request.url.chars().count(), MAX_TEXT + 1);
         let detail = request.detail.as_ref().unwrap();
         assert!(detail.body_cut);
-        assert_eq!(detail.body.as_ref().unwrap().chars().count(), MAX_TEXT + 1);
+        assert_eq!(detail.body.as_ref().unwrap().chars().count(), MAX_BODY + 1);
         assert_eq!(detail.request_headers.list.len(), MAX_HEADERS);
         assert_eq!(detail.request_headers.omitted, 5);
         assert_eq!(

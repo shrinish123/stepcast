@@ -13,7 +13,7 @@
 //! server go to stderr through `main`.
 
 mod har;
-mod session_view;
+pub(crate) mod session_view;
 mod tools;
 
 use crate::paths::Paths;

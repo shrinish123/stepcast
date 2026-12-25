@@ -14,7 +14,9 @@
 //! packed in memory, compressed, up to [`replay::MAX_EMBEDDED_BYTES`].
 
 mod console;
+pub mod detail;
 pub mod embed;
+pub mod har;
 pub mod model;
 pub mod replay;
 mod text;
