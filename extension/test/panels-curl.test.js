@@ -61,6 +61,7 @@ test('control characters never reach the terminal raw, and run back as the same 
     const command = curlCommand(entry);
     // Only the newlines that continue the command's lines are raw.
     const raw = command.replace(/ \\\n {2}/g, ' ');
+    // eslint-disable-next-line no-control-regex -- the control characters are what is checked for
     assert.equal(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(raw), false, `${name}: ${JSON.stringify(command)}`);
     for (const shell of ['bash', 'zsh']) {
       const words = execFileSync(shell, ['-c', `curl() { printf '%s\\0' "$@"; }; ${command}`], { encoding: 'utf8' }).split('\0').slice(0, -1);

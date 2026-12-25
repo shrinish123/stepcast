@@ -1,6 +1,6 @@
 {
   "fromExtension": [
-    { "type": "hello", "version": "0.1.2", "protocol": 3, "requests": true },
+    { "type": "hello", "version": "0.1.3", "protocol": 4, "requests": true },
     { "type": "error", "error": "there is no tab to record" },
     { "type": "error", "error": "no open tab's address contains \"nowhere.test\"", "request": 7 },
     { "type": "session-start", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568600123.5, "url": "https://app.test/login", "title": "Log in" },
@@ -36,10 +36,21 @@
     { "type": "capture-mode", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568603300.5, "mode": "no-debugger", "reason": "Chrome cut off the debugger while the tab stayed open" },
     { "type": "shot-skipped", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568603400.5, "label": "after click", "reason": "the tab was not the one showing in its window" },
     { "type": "capture-mode", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568603500.5, "mode": "debugger", "reason": "Chrome let stepcast debug the tab again" },
+    {
+      "type": "environment", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568600150.5, "phase": "start",
+      "info": {
+        "browser": { "name": "Google Chrome", "version": "143.0.7499.40" }, "os": { "name": "macOS", "version": "15.6.1" },
+        "viewport": { "width": 1280, "height": 720 }, "screen": { "width": 1512, "height": 982 },
+        "devicePixelRatio": 1.5, "zoom": 1.25, "language": "en-US", "timezone": "Asia/Kolkata", "utcOffsetMinutes": 330,
+        "connection": { "effectiveType": "4g", "downlink": 9.75, "rtt": 50.5 },
+        "url": "https://app.test/login", "title": "Log in", "extensionVersion": "0.1.2"
+      }
+    },
+    { "type": "environment", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568603900.5, "phase": "end", "info": { "viewport": { "width": 800, "height": 600 }, "url": "https://app.test/board" } },
     { "type": "session-end", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568604000.5, "reason": "stopped" }
   ],
   "toExtension": [
-    { "type": "hello", "protocol": 3, "version": "0.1.0" },
+    { "type": "hello", "protocol": 4, "version": "0.1.3" },
     { "type": "start" },
     { "type": "start", "match": "app.test" },
     { "type": "start", "match": "app.test", "request": 8 },

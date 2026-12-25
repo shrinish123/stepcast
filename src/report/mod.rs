@@ -17,6 +17,7 @@ mod console;
 pub mod detail;
 pub mod embed;
 pub mod har;
+pub mod info;
 pub mod model;
 mod panels;
 pub mod replay;

@@ -181,6 +181,8 @@ pub struct ReportPage<'a> {
     pub replay: Option<Packed>,
     /// Shown beside the steps; see [`ReportPage::with_video`].
     pub video: Option<VideoView>,
+    /// The Info pane: where and how the session was recorded.
+    pub info: Vec<super::info::InfoGroup>,
 }
 
 pub struct Stat {
@@ -253,6 +255,7 @@ impl<'a> ReportPage<'a> {
             start_ms: rec.started_at.round() as i64,
             replay: None,
             video: None,
+            info: super::info::groups(rec),
         }
     }
 
@@ -379,10 +382,6 @@ impl ReportPage<'_> {
             .iter()
             .find(|stat| stat.label == label)
             .map_or(NONE, |stat| stat.value.as_str())
-    }
-
-    fn duration(&self) -> &str {
-        self.stat("Duration")
     }
 
     /// The count on the Steps tab of the panel beside the player.
@@ -959,7 +958,7 @@ fn status_label(r: &Request) -> String {
     }
 }
 
-fn relative(at: Millis, start: Millis) -> String {
+pub(super) fn relative(at: Millis, start: Millis) -> String {
     seconds(at - start)
 }
 
@@ -992,7 +991,7 @@ fn utc_time(ms: Millis) -> Option<(String, String)> {
 
 /// The Gregorian date `days` after 1970-01-01, by Howard Hinnant's
 /// `civil_from_days` (<https://howardhinnant.github.io/date_algorithms.html>).
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
+pub(super) fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -1078,6 +1077,94 @@ mod tests {
         // The last second of a leap day.
         assert_eq!(utc_time(951_868_799_000.0).unwrap().0, "2000-02-29T23:59:59Z");
         assert_eq!(utc_time(0.0), None);
+    }
+
+    #[test]
+    fn the_info_pane_says_where_and_how_it_was_recorded() {
+        use crate::protocol::{EnvironmentPhase, Software};
+        let reading = |viewport: (u32, u32), url: &str| crate::protocol::Environment {
+            browser: Some(Software {
+                name: "Google Chrome".into(),
+                version: "143.0.7499.40".into(),
+            }),
+            os: Some(Software {
+                name: "Windows".into(),
+                version: "15.0.0".into(),
+            }),
+            viewport: Some(crate::protocol::Size {
+                width: viewport.0,
+                height: viewport.1,
+            }),
+            zoom: Some(1.25),
+            timezone: Some("Asia/Kolkata".into()),
+            utc_offset_minutes: Some(330),
+            url: Some(url.into()),
+            extension_version: Some("0.1.2".into()),
+            ..Default::default()
+        };
+        let environment = |t: Millis, phase, viewport, url: &str| Record::Environment {
+            t,
+            phase,
+            info: reading(viewport, url),
+            host: "0.1.0".into(),
+        };
+        let start = 1_766_570_400_000.0;
+        let (_, html) = page(
+            &[
+                session_start(),
+                environment(
+                    start + 5.0,
+                    EnvironmentPhase::Start,
+                    (1280, 720),
+                    "https://a.test/",
+                ),
+                Record::CaptureMode {
+                    t: start + 400.0,
+                    mode: CaptureMode::NoDebugger,
+                    reason: "Chrome refused the debugger".into(),
+                },
+                environment(
+                    start + 600.0,
+                    EnvironmentPhase::Change,
+                    (800, 600),
+                    "https://a.test/b",
+                ),
+                environment(
+                    start + 990.0,
+                    EnvironmentPhase::End,
+                    (800, 600),
+                    "https://a.test/done",
+                ),
+                end("stopped"),
+            ],
+            None,
+        );
+        let info = &html[html.find("id=\"info\"").unwrap()..];
+        for text in [
+            "Google Chrome 143.0.7499.40",
+            "Windows 11 (15.0.0)",
+            "1280 × 720",
+            "Then 800 × 600 at 0.6s",
+            "125 %",
+            "Asia/Kolkata (UTC+05:30)",
+            "2025-12-24 15:30:00 (UTC+05:30)",
+            "https://a.test/done",
+            "0.0s–0.4s with the debugger; 0.4s–1.0s without it (Chrome refused the debugger)",
+            "app 0.1.0, extension 0.1.2",
+            "Not asked for",
+            "Not recorded",
+        ] {
+            assert!(info.contains(text), "{text} is not in the Info pane: {info}");
+        }
+    }
+
+    #[test]
+    fn a_session_from_before_the_environment_says_what_it_can() {
+        let (_, html) = page(&[session_start(), end("stopped")], None);
+        let info = &html[html.find("id=\"info\"").unwrap()..];
+        assert!(info.contains("not recorded"), "{info}");
+        assert!(info.contains("2025-12-24 10:00:00 (UTC)"), "{info}");
+        assert!(info.contains("With the debugger throughout"), "{info}");
     }
 
     fn session_start() -> Record {

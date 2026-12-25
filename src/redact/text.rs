@@ -8,7 +8,11 @@
 //!    as `document.cookie` (see below);
 //! 4. URLs, of any scheme, including connection strings, and relative URLs
 //!    with a query or fragment (`/login?next=…`);
-//! 5. token shapes ([`rules::TOKEN_SHAPES`]);
+//! 5. token shapes ([`rules::TOKEN_SHAPES`]), and card numbers on their own
+//!    (`card_spans`): 13 to 19 digits in whole groups joined by spaces or
+//!    dashes, that pass the Luhn check and start as a card network's do (2,
+//!    3, 4, 5 or 6; a millisecond timestamp starts with 1), also with more
+//!    digits before or after them (an expiry, a CVV) and glued to letters;
 //! 6. JSON hidden in an encoding: base64 (`eyJ…`, `ew0K…`) and percent
 //!    encoding (`%7B%22…`), opened and masked whole if anything inside is
 //!    secret;
@@ -119,6 +123,156 @@ pub(super) enum TextKind {
     HeaderValue,
 }
 
+/// The spans of `text` that hold a card number: a window of whole digit
+/// groups of 13 to 19 digits that passes the Luhn check and starts as a card
+/// network's number does (Visa 4, Mastercard 51-55 and 22-27, American
+/// Express and Diners 3, Discover, RuPay and UnionPay 6). Groups are joined
+/// by any run of white space (spaces, tabs, line breaks, no-break and thin
+/// spaces) or by one `-`, `.`, `/`, `+` or `%20`. Every window of a run of
+/// groups is tried, so digits before or after the card (an expiry, a CVV, a
+/// quantity) do not hide it, and windows that pass and overlap are masked as
+/// one. Digits are told by their bytes, so a card glued to a letter of any
+/// script (`卡号4111…`, `card_4111…`) is found. One in ten windows passes
+/// the Luhn check by chance; the network's start rules out millisecond
+/// timestamps (1…). Each window is checked in constant time from sums kept
+/// as it grows, so a long run of short groups costs no more than its length.
+fn card_spans(text: &str) -> Vec<Range<usize>> {
+    let bytes = text.as_bytes();
+    // Fewer than 13 digits in all: no card. Most text stops here.
+    if bytes.iter().filter(|b| b.is_ascii_digit()).nth(12).is_none() {
+        return Vec::new();
+    }
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    let mut run = DigitRun::default();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        // A run of groups starts here (the byte before is no digit).
+        run.groups.clear();
+        let mut digits = 0;
+        loop {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            run.groups.push(start..i);
+            digits += i - start;
+            match separator_len(bytes, i) {
+                Some(len) if bytes.get(i + len).is_some_and(u8::is_ascii_digit) => i += len,
+                _ => break,
+            }
+        }
+        // A window is whole groups of 13 to 19 digits: a run of fewer
+        // digits, or of longer groups only (a long id), has none.
+        if digits >= 13 && run.groups.iter().any(|group| group.len() <= 19) {
+            run.card_windows(bytes, &mut spans);
+        }
+    }
+    spans
+}
+
+/// How many bytes at `i` join two groups of a card number's digits: a run
+/// of white space (ASCII, no-break U+00A0, the U+2000 to U+200A spaces,
+/// U+202F, U+3000), or one `-`, `.`, `/`, `+`, or `%20`; `None` for none.
+fn separator_len(bytes: &[u8], i: usize) -> Option<usize> {
+    let mut at = i;
+    loop {
+        let rest = &bytes[at.min(bytes.len())..];
+        let len = match rest {
+            [b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c, ..] => 1,
+            [0xc2, 0xa0, ..] => 2,
+            [0xe2, 0x80, 0x80..=0x8a | 0xaf, ..] | [0xe3, 0x80, 0x80, ..] => 3,
+            _ => 0,
+        };
+        if len == 0 {
+            break;
+        }
+        at += len;
+    }
+    if at > i {
+        return Some(at - i);
+    }
+    match &bytes[i.min(bytes.len())..] {
+        [b'-' | b'.' | b'/' | b'+', ..] => Some(1),
+        [b'%', b'2', b'0', ..] => Some(3),
+        _ => None,
+    }
+}
+
+/// One run of digit groups: their bytes in the text.
+#[derive(Default)]
+struct DigitRun {
+    groups: Vec<Range<usize>>,
+}
+
+/// A digit as the Luhn check doubles it.
+fn luhn_doubled(digit: u32) -> u32 {
+    match digit * 2 {
+        d if d > 9 => d - 9,
+        d => d,
+    }
+}
+
+impl DigitRun {
+    /// Adds the span of each window of whole groups that holds a card
+    /// number to `spans`, joining overlapping ones. From each group that
+    /// starts as a card does, the window grows a group at a time, keeping
+    /// the Luhn sums of its digits by the parity of their place from its
+    /// start, as they are and doubled: each window is checked in constant
+    /// time, and each digit is read at most 19 times however short the
+    /// groups.
+    fn card_windows(&self, bytes: &[u8], spans: &mut Vec<Range<usize>>) {
+        for first in 0..self.groups.len() {
+            let start = self.groups[first].start;
+            if !starts_as_card(&bytes[start..]) {
+                continue;
+            }
+            let mut plain = [0u32; 2];
+            let mut doubled = [0u32; 2];
+            let mut count = 0usize;
+            for last in first..self.groups.len() {
+                let group = &self.groups[last];
+                if count + group.len() > 19 {
+                    break;
+                }
+                for &b in &bytes[group.clone()] {
+                    let digit = u32::from(b - b'0');
+                    plain[count % 2] += digit;
+                    doubled[count % 2] += luhn_doubled(digit);
+                    count += 1;
+                }
+                if count < 13 {
+                    continue;
+                }
+                // From the right, the last digit counts as it is, the one
+                // before it doubled, and so on.
+                let kept = (count - 1) % 2;
+                if !(plain[kept] + doubled[1 - kept]).is_multiple_of(10) {
+                    continue;
+                }
+                let span = start..group.end;
+                match spans.last_mut() {
+                    Some(previous) if previous.end >= span.start => previous.end = previous.end.max(span.end),
+                    _ => spans.push(span),
+                }
+            }
+        }
+    }
+}
+
+/// Whether digits (ASCII) start as a card network's number does: see
+/// [`card_spans`]. The second digit is the next byte: a card's first group
+/// has at least two digits.
+fn starts_as_card(digits: &[u8]) -> bool {
+    matches!(
+        digits,
+        [b'3' | b'4' | b'6', ..] | [b'5', b'1'..=b'5', ..] | [b'2', b'2'..=b'7', ..]
+    )
+}
+
 impl Redactor {
     /// Redacts free text: see the [module docs](self) for the passes.
     pub fn redact_text(&mut self, text: &str) -> String {
@@ -169,6 +323,12 @@ impl Redactor {
         }
         let next = self.token_shapes_masked(out.as_deref().unwrap_or(text));
         then(&mut out, &mut bytes, next);
+        // Card numbers on their own: digits, thirteen at least (the pass
+        // counts them first).
+        if bytes.any(b"0123456789") {
+            let next = self.card_numbers_masked(out.as_deref().unwrap_or(text));
+            then(&mut out, &mut bytes, next);
+        }
         // `eyJ`, `ew0K`, `ewog`, `W3si`, or a percent escape.
         if bytes.all(b"eyJ")
             || bytes.all(b"ew0K")
@@ -287,6 +447,24 @@ impl Redactor {
             out = Some(masked);
         }
         out
+    }
+
+    /// Card numbers on their own in the text, or `None` when there is none
+    /// (the text is not copied then). See [`card_spans`].
+    pub(super) fn card_numbers_masked(&mut self, text: &str) -> Option<String> {
+        let spans = card_spans(text);
+        if spans.is_empty() {
+            return None;
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0;
+        for span in spans {
+            out.push_str(&text[last..span.start]);
+            out.push_str(&self.mask(&text[span.clone()]));
+            last = span.end;
+        }
+        out.push_str(&text[last..]);
+        Some(out)
     }
 
     /// JSON hidden in base64 (`saved eyJhY2Nlc3NfdG9rZW4iOi…`, a payment
@@ -943,6 +1121,356 @@ fn decode_entities(text: &str) -> (String, Vec<usize>) {
 pub(super) mod tests {
     use super::*;
 
+    // ---- review #37 round 3: adversarial checks (scratch only) ----
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn digits(&mut self, n: usize) -> String {
+            (0..n)
+                .map(|_| char::from(b'0' + (self.next() % 10) as u8))
+                .collect()
+        }
+    }
+
+    #[test]
+    #[ignore = "a report: the review's card shapes"]
+    fn adv3_card_shapes() {
+        let mut r = Redactor::new();
+        for text in [
+            "4111-1111 1111-1111",
+            "3782 822463 10005",
+            "3782-822463-10005",
+            "4111\n1111\n1111\n1111",
+            "4111\t1111\t1111\t1111",
+            "4111  1111  1111  1111",
+            "4111\u{a0}1111\u{a0}1111\u{a0}1111",
+            "4111\u{2009}1111\u{2009}1111\u{2009}1111",
+            "4111\u{202f}1111\u{202f}1111\u{202f}1111",
+            "4111.1111.1111.1111",
+            "4111/1111/1111/1111",
+            "4111+1111+1111+1111",
+            "n=4111%201111%201111%201111",
+            "n=4111+1111+1111+1111&x=1",
+            "https://shop.example/pay?n=4111111111111111&x=1",
+            "https://shop.example/cards/4111111111111111/charge",
+            r#"{"n":"4111 1111 1111 1111"}"#,
+            r#"{"n":4111111111111111}"#,
+            "４１１１１１１１１１１１１１１１",
+            "4111 1111 1111 111",
+            "41111111 11111111",
+            "4 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1",
+            "6011 0009 9013 9424",
+            "3530 1113 3330 0000",
+            "5555 5555 5555 4444 and 5105 1051 0510 5100",
+        ] {
+            let out = r.redact_text(text);
+            println!(
+                "ADV3 card {:?} -> {:?} {}",
+                text,
+                out,
+                if out.contains(MASK) { "MASKED" } else { "SHOWN" }
+            );
+        }
+    }
+
+    fn rate(label: &str, n: usize, mut make: impl FnMut(&mut Rng) -> String) {
+        let mut rng = Rng(0x9E3779B97F4A7C15);
+        let mut r = Redactor::new();
+        let mut hit = 0;
+        let mut sample = None;
+        for _ in 0..n {
+            let s = make(&mut rng);
+            if card_spans(&s).is_empty() {
+                continue;
+            }
+            hit += 1;
+            if sample.is_none() {
+                sample = Some((s.clone(), r.redact_text(&s)));
+            }
+        }
+        println!(
+            "ADV3 FP {label}: {hit}/{n} = {:.1}% e.g. {sample:?}",
+            100.0 * hit as f64 / n as f64
+        );
+    }
+
+    #[test]
+    #[ignore = "a report: false positives of the card pass"]
+    fn adv3_false_positive_rates() {
+        let n = 20_000;
+        rate("IN mobile +91 98xxx xxxxx", n, |g| {
+            format!("+91 9{} {}", g.digits(4), g.digits(5))
+        });
+        rate("two IN mobiles joined by a space", n, |g| {
+            format!(
+                "9{} {} 9{} {}",
+                g.digits(4),
+                g.digits(5),
+                g.digits(4),
+                g.digits(5)
+            )
+        });
+        rate("US phone 415 555 2671", n, |g| {
+            format!("+1 {} {} {}", g.digits(3), g.digits(3), g.digits(4))
+        });
+        rate("two US phones dash, space", n, |g| {
+            format!(
+                "{}-{}-{} {}-{}-{}",
+                g.digits(3),
+                g.digits(3),
+                g.digits(4),
+                g.digits(3),
+                g.digits(3),
+                g.digits(4)
+            )
+        });
+        rate("ISO date time", n, |g| {
+            format!(
+                "2026-{:02}-{:02} {:02}:{:02}:{:02}",
+                g.next() % 12 + 1,
+                g.next() % 28 + 1,
+                g.next() % 24,
+                g.next() % 60,
+                g.next() % 60
+            )
+        });
+        rate("date range", n, |g| {
+            format!(
+                "2026-{:02}-{:02} 2027-{:02}-{:02}",
+                g.next() % 12 + 1,
+                g.next() % 28 + 1,
+                g.next() % 12 + 1,
+                g.next() % 28 + 1
+            )
+        });
+        rate("version string", n, |g| {
+            format!(
+                "v{}.{}.{} build {}",
+                g.next() % 30,
+                g.next() % 50,
+                g.next() % 200,
+                g.digits(6)
+            )
+        });
+        rate("Amazon.in order 40x-7-7", n, |g| {
+            format!("order 40{}-{}-{}", g.next() % 8 + 2, g.digits(7), g.digits(7))
+        });
+        rate("Amazon.com order 11x-7-7", n, |g| {
+            format!("order 11{}-{}-{}", g.next() % 4 + 1, g.digits(7), g.digits(7))
+        });
+        rate("16-digit order id 4xxx", n, |g| {
+            format!("order 4{}", g.digits(15))
+        });
+        rate("EAN-13 400-440 (DE)", n, |g| {
+            format!("gtin {}{}", 400 + g.next() % 41, g.digits(10))
+        });
+        rate("IMEI 35xxxxxxxxxxxxx (Luhn)", n, |g| {
+            let body = format!("35{}", g.digits(12));
+            let mut s = 0;
+            for (i, c) in body.bytes().rev().enumerate() {
+                let mut d = (c - b'0') as u32;
+                if i % 2 == 0 {
+                    d *= 2;
+                    if d > 9 {
+                        d -= 9;
+                    }
+                }
+                s += d;
+            }
+            format!("IMEI {body}{}", (10 - s % 10) % 10)
+        });
+        rate("USPS tracking 9400 grouped by 4", n, |g| {
+            format!(
+                "9400 1{} {} {} {} {}",
+                g.digits(3),
+                g.digits(4),
+                g.digits(4),
+                g.digits(4),
+                g.digits(2)
+            )
+        });
+        rate("8 two-digit numbers", n, |g| {
+            (0..8)
+                .map(|_| format!("{:02}", g.next() % 100))
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
+        rate("Instagram id 31xxxxxxxxxxxxxxxxx in URL", n, |g| {
+            format!("https://www.instagram.com/p/x?id=31{}", g.digits(17))
+        });
+        rate("hex sha256", n, |g| {
+            (0..64)
+                .map(|_| char::from(b"0123456789abcdef"[(g.next() % 16) as usize]))
+                .collect()
+        });
+        rate("uuid", n, |g| {
+            let h: String = (0..32)
+                .map(|_| char::from(b"0123456789abcdef"[(g.next() % 16) as usize]))
+                .collect();
+            format!(
+                "{}-{}-{}-{}-{}",
+                &h[0..8],
+                &h[8..12],
+                &h[12..16],
+                &h[16..20],
+                &h[20..32]
+            )
+        });
+        rate("ms timestamp + 3-digit status", n, |g| {
+            format!(
+                "{} 200 {}",
+                1_766_568_600_000u64 + g.next() % 10_000_000,
+                g.digits(3)
+            )
+        });
+        rate("IN bank account 12 digits + IFSC", n, |g| {
+            format!("acct {} ifsc HDFC0{}", g.digits(12), g.digits(6))
+        });
+    }
+
+    #[test]
+    #[ignore = "measurement"]
+    fn adv3_card_pass_pathological() {
+        use std::time::Instant;
+        let bodies = [
+            ("single digits joined by spaces", "4 ".repeat(2_000_000)),
+            ("two-digit groups", "41 ".repeat(1_400_000)),
+            ("four-digit groups", "4111 ".repeat(800_000)),
+            ("dash joined 1-digit", "4-".repeat(2_000_000)),
+            ("digits only 4MB", "4".repeat(4_000_000)),
+            ("digits with letters every 13", "4111111111111a".repeat(300_000)),
+        ];
+        for (label, body) in &bodies {
+            let mut r = Redactor::new();
+            let t = Instant::now();
+            let n = r.card_numbers_masked(body).map_or(0, |s| s.len());
+            let card = t.elapsed().as_secs_f64();
+            let t = Instant::now();
+            let m = r.redact_text(body).len();
+            let full = t.elapsed().as_secs_f64();
+            let mb = body.len() as f64 / 1e6;
+            println!(
+                "ADV3 PERF {label}: {mb:.1} MB card pass {:.1} MB/s, text pass {:.1} MB/s [{n} {m}]",
+                mb / card,
+                mb / full
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "a measurement: cargo test --release -- --ignored perf_text_pass --nocapture"]
+    fn perf_text_pass() {
+        use std::time::Instant;
+        let mut log = String::new();
+        let mut i: u64 = 0;
+        while log.len() < 4 << 20 {
+            i += 1;
+            log.push_str(&format!("[{}] GET /api/items/{} 200 in {}ms user=user{} order 40212345{:08} total=₹{}.00 note: résumé ok\n", 1766568600000u64 + i, i * 7919, i % 300, i % 97, i, i % 10000));
+        }
+        let mut json = String::from("[");
+        for k in 0..40_000u64 {
+            json.push_str(&format!(
+                "{{\"id\":{},\"sku\":\"SKU-{}\",\"price\":{}.5,\"desc\":\"Lorem ipsum dolor sit amet\"}},",
+                4_000_000_000_000u64 + k,
+                k,
+                k
+            ));
+        }
+        json.push_str("{}]");
+        let bodies = [
+            ("log 4MB with digits + utf8", log.clone()),
+            ("ascii log 4MB", log.replace('₹', "Rs").replace('é', "e")),
+            ("json 4MB array", json),
+            (
+                "prose 4.5MB",
+                "The quick brown fox jumps over the lazy dog. ".repeat(100_000),
+            ),
+        ];
+        for (label, body) in &bodies {
+            let mut r = Redactor::new();
+            let warm: String = body.chars().take(1000).collect();
+            let _ = r.redact_text(&warm);
+            let t = Instant::now();
+            let mut total = 0;
+            for _ in 0..3 {
+                total += r.redact_text(body).len();
+            }
+            let full = t.elapsed().as_secs_f64() / 3.0;
+            let t = Instant::now();
+            let mut c = 0;
+            for _ in 0..3 {
+                c += r.card_numbers_masked(body).map_or(0, |s| s.len());
+            }
+            let card = t.elapsed().as_secs_f64() / 3.0;
+            let mb = body.len() as f64 / 1e6;
+            println!(
+                "PERF {label}: {mb:.1} MB, text pass {:.1} MB/s ({:.0} ms), card pass alone {:.1} MB/s ({:.0} ms, {:.0}% of pass) [{total} {c}]",
+                mb / full,
+                full * 1e3,
+                mb / card,
+                card * 1e3,
+                100.0 * card / full
+            );
+        }
+    }
+
+    #[test]
+    fn card_numbers_on_their_own_are_masked_and_other_digits_kept() {
+        let mut r = Redactor::new();
+        for card in [
+            "4111 1111 1111 1111",
+            "4242424242424242",
+            "5555-5555-5555-4444",
+            "378282246310005",
+            "6011111111111117",
+        ] {
+            let out = r.redact_text(&format!("paid with {card} today"));
+            assert_eq!(out, format!("paid with {MASK} today"), "{card}");
+        }
+        for (text, kept_part) in [
+            ("4111 1111 1111 1111 12/27", " 12/27"),
+            ("4111111111111111 123", " 123"),
+            ("card 4111 1111 1111 1111 12 27 123", "card "),
+            ("qty 2 4111 1111 1111 1111", "qty "),
+            ("卡号4111111111111111", "卡号"),
+            ("nº4111111111111111", "nº"),
+            ("card_4111111111111111", "card_"),
+            ("3782 822463 10005", ""),
+            ("4111\n1111\n1111\n1111", ""),
+            ("4111\t1111\t1111\t1111", ""),
+            ("4111  1111  1111  1111", ""),
+            ("4111\u{a0}1111\u{a0}1111\u{a0}1111", ""),
+            ("4111\u{202f}1111\u{202f}1111\u{202f}1111", ""),
+            ("4111.1111.1111.1111", ""),
+            ("4111/1111/1111/1111", ""),
+            ("n=4111+1111+1111+1111&x=1", "&x=1"),
+            ("n=4111%201111%201111%201111", "n="),
+            (r#"{"note":"paid 4111111111111111"}"#, "paid "),
+        ] {
+            let out = r.redact_text(text);
+            assert!(!out.contains("4111") && !out.contains("3782"), "{text} -> {out}");
+            assert!(out.contains(MASK) && out.contains(kept_part), "{text} -> {out}");
+        }
+        for kept in [
+            // A millisecond timestamp, a phone number, an order id that fails Luhn.
+            "at 1766568600123 ms",
+            "+91 98765 43210",
+            "order 4111111111111112",
+            "build 20261225143000",
+            "+1 415 555 2671",
+            "1766568600123456",
+            "order 402-1234567-1234567",
+        ] {
+            assert_eq!(r.redact_text(kept), kept);
+        }
+    }
+
     /// Texts built from pieces of every token shape, separators, escapes and
     /// random characters, short and long, for differential tests.
     pub(crate) fn shape_texts(count: usize) -> Vec<String> {
@@ -1103,6 +1631,7 @@ pub(super) mod tests {
         out = r.redact_cookie_text(&out, kind).unwrap_or(out);
         out = r.redact_urls_in_text(&out).unwrap_or(out);
         out = r.token_shapes_masked(&out).unwrap_or(out);
+        out = r.card_numbers_masked(&out).unwrap_or(out);
         out = r.mask_encoded_json(&out).unwrap_or(out);
         out = r.mask_xml_elements(&out).unwrap_or(out);
         r.mask_key_values(&out).unwrap_or(out)

@@ -25,11 +25,13 @@
             { "type": 2, "id": 28, "tagName": "input", "attributes": { "type": "hidden", "name": "authenticity_token", "value": "SECRET_HIDDEN_CSRF" }, "childNodes": [] },
             { "type": 2, "id": 29, "tagName": "input", "attributes": { "type": "text", "name": "card", "value": "4111 1111 1111 1111" }, "childNodes": [] },
             { "type": 2, "id": 30, "tagName": "input", "attributes": { "type": "password", "value": "SECRET_PASSWORD_VALUE" }, "childNodes": [] },
-            { "type": 2, "id": 31, "tagName": "textarea", "attributes": { "value": "SECRET_TEXTAREA_VALUE" }, "childNodes": [ { "type": 3, "id": 32, "textContent": "SECRET_TEXTAREA_TEXT" } ] },
-            { "type": 2, "id": 33, "tagName": "select", "attributes": { "value": "SECRET_SELECT_VALUE" }, "childNodes": [
+            { "type": 2, "id": 31, "tagName": "textarea", "attributes": { "name": "recovery_code", "value": "SECRET_TEXTAREA_VALUE" }, "childNodes": [ { "type": 3, "id": 32, "textContent": "SECRET_TEXTAREA_TEXT" } ] },
+            { "type": 2, "id": 33, "tagName": "select", "attributes": { "autocomplete": "cc-exp-month", "value": "SECRET_SELECT_VALUE" }, "childNodes": [
               { "type": 2, "id": 34, "tagName": "option", "attributes": { "value": "in", "selected": true }, "childNodes": [ { "type": 3, "id": 35, "textContent": "KEEP_option India" } ] }
             ] },
-            { "type": 2, "id": 36, "tagName": "input", "attributes": { "type": "submit", "value": "KEEP_button Save" }, "childNodes": [] }
+            { "type": 2, "id": 36, "tagName": "input", "attributes": { "type": "submit", "value": "KEEP_button Save" }, "childNodes": [] },
+            { "type": 2, "id": 60, "tagName": "input", "attributes": { "type": "search", "name": "q", "value": "KEEP_search_value" }, "childNodes": [] },
+            { "type": 2, "id": 61, "tagName": "textarea", "attributes": { "name": "notes", "value": "KEEP_notes_value" }, "childNodes": [] }
           ] },
           { "type": 2, "id": 37, "tagName": "iframe", "attributes": { "srcdoc": "<p>SECRET_SRCDOC</p>", "rr_src": "https://widgets.test/embed?session=SECRET_IFRAME_SRC" }, "childNodes": [] },
           { "type": 2, "id": 38, "tagName": "canvas", "attributes": { "rr_dataURL": "data:image/png;base64,SECRET_CANVAS" }, "childNodes": [] },
@@ -70,6 +72,7 @@
   } },
   { "type": 3, "timestamp": 1766568601100, "data": { "source": 5, "id": 29, "text": "4242 4242 4242 4242", "isChecked": false, "userTriggered": true } },
   { "type": 3, "timestamp": 1766568601200, "data": { "source": 5, "id": 30, "text": "SECRET_TYPED_PASSWORD", "isChecked": false } },
+  { "type": 3, "timestamp": 1766568601250, "data": { "source": 5, "id": 60, "text": "KEEP_typed_search token=SECRET_TYPED_TOKEN", "isChecked": false } },
   { "type": 3, "timestamp": 1766568601300, "data": { "source": 8, "id": 11, "adds": [ { "rule": ".KEEP_inserted { background: url(\"/x.png?sig=SECRET_CSSOM_RULE\") }", "index": 3 } ], "removes": [ { "index": 1 } ] } },
   { "type": 3, "timestamp": 1766568601400, "data": { "source": 13, "id": 11, "index": [0], "set": { "property": "background", "value": "url(https://cdn.app.test/d.png?token=SECRET_DECLARATION)", "priority": "" } } },
   { "type": 3, "timestamp": 1766568601500, "data": { "source": 15, "id": 1, "styleIds": [1], "styles": [ { "styleId": 1, "rules": [ { "rule": ".KEEP_adopted { mask: url(https://cdn.app.test/m.svg?token=SECRET_ADOPTED) }" } ] } ] } },

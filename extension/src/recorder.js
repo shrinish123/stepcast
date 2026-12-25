@@ -73,6 +73,7 @@
 // waiting.
 
 import { EXPAND_TIMEOUT_MS, EXPAND_TOTAL_MS, MAX_CALLS, MAX_EXPANDING, expandable, expandInto } from './console-objects.js';
+import { readEnvironment } from './environment.js';
 import { FieldMask, FieldsUncovered, uncoverTab } from './field-mask.js';
 import * as messages from './messages.js';
 import { NetworkLog, isNoiseEvent } from './network-log.js';
@@ -102,9 +103,11 @@ const DOMAINS = [
   ['Page', {}],
 ];
 const DEBUGGER_VERSION = '1.3';
+/** Whether a field is secret, for the step listener and the replay recorder alike (see content/fields.js). */
+const FIELDS = 'content/fields.js';
 const STEP_LISTENER = 'content/steps.js';
-/** rrweb's recorder, then the script that runs it. */
-export const REPLAY_RECORDER = Object.freeze(['vendor/rrweb/record.min.js', 'content/replay.js']);
+/** The fields' classifier, rrweb's recorder, then the script that runs it. */
+export const REPLAY_RECORDER = Object.freeze([FIELDS, 'vendor/rrweb/record.min.js', 'content/replay.js']);
 /**
  * Replay events a session sends at most, in UTF-16 units of JSON. A backstop
  * above the host's own limit for the replay (MAX_REPLAY_BYTES, 64 MiB, in
@@ -129,6 +132,9 @@ const SUBFRAME_INJECT_DELAY_MS = 500;
 // the tab is shown again. Give up rather than hold up a start or a stop.
 // (When a step's screenshot is taken is up to src/settle.js.)
 const SCREENSHOT_TIMEOUT_MS = 3000;
+
+// How long the end of a recording waits to read where the tab ended up.
+const ENVIRONMENT_END_TIMEOUT_MS = 500;
 
 // Attaches Chrome lets through again, in all, to a tab recorded without the
 // debugger. Each shows Chrome's debugging banner, which resizes the page
@@ -448,6 +454,8 @@ class Session {
      * same is sent as unchanged.
      */
     this.lastShot = null;
+    /** The last environment reading sent to the host, without its address, as JSON: an unchanged one is not sent again. */
+    this.environment = null;
     /** Settles once the screenshots taken so far are sent, in the order they were taken. */
     this.shotsSent = Promise.resolve();
     /**
@@ -638,7 +646,7 @@ export class Recorder {
       this.starting.delete(tab.id);
     }
     // The host has its answer; nothing from here on throws.
-    await this.injectStepListener(session);
+    await Promise.all([this.noteEnvironment(session, 'start'), this.injectStepListener(session)]);
     await this.findTopFrame(session);
     // Waited for, as before the merge: the recorder's start resolves with
     // the page recorded for the replay. (`stepcast start` is answered at the
@@ -1006,6 +1014,7 @@ export class Recorder {
     } else if (method === 'Page.loadEventFired') {
       this.injectStepListener(session);
       this.injectReplayRecorder(session);
+      this.noteEnvironment(session, 'change');
     } else if (method === 'Page.frameNavigated') {
       this.injectSoon(session);
     }
@@ -1270,7 +1279,10 @@ export class Recorder {
       });
       this.injectReplayRecorder(session);
     }
-    if (change.status === 'complete') this.scheduleReattach(session, 0);
+    if (change.status === 'complete') {
+      this.noteEnvironment(session, 'change');
+      this.scheduleReattach(session, 0);
+    }
   }
 
   /**
@@ -1560,11 +1572,40 @@ export class Recorder {
         this.host.send(messages.sessionEnd(session.id, t, reason));
       }
     };
+    // Where the tab ended up, read while the video stops; a closed tab has
+    // nothing more to say, and its end is told at once.
+    const final = reason === 'stopped' ? this.noteEnvironment(session, 'end') : null;
     if (!this.video.has(session.id)) {
-      tellHost();
-      return Promise.resolve();
+      if (!final) {
+        tellHost();
+        return Promise.resolve();
+      }
+      return final.then(tellHost);
     }
-    return this.video.stop(session.id, videoEndReason(reason)).then(tellHost);
+    return Promise.all([final, this.video.stop(session.id, videoEndReason(reason))]).then(tellHost);
+  }
+
+  /**
+   * Tells the host where `session` is recorded (src/environment.js): at its
+   * start, at each page load when something changed, and at its end, within
+   * a short wait then. Never rejects.
+   * @param {'start' | 'change' | 'end'} phase
+   */
+  async noteEnvironment(session, phase) {
+    if (!session.announced) return;
+    const t = Date.now();
+    const wait = phase === 'end' ? ENVIRONMENT_END_TIMEOUT_MS : this.timeouts.script;
+    const info = await readEnvironment(session.target.tabId, wait).catch(() => null);
+    if (!info || !this.hostKnows(session)) return;
+    const message = messages.environment(session.id, t, phase, info);
+    // A change is sent when the view or the title changed: the address has
+    // its own records (an address changed in the page reads as a load
+    // without the debugger), and the network estimate moves all the time.
+    const reading = JSON.stringify({ ...message.info, url: undefined, connection: undefined });
+    if (phase === 'change' && reading === session.environment) return;
+    session.environment = reading;
+    // The end is read once the session is no longer current.
+    if (phase === 'end' || (this.isCurrent(session) && !session.stopping)) this.host.send(message);
   }
 
   /** Whether the recording of `tabId` includes a video. */
@@ -1629,7 +1670,7 @@ export class Recorder {
     const { tabId } = session.target;
     const inject = (target) =>
       withTimeout(
-        chrome.scripting.executeScript({ target, files: [STEP_LISTENER, SETTLE_WATCHER] }),
+        chrome.scripting.executeScript({ target, files: [FIELDS, STEP_LISTENER, SETTLE_WATCHER] }),
         this.timeouts.script,
         'injecting the step listener timed out',
       );

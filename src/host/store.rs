@@ -14,7 +14,10 @@ use super::noise::NoiseFilter;
 use super::replay::{MAX_REPLAY_BYTES, ReplayLog, ReplayMeta};
 use super::video::{self, Appended, MAX_VIDEO_BYTES, VIDEO_FILE, Video};
 use crate::image::ImageFormat;
-use crate::protocol::{Element, FromExtension, Millis, Record, ShotWait, StepKind, VideoSource};
+use crate::protocol::{
+    Connection, Element, Environment, FromExtension, Millis, Record, ShotWait, Software, StepKind,
+    VideoSource,
+};
 use crate::redact::{MASK, Redactor, Verdict};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -507,6 +510,23 @@ impl SessionStore {
                     })?;
                 }
             }
+            FromExtension::Environment {
+                session,
+                t,
+                phase,
+                info,
+            } => {
+                if let Some(s) = self.open.get_mut(&session) {
+                    s.append_redacted(|redactor| {
+                        Some(Record::Environment {
+                            t,
+                            phase,
+                            info: redact_environment(redactor, info),
+                            host: env!("CARGO_PKG_VERSION").to_string(),
+                        })
+                    })?;
+                }
+            }
             FromExtension::Replay {
                 session,
                 segment,
@@ -761,6 +781,66 @@ fn redact_step(
     }
 }
 
+/// The longest text kept of an environment's names and versions.
+const MAX_ENVIRONMENT_TEXT: usize = 200;
+
+/// A size a viewport or a screen can have, in CSS pixels.
+fn is_size(size: &crate::protocol::Size) -> bool {
+    (1..=100_000).contains(&size.width) && (1..=100_000).contains(&size.height)
+}
+
+/// Redacts where a session was recorded: the address gets the URL pass, the
+/// title and every name the text pass, each cut to a size such a value has.
+/// Sizes and ratios that are no sizes (negative, not finite) are left out.
+fn redact_environment(redactor: &mut Redactor, info: Environment) -> Environment {
+    let mut text = |value: Option<String>| {
+        value
+            .map(|v| redactor.redact_text(&v.chars().take(MAX_ENVIRONMENT_TEXT).collect::<String>()))
+            .filter(|v| !v.is_empty())
+    };
+    let software = |s: Option<Software>, text: &mut dyn FnMut(Option<String>) -> Option<String>| {
+        s.map(|s| Software {
+            name: text(Some(s.name)).unwrap_or_default(),
+            version: text(Some(s.version)).unwrap_or_default(),
+        })
+        .filter(|s| !s.name.is_empty() || !s.version.is_empty())
+    };
+    let ratio = |n: Option<f64>| n.filter(|n| n.is_finite() && *n > 0.0 && *n < 100.0);
+    let browser = software(info.browser, &mut text);
+    let os = software(info.os, &mut text);
+    let language = text(info.language);
+    let timezone = text(info.timezone);
+    let title = text(info.title);
+    let extension_version = text(info.extension_version);
+    let connection = info.connection.map(|c| Connection {
+        effective_type: text(c.effective_type),
+        downlink: c.downlink.filter(|n| n.is_finite() && *n >= 0.0),
+        rtt: c.rtt.filter(|n| n.is_finite() && *n >= 0.0),
+    });
+    let url = info.url.map(|url| {
+        redactor.redact_url(
+            &url.chars()
+                .take(crate::report::model::MAX_TEXT)
+                .collect::<String>(),
+        )
+    });
+    Environment {
+        browser,
+        os,
+        viewport: info.viewport.filter(is_size),
+        screen: info.screen.filter(is_size),
+        device_pixel_ratio: ratio(info.device_pixel_ratio),
+        zoom: ratio(info.zoom),
+        language,
+        timezone,
+        utc_offset_minutes: info.utc_offset_minutes.filter(|m| m.unsigned_abs() <= 18 * 60),
+        connection,
+        url,
+        title,
+        extension_version,
+    }
+}
+
 /// Reads a session's records back from its events file, whole, so it suits
 /// tests and small sessions; the report streams the file instead. Lines that
 /// cannot be read are skipped: a host killed mid-write leaves a cut-off last
@@ -956,6 +1036,56 @@ mod tests {
             })
             .collect();
         assert_eq!(values, vec![MASK.to_string(), "plain text".to_string()]);
+    }
+
+    #[test]
+    fn the_environment_is_saved_redacted_with_the_host_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        let info: Environment = serde_json::from_value(json!({
+            "browser": {"name": "Google Chrome", "version": "143.0.7499.40"},
+            "os": {"name": "Windows", "version": "15.0.0"},
+            "viewport": {"width": 1280, "height": 720},
+            "screen": {"width": 0, "height": 4_000_000},
+            "devicePixelRatio": 1.5, "zoom": -1.0, "utcOffsetMinutes": -2147483648i64,
+            "language": "en-US", "timezone": "Asia/Kolkata",
+            "connection": {"effectiveType": "4g", "downlink": -3.0, "rtt": 50.0},
+            "url": "https://app.test/cb?token=env-secret-url", "title": "Reset for sam token=env-secret-title",
+            "extensionVersion": "0.1.2"
+        }))
+        .unwrap();
+        store
+            .handle(FromExtension::Environment {
+                session: "s1".into(),
+                t: 1.0,
+                phase: crate::protocol::EnvironmentPhase::Start,
+                info,
+            })
+            .unwrap();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        let raw = fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        assert!(!raw.contains("env-secret"), "{raw}");
+        let records = read_records(&dir).unwrap();
+        let Record::Environment { info, host, .. } = &records[1] else {
+            panic!("no environment: {records:?}")
+        };
+        assert_eq!(host, env!("CARGO_PKG_VERSION"));
+        assert_eq!(info.browser.as_ref().unwrap().version, "143.0.7499.40");
+        assert_eq!(
+            info.viewport,
+            Some(crate::protocol::Size {
+                width: 1280,
+                height: 720
+            })
+        );
+        assert_eq!(info.device_pixel_ratio, Some(1.5));
+        assert_eq!(info.zoom, None, "no zoom is negative");
+        assert_eq!(info.utc_offset_minutes, None, "no offset is 35,791,394 hours");
+        assert_eq!(info.screen, None, "no screen is 0 pixels wide");
+        let connection = info.connection.as_ref().unwrap();
+        assert_eq!((connection.downlink, connection.rtt), (None, Some(50.0)));
+        assert_eq!(info.timezone.as_deref(), Some("Asia/Kolkata"));
     }
 
     #[test]

@@ -155,6 +155,7 @@ impl About {
             FromExtension::VideoEnd { session, .. } => ("video-end", Some(session), None),
             FromExtension::CaptureMode { session, .. } => ("capture-mode", Some(session), None),
             FromExtension::ShotSkipped { session, .. } => ("shot-skipped", Some(session), None),
+            FromExtension::Environment { session, .. } => ("environment", Some(session), None),
         };
         Self {
             kind,
