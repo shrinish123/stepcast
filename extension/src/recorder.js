@@ -228,6 +228,8 @@ class Session {
     this.replayUnits = 0;
     /** Whether the replay reached REPLAY_BUDGET_UNITS. */
     this.replayFull = false;
+    /** Whether the page disarm has run; a replay recorder that answers after it stops. */
+    this.pageDisarmed = false;
     /** Times each step's screenshot; set by the recorder. */
     this.settler = null;
     /**
@@ -368,10 +370,8 @@ export class Recorder {
     // The host has its answer; nothing from here on throws.
     await this.injectStepListener(session);
     await this.findTopFrame(session);
-    // Not waited for: rrweb's first snapshot of a large page takes a while,
-    // and the start screenshot and the video should not start late for it.
-    // A recorder that arms after the session ended stops at its first batch.
-    this.injectReplayRecorder(session);
+    // Waited for, so a start returns with the page recorded for the replay.
+    await this.injectReplayRecorder(session);
     await this.screenshot(session, 'start');
     if (video && this.isCurrent(session) && !session.stopping) {
       await this.video.start(session, (message) => this.post(session, message));
@@ -657,7 +657,7 @@ export class Recorder {
       if (session.replayUnits > REPLAY_BUDGET_UNITS) session.replayFull = true;
       else this.post(session, message);
     }
-    return { recording: this.isCurrent(session), replay: !session.replayFull };
+    return { recording: this.isCurrent(session) && !session.pageDisarmed, replay: !session.replayFull };
   }
 
   /** A frame in `tabId` loaded a document (see content/steps.js); arm the listener in it. */
@@ -846,6 +846,9 @@ export class Recorder {
     if (session.disarmed || !session.announced) return;
     session.disarmed = true;
     const rest = await disarmTab(session.target.tabId, this.timeouts.script);
+    // A replay recorder that armed after this (its injection was still on
+    // its way) is told to stop at its first batch.
+    session.pageDisarmed = true;
     if (rest && this.isCurrent(session)) this.onReplay(session.target.tabId, 0, rest);
   }
 

@@ -1406,3 +1406,21 @@ test('a closed tab with a replay and a video ends the video, then the session; a
   assert.equal(host.types().at(-1), 'session-end');
   assert.equal(host.sent.at(-1).reason, 'target_closed');
 });
+
+test('a replay recorder that arms after the page disarm is told to stop at its first batch', async () => {
+  const video = fakeVideo();
+  const { host, recorder } = await settlingRecorder(video);
+  const capturing = deferred();
+  fake.shotGate = () => capturing.promise;
+  const stopping = recorder.stopAll();
+  // The disarm ran; the end screenshot is being taken.
+  await until(() => fake.scripts.some((script) => script.func?.name === 'disarmPage'));
+  await until(() => fake.calls.filter(([call]) => call === 'Page.captureScreenshot').length === 2);
+  // A late injection armed a recorder in the page after the disarm: its
+  // batch is still saved, before the session ends, but it is told to stop.
+  assert.deepEqual(recorder.onReplay(7, 0, batch(0)), { recording: false, replay: true });
+  capturing.resolve();
+  await stopping;
+  assert.deepEqual(host.types().slice(-3), ['replay', 'shot', 'session-end']);
+  assert.equal(host.sent.at(-2).label, 'end');
+});

@@ -128,7 +128,7 @@
     const rows = Array.from(document.querySelectorAll('.timeline li[data-at]'));
     const times = rows.map((row) => Number(row.dataset.at));
     const panels = Array.from(media.querySelectorAll(':scope > .panel'));
-    const tabs = Array.from(media.querySelectorAll('.media-tab'));
+    const mediaTabs = Array.from(media.querySelectorAll('.media-tab'));
     const players = new Map();
     // The panel in sight; without the switch, every panel is.
     let shown = panels[0]?.id ?? null;
@@ -219,7 +219,7 @@
       const at = from?.now() ?? null;
       from?.pause();
       shown = id;
-      for (const tab of tabs) {
+      for (const tab of mediaTabs) {
         const selected = tab.getAttribute('aria-controls') === id;
         tab.setAttribute('aria-selected', String(selected));
         tab.tabIndex = selected ? 0 : -1;
@@ -236,10 +236,10 @@
       }
     };
 
-    if (tabs.length > 1) {
+    if (mediaTabs.length > 1) {
       for (const panel of panels) {
         panel.setAttribute('role', 'tabpanel');
-        const tab = tabs.find((t) => t.getAttribute('aria-controls') === panel.id);
+        const tab = mediaTabs.find((t) => t.getAttribute('aria-controls') === panel.id);
         if (tab) {
           panel.setAttribute('aria-labelledby', tab.id);
         }
@@ -253,13 +253,13 @@
         }
       });
       media.querySelector('.media-switch').addEventListener('keydown', (event) => {
-        const at = tabs.findIndex((tab) => tab.getAttribute('aria-controls') === shown);
-        const step = { ArrowLeft: tabs.length - 1, ArrowRight: 1 }[event.key];
+        const at = mediaTabs.findIndex((tab) => tab.getAttribute('aria-controls') === shown);
+        const step = { ArrowLeft: mediaTabs.length - 1, ArrowRight: 1 }[event.key];
         let next;
         if (step !== undefined) {
-          next = tabs[(at + step) % tabs.length];
+          next = mediaTabs[(at + step) % mediaTabs.length];
         } else if (event.key === 'Home' || event.key === 'End') {
-          next = event.key === 'Home' ? tabs[0] : tabs[tabs.length - 1];
+          next = event.key === 'Home' ? mediaTabs[0] : mediaTabs[mediaTabs.length - 1];
         } else {
           return;
         }
