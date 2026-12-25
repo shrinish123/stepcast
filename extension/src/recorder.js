@@ -120,8 +120,11 @@ export const REPLAY_BUDGET_UNITS = 80 * 1024 * 1024;
 export const ASSET_BUDGET_UNITS = 8 * 1024 * 1024;
 /** Responses the page received that a session remembers, for their bodies (see replayAsset). */
 const KEPT_RESPONSES = 2000;
-/** Assets read and not sent yet that a session keeps, at most. */
-const KEPT_ASSET_BODIES = 32;
+/**
+ * Assets read and not sent yet that a session keeps, at most: the page
+ * sends each within a second, unless it was left meanwhile.
+ */
+const KEPT_ASSET_BODIES = 4;
 /** With less than this left of ASSET_BUDGET_UNITS, the page is told to stop asking. */
 const ASSET_BUDGET_SLACK = 32 * 1024;
 /** The kinds of response that can be the page's assets. */

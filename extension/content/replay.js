@@ -75,6 +75,7 @@
   // rrweb's numbers for the events this script makes or looks at.
   const FULL_SNAPSHOT = 2;
   const INCREMENTAL_SNAPSHOT = 3;
+  const CUSTOM = 5;
   const MUTATION = 0;
   const STYLE_SHEET_RULE = 8;
   const STYLE_DECLARATION = 13;
@@ -234,7 +235,9 @@
     } catch {
       // A page this script did not foresee; the replay goes on without its assets.
     }
-    if (queuedUnits >= BATCH_UNITS) flush();
+    // An asset goes at once: the worker holds its bytes until the event that
+    // names it arrives.
+    if (queuedUnits >= BATCH_UNITS || event.type === CUSTOM) flush();
     else flushTimer ??= setTimeout(flush, FLUSH_MS);
   }
 
