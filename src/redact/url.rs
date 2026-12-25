@@ -139,7 +139,10 @@ impl Redactor {
     fn mask_known_tokens(&mut self, text: &str) -> String {
         let (masked, hits) = self.memory.mask_in(text, MASK);
         self.count += hits;
-        self.mask_token_shapes(&masked)
+        match self.token_shapes_masked(masked.as_deref().unwrap_or(text)) {
+            Some(out) => out,
+            None => masked.unwrap_or_else(|| text.to_string()),
+        }
     }
 
     /// `data:text/html,…?token=…` and `javascript:` URLs are scanned as text.
@@ -322,20 +325,16 @@ impl Redactor {
     /// the marker's effect, so `/acme/confirm/blob/<commit>` keeps its commit.
     fn redact_path_tokens(&mut self, path: &str) -> String {
         let mut after_token_word = false;
-        let mut changed = false;
-        let segments: Vec<String> = path
-            .split('/')
-            .map(|segment| {
-                if after_token_word && segment != MASK && is_path_token(segment) {
-                    changed = true;
-                    return self.mask(segment);
-                }
-                let word: String = segment
-                    .chars()
-                    .filter(|c| !matches!(c, '-' | '_'))
-                    .map(|c| c.to_ascii_lowercase())
-                    .collect();
-                if TOKEN_PATH_WORDS.contains(&word.as_str()) {
+        // Written only from the first masked segment on.
+        let mut out: Option<String> = None;
+        let mut offset = 0;
+        for segment in path.split('/') {
+            let segment_start = offset;
+            offset += segment.len() + 1;
+            let masked = if after_token_word && segment != MASK && is_path_token(segment) {
+                Some(self.mask(segment))
+            } else {
+                if is_token_path_word(segment) {
                     after_token_word = true;
                 } else if segment.len() >= 3
                     && segment.bytes().all(|b| b.is_ascii_lowercase())
@@ -343,14 +342,18 @@ impl Redactor {
                 {
                     after_token_word = false;
                 }
-                segment.to_string()
-            })
-            .collect();
-        if changed {
-            segments.join("/")
-        } else {
-            path.to_string()
+                None
+            };
+            match (&mut out, masked) {
+                (None, None) => {}
+                (None, Some(masked)) => out = Some(format!("{}{masked}", &path[..segment_start])),
+                (Some(out), masked) => {
+                    out.push('/');
+                    out.push_str(masked.as_deref().unwrap_or(segment));
+                }
+            }
         }
+        out.unwrap_or_else(|| path.to_string())
     }
 
     fn redact_path_params(&mut self, path: &str) -> String {
@@ -368,6 +371,20 @@ impl Redactor {
             })
             .into_owned()
     }
+}
+
+/// Whether a path segment, without its `-` and `_` and in lowercase, is one
+/// of the [`TOKEN_PATH_WORDS`] (`reset`, `Verify-Email`).
+fn is_token_path_word(segment: &str) -> bool {
+    let word = || {
+        segment
+            .chars()
+            .filter(|c| !matches!(c, '-' | '_'))
+            .map(|c| c.to_ascii_lowercase())
+    };
+    TOKEN_PATH_WORDS
+        .iter()
+        .any(|candidate| word().eq(candidate.chars()))
 }
 
 /// A random-looking path segment, also when made of `:`-separated parts
@@ -456,6 +473,87 @@ mod tests {
 
     fn redact(url: &str) -> String {
         Redactor::new().redact_url(url)
+    }
+
+    /// [`Redactor::redact_path_tokens`] as it was written before it stopped
+    /// copying every segment.
+    fn path_tokens_as_before(r: &mut Redactor, path: &str) -> String {
+        let mut after_token_word = false;
+        let mut changed = false;
+        let segments: Vec<String> = path
+            .split('/')
+            .map(|segment| {
+                if after_token_word && segment != MASK && is_path_token(segment) {
+                    changed = true;
+                    return r.mask(segment);
+                }
+                let word: String = segment
+                    .chars()
+                    .filter(|c| !matches!(c, '-' | '_'))
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                if TOKEN_PATH_WORDS.contains(&word.as_str()) {
+                    after_token_word = true;
+                } else if segment.len() >= 3
+                    && segment.bytes().all(|b| b.is_ascii_lowercase())
+                    && !TOKEN_PATH_SUBJECTS.contains(&segment)
+                {
+                    after_token_word = false;
+                }
+                segment.to_string()
+            })
+            .collect();
+        if changed {
+            segments.join("/")
+        } else {
+            path.to_string()
+        }
+    }
+
+    #[test]
+    fn path_tokens_are_masked_as_before() {
+        let segments = [
+            "",
+            "reset",
+            "Reset-Password",
+            "VERIFY_email",
+            "verify",
+            "confirm",
+            "invite",
+            "email",
+            "user",
+            "acme",
+            "blob",
+            "42",
+            "MQ",
+            "Qm9iMTIzNDU2Nzg5YWJj",
+            "MQ:1rXyZa:AbCdEfGh123456789",
+            "[redacted]",
+            "a1b2c3d4e5f6a7b8c9d0",
+            "ÄÖÜ",
+            "résumé",
+            "x@y:Abcdef123456789xyz",
+        ];
+        let (mut fast, mut slow) = (Redactor::new(), Redactor::new());
+        let mut seed = 0x1234_5678_9ABC_DEF1u64;
+        for _ in 0..5_000 {
+            let mut path = String::new();
+            for i in 0..1 + seed % 7 {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                if i > 0 || seed.is_multiple_of(2) {
+                    path.push('/');
+                }
+                path.push_str(segments[(seed >> 33) as usize % segments.len()]);
+            }
+            assert_eq!(
+                fast.redact_path_tokens(&path),
+                path_tokens_as_before(&mut slow, &path),
+                "{path:?}"
+            );
+            assert_eq!(fast.count(), slow.count(), "{path:?}");
+        }
     }
 
     #[test]

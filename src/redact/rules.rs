@@ -28,7 +28,7 @@
 
 use super::memory::Recall;
 use aho_corasick::AhoCorasick;
-use regex::Regex;
+use regex::{Regex, RegexSet, SetMatches};
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -631,11 +631,52 @@ pub fn prose_rule(name: &str) -> ProseRule {
 /// under `pwd` (`pwd: /home/sam`), and a Unix time under `sid` (Google
 /// Analytics sends its session start as `sid=1735000000`).
 pub fn is_ordinary_value_for(name: &str, value: &str) -> bool {
-    let key = normalize(name);
+    is_ordinary_value_for_normalized(&normalize(name), value)
+}
+
+fn is_ordinary_value_for_normalized(key: &str, value: &str) -> bool {
     let unix_seconds = value.len() == 10
         && value.bytes().all(|b| b.is_ascii_digit())
         && ("1000000000".."2100000000").contains(&value);
     (key == "pwd" && (value.starts_with('/') || value.starts_with("~/"))) || (key == "sid" && unix_seconds)
+}
+
+/// What the rules say about a key of JSON data, from one normalization of
+/// it: each field is the answer of the function it names, so a walk that
+/// meets the same key in every element of an array can ask once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyFacts {
+    /// [`is_counter_key`].
+    pub counter: bool,
+    /// [`is_authorization_key`].
+    pub authorization: bool,
+    /// [`is_sensitive_key`] in [`KeyContext::Data`].
+    pub sensitive: bool,
+    /// [`may_hold_shaped_secret`].
+    pub shaped: bool,
+    /// Whether the key normalizes to `pwd` or `sid`, the only keys whose
+    /// values [`is_ordinary_value_for`] may keep.
+    ordinary: Option<&'static str>,
+}
+
+impl KeyFacts {
+    pub fn of(name: &str) -> Self {
+        let key = normalize(name);
+        Self {
+            counter: key.ends_with("tokens"),
+            authorization: key.ends_with("authorization") || key == "auth",
+            sensitive: has_sensitive_bracket(name, KeyContext::Data)
+                || is_sensitive_normalized(&key, KeyContext::Data),
+            shaped: is_card_key(&key) || key.starts_with("pan") || key == "vid",
+            ordinary: ["pwd", "sid"].into_iter().find(|ordinary| key == *ordinary),
+        }
+    }
+
+    /// [`is_ordinary_value_for`] this key.
+    pub fn is_ordinary_value(&self, value: &str) -> bool {
+        self.ordinary
+            .is_some_and(|key| is_ordinary_value_for_normalized(key, value))
+    }
 }
 
 /// Keys that describe a value rather than hold it: types, statuses, names,
@@ -839,7 +880,7 @@ impl TokenShape {
     /// linear, and each search starts where the last match ended.
     pub fn secrets(&self, text: &str) -> Vec<Range<usize>> {
         // The cheapest search first: most texts hold no token at all.
-        if !self.prefilter.as_ref().unwrap_or(&self.pattern).is_match(text) {
+        if !self.first_check().is_match(text) {
             return Vec::new();
         }
         self.pattern
@@ -847,6 +888,34 @@ impl TokenShape {
             .filter_map(|caps| caps.get(1).map(|secret| secret.range()))
             .collect()
     }
+
+    /// The search [`TokenShape::secrets`] makes first: a text it does not
+    /// match holds no secret of this shape.
+    fn first_check(&self) -> &Regex {
+        self.prefilter.as_ref().unwrap_or(&self.pattern)
+    }
+}
+
+/// Texts up to this long are checked against every token shape in one
+/// search ([`TOKEN_SHAPE_CHECKS`]) instead of one search per shape. Longer
+/// texts are searched shape by shape, where each shape's literal prefix lets
+/// the regex engine skip most of the text faster than one combined search.
+pub const SHAPE_SET_MAX_LEN: usize = 256;
+
+/// The first checks of every [`TOKEN_SHAPES`] entry, in order, as one set:
+/// a shape the set does not match in a text has no secret in it, exactly as
+/// its own first check says, so the shapes left out need no search of their
+/// own. Most short texts (ids, words, numbers, URLs) match none.
+pub static TOKEN_SHAPE_CHECKS: LazyLock<Option<RegexSet>> =
+    LazyLock::new(|| RegexSet::new(TOKEN_SHAPES.iter().map(|shape| shape.first_check().as_str())).ok());
+
+/// Which of the [`TOKEN_SHAPES`] may hold a secret in `text`: `None` means
+/// any of them (the text is long, so each shape checks for itself).
+pub fn token_shape_candidates(text: &str) -> Option<SetMatches> {
+    if text.len() > SHAPE_SET_MAX_LEN {
+        return None;
+    }
+    TOKEN_SHAPE_CHECKS.as_ref().map(|set| set.matches(text))
 }
 
 /// Where a token can start, as a pattern prefix that is not captured: at the
@@ -1040,6 +1109,121 @@ pub fn has_percent_escape(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn key_facts_agree_with_each_rule() {
+        use super::*;
+        let parts = [
+            "",
+            "a",
+            "x",
+            "pwd",
+            "sid",
+            "SID",
+            "Pwd",
+            "auth",
+            "Authorization",
+            "proxy_authorization",
+            "tokens",
+            "max_tokens",
+            "cached-tokens",
+            "token",
+            "access_token",
+            "password",
+            "pass",
+            "pass1",
+            "bypass",
+            "card",
+            "cardNumber",
+            "cc",
+            "ccv",
+            "pan",
+            "panNo",
+            "PAN_id",
+            "vid",
+            "VID",
+            "key",
+            "api.key",
+            "user[password]",
+            "card[cvc]",
+            "x[y]",
+            "secretary",
+            "tokenizer",
+            "session",
+            "_myapp_session",
+            "connect.sid",
+            "otp",
+            "pin",
+            "pin2",
+            "upi_pin",
+            "aadhaar",
+            "%70assword",
+            "näme",
+            "ÄUTH",
+            "id",
+            "name",
+            "status",
+            "url",
+            "documentURL",
+            "signature",
+            "hasPassword",
+            "trustTokenParams",
+        ];
+        for a in parts {
+            for b in ["", "_", "-", ".", "X", "2", "[pin]"] {
+                let name = format!("{a}{b}");
+                let facts = KeyFacts::of(&name);
+                assert_eq!(facts.counter, is_counter_key(&name), "{name:?}");
+                assert_eq!(facts.authorization, is_authorization_key(&name), "{name:?}");
+                assert_eq!(
+                    facts.sensitive,
+                    is_sensitive_key(&name, KeyContext::Data),
+                    "{name:?}"
+                );
+                assert_eq!(facts.shaped, may_hold_shaped_secret(&name), "{name:?}");
+                for value in [
+                    "/home/sam",
+                    "~/x",
+                    "x/y",
+                    "1735000000",
+                    "2200000000",
+                    "173500000",
+                    "",
+                ] {
+                    assert_eq!(
+                        facts.is_ordinary_value(value),
+                        is_ordinary_value_for(&name, value),
+                        "{name:?} {value:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_combined_check_agrees_with_each_shape() {
+        let set = TOKEN_SHAPE_CHECKS
+            .as_ref()
+            .expect("the token shapes form one set");
+        assert_eq!(set.len(), TOKEN_SHAPES.len());
+        for text in crate::redact::text::tests::shape_texts(4_000) {
+            let matches = set.matches(&text);
+            for (index, shape) in TOKEN_SHAPES.iter().enumerate() {
+                assert_eq!(
+                    matches.matched(index),
+                    shape.first_check().is_match(&text),
+                    "shape {index} on {text:?}"
+                );
+            }
+            match token_shape_candidates(&text) {
+                Some(candidates) => assert_eq!(
+                    candidates.iter().collect::<Vec<_>>(),
+                    matches.iter().collect::<Vec<_>>()
+                ),
+                None => assert!(text.len() > SHAPE_SET_MAX_LEN),
+            }
+        }
+    }
+
     use super::*;
 
     #[test]
