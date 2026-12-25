@@ -176,7 +176,9 @@ class Followed {
 export class NetworkLog {
   /**
    * @param {number} tabId
-   * @param {(method: string, params: object) => void} emit
+   * @param {(method: string, params: object, frame?: {top: boolean, document: boolean, frameOrigin: string | null}) => void} emit
+   *   gets each event; a request's start also says which frame it is for, which the debugger's
+   *   events say with frame IDs
    */
   constructor(tabId, emit) {
     this.tabId = tabId;
@@ -188,6 +190,8 @@ export class NetworkLog {
     this.listeners = [];
     /** The address of the last document the tab requested for its top frame, until a page change takes it. */
     this.documentUrl = null;
+    /** Whether the tab requested any document for its top frame since this log began. */
+    this.sawDocument = false;
   }
 
   /**
@@ -252,7 +256,10 @@ export class NetworkLog {
     const id = String(details.requestId);
     const request = this.requests.get(id);
     if (name === 'onBeforeRequest') {
-      if (details.type === 'main_frame') this.documentUrl = details.url;
+      if (details.type === 'main_frame') {
+        this.documentUrl = details.url;
+        this.sawDocument = true;
+      }
       if (isNoise(details.url, details.initiator)) {
         // A redirect to noise: the hop before it ends with its redirect.
         if (request) {
@@ -302,7 +309,13 @@ export class NetworkLog {
   announce(request, headers) {
     if (request.announced) return;
     request.announced = true;
-    this.emit('Network.requestWillBeSent', requestWillBeSent(request.details, headers, request.redirect));
+    const { details } = request;
+    this.emit('Network.requestWillBeSent', requestWillBeSent(details, headers, request.redirect), {
+      top: details.frameId === 0,
+      document: details.frameId === 0 && details.type === 'main_frame',
+      // The origin of the frame a request is for: a frame's resources come from its own document.
+      frameOrigin: details.frameId === 0 ? null : (details.documentUrl ?? details.initiator ?? null),
+    });
     request.redirect = null;
   }
 

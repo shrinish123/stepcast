@@ -196,6 +196,14 @@ export class Settler {
   }
 
   /**
+   * Forgets every request in flight, as their ends will not be heard (the
+   * debugger that reported them was cut off), so no wait holds out for them.
+   */
+  forgetRequests() {
+    for (const id of [...this.requests.keys()]) this.requestEnded(id);
+  }
+
+  /**
    * A new top-level document replaced the page (Page.frameNavigated of the
    * top frame). Its watcher is not there yet; see documentReady.
    */

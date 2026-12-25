@@ -801,10 +801,15 @@ export class Recorder {
   }
 
   /**
-   * Chrome detached the debugger: the person cancelled the debugging banner,
-   * which ends the recording, or the tab closed, or Chrome cut it off with
-   * the tab still open, and the recording goes on without it.
+   * Tells the session's Settler of a request chrome.webRequest saw start,
+   * for the frame `frame` says, as trackForSettling does for the debugger's.
    */
+  requestForSettling(session, params, { top, document, frameOrigin }) {
+    const from = origin(frameOrigin);
+    const foreign = !top && session.topOrigin !== null && from !== null && from !== session.topOrigin;
+    session.settler.requestStarted(params.requestId, { type: params.type, document, foreign });
+  }
+
   /** Tells the session's Settler of the requests and top-level documents it waits for. */
   trackForSettling(session, method, params, newDocument) {
     const { settler } = session;
@@ -833,6 +838,11 @@ export class Recorder {
     }
   }
 
+  /**
+   * Chrome detached the debugger: the person cancelled the debugging banner,
+   * which ends the recording, or the tab closed, or Chrome cut it off with
+   * the tab still open, and the recording goes on without it.
+   */
   onDetach(source, reason) {
     noteAttached(source.tabId, false);
     const session = this.sessions.get(source.tabId);
@@ -865,6 +875,8 @@ export class Recorder {
       return;
     }
     this.video.debuggerLost(session.id, SCREENCAST_LOST);
+    // The ends of the requests the debugger saw start will not come.
+    session.settler.forgetRequests();
     // A stop under way ends it; its last screenshot is taken without the debugger.
     if (session.stopping) return;
     this.goWithoutDebugger(session, detachReason(reason), t);
@@ -889,7 +901,13 @@ export class Recorder {
   onTabUpdated(tabId, change) {
     const session = this.sessions.get(tabId);
     if (!session?.announced || session.stopping || !session.debuggerFree) return;
-    if (typeof change.url === 'string') this.postPageChange(session, change.url, session.network?.takeDocument(change.url) === true);
+    if (typeof change.url === 'string') {
+      // A document requested before the log began (the load that brought
+      // the other extension's frame) is a new page too.
+      const network = session.network;
+      const requested = network?.takeDocument(change.url) === true || (change.status === 'loading' && network?.sawDocument === false);
+      this.postPageChange(session, change.url, requested);
+    }
     // The injection waits for the new document to be idle; once it has
     // loaded, it goes in again, in case the first went to the old one. A
     // step's screenshot can watch the page once it is in (see onDebuggerEvent).
@@ -932,8 +950,9 @@ export class Recorder {
     // The post finds out when the host is gone, which ends the session.
     if (!this.isCurrent(session)) return;
     // The requests feed the step screenshots' wait for the page to settle, as the debugger's do.
-    session.network ??= new NetworkLog(session.target.tabId, (method, params) => {
-      this.trackForSettling(session, method, params, false);
+    session.network ??= new NetworkLog(session.target.tabId, (method, params, frame) => {
+      if (frame) this.requestForSettling(session, params, frame);
+      else this.trackForSettling(session, method, params, false);
       this.post(session, messages.cdp(session.id, Date.now(), method, params));
     });
     session.network.start();
@@ -1288,19 +1307,24 @@ export class Recorder {
    */
   async capture(session) {
     const { tabId } = session.target;
-    if (session.debuggerFree) {
-      return this.visibleTab.capture(tabId, captureParams(), this.timeouts.shot, (take) =>
-        this.mask.around(tabId, take, { waitForPaint: true }),
+    const visible = () =>
+      this.visibleTab.capture(tabId, captureParams(), this.timeouts.shot, (take) => this.mask.around(tabId, take, { waitForPaint: true }));
+    if (session.debuggerFree) return visible();
+    try {
+      const { data } = await this.mask.around(tabId, () =>
+        withTimeout(
+          chrome.debugger.sendCommand(session.target, 'Page.captureScreenshot', captureParams()),
+          this.timeouts.shot,
+          'screenshot timed out',
+        ),
       );
+      return data;
+    } catch (error) {
+      // Chrome cut the debugger off during the capture, as a frame of
+      // another extension came in: captured without it instead.
+      if (session.debuggerFree && !(error instanceof TimeoutError)) return visible();
+      throw error;
     }
-    const { data } = await this.mask.around(tabId, () =>
-      withTimeout(
-        chrome.debugger.sendCommand(session.target, 'Page.captureScreenshot', captureParams()),
-        this.timeouts.shot,
-        'screenshot timed out',
-      ),
-    );
-    return data;
   }
 
   /**

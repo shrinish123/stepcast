@@ -1812,3 +1812,85 @@ test('without the debugger a step screenshot still settles: on chrome.webRequest
   assert.equal(stepShots(host)[1].wait.outcome, 'timeout');
   await recorder.stopAll();
 });
+
+/** A recorder on a fake clock, refused the debugger, whose page content/settle.js can watch. */
+async function settlingWithoutDebugger() {
+  fake.attachError = new Error(REFUSED);
+  const clock = new FakeClock();
+  const host = fakeHost();
+  const recorder = new Recorder(host, { settle: { clock }, visibleTabIntervalMs: 0, reattachDelayMs: 60_000 });
+  fake.scriptResult = (injection) => (injection.func?.name === 'watchSettle' ? [{ result: true }] : []);
+  await recorder.start(tab());
+  return { clock, host, recorder };
+}
+
+test('without the debugger a page load to another origin holds the step screenshot until the new page', async () => {
+  const { clock, host, recorder } = await settlingWithoutDebugger();
+  // The page's origin is known from its first page change.
+  webRequest('onBeforeRequest', { tabId: 7, requestId: '1', frameId: 0, type: 'main_frame', method: 'GET', url: 'https://app.test/a' });
+  for (const listener of fake.updated) listener(7, { status: 'loading', url: 'https://app.test/a' }, { id: 7 });
+  webRequest('onCompleted', { tabId: 7, requestId: '1', frameId: 0, type: 'main_frame', url: 'https://app.test/a' });
+  clock.advance(5000);
+  recorder.onStep(7, { kind: 'click', element: { tag: 'a' }, url: 'https://app.test/a', t: 1 });
+  const load = { tabId: 7, requestId: '2', frameId: 0, type: 'main_frame', method: 'GET', url: 'https://other.test/' };
+  webRequest('onBeforeRequest', load);
+  webRequest('onSendHeaders', { ...load, requestHeaders: [] });
+  await until(() => watches().length >= 1);
+  recorder.onPageSettle(7, watches().at(-1)[0], 'quiet');
+  clock.advance(NETWORK_QUIET_MS + SETTLE_CAP_MS);
+  for (let i = 0; i < 20; i += 1) await tick();
+  assert.deepEqual(stepShots(host), [], 'the old page is not taken as the result');
+  // A frame of another origin in the page is not waited for.
+  webRequest('onBeforeRequest', { tabId: 7, requestId: '3', frameId: 4, type: 'script', method: 'GET', url: 'https://ads.test/x.js', initiator: 'https://ads.test' });
+  webRequest('onSendHeaders', { tabId: 7, requestId: '3', frameId: 4, type: 'script', url: 'https://ads.test/x.js', requestHeaders: [] });
+  for (const listener of fake.updated) listener(7, { status: 'loading', url: 'https://other.test/' }, { id: 7 });
+  webRequest('onCompleted', { ...load, statusCode: 200 });
+  for (const listener of fake.updated) listener(7, { status: 'complete' }, { id: 7 });
+  await until(() => watches().length >= 2);
+  recorder.onPageSettle(7, watches().at(-1)[0], 'quiet');
+  clock.advance(NETWORK_QUIET_MS);
+  await until(() => stepShots(host).length === 1);
+  assert.equal(stepShots(host)[0].wait.outcome, 'settled');
+  await recorder.stopAll();
+});
+
+test('when the debugger is cut off, the requests it saw start are not waited for, and the load under way is a new page', async () => {
+  const clock = new FakeClock();
+  const host = fakeHost();
+  const recorder = new Recorder(host, { settle: { clock }, visibleTabIntervalMs: 0, reattachDelayMs: 60_000 });
+  fake.scriptResult = (injection) => (injection.func?.name === 'watchSettle' ? [{ result: true }] : []);
+  fake.commandResults['Page.getFrameTree'] = { frameTree: { frame: { id: 'top', url: 'https://app.test/' } } };
+  await recorder.start(tab());
+  recorder.onStep(7, { kind: 'click', element: { tag: 'a' }, url: 'https://app.test/', t: 1 });
+  emit('Network.requestWillBeSent', { requestId: 'doc', type: 'Document', frameId: 'top', documentURL: 'https://app.test/login' });
+  emit('Network.requestWillBeSent', { requestId: 'api', type: 'Fetch', frameId: 'top' });
+  await until(() => watches().length === 1);
+  fake.attachError = new Error(REFUSED);
+  cutOff();
+  await until(() => modes(host).length === 1);
+  for (const listener of fake.updated) listener(7, { status: 'loading', url: 'https://app.test/login' }, { id: 7 });
+  assert.equal(host.sent.filter((m) => m.method === 'Page.frameNavigated').at(-1)?.params.frame.url, 'https://app.test/login');
+  for (const listener of fake.updated) listener(7, { status: 'complete' }, { id: 7 });
+  await until(() => watches().length === 2);
+  recorder.onPageSettle(7, watches().at(-1)[0], 'quiet');
+  clock.advance(NETWORK_QUIET_MS);
+  await until(() => stepShots(host).length === 1);
+  assert.equal(stepShots(host)[0].wait.outcome, 'settled', 'not held to the cap by requests whose ends never come');
+  await recorder.stopAll();
+});
+
+test('a screenshot the debugger was cut off in the middle of is taken without it', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { visibleTabIntervalMs: 0, reattachDelayMs: 60_000 });
+  await recorder.start(tab());
+  fake.attachError = new Error(REFUSED);
+  fake.shotGate = async () => {
+    cutOff();
+    throw new Error('Detached while handling command.');
+  };
+  await recorder.screenshot(recorder.sessions.get(7), 'note');
+  fake.shotGate = null;
+  assert.equal(host.sent.filter((m) => m.type === 'shot').at(-1).label, 'note');
+  assert.deepEqual(fake.visibleCaptures, [{ masked: true }]);
+  await recorder.stopAll();
+});
