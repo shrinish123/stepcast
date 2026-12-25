@@ -1661,6 +1661,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn page_changes_recorded_without_the_debugger_keep_the_top_frame_known() {
+        // Made up from chrome.tabs.onUpdated with the debugger's own top
+        // frame ID, then the debugger's own events once it is back.
+        let rec = build(&[
+            start("https://a.test/login"),
+            cdp(
+                1.0,
+                "Page.frameNavigated",
+                json!({"frame": {"id": "F", "url": "https://a.test/home"}}),
+            ),
+            cdp(
+                2.0,
+                "Page.navigatedWithinDocument",
+                json!({"frameId": "F", "url": "https://a.test/home?tab=2"}),
+            ),
+            cdp(
+                3.0,
+                "Page.navigatedWithinDocument",
+                json!({"frameId": "AD", "url": "https://a.test/ad"}),
+            ),
+        ]);
+        assert_eq!(navigation_urls(&rec), ["https://a.test/home?tab=2"]);
+        assert_eq!(rec.totals.navigations, 2);
+        // Without an ID (unknown), a made-up page change names no frame and
+        // takes back none of the guesses before it.
+        let rec = build(&[
+            start("https://a.test/"),
+            cdp(
+                1.0,
+                "Page.navigatedWithinDocument",
+                json!({"frameId": "F", "url": "https://a.test/#a"}),
+            ),
+            cdp(
+                2.0,
+                "Page.frameNavigated",
+                json!({"frame": {"url": "https://a.test/next"}}),
+            ),
+        ]);
+        assert_eq!(rec.totals.navigations, 2);
+    }
+
+    #[test]
     fn stretches_without_the_debugger_open_and_close() {
         let mode = |t: Millis, mode: CaptureMode| Record::CaptureMode {
             t,

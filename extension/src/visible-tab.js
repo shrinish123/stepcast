@@ -37,16 +37,22 @@ export class VisibleTabCapture {
    *   the capture itself, after the wait for its turn (FieldMask.around)
    */
   capture(tabId, params, timeoutMs, around = (capture) => capture()) {
-    const taken = this.queue.then(() => this.take(tabId, params, around));
+    const caller = { gaveUp: false };
+    const taken = this.queue.then(() => this.take(tabId, params, around, caller));
     // One that failed does not hold up the next, but the next waits for it
     // to settle, even past its timeout, so their spacing is kept.
     this.queue = taken.catch(() => {});
-    return withTimeout(taken, timeoutMs, 'screenshot timed out');
+    return withTimeout(taken, timeoutMs, 'screenshot timed out').catch((error) => {
+      // Not taken later for nobody: its turn, if it is still to come, is skipped.
+      caller.gaveUp = true;
+      throw error;
+    });
   }
 
-  async take(tabId, { quality }, around) {
+  async take(tabId, { quality }, around, caller) {
     const wait = this.lastAt + this.minIntervalMs - Date.now();
     if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+    if (caller.gaveUp) throw new ShotSkipped('the screenshot waited too long for its turn');
     const before = await shownTab(tabId);
     let dataUrl;
     try {

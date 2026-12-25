@@ -110,6 +110,9 @@ function fakeChrome() {
         }
         return {};
       },
+      async getTargets() {
+        return [{ type: 'page', tabId: 7, id: 'FRAME-7' }];
+      },
       onEvent: { addListener: (listener) => state.events.push(listener) },
       onDetach: { addListener: (listener) => state.detaches.push(listener) },
     },
@@ -1375,6 +1378,8 @@ test('without the debugger, page changes come from the tab: a requested document
     ['Page.navigatedWithinDocument', 'https://app.test/next?tab=2'],
     ['Page.navigatedWithinDocument', 'https://app.test/next?tab=2#top'],
   ]);
+  // With the debugger's own ID of the top frame, from its page target, so the report can follow it across modes.
+  assert.ok(host.sent.filter((m) => m.method?.startsWith('Page.')).every((m) => (m.params.frame?.id ?? m.params.frameId) === 'FRAME-7'));
   // Once it has loaded, the step listener and the console script go into it.
   fake.scripts = [];
   update({ status: 'complete' });
@@ -1404,4 +1409,64 @@ test('a video asked for without the debugger is not filmed by screencast, and on
   await recorder.start(tab(), null, { video: true });
   assert.match(options[1].noScreencast, /without the debugger/);
   await recorder.stopAll();
+});
+
+test('what the console script sends while it stops is still recorded, at a stop and when the debugger is back', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 0 });
+  fake.attachError = new Error(REFUSED);
+  await recorder.start(tab());
+  const entry = (value) => [{ kind: 'console', type: 'error', args: [{ type: 'string', value }] }];
+  // The relay sends its last batch as it is disarmed.
+  fake.scriptGate = (injection) => {
+    if (injection.func?.name === 'disarmRelay') recorder.onPageConsole(7, entry(`last before ${injection.target.tabId}`), 0);
+  };
+  fake.attachError = null;
+  for (const listener of fake.updated) listener(7, { status: 'complete' }, { id: 7 });
+  await until(() => modes(host).length === 2);
+  await until(() => host.sent.some((m) => m.params?.args?.[0]?.value === 'last before 7'));
+  fake.attachError = new Error(REFUSED);
+  const mainScripts = () => fake.scripts.filter((script) => script.world === 'MAIN' && script.files).length;
+  const before = mainScripts();
+  cutOff();
+  await until(() => modes(host).length === 3);
+  await until(() => mainScripts() === before + 1);
+  host.sent = [];
+  await recorder.stopAll();
+  const types = host.sent.map((m) => m.method ?? m.type);
+  assert.ok(types.indexOf('Runtime.consoleAPICalled') !== -1 && types.indexOf('Runtime.consoleAPICalled') < types.indexOf('session-end'), types.join());
+  // Once stopped, nothing more is taken.
+  assert.equal(recorder.onPageConsole(7, entry('late'), 0), false);
+});
+
+test('a disarm that comes while the console script is being armed leaves no console wrapped', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000 });
+  fake.attachError = new Error(REFUSED);
+  const relayGate = deferred();
+  let gated = false;
+  fake.scriptGate = async (injection) => {
+    if (!gated && injection.files?.[0] === 'content/console-relay.js') {
+      gated = true;
+      await relayGate.promise;
+    }
+  };
+  const started = recorder.start(tab());
+  await until(() => gated);
+  const stopping = recorder.stopAll();
+  relayGate.resolve();
+  await started;
+  await stopping;
+  // The page script never went in, and the disarm came after the arm began.
+  assert.deepEqual(pageScripts(), ['ISOLATED:content/console-relay.js', 'MAIN:disarm', 'ISOLATED:disarm']);
+});
+
+test('without the debugger a screenshot that times out is skipped, and the host told why', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { shotTimeoutMs: 20, visibleTabIntervalMs: 0 });
+  fake.attachError = new Error(REFUSED);
+  fake.chrome.tabs.captureVisibleTab = () => new Promise(() => {});
+  await recorder.start(tab());
+  assert.deepEqual(host.types(), ['session-start', 'capture-mode', 'shot-skipped']);
+  assert.equal(host.sent[2].reason, 'Chrome did not capture the tab in time');
 });

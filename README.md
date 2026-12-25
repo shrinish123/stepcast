@@ -207,7 +207,9 @@ appears: password managers (1Password, LastPass, Bitwarden) put one into pages
 with a password field, and Grammarly, Loom and others do the same. stepcast
 then keeps recording without the debugger rather than failing or stopping, and
 tries to attach it again (up to three times: a second after it was cut off, and
-after each new page loads). The recording only ends when you stop it, close the
+after each new page loads). Any other refusal on a page that can be scripted
+(another debugger already attached, say) is handled the same way; a page that
+cannot be scripted at all, such as `chrome://` pages, still cannot be recorded. The recording only ends when you stop it, close the
 tab, or cancel Chrome's debugging banner.
 
 Without the debugger:

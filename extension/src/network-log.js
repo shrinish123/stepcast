@@ -226,11 +226,12 @@ export class NetworkLog {
 
   /**
    * Records no new requests, as the debugger records them again from now
-   * on, but follows the ones in flight to their end; then stops listening.
+   * on, but follows the ones in flight to their end, announced or not (the
+   * debugger saw them start before its events were taken); then stops
+   * listening.
    */
   stopNew() {
     this.taking = false;
-    this.discardUnannounced();
     if (this.requests.size === 0) this.stop();
   }
 
@@ -245,11 +246,6 @@ export class NetworkLog {
         // Gone with the permission.
       }
     }
-  }
-
-  /** Requests whose start was not sent yet are left to the debugger, which may see them. */
-  discardUnannounced() {
-    for (const [id, request] of this.requests) if (!request.announced) this.requests.delete(id);
   }
 
   on(name, details) {

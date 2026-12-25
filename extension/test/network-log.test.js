@@ -132,18 +132,20 @@ test('a redirect to noise ends the request at its redirect', () => {
   assert.deepEqual(methods(), ['Network.requestWillBeSent', 'Network.responseReceived', 'Network.loadingFinished']);
 });
 
-test('after stopNew only the requests already announced are followed, then it stops listening', () => {
+test('after stopNew the requests already started are followed to their end, new ones are not, then it stops listening', () => {
   const { log, methods } = recording();
   fire('onBeforeRequest', { requestId: '10', url: 'https://a.test/a' });
   fire('onSendHeaders', { requestId: '10', url: 'https://a.test/a', requestHeaders: [] });
+  // Started before the debugger's events were taken, announced after: still this log's.
   fire('onBeforeRequest', { requestId: '11', url: 'https://a.test/b' });
   log.stopNew();
   fire('onSendHeaders', { requestId: '11', url: 'https://a.test/b', requestHeaders: [] });
   fire('onBeforeRequest', { requestId: '12', url: 'https://a.test/c' });
   fire('onCompleted', { requestId: '12', url: 'https://a.test/c' });
-  assert.ok(log.listening);
   fire('onCompleted', { requestId: '10', url: 'https://a.test/a' });
-  assert.deepEqual(methods(), ['Network.requestWillBeSent', 'Network.loadingFinished']);
+  assert.ok(log.listening);
+  fire('onErrorOccurred', { requestId: '11', url: 'https://a.test/b', error: 'net::ERR_ABORTED' });
+  assert.deepEqual(methods(), ['Network.requestWillBeSent', 'Network.requestWillBeSent', 'Network.loadingFinished', 'Network.loadingFailed']);
   assert.equal(log.listening, false);
 });
 

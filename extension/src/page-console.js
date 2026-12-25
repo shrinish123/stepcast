@@ -132,10 +132,16 @@ async function everyFrame(tabId, injection, ms) {
   }
 }
 
-/** Starts reporting the console of every frame of `tabId`, or arms it again where it is already. */
-export async function armConsole(tabId, ms) {
+/**
+ * Starts reporting the console of every frame of `tabId`, or arms it again
+ * where it is already. `stillWanted` is asked between the relay and the page
+ * script: once it says no, the page script is not injected, so a disarm
+ * that came meanwhile leaves no console wrapped.
+ */
+export async function armConsole(tabId, ms, stillWanted = () => true) {
   // The relay listens first, so nothing the page script reports is lost.
   await everyFrame(tabId, { files: [CONSOLE_RELAY] }, ms);
+  if (!stillWanted()) return;
   await everyFrame(tabId, { files: [PAGE_CONSOLE], world: 'MAIN' }, ms);
 }
 

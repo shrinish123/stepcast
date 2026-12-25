@@ -36,8 +36,23 @@ export const MASK_CSS =
 
 /** How long a capture waits for the fields to be covered before it goes ahead. */
 const COVER_TIMEOUT_MS = 1000;
+/** How long a capture waits for a frame painted with the fields covered. */
+const PAINT_TIMEOUT_MS = 300;
 
 const injection = (tabId) => ({ target: { tabId, allFrames: true }, css: MASK_CSS, origin: 'USER' });
+
+/** Run in the top document: resolves once a frame has been painted since it was called. */
+function nextPaint() {
+  return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))));
+}
+
+/**
+ * Takes the covering off `tabId`, for a tab a previous service worker may
+ * have left covered when it stopped mid-capture; nothing to take off is fine.
+ */
+export function uncoverTab(tabId) {
+  return chrome.scripting.removeCSS(injection(tabId)).catch(() => {});
+}
 
 /** The covering of one tab: how many captures need it, and its inserts and removals, one after another. */
 class Covering {
@@ -56,9 +71,10 @@ class Covering {
 }
 
 export class FieldMask {
-  /** @param {{timeoutMs?: number}} [options] for tests */
-  constructor({ timeoutMs = COVER_TIMEOUT_MS } = {}) {
+  /** @param {{timeoutMs?: number, paintTimeoutMs?: number}} [options] for tests */
+  constructor({ timeoutMs = COVER_TIMEOUT_MS, paintTimeoutMs = PAINT_TIMEOUT_MS } = {}) {
     this.timeoutMs = timeoutMs;
+    this.paintTimeoutMs = paintTimeoutMs;
     /** @type {Map<number, Covering>} by tab ID */
     this.tabs = new Map();
   }
@@ -68,12 +84,17 @@ export class FieldMask {
    * after, however it ends. Captures that overlap share one covering, which
    * comes off after the last of them. A page that cannot be scripted (a
    * chrome:// page) or does not answer in time is captured as it is.
+   *
+   * With `waitForPaint`, the capture also waits (briefly) for a frame painted
+   * with the fields covered: chrome.tabs.captureVisibleTab takes the last
+   * frame drawn, while the debugger's capture draws a new one.
    * @template T
    * @param {number} tabId
    * @param {() => Promise<T>} capture
+   * @param {{waitForPaint?: boolean}} [options]
    * @returns {Promise<T>}
    */
-  async around(tabId, capture) {
+  async around(tabId, capture, { waitForPaint = false } = {}) {
     let covering = this.tabs.get(tabId);
     if (!covering) {
       covering = new Covering();
@@ -83,6 +104,10 @@ export class FieldMask {
     if (covering.users === 1) covering.covered = covering.then(() => chrome.scripting.insertCSS(injection(tabId)));
     try {
       await withTimeout(covering.covered, this.timeoutMs, 'covering the fields timed out').catch(() => {});
+      if (waitForPaint) {
+        const painted = chrome.scripting.executeScript({ target: { tabId }, func: nextPaint });
+        await withTimeout(painted, this.paintTimeoutMs, 'no frame was painted in time').catch(() => {});
+      }
       return await capture();
     } finally {
       covering.users -= 1;

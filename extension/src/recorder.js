@@ -51,7 +51,7 @@
 // gives up after START_TIMEOUT_MS, so the answer comes before the host stops
 // waiting.
 
-import { FieldMask } from './field-mask.js';
+import { FieldMask, uncoverTab } from './field-mask.js';
 import * as messages from './messages.js';
 import { NetworkLog, isNoiseEvent } from './network-log.js';
 import { MAX_ENTRIES, armConsole, consoleEvent, disarmConsole, droppedEvent } from './page-console.js';
@@ -205,6 +205,7 @@ export function detachReason(reason) {
 }
 
 const REATTACHED = 'Chrome let stepcast debug the tab again';
+const SHOT_TOO_SLOW = 'Chrome did not capture the tab in time';
 const NO_SCREENCAST =
   'the tab is recorded without the debugger, and without it only tab capture, for a recording started from the popup, can film it';
 const SCREENCAST_LOST = 'Chrome cut off the debugger, which films the video of a recording an agent starts';
@@ -231,6 +232,21 @@ async function canScript(tabId, ms) {
   } catch (error) {
     // A busy page can still be scripted once it answers.
     return error instanceof TimeoutError;
+  }
+}
+
+/**
+ * The DevTools Protocol ID of the top frame of `tabId`: its page target's
+ * ID, which chrome.debugger.getTargets gives without attaching. Null when
+ * it cannot be told.
+ */
+async function topFrameIdOf(tabId) {
+  try {
+    const targets = await chrome.debugger.getTargets();
+    const page = targets.find((target) => target.tabId === tabId && target.type === 'page');
+    return typeof page?.id === 'string' ? page.id : null;
+  } catch {
+    return null;
   }
 }
 
@@ -306,8 +322,12 @@ class Session {
     this.pendingReattach = null;
     /** The tab's requests from chrome.webRequest, while without the debugger. */
     this.network = null;
-    /** Whether the page console script was injected since it was last stopped. */
+    /** Whether the page console script is wanted in the tab (injected, or about to be). */
     this.consoleArmed = false;
+    /** Disarms of the page console script under way: what they send is still taken. */
+    this.consoleDraining = 0;
+    /** Arming and disarming the page console script, one after another. */
+    this.consoleQueue = Promise.resolve();
     /** IDs of requests the debugger reported that are left out, with their later events. */
     this.noise = new Set();
     /** The DevTools Protocol ID of the top frame, once known, for the page changes recorded without the debugger. */
@@ -389,7 +409,12 @@ export class Recorder {
       const tabIds = noted.map((key) => Number(key.slice(ATTACHED_PREFIX.length))).filter(Number.isInteger);
       await Promise.allSettled(
         tabIds.map((tabId) =>
-          Promise.allSettled([chrome.debugger.detach({ tabId }), disarmTab(tabId), disarmConsole(tabId, SCRIPT_TIMEOUT_MS)]),
+          Promise.allSettled([
+            chrome.debugger.detach({ tabId }),
+            disarmTab(tabId),
+            disarmConsole(tabId, SCRIPT_TIMEOUT_MS),
+            uncoverTab(tabId),
+          ]),
         ),
       );
       await chrome.storage.session.remove(noted);
@@ -714,7 +739,10 @@ export class Recorder {
     // A start still under way sees it, and goes on without the debugger.
     if (!session.announced) return;
     // Cut off again while it was attached again: still without it.
-    if (was === 'attaching') return;
+    if (was === 'attaching') {
+      this.keepNoted(session);
+      return;
+    }
     this.debuggerLost(session, reason);
   }
 
@@ -753,10 +781,10 @@ export class Recorder {
     const session = this.sessions.get(tabId);
     if (!session?.announced || session.stopping || !session.debuggerFree) return;
     if (typeof change.url === 'string') this.postPageChange(session, change.url, session.network?.takeDocument(change.url) === true);
-    if (change.status === 'complete') {
-      this.injectStepListener(session);
-      this.scheduleReattach(session, 0);
-    }
+    // The injection waits for the new document to be idle; once it has
+    // loaded, it goes in again, in case the first went to the old one.
+    if (change.status === 'loading' || change.status === 'complete') this.injectStepListener(session);
+    if (change.status === 'complete') this.scheduleReattach(session, 0);
   }
 
   /**
@@ -765,7 +793,10 @@ export class Recorder {
    * within the document (Page.navigatedWithinDocument), both of the top frame.
    */
   postPageChange(session, url, newDocument) {
-    const frameId = session.topFrameId ?? 'top';
+    // The debugger's own ID for the top frame, so the report can tell its
+    // page changes from those of frames inside it, before and after the
+    // debugger is back. Left out when unknown, rather than made up.
+    const frameId = session.topFrameId ?? undefined;
     if (newDocument) {
       session.document += 1;
       this.post(session, messages.cdp(session.id, Date.now(), 'Page.frameNavigated', { frame: { id: frameId, url } }));
@@ -780,13 +811,28 @@ export class Recorder {
    */
   goWithoutDebugger(session, reason, t = Date.now()) {
     if (!this.isCurrent(session)) return;
-    // Noted as an attached tab is, so a restarted worker stops its page scripts.
-    noteAttached(session.target.tabId, true);
     this.post(session, messages.captureMode(session.id, t, 'no-debugger', reason));
+    // The post finds out when the host is gone, which ends the session.
+    if (!this.isCurrent(session)) return;
     session.network ??= new NetworkLog(session.target.tabId, (method, params) =>
       this.post(session, messages.cdp(session.id, Date.now(), method, params)),
     );
     session.network.start();
+    this.keepNoted(session);
+    if (session.topFrameId === null) {
+      topFrameIdOf(session.target.tabId).then((id) => {
+        session.topFrameId ??= id;
+      });
+    }
+  }
+
+  /**
+   * Notes a tab recorded without the debugger as an attached tab is, so a
+   * restarted worker stops its page scripts; a detach of the debugger
+   * forgets the note, so it is made again.
+   */
+  keepNoted(session) {
+    if (this.isCurrent(session) && session.network && session.debuggerFree) noteAttached(session.target.tabId, true);
   }
 
   /** The debugger is back on `session`: the APIs that stood in for it stop. */
@@ -804,18 +850,37 @@ export class Recorder {
     this.disarmPageConsole(session);
   }
 
-  /** Injects the page console script into the tab, or arms it again, while it is recorded without the debugger. */
+  /**
+   * Injects the page console script into the tab, or arms it again, while
+   * it is recorded without the debugger. Arming and disarming run one after
+   * another, so a disarm always comes after the arm before it, and an arm
+   * that a disarm overtook injects nothing more.
+   */
   armPageConsole(session) {
-    if (!this.isCurrent(session) || !session.announced || session.stopping || !session.debuggerFree) return Promise.resolve();
+    const allowed = () => this.isCurrent(session) && session.announced && !session.stopping && session.debuggerFree;
+    if (!allowed()) return Promise.resolve();
     session.consoleArmed = true;
-    return armConsole(session.target.tabId, this.timeouts.script);
+    const wanted = () => session.consoleArmed && allowed();
+    return this.consoleStep(session, () => (wanted() ? armConsole(session.target.tabId, this.timeouts.script, wanted) : null));
   }
 
-  /** Stops the page console script, if it was injected since it was last stopped. */
+  /**
+   * Stops the page console script, if it is in the tab. What it reports
+   * while it stops (its last batch) is still taken.
+   */
   disarmPageConsole(session) {
     if (!session.consoleArmed) return Promise.resolve();
     session.consoleArmed = false;
-    return disarmConsole(session.target.tabId, this.timeouts.script);
+    session.consoleDraining += 1;
+    return this.consoleStep(session, () => disarmConsole(session.target.tabId, this.timeouts.script)).finally(() => {
+      session.consoleDraining -= 1;
+    });
+  }
+
+  /** Runs `step` on the page console script of `session` after the steps before it; never rejects. */
+  consoleStep(session, step) {
+    session.consoleQueue = session.consoleQueue.then(step).catch(() => {});
+    return session.consoleQueue;
   }
 
   /**
@@ -826,7 +891,9 @@ export class Recorder {
    */
   onPageConsole(tabId, entries, dropped) {
     const session = this.sessions.get(tabId);
-    if (!session?.announced || !session.debuggerFree || !session.consoleArmed) return false;
+    // While it stops, what it sends comes from before (the page script stops first).
+    const wanted = session?.consoleDraining > 0 || (session?.consoleArmed && session.debuggerFree);
+    if (!session?.announced || !wanted) return false;
     const events = (Array.isArray(entries) ? entries.slice(0, MAX_ENTRIES) : []).map((entry) => consoleEvent(entry)).filter(Boolean);
     if (Number.isSafeInteger(dropped) && dropped > 0) events.push(droppedEvent(dropped));
     const now = Date.now();
@@ -886,6 +953,8 @@ export class Recorder {
     if (!attached) {
       gaveUp = true;
       if (session.debugger === 'attaching') session.debugger = 'detached';
+      // A late attach is undone (detachQuietly forgets the note); still without the debugger.
+      settled.then(() => this.keepNoted(session));
       return;
     }
     let enabled = false;
@@ -908,6 +977,7 @@ export class Recorder {
       // The page did not answer: still without the debugger, which is let go.
       session.debugger = 'detached';
       await detachQuietly(session.target);
+      this.keepNoted(session);
       return;
     }
     session.debugger = 'attached';
@@ -1052,7 +1122,9 @@ export class Recorder {
   async capture(session) {
     const { tabId } = session.target;
     if (session.debuggerFree) {
-      return this.visibleTab.capture(tabId, captureParams(), this.timeouts.shot, (take) => this.mask.around(tabId, take));
+      return this.visibleTab.capture(tabId, captureParams(), this.timeouts.shot, (take) =>
+        this.mask.around(tabId, take, { waitForPaint: true }),
+      );
     }
     const { data } = await this.mask.around(tabId, () =>
       withTimeout(
@@ -1082,9 +1154,9 @@ export class Recorder {
     } catch (error) {
       // Without the debugger, the host hears why; with it, the tab is
       // hidden or closing. Either way this screenshot is skipped.
-      if (error instanceof ShotSkipped && wanted()) {
-        this.post(session, messages.shotSkipped(session.id, t, label, error.message));
-      }
+      const skipped =
+        error instanceof ShotSkipped ? error.message : session.debuggerFree && error instanceof TimeoutError ? SHOT_TOO_SLOW : null;
+      if (skipped && wanted()) this.post(session, messages.shotSkipped(session.id, t, label, skipped));
       return;
     }
     // A new page that came during the capture may or may not be in it:

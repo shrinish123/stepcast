@@ -172,3 +172,26 @@ test('the capture runs inside the covering, after its turn came', async () => {
   await tick();
   assert.deepEqual(fake.log.map(([what]) => what), ['insert', 'capture', 'remove']);
 });
+
+test('the capture can wait for a frame painted with the fields covered', async () => {
+  const painted = [];
+  chrome.scripting.executeScript = async (injection) => {
+    painted.push([injection.target, injection.func.name, fake.sheets]);
+    return [{ result: true }];
+  };
+  const mask = new FieldMask();
+  await mask.around(3, async () => 'captured', { waitForPaint: true });
+  assert.deepEqual(painted, [[{ tabId: 3 }, 'nextPaint', 1]]);
+  // A page that never paints (hidden) holds the capture only briefly.
+  chrome.scripting.executeScript = () => new Promise(() => {});
+  const quick = new FieldMask({ paintTimeoutMs: 10 });
+  assert.equal(await quick.around(3, async () => 'captured', { waitForPaint: true }), 'captured');
+});
+
+test('a capture whose caller gave up waiting for its turn is not taken later', async () => {
+  const capture = new VisibleTabCapture({ minIntervalMs: 80 });
+  await capture.capture(3, { quality: 90 }, 1000);
+  await assert.rejects(capture.capture(3, { quality: 90 }, 10), /timed out/);
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(fake.log.filter(([what]) => what === 'capture').length, 1);
+});

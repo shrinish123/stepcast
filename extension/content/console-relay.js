@@ -8,6 +8,9 @@
 // past MAX_BATCH in one batch the rest are counted and the count is sent.
 // Like content/steps.js, a copy whose extension was reloaded, or whose batch
 // the service worker answers with `recording: false`, disarms itself.
+//
+// The page can dispatch the event itself, and so make up entries: they are
+// no more than what it could log, and they are redacted like the rest.
 (() => {
   const KEY = '__stepcastConsoleRelay';
   const previous = globalThis[KEY];
