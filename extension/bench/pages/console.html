@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Console spam</title>
+</head>
+<body>
+<button id="burst" data-testid="burst">Log a burst</button>
+<input id="note" placeholder="Note">
+<pre id="out"></pre>
+<script>
+  // 200 console calls a second, of every kind an app makes: strings,
+  // objects, arrays, warnings, errors with stacks, and now and then an
+  // uncaught error and a rejected promise.
+  let n = 0;
+  setInterval(() => {
+    for (let k = 0; k < 20; k += 1) {
+      n += 1;
+      switch (n % 5) {
+        case 0: console.log(`tick ${n}`, { n, user: { id: n, name: `user-${n}` }, tags: ['a', 'b', 'c'] }); break;
+        case 1: console.info('state', [n, n + 1, n + 2], { deep: { deeper: { deepest: n } } }); break;
+        case 2: console.warn(`slow render ${n} ms`); break;
+        case 3: console.error(new Error(`request ${n} failed`)); break;
+        default: console.debug('debug', n, 'x'.repeat(200)); break;
+      }
+    }
+  }, 100);
+  setInterval(() => {
+    setTimeout(() => {
+      throw new Error(`uncaught ${n}`);
+    });
+    Promise.reject(new Error(`rejected ${n}`));
+  }, 2000);
+  document.getElementById('burst').addEventListener('click', () => {
+    for (let k = 0; k < 500; k += 1) console.log('burst', k, { k });
+    document.getElementById('out').textContent = `burst at ${n}`;
+  });
+</script>
+</body>
+</html>

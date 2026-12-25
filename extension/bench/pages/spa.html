@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Busy single-page app</title>
+<style>
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 0; }
+  header { background: #123; color: #fff; padding: 10px 20px; display: flex; gap: 10px; }
+  header button { background: #345; color: #fff; border: 0; padding: 6px 10px; }
+  #app { display: grid; grid-template-columns: 240px 1fr; }
+  nav { border-right: 1px solid #ddd; padding: 10px; }
+  .row { display: flex; gap: 8px; padding: 2px 8px; border-bottom: 1px solid #f0f0f0; }
+  .row .v { margin-left: auto; font-variant-numeric: tabular-nums; }
+  .toast { position: fixed; right: 16px; bottom: 16px; background: #333; color: #fff; padding: 8px 12px; border-radius: 6px; }
+  #modal { position: fixed; inset: 10% 20%; background: #fff; border: 1px solid #888; overflow: auto; padding: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <button id="route-list" data-testid="route-list">List</button>
+  <button id="route-grid" data-testid="route-grid">Grid</button>
+  <button id="open-modal" data-testid="open-modal">Open dialog</button>
+  <input id="filter" placeholder="Filter rows" aria-label="Filter">
+</header>
+<div id="app">
+  <nav id="nav"></nav>
+  <main id="rows"></main>
+</div>
+<script>
+  // A page that keeps changing, as a dashboard or a chat does: a ticking
+  // table, rows coming and going, a request every 300 ms, toasts, CSS-in-JS
+  // rules, and a dialog of 600 nodes that the clicks open and close.
+  let seed = 11;
+  const rand = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  const rows = document.getElementById('rows');
+  const nav = document.getElementById('nav');
+  for (let i = 0; i < 40; i += 1) {
+    const a = document.createElement('a');
+    a.href = `#item-${i}`;
+    a.textContent = `Item ${i}`;
+    a.style.display = 'block';
+    nav.append(a);
+  }
+  function row(i) {
+    const div = document.createElement('div');
+    div.className = 'row';
+    div.innerHTML = `<span class="n">Row ${i}</span><span class="d">${Math.floor(rand() * 1e6).toString(36)}</span><span class="v">0</span>`;
+    return div;
+  }
+  for (let i = 0; i < 300; i += 1) rows.append(row(i));
+  let next = 300;
+  // Ticks: 50 cells change ten times a second.
+  setInterval(() => {
+    const cells = rows.querySelectorAll('.v');
+    for (let k = 0; k < 50; k += 1) cells[Math.floor(rand() * cells.length)].textContent = Math.floor(rand() * 1000);
+  }, 100);
+  // Rows come and go: 30 added and 30 removed every half second.
+  setInterval(() => {
+    for (let k = 0; k < 30; k += 1) rows.append(row(next++));
+    for (let k = 0; k < 30; k += 1) rows.firstElementChild?.remove();
+  }, 500);
+  // A request every 300 ms, its answer shown.
+  let requests = 0;
+  setInterval(async () => {
+    const response = await fetch(`/api/items?n=40&i=${requests++}`);
+    const items = await response.json();
+    rows.firstElementChild.querySelector('.d').textContent = items.items[0].name;
+  }, 300);
+  // A toast every 2 s, gone after 1 s.
+  setInterval(() => {
+    const toast = document.createElement('div');
+    toast.className = 'toast';
+    toast.textContent = `Saved ${Math.floor(rand() * 100)}`;
+    document.body.append(toast);
+    setTimeout(() => toast.remove(), 1000);
+  }, 2000);
+  // CSS-in-JS: a rule inserted every second, as styled-components does.
+  const sheet = document.head.appendChild(document.createElement('style')).sheet;
+  let rule = 0;
+  setInterval(() => sheet.insertRule(`.gen-${rule++} { color: rgb(${rule % 255}, 0, 0); }`, sheet.cssRules.length), 1000);
+  // Routes change the address and redraw the rows.
+  for (const route of ['list', 'grid']) {
+    document.getElementById(`route-${route}`).addEventListener('click', () => {
+      history.pushState({}, '', `?view=${route}`);
+      rows.style.display = route === 'grid' ? 'grid' : 'block';
+      rows.style.gridTemplateColumns = 'repeat(3, 1fr)';
+    });
+  }
+  document.getElementById('open-modal').addEventListener('click', () => {
+    const open = document.getElementById('modal');
+    if (open) {
+      open.remove();
+      return;
+    }
+    const modal = document.createElement('div');
+    modal.id = 'modal';
+    const parts = [];
+    for (let i = 0; i < 200; i += 1) parts.push(`<p><b>Field ${i}</b> <input value="v${i}"> <span>${Math.floor(rand() * 1e9)}</span></p>`);
+    modal.innerHTML = parts.join('');
+    document.body.append(modal);
+  });
+  document.getElementById('filter').addEventListener('input', (event) => {
+    const text = event.target.value;
+    for (const r of rows.children) r.hidden = text !== '' && !r.textContent.includes(text);
+  });
+</script>
+</body>
+</html>
