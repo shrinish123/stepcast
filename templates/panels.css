@@ -166,6 +166,7 @@
 
   /* Console. */
   .dt-log { font: 12px/18px var(--font-mono); }
+  .dt-cell { display: flex; align-items: flex-start; min-width: 0; }
   .dt-entry { display: grid; grid-template-columns: 16px 56px minmax(0, 1fr) auto; gap: 4px 8px; align-items: start; padding: 4px var(--space-panel-x, 16px) 4px calc(var(--space-panel-x, 16px) + var(--depth, 0) * 16px); border-bottom: 1px solid var(--color-outline-variant); }
   .dt-entry .dt-time { font-family: var(--font-body); font-size: 12px; }
   .dt-entry.level-warning { background: color-mix(in srgb, var(--color-tertiary-container) 70%, transparent); color: var(--color-on-tertiary-container); border-bottom-color: color-mix(in srgb, var(--color-tertiary, #b45309) 25%, transparent); }

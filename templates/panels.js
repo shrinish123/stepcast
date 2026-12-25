@@ -121,7 +121,7 @@
    */
   const OVERSCAN = 12;
 
-  function virtualList({ build, estimate, measure = false, keep = () => false }) {
+  function virtualList({ build, estimate, measure = false, keep = () => false, active = () => null }) {
     const space = el('div', { class: 'dt-vspace', role: 'rowgroup' });
     const current = el('div', { class: 'sync-current', hidden: true, 'aria-hidden': 'true' });
     const veil = el('div', { class: 'sync-veil', hidden: true, 'aria-hidden': 'true' });
@@ -201,20 +201,22 @@
       shown.delete(item);
       if (!keep(item)) item.node = null;
     };
+    /** Every row is as high as the first one, in this theme and zoom: measured once the list shows. */
+    const ensureFixed = () => {
+      if (measure || fixed || !items.length || space.offsetParent === null) return;
+      const sample = build(items[0]);
+      sample.style.visibility = 'hidden';
+      space.append(sample);
+      fixed = sample.offsetHeight || estimate();
+      sample.remove();
+      layout();
+      place();
+    };
     const render = () => {
       frame = 0;
       if (!space.isConnected || space.offsetParent === null) return;
       scroller ??= findScroller();
-      if (!measure && !fixed && items.length) {
-        // Every row is as high as the first one, in this theme and zoom.
-        const sample = build(items[0]);
-        sample.style.visibility = 'hidden';
-        space.append(sample);
-        fixed = sample.offsetHeight || estimate();
-        sample.remove();
-        layout();
-        place();
-      }
+      ensureFixed();
       const [from, to] = viewport();
       const first = Math.max(0, indexAt(from) - OVERSCAN);
       const last = Math.min(items.length - 1, indexAt(to) + OVERSCAN);
@@ -226,8 +228,18 @@
         if (!node) {
           node = item.node ?? build(item);
           node.item = item;
+          if (!item.node) {
+            // The grid moves between rows; what is in a row is reached by the pointer.
+            for (const control of node.querySelectorAll('button, a, input, select, summary')) control.tabIndex = -1;
+          }
           item.node = node;
-          space.append(node);
+          // In index order, for what reads the page in order.
+          let after = null;
+          for (const [other, otherNode] of shown) {
+            const j = index.get(other);
+            if (j > i && (after === null || j < index.get(after.item))) after = otherNode;
+          }
+          space.insertBefore(node, after);
           shown.set(item, node);
           sizes?.observe(node);
         }
@@ -238,6 +250,10 @@
         // A row with focus stays until focus leaves it.
         if (!wanted.has(item) && !node.contains(document.activeElement)) drop(item, node);
       }
+      // One row is in the tab order: the one chosen, or else the first in sight.
+      const chosen = active();
+      const tabbable = chosen && shown.has(chosen) ? chosen : items[Math.min(items.length - 1, indexAt(from))];
+      for (const [item, node] of shown) node.tabIndex = item === tabbable ? 0 : -1;
     };
     const schedule = () => {
       frame ||= requestAnimationFrame(render);
@@ -279,6 +295,7 @@
       setItems(list) {
         items = list;
         index = new Map(list.map((item, i) => [item, i]));
+        space.closest('[role="grid"]')?.setAttribute('aria-rowcount', String(list.length + 1));
         layout();
         for (const [item, node] of shown) if (!index.has(item)) drop(item, node);
         place();
@@ -295,6 +312,7 @@
       inSight(i) {
         if (i < 0 || i >= items.length || space.offsetParent === null) return false;
         scroller ??= findScroller();
+        ensureFixed();
         const [from, to] = viewport();
         return tops[i] >= from && tops[i + 1] <= to;
       },
@@ -306,6 +324,7 @@
       scrollToIndex(i, align = 'nearest', smooth = false) {
         if (i < 0 || i >= items.length || space.offsetParent === null) return;
         listen();
+        ensureFixed();
         const [from, to] = viewport();
         const height = to - from;
         // Sticky bars above the list cover its top part.
@@ -378,6 +397,10 @@
       if ((changed || (playing && now - followedAt > CHECK_MS)) && !list.inSight(index)) {
         followedAt = now;
         list.scrollToIndex(index, 'third', !matchMedia('(prefers-reduced-motion: reduce)').matches);
+        // Rows measured on the way may have moved it: look again once drawn.
+        requestAnimationFrame(() => {
+          if (last === index && !list.inSight(index) && performance.now() - readerAt >= PAUSE_MS) list.scrollToIndex(index, 'third', false);
+        });
       }
     };
     whenReady((stepcast) => {
@@ -1032,7 +1055,7 @@
     // Only the rows in sight are in the page (virtualList): sort, filter
     // and search work on the requests, and the list draws what they leave.
     const head = el('div', { class: 'dt-row dt-head', role: 'row', 'aria-rowindex': '1' }, headCells);
-    const rows = virtualList({ build: (r) => buildRow(r), estimate: () => 25 });
+    const rows = virtualList({ build: (r) => buildRow(r), estimate: () => 25, active: () => state.selected });
     const table = el('div', { class: 'dt-table dt-body', role: 'grid', 'aria-label': 'Requests', 'aria-readonly': 'true' }, el('div', { role: 'rowgroup' }, head), rows.element);
     const list = el('div', { class: 'dt-list', role: 'region', 'aria-label': 'Requests' }, table);
     const pane = el('div', { class: 'dt-pane', hidden: true, role: 'region', 'aria-label': 'Request details' });
@@ -1062,16 +1085,16 @@
         tabindex: selected ? '0' : '-1',
         'aria-selected': String(selected),
       },
-      el('div', { role: 'cell', class: 'dt-col-at' }, timeButton(row.at)),
-      el('div', { role: 'cell', class: 'dt-col-method', text: entry.request.method }),
-      el('div', { role: 'cell', class: 'dt-col-status', title: [r.status ? `${r.status} ${entry.response.statusText ?? ''}`.trim() : '', row.failure ?? ''].filter(Boolean).join(' · ') }, statusText),
-      el('div', { role: 'cell', class: 'dt-col-name', title: entry.request.url },
+      el('div', { role: 'gridcell', class: 'dt-col-at' }, timeButton(row.at)),
+      el('div', { role: 'gridcell', class: 'dt-col-method', text: entry.request.method }),
+      el('div', { role: 'gridcell', class: 'dt-col-status', title: [r.status ? `${r.status} ${entry.response.statusText ?? ''}`.trim() : '', row.failure ?? ''].filter(Boolean).join(' · ') }, statusText),
+      el('div', { role: 'gridcell', class: 'dt-col-name', title: entry.request.url },
         masked(r.name, 'dt-name'), r.where ? masked(r.where, 'dt-host') : null),
-      el('div', { role: 'cell', class: 'dt-col-type', text: entry._resourceType || '' }),
-      el('div', { role: 'cell', class: 'dt-col-initiator', title: entry._initiator?.url ?? '' }, initiatorText(entry._initiator)),
-      el('div', { role: 'cell', class: 'dt-col-size num', title: sizeTitle || null, text: sizeText }),
-      el('div', { role: 'cell', class: 'dt-col-duration num', text: duration(r.duration) || (row.state === 'pending' ? 'pending' : '') }),
-      el('div', { role: 'cell', class: 'dt-col-waterfall', 'aria-hidden': 'true' }, bar));
+      el('div', { role: 'gridcell', class: 'dt-col-type', text: entry._resourceType || '' }),
+      el('div', { role: 'gridcell', class: 'dt-col-initiator', title: entry._initiator?.url ?? '' }, initiatorText(entry._initiator)),
+      el('div', { role: 'gridcell', class: 'dt-col-size num', title: sizeTitle || null, text: sizeText }),
+      el('div', { role: 'gridcell', class: 'dt-col-duration num', text: duration(r.duration) || (row.state === 'pending' ? 'pending' : '') }),
+      el('div', { role: 'gridcell', class: 'dt-col-waterfall', 'aria-hidden': 'true' }, bar));
       tr.addEventListener('click', (event) => {
         if (event.target.closest('button, a')) return;
         select(r);
@@ -1302,7 +1325,8 @@
         const i = rows.indexOf(r);
         rows.scrollToIndex(i, 'nearest');
         rows.render();
-        const node = rows.nodeOf(r);
+        // The row, or when a filter hid it meanwhile, the row in the tab order: focus stays in the list.
+        const node = rows.nodeOf(r) ?? list.querySelector('[role="row"][tabindex="0"]');
         if (node) {
           node.tabIndex = 0;
           node.focus({ preventScroll: true });
@@ -1557,7 +1581,8 @@
       const same = last && last.row.level === row.level && last.row.text === row.text && last.row.kind === row.kind
         && JSON.stringify(last.row.loc) === JSON.stringify(row.loc) && last.row.depth === row.depth && !row.kind.startsWith('startGroup');
       if (same) last.repeats.push(row);
-      else groups.push({ row, repeats: [row] });
+      // A console.group starts open, groupCollapsed closed.
+      else groups.push({ row, repeats: [row], open: row.kind === 'startGroup' ? true : row.kind === 'startGroupCollapsed' ? false : undefined });
     }
     const counts = Object.fromEntries(LEVELS.map(([key]) => [key, 0]));
     for (const row of rows) counts[row.level] = (counts[row.level] ?? 0) + 1;
@@ -1572,7 +1597,7 @@
     const toolbar = el('div', { class: 'dt-toolbar' }, search, el('div', { class: 'dt-chips', role: 'group', 'aria-label': 'Levels' }, chips), shown);
     // Only the messages in sight are in the page; heights are measured, as
     // a message can be several lines, and grows when an object or stack opens.
-    const messages = virtualList({ build: (group) => buildEntry(group), estimate: () => 27, measure: true, keep: (group) => group.touched || group.selected });
+    const messages = virtualList({ build: (group) => buildEntry(group), estimate: () => 27, measure: true, keep: (group) => group.touched || group.selected, active: () => groups.find((g) => g.selected) ?? null });
     const log = el('div', { class: 'dt-log', role: 'grid', 'aria-label': 'Console messages', 'aria-readonly': 'true' }, messages.element);
     root.replaceChildren(toolbar, log);
     const byId = new Map();
@@ -1617,21 +1642,20 @@
         'data-depth': row.depth,
         style: row.depth ? `--depth:${row.depth}` : null,
       },
-      glyph(row.level, LEVEL_NAMES[row.level] ?? row.level),
-      timeButton(row.at),
-      el('div', { class: 'dt-entry-main' },
+      el('span', { role: 'gridcell', class: 'dt-cell' }, glyph(row.level, LEVEL_NAMES[row.level] ?? row.level)),
+      el('span', { role: 'gridcell', class: 'dt-cell' }, timeButton(row.at)),
+      el('div', { class: 'dt-entry-main', role: 'gridcell' },
         el('div', { class: 'dt-entry-line' },
           group.repeats.length > 1 ? el('span', { class: 'dt-repeat num', title: `Logged ${group.repeats.length} times in a row, from ${clock(row.at)} to ${clock(group.repeats[group.repeats.length - 1].at)}`, text: String(group.repeats.length) }) : null,
           message),
         row.stack.length && stackShown ? stackView(row.stack, row.kind === 'exception' || row.kind === 'trace') : null),
-      el('div', { class: 'dt-entry-side' },
+      el('div', { class: 'dt-entry-side', role: 'gridcell' },
         row.source !== 'page' ? el('span', { class: 'dt-badge', text: row.kind === 'exception' ? 'uncaught' : row.kind }) : null,
         loc,
         copyButton('', () => [row.text, stackText(row.stack)].filter(Boolean).join('\n'), 'Message copied', 'button ghost sm icon-only dt-copy')));
       if (isGroup) {
-        const toggle = el('button', { type: 'button', class: 'dt-group-toggle', 'aria-expanded': String(row.kind === 'startGroup'), 'aria-label': 'Show the messages in this group' });
+        const toggle = el('button', { type: 'button', class: 'dt-group-toggle', 'aria-expanded': String(Boolean(group.open)), 'aria-label': 'Show the messages in this group' });
         entry.querySelector('.dt-entry-line').prepend(toggle);
-        group.open = row.kind === 'startGroup';
         toggle.addEventListener('click', () => {
           group.open = !group.open;
           toggle.setAttribute('aria-expanded', String(group.open));
@@ -1754,7 +1778,11 @@
           state.query = '';
           search.value = '';
           for (const c of chips) c.setAttribute('aria-pressed', 'false');
-          for (const g of groups) if (g.open === false) g.open = true;
+          for (const g of groups) {
+            if (g.open !== false) continue;
+            g.open = true;
+            g.node?.querySelector('.dt-group-toggle')?.setAttribute('aria-expanded', 'true');
+          }
           apply();
         }
         choose(group, 'center');
@@ -1773,9 +1801,15 @@
 
   /** The data the report packed for a panel: gzip-compressed JSON in base64. */
   async function unpack(source) {
-    const text = atob(source.textContent.trim());
-    const bytes = new Uint8Array(text.length);
-    for (let i = 0; i < text.length; i += 1) bytes[i] = text.charCodeAt(i);
+    const packed = source.textContent.trim();
+    let bytes;
+    if (typeof Uint8Array.fromBase64 === 'function') {
+      bytes = Uint8Array.fromBase64(packed);
+    } else {
+      const text = atob(packed);
+      bytes = new Uint8Array(text.length);
+      for (let i = 0; i < text.length; i += 1) bytes[i] = text.charCodeAt(i);
+    }
     const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
     return JSON.parse(await new Response(stream).text());
   }
@@ -1819,7 +1853,8 @@
           performance.measure(`stepcast ${kind}`, { start: started, end: performance.now() });
           whenReady(() => panel.registerRows());
           return panels.get(kind);
-        } catch {
+        } catch (error) {
+          console.error(`stepcast: the ${kind} pane could not be drawn`, error);
           root.textContent = 'The report data could not be read: this browser may be too old to open it.';
           return null;
         }
