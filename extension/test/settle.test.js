@@ -386,6 +386,17 @@ test('a step while a slow new page is on its way waits for that page too', () =>
   assert.deepEqual([...s.requests.keys()], ['later']);
 });
 
+test('a new page asked for longer ago than the navigation cap no longer holds a step', () => {
+  const { s, clock, calls, quiet, step } = settler();
+  s.requestStarted('hung', { type: 'Document', document: true });
+  clock.advance(NAVIGATION_CAP_MS + 1);
+  step();
+  quiet();
+  clock.advance(NETWORK_QUIET_MS);
+  assert.deepEqual(calls.shots.map((shot) => shot.outcome), [SETTLED]);
+  assert.equal(s.requests.size, 0, 'and it is forgotten');
+});
+
 test('a document already shown before the step is not a navigation on its way', () => {
   const { s, clock, calls, quiet, step } = settler();
   s.requestStarted('doc', { type: 'Document', document: true });

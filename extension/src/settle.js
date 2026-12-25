@@ -6,10 +6,12 @@
 // - the network is quiet: no request that counts has been in flight for
 //   NETWORK_QUIET_MS. A request counts if it started after the step, or up to
 //   REQUEST_LOOKBACK_MS before it (the step's own request can reach the
-//   recorder before the step does). Older requests (long polls), kinds that
-//   may stay open for the whole session (IGNORED_REQUEST_TYPES), and
-//   requests of frames from another origin than the page (ads, embedded
-//   sandboxes and players, which load on their own schedule) never count.
+//   recorder before the step does), and so does a new top-level document
+//   still on its way, asked for within NAVIGATION_CAP_MS. Older requests
+//   (long polls), kinds that may stay open for the whole session
+//   (IGNORED_REQUEST_TYPES), and requests of frames from another origin than
+//   the page (ads, embedded sandboxes and players, which load on their own
+//   schedule) never count.
 // - the page is quiet: content/settle.js, watching the top document only
 //   while a step waits, saw no DOM change in the viewport for DOM_QUIET_MS,
 //   no finite animation running, and a frame painted since.
@@ -148,8 +150,7 @@ export class Settler {
       timers: { cap: null, navigationCap: null, quiet: null },
     };
     for (const [id, request] of this.requests) {
-      // A new page still on its way is this step's too, however long ago it was asked for.
-      if (request.started < now - this.limits.lookbackMs && !request.document) continue;
+      if (!this.mayCount(request, now)) continue;
       wait.counted.add(id);
       if (request.document) wait.navigation = id;
     }
@@ -255,15 +256,26 @@ export class Settler {
 
   /**
    * Forgets requests too old to count for a step taken at `now`, except
-   * those the step waiting counts and a new page still on its way.
-   * Requests are kept in the order they started, so this stops at the
-   * first one young enough.
+   * those the step waiting counts. Requests are kept in the order they
+   * started, so this stops at the first one young enough.
    */
   forgetOldRequests(now) {
     for (const [id, request] of this.requests) {
       if (request.started >= now - this.limits.lookbackMs) break;
-      if (!request.document && !this.wait?.counted.has(id)) this.requests.delete(id);
+      if (!this.mayCount(request, now) && !this.wait?.counted.has(id)) this.requests.delete(id);
     }
+  }
+
+  /**
+   * Whether `request` counts for a step taken at `now`: it started within
+   * the lookback, or it is a new page still on its way, asked for within
+   * the navigation cap (a click on a link, then another click on the old
+   * page while the server is slow). One older than that (a server that
+   * never answers) would only hold every later step to the cap.
+   */
+  mayCount(request, now) {
+    const age = now - request.started;
+    return age <= this.limits.lookbackMs || (request.document && age <= this.limits.navigationCapMs);
   }
 
   /** What keeps the page of `wait` busy now, in the order of BUSY_REASONS in messages.js; empty once it settled. */
