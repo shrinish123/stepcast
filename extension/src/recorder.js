@@ -35,9 +35,8 @@
 // host leaving end it. Without the debugger:
 // - network requests come from chrome.webRequest (src/network-log.js):
 //   URLs, methods, statuses, headers, request bodies, the server's address
-//   and when each event came, and the bodies of the responses the page's
-//   own fetch() and XMLHttpRequest calls read, from a script in the page
-//   (content/page-network.js);
+//   and when each event came, but no response bodies: reading them from the
+//   page would change how it behaves;
 // - console calls and uncaught errors come from a script in the page
 //   (src/page-console.js), with the stacks of errors and warnings;
 // - screenshots come from chrome.tabs.captureVisibleTab (src/visible-tab.js),
@@ -66,10 +65,10 @@
 import { EXPAND_TIMEOUT_MS, EXPAND_TOTAL_MS, MAX_CALLS, MAX_EXPANDING, deepPreview, expandable } from './console-objects.js';
 import { FieldMask, FieldsUncovered, uncoverTab } from './field-mask.js';
 import * as messages from './messages.js';
-import { NetworkLog, isNoiseEvent, pageBody } from './network-log.js';
+import { NetworkLog, isNoiseEvent } from './network-log.js';
 import { MAX_ENTRIES, armConsole, consoleEvent, disarmConsole, droppedEvent } from './page-console.js';
 import { RECORDED_EVENTS } from './recorded-events.js';
-import { OMITTED, ResponseBodies } from './response-bodies.js';
+import { ResponseBodies } from './response-bodies.js';
 import { captureParams, looksUnchanged, prepareScreenshot } from './screenshots.js';
 import { PAGE_STATES, Settler } from './settle.js';
 import { TimeoutError, withTimeout } from './timing.js';
@@ -1305,12 +1304,11 @@ export class Recorder {
 
   /**
    * Console calls and errors content/console-relay.js reported from a tab
-   * recorded without the debugger, and the response bodies of its fetch()
-   * and XMLHttpRequest calls (`bodies`). Taken while the session stops too,
+   * recorded without the debugger. Taken while the session stops too,
    * for those its disarm sends. Returns whether the tab is recorded that
    * way, so a relay that is not wanted stops.
    */
-  onPageConsole(tabId, entries, dropped, bodies) {
+  onPageConsole(tabId, entries, dropped) {
     const session = this.sessions.get(tabId);
     // While it stops, what it sends comes from before (the page script stops first).
     const wanted = session?.consoleDraining > 0 || (session?.consoleArmed && session.debuggerFree);
@@ -1321,30 +1319,7 @@ export class Recorder {
     for (const [method, params, at] of events) {
       if (!this.post(session, messages.cdp(session.id, at ?? now, method, params))) break;
     }
-    if (Array.isArray(bodies)) this.postPageBodies(session, bodies.slice(0, MAX_ENTRIES), now);
     return true;
-  }
-
-  /**
-   * Sends the response bodies the page reported, each as the
-   * Network.responseBody of the request chrome.webRequest saw (by its
-   * address and method); one that matches none is dropped. They take from
-   * the recording's budget for bodies, as the debugger's do.
-   */
-  postPageBodies(session, bodies, now) {
-    for (const entry of bodies) {
-      if (!this.isCurrent(session)) return;
-      const checked = pageBody(entry);
-      const requestId = checked && session.network?.matchBody(checked.url, checked.method);
-      if (!requestId) continue;
-      const { url, method, mimeType, body, size, t } = checked;
-      const params = { requestId, url, method, mimeType, base64Encoded: false };
-      if (session.bodies.spend(body.length)) Object.assign(params, { body, size });
-      else Object.assign(params, { size, omitted: OMITTED.budget });
-      // The page's clock is the browser's, but the page sets the time: a believable one is taken.
-      const at = t !== undefined && t <= now && now - t <= 60 * 1000 ? t : now;
-      if (!this.post(session, messages.cdp(session.id, at, 'Network.responseBody', params))) return;
-    }
   }
 
   /** Tries to attach the debugger again after `delay` ms, unless it was tried REATTACH_LIMIT times already. */

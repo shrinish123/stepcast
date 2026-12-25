@@ -364,16 +364,6 @@ export class ResponseBodies {
     clearTimeout(timer);
   }
 
-  /**
-   * Takes `units` of the recording's budget for a body read some other way
-   * (content/page-network.js), and says whether there were that many left.
-   */
-  spend(units) {
-    if (units > this.budget) return false;
-    this.budget -= units;
-    return true;
-  }
-
   /** The debugger is gone: the requests it reported will not end, and their bodies cannot be read. */
   reset() {
     this.queue.length = 0;

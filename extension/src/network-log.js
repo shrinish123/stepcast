@@ -48,13 +48,6 @@ const EVENTS = [
 
 /** Requests followed at once; past this a new request is not recorded, so a page cannot grow the map without end. */
 export const MAX_OPEN_REQUESTS = 5000;
-/** fetch() and XMLHttpRequest requests that ended remembered, for the bodies the page reports of them (see matchBody). */
-export const MAX_FINISHED = 500;
-/** The longest address and MIME type of a body the page reports that are taken. */
-const MAX_BODY_URL = 64 * 1024;
-const MAX_BODY_MIME = 256;
-/** The body of a response the page reports, at most, in bytes of UTF-8, as the debugger's (src/response-bodies.js). */
-const MAX_PAGE_BODY_BYTES = 1024 * 1024;
 
 /** chrome.webRequest resource types, as the debugger names them. */
 const RESOURCE_TYPES = {
@@ -257,28 +250,6 @@ class Followed {
 }
 
 /**
- * A response body content/page-network.js reported, checked:
- * `{url, method, mimeType, body, size, t}`, or null when it is malformed or
- * too big.
- */
-export function pageBody(entry) {
-  if (!entry || typeof entry !== 'object') return null;
-  const { url, method, mimeType, body } = entry;
-  if (typeof url !== 'string' || url.length > MAX_BODY_URL || !/^https?:/i.test(url) || typeof body !== 'string') return null;
-  if (body.length > MAX_PAGE_BODY_BYTES) return null;
-  const size = new TextEncoder().encode(body).length;
-  if (size > MAX_PAGE_BODY_BYTES) return null;
-  return {
-    url: withoutFragment(url),
-    method: typeof method === 'string' && /^[A-Za-z-]{1,16}$/.test(method) ? method.toUpperCase() : 'GET',
-    mimeType: typeof mimeType === 'string' ? mimeType.slice(0, MAX_BODY_MIME) : '',
-    body,
-    size,
-    t: Number.isFinite(entry.t) ? entry.t : undefined,
-  };
-}
-
-/**
  * Follows the requests of one tab. `emit(method, params)` gets each event,
  * at the moment it happens. Listening costs Chrome a message to the service
  * worker per request of the tab, so it lasts only while the tab is recorded
@@ -301,55 +272,6 @@ export class NetworkLog {
     this.listeners = [];
     /** The address of the last document the tab requested for its top frame, until a page change takes it. */
     this.documentUrl = null;
-    /**
-     * The fetch() and XMLHttpRequest requests that ended and have no body
-     * yet, by `METHOD url`, oldest first; MAX_FINISHED of them in all.
-     * @type {Map<string, string[]>}
-     */
-    this.finished = new Map();
-    this.finishedCount = 0;
-  }
-
-  /**
-   * The request ID of the request the page's fetch() or XMLHttpRequest
-   * response at `url` (by `method`) was the answer to, which the page
-   * reported the body of (content/page-network.js), or null when none is
-   * known: the oldest such request that ended without a body yet, or else
-   * one still under way. Each request takes one body.
-   */
-  matchBody(url, method) {
-    const key = `${method} ${url}`;
-    const ids = this.finished.get(key);
-    if (ids?.length) {
-      const id = ids.shift();
-      if (ids.length === 0) this.finished.delete(key);
-      this.finishedCount -= 1;
-      return id;
-    }
-    for (const request of this.requests.values()) {
-      const { details } = request;
-      if (details.type === 'xmlhttprequest' && details.url === url && details.method === method && !request.bodied) {
-        request.bodied = true;
-        return requestId(details);
-      }
-    }
-    return null;
-  }
-
-  /** Remembers a fetch() or XMLHttpRequest request that ended, for its body. */
-  noteFinished(request, details) {
-    if (details.type !== 'xmlhttprequest' || request.bodied) return;
-    if (this.finishedCount >= MAX_FINISHED) {
-      // The oldest goes: its body, if it ever comes, is dropped.
-      const [key, ids] = this.finished.entries().next().value;
-      ids.shift();
-      if (ids.length === 0) this.finished.delete(key);
-      this.finishedCount -= 1;
-    }
-    const key = `${details.method} ${details.url}`;
-    if (!this.finished.has(key)) this.finished.set(key, []);
-    this.finished.get(key).push(requestId(details));
-    this.finishedCount += 1;
   }
 
   /** Notes that the tab requested `url` for its top frame before this log began (the debugger saw it). */
@@ -456,7 +378,6 @@ export class NetworkLog {
       case 'onCompleted':
         this.announce(request);
         this.emit('Network.loadingFinished', { requestId: requestId(details) });
-        this.noteFinished(request, details);
         this.end(id, request);
         break;
       case 'onErrorOccurred':

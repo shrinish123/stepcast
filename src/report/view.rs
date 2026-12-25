@@ -635,8 +635,8 @@ fn debugger_free_notice(rec: &Recording, stretch: &model::DebuggerFree) -> Strin
         ),
     };
     format!(
-        "{when} without Chrome's debugger: {}. Meanwhile network requests show no cookies, sizes or timing \
-         breakdown, and response bodies only of fetch and XHR calls made after stepcast's page script started; \
+        "{when} without Chrome's debugger: {}. Meanwhile network requests show no response bodies, cookies, sizes \
+         or timing breakdown; \
          console messages come from a script in the page (the browser's own messages are missing), \
          and screenshots were taken only while the tab was the one showing in its window.",
         stretch.reason
@@ -1161,7 +1161,7 @@ mod tests {
         let notices = ReportPage::new(&rec, &|_| None).notices;
         assert!(
             notices.iter().any(|n| n.starts_with(
-                "From 2.0s to 5.0s, this session was recorded without Chrome's debugger: Chrome cut off the debugger while the tab stayed open. Meanwhile network requests show no cookies"
+                "From 2.0s to 5.0s, this session was recorded without Chrome's debugger: Chrome cut off the debugger while the tab stayed open. Meanwhile network requests show no response bodies"
             )),
             "{notices:?}"
         );

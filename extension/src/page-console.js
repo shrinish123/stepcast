@@ -19,8 +19,6 @@ import { TimeoutError, withTimeout } from './timing.js';
 
 export const CONSOLE_RELAY = 'content/console-relay.js';
 export const PAGE_CONSOLE = 'content/page-console.js';
-/** Reports the bodies of the page's fetch() and XMLHttpRequest responses (see src/network-log.js), through the same relay. */
-export const PAGE_NETWORK = 'content/page-network.js';
 
 /** Runtime.consoleAPICalled types the page script reports. */
 const CONSOLE_TYPES = new Set([
@@ -33,7 +31,7 @@ const MAX_TEXT = 4000;
 const MAX_PROPERTIES = 100;
 const MAX_NESTED_PROPERTIES = 10;
 /** Levels of nested previews kept below a logged object, as content/page-console.js sends them. */
-const MAX_LEVELS = 3;
+const MAX_LEVELS = 1;
 const MAX_FRAMES = 20;
 const MAX_FRAME_TEXT = 2000;
 /** Entries taken from one batch; a page script sends no more than this. */
@@ -164,10 +162,9 @@ export function droppedEvent(count) {
   return ['Runtime.consoleAPICalled', { type: 'warning', args: [{ type: 'string', value: message }] }];
 }
 
-/** Run in the page's world of every frame: stops page-console.js and page-network.js. */
+/** Run in the page's world of every frame: stops page-console.js. */
 function disarmConsoleScript() {
   globalThis.__stepcastConsole?.disarm();
-  globalThis.__stepcastNetwork?.disarm();
 }
 
 /** Run in the isolated world of every frame: stops console-relay.js after it sent what it has. */
@@ -203,7 +200,7 @@ export async function armConsole(tabId, ms, stillWanted = () => true) {
   // The relay listens first, so nothing the page script reports is lost.
   await everyFrame(tabId, { files: [CONSOLE_RELAY] }, ms);
   if (!stillWanted()) return;
-  await everyFrame(tabId, { files: [PAGE_CONSOLE, PAGE_NETWORK], world: 'MAIN' }, ms);
+  await everyFrame(tabId, { files: [PAGE_CONSOLE], world: 'MAIN' }, ms);
 }
 
 /** Stops reporting the console of `tabId`: what is waiting is sent first. */

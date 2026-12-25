@@ -1214,29 +1214,6 @@ test('without the debugger, requests come from chrome.webRequest as the events t
   await recorder.stopAll();
 });
 
-test('without the debugger, a body the page reports is sent as the response body of the request webRequest saw', async () => {
-  const host = fakeHost();
-  const recorder = new Recorder(host);
-  fake.attachError = new Error(REFUSED);
-  await recorder.start(tab());
-  await until(() => pageScripts().includes('MAIN:content/page-console.js'));
-  assert.ok(fake.scripts.some((script) => script.files?.includes('content/page-network.js') && script.world === 'MAIN'));
-  host.sent = [];
-  const base = { tabId: 7, requestId: '50', frameId: 0, type: 'xmlhttprequest', method: 'GET', url: 'https://app.test/api/me' };
-  webRequest('onBeforeRequest', base);
-  webRequest('onSendHeaders', { ...base, requestHeaders: [] });
-  webRequest('onCompleted', { ...base, statusCode: 200 });
-  const t = Date.now() - 5;
-  const reported = { url: 'https://app.test/api/me', method: 'GET', mimeType: 'application/json', body: '{"name":"sam"}', size: 14, t };
-  assert.equal(recorder.onPageConsole(7, [], 0, [reported, { ...reported, url: 'https://app.test/other' }]), true);
-  const bodies = host.sent.filter((m) => m.method === 'Network.responseBody');
-  assert.deepEqual(bodies.map((m) => m.params), [
-    { requestId: 'webrequest-50', url: 'https://app.test/api/me', method: 'GET', mimeType: 'application/json', base64Encoded: false, body: '{"name":"sam"}', size: 14 },
-  ]);
-  assert.equal(bodies[0].t, t);
-  await recorder.stopAll();
-});
-
 test('a detach with the tab still open goes on without the debugger, tries again, and comes back after a new page', async () => {
   const host = fakeHost();
   const recorder = new Recorder(host, { reattachDelayMs: 0 });

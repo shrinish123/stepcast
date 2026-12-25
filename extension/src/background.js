@@ -248,11 +248,11 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     reply(sender.tab ? { recording: false, replay: false } : { ok: true });
     return false;
   }
-  // Console calls and errors, and response bodies, from content/console-relay.js, in a tab recorded without the debugger.
+  // Console calls and errors from content/console-relay.js, in a tab recorded without the debugger.
   if (message?.stepcast === 'console') {
     const tabId = sender.tab?.id;
     if (tabId === undefined) return false;
-    reply({ recording: recorder.onPageConsole(tabId, message.entries, message.dropped, message.bodies) });
+    reply({ recording: recorder.onPageConsole(tabId, message.entries, message.dropped) });
     return false;
   }
   if (message?.stepcast === 'replay') {

@@ -47,8 +47,12 @@
   /** Properties previewed of an argument, and of an object or array one of them holds. */
   const MAX_PROPERTIES = 100;
   const MAX_NESTED = 10;
-  /** Levels of objects inside a logged one that are previewed: `a.b.c.d`, as with the debugger. */
-  const MAX_LEVELS = 3;
+  /**
+   * Levels of objects inside a logged one that are previewed. One: reading
+   * deeper walks more of the page's objects, and a Proxy among them runs
+   * the page's own code at each step.
+   */
+  const MAX_LEVELS = 1;
   /** Characters a preview value takes at most, at the top and one level down (DevTools cuts them shorter). */
   const MAX_PREVIEW_STRING = 1000;
   const MAX_NESTED_STRING = 100;

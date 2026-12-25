@@ -279,7 +279,7 @@ test('an uncaught error carries its stack, read as data', () => {
   assert.deepEqual(event.exceptionDetails.stackTrace.callFrames[0].functionName, 'boom');
 });
 
-test('previews hold up to 100 properties, and below 10, three levels down at most', () => {
+test('previews hold up to 100 properties, and a level down 10, no deeper', () => {
   p.context.wide = Object.fromEntries(Array.from({ length: 120 }, (_, i) => [`k${i}`, i]));
   p.context.deep = { child: Object.fromEntries(Array.from({ length: 15 }, (_, i) => [`c${i}`, { grandchild: i }])), list: Array.from({ length: 12 }, (_, i) => i) };
   p.run('console.log(wide, deep)');
@@ -289,16 +289,7 @@ test('previews hold up to 100 properties, and below 10, three levels down at mos
   const [child, list] = deep.preview.properties;
   assert.equal(child.valuePreview.properties.length, 10);
   assert.equal(child.valuePreview.overflow, true);
-  assert.deepEqual(child.valuePreview.properties[0], {
-    name: 'c0', type: 'object', value: 'Object',
-    valuePreview: { type: 'object', overflow: false, properties: [{ name: 'grandchild', type: 'number', value: String(0) }], description: 'Object' },
-  }, 'previewed two levels down');
-  p.context.cycle = { name: 'loop' };
-  p.context.cycle.self = p.context.cycle;
-  p.run('console.log(cycle)');
-  const [cycle] = p.entries[p.entries.length - 1].args;
-  const level3 = cycle.preview.properties[1].valuePreview.properties[1].valuePreview.properties[1].valuePreview;
-  assert.equal(level3.properties[1].valuePreview, undefined, 'a cycle stops at three levels');
+  assert.deepEqual(child.valuePreview.properties[0], { name: 'c0', type: 'object', value: 'Object' }, 'no preview two levels down');
   assert.equal(list.valuePreview.subtype, 'array');
   assert.equal(list.valuePreview.description, 'Array(12)');
   assert.equal(list.valuePreview.properties.length, 10);
@@ -352,9 +343,7 @@ test('the checks keep stacks, subtypes and previews a level down, clipped', () =
   assert.equal(child.valuePreview.description, 'Array(2)');
   assert.equal(child.valuePreview.properties.length, 10);
   assert.equal(child.valuePreview.overflow, true);
-  const deepest = child.valuePreview.properties[0].valuePreview.properties[0].valuePreview.properties[0];
-  assert.equal(child.valuePreview.properties[0].subtype, undefined, 'no bad subtype');
-  assert.deepEqual(deepest, { name: 'y', type: 'object', value: 'Object' }, 'nothing past three levels');
+  assert.deepEqual(child.valuePreview.properties[0], { name: '0', type: 'object', value: 'Object' }, 'no bad subtype, nothing deeper');
   assert.equal(consoleEvent({ kind: 'console', type: 'log', args: [], stackTrace: { callFrames: [] } })[1].stackTrace, undefined);
 });
 
