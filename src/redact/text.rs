@@ -8,7 +8,10 @@
 //!    as `document.cookie` (see below);
 //! 4. URLs, of any scheme, including connection strings, and relative URLs
 //!    with a query or fragment (`/login?next=…`);
-//! 5. token shapes ([`rules::TOKEN_SHAPES`]);
+//! 5. token shapes ([`rules::TOKEN_SHAPES`]), and card numbers on their own:
+//!    13 to 19 digits, grouped by spaces or dashes or not, that pass the Luhn
+//!    check and start as a card network's do (2, 3, 4, 5 or 6; a millisecond
+//!    timestamp starts with 1);
 //! 6. JSON hidden in an encoding: base64 (`eyJ…`, `ew0K…`) and percent
 //!    encoding (`%7B%22…`), opened and masked whole if anything inside is
 //!    secret;
@@ -50,6 +53,27 @@ use std::ops::Range;
 use std::sync::LazyLock;
 
 /// The opening tag of an XML element: `<password>`, `<wsse:Password Type="…">`.
+/// A card number: Luhn-valid, and starting as Visa (4), Mastercard (51-55,
+/// 22-27), American Express and Diners (3), Discover, RuPay and UnionPay (6)
+/// numbers do.
+fn is_card_like(run: &str) -> bool {
+    let mut digits = run.bytes().filter(u8::is_ascii_digit);
+    let first = digits.next().unwrap_or(b'0');
+    let second = digits.next().unwrap_or(b'0');
+    let network = match first {
+        b'3' | b'4' | b'6' => true,
+        b'5' => (b'1'..=b'5').contains(&second),
+        b'2' => (b'2'..=b'7').contains(&second),
+        _ => false,
+    };
+    network && rules::is_card_number(run)
+}
+
+/// A run of 13 to 19 digits, optionally grouped by single spaces or dashes:
+/// what a card number looks like in free text.
+static DIGIT_RUN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b\d(?:[ -]?\d){12,18}\b").expect("digit run pattern is valid"));
+
 static XML_OPEN_TAG: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"<[A-Za-z_][\w.:-]*(?:\s[^<>]*)?>").expect("xml tag pattern is valid"));
 
@@ -134,6 +158,7 @@ impl Redactor {
         out = self.redact_cookie_text(&out, kind);
         out = self.redact_urls_in_text(&out);
         out = self.mask_token_shapes(&out);
+        out = self.mask_card_numbers(&out);
         out = self.mask_encoded_json(&out);
         out = self.mask_xml_elements(&out);
         self.mask_key_values(&out)
@@ -224,6 +249,33 @@ impl Redactor {
             masked.push_str(&out[last..]);
             out = masked;
         }
+        out
+    }
+
+    /// Card numbers on their own in the text: a run of digits that passes the
+    /// Luhn check and starts as a card network's number does. One in ten runs
+    /// of digits passes the check by chance, so the start rules out
+    /// timestamps and most ids.
+    fn mask_card_numbers(&mut self, text: &str) -> String {
+        if text.len() < 13 || text.bytes().filter(u8::is_ascii_digit).nth(12).is_none() {
+            return text.to_string();
+        }
+        let spans: Vec<Range<usize>> = DIGIT_RUN
+            .find_iter(text)
+            .filter(|run| is_card_like(run.as_str()))
+            .map(|run| run.range())
+            .collect();
+        if spans.is_empty() {
+            return text.to_string();
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0;
+        for span in spans {
+            out.push_str(&text[last..span.start]);
+            out.push_str(&self.mask(&text[span.clone()]));
+            last = span.end;
+        }
+        out.push_str(&text[last..]);
         out
     }
 
@@ -841,6 +893,30 @@ fn decode_entities(text: &str) -> (String, Vec<usize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_numbers_on_their_own_are_masked_and_other_digits_kept() {
+        let mut r = Redactor::new();
+        for card in [
+            "4111 1111 1111 1111",
+            "4242424242424242",
+            "5555-5555-5555-4444",
+            "378282246310005",
+            "6011111111111117",
+        ] {
+            let out = r.redact_text(&format!("paid with {card} today"));
+            assert_eq!(out, format!("paid with {MASK} today"), "{card}");
+        }
+        for kept in [
+            // A millisecond timestamp, a phone number, an order id that fails Luhn.
+            "at 1766568600123 ms",
+            "+91 98765 43210",
+            "order 4111111111111112",
+            "build 20261225143000",
+        ] {
+            assert_eq!(r.redact_text(kept), kept);
+        }
+    }
 
     #[test]
     fn entities_map_back_to_the_original() {
