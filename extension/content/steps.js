@@ -40,6 +40,8 @@
   const REDACTED = '[redacted]';
   /** What an app marks an element with to keep its text out. */
   const MASK = '[data-stepcast-mask]';
+  /** Node.DOCUMENT_FRAGMENT_NODE: what a shadow root is. */
+  const DOCUMENT_FRAGMENT_NODE = 11;
   // A rich editor (contenteditable) fires no change event, so what was typed
   // is reported when the person leaves it, sends it (a chat box cleared after
   // Enter), acts elsewhere, leaves the page, or pauses this long.
@@ -200,10 +202,13 @@
     let node = el;
     for (let hops = 0; node && hops < 64; hops += 1) {
       if (node.closest?.(MASK)) return true;
-      // A document's `host` can be one of its elements (`<form name="host">`).
+      // A shadow root, told by its node type, which works for the parent
+      // frame's nodes too (instanceof does not) and which a document's
+      // elements cannot stand in for, as they can for its `host`
+      // (`<form name="host">`).
       const root = node.getRootNode?.();
-      if (root instanceof ShadowRoot) {
-        node = root.host;
+      if (root?.nodeType === DOCUMENT_FRAGMENT_NODE) {
+        node = root.host ?? null;
         continue;
       }
       try {

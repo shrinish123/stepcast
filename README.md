@@ -205,14 +205,15 @@ What it keeps out:
   what is written in it: its text is masked in the replay, and what is typed
   in it is `[redacted]` in the step list. So is what is typed in a field
   inside a marked element or in an editor that holds a marked part (a
-  mention chip), and a `<select>` holding a marked option; marked text never names a step's element (a button whose
-  text holds a marked part is named by its other attributes).
-  The host masks text under `data-stepcast-mask` again itself, from the moment
-  the attribute appears (text recorded before stays as it was), and keeps it
-  masked if the attribute is taken away, until the page's next full snapshot.
-  The attribute masks text, not attributes: a placeholder, a `title` or a
-  button's label (`<input type="submit" value>`) inside a marked element is
-  still recorded; use `data-stepcast-block` for those. It does not change the
+  mention chip), and a `<select>` holding a marked option; marked text never
+  names a step's element (a button whose text holds a marked part is named
+  by its other attributes). The host masks text under `data-stepcast-mask`
+  again itself, from the moment the attribute appears (text recorded before
+  stays as it was), and keeps it masked if the attribute is taken away, until
+  the page's next full snapshot. In the replay the attribute masks text, not
+  attributes: a placeholder, a `title` or a button's label (`<input
+  type="submit" value>`) inside a marked element is still recorded; use
+  `data-stepcast-block` for those. It does not change the
   screenshots either, which show the page as it was on screen. The step list
   cannot see a mark around a frame from another origin, nor a marked part
   inside a component's own shadow root.

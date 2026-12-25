@@ -40,6 +40,7 @@ function eventTarget() {
 /** An open shadow root attached to `host`. */
 class FakeShadowRoot {
   constructor(host) {
+    this.nodeType = 11;
     this.host = host;
     this.mode = 'open';
     Object.assign(this, eventTarget());
@@ -598,6 +599,22 @@ test('a document whose `host` names one of its elements is not taken for a shado
   const form = new FakeElement('form', { attrs: { name: 'host' } });
   const field = new FakeElement('input', { attrs: { name: 'title' }, props: { value: 'framed', ownerDocument: { defaultView: { frameElement: frame } } } });
   field.getRootNode = () => ({ host: form, getElementById: () => null });
+  page.fire('change', field);
+  assert.equal(page.sent[0].value, '[redacted]');
+});
+
+test("a mark around a shadow host in the parent frame is seen, though its root is of the parent's realm", () => {
+  const page = loadPage();
+  const panel = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
+  const widget = new FakeElement('x-widget', { parent: panel });
+  // The parent frame's shadow root: not an instance of this frame's ShadowRoot.
+  const parentRealmRoot = { nodeType: 11, host: widget, getElementById: () => null };
+  const frame = new FakeElement('iframe', { parent: parentRealmRoot });
+  frame.getRootNode = () => parentRealmRoot;
+  const field = new FakeElement('input', {
+    attrs: { name: 'title' },
+    props: { value: 'framed', ownerDocument: { defaultView: { frameElement: frame } } },
+  });
   page.fire('change', field);
   assert.equal(page.sent[0].value, '[redacted]');
 });
