@@ -60,6 +60,9 @@ class Video {
     this.frames = null;
     this.lastFrame = null;
     this.repeatTimer = null;
+    /** Screencast frames received, and the number of the last one written: see frame. */
+    this.framesIn = 0;
+    this.framesOut = 0;
     /** Wall-clock time the first screencast frame was written. */
     this.firstFrameAt = null;
   }
@@ -192,12 +195,17 @@ export class Encoder {
   frame(session, data) {
     const video = this.videos.get(session);
     if (!video?.frames || video.stopReason || typeof data !== 'string') return;
+    // Decodes can finish out of order (a large frame after a small one):
+    // one that finishes after a later frame's is dropped, not written over it.
+    video.framesIn += 1;
+    const number = video.framesIn;
     this.platform.decodeJpeg(base64ToBytes(data)).then(
       (bitmap) => {
-        if (video.stopReason) {
+        if (video.stopReason || number < video.framesOut) {
           bitmap.close?.();
           return;
         }
+        video.framesOut = number;
         video.lastFrame?.close?.();
         video.lastFrame = bitmap;
         this.writeFrame(video, bitmap);

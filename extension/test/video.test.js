@@ -8,6 +8,12 @@ import { VideoCapture } from '../src/video.js';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
+/** Waits until `predicate` holds, up to about two seconds. */
+async function until(predicate) {
+  for (let i = 0; i < 200 && !predicate(); i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(predicate(), 'timed out waiting');
+}
+
 /** A promise to resolve by hand. */
 function deferred() {
   let resolve;
@@ -67,7 +73,12 @@ function fakeChrome() {
     debugger: {
       async sendCommand(target, method, params) {
         state.commands.push([method, params]);
-        if (method === 'Page.captureScreenshot') return { data: `/9j/frame${state.commands.length}` };
+        if (method === 'Page.captureScreenshot') {
+          if (state.captureGate) await state.captureGate.promise;
+          // A screencast frame answers the capture, as Chrome sends one, when told to.
+          if (state.onCapture) state.onCapture();
+          return { data: state.captureData ? state.captureData() : `/9j/frame${state.commands.length}` };
+        }
         return {};
       },
     },
@@ -329,16 +340,64 @@ test('a hidden tab, which gets no screencast frames, is filmed from frames captu
   await stopped;
 });
 
+const captures = () => fake.commands.filter(([method]) => method === 'Page.captureScreenshot').length;
+const framesSent = () => fake.toDocument.filter((m) => m.type === 'frame').map((m) => m.data);
+
+test('a capture of a hidden tab that Chrome answers with a screencast frame sends that frame alone', async () => {
+  fake.captureRefused = true;
+  fake.hidden = true;
+  const video = new VideoCapture();
+  const host = fakeHost();
+  let n = 0;
+  fake.onCapture = () => {
+    n += 1;
+    video.onScreencastFrame('s1', { data: `/9j/screencast${n}`, sessionId: n });
+  };
+  await video.start(session, host.post);
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  // Each capture's picture stays out: one frame of each moment, at the screencast's size.
+  assert.ok(captures() >= 2, String(captures()));
+  assert.deepEqual(framesSent(), Array.from({ length: n }, (_, i) => `/9j/screencast${i + 1}`));
+  video.discard('s1');
+});
+
+test('a hidden tab whose picture stays the same is asked less and less often, and never sent the same frame twice', async () => {
+  fake.captureRefused = true;
+  fake.hidden = true;
+  fake.captureData = () => '/9j/still';
+  const video = new VideoCapture();
+  const host = fakeHost();
+  await video.start(session, host.post);
+  // 500 ms, then 1 s, then 2 s between asks: in 2.5 s, three captures at most (a steady 2 a second would be six).
+  await new Promise((resolve) => setTimeout(resolve, 2500));
+  assert.ok(captures() <= 4, String(captures()));
+  assert.deepEqual(framesSent(), ['/9j/still']);
+  video.discard('s1');
+});
+
+test('a capture of a hidden tab that does not answer is not asked again until it does', async () => {
+  fake.captureRefused = true;
+  fake.hidden = true;
+  fake.captureGate = deferred();
+  const video = new VideoCapture();
+  const host = fakeHost();
+  await video.start(session, host.post);
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  assert.equal(captures(), 1, 'one capture in flight, none piled up behind it');
+  // Once it answers, the next comes at the usual interval.
+  fake.captureGate.resolve();
+  fake.captureGate = null;
+  await until(() => captures() === 2);
+  video.discard('s1');
+});
+
 test('a shown tab is filmed from the screencast alone', async () => {
   fake.captureRefused = true;
-  const video = new VideoCapture({ startTimeoutMs: 10 });
+  const video = new VideoCapture();
   const host = fakeHost();
-  fake.startGate = deferred();
-  const starting = video.start(session, host.post);
-  for (let i = 0; i < 20; i += 1) await tick();
-  assert.deepEqual(fake.commands.map(([method]) => method), ['Page.startScreencast']);
-  fake.startGate.resolve();
-  await starting;
+  await video.start(session, host.post);
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(captures(), 0);
   video.discard('s1');
 });
 

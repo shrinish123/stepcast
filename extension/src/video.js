@@ -24,11 +24,16 @@
 //   for Testing 160, one frame in 3 s from a hidden tab changing ten times
 //   a second, with or without Emulation.setFocusEmulationEnabled or
 //   Page.setWebLifecycleState 'active'. While the tab is hidden, the
-//   worker captures its frames itself instead, with Page.captureScreenshot
-//   (POLL_FPS a second, 10 to 100 ms each), which Chrome renders for a
-//   hidden tab too. A tab recorded without the debugger (src/recorder.js)
-//   has neither: its video, if it was filmed that way, stops when the
-//   debugger goes, and one that would start that way does not start.
+//   worker asks for frames itself (see pollWhileHidden): a
+//   Page.captureScreenshot, which Chrome answers with a screencast frame
+//   too, already at the screencast's size, and that frame is the one kept.
+//   Only one frame of each moment reaches the document, and a frame like
+//   the last one does not: a hidden tab that Chrome does not render again
+//   (headless Chrome returns its last picture over and over) is asked less
+//   and less often, down to once every POLL_MAX_INTERVAL_MS. A tab
+//   recorded without the debugger (src/recorder.js) has neither: its
+//   video, if it was filmed that way, stops when the debugger goes, and
+//   one that would start that way does not start.
 //
 // What survives what: the document keeps encoding if the worker is
 // suspended, but the worker cannot be suspended while it records (the host
@@ -58,25 +63,19 @@ const FRAME_INTERVAL_MS = 1000 / SCREENCAST_FPS;
 
 const SCREENCAST = { format: 'jpeg', quality: SCREENCAST_QUALITY, maxWidth: MAX_WIDTH, maxHeight: MAX_HEIGHT };
 /**
- * Frames a second captured one by one for a hidden tab, which gets no
- * screencast frames. Fewer than a screencast's: each is the tab's full
- * size (the document scales it down), and a hidden tab is an agent's,
- * whose steps are seconds apart.
+ * Frames a second asked for while the tab is hidden and changing. Fewer
+ * than a screencast's: a hidden tab is an agent's, whose steps are seconds
+ * apart.
  */
 export const POLL_FPS = 2;
-const POLL_INTERVAL_MS = 1000 / POLL_FPS;
-/** How long one captured frame may take; a hidden tab that does not answer is tried again at the next. */
-const POLL_TIMEOUT_MS = 2000;
+export const POLL_INTERVAL_MS = 1000 / POLL_FPS;
+/** The longest wait between two frames asked for, reached by doubling while they come back the same. */
+export const POLL_MAX_INTERVAL_MS = 8000;
+/** How long after a capture its screencast frame may come; without one, the capture's own picture is the frame. */
+const SCREENCAST_ANSWER_MS = 300;
+// No clip: a clip goes through device emulation, and the screencast then
+// sends frames of the clip's size (a 1 × 1 clip gives a 1 × 1 frame).
 const POLLED = { format: 'jpeg', quality: SCREENCAST_QUALITY };
-
-/** Whether `tabId` is not the tab its window shows, so Chrome sends no screencast frames for it. */
-async function hiddenTab(tabId) {
-  try {
-    return (await chrome.tabs.get(tabId)).active === false;
-  } catch {
-    return false;
-  }
-}
 const STOPPED_FIRST = 'the recording stopped before the video began';
 
 /** A promise with its resolve function. */
@@ -86,6 +85,23 @@ function deferred() {
     resolve = r;
   });
   return { promise, resolve };
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Whether `tabId` gets no screencast frames from Chrome: it is not the tab
+ * its window shows, or its window is minimised.
+ */
+async function hiddenTab(tabId) {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (tab.active === false) return true;
+    const window = await chrome.windows?.get(tab.windowId);
+    return window?.state === 'minimized';
+  } catch {
+    return false;
+  }
 }
 
 /** One tab's video, from its start until the document says it ended. */
@@ -105,10 +121,13 @@ class Recording {
     this.done = deferred();
     this.lastFrameAt = 0;
     this.ackTimer = null;
-    /** The next frame to capture while the tab is hidden (see pollWhileHidden). */
+    /** The next frame to ask for while the tab is hidden (see pollWhileHidden). */
     this.pollTimer = null;
-    /** Frames captured that way. */
-    this.polledFrames = 0;
+    /** The last frame sent to the document, base64, so the same one is not sent again. */
+    this.lastSent = null;
+    /** Screencast frames that came, and resolves the wait for the next one. */
+    this.screencastFrames = 0;
+    this.nextScreencast = null;
   }
 }
 
@@ -209,27 +228,54 @@ export class VideoCapture {
    */
   pollWhileHidden(recording) {
     const live = () => this.recordings.get(recording.id) === recording && !recording.stopping;
+    let interval = POLL_INTERVAL_MS;
     const tick = async () => {
       recording.pollTimer = null;
       if (!live()) return;
       if (await hiddenTab(recording.target.tabId)) {
-        try {
-          const { data } = await withTimeout(
-            chrome.debugger.sendCommand(recording.target, 'Page.captureScreenshot', POLLED),
-            POLL_TIMEOUT_MS,
-            'no frame in time',
-          );
-          if (live() && typeof data === 'string') {
-            this.tell(recording, 'frame', { data });
-            recording.polledFrames += 1;
-          }
-        } catch {
-          // The debugger went (the video stops with it), or the tab did not answer in time.
-        }
+        // One capture at a time: the next tick is set only once this one has answered.
+        const changed = await this.askForFrame(recording, live);
+        // A tab whose picture stays the same is asked less often, until it changes.
+        interval = changed ? POLL_INTERVAL_MS : Math.min(interval * 2, POLL_MAX_INTERVAL_MS);
+      } else {
+        interval = POLL_INTERVAL_MS;
       }
-      if (live()) recording.pollTimer = setTimeout(tick, POLL_INTERVAL_MS);
+      if (live()) recording.pollTimer = setTimeout(tick, interval);
     };
     tick();
+  }
+
+  /**
+   * Asks Chrome for a frame of the hidden tab: a capture, whose screencast
+   * frame is kept if one comes, as it is already at the screencast's size;
+   * otherwise the capture's own picture (which the document scales down).
+   * Resolves to whether a frame unlike the last one went to the document.
+   */
+  async askForFrame(recording, live) {
+    const before = recording.screencastFrames;
+    const sentBefore = recording.lastSent;
+    let data;
+    try {
+      ({ data } = await chrome.debugger.sendCommand(recording.target, 'Page.captureScreenshot', POLLED));
+    } catch {
+      // The debugger went (the video stops with it), or the tab is closing.
+      return false;
+    }
+    if (!live()) return false;
+    if (recording.screencastFrames === before) {
+      recording.nextScreencast ??= deferred();
+      await Promise.race([recording.nextScreencast.promise, sleep(SCREENCAST_ANSWER_MS)]);
+      if (!live()) return false;
+    }
+    if (recording.screencastFrames === before && typeof data === 'string') this.sendFrame(recording, data);
+    return recording.lastSent !== sentBefore;
+  }
+
+  /** Sends a frame to the document, unless it is the one sent last. */
+  sendFrame(recording, data) {
+    if (typeof data !== 'string' || data === recording.lastSent) return;
+    recording.lastSent = data;
+    this.tell(recording, 'frame', { data });
   }
 
   /** A video that could not start: says why to the host, and undoes what it began. */
@@ -328,7 +374,10 @@ export class VideoCapture {
   onScreencastFrame(sessionId, params) {
     const recording = this.recordings.get(sessionId);
     if (!recording || recording.source !== 'screencast' || recording.stopping) return;
-    this.tell(recording, 'frame', { data: params?.data });
+    this.sendFrame(recording, params?.data);
+    recording.screencastFrames += 1;
+    recording.nextScreencast?.resolve();
+    recording.nextScreencast = null;
     const wait = Math.max(0, FRAME_INTERVAL_MS - (Date.now() - recording.lastFrameAt));
     clearTimeout(recording.ackTimer);
     recording.ackTimer = setTimeout(() => {
