@@ -445,7 +445,7 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
     // One column beside the steps holds both, with a switch between them.
     assert_eq!(html.matches(r#"<div class="with-media">"#).count(), 1);
     assert!(html.contains(r#"<main class="has-media">"#));
-    assert!(html.contains(r##"<a href="#media">Replay and video</a>"##));
+    assert!(html.contains(r#"<section class="media" id="media" aria-label="Replay and video">"#));
     assert!(html.contains(r#"<div class="media-switch" role="tablist""#));
     let replay = html.find(r#"<section class="panel replay" id="replay""#).unwrap();
     let video = html
@@ -488,8 +488,8 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
     }
     assert_eq!(
         (scripts, hashes),
-        (3, 3),
-        "the report's, rrweb's replayer and the player"
+        (4, 4),
+        "the theme's, the report's, rrweb's replayer and the player"
     );
 
     // A video too large to embed plays from beside the report, with the replay.
@@ -503,7 +503,7 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
     assert!(html.contains("src=\"video.webm\""));
     let beside = self::policy(&html);
     assert!(beside.contains("media-src 'self' file:;"), "{beside}");
-    assert_eq!(beside.matches("'sha256-").count(), 3);
+    assert_eq!(beside.matches("'sha256-").count(), 4);
 
     // Without the video, the replay stays, alone, and no media may load.
     let html = build(&dir, VideoMode::Omit);
@@ -513,7 +513,7 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
     assert!(html.contains(r#"aria-label="Show the replay at 1.5s""#));
     let without = self::policy(&html);
     assert!(!without.contains("media-src"), "{without}");
-    assert_eq!(without.matches("'sha256-").count(), 3);
+    assert_eq!(without.matches("'sha256-").count(), 4);
 }
 
 /// A video without a replay: one panel, no switch, and only the report's own script.
@@ -524,10 +524,11 @@ fn a_report_with_only_a_video_has_no_replay_scripts() {
     let dir = record(&mut store, &[WEBM_START], Some("stopped"));
     let html = build(&dir, VideoMode::Auto);
     assert!(html.contains(r#"<div class="with-media">"#));
-    assert!(html.contains(r##"<a href="#media">Video</a>"##));
+    assert!(html.contains(r#"<section class="media" id="media" aria-label="Video">"#));
     assert!(!html.contains(r#"class="media-switch""#));
     assert!(!html.contains(r#"id="replay""#));
     assert!(!html.contains("data-start="));
-    assert_eq!(html.matches("<script").count(), 1);
-    assert_eq!(policy(&html).matches("'sha256-").count(), 1);
+    // The theme's and the page's own.
+    assert_eq!(html.matches("<script").count(), 2);
+    assert_eq!(policy(&html).matches("'sha256-").count(), 2);
 }

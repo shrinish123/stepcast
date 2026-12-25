@@ -11,6 +11,8 @@
   const controls = panel.querySelector('.replay-controls');
   const status = panel.querySelector('.replay-status');
   const playButton = panel.querySelector('.replay-play');
+  const playLabel = playButton.querySelector('.replay-play-label');
+  const playIcon = playButton.querySelector('.icon');
   const seek = panel.querySelector('.replay-seek');
   const clock = panel.querySelector('.replay-time');
   const speed = panel.querySelector('.replay-speed');
@@ -84,6 +86,9 @@
       const mark = document.createElement('span');
       mark.className = row.classList.contains('problem') ? 'replay-mark problem' : 'replay-mark';
       mark.style.left = `${(offset / Math.max(totalTime, 1)) * 100}%`;
+      // A click on a mark shows its row in the steps, and plays it.
+      mark.title = row.querySelector('.row-title')?.textContent ?? '';
+      mark.addEventListener('click', () => window.stepcast?.selectRow(row));
       marks.append(mark);
     }
 
@@ -99,7 +104,10 @@
 
     const playing = () => replayer.isPlaying();
     const setButton = () => {
-      playButton.textContent = playing() ? 'Pause' : 'Play';
+      const now = playing();
+      playLabel.textContent = now ? 'Pause' : 'Play';
+      playIcon.classList.toggle('i-play', !now);
+      playIcon.classList.toggle('i-pause', now);
     };
     let frame = 0;
     const follow = () => {
