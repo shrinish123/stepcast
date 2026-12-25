@@ -28,8 +28,9 @@ const COLUMNS = {
   'extension RSS MB': (r) => r.memory?.extensionRssMb,
   'browser RSS MB': (r) => r.memory?.browserRssMb,
   'host RSS MB': (r) => r.memory?.hostRssMb,
-  'host msgs/s': (r) => (r.host ? r.host.messages / (r.wallMs / 1000) : null),
-  'host KB/s': (r) => (r.host ? r.host.bytes / 1024 / (r.wallMs / 1000) : null),
+  // While the scenario ran; older results only have the whole session's.
+  'host msgs/s': (r) => ((r.window ?? r.host) ? (r.window ?? r.host).messages / (r.wallMs / 1000) : null),
+  'host KB/s': (r) => ((r.window ?? r.host) ? (r.window ?? r.host).bytes / 1024 / (r.wallMs / 1000) : null),
   'saved MB': (r) => (r.savedBytes ?? 0) / 1024 / 1024,
   'stop ms': (r) => r.stop?.ms,
   load: (r) => r.load,

@@ -69,7 +69,7 @@ function save() {
     // The run's folder is gone.
   }
 }
-const saver = setInterval(save, 1000);
+const saver = setInterval(save, 250);
 process.stdin.on('end', () => {
   save();
   host.stdin.end();

@@ -173,6 +173,24 @@ async function endTrace(cdp) {
   return Array.isArray(parsed) ? parsed : parsed.traceEvents;
 }
 
+function readStats(file) {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/** Messages and bytes in `after` that were not in `before`, in all and by type. */
+function statsDelta(before, after) {
+  const byType = {};
+  for (const [type, entry] of Object.entries(after.byType)) {
+    const was = before.byType[type] ?? { messages: 0, bytes: 0 };
+    if (entry.messages > was.messages) byType[type] = { messages: entry.messages - was.messages, bytes: entry.bytes - was.bytes };
+  }
+  return { messages: after.messages - before.messages, bytes: after.bytes - before.bytes, byType };
+}
+
 /** Resident memory of `pid` in MB, from ps. */
 function rssMb(pid) {
   return new Promise((done) => {
@@ -294,11 +312,13 @@ async function measure(context, { options, scenario }) {
     })()`);
   }
   const before = await metrics(page);
+  const hostBefore = readStats(context.statsFile);
   const load = loadavg()[0];
   const t0 = Date.now();
   await SCENARIOS[scenario].drive(page, options.seconds * 1000);
   const wallMs = Date.now() - t0;
   const after = await metrics(page);
+  const hostAfter = readStats(context.statsFile);
   if (options.profile) {
     for (const [name, target] of [['page', page], ['worker', sw]]) {
       if (!target) continue;
@@ -362,6 +382,8 @@ async function measure(context, { options, scenario }) {
     wallMs,
     cpu,
     counted,
+    // What the host was sent while the scenario ran (the tap saves its counts every 250 ms).
+    window: hostBefore && hostAfter ? statsDelta(hostBefore, hostAfter) : null,
     page: {
       scriptMs: (after.ScriptDuration - before.ScriptDuration) * 1000,
       taskMs: (after.TaskDuration - before.TaskDuration) * 1000,
