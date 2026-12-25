@@ -47,6 +47,8 @@
   /** Properties previewed of an argument, and of an object or array one of them holds. */
   const MAX_PROPERTIES = 100;
   const MAX_NESTED = 10;
+  /** Levels of objects inside a logged one that are previewed: `a.b.c.d`, as with the debugger. */
+  const MAX_LEVELS = 3;
   /** Characters a preview value takes at most, at the top and one level down (DevTools cuts them shorter). */
   const MAX_PREVIEW_STRING = 1000;
   const MAX_NESTED_STRING = 100;
@@ -185,11 +187,12 @@
 
   /**
    * One property of `value` as a preview entry, read as data, never through
-   * a getter, or null once the call's budget is spent. At the top level
-   * (`nested` false) an object or array it holds is previewed too
-   * (`valuePreview`), a level down it is not.
+   * a getter, or null once the call's budget is spent. An object or array
+   * it holds is previewed too (`valuePreview`), down to MAX_LEVELS levels
+   * below the logged one (`depth` is 0 for its own properties).
    */
-  function property(value, name, nested) {
+  function property(value, name, depth) {
+    const nested = depth > 0;
     if (budget <= 0) return null;
     const found = describeProperty(value, name);
     let entry;
@@ -197,10 +200,10 @@
       entry = { name, type: 'accessor', value: '(...)' };
     } else {
       entry = { name, ...short(found.value, nested ? MAX_NESTED_STRING : MAX_PREVIEW_STRING) };
-      if (!nested && isPreviewed(found.value)) {
+      if (depth < MAX_LEVELS && isPreviewed(found.value)) {
         // Charged first, so the nested preview cannot spend what this entry needs.
         budget -= name.length + entry.value.length + 32;
-        entry.valuePreview = inner(found.value);
+        entry.valuePreview = inner(found.value, depth + 1);
         return entry;
       }
     }
@@ -219,13 +222,13 @@
   }
 
   /** The preview of an object or array a property holds, a level down, as CDP's ObjectPreview. */
-  function inner(value) {
+  function inner(value, depth) {
     if (isArray(value) || isView(value)) {
       const length = typeof value.length === 'number' ? value.length : 0;
       const name = isArray(value) ? 'Array' : tagOf(value);
-      return { ...items(value, length, MAX_NESTED, true), description: `${name}(${length})` };
+      return { ...items(value, length, MAX_NESTED, depth), description: `${name}(${length})` };
     }
-    return { ...preview(value, MAX_NESTED, true), description: tagOf(value) };
+    return { ...preview(value, MAX_NESTED, depth), description: tagOf(value) };
   }
 
   function tagOf(value) {
@@ -243,7 +246,7 @@
    * are read; arrays and typed arrays, the usual huge values, are read by
    * index instead.)
    */
-  function preview(value, limit = MAX_PROPERTIES, nested = false) {
+  function preview(value, limit = MAX_PROPERTIES, depth = 0) {
     const properties = [];
     let overflow = false;
     try {
@@ -253,7 +256,7 @@
           overflow = true;
           break;
         }
-        const entry = property(value, name, nested);
+        const entry = property(value, name, depth);
         if (entry === null) {
           overflow = true;
           break;
@@ -267,12 +270,12 @@
   }
 
   /** The first items of an array or typed array, by index: its keys are never listed. */
-  function items(value, length, limit = MAX_PROPERTIES, nested = false) {
+  function items(value, length, limit = MAX_PROPERTIES, depth = 0) {
     const properties = [];
     let overflow = length > limit;
     try {
       for (let i = 0; i < Math.min(length, limit); i += 1) {
-        const entry = property(value, String(i), nested);
+        const entry = property(value, String(i), depth);
         if (entry === null) {
           overflow = true;
           break;

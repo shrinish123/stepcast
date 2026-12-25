@@ -63,7 +63,7 @@
 // gives up after START_TIMEOUT_MS, so the answer comes before the host stops
 // waiting.
 
-import { EXPAND_TIMEOUT_MS, MAX_EXPANDING, expandable, withFullerPreviews } from './console-objects.js';
+import { EXPAND_TIMEOUT_MS, EXPAND_TOTAL_MS, MAX_CALLS, MAX_EXPANDING, deepPreview, expandable } from './console-objects.js';
 import { FieldMask, FieldsUncovered, uncoverTab } from './field-mask.js';
 import * as messages from './messages.js';
 import { NetworkLog, isNoiseEvent, pageBody } from './network-log.js';
@@ -963,21 +963,26 @@ export class Recorder {
   /** `params` with the previews of the arguments at `indices` made fuller from the debugger; as they are where it does not answer. */
   async expandConsole(session, params, indices) {
     session.expanding += indices.length;
+    const ask = (objectId) =>
+      withTimeout(
+        chrome.debugger.sendCommand(session.target, 'Runtime.getProperties', { objectId, ownProperties: true, generatePreview: true }),
+        this.timeouts.expand,
+        'asking for the properties timed out',
+      ).catch(() => null);
+    // One budget of calls for the whole console call, spent object by object.
+    const budget = { calls: MAX_CALLS };
+    const expand = async () => {
+      const args = [...params.args];
+      for (const index of indices) {
+        const preview = await deepPreview(ask, args[index].objectId, args[index].preview, budget);
+        if (preview) args[index] = { ...args[index], preview };
+      }
+      return { ...params, args };
+    };
     try {
-      const results = await Promise.all(
-        indices.map((index) =>
-          withTimeout(
-            chrome.debugger.sendCommand(session.target, 'Runtime.getProperties', {
-              objectId: params.args[index].objectId,
-              ownProperties: true,
-              generatePreview: true,
-            }),
-            this.timeouts.expand,
-            'asking for the properties timed out',
-          ).catch(() => null),
-        ),
-      );
-      return withFullerPreviews(params, indices, results);
+      return await withTimeout(expand(), EXPAND_TOTAL_MS, 'expanding the logged objects timed out');
+    } catch {
+      return params;
     } finally {
       session.expanding -= indices.length;
     }

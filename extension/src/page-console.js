@@ -32,6 +32,8 @@ const MAX_TEXT = 4000;
 /** Properties of a preview, and of the preview of a value a property holds, as page-console.js reads them. */
 const MAX_PROPERTIES = 100;
 const MAX_NESTED_PROPERTIES = 10;
+/** Levels of nested previews kept below a logged object, as content/page-console.js sends them. */
+const MAX_LEVELS = 3;
 const MAX_FRAMES = 20;
 const MAX_FRAME_TEXT = 2000;
 /** Entries taken from one batch; a page script sends no more than this. */
@@ -53,7 +55,7 @@ function remoteObject(value) {
     const kept = text(value[field]);
     if (kept !== undefined) object[field] = kept;
   }
-  const preview = objectPreview(value.preview, MAX_PROPERTIES, true);
+  const preview = objectPreview(value.preview, MAX_PROPERTIES, 0);
   if (preview) {
     if (object.subtype === 'array') preview.subtype = 'array';
     else delete preview.subtype;
@@ -63,12 +65,13 @@ function remoteObject(value) {
 }
 
 /**
- * A Runtime.ObjectPreview from the page, `limit` properties at most; at the
- * top (`top`), each property may hold the preview of its own value
- * (`valuePreview`), one level down it may not. Null when it has no
- * properties list.
+ * A Runtime.ObjectPreview from the page, `limit` properties at most; each
+ * property may hold the preview of its own value (`valuePreview`), down to
+ * MAX_LEVELS levels below the logged object (`level` 0 is its own). Null
+ * when it has no properties list.
  */
-function objectPreview(value, limit, top) {
+function objectPreview(value, limit, level) {
+  const top = level === 0;
   const properties = value?.properties;
   if (!Array.isArray(properties)) return null;
   const preview = { type: 'object' };
@@ -85,8 +88,8 @@ function objectPreview(value, limit, top) {
     };
     if (SUBTYPES.has(property?.subtype)) kept.subtype = property.subtype;
     kept.value = text(property?.value) ?? '';
-    if (top) {
-      const inner = objectPreview(property?.valuePreview, MAX_NESTED_PROPERTIES, false);
+    if (level < MAX_LEVELS) {
+      const inner = objectPreview(property?.valuePreview, MAX_NESTED_PROPERTIES, level + 1);
       if (inner) kept.valuePreview = inner;
     }
     return kept;

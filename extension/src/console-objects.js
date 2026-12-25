@@ -30,20 +30,78 @@ export const MAX_VALUE_TEXT = 4000;
 export const EXPAND_TIMEOUT_MS = 500;
 /** Runtime.getProperties calls under way at once, per recording, at most. */
 export const MAX_EXPANDING = 8;
+/** Levels of properties a logged object keeps, its own first: `a.b.c.d`. */
+export const MAX_DEPTH = 4;
+/** Runtime.getProperties calls for one console call, at most. */
+export const MAX_CALLS = 24;
+/** Properties kept of an object below the one logged. */
+export const MAX_NESTED_PROPERTIES = 50;
+/** How long all the asking for one console call may take. */
+export const EXPAND_TOTAL_MS = 1500;
+
+/** A plain object or an array, whose own properties are what it holds. */
+const isContainer = (value) => value?.type === 'object' && (value.subtype === undefined || value.subtype === 'array') && typeof value.objectId === 'string';
+
+/**
+ * Whether Chrome's preview leaves something out: it overflows, or a
+ * property holds an object or array it shows only by name (`nested: Object`).
+ */
+export function previewIsShort(preview) {
+  if (!preview || typeof preview !== 'object') return true;
+  if (preview.overflow === true) return true;
+  const properties = Array.isArray(preview.properties) ? preview.properties : [];
+  return properties.some((p) => p?.type === 'object' && p.subtype !== 'null' && !p.valuePreview);
+}
 
 /**
  * The indices of the arguments of a Runtime.consoleAPICalled worth asking
- * the debugger for (plain objects whose preview overflows), MAX_EXPANDED at
- * most.
+ * the debugger for (plain objects and arrays whose preview leaves something
+ * out), MAX_EXPANDED at most.
  */
 export function expandable(params) {
   const args = Array.isArray(params?.args) ? params.args : [];
   const found = [];
   for (let i = 0; i < args.length && found.length < MAX_EXPANDED; i += 1) {
     const arg = args[i];
-    if (arg?.type === 'object' && arg.subtype === undefined && typeof arg.objectId === 'string' && arg.preview?.overflow === true) found.push(i);
+    if (isContainer(arg) && previewIsShort(arg.preview)) found.push(i);
   }
   return found;
+}
+
+/**
+ * The preview of the object `objectId`, `depth` levels down (1 for the
+ * logged object), with the objects and arrays inside it previewed in turn
+ * down to MAX_DEPTH, as far as `budget.calls` allows. `ask(objectId)` is
+ * Runtime.getProperties's answer, or null when it failed. Returns null when
+ * nothing could be read.
+ */
+export async function deepPreview(ask, objectId, preview, budget, depth = 1) {
+  if (budget.calls <= 0) return null;
+  budget.calls -= 1;
+  const result = await ask(objectId);
+  const descriptors = Array.isArray(result?.result) ? result.result : null;
+  if (!descriptors) return null;
+  const limit = depth === 1 ? MAX_PROPERTIES : MAX_NESTED_PROPERTIES;
+  const properties = [];
+  let overflow = false;
+  for (const descriptor of descriptors) {
+    const property = propertyPreview(descriptor);
+    if (property === null) continue;
+    if (properties.length === limit) {
+      overflow = true;
+      break;
+    }
+    const { value } = descriptor;
+    if (depth < MAX_DEPTH && isContainer(value) && budget.calls > 0) {
+      const base = value.preview && typeof value.preview === 'object'
+        ? value.preview
+        : { type: 'object', ...(value.subtype ? { subtype: value.subtype } : {}), description: property.value, overflow: false, properties: [] };
+      const nested = await deepPreview(ask, value.objectId, base, budget, depth + 1);
+      if (nested) property.valuePreview = nested;
+    }
+    properties.push(property);
+  }
+  return { ...(preview ?? { type: 'object' }), overflow, properties };
 }
 
 const clip = (text) => (text.length > MAX_VALUE_TEXT ? text.slice(0, MAX_VALUE_TEXT) : text);

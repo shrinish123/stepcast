@@ -3,11 +3,11 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { MAX_PROPERTIES, expandable, fullerPreview, propertyPreview, withFullerPreviews } from '../src/console-objects.js';
+import { MAX_CALLS, MAX_DEPTH, MAX_PROPERTIES, deepPreview, expandable, fullerPreview, propertyPreview, withFullerPreviews } from '../src/console-objects.js';
 
 const object = (objectId, overflow = true, extra = {}) => ({ type: 'object', className: 'Object', description: 'Object', objectId, preview: { type: 'object', description: 'Object', overflow, properties: [] }, ...extra });
 
-test('only plain objects whose previews overflow are asked for, three of a call at most', () => {
+test('only objects and arrays whose previews leave something out are asked for, three of a call at most', () => {
   const params = {
     type: 'log',
     args: [
@@ -22,7 +22,11 @@ test('only plain objects whose previews overflow are asked for, three of a call 
       object('8'),
     ],
   };
-  assert.deepEqual(expandable(params), [1, 6, 7]);
+  assert.deepEqual(expandable(params), [1, 3, 6]);
+  // A preview that names a nested object without showing it is short too.
+  const named = object('9', false);
+  named.preview.properties = [{ name: 'nested', type: 'object', value: 'Object' }];
+  assert.deepEqual(expandable({ type: 'log', args: [named] }), [0]);
   assert.deepEqual(expandable({ type: 'log' }), []);
 });
 
@@ -62,4 +66,38 @@ test('a fuller preview holds up to 100 properties, says whether there are more, 
   assert.equal(JSON.stringify(params), before);
   assert.deepEqual(out.args[0].preview.properties.map((p) => p.name), ['k0', 'k1']);
   assert.deepEqual(out.args[1], params.args[1], 'a failed call leaves the preview as Chrome sent it');
+});
+
+test('objects inside a logged object are read down to MAX_DEPTH levels, within the calls budget', async () => {
+  // {password, nested: {a: [1, 2, {b: 3}]}}, as Runtime.getProperties answers it.
+  const objects = {
+    root: [
+      { name: 'password', enumerable: true, isOwn: true, value: { type: 'string', value: 'x' } },
+      { name: 'nested', enumerable: true, isOwn: true, value: { type: 'object', description: 'Object', objectId: 'nested' } },
+    ],
+    nested: [{ name: 'a', enumerable: true, isOwn: true, value: { type: 'object', subtype: 'array', description: 'Array(3)', objectId: 'a' } }],
+    a: [
+      { name: '0', enumerable: true, isOwn: true, value: { type: 'number', value: 1, description: '1' } },
+      { name: '1', enumerable: true, isOwn: true, value: { type: 'number', value: 2, description: '2' } },
+      { name: '2', enumerable: true, isOwn: true, value: { type: 'object', description: 'Object', objectId: 'b' } },
+      { name: 'length', enumerable: false, isOwn: true, value: { type: 'number', value: 3 } },
+    ],
+    b: [{ name: 'b', enumerable: true, isOwn: true, value: { type: 'number', value: 3, description: '3' } }],
+  };
+  const asked = [];
+  const ask = async (id) => {
+    asked.push(id);
+    return { result: objects[id] };
+  };
+  const preview = await deepPreview(ask, 'root', { type: 'object', description: 'Object', overflow: false, properties: [] }, { calls: MAX_CALLS });
+  const b = preview.properties[1].valuePreview.properties[0].valuePreview.properties[2].valuePreview.properties[0];
+  assert.deepEqual(b, { name: 'b', type: 'number', value: '3' });
+  assert.equal(MAX_DEPTH, 4);
+  assert.deepEqual(asked, ['root', 'nested', 'a', 'b']);
+  // No calls left: nothing is read, and a failed read gives nothing.
+  assert.equal(await deepPreview(ask, 'root', {}, { calls: 0 }), null);
+  assert.equal(await deepPreview(async () => null, 'root', {}, { calls: 3 }), null);
+  // The budget is shared: one call reads only the top level.
+  const shallow = await deepPreview(ask, 'root', {}, { calls: 1 });
+  assert.equal(shallow.properties[1].valuePreview, undefined);
 });
