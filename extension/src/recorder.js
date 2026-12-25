@@ -79,25 +79,38 @@ import * as messages from './messages.js';
 import { NetworkLog, isNoiseEvent } from './network-log.js';
 import { MAX_ENTRIES, armConsole, consoleEvent, disarmConsole, droppedEvent } from './page-console.js';
 import { RECORDED_EVENTS } from './recorded-events.js';
-import { ResponseBodies } from './response-bodies.js';
+import { NETWORK_BODY_BYTES, ResponseBodies } from './response-bodies.js';
 import { captureParams, looksUnchanged, readScreenshot } from './screenshots.js';
 import { PAGE_STATES, Settler } from './settle.js';
 import { TimeoutError, withTimeout } from './timing.js';
 import { VideoCapture } from './video.js';
 import { ShotSkipped, VisibleTabCapture } from './visible-tab.js';
 
+/**
+ * The response bodies the page's renderer keeps for the debugger
+ * (Network.getResponseBody), in bytes, at most: in all, and of one. Chrome
+ * drops the oldest past the total, and keeps none larger than one body's
+ * limit. A body is read, if at all, as soon as its request ends, but a
+ * burst of requests (a page's first load: scripts, then JSON) can end
+ * faster than bodies are read, so the total holds dozens of large bodies;
+ * at Chrome's default (hundreds of MB) a page that fetched 2 MB of JSON
+ * every 2 s held 213 MB after 5 minutes of recording, against 2 MB without
+ * stepcast (see extension/bench/README.md).
+ */
+const NETWORK_BUFFER_BYTES = 64 * 1024 * 1024;
+/**
+ * The largest body Chrome keeps, and so the largest the recorder can read
+ * (src/response-bodies.js reads no larger one): defined there, with the
+ * other limits on bodies.
+ */
+export { NETWORK_BODY_BYTES };
+
 /** The domains to enable, and how. */
 const DOMAINS = [
   // Request bodies past 64 KiB are left out (requestWillBeSent says
   // hasPostData): an upload would otherwise travel to the host in full.
-  // Network.enable also takes maxTotalBufferSize and maxResourceBufferSize,
-  // the memory Chrome keeps response bodies in for Network.getResponseBody.
-  // stepcast asks for some bodies (src/response-bodies.js: documents,
-  // fetch() and XHR text, small pictures) as soon as each request ends, so
-  // Chrome's defaults, which keep them a while, are what it needs; the
-  // values are experimental and Chrome checks them against each other, so
-  // they are left alone.
-  ['Network', { maxPostDataSize: 64 * 1024 }],
+  // The response bodies kept are capped (see NETWORK_BUFFER_BYTES).
+  ['Network', { maxPostDataSize: 64 * 1024, maxTotalBufferSize: NETWORK_BUFFER_BYTES, maxResourceBufferSize: NETWORK_BODY_BYTES }],
   ['Runtime', {}],
   ['Log', {}],
   ['Page', {}],
@@ -1869,10 +1882,10 @@ export class Recorder {
     // such a screenshot is never taken for unchanged.
     const documentNumber = session.document;
     const sameDocument = documentNumber === documentBefore;
-    // A capture that cannot be read or encoded in time is sent as
-    // captured, so it never holds up the screenshots after it, or the stop.
-    // It is then a JPEG at the capture quality, larger than usual, but this
-    // is rare.
+    // A capture that cannot be read and encoded in time (one budget for
+    // both, from when the reading starts) is sent as captured, so it never
+    // holds up the screenshots after it, or the stop. It is then a JPEG at
+    // the capture quality, larger than usual, but this is rare.
     const asCaptured = { fingerprint: null, encode: async () => data, release() {} };
     // A step's screenshot captured byte for byte like the last one sent (a
     // click that changed nothing) is unchanged without being decoded; so it
@@ -1882,16 +1895,20 @@ export class Recorder {
     // is compared with the one sent just before it. A read that is not
     // needed after all is let go of unused.
     let reading = null;
-    const read = () =>
-      (reading ??= withTimeout(readScreenshot(data), this.timeouts.shot, 'reading the screenshot timed out').then(
+    let deadline = null;
+    const left = () => Math.max(0, deadline - Date.now());
+    const read = () => {
+      deadline ??= Date.now() + this.timeouts.shot;
+      return (reading ??= withTimeout(readScreenshot(data), left(), 'reading the screenshot timed out').then(
         (got) => {
           if (abandoned) got.release();
           return got;
         },
         () => asCaptured,
       ));
+    };
     let abandoned = false;
-    if (!(mayBeUnchanged && sameDocument && session.lastShot?.capture === data)) read();
+    if (!sameCapture()) read();
     const sent = session.shotsSent.then(async () => {
       try {
         // A stop does not wait for a screenshot it would not send.
@@ -1909,7 +1926,7 @@ export class Recorder {
           return;
         }
         // Encoded only now that it is sent whole: most of what a screenshot costs.
-        const picture = await withTimeout(shot.encode(), this.timeouts.shot, 'encoding the screenshot timed out').catch(() => data);
+        const picture = await withTimeout(shot.encode(), left(), 'encoding the screenshot timed out').catch(() => data);
         if (!wanted()) return;
         if (this.post(session, messages.shot(session.id, t, label, picture, wait))) {
           // One sent without a fingerprint is never repeated as unchanged.

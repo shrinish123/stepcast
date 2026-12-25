@@ -1,12 +1,12 @@
-// A small DevTools Protocol client over the browser's WebSocket, with
-// flattened sessions, so the benchmark needs no dependency: Node 22 has
-// WebSocket built in.
+// A small DevTools Protocol client, with flattened sessions, so the
+// benchmark needs no dependency. It talks to Chrome over the pipe of
+// --remote-debugging-pipe (file descriptors 3 and 4, messages ended by a
+// NUL byte), not a port: when this process ends, however it ends, the pipe
+// closes and Chrome exits with it, and its native host with Chrome.
 
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { setTimeout as sleep } from 'node:timers/promises';
 
 /** The Chrome for Testing that Playwright downloads, used unless CHROME names another. */
 export const DEFAULT_CHROME = join(
@@ -18,30 +18,38 @@ export const DEFAULT_CHROME = join(
 const COMMAND_TIMEOUT_MS = 120000;
 
 export class Cdp {
-  constructor(ws) {
-    this.ws = ws;
+  /**
+   * @param {import('node:stream').Writable} input Chrome's fd 3, which it reads commands from
+   * @param {import('node:stream').Readable} output Chrome's fd 4, which it writes answers and events to
+   */
+  constructor(input, output) {
+    this.input = input;
     this.nextId = 1;
     /** @type {Map<number, {resolve: Function, reject: Function, method: string}>} */
     this.pending = new Map();
     /** @type {Set<(message: object) => void>} */
     this.listeners = new Set();
-    ws.addEventListener('message', (event) => this.received(JSON.parse(event.data)));
-    ws.addEventListener('close', () => {
-      for (const { reject, method, timer } of this.pending.values()) {
-        clearTimeout(timer);
-        reject(new Error(`connection closed during ${method}`));
+    let partial = [];
+    output.on('data', (chunk) => {
+      let from = 0;
+      for (let end = chunk.indexOf(0); end !== -1; end = chunk.indexOf(0, from)) {
+        partial.push(chunk.subarray(from, end));
+        this.received(JSON.parse(Buffer.concat(partial).toString('utf8')));
+        partial = [];
+        from = end + 1;
       }
-      this.pending.clear();
+      if (from < chunk.length) partial.push(chunk.subarray(from));
     });
+    output.on('close', () => this.closed());
+    input.on('error', () => this.closed());
   }
 
-  static async connect(url) {
-    const ws = new WebSocket(url);
-    await new Promise((resolve, reject) => {
-      ws.addEventListener('open', resolve, { once: true });
-      ws.addEventListener('error', () => reject(new Error(`cannot connect to ${url}`)), { once: true });
-    });
-    return new Cdp(ws);
+  closed() {
+    for (const { reject, method, timer } of this.pending.values()) {
+      clearTimeout(timer);
+      reject(new Error(`connection closed during ${method}`));
+    }
+    this.pending.clear();
   }
 
   received(message) {
@@ -68,7 +76,7 @@ export class Cdp {
         reject(new Error(`${method} was not answered in ${COMMAND_TIMEOUT_MS / 1000} s`));
       }, COMMAND_TIMEOUT_MS);
       this.pending.set(id, { resolve, reject, method, timer });
-      this.ws.send(JSON.stringify(message));
+      this.input.write(`${JSON.stringify(message)}\0`);
     });
   }
 
@@ -101,7 +109,7 @@ export class Cdp {
   }
 
   close() {
-    this.ws.close();
+    this.input.end();
   }
 }
 
@@ -137,7 +145,7 @@ export async function launch({ chrome, profile, args = [], env = process.env }) 
     [
       '--headless=new',
       `--user-data-dir=${profile}`,
-      '--remote-debugging-port=0',
+      '--remote-debugging-pipe',
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-sync',
@@ -149,20 +157,18 @@ export async function launch({ chrome, profile, args = [], env = process.env }) 
       ...args,
       'about:blank',
     ],
-    { env, stdio: ['ignore', 'ignore', 'pipe'] },
+    { env, stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] },
   );
   let stderr = '';
   child.stderr.on('data', (chunk) => {
     stderr = (stderr + chunk).slice(-4000);
   });
+  const cdp = new Cdp(child.stdio[3], child.stdio[4]);
   try {
-    const portFile = join(profile, 'DevToolsActivePort');
-    for (let i = 0; i < 600 && !existsSync(portFile); i += 1) {
-      if (child.exitCode !== null) throw new Error(`Chrome exited (${child.exitCode}): ${stderr}`);
-      await sleep(100);
-    }
-    const [port, path] = readFileSync(portFile, 'utf8').trim().split('\n');
-    const cdp = await Cdp.connect(`ws://127.0.0.1:${port}${path}`);
+    // Answered once the browser is up; a browser that exits first fails the launch.
+    const exited = new Promise((_, reject) => child.once('exit', (code) => reject(new Error(`Chrome exited (${code}): ${stderr}`))));
+    exited.catch(() => {});
+    await Promise.race([cdp.send('Browser.getVersion'), exited]);
     return { cdp, child };
   } catch (error) {
     child.kill('SIGKILL');

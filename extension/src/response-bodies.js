@@ -37,8 +37,14 @@
 // Network.dataReceived events: the size of the body after it was
 // decompressed, which DevTools shows under the size it took on the wire).
 
-/** The text bodies sent at most, in bytes of UTF-8; a bigger one is left out, whole. */
-export const MAX_TEXT_BYTES = 1024 * 1024;
+/**
+ * The largest body Chrome keeps for the debugger to read (its
+ * maxResourceBufferSize, which src/recorder.js sets to this): a larger one
+ * is not kept, so it could not be read.
+ */
+export const NETWORK_BODY_BYTES = 1024 * 1024;
+/** The text bodies read at most, in bytes of UTF-8; a bigger one is left out, whole. Never more than Chrome keeps. */
+export const MAX_TEXT_BYTES = NETWORK_BODY_BYTES;
 /** The pictures sent at most, in bytes. */
 export const MAX_IMAGE_BYTES = 64 * 1024;
 /**
