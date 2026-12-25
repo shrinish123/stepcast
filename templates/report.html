@@ -228,18 +228,17 @@
   .jump { display: inline-flex; align-items: center; gap: 2px; margin-top: 4px; font-size: 13px; font-weight: 500; text-decoration: none; }
   .jump:hover { text-decoration: underline; }
   .jump::after { content: "\e5cc" / ""; font-family: "Material Symbols Outlined"; font-weight: 200; font-size: 16px; line-height: 1; }
-  .shot-button { display: block; padding: 0; margin: 0 0 6px; border: 1px solid var(--color-outline-variant); border-radius: var(--radius-md); background: var(--color-surface-container-low); cursor: zoom-in; max-width: min(560px, 100%); overflow: hidden; transition: border-color 150ms; }
+  /* A step's screenshot is a small thumbnail, so many steps fit; a click shows it at full width. */
+  .shot-button { display: block; padding: 0; margin: 0 0 6px; border: 1px solid var(--color-outline-variant); border-radius: var(--radius-md); background: var(--color-surface-container-low); cursor: zoom-in; max-width: 100%; overflow: hidden; transition: border-color 150ms; }
   .shot-button:hover { border-color: var(--color-outline); }
-  .shot-button img { display: block; width: 100%; height: auto; }
-  .shot-button[aria-pressed="true"] { max-width: 100%; cursor: zoom-out; }
+  .shot-button img { display: block; width: 128px; height: 80px; max-width: 100%; object-fit: cover; object-position: top left; }
+  .shot-button[aria-pressed="true"] { cursor: zoom-out; }
+  .shot-button[aria-pressed="true"] img { width: 100%; height: auto; object-fit: contain; }
   .timeline li:target { box-shadow: inset 3px 0 0 var(--color-primary); }
   .seek { font: inherit; font-size: 13px; color: var(--color-on-surface-muted); font-variant-numeric: tabular-nums; background: none; border: 0; padding: 1px 0 0; text-align: left; cursor: pointer; border-radius: var(--radius-chip); transition: color 150ms; }
   .seek:hover { color: var(--color-on-surface); text-decoration: underline; text-underline-offset: 3px; }
   .timeline li[data-at] { cursor: pointer; }
   .timeline li[data-at]:not(.problem):hover { background: var(--color-surface-container-low); }
-  .timeline li.current { box-shadow: inset 3px 0 0 var(--color-primary); }
-  .timeline li.current:not(.problem) { background: color-mix(in srgb, var(--color-primary) 6%, var(--color-surface-container)); }
-  .timeline li.current .seek { color: var(--color-primary); font-weight: 600; }
 
   /* ── The player (replay and video) with the devtools panel beside it; on a
      narrow screen, or widened, the panel is below the player ── */
@@ -247,9 +246,11 @@
   .media > .panel { margin-bottom: 0; }
   .media { display: grid; gap: 12px; align-content: start; min-width: 0; }
   @media (min-width: 1100px) {
-    .with-media:not(.wide) { grid-template-columns: minmax(0, 3fr) minmax(400px, 2fr); align-items: start; }
-    .with-media:not(.wide) > .media { position: sticky; top: 16px; }
-    .with-media:not(.wide) > .devtools.tabbed { position: sticky; top: 16px; height: calc(100vh - 32px); }
+    /* Side by side only once the panes are under tabs: without scripts the
+       tables need the whole width. */
+    .with-media:not(.wide):has(> .devtools.tabbed) { grid-template-columns: minmax(0, 3fr) minmax(400px, 2fr); align-items: start; }
+    .with-media:not(.wide):has(> .devtools.tabbed) > .media { position: sticky; top: 16px; }
+    .with-media:not(.wide) > .devtools.tabbed { position: sticky; top: 16px; height: clamp(min(480px, calc(100vh - 32px)), var(--media-h, 100vh), calc(100vh - 32px)); }
     .with-media.wide > .devtools.tabbed { height: calc(100vh - 32px); }
   }
 
@@ -258,7 +259,10 @@
      pane is a .panel; in the panel it loses its frame. ── */
   .devtools { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
   .devtools > .panel { margin-bottom: var(--space-page-gap); }
-  .devtools.tabbed { background: var(--color-surface-container); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-lg); overflow: hidden; }
+  .devtools.tabbed { background: var(--color-surface-container); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-lg); overflow: clip; }
+  /* Without a player the panel is as long as its pane: its tabs stay at the top. */
+  .workspace > .devtools.tabbed > .devtools-bar { position: sticky; top: 0; z-index: 3; }
+  .devtools.tabbed tr, .devtools.tabbed li { scroll-margin-top: 96px; }
   .devtools.tabbed > .panel { flex: 1 1 auto; min-height: 0; margin: 0; border: 0; border-radius: 0; overflow: auto; }
   .devtools.tabbed > .panel[hidden] { display: none; }
   .devtools.tabbed > .panel > .panel-header { position: sticky; top: 0; z-index: 2; background: var(--color-surface-container); }
@@ -277,11 +281,14 @@
   .devtools-tabs .chip[hidden] { display: none; }
   .devtools-tabs .chip + .chip { margin-left: -2px; }
   .devtools-widen { margin-left: auto; }
-  /* Rows the playhead has passed, and the one it is at, in every pane:
-     rows with data-at get .past and .current from the script. */
-  .devtools [data-at].past > :first-child, .devtools tr[data-at].past > td:first-child { color: var(--color-on-surface-variant); }
-  .devtools tr[data-at].current > td { background: color-mix(in srgb, var(--color-primary) 6%, var(--color-surface-container)); }
-  .devtools tr[data-at].current > td:first-child { box-shadow: inset 3px 0 0 var(--color-primary); }
+  /* The row the playhead is at, and the rows still to come, dimmed: two
+     elements the script moves over each list (rows get .past and .current
+     too, unstyled), so playback never restyles a long table. */
+  .sync-host { position: relative; }
+  .sync-current, .sync-veil { position: absolute; left: 0; top: 0; z-index: 1; pointer-events: none; will-change: transform; }
+  .sync-current[hidden], .sync-veil[hidden] { display: none; }
+  .sync-current { background: color-mix(in srgb, var(--color-primary) 8%, transparent); box-shadow: inset 3px 0 0 var(--color-primary); }
+  .sync-veil { background: color-mix(in srgb, var(--color-surface-container) 50%, transparent); }
   /* Key and value rows, for Info and any details list. */
   .kv { margin: 0; }
   .kv > div { display: grid; grid-template-columns: minmax(96px, 160px) minmax(0, 1fr); gap: 4px 16px; padding: 10px var(--space-panel-x); border-top: 1px solid var(--color-outline-variant); }
@@ -292,6 +299,10 @@
   .info-group:first-of-type { border-top: 0; }
   .kv dd .detail { margin-top: 2px; font-size: 13px; color: var(--color-on-surface-variant); }
   .media-switch { justify-self: start; }
+  /* Under the switch, the tab names the panel: no heading again, and a
+     header with nothing else to say goes. */
+  .media:has(> .media-switch:not([hidden])) > .panel > .panel-header > h2 { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .media:has(> .media-switch:not([hidden])) > .replay > .panel-header:not(:has(.replay-status:not(:empty))) { display: none; }
   .media > .panel[hidden] { display: none; }
   .replay-status:empty { display: none; }
   .replay-stage { position: relative; overflow: hidden; min-height: 160px; background: var(--color-surface-container-high); }
@@ -304,9 +315,11 @@
   .replay-seek { display: block; width: 100%; margin: 0; accent-color: var(--color-on-surface); }
   .replay-marks { position: absolute; left: 0; right: 0; bottom: -2px; height: 10px; pointer-events: none; }
   /* Each mark is a 2px line with a wider area to click. */
-  .replay-mark { position: absolute; top: 0; width: 10px; height: 10px; margin-left: -5px; pointer-events: auto; cursor: pointer; }
+  .replay-mark { position: absolute; top: 0; width: 10px; height: 10px; margin-left: -5px; padding: 0; border: 0; background: none; pointer-events: auto; cursor: pointer; }
+  .replay-mark:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 1px; }
   .replay-mark::before { content: ""; position: absolute; left: 4px; top: 2px; width: 2px; height: 6px; border-radius: 1px; background: var(--color-outline); }
   .replay-mark:hover::before { background: var(--color-on-surface); height: 8px; top: 1px; }
+  .replay-mark.problem { z-index: 1; }
   .replay-mark.problem::before { background: var(--color-error); }
   .replay-time { color: var(--color-on-surface-variant); font-size: 13px; }
   .replay-speed { height: var(--control-h); padding: 0 6px; }
@@ -375,7 +388,7 @@
     <div class="replay-stage"><noscript><p class="empty">Turn on JavaScript to play the replay.</p></noscript></div>
     <div class="replay-controls" hidden>
       <button type="button" class="button primary replay-play"><span class="icon i-play" aria-hidden="true"></span><span class="replay-play-label">Play</span></button>
-      <div class="replay-track"><input type="range" class="replay-seek" min="0" max="0" step="100" value="0" aria-label="Replay position"><div class="replay-marks" aria-hidden="true"></div></div>
+      <div class="replay-track"><input type="range" class="replay-seek" min="0" max="0" step="100" value="0" aria-label="Replay position"><div class="replay-marks"></div></div>
       <span class="replay-time num">0:00 / 0:00</span>
       <select class="replay-speed" aria-label="Playback speed"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select>
     </div>
@@ -393,18 +406,18 @@
 {% endif %}
 <section class="devtools" id="devtools" aria-label="Session details">
   <div class="devtools-bar" hidden>
-    <div class="devtools-tabs" role="tablist" aria-label="Session details">
-      <button type="button" role="tab" id="devtools-tab-steps" aria-controls="steps" aria-selected="true">Steps<span class="chip count" data-count>{{ self.step_count() }}</span></button>
-      <button type="button" role="tab" id="devtools-tab-console" aria-controls="console" aria-selected="false" tabindex="-1">Console<span class="chip count" data-count>{{ console.len() }}</span><span class="chip count bad" data-problems title="Errors"{% if self.console_problems() == 0 %} hidden{% endif %}>{{ self.console_problems() }}</span></button>
-      <button type="button" role="tab" id="devtools-tab-network" aria-controls="network" aria-selected="false" tabindex="-1">Network<span class="chip count" data-count>{{ requests.len() }}</span><span class="chip count bad" data-problems title="Failed"{% if self.network_problems() == 0 %} hidden{% endif %}>{{ self.network_problems() }}</span></button>
-      <button type="button" role="tab" id="devtools-tab-info" aria-controls="info" aria-selected="false" tabindex="-1">Info</button>
+    <div class="devtools-tabs" role="tablist" aria-label="Panes">
+      <button type="button" role="tab" id="devtools-tab-steps" aria-controls="steps" aria-selected="true" data-label="Steps" data-nouns="step steps">Steps<span class="chip count" data-count>{{ self.step_count() }}</span></button>
+      <button type="button" role="tab" id="devtools-tab-console" aria-controls="console" aria-selected="false" tabindex="-1" data-label="Console" data-nouns="message messages" data-problem-nouns="error errors">Console<span class="chip count" data-count>{{ console.len() }}</span><span class="chip count bad" data-problems title="Errors"{% if self.console_problems() == 0 %} hidden{% endif %}>{{ self.console_problems() }}</span></button>
+      <button type="button" role="tab" id="devtools-tab-network" aria-controls="network" aria-selected="false" tabindex="-1" data-label="Network" data-nouns="request requests" data-problem-nouns="failed failed">Network<span class="chip count" data-count>{{ requests.len() }}</span><span class="chip count bad" data-problems title="Failed"{% if self.network_problems() == 0 %} hidden{% endif %}>{{ self.network_problems() }}</span></button>
+      <button type="button" role="tab" id="devtools-tab-info" aria-controls="info" aria-selected="false" tabindex="-1" data-label="Info">Info</button>
     </div>
     {% if self.has_media() %}<button type="button" class="button ghost sm icon-only devtools-widen" aria-pressed="false" aria-label="Show the panel at full width, below the player" title="Full width"><span class="icon i-open-in-full" aria-hidden="true"></span></button>{% endif %}
   </div>
 <section class="panel" id="steps" aria-labelledby="steps-title">
   <div class="panel-header"><h2 id="steps-title">Steps</h2></div>
   {% if timeline.is_empty() %}<p class="empty">Nothing was recorded.</p>{% else %}
-  <ol class="timeline">
+  <div class="timeline-box"><ol class="timeline">
   {% for row in timeline %}
     <li class="{{ row.class }}"{% if let Some(id) = row.id %} id="{{ id }}"{% endif %}{% if self.has_media() %} data-at="{{ row.at }}"{% endif %}>
       {% if self.has_media() %}<button type="button" class="seek" aria-label="Show {{ self.media_name() }} at {{ row.time }}">{{ row.time }}</button>{% else %}<span class="time">{{ row.time }}</span>{% endif %}
@@ -421,7 +434,7 @@
       </div>
     </li>
   {% endfor %}
-  </ol>
+  </ol></div>
   {% endif %}
 </section>
 

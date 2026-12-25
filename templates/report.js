@@ -119,7 +119,8 @@
       pane.element.hidden = id !== name;
     }
     // The row the playhead is at, in sight in the pane just shown.
-    follow(panes.get(name), false);
+    place(panes.get(name));
+    follow(panes.get(name), true);
   };
 
   /** The pane holding `element`, if any. */
@@ -152,12 +153,122 @@
   };
 
   // ── Playback sync. Every pane's rows with data-at (ms after the recording
-  // started) are marked as the playhead passes them: .past for rows at or
-  // before it, .current (and aria-current) for the last of those. The list
-  // in sight follows playback, unless the reader scrolled it in the last few
-  // seconds. A .seek button in a row shows that moment in the player; a
-  // click anywhere on a step's row does too.
+  // started, in time order in the page) follow the playhead: .past for rows
+  // at or before it, .current (and aria-current) for the last of those. What
+  // the reader sees is drawn by two elements per list, moved rather than
+  // restyling rows, so a long table costs nothing per frame: a highlight on
+  // the current row, and once playback has started, a veil that dims the
+  // rows still to come. The list in sight follows playback, unless the
+  // reader scrolled it in the last few seconds. A .seek button in a row
+  // shows that moment in the player; a click anywhere on a step's row does
+  // too.
   const FOLLOW_PAUSE_MS = 4000;
+  // How often a playing list checks that its current row is still in sight.
+  const FOLLOW_CHECK_MS = 250;
+  // While playing, the highlight and the veil move at most this often: rows
+  // can pass faster than frames, and each move repaints a little.
+  const PLACE_MS = 50;
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  // Set once the reader plays or seeks: from then on rows to come are dimmed.
+  let engaged = false;
+
+  /** The list the rows are in: their table, ol or ul, or their parent. */
+  const listOf = (rows) => rows[0]?.closest('table, ol, ul') ?? rows[0]?.parentElement ?? null;
+
+  /**
+   * The element the overlays go in: the element around the list. A list
+   * straight inside its pane (the box that scrolls) gets a wrapper, so the
+   * overlays are never inside the list itself and scroll with it.
+   */
+  const hostOf = (pane, list) => {
+    if (!list) {
+      return null;
+    }
+    if (list.parentElement !== pane.element) {
+      return list.parentElement;
+    }
+    const wrapper = document.createElement('div');
+    list.before(wrapper);
+    wrapper.append(list);
+    return wrapper;
+  };
+
+  /** Whether `row` takes up room on the page (a filter may hide it). */
+  const onPage = (row) => row.isConnected && row.getClientRects().length > 0;
+
+  /**
+   * Moves the pane's highlight to its current row, and its veil from below
+   * the last row shown at or before the playhead to the end of the list.
+   * Sizes come from the list's own box, never from the host's scroll size,
+   * which would count the overlays themselves.
+   */
+  const place = (pane) => {
+    if (!pane.host || pane.element.hidden) {
+      return;
+    }
+    // Rows taken off the page wait for registerPanel to read the new ones;
+    // overlays taken off with the host's contents are put back.
+    if (!pane.list?.isConnected) {
+      return;
+    }
+    if (pane.highlight?.parentNode !== pane.host) {
+      overlay(pane);
+    }
+    const { host, highlight, veil, current, list } = pane;
+    const origin = host.getBoundingClientRect().top;
+    const listBox = list.getBoundingClientRect();
+    const width = `${listBox.width}px`;
+    const box = current && onPage(current) ? current.getBoundingClientRect() : null;
+    highlight.hidden = !box;
+    if (box) {
+      highlight.style.width = width;
+      highlight.style.height = `${box.height}px`;
+      highlight.style.transform = `translateY(${box.top - origin}px)`;
+    }
+    veil.hidden = !engaged;
+    if (engaged) {
+      let last = null;
+      for (let i = pane.index; i >= 0 && !last; i -= 1) {
+        last = onPage(pane.rows[i]) ? pane.rows[i] : null;
+      }
+      const top = (last ? last.getBoundingClientRect().bottom : listBox.top) - origin;
+      veil.style.width = width;
+      veil.style.height = `${Math.max(0, listBox.bottom - origin - top)}px`;
+      veil.style.transform = `translateY(${top}px)`;
+    }
+  };
+
+  /** Puts the highlight and the veil beside the list the pane's rows are in. */
+  function overlay(pane) {
+    const list = listOf(pane.rows);
+    if (list && list === pane.list && pane.highlight?.parentNode === pane.host) {
+      return;
+    }
+    pane.highlight?.remove();
+    pane.veil?.remove();
+    pane.resized?.disconnect();
+    pane.list = list;
+    pane.host = hostOf(pane, list);
+    if (!pane.host) {
+      return;
+    }
+    pane.host.classList.add('sync-host');
+    const make = (className) => {
+      const element = document.createElement('div');
+      element.className = className;
+      element.setAttribute('aria-hidden', 'true');
+      element.hidden = true;
+      return element;
+    };
+    pane.veil = make('sync-veil');
+    pane.highlight = make('sync-current');
+    pane.host.append(pane.veil, pane.highlight);
+    // Rows that grow or hide (details opened, a filter, a picture loaded)
+    // move the rows below them. The list, not the host: the overlays are
+    // in the host, and moving them must not call this again.
+    pane.resized = new ResizeObserver(() => place(pane));
+    pane.resized.observe(list);
+  }
 
   /** Reads a pane's rows: elements with data-at, in time order. */
   const readRows = (pane, rows) => {
@@ -173,6 +284,8 @@
     pane.times = list.map((row) => Number(row.dataset.at));
     pane.index = -1;
     pane.current = null;
+    overlay(pane);
+    place(pane);
   };
 
   /** The index of the last of `times` at or before `at`; -1 for none. */
@@ -191,28 +304,74 @@
     return low - 1;
   };
 
-  /** Keeps the pane's current row in sight, if the pane scrolls and is shown. */
-  function follow(pane, smooth) {
+  /**
+   * Brings the pane's current row into sight, if the pane scrolls and is
+   * shown, and the reader has not just scrolled it. A scroll this started
+   * and still running is left to finish, unless `force`. Smooth only for a
+   * short way, at most every FOLLOW_CHECK_MS, and not when the reader asks
+   * for less motion.
+   */
+  function follow(pane, force) {
     const row = pane?.current;
-    if (!row || pane.element.hidden || Date.now() - pane.scrolledAt < FOLLOW_PAUSE_MS) {
+    const box = pane?.element;
+    if (!row || box.hidden || !onPage(row)) {
       return;
     }
-    const box = pane.element;
+    const now = performance.now();
+    if (now - pane.scrolledAt < FOLLOW_PAUSE_MS || (!force && now < pane.smoothUntil)) {
+      return;
+    }
     if (box.scrollHeight <= box.clientHeight) {
       return;
     }
     const header = box.querySelector(':scope > .panel-header');
-    const top = row.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop;
     const covered = header && getComputedStyle(header).position === 'sticky' ? header.offsetHeight : 0;
-    if (top < box.scrollTop + covered || top + row.offsetHeight > box.scrollTop + box.clientHeight) {
-      box.scrollTo({ top: top - covered - box.clientHeight / 3, behavior: smooth ? 'smooth' : 'auto' });
+    const rowBox = row.getBoundingClientRect();
+    const top = rowBox.top - box.getBoundingClientRect().top + box.scrollTop;
+    if (top >= box.scrollTop + covered && top + rowBox.height <= box.scrollTop + box.clientHeight) {
+      return;
     }
+    const target = Math.min(box.scrollHeight - box.clientHeight, Math.max(0, top - covered - (box.clientHeight - covered) / 3));
+    const smooth = !reducedMotion.matches
+      && Math.abs(target - box.scrollTop) <= box.clientHeight
+      && now - pane.followedAt > FOLLOW_CHECK_MS;
+    pane.followedAt = now;
+    if (Math.abs(target - box.scrollTop) < 1) {
+      return;
+    }
+    // Its scroll events, between where it starts and where it goes, are not
+    // the reader's until `scrollend`, however late a busy page delivers
+    // them; the time is only a backstop. A smooth scroll is left to finish.
+    pane.ownScrolling = true;
+    pane.ownScrollUntil = now + 3000;
+    pane.ownScrollTarget = target;
+    pane.ownScrollRange = [Math.min(box.scrollTop, target) - 2, Math.max(box.scrollTop, target) + 2];
+    pane.smoothUntil = smooth ? now + 1000 : 0;
+    box.scrollTo({ top: target, behavior: smooth ? 'smooth' : 'auto' });
   }
 
-  /** Marks `row` as the pane's current one. */
-  const setCurrent = (pane, row) => {
-    if (row === pane.current) {
+  /** place(), at most every PLACE_MS: now, or once when that time is up. */
+  const placeSoon = (pane) => {
+    if (pane.placeTimer) {
       return;
+    }
+    const wait = pane.placedAt + PLACE_MS - performance.now();
+    if (wait <= 0) {
+      pane.placedAt = performance.now();
+      place(pane);
+      return;
+    }
+    pane.placeTimer = setTimeout(() => {
+      pane.placeTimer = 0;
+      pane.placedAt = performance.now();
+      place(pane);
+    }, wait);
+  };
+
+  /** Marks `row` as the pane's current one; `soon` moves the highlight with placeSoon(). */
+  const setCurrent = (pane, row, soon = false) => {
+    if (row === pane.current) {
+      return false;
     }
     pane.current?.classList.remove('current');
     pane.current?.removeAttribute('aria-current');
@@ -221,10 +380,21 @@
       row.classList.add('current');
       row.setAttribute('aria-current', pane.element.id === 'steps' ? 'step' : 'true');
     }
+    if (soon) {
+      placeSoon(pane);
+    } else {
+      place(pane);
+    }
+    return true;
   };
 
-  /** Marks the rows of `pane` at `at`. */
-  const markPane = (pane, at, smooth) => {
+  /**
+   * Marks the rows of `pane` at `at`. `how` says whether the list follows:
+   * 'play' (it is playing: when the current row changes, and every
+   * FOLLOW_CHECK_MS in case it went out of sight), 'jump' (when the current
+   * row changes), or null (it does not).
+   */
+  const markPane = (pane, at, how) => {
     const index = lastAtOrBefore(pane.times, at);
     if (index !== pane.index) {
       const [from, to] = index > pane.index ? [pane.index + 1, index] : [index + 1, pane.index];
@@ -233,16 +403,80 @@
       }
       pane.index = index;
     }
-    setCurrent(pane, pane.rows[index] ?? null);
-    if (smooth !== null) {
-      follow(pane, smooth);
+    const playing = how === 'play';
+    const changed = setCurrent(pane, pane.rows[index] ?? null, playing);
+    if (how === null) {
+      return;
+    }
+    // When the current row changes, and while playing every
+    // FOLLOW_CHECK_MS too, which brings back a row that went out of sight.
+    // follow() scrolls only when the row is out of sight.
+    if (changed || (playing && performance.now() - pane.followedAt > FOLLOW_CHECK_MS)) {
+      follow(pane, false);
     }
   };
 
-  const markAll = (at, smooth) => {
+  const markAll = (at, how) => {
     for (const pane of panes.values()) {
-      markPane(pane, at, smooth);
+      markPane(pane, at, how);
     }
+  };
+
+  /** From the first play or seek on, rows to come are dimmed. */
+  const engage = () => {
+    if (!engaged) {
+      engaged = true;
+      for (const pane of panes.values()) {
+        place(pane);
+      }
+    }
+  };
+
+  /** Listens for the reader scrolling `element`, which pauses following. */
+  const watchScrolling = (pane, element) => {
+    if (pane.watched.has(element)) {
+      return;
+    }
+    pane.watched.add(element);
+    const byReader = () => {
+      pane.scrolledAt = performance.now();
+      pane.ownScrolling = false;
+      pane.smoothUntil = 0;
+    };
+    // A scroll this did not start: a scrollbar dragged, find in page,
+    // autoscroll, a script. Also one during its own scroll that lands
+    // outside the way that scroll goes.
+    element.addEventListener('scroll', () => {
+      if (pane.element !== element) {
+        return;
+      }
+      const [from, to] = pane.ownScrollRange;
+      const top = element.scrollTop;
+      // Its own: inside the way its scroll goes while that runs, or at the
+      // place it went (a smooth scroll can report its last spot twice).
+      const atTarget = Math.abs(top - pane.ownScrollTarget) < 2;
+      const own = performance.now() <= pane.ownScrollUntil && top >= from && top <= to && (pane.ownScrolling || atTarget);
+      if (!own) {
+        byReader();
+      }
+    }, { passive: true });
+    element.addEventListener('scrollend', () => {
+      pane.ownScrolling = false;
+      pane.smoothUntil = 0;
+    });
+    for (const type of ['wheel', 'touchmove', 'pointerdown']) {
+      element.addEventListener(type, (event) => {
+        // A press on a control (a row's time, a filter) is not scrolling.
+        if (pane.element === element && !(type === 'pointerdown' && event.target.closest('button, input, select, label, a, summary'))) {
+          byReader();
+        }
+      }, { passive: true });
+    }
+    element.addEventListener('keydown', (event) => {
+      if (pane.element === element && ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) {
+        byReader();
+      }
+    });
   };
 
   /**
@@ -253,21 +487,28 @@
   const registerPanel = (name, element, rows) => {
     let pane = panes.get(name);
     if (!pane) {
-      pane = { element, rows: [], times: [], index: -1, current: null, scrolledAt: 0 };
-      panes.set(name, pane);
-      // The reader's own scrolling pauses following for a moment.
-      const scrolled = () => {
-        pane.scrolledAt = Date.now();
+      pane = {
+        element,
+        rows: [],
+        times: [],
+        index: -1,
+        current: null,
+        host: null,
+        scrolledAt: -Infinity,
+        followedAt: -Infinity,
+        placedAt: -Infinity,
+        placeTimer: 0,
+        ownScrollUntil: 0,
+        ownScrollRange: [0, 0],
+        ownScrollTarget: 0,
+        ownScrolling: false,
+        smoothUntil: 0,
+        watched: new WeakSet(),
       };
-      element.addEventListener('wheel', scrolled, { passive: true });
-      element.addEventListener('touchmove', scrolled, { passive: true });
-      element.addEventListener('keydown', (event) => {
-        if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) {
-          scrolled();
-        }
-      });
+      panes.set(name, pane);
     }
     pane.element = element;
+    watchScrolling(pane, element);
     readRows(pane, rows);
     if (lastAt !== null) {
       markPane(pane, lastAt, null);
@@ -301,13 +542,20 @@
    * as it plays. A pinned row stays marked while the player plays up to it,
    * or stands at its moment (another row may share it).
    */
-  const moved = (id, at, playing) => {
+  const moved = (id, at, playing, first = false) => {
     if (id !== shown || !Number.isFinite(at)) {
       return;
     }
     lastAt = at;
+    if (playing) {
+      engage();
+    }
     for (const listener of listeners) {
-      listener(at, playing);
+      try {
+        listener(at, playing);
+      } catch (error) {
+        console.error(error);
+      }
     }
     if (pinnedUntil !== null) {
       const before = playing ? at < pinnedUntil : Math.abs(at - pinnedUntil) <= 0.5;
@@ -316,7 +564,9 @@
       }
       pinnedUntil = null;
     }
-    markAll(at, playing ? true : null);
+    // Moved while paused (the position bar, the other player) is a jump;
+    // a player saying where it is as it arrives moves no list.
+    markAll(at, playing ? 'play' : first ? null : 'jump');
   };
 
   const register = (id, player) => {
@@ -329,7 +579,7 @@
     if (wanted !== null) {
       player.show(wanted, false);
     } else {
-      moved(id, player.now() ?? NaN, false);
+      moved(id, player.now() ?? NaN, false, true);
     }
   };
 
@@ -344,7 +594,10 @@
     }
     wanted = at;
     pinnedUntil = at;
-    markAll(at, null);
+    if (players.size > 0) {
+      engage();
+    }
+    markAll(at, row ? null : 'jump');
     const pane = row ? paneOf(row) : null;
     if (pane) {
       setCurrent(pane, row);
@@ -384,7 +637,7 @@
       pinnedUntil = null;
       players.get(id)?.show(at, false);
       lastAt = at;
-      markAll(at, false);
+      markAll(at, 'jump');
     }
   };
 
@@ -414,6 +667,25 @@
     });
   }
 
+  /** A tab's name for screen readers: "Console, 5 messages, 2 errors". */
+  const labelTab = (tab) => {
+    const words = (text) => (text ?? '').split(' ');
+    const said = (chip, [one, many]) => {
+      const n = Number(chip.textContent.replace(/,/g, ''));
+      return `${chip.textContent} ${n === 1 ? one : many}`;
+    };
+    const parts = [tab.dataset.label];
+    const total = tab.querySelector('[data-count]');
+    if (total && tab.dataset.nouns) {
+      parts.push(said(total, words(tab.dataset.nouns)));
+    }
+    const bad = tab.querySelector('[data-problems]');
+    if (bad && !bad.hidden && tab.dataset.problemNouns) {
+      parts.push(said(bad, words(tab.dataset.problemNouns)));
+    }
+    tab.setAttribute('aria-label', parts.join(', '));
+  };
+
   // The panes and their tabs.
   if (devtools) {
     for (const tab of devtoolsTabs) {
@@ -425,8 +697,18 @@
         registerPanel(element.id, element);
       }
     }
+    for (const tab of devtoolsTabs) {
+      labelTab(tab);
+    }
     devtools.classList.add('tabbed');
     devtools.querySelector('.devtools-bar').hidden = false;
+    // Beside the player, the panel is as tall as it (within the window), so
+    // their bottoms line up.
+    if (media) {
+      new ResizeObserver(([entry]) => {
+        devtools.style.setProperty('--media-h', `${Math.round(entry.borderBoxSize?.[0]?.blockSize ?? media.offsetHeight)}px`);
+      }).observe(media);
+    }
     shownPane = null;
     selectPane(devtoolsTabs[0]?.getAttribute('aria-controls'));
     const tabList = devtools.querySelector('.devtools-tabs');
@@ -476,7 +758,7 @@
     if (row.hidden) {
       filterOf(row)?.set(false);
     }
-    pane.scrolledAt = Date.now();
+    pane.scrolledAt = performance.now();
     row.scrollIntoView({ block: 'center' });
     if (row.dataset.at !== undefined) {
       seek(Number(row.dataset.at), { row });
@@ -501,6 +783,14 @@
       selectPane(pane.element.id);
     }
     if (target.tagName !== 'TR' && target.tagName !== 'LI') {
+      // A pane: bring the panel into sight, when stacked below the player
+      // or at full width it may be far down the page.
+      if (pane && devtools) {
+        const box = devtools.getBoundingClientRect();
+        if (box.top < 0 || box.top > window.innerHeight - 120) {
+          devtools.scrollIntoView({ block: 'start' });
+        }
+      }
       return;
     }
     if (target.hidden) {
@@ -511,7 +801,7 @@
       details.open = true;
     }
     if (pane) {
-      pane.scrolledAt = Date.now();
+      pane.scrolledAt = performance.now();
     }
     target.scrollIntoView({ block: 'center' });
   };
@@ -561,8 +851,12 @@
    *   pane, scroll to it and seek to it.
    * - setCount(name, count, problems): the numbers on a pane's tab.
    * - now(): where the player in sight is, or null before it says.
+   * - pane(): the name of the pane in sight.
    *
-   * A `stepcast:ready` event on document says it is there.
+   * Pane code that may run before this: use window.stepcast if it is
+   * there, else wait for the `stepcast:ready` event on document. Rows must
+   * be in time order in the page: the veil dims everything below the
+   * current row.
    */
   window.stepcast = {
     registerPanel,
@@ -584,8 +878,12 @@
         bad.textContent = Number(problems).toLocaleString('en-US');
         bad.hidden = !problems;
       }
+      if (tab) {
+        labelTab(tab);
+      }
     },
     now: () => lastAt,
+    pane: () => shownPane,
   };
   document.dispatchEvent(new Event('stepcast:ready'));
 

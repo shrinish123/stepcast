@@ -56,6 +56,14 @@ pub enum Verdict {
     Drop,
 }
 
+/// Keys each cache of what the rules say about a key keeps, at most (JSON
+/// keys, query keys, header names): keys repeat (every element of an array
+/// has the same ones, every request most of the last one's headers), so
+/// most lookups find theirs.
+const MAX_KNOWN_KEYS: usize = 4096;
+/// Longer keys are not kept: they are rarely repeated (cache keys, URLs).
+const MAX_KNOWN_KEY_LEN: usize = 64;
+
 /// Redacts the events of one session and counts what it replaced.
 #[derive(Debug, Default)]
 pub struct Redactor {
@@ -63,6 +71,51 @@ pub struct Redactor {
     memory: SecretMemory,
     /// How deep the redactor is inside encoded values (`?next=%2Fcb%3Ftoken%3D…`).
     nesting: u8,
+    /// What the rules say about JSON keys met so far ([`Redactor::field_key`]).
+    known_keys: HashMap<String, FieldKey>,
+    /// The same for query and form keys ([`Redactor::query_key`]).
+    known_query_keys: HashMap<String, rules::KeyFacts>,
+    /// The same for header names ([`Redactor::header_rule`]).
+    known_headers: HashMap<String, HeaderRule>,
+}
+
+/// How the values of a header are redacted, by its name: in this order,
+/// auth challenges are kept, cookies masked per cookie, credentials keep
+/// their scheme, other sensitive headers are masked whole, URL headers get
+/// URL redaction, and the rest are read as text.
+#[derive(Debug, Clone, Copy)]
+enum HeaderRule {
+    Kept,
+    Cookies,
+    Credential,
+    Masked,
+    Url,
+    Text,
+}
+
+/// What `cache` holds for `key`, or `find()` kept for the next time when the
+/// key is short enough. A full cache is emptied, so it stays bounded.
+fn known<V: Copy>(cache: &mut HashMap<String, V>, key: &str, find: impl FnOnce() -> V) -> V {
+    if let Some(value) = cache.get(key) {
+        return *value;
+    }
+    let value = find();
+    if key.len() <= MAX_KNOWN_KEY_LEN {
+        if cache.len() >= MAX_KNOWN_KEYS {
+            cache.clear();
+        }
+        cache.insert(key.to_string(), value);
+    }
+    value
+}
+
+/// What [`Redactor::redact_field`] needs to know about a key. It depends on
+/// the key alone, so it is worked out once per key and kept.
+#[derive(Debug, Clone, Copy)]
+struct FieldKey {
+    facts: rules::KeyFacts,
+    /// [`is_url_key`].
+    url: bool,
 }
 
 impl Redactor {
@@ -113,10 +166,13 @@ impl Redactor {
     /// Whether a value is a remembered secret or has a token shape, whatever
     /// key it is stored under.
     fn is_known_or_token_shaped(&self, value: &str) -> bool {
-        self.memory.contains(value)
-            || rules::TOKEN_SHAPES
-                .iter()
-                .any(|shape| !shape.needs_token_like_value && !shape.secrets(value).is_empty())
+        if self.memory.contains(value) {
+            return true;
+        }
+        let candidates = rules::token_shape_candidates(value);
+        rules::TOKEN_SHAPES.iter().enumerate().any(|(index, shape)| {
+            !shape.needs_token_like_value && candidates.may_match(index) && !shape.secrets(value).is_empty()
+        })
     }
 
     /// Redacts a header map (`{"Authorization": "..."}`) in place.
@@ -132,11 +188,11 @@ impl Redactor {
         let Value::Object(map) = headers else { return };
         for (name, value) in map.iter_mut() {
             match value {
-                Value::String(text) => *text = self.redact_header_value(name, text),
+                Value::String(text) => self.redact_header_in_place(name, text),
                 Value::Array(items) => {
                     for item in items {
                         if let Value::String(text) = item {
-                            *text = self.redact_header_value(name, text);
+                            self.redact_header_in_place(name, text);
                         }
                     }
                 }
@@ -145,19 +201,26 @@ impl Redactor {
         }
     }
 
-    fn redact_header_value(&mut self, name: &str, text: &str) -> String {
-        if text.is_empty() || rules::is_challenge_header(name) {
-            text.to_string()
-        } else if rules::is_cookie_header(name) {
-            self.redact_cookies(name, text)
-        } else if rules::keeps_auth_scheme(name) {
-            self.redact_credential(name, text)
-        } else if rules::is_sensitive_header(name) {
-            self.mask_key(name, text)
-        } else if rules::is_url_header(name) {
-            self.redact_url(text)
-        } else {
-            self.redact_text_as(text, text::TextKind::HeaderValue)
+    /// One header value, replaced only when its redaction differs.
+    fn redact_header_in_place(&mut self, name: &str, text: &mut String) {
+        if let Some(redacted) = self.header_value_changed(name, text) {
+            *text = redacted;
+        }
+    }
+
+    /// A header value redacted by its header's rule, or `None` when it comes
+    /// out as it went in.
+    fn header_value_changed(&mut self, name: &str, text: &str) -> Option<String> {
+        if text.is_empty() {
+            return None;
+        }
+        match self.header_rule(name) {
+            HeaderRule::Kept => None,
+            HeaderRule::Cookies => Some(self.redact_cookies(name, text)),
+            HeaderRule::Credential => Some(self.redact_credential(name, text)),
+            HeaderRule::Masked => Some(self.mask_key(name, text)),
+            HeaderRule::Url => self.url_changed(text),
+            HeaderRule::Text => self.redact_text_changed(text, text::TextKind::HeaderValue),
         }
     }
 
@@ -189,7 +252,7 @@ impl Redactor {
                     items.iter_mut().for_each(|item| self.redact_json(item));
                 }
             }
-            Value::String(text) => *text = self.redact_text(text),
+            Value::String(text) => self.redact_string(text),
             _ => {}
         }
     }
@@ -218,30 +281,63 @@ impl Redactor {
         self.redact_keys(map);
     }
 
+    /// What the rules say about `key`, kept for the keys met again.
+    fn field_key(&mut self, key: &str) -> FieldKey {
+        known(&mut self.known_keys, key, || FieldKey {
+            facts: rules::KeyFacts::of(key, KeyContext::Data),
+            url: is_url_key(key),
+        })
+    }
+
+    /// What the rules say about `key` in a query string or form, kept for
+    /// the keys met again (`page`, `limit`, `utm_source`, ...).
+    fn query_key(&mut self, key: &str) -> rules::KeyFacts {
+        known(&mut self.known_query_keys, key, || {
+            rules::KeyFacts::of(key, KeyContext::Url)
+        })
+    }
+
+    /// Which rule redacts the values of the header `name`, kept for the
+    /// names met again: each request repeats most of the last one's.
+    fn header_rule(&mut self, name: &str) -> HeaderRule {
+        known(&mut self.known_headers, name, || {
+            if rules::is_challenge_header(name) {
+                HeaderRule::Kept
+            } else if rules::is_cookie_header(name) {
+                HeaderRule::Cookies
+            } else if rules::keeps_auth_scheme(name) {
+                HeaderRule::Credential
+            } else if rules::is_sensitive_header(name) {
+                HeaderRule::Masked
+            } else if rules::is_url_header(name) {
+                HeaderRule::Url
+            } else {
+                HeaderRule::Text
+            }
+        })
+    }
+
     /// Redacts the value of one field of an object by its key.
     fn redact_field(&mut self, key: &str, child: &mut Value) {
+        let FieldKey { facts, url } = self.field_key(key);
         match child {
-            Value::Number(_) if rules::is_counter_key(key) => {}
+            Value::Number(_) if facts.counter => {}
             // `{"Authorization": "Bearer …"}` keeps its scheme, as the header does.
-            Value::String(text) if rules::is_authorization_key(key) && starts_with_auth_scheme(text) => {
+            Value::String(text) if facts.authorization && starts_with_auth_scheme(text) => {
                 *text = self.redact_credential(key, text)
             }
-            Value::String(text) if rules::is_ordinary_value_for(key, text) => {}
-            Value::Object(fields) if rules::is_sensitive_key(key, KeyContext::Data) && is_schema(fields) => {
-                self.redact_schema(fields)
+            Value::String(text) if facts.is_ordinary_value(text) => {}
+            Value::Object(fields) if facts.sensitive && is_schema(fields) => self.redact_schema(fields),
+            _ if facts.sensitive => self.mask_all(child, rules::recall_for(key)),
+            Value::String(text) if url => {
+                if let Some(redacted) = self.url_or_text_changed(text) {
+                    *text = redacted;
+                }
             }
-            _ if rules::is_sensitive_key(key, KeyContext::Data) => {
-                self.mask_all(child, rules::recall_for(key))
-            }
-            Value::String(text) if is_url_key(key) => *text = self.redact_url_or_text(text),
-            Value::String(text)
-                if rules::may_hold_shaped_secret(key) && rules::is_shaped_secret(key, text) =>
-            {
+            Value::String(text) if facts.shaped && rules::is_shaped_secret(key, text) => {
                 *text = self.mask(text)
             }
-            Value::Number(n)
-                if rules::may_hold_shaped_secret(key) && rules::is_shaped_secret(key, &n.to_string()) =>
-            {
+            Value::Number(n) if facts.shaped && rules::is_shaped_secret(key, &n.to_string()) => {
                 self.mask_leaf(child, Recall::IfTokenLike)
             }
             _ => self.redact_json(child),
@@ -259,6 +355,9 @@ impl Redactor {
     /// The next number to try is kept per key, so many equal keys cost one
     /// lookup each.
     fn redact_keys(&mut self, map: &mut Map<String, Value>) {
+        if !map.keys().any(|key| may_hide_a_secret(key)) {
+            return;
+        }
         let renamed: Vec<Option<String>> = map
             .keys()
             .map(|key| {
@@ -355,12 +454,13 @@ impl Redactor {
         }
     }
 
-    /// A field named like a URL may still hold something else, such as a curl command.
-    fn redact_url_or_text(&mut self, value: &str) -> String {
+    /// A field named like a URL may still hold something else, such as a
+    /// curl command. `None` when it comes out as it went in.
+    fn url_or_text_changed(&mut self, value: &str) -> Option<String> {
         if url::looks_like_url(value) {
-            self.redact_url(value)
+            self.url_changed(value)
         } else {
-            self.redact_text(value)
+            self.redact_text_changed(value, text::TextKind::Free)
         }
     }
 

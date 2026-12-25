@@ -43,7 +43,7 @@
   // PROTOCOL in src/messages.js, which this classic script cannot import:
   // sent with each message, so a service worker older than this file is
   // found out. test/protocol.test.js keeps the copies equal.
-  const PROTOCOL = 3;
+  const PROTOCOL = 4;
 
   // What an element is called and whether its value is secret, shared with
   // content/replay.js so the steps and the replay mask the same fields.
@@ -157,8 +157,17 @@
     }
   }
 
+  /**
+   * Whether the page is being left (pagehide): typing reported now is sent
+   * with `leaving`, as the next page has replaced this one, or is about to,
+   * and a screenshot of the step would show that page (src/recorder.js).
+   */
+  let leaving = false;
+
   function send(kind, el, value, t) {
-    post({ stepcast: 'step', kind, element: describe(el), url: location.href, t, value });
+    const step = { stepcast: 'step', kind, element: describe(el), url: location.href, t, value };
+    if (leaving) step.leaving = true;
+    post(step);
   }
 
   /**
@@ -420,7 +429,14 @@
   let armsAtHide = -1;
 
   function onPageHide(event) {
-    flushTyping();
+    // Only the top document leaving takes the page away from the step's
+    // screenshot; a frame inside it that navigates does not.
+    leaving = window === window.top;
+    try {
+      flushTyping();
+    } finally {
+      leaving = false;
+    }
     if (event.persisted) armsAtHide = arms;
   }
 

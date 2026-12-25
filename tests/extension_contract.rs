@@ -11,7 +11,7 @@ const MESSAGES_JS: &str = include_str!("../extension/src/messages.js");
 
 /// The protocol and the fixture as they were when the protocol was last
 /// raised; see [`a_changed_fixture_is_a_reason_to_raise_the_protocol`].
-const PINNED_FIXTURE: (u32, u64) = (3, 3888371215872229298);
+const PINNED_FIXTURE: (u32, u64) = (4, 642280681679607452);
 
 /// The names in `RECORDED_EVENTS`. Every entry must be a plain quoted string,
 /// so a list this parser cannot read fails the test instead of shrinking it.

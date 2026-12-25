@@ -165,7 +165,7 @@ fn for_each_record(mut reader: impl BufRead, mut add: impl FnMut(Record)) -> Res
             continue;
         }
         // As deep as the host reads what it writes (see `crate::json`).
-        match crate::json::from_slice(&line) {
+        match Record::from_json(&line) {
             Ok(record) => add(record),
             Err(_) if line.last() != Some(&b'\n') => return Ok(()),
             Err(err) => return Err(anyhow!("{EVENTS_FILE} line {number}: {}", describe(&err))),

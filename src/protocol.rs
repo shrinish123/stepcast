@@ -40,8 +40,9 @@ pub type RequestId = u64;
 /// record nothing but its screenshots, without an error anywhere.
 ///
 /// 1 is every extension from before the field existed (version 0.1.0),
-/// whose `hello` has no `protocol`. 3 added the `environment` message.
-pub const PROTOCOL: u32 = 3;
+/// whose `hello` has no `protocol`. 3 added limits to `session-start`; 4
+/// added the `environment` message.
+pub const PROTOCOL: u32 = 4;
 
 /// For `skip_serializing_if`: a `false` flag is left out, so messages and
 /// records without it look as they did before it existed (`video`,
@@ -120,6 +121,9 @@ pub enum FromExtension {
     },
     /// A tab started recording. `request` echoes the [`ToExtension::Start`]
     /// that asked for it; a recording started another way (the popup) has none.
+    /// `limits` says, for people, what the recording will lack: a tab Chrome
+    /// refused the debugger has screenshots only while it is the tab showing
+    /// in its window, and no video. Empty, and left out, when it lacks nothing.
     SessionStart {
         session: String,
         t: Millis,
@@ -128,6 +132,12 @@ pub enum FromExtension {
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request: Option<RequestId>,
+        #[serde(
+            default,
+            deserialize_with = "null_as_default",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        limits: Vec<String>,
     },
     /// A Chrome DevTools Protocol event from the recorded tab.
     Cdp {
@@ -324,6 +334,156 @@ pub struct Connection {
     /// Round-trip time in milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rtt: Option<f64>,
+}
+
+impl FromExtension {
+    /// Parses one message, as [`crate::json::from_slice`] does. The messages
+    /// that make up most of a recording (`cdp`, `replay`, `video-chunk`,
+    /// `shot`) are read straight into their variant when their `type` comes
+    /// first, as the extension sends it: serde reads an internally tagged
+    /// enum by buffering the whole message first, which for a CDP event or a
+    /// replay batch costs as much again as parsing it. Any other message, or
+    /// one whose `type` is elsewhere, goes through the enum as before.
+    pub fn from_json(bytes: &[u8]) -> serde_json::Result<Self> {
+        use crate::json::from_slice;
+        match crate::json::leading_type(bytes) {
+            Some("cdp") => from_slice::<direct::Cdp>(bytes).map(Into::into),
+            Some("replay") => from_slice::<direct::Replay>(bytes).map(Into::into),
+            Some("video-chunk") => from_slice::<direct::VideoChunk>(bytes).map(Into::into),
+            Some("shot") => from_slice::<direct::Shot>(bytes).map(Into::into),
+            _ => from_slice(bytes),
+        }
+    }
+}
+
+impl Record {
+    /// Parses one line of `events.jsonl`, as [`crate::json::from_slice`]
+    /// does, reading CDP events, nearly every line, straight into their
+    /// variant (see [`FromExtension::from_json`]).
+    pub fn from_json(bytes: &[u8]) -> serde_json::Result<Self> {
+        match crate::json::leading_type(bytes) {
+            Some("cdp") => crate::json::from_slice::<direct::CdpRecord>(bytes).map(Into::into),
+            _ => crate::json::from_slice(bytes),
+        }
+    }
+}
+
+/// The variants [`FromExtension::from_json`] and [`Record::from_json`] read
+/// directly, field for field as the enums declare them. Each has a `type`
+/// field of its own, so a message with two `type`s is refused as the enum
+/// refuses it; its value was read by [`crate::json::leading_type`].
+mod direct {
+    use super::*;
+    use serde::de::IgnoredAny;
+
+    #[derive(Deserialize)]
+    pub struct Cdp {
+        #[serde(rename = "type")]
+        _type: IgnoredAny,
+        session: String,
+        t: Millis,
+        method: String,
+        params: Value,
+    }
+
+    impl From<Cdp> for FromExtension {
+        fn from(m: Cdp) -> Self {
+            Self::Cdp {
+                session: m.session,
+                t: m.t,
+                method: m.method,
+                params: m.params,
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    pub struct Replay {
+        #[serde(rename = "type")]
+        _type: IgnoredAny,
+        session: String,
+        segment: String,
+        seq: u64,
+        events: Vec<Value>,
+    }
+
+    impl From<Replay> for FromExtension {
+        fn from(m: Replay) -> Self {
+            Self::Replay {
+                session: m.session,
+                segment: m.segment,
+                seq: m.seq,
+                events: m.events,
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    pub struct VideoChunk {
+        #[serde(rename = "type")]
+        _type: IgnoredAny,
+        session: String,
+        t: Millis,
+        seq: u64,
+        data: String,
+    }
+
+    impl From<VideoChunk> for FromExtension {
+        fn from(m: VideoChunk) -> Self {
+            Self::VideoChunk {
+                session: m.session,
+                t: m.t,
+                seq: m.seq,
+                data: m.data,
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    pub struct Shot {
+        #[serde(rename = "type")]
+        _type: IgnoredAny,
+        session: String,
+        t: Millis,
+        label: String,
+        data: String,
+        #[serde(default)]
+        unchanged: bool,
+        #[serde(default)]
+        wait: Option<ShotWait>,
+    }
+
+    impl From<Shot> for FromExtension {
+        fn from(m: Shot) -> Self {
+            Self::Shot {
+                session: m.session,
+                t: m.t,
+                label: m.label,
+                data: m.data,
+                unchanged: m.unchanged,
+                wait: m.wait,
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    pub struct CdpRecord {
+        #[serde(rename = "type")]
+        _type: IgnoredAny,
+        t: Millis,
+        method: String,
+        params: Value,
+    }
+
+    impl From<CdpRecord> for Record {
+        fn from(r: CdpRecord) -> Self {
+            Self::Cdp {
+                t: r.t,
+                method: r.method,
+                params: r.params,
+            }
+        }
+    }
 }
 
 /// Sent by the native host to the extension.
@@ -559,7 +719,15 @@ pub enum ControlRequest {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum ControlResponse {
-    Ok,
+    /// The request was done. The answer to a `start` lists in `limits`
+    /// what the recording will lack (see [`FromExtension::SessionStart`]),
+    /// for the CLI and the MCP tool to pass on; it is left out when empty,
+    /// so the reply reads as it did before the field existed, and a CLI from
+    /// before it still reads one with `limits` as done.
+    Ok {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        limits: Vec<String>,
+    },
     /// What a `stop` saved. `stop` ends every tab being recorded when it is
     /// asked, and each tab is its own session with its own report; the reply
     /// lists every session that ended while it waited, with a report or
@@ -580,9 +748,14 @@ pub enum ControlResponse {
     },
     /// The request failed: nothing is being recorded, the extension did not
     /// answer in time, or it disconnected.
-    Error {
-        message: String,
-    },
+    Error { message: String },
+}
+
+impl ControlResponse {
+    /// Done, with nothing more to say.
+    pub const fn ok() -> Self {
+        Self::Ok { limits: Vec::new() }
+    }
 }
 
 /// A session that ended without a report, in a [`ControlResponse::Stopped`].
@@ -608,6 +781,80 @@ pub struct FailedSession {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Messages and records read directly and through the enum: the same
+    /// value, or both refused.
+    #[test]
+    fn direct_reads_agree_with_the_enum() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/extension-protocol.json")).unwrap();
+        let mut messages: Vec<String> = fixture["fromExtension"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(Value::to_string)
+            .collect();
+        messages.extend(
+            [
+                r#"{"type":"cdp","session":"s","t":1,"method":"Network.requestWillBeSent","params":{"a":[1,2.5,-3,"x",null,true,{"b":{}}]}}"#,
+                r#"{"type":"cdp","session":"s","t":1.5,"method":"m","params":null}"#,
+                r#"{"type":"cdp","session":"s","t":1,"method":"m"}"#,
+                r#"{"type":"cdp","session":null,"t":1,"method":"m","params":{}}"#,
+                r#"{"type":"cdp","session":"s","t":"1","method":"m","params":{}}"#,
+                r#"{"type":"cdp","type":"cdp","session":"s","t":1,"method":"m","params":{}}"#,
+                r#"{"type":"cdp","session":"s","t":1,"method":"m","params":{},"extra":[1]}"#,
+                r#"{"type":"cdp","session":"s","session":"s","t":1,"method":"m","params":{}}"#,
+                r#"{"session":"s","type":"cdp","t":1,"method":"m","params":{}}"#,
+                r#"{"type":"replay","session":"s","segment":"g","seq":0,"events":[{"type":2,"data":{}}]}"#,
+                r#"{"type":"replay","session":"s","segment":"g","seq":-1,"events":[]}"#,
+                r#"{"type":"replay","session":"s","segment":"g","seq":1.0,"events":[]}"#,
+                r#"{"type":"replay","session":"s","segment":"g","seq":3,"events":{}}"#,
+                r#"{"type":"video-chunk","session":"s","t":2,"seq":4,"data":"AAAA"}"#,
+                r#"{"type":"video-chunk","session":"s","t":2,"seq":4}"#,
+                r#"{"type":"shot","session":"s","t":3,"label":"l","data":"AAAA"}"#,
+                r#"{"type":"shot","session":"s","t":3,"label":"l","data":"","unchanged":true,"wait":{"step":1,"ms":2,"outcome":"settled","busy":["dom"]}}"#,
+                r#"{"type":"shot","session":"s","t":3,"label":"l","data":"","unchanged":null}"#,
+                r#"{"type":"shot","session":"s","t":3,"label":"l","data":"","wait":null}"#,
+                r#"{"type":"shot","session":"s","t":3,"label":null,"data":""}"#,
+                r#"{"type":"nope","session":"s"}"#,
+                r#"{"type":"cdp","session":"s","t":1,"method":"m","params":{}} trailing"#,
+                r#"{"type":"cdp""#,
+            ]
+            .map(str::to_string),
+        );
+        for message in &messages {
+            let direct = FromExtension::from_json(message.as_bytes());
+            let through_enum = crate::json::from_slice::<FromExtension>(message.as_bytes());
+            match (&direct, &through_enum) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b, "{message}"),
+                (Err(_), Err(_)) => {}
+                _ => panic!("{message}: {direct:?} but {through_enum:?}"),
+            }
+        }
+        for record in [
+            r#"{"type":"cdp","t":1,"method":"Network.loadingFinished","params":{"requestId":"1","n":[1,-2,3.25]}}"#,
+            r#"{"type":"cdp","t":1,"method":"m"}"#,
+            r#"{"type":"cdp","type":"cdp","t":1,"method":"m","params":{}}"#,
+            r#"{"type":"cdp","t":1,"method":"m","params":{},"session":"x"}"#,
+            r#"{"type":"mark","t":1,"text":"a"}"#,
+        ] {
+            let direct = Record::from_json(record.as_bytes());
+            let through_enum = crate::json::from_slice::<Record>(record.as_bytes());
+            match (&direct, &through_enum) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b, "{record}"),
+                (Err(_), Err(_)) => {}
+                _ => panic!("{record}: {direct:?} but {through_enum:?}"),
+            }
+        }
+        // What the host writes comes back the same.
+        let written = Record::Cdp {
+            t: 1.5,
+            method: "Runtime.consoleAPICalled".into(),
+            params: json!({"args": [{"type": "string", "value": "x"}], "n": 1e300}),
+        };
+        let line = serde_json::to_vec(&written).unwrap();
+        assert_eq!(Record::from_json(&line).unwrap(), written);
+    }
 
     #[test]
     fn extension_messages_parse() {

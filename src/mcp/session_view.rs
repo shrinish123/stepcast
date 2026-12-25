@@ -790,6 +790,7 @@ pub(crate) mod tests {
         let mut store = SessionStore::new(paths.sessions());
         let msgs = vec![
             FromExtension::SessionStart {
+                limits: Vec::new(),
                 session: id.into(),
                 t: 1_766_570_400_000.0,
                 url: "https://app.test/login?token=abc".into(),
@@ -1062,6 +1063,7 @@ pub(crate) mod tests {
         let mut store = SessionStore::new(paths.sessions()).with_replay_limit(250);
         store
             .handle(FromExtension::SessionStart {
+                limits: Vec::new(),
                 session: SESSION.into(),
                 t: 1_766_570_400_000.0,
                 url: "https://app.test/".into(),

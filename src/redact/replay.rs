@@ -796,7 +796,7 @@ impl Redactor {
             (_, "style" | "_csstext") => Some(self.redact_css(&text)),
             // A `javascript:` URL is code.
             _ if URL_ATTRIBUTES.contains(&name) && is_javascript_url(&text) => None,
-            _ if URL_ATTRIBUTES.contains(&name) => Some(self.redact_url(&text)),
+            _ if URL_ATTRIBUTES.contains(&name) => Some(self.url_changed(&text).unwrap_or(text)),
             _ => {
                 // `data-api-key` is read as the key `api-key`.
                 let key = name.strip_prefix("data-").unwrap_or(name);
@@ -861,9 +861,12 @@ impl Redactor {
             _ if masked => self.mask_text(&text),
             _ if editor => {
                 let text = self.mask_token_prefixes(&text);
-                self.redact_text(&text)
+                self.redact_text_changed(&text, super::text::TextKind::Free)
+                    .unwrap_or(text)
             }
-            _ => self.redact_text(&text),
+            _ => self
+                .redact_text_changed(&text, super::text::TextKind::Free)
+                .unwrap_or(text),
         }
     }
 
@@ -914,7 +917,11 @@ impl Redactor {
         });
         let (masked, hits) = self.memory.mask_in(&strings_redacted, MASK);
         self.count += hits;
-        self.mask_token_shapes(&masked)
+        let current = masked.as_deref().unwrap_or(&strings_redacted);
+        match self.token_shapes_masked(current) {
+            Some(out) => out,
+            None => masked.unwrap_or_else(|| strings_redacted.into_owned()),
+        }
     }
 
     /// Text inside a masked element, as stars, keeping its spaces and line

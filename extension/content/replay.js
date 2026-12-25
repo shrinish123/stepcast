@@ -49,9 +49,23 @@
   // PROTOCOL in src/messages.js, which this classic script cannot import:
   // sent with each message, so a service worker older than this file is
   // found out. test/protocol.test.js keeps the copies equal.
-  const PROTOCOL = 3;
+  const PROTOCOL = 4;
   // vendor/rrweb/record.min.js defines rrwebRecord, whose record() starts recording.
   const record = globalThis.rrwebRecord?.record;
+
+  // `customElements` is null in an isolated world, and rrweb calls
+  // customElements.get() for every element it serializes, in a try: each
+  // call threw a TypeError, which made serializing the page about five
+  // times slower, on the page's main thread (a 600-node dialog opening held
+  // its click for 35 ms). A registry that knows no element records the
+  // same: rrweb could never see the page's custom elements from here, and
+  // it watches define() only on a registry that has a define().
+  if (globalThis.customElements == null) {
+    Object.defineProperty(globalThis, 'customElements', {
+      value: Object.freeze({ get: () => undefined }),
+      configurable: true,
+    });
+  }
 
   // rrweb's numbers for the events this script makes or looks at.
   const FULL_SNAPSHOT = 2;
@@ -367,6 +381,11 @@
       // rrweb could not remove every listener; the page goes on.
     }
     stopRecording = null;
+    // rrweb's stop leaves its map of the page's nodes as it is (record()
+    // clears it when it starts again), which kept every node of the page
+    // alive, and the page's heap a few MB larger, after the recording
+    // ended, nodes the page took out since included.
+    if (!starting) record?.mirror?.reset?.();
     clearInterval(styleTimer);
     styleTimer = null;
     clearTimeout(flushTimer);

@@ -23,7 +23,7 @@
  * host (the worker's hello is old), and from this version on also by the
  * page scripts, whose messages carry their copy (see background.js).
  */
-export const PROTOCOL = 3;
+export const PROTOCOL = 4;
 
 export const STEP_KINDS = Object.freeze(['click', 'input', 'submit']);
 
@@ -145,12 +145,24 @@ export function error(cause, request) {
   return answering({ type: 'error', error: errorText(cause) }, request);
 }
 
+/** Limits a session-start carries at most, and the length of each. */
+export const MAX_LIMITS = 4;
+export const MAX_LIMIT_LENGTH = 600;
+
 /**
  * @param {{url?: string, title?: string}} tab
  * @param {number | null} [request] the host's start this answers, if any
+ * @param {string[]} [limits] what the recording will lack, said for people
+ *   (see limitsOf in src/recorder.js); left out when there is nothing
  */
-export function sessionStart(session, t, tab, request) {
-  return answering({ type: 'session-start', session, t: time(t), url: text(tab.url), title: text(tab.title) }, request);
+export function sessionStart(session, t, tab, request, limits = []) {
+  const message = { type: 'session-start', session, t: time(t), url: text(tab.url), title: text(tab.title) };
+  const said = (Array.isArray(limits) ? limits : [])
+    .filter((limit) => typeof limit === 'string' && limit !== '')
+    .slice(0, MAX_LIMITS)
+    .map((limit) => limit.slice(0, MAX_LIMIT_LENGTH));
+  if (said.length > 0) message.limits = said;
+  return answering(message, request);
 }
 
 export function cdp(session, t, method, params) {

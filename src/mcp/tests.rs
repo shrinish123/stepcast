@@ -441,6 +441,7 @@ fn shot_after_click(t: f64, unchanged: bool, wait: Option<ShotWait>) -> FromExte
 fn record_newer(paths: &Paths, msgs: Vec<FromExtension>) {
     let mut store = SessionStore::new(paths.sessions());
     let start = FromExtension::SessionStart {
+        limits: Vec::new(),
         session: NEWER.into(),
         t: 1000.0,
         url: "https://app.test/".into(),
@@ -719,7 +720,7 @@ fn fake_host(
 fn start_recording_names_the_new_session() {
     let (_tmp, paths, tools) = setup();
     let new_dir = paths.session(NEWER);
-    let host = fake_host(&paths, ControlResponse::Ok, move || {
+    let host = fake_host(&paths, ControlResponse::ok(), move || {
         fs::create_dir_all(new_dir).unwrap()
     });
     let out = ok(&tools, "start_recording", json!({"match": " localhost:3000 "}));
@@ -732,12 +733,29 @@ fn start_recording_names_the_new_session() {
     );
     assert_eq!(out["recording"], true);
     assert_eq!(out["sessions"], json!([NEWER]));
+    assert_eq!(out["limits"], json!([]));
+}
+
+#[test]
+fn start_recording_says_what_the_recording_will_lack() {
+    let (_tmp, paths, tools) = setup();
+    let limits = vec!["Chrome refused the debugger: screenshots are skipped.".to_owned()];
+    let host = fake_host(
+        &paths,
+        ControlResponse::Ok {
+            limits: limits.clone(),
+        },
+        || {},
+    );
+    let out = ok(&tools, "start_recording", json!({}));
+    host.join().unwrap();
+    assert_eq!(out["limits"], json!(limits));
 }
 
 #[test]
 fn start_recording_asks_for_video_only_when_told_to() {
     let (_tmp, paths, tools) = setup();
-    let host = fake_host(&paths, ControlResponse::Ok, || {});
+    let host = fake_host(&paths, ControlResponse::ok(), || {});
     let out = ok(&tools, "start_recording", json!({"video": true}));
     assert_eq!(
         host.join().unwrap(),
@@ -776,7 +794,7 @@ fn start_recording_relays_the_extension_error() {
 #[test]
 fn add_note_sends_a_mark() {
     let (_tmp, paths, tools) = setup();
-    let host = fake_host(&paths, ControlResponse::Ok, || {});
+    let host = fake_host(&paths, ControlResponse::ok(), || {});
     let out = ok(&tools, "add_note", json!({"text": "Submitted the form"}));
     assert_eq!(out["added"], true);
     assert_eq!(
@@ -790,7 +808,7 @@ fn add_note_sends_a_mark() {
     assert!(err(&tools, "add_note", json!({"text": "x".repeat(3_000)})).contains("too long"));
     // 2,000 characters are allowed however many bytes they take.
     fs::remove_file(paths.control_socket()).unwrap();
-    let host = fake_host(&paths, ControlResponse::Ok, || {});
+    let host = fake_host(&paths, ControlResponse::ok(), || {});
     ok(&tools, "add_note", json!({"text": "é".repeat(2_000)}));
     host.join().unwrap();
 }
