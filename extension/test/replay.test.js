@@ -27,9 +27,13 @@ function fakeRecord(first = []) {
   record.stops = 0;
   record.running = false;
   record.ids = new Map();
+  record.resets = 0;
   record.mirror = {
     getId: (node) => record.ids.get(node) ?? -1,
     getNode: (id) => [...record.ids].find(([, known]) => known === id)?.[0] ?? null,
+    reset: () => {
+      record.resets += 1;
+    },
   };
   return record;
 }
@@ -136,6 +140,14 @@ test('records the top document only, with every input masked', () => {
   assert.ok(options.sampling.mousemove >= 50, 'pointer moves are throttled');
 });
 
+test('rrweb finds a custom element registry that knows no element, not a null that throws', () => {
+  // The isolated world has customElements === null, and rrweb calls get() on it for every element.
+  const page = loadPage();
+  assert.equal(page.context.customElements.get('x-widget'), undefined);
+  assert.equal('define' in page.context.customElements, false, 'rrweb does not wrap define() of a registry without one');
+  assert.equal(page.record.calls.length, 1);
+});
+
 test('events go out in numbered batches of one segment, within a second', () => {
   const page = loadPage();
   assert.equal(page.batches.length, 0, 'not at once');
@@ -201,6 +213,13 @@ test('the disarm hands back what was not sent and stops', () => {
   assert.equal(page.context.__stepcastReplayDisarm(), null, 'once');
   page.tickFlush();
   assert.equal(page.batches.length, 0);
+});
+
+test("a stopped recording lets go of rrweb's map of the page's nodes", () => {
+  const page = loadPage();
+  assert.equal(page.record.resets, 0);
+  page.context.__stepcastReplayDisarm();
+  assert.ok(page.record.resets >= 1);
 });
 
 test('an answer that the replay is full or the tab not recorded stops the recording', async () => {
