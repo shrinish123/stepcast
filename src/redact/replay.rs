@@ -106,12 +106,13 @@ static CSS_STRING: LazyLock<Regex> = LazyLock::new(|| {
         .expect("CSS string pattern is valid")
 });
 
-/// The start of a word that is a known token being typed: Stripe, GitHub
+/// The start of a word that is a known token being typed: Stripe, OpenAI and
+/// Anthropic (`sk-`), Hugging Face, npm, GitHub, GitLab
 /// and Slack prefixes from their first letters on, and AWS key ids, JWTs and
 /// Google API keys (whose prefixes are also words) once a letter follows.
 static TOKEN_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?-u:\b)(?:(?:sk_live_|sk_test_|rk_live_|rk_test_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-|xox[abposr]-)[A-Za-z0-9_\-]*|(?:AKIA|ASIA|AIza|eyJ)[A-Za-z0-9_\-./+=]+)",
+        r"(?-u:\b)(?:(?:sk_live_|sk_test_|sk-|hf_|npm_|rk_live_|rk_test_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-|xox[abposr]-)[A-Za-z0-9_\-]*|(?:AKIA|ASIA|AIza|eyJ)[A-Za-z0-9_\-./+=]+)",
     )
     .expect("token prefix pattern is valid")
 });
@@ -1132,6 +1133,10 @@ impl Redactor {
                 _ => None,
             })
             .collect();
+        // The nodes this mutation added in a secret field's place: rrweb
+        // lists an added subtree flat, one add per node, so a node added under
+        // one of them is in that place too.
+        let mut in_place: HashSet<u64> = HashSet::new();
         loop {
             let before = waiting.len();
             let mut still_waiting = Vec::new();
@@ -1150,10 +1155,20 @@ impl Redactor {
                 }
                 // A node added where a secret field was removed lately takes
                 // its place, with every field inside it.
-                page.adding_in_place = page
-                    .replaced
-                    .iter()
-                    .any(|r| r.place == Some(parent) && (page.now - r.at).abs() <= REPLACE_WINDOW_MS);
+                page.adding_in_place = in_place.contains(&parent)
+                    || page
+                        .replaced
+                        .iter()
+                        .any(|r| r.place == Some(parent) && (page.now - r.at).abs() <= REPLACE_WINDOW_MS);
+                let id = add
+                    .get("node")
+                    .and_then(|node| node.get("id"))
+                    .and_then(Value::as_u64);
+                if page.adding_in_place
+                    && let Some(id) = id
+                {
+                    in_place.insert(id);
+                }
                 let node = add
                     .remove("node")
                     .and_then(|node| self.replay_node(page, node, Some(parent)));
@@ -2019,6 +2034,37 @@ mod tests {
         // Long after, a field put there is what it looks like.
         let late = json!({"type": 3, "timestamp": 9000, "data": {"source": MUTATION, "adds": [{"parentId": 4, "nextId": null, "node": element(30, "input", json!({"type": "text", "value": "PLAIN"}), vec![])}], "removes": [], "texts": [], "attributes": []}});
         assert!(redact(&mut r, &mut page, late).to_string().contains("PLAIN"));
+    }
+
+    #[test]
+    fn adv3_a_swap_into_a_wrapper_sent_flat_stays_masked() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                20,
+                "div",
+                json!({}),
+                vec![element(10, "input", json!({"type": "password"}), vec![])],
+            )]),
+        );
+        // rrweb lists the added subtree one node per add, children after parents.
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({"removes": [{"parentId": 20, "id": 10}], "adds": [
+                {"parentId": 31, "nextId": null, "node": element(32, "input", json!({"type": "text", "value": "DEEP_PW"}), vec![])},
+                {"parentId": 20, "nextId": null, "node": element(30, "div", json!({}), vec![])},
+                {"parentId": 30, "nextId": null, "node": element(31, "span", json!({}), vec![])},
+            ]})),
+        );
+        assert!(!out.to_string().contains("DEEP_PW"), "{out}");
+        assert_eq!(
+            redact(&mut r, &mut page, typed(32, "DEEP_PWx"))["data"]["text"],
+            "********"
+        );
     }
 
     #[test]
