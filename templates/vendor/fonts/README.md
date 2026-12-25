@@ -13,6 +13,9 @@ same offline and loads nothing from the network.
   google/material-design-icons at 10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7
   (`variablefont`).
 
-Both are subsets of the originals (modified versions, as the licences allow);
-their name records, copyright and licence included, are kept in each file.
-`build.sh` rebuilds them and lists the icons by codepoint.
+Both are subsets of the originals (modified versions, as the licences allow).
+Each keeps all its name records, copyright included. Manrope's carry its
+licence; Google's icon font has none, so `build.sh` writes Apache 2.0 and its
+URL into it. Manrope's licence file says 2018 and its copyright record 2019:
+both are as published upstream. `build.sh` rebuilds the two, byte for byte
+with fonttools 4.69.1, and lists the icons by codepoint.
