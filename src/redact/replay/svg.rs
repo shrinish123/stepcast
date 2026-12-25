@@ -17,6 +17,11 @@
 //! left out of what is written (a Font Awesome licence comment, Heroicons'
 //! `data-slot`), as they show nothing.
 //!
+//! `<title>` and `<desc>` are left out too, with their text. Numbers are
+//! kept as the drawing they are, whatever their digits (`x="0.4111…"`, a
+//! `viewBox` of four spaced numbers), but for a number of 13 or more integer
+//! digits.
+//!
 //! Anything else drops the asset, and the replay shows an empty box, as for
 //! any asset that did not come: text (any non-blank character between
 //! tags), `<text>`, `<style>`, `<script>`, `<title>`, `<foreignObject>` or
@@ -31,6 +36,7 @@
 //! in the asset's size whatever it holds.
 
 use super::Redactor;
+use std::collections::HashSet;
 
 /// The elements an SVG asset may hold.
 const ELEMENTS: [&str; 19] = [
@@ -57,6 +63,9 @@ const ELEMENTS: [&str; 19] = [
 
 /// How deep elements may nest.
 const MAX_DEPTH: usize = 256;
+
+/// The most attributes one tag may have; a drawing's have a handful.
+const MAX_ATTRIBUTES: usize = 64;
 
 /// The most integer digits a number may have.
 const MAX_INTEGER_DIGITS: usize = 12;
@@ -375,6 +384,36 @@ impl<'a> Scanner<'a> {
         decode(&self.text[start..end])
     }
 
+    /// Skips the rest of an element called `name` whose start tag's name was
+    /// just read: its attributes, what it holds, and its end tag; `None` if
+    /// it never ends.
+    fn skip_element(&mut self, name: &str) -> Option<()> {
+        let mut quote = None;
+        loop {
+            let c = self.peek()?;
+            self.at += 1;
+            match (quote, c) {
+                (Some(q), c) if c == q => quote = None,
+                (Some(_), _) => {}
+                (None, b'"' | b'\'') => quote = Some(c),
+                (None, b'>') => break,
+                _ => {}
+            }
+        }
+        if self.bytes[self.at - 2] == b'/' {
+            return Some(());
+        }
+        let close = format!("</{name}");
+        loop {
+            let at = self.rest().find(&close)?;
+            self.at += at + close.len();
+            self.whitespace();
+            if self.eat(">") {
+                return Some(());
+            }
+        }
+    }
+
     /// Skips a comment (after its `<!--`), `None` if it never ends.
     fn comment(&mut self) -> Option<()> {
         let end = self.rest().find("-->")?;
@@ -584,6 +623,12 @@ impl Redactor {
             }
             scan.at += 1;
             let name = scan.name()?;
+            // A title or description is text for assistive tools, not the
+            // drawing: left out with what it holds, as a comment is.
+            if seen_root && matches!(name, "title" | "desc") {
+                scan.skip_element(name)?;
+                continue;
+            }
             if !ELEMENTS.contains(&name) || (!seen_root && name != "svg") || stack.len() >= MAX_DEPTH {
                 return None;
             }
@@ -644,7 +689,9 @@ impl Redactor {
     /// The attributes of a start tag, checked; `data-*` ones are left out.
     fn svg_attributes<'a>(&mut self, scan: &mut Scanner<'a>, element: &str) -> Option<Vec<Attribute<'a>>> {
         let mut kept: Vec<Attribute<'a>> = Vec::new();
-        let mut names: Vec<&str> = Vec::new();
+        // Every attribute the tag names, `data-*` ones too, for duplicates;
+        // a tag with more than MAX_ATTRIBUTES drops the asset.
+        let mut names: HashSet<&str> = HashSet::new();
         loop {
             let gap = scan.whitespace();
             if matches!(scan.peek(), Some(b'/' | b'>')) {
@@ -660,14 +707,21 @@ impl Redactor {
             }
             scan.whitespace();
             let value = scan.value()?;
-            if names.contains(&name) {
+            if !names.insert(name) || names.len() > MAX_ATTRIBUTES {
                 return None;
             }
-            names.push(name);
             if name.starts_with("data-") {
                 continue;
             }
             let kind = attribute_kind(name)?;
+            // An <image>'s data: picture, written out without its metadata.
+            if matches!(kind, Kind::Href) && element == "image" && value.starts_with("data:") {
+                kept.push(Attribute {
+                    name,
+                    value: data_image(&value)?,
+                });
+                continue;
+            }
             if !self.svg_fits(kind, &value, element) {
                 return None;
             }
@@ -710,7 +764,7 @@ impl Redactor {
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b' ' | b'.' | b':'))
                     && self.svg_unchanged(value)
             }
-            Kind::Href => self.svg_fragment(value) || (element == "image" && is_data_image(value)),
+            Kind::Href => self.svg_fragment(value),
             Kind::Style => self.svg_style_fits(value, element),
             Kind::Exactly(expected) => value == expected,
         }
@@ -728,8 +782,12 @@ impl Redactor {
     }
 
     /// Whether the text pass leaves `text` as it is.
+    /// Counts no redaction: a value that would change drops the asset.
     fn svg_unchanged(&mut self, text: &str) -> bool {
-        self.redact_text(text) == text
+        let count = self.count;
+        let unchanged = self.redact_text(text) == text;
+        self.count = count;
+        unchanged
     }
 
     /// A `style` attribute: declarations of presentation properties only.
@@ -756,26 +814,22 @@ impl Redactor {
     }
 }
 
-/// A base64 `data:` PNG, JPEG, GIF or WebP whose bytes are one.
-fn is_data_image(value: &str) -> bool {
+/// A base64 `data:` PNG, JPEG, GIF or WebP whose bytes are one, written out
+/// again without the image's metadata; `None` for anything else.
+fn data_image(value: &str) -> Option<String> {
     use base64::Engine;
-    let Some(rest) = value.strip_prefix("data:image/") else {
-        return false;
+    use base64::engine::general_purpose::STANDARD;
+    let (kind, data) = value.strip_prefix("data:image/")?.split_once(";base64,")?;
+    let bytes = STANDARD.decode(data.trim()).ok()?;
+    let mime = match (kind, super::asset::sniff_binary(&bytes)?) {
+        ("png", mime @ "image/png")
+        | ("jpeg" | "jpg", mime @ "image/jpeg")
+        | ("gif", mime @ "image/gif")
+        | ("webp", mime @ "image/webp") => mime,
+        _ => return None,
     };
-    let Some((kind, data)) = rest.split_once(";base64,") else {
-        return false;
-    };
-    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data.trim()) else {
-        return false;
-    };
-    let sniffed = super::asset::sniff_binary(&bytes);
-    matches!(
-        (kind, sniffed),
-        ("png", Some("image/png"))
-            | ("jpeg" | "jpg", Some("image/jpeg"))
-            | ("gif", Some("image/gif"))
-            | ("webp", Some("image/webp"))
-    )
+    let clean = super::image::without_metadata(&bytes, mime)?;
+    Some(format!("data:image/{kind};base64,{}", STANDARD.encode(clean)))
 }
 
 #[cfg(test)]

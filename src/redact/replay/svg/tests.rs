@@ -402,7 +402,8 @@ fn common_icon_sets_come_through() {
 
 #[test]
 fn an_image_is_kept_only_as_a_fragment_or_a_binary_data_image() {
-    let png = STANDARD.encode(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR");
+    let png =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg==";
     let kept =
         format!("<svg {X}><image href=\"data:image/png;base64,{png}\" width=\"1\" height=\"1\"/></svg>");
     assert_eq!(sanitize(&kept).as_deref(), Some(kept.as_str()));
@@ -453,4 +454,47 @@ fn unterminated_constructs_are_dropped_in_linear_time() {
         "{:?}",
         started.elapsed()
     );
+}
+
+#[test]
+fn many_attributes_are_read_in_linear_time() {
+    // A megabyte of distinct data-* attributes, then of plain attributes.
+    let many = |prefix: &str| {
+        let attributes: String = (0..1_000_000 / 16)
+            .map(|i| format!(" {prefix}{i}=\"1\""))
+            .collect();
+        format!("<svg {X}><g{attributes}/></svg>")
+    };
+    for svg in [many("data-a"), many("x")] {
+        let started = std::time::Instant::now();
+        assert_eq!(sanitize(&svg), None);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+    // Up to 64 on a tag is fine.
+    let attributes: String = (0..60).map(|i| format!(" data-a{i}=\"1\"")).collect();
+    assert!(sanitize(&format!("<svg {X}><g{attributes}/></svg>")).is_some());
+}
+
+#[test]
+fn titles_and_descriptions_are_left_out_with_their_text() {
+    let svg = format!(
+        "<svg {X}><title id=\"t\">api_key=SECRETTITLE1 <b>x</b></title><desc/><path d=\"M0 0h1\"/><desc>card 4111 1111 1111 1111</desc></svg>"
+    );
+    assert_eq!(
+        sanitize(&svg).as_deref(),
+        Some(format!("<svg {X}><path d=\"M0 0h1\"/></svg>").as_str())
+    );
+    // One that never ends drops the asset.
+    assert_eq!(sanitize(&format!("<svg {X}><title>x</svg>")), None);
+}
+
+#[test]
+fn a_dropped_asset_counts_no_redaction() {
+    let mut r = Redactor::new();
+    assert_eq!(r.sanitize_svg(&format!("<svg {X}><g id=\"{SK}\"/></svg>")), None);
+    assert_eq!(r.count(), 0);
 }

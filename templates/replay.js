@@ -55,7 +55,7 @@
   // empty box of its size rather than a broken image and its alt text.
   const BLANK_IMAGE = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
   // `url(…)`, quoted or not, escapes included; one of groups 1 to 3 is the URL.
-  const CSS_URL = /url\(\s*(?:"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|((?:[^)"'\s\\]|\\.)*))\s*\)/gi;
+  const CSS_URL = /url\(\s*(?:"((?:[^"\\\n]|\\[0-9A-Fa-f]{1,6}[ \t\r\n\f]?|\\[^\n0-9A-Fa-f])*)"|'((?:[^'\\\n]|\\[0-9A-Fa-f]{1,6}[ \t\r\n\f]?|\\[^\n0-9A-Fa-f])*)'|((?:[^)"'\s\\]|\\[0-9A-Fa-f]{1,6}[ \t\r\n\f]?|\\[^\n0-9A-Fa-f])*))\s*\)/gi;
   const CSS_IMPORT =
     /@import\s+(?:url\(\s*(?:"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|((?:[^)"'\s\\]|\\.)*))\s*\)|"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)')[^;]*;?/gi;
   const IMAGE_SET = /(?:-webkit-)?image-set\(((?:[^()]|\([^()]*\))*)\)/gi;
@@ -66,7 +66,16 @@
   /** A URL that loads nothing from elsewhere: a data: URL, an asset's blob: URL, a fragment, or none. */
   const isLocal = (url) => /^\s*(data:|#|$)/i.test(url) || ours.has(url.trim());
   /** A CSS string or URL token's text, its escapes undone (`a\).png` is `a).png`). */
-  const unescape = (text) => text.replace(/\\(.)/g, '$1');
+  /** A CSS escape: a hex code point and the space that may end it, or another character. */
+  const CSS_ESCAPE = /\\(?:([0-9A-Fa-f]{1,6})[ \t\r\n\f]?|([^\n0-9A-Fa-f]))/g;
+  const decodeEscape = (_, hex, c) => {
+    if (!hex) {
+      return c;
+    }
+    const code = Number.parseInt(hex, 16);
+    return String.fromCodePoint(code === 0 || code > 0x10ffff ? 0xfffd : code);
+  };
+  const unescape = (text) => text.replace(CSS_ESCAPE, decodeEscape);
 
   /**
    * The candidates of a srcset, as content/replay-assets.js reads them: a

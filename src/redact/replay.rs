@@ -59,6 +59,7 @@
 //! until the next full snapshot.
 
 mod asset;
+mod image;
 mod svg;
 
 pub use asset::{MAX_ASSET_BYTES, asset_parts, asset_url};
@@ -139,14 +140,41 @@ impl Splice {
 /// URL.
 static CSS_URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)url\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|((?:[^)"'\s\\]|\\.)*))\s*\)|@import\s+(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')"#,
+        r#"(?i)url\(\s*(?:"((?:[^"\\]|\\[0-9A-Fa-f]{1,6}[ \t\r\n\f]?|\\[^0-9A-Fa-f])*)"|'((?:[^'\\]|\\[0-9A-Fa-f]{1,6}[ \t\r\n\f]?|\\[^0-9A-Fa-f])*)'|((?:[^)"'\s\\]|\\[0-9A-Fa-f]{1,6}[ \t\r\n\f]?|\\[^\n0-9A-Fa-f])*))\s*\)|@import\s+(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')"#,
     )
     .expect("CSS URL pattern is valid")
 });
 
-/// An escaped character in a CSS string or URL token; group 1 is the character.
-static CSS_ESCAPE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\\(.)").expect("CSS escape pattern is valid"));
+/// The pattern this module matched CSS URLs with before it read escapes
+/// in them. It is run over the CSS as well, so CSS whose quotes are
+/// malformed is never redacted less than it was.
+static OLD_CSS_URL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]*))\s*\)|@import\s+(?:"([^"]*)"|'([^']*)')"#)
+        .expect("CSS URL pattern is valid")
+});
+
+/// A CSS escape: a hex code point (with the one space that may end it), or
+/// any other character but a newline or a hex digit.
+static CSS_ESCAPE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\\(?:([0-9A-Fa-f]{1,6})[ \t\r\n\f]?|([^\n0-9A-Fa-f]))").expect("CSS escape pattern is valid")
+});
+
+/// CSS text with its escapes read (`\\75 rl` is `url`, `a\\).png` is `a).png`).
+fn css_unescape(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\\') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    CSS_ESCAPE.replace_all(text, |caps: &regex::Captures| match (caps.get(1), caps.get(2)) {
+        (Some(hex), _) => u32::from_str_radix(hex.as_str(), 16)
+            .ok()
+            .filter(|code| *code != 0)
+            .and_then(char::from_u32)
+            .unwrap_or('\u{fffd}')
+            .to_string(),
+        (_, Some(c)) => c.as_str().to_string(),
+        _ => String::new(),
+    })
+}
 
 /// `image-set(…)`, whose images can be plain strings; group 1 is what is in it.
 static IMAGE_SET: LazyLock<Regex> = LazyLock::new(|| {
@@ -1117,8 +1145,21 @@ impl Redactor {
         if css.trim().is_empty() {
             return None;
         }
+        // First the pattern without escapes, as before they were read, so
+        // CSS whose quotes are malformed is never redacted less than then;
+        // then the one that reads escapes, which notes the URLs the page
+        // shows.
         let mut spliced = Splice::default();
-        for caps in CSS_URL.captures_iter(css) {
+        for caps in OLD_CSS_URL.captures_iter(css) {
+            let url = (1..=5)
+                .find_map(|group| caps.get(group))
+                .expect("one URL group matches");
+            spliced.replace(url.range(), url.as_str(), self.url_changed(url.as_str()));
+        }
+        let old_redacted = spliced.apply(css);
+        let current = old_redacted.as_deref().unwrap_or(css);
+        let mut spliced = Splice::default();
+        for caps in CSS_URL.captures_iter(current) {
             let url = (1..=5)
                 .find_map(|group| caps.get(group))
                 .expect("one URL group matches");
@@ -1127,7 +1168,7 @@ impl Redactor {
             self.note_page_url(changed.as_deref().unwrap_or(url.as_str()));
             spliced.replace(url.range(), url.as_str(), changed);
         }
-        let urls_redacted = spliced.apply(css);
+        let urls_redacted = spliced.apply(current).or(old_redacted);
         // URLs in other strings: `image-set("…" 1x)`, custom properties.
         let current = urls_redacted.as_deref().unwrap_or(css);
         let mut spliced = Splice::default();
@@ -1143,15 +1184,17 @@ impl Redactor {
         let strings_redacted = spliced.apply(current).or(urls_redacted);
         let current = strings_redacted.as_deref().unwrap_or(css);
         // The strings in an `image-set()` are images the page shows.
-        if (current.contains("set(") || current.contains("SET(") || current.contains("Set("))
+        if current
+            .as_bytes()
+            .windows(4)
+            .any(|w| w.eq_ignore_ascii_case(b"set("))
             && IMAGE_SET.is_match(current)
         {
             for inside in IMAGE_SET.captures_iter(current) {
                 let without_urls = CSS_URL.replace_all(&inside[1], "");
                 for string in CSS_STRING.captures_iter(&without_urls) {
                     if let Some(text) = string.get(1).or_else(|| string.get(2)) {
-                        self.replay_urls
-                            .push(url_key(&CSS_ESCAPE.replace_all(text.as_str(), "$1")));
+                        self.replay_urls.push(url_key(&css_unescape(text.as_str())));
                     }
                 }
             }
@@ -1190,7 +1233,7 @@ impl Redactor {
     fn note_page_url(&mut self, url: &str) {
         self.replay_urls.push(url_key(url));
         if url.contains('\\') {
-            self.replay_urls.push(url_key(&CSS_ESCAPE.replace_all(url, "$1")));
+            self.replay_urls.push(url_key(&css_unescape(url)));
         }
     }
 
@@ -1848,7 +1891,21 @@ mod tests {
             if css.trim().is_empty() {
                 return css.to_string();
             }
-            let urls_redacted = CSS_URL.replace_all(css, |caps: &regex::Captures| {
+            let old_redacted = OLD_CSS_URL
+                .replace_all(css, |caps: &regex::Captures| {
+                    let whole = caps.get(0).expect("group 0");
+                    let url = (1..=5)
+                        .find_map(|group| caps.get(group))
+                        .expect("one URL group matches");
+                    format!(
+                        "{}{}{}",
+                        &whole.as_str()[..url.start() - whole.start()],
+                        self.redact_url(url.as_str()),
+                        &whole.as_str()[url.end() - whole.start()..]
+                    )
+                })
+                .into_owned();
+            let urls_redacted = CSS_URL.replace_all(&old_redacted, |caps: &regex::Captures| {
                 let whole = caps.get(0).expect("group 0");
                 let url = (1..=5)
                     .find_map(|group| caps.get(group))
@@ -1879,8 +1936,7 @@ mod tests {
                     let without_urls = CSS_URL.replace_all(&inside[1], "");
                     for string in CSS_STRING.captures_iter(&without_urls) {
                         if let Some(text) = string.get(1).or_else(|| string.get(2)) {
-                            self.replay_urls
-                                .push(url_key(&CSS_ESCAPE.replace_all(text.as_str(), "$1")));
+                            self.replay_urls.push(url_key(&css_unescape(text.as_str())));
                         }
                     }
                 }
@@ -1893,6 +1949,35 @@ mod tests {
                 None => masked.unwrap_or_else(|| strings_redacted.into_owned()),
             }
         }
+    }
+
+    #[test]
+    fn malformed_quotes_are_redacted_at_least_as_before_escapes_were_read() {
+        // Minimised from the differential against the pattern without
+        // escapes: each secret stayed with the escape-aware pattern alone.
+        for (css, secret) in [
+            ("url(\"?4111111111111111\\\")", "4111111111111111"),
+            ("url('?auth=Zx81Kq0Pw2\\')", "Zx81Kq0Pw2"),
+            ("@import \"verifyemail/a1b2c3d4e5f6\\\"", "a1b2c3d4e5f6"),
+            ("@import \"?token=\\\"\"?apikey=abc123def456\"", "abc123def456"),
+        ] {
+            let out = Redactor::new().redact_css(css);
+            assert!(!out.contains(secret), "{css} -> {out}");
+        }
+    }
+
+    #[test]
+    fn css_hex_escapes_are_read_in_urls() {
+        assert_eq!(css_unescape("a\\31 b\\).png"), "a1b).png");
+        assert_eq!(css_unescape("\\75 rl"), "url");
+        assert_eq!(css_unescape("\\0 x"), "\u{fffd}x");
+        assert_eq!(css_unescape("plain"), "plain");
+        let mut r = Redactor::new();
+        r.redact_css("a{background:url(https://cdn.test/a\\31 b.png)}");
+        assert!(
+            r.replay_urls.contains(&url_key("https://cdn.test/a1b.png")),
+            "the URL as the page reads it"
+        );
     }
 
     #[test]

@@ -22,7 +22,7 @@ export const READ_TIMEOUT_MS = 10_000;
 
 // `url(…)`, quoted or not, escapes included, `@import "…"`, and the strings
 // of `image-set(…)`, as content/replay-assets.js reads them.
-const CSS_URL = /url\(\s*(?:"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|((?:[^)"'\s\\]|\\.)*))\s*\)/gi;
+const CSS_URL = /url\(\s*(?:"((?:[^"\\\n]|\\[0-9A-Fa-f]{1,6}[ \t\r\n\f]?|\\[^\n0-9A-Fa-f])*)"|'((?:[^'\\\n]|\\[0-9A-Fa-f]{1,6}[ \t\r\n\f]?|\\[^\n0-9A-Fa-f])*)'|((?:[^)"'\s\\]|\\[0-9A-Fa-f]{1,6}[ \t\r\n\f]?|\\[^\n0-9A-Fa-f])*))\s*\)/gi;
 const CSS_IMPORT = /@import\s+(?:"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)')/gi;
 const IMAGE_SET = /(?:-webkit-)?image-set\(((?:[^()]|\([^()]*\))*)\)/gi;
 const CSS_STRING = /"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'/g;
@@ -34,7 +34,14 @@ const CSS_STRING = /"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'/g;
  */
 export function absoluteCss(css, base) {
   if (typeof css !== 'string' || !/url\(|@import|image-set\(/i.test(css)) return css;
-  const unescape = (text) => text.replace(/\\(.)/g, '$1');
+  /** A CSS escape: a hex code point and the space that may end it, or another character. */
+  const CSS_ESCAPE = /\\(?:([0-9A-Fa-f]{1,6})[ \t\r\n\f]?|([^\n0-9A-Fa-f]))/g;
+  const decodeEscape = (_, hex, c) => {
+    if (!hex) return c;
+    const code = Number.parseInt(hex, 16);
+    return String.fromCodePoint(code === 0 || code > 0x10ffff ? 0xfffd : code);
+  };
+  const unescape = (text) => text.replace(CSS_ESCAPE, decodeEscape);
   const absolute = (url) => {
     const text = unescape(url);
     if (/^(data:|#|[a-z][a-z0-9+.-]*:)/i.test(text)) return url;

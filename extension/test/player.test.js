@@ -239,3 +239,15 @@ test('an asset used a thousand times is one blob: URL; escapes, image-set string
   assert.equal(div.attributes.style, 'background:url("blob:test/image/png/QUFB"); mask:image-set("blob:test/image/png/U1BS" 1x, "" 2x)');
   assert.match(img.attributes.src, BLANK, "a page's blob: URL is long gone");
 });
+
+test('a CSS hex escape in a URL is read as the page reads it', async () => {
+  const given = await play([
+    {
+      type: 2,
+      timestamp: 1,
+      data: { node: { type: 0, id: 1, childNodes: [element(2, 'div', { style: 'background:url(https://app.test/a\\31 b.png)' })] } },
+    },
+    asset('https://app.test/a1b.png', 'image/png', 'QUFB'),
+  ]);
+  assert.equal(given[0].data.node.childNodes[0].attributes.style, 'background:url("blob:test/image/png/QUFB")');
+});

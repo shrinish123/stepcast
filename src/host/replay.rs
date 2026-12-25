@@ -534,8 +534,13 @@ mod tests {
             .enumerate()
             .map(|(i, url)| json!({"type": 2, "id": 10 + i, "tagName": "img", "attributes": {"src": url}, "childNodes": []}))
             .collect();
+        // A PNG of `size` bytes: its signature, an IDAT chunk, its end.
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        png.resize(size, 0);
+        let idat = size.saturating_sub(8 + 12 + 12);
+        png.extend_from_slice(&(idat as u32).to_be_bytes());
+        png.extend_from_slice(b"IDAT");
+        png.resize(png.len() + idat + 4, 0);
+        png.extend_from_slice(b"\0\0\0\0IEND\0\0\0\0");
         let data = base64::engine::general_purpose::STANDARD.encode(&png);
         let mut events = vec![
             json!({"type": 2, "timestamp": t, "data": {"node": {"type": 0, "id": 1, "childNodes": images}}}),

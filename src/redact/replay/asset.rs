@@ -25,8 +25,8 @@
 //!   gets the CSS pass, its comments and escapes checked first;
 //! - nothing else of the event is kept.
 //!
-//! Images and fonts are binary and are kept as they are: like the step
-//! screenshots, they are what the page showed.
+//! Images and fonts are binary and are kept as they are, like the step
+//! screenshots, but for an image's metadata ([`super::image`]).
 
 use super::{Redactor, ReplayPage};
 use base64::Engine;
@@ -113,6 +113,14 @@ impl Redactor {
             }
             let head = STANDARD.decode(&encoded[..encoded.len().min(64)]).ok()?;
             let (mime, data) = match sniff_binary(&head) {
+                // An image without its metadata (EXIF, comments, text).
+                Some(mime @ ("image/png" | "image/jpeg" | "image/gif" | "image/webp")) => {
+                    let bytes = STANDARD.decode(encoded).ok()?;
+                    (
+                        mime,
+                        STANDARD.encode(super::image::without_metadata(&bytes, mime)?),
+                    )
+                }
                 Some(mime) => (mime, encoded.to_string()),
                 None => {
                     let bytes = STANDARD.decode(encoded).ok()?;
@@ -136,64 +144,145 @@ impl Redactor {
 
 impl Redactor {
     /// Another origin's stylesheet, made ready for the CSS pass: its
-    /// comments go, and the text of its `content:` strings gets the text
-    /// pass. One with a CSS escape that stands for a letter (`\\75 rl(` is
-    /// `url(`) is dropped: the passes could not tell what it names.
+    /// comments go; the text of its strings that are not URLs (`content`,
+    /// `quotes`, counter styles, any the page can show) and the values of
+    /// its custom properties get the text pass, escapes read first. One
+    /// with a CSS escape that stands for a letter (`\75 rl(` is `url(`) is
+    /// dropped: the passes could not tell what it names.
     fn stylesheet_asset(&mut self, css: &str) -> Option<String> {
         let css = without_comments(css);
         if escapes_a_letter(&css) {
             return None;
         }
+        let css = self.custom_properties(&css);
+        Some(self.css_strings(&css))
+    }
+
+    /// The values of custom properties (`--brand-name: …`) through the text
+    /// pass, but those that name a URL, which the CSS pass reads.
+    fn custom_properties(&mut self, css: &str) -> String {
         let mut out = String::with_capacity(css.len());
         let mut last = 0;
-        for found in CONTENT.find_iter(&css) {
+        for found in CUSTOM_PROPERTY.find_iter(css) {
             if found.start() < last {
                 continue;
             }
-            // The value, up to the `;` or `}` that ends it, strings and all.
             let start = found.end();
-            let end = value_end(&css, start);
+            let end = value_end(css, start);
+            let value = &css[start..end];
             out.push_str(&css[last..start]);
-            out.push_str(&self.content_strings(&css[start..end]));
+            if value.to_ascii_lowercase().contains("url(") {
+                out.push_str(value);
+            } else {
+                let decoded = super::css_unescape(value);
+                let redacted = self.redact_text(&decoded);
+                if redacted == decoded {
+                    out.push_str(value);
+                } else {
+                    out.push_str(&redacted.replace('\\', "\\\\"));
+                }
+            }
             last = end;
         }
         out.push_str(&css[last..]);
-        Some(out)
+        out
     }
 
-    /// A `content:` value, the text of its quoted strings through the text pass.
-    fn content_strings(&mut self, value: &str) -> String {
-        let mut out = String::with_capacity(value.len());
-        let mut rest = value;
-        while let Some(at) = rest.find(['"', '\'']) {
-            let quote = rest[at..].chars().next().expect("a quote");
-            out.push_str(&rest[..=at]);
-            let inside = &rest[at + 1..];
-            let end = string_end(inside, quote);
-            out.push_str(&self.redact_text(&inside[..end]));
-            rest = &inside[end..];
-            if let Some(after) = rest.strip_prefix(quote) {
-                out.push(quote);
-                rest = after;
+    /// Every quoted string that is not a URL, its text through the text pass.
+    fn css_strings(&mut self, css: &str) -> String {
+        let bytes = css.as_bytes();
+        let mut out = String::with_capacity(css.len());
+        let mut last = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            let quote = bytes[i];
+            if quote != b'"' && quote != b'\'' {
+                i += 1;
+                continue;
             }
+            let start = i + 1;
+            let end = start + string_end(&css[start..], quote as char);
+            let inside = &css[start..end];
+            if !names_a_url(&css[..i]) {
+                let decoded = super::css_unescape(inside);
+                let redacted = self.redact_text(&decoded);
+                if redacted != decoded {
+                    out.push_str(&css[last..start]);
+                    out.push_str(&css_string(&redacted, quote as char));
+                    last = end;
+                }
+            }
+            i = (end + 1).min(bytes.len());
         }
-        out.push_str(rest);
+        out.push_str(&css[last..]);
         out
     }
 }
 
-/// A `content` property's name and colon.
-static CONTENT: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bcontent\s*:").expect("content pattern is valid"));
+/// A custom property's name and colon.
+static CUSTOM_PROPERTY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?:^|[{;\s])--[A-Za-z0-9_-]+\s*:").expect("custom property pattern is valid")
+});
+
+/// Whether a string that starts right after `before` is a URL: in `url(`,
+/// after `@import`, or inside an `image-set(`.
+fn names_a_url(before: &str) -> bool {
+    let trimmed = before.trim_end();
+    let tail = &trimmed.as_bytes()[trimmed.len().saturating_sub(7)..];
+    if tail.len() >= 4 && tail[tail.len() - 4..].eq_ignore_ascii_case(b"url(") {
+        return true;
+    }
+    if tail.len() == 7 && tail.eq_ignore_ascii_case(b"@import") {
+        return true;
+    }
+    // Within the last few hundred bytes, an image-set( not closed yet.
+    let window = &before.as_bytes()[before.len().saturating_sub(512)..];
+    let lower: Vec<u8> = window.to_ascii_lowercase();
+    lower
+        .windows(10)
+        .rposition(|w| w == b"image-set(")
+        .is_some_and(|at| {
+            let mut depth = 1i32;
+            for c in &lower[at + 10..] {
+                match c {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+            }
+            depth > 0
+        })
+}
+
+/// `text` as the inside of a CSS string quoted with `quote`.
+fn css_string(text: &str, quote: char) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\a "),
+            '\r' => out.push_str("\\d "),
+            '\u{c}' => out.push_str("\\c "),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
 
 /// Where a string quoted with `quote` that starts at `text` ends (before its
-/// closing quote), escapes and all.
+/// closing quote, or the line break that ends it unclosed), escapes and all.
 fn string_end(text: &str, quote: char) -> usize {
     let mut escaped = false;
     for (i, c) in text.char_indices() {
         match c {
             _ if escaped => escaped = false,
             '\\' => escaped = true,
+            // An unescaped line break ends a string that was never closed.
+            '\n' | '\r' | '\u{c}' => return i,
             c if c == quote => return i,
             _ => {}
         }
@@ -358,7 +447,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+    /// A 1×1 PNG.
+    const PNG: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\x0d\x49\x44\x41\x54\x78\x9c\x63\x60\x60\x60\xf8\x0f\x00\x01\x04\x01\x00\xc1\x2d\x8e\x50\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
 
     fn page_naming(r: &mut Redactor, urls: &[&str]) -> ReplayPage {
         let mut page = ReplayPage::new();

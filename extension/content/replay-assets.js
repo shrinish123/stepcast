@@ -81,7 +81,7 @@
   const SHOWN_INITIATORS = new Set(['img', 'css', 'link', 'other', 'image', 'input', 'video']);
   const MASKED = '[data-stepcast-mask], [data-stepcast-block]';
   /** `url(…)`, quoted or not, escapes included; one of groups 1 to 3 is the URL. */
-  const CSS_URL = /url\(\s*(?:"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|((?:[^)"'\s\\]|\\.)*))\s*\)/gi;
+  const CSS_URL = /url\(\s*(?:"((?:[^"\\\n]|\\[0-9A-Fa-f]{1,6}[ \t\r\n\f]?|\\[^\n0-9A-Fa-f])*)"|'((?:[^'\\\n]|\\[0-9A-Fa-f]{1,6}[ \t\r\n\f]?|\\[^\n0-9A-Fa-f])*)'|((?:[^)"'\s\\]|\\[0-9A-Fa-f]{1,6}[ \t\r\n\f]?|\\[^\n0-9A-Fa-f])*))\s*\)/gi;
   /** `@import "…"`, which CSS_URL does not see; group 1 or 2 is the URL. */
   const CSS_IMPORT = /@import\s+(?:"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)')/gi;
   /** `image-set(…)`, whose images can be plain strings; group 1 is what is in it. */
@@ -93,7 +93,14 @@
   const DYNAMIC_SELECTOR = /::?(?:before|after|first-line|first-letter|marker|placeholder|selection|backdrop|file-selector-button|-webkit-[\w-]+|-moz-[\w-]+)|:(?:hover|focus|focus-visible|focus-within|active|visited|target)\b/gi;
 
   /** A CSS string or URL token's text, its escapes undone (`a\).png` is `a).png`). */
-  const unescape = (text) => text.replace(/\\(.)/g, '$1');
+  /** A CSS escape: a hex code point and the space that may end it, or another character. */
+  const CSS_ESCAPE = /\\(?:([0-9A-Fa-f]{1,6})[ \t\r\n\f]?|([^\n0-9A-Fa-f]))/g;
+  const decodeEscape = (_, hex, c) => {
+    if (!hex) return c;
+    const code = Number.parseInt(hex, 16);
+    return String.fromCodePoint(code === 0 || code > 0x10ffff ? 0xfffd : code);
+  };
+  const unescape = (text) => text.replace(CSS_ESCAPE, decodeEscape);
 
   /** The URLs in a piece of CSS, as the browser reads them. */
   function cssUrls(css) {
