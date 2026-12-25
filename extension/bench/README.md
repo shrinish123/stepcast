@@ -25,9 +25,11 @@ native host is registered in that profile only, through `bench/host-tap.js`,
 which passes every byte through to `target/release/stepcast` and counts the
 messages and bytes the extension sends it. Nothing is installed for your own
 Chrome, and `~/.stepcast` is not touched. A run's profile and
-`STEPCAST_HOME` are removed when it ends, unless `--keep`. The benchmark
-talks to Chrome over `--remote-debugging-pipe`, so a browser (and with it
-its host) exits with the benchmark however that ends, `kill -9` included.
+`STEPCAST_HOME` are removed when the run ends, unless `--keep`; a benchmark
+stopped by a signal or killed leaves the folders of the run it was in under
+`--out`. The benchmark talks to Chrome over `--remote-debugging-pipe`, so a
+browser (and with it its host) exits with the benchmark however that ends,
+`kill -9` included.
 Recording starts and stops with the CLI (`stepcast start --match`,
 `stepcast stop`), as an agent would. The benchmark exits non-zero when a
 run fails, and the summary lists the failed runs.
@@ -91,7 +93,8 @@ average.
   work, but it misses some: a worker's own JavaScript, and what it waits on
   in the same task (encoding a canvas), do not all show as tasks in the
   trace, so the worker and the extension process come out several times too
-  low there (on `static`, 9 ms/s against 62 ms/s counted by the system).
+  low there (on `static` in the baseline below, 7.7 ms/s against 51.4 ms/s
+  counted by the system).
   "Extension scripts in page" is the thread time of the outermost script
   calls on the page's main thread that run the extension's own scripts
   (rrweb, the step listener, the settle watcher); the page's main thread

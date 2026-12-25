@@ -15,6 +15,8 @@ const COLUMNS = {
   'browser CPU (OS) ms/s': (r) => osRate(r, 'browser'),
   'GPU CPU (OS) ms/s': (r) => osRate(r, 'gpu'),
   'all CPU (OS) ms/s': (r) => osRate(r, 'all'),
+  // Chrome processes that ended during the scenario, whose CPU after the first reading "all" misses.
+  'processes ended': (r) => r.osCpu?.exited,
   // From the trace's task events.
   'page main CPU ms/s': (r) => r.cpu?.pageMain / (r.wallMs / 1000),
   'extension scripts in page ms/s': (r) => r.cpu?.pageExtensionScripts / (r.wallMs / 1000),

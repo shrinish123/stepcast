@@ -397,6 +397,7 @@ async function measure(context, { options, scenario }) {
       page: pagePid,
       extension: workerKey ? threads.get(workerKey).pid : null,
       browser: [...processes.entries()].find(([, p]) => p.name === 'Browser')?.[0],
+      gpu: [...processes.entries()].find(([, p]) => /GPU/.test(p.name ?? ''))?.[0],
     };
   }
   if (options.trace) {
@@ -443,10 +444,15 @@ async function measure(context, { options, scenario }) {
     const now = processesAfter.ms.get(pid);
     return was && now ? now.ms - was.ms : null;
   };
+  // A process that started meanwhile counts all its CPU; one that ended
+  // meanwhile is counted, as what it used after the first reading is lost,
+  // so `all` is short by that much when `exited` is not 0.
   let allOs = 0;
   for (const [pid, now] of processesAfter.ms) allOs += now.ms - (processesBefore.ms.get(pid)?.ms ?? 0);
+  const exited = [...processesBefore.ms.keys()].filter((pid) => !processesAfter.ms.has(pid)).length;
   const osCpu = {
     spanMs: processesAfter.at - processesBefore.at,
+    exited,
     page: spent(pids.page),
     extension: spent(pids.extension),
     browser: spent(pids.browser),
