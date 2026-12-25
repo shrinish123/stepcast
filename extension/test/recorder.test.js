@@ -973,6 +973,43 @@ test('a step screenshot that looks like the last one sent is sent as unchanged, 
   await recorder.stopAll();
 });
 
+test('an unchanged step screenshot is never encoded, and one captured byte for byte like the last one sent is not even decoded', async (t) => {
+  const canvas = installFakeCanvas();
+  t.after(canvas.uninstall);
+  const host = fakeHost();
+  const recorder = new Recorder(host, { settle: QUICK_SETTLE });
+  fake.shotData = capture(10);
+  await recorder.start(tab());
+  assert.deepEqual([canvas.decoded.length, canvas.encoded.length], [1, 1]);
+  // Byte for byte the start screenshot: neither decoded nor encoded.
+  await stepAndShot(recorder, host);
+  assert.deepEqual([canvas.decoded.length, canvas.encoded.length], [1, 1]);
+  // Other bytes, the same picture: decoded to compare, not encoded.
+  fake.shotData = capture(10, 1);
+  await stepAndShot(recorder, host, 'input');
+  assert.deepEqual([canvas.decoded.length, canvas.encoded.length], [2, 1]);
+  // A new picture: decoded and encoded.
+  fake.shotData = capture(200);
+  await stepAndShot(recorder, host, 'submit');
+  assert.deepEqual([canvas.decoded.length, canvas.encoded.length], [3, 2]);
+  assert.deepEqual(shots(host), ['start', 'after click (unchanged)', 'after input (unchanged)', 'after submit']);
+  await recorder.stopAll();
+});
+
+test('a capture like the last one sent, but of a new page, is decoded and sent whole', async (t) => {
+  const canvas = installFakeCanvas();
+  t.after(canvas.uninstall);
+  const host = fakeHost();
+  const recorder = new Recorder(host, { settle: QUICK_SETTLE });
+  fake.shotData = capture(10);
+  await recorder.start(tab());
+  for (const listener of fake.events) listener({ tabId: 7 }, 'Page.frameNavigated', { frame: { id: 'top', url: 'https://app.test/next' } });
+  await stepAndShot(recorder, host);
+  assert.deepEqual(shots(host), ['start', 'after click']);
+  assert.deepEqual([canvas.decoded.length, canvas.encoded.length], [2, 2]);
+  await recorder.stopAll();
+});
+
 test('the start, note and end screenshots are always sent whole', async (t) => {
   const canvas = installFakeCanvas();
   t.after(canvas.uninstall);

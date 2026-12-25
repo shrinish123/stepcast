@@ -8,22 +8,29 @@ const MAGIC = {
   'image/png': [0x89, 0x50, 0x4e, 0x47],
 };
 
-/** A capture, base64, whose every pixel has grey level `level`. */
-export function capture(level) {
-  return Buffer.from([0xff, 0xd8, 0xff, level]).toString('base64');
+/**
+ * A capture, base64, whose every pixel has grey level `level`. Captures of
+ * one level with different `salt`s differ byte for byte but look the same,
+ * as two JPEGs of one picture can.
+ */
+export function capture(level, salt = null) {
+  return Buffer.from(salt === null ? [0xff, 0xd8, 0xff, level] : [0xff, 0xd8, 0xff, salt, level]).toString('base64');
 }
 
 /**
  * Installs the fakes. With `webp: false`, convertToBlob makes a PNG when
  * asked for WebP, as a browser that cannot encode WebP does. `gate(level)`,
  * when given, is awaited before a capture of that level is decoded.
- * @returns {{encoded: {type: string, width: number, height: number}[], uninstall: () => void}}
+ * @returns {{encoded: {type: string, width: number, height: number}[], decoded: number[], uninstall: () => void}}
+ *   `decoded` holds the level of each capture decoded
  */
 export function installFakeCanvas({ webp = true, width = 2880, height = 1640, gate = null } = {}) {
   const encoded = [];
+  const decoded = [];
   globalThis.createImageBitmap = async (blob) => {
     const bytes = new Uint8Array(await blob.arrayBuffer());
     const level = bytes[bytes.length - 1];
+    decoded.push(level);
     if (gate) await gate(level);
     return { width, height, level, close() {} };
   };
@@ -51,6 +58,7 @@ export function installFakeCanvas({ webp = true, width = 2880, height = 1640, ga
   };
   return {
     encoded,
+    decoded,
     uninstall() {
       delete globalThis.createImageBitmap;
       delete globalThis.OffscreenCanvas;

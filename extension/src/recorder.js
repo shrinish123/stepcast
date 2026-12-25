@@ -72,7 +72,7 @@ import * as messages from './messages.js';
 import { NetworkLog, isNoiseEvent } from './network-log.js';
 import { MAX_ENTRIES, armConsole, consoleEvent, disarmConsole, droppedEvent } from './page-console.js';
 import { RECORDED_EVENTS } from './recorded-events.js';
-import { captureParams, looksUnchanged, prepareScreenshot } from './screenshots.js';
+import { captureParams, looksUnchanged, readScreenshot } from './screenshots.js';
 import { PAGE_STATES, Settler } from './settle.js';
 import { TimeoutError, withTimeout } from './timing.js';
 import { VideoCapture } from './video.js';
@@ -423,8 +423,9 @@ class Session {
     /** Counts the top-level documents the tab loaded while recorded. */
     this.document = 0;
     /**
-     * The fingerprint of the last screenshot sent, and the document it shows;
-     * a step's screenshot that looks the same is sent as unchanged.
+     * The fingerprint of the last screenshot sent, the capture it was made
+     * from, and the document it shows; a step's screenshot that looks the
+     * same is sent as unchanged.
      */
     this.lastShot = null;
     /** The last environment reading sent to the host, without its address, as JSON: an unchanged one is not sent again. */
@@ -1702,28 +1703,58 @@ export class Recorder {
     // such a screenshot is never taken for unchanged.
     const documentNumber = session.document;
     const sameDocument = documentNumber === documentBefore;
-    // A capture that cannot be prepared in time is sent as captured, so it
-    // never holds up the screenshots after it, or the stop. It is then a
-    // JPEG at the capture quality, larger than usual, but this is rare.
-    const preparing = withTimeout(prepareScreenshot(data), this.timeouts.shot, 'preparing the screenshot timed out');
-    const prepared = preparing.catch(() => ({ data, fingerprint: null }));
-    // Prepared side by side, but compared and sent in the order taken, so
-    // each is compared with the one sent just before it.
+    // A capture that cannot be read or encoded in time is sent as
+    // captured, so it never holds up the screenshots after it, or the stop.
+    // It is then a JPEG at the capture quality, larger than usual, but this
+    // is rare.
+    const asCaptured = { fingerprint: null, encode: async () => data, release() {} };
+    // A step's screenshot captured byte for byte like the last one sent (a
+    // click that changed nothing) is unchanged without being decoded; so it
+    // is not read until it is known to differ.
+    const sameCapture = () => mayBeUnchanged && sameDocument && session.lastShot?.document === documentNumber && session.lastShot.capture === data;
+    // Read side by side, but compared and sent in the order taken, so each
+    // is compared with the one sent just before it. A read that is not
+    // needed after all is let go of unused.
+    let reading = null;
+    const read = () =>
+      (reading ??= withTimeout(readScreenshot(data), this.timeouts.shot, 'reading the screenshot timed out').then(
+        (got) => {
+          if (abandoned) got.release();
+          return got;
+        },
+        () => asCaptured,
+      ));
+    let abandoned = false;
+    if (!(mayBeUnchanged && sameDocument && session.lastShot?.capture === data)) read();
     const sent = session.shotsSent.then(async () => {
-      // A stop does not wait for a screenshot it would not send.
-      if (!wanted()) return;
-      const { data: picture, fingerprint } = await prepared;
-      if (!wanted()) return;
-      const last = session.lastShot;
-      const comparable = mayBeUnchanged && sameDocument && last?.document === documentNumber;
-      if (comparable && looksUnchanged(last.fingerprint, fingerprint)) {
-        this.post(session, messages.unchangedShot(session.id, t, label, wait));
-      } else if (this.post(session, messages.shot(session.id, t, label, picture, wait))) {
-        // One sent without a fingerprint is never repeated as unchanged.
-        session.lastShot = fingerprint ? { fingerprint, document: documentNumber } : null;
+      try {
+        // A stop does not wait for a screenshot it would not send.
+        if (!wanted()) return;
+        if (sameCapture()) {
+          this.post(session, messages.unchangedShot(session.id, t, label, wait));
+          return;
+        }
+        const shot = await read();
+        if (!wanted()) return;
+        const last = session.lastShot;
+        const comparable = mayBeUnchanged && sameDocument && last?.document === documentNumber;
+        if (comparable && looksUnchanged(last.fingerprint, shot.fingerprint)) {
+          this.post(session, messages.unchangedShot(session.id, t, label, wait));
+          return;
+        }
+        // Encoded only now that it is sent whole: most of what a screenshot costs.
+        const picture = await withTimeout(shot.encode(), this.timeouts.shot, 'encoding the screenshot timed out').catch(() => data);
+        if (!wanted()) return;
+        if (this.post(session, messages.shot(session.id, t, label, picture, wait))) {
+          // One sent without a fingerprint is never repeated as unchanged.
+          session.lastShot = shot.fingerprint ? { fingerprint: shot.fingerprint, capture: data, document: documentNumber } : null;
+        }
+        // One the host was not sent leaves the last one sent as it was: an
+        // unchanged one after it stands for that one, as on the host.
+      } finally {
+        abandoned = true;
+        reading?.then((got) => got.release());
       }
-      // One the host was not sent leaves the last one sent as it was: an
-      // unchanged one after it stands for that one, as on the host.
     });
     // One that failed must not hold up the screenshots after it.
     session.shotsSent = sent.catch(() => {});
