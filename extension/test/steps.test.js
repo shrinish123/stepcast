@@ -1014,3 +1014,22 @@ test('a password field in a shadow root, shown as text before anything is typed,
   page.fire('change', field);
   assert.equal(page.sent.at(-1).value, '[redacted]');
 });
+
+test('every field in a wrapper put where a secret field was removed is secret', () => {
+  const page = loadPage();
+  const place = new FakeElement('div');
+  place.contains = (node) => node === place;
+  const old = new FakeElement('input', { parent: place, attrs: { type: 'password' }, props: { value: '' } });
+  page.fire('focusin', old);
+  old.isConnected = false;
+  const fields = page.context.__stepcastFields;
+  fields.noteRemoved(place, [old]);
+  const wrapper = new FakeElement('div', { parent: place });
+  const span = new FakeElement('span', { parent: wrapper });
+  const deep = new FakeElement('input', { parent: span, attrs: { type: 'text' }, props: { value: 'DEEP_PW' } });
+  wrapper.nodeType = 1;
+  wrapper.querySelectorAll = () => [deep];
+  fields.noteAdded(place, wrapper);
+  page.fire('change', deep);
+  assert.equal(page.sent[0].value, '[redacted]');
+});

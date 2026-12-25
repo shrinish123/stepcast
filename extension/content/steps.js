@@ -69,6 +69,7 @@
     markSecret: () => {},
     noteSecretFields: () => {},
     noteRemoved: () => {},
+    noteAdded: () => {},
   };
   const fields = globalThis.__stepcastFields ?? FAIL_CLOSED;
   const { attr, clip, inputType, accessibleName, editingHost, isMasked, touchesMask, isSecretEditor } = fields;
@@ -322,7 +323,12 @@
           continue;
         }
         if (record.removedNodes.length > 0) fields.noteRemoved(record.target, record.removedNodes);
-        for (const node of record.addedNodes) if (node.nodeType === 1) fields.noteSecretFields(node);
+        for (const node of record.addedNodes) {
+          if (node.nodeType !== 1) continue;
+          fields.noteSecretFields(node);
+          // Every field in a node put where a secret field just left.
+          fields.noteAdded(record.target, node);
+        }
       }
     });
     try {

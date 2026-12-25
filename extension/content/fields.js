@@ -292,6 +292,27 @@
     return isSecretField(el) || inputType(el) === 'file' || (el.tagName === 'SELECT' && holdsMask(el));
   }
 
+  /**
+   * A node added to `target`: when it goes where a secret field left the
+   * page lately (or inside such a place), every field in it is secret from
+   * now on, whatever it looks like and whenever it is first asked about.
+   */
+  function noteAdded(target, node) {
+    if (node?.nodeType !== 1) return;
+    const now = Date.now();
+    const inPlace = secretPlaces.some(({ place, at }) => {
+      const where = place.deref();
+      return Boolean(where) && now - at <= REPLACE_WINDOW_MS && (target === where || where.contains?.(target));
+    });
+    if (!inPlace) return;
+    try {
+      if (node.matches?.('input,textarea,select')) markSecret(node);
+      for (const field of node.querySelectorAll?.('input,textarea,select') ?? []) markSecret(field);
+    } catch {
+      // A node that cannot be read is classified field by field.
+    }
+  }
+
   /** Notes `el` as secret from now on, whatever it looks like later, and the place it holds. */
   function markSecret(el) {
     if (!secretOnce.has(el)) {
@@ -341,5 +362,6 @@
     markSecret,
     noteSecretFields,
     noteRemoved,
+    noteAdded,
   });
 })();
