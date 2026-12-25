@@ -1,60 +1,59 @@
-// src/replay-assets.js: where the worker reads the page's assets from.
+// src/replay-assets.js: the worker reads the page's assets from the page's
+// own copy through the debugger, and never fetches.
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { MAX_ASSET_BYTES, readReplayAsset } from '../src/replay-assets.js';
+import { MAX_ASSET_BYTES, assetOf, readReplayAsset } from '../src/replay-assets.js';
 
-/** A fetch that answers `body` and records what it was asked. */
-function fakeFetch(body, { status = 200, type = 'image/png', length = null } = {}) {
-  const calls = [];
-  const fetchImpl = async (url, init) => {
-    calls.push({ url, init });
-    const headers = new Headers({ 'content-type': type });
-    if (length !== null) headers.set('content-length', String(length));
-    return new Response(status === 200 ? body : null, { status, headers });
-  };
-  return { fetchImpl, calls };
-}
+const PNG_BASE64 = 'iVBORw==';
 
-const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
-
-test("with the debugger, the page's own copy is read and nothing is fetched", async () => {
-  const { fetchImpl, calls } = fakeFetch(PNG);
+test("the frame's own copy is read first, its base64 passed on as it is", async () => {
   const asked = [];
-  const cached = async (url) => {
+  const resource = async (url) => {
     asked.push(url);
-    return { content: Buffer.from(PNG).toString('base64'), base64Encoded: true };
+    return { content: PNG_BASE64, base64Encoded: true };
   };
-  const asset = await readReplayAsset({ url: 'https://cdn.test/a.png', kind: 'asset' }, { pageUrl: 'https://app.test/', cached, fetchImpl });
-  assert.deepEqual(asset, { type: '', data: 'iVBORw==' });
+  let bodies = 0;
+  const body = async () => {
+    bodies += 1;
+    return { body: '', base64Encoded: false };
+  };
+  assert.deepEqual(await readReplayAsset({ url: 'https://cdn.test/a.png', kind: 'asset' }, { resource, body }), { data: PNG_BASE64 });
   assert.deepEqual(asked, ['https://cdn.test/a.png']);
-  assert.equal(calls.length, 0);
-  const sheet = await readReplayAsset(
-    { url: 'https://cdn.test/a.css', kind: 'style' },
-    { cached: async () => ({ content: '.a{}', base64Encoded: false }), fetchImpl },
-  );
+  assert.equal(bodies, 0);
+  const sheet = await readReplayAsset({ url: 'https://cdn.test/a.css', kind: 'style' }, { resource: async () => ({ content: '.a{}', base64Encoded: false }) });
   assert.deepEqual(sheet, { text: '.a{}' });
+  const svg = await readReplayAsset({ url: 'https://cdn.test/a.svg', kind: 'asset' }, { resource: async () => ({ content: '<svg/>', base64Encoded: false }) });
+  assert.deepEqual(svg, { data: Buffer.from('<svg/>').toString('base64') });
 });
 
-test('without the page copy, the worker fetches: cookies for the page origin only, no referrer, cache first', async () => {
-  const { fetchImpl, calls } = fakeFetch(PNG);
-  const cached = async () => {
+test('what the frame no longer keeps comes from the response the page received, and nothing else is tried', async () => {
+  const gone = async () => {
     throw new Error('No resource with given URL found');
   };
-  const own = await readReplayAsset({ url: 'https://app.test/a.png', kind: 'asset' }, { pageUrl: 'https://app.test/p', cached, fetchImpl });
-  assert.deepEqual(own, { type: 'image/png', data: 'iVBORw==' });
-  await readReplayAsset({ url: 'https://cdn.test/a.png', kind: 'asset' }, { pageUrl: 'https://app.test/p', fetchImpl });
-  assert.deepEqual(
-    calls.map(({ init }) => [init.credentials, init.cache, init.referrerPolicy]),
-    [
-      ['include', 'force-cache', 'no-referrer'],
-      ['omit', 'force-cache', 'no-referrer'],
-    ],
-  );
+  const body = async () => ({ body: 'd09GMg==', base64Encoded: true });
+  assert.deepEqual(await readReplayAsset({ url: 'https://fonts.test/a.woff2', kind: 'asset' }, { resource: gone, body }), { data: 'd09GMg==' });
+  assert.equal(await readReplayAsset({ url: 'https://fonts.test/a.woff2', kind: 'asset' }, { resource: gone }), null);
+  const original = globalThis.fetch;
+  globalThis.fetch = () => assert.fail('nothing may be fetched');
+  try {
+    assert.equal(await readReplayAsset({ url: 'https://cdn.test/a.png', kind: 'asset' }, { resource: gone, body: null }), null);
+  } finally {
+    globalThis.fetch = original;
+  }
 });
 
-test('what cannot be read, or is too large, is null', async () => {
-  const ok = fakeFetch(PNG).fetchImpl;
+test('a size past the limit is refused before anything is decoded', () => {
+  const tooLong = 'A'.repeat(Math.ceil((MAX_ASSET_BYTES + 3) / 3) * 4);
+  assert.equal(assetOf('asset', { content: tooLong, base64Encoded: true }), null);
+  assert.equal(assetOf('style', { content: tooLong, base64Encoded: true }), null);
+  assert.equal(assetOf('style', { content: 'x'.repeat(MAX_ASSET_BYTES + 1), base64Encoded: false }), null);
+  assert.equal(assetOf('asset', { content: '', base64Encoded: true }), null);
+  assert.equal(assetOf('asset', {}), null);
+});
+
+test('what cannot be read is null', async () => {
+  const resource = async () => ({ content: PNG_BASE64, base64Encoded: true });
   for (const request of [
     { url: 'javascript:alert(1)', kind: 'asset' },
     { url: 'data:image/png;base64,AAAA', kind: 'asset' },
@@ -63,16 +62,6 @@ test('what cannot be read, or is too large, is null', async () => {
     { url: 42, kind: 'asset' },
     null,
   ]) {
-    assert.equal(await readReplayAsset(request, { fetchImpl: ok }), null, JSON.stringify(request));
+    assert.equal(await readReplayAsset(request, { resource }), null, JSON.stringify(request));
   }
-  const missing = fakeFetch(PNG, { status: 404 }).fetchImpl;
-  assert.equal(await readReplayAsset({ url: 'https://cdn.test/a.png', kind: 'asset' }, { fetchImpl: missing }), null);
-  const announced = fakeFetch(PNG, { length: MAX_ASSET_BYTES + 1 }).fetchImpl;
-  assert.equal(await readReplayAsset({ url: 'https://cdn.test/a.png', kind: 'asset' }, { fetchImpl: announced }), null);
-  const large = fakeFetch(new Uint8Array(MAX_ASSET_BYTES + 1)).fetchImpl;
-  assert.equal(await readReplayAsset({ url: 'https://cdn.test/a.png', kind: 'asset' }, { fetchImpl: large }), null);
-  const failing = async () => {
-    throw new TypeError('Failed to fetch');
-  };
-  assert.equal(await readReplayAsset({ url: 'https://cdn.test/a.png', kind: 'asset' }, { fetchImpl: failing }), null);
 });

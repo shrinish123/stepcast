@@ -467,7 +467,7 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
 
     // The policy: every script that runs, by its hash, and the video's source.
     let policy = policy(&html);
-    assert!(policy.contains("img-src data:;"), "{policy}");
+    assert!(policy.contains("img-src data: blob:;"), "{policy}");
     assert!(policy.contains("media-src data:;"), "{policy}");
     let hashes = policy.matches("'sha256-").count();
     let mut scripts = 0;

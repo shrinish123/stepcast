@@ -12,6 +12,17 @@ import { gzipSync } from 'node:zlib';
 const SOURCE = readFileSync(new URL('../../templates/replay.js', import.meta.url), 'utf8');
 const BLANK = /^data:image\/gif;base64,/;
 
+/** A Blob that keeps its first part, so a fake blob: URL can name what it holds. */
+class TracedBlob extends Blob {
+  constructor(parts, options) {
+    super(parts, options);
+    this.firstPart = parts[0];
+  }
+}
+
+/** blob: URLs the player made, by play(). */
+let made = 0;
+
 /** Plays `events` in the player and resolves to the events rrweb was given. */
 function play(events) {
   return new Promise((resolve, reject) => {
@@ -56,7 +67,13 @@ function play(events) {
       },
       rrwebReplay: { Replayer },
       atob,
-      Blob,
+      Blob: TracedBlob,
+      URL: {
+        createObjectURL: (blob) => {
+          made += 1;
+          return `blob:test/${blob.type}/${Buffer.from(blob.firstPart).toString('base64')}`;
+        },
+      },
       Response,
       DecompressionStream,
       ResizeObserver: class {
@@ -153,31 +170,60 @@ test('assets replace the URLs the page loaded them from, and leave the events', 
   const [head, body] = html.childNodes;
   const [fonts, other, style] = head.childNodes;
   assert.deepEqual(Object.keys(fonts.attributes), ['_cssText'], 'an embedded stylesheet becomes rrweb inlined CSS');
-  assert.match(fonts.attributes._cssText, /font-family:I;src:url\("data:font\/woff2;base64,d09G"\)/);
+  assert.match(fonts.attributes._cssText, /font-family:I;src:url\("blob:test\/font\/woff2\/d09G"\)/);
   assert.doesNotMatch(fonts.attributes._cssText, /font-family:J/, 'a font with no file embedded goes');
   assert.deepEqual(other.attributes, { rel: 'stylesheet' }, 'one that was not embedded loads nothing');
   assert.equal(
     style.childNodes[0].textContent,
-    '.a{background:url("data:image/png;base64,QkdC")} .b{background:url("")} ',
+    '.a{background:url("blob:test/image/png/QkdC")} .b{background:url("")} ',
   );
   const [img, missing, responsive, masked, div, svg, video, image, link, styled, cell] = body.childNodes;
   assert.deepEqual(styled.attributes, { background: 'grey' }, 'an attribute styles pick by is kept');
   assert.deepEqual(cell.attributes, {}, "a table cell's background image that did not come is emptied");
-  assert.equal(img.attributes.src, 'data:image/png;base64,QUFB#https://app.test/a.png', 'its address stays, for selectors');
+  assert.equal(img.attributes.src, 'blob:test/image/png/QUFB#https://app.test/a.png', 'its address stays, for selectors');
   assert.equal(img.attributes.alt, 'A');
   assert.match(missing.attributes.src, BLANK, 'an empty box, not a broken image');
-  assert.equal(responsive.attributes.srcset, 'data:image/png;base64,MlhY 2x');
-  assert.equal(responsive.attributes.src, 'data:image/png;base64,MlhY#https://app.test/1x.png');
+  assert.equal(responsive.attributes.srcset, 'blob:test/image/png/MlhY 2x');
+  assert.equal(responsive.attributes.src, 'blob:test/image/png/MlhY#https://app.test/1x.png');
   assert.match(masked.attributes.src, BLANK);
-  assert.equal(div.attributes.style, 'background-image: url("data:image/png;base64,QUFB")');
+  assert.equal(div.attributes.style, 'background-image: url("blob:test/image/png/QUFB")');
   assert.deepEqual(svg.childNodes.map((use) => use.attributes), [{}, { href: '#local' }]);
   assert.deepEqual(video.attributes, {});
-  assert.equal(image.attributes.href, 'data:image/png;base64,QUFB');
+  assert.equal(image.attributes.href, 'blob:test/image/png/QUFB');
   assert.equal(link.attributes.href, 'https://app.test/next', 'a link loads nothing');
   assert.equal(mutation.data.texts[0].value, '.c{background:url("")}');
   assert.match(mutation.data.attributes[0].attributes.src, BLANK);
-  assert.deepEqual(mutation.data.attributes[1].attributes.style.background, ['url("data:image/png;base64,QUFB")', 'important']);
-  assert.equal(mutation.data.adds[0].node.attributes.src, 'data:image/png;base64,QUFB#https://app.test/a.png');
-  assert.equal(rule.data.adds[0].rule, '.d{background:url("data:image/png;base64,QUFB")}');
+  assert.deepEqual(mutation.data.attributes[1].attributes.style.background, ['url("blob:test/image/png/QUFB")', 'important']);
+  assert.equal(mutation.data.adds[0].node.attributes.src, 'blob:test/image/png/QUFB#https://app.test/a.png');
+  assert.equal(rule.data.adds[0].rule, '.d{background:url("blob:test/image/png/QUFB")}');
   assert.equal(declaration.data.set.value, 'url("")');
+});
+
+test('an asset used a thousand times is one blob: URL; escapes, image-set strings and dead page blobs are handled', async () => {
+  made = 0;
+  const rules = Array.from({ length: 1000 }, (_, i) => `.s${i}{background:url(https://app.test/sprite.png) -${i}px 0}`).join('');
+  const given = await play([
+    {
+      type: 2,
+      timestamp: 1,
+      data: {
+        node: {
+          type: 0,
+          id: 1,
+          childNodes: [
+            element(2, 'style', {}, [{ type: 3, id: 3, isStyle: true, textContent: rules }]),
+            element(4, 'div', { style: 'background:url(https://app.test/a\\).png); mask:image-set("https://app.test/sprite.png" 1x, "https://app.test/no.png" 2x)' }),
+            element(5, 'img', { src: 'blob:https://app.test/0f3c' }),
+          ],
+        },
+      },
+    },
+    asset('https://app.test/sprite.png', 'image/png', 'U1BS'),
+    asset('https://app.test/a).png', 'image/png', 'QUFB'),
+  ]);
+  assert.equal(made, 2, 'one per asset');
+  const [style, div, img] = given[0].data.node.childNodes;
+  assert.equal(style.childNodes[0].textContent.match(/blob:test\/image\/png\/U1BS/g).length, 1000);
+  assert.equal(div.attributes.style, 'background:url("blob:test/image/png/QUFB"); mask:image-set("blob:test/image/png/U1BS" 1x, "" 2x)');
+  assert.match(img.attributes.src, BLANK, "a page's blob: URL is long gone");
 });

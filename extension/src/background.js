@@ -266,7 +266,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (message?.stepcast === 'replay-asset') {
     const tabId = sender.tab?.id;
     if (tabId === undefined) return false;
-    recorder.replayAsset(tabId, sender.frameId, sender.url, message).then(reply, () => reply(null));
+    recorder.replayAsset(tabId, sender.frameId, message).then(reply, () => reply(null));
     return true;
   }
   // content/settle.js watches the top document only; a report from a frame inside it is not about the page.

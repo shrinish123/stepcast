@@ -419,15 +419,16 @@ impl ReportPage<'_> {
         } else {
             &SCRIPT_HASHES
         };
-        // The replay's images and fonts are embedded as data: URLs; the
-        // player empties every other URL in it, so nothing is fetched.
-        let fonts = if self.replay.is_some() {
-            " font-src data:;"
+        // The replay's images and fonts are embedded, and the player shows
+        // each from a blob: URL it makes once; it empties every other URL in
+        // the replay, so nothing is fetched from anywhere.
+        let (images, fonts) = if self.replay.is_some() {
+            ("data: blob:", " font-src data: blob:;")
         } else {
-            ""
+            ("data:", "")
         };
         format!(
-            "default-src 'none'; img-src data:;{fonts}{media} style-src 'unsafe-inline'; script-src {scripts}; \
+            "default-src 'none'; img-src {images};{fonts}{media} style-src 'unsafe-inline'; script-src {scripts}; \
              base-uri 'none'; form-action 'none'"
         )
     }
@@ -579,7 +580,8 @@ fn debugger_free_notice(rec: &Recording, stretch: &model::DebuggerFree) -> Strin
     format!(
         "{when} without Chrome's debugger: {}. Meanwhile network requests show no bodies and no cookies, \
          console messages come from a script in the page (the browser's own messages are missing), \
-         and screenshots were taken only while the tab was the one showing in its window.",
+         screenshots were taken only while the tab was the one showing in its window, \
+         and the replay saved none of the page's images and web fonts.",
         stretch.reason
     )
 }
@@ -1772,13 +1774,12 @@ mod tests {
         // The replay's embedded fonts may load, as data: URLs only; nothing
         // else may load from anywhere.
         assert!(
-            policy.starts_with("default-src 'none'; img-src data:; font-src data:; style-src 'unsafe-inline'; script-src 'sha256-"),
+            policy.starts_with(
+                "default-src 'none'; img-src data: blob:; font-src data: blob:; style-src 'unsafe-inline'; script-src 'sha256-"
+            ),
             "{policy}"
         );
-        assert!(
-            !policy.contains("http") && !policy.contains("blob:") && !policy.contains('*'),
-            "{policy}"
-        );
+        assert!(!policy.contains("http") && !policy.contains('*'), "{policy}");
     }
 
     #[test]

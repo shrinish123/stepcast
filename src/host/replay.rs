@@ -22,7 +22,7 @@
 
 use super::log;
 use crate::protocol::Millis;
-use crate::redact::{Redactor, ReplayPage, asset_url};
+use crate::redact::{Redactor, ReplayPage, asset_parts, asset_url};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -170,6 +170,13 @@ impl Writer {
     ) -> Result<u64> {
         let mut written = 0u64;
         for event in events {
+            // An asset saved already, or past the budget by its size alone, is
+            // left out before any work on it.
+            if let Some((url, carried)) = asset_parts(&event)
+                && (self.assets.contains(url) || self.asset_bytes + carried as u64 > MAX_ASSET_BYTES)
+            {
+                continue;
+            }
             let timestamp = event.get("timestamp").and_then(Value::as_f64);
             let before = redactor.count();
             let Some(event) = redactor.redact_replay_event(page, event) else {

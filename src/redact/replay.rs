@@ -47,7 +47,7 @@
 
 mod asset;
 
-pub use asset::{MAX_ASSET_BYTES, asset_url};
+pub use asset::{MAX_ASSET_BYTES, asset_parts, asset_url};
 
 use super::{MASK, Redactor, url};
 use regex::Regex;
@@ -90,11 +90,23 @@ const TEXT_NODE: u64 = 3;
 const CDATA_NODE: u64 = 4;
 const COMMENT_NODE: u64 = 5;
 
-/// A URL in CSS: `url(…)`, quoted or not, or an `@import` string. One of
-/// groups 1 to 4 is the URL.
+/// A URL in CSS: `url(…)`, quoted or not, or an `@import` string, escapes
+/// and all (`url(a\).png?token=…)` is one URL). One of groups 1 to 5 is the
+/// URL.
 static CSS_URL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]*))\s*\)|@import\s+(?:"([^"]*)"|'([^']*)')"#)
-        .expect("CSS URL pattern is valid")
+    Regex::new(
+        r#"(?i)url\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|((?:[^)"'\s\\]|\\.)*))\s*\)|@import\s+(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')"#,
+    )
+    .expect("CSS URL pattern is valid")
+});
+
+/// An escaped character in a CSS string or URL token; group 1 is the character.
+static CSS_ESCAPE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\\(.)").expect("CSS escape pattern is valid"));
+
+/// `image-set(…)`, whose images can be plain strings; group 1 is what is in it.
+static IMAGE_SET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:-webkit-)?image-set\(((?:[^()]|\([^()]*\))*)\)").expect("image-set pattern is valid")
 });
 
 /// A quoted string in CSS, escapes and all; group 1 or 2 is its text. A
@@ -176,6 +188,10 @@ enum Tag {
     },
     /// An SVG `<image>` or `<feImage>`, whose `href` is an image.
     Graphic,
+    /// `<img>` or `<source>`, whose `src` and `srcset` are images.
+    Image,
+    /// `<video>`, whose `poster` is an image.
+    Video,
     Other,
 }
 
@@ -195,6 +211,8 @@ impl Tag {
                 stylesheet: attribute("rel").is_some_and(is_stylesheet_rel),
             },
             "image" | "feimage" => Self::Graphic,
+            "img" | "source" => Self::Image,
+            "video" => Self::Video,
             _ => Self::Other,
         }
     }
@@ -557,10 +575,13 @@ impl Redactor {
             // element's own style shows images in it.
             (_, "style") if masked => Some(self.redact_css(&without_css_urls(&text))),
             (_, "style" | "_csstext") => Some(self.redact_css(&text)),
-            (_, "srcset") => Some(self.redact_srcset(&text)),
+            (_, "srcset") => Some(self.redact_srcset(&text, tag == Tag::Image)),
             // A `javascript:` URL is code.
             _ if URL_ATTRIBUTES.contains(&name) && is_javascript_url(&text) => None,
-            _ if URL_ATTRIBUTES.contains(&name) => Some(self.redact_page_url(&text)),
+            _ if URL_ATTRIBUTES.contains(&name) && shows_image(tag, name) => {
+                Some(self.redact_page_url(&text))
+            }
+            _ if URL_ATTRIBUTES.contains(&name) => Some(self.redact_url(&text)),
             _ => {
                 // `data-api-key` is read as the key `api-key`.
                 let key = name.strip_prefix("data-").unwrap_or(name);
@@ -636,10 +657,16 @@ impl Redactor {
             let url = (1..=5)
                 .find_map(|group| caps.get(group))
                 .expect("one URL group matches");
+            let redacted = self.redact_page_url(url.as_str());
+            // The page reads `a\).png` as `a).png`, and asks for that.
+            if redacted.contains('\\') {
+                let unescaped = CSS_ESCAPE.replace_all(&redacted, "$1").into_owned();
+                self.replay_urls.push(unescaped);
+            }
             format!(
                 "{}{}{}",
                 &whole.as_str()[..url.start() - whole.start()],
-                self.redact_page_url(url.as_str()),
+                redacted,
                 &whole.as_str()[url.end() - whole.start()..]
             )
         });
@@ -654,15 +681,30 @@ impl Redactor {
                 return whole.as_str().to_string();
             }
             let quote = &whole.as_str()[..1];
-            format!("{quote}{}{quote}", self.redact_page_url(text.as_str()))
+            format!("{quote}{}{quote}", self.redact_url(text.as_str()))
         });
+        // The strings in an `image-set()` are images the page shows.
+        if IMAGE_SET.is_match(&strings_redacted) {
+            for inside in IMAGE_SET.captures_iter(&strings_redacted) {
+                let without_urls = CSS_URL.replace_all(&inside[1], "");
+                for string in CSS_STRING.captures_iter(&without_urls) {
+                    if let Some(text) = string.get(1).or_else(|| string.get(2)) {
+                        self.replay_urls
+                            .push(CSS_ESCAPE.replace_all(text.as_str(), "$1").into_owned());
+                    }
+                }
+            }
+        }
         let (masked, hits) = self.memory.mask_in(&strings_redacted, MASK);
         self.count += hits;
         self.mask_token_shapes(&masked)
     }
 
-    /// A URL the page names, redacted, and noted as named by the event being
-    /// redacted: an asset is kept only for a URL the page names.
+    /// A URL the page shows something from (an image's `src`, a stylesheet,
+    /// a `url()`), redacted, and noted as named by the event being redacted:
+    /// an asset is kept only for a URL the page shows. A link (`<a href>`)
+    /// or a form's `action` names a URL without showing it, and lets no
+    /// asset through.
     fn redact_page_url(&mut self, url: &str) -> String {
         let redacted = self.redact_url(url);
         self.replay_urls.push(redacted.clone());
@@ -673,7 +715,7 @@ impl Redactor {
     /// (`2x`, `640w`) are kept. A URL ends at whitespace, and commas at its
     /// end end the candidate, as browsers read it, so the comma in a `data:`
     /// URL does not split it.
-    fn redact_srcset(&mut self, srcset: &str) -> String {
+    fn redact_srcset(&mut self, srcset: &str, shown: bool) -> String {
         let mut out = String::with_capacity(srcset.len());
         let mut rest = srcset;
         while !rest.is_empty() {
@@ -687,7 +729,12 @@ impl Redactor {
             let (word, after) = rest.split_at(end);
             let url = word.trim_end_matches(',');
             if !url.is_empty() {
-                out.push_str(&self.redact_page_url(url));
+                let redacted = if shown {
+                    self.redact_page_url(url)
+                } else {
+                    self.redact_url(url)
+                };
+                out.push_str(&redacted);
             }
             out.push_str(&word[url.len()..]);
             rest = after;
@@ -1043,11 +1090,27 @@ impl Redactor {
     }
 }
 
+/// Whether the attribute `name` of an element of kind `tag` is an address the
+/// page shows something from, which lets an asset through (see
+/// [`Redactor::redact_page_url`]).
+fn shows_image(tag: Tag, name: &str) -> bool {
+    matches!(
+        (tag, name),
+        (Tag::Image | Tag::Field { label: true }, "src")
+            | (Tag::Video, "poster")
+            | (Tag::Graphic, "href" | "xlink:href")
+            | (Tag::Link { stylesheet: true }, "href")
+            | (_, "background")
+    )
+}
+
 /// CSS with its `url(…)`s emptied (`url()`), for the style of a masked
 /// element: the images it shows are kept out of the replay.
 fn without_css_urls(css: &str) -> String {
+    // An `image-set()` names its images as plain strings too.
+    let css = IMAGE_SET.replace_all(css, "none");
     CSS_URL
-        .replace_all(css, |caps: &regex::Captures| {
+        .replace_all(&css, |caps: &regex::Captures| {
             let whole = caps.get(0).expect("group 0").as_str();
             if whole
                 .get(..4)

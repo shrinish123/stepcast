@@ -11,10 +11,13 @@
 //! or, for a stylesheet, `"payload": {"url": …, "type": "text/css", "text": "…"}`.
 //!
 //! Each is checked and rebuilt, fail closed:
-//! - its URL gets the URL pass, and the asset is kept only if the redacted
-//!   page named that URL outside masked elements before it ([`ReplayPage`]),
-//!   which the redaction of a masked element's images makes sure of: an
-//!   image only a masked element shows is never kept;
+//! - it is kept only if the page showed something from its URL outside
+//!   masked elements before it (an image, a stylesheet, a `url()`; not a
+//!   link), which the redaction of a masked element's images makes sure of:
+//!   an image only a masked element shows is never kept ([`ReplayPage`]);
+//! - and only if the URL pass leaves its URL as it is: two addresses that
+//!   differ in a secret alone (a signed URL) redact to the same text, and
+//!   the report could not tell which of them an asset is;
 //! - an image or font is kept only if its bytes are one of the formats
 //!   [`sniff`] knows, whatever the page called it, and at most
 //!   [`MAX_ASSET_BYTES`]. An SVG is text, and gets the text pass, as the
@@ -42,6 +45,13 @@ const MAX_URL: usize = 4096;
 
 /// The redacted URL of a kept asset event, or `None` for any other event.
 pub fn asset_url(event: &Value) -> Option<&str> {
+    Some(asset_parts(event)?.0)
+}
+
+/// The URL of an asset event, kept or not, and the length of what it
+/// carries, its data or its text, before any work on it; `None` for any
+/// other event. A kept asset's URL is the one it came with.
+pub fn asset_parts(event: &Value) -> Option<(&str, usize)> {
     if event.get("type")?.as_u64()? != super::CUSTOM {
         return None;
     }
@@ -49,7 +59,12 @@ pub fn asset_url(event: &Value) -> Option<&str> {
     if data.get("tag")?.as_str()? != ASSET_TAG {
         return None;
     }
-    data.get("payload")?.get("url")?.as_str()
+    let payload = data.get("payload")?;
+    let carried = ["data", "text"]
+        .iter()
+        .filter_map(|field| payload.get(*field)?.as_str().map(str::len))
+        .sum();
+    Some((payload.get("url")?.as_str()?, carried))
 }
 
 impl Redactor {
@@ -69,8 +84,7 @@ impl Redactor {
         if url.len() > MAX_URL || !(scheme.starts_with("http://") || scheme.starts_with("https://")) {
             return None;
         }
-        let url = self.redact_url(url);
-        if !page.urls.contains(&url) {
+        if self.redact_url(url) != url || !page.urls.contains(url) {
             return None;
         }
         let mut kept = Map::new();
@@ -94,17 +108,18 @@ impl Redactor {
                 return None;
             }
             let mime = sniff(&bytes)?;
-            let bytes = if mime == SVG {
+            // Base64 that decodes is kept as it came, but an SVG's text.
+            let data = if mime == SVG {
                 let text = self.redact_text(std::str::from_utf8(&bytes).ok()?);
                 if !is_svg(text.as_bytes()) {
                     return None;
                 }
-                text.into_bytes()
+                STANDARD.encode(text)
             } else {
-                bytes
+                encoded.to_string()
             };
             kept.insert("type".into(), mime.into());
-            kept.insert("data".into(), STANDARD.encode(bytes).into());
+            kept.insert("data".into(), data.into());
         }
         let mut out = Map::new();
         out.insert("tag".into(), ASSET_TAG.into());
@@ -250,7 +265,8 @@ mod tests {
         );
         assert!(
             r.redact_replay_event(&mut page, png_asset("https://cdn.test/a.png?sig=SECRETSIG3"))
-                .is_some()
+                .is_none(),
+            "its address holds a secret"
         );
     }
 
@@ -271,14 +287,43 @@ mod tests {
     }
 
     #[test]
-    fn an_asset_url_is_redacted_as_the_page_url_was() {
+    fn an_asset_whose_url_holds_a_secret_is_dropped() {
+        // Two signed URLs that differ in the signature alone redact to the
+        // same text: the report could not tell which image is which.
         let mut r = Redactor::new();
         let url = "https://cdn.test/a.png?X-Amz-Signature=SECRETSIG1";
         let mut page = page_naming(&mut r, &[url]);
-        let kept = r.redact_replay_event(&mut page, png_asset(url)).unwrap();
-        let kept_url = asset_url(&kept).unwrap();
-        assert!(!kept_url.contains("SECRETSIG1"), "{kept_url}");
-        assert!(kept_url.starts_with("https://cdn.test/a.png?"), "{kept_url}");
+        assert!(r.redact_replay_event(&mut page, png_asset(url)).is_none());
+    }
+
+    #[test]
+    fn a_link_or_a_form_names_a_url_without_showing_it() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let snapshot = json!({"type": 2, "timestamp": 1, "data": {"node": {"type": 0, "id": 1, "childNodes": [
+            {"type": 2, "id": 2, "tagName": "a", "attributes": {"href": "https://app.test/a.png"}, "childNodes": []},
+            {"type": 2, "id": 3, "tagName": "form", "attributes": {"action": "https://app.test/b.png"}, "childNodes": []},
+            {"type": 2, "id": 4, "tagName": "link", "attributes": {"rel": "preload", "href": "https://app.test/c.png"}, "childNodes": []},
+            {"type": 2, "id": 5, "tagName": "video", "attributes": {"poster": "https://app.test/d.png", "src": "https://app.test/e.png"}, "childNodes": []},
+            {"type": 2, "id": 6, "tagName": "div", "attributes": {"style": "background: image-set(\"https://app.test/f.png\" 1x); mask: url(https://app.test/g\\).png)"}, "childNodes": []}
+        ]}}});
+        r.redact_replay_event(&mut page, snapshot).unwrap();
+        for (url, kept) in [
+            ("https://app.test/a.png", false),
+            ("https://app.test/b.png", false),
+            ("https://app.test/c.png", false),
+            ("https://app.test/d.png", true),
+            ("https://app.test/e.png", false),
+            ("https://app.test/f.png", true),
+            // As the page reads it, its escape undone.
+            ("https://app.test/g).png", true),
+        ] {
+            assert_eq!(
+                r.redact_replay_event(&mut page, png_asset(url)).is_some(),
+                kept,
+                "{url}"
+            );
+        }
     }
 
     #[test]

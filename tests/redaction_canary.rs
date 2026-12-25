@@ -154,15 +154,16 @@ fn no_planted_secret_survives_in_the_replay() {
         !output.contains("identify"),
         "a custom event that is no asset was kept\n{output}"
     );
-    // Of the assets: the image, the inline style's image and the stylesheet
-    // the page names; not those only a masked element names, nor one the
-    // page never names, nor HTML passed off as an image.
+    // Of the assets: the image and the stylesheet the page shows; not one
+    // whose address holds a secret, nor one the page only links to, nor
+    // those only a masked element shows, nor one the page never names, nor
+    // HTML passed off as an image.
     assert_eq!(
         kept_types.iter().filter(|kept| **kept == (5, None)).count(),
-        3,
+        2,
         "{kept_types:?}"
     );
-    assert_eq!(kept_types.len(), 17, "{kept_types:?}");
+    assert_eq!(kept_types.len(), 16, "{kept_types:?}");
     let svg = output
         .lines()
         .find(|line| line.contains("image/svg+xml"))

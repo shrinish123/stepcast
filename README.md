@@ -399,9 +399,9 @@ What it keeps out:
 - Images inside an element marked `data-stepcast-mask` are kept out like its
   text: the `src`, `srcset` and `poster` of the elements in it, an SVG
   `<image>`'s address and the `url(…)`s in their `style` are not recorded,
-  and their files are never read. A background image that a stylesheet rule
-  gives a class belongs to no element and can still show; give a private
-  image as an `<img>` or an inline style.
+  and their files are never read, also in frames inside the marked element.
+  A background image a stylesheet rule gives is kept only if an element
+  outside masked parts of the page matches the rule.
 - Scripts, comments, event handlers, `javascript:` links and `<meta>`
   contents are not recorded, nor the addresses of `<link>` elements other
   than stylesheets (`preconnect`, `dns-prefetch`), so opening a report never
@@ -415,18 +415,19 @@ What it keeps out:
 
 Limits:
 
-- The report loads nothing from the network: the images, fonts and
-  stylesheets the page showed come with the replay, as data. While it
-  records, stepcast reads each image the page displays, each web font it
-  uses, the images its CSS loaded and each stylesheet from another origin
-  (a CDN, Google Fonts), from the page's own copy through the debugger.
-  Without the debugger, the extension asks the server for them itself (with
-  cookies for the page's own origin only, without a referrer); these requests
-  are not the page's and are not in the session's network log. An asset takes
-  at most 2 MB, and a session's at most 16 MB of the replay's 64 MB; past
-  that, and for what could not be read, the replay shows an empty box or the
-  next font. Not included: images loaded by another origin's stylesheet (its
-  fonts are), and SVG sprites in a file of their own (`<use
+- The report loads nothing from the network: the images and stylesheets the
+  page showed come with the replay, as data. While it records with Chrome's
+  debugger, stepcast copies each image the page displays, the images its CSS
+  shows on elements outside masked parts, and each stylesheet from another
+  origin (a CDN, Google Fonts), from the page's own copy in the browser.
+  stepcast never asks a server for anything itself, so what the browser no
+  longer keeps is left out: web fonts (Chrome drops a font's file once it has
+  decoded it), so text shows in the next font. Without the debugger the
+  replay gets none of these, and the report says so. An image whose address
+  holds a secret (a signed URL) is left out too. An asset takes at most 2 MB,
+  and a session's at most 16 MB of the replay's 64 MB; past that, the replay
+  shows an empty box. Not included either: images loaded by another origin's
+  stylesheet, and SVG sprites in a file of their own (`<use
   href="icons.svg#…">`). Reports of sessions recorded before this show empty
   boxes for images.
 - The recorder runs in the extension's own world, apart from the page's

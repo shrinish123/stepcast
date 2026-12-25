@@ -43,18 +43,76 @@
   // The page's images, fonts and stylesheets came with the replay as
   // `stepcast-asset` events (extension/content/replay-assets.js), by URL.
   // Before rrweb sees the events, each URL the page loaded something from
-  // is swapped for its asset as a data: URL, or emptied when there is none,
-  // so the report never reaches for the network (its Content-Security-Policy
-  // would refuse, and say so in the console, for each one).
+  // is swapped for its asset, or emptied when there is none, so the report
+  // never reaches for the network (its Content-Security-Policy would refuse,
+  // and say so in the console, for each one). Each asset becomes one blob:
+  // URL, made once: a page that uses an image a thousand times names it a
+  // thousand times, and a data: URL there would copy the image each time.
   const ASSET_TAG = 'stepcast-asset';
   // A transparent pixel, for an image that did not come with the replay: an
   // empty box of its size rather than a broken image and its alt text.
   const BLANK_IMAGE = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
-  const CSS_URL = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]*))\s*\)/gi;
-  const CSS_IMPORT = /@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]*))\s*\)|"([^"]*)"|'([^']*)')[^;]*;?/gi;
+  // `url(…)`, quoted or not, escapes included; one of groups 1 to 3 is the URL.
+  const CSS_URL = /url\(\s*(?:"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|((?:[^)"'\s\\]|\\.)*))\s*\)/gi;
+  const CSS_IMPORT =
+    /@import\s+(?:url\(\s*(?:"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|((?:[^)"'\s\\]|\\.)*))\s*\)|"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)')[^;]*;?/gi;
+  const IMAGE_SET = /(?:-webkit-)?image-set\(((?:[^()]|\([^()]*\))*)\)/gi;
+  const CSS_STRING = /"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'/g;
   const FONT_FACE = /@font-face\s*\{[^}]*\}/gi;
-  /** A URL that loads nothing: a data: URL, a fragment, or none. */
-  const isLocal = (url) => /^\s*(data:|#|$)/i.test(url);
+  /** The blob: URLs made for the assets; a blob: URL of the page's is long gone. */
+  const ours = new Set();
+  /** A URL that loads nothing from elsewhere: a data: URL, an asset's blob: URL, a fragment, or none. */
+  const isLocal = (url) => /^\s*(data:|#|$)/i.test(url) || ours.has(url.trim());
+  /** A CSS string or URL token's text, its escapes undone (`a\).png` is `a).png`). */
+  const unescape = (text) => text.replace(/\\(.)/g, '$1');
+
+  /**
+   * The candidates of a srcset, as content/replay-assets.js reads them: a
+   * URL ends at whitespace, and commas at its end end the candidate.
+   */
+  const srcsetCandidates = (srcset) => {
+    const candidates = [];
+    let i = 0;
+    while (i < srcset.length) {
+      while (i < srcset.length && /[\s,]/.test(srcset[i])) {
+        i += 1;
+      }
+      let end = i;
+      while (end < srcset.length && !/\s/.test(srcset[end])) {
+        end += 1;
+      }
+      let url = srcset.slice(i, end);
+      i = end;
+      let descriptors = '';
+      if (url.endsWith(',')) {
+        url = url.replace(/,+$/, '');
+      } else {
+        let depth = 0;
+        const from = i;
+        while (i < srcset.length && !(srcset[i] === ',' && depth === 0)) {
+          depth += srcset[i] === '(' ? 1 : srcset[i] === ')' ? -1 : 0;
+          i += 1;
+        }
+        descriptors = srcset.slice(from, i).trim();
+      }
+      if (url) {
+        candidates.push({ url, descriptors });
+      }
+    }
+    return candidates;
+  };
+
+  /** A blob: URL for base64 `data` of `type`, made once per asset. */
+  const blobUrl = (type, data) => {
+    const binary = atob(data);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    const url = URL.createObjectURL(new Blob([bytes], { type }));
+    ours.add(url);
+    return url;
+  };
 
   /** The events without the assets, and a rewriter of URLs to the assets. */
   const prepare = (all) => {
@@ -66,47 +124,60 @@
         events.push(event);
       } else if (payload.type === 'text/css') {
         assets.set(payload.url, { css: payload.text });
-      } else {
-        assets.set(payload.url, { data: `data:${payload.type};base64,${payload.data}` });
+      } else if (!assets.has(payload.url)) {
+        try {
+          assets.set(payload.url, { data: blobUrl(payload.type, payload.data) });
+        } catch {
+          // Not base64: left out.
+        }
       }
     }
     const dataUrl = (url) => assets.get(url)?.data ?? null;
 
     /** CSS with each URL embedded or emptied, and imports inlined or dropped. */
     const css = (text, depth = 0) => {
-      if (typeof text !== 'string' || !/url\(|@import/i.test(text)) {
+      if (typeof text !== 'string' || !/url\(|@import|image-set\(/i.test(text)) {
         return text;
       }
       let out = text.replace(CSS_IMPORT, (_whole, ...groups) => {
         const url = groups.slice(0, 5).find((group) => group !== undefined);
-        const sheet = assets.get(url)?.css;
+        const sheet = url === undefined ? undefined : assets.get(unescape(url))?.css;
         return sheet !== undefined && depth < 4 ? css(sheet, depth + 1) : '';
       });
       // A web font with none of its files embedded goes, so the text falls
       // back to the next font, as it does when a font fails to load.
       out = out.replace(FONT_FACE, (block) => {
-        const urls = Array.from(block.matchAll(CSS_URL), (m) => m[1] ?? m[2] ?? m[3]).filter((url) => !isLocal(url));
+        const urls = Array.from(block.matchAll(CSS_URL), (m) => unescape(m[1] ?? m[2] ?? m[3])).filter((url) => !isLocal(url));
         return urls.length > 0 && !urls.some(dataUrl) ? '' : block;
       });
-      return out.replace(CSS_URL, (whole, double, single, bare) => {
-        const url = double ?? single ?? bare ?? '';
+      out = out.replace(CSS_URL, (whole, double, single, bare) => {
+        const url = unescape(double ?? single ?? bare ?? '');
         if (isLocal(url)) {
           return whole;
         }
         const data = dataUrl(url);
         return data ? `url("${data}")` : 'url("")';
       });
+      // The plain strings of an image-set() are images too.
+      return out.replace(IMAGE_SET, (whole, inside) =>
+        whole.replace(
+          inside,
+          inside.replace(CSS_STRING, (string, double, single) => {
+            const url = unescape(double ?? single);
+            return isLocal(url) ? string : `"${dataUrl(url) ?? ''}"`;
+          }),
+        ),
+      );
     };
 
     /** A srcset with only its embedded candidates, and the first of them. */
     const srcset = (value) => {
       const kept = [];
       let first = null;
-      for (const candidate of String(value).split(/,\s+/)) {
-        const [url, ...descriptors] = candidate.trim().split(/\s+/);
+      for (const { url, descriptors } of srcsetCandidates(String(value))) {
         const data = isLocal(url) ? url : dataUrl(url);
-        if (url && data) {
-          kept.push([data, ...descriptors].join(' '));
+        if (data) {
+          kept.push(descriptors ? `${data} ${descriptors}` : data);
           first ??= data;
         }
       }

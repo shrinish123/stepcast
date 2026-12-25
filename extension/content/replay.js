@@ -73,6 +73,8 @@
   const INCREMENTAL_SNAPSHOT = 3;
   const MUTATION = 0;
   const STYLE_SHEET_RULE = 8;
+  const STYLE_DECLARATION = 13;
+  const ADOPTED_STYLE_SHEET = 15;
   const ELEMENT_NODE = 2;
 
   /** Events are sent at least this often while the page changes. */
@@ -140,7 +142,30 @@
     return `${Date.now().toString(36)}-${[...random].map((n) => n.toString(36)).join('')}`;
   }
 
+  /**
+   * CSS that page scripts inserted names URLs as written, relative to the
+   * page; the report has no page to resolve them against, so they are made
+   * absolute here, as rrweb does for the stylesheets it reads.
+   */
+  const absoluteCss = (css, base = document.baseURI) => (collectAssets?.absoluteCss ? collectAssets.absoluteCss(css, base) : css);
+
+  function absoluteRules(rules) {
+    if (!Array.isArray(rules)) return;
+    for (const rule of rules) if (typeof rule?.rule === 'string') rule.rule = absoluteCss(rule.rule);
+  }
+
   function onEvent(event) {
+    if (event?.type === INCREMENTAL_SNAPSHOT) {
+      const data = event.data;
+      if (data?.source === STYLE_SHEET_RULE) {
+        absoluteRules(data.adds);
+        for (const field of ['replace', 'replaceSync']) if (typeof data[field] === 'string') data[field] = absoluteCss(data[field]);
+      } else if (data?.source === STYLE_DECLARATION && typeof data.set?.value === 'string') {
+        data.set.value = absoluteCss(data.set.value);
+      } else if (data?.source === ADOPTED_STYLE_SHEET) {
+        for (const style of data.styles ?? []) absoluteRules(style?.rules);
+      }
+    }
     let units;
     try {
       units = JSON.stringify(event).length;
@@ -273,7 +298,11 @@
         if (!after || id < 0) continue;
         this.noted.set(sheet, after);
         const timestamp = Date.now();
-        for (const data of ruleChanges(id, before, after)) onEvent({ type: INCREMENTAL_SNAPSHOT, data, timestamp });
+        for (const data of ruleChanges(id, before, after)) {
+          // A rule's URLs are relative to its stylesheet.
+          for (const add of data.adds ?? []) add.rule = absoluteCss(add.rule, sheet.href || document.baseURI);
+          onEvent({ type: INCREMENTAL_SNAPSHOT, data, timestamp });
+        }
       }
     },
   };

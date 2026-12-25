@@ -98,11 +98,15 @@ export const REPLAY_RECORDER = Object.freeze([
  */
 export const REPLAY_BUDGET_UNITS = 80 * 1024 * 1024;
 /**
- * Bytes of the page's assets a session reads for the replay at most (see
- * src/replay-assets.js). The host saves at most MAX_ASSET_BYTES of them
- * (src/host/replay.rs); this bounds what is read from the network.
+ * Base64 characters of the page's assets a session reads for the replay at
+ * most (see src/replay-assets.js): the host's MAX_ASSET_BYTES
+ * (src/host/replay.rs), which saves no more.
  */
-export const ASSET_BUDGET_BYTES = 24 * 1024 * 1024;
+export const ASSET_BUDGET_UNITS = 16 * 1024 * 1024;
+/** Responses the page received that a session remembers, for their bodies (see replayAsset). */
+const KEPT_RESPONSES = 2000;
+/** The kinds of response that can be the page's assets. */
+const ASSET_RESPONSE_TYPES = new Set(['Image', 'Font', 'Stylesheet', 'Media', 'Other']);
 /** Injected with the step listener; tells when the page settled after a step (see src/settle.js). */
 const SETTLE_WATCHER = 'content/settle.js';
 
@@ -370,8 +374,17 @@ class Session {
     this.replayUnits = 0;
     /** Whether the replay reached REPLAY_BUDGET_UNITS. */
     this.replayFull = false;
-    /** Bytes of the page's assets read for the replay, up to ASSET_BUDGET_BYTES. */
-    this.assetBytes = 0;
+    /** Base64 characters of the page's assets read for the replay, up to ASSET_BUDGET_UNITS. */
+    this.assetUnits = 0;
+    /** The URLs of the assets read for the replay, and those being read: each is read once a session. */
+    this.assetsRead = new Set();
+    /**
+     * The responses the page received while the debugger was attached that
+     * can be its assets: URL by request id until they finish, then request
+     * id by URL, the latest KEPT_RESPONSES.
+     */
+    this.responding = new Map();
+    this.responses = new Map();
     /** Whether the page disarm has run; a replay recorder that answers after it stops. */
     this.pageDisarmed = false;
     /** Times each step's screenshot; set by the recorder. */
@@ -832,6 +845,9 @@ export class Recorder {
     // script still record, until its domains are enabled.
     if (session.debugger === 'attaching' && session.announced) return;
     if (method.startsWith('Network.') && this.isNoise(session, method, params)) return;
+    if (method === 'Network.responseReceived' || method === 'Network.loadingFinished' || method === 'Network.loadingFailed') {
+      this.noteResponse(session, method, params);
+    }
     const newDocument = method === 'Page.frameNavigated' && !params?.frame?.parentId;
     // A new top document on its way, which the tab's page change tells of
     // if the debugger is cut off before it arrives (see goWithoutDebugger).
@@ -1276,25 +1292,61 @@ export class Recorder {
     return { recording: this.isCurrent(session) && !session.pageDisarmed, replay: !session.replayFull };
   }
 
+  /** Notes a response the page received that can be one of its assets, for replayAsset. */
+  noteResponse(session, method, params) {
+    const id = params?.requestId;
+    if (typeof id !== 'string') return;
+    if (method === 'Network.responseReceived') {
+      const { url, status } = params.response ?? {};
+      if (ASSET_RESPONSE_TYPES.has(params.type) && typeof url === 'string' && status >= 200 && status < 300) {
+        session.responding.set(id, url);
+        if (session.responding.size > KEPT_RESPONSES) session.responding.delete(session.responding.keys().next().value);
+      }
+      return;
+    }
+    const url = session.responding.get(id);
+    session.responding.delete(id);
+    if (url === undefined || method === 'Network.loadingFailed') return;
+    session.responses.delete(url);
+    session.responses.set(url, id);
+    if (session.responses.size > KEPT_RESPONSES) session.responses.delete(session.responses.keys().next().value);
+  }
+
   /**
    * An asset of the page for the replay, which content/replay-assets.js in
-   * `tabId`'s frame `frameId`, showing `pageUrl`, asked for: read from the
-   * page's own copy while the debugger is attached, else fetched by this
-   * worker (see src/replay-assets.js). Null when the tab's replay is not
-   * recorded, its asset budget is spent, or the asset cannot be read.
+   * `tabId`'s frame `frameId` asked for, read from the page's own copy
+   * through the debugger (see src/replay-assets.js); nothing is ever
+   * fetched. Answers `{off: true}` while the debugger is not attached, so
+   * the page stops asking, and null when the tab's replay is not recorded,
+   * the asset was read already this session (but a stylesheet), its budget
+   * is spent, or the asset cannot be read.
    * @param {{url?: unknown, kind?: unknown}} request
    */
-  async replayAsset(tabId, frameId, pageUrl, request) {
+  async replayAsset(tabId, frameId, request) {
     const session = this.sessions.get(tabId);
-    const wanted = (s) => s && this.isCurrent(s) && !s.pageDisarmed && !s.replayFull && s.assetBytes < ASSET_BUDGET_BYTES;
+    const wanted = (s) => s && this.isCurrent(s) && !s.pageDisarmed && !s.replayFull && s.assetUnits < ASSET_BUDGET_UNITS;
     if (frameId !== 0 || !wanted(session)) return null;
-    const cached =
-      session.debugger === 'attached' && session.topFrame
-        ? (url) => chrome.debugger.sendCommand(session.target, 'Page.getResourceContent', { frameId: session.topFrame, url })
-        : null;
-    const asset = await readReplayAsset(request, { pageUrl, cached });
+    if (session.debugger !== 'attached' || !session.topFrame) return { off: true };
+    const url = request?.url;
+    if (typeof url !== 'string') return null;
+    // A stylesheet read already is read again, for the fonts and images the
+    // next page finds in it; the host saves it once, and it is counted once.
+    const again = session.assetsRead.has(url);
+    if (again && request.kind !== 'style') return null;
+    session.assetsRead.add(url);
+    const { target, topFrame } = session;
+    const requestId = session.responses.get(url);
+    const asset = await readReplayAsset(request, {
+      resource: (href) => chrome.debugger.sendCommand(target, 'Page.getResourceContent', { frameId: topFrame, url: href }),
+      body: requestId ? () => chrome.debugger.sendCommand(target, 'Network.getResponseBody', { requestId }) : null,
+    });
+    // One that could not be read may be read later (a page that loads it again).
+    if (!asset && !again) session.assetsRead.delete(url);
     if (!asset || !wanted(session)) return null;
-    session.assetBytes += asset.text?.length ?? (asset.data.length * 3) / 4;
+    if (again) return asset;
+    const units = asset.text?.length ?? asset.data.length;
+    if (session.assetUnits + units > ASSET_BUDGET_UNITS) return null;
+    session.assetUnits += units;
     return asset;
   }
 

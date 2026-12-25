@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
-import { ASSET_BUDGET_BYTES, REPLAY_BUDGET_UNITS, REPLAY_RECORDER, Recorder } from '../src/recorder.js';
+import { ASSET_BUDGET_UNITS, REPLAY_BUDGET_UNITS, REPLAY_RECORDER, Recorder } from '../src/recorder.js';
 import { NAVIGATION_CAP_MS, NETWORK_QUIET_MS, SETTLE_CAP_MS } from '../src/settle.js';
 import { capture, installFakeCanvas } from './fake-canvas.js';
 import { FakeClock } from './fake-clock.js';
@@ -746,19 +746,47 @@ test('replay batches from the top document reach the host; others are refused', 
   await recorder.stopAll();
 });
 
-test("the page's assets for the replay are read from the page's own copy, for a recorded top document only", async () => {
+test("the page's assets for the replay are read from the page's own copy, once, for a recorded top document only", async () => {
   const recorder = new Recorder(fakeHost());
   fake.commandResults['Page.getFrameTree'] = { frameTree: { frame: { id: 'TOP' } } };
   fake.commandResults['Page.getResourceContent'] = { content: 'iVBORw==', base64Encoded: true };
   await recorder.start(tab());
   const request = { url: 'https://cdn.test/a.png', kind: 'asset' };
-  assert.deepEqual(await recorder.replayAsset(7, 0, 'https://app.test/', request), { type: '', data: 'iVBORw==' });
+  assert.deepEqual(await recorder.replayAsset(7, 0, request), { data: 'iVBORw==' });
   const read = fake.calls.filter(([method]) => method === 'Page.getResourceContent');
   assert.deepEqual(read, [['Page.getResourceContent', { frameId: 'TOP', url: 'https://cdn.test/a.png' }]]);
-  assert.equal(await recorder.replayAsset(7, 3, 'https://app.test/', request), null, 'a subframe');
-  assert.equal(await recorder.replayAsset(8, 0, 'https://app.test/', request), null, 'a tab not recorded');
-  recorder.sessions.get(7).assetBytes = ASSET_BUDGET_BYTES;
-  assert.equal(await recorder.replayAsset(7, 0, 'https://app.test/', request), null, 'the budget is spent');
+  assert.equal(await recorder.replayAsset(7, 0, request), null, 'once a session: the next page has it already');
+  assert.equal(await recorder.replayAsset(7, 3, { url: 'https://cdn.test/b.png', kind: 'asset' }), null, 'a subframe');
+  assert.equal(await recorder.replayAsset(8, 0, request), null, 'a tab not recorded');
+  recorder.sessions.get(7).assetUnits = ASSET_BUDGET_UNITS;
+  assert.equal(await recorder.replayAsset(7, 0, { url: 'https://cdn.test/c.png', kind: 'asset' }), null, 'the budget is spent');
+  await recorder.stopAll();
+});
+
+test('an asset the frame no longer keeps is read from the response the page received; without the debugger nothing is', async () => {
+  const recorder = new Recorder(fakeHost());
+  fake.commandResults['Page.getFrameTree'] = { frameTree: { frame: { id: 'TOP' } } };
+  await recorder.start(tab());
+  const session = recorder.sessions.get(7);
+  const deliver = (method, params) => {
+    for (const listener of fake.events) listener({ tabId: 7 }, method, params);
+  };
+  deliver('Network.responseReceived', { requestId: 'r1', type: 'Font', response: { url: 'https://fonts.test/a.woff2', status: 200 } });
+  deliver('Network.loadingFinished', { requestId: 'r1' });
+  deliver('Network.responseReceived', { requestId: 'r2', type: 'XHR', response: { url: 'https://app.test/api', status: 200 } });
+  deliver('Network.loadingFinished', { requestId: 'r2' });
+  assert.deepEqual([...session.responses], [['https://fonts.test/a.woff2', 'r1']], 'only what can be an asset');
+  fake.chrome.debugger.sendCommand = async (target, method, params) => {
+    fake.calls.push([method, params]);
+    if (method === 'Page.getResourceContent') throw new Error('No resource with given URL found');
+    if (method === 'Network.getResponseBody') return { body: 'd09GMg==', base64Encoded: true };
+    return {};
+  };
+  assert.deepEqual(await recorder.replayAsset(7, 0, { url: 'https://fonts.test/a.woff2', kind: 'asset' }), { data: 'd09GMg==' });
+  assert.deepEqual(fake.calls.at(-1), ['Network.getResponseBody', { requestId: 'r1' }]);
+  session.debugger = 'detached';
+  assert.deepEqual(await recorder.replayAsset(7, 0, { url: 'https://cdn.test/z.png', kind: 'asset' }), { off: true });
+  session.debugger = 'attached';
   await recorder.stopAll();
 });
 

@@ -359,3 +359,16 @@ test('without the asset collector the replay records as before', () => {
   } });
   assert.equal(page.record.running, true);
 });
+
+test('CSS that page scripts insert has its URLs made absolute before it is sent', () => {
+  const collectAssets = () => ({ scan() {}, stop() {} });
+  collectAssets.absoluteCss = (css, base) => css.replace(/url\(([^)]*)\)/g, (_, url) => `url("${new URL(url, base).href}")`);
+  const page = loadPage({ collectAssets });
+  page.document.baseURI = 'https://app.test/dir/page';
+  page.record.emit({ type: 3, data: { source: 8, id: 4, adds: [{ rule: '.a { background: url(img/x.png) }', index: 0 }] }, timestamp: 2 });
+  page.record.emit({ type: 3, data: { source: 13, id: 4, index: [0], set: { property: 'background', value: 'url(/y.png)' } }, timestamp: 3 });
+  page.tickFlush();
+  const events = plain(page.batches.at(-1).events);
+  assert.equal(events.at(-2).data.adds[0].rule, '.a { background: url("https://app.test/dir/img/x.png") }');
+  assert.equal(events.at(-1).data.set.value, 'url("https://app.test/y.png")');
+});

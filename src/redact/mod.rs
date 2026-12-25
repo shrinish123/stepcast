@@ -35,7 +35,7 @@ mod text;
 mod url;
 
 use memory::{Recall, SecretMemory};
-pub use replay::{MAX_ASSET_BYTES, ReplayPage, asset_url};
+pub use replay::{MAX_ASSET_BYTES, ReplayPage, asset_parts, asset_url};
 use rules::KeyContext;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
