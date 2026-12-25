@@ -55,8 +55,10 @@ pub enum Verdict {
     Drop,
 }
 
-/// JSON keys whose [`FieldKey`] is kept, at most: object keys repeat (every
-/// element of an array has the same ones), so most lookups find theirs.
+/// Keys each cache of what the rules say about a key keeps, at most (JSON
+/// keys, query keys, header names): keys repeat (every element of an array
+/// has the same ones, every request most of the last one's headers), so
+/// most lookups find theirs.
 const MAX_KNOWN_KEYS: usize = 4096;
 /// Longer keys are not kept: they are rarely repeated (cache keys, URLs).
 const MAX_KNOWN_KEY_LEN: usize = 64;
@@ -70,6 +72,40 @@ pub struct Redactor {
     nesting: u8,
     /// What the rules say about JSON keys met so far ([`Redactor::field_key`]).
     known_keys: HashMap<String, FieldKey>,
+    /// The same for query and form keys ([`Redactor::query_key`]).
+    known_query_keys: HashMap<String, rules::KeyFacts>,
+    /// The same for header names ([`Redactor::header_rule`]).
+    known_headers: HashMap<String, HeaderRule>,
+}
+
+/// How the values of a header are redacted, by its name: in this order,
+/// auth challenges are kept, cookies masked per cookie, credentials keep
+/// their scheme, other sensitive headers are masked whole, URL headers get
+/// URL redaction, and the rest are read as text.
+#[derive(Debug, Clone, Copy)]
+enum HeaderRule {
+    Kept,
+    Cookies,
+    Credential,
+    Masked,
+    Url,
+    Text,
+}
+
+/// What `cache` holds for `key`, or `find()` kept for the next time when the
+/// key is short enough. A full cache is emptied, so it stays bounded.
+fn known<V: Copy>(cache: &mut HashMap<String, V>, key: &str, find: impl FnOnce() -> V) -> V {
+    if let Some(value) = cache.get(key) {
+        return *value;
+    }
+    let value = find();
+    if key.len() <= MAX_KNOWN_KEY_LEN {
+        if cache.len() >= MAX_KNOWN_KEYS {
+            cache.clear();
+        }
+        cache.insert(key.to_string(), value);
+    }
+    value
 }
 
 /// What [`Redactor::redact_field`] needs to know about a key. It depends on
@@ -174,18 +210,16 @@ impl Redactor {
     /// A header value redacted by its header's rule, or `None` when it comes
     /// out as it went in.
     fn header_value_changed(&mut self, name: &str, text: &str) -> Option<String> {
-        if text.is_empty() || rules::is_challenge_header(name) {
-            None
-        } else if rules::is_cookie_header(name) {
-            Some(self.redact_cookies(name, text))
-        } else if rules::keeps_auth_scheme(name) {
-            Some(self.redact_credential(name, text))
-        } else if rules::is_sensitive_header(name) {
-            Some(self.mask_key(name, text))
-        } else if rules::is_url_header(name) {
-            self.url_changed(text)
-        } else {
-            self.redact_text_changed(text, text::TextKind::HeaderValue)
+        if text.is_empty() {
+            return None;
+        }
+        match self.header_rule(name) {
+            HeaderRule::Kept => None,
+            HeaderRule::Cookies => Some(self.redact_cookies(name, text)),
+            HeaderRule::Credential => Some(self.redact_credential(name, text)),
+            HeaderRule::Masked => Some(self.mask_key(name, text)),
+            HeaderRule::Url => self.url_changed(text),
+            HeaderRule::Text => self.redact_text_changed(text, text::TextKind::HeaderValue),
         }
     }
 
@@ -248,20 +282,38 @@ impl Redactor {
 
     /// What the rules say about `key`, kept for the keys met again.
     fn field_key(&mut self, key: &str) -> FieldKey {
-        if let Some(known) = self.known_keys.get(key) {
-            return *known;
-        }
-        let field = FieldKey {
-            facts: rules::KeyFacts::of(key),
+        known(&mut self.known_keys, key, || FieldKey {
+            facts: rules::KeyFacts::of(key, KeyContext::Data),
             url: is_url_key(key),
-        };
-        if key.len() <= MAX_KNOWN_KEY_LEN {
-            if self.known_keys.len() >= MAX_KNOWN_KEYS {
-                self.known_keys.clear();
+        })
+    }
+
+    /// What the rules say about `key` in a query string or form, kept for
+    /// the keys met again (`page`, `limit`, `utm_source`, ...).
+    fn query_key(&mut self, key: &str) -> rules::KeyFacts {
+        known(&mut self.known_query_keys, key, || {
+            rules::KeyFacts::of(key, KeyContext::Url)
+        })
+    }
+
+    /// Which rule redacts the values of the header `name`, kept for the
+    /// names met again: each request repeats most of the last one's.
+    fn header_rule(&mut self, name: &str) -> HeaderRule {
+        known(&mut self.known_headers, name, || {
+            if rules::is_challenge_header(name) {
+                HeaderRule::Kept
+            } else if rules::is_cookie_header(name) {
+                HeaderRule::Cookies
+            } else if rules::keeps_auth_scheme(name) {
+                HeaderRule::Credential
+            } else if rules::is_sensitive_header(name) {
+                HeaderRule::Masked
+            } else if rules::is_url_header(name) {
+                HeaderRule::Url
+            } else {
+                HeaderRule::Text
             }
-            self.known_keys.insert(key.to_string(), field);
-        }
-        field
+        })
     }
 
     /// Redacts the value of one field of an object by its key.
