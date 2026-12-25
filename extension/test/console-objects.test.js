@@ -3,7 +3,7 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { MAX_CALLS, MAX_DEPTH, MAX_PROPERTIES, deepPreview, expandable, fullerPreview, propertyPreview, withFullerPreviews } from '../src/console-objects.js';
+import { MAX_CALLS, MAX_DEPTH, MAX_PROPERTIES, expandable, expandInto, fullerPreview, propertyPreview, withFullerPreviews } from '../src/console-objects.js';
 
 const object = (objectId, overflow = true, extra = {}) => ({ type: 'object', className: 'Object', description: 'Object', objectId, preview: { type: 'object', description: 'Object', overflow, properties: [] }, ...extra });
 
@@ -89,15 +89,53 @@ test('objects inside a logged object are read down to MAX_DEPTH levels, within t
     asked.push(id);
     return { result: objects[id] };
   };
-  const preview = await deepPreview(ask, 'root', { type: 'object', description: 'Object', overflow: false, properties: [] }, { calls: MAX_CALLS });
-  const b = preview.properties[1].valuePreview.properties[0].valuePreview.properties[2].valuePreview.properties[0];
+  const logged = () => [{ type: 'object', objectId: 'root', preview: { type: 'object', description: 'Object', overflow: false, properties: [] } }];
+  const args = logged();
+  await expandInto(ask, args, [0], { calls: MAX_CALLS });
+  const b = args[0].preview.properties[1].valuePreview.properties[0].valuePreview.properties[2].valuePreview.properties[0];
   assert.deepEqual(b, { name: 'b', type: 'number', value: '3' });
   assert.equal(MAX_DEPTH, 4);
   assert.deepEqual(asked, ['root', 'nested', 'a', 'b']);
-  // No calls left: nothing is read, and a failed read gives nothing.
-  assert.equal(await deepPreview(ask, 'root', {}, { calls: 0 }), null);
-  assert.equal(await deepPreview(async () => null, 'root', {}, { calls: 3 }), null);
+  // No calls left: nothing is read; a failed read leaves Chrome's preview.
+  const none = logged();
+  await expandInto(ask, none, [0], { calls: 0 });
+  assert.deepEqual(none, logged());
+  const failed = logged();
+  await expandInto(async () => null, failed, [0], { calls: 3 });
+  assert.deepEqual(failed, logged());
   // The budget is shared: one call reads only the top level.
-  const shallow = await deepPreview(ask, 'root', {}, { calls: 1 });
-  assert.equal(shallow.properties[1].valuePreview, undefined);
+  const shallow = logged();
+  await expandInto(ask, shallow, [0], { calls: 1 });
+  assert.equal(shallow[0].preview.properties[1].valuePreview, undefined);
+});
+
+test('objects of one level are asked for at once, and what was read before a stop is kept', async () => {
+  const objects = {
+    root: [
+      { name: 'x', enumerable: true, isOwn: true, value: { type: 'object', description: 'Object', objectId: 'x' } },
+      { name: 'y', enumerable: true, isOwn: true, value: { type: 'object', description: 'Object', objectId: 'y' } },
+    ],
+    x: [{ name: 'deep', enumerable: true, isOwn: true, value: { type: 'object', description: 'Object', objectId: 'never' } }],
+    y: [{ name: 'n', enumerable: true, isOwn: true, value: { type: 'number', value: 1, description: '1' } }],
+  };
+  let inFlight = 0;
+  let most = 0;
+  const budget = { calls: MAX_CALLS };
+  const ask = async (id) => {
+    inFlight += 1;
+    most = Math.max(most, inFlight);
+    if (id === 'never') {
+      // The caller stops waiting while this one hangs.
+      budget.stopped = true;
+      return new Promise(() => {});
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    inFlight -= 1;
+    return { result: objects[id] };
+  };
+  const args = [{ type: 'object', objectId: 'root', preview: { type: 'object', overflow: true, properties: [] } }];
+  await Promise.race([expandInto(ask, args, [0], budget), new Promise((resolve) => setTimeout(resolve, 100))]);
+  assert.equal(most, 2, 'x and y at once');
+  assert.deepEqual(args[0].preview.properties.map((p) => p.name), ['x', 'y']);
+  assert.deepEqual(args[0].preview.properties[1].valuePreview.properties, [{ name: 'n', type: 'number', value: '1' }]);
 });

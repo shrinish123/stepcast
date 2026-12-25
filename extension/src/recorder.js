@@ -62,7 +62,7 @@
 // gives up after START_TIMEOUT_MS, so the answer comes before the host stops
 // waiting.
 
-import { EXPAND_TIMEOUT_MS, EXPAND_TOTAL_MS, MAX_CALLS, MAX_EXPANDING, deepPreview, expandable } from './console-objects.js';
+import { EXPAND_TIMEOUT_MS, EXPAND_TOTAL_MS, MAX_CALLS, MAX_EXPANDING, expandable, expandInto } from './console-objects.js';
 import { FieldMask, FieldsUncovered, uncoverTab } from './field-mask.js';
 import * as messages from './messages.js';
 import { NetworkLog, isNoiseEvent } from './network-log.js';
@@ -806,7 +806,8 @@ export class Recorder {
         this.disarmPage(session),
         this.disarmPageConsole(session),
         session.bodies.drain(this.timeouts.bodyDrain),
-        capped(session.consoleSent, this.timeouts.bodyDrain),
+        // Console calls whose objects are being read wait for them, as long as a read may take.
+        capped(session.consoleSent, Math.max(this.timeouts.bodyDrain, EXPAND_TOTAL_MS + 250)),
       ]);
       await this.screenshot(session, 'end');
     }
@@ -968,23 +969,26 @@ export class Recorder {
         this.timeouts.expand,
         'asking for the properties timed out',
       ).catch(() => null);
-    // One budget of calls for the whole console call, spent object by object.
-    const budget = { calls: MAX_CALLS };
-    const expand = async () => {
-      const args = [...params.args];
-      for (const index of indices) {
-        const preview = await deepPreview(ask, args[index].objectId, args[index].preview, budget);
-        if (preview) args[index] = { ...args[index], preview };
-      }
-      return { ...params, args };
-    };
+    // One budget of calls for the whole console call; what is read by the
+    // time it runs out is kept.
+    const budget = { calls: MAX_CALLS, stopped: false };
+    const args = [...params.args];
+    let timer;
     try {
-      return await withTimeout(expand(), EXPAND_TOTAL_MS, 'expanding the logged objects timed out');
+      await Promise.race([
+        expandInto(ask, args, indices, budget),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, EXPAND_TOTAL_MS);
+        }),
+      ]);
     } catch {
-      return params;
+      // A failed read leaves the previews Chrome gave.
     } finally {
+      clearTimeout(timer);
+      budget.stopped = true;
       session.expanding -= indices.length;
     }
+    return { ...params, args };
   }
 
   /** A Network.loadingFinished with the decoded size of its body, when its dataReceived events said it; other events as they are. */

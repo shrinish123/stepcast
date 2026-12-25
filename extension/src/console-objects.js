@@ -69,39 +69,53 @@ export function expandable(params) {
 }
 
 /**
- * The preview of the object `objectId`, `depth` levels down (1 for the
- * logged object), with the objects and arrays inside it previewed in turn
- * down to MAX_DEPTH, as far as `budget.calls` allows. `ask(objectId)` is
- * Runtime.getProperties's answer, or null when it failed. Returns null when
- * nothing could be read.
+ * Fills in the previews of `args` at `indices` from the debugger, a level
+ * at a time, down to MAX_DEPTH: each level's objects are asked for at once
+ * (`ask(objectId)` is Runtime.getProperties's answer, or null when it
+ * failed), as far as `budget.calls` allows. What it has read is in `args`
+ * as it goes, so a caller that stops waiting keeps it; set `budget.stopped`
+ * then, and nothing changes after.
  */
-export async function deepPreview(ask, objectId, preview, budget, depth = 1) {
-  if (budget.calls <= 0) return null;
-  budget.calls -= 1;
-  const result = await ask(objectId);
-  const descriptors = Array.isArray(result?.result) ? result.result : null;
-  if (!descriptors) return null;
-  const limit = depth === 1 ? MAX_PROPERTIES : MAX_NESTED_PROPERTIES;
-  const properties = [];
-  let overflow = false;
-  for (const descriptor of descriptors) {
-    const property = propertyPreview(descriptor);
-    if (property === null) continue;
-    if (properties.length === limit) {
-      overflow = true;
-      break;
-    }
-    const { value } = descriptor;
-    if (depth < MAX_DEPTH && isContainer(value) && budget.calls > 0) {
-      const base = value.preview && typeof value.preview === 'object'
-        ? value.preview
-        : { type: 'object', ...(value.subtype ? { subtype: value.subtype } : {}), description: property.value, overflow: false, properties: [] };
-      const nested = await deepPreview(ask, value.objectId, base, budget, depth + 1);
-      if (nested) property.valuePreview = nested;
-    }
-    properties.push(property);
+export async function expandInto(ask, args, indices, budget) {
+  let level = indices.map((index) => ({
+    objectId: args[index].objectId,
+    base: args[index].preview,
+    set: (preview) => {
+      args[index] = { ...args[index], preview };
+    },
+  }));
+  for (let depth = 1; depth <= MAX_DEPTH && level.length > 0 && !budget.stopped; depth += 1) {
+    const asked = level.slice(0, Math.max(0, budget.calls));
+    budget.calls -= asked.length;
+    const results = await Promise.all(asked.map((item) => ask(item.objectId)));
+    if (budget.stopped) return;
+    const limit = depth === 1 ? MAX_PROPERTIES : MAX_NESTED_PROPERTIES;
+    const next = [];
+    asked.forEach((item, k) => {
+      const descriptors = Array.isArray(results[k]?.result) ? results[k].result : null;
+      if (!descriptors) return;
+      const properties = [];
+      let overflow = false;
+      for (const descriptor of descriptors) {
+        const property = propertyPreview(descriptor);
+        if (property === null) continue;
+        if (properties.length === limit) {
+          overflow = true;
+          break;
+        }
+        const { value } = descriptor;
+        if (depth < MAX_DEPTH && isContainer(value)) {
+          const base = value.preview && typeof value.preview === 'object'
+            ? value.preview
+            : { type: 'object', ...(value.subtype ? { subtype: value.subtype } : {}), description: property.value, overflow: false, properties: [] };
+          next.push({ objectId: value.objectId, base, set: (preview) => { property.valuePreview = preview; } });
+        }
+        properties.push(property);
+      }
+      item.set({ ...(item.base ?? { type: 'object' }), overflow, properties });
+    });
+    level = next;
   }
-  return { ...(preview ?? { type: 'object' }), overflow, properties };
 }
 
 const clip = (text) => (text.length > MAX_VALUE_TEXT ? text.slice(0, MAX_VALUE_TEXT) : text);
