@@ -9,11 +9,12 @@
 // recorded page: it is only ever set as textContent or attribute values,
 // never parsed as HTML.
 //
-// The panels talk to the rest of the report with events on document:
-// - they send `stepcast:seek` ({detail: {at}}, ms after the recording
-//   started) when a row's time is clicked, for the replay and the video;
-// - they listen for `stepcast:playhead` ({detail: {at}}) to mark the rows
-//   still ahead of the player.
+// The panels live in the devtools panel beside the player, and use the
+// report's `window.stepcast` (templates/report.js) once it is ready: rows
+// carry data-at (ms after the recording started) and a .seek time, which
+// the report marks as the player passes them and seeks to when clicked;
+// the panels register their rows again whenever a filter or a sort
+// changes which are shown.
 (() => {
   const MASK = '[redacted]';
   const hasMedia = () => document.getElementById('media') !== null;
@@ -74,12 +75,15 @@
     return `${(n / 1000 / 1000).toFixed(1)} MB`;
   }
 
-  /** A time that seeks the replay and the video, or plain text without them. */
-  function timeButton(at) {
+  /**
+   * A time that seeks the replay and the video, or plain text without them.
+   * In a row with data-at, the report seeks on a .seek; elsewhere this does.
+   */
+  function timeButton(at, inRow = true) {
     if (!hasMedia()) return el('span', { class: 'dt-time num', text: clock(at) });
     return el('button', {
       type: 'button',
-      class: 'dt-time dt-seek num',
+      class: `dt-time num ${inRow ? 'seek' : 'dt-seek'}`,
       'data-at': at,
       'aria-label': `Show the recording at ${clock(at)}`,
       title: 'Show this moment in the replay and the video',
@@ -90,10 +94,15 @@
   document.addEventListener('click', (event) => {
     const seek = event.target.closest('.dt-seek');
     if (seek && seek.dataset.at !== undefined) {
-      event.stopPropagation();
-      document.dispatchEvent(new CustomEvent('stepcast:seek', { detail: { at: Number(seek.dataset.at) } }));
+      window.stepcast?.seek(Number(seek.dataset.at), { play: false });
     }
-  }, true);
+  });
+
+  /** Runs `fn` once the report's window.stepcast is there. */
+  const whenReady = (fn) => {
+    if (window.stepcast) fn(window.stepcast);
+    else document.addEventListener('stepcast:ready', () => fn(window.stepcast), { once: true });
+  };
 
   // ── Copying ──
 
@@ -127,15 +136,21 @@
     say(`${done}.${note}`);
   }
 
-  function copyButton(label, text, done) {
+  function icon(name) {
+    return el('span', { class: `icon i-${name}`, 'aria-hidden': 'true' });
+  }
+
+  function copyButton(label, text, done, cls = 'button sm') {
     return el('button', {
       type: 'button',
-      class: 'dt-button',
+      class: cls,
+      'aria-label': label ? null : 'Copy',
+      title: label ? null : 'Copy',
       onclick: (event) => {
         event.stopPropagation();
         copy(typeof text === 'function' ? text() : text, done ?? 'Copied');
       },
-    }, label);
+    }, icon('copy'), label);
   }
 
   // ── Values: JSON trees and console objects ──
@@ -476,7 +491,7 @@
     };
     const bar = el('div', { class: 'dt-body-bar' });
     if (pretty) {
-      const toggle = el('button', { type: 'button', class: 'dt-button', 'aria-pressed': 'false', text: 'View raw' });
+      const toggle = el('button', { type: 'button', class: 'button sm', 'aria-pressed': 'false', text: 'View raw' });
       toggle.addEventListener('click', () => {
         mode = mode === 'pretty' ? 'raw' : 'pretty';
         toggle.textContent = mode === 'pretty' ? 'View raw' : json !== undefined ? 'View tree' : 'View table';
@@ -485,7 +500,7 @@
       });
       bar.append(toggle);
       if (json !== undefined) {
-        const all = el('button', { type: 'button', class: 'dt-button', text: 'Expand all' });
+        const all = el('button', { type: 'button', class: 'button sm ghost', text: 'Expand all' });
         all.addEventListener('click', () => {
           if (mode !== 'pretty' || query) return;
           // Opening draws children, which may have more to open: go until none is left.
@@ -495,7 +510,7 @@
             closed.forEach((t) => t.click());
           }
         });
-        const none = el('button', { type: 'button', class: 'dt-button', text: 'Collapse all' });
+        const none = el('button', { type: 'button', class: 'button sm ghost', text: 'Collapse all' });
         none.addEventListener('click', () => {
           view.querySelectorAll('.dt-twisty[aria-expanded="true"]').forEach((t) => t.click());
         });
@@ -503,7 +518,7 @@
       }
     }
     if (searchable) {
-      const search = el('input', { type: 'search', class: 'dt-input dt-input-sm', placeholder: 'Find in body', 'aria-label': 'Find in body' });
+      const search = el('input', { type: 'search', class: 'input dt-input dt-input-sm', placeholder: 'Find in body', 'aria-label': 'Find in body' });
       search.addEventListener('input', () => {
         query = search.value;
         draw();
@@ -574,7 +589,7 @@
     const state = { type: 'all', statuses: new Set(), query: '', ownSite: false, sort: 'at', desc: false, selected: null, tab: 'headers' };
 
     // Toolbar.
-    const search = el('input', { type: 'search', class: 'dt-input', placeholder: 'Filter by URL, header or body', 'aria-label': 'Filter requests by URL, method, status, header or body' });
+    const search = el('input', { type: 'search', class: 'input dt-input', placeholder: 'Filter by URL, header or body', 'aria-label': 'Filter requests by URL, method, status, header or body' });
     const typeChips = TYPES.map(([key, label]) => el('button', {
       type: 'button', class: 'dt-chip', 'data-type': key, 'aria-pressed': String(key === 'all'), disabled: key !== 'all' && counts[key] === 0,
     }, label, el('span', { class: 'dt-chip-count num', text: String(counts[key] ?? 0) })));
@@ -583,7 +598,7 @@
     }, label, el('span', { class: 'dt-chip-count num', text: String(statusCounts[key]) })));
     const own = el('input', { type: 'checkbox' });
     const shown = el('span', { class: 'dt-shown num', 'aria-live': 'polite' });
-    const har = el('button', { type: 'button', class: 'dt-button', title: 'HAR 1.2 with the recorded headers and bodies, redacted as they are here' }, 'Download HAR');
+    const har = el('button', { type: 'button', class: 'button sm', title: 'HAR 1.2 with the recorded headers and bodies, redacted as they are here' }, icon('download'), 'Download HAR');
     har.addEventListener('click', () => {
       const blob = new Blob([JSON.stringify(data.har, null, 2)], { type: 'application/json' });
       const link = el('a', { href: URL.createObjectURL(blob), download: 'session.har' });
@@ -613,6 +628,8 @@
     const pane = el('div', { class: 'dt-pane', hidden: true, role: 'region', 'aria-label': 'Request details' });
     const split = el('div', { class: 'dt-split' }, list, pane);
     root.replaceChildren(toolbar, split);
+    // The table's header sticks below the toolbar, whose height varies.
+    new ResizeObserver(() => root.style.setProperty('--dt-toolbar-h', `${toolbar.offsetHeight}px`)).observe(toolbar);
 
     for (const r of requests) {
       const { row, entry } = r;
@@ -630,6 +647,7 @@
       }));
       const tr = el('tr', {
         id: row.id,
+        'data-at': row.at,
         class: [row.bad ? 'bad' : '', row.state === 'canceled' ? 'canceled' : '', row.state === 'pending' ? 'pending' : ''].join(' ').trim() || null,
         tabindex: '-1',
         'aria-selected': 'false',
@@ -679,6 +697,11 @@
       }
       shown.textContent = count === total ? `${total} ${total === 1 ? 'request' : 'requests'}` : `Showing ${count} of ${total}`;
       if (data.total > total) shown.textContent += ` (${data.total} recorded)`;
+      registerRows();
+    };
+    const registerRows = () => {
+      const section = root.closest('.panel') ?? root;
+      window.stepcast?.registerPanel(section.id, section, requests.filter((r) => !r.tr.hidden).map((r) => r.tr));
     };
 
     const sortValue = {
@@ -799,11 +822,12 @@
         tabs.querySelector('[aria-selected="true"]').focus();
         event.preventDefault();
       });
-      const close = el('button', { type: 'button', class: 'dt-icon-button', 'aria-label': 'Close request details', title: 'Close (Esc)', text: '×' });
+      const close = el('button', { type: 'button', class: 'button ghost sm icon-only', 'aria-label': 'Close request details', title: 'Close (Esc)' }, icon('close'));
       close.addEventListener('click', () => {
         const tr = r.tr;
         select(null);
         tr.focus();
+        tr.scrollIntoView({ block: 'nearest' });
       });
       const actions = el('div', { class: 'dt-actions' },
         copyButton('Copy URL', entry.request.url, 'URL copied'),
@@ -868,7 +892,7 @@
           ['Type', [entry._resourceType, entry.response.content?.mimeType].filter(Boolean).join(' · ')],
           ['Priority', entry._priority ?? ''],
           ['Initiator', initiator],
-          ['Started', timeButton(row.at)],
+          ['Started', timeButton(row.at, false)],
           ['Duration', duration(r.duration)],
           ['Transferred', r.size !== null ? `${bytes(r.size)}${r.resource ? ` (${bytes(r.resource)} body)` : ''}` : ''],
         ])));
@@ -947,7 +971,7 @@
           el('td', { class: 'num', text: duration(v) }));
       });
       const box = el('div', { class: 'dt-timing' },
-        el('p', { class: 'dt-muted' }, 'Started at ', timeButton(row.at), ' in the recording', r.duration !== null ? ` and took ${duration(r.duration)}.` : ', and had not ended when the recording stopped.'));
+        el('p', { class: 'dt-muted' }, 'Started at ', timeButton(row.at, false), ' in the recording', r.duration !== null ? ` and took ${duration(r.duration)}.` : ', and had not ended when the recording stopped.'));
       if (rows.length) {
         box.append(el('table', { class: 'dt-timing-table' }, el('tbody', {}, rows,
           el('tr', { class: 'dt-timing-total' }, el('th', { scope: 'row', text: 'Total' }), el('td'), el('td', { class: 'num', text: duration(shown.reduce((a, [, v]) => a + v, 0)) })))));
@@ -993,9 +1017,7 @@
         for (const c of statusChips) c.setAttribute('aria-pressed', String(state.statuses.has(c.dataset.status)));
         apply();
       },
-      playhead(at) {
-        for (const r of requests) r.tr.classList.toggle('ahead', r.row.at > at);
-      },
+      registerRows,
     };
   }
 
@@ -1026,6 +1048,14 @@
     return frames.map(([fn, url, line, column]) => `    at ${fn || '(anonymous)'} (${url}:${line + 1}:${column + 1})`).join('\n');
   }
 
+  /** A level's mark: an icon for errors, warnings and info, a dot for the rest. */
+  function glyph(level, label) {
+    const name = { error: 'error', warning: 'warning', info: 'info' }[level];
+    const props = label ? { role: 'img', 'aria-label': label } : { 'aria-hidden': 'true' };
+    if (name) return el('span', { ...props, class: `icon i-${name} dt-glyph-icon ${level}` });
+    return el('span', { ...props, class: `dt-glyph ${level}` });
+  }
+
   function consolePanel(root, data) {
     const rows = data.rows;
     // Messages logged again and again in a row show once, with a count.
@@ -1041,10 +1071,10 @@
     for (const row of rows) counts[row.level] = (counts[row.level] ?? 0) + 1;
     const state = { levels: new Set(), query: '' };
 
-    const search = el('input', { type: 'search', class: 'dt-input', placeholder: 'Filter messages', 'aria-label': 'Filter console messages' });
+    const search = el('input', { type: 'search', class: 'input dt-input', placeholder: 'Filter messages', 'aria-label': 'Filter console messages' });
     const chips = LEVELS.map(([key, label]) => el('button', {
       type: 'button', class: `dt-chip dt-level-${key}`, 'data-level': key, 'aria-pressed': 'false', disabled: counts[key] === 0,
-    }, el('span', { class: `dt-glyph ${key}`, 'aria-hidden': 'true' }), label, el('span', { class: 'dt-chip-count num', text: String(counts[key]) })));
+    }, glyph(key), label, el('span', { class: 'dt-chip-count num', text: String(counts[key]) })));
     const shown = el('span', { class: 'dt-shown num', 'aria-live': 'polite' });
     const toolbar = el('div', { class: 'dt-toolbar' }, search, el('div', { class: 'dt-chips', role: 'group', 'aria-label': 'Levels' }, chips), shown);
     const log = el('div', { class: 'dt-log', role: 'list', 'aria-label': 'Console messages' });
@@ -1072,11 +1102,12 @@
       const entry = el('div', {
         class: `dt-entry level-${row.level}${row.problem ? ' problem' : ''}${isGroup ? ' group' : ''}`,
         id: row.id,
+        'data-at': row.at,
         role: 'listitem',
         'data-depth': row.depth,
         style: row.depth ? `--depth:${row.depth}` : null,
       },
-      el('span', { class: `dt-glyph ${row.level}`, role: 'img', 'aria-label': LEVEL_NAMES[row.level] ?? row.level }),
+      glyph(row.level, LEVEL_NAMES[row.level] ?? row.level),
       timeButton(row.at),
       el('div', { class: 'dt-entry-main' },
         el('div', { class: 'dt-entry-line' },
@@ -1086,7 +1117,7 @@
       el('div', { class: 'dt-entry-side' },
         row.source !== 'page' ? el('span', { class: 'dt-badge', text: row.kind === 'exception' ? 'uncaught' : row.kind }) : null,
         loc,
-        copyButton('Copy', () => [row.text, stackText(row.stack)].filter(Boolean).join('\n'), 'Message copied')));
+        copyButton('', () => [row.text, stackText(row.stack)].filter(Boolean).join('\n'), 'Message copied', 'button ghost sm icon-only dt-copy')));
       if (isGroup) {
         const toggle = el('button', { type: 'button', class: 'dt-group-toggle', 'aria-expanded': String(row.kind === 'startGroup'), 'aria-label': 'Show the messages in this group' });
         entry.querySelector('.dt-entry-line').prepend(toggle);
@@ -1127,6 +1158,11 @@
       const total = rows.length;
       shown.textContent = count === total ? `${total} ${total === 1 ? 'message' : 'messages'}` : `Showing ${count} of ${total}`;
       if (data.total > total) shown.textContent += ` (${data.total} recorded)`;
+      registerRows();
+    };
+    const registerRows = () => {
+      const section = root.closest('.panel') ?? root;
+      window.stepcast?.registerPanel(section.id, section, groups.filter((g) => !g.el.hidden).map((g) => g.el));
     };
 
     toolbar.addEventListener('click', (event) => {
@@ -1166,9 +1202,7 @@
         for (const c of chips) c.setAttribute('aria-pressed', String(state.levels.has(c.dataset.level)));
         apply();
       },
-      playhead(at) {
-        for (const group of groups) group.el.classList.toggle('ahead', group.row.at > at);
-      },
+      registerRows,
     };
   }
 
@@ -1190,15 +1224,24 @@
     if (panel) panels.push({ kind, root, panel });
   }
 
-  /** Opens the request or console message the address points to. */
+  /** Opens the request or console message the address points to, in its pane. */
   const reveal = () => {
     const id = location.hash.slice(1);
     if (!/^(request|console)-\d+$/.test(id)) return;
     const kind = id.startsWith('request') ? 'network' : 'console';
-    for (const { kind: k, panel } of panels) if (k === kind) panel.reveal(id);
+    for (const { kind: k, root, panel } of panels) {
+      if (k !== kind) continue;
+      const section = root.closest('.panel');
+      if (section) window.stepcast?.selectPane(section.id);
+      panel.reveal(id);
+    }
   };
-  window.addEventListener('hashchange', reveal);
-  reveal();
+
+  whenReady(() => {
+    for (const { panel } of panels) panel.registerRows();
+    window.addEventListener('hashchange', reveal);
+    reveal();
+  });
 
   // The failed requests and console errors tiles show only those; the
   // requests tile shows every request again.
@@ -1209,18 +1252,5 @@
     for (const { root, panel } of panels) {
       if (target && (target.contains(root) || root.contains(target))) panel.problems(tile.hasAttribute('data-problems'));
     }
-  });
-
-  // Rows ahead of the player are marked once the reader plays or seeks,
-  // not while the player sits at the start on its own.
-  let following = false;
-  document.addEventListener('stepcast:seek', () => {
-    following = true;
-  });
-  document.addEventListener('stepcast:playhead', (event) => {
-    const at = Number(event.detail?.at);
-    if (event.detail?.playing) following = true;
-    if (!following || !Number.isFinite(at)) return;
-    for (const { panel } of panels) panel.playhead(at);
   });
 })();

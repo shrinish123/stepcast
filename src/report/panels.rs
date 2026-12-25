@@ -98,7 +98,8 @@ fn response_note(rec: &Recording, r: &Request) -> Option<String> {
     let no_body = |why: &str| Some(format!("No body: {why}."));
     if r.debugger_free {
         return Some(
-            "Not recorded: response bodies need Chrome's debugger, and this request was recorded without it."
+            "Not recorded: without Chrome's debugger, stepcast keeps only the bodies of fetch and XHR calls \
+             made after its page script started."
                 .into(),
         );
     }

@@ -50,6 +50,30 @@ const VIDEO_END_SLACK_MS: Millis = 2000.0;
 
 /// The page's script, written into it as is.
 const SCRIPT: &str = include_str!("../../templates/report.js");
+/// Run in the page's head, before it is drawn: puts back the theme the
+/// reader chose in an earlier report, so the page does not flash the other.
+const THEME_SCRIPT: &str = include_str!("../../templates/theme.js");
+/// Manrope and the icons, subset (see `templates/vendor/fonts/README.md`),
+/// embedded so the report looks the same offline and loads nothing.
+const MANROPE: &[u8] = include_bytes!("../../templates/vendor/fonts/manrope.woff2");
+const ICONS: &[u8] = include_bytes!("../../templates/vendor/fonts/icons.woff2");
+
+/// The `@font-face` rules for the two fonts, as `data:` URLs.
+static FONT_FACES: LazyLock<String> = LazyLock::new(|| {
+    let face = |family: &str, weight: &str, font: &[u8]| {
+        format!(
+            "@font-face{{font-family:\"{family}\";font-style:normal;font-weight:{weight};font-display:block;\
+             src:url(data:font/woff2;base64,{}) format(\"woff2\")}}",
+            STANDARD.encode(font)
+        )
+    };
+    // Manrope: SIL Open Font License 1.1; Material Symbols: Apache License 2.0.
+    [
+        face("Manrope", "400 600", MANROPE),
+        face("Material Symbols Outlined", "200", ICONS),
+    ]
+    .join("\n")
+});
 /// rrweb's replayer and its styles (see `extension/scripts/vendor-rrweb.js`),
 /// and the player that drives it, in a report that has a replay.
 const RRWEB_REPLAY: &str = include_str!("../../templates/vendor/rrweb/replay.min.js");
@@ -66,9 +90,10 @@ fn script_hash(script: &str) -> String {
 
 /// The scripts the report runs: its own, and with a replay, rrweb's
 /// replayer and the player that drives it, by their hashes for the policy.
-static SCRIPT_HASHES: LazyLock<String> = LazyLock::new(|| [PANELS_SCRIPT, SCRIPT].map(script_hash).join(" "));
+static SCRIPT_HASHES: LazyLock<String> =
+    LazyLock::new(|| [THEME_SCRIPT, PANELS_SCRIPT, SCRIPT].map(script_hash).join(" "));
 static SCRIPT_HASHES_WITH_REPLAY: LazyLock<String> = LazyLock::new(|| {
-    [PANELS_SCRIPT, SCRIPT, RRWEB_REPLAY, PLAYER_SCRIPT]
+    [THEME_SCRIPT, PANELS_SCRIPT, SCRIPT, RRWEB_REPLAY, PLAYER_SCRIPT]
         .map(script_hash)
         .join(" ")
 });
@@ -351,6 +376,51 @@ impl ReportPage<'_> {
         panels::script_json(&self.console)
     }
 
+    /// A summary tile's value, by its label: "1:40.5" for "Duration".
+    fn stat(&self, label: &str) -> &str {
+        self.stats
+            .iter()
+            .find(|stat| stat.label == label)
+            .map_or(NONE, |stat| stat.value.as_str())
+    }
+
+    fn duration(&self) -> &str {
+        self.stat("Duration")
+    }
+
+    /// The count on the Steps tab of the panel beside the player.
+    fn step_count(&self) -> &str {
+        self.stat("Steps")
+    }
+
+    /// Console rows marked as problems, for the dot on the Console tab.
+    fn console_problems(&self) -> usize {
+        count_rows(&self.console, "problem")
+    }
+
+    /// Failed requests, for the dot on the Network tab.
+    fn network_problems(&self) -> usize {
+        count_rows(&self.network, "bad")
+    }
+
+    /// The icon class of a timeline row that has no step number.
+    fn marker_icon(&self, class: &str) -> &'static str {
+        match class {
+            "nav" => "i-arrow-forward",
+            "shot" => "i-camera",
+            "problem" => "i-error",
+            _ => "i-info",
+        }
+    }
+
+    fn theme_script(&self) -> &'static str {
+        THEME_SCRIPT
+    }
+
+    fn font_faces(&self) -> &'static str {
+        &FONT_FACES
+    }
+
     /// Whether the steps have a replay or a video beside them to seek.
     fn has_media(&self) -> bool {
         self.replay.is_some() || self.video.is_some()
@@ -403,10 +473,17 @@ impl ReportPage<'_> {
             &SCRIPT_HASHES
         };
         format!(
-            "default-src 'none'; img-src data:;{media} style-src 'unsafe-inline'; script-src {scripts}; \
+            "default-src 'none'; img-src data:; font-src data:;{media} style-src 'unsafe-inline'; script-src {scripts}; \
              base-uri 'none'; form-action 'none'"
         )
     }
+}
+
+/// Rows of a panel's data whose `flag` is true.
+fn count_rows(data: &serde_json::Value, flag: &str) -> usize {
+    data["rows"]
+        .as_array()
+        .map_or(0, |rows| rows.iter().filter(|row| row[flag] == true).count())
 }
 
 /// The end reason of a session stopped by `stepcast stop` or the popup.
@@ -568,7 +645,8 @@ fn debugger_free_notice(rec: &Recording, stretch: &model::DebuggerFree) -> Strin
         ),
     };
     format!(
-        "{when} without Chrome's debugger: {}. Meanwhile network requests show no bodies and no cookies, \
+        "{when} without Chrome's debugger: {}. Meanwhile network requests show no cookies, sizes or timing \
+         breakdown, and response bodies only of fetch and XHR calls made after stepcast's page script started; \
          console messages come from a script in the page (the browser's own messages are missing), \
          and screenshots were taken only while the tab was the one showing in its window.",
         stretch.reason
@@ -1088,7 +1166,7 @@ mod tests {
         let notices = ReportPage::new(&rec, &|_| None).notices;
         assert!(
             notices.iter().any(|n| n.starts_with(
-                "From 2.0s to 5.0s, this session was recorded without Chrome's debugger: Chrome cut off the debugger while the tab stayed open. Meanwhile network requests show no bodies"
+                "From 2.0s to 5.0s, this session was recorded without Chrome's debugger: Chrome cut off the debugger while the tab stayed open. Meanwhile network requests show no cookies"
             )),
             "{notices:?}"
         );
@@ -1604,10 +1682,11 @@ mod tests {
             .map(|(policy, _)| policy)
             .expect("the page has a policy");
         assert!(policy.starts_with(
-            "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'sha256-"
+            "default-src 'none'; img-src data:; font-src data:; style-src 'unsafe-inline'; script-src 'sha256-"
         ));
         // The policy must name the hash of each script exactly as the page
-        // has it; the panels' JSON is data, which never runs.
+        // has it: the theme's in the head, the panels' and the page's own;
+        // the panels' JSON is data, which never runs.
         let mut scripts = 0;
         for chunk in html.split("<script").skip(1) {
             let (attributes, rest) = chunk.split_once('>').unwrap();
@@ -1624,9 +1703,18 @@ mod tests {
                 assert!(!policy.contains(&hash));
             }
         }
-        assert_eq!(scripts, 2, "the panels' and the report's");
+        assert_eq!(scripts, 3, "the theme's, the panels' and the report's");
         let head = html.split_once("<style>").unwrap().0;
         assert!(head.contains("Content-Security-Policy"), "the policy comes first");
+    }
+
+    #[test]
+    fn the_fonts_are_inside_the_page() {
+        let html = page(&[session_start()], None).1;
+        assert_eq!(html.matches("src:url(data:font/woff2;base64,").count(), 2);
+        assert!(html.contains(r#"font-family:"Manrope""#));
+        assert!(html.contains(r#"font-family:"Material Symbols Outlined""#));
+        assert!(!html.contains("fonts.googleapis.com") && !html.contains("fonts.gstatic.com"));
     }
 
     /// The replay of a folder holding these `replay.jsonl` lines, as the report reads it.
@@ -1685,10 +1773,14 @@ mod tests {
             }
         }
         assert_eq!(
-            scripts, 4,
-            "the panels', the report's, rrweb's replayer and the player"
+            scripts, 5,
+            "the theme's, the panels', the report's, rrweb's replayer and the player"
         );
-        assert!(html.contains(r##"<a href="#media">Replay</a>"##));
+        assert!(html.contains(r#"<section class="media" id="media" aria-label="Replay">"#));
+        // The devtools panel is beside it, with a tab for each pane.
+        for pane in ["steps", "console", "network", "info"] {
+            assert!(html.contains(&format!(r#"aria-controls="{pane}""#)), "{pane}");
+        }
         // Rows are timed from the recording's start, which the replay is told.
         assert!(html.contains(r#"data-at="500""#));
         assert!(html.contains(r#"data-start="1766570400000""#));
@@ -1719,7 +1811,8 @@ mod tests {
         ] {
             assert!(!html.contains(absent), "{absent}");
         }
-        assert_eq!(html.matches("<script>").count(), 2);
+        // The theme's, the panels' and the page's own.
+        assert_eq!(html.matches("<script>").count(), 3);
     }
 
     #[test]

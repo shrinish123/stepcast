@@ -1,7 +1,9 @@
   /* ── Network and console panels (templates/panels.js). They size to the
      element they are drawn into, so they work full width or docked. ── */
-  .devtools { container-type: inline-size; font-size: 13px; line-height: 18px; }
-  .dt-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px var(--space-panel-x, 16px); border-bottom: 1px solid var(--color-outline-variant); background: var(--color-surface-container-low); }
+  .dt-root { --dt-top: var(--nav-h, 0px); container-type: inline-size; font-size: 13px; line-height: 18px; }
+  /* Beside the player the pane itself scrolls; below the page's bar otherwise. */
+  .with-media > .devtools .dt-root { --dt-top: 0px; }
+  .dt-toolbar { position: sticky; top: var(--dt-top); z-index: 3; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px var(--space-panel-x, 16px); border-bottom: 1px solid var(--color-outline-variant); background: var(--color-surface-container-low); }
   .dt-spacer { flex: 1 1 0; }
   .dt-input { font: inherit; height: var(--control-h-sm, 28px); width: 260px; max-width: 100%; padding: 0 10px; color: var(--color-on-surface); background: var(--color-surface-container); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-md); }
   .dt-input::placeholder { color: var(--color-on-surface-muted); }
@@ -33,19 +35,23 @@
 
   /* The request list and its detail pane: side by side when there is room. */
   .dt-split { display: grid; grid-template-columns: minmax(0, 1fr); }
-  .dt-list { max-height: min(70vh, 720px); overflow: auto; }
-  .dt-pane { border-top: 1px solid var(--color-outline-variant); min-width: 0; max-height: min(70vh, 720px); display: flex; flex-direction: column; background: var(--color-surface-container); }
+  .dt-list { overflow-x: clip; }
+  .dt-pane { min-width: 0; display: flex; flex-direction: column; background: var(--color-surface-container); }
   .dt-pane[hidden] { display: none; }
+  /* Narrow, beside the player: the details take the list's place until closed. */
+  @container (max-width: 879px) {
+    .dt-split.open .dt-list { display: none; }
+  }
   @container (min-width: 880px) {
-    .dt-split.open { grid-template-columns: minmax(0, 1fr) minmax(380px, 46%); }
-    .dt-split.open .dt-pane { border-top: 0; border-left: 1px solid var(--color-outline-variant); }
+    .dt-split.open { grid-template-columns: minmax(0, 1fr) minmax(380px, 46%); align-items: start; }
+    .dt-split.open .dt-pane { position: sticky; top: calc(var(--dt-top) + var(--dt-toolbar-h, 0px)); max-height: calc(100vh - var(--dt-top) - var(--dt-toolbar-h, 0px) - 16px); border-left: 1px solid var(--color-outline-variant); }
     .dt-split.open .dt-col-initiator, .dt-split.open .dt-col-waterfall, .dt-split.open .dt-col-type { display: none; }
   }
   @container (max-width: 640px) {
     .dt-col-initiator, .dt-col-waterfall, .dt-col-type, .dt-col-method { display: none; }
   }
   .dt-table { width: 100%; border-collapse: collapse; table-layout: auto; }
-  .dt-table th { position: sticky; top: 0; z-index: 1; text-align: left; font-size: 12px; font-weight: 500; color: var(--color-on-surface-variant); padding: 0; border-bottom: 1px solid var(--color-outline-variant); background: var(--color-surface-container-low); white-space: nowrap; }
+  .dt-table th { position: sticky; top: calc(var(--dt-top) + var(--dt-toolbar-h, 0px)); z-index: 2; text-align: left; font-size: 12px; font-weight: 500; color: var(--color-on-surface-variant); padding: 0; border-bottom: 1px solid var(--color-outline-variant); background: var(--color-surface-container-low); white-space: nowrap; }
   .dt-table th.dt-col-waterfall { padding: 6px 12px; }
   .dt-sort { display: block; width: 100%; padding: 6px 12px; font: inherit; color: inherit; text-align: left; background: none; border: 0; cursor: pointer; }
   .dt-sort:hover { color: var(--color-on-surface); }
@@ -60,7 +66,6 @@
   .dt-table tr.bad .dt-col-status, .dt-table tr.bad .dt-name { color: var(--color-error); }
   .dt-table tr.bad.selected td { background: var(--color-error-container); }
   .dt-table tr.canceled td, .dt-table tr.pending td { color: var(--color-on-surface-muted); }
-  .dt-table tr.ahead td { opacity: 0.55; }
   .dt-table tr:target td:first-child { box-shadow: inset 3px 0 0 var(--color-primary); }
   .dt-col-name { max-width: 1px; width: 40%; }
   .dt-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
@@ -127,7 +132,7 @@
   .dt-more { font: inherit; color: var(--color-primary); background: none; border: 0; padding: 2px 12px; cursor: pointer; }
 
   /* Console. */
-  .dt-log { max-height: min(70vh, 720px); overflow: auto; font: 12px/18px var(--font-mono); }
+  .dt-log { font: 12px/18px var(--font-mono); }
   .dt-entry { display: grid; grid-template-columns: 16px 56px minmax(0, 1fr) auto; gap: 4px 8px; align-items: start; padding: 4px var(--space-panel-x, 16px) 4px calc(var(--space-panel-x, 16px) + var(--depth, 0) * 16px); border-bottom: 1px solid var(--color-outline-variant); }
   .dt-entry .dt-time { font-family: var(--font-body); font-size: 12px; }
   .dt-entry.level-warning { background: color-mix(in srgb, var(--color-tertiary-container) 70%, transparent); color: var(--color-on-tertiary-container); border-bottom-color: color-mix(in srgb, var(--color-tertiary, #b45309) 25%, transparent); }
@@ -135,7 +140,6 @@
   .dt-entry.level-error .dt-time, .dt-entry.level-warning .dt-time { color: inherit; }
   .dt-entry.level-debug { color: var(--color-on-surface-variant); }
   .dt-entry.selected, .dt-entry:target { box-shadow: inset 3px 0 0 var(--color-primary); }
-  .dt-entry.ahead { opacity: 0.55; }
   .dt-entry.group .dt-msg { font-weight: 600; }
   .dt-entry-main { min-width: 0; }
   .dt-entry-line { display: flex; gap: 6px; align-items: flex-start; min-width: 0; }
@@ -143,8 +147,8 @@
   .dt-msg .dt-node { display: inline-block; vertical-align: top; }
   .dt-error-text { white-space: pre-wrap; }
   .dt-entry-side { display: flex; align-items: center; gap: 8px; font-family: var(--font-body); font-size: 12px; }
-  .dt-entry-side .dt-button { height: 22px; padding: 0 8px; font-size: 12px; opacity: 0; }
-  .dt-entry:hover .dt-entry-side .dt-button, .dt-entry-side .dt-button:focus-visible { opacity: 1; }
+  .dt-entry-side .dt-copy { width: 22px; height: 22px; opacity: 0; }
+  .dt-entry:hover .dt-entry-side .dt-copy, .dt-entry-side .dt-copy:focus-visible { opacity: 1; }
   .dt-loc { color: var(--color-on-surface-variant); text-decoration: underline dotted; text-underline-offset: 3px; white-space: nowrap; }
   .dt-badge { height: 18px; padding: 0 6px; border-radius: var(--radius-chip, 4px); background: var(--color-surface-container-high); color: var(--color-on-surface-variant); line-height: 18px; }
   .dt-repeat { flex: none; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; font-family: var(--font-body); font-size: 11px; line-height: 18px; text-align: center; color: var(--color-on-primary); background: var(--color-on-surface-variant); }
@@ -164,6 +168,11 @@
   .dt-glyph.log { background: var(--color-outline); width: 8px; height: 8px; margin: 5px 2px 0; }
   .dt-glyph.debug { border: 1px solid var(--color-outline); width: 8px; height: 8px; margin: 5px 2px 0; }
   .dt-chip .dt-glyph { margin-top: 0; }
+  .dt-glyph-icon { font-size: 16px; margin-top: 1px; }
+  .dt-glyph-icon.error { color: var(--color-error); }
+  .dt-glyph-icon.warning { color: var(--color-tertiary, #b45309); }
+  .dt-glyph-icon.info { color: light-dark(#1a5fb4, #9cb6f5); }
+  .dt-chip .dt-glyph-icon { margin-top: 0; font-size: 15px; }
   .dt-toast { position: fixed; left: 50%; bottom: 24px; transform: translate(-50%, 8px); max-width: min(560px, 90vw); padding: 10px 16px; border-radius: var(--radius-md); background: var(--color-inverse-surface, #121212); color: var(--color-inverse-on-surface, #f4f3ef); box-shadow: var(--shadow-2, 0 4px 12px rgba(0, 0, 0, 0.2)); opacity: 0; pointer-events: none; transition: opacity 150ms, transform 150ms; z-index: 10; }
   .dt-toast.shown { opacity: 1; transform: translate(-50%, 0); }
   @media (prefers-reduced-motion: reduce) { .dt-toast, .dt-twisty::before, .dt-group-toggle::before { transition: none; } }
