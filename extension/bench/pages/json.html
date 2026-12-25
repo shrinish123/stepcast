@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Large JSON responses</title>
+</head>
+<body>
+<button id="load" data-testid="load">Load report</button>
+<input id="search" placeholder="Search">
+<p id="status">Idle</p>
+<script>
+  // A 2 MB JSON answer every 2 s and a 200 KB one every 500 ms, as a
+  // reporting page or a GraphQL client gets them.
+  const status = document.getElementById('status');
+  let calls = 0;
+  async function load(kb) {
+    const response = await fetch(`/api/big?kb=${kb}&i=${calls++}`);
+    const body = await response.json();
+    status.textContent = `${body.rows.length} rows (${kb} KB)`;
+  }
+  setInterval(() => load(2048), 2000);
+  setInterval(() => load(200), 500);
+  document.getElementById('load').addEventListener('click', () => load(512));
+</script>
+</body>
+</html>

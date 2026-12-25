@@ -1,0 +1,533 @@
+#!/usr/bin/env node
+// Measures what recording with stepcast costs the page, the browser and the
+// extension, against no extension and against the extension loaded but not
+// recording. See bench/README.md.
+//
+//   node bench/run.js [--scenarios static,spa,console,json] [--modes none,off,on,video]
+//     [--runs 5] [--seconds 20] [--variant name=extensionDir ...] [--host path] [--out dir]
+//   node bench/run.js --soak --minutes 30 [--scenarios spa] [--variant ...]
+//
+// Every run starts a fresh headless Chrome with a fresh profile and a fresh
+// STEPCAST_HOME; runs of different modes and variants are interleaved, so a
+// change in the machine's load spreads over all of them.
+
+import { execFile } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, appendFileSync } from 'node:fs';
+import { homedir, loadavg } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { launch } from './cdp.js';
+import { serve } from './server.js';
+import { cpuByThread, findPage, processCpu, scriptTime } from './trace.js';
+import { SCENARIOS } from './scenarios.js';
+
+const HERE = fileURLToPath(new URL('.', import.meta.url));
+const EXTENSION_ID = 'fciedhjkoaknjlnkbhkmlcjimflhdleh';
+const DEFAULT_CHROME = join(
+  homedir(),
+  'Library/Caches/ms-playwright/chromium-1259/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
+);
+
+function parseArgs(argv) {
+  const options = {
+    scenarios: ['static', 'spa', 'console', 'json'],
+    modes: ['none', 'off', 'on'],
+    runs: 5,
+    seconds: 20,
+    variants: [],
+    host: resolve(HERE, '../../target/release/stepcast'),
+    chrome: process.env.CHROME ?? DEFAULT_CHROME,
+    out: resolve(process.env.TMPDIR ?? '/tmp', 'stepcast-bench'),
+    soak: false,
+    minutes: 30,
+    keep: false,
+    trace: true,
+    profile: false,
+    countEvents: false,
+    chromeArgs: [],
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const [flag, value] = [argv[i], argv[i + 1]];
+    const take = () => {
+      i += 1;
+      return value;
+    };
+    switch (flag) {
+      case '--scenarios': options.scenarios = take().split(','); break;
+      case '--modes': options.modes = take().split(','); options.modesGiven = true; break;
+      case '--runs': options.runs = Number(take()); break;
+      case '--seconds': options.seconds = Number(take()); break;
+      case '--variant': {
+        const [name, dir] = take().split('=');
+        options.variants.push({ name, dir: resolve(dir) });
+        break;
+      }
+      case '--host': options.host = resolve(take()); break;
+      case '--chrome': options.chrome = take(); break;
+      case '--out': options.out = resolve(take()); break;
+      case '--soak': options.soak = true; break;
+      case '--minutes': options.minutes = Number(take()); break;
+      case '--keep': options.keep = true; break;
+      case '--no-trace': options.trace = false; break;
+      case '--profile': options.profile = true; break;
+      case '--count-events': options.countEvents = true; break;
+      case '--chrome-arg': options.chromeArgs.push(take()); break;
+      default: throw new Error(`unknown argument ${flag}`);
+    }
+  }
+  if (options.variants.length === 0) options.variants.push({ name: 'current', dir: resolve(HERE, '..') });
+  return options;
+}
+
+/** Every browser this process started and has not seen exit, killed if this process is stopped. */
+const browsers = new Set();
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, () => {
+    for (const child of browsers) child.kill('SIGKILL');
+    process.exit(1);
+  });
+}
+
+/** Runs the stepcast CLI against the run's STEPCAST_HOME. */
+function cli(host, home, args) {
+  return new Promise((done) => {
+    execFile(host, args, { env: { ...process.env, STEPCAST_HOME: home }, timeout: 40000 }, (error, stdout, stderr) => {
+      done({ ok: !error, out: `${stdout}${stderr}`.trim() });
+    });
+  });
+}
+
+/**
+ * Registers the native host in the profile, as `stepcast install
+ * --user-data-dir` would, but through bench/host-tap.js, which counts what
+ * the extension sends it.
+ */
+function registerHost(profile, host, statsFile) {
+  const dir = join(profile, 'NativeMessagingHosts');
+  mkdirSync(dir, { recursive: true });
+  const wrapper = join(profile, 'stepcast-host.sh');
+  writeFileSync(
+    wrapper,
+    `#!/bin/sh\nexec "${process.execPath}" "${join(HERE, 'host-tap.js')}" "${host}" "${statsFile}" "$@"\n`,
+  );
+  chmodSync(wrapper, 0o755);
+  writeFileSync(
+    join(dir, 'dev.stepcast.host.json'),
+    JSON.stringify({
+      name: 'dev.stepcast.host',
+      description: 'stepcast native messaging host (benchmark tap)',
+      path: wrapper,
+      type: 'stdio',
+      allowed_origins: [`chrome-extension://${EXTENSION_ID}/`],
+    }),
+  );
+}
+
+/** Records, in the page's own world, how long input waits and how long its handlers take. */
+const PAGE_PROBE = `(() => {
+  const bench = (window.__bench = { inputs: [], longTasks: 0, longTaskMs: 0, loafBlockingMs: 0 });
+  for (const type of ['click', 'keydown', 'input']) {
+    let started = 0;
+    window.addEventListener(type, (event) => { started = performance.now(); }, true);
+    window.addEventListener(type, (event) => {
+      const end = performance.now();
+      const entry = { type, delay: started - event.timeStamp, processing: end - started };
+      requestAnimationFrame(() => { entry.nextFrame = performance.now() - event.timeStamp; });
+      bench.inputs.push(entry);
+    }, false);
+  }
+  try {
+    new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) { bench.longTasks += 1; bench.longTaskMs += entry.duration; }
+    }).observe({ type: 'longtask', buffered: true });
+  } catch {}
+  try {
+    new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) bench.loafBlockingMs += entry.blockingDuration ?? 0;
+    }).observe({ type: 'long-animation-frame', buffered: true });
+  } catch {}
+})();`;
+
+const TRACE_CATEGORIES = ['toplevel', 'devtools.timeline', '__metadata'];
+
+async function startTrace(cdp) {
+  await cdp.send('Tracing.start', {
+    traceConfig: { includedCategories: TRACE_CATEGORIES, excludedCategories: ['*'], enableSampling: false },
+    transferMode: 'ReturnAsStream',
+  });
+}
+
+async function endTrace(cdp) {
+  const done = cdp.waitFor((m) => m.method === 'Tracing.tracingComplete', 60000, 'the trace');
+  await cdp.send('Tracing.end');
+  const { params } = await done;
+  let text = '';
+  for (;;) {
+    const chunk = await cdp.send('IO.read', { handle: params.stream, size: 1 << 20 });
+    text += chunk.base64Encoded ? Buffer.from(chunk.data, 'base64').toString('utf8') : chunk.data;
+    if (chunk.eof) break;
+  }
+  await cdp.send('IO.close', { handle: params.stream });
+  const parsed = JSON.parse(text);
+  return Array.isArray(parsed) ? parsed : parsed.traceEvents;
+}
+
+/** Resident memory of `pid` in MB, from ps. */
+function rssMb(pid) {
+  return new Promise((done) => {
+    if (!pid) return done(null);
+    execFile('ps', ['-o', 'rss=', '-p', String(pid)], (error, stdout) => done(error ? null : Number(stdout.trim()) / 1024));
+  });
+}
+
+function folderBytes(dir) {
+  if (!existsSync(dir)) return 0;
+  let total = 0;
+  for (const name of readdirSync(dir)) {
+    const path = join(dir, name);
+    const stat = statSync(path);
+    total += stat.isDirectory() ? folderBytes(path) : stat.size;
+  }
+  return total;
+}
+
+async function findTarget(cdp, predicate, ms = 15000) {
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    const { targetInfos } = await cdp.send('Target.getTargets');
+    const found = targetInfos.find(predicate);
+    if (found) return found;
+    await sleep(100);
+  }
+  return null;
+}
+
+async function heapOf(session) {
+  if (!session) return null;
+  try {
+    await session.send('HeapProfiler.collectGarbage');
+    const { usedSize } = await session.send('Runtime.getHeapUsage');
+    return usedSize / 1024 / 1024;
+  } catch {
+    return null;
+  }
+}
+
+/** Opens Chrome for one run and the workload page in it; recording starts if the mode records. */
+async function open({ options, scenario, mode, variant, dir, server, index, running = [] }) {
+  const profile = join(dir, 'profile');
+  // Short: the host's control socket in it must fit the system's 103 bytes.
+  const home = join(options.out, 'h', String(index));
+  rmSync(home, { recursive: true, force: true });
+  const statsFile = join(dir, 'host-stats.json');
+  mkdirSync(home, { recursive: true });
+  const withExtension = mode !== 'none';
+  if (withExtension) registerHost(profile, options.host, statsFile);
+  const args = ['--window-size=1440,900', '--force-device-scale-factor=2', ...options.chromeArgs];
+  if (withExtension) args.push(`--disable-extensions-except=${variant.dir}`, `--load-extension=${variant.dir}`);
+  const { cdp, child } = await launch({ chrome: options.chrome, profile, args, env: { ...process.env, STEPCAST_HOME: home } });
+  running.push(child);
+  browsers.add(child);
+  child.once('exit', () => browsers.delete(child));
+  let sw = null;
+  if (withExtension) {
+    const target = await findTarget(cdp, (t) => t.type === 'service_worker' && t.url.startsWith(`chrome-extension://${EXTENSION_ID}/`));
+    if (!target) throw new Error('the extension service worker did not start');
+    sw = await cdp.attach(target.targetId);
+    await sw.send('Runtime.enable').catch(() => {});
+    for (let i = 0; i < 600 && !existsSync(join(home, 'host.sock')); i += 1) await sleep(100);
+    if (!existsSync(join(home, 'host.sock'))) throw new Error('the native host did not start');
+  }
+  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+  const page = await cdp.attach(targetId);
+  await page.send('Page.enable');
+  await page.send('Performance.enable', { timeDomain: 'threadTicks' });
+  await page.send('Page.addScriptToEvaluateOnNewDocument', { source: PAGE_PROBE });
+  const loaded = cdp.waitFor((m) => m.sessionId === page.id && m.method === 'Page.loadEventFired', 30000, 'the page load');
+  const url = `${server.url}/${scenario}.html`;
+  await page.send('Page.navigate', { url });
+  await loaded;
+  await sleep(1500);
+  let started = null;
+  if (mode === 'on' || mode === 'video') {
+    const matched = `${server.url.replace('http://', '')}/${scenario}.html`;
+    started = await cli(options.host, home, ['start', '--match', matched, ...(mode === 'video' ? ['--video'] : [])]);
+    if (!started.ok) throw new Error(`stepcast start failed: ${started.out}`);
+    await sleep(1500);
+  } else {
+    await sleep(1500);
+  }
+  return { cdp, child, page, sw, home, statsFile, url, targetId };
+}
+
+/** Sums the page's Performance metrics named in `names`. */
+async function metrics(page) {
+  const { metrics: list } = await page.send('Performance.getMetrics');
+  return Object.fromEntries(list.map((m) => [m.name, m.value]));
+}
+
+/** One measured run: the scenario's script for `seconds`, with a trace around it. */
+async function measure(context, { options, scenario }) {
+  const { cdp, page, sw } = context;
+  if (options.trace) {
+    await startTrace(cdp);
+    // A request of the worker's own, so the trace names its thread even when it does nothing else.
+    await sw?.evaluate(`fetch(chrome.runtime.getURL('manifest.json')).then((r) => r.ok)`).catch(() => {});
+  }
+  if (options.profile) {
+    // A sampled CPU profile of the page and the worker, saved next to the run.
+    for (const target of [page, sw].filter(Boolean)) {
+      await target.send('Profiler.enable');
+      await target.send('Profiler.setSamplingInterval', { interval: 200 });
+      await target.send('Profiler.start');
+    }
+  }
+  if (options.countEvents && sw) {
+    // What reaches the worker: debugger events by method, page messages by kind.
+    await sw.evaluate(`(() => {
+      const counts = (globalThis.__benchCounts = { debugger: {}, runtime: {} });
+      const add = (table, key) => { table[key] = (table[key] ?? 0) + 1; };
+      chrome.debugger.onEvent.addListener((_source, method) => add(counts.debugger, method));
+      chrome.runtime.onMessage.addListener((message) => { add(counts.runtime, message?.stepcast ?? message?.popup ?? '?'); return false; });
+      return true;
+    })()`);
+  }
+  const before = await metrics(page);
+  const load = loadavg()[0];
+  const t0 = Date.now();
+  await SCENARIOS[scenario].drive(page, options.seconds * 1000);
+  const wallMs = Date.now() - t0;
+  const after = await metrics(page);
+  if (options.profile) {
+    for (const [name, target] of [['page', page], ['worker', sw]]) {
+      if (!target) continue;
+      const { profile } = await target.send('Profiler.stop');
+      writeFileSync(join(context.dir, `${name}.cpuprofile`), JSON.stringify(profile));
+    }
+  }
+  let cpu = null;
+  if (!options.trace) {
+    // A second of trace, only to learn which processes are the page's and the extension's.
+    await startTrace(cdp);
+    await sw?.evaluate(`fetch(chrome.runtime.getURL('manifest.json')).then((r) => r.ok)`).catch(() => {});
+    await page.evaluate(`fetch(location.href).then((r) => r.ok)`).catch(() => {});
+    await sleep(1000);
+    const events = await endTrace(cdp);
+    const { threads, processes } = cpuByThread(events);
+    const { pagePid, extensionThreads } = findPage(events, context.url.replace(/[^/]*$/, ''), `chrome-extension://${EXTENSION_ID}/`);
+    const workerKey = extensionThreads.find((key) => threads.get(key)?.pid !== pagePid);
+    context.pids = {
+      page: pagePid,
+      extension: workerKey ? threads.get(workerKey).pid : null,
+      browser: [...processes.entries()].find(([, p]) => p.name === 'Browser')?.[0],
+    };
+  }
+  if (options.trace) {
+    const events = await endTrace(cdp);
+    if (options.keep) writeFileSync(join(context.dir, 'trace.json'), JSON.stringify(events));
+    const { threads, processes } = cpuByThread(events);
+    const { pagePid, extensionThreads } = findPage(events, context.url.replace(/[^/]*$/, ''), `chrome-extension://${EXTENSION_ID}/`);
+    // The worker's thread: the one outside the page that ran the extension's scripts.
+    const workerKey = extensionThreads.find((key) => threads.get(key)?.pid !== pagePid && /ServiceWorker/.test(threads.get(key)?.name));
+    const worker = workerKey ? threads.get(workerKey) : null;
+    const extPid = worker?.pid;
+    const browserPid = [...processes.entries()].find(([, p]) => p.name === 'Browser')?.[0];
+    const gpuPid = [...processes.entries()].find(([, p]) => /GPU/.test(p.name ?? ''))?.[0];
+    const pageMain = [...threads.values()].find((t) => t.pid === pagePid && t.name === 'CrRendererMain');
+    const extensionScriptMs = pageMain ? scriptTime(events, pageMain.pid, pageMain.tid, `chrome-extension://${EXTENSION_ID}/`) : 0;
+    let all = 0;
+    for (const t of threads.values()) all += t.cpuMs;
+    cpu = {
+      pageMain: processCpu(threads, pagePid, (n) => n === 'CrRendererMain'),
+      // The extension's own scripts in the page (rrweb, the step listener, the settle watcher).
+      pageExtensionScripts: extensionScriptMs,
+      pageProcess: processCpu(threads, pagePid),
+      serviceWorker: worker?.cpuMs ?? 0,
+      // The offscreen document, which encodes the video, is the main thread of the worker's process.
+      offscreen: extPid ? processCpu(threads, extPid, (n) => n === 'CrRendererMain') : 0,
+      extensionProcess: extPid ? processCpu(threads, extPid) : 0,
+      browser: processCpu(threads, browserPid),
+      gpu: gpuPid ? processCpu(threads, gpuPid) : 0,
+      all,
+    };
+    context.pids = { page: pagePid, extension: extPid, browser: browserPid };
+  }
+  const counted = options.countEvents && sw ? await sw.evaluate('globalThis.__benchCounts') : undefined;
+  const probe = await page.evaluate('window.__bench');
+  const inputs = probe?.inputs ?? [];
+  const pick = (key) => inputs.map((i) => i[key]).filter(Number.isFinite);
+  return {
+    load,
+    wallMs,
+    cpu,
+    counted,
+    page: {
+      scriptMs: (after.ScriptDuration - before.ScriptDuration) * 1000,
+      taskMs: (after.TaskDuration - before.TaskDuration) * 1000,
+      layoutMs: (after.LayoutDuration - before.LayoutDuration) * 1000,
+      styleMs: (after.RecalcStyleDuration - before.RecalcStyleDuration) * 1000,
+      inputs: inputs.length,
+      inputDelayP50: quantile(pick('delay'), 0.5),
+      inputDelayMax: Math.max(0, ...pick('delay')),
+      processingP50: quantile(pick('processing'), 0.5),
+      processingMax: Math.max(0, ...pick('processing')),
+      nextFrameP75: quantile(pick('nextFrame'), 0.75),
+      longTasks: probe?.longTasks ?? 0,
+      longTaskMs: probe?.longTaskMs ?? 0,
+      loafBlockingMs: probe?.loafBlockingMs ?? 0,
+    },
+  };
+}
+
+export function quantile(values, q) {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const at = (sorted.length - 1) * q;
+  const low = Math.floor(at);
+  return sorted[low] + (sorted[Math.ceil(at)] - sorted[low]) * (at - low);
+}
+
+/** Memory after the run, with a GC first. */
+async function memory(context) {
+  const { page, sw, pids = {} } = context;
+  return {
+    pageHeapMb: await heapOf(page),
+    swHeapMb: await heapOf(sw),
+    pageRssMb: await rssMb(pids.page),
+    extensionRssMb: await rssMb(pids.extension),
+    browserRssMb: await rssMb(pids.browser),
+    hostRssMb: existsSync(context.statsFile) ? await rssMb(JSON.parse(readFileSync(context.statsFile, 'utf8')).hostPid) : null,
+  };
+}
+
+async function close(context, { options, mode }) {
+  let stop = null;
+  if (mode === 'on' || mode === 'video') {
+    const t0 = Date.now();
+    stop = await cli(options.host, context.home, ['stop']);
+    stop.ms = Date.now() - t0;
+    await sleep(1500);
+  }
+  const host = existsSync(context.statsFile) ? JSON.parse(readFileSync(context.statsFile, 'utf8')) : null;
+  const saved = folderBytes(join(context.home, 'sessions'));
+  try {
+    await context.cdp.send('Browser.close');
+  } catch {
+    // Gone already.
+  }
+  context.cdp.close();
+  await new Promise((done) => {
+    if (context.child.exitCode !== null) done();
+    else {
+      context.child.once('exit', done);
+      setTimeout(() => {
+        context.child.kill('SIGKILL');
+        done();
+      }, 5000);
+    }
+  });
+  return { stop, host, savedBytes: saved };
+}
+
+async function oneRun(options, server, plan, index) {
+  const { scenario, mode, variant, run } = plan;
+  const dir = join(options.out, 'runs', `${String(index).padStart(3, '0')}-${scenario}-${variant.name}-${mode}-${run}`);
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  const running = [];
+  try {
+    const context = await open({ options, scenario, mode, variant, dir, server, index, running });
+    context.dir = dir;
+    const measured = await measure(context, { options, scenario });
+    const mem = await memory(context);
+    const closed = await close(context, { options, mode });
+    return { scenario, variant: variant.name, mode, run, ...measured, memory: mem, ...closed };
+  } finally {
+    // A run that failed half-way leaves no browser behind (and with it, its host).
+    for (const child of running) if (child.exitCode === null) child.kill('SIGKILL');
+    if (!options.keep) rmSync(join(dir, 'profile'), { recursive: true, force: true });
+  }
+}
+
+/** A long recording: memory of the page, the worker and the processes, once a minute. */
+async function soak(options, server) {
+  const variant = options.variants[0];
+  const scenario = options.scenarios[0];
+  const label = `${scenario}-${options.modesGiven ? options.modes[0] : 'on'}-${variant.name}`;
+  const dir = join(options.out, `soak-${label}`);
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  // The first of --modes, when it is given: `none` or `off` measure the page alone, for comparison.
+  const mode = options.modesGiven ? options.modes[0] : 'on';
+  const context = await open({ options, scenario, mode, variant, dir, server, index: `soak-${mode}` });
+  context.dir = dir;
+  // A short trace to learn the processes.
+  await measure(context, { options: { ...options, seconds: 3 }, scenario });
+  const samples = [];
+  const file = join(options.out, `soak-${label}.jsonl`);
+  rmSync(file, { force: true });
+  const t0 = Date.now();
+  for (let minute = 0; minute <= options.minutes; minute += 1) {
+    const sample = { minute, load: loadavg()[0], ...(await memory(context)) };
+    const stats = existsSync(context.statsFile) ? JSON.parse(readFileSync(context.statsFile, 'utf8')) : null;
+    sample.hostMessages = stats?.messages ?? 0;
+    sample.hostMb = (stats?.bytes ?? 0) / 1024 / 1024;
+    samples.push(sample);
+    appendFileSync(file, `${JSON.stringify(sample)}\n`);
+    console.log(JSON.stringify(sample));
+    if (minute === options.minutes) break;
+    const until = t0 + (minute + 1) * 60000;
+    await SCENARIOS[scenario].drive(context.page, until - Date.now());
+  }
+  const closed = await close(context, { options, mode });
+  appendFileSync(file, `${JSON.stringify({ end: true, savedBytes: closed.savedBytes, stop: closed.stop })}\n`);
+  return samples;
+}
+
+async function main() {
+  const options = parseArgs(process.argv.slice(2));
+  mkdirSync(options.out, { recursive: true });
+  if (!existsSync(options.chrome)) throw new Error(`no Chrome at ${options.chrome}; set CHROME`);
+  if (!existsSync(options.host)) throw new Error(`no stepcast binary at ${options.host}; run cargo build --release`);
+  const server = await serve();
+  try {
+    if (options.soak) {
+      await soak(options, server);
+      return;
+    }
+    // Interleaved: run 1 of every combination, then run 2, and so on.
+    const plans = [];
+    for (let run = 1; run <= options.runs; run += 1) {
+      for (const scenario of options.scenarios) {
+        for (const mode of options.modes) {
+          const variants = mode === 'none' ? [options.variants[0]] : options.variants;
+          for (const variant of variants) plans.push({ scenario, mode, variant: mode === 'none' ? { name: '-', dir: '' } : variant, run });
+        }
+      }
+    }
+    const results = join(options.out, 'results.jsonl');
+    for (const [index, plan] of plans.entries()) {
+      try {
+        const result = await oneRun(options, server, plan, index);
+        appendFileSync(results, `${JSON.stringify(result)}\n`);
+        console.log(
+          `${plan.scenario} ${result.variant} ${plan.mode} #${plan.run}: page main ${result.cpu?.pageMain.toFixed(0)} ms, ` +
+            `sw ${result.cpu?.serviceWorker.toFixed(0)} ms, browser ${result.cpu?.browser.toFixed(0)} ms, ` +
+            `host ${result.host?.messages ?? 0} msgs ${((result.host?.bytes ?? 0) / 1e6).toFixed(2)} MB, load ${result.load.toFixed(0)}`,
+        );
+      } catch (error) {
+        console.error(`${plan.scenario} ${plan.variant.name} ${plan.mode} #${plan.run} failed: ${error.stack}`);
+        appendFileSync(results, `${JSON.stringify({ ...plan, variant: plan.variant.name, error: String(error) })}\n`);
+      }
+    }
+    console.log(`results in ${results}`);
+  } finally {
+    server.close();
+  }
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
