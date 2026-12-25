@@ -136,8 +136,13 @@ pub fn run() -> Result<()> {
         Command::Install { user_data_dir } => install(user_data_dir.as_deref()),
         Command::Uninstall { user_data_dir } => uninstall(user_data_dir.as_deref()),
         Command::Start { url_match, video } => {
-            to_host(|socket| record::start(socket, url_match, video))?;
+            let limits = to_host(|socket| record::start(socket, url_match, video))?;
             eprintln!("Recording started. Run `stepcast stop` to finish and build the report.");
+            // What Chrome will not let the recording capture, said before
+            // the work begins rather than found in the report afterwards.
+            for limit in &limits {
+                eprintln!("Limited: {limit}");
+            }
             Ok(())
         }
         Command::Mark { words } => to_host(|socket| record::mark(socket, &words)),

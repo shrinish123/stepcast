@@ -340,6 +340,26 @@ test('typing not yet sent is sent when the page is hidden or goes away', () => {
   }
 });
 
+test('typing sent as the page goes away says so; other steps do not', () => {
+  const page = loadPage();
+  const field = new FakeElement('input', { attrs: { name: 'query' }, props: { value: '' } });
+  page.fire('focusin', field);
+  field.value = 'shoes';
+  page.fire('change', field);
+  field.value = 'red shoes';
+  page.window.dispatch('pagehide', {});
+  assert.deepEqual(
+    page.sent.map((m) => [m.kind, m.value ?? null, m.leaving ?? false]),
+    [
+      ['input', 'shoes', false],
+      ['input', 'red shoes', true],
+    ],
+  );
+  // Once the page is shown again (the back/forward cache), steps are ordinary again.
+  page.fire('click', new FakeElement('button', { text: 'Search' }));
+  assert.equal(page.sent.at(-1).leaving, undefined);
+});
+
 test('disarming sends pending typing, then nothing more leaves the page', () => {
   const page = loadPage();
   const box = editor('almost sent');

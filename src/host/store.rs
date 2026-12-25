@@ -772,6 +772,7 @@ mod tests {
 
     fn start(id: &str) -> FromExtension {
         FromExtension::SessionStart {
+            limits: Vec::new(),
             session: id.into(),
             t: 1000.0,
             url: "https://app.test/login?token=abc".into(),

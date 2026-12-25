@@ -143,7 +143,7 @@ impl Tools {
         let before = self.session_names()?;
         // The host answers once the extension has started recording (or
         // failed to), within about 15 seconds.
-        record::start(&self.socket(), url_match.clone(), video).map_err(host_error)?;
+        let limits = record::start(&self.socket(), url_match.clone(), video).map_err(host_error)?;
         // The session folder is created before the host answers.
         let started: Vec<String> = self.session_names()?.difference(&before).cloned().collect();
         Ok(Output::Json(json!({
@@ -151,6 +151,7 @@ impl Tools {
             "match": url_match,
             "video": video,
             "sessions": started,
+            "limits": limits,
             "next": "Do the work in the browser, call add_note at key moments, then stop_recording.",
         })))
     }
@@ -703,12 +704,14 @@ pub fn definitions() -> Vec<ToolDef> {
                 extension (set up once with `stepcast install`). It only records: drive the page with \
                 your own browser tool, then call stop_recording. With `video: true` it also records a \
                 video of the tab, which the report plays beside the steps; leave it off unless a video \
-                helps, as it is not redacted."
+                helps, as it is not redacted. The result's `limits` lists what the recording will lack (on a page \
+                where Chrome refuses the debugger, screenshots of a tab not showing in its window, and video): \
+                pass it on to the user."
                 .into(),
             input_schema: object(
                 json!({
                     "match": {"type": "string", "maxLength": MAX_NOTE, "description": "Record the first tab whose URL contains this text, for example \"localhost:3000\". Default: the active tab."},
-                    "video": {"type": "boolean", "description": "Also record a video of the tab (default false). Not redacted: it shows everything on screen. For a recording started by an agent it is made from Chrome's screencast frames, about 5 a second and only while the page changes."},
+                    "video": {"type": "boolean", "description": "Also record a video of the tab (default false). Not redacted: it shows everything on screen. For a recording started by an agent it is made from Chrome's screencast frames, about 5 a second and only while the page changes, or, while the tab is not the one showing in its window, from frames captured 2 a second. On a page where Chrome refuses the debugger (a password manager's frame) there is no video; `limits` says so."},
                 }),
                 &[],
             ),
@@ -718,6 +721,7 @@ pub fn definitions() -> Vec<ToolDef> {
                     "match": {"type": ["string", "null"]},
                     "video": {"type": "boolean", "description": "Whether a video was asked for; get_summary says whether one was recorded."},
                     "sessions": {"type": "array", "items": {"type": "string"}, "description": "Names of the sessions this started."},
+                    "limits": {"type": "array", "items": {"type": "string"}, "description": "What this recording will lack and why, such as screenshots or a video Chrome does not allow for this tab. Empty when nothing. Tell the user before relying on screenshots."},
                     "next": {"type": "string"},
                 }),
                 &["recording", "sessions"],

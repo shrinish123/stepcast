@@ -32,6 +32,8 @@ function fakeChrome() {
     /** The document's reply to 'start', and a gate it waits for. */
     startReply: { ok: true, t: 1000, mime: 'video/webm;codecs=vp9' },
     startGate: null,
+    /** The tab is not the one its window shows: Chrome sends it no screencast frames. */
+    hidden: false,
   };
   state.chrome = {
     runtime: {
@@ -61,10 +63,11 @@ function fakeChrome() {
         return `stream-for-${targetTabId}`;
       },
     },
-    tabs: { get: async (id) => ({ id, width: 1600, height: 1000 }) },
+    tabs: { get: async (id) => ({ id, width: 1600, height: 1000, active: !state.hidden }) },
     debugger: {
       async sendCommand(target, method, params) {
         state.commands.push([method, params]);
+        if (method === 'Page.captureScreenshot') return { data: `/9j/frame${state.commands.length}` };
         return {};
       },
     },
@@ -288,6 +291,54 @@ test('a screencast starts its frames before the document answers, as the recorde
   assert.equal(await starting, 'screencast');
   assert.deepEqual(host.types(), ['video-start']);
   // Its pending acknowledgement goes with it.
+  video.discard('s1');
+});
+
+test('a hidden tab, which gets no screencast frames, is filmed from frames captured one by one', async () => {
+  fake.captureRefused = true;
+  fake.hidden = true;
+  fake.startGate = deferred();
+  const video = new VideoCapture();
+  const host = fakeHost();
+  const starting = video.start(session, host.post);
+  // The first frame is captured at once, so the document can start without a screencast frame.
+  while (!fake.toDocument.some((m) => m.type === 'frame')) await tick();
+  assert.deepEqual(
+    fake.commands.map(([method]) => method),
+    ['Page.startScreencast', 'Page.captureScreenshot'],
+  );
+  assert.deepEqual(fake.commands[1][1], { format: 'jpeg', quality: 70 });
+  assert.match(fake.toDocument.find((m) => m.type === 'frame').data, /^\/9j\/frame/);
+  fake.startGate.resolve();
+  assert.equal(await starting, 'screencast');
+  assert.deepEqual(host.types(), ['video-start']);
+  // More come while it stays hidden, POLL_FPS a second...
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  const captures = () => fake.commands.filter(([method]) => method === 'Page.captureScreenshot').length;
+  assert.equal(captures(), 2);
+  // ...none once it is shown, where the screencast's own frames come...
+  fake.hidden = false;
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(captures(), 2);
+  // ...and none after the stop.
+  fake.hidden = true;
+  const stopped = video.stop('s1');
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(captures(), 2);
+  video.onDocumentMessage({ type: 'ended', session: 's1', t: 2000, reason: 'stopped' });
+  await stopped;
+});
+
+test('a shown tab is filmed from the screencast alone', async () => {
+  fake.captureRefused = true;
+  const video = new VideoCapture({ startTimeoutMs: 10 });
+  const host = fakeHost();
+  fake.startGate = deferred();
+  const starting = video.start(session, host.post);
+  for (let i = 0; i < 20; i += 1) await tick();
+  assert.deepEqual(fake.commands.map(([method]) => method), ['Page.startScreencast']);
+  fake.startGate.resolve();
+  await starting;
   video.discard('s1');
 });
 

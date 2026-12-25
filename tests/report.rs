@@ -41,6 +41,7 @@ fn builds_a_self_contained_report() {
     session(
         &mut store,
         FromExtension::SessionStart {
+            limits: Vec::new(),
             session: id.into(),
             t: 1000.0,
             url: "https://app.test/projects".into(),
@@ -237,6 +238,7 @@ fn a_recorded_replay_plays_in_the_report_without_its_secrets() {
     session(
         &mut store,
         FromExtension::SessionStart {
+            limits: Vec::new(),
             session: id.into(),
             t: 1000.0,
             url: "https://app.test/".into(),
@@ -304,6 +306,7 @@ fn a_session_with_webp_jpeg_and_unchanged_screenshots_embeds_each_picture_once()
     session(
         &mut store,
         FromExtension::SessionStart {
+            limits: Vec::new(),
             session: id.into(),
             t: 1000.0,
             url: "https://app.test/".into(),
