@@ -10,13 +10,13 @@ import { consoleEvent, droppedEvent } from '../src/page-console.js';
 
 const SCRIPT = readFileSync(new URL('../content/page-console.js', import.meta.url), 'utf8');
 
-/** A page: its window, its console, which records what it is called with, and the entries the script reports. */
-function page() {
+/** A page: its window, its console, which records what it is called with (or runs `methods`), and the entries the script reports. */
+function page(methods = {}) {
   const window = new EventTarget();
   const printed = [];
   const console = {};
   for (const name of ['log', 'info', 'warn', 'error', 'debug', 'trace', 'dir', 'dirxml', 'table', 'assert', 'clear', 'group', 'groupCollapsed', 'groupEnd']) {
-    console[name] = (...args) => printed.push([name, ...args]);
+    console[name] = methods[name] ?? ((...args) => printed.push([name, ...args]));
   }
   const originals = { ...console };
   class ErrorEvent extends Event {
@@ -208,4 +208,15 @@ test('when the relay stops on its own, the page script stops too', () => {
   p.window.dispatchEvent(new Event('__stepcast-console-disarm'));
   for (const name of Object.keys(p.originals)) assert.equal(p.console[name], p.originals[name], name);
   assert.equal(p.run('globalThis.__stepcastConsole'), undefined);
+});
+
+test('the wrapper is named stepcast-page-console.js in stack traces, not by its extension URL', () => {
+  // Chrome files a console call under the extension whose chrome-extension://
+  // URL the call's top frame has, so the page's own warnings must not carry one.
+  let stack = '';
+  const probe = page({ error: () => (stack = new Error('probe').stack) });
+  probe.run('console.error("from the page")');
+  // The frame just below the probe is the one that called it: the wrapper.
+  assert.match(stack.split('\n')[2], /wrapper .*\(stepcast-page-console\.js:\d+:\d+\)/);
+  assert.equal(SCRIPT.trimEnd().split('\n').at(-1), '//# sourceURL=stepcast-page-console.js');
 });
