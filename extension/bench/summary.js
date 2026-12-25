@@ -36,6 +36,9 @@ const COLUMNS = {
   'start LoAF blocking ms': (r) => r.start?.loafBlockingMs,
   'start long task ms': (r) => r.start?.longTaskMs,
   'page heap MB': (r) => r.memory?.pageHeapMb,
+  // The page renderer by allocator (memory-infra), which resident size on macOS does not show reliably.
+  'page Blink heap MB': (r) => r.memory?.pageAllocatorsMb?.blinkGc,
+  'page PartitionAlloc MB': (r) => r.memory?.pageAllocatorsMb?.partitionAlloc,
   'worker heap MB': (r) => r.memory?.swHeapMb,
   'page RSS MB': (r) => r.memory?.pageRssMb,
   'extension RSS MB': (r) => r.memory?.extensionRssMb,

@@ -495,11 +495,35 @@ export function quantile(values, q) {
   return sorted[low] + (sorted[Math.ceil(at)] - sorted[low]) * (at - low);
 }
 
+/**
+ * The page renderer's memory by allocator, in MB, from a memory-infra dump
+ * (after a GC): Blink's heap, PartitionAlloc, malloc, V8. Resident size on
+ * macOS moves with the system's memory compression; these do not.
+ */
+async function rendererAllocators(cdp, pid) {
+  if (!pid) return null;
+  await cdp.send('Tracing.start', {
+    traceConfig: { includedCategories: ['disabled-by-default-memory-infra', '__metadata'], excludedCategories: ['*'], memoryDumpConfig: { triggers: [] } },
+    transferMode: 'ReturnAsStream',
+  });
+  await cdp.send('Tracing.requestMemoryDump', { deterministic: true, levelOfDetail: 'detailed' });
+  const events = await endTrace(cdp);
+  const dump = events.find((e) => e.ph === 'v' && e.pid === pid && e.args?.dumps?.allocators);
+  if (!dump) return null;
+  const size = (name) => {
+    const value = dump.args.dumps.allocators[name]?.attrs?.size?.value;
+    return value ? parseInt(value, 16) / 1048576 : 0;
+  };
+  return { blinkGc: size('blink_gc'), partitionAlloc: size('partition_alloc'), malloc: size('malloc'), v8: size('v8') };
+}
+
 /** Memory after the run, with a GC first. */
 async function memory(context) {
   const { page, sw, pids = {} } = context;
   return {
     pageHeapMb: await heapOf(page),
+    // After the GC just above.
+    pageAllocatorsMb: await rendererAllocators(context.cdp, pids.page).catch(() => null),
     swHeapMb: await heapOf(sw),
     pageRssMb: await rssMb(pids.page),
     extensionRssMb: await rssMb(pids.extension),
