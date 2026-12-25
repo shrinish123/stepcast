@@ -105,17 +105,39 @@ export function mark(session, t, note) {
   return { type: 'mark', session, t: time(t), text: text(note) };
 }
 
-/** @param {string} data base64 WebP, or JPEG where Chrome cannot encode WebP */
-export function shot(session, t, label, data) {
-  return { type: 'shot', session, t: time(t), label: text(label), data: text(data) };
+/** How a step's screenshot waited for the page (ShotWait in src/protocol.rs; see src/settle.js). */
+export const WAIT_OUTCOMES = Object.freeze(['settled', 'timeout', 'next-step']);
+export const BUSY_REASONS = Object.freeze(['navigation', 'network', 'dom', 'animation']);
+
+/**
+ * `message` with the `wait` of a step's screenshot: the step's `t`, the
+ * whole milliseconds it waited, how the wait ended, and what was still busy
+ * (left out when nothing was). A wait that is not one is left out, as are
+ * busy reasons the host does not know.
+ */
+function waited(message, wait) {
+  if (!wait || !Number.isFinite(wait.step) || !Number.isFinite(wait.ms) || !WAIT_OUTCOMES.includes(wait.outcome)) {
+    return message;
+  }
+  const busy = BUSY_REASONS.filter((reason) => Array.isArray(wait.busy) && wait.busy.includes(reason));
+  const shotWait = { step: wait.step, ms: Math.max(0, Math.round(wait.ms)), outcome: wait.outcome };
+  return { ...message, wait: busy.length > 0 ? { ...shotWait, busy } : shotWait };
+}
+
+/**
+ * @param {string} data base64 WebP, or JPEG where Chrome cannot encode WebP
+ * @param {{step: number, ms: number, outcome: string, busy: string[]} | null} [wait] for a step's screenshot
+ */
+export function shot(session, t, label, data, wait) {
+  return waited({ type: 'shot', session, t: time(t), label: text(label), data: text(data) }, wait);
 }
 
 /**
  * A screenshot that looked the same as the last one sent, which stands for
  * it, so it carries no picture.
  */
-export function unchangedShot(session, t, label) {
-  return { type: 'shot', session, t: time(t), label: text(label), data: '', unchanged: true };
+export function unchangedShot(session, t, label, wait) {
+  return waited({ type: 'shot', session, t: time(t), label: text(label), data: '', unchanged: true }, wait);
 }
 
 /**

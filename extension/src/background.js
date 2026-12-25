@@ -149,6 +149,11 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     reply({ recording: recorder.onPageConsole(tabId, message.entries, message.dropped) });
     return false;
   }
+  // content/settle.js watches the top document only; a report from a frame inside it is not about the page.
+  if (message?.stepcast === 'settle') {
+    if (sender.tab?.id !== undefined && sender.frameId === 0) recorder.onPageSettle(sender.tab.id, message.watch, message.state);
+    return false;
+  }
   if (message?.stepcast === 'step' || message?.stepcast === 'frame') {
     const tabId = sender.tab?.id;
     if (tabId === undefined) return false;

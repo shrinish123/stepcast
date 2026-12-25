@@ -12,7 +12,7 @@ use super::log;
 use super::noise::NoiseFilter;
 use super::video::{self, Appended, MAX_VIDEO_BYTES, VIDEO_FILE, Video};
 use crate::image::ImageFormat;
-use crate::protocol::{Element, FromExtension, Millis, Record, StepKind, VideoSource};
+use crate::protocol::{Element, FromExtension, Millis, Record, ShotWait, StepKind, VideoSource};
 use crate::redact::{MASK, Redactor, Verdict};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -143,7 +143,13 @@ impl OpenSession {
     }
 
     /// Saves a screenshot, a WebP or a JPEG, with its record.
-    fn save_screenshot(&mut self, t: Millis, label: &str, base64: &str) -> Result<()> {
+    fn save_screenshot(
+        &mut self,
+        t: Millis,
+        label: &str,
+        base64: &str,
+        wait: Option<ShotWait>,
+    ) -> Result<()> {
         // Refused or dropped, it is not the screenshot an unchanged one stands for.
         self.last_shot = LastShot::None;
         let bytes = base64::engine::general_purpose::STANDARD
@@ -161,6 +167,7 @@ impl OpenSession {
             label,
             file: file.clone(),
             unchanged: false,
+            wait,
         })?;
         // The picture and its record fit together, or neither is kept.
         if !self.reserve(bytes.len() as u64 + line.len() as u64) {
@@ -187,7 +194,7 @@ impl OpenSession {
     /// Records a screenshot the extension did not send because it looked the
     /// same as the last one, naming that one's file. It is dropped with that
     /// one, and refused when that one was refused.
-    fn save_unchanged_screenshot(&mut self, t: Millis, label: &str) -> Result<()> {
+    fn save_unchanged_screenshot(&mut self, t: Millis, label: &str, wait: Option<ShotWait>) -> Result<()> {
         let file = match &self.last_shot {
             LastShot::Saved(file) => file.clone(),
             LastShot::Dropped => {
@@ -203,6 +210,7 @@ impl OpenSession {
                 label,
                 file,
                 unchanged: true,
+                wait,
             })
         })
     }
@@ -386,12 +394,13 @@ impl SessionStore {
                 label,
                 data,
                 unchanged,
+                wait,
             } => {
                 if let Some(s) = self.open.get_mut(&session) {
                     if unchanged {
-                        s.save_unchanged_screenshot(t, &label)?;
+                        s.save_unchanged_screenshot(t, &label, wait)?;
                     } else {
-                        s.save_screenshot(t, &label, &data)?;
+                        s.save_screenshot(t, &label, &data, wait)?;
                     }
                 }
             }
@@ -754,6 +763,7 @@ mod tests {
                 label: "start".into(),
                 data: "/9j/4AAQ".into(),
                 unchanged: false,
+                wait: None,
             })
             .unwrap();
         assert!(store.is_recording());
@@ -973,6 +983,7 @@ mod tests {
                 label: "at https://app.test/?token=label-secret".into(),
                 data: JPEG.into(),
                 unchanged: false,
+                wait: None,
             })
             .unwrap();
         let dir = store
@@ -998,6 +1009,7 @@ mod tests {
             label: label.into(),
             data: data.into(),
             unchanged: false,
+            wait: None,
         }
     }
 
@@ -1008,6 +1020,7 @@ mod tests {
             label: label.into(),
             data: String::new(),
             unchanged: true,
+            wait: None,
         }
     }
 
@@ -1101,6 +1114,49 @@ mod tests {
         let meta: SessionMeta = serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
         // The start's address has a token too.
         assert_eq!((meta.screenshots, meta.redactions, meta.dropped), (2, 2, 0));
+    }
+
+    #[test]
+    fn a_step_screenshot_keeps_how_it_waited_whole_or_unchanged() {
+        use crate::protocol::{Busy, WaitOutcome};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        let settled = ShotWait {
+            step: 0.5,
+            ms: 480,
+            outcome: WaitOutcome::Settled,
+            busy: vec![],
+        };
+        let busy = ShotWait {
+            step: 0.8,
+            ms: 3000,
+            outcome: WaitOutcome::Timeout,
+            busy: vec![Busy::Network],
+        };
+        let with_wait = |mut message: FromExtension, with: &ShotWait| {
+            if let FromExtension::Shot { wait, .. } = &mut message {
+                *wait = Some(with.clone());
+            }
+            message
+        };
+        store.handle(start("s1")).unwrap();
+        store.handle(shot(WEBP, "start")).unwrap();
+        store
+            .handle(with_wait(shot(JPEG, "after click"), &settled))
+            .unwrap();
+        store
+            .handle(with_wait(unchanged_shot("after input"), &busy))
+            .unwrap();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        let waits: Vec<Option<ShotWait>> = read_records(&dir)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r {
+                Record::Shot { wait, .. } => Some(wait),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(waits, [None, Some(settled), Some(busy)]);
     }
 
     #[test]
@@ -1323,6 +1379,7 @@ mod tests {
                 label: "x".into(),
                 data: JPEG.into(),
                 unchanged: false,
+                wait: None,
             })
             .unwrap();
         let dir = store.handle(end("s1")).unwrap().unwrap();
