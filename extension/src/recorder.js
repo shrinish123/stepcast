@@ -78,21 +78,31 @@ import { TimeoutError, withTimeout } from './timing.js';
 import { VideoCapture } from './video.js';
 import { ShotSkipped, VisibleTabCapture } from './visible-tab.js';
 
-/** The domains to enable, and how. */
-/** The response bodies the page's renderer keeps for the debugger, in bytes, at most: in all, and of one. */
-const NETWORK_BUFFER_BYTES = 16 * 1024 * 1024;
-const NETWORK_BODY_BYTES = 2 * 1024 * 1024;
+/**
+ * The response bodies the page's renderer keeps for the debugger
+ * (Network.getResponseBody), in bytes, at most: in all, and of one. Chrome
+ * drops the oldest past the total, and keeps none larger than one body's
+ * limit. A body is read, if at all, as soon as its request ends, but a
+ * burst of requests (a page's first load: scripts, then JSON) can end
+ * faster than bodies are read, so the total holds dozens of large bodies;
+ * at Chrome's default (hundreds of MB) a page that fetched 2 MB of JSON
+ * every 2 s held 213 MB after 5 minutes of recording, against 2 MB without
+ * stepcast (see extension/bench/README.md).
+ */
+const NETWORK_BUFFER_BYTES = 64 * 1024 * 1024;
+/**
+ * The largest body kept, and so the largest the recorder can read. The
+ * largest body the report shows (MAX_TEXT_BYTES in src/response-bodies.js,
+ * when that lands) should be this constant: a larger body is not kept, so
+ * it could not be read.
+ */
+export const NETWORK_BODY_BYTES = 1024 * 1024;
 
+/** The domains to enable, and how. */
 const DOMAINS = [
   // Request bodies past 64 KiB are left out (requestWillBeSent says
   // hasPostData): an upload would otherwise travel to the host in full.
-  // With the Network domain on, the page's renderer keeps the body of every
-  // response, for Network.getResponseBody, up to maxTotalBufferSize in all
-  // (Chrome's default is hundreds of MB), dropping the oldest past it, and
-  // none larger than maxResourceBufferSize. At Chrome's defaults a page that
-  // fetched 2 MB of JSON every 2 s held 95 MB more after 4 minutes of
-  // recording (see extension/bench/README.md). A body is read, if at all,
-  // as soon as its request ends, so a few MB hold every body still waiting.
+  // The response bodies kept are capped (see NETWORK_BUFFER_BYTES).
   ['Network', { maxPostDataSize: 64 * 1024, maxTotalBufferSize: NETWORK_BUFFER_BYTES, maxResourceBufferSize: NETWORK_BODY_BYTES }],
   ['Runtime', {}],
   ['Log', {}],

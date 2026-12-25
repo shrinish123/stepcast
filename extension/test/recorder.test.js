@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
-import { REPLAY_BUDGET_UNITS, REPLAY_RECORDER, Recorder } from '../src/recorder.js';
+import { NETWORK_BODY_BYTES, REPLAY_BUDGET_UNITS, REPLAY_RECORDER, Recorder } from '../src/recorder.js';
 import { NAVIGATION_CAP_MS, NETWORK_QUIET_MS, SETTLE_CAP_MS } from '../src/settle.js';
 import { capture, installFakeCanvas } from './fake-canvas.js';
 import { FakeClock } from './fake-clock.js';
@@ -319,14 +319,15 @@ test('a tab whose domains cannot be enabled is one error and no session-start', 
   assert.deepEqual(fake.calls.at(-1), ['detach', 7]);
 });
 
-test('request bodies over 64 KiB are not sent with network events, and the page keeps a few MB of response bodies', async () => {
+test('request bodies over 64 KiB are not sent with network events, and the page keeps a bounded store of response bodies', async () => {
   const recorder = new Recorder(fakeHost());
   await recorder.start(tab());
   const [, params] = fake.calls.find(([call]) => call === 'Network.enable');
   assert.equal(params.maxPostDataSize, 65536);
-  // Chrome refuses a body limit over the total.
-  assert.ok(params.maxResourceBufferSize <= params.maxTotalBufferSize);
-  assert.ok(params.maxTotalBufferSize <= 32 * 1024 * 1024, 'not the hundreds of MB Chrome keeps by default');
+  assert.equal(params.maxResourceBufferSize, NETWORK_BODY_BYTES);
+  // Chrome refuses a body limit over the total; a burst of large bodies must fit, Chrome's default must not stand.
+  assert.ok(params.maxTotalBufferSize >= 32 * params.maxResourceBufferSize);
+  assert.ok(params.maxTotalBufferSize < 200 * 1000 * 1000);
 });
 
 test('a stop that outlives its session leaves the next recording of the tab alone', async () => {
@@ -994,6 +995,34 @@ test('an unchanged step screenshot is never encoded, and one captured byte for b
   await stepAndShot(recorder, host, 'submit');
   assert.deepEqual([canvas.decoded.length, canvas.encoded.length], [3, 2]);
   assert.deepEqual(shots(host), ['start', 'after click (unchanged)', 'after input (unchanged)', 'after submit']);
+  await recorder.stopAll();
+});
+
+test('a capture like the last one sent but of another page is read at once, not after the screenshots before it', async (t) => {
+  let release;
+  const encoding = new Promise((resolve) => {
+    release = resolve;
+  });
+  // The first step's screenshot (level 200) is held in its encode.
+  const canvas = installFakeCanvas({ encodeGate: (level) => (level === 200 ? encoding : null) });
+  t.after(canvas.uninstall);
+  const host = fakeHost();
+  const recorder = new Recorder(host, { settle: QUICK_SETTLE });
+  fake.shotData = capture(10);
+  await recorder.start(tab());
+  const session = recorder.sessions.get(7);
+  for (const listener of fake.events) listener({ tabId: 7 }, 'Page.frameNavigated', { frame: { id: 'top', url: 'https://app.test/next' } });
+  fake.shotData = capture(200);
+  const first = recorder.screenshot(session, 'after click', { mayBeUnchanged: true });
+  while (canvas.decoded.length < 2) await tick();
+  // Byte for byte the start screenshot, but of the new page: not unchanged, so it is read while the first is still encoding.
+  fake.shotData = capture(10);
+  const second = recorder.screenshot(session, 'after input', { mayBeUnchanged: true });
+  for (let i = 0; i < 200 && canvas.decoded.length < 3; i += 1) await tick();
+  assert.deepEqual(canvas.decoded, [10, 200, 10]);
+  release();
+  await Promise.all([first, second]);
+  assert.deepEqual(shots(host), ['start', 'after click', 'after input']);
   await recorder.stopAll();
 });
 
