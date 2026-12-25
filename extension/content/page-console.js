@@ -6,7 +6,8 @@
 //
 // Each console method is wrapped: the wrapper reports the call, then calls
 // the method it replaced, so the page and DevTools see the same as before
-// (DevTools names this file as the caller, though). A page that replaces a
+// (DevTools names stepcast-page-console.js as the caller, though: see the
+// sourceURL comment at the end). A page that replaces a
 // console method after this ran is not seen through that method; a page that
 // replaced one before keeps its own, wrapped. Arguments are described the
 // way the DevTools Protocol does (Runtime.RemoteObject), so the host's
@@ -255,3 +256,11 @@
   Object.defineProperty(globalThis, KEY, { value: { arm, disarm }, configurable: true });
   arm();
 })();
+
+// Names this script in stack traces. A console call's top frame is the
+// wrapper above, and Chrome files every warning and error it sees under the
+// extension whose chrome-extension:// URL that frame's script has: without a
+// name of its own, every warning and error the page logs while it is recorded
+// without the debugger is listed as stepcast's on chrome://extensions. A name
+// that is not an extension URL leaves them the page's, in DevTools only.
+//# sourceURL=stepcast-page-console.js
