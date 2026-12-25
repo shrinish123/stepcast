@@ -15,6 +15,7 @@ import {
   fingerprintFromPixels,
   looksUnchanged,
   prepareScreenshot,
+  readScreenshot,
   scaledSize,
 } from '../src/screenshots.js';
 import { capture, installFakeCanvas } from './fake-canvas.js';
@@ -76,6 +77,20 @@ test('with a canvas, Chrome captures a JPEG at high quality and it is sent as a 
   // The fingerprint is the picture sent, so its detail does not shrink as the window grows.
   assert.deepEqual([fingerprint.width, fingerprint.height], [MAX_SHOT_WIDTH, 911]);
   assert.ok(fingerprint.rgb.every((level) => level === 40));
+});
+
+test('a screenshot read is encoded only when asked, once, and a released one never', async () => {
+  canvas = installFakeCanvas();
+  const read = await readScreenshot(capture(40));
+  assert.deepEqual([read.fingerprint.width, read.fingerprint.height], [MAX_SHOT_WIDTH, 911]);
+  assert.equal(canvas.encoded.length, 0);
+  assert.equal(typeOf(await read.encode()), 'image/webp');
+  assert.equal(canvas.encoded.length, 1);
+  await assert.rejects(read.encode());
+  const released = await readScreenshot(capture(50));
+  released.release();
+  await assert.rejects(released.encode());
+  assert.equal(canvas.encoded.length, 1);
 });
 
 test('a narrow screenshot keeps its size but is still sent as a WebP', async () => {
