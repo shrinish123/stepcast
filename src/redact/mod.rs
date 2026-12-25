@@ -244,14 +244,27 @@ impl Redactor {
     /// (`{"/api/me?access_token=…": …}`). Name and value pairs are read as one
     /// key: `{"key": "smtp_password", "value": …}`, `["password", "hunter2"]`
     /// (FormData and `Object.entries`), and their console previews.
+    ///
+    /// A value that holds an AWS access key ID anywhere has every
+    /// 40-character base64 word in it masked too (see [`Self::redact_cdp_event`]).
     pub fn redact_json(&mut self, value: &mut Value) {
+        let aws = holds_aws_key_id(value);
+        self.redact_value(value);
+        if aws {
+            self.mask_aws_secrets(value);
+        }
+    }
+
+    /// [`Self::redact_json`] without the look for AWS keys, which the
+    /// caller makes once for the whole event.
+    pub(super) fn redact_value(&mut self, value: &mut Value) {
         match value {
             Value::Object(map) => self.redact_object(map),
             Value::Array(items) => {
                 if let Some(name) = secret_name_of_pair(items) {
                     self.mask_all(&mut items[1], rules::recall_for(&name));
                 } else {
-                    items.iter_mut().for_each(|item| self.redact_json(item));
+                    items.iter_mut().for_each(|item| self.redact_value(item));
                 }
             }
             Value::String(text) => self.redact_string(text),
@@ -266,7 +279,9 @@ impl Redactor {
         // An LLM's log probabilities: `{"token": "Hello", "logprob": -0.1}`.
         let logprob = map.contains_key("logprob");
         // An AWS access key ID beside it: a secret access key's shape is a secret.
-        let aws_pair = map.values().any(|v| v.as_str().is_some_and(is_aws_key_id));
+        let aws_pair = map
+            .values()
+            .any(|v| v.as_str().is_some_and(|v| is_aws_key_id(v.trim())));
         self.mask_preview_of_pair(map);
         for (key, child) in map.iter_mut() {
             if let Value::String(text) = child
@@ -281,7 +296,7 @@ impl Redactor {
                 continue;
             }
             if logprob && key == "token" {
-                self.redact_json(child);
+                self.redact_value(child);
                 continue;
             }
             if secret_code && key == "code" {
@@ -353,7 +368,7 @@ impl Redactor {
             Value::Number(n) if facts.shaped && rules::is_shaped_secret(key, &n.to_string()) => {
                 self.mask_leaf(child, Recall::IfTokenLike)
             }
-            _ => self.redact_json(child),
+            _ => self.redact_value(child),
         }
     }
 
@@ -416,7 +431,7 @@ impl Redactor {
                 "default" | "example" | "examples" | "const" | "enum" => {
                     self.mask_all(child, Recall::IfOpaque)
                 }
-                _ => self.redact_json(child),
+                _ => self.redact_value(child),
             }
         }
     }
@@ -524,13 +539,45 @@ impl Redactor {
     }
 
     /// Redacts one Chrome DevTools Protocol event in place, or says to drop it.
+    ///
+    /// An event that holds an AWS access key ID anywhere (`AKIA…`, `ASIA…`)
+    /// has every 40-character base64 word in it masked too, as the secret
+    /// access key it travels with: nested apart from the ID, in an array, a
+    /// console argument or preview, or CSV or other text.
     pub fn redact_cdp_event(&mut self, method: &str, params: &mut Value) -> Verdict {
-        cdp::redact(self, method, params)
+        let aws = holds_aws_key_id(params) || cut_in_aws_key_id(method, params);
+        let verdict = cdp::redact(self, method, params);
+        if aws && verdict == Verdict::Keep {
+            self.mask_aws_secrets(params);
+        }
+        verdict
+    }
+
+    /// Masks the 40-character base64 words in every string of `value`.
+    fn mask_aws_secrets(&mut self, value: &mut Value) {
+        match value {
+            Value::String(text) => {
+                let spans = aws_secret_spans(text);
+                if spans.is_empty() {
+                    return;
+                }
+                let mut out = String::with_capacity(text.len());
+                let mut copied = 0;
+                for (start, end) in spans {
+                    out.push_str(&text[copied..start]);
+                    out.push_str(&self.mask_key("aws_secret_access_key", &text[start..end]));
+                    copied = end;
+                }
+                out.push_str(&text[copied..]);
+                *text = out;
+            }
+            Value::Array(items) => items.iter_mut().for_each(|item| self.mask_aws_secrets(item)),
+            Value::Object(map) => map.values_mut().for_each(|item| self.mask_aws_secrets(item)),
+            _ => {}
+        }
     }
 }
 
-/// Whether a value is exactly what this module writes in place of a secret:
-/// the mask, or an auth scheme followed by it (`Bearer [redacted]`).
 /// A card number written as a JSON number (`{"n": 4111111111111111}`), as
 /// the text passes find one in text: 13 to 19 digits that pass the Luhn
 /// check and start as a card network's do.
@@ -550,6 +597,86 @@ fn is_aws_key_id(value: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
+/// Whether a string of `value` holds an AWS access key ID as a word of its own.
+fn holds_aws_key_id(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text_holds_aws_key_id(text),
+        Value::Array(items) => items.iter().any(holds_aws_key_id),
+        Value::Object(map) => map
+            .iter()
+            .any(|(key, item)| text_holds_aws_key_id(key) || holds_aws_key_id(item)),
+        _ => false,
+    }
+}
+
+/// Whether a response body sent only in part ends inside an AWS access key
+/// ID (`…"id":"AKIAIOSF`): the cut drops the piece, but the key it travels
+/// with may come before it.
+fn cut_in_aws_key_id(method: &str, params: &Value) -> bool {
+    if method != "Network.responseBody" || params["truncated"] != true {
+        return false;
+    }
+    let Some(body) = params["body"].as_str() else {
+        return false;
+    };
+    let bytes = body.as_bytes();
+    let tail = bytes
+        .iter()
+        .rev()
+        .take(21)
+        .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        .count();
+    let word = &bytes[bytes.len() - tail..];
+    (4..20).contains(&tail)
+        && (word.starts_with(b"AKIA") || word.starts_with(b"ASIA"))
+        && (bytes.len() == tail || !bytes[bytes.len() - tail - 1].is_ascii_alphanumeric())
+}
+
+fn text_holds_aws_key_id(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let word = |b: &u8| b.is_ascii_alphanumeric();
+    ["AKIA", "ASIA"].iter().any(|prefix| {
+        text.match_indices(prefix).any(|(at, _)| {
+            (at == 0 || !word(&bytes[at - 1]))
+                && bytes
+                    .get(at..at + 20)
+                    .is_some_and(|id| id.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+                && bytes.get(at + 20).is_none_or(|b| !word(b))
+        })
+    })
+}
+
+/// The spans of `text` that are shaped like an AWS secret access key: a
+/// word of exactly 40 characters of base64 with a lower-case letter and a
+/// digit or capital in it (not a word of letters only).
+fn aws_secret_spans(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let in_word = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+' | b'=');
+    let mut spans = Vec::new();
+    if bytes.len() < 40 {
+        return spans;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if !in_word(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && in_word(bytes[i]) {
+            i += 1;
+        }
+        let word = &bytes[start..i];
+        if word.len() == 40
+            && word.iter().any(u8::is_ascii_lowercase)
+            && word.iter().any(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            spans.push((start, i));
+        }
+    }
+    spans
+}
+
 /// The shape of an AWS secret access key: 40 characters of base64.
 fn is_aws_secret_shape(value: &str) -> bool {
     value.len() == 40
@@ -558,6 +685,8 @@ fn is_aws_secret_shape(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+' | b'='))
 }
 
+/// Whether a value is exactly what this module writes in place of a secret:
+/// the mask, or an auth scheme followed by it (`Bearer [redacted]`).
 pub(super) fn is_masked(value: &str) -> bool {
     value == MASK
         || value
@@ -715,6 +844,48 @@ fn is_url_key(key: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn aws_secret_keys_anywhere_in_an_event_with_an_access_key_id() {
+        let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        let id = "AKIAIOSFODNN7EXAMPLE";
+        let events = [
+            (
+                "Runtime.consoleAPICalled",
+                json!({"type": "log", "args": [{"type": "string", "value": id}, {"type": "string", "value": secret}]}),
+            ),
+            (
+                "Runtime.consoleAPICalled",
+                json!({"type": "log", "args": [{"type": "object", "preview": {"properties": [
+                {"name": "k", "type": "string", "value": format!(" {id} ")}, {"name": "v", "type": "string", "value": secret}]}}]}),
+            ),
+            (
+                "Network.responseBody",
+                json!({"requestId": "1", "mimeType": "text/csv", "base64Encoded": false, "body": format!("id,secret\n{id},{secret}\n")}),
+            ),
+            (
+                "Network.responseBody",
+                json!({"requestId": "1", "mimeType": "application/json", "base64Encoded": false,
+                "body": format!(r#"{{"k":"{id}","inner":{{"v":"{secret}"}},"keys":["{id}","{secret}"]}}"#)}),
+            ),
+        ];
+        for (method, mut params) in events {
+            let mut r = Redactor::new();
+            let _ = r.redact_cdp_event(method, &mut params);
+            assert!(!params.to_string().contains("wJalrXUtnFEMI"), "{params}");
+        }
+        // The ID cut short at the end of a body sent in part.
+        let mut r = Redactor::new();
+        let mut params = json!({"requestId": "1", "mimeType": "application/json", "base64Encoded": false, "truncated": true,
+            "body": format!(r#"{{"list":[{{"v":"{secret}","id":"AKIAIOSF"#)});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut params);
+        assert!(!params.to_string().contains("wJalrXUtnFEMI"), "{params}");
+        // Without an ID in the event, a 40-character word stays (a hash, a nonce).
+        let mut r = Redactor::new();
+        let mut params = json!({"type": "log", "args": [{"type": "string", "value": secret}]});
+        let _ = r.redact_cdp_event("Runtime.consoleAPICalled", &mut params);
+        assert!(params.to_string().contains(secret));
+    }
 
     #[test]
     fn card_numbers_stored_as_json_numbers_are_masked() {

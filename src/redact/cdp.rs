@@ -42,7 +42,7 @@ fn apply_rules(
             url_field(r, params, "documentURL");
             if let Some(initiator) = params.get_mut("initiator") {
                 // Initiator URLs and stack frames point at the page that made the request.
-                r.redact_json(initiator);
+                r.redact_value(initiator);
             }
             &[
                 "/request/url",
@@ -149,7 +149,7 @@ fn general_pass(r: &mut Redactor, params: &mut Value, handled: &[&str]) {
         .iter()
         .filter_map(|pointer| Some((*pointer, params.pointer_mut(pointer)?.take())))
         .collect();
-    r.redact_json(params);
+    r.redact_value(params);
     for (pointer, value) in set_aside {
         if let Some(slot) = params.pointer_mut(pointer) {
             *slot = value;

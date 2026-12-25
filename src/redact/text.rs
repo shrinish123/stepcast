@@ -370,7 +370,7 @@ impl Redactor {
         let mut value: Value = serde_json::from_str(trimmed).ok()?;
         let before = self.count;
         self.nesting += 1;
-        self.redact_json(&mut value);
+        self.redact_value(&mut value);
         self.nesting -= 1;
         Some((self.count != before).then(|| value.to_string()))
     }
@@ -492,7 +492,7 @@ impl Redactor {
                 let Some(mut json) = decode_base64_json(encoded) else {
                     return false;
                 };
-                r.holds_secret_inside(|r| r.redact_json(&mut json))
+                r.holds_secret_inside(|r| r.redact_value(&mut json))
             });
         }
         let current = out.as_deref().unwrap_or(text);
