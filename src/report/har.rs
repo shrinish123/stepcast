@@ -150,7 +150,8 @@ fn head(rec: &Recording) -> Value {
 /// `HTTP/1.1`, `HTTP/2`, `HTTP/3` of Chrome's `http/1.1`, `h2`, `h3`.
 pub fn http_version(protocol: &str) -> String {
     match protocol.to_ascii_lowercase().as_str() {
-        "" => String::new(),
+        // HAR wants some version; Chrome gave none (the request failed first).
+        "" => "unknown".into(),
         "h2" | "http/2" | "http/2.0" => "HTTP/2".into(),
         "h3" | "http/3" => "HTTP/3".into(),
         other if other.starts_with("h3-") => "HTTP/3".into(),

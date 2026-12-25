@@ -132,8 +132,14 @@ fn builds_a_self_contained_report() {
     );
     assert!(html.contains("Request failed: 403"));
     assert!(html.contains("Uncaught TypeError: x is undefined"));
-    assert!(html.contains("Bearer [redacted]"));
-    assert!(!html.contains("abcdefghijk"));
+    // Requests and console messages are packed: read them as the page does.
+    let data = format!(
+        "{}{}",
+        unpacked(&html, "network-data"),
+        unpacked(&html, "console-data")
+    );
+    assert!(data.contains("Bearer [redacted]"));
+    assert!(!html.contains("abcdefghijk") && !data.contains("abcdefghijk"));
     assert!(
         leftovers(&dir).is_empty(),
         "the temporary file is moved into place"
@@ -369,4 +375,21 @@ fn a_session_recorded_before_webp_still_builds() {
     let html = std::fs::read_to_string(report::build(dir).unwrap()).unwrap();
     assert!(html.contains(&format!("data:image/jpeg;base64,{PIXEL_JPEG}")));
     assert!(!html.contains("Screenshot unchanged"));
+}
+
+/// The JSON a report packed into its `<script id="{id}">`: gzip in base64.
+fn unpacked(html: &str, id: &str) -> String {
+    use base64::Engine;
+    use std::io::Read;
+    let start = format!(r#"id="{id}">"#);
+    let from = html.find(&start).expect("packed data") + start.len();
+    let to = from + html[from..].find("</script>").expect("end of packed data");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(html[from..to].trim())
+        .expect("base64");
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(&bytes[..])
+        .read_to_string(&mut text)
+        .expect("gzip");
+    text
 }
