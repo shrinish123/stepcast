@@ -91,7 +91,15 @@ function save() {
     // The run's folder is gone.
   }
 }
-const saver = setInterval(save, 250);
+const saver = setInterval(() => {
+  save();
+  // Chrome was killed without closing the pipe (or this tap's input is paused for backpressure):
+  // the tap and its host go with it rather than outlive the benchmark.
+  if (process.ppid === 1) {
+    host.kill('SIGTERM');
+    process.exit(0);
+  }
+}, 250);
 process.stdin.on('end', () => {
   save();
   host.stdin.end();
