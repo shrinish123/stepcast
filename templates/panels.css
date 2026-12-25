@@ -76,7 +76,13 @@
   .dt-row { display: grid; grid-template-columns: var(--dt-cols); border-bottom: 1px solid var(--color-outline-variant); }
   .dt-row[hidden] { display: none; }
   .dt-row > * { min-width: 0; padding: 3px 6px; font-size: 12px; line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .dt-body > .dt-row { cursor: pointer; content-visibility: auto; contain-intrinsic-size: auto 25px; }
+  /* Virtual lists (panels.js virtualList): rows sit at their place in a box as
+     high as all of them, and only those in sight are in the page. */
+  .dt-vspace { position: relative; contain: layout style; }
+  .dt-vspace > .dt-row, .dt-vspace > .dt-entry { position: absolute; top: 0; left: 0; right: 0; will-change: transform; }
+  .dt-vspace > .sync-current, .dt-vspace > .sync-veil { right: 0; }
+  .dt-vspace > .dt-row { cursor: pointer; }
+  .dt-vspace > .dt-row:focus-visible, .dt-vspace > .dt-entry:focus-visible { outline: 2px solid var(--color-primary); outline-offset: -2px; }
   .dt-head { position: sticky; top: calc(var(--dt-top) + var(--dt-toolbar-h, 0px)); z-index: 2; font-size: 12px; font-weight: 500; color: var(--color-on-surface-variant); background: var(--color-surface-container-low); }
   .dt-head > * { padding: 0; }
   .dt-head > .dt-col-waterfall { padding: 4px 8px; }
@@ -85,7 +91,7 @@
   .dt-sort:hover { color: var(--color-on-surface); }
   [aria-sort="ascending"] .dt-sort::after { content: " ▲"; font-size: 9px; }
   [aria-sort="descending"] .dt-sort::after { content: " ▼"; font-size: 9px; }
-  .dt-body > .dt-row:hover > * { background: var(--color-surface-container-low); }
+  .dt-vspace > .dt-row:hover > * { background: var(--color-surface-container-low); }
   .dt-row.selected > * { background: var(--color-primary-container, var(--color-surface-container-high)); }
   .dt-row.selected > :first-child { box-shadow: inset 3px 0 0 var(--color-primary); }
   .dt-row.bad > * { background: var(--problem-fill, var(--color-error-container)); }
@@ -167,7 +173,6 @@
   .dt-entry.level-error .dt-time, .dt-entry.level-warning .dt-time { color: inherit; }
   .dt-entry.level-debug { color: var(--color-on-surface-variant); }
   .dt-entry[hidden] { display: none; }
-  .dt-log > .dt-entry { content-visibility: auto; contain-intrinsic-size: auto 44px; }
   .dt-entry.selected, .dt-entry:target { box-shadow: inset 3px 0 0 var(--color-primary); }
   .dt-entry.group .dt-msg { font-weight: 600; }
   .dt-entry-main { min-width: 0; }

@@ -104,44 +104,288 @@
     else document.addEventListener('stepcast:ready', () => fn(window.stepcast), { once: true });
   };
 
-  /** Rows drawn before the page first shows; the rest follow in chunks, so a long list does not hold up the page. */
-  const FIRST_ROWS = 200;
-  const CHUNK_ROWS = 1000;
+  /**
+   * A list that keeps only the rows in sight in the page, and OVERSCAN
+   * either side: a session of thousands of requests or messages costs the
+   * page the same few dozen rows. Each item is drawn by `build(item)` when it
+   * comes into sight and taken out when it leaves; its place comes from the
+   * heights of the items above it. With `measure`, rows are measured as they
+   * show and as they change (an object or stack opened, the theme or zoom
+   * changed: `item.h`, `estimate()` before), and the rows below move; without,
+   * every row is as high as the first one, measured again when the zoom or
+   * the box changes.
+   *
+   * The list scrolls with whatever box holds it (the pane beside the
+   * player, or the page). `keep(item)` says a row is to be kept built while
+   * out of sight, so what was opened in it stays open.
+   */
+  const OVERSCAN = 12;
+
+  function virtualList({ build, estimate, measure = false, keep = () => false }) {
+    const space = el('div', { class: 'dt-vspace', role: 'rowgroup' });
+    const current = el('div', { class: 'sync-current', hidden: true, 'aria-hidden': 'true' });
+    const veil = el('div', { class: 'sync-veil', hidden: true, 'aria-hidden': 'true' });
+    space.append(veil, current);
+    let items = [];
+    let index = new Map();
+    let tops = new Float64Array(1);
+    const shown = new Map();
+    let scroller = null;
+    let frame = 0;
+    let fixed = 0;
+    let marked = { at: -1, dim: false };
+
+    const heightOf = (item) => (measure ? (item.h ?? estimate()) : (fixed || estimate()));
+    const layout = () => {
+      tops = new Float64Array(items.length + 1);
+      for (let i = 0; i < items.length; i += 1) tops[i + 1] = tops[i] + heightOf(items[i]);
+      space.style.height = `${tops[items.length]}px`;
+    };
+    /** The index of the item at `y` in the list: the last whose top is at or above it. */
+    const indexAt = (y) => {
+      let low = 0;
+      let high = items.length;
+      while (low < high) {
+        const middle = (low + high) >> 1;
+        if (tops[middle] <= y) low = middle + 1;
+        else high = middle;
+      }
+      return Math.max(0, low - 1);
+    };
+    const findScroller = () => {
+      for (let e = space.parentElement; e && e !== document.body; e = e.parentElement) {
+        const overflow = getComputedStyle(e).overflowY;
+        if (overflow === 'auto' || overflow === 'scroll') return e;
+      }
+      return window;
+    };
+    /** The part of the list in sight, as [from, to] in its own coordinates. */
+    const viewport = () => {
+      const top = space.getBoundingClientRect().top;
+      if (scroller === window) return [-top, window.innerHeight - top];
+      const box = scroller.getBoundingClientRect();
+      return [box.top - top, box.bottom - top];
+    };
+    const place = () => {
+      for (const [item, node] of shown) node.style.transform = `translateY(${tops[index.get(item)]}px)`;
+      mark(marked.at, marked.dim);
+    };
+    const sizes = measure ? new ResizeObserver((records) => {
+      const [from] = viewport();
+      const firstInSight = indexAt(from);
+      let moved = false;
+      let above = 0;
+      for (const record of records) {
+        const node = record.target;
+        const item = node.item;
+        const height = node.offsetHeight;
+        if (!item || !height || item.h === height || !node.isConnected) continue;
+        const was = heightOf(item);
+        item.h = height;
+        moved = true;
+        // A row above those in sight grew or shrank: what is in sight stays put.
+        if ((index.get(item) ?? Infinity) < firstInSight) above += height - was;
+      }
+      if (!moved) return;
+      layout();
+      place();
+      if (above && scroller) {
+        if (scroller === window) window.scrollBy(0, above);
+        else scroller.scrollTop += above;
+      }
+      schedule();
+    }) : null;
+    const drop = (item, node) => {
+      sizes?.unobserve(node);
+      node.remove();
+      shown.delete(item);
+      if (!keep(item)) item.node = null;
+    };
+    const render = () => {
+      frame = 0;
+      if (!space.isConnected || space.offsetParent === null) return;
+      scroller ??= findScroller();
+      if (!measure && !fixed && items.length) {
+        // Every row is as high as the first one, in this theme and zoom.
+        const sample = build(items[0]);
+        sample.style.visibility = 'hidden';
+        space.append(sample);
+        fixed = sample.offsetHeight || estimate();
+        sample.remove();
+        layout();
+        place();
+      }
+      const [from, to] = viewport();
+      const first = Math.max(0, indexAt(from) - OVERSCAN);
+      const last = Math.min(items.length - 1, indexAt(to) + OVERSCAN);
+      const wanted = new Set();
+      for (let i = first; i <= last; i += 1) {
+        const item = items[i];
+        wanted.add(item);
+        let node = shown.get(item);
+        if (!node) {
+          node = item.node ?? build(item);
+          node.item = item;
+          item.node = node;
+          space.append(node);
+          shown.set(item, node);
+          sizes?.observe(node);
+        }
+        node.style.transform = `translateY(${tops[i]}px)`;
+        node.setAttribute('aria-rowindex', String(i + 2));
+      }
+      for (const [item, node] of shown) {
+        // A row with focus stays until focus leaves it.
+        if (!wanted.has(item) && !node.contains(document.activeElement)) drop(item, node);
+      }
+    };
+    const schedule = () => {
+      frame ||= requestAnimationFrame(render);
+    };
+    const listen = () => {
+      const was = scroller;
+      scroller = findScroller();
+      if (was === scroller) return;
+      was?.removeEventListener('scroll', schedule);
+      scroller.addEventListener('scroll', schedule, { passive: true });
+    };
+    // Showing the pane, a narrower box, a new zoom: the scroller and the row height may have changed.
+    new ResizeObserver(() => {
+      listen();
+      fixed = 0;
+      schedule();
+    }).observe(space);
+
+    /** Puts the playback highlight on row `at` (-1 for none), and the veil below it when `dim`. */
+    function mark(at, dim) {
+      marked = { at, dim };
+      const has = at >= 0 && at < items.length;
+      current.hidden = !has;
+      if (has) {
+        current.style.transform = `translateY(${tops[at]}px)`;
+        current.style.height = `${tops[at + 1] - tops[at]}px`;
+      }
+      veil.hidden = !dim;
+      if (dim) {
+        const top = has ? tops[at + 1] : 0;
+        veil.style.transform = `translateY(${top}px)`;
+        veil.style.height = `${Math.max(0, tops[items.length] - top)}px`;
+      }
+    }
+
+    return {
+      element: space,
+      /** Shows `list` in place of the items shown. */
+      setItems(list) {
+        items = list;
+        index = new Map(list.map((item, i) => [item, i]));
+        layout();
+        for (const [item, node] of shown) if (!index.has(item)) drop(item, node);
+        place();
+        render();
+      },
+      items: () => items,
+      indexOf: (item) => index.get(item) ?? -1,
+      /** The row of `item`, when it is in the page. */
+      nodeOf: (item) => shown.get(item) ?? null,
+      /** Draws what is in sight now, rather than at the next frame. */
+      render,
+      mark,
+      /** Whether row `i` is wholly in sight. */
+      inSight(i) {
+        if (i < 0 || i >= items.length || space.offsetParent === null) return false;
+        scroller ??= findScroller();
+        const [from, to] = viewport();
+        return tops[i] >= from && tops[i + 1] <= to;
+      },
+      /**
+       * Scrolls row `i` into sight: `nearest` moves it just in, `third` puts
+       * it a third of the way down (as playback follows), `center` in the
+       * middle. `smooth` for a short way only.
+       */
+      scrollToIndex(i, align = 'nearest', smooth = false) {
+        if (i < 0 || i >= items.length || space.offsetParent === null) return;
+        listen();
+        const [from, to] = viewport();
+        const height = to - from;
+        // Sticky bars above the list cover its top part.
+        const covered = Math.min(height / 3, 80);
+        if (align === 'nearest' && tops[i] >= from + covered && tops[i + 1] <= to) return;
+        let target;
+        if (align === 'nearest') target = tops[i] < from + covered ? tops[i] - covered : tops[i + 1] - height;
+        else if (align === 'third') target = tops[i] - height / 3;
+        else target = tops[i] - height / 2 + (tops[i + 1] - tops[i]) / 2;
+        const delta = target - from;
+        if (Math.abs(delta) < 1) return;
+        const behavior = smooth && Math.abs(delta) <= height ? 'smooth' : 'auto';
+        (scroller === window ? window : scroller).scrollBy({ top: delta, behavior });
+        if (behavior === 'auto') render();
+      },
+    };
+  }
 
   /**
-   * Appends `build(item)` for each item to `parent`, the first FIRST_ROWS at
-   * once and the rest a chunk per task. Returns a promise of the end, with
-   * `done` set once it is there.
+   * Playback for a virtual list: the report's highlight and veil, and the
+   * list following the playhead, drawn by the list itself, since rows out
+   * of sight have no element for the report to mark. `inTime()` says whether
+   * the list is in time order (sorted otherwise, nothing is marked);
+   * `atOf(item)` is an item's time. Following pauses for a few seconds after
+   * the reader scrolls the box, as the report's own lists do.
    */
-  function inChunks(items, build, parent) {
-    let next = 0;
-    const draw = (count) => {
-      const fragment = document.createDocumentFragment();
-      const end = Math.min(items.length, next + count);
-      for (; next < end; next += 1) fragment.append(build(items[next]));
-      parent.append(fragment);
+  function followPlayback(section, list, atOf, inTime) {
+    const PAUSE_MS = 4000;
+    const CHECK_MS = 250;
+    let readerAt = -Infinity;
+    let followedAt = -Infinity;
+    let firstAt = null;
+    let engaged = false;
+    let last = -1;
+    let times = [];
+    let timesOf = null;
+    const reader = (event) => {
+      if (event.type === 'pointerdown' && event.target.closest('button, input, select, label, a, summary, [role="row"]')) return;
+      if (event.type === 'keydown' && !['PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) return;
+      readerAt = performance.now();
     };
-    draw(FIRST_ROWS);
-    let promise;
-    if (next >= items.length) {
-      promise = Promise.resolve();
-      promise.done = true;
-      return promise;
-    }
-    promise = new Promise((resolve) => {
-      const step = () => {
-        draw(CHUNK_ROWS);
-        if (next < items.length) {
-          setTimeout(step);
-        } else {
-          promise.done = true;
-          resolve();
-        }
-      };
-      setTimeout(step);
+    for (const type of ['wheel', 'touchmove', 'pointerdown', 'keydown']) section.addEventListener(type, reader, { passive: true });
+    const update = (at, playing) => {
+      if (!Number.isFinite(at)) return;
+      if (firstAt === null) firstAt = at;
+      if (playing || at !== firstAt) engaged = true;
+      if (!inTime()) {
+        list.mark(-1, false);
+        last = -1;
+        return;
+      }
+      const items = list.items();
+      if (timesOf !== items) {
+        timesOf = items;
+        times = items.map(atOf);
+      }
+      let low = 0;
+      let high = times.length;
+      while (low < high) {
+        const middle = (low + high) >> 1;
+        if (times[middle] <= at + 0.5) low = middle + 1;
+        else high = middle;
+      }
+      const index = low - 1;
+      list.mark(index, engaged);
+      const now = performance.now();
+      const changed = index !== last;
+      last = index;
+      if (section.hidden || index < 0 || now - readerAt < PAUSE_MS) return;
+      if ((changed || (playing && now - followedAt > CHECK_MS)) && !list.inSight(index)) {
+        followedAt = now;
+        list.scrollToIndex(index, 'third', !matchMedia('(prefers-reduced-motion: reduce)').matches);
+      }
+    };
+    whenReady((stepcast) => {
+      stepcast.onTime(update);
+      const at = stepcast.now();
+      if (at !== null) update(at, false);
     });
-    promise.done = false;
-    return promise;
+    return { refresh: () => update(window.stepcast?.now() ?? NaN, false) };
   }
 
   /** `fn` run once typing pauses, on a list long enough for a filter to be felt. */
@@ -772,12 +1016,12 @@
       const button = el('button', { type: 'button', class: 'dt-sort', 'data-key': key }, label, key === 'name' ? nameCount : null);
       return el('div', { role: 'columnheader', class: `dt-col-${key}`, 'aria-sort': key === 'at' ? 'ascending' : 'none' }, button);
     });
-    // Rows are grid rows, not table rows: a row out of sight is then skipped
-    // by layout and paint (content-visibility), which keeps thousands cheap.
-    const head = el('div', { class: 'dt-row dt-head', role: 'row' }, headCells);
-    const tbody = el('div', { class: 'dt-body', role: 'rowgroup' });
-    const table = el('div', { class: 'dt-table', role: 'table', 'aria-label': 'Requests', 'aria-rowcount': String(total + 1) }, el('div', { role: 'rowgroup' }, head), tbody);
-    const list = el('div', { class: 'dt-list', role: 'region', 'aria-label': 'Requests', tabindex: '0' }, table);
+    // Only the rows in sight are in the page (virtualList): sort, filter
+    // and search work on the requests, and the list draws what they leave.
+    const head = el('div', { class: 'dt-row dt-head', role: 'row', 'aria-rowindex': '1' }, headCells);
+    const rows = virtualList({ build: (r) => buildRow(r), estimate: () => 25 });
+    const table = el('div', { class: 'dt-table dt-body', role: 'grid', 'aria-label': 'Requests', 'aria-readonly': 'true' }, el('div', { role: 'rowgroup' }, head), rows.element);
+    const list = el('div', { class: 'dt-list', role: 'region', 'aria-label': 'Requests' }, table);
     const pane = el('div', { class: 'dt-pane', hidden: true, role: 'region', 'aria-label': 'Request details' });
     const split = el('div', { class: 'dt-split' }, list, pane);
     root.replaceChildren(toolbar, split);
@@ -791,16 +1035,19 @@
       const sizeText = row.from ? `(${row.from})` : bytes(r.size) || (row.df ? '' : '—');
       const sizeTitle = row.from ? `Served from ${row.from}` : [r.size !== null ? `${bytes(r.size)} transferred` : '', r.resource ? `${bytes(r.resource)} body` : ''].filter(Boolean).join(', ');
       const waitPart = row.resp !== null && row.end !== null && row.end > row.at ? ((row.resp - row.at) / (row.end - row.at)) * 100 : 100;
-      // Placed by placeBars() for the rows shown, so the bars use the time they span.
-      r.bar = el('span', { class: `dt-wf-bar${row.end === null ? ' open' : ''}`, style: `--wait:${Math.min(100, Math.max(0, waitPart)).toFixed(1)}%` });
-      const bar = el('div', { class: 'dt-wf' }, r.bar);
+      // Bars span the time of the rows shown (placeBars).
+      const bar = el('div', { class: 'dt-wf' }, el('span', {
+        class: `dt-wf-bar${row.end === null ? ' open' : ''}`,
+        style: `--wait:${Math.min(100, Math.max(0, waitPart)).toFixed(1)}%;left:${r.barLeft ?? 0}%;width:${r.barWidth ?? 0}%`,
+      }));
+      const selected = state.selected === r;
       const tr = el('div', {
         role: 'row',
         id: row.id,
         'data-at': row.at,
-        class: ['dt-row', row.bad ? 'bad' : '', row.state === 'canceled' ? 'canceled' : '', row.state === 'pending' ? 'pending' : ''].join(' ').trim(),
-        tabindex: '-1',
-        'aria-selected': 'false',
+        class: ['dt-row', row.bad ? 'bad' : '', row.state === 'canceled' ? 'canceled' : '', row.state === 'pending' ? 'pending' : '', selected ? 'selected' : ''].join(' ').trim(),
+        tabindex: selected ? '0' : '-1',
+        'aria-selected': String(selected),
       },
       el('div', { role: 'cell', class: 'dt-col-at' }, timeButton(row.at)),
       el('div', { role: 'cell', class: 'dt-col-method', text: entry.request.method }),
@@ -816,10 +1063,8 @@
         if (event.target.closest('button, a')) return;
         select(r);
       });
-      r.tr = tr;
       return tr;
     };
-    const built = inChunks(requests, buildRow, tbody);
 
     // The short fields are kept lowercased for search; bodies are searched
     // where they are, so the page never holds a second copy of each.
@@ -841,60 +1086,65 @@
       return Boolean(content?.text && content.encoding !== 'base64' && pattern.test(content.text));
     };
 
+    /** The requests the filters and the search leave, in the order the list is sorted in. */
+    let view = requests;
     const apply = () => {
-      if (!built.done) {
-        built.then(apply);
-        return;
-      }
       const q = state.query.trim().toLowerCase();
       // Case-insensitive, without lowercasing the bodies.
       const pattern = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-      let count = 0;
-      for (const r of requests) {
+      const filtered = requests.filter((r) => {
         const st = statusOf(r);
-        const show = (state.type === 'all' || r.row.cat === state.type)
+        return (state.type === 'all' || r.row.cat === state.type)
           && (state.statuses.size === 0 || [...state.statuses].some((key) => st[key]))
           && (!state.ownSite || r.site === pageSite)
           && (q === '' || matches(r, q, pattern));
-        r.tr.hidden = !show;
-        count += show ? 1 : 0;
+      });
+      if (!(state.sort === 'at' && !state.desc)) {
+        const value = sortValue[state.sort];
+        filtered.sort((a, b) => {
+          const x = value(a);
+          const y = value(b);
+          const c = x < y ? -1 : x > y ? 1 : a.index - b.index;
+          return state.desc ? -c : c;
+        });
       }
+      view = filtered;
+      const count = view.length;
       shown.textContent = count === total ? `${total} ${total === 1 ? 'request' : 'requests'}` : `Showing ${count} of ${total}`;
       if (data.total > total) shown.textContent += ` (${data.total} recorded)`;
       nameCount.textContent = count === total ? '' : ` ${count} of ${total}`;
       placeBars();
-      registerRows();
+      rows.setItems(view);
+      playback?.refresh();
     };
 
     /** Puts the waterfall bars of the rows shown on the time those rows span. */
     const placeBars = () => {
       let from = Infinity;
       let to = -Infinity;
-      const open = [];
-      for (const r of requests) {
-        if (r.tr.hidden) continue;
-        open.push(r);
+      for (const r of view) {
         from = Math.min(from, r.row.at);
         to = Math.max(to, r.row.end ?? r.row.resp ?? r.row.at);
       }
       const span = Math.max(1, to - from);
-      for (const r of open) {
+      for (const r of view) {
         const end = r.row.end ?? to;
-        r.bar.style.left = `${(((r.row.at - from) / span) * 100).toFixed(2)}%`;
-        r.bar.style.width = `${Math.max(((end - r.row.at) / span) * 100, 0.6).toFixed(2)}%`;
+        r.barLeft = (((r.row.at - from) / span) * 100).toFixed(2);
+        r.barWidth = Math.max(((end - r.row.at) / span) * 100, 0.6).toFixed(2);
+        // Rows already drawn and kept are not drawn again.
+        const node = rows.nodeOf(r);
+        const bar = node?.querySelector('.dt-wf-bar');
+        if (bar) {
+          bar.style.left = `${r.barLeft}%`;
+          bar.style.width = `${r.barWidth}%`;
+        }
       }
     };
-    const registerRows = () => {
-      if (!built.done) {
-        built.then(registerRows);
-        return;
-      }
-      const section = root.closest('.panel') ?? root;
-      // The report follows playback down a list in time order; sorted
-      // another way, the rows are not followed.
-      const inTime = state.sort === 'at' && !state.desc;
-      window.stepcast?.registerPanel(section.id, section, inTime ? requests.filter((r) => !r.tr.hidden).map((r) => r.tr) : []);
-    };
+    const paneBox = root.closest('.panel') ?? root;
+    // The report marks and follows the rows itself only when they are in the
+    // page; this list draws its own highlight and veil (followPlayback).
+    const registerRows = () => window.stepcast?.registerPanel(paneBox.id, paneBox, []);
+    let playback = null;
 
     const sortValue = {
       at: (r) => r.row.at,
@@ -907,19 +1157,7 @@
       duration: (r) => r.duration ?? Infinity,
     };
     const sort = () => {
-      if (!built.done) {
-        built.then(sort);
-        return;
-      }
-      const value = sortValue[state.sort];
-      const ordered = [...requests].sort((a, b) => {
-        const x = value(a);
-        const y = value(b);
-        const c = x < y ? -1 : x > y ? 1 : a.index - b.index;
-        return state.desc ? -c : c;
-      });
-      tbody.append(...ordered.map((r) => r.tr));
-      registerRows();
+      apply();
       for (const th of headCells) {
         const key = th.querySelector('.dt-sort')?.dataset.key;
         if (key) th.setAttribute('aria-sort', key === state.sort ? (state.desc ? 'descending' : 'ascending') : 'none');
@@ -974,38 +1212,44 @@
       state.sort = key;
       sort();
     });
-    root.addEventListener('keydown', (event) => {
-      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
-      if (event.target.closest('input, select, textarea, [role="tab"]')) return;
-      if (!state.selected && !list.contains(event.target)) return;
-      const visible = requests.map((r) => r.tr).filter((tr) => !tr.hidden).sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
-      if (visible.length === 0) return;
-      const at = visible.findIndex((tr) => tr === state.selected?.tr);
-      const next = visible[Math.min(visible.length - 1, Math.max(0, at + (event.key === 'ArrowDown' ? 1 : -1)))];
-      const r = requests.find((x) => x.tr === next);
-      if (r) {
-        select(r);
-        next.scrollIntoView({ block: 'nearest' });
-      }
+    // Up and Down step through the rows shown, Home and End go to the ends;
+    // the row stepped to has focus (one row of the grid is in the tab order).
+    list.addEventListener('keydown', (event) => {
+      const moves = { ArrowDown: 1, ArrowUp: -1, Home: -Infinity, End: Infinity };
+      if (!(event.key in moves) || event.target.closest('input, select, textarea, button, a')) return;
+      if (view.length === 0) return;
+      const at = state.selected ? rows.indexOf(state.selected) : -1;
+      const step = moves[event.key];
+      const next = Math.min(view.length - 1, Math.max(0, Number.isFinite(step) ? at + step : step > 0 ? view.length - 1 : 0));
       event.preventDefault();
+      if (next === at) return;
+      select(view[next]);
+      rows.scrollToIndex(next, 'nearest');
+      rows.render();
+      rows.nodeOf(view[next])?.focus({ preventScroll: true });
     });
 
     // Detail pane.
     const PANE_TABS = [['headers', 'Headers'], ['payload', 'Payload'], ['response', 'Response'], ['timing', 'Timing']];
 
+    /** Shows on the row of `r`, when it is in the page, whether it is the one selected. */
+    const markSelected = (r, on) => {
+      const node = r && rows.nodeOf(r);
+      if (!node) return;
+      node.setAttribute('aria-selected', String(on));
+      node.classList.toggle('selected', on);
+      node.tabIndex = on ? 0 : -1;
+    };
+
     function select(r) {
-      if (state.selected) {
-        state.selected.tr.setAttribute('aria-selected', 'false');
-        state.selected.tr.classList.remove('selected');
-      }
+      markSelected(state.selected, false);
       state.selected = r;
       if (!r) {
         pane.hidden = true;
         split.classList.remove('open');
         return;
       }
-      r.tr.setAttribute('aria-selected', 'true');
-      r.tr.classList.add('selected');
+      markSelected(r, true);
       pane.hidden = false;
       split.classList.add('open');
       drawPane(r);
@@ -1041,10 +1285,15 @@
       });
       const close = el('button', { type: 'button', class: 'button ghost sm icon-only', 'aria-label': 'Close request details', title: 'Close (Esc)' }, icon('close'));
       close.addEventListener('click', () => {
-        const tr = r.tr;
         select(null);
-        tr.focus();
-        tr.scrollIntoView({ block: 'nearest' });
+        const i = rows.indexOf(r);
+        rows.scrollToIndex(i, 'nearest');
+        rows.render();
+        const node = rows.nodeOf(r);
+        if (node) {
+          node.tabIndex = 0;
+          node.focus({ preventScroll: true });
+        }
       });
       const action = (name, label, text, done) => iconButton(name, label, () => copy(typeof text === 'function' ? text() : text, done));
       const actions = el('div', { class: 'dt-actions', role: 'group', 'aria-label': 'Copy' },
@@ -1064,9 +1313,7 @@
 
     pane.addEventListener('keydown', (event) => {
       if (event.key === 'Escape' && state.selected) {
-        const tr = state.selected.tr;
-        select(null);
-        tr.focus();
+        pane.querySelector('.dt-actions button[aria-label^="Close"]')?.click();
       }
     });
 
@@ -1200,17 +1447,13 @@
       return box;
     }
 
-    shown.textContent = `${total} ${total === 1 ? 'request' : 'requests'}`;
-    built.then(apply);
+    apply();
+    playback = followPlayback(paneBox, rows, (r) => r.row.at, () => state.sort === 'at' && !state.desc);
     return {
       reveal(id) {
         const r = requests.find((x) => x.row.id === id);
         if (!r) return false;
-        if (!built.done) {
-          built.then(() => this.reveal(id));
-          return true;
-        }
-        if (r.tr.hidden) {
+        if (rows.indexOf(r) < 0) {
           state.type = 'all';
           state.statuses.clear();
           state.query = '';
@@ -1221,7 +1464,8 @@
           apply();
         }
         select(r);
-        r.tr.scrollIntoView({ block: 'nearest' });
+        rows.scrollToIndex(rows.indexOf(r), 'center');
+        rows.render();
         return true;
       },
       problems(on) {
@@ -1313,7 +1557,10 @@
     }, glyph(key), el('span', { class: 'dt-chip-label', text: label }), el('span', { class: 'dt-chip-count num', text: String(counts[key]) })));
     const shown = el('span', { class: 'dt-shown num', 'aria-live': 'polite' });
     const toolbar = el('div', { class: 'dt-toolbar' }, search, el('div', { class: 'dt-chips', role: 'group', 'aria-label': 'Levels' }, chips), shown);
-    const log = el('div', { class: 'dt-log', role: 'list', 'aria-label': 'Console messages' });
+    // Only the messages in sight are in the page; heights are measured, as
+    // a message can be several lines, and grows when an object or stack opens.
+    const messages = virtualList({ build: (group) => buildEntry(group), estimate: () => 27, measure: true, keep: (group) => group.touched || group.selected });
+    const log = el('div', { class: 'dt-log', role: 'grid', 'aria-label': 'Console messages', 'aria-readonly': 'true' }, messages.element);
     root.replaceChildren(toolbar, log);
     const byId = new Map();
 
@@ -1390,11 +1637,16 @@
           loc.setAttribute('aria-expanded', String(!stack.hidden));
         });
       }
-      group.el = entry;
+      entry.setAttribute('role', 'row');
+      entry.tabIndex = group.selected ? 0 : -1;
+      entry.classList.toggle('selected', Boolean(group.selected));
+      // Something opened in it stays open while it is out of sight.
+      entry.addEventListener('click', () => {
+        group.touched = true;
+      });
       return entry;
     };
     for (const group of groups) for (const r of group.repeats) byId.set(r.id, group);
-    const built = inChunks(groups, buildEntry, log);
 
     const haystack = (group) => {
       if (group.haystack === undefined) {
@@ -1404,13 +1656,11 @@
       return group.haystack;
     };
 
+    let view = groups;
     const apply = () => {
-      if (!built.done) {
-        built.then(apply);
-        return;
-      }
       const q = state.query.trim().toLowerCase();
       let count = 0;
+      const list = [];
       // Closed groups hide what is nested deeper than them, until a message at their depth or above.
       let hiddenBelow = Infinity;
       for (const group of groups) {
@@ -1418,23 +1668,53 @@
         if (row.depth <= hiddenBelow) hiddenBelow = Infinity;
         const inClosed = row.depth > hiddenBelow;
         const show = !inClosed && (state.levels.size === 0 || state.levels.has(row.level)) && (q === '' || haystack(group).includes(q));
-        group.el.hidden = !show;
-        count += show ? group.repeats.length : 0;
+        if (show) {
+          list.push(group);
+          count += group.repeats.length;
+        }
         if ((group.open === false) && hiddenBelow === Infinity && !inClosed) hiddenBelow = row.depth;
       }
+      view = list;
       const total = rows.length;
       shown.textContent = count === total ? `${total} ${total === 1 ? 'message' : 'messages'}` : `Showing ${count} of ${total}`;
       if (data.total > total) shown.textContent += ` (${data.total} recorded)`;
-      registerRows();
+      messages.setItems(view);
+      playback?.refresh();
     };
-    const registerRows = () => {
-      if (!built.done) {
-        built.then(registerRows);
-        return;
+    const paneBox = root.closest('.panel') ?? root;
+    const registerRows = () => window.stepcast?.registerPanel(paneBox.id, paneBox, []);
+    let playback = null;
+
+    /** Marks `group` as the message chosen, and brings it into sight. */
+    const choose = (group, align) => {
+      for (const g of groups) {
+        if (!g.selected) continue;
+        g.selected = false;
+        const node = messages.nodeOf(g);
+        if (node) {
+          node.classList.remove('selected');
+          node.tabIndex = -1;
+        }
       }
-      const section = root.closest('.panel') ?? root;
-      window.stepcast?.registerPanel(section.id, section, groups.filter((g) => !g.el.hidden).map((g) => g.el));
+      group.selected = true;
+      messages.scrollToIndex(messages.indexOf(group), align);
+      messages.render();
+      const node = messages.nodeOf(group);
+      if (node) {
+        node.classList.add('selected');
+        node.tabIndex = 0;
+      }
+      return node;
     };
+    log.addEventListener('keydown', (event) => {
+      const moves = { ArrowDown: 1, ArrowUp: -1, Home: -Infinity, End: Infinity };
+      if (!(event.key in moves) || event.target.closest('input, select, textarea, button, a') || view.length === 0) return;
+      const at = view.findIndex((g) => g.selected);
+      const step = moves[event.key];
+      const next = Math.min(view.length - 1, Math.max(0, Number.isFinite(step) ? at + step : step > 0 ? view.length - 1 : 0));
+      event.preventDefault();
+      choose(view[next], 'nearest')?.focus({ preventScroll: true });
+    });
 
     toolbar.addEventListener('click', (event) => {
       const chip = event.target.closest('.dt-chip');
@@ -1449,18 +1729,14 @@
       state.query = search.value;
       apply();
     }, rows.length));
-    shown.textContent = `${rows.length} ${rows.length === 1 ? 'message' : 'messages'}`;
-    built.then(apply);
+    apply();
+    playback = followPlayback(paneBox, messages, (group) => group.row.at, () => true);
 
     return {
       reveal(id) {
         const group = byId.get(id);
         if (!group) return false;
-        if (!built.done) {
-          built.then(() => this.reveal(id));
-          return true;
-        }
-        if (group.el.hidden) {
+        if (messages.indexOf(group) < 0) {
           state.levels.clear();
           state.query = '';
           search.value = '';
@@ -1468,9 +1744,7 @@
           for (const g of groups) if (g.open === false) g.open = true;
           apply();
         }
-        for (const old of log.querySelectorAll('.dt-entry.selected')) old.classList.remove('selected');
-        group.el.classList.add('selected');
-        group.el.scrollIntoView({ block: 'nearest' });
+        choose(group, 'center');
         return true;
       },
       problems(on) {
@@ -1507,51 +1781,84 @@
     return data;
   }
 
-  const panels = [];
-  // Timed, for anyone measuring how long a large report takes to open.
-  performance.mark('stepcast panels start');
-  const mounted = Promise.all(Array.from(document.querySelectorAll('[data-stepcast-panel]'), async (root) => {
-    const source = document.getElementById(root.dataset.source);
-    if (!source) return;
-    let data;
-    try {
-      data = restoreBodies(await unpack(source));
-    } catch {
-      root.textContent = 'The report data could not be read: this browser may be too old to open it.';
-      return;
+  /**
+   * Each panel is unpacked and drawn the first time its pane shows, or when
+   * the page is idle, whichever comes first: opening a report waits for
+   * neither. One that cannot be read says so and leaves the other be.
+   */
+  const panels = new Map();
+  const roots = Array.from(document.querySelectorAll('[data-stepcast-panel]'));
+  const mountOf = new Map();
+  const mount = (root) => {
+    if (!mountOf.has(root)) {
+      mountOf.set(root, (async () => {
+        const source = document.getElementById(root.dataset.source);
+        if (!source) return null;
+        const kind = root.dataset.stepcastPanel;
+        const started = performance.now();
+        try {
+          const data = restoreBodies(await unpack(source));
+          // The packed text is not needed again.
+          source.textContent = '';
+          const panel = kind === 'network' ? networkPanel(root, data) : kind === 'console' ? consolePanel(root, data) : null;
+          if (!panel) return null;
+          panels.set(kind, { kind, root, panel });
+          performance.measure(`stepcast ${kind}`, { start: started, end: performance.now() });
+          whenReady(() => panel.registerRows());
+          return panels.get(kind);
+        } catch {
+          root.textContent = 'The report data could not be read: this browser may be too old to open it.';
+          return null;
+        }
+      })());
     }
-    const kind = root.dataset.stepcastPanel;
-    const panel = kind === 'network' ? networkPanel(root, data) : kind === 'console' ? consolePanel(root, data) : null;
-    if (panel) panels.push({ kind, root, panel });
-  })).then(() => performance.measure('stepcast panels', 'stepcast panels start'));
+    return mountOf.get(root);
+  };
+  const rootOf = (kind) => roots.find((root) => root.dataset.stepcastPanel === kind);
+  for (const root of roots) {
+    const pane = root.closest('.panel');
+    // Shown now (no tabs, or its tab open), or the moment its tab opens.
+    if (!pane || !pane.hidden) {
+      mount(root);
+      continue;
+    }
+    const watch = new MutationObserver(() => {
+      if (!pane.hidden) {
+        watch.disconnect();
+        mount(root);
+      }
+    });
+    watch.observe(pane, { attributes: true, attributeFilter: ['hidden'] });
+    (window.requestIdleCallback ?? ((fn) => setTimeout(fn, 200)))(() => mount(root), { timeout: 3000 });
+  }
 
   /** Opens the request or console message the address points to, in its pane. */
-  const reveal = () => {
+  const reveal = async () => {
     const id = location.hash.slice(1);
     if (!/^(request|console)-\d+$/.test(id)) return;
-    const kind = id.startsWith('request') ? 'network' : 'console';
-    for (const { kind: k, root, panel } of panels) {
-      if (k !== kind) continue;
-      const section = root.closest('.panel');
-      if (section) window.stepcast?.selectPane(section.id);
-      panel.reveal(id);
-    }
+    const root = rootOf(id.startsWith('request') ? 'network' : 'console');
+    const mounted = root && (await mount(root));
+    if (!mounted) return;
+    const section = root.closest('.panel');
+    if (section) window.stepcast?.selectPane(section.id);
+    mounted.panel.reveal(id);
   };
 
-  whenReady(() => mounted.then(() => {
-    for (const { panel } of panels) panel.registerRows();
+  whenReady(() => {
     window.addEventListener('hashchange', reveal);
     reveal();
-  }));
+  });
 
   // The failed requests and console errors tiles show only those; the
   // requests tile shows every request again.
-  document.addEventListener('click', (event) => {
+  document.addEventListener('click', async (event) => {
     const tile = event.target.closest('a.stat');
     if (!tile) return;
     const target = document.getElementById(tile.hash.slice(1));
-    for (const { root, panel } of panels) {
-      if (target && (target.contains(root) || root.contains(target))) panel.problems(tile.hasAttribute('data-problems'));
+    for (const root of roots) {
+      if (!target || !(target.contains(root) || root.contains(target))) continue;
+      const mounted = await mount(root);
+      mounted?.panel.problems(tile.hasAttribute('data-problems'));
     }
   });
 })();
