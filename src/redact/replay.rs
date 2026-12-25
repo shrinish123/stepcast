@@ -92,8 +92,6 @@ const TEXT_NODE: u64 = 3;
 const CDATA_NODE: u64 = 4;
 const COMMENT_NODE: u64 = 5;
 
-/// A URL in CSS: `url(…)`, quoted or not, or an `@import` string. One of
-/// groups 1 to 4 is the URL.
 /// Pieces of a text replaced in place, in order.
 #[derive(Default)]
 struct Splice(Vec<(std::ops::Range<usize>, String)>);
@@ -123,6 +121,8 @@ impl Splice {
     }
 }
 
+/// A URL in CSS: `url(…)`, quoted or not, or an `@import` string. One of
+/// groups 1 to 4 is the URL.
 static CSS_URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]*))\s*\)|@import\s+(?:"([^"]*)"|'([^']*)')"#)
         .expect("CSS URL pattern is valid")
@@ -355,6 +355,8 @@ pub struct ReplayPage {
     editors: HashSet<u64>,
     has_snapshot: bool,
     max_nodes: usize,
+    /// Set while a full snapshot is read: it is bounded as a whole, after.
+    snapshotting: bool,
 }
 
 impl Default for ReplayPage {
@@ -406,6 +408,7 @@ impl ReplayPage {
             editors: HashSet::new(),
             has_snapshot: false,
             max_nodes,
+            snapshotting: false,
         }
     }
 
@@ -419,11 +422,14 @@ impl ReplayPage {
     /// [`MAX_NODES`] are kept; loses track of a document still larger than
     /// three quarters of it.
     fn bound(&mut self) {
-        if self.nodes.len() <= self.max_nodes {
+        if self.snapshotting || self.nodes.len() <= self.max_nodes {
             return;
         }
         let mut attached: HashMap<u64, bool> = HashMap::with_capacity(self.nodes.len());
-        let ids: Vec<u64> = self.nodes.keys().copied().collect();
+        let mut ids: Vec<u64> = self.nodes.keys().copied().collect();
+        // In a set order, so a sweep does the same whatever the map's: the
+        // newest first, as rrweb numbers nodes as it meets them.
+        ids.sort_unstable_by(|a, b| b.cmp(a));
         let mut chain = Vec::new();
         for id in ids {
             chain.clear();
@@ -434,6 +440,10 @@ impl ReplayPage {
                     break known;
                 }
                 if chain.len() >= MAX_DEPTH {
+                    // Deeper than a page goes: this node is masked as cut
+                    // off, but the nodes above it may well be in place, so
+                    // nothing is noted for them.
+                    chain.truncate(1);
                     break false;
                 }
                 let Some(placed) = self.nodes.get(&at) else {
@@ -450,9 +460,21 @@ impl ReplayPage {
             }
         }
         self.nodes.retain(|id, _| attached.get(id) == Some(&true));
-        if self.nodes.len() > self.max_nodes / 4 * 3 {
+        // What was known of the forgotten nodes as fields and editors goes
+        // with them: a field not known is masked, as its node is. Marks stay,
+        // as they stay when an element is moved.
+        let nodes = &self.nodes;
+        self.fields.retain(|id, _| nodes.contains_key(id));
+        self.secret_ids.retain(|id| nodes.contains_key(id));
+        self.editors.retain(|id| nodes.contains_key(id));
+        if self.too_large() {
             self.lose_track();
         }
+    }
+
+    /// Whether the document is too large to keep track of.
+    fn too_large(&self) -> bool {
+        self.nodes.len() > self.max_nodes / 4 * 3
     }
 
     /// Forgets the document, for when events of it were lost: the changes
@@ -690,12 +712,23 @@ impl Redactor {
         mut data: Map<String, Value>,
     ) -> Option<Map<String, Value>> {
         page.lose_track();
-        let node = self.replay_node(page, data.remove("node")?, None)?;
+        // Bounded once read whole: a sweep halfway would lose track of the
+        // page, and the end of the walk would then take it up again.
+        page.snapshotting = true;
+        let node = data
+            .remove("node")
+            .and_then(|node| self.replay_node(page, node, None));
+        page.snapshotting = false;
+        let node = node?;
         let mut offset = Map::new();
         if let Some(Value::Object(initial)) = data.get("initialOffset") {
             copy_optional_numbers(&mut offset, initial, &["top", "left"]);
         }
-        page.has_snapshot = true;
+        if page.too_large() {
+            page.lose_track();
+        } else {
+            page.has_snapshot = true;
+        }
         let mut out = Map::new();
         out.insert("node".into(), node);
         out.insert("initialOffset".into(), Value::Object(offset));
@@ -1576,6 +1609,8 @@ fn is_css_property(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::redact::MASK;
+    use serde_json::json;
 
     impl Redactor {
         /// [`Redactor::redact_css`] as it was before it stopped rebuilding
@@ -1656,9 +1691,6 @@ mod tests {
             assert_eq!(fast.count(), slow.count(), "{css:?}");
         }
     }
-    use crate::redact::MASK;
-    use serde_json::json;
-
     fn element(id: u64, tag: &str, attributes: Value, children: Vec<Value>) -> Value {
         json!({"type": 2, "tagName": tag, "attributes": attributes, "childNodes": children, "id": id})
     }
@@ -1749,6 +1781,58 @@ mod tests {
     }
 
     #[test]
+    fn a_sweep_keeps_the_nodes_above_one_too_deep() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::with_max_nodes(8000);
+        redact(&mut r, &mut page, snapshot(vec![]));
+        // A chain of 4,200 elements, deeper than MAX_DEPTH, and a text under
+        // its 200th, numbered below the chain so the sweep (newest first)
+        // reads it after the nodes too deep.
+        let depth = MAX_DEPTH as u64 + 104;
+        let mut adds: Vec<Value> = (0..depth)
+            .map(|k| {
+                let parent = if k == 0 { 4 } else { 1000 + k - 1 };
+                json!({"parentId": parent, "nextId": null, "node": element(1000 + k, "div", json!({}), vec![])})
+            })
+            .collect();
+        adds.push(json!({"parentId": 1200, "nextId": null, "node": text(999, "under the 200th")}));
+        redact(
+            &mut r,
+            &mut page,
+            mutation(json!({"texts": [], "attributes": [], "removes": [], "adds": adds})),
+        );
+        // A part of 3,000 nodes, removed, then one of 900 added: past the
+        // limit, with the removed part to sweep.
+        let part = |first: u64, nodes: u64| {
+            let mut adds = vec![
+                json!({"parentId": 4, "nextId": null, "node": element(first, "div", json!({}), vec![])}),
+            ];
+            adds.extend(
+                (1..nodes)
+                    .map(|k| json!({"parentId": first, "nextId": null, "node": text(first + k, "row")})),
+            );
+            mutation(json!({"texts": [], "attributes": [], "removes": [], "adds": adds}))
+        };
+        redact(&mut r, &mut page, part(20_000, 3000));
+        redact(
+            &mut r,
+            &mut page,
+            mutation(json!({"texts": [], "attributes": [],
+            "removes": [{"parentId": 4, "id": 20_000}], "adds": []})),
+        );
+        redact(&mut r, &mut page, part(30_000, 900));
+        assert!(page.has_snapshot());
+        assert!(page.len() < 6000, "the sweep ran: {} nodes", page.len());
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({"texts": [{"id": 999, "value": "still placed"}],
+            "attributes": [], "removes": [], "adds": []})),
+        );
+        assert_eq!(out["data"]["texts"][0]["value"], "still placed", "{out}");
+    }
+
+    #[test]
     fn a_document_too_large_to_keep_is_lost_track_of() {
         let mut r = Redactor::new();
         let mut page = ReplayPage::with_max_nodes(100);
@@ -1763,6 +1847,7 @@ mod tests {
             "nothing is placed on a page that is not tracked"
         );
         assert!(page.len() <= 100);
+        assert!(!page.has_snapshot(), "a document over the limit is not tracked");
     }
 
     #[test]

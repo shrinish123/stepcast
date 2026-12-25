@@ -5,6 +5,7 @@
 //! and are rarely repeated elsewhere.
 
 use super::rules::{self, KeyContext};
+use super::text::TextKind;
 use super::{MASK, Redactor};
 
 /// `Set-Cookie` attributes, which may follow a comma inside `Expires` but never start a cookie.
@@ -58,6 +59,7 @@ impl Redactor {
                     // A cookie without a name is all value.
                     None if is_cookie && !part.trim().is_empty() => {
                         let leading = &part[..part.len() - part.trim_start().len()];
+                        self.remember_inside(part.trim());
                         format!("{leading}{}", self.mask(part.trim()))
                     }
                     _ => part.to_string(),
@@ -68,15 +70,31 @@ impl Redactor {
     }
 
     /// Masks one cookie value, remembering it only when the cookie's name is
-    /// sensitive (session, sid, token).
+    /// sensitive (session, sid, token). The secrets inside it are remembered
+    /// either way (see [`Redactor::remember_inside`]).
     pub(super) fn mask_cookie_value(&mut self, name: &str, value: &str) -> String {
         if value == MASK {
-            MASK.to_string()
-        } else if rules::is_sensitive_key(name, KeyContext::Data) {
+            return MASK.to_string();
+        }
+        self.remember_inside(value);
+        if rules::is_sensitive_key(name, KeyContext::Data) {
             self.mask_key(name, value)
         } else {
             self.mask_only(value)
         }
+    }
+}
+
+impl Redactor {
+    /// Reads a value about to be masked whole as text, so that the secrets
+    /// inside it (a card number, a reset token, `password=…`) are remembered
+    /// and masked where they appear again (in a URL, a stylesheet), as they
+    /// would be had the value not been masked whole. Nothing is counted: the
+    /// value is masked once.
+    fn remember_inside(&mut self, value: &str) {
+        self.holds_secret_inside(|r| {
+            let _ = r.redact_text_changed(value, TextKind::Free);
+        });
     }
 }
 
@@ -106,6 +124,36 @@ fn split_folded_set_cookie(line: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secrets_inside_cookie_values_are_remembered() {
+        // Found by the review's fuzzing, minimised: the card number is masked
+        // with the cookie, and must stay masked where it shows up again.
+        let mut r = Redactor::new();
+        let card = "4111111111111111";
+        let out = r.redact_text(&format!("'?CoOkIe:{card}A'Pass.Word={card}"));
+        assert!(!out.contains(card), "{out}");
+        let url = r.redact_url(&format!("https://shop.test/pay?ref={card}"));
+        assert!(!url.contains(card), "{url}");
+        let css = r.redact_text(&format!(".a{{background:url(/i.png?c={card})}}"));
+        assert!(!css.contains(card), "{css}");
+
+        let mut r = Redactor::new();
+        let mut headers = serde_json::json!({"Cookie": "pref=a&token=Zk3mQ9xL2pR8sV1wQ7; theme=dark"});
+        r.redact_headers(&mut headers);
+        assert_eq!(r.count(), 2, "each cookie counts once: {headers}");
+        assert_eq!(
+            r.redact_text("retry Zk3mQ9xL2pR8sV1wQ7 later"),
+            "retry [redacted] later"
+        );
+    }
+
+    #[test]
+    fn a_kelvin_sign_in_cookie_is_read_as_k() {
+        // Only the cookie pass masks an ordinary cookie such as `theme`.
+        let out = Redactor::new().redact_text("Coo\u{212A}ie: theme=dark; lang=en");
+        assert_eq!(out, "Coo\u{212A}ie: theme=[redacted]; lang=[redacted]");
+    }
 
     #[test]
     fn folded_set_cookie_lines() {
