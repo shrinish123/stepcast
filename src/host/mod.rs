@@ -217,30 +217,85 @@ impl Failures {
 enum Extension {
     /// It has not said hello yet.
     Unknown,
-    /// Its [`FromExtension::Hello`]; `protocol` is `None` for an extension
-    /// from before the field.
-    Introduced { protocol: Option<u32> },
+    /// Its [`FromExtension::Hello`]: `version` is its manifest version, and
+    /// `protocol` is `None` for an extension from before the field.
+    ///
+    /// `answered` turns true once the host's answer to the hello has been
+    /// written (at once for an extension without a protocol, which gets
+    /// none). Until then a `start` waits: the answer is queued under the
+    /// host lock and written after it is released, so a `start` let through
+    /// as soon as the hello was read could reach the extension first. An
+    /// extension whose wait for the answer is over (a host that read its
+    /// hello late) would then take this host for one from before the field.
+    /// Waiting here keeps the order without writing to the extension under
+    /// the host lock.
+    Introduced {
+        version: String,
+        protocol: Option<u32>,
+        answered: bool,
+    },
 }
 
-/// What is wrong with an extension of `protocol`, for people: `None` when
-/// it is this host's [`PROTOCOL`]. An extension without one is protocol 1.
-pub(crate) fn protocol_mismatch(protocol: Option<u32>) -> Option<String> {
+/// An extension as people can tell it apart from another: its manifest
+/// version and its protocol.
+fn describe_extension(version: &str, protocol: u32) -> String {
+    if version.is_empty() {
+        format!("extension without a version, protocol {protocol}")
+    } else {
+        format!("extension {}, protocol {protocol}", log::quote(version))
+    }
+}
+
+/// Several Chrome profiles share one control socket: the first host to
+/// start serves it.
+const ANOTHER_PROFILE: &str =
+    "With several Chrome profiles, the extension connected may be another profile's";
+
+/// What is wrong with the extension of manifest `version` and `protocol`,
+/// for people: `None` when it is this host's [`PROTOCOL`]. An extension
+/// without one is protocol 1.
+///
+/// An older one is a worker Chrome kept running from before the extension's
+/// folder was updated, which a Reload fixes, or a folder that is itself
+/// older than this app (the app was installed from another checkout than
+/// the one Chrome loads), which a Reload does not: the host cannot tell
+/// which, so it names both.
+pub(crate) fn protocol_mismatch(version: &str, protocol: Option<u32>) -> Option<String> {
     let theirs = protocol.unwrap_or(1);
+    let extension = describe_extension(version, theirs);
     match theirs.cmp(&PROTOCOL) {
         Order::Equal => None,
         Order::Less => Some(format!(
-            "the stepcast extension running in the browser is out of date (protocol {theirs}; \
-             this stepcast app needs {PROTOCOL}): open chrome://extensions and click Reload on \
-             stepcast. Chrome keeps running the old background code of an unpacked extension, \
-             even after a restart, until it is reloaded or its version changes"
+            "the stepcast extension in the browser is out of date ({extension}; this stepcast app \
+             needs protocol {PROTOCOL}): open chrome://extensions and click Reload on stepcast, as \
+             Chrome keeps running an unpacked extension's old background code until then. If that \
+             does not help, the folder Chrome loads stepcast from is older than this app: update \
+             it to the checkout this app was installed from, then click Reload. {ANOTHER_PROFILE}"
         )),
         Order::Greater => Some(format!(
-            "this stepcast app is older than the extension in the browser (protocol {PROTOCOL}; \
-             the extension speaks {theirs}): update the app (`cargo install --path .` in the \
-             stepcast checkout), then reload the extension on chrome://extensions or restart \
-             the browser"
+            "this stepcast app is older than the extension in the browser ({extension}; this app \
+             speaks protocol {PROTOCOL}): update the app (`cargo install --path .` in the checkout \
+             Chrome loads stepcast from), then reload the extension on chrome://extensions or \
+             restart the browser. {ANOTHER_PROFILE}"
         )),
     }
+}
+
+/// The note at the start of a session an out-of-date extension recorded
+/// (see [`Host::note_mismatch`]). Short, for the report's step list, which
+/// cuts long notes; [`protocol_mismatch`] has the longer story.
+const OLDER_EXTENSION_NOTE: &str = "Recorded by an out-of-date stepcast extension, so parts may be \
+     missing. Click Reload on stepcast in chrome://extensions; if that does not help, update its \
+     folder to this app's version.";
+/// The same for an extension newer than the app.
+const NEWER_EXTENSION_NOTE: &str = "Recorded by a stepcast extension newer than the stepcast app, \
+     so parts may be missing: update the app from the checkout Chrome loads stepcast from.";
+
+/// Whether `messages` include the host's answer to a hello.
+fn answers_hello(messages: &[ToExtension]) -> bool {
+    messages
+        .iter()
+        .any(|msg| matches!(msg, ToExtension::Hello { .. }))
 }
 
 /// Shared state of a running host.
@@ -280,7 +335,9 @@ impl Host {
     pub fn introduced(paths: Paths) -> Self {
         let mut host = Self::new(paths);
         host.extension = Extension::Introduced {
+            version: "test".into(),
             protocol: Some(PROTOCOL),
+            answered: true,
         };
         host
     }
@@ -298,16 +355,27 @@ impl Host {
     }
 
     /// Whether the extension can record for this host: `None` until it has
-    /// said hello, then an error saying what to do when it speaks another
-    /// [`PROTOCOL`] (an out-of-date extension would record only part of a
-    /// session, without a word).
+    /// said hello and the host's answer has been written (see
+    /// [`Extension::Introduced`]), then an error saying what to do when it
+    /// speaks another [`PROTOCOL`] (an out-of-date extension would record
+    /// only part of a session, without a word).
     pub fn check_extension(&self) -> Option<Result<()>> {
         match &self.extension {
-            Extension::Unknown => None,
-            Extension::Introduced { protocol } => Some(match protocol_mismatch(*protocol) {
+            Extension::Unknown | Extension::Introduced { answered: false, .. } => None,
+            Extension::Introduced {
+                version, protocol, ..
+            } => Some(match protocol_mismatch(version, *protocol) {
                 Some(mismatch) => Err(anyhow!("{mismatch}")),
                 None => Ok(()),
             }),
+        }
+    }
+
+    /// The host's answer to the extension's hello has been written: a
+    /// `start` may follow it now.
+    pub fn hello_answered(&mut self) {
+        if let Extension::Introduced { answered, .. } = &mut self.extension {
+            *answered = true;
         }
     }
 
@@ -408,8 +476,13 @@ impl Host {
             }
             None => Ok(()),
         });
-        for msg in self.take_outgoing() {
+        let outgoing = self.take_outgoing();
+        let answered = answers_hello(&outgoing);
+        for msg in outgoing {
             send(outbox, &msg)?;
+        }
+        if answered {
+            self.hello_answered();
         }
         result
     }
@@ -501,7 +574,7 @@ impl Host {
                     "extension {} ({speaks}) connected",
                     log::quote(&version)
                 ));
-                if let Some(mismatch) = protocol_mismatch(protocol) {
+                if let Some(mismatch) = protocol_mismatch(&version, protocol) {
                     log::info(&format!("error: {mismatch}"));
                 }
                 if requests {
@@ -514,7 +587,11 @@ impl Host {
                         version: env!("CARGO_PKG_VERSION").into(),
                     });
                 }
-                self.extension = Extension::Introduced { protocol };
+                self.extension = Extension::Introduced {
+                    version,
+                    protocol,
+                    answered: protocol.is_none(),
+                };
                 Ok(None)
             }
             FromExtension::Error { error, request } => {
@@ -582,20 +659,13 @@ impl Host {
     /// not reach the host first, so the session is kept, with a note at its
     /// start that its report shows.
     fn note_mismatch(&mut self, session: &str, t: Millis) {
-        let Extension::Introduced { protocol } = self.extension else {
+        let Extension::Introduced { protocol, .. } = self.extension else {
             return;
         };
-        // Short enough for the report's step list, which cuts long notes.
         let text = match protocol.unwrap_or(1).cmp(&PROTOCOL) {
             Order::Equal => return,
-            Order::Less => {
-                "Recorded by an out-of-date stepcast extension, so steps, requests, console messages \
-                 and the replay may be missing: open chrome://extensions and click Reload on stepcast."
-            }
-            Order::Greater => {
-                "Recorded by a stepcast extension newer than the stepcast app, which may have lost \
-                 part of it: update the app (`cargo install --path .` in the stepcast checkout)."
-            }
+            Order::Less => OLDER_EXTENSION_NOTE,
+            Order::Greater => NEWER_EXTENSION_NOTE,
         };
         log::info(&format!(
             "session {}: recorded by an extension of another protocol",
@@ -1028,7 +1098,12 @@ fn serve_extension<R: Read>(input: &mut BufReader<R>, host: &Mutex<Host>, outbox
             }
             (ended, host.take_outgoing())
         };
+        let answered = answers_hello(&outgoing);
         tell(outbox, outgoing);
+        if answered {
+            // Only now may a `start` follow it (see [`Extension::Introduced`]).
+            lock(host, "host").hello_answered();
+        }
         // Built without the host lock, so the CLI is answered meanwhile.
         if let Some(ended) = ended {
             let built = catch(|| "building a report".into(), || ended.complete());
@@ -2008,11 +2083,21 @@ mod tests {
     }
 
     #[test]
-    fn the_extension_is_checked_once_it_said_hello() {
+    fn the_extension_is_checked_once_its_hello_is_answered() {
         let (_tmp, _paths, mut host, _outbox) = setup();
         assert!(host.check_extension().is_none());
         host.receive(hello(Some(PROTOCOL))).unwrap();
+        // The answer is queued, not written: a start must not overtake it.
+        assert!(host.check_extension().is_none());
+        host.hello_answered();
         assert!(matches!(host.check_extension(), Some(Ok(()))));
+    }
+
+    /// Plays the extension: says hello and has the host's answer written.
+    fn introduce(host: &mut Host, hello: FromExtension) {
+        host.receive(hello).unwrap();
+        host.take_outgoing();
+        host.hello_answered();
     }
 
     #[test]
@@ -2020,16 +2105,21 @@ mod tests {
         let (_tmp, _paths, mut host, _outbox) = setup();
         // The hello of every extension before the field, and of one too old to say much.
         let bare: FromExtension = serde_json::from_value(json!({"type": "hello"})).unwrap();
-        for old in [hello(None), bare] {
+        for (old, named) in [
+            (hello(None), "(extension \"0.1.0\", protocol 1;"),
+            (bare, "(extension without a version, protocol 1;"),
+        ] {
+            // Checked at once: there is no answer to wait for.
             host.receive(old).unwrap();
             let Some(Err(err)) = host.check_extension() else {
                 panic!("an extension without a protocol was accepted")
             };
             let message = format!("{err:#}");
             assert!(
-                message.contains("extension running in the browser is out of date (protocol 1;"),
+                message.starts_with("the stepcast extension in the browser is out of date ("),
                 "{message}"
             );
+            assert!(message.contains(named), "{message}");
             assert!(
                 message.contains("open chrome://extensions and click Reload on stepcast"),
                 "{message}"
@@ -2040,15 +2130,41 @@ mod tests {
     }
 
     #[test]
+    fn an_older_extension_is_told_of_a_stale_worker_and_of_an_old_folder() {
+        let message = protocol_mismatch("0.1.0", Some(PROTOCOL - 1)).unwrap();
+        // Reload first, which fixes a worker Chrome kept running; then the
+        // folder itself, which a Reload loads again as it is.
+        let reload = message.find("click Reload on stepcast").unwrap();
+        let folder = message
+            .find("the folder Chrome loads stepcast from is older than this app")
+            .unwrap();
+        assert!(reload < folder, "{message}");
+        assert!(
+            message.contains("update it to the checkout this app was installed from, then click Reload"),
+            "{message}"
+        );
+        assert!(message.contains("another profile's"), "{message}");
+        assert_eq!(protocol_mismatch("0.1.1", Some(PROTOCOL)), None);
+    }
+
+    #[test]
     fn an_extension_older_or_newer_than_the_host_is_refused() {
         let (_tmp, _paths, mut host, _outbox) = setup();
-        host.receive(hello(Some(PROTOCOL - 1))).unwrap();
+        introduce(&mut host, hello(Some(PROTOCOL - 1)));
         let older = format!("{:#}", host.check_extension().unwrap().unwrap_err());
         assert!(older.contains("is out of date"), "{older}");
-        host.receive(hello(Some(PROTOCOL + 1))).unwrap();
+        assert!(
+            older.contains(&format!("(extension \"0.1.0\", protocol {};", PROTOCOL - 1)),
+            "{older}"
+        );
+        introduce(&mut host, hello(Some(PROTOCOL + 1)));
         let newer = format!("{:#}", host.check_extension().unwrap().unwrap_err());
         assert!(
-            newer.contains("this stepcast app is older than the extension"),
+            newer.starts_with(&format!(
+                "this stepcast app is older than the extension in the browser \
+                 (extension \"0.1.0\", protocol {};",
+                PROTOCOL + 1
+            )),
             "{newer}"
         );
         assert!(newer.contains("cargo install"), "{newer}");
@@ -2070,6 +2186,54 @@ mod tests {
         }
     }
 
+    /// An outbox that notes, for each message written to it, whether a
+    /// `start` would be let through by then.
+    struct NotesStarts {
+        host: Arc<Mutex<Host>>,
+        written: Vec<u8>,
+        checked: Arc<Mutex<Vec<(ToExtension, bool)>>>,
+    }
+
+    impl Write for NotesStarts {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            let mut input = Cursor::new(&self.written);
+            if let Ok(Some(msg)) = framing::read::<ToExtension>(&mut input) {
+                let open = self.host.lock().unwrap().check_extension().is_some();
+                self.checked.lock().unwrap().push((msg, open));
+                self.written.clear();
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_start_is_let_through_only_once_the_answer_to_the_hello_is_written() {
+        let (_tmp, paths, _host, _outbox) = setup();
+        let host = Arc::new(Mutex::new(Host::new(paths)));
+        let checked = Arc::default();
+        let outbox: Outbox = Arc::new(Mutex::new(NotesStarts {
+            host: host.clone(),
+            written: Vec::new(),
+            checked: Arc::clone(&checked),
+        }));
+        serve(
+            frames(&[json!({"type": "hello", "version": "0.1.1", "protocol": PROTOCOL, "requests": true})]),
+            &host,
+            &outbox,
+        )
+        .unwrap();
+        // While the answer was being written, a start still waited; after it, none does.
+        assert!(matches!(
+            checked.lock().unwrap().as_slice(),
+            [(ToExtension::Hello { .. }, false)]
+        ));
+        assert!(matches!(host.lock().unwrap().check_extension(), Some(Ok(()))));
+    }
+
     #[test]
     fn a_session_an_out_of_date_extension_records_says_so_at_its_start() {
         let (_tmp, paths, mut host, outbox) = setup();
@@ -2078,7 +2242,7 @@ mod tests {
         host.on_extension_message(end("s1"), &outbox).unwrap();
         let notes_s1 = notes(&paths.session("s1"));
         assert!(
-            matches!(notes_s1.as_slice(), [note] if note.contains("open chrome://extensions and click Reload on stepcast")),
+            matches!(notes_s1.as_slice(), [note] if note == OLDER_EXTENSION_NOTE),
             "{notes_s1:?}"
         );
         // An extension of the host's protocol gets no such note.
@@ -2086,6 +2250,20 @@ mod tests {
         host.on_extension_message(start("s2"), &outbox).unwrap();
         host.on_extension_message(end("s2"), &outbox).unwrap();
         assert!(notes(&paths.session("s2")).is_empty());
+    }
+
+    #[test]
+    fn the_notes_about_a_mismatch_are_short_and_say_what_to_do() {
+        for note in [OLDER_EXTENSION_NOTE, NEWER_EXTENSION_NOTE] {
+            assert!(
+                note.chars().count() < 200,
+                "{} chars: {note}",
+                note.chars().count()
+            );
+        }
+        assert!(OLDER_EXTENSION_NOTE.contains("Click Reload on stepcast"));
+        assert!(OLDER_EXTENSION_NOTE.contains("update its folder to this app's version"));
+        assert!(NEWER_EXTENSION_NOTE.contains("update the app"));
     }
 
     #[test]

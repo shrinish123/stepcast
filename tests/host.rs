@@ -318,9 +318,10 @@ fn an_out_of_date_extension_is_logged_and_stepcast_start_refuses_it() {
     let stderr = String::from_utf8(start.stderr).unwrap();
     assert!(
         stderr.starts_with(
-            "stepcast: the stepcast extension running in the browser is out of date (protocol 1; \
-             this stepcast app needs "
-        ) && stderr.contains("open chrome://extensions and click Reload on stepcast"),
+            "stepcast: the stepcast extension in the browser is out of date \
+             (extension \"0.1.0\", protocol 1; this stepcast app needs protocol "
+        ) && stderr.contains("open chrome://extensions and click Reload on stepcast")
+            && stderr.contains("the folder Chrome loads stepcast from is older than this app"),
         "{stderr}"
     );
     let log = host.log();
@@ -328,7 +329,12 @@ fn an_out_of_date_extension_is_logged_and_stepcast_start_refuses_it() {
         log.contains("extension \"0.1.0\" (no protocol) connected"),
         "{log}"
     );
-    assert!(log.contains("error: the stepcast extension running in the browser is out of date"));
+    assert!(
+        log.contains(
+            "error: the stepcast extension in the browser is out of date (extension \"0.1.0\", protocol 1;"
+        ),
+        "{log}"
+    );
     host.close_stdin();
     host.wait_for_exit();
     // Nothing went to the extension: no hello it would not know, and no start.

@@ -430,7 +430,11 @@ test('pieces of video reach the host only from the offscreen document', async ()
   listener(piece, { tab: { id: 2 }, url: 'https://app.test/board' }, (r) => replies.push(r));
   listener(piece, { url: 'chrome-extension://stepcast/popup/popup.html' }, (r) => replies.push(r));
   assert.deepEqual(replies, [{ ok: true }]);
+  // A piece from a tab, of this worker's protocol, is not a mismatch: it is just not listened to.
   assert.deepEqual(port().types(), ['hello', 'session-start', 'shot', 'video-start', 'video-chunk']);
+  assert.equal(worker.recorder.recording, true);
+  assert.equal((await worker.onPopupMessage({ popup: 'status' })).mismatch, null);
+  await worker.recorder.stopAll().catch(() => {});
 });
 
 test('a video the host stops saving is stopped in the document', async () => {
@@ -460,7 +464,8 @@ test('a host from before the protocol, which never answers the hello, records no
   const { NO_HOST_HELLO } = await import('../src/native-host.js');
   const started = worker.onHostMessage({ type: 'start', request: 3 });
   // The start waits for the hello a moment, as a host just started may still answer.
-  for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  while (worker.host.helloWaiters.length === 0) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(worker.host.helloWaiters.length, 1);
   assert.deepEqual(port().types(), ['hello']);
   t.mock.timers.tick(2000);
   await started;
@@ -478,7 +483,8 @@ test('a host of another protocol records nothing, and the popup says which side 
   await worker.onHostMessage({ type: 'start', request: 4 });
   const refused = port().posted.at(-1);
   assert.equal(refused.request, 4);
-  assert.match(refused.error, /this stepcast extension is out of date .*click Reload on stepcast/);
+  // The files on disk match this worker, so it is the folder that is old: a Reload alone would not do.
+  assert.match(refused.error, /this stepcast extension is older than the stepcast app .*the folder chrome:\/\/extensions loads stepcast from is out of date\. Update it to the same version as the app .*then click Reload on stepcast$/);
   const status = await worker.onPopupMessage({ popup: 'status' });
   assert.equal(status.mismatch, refused.error);
   assert.deepEqual(await worker.onPopupMessage({ popup: 'start', tabId: 2 }), { ok: false, error: refused.error });
@@ -516,20 +522,46 @@ test('a page script of another protocol, read from newer files, stops the record
   assert.equal((await worker.onPopupMessage({ popup: 'status' })).mismatch, mismatch);
 });
 
-test('the offscreen document of another protocol is not listened to', async () => {
+test('the offscreen document of another protocol is not listened to', async (t) => {
   const worker = await startWorker();
   await worker.onHostMessage({ type: 'start', video: true });
   const session = port().posted[1].session;
   const [listener] = browser.listeners.message;
   const replies = [];
+  // The video's stop waits for the document's end, which is not listened to either: its timer runs out.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const piece = { stepcast: 'video', type: 'chunk', session, t: 6, seq: 0, data: 'GkXfow==', protocol: PROTOCOL + 1 };
   listener(piece, { url: 'chrome-extension://stepcast/offscreen/video.html' }, (reply) => replies.push(reply));
   // Answered, so the document goes on to its end.
   assert.deepEqual(replies, [{ ok: true }]);
-  assert.ok(!port().types().includes('video-chunk'));
-  assert.equal(port().posted.find((message) => message.type === 'error').error, worker.workerMismatch(PROTOCOL + 1));
-  // Its end comes through the same way; the recording ends without it waiting for good.
+  const mismatch = worker.workerMismatch(PROTOCOL + 1);
+  assert.equal(port().posted.find((message) => message.type === 'error').error, mismatch);
   listener({ ...piece, type: 'ended', reason: 'stopped' }, { url: 'chrome-extension://stepcast/offscreen/video.html' }, () => {});
+  while (!browser.documentMessages.some((message) => message.type === 'stop')) await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(3000);
+  while (worker.recorder.recording || port().posted.at(-1).type !== 'session-end') await new Promise((resolve) => setImmediate(resolve));
+  // The recording ends with why, its video without the pieces of the other protocol.
+  assert.ok(!port().types().includes('video-chunk'));
+  assert.deepEqual(port().posted.at(-1), { type: 'session-end', session, t: port().posted.at(-1).t, reason: mismatch });
+  assert.equal(port().posted.find((message) => message.type === 'video-end').reason, 'the last second of video did not arrive in time');
+});
+
+test('a page message of a type this worker does not know is checked too', async () => {
+  const worker = await startWorker();
+  await worker.onHostMessage({ type: 'start' });
+  const [listener] = browser.listeners.message;
+  const replies = [];
+  // Of this worker's protocol: nothing to say about it.
+  listener({ stepcast: 'scroll', protocol: PROTOCOL }, { tab: { id: 2 } }, (reply) => replies.push(reply));
+  assert.equal(worker.recorder.recording, true);
+  assert.ok(!port().types().includes('error'));
+  // From newer page scripts, which sent a type this worker has never heard of.
+  listener({ stepcast: 'scroll', protocol: PROTOCOL + 1 }, { tab: { id: 2 } }, (reply) => replies.push(reply));
+  assert.deepEqual(replies, [{ recording: false, replay: false }]);
+  const mismatch = worker.workerMismatch(PROTOCOL + 1);
+  assert.deepEqual(port().posted.find((message) => message.type === 'error'), { type: 'error', error: mismatch });
+  while (worker.recorder.recording) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(port().posted.at(-1).reason, mismatch);
 });
 
 test('files on disk of another protocol than the running worker are found before a start', async () => {
@@ -544,6 +576,18 @@ test('files on disk of another protocol than the running worker are found before
   ]);
   assert.equal(worker.recorder.recording, false);
   assert.deepEqual(await worker.onPopupMessage({ popup: 'start', tabId: 2 }), { ok: false, error: mismatch });
+});
+
+test('the popup says to reload when the files on disk are newer, not that the folder is old', async () => {
+  // A folder updated while Chrome ran the old worker, for an app updated with it.
+  browser.hostProtocol = PROTOCOL + 1;
+  const worker = await startWorker();
+  browser.files['src/messages.js'] = `export const PROTOCOL = ${PROTOCOL + 1};\n`;
+  const status = await worker.onPopupMessage({ popup: 'status' });
+  assert.equal(status.mismatch, worker.workerMismatch(PROTOCOL + 1));
+  assert.match(status.mismatch, /click Reload on stepcast$/);
+  // Asking is not starting: the host is told nothing yet.
+  assert.deepEqual(port().types(), ['hello']);
 });
 
 test('files that cannot be read do not keep a start from recording', async () => {

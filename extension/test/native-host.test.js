@@ -214,7 +214,7 @@ test('a host of another protocol does not match, and the words say which side to
   assert.equal(host.mismatch, hostMismatch(PROTOCOL - 1));
   assert.match(host.mismatch, /stepcast app is older than this extension .*cargo install --path \./);
   ports[0].deliver({ type: 'hello', protocol: PROTOCOL + 1, version: '0.3.0' });
-  assert.match(host.mismatch, /this stepcast extension is out of date .*click Reload on stepcast/);
+  assert.match(host.mismatch, /this stepcast extension is older than the stepcast app .*the folder chrome:\/\/extensions loads stepcast from is out of date\. Update it .*then click Reload on stepcast/);
   // One this extension cannot read is from a host it does not match either.
   ports[0].deliver({ type: 'hello', protocol: 'two' });
   assert.equal(host.mismatch, hostMismatch(0));

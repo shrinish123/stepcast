@@ -43,12 +43,22 @@ export const NO_HOST_HELLO = `the stepcast app is older than this extension (it 
 /**
  * Why a host of `protocol` cannot record for this extension, for people, or
  * null when it can.
+ *
+ * A host newer than the extension is not a worker Chrome kept running from
+ * older files: background.js has checked the files on disk against this
+ * worker before it asks (see whyNotRecord there). So the folder Chrome loads
+ * the extension from is older than the app, and a Reload alone would load
+ * it as it is.
  * @param {number} protocol
  */
 export function hostMismatch(protocol) {
   if (protocol === messages.PROTOCOL) return null;
   if (protocol > messages.PROTOCOL) {
-    return `this stepcast extension is out of date (protocol ${messages.PROTOCOL}; the stepcast app speaks ${protocol}): open chrome://extensions and click Reload on stepcast`;
+    return (
+      `this stepcast extension is older than the stepcast app (protocol ${messages.PROTOCOL}; the app speaks ${protocol}): ` +
+      'the folder chrome://extensions loads stepcast from is out of date. Update it to the same version as the app ' +
+      '(the checkout the app was installed from), then click Reload on stepcast'
+    );
   }
   return `the stepcast app is older than this extension (protocol ${protocol}; the extension needs ${messages.PROTOCOL}): ${UPDATE_APP}`;
 }

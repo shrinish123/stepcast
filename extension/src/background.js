@@ -70,12 +70,26 @@ async function filesProtocol() {
 }
 
 /**
+ * The PROTOCOL of the files on disk when it is not this worker's, or null:
+ * when they match, cannot be read, or are known to differ already.
+ */
+async function differingFiles() {
+  if (staleWorker !== null) return null;
+  const onDisk = await filesProtocol();
+  return onDisk !== null && onDisk !== messages.PROTOCOL ? onDisk : null;
+}
+
+/**
  * Why nothing can be recorded now: this worker does not match its files,
  * or the host speaks another protocol. Null when recording can go on.
+ *
+ * The files come first, so that what the host's protocol says is about
+ * the files too: with a worker that matches them, a host newer than the
+ * extension means a folder older than the app (see hostMismatch).
  */
 async function whyNotRecord() {
-  const onDisk = staleWorker === null ? await filesProtocol() : null;
-  if (onDisk !== null && onDisk !== messages.PROTOCOL) filesDiffer(onDisk);
+  const onDisk = await differingFiles();
+  if (onDisk !== null) filesDiffer(onDisk);
   return staleWorker ?? (await host.whyIncompatible());
 }
 
@@ -168,10 +182,13 @@ export async function onPopupMessage(message) {
     case 'status': {
       const { lastReport } = await chrome.storage.local.get('lastReport');
       const { reportFailed } = await chrome.storage.local.get('reportFailed');
+      // Checked as a start checks them, so the popup gives the same advice;
+      // only a start stops anything over it.
+      const onDisk = await differingFiles();
       return {
         connected: host.connected,
         error: host.lastError,
-        mismatch: staleWorker ?? host.mismatch,
+        mismatch: staleWorker ?? (onDisk !== null ? workerMismatch(onDisk) : host.mismatch),
         recording: recorder.recording,
         tabs: await recordedTabs(),
         notice: recorder.notice,
@@ -213,13 +230,14 @@ async function recordedTabs() {
   return tabs.filter(Boolean);
 }
 
-/** What the page scripts send the worker. */
-const PAGE_MESSAGES = new Set(['console', 'replay', 'settle', 'step', 'frame']);
-
-/** Whether `message` comes from a page script or the offscreen document, which carry their protocol. */
+/**
+ * Whether `message` comes from a page script or the offscreen document,
+ * which carry their protocol. Any type counts, even one this worker does
+ * not know: newer page scripts may send one.
+ */
 function fromPart(message, sender) {
-  if (sender.tab) return PAGE_MESSAGES.has(message?.stepcast);
-  return message?.stepcast === 'video' && sender.url === chrome.runtime.getURL(OFFSCREEN_URL);
+  if (typeof message?.stepcast !== 'string') return false;
+  return Boolean(sender.tab) || sender.url === chrome.runtime.getURL(OFFSCREEN_URL);
 }
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {

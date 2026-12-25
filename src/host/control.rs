@@ -816,6 +816,46 @@ mod tests {
     }
 
     #[test]
+    fn start_does_not_overtake_the_answer_to_the_hello() {
+        let f = Fixture::with(Host::new);
+        // The host has read the hello and queued its answer, which it writes
+        // once it has let go of the host lock.
+        let answer = {
+            let mut host = f.host.lock().unwrap();
+            host.receive(hello(Some(crate::protocol::PROTOCOL))).unwrap();
+            host.take_outgoing()
+        };
+        let client = f.request_in_background(ControlRequest::Start {
+            url_match: None,
+            video: false,
+        });
+        thread::sleep(HELLO_WAIT / 3);
+        // The extension, which waits for that answer, would take a start
+        // that came first for one from a host older than the field.
+        assert!(
+            f.captured.messages().is_empty(),
+            "the start went before the answer"
+        );
+        for msg in &answer {
+            send(&f.outbox, msg).unwrap();
+        }
+        f.host.lock().unwrap().hello_answered();
+        let (_, id) = f.captured.wait_for_start();
+        assert!(matches!(
+            f.captured.messages().as_slice(),
+            [ToExtension::Hello { .. }, ToExtension::Start { .. }]
+        ));
+        f.extension_sends(FromExtension::SessionStart {
+            session: "s1".into(),
+            t: 1.0,
+            url: "https://app.test".into(),
+            title: String::new(),
+            request: Some(id),
+        });
+        assert_eq!(client.join().unwrap(), ControlResponse::Ok);
+    }
+
+    #[test]
     fn start_without_a_hello_gives_up() {
         let f = Fixture::with(Host::new);
         let began = Instant::now();

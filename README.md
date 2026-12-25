@@ -518,18 +518,30 @@ running the background service worker it registered for an unpacked extension,
 across browser restarts, until the extension is reloaded or its manifest
 version changes, while it reads the page scripts and the manifest from disk
 afresh. The two then disagree, and a recording keeps little more than its first
-and last screenshots. stepcast notices: the host refuses an extension whose
-hello is of another protocol, and the service worker stops recording when a
-page script of another protocol talks to it (`stepcast start` and the popup say
-to reload).
+and last screenshots.
+
+stepcast checks for this, but the first update to a version with the checks
+needs one Reload (or a browser restart) before they can work: until then the
+old service worker and the old host already running go on, and neither has
+them. From then on the host refuses `stepcast start` for an extension whose
+hello is of another protocol; before each start, the service worker reads
+`PROTOCOL` from `src/messages.js` on disk and refuses to record if it differs
+from its own; and it stops recording when a page script or the offscreen
+document of another protocol talks to it. `stepcast start` and the popup say
+what to update. An extension older than the checks still records from its
+popup, as that start does not go through the host, but the report of such a
+recording starts with a note that says why it may be thin.
 
 `PROTOCOL` in `src/protocol.rs` versions every message between the extension
-and the host, and between the page scripts and the service worker. Raise it by
-one when any of them changes, in `src/protocol.rs`, `extension/src/messages.js`,
-`extension/content/*.js` and the hellos in
+and the host, and between the page scripts or the offscreen document and the
+service worker. Raise it by one when any of them changes, in `src/protocol.rs`,
+`extension/src/messages.js`, `extension/content/*.js` and the hellos in
 `tests/fixtures/extension-protocol.json`; the tests fail until every copy
-agrees, and a change to that fixture fails one test until you look at whether
-the protocol should be raised. Bump the extension's `version` in
+agrees. A change to that fixture fails one test until you look at whether the
+protocol should be raised, but the fixture holds only the messages between the
+extension and the host: for a change to a message between the page scripts or
+the offscreen document and the service worker, nothing reminds you, so raise
+`PROTOCOL` by hand. Bump the extension's `version` in
 `extension/manifest.json` with it, so that Chrome registers the new worker
 even where nobody clicks Reload.
 
