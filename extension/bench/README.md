@@ -117,16 +117,36 @@ Memory after a GC, and what reaches the host:
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | static | none | 0.79 | – | 108 | – | – | – | – |
 | static | off | 0.79 | 0.50 | 104 | 69 | 0.07 | 0 | – |
-| static | on | 3.29 | 0.68 | 113 | 81 | 2.7 | 75 | 2.0 |
+| static | on | 3.29 | 0.68 | 113 | 81 | 2.2 | 44 | 2.0 |
 | spa | none | 0.68 | – | 119 | – | – | – | – |
 | spa | off | 0.69 | 0.50 | 130 | 70 | 0.07 | 0 | – |
-| spa | on | 3.42 | 0.68 | 158 | 80 | 21.7 | 271 | 5.3 |
+| spa | on | 3.42 | 0.68 | 158 | 80 | 12.1 | 169 | 5.3 |
 | console | none | 0.72 | – | 101 | – | – | – | – |
 | console | off | 0.72 | 0.50 | 100 | 73 | 0.07 | 0 | – |
-| console | on | 2.49 | 0.67 | 107 | 80 | 442 | 303 | 7.9 |
+| console | on | 2.49 | 0.67 | 107 | 80 | 333 | 225 | 7.9 |
 | json | none | 0.62 | – | 100 | – | – | – | – |
 | json | off | 0.62 | 0.50 | 102 | 73 | 0.07 | 0 | – |
-| json | on | 2.03 | 0.67 | 122 | 92 | 13.9 | 14 | 0.6 |
+| json | on | 2.03 | 0.67 | 122 | 92 | 9.7 | 9.6 | 0.6 |
+
+Host traffic is counted while the scenario runs (a second set of 3 runs;
+the session's saved size covers it from start to stop).
+
+With video (`--video`, filmed with the debugger's screencast, as for a
+recording an agent starts), against recording without it, ms of thread time
+per second:
+
+| scenario | mode | worker | extension process | browser | GPU | all processes | extension RSS MB | host KB/s |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| static | on | 2.6 | 10.4 | 26.1 | 17.2 | 78 | 88 | 44 |
+| static | video | 4.6 | 80.4 | 76.9 | 25.0 | 201 | 140 | 104 |
+| spa | on | 5.0 | 11.2 | 30.0 | 24.0 | 159 | 85 | 169 |
+| spa | video | 8.4 | 102 | 90.5 | 34.2 | 318 | 136 | 212 |
+| json | on | 2.9 | 5.4 | 16.3 | 7.2 | 51 | 93 | 9.6 |
+| json | video | 4.8 | 46.8 | 56.5 | 11.3 | 139 | 121 | 13.6 |
+
+"Extension process" is the worker, the offscreen document and the threads
+that encode the video (VP9, in software); in the browser, most of the video's
+share is encoding each screencast frame as a JPEG.
 
 What stands out:
 
@@ -144,5 +164,8 @@ What stands out:
   encodes a WebP (`npm run bench:shots`: about 20 ms to read the pixels and
   60 ms to encode the WebP, per screenshot).
 - A page that logs 200 times a second sends the host one message per call
-  (442 a second); the browser's share of that is mostly the debugger events
+  (333 a second); the browser's share of that is mostly the debugger events
   themselves, not the native messages.
+- A video more than doubles what recording costs the machine: about 70 ms/s
+  more in the extension's process (VP9) and 50 ms/s more in the browser
+  (a JPEG per screencast frame), even on a page that barely changes.

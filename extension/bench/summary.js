@@ -14,6 +14,8 @@ const COLUMNS = {
   'page process CPU ms/s': (r) => r.cpu?.pageProcess / (r.wallMs / 1000),
   'worker CPU ms/s': (r) => r.cpu?.serviceWorker / (r.wallMs / 1000),
   'offscreen CPU ms/s': (r) => r.cpu?.offscreen / (r.wallMs / 1000),
+  // The worker, the offscreen document and the threads that encode its video.
+  'extension process CPU ms/s': (r) => r.cpu?.extensionProcess / (r.wallMs / 1000),
   'browser CPU ms/s': (r) => r.cpu?.browser / (r.wallMs / 1000),
   'GPU CPU ms/s': (r) => r.cpu?.gpu / (r.wallMs / 1000),
   'all CPU ms/s': (r) => r.cpu?.all / (r.wallMs / 1000),
