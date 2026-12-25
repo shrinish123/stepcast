@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Static article</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; margin: 0; color: #222; }
+  header { background: #234; color: #fff; padding: 12px 24px; display: flex; gap: 12px; align-items: center; }
+  main { max-width: 900px; margin: 24px auto; padding: 0 24px; }
+  .card { border: 1px solid #ddd; border-radius: 8px; padding: 12px 16px; margin: 12px 0; }
+  table { border-collapse: collapse; width: 100%; }
+  td, th { border: 1px solid #eee; padding: 4px 8px; text-align: left; }
+  button { padding: 6px 12px; }
+</style>
+</head>
+<body>
+<header>
+  <strong>Static article</strong>
+  <a href="#top" id="nav-home">Home</a>
+  <a href="#about" id="nav-about">About</a>
+  <button id="toggle" data-testid="toggle">Toggle details</button>
+</header>
+<main id="main">
+  <form id="search" onsubmit="event.preventDefault()">
+    <label for="q">Search</label> <input id="q" name="q" placeholder="Search the article">
+    <button id="go" type="submit">Go</button>
+  </form>
+  <div id="details" hidden><p>Details shown.</p></div>
+  <div id="article"></div>
+</main>
+<script>
+  // About 4,000 nodes of text, tables and cards, made once.
+  const article = document.getElementById('article');
+  const words = 'lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore'.split(' ');
+  let seed = 7;
+  const rand = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  const sentence = (n) => Array.from({ length: n }, () => words[Math.floor(rand() * words.length)]).join(' ');
+  const parts = [];
+  for (let i = 0; i < 60; i += 1) {
+    parts.push(`<section class="card"><h2>Section ${i}</h2><p>${sentence(80)}</p><p>${sentence(60)}</p>`);
+    parts.push('<table><tr><th>Name</th><th>Value</th><th>Note</th></tr>');
+    for (let r = 0; r < 8; r += 1) parts.push(`<tr><td>${sentence(2)}</td><td>${Math.floor(rand() * 1000)}</td><td>${sentence(5)}</td></tr>`);
+    parts.push(`</table><button class="like" id="like-${i}">Like ${i}</button></section>`);
+  }
+  article.innerHTML = parts.join('');
+  document.getElementById('toggle').addEventListener('click', () => {
+    const details = document.getElementById('details');
+    details.hidden = !details.hidden;
+  });
+  for (const like of document.querySelectorAll('.like')) like.addEventListener('click', () => like.textContent += '!');
+</script>
+</body>
+</html>
