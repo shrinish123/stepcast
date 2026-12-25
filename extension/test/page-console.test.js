@@ -74,7 +74,7 @@ test('objects are described from their own data properties, without running gett
     { name: 'name', type: 'string', value: 'x' },
     // Objects inside are named, not read: a Proxy among them would run the page's code.
     { name: 'nested', type: 'object', value: 'Object' },
-    { name: 'list', type: 'object', subtype: 'array', value: 'Array(2)' },
+    { name: 'list', type: 'object', subtype: 'array', value: 'Array' },
     { name: 'secret', type: 'accessor', value: '(...)' },
   ]);
   assert.equal(array.subtype, 'array');
@@ -269,7 +269,7 @@ test('previews hold up to 100 properties, and nothing below', () => {
   assert.equal(wide.preview.overflow, true);
   const [child, list] = deep.preview.properties;
   assert.equal(child.valuePreview, undefined);
-  assert.deepEqual(list, { name: 'list', type: 'object', subtype: 'array', value: 'Array(12)' });
+  assert.deepEqual(list, { name: 'list', type: 'object', subtype: 'array', value: 'Array' });
 });
 
 test("one call's previews stay within their budget, so the relay passes the call on", () => {

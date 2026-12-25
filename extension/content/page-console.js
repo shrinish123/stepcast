@@ -297,15 +297,12 @@
     const cut = (text) => (text.length > max ? text.slice(0, max) : text);
     if (value === null) return { type: 'object', subtype: 'null', value: 'null' };
     if (typeof value === 'object') {
-      if (isArray(value)) return { type: 'object', subtype: 'array', value: `Array(${value.length})` };
-      if (isView(value)) return { type: 'object', subtype: 'array', value: `${tagOf(value)}(${typeof value.length === 'number' ? value.length : 0})` };
-      try {
-        if (value instanceof Error) return { type: 'object', subtype: 'error', value: cut(errorText(value).split('\n')[0]) };
-        if (value instanceof Node) return { type: 'object', subtype: 'node', value: cut(safeString(value.nodeName).toLowerCase()) };
-      } catch {
-        // A proxy that throws.
-      }
-      return { type: 'object', value: cut(tagOf(value)) };
+      // An object inside a logged one is only named: instanceof, its length
+      // or its tag would run a Proxy's traps, the page's own code.
+      // Array.isArray and ArrayBuffer.isView look at the object itself.
+      if (isArray(value)) return { type: 'object', subtype: 'array', value: 'Array' };
+      if (isView(value)) return { type: 'object', subtype: 'array', value: 'TypedArray' };
+      return { type: 'object', value: 'Object' };
     }
     if (typeof value === 'function') return { type: 'function', value: 'ƒ' };
     return { type: typeof value, value: cut(safeString(value)) };
