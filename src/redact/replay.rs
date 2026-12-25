@@ -269,9 +269,10 @@ pub struct ReplayPage {
     /// when the attribute is taken away or the element is moved.
     marked: HashSet<u64>,
     has_snapshot: bool,
-    /// The URLs the page names outside masked elements, redacted: in
-    /// attributes and in CSS. An asset is kept only for one of them.
-    urls: HashSet<String>,
+    /// The URLs the page shows something from outside masked elements,
+    /// redacted, by their hash ([`url_key`]): in attributes and in CSS. An
+    /// asset is kept only for one of them.
+    urls: HashSet<u64>,
     /// The node each constructed stylesheet (rrweb's `styleId`) was adopted
     /// by, so the URLs of one a masked element adopts are not counted.
     style_owners: HashMap<u64, u64>,
@@ -585,7 +586,7 @@ impl Redactor {
             _ if URL_ATTRIBUTES.contains(&name) && is_javascript_url(&text) => None,
             _ if URL_ATTRIBUTES.contains(&name) && shows_image(tag, name) && !masked => {
                 let url = self.url_changed(&text).unwrap_or(text);
-                self.replay_urls.push(url.clone());
+                self.replay_urls.push(url_key(&url));
                 Some(url)
             }
             _ if URL_ATTRIBUTES.contains(&name) => Some(self.url_changed(&text).unwrap_or(text)),
@@ -669,8 +670,8 @@ impl Redactor {
             let redacted = self.redact_page_url(url.as_str());
             // The page reads `a\).png` as `a).png`, and asks for that.
             if redacted.contains('\\') {
-                let unescaped = CSS_ESCAPE.replace_all(&redacted, "$1").into_owned();
-                self.replay_urls.push(unescaped);
+                self.replay_urls
+                    .push(url_key(&CSS_ESCAPE.replace_all(&redacted, "$1")));
             }
             format!(
                 "{}{}{}",
@@ -699,7 +700,7 @@ impl Redactor {
                 for string in CSS_STRING.captures_iter(&without_urls) {
                     if let Some(text) = string.get(1).or_else(|| string.get(2)) {
                         self.replay_urls
-                            .push(CSS_ESCAPE.replace_all(text.as_str(), "$1").into_owned());
+                            .push(url_key(&CSS_ESCAPE.replace_all(text.as_str(), "$1")));
                     }
                 }
             }
@@ -731,7 +732,7 @@ impl Redactor {
     /// asset through.
     fn redact_page_url(&mut self, url: &str) -> String {
         let redacted = self.redact_url(url);
-        self.replay_urls.push(redacted.clone());
+        self.replay_urls.push(url_key(&redacted));
         redacted
     }
 
@@ -1131,6 +1132,15 @@ impl Redactor {
         }
         Some(())
     }
+}
+
+/// A URL as [`ReplayPage`] notes it: a 64-bit hash, so noting the URLs a page
+/// shows copies none of them.
+fn url_key(url: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Whether the attribute `name` of an element of kind `tag` is an address the

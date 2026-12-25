@@ -70,9 +70,10 @@ pub struct Redactor {
     memory: SecretMemory,
     /// How deep the redactor is inside encoded values (`?next=%2Fcb%3Ftoken%3D…`).
     nesting: u8,
-    /// The URLs the replay event being redacted names, redacted (see
-    /// `replay`): they let an asset of the page through.
-    replay_urls: Vec<String>,
+    /// The URLs the replay event being redacted shows something from,
+    /// redacted, by their hash (see `replay`): they let an asset of the page
+    /// through.
+    replay_urls: Vec<u64>,
     /// What the rules say about JSON keys met so far ([`Redactor::field_key`]).
     known_keys: HashMap<String, FieldKey>,
     /// The same for query and form keys ([`Redactor::query_key`]).
