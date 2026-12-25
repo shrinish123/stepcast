@@ -2,6 +2,7 @@
 // recorded. It wires offscreen/encoder.js to the real browser APIs and to
 // the service worker. Only chrome.runtime is available here.
 
+import { PROTOCOL } from '../src/messages.js';
 import { VIDEO_TARGET } from '../src/video-format.js';
 import { Encoder } from './encoder.js';
 
@@ -22,7 +23,8 @@ const encoder = new Encoder({
   },
   decodeJpeg: (jpeg) => createImageBitmap(new Blob([jpeg], { type: 'image/jpeg' })),
   createStream: (tracks) => new MediaStream(tracks),
-  send: (message) => chrome.runtime.sendMessage(message),
+  // Read from disk when it opens, so it may be newer than the service worker: its protocol says so.
+  send: (message) => chrome.runtime.sendMessage({ ...message, protocol: PROTOCOL }),
   now: () => Date.now(),
   monotonic: () => performance.now(),
 });

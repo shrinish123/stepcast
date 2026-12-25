@@ -2,11 +2,16 @@
 //! extension/test/messages.test.js; both read tests/fixtures/extension-protocol.json.
 
 use serde_json::{Value, json};
-use stepcast::protocol::{FromExtension, ToExtension};
+use stepcast::protocol::{FromExtension, PROTOCOL, ToExtension};
 use stepcast::redact::{Redactor, Verdict};
 
 const RECORDED_EVENTS_JS: &str = include_str!("../extension/src/recorded-events.js");
 const FIXTURE: &str = include_str!("fixtures/extension-protocol.json");
+const MESSAGES_JS: &str = include_str!("../extension/src/messages.js");
+
+/// The protocol and the fixture as they were when the protocol was last
+/// raised; see [`a_changed_fixture_is_a_reason_to_raise_the_protocol`].
+const PINNED_FIXTURE: (u32, u64) = (2, 363791297629010703);
 
 /// The names in `RECORDED_EVENTS`. Every entry must be a plain quoted string,
 /// so a list this parser cannot read fails the test instead of shrinking it.
@@ -82,6 +87,7 @@ const FROM_EXTENSION_TYPES: [&str; 14] = [
 
 fn to_extension_type(msg: &ToExtension) -> &'static str {
     match msg {
+        ToExtension::Hello { .. } => "hello",
         ToExtension::Start { .. } => "start",
         ToExtension::Stop => "stop",
         ToExtension::Mark { .. } => "mark",
@@ -90,7 +96,69 @@ fn to_extension_type(msg: &ToExtension) -> &'static str {
         ToExtension::VideoStop { .. } => "video-stop",
     }
 }
-const TO_EXTENSION_TYPES: [&str; 6] = ["start", "stop", "mark", "report", "report-failed", "video-stop"];
+const TO_EXTENSION_TYPES: [&str; 7] = [
+    "hello",
+    "start",
+    "stop",
+    "mark",
+    "report",
+    "report-failed",
+    "video-stop",
+];
+
+/// The value of `export const PROTOCOL = N;` in messages.js.
+fn extension_protocol() -> u32 {
+    let line = MESSAGES_JS
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("export const PROTOCOL = "))
+        .expect("export const PROTOCOL = N; in extension/src/messages.js");
+    line.strip_suffix(';')
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or_else(|| panic!("PROTOCOL in messages.js is not a plain number: {line}"))
+}
+
+#[test]
+fn the_extension_and_the_host_speak_one_protocol() {
+    assert_eq!(
+        extension_protocol(),
+        PROTOCOL,
+        "PROTOCOL differs between extension/src/messages.js and src/protocol.rs"
+    );
+    // Both hellos in the fixture carry it, so either side's test fails
+    // until its builder or its parser sends this value.
+    for direction in ["fromExtension", "toExtension"] {
+        let hellos: Vec<Value> = fixture(direction)
+            .into_iter()
+            .filter(|m| m["type"] == "hello")
+            .collect();
+        assert!(!hellos.is_empty(), "no hello {direction}");
+        for hello in hellos {
+            assert_eq!(hello["protocol"], PROTOCOL, "{direction}: {hello}");
+        }
+    }
+}
+
+/// FNV-1a: a digest that stays the same from one Rust release to the next.
+fn digest(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// A reminder, as the protocol is raised by hand: the fixture pins every
+/// message, so a change to it is usually a change to a message, which an
+/// extension or a host of the old protocol would not understand.
+#[test]
+fn a_changed_fixture_is_a_reason_to_raise_the_protocol() {
+    let now = (PROTOCOL, digest(FIXTURE.as_bytes()));
+    assert_eq!(
+        now, PINNED_FIXTURE,
+        "tests/fixtures/extension-protocol.json changed. If a message between the extension and \
+         the host changed, raise PROTOCOL in src/protocol.rs, extension/src/messages.js, \
+         extension/content/*.js and the fixture's hellos. Then, or if no message changed, set \
+         PINNED_FIXTURE to the new (protocol, digest)"
+    );
+}
 
 #[test]
 fn every_recorded_event_has_a_redaction_rule() {

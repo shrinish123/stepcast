@@ -30,6 +30,10 @@
 
   const runtime = chrome.runtime;
   const live = () => Boolean(runtime?.id);
+  // PROTOCOL in src/messages.js, which this classic script cannot import:
+  // sent with each message, so a service worker older than this file is
+  // found out. test/protocol.test.js keeps the copies equal.
+  const PROTOCOL = 2;
 
   let armed = false;
   let batch = [];
@@ -47,7 +51,7 @@
     batch = [];
     dropped = 0;
     if (entries.length === 0 && lost === 0) return;
-    runtime.sendMessage({ stepcast: 'console', entries, dropped: lost }).then(
+    runtime.sendMessage({ stepcast: 'console', entries, dropped: lost, protocol: PROTOCOL }).then(
       (reply) => {
         if (reply?.recording === false) disarm();
       },

@@ -25,13 +25,17 @@
 
   const runtime = chrome.runtime;
   const live = () => Boolean(runtime?.id);
+  // PROTOCOL in src/messages.js, which this classic script cannot import:
+  // sent with each message, so a service worker older than this file is
+  // found out. test/protocol.test.js keeps the copies equal.
+  const PROTOCOL = 2;
 
   /** The watch in progress, or null. */
   let current = null;
 
   function post(watch, state) {
     try {
-      runtime.sendMessage({ stepcast: 'settle', watch, state }).catch(() => {});
+      runtime.sendMessage({ stepcast: 'settle', watch, state, protocol: PROTOCOL }).catch(() => {});
     } catch {
       // The extension was reloaded; this copy can never send again.
       unwatch();

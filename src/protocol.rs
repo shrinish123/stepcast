@@ -23,6 +23,26 @@ pub type Millis = f64;
 /// extension's answer reaches the CLI request that asked for it.
 pub type RequestId = u64;
 
+/// The version of the messages the extension and the host exchange, and of
+/// those the extension's own parts (its page scripts and its offscreen
+/// document) send its service worker. Raise it by one whenever any of them
+/// changes, in this constant and in `PROTOCOL` in extension/src/messages.js
+/// and extension/content/*.js; tests/extension_contract.rs and
+/// extension/test/protocol.test.js fail until every copy agrees.
+///
+/// Each side says its value in its `hello`, and the host records only with
+/// an extension of the same value. That catches more than a new message
+/// sent to an old host: Chrome keeps running the service worker it
+/// registered for an unpacked extension, across browser restarts, until the
+/// extension is reloaded or its manifest version changes, while it reads the
+/// page scripts and the manifest from disk again. An extension folder updated
+/// in place can so run yesterday's worker with today's page scripts, and
+/// record nothing but its screenshots, without an error anywhere.
+///
+/// 1 is every extension from before the field existed (version 0.1.0),
+/// whose `hello` has no `protocol`.
+pub const PROTOCOL: u32 = 2;
+
 /// For `skip_serializing_if`: a `false` flag is left out, so messages and
 /// records without it look as they did before it existed (`video`,
 /// `unchanged`).
@@ -69,13 +89,25 @@ pub enum CaptureMode {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum FromExtension {
-    /// The first message on a connection. `requests` says the extension
-    /// echoes the `request` of each [`ToExtension::Start`] in the
-    /// `session-start` or `error` that answers it, so the host matches
-    /// answers to requests from the very first `start`. An extension that
-    /// leaves it out (an older one) still works; see [`ToExtension::Start`].
+    /// The first message on a connection. `version` is the extension's
+    /// manifest version, for the log. `protocol` is its [`PROTOCOL`]: the
+    /// host records only for an extension of its own, and answers a `hello`
+    /// that has one with its own [`ToExtension::Hello`]. An extension from
+    /// before the field (protocol 1) leaves it out.
+    ///
+    /// `requests` says the extension echoes the `request` of each
+    /// [`ToExtension::Start`] in the `session-start` or `error` that answers
+    /// it, so the host matches answers to requests from the very first
+    /// `start`. An extension that leaves it out (an older one) still works;
+    /// see [`ToExtension::Start`].
+    ///
+    /// Every field may be missing, so that any `hello` is read and an
+    /// extension too old to say much is still told it is out of date.
     Hello {
+        #[serde(default, deserialize_with = "null_as_default")]
         version: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol: Option<u32>,
         #[serde(default)]
         requests: bool,
     },
@@ -204,6 +236,15 @@ pub enum FromExtension {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum ToExtension {
+    /// The answer to a [`FromExtension::Hello`] that has a `protocol`: the
+    /// host's [`PROTOCOL`] and its version, so that the extension refuses
+    /// to record for a host of another protocol, which would lose what it
+    /// does not understand. An older extension, which does not know this
+    /// message, is never sent it.
+    Hello {
+        protocol: u32,
+        version: String,
+    },
     /// Record the first tab whose URL contains `url_match`, or the active tab.
     ///
     /// The extension echoes `request` in the `session-start` or `error` that
@@ -541,6 +582,41 @@ mod tests {
                     reason: "session b was saved in /r/b, but ...".into(),
                 }],
             }
+        );
+    }
+
+    #[test]
+    fn hello_says_its_protocol_and_an_old_one_none() {
+        let old: FromExtension =
+            serde_json::from_value(json!({"type": "hello", "version": "0.1.0", "requests": true})).unwrap();
+        assert!(matches!(old, FromExtension::Hello { protocol: None, .. }));
+        let new: FromExtension =
+            serde_json::from_value(json!({"type": "hello", "version": "0.1.1", "protocol": PROTOCOL}))
+                .unwrap();
+        assert!(matches!(
+            new,
+            FromExtension::Hello {
+                protocol: Some(PROTOCOL),
+                ..
+            }
+        ));
+        // Any hello is read, so that the extension can be told it is out of date.
+        for bare in [
+            json!({"type": "hello"}),
+            json!({"type": "hello", "version": null}),
+        ] {
+            let parsed: FromExtension = serde_json::from_value(bare).unwrap();
+            assert!(
+                matches!(parsed, FromExtension::Hello { protocol: None, ref version, .. } if version.is_empty())
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(ToExtension::Hello {
+                protocol: 2,
+                version: "0.1.0".into()
+            })
+            .unwrap(),
+            json!({"type": "hello", "protocol": 2, "version": "0.1.0"})
         );
     }
 

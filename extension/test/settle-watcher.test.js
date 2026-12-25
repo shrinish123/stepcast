@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
+import { PROTOCOL } from '../src/messages.js';
 import { FakeClock } from './fake-clock.js';
 
 const SOURCE = readFileSync(new URL('../content/settle.js', import.meta.url), 'utf8');
@@ -125,7 +126,7 @@ test('a quiet page is reported quiet after the quiet time and a painted frame', 
   page.paint();
   await settled();
   // Copied out of the page's realm, whose objects have another prototype.
-  assert.deepEqual(page.sent.map((m) => ({ ...m })), [{ stepcast: 'settle', watch: 1, state: 'quiet' }]);
+  assert.deepEqual(page.sent.map((m) => ({ ...m })), [{ stepcast: 'settle', watch: 1, state: 'quiet', protocol: PROTOCOL }]);
 });
 
 test('a DOM change starts the quiet time over, and one after quiet says busy', async () => {

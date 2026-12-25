@@ -38,8 +38,11 @@ fn append(path: &Path, message: &str, max_bytes: u64) {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    // One write per line: `writeln!` on a file writes each piece on its own,
+    // and the threads of a host (and the hosts of other profiles) log at once.
+    let line = format!("{secs} [{}] {message}\n", std::process::id());
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "{secs} [{}] {message}", std::process::id());
+        let _ = file.write_all(line.as_bytes());
     }
 }
 
@@ -63,6 +66,33 @@ mod tests {
         let long = quote(&"é".repeat(1000));
         assert!(long.chars().count() < 80, "{long}");
         assert!(long.ends_with("..."));
+    }
+
+    #[test]
+    fn lines_logged_at_once_from_many_threads_stay_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("host.log");
+        std::thread::scope(|scope| {
+            for thread in 0..8 {
+                let path = &path;
+                scope.spawn(move || {
+                    for line in 0..50 {
+                        append(path, &format!("thread {thread} line {line}"), MAX_LOG_BYTES);
+                    }
+                });
+            }
+        });
+        let log = fs::read_to_string(&path).unwrap();
+        let pid = std::process::id();
+        assert_eq!(log.lines().count(), 400);
+        for line in log.lines() {
+            let (_secs, rest) = line.split_once(' ').unwrap();
+            let words: Vec<&str> = rest.split(' ').collect();
+            assert!(
+                matches!(words.as_slice(), [p, "thread", _, "line", _] if *p == format!("[{pid}]")),
+                "{line}"
+            );
+        }
     }
 
     #[test]

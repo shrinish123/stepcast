@@ -11,6 +11,11 @@
 // so while the host runs the worker is not suspended. Retry timers do not
 // survive a suspended worker; the next wake-up runs background.js again,
 // which connects afresh.
+//
+// The host answers the extension's hello with its own, which says its
+// protocol (messages.PROTOCOL). A host of another protocol would lose what it
+// does not understand, so the extension records only for a host of its own;
+// a host from before the field never answers.
 
 import * as messages from './messages.js';
 
@@ -25,6 +30,38 @@ export const MAX_MESSAGE_UNITS = 16 * 1024 * 1024;
 // What a shot or video-chunk message holds besides its data, at most: the
 // session ID, the label and the field names.
 const DATA_OVERHEAD_UNITS = 1024;
+/**
+ * How long after connecting the extension waits for the host's hello. The
+ * host answers at once, so a host that has not answered by then is older
+ * than the field.
+ */
+export const HOST_HELLO_WAIT_MS = 2000;
+const UPDATE_APP = 'update it (`cargo install --path .` in the stepcast checkout), then reload this extension or restart the browser';
+/** What a start is told when the host did not answer the hello. */
+export const NO_HOST_HELLO = `the stepcast app is older than this extension (it did not answer its hello): ${UPDATE_APP}`;
+
+/**
+ * Why a host of `protocol` cannot record for this extension, for people, or
+ * null when it can.
+ *
+ * A host newer than the extension is not a worker Chrome kept running from
+ * older files: background.js has checked the files on disk against this
+ * worker before it asks (see whyNotRecord there). So the folder Chrome loads
+ * the extension from is older than the app, and a Reload alone would load
+ * it as it is.
+ * @param {number} protocol
+ */
+export function hostMismatch(protocol) {
+  if (protocol === messages.PROTOCOL) return null;
+  if (protocol > messages.PROTOCOL) {
+    return (
+      `this stepcast extension is older than the stepcast app (protocol ${messages.PROTOCOL}; the app speaks ${protocol}): ` +
+      'the folder chrome://extensions loads stepcast from is out of date. Update it to the same version as the app ' +
+      '(the checkout the app was installed from), then click Reload on stepcast'
+    );
+  }
+  return `the stepcast app is older than this extension (protocol ${protocol}; the extension needs ${messages.PROTOCOL}): ${UPDATE_APP}`;
+}
 
 export class NativeHost {
   /**
@@ -48,6 +85,10 @@ export class NativeHost {
      * connection it began on.
      */
     this.generation = 0;
+    /** The host's hello on this connection, once it came. */
+    this.hostHello = null;
+    /** Called when the host's hello comes or the connection ends. */
+    this.helloWaiters = [];
   }
 
   /**
@@ -73,11 +114,64 @@ export class NativeHost {
     this.port = port;
     this.generation += 1;
     this.connectedAt = Date.now();
-    port.onMessage.addListener((message) => this.onMessage(message));
+    this.hostHello = null;
+    port.onMessage.addListener((message) => this.received(port, message));
     port.onDisconnect.addListener(() => {
       this.closed(port, chrome.runtime.lastError?.message ?? 'the stepcast app exited');
     });
     this.send(messages.hello(chrome.runtime.getManifest().version));
+  }
+
+  /** Takes the host's hello; hands any other message on. */
+  received(port, message) {
+    if (message?.type !== 'hello') {
+      this.onMessage(message);
+      return;
+    }
+    if (port !== this.port) return;
+    // One this extension cannot read is from a host it does not match.
+    this.hostHello = messages.parseHostMessage(message) ?? { type: 'hello', protocol: 0, version: '' };
+    this.wakeHelloWaiters();
+  }
+
+  wakeHelloWaiters() {
+    const waiters = this.helloWaiters;
+    this.helloWaiters = [];
+    for (const wake of waiters) wake();
+  }
+
+  /**
+   * Why the connected host cannot record for this extension: it speaks
+   * another protocol, or has not answered the hello in HOST_HELLO_WAIT_MS.
+   * Null when it can, while it may still answer, and when nothing is
+   * connected (the recorder says so itself).
+   * @returns {string | null}
+   */
+  get mismatch() {
+    if (!this.port) return null;
+    if (this.hostHello) return hostMismatch(this.hostHello.protocol);
+    return Date.now() - this.connectedAt >= HOST_HELLO_WAIT_MS ? NO_HOST_HELLO : null;
+  }
+
+  /**
+   * `mismatch`, once the host has answered the hello or the wait for it is
+   * over: a start in the first moments of a connection waits for it.
+   * @returns {Promise<string | null>}
+   */
+  async whyIncompatible() {
+    const left = this.connectedAt + HOST_HELLO_WAIT_MS - Date.now();
+    if (this.port && !this.hostHello && left > 0) {
+      await new Promise((resolve) => {
+        const wake = () => {
+          clearTimeout(timer);
+          this.helloWaiters = this.helloWaiters.filter((waiter) => waiter !== wake);
+          resolve();
+        };
+        const timer = setTimeout(wake, left);
+        this.helloWaiters.push(wake);
+      });
+    }
+    return this.mismatch;
   }
 
   /**
@@ -110,6 +204,8 @@ export class NativeHost {
       // Already closed.
     }
     this.lastError = reason;
+    this.hostHello = null;
+    this.wakeHelloWaiters();
     // A connection that stayed up for a while was healthy: retry quickly.
     if (Date.now() - this.connectedAt > RETRY_MAX_MS) this.retryMs = RETRY_MIN_MS;
     this.onDisconnect(reason);

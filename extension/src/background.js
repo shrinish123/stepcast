@@ -15,6 +15,91 @@ export const host = new NativeHost({
 });
 export const recorder = new Recorder(host);
 
+/**
+ * Why this service worker does not match the extension's files on disk,
+ * once a page script or the offscreen document has said so (their messages
+ * carry their copy of messages.PROTOCOL): Chrome runs the worker it
+ * registered, while it reads those files afresh. Null until then.
+ */
+let staleWorker = null;
+
+/** What a start is told while this worker does not match its files. */
+export function workerMismatch(theirs) {
+  return (
+    `the stepcast extension's files (protocol ${theirs}) do not match the code Chrome runs for it ` +
+    `(protocol ${messages.PROTOCOL}): open chrome://extensions and click Reload on stepcast`
+  );
+}
+
+/**
+ * Notes that the extension's files are of protocol `theirs`, not this
+ * worker's: stops every recording, which would go on with parts that do
+ * not understand each other, and tells the host, whose log keeps it. Once.
+ */
+function filesDiffer(theirs) {
+  if (staleWorker !== null) return;
+  staleWorker = workerMismatch(theirs);
+  console.error(`stepcast: ${staleWorker}`);
+  host.send(messages.error(staleWorker));
+  stop(staleWorker).catch(() => {});
+}
+
+/** Whether `message`, from a page script or the offscreen document, is of this worker's protocol. */
+function sameProtocol(message) {
+  if (message.protocol === messages.PROTOCOL) return true;
+  // A page script from before the field sends none: protocol 1.
+  filesDiffer(Number.isSafeInteger(message.protocol) ? message.protocol : 1);
+  return false;
+}
+
+/**
+ * The PROTOCOL of the extension's files on disk, from src/messages.js, or
+ * null when it cannot be read. A worker Chrome kept running from older
+ * files (the folder was updated while the browser ran, or before it
+ * started again) does not match it.
+ */
+async function filesProtocol() {
+  try {
+    const response = await fetch(chrome.runtime.getURL('src/messages.js'));
+    const match = /^export const PROTOCOL = (\d+);$/m.exec(await response.text());
+    return match ? Number(match[1]) : null;
+  } catch {
+    // The page scripts' messages tell instead.
+    return null;
+  }
+}
+
+/**
+ * The PROTOCOL of the files on disk when it is not this worker's, or null:
+ * when they match, cannot be read, or are known to differ already.
+ */
+async function differingFiles() {
+  if (staleWorker !== null) return null;
+  const onDisk = await filesProtocol();
+  return onDisk !== null && onDisk !== messages.PROTOCOL ? onDisk : null;
+}
+
+/**
+ * Why nothing can be recorded now: this worker does not match its files,
+ * or the host speaks another protocol. Null when recording can go on.
+ *
+ * The files come first, so that what the host's protocol says is about
+ * the files too: with a worker that matches them, a host newer than the
+ * extension means a folder older than the app (see hostMismatch).
+ */
+async function whyNotRecord() {
+  const onDisk = await differingFiles();
+  if (onDisk !== null) filesDiffer(onDisk);
+  return staleWorker ?? (await host.whyIncompatible());
+}
+
+/** Starts recording `tab`, unless the parts of stepcast do not match. */
+async function startRecording(tab, request, options) {
+  const mismatch = await whyNotRecord();
+  if (mismatch) throw new Error(mismatch);
+  await recorder.start(tab, request, options);
+}
+
 /** Commands from the CLI (through the host), and report notices. */
 export async function onHostMessage(raw) {
   const message = messages.parseHostMessage(raw);
@@ -29,7 +114,7 @@ export async function onHostMessage(raw) {
     switch (message.type) {
       case 'start':
         // Off unless the agent asked: a video is not redacted.
-        await recorder.start(await findTab(message.match), request, { video: message.video });
+        await startRecording(await findTab(message.match), request, { video: message.video });
         break;
       case 'stop':
         await stop();
@@ -60,11 +145,11 @@ export async function onHostMessage(raw) {
  * first, so the popup does not show it as this stop's while the host builds
  * that one.
  */
-async function stop() {
+async function stop(reason) {
   const forgetting = recorder.recording
     ? Promise.all([chrome.storage.local.remove('lastReport'), chrome.storage.local.remove('reportFailed')]).catch(() => {})
     : null;
-  await recorder.stopAll();
+  await recorder.stopAll(reason);
   await forgetting;
 }
 
@@ -97,9 +182,13 @@ export async function onPopupMessage(message) {
     case 'status': {
       const { lastReport } = await chrome.storage.local.get('lastReport');
       const { reportFailed } = await chrome.storage.local.get('reportFailed');
+      // Checked as a start checks them, so the popup gives the same advice;
+      // only a start stops anything over it.
+      const onDisk = await differingFiles();
       return {
         connected: host.connected,
         error: host.lastError,
+        mismatch: staleWorker ?? (onDisk !== null ? workerMismatch(onDisk) : host.mismatch),
         recording: recorder.recording,
         tabs: await recordedTabs(),
         notice: recorder.notice,
@@ -109,7 +198,7 @@ export async function onPopupMessage(message) {
     }
     case 'start':
       try {
-        await recorder.start(await chrome.tabs.get(message.tabId), null, { video: message.video === true });
+        await startRecording(await chrome.tabs.get(message.tabId), null, { video: message.video === true });
         return { ok: true };
       } catch (error) {
         return { ok: false, error: messages.errorText(error) };
@@ -141,7 +230,24 @@ async function recordedTabs() {
   return tabs.filter(Boolean);
 }
 
+/**
+ * Whether `message` comes from a page script or the offscreen document,
+ * which carry their protocol. Any type counts, even one this worker does
+ * not know: newer page scripts may send one.
+ */
+function fromPart(message, sender) {
+  if (typeof message?.stepcast !== 'string') return false;
+  return Boolean(sender.tab) || sender.url === chrome.runtime.getURL(OFFSCREEN_URL);
+}
+
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  // Page scripts and the offscreen document are read from disk, and may be
+  // newer than this worker; one that is is not listened to.
+  if (fromPart(message, sender) && !sameProtocol(message)) {
+    // A page script that is told the tab is not recorded stops; the offscreen document needs an answer to go on.
+    reply(sender.tab ? { recording: false, replay: false } : { ok: true });
+    return false;
+  }
   // Console calls and errors from content/console-relay.js, in a tab recorded without the debugger.
   if (message?.stepcast === 'console') {
     const tabId = sender.tab?.id;

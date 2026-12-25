@@ -91,6 +91,8 @@ function stateText(state) {
     const reason = state.error ? ` (${state.error})` : '';
     return `Can't reach the stepcast app${reason}. Run \`stepcast install\`, then reload this extension.`;
   }
+  // The extension and the app do not match: recording would lose most of the session.
+  if (state.mismatch && !state.recording) return `Can't record: ${state.mismatch}.`;
   if (state.recording) return recordingText(state.tabs);
   return state.notice ? `Ready. ${state.notice}` : 'Ready';
 }
@@ -100,7 +102,7 @@ function render(state) {
   // "Building report…" no longer holds, even if it came before the reply.
   const answered = result.text === BUILDING && Boolean(state.lastReport || state.reportFailed);
   statusEl.textContent = Date.now() < result.until && !answered ? result.text : stateText(state);
-  startButton.disabled = pending || !state.connected || state.recording || !videoSettingLoaded;
+  startButton.disabled = pending || !state.connected || Boolean(state.mismatch) || state.recording || !videoSettingLoaded;
   // It applies to the next recording, which cannot start until this one stops.
   videoToggle.disabled = state.recording || !videoSettingLoaded;
   stopButton.disabled = pending || !state.recording;
