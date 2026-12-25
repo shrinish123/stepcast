@@ -1065,7 +1065,10 @@ pub fn write(path: &Path, scale: usize, session: &str) -> Stats {
 /// [`VERSION`] is there already.
 pub fn cached(dir: &Path, scale: usize, session: &str) -> (PathBuf, Stats) {
     fs::create_dir_all(dir).unwrap();
-    let path = dir.join(format!("frames-{scale}x-v{VERSION}.bin"));
+    // The protocol is in the name too: the `hello` says it, and a host of
+    // another protocol notes the mismatch in the session it writes.
+    let protocol = stepcast::protocol::PROTOCOL;
+    let path = dir.join(format!("frames-{scale}x-v{VERSION}-p{protocol}.bin"));
     let stats_path = path.with_extension("json");
     if let (true, Ok(text)) = (path.is_file(), fs::read_to_string(&stats_path))
         && let Ok(stats) = serde_json::from_str(&text)
