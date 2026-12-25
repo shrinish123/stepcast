@@ -4,6 +4,7 @@
 
 use super::session_view::Loaded;
 use anyhow::{Context, Result};
+#[cfg(test)]
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::Write;
@@ -17,6 +18,7 @@ use serde_json::json;
 pub const HAR_FILE: &str = "session.har";
 
 /// The HAR document for a session.
+#[cfg(test)]
 pub fn build(loaded: &Loaded) -> Value {
     crate::report::har::build(&loaded.recording)
 }
@@ -27,7 +29,7 @@ pub fn build(loaded: &Loaded) -> Value {
 pub fn write(loaded: &Loaded) -> Result<PathBuf> {
     let path = loaded.dir.join(HAR_FILE);
     let partial = loaded.dir.join(format!("{HAR_FILE}.partial"));
-    let bytes = serde_json::to_vec_pretty(&build(loaded))?;
+    let bytes = serde_json::to_vec_pretty(&crate::report::har::Har(&loaded.recording))?;
     // Left over from an export that was cut short.
     let _ = fs::remove_file(&partial);
     let written = File::create_new(&partial)

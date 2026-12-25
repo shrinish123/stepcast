@@ -8,23 +8,83 @@
 use super::har;
 use super::model::{ConsoleMessage, ConsoleSource, Recording, Request, ResponseBody};
 use crate::protocol::Millis;
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Value, json};
+use std::io::{self, Write};
 
-/// The network panel's data: `{page, har, rows}`.
+/// The network panel's data, `{page, har, rows, total}`, as JSON ready to
+/// write inside a `<script>` element (see [`script_json`]).
+pub fn network_json(rec: &Recording) -> String {
+    script_json(&Network(rec))
+}
+
+/// The console panel's data, `{rows, total, fromExtensions}`, as JSON ready
+/// to write inside a `<script>` element.
+pub fn console_json(rec: &Recording) -> String {
+    script_json(&Console(rec))
+}
+
+/// The network panel's data as a value, for tests.
+#[cfg(test)]
 pub fn network(rec: &Recording) -> Value {
-    let start = rec.started_at;
-    let rows: Vec<Value> = rec
-        .requests
-        .iter()
-        .enumerate()
-        .map(|(i, r)| network_row(rec, i, r, start))
-        .collect();
-    json!({
-        "page": rec.url,
-        "har": har::build(rec),
-        "rows": rows,
-        "total": rec.totals.requests,
-    })
+    serde_json::to_value(Network(rec)).unwrap()
+}
+
+// The data is written as it is serialized, a request or a message at a
+// time: a session of thousands of requests with their bodies never holds
+// its whole JSON as values, only as the text written.
+
+struct Network<'a>(&'a Recording);
+
+impl Serialize for Network<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let rec = self.0;
+        let mut map = serializer.serialize_map(Some(4))?;
+        map.serialize_entry("page", &rec.url)?;
+        map.serialize_entry("har", &har::Har(rec))?;
+        map.serialize_entry("rows", &NetworkRows(rec))?;
+        map.serialize_entry("total", &rec.totals.requests)?;
+        map.end()
+    }
+}
+
+struct NetworkRows<'a>(&'a Recording);
+
+impl Serialize for NetworkRows<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let rec = self.0;
+        let mut seq = serializer.serialize_seq(Some(rec.requests.len()))?;
+        for (i, r) in rec.requests.iter().enumerate() {
+            seq.serialize_element(&network_row(rec, i, r, rec.started_at))?;
+        }
+        seq.end()
+    }
+}
+
+struct Console<'a>(&'a Recording);
+
+impl Serialize for Console<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let rec = self.0;
+        let mut map = serializer.serialize_map(Some(3))?;
+        map.serialize_entry("rows", &ConsoleRows(rec))?;
+        map.serialize_entry("total", &rec.totals.console)?;
+        map.serialize_entry("fromExtensions", &rec.totals.console_from_extensions)?;
+        map.end()
+    }
+}
+
+struct ConsoleRows<'a>(&'a Recording);
+
+impl Serialize for ConsoleRows<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let rec = self.0;
+        let mut seq = serializer.serialize_seq(Some(rec.console.len()))?;
+        for (i, m) in rec.console.iter().enumerate() {
+            seq.serialize_element(&console_row(i, m, rec.started_at))?;
+        }
+        seq.end()
+    }
 }
 
 fn ms(at: Millis, start: Millis) -> i64 {
@@ -154,22 +214,6 @@ fn timing_note(r: &Request) -> Option<&'static str> {
     }
 }
 
-/// The console panel's data: `{rows, total}`.
-pub fn console(rec: &Recording) -> Value {
-    let start = rec.started_at;
-    let rows: Vec<Value> = rec
-        .console
-        .iter()
-        .enumerate()
-        .map(|(i, m)| console_row(i, m, start))
-        .collect();
-    json!({
-        "rows": rows,
-        "total": rec.totals.console,
-        "fromExtensions": rec.totals.console_from_extensions,
-    })
-}
-
 fn console_row(index: usize, m: &ConsoleMessage, start: Millis) -> Value {
     let stack: Vec<Value> = m
         .stack
@@ -199,9 +243,34 @@ fn console_row(index: usize, m: &ConsoleMessage, start: Millis) -> Value {
 
 /// JSON to write inside `<script type="application/json">`: a `<` could
 /// end the element (`</script>`) or open a comment, so every one is
-/// written as `\u003c`, which JSON reads back as the same character.
-pub fn script_json(value: &Value) -> String {
-    value.to_string().replace('<', "\\u003c")
+/// written as `\u003c`, which JSON reads back as the same character. It
+/// is escaped as it is written, so the text is held once.
+pub fn script_json(value: &impl Serialize) -> String {
+    let mut out = ScriptSafe(Vec::new());
+    // Writing to memory cannot fail, nor can serializing these values.
+    let _ = serde_json::to_writer(&mut out, value);
+    // serde_json writes UTF-8, and `<` is never part of a longer character.
+    String::from_utf8(out.0).unwrap_or_default()
+}
+
+/// Writes bytes as they come, with each `<` as `\u003c`.
+struct ScriptSafe(Vec<u8>);
+
+impl Write for ScriptSafe {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut rest = buf;
+        while let Some(at) = rest.iter().position(|&b| b == b'<') {
+            self.0.extend_from_slice(&rest[..at]);
+            self.0.extend_from_slice(b"\\u003c");
+            rest = &rest[at + 1..];
+        }
+        self.0.extend_from_slice(rest);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

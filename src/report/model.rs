@@ -1303,8 +1303,8 @@ fn respond(request: &mut Request, response: &Value) {
             None => truncate(&ip, MAX_NAME),
         };
     }
-    if let Some(timing) = response["timing"].as_object() {
-        request.timing.response = Some(timing.clone());
+    if let Some(timing) = detail::ResponseTiming::read(&response["timing"]) {
+        request.timing.response = Some(timing);
     }
     if let Some(size) = response["encodedDataLength"].as_f64().filter(|n| *n >= 0.0) {
         request.transfer_size = Some(size as u64);

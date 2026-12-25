@@ -162,10 +162,13 @@ pub struct ReportPage<'a> {
     pub notices: Vec<String>,
     pub stats: Vec<Stat>,
     pub timeline: Vec<TimelineRow>,
-    /// The network panel's data; see [`panels::network`].
-    pub network: serde_json::Value,
-    /// The console panel's data; see [`panels::console`].
-    pub console: serde_json::Value,
+    /// The network panel's data as JSON; see [`panels::network_json`].
+    pub network: String,
+    /// The console panel's data as JSON; see [`panels::console_json`].
+    pub console: String,
+    /// Failed requests and console problems, for the dots on the tabs.
+    pub failed_requests: usize,
+    pub console_problems: usize,
     /// Requests and console messages listed.
     pub request_count: usize,
     pub console_count: usize,
@@ -239,8 +242,10 @@ impl<'a> ReportPage<'a> {
             notices,
             stats: stats(rec),
             timeline,
-            network: panels::network(rec),
-            console: panels::console(rec),
+            network: panels::network_json(rec),
+            console: panels::console_json(rec),
+            failed_requests: rec.requests.iter().filter(|r| r.failed()).count(),
+            console_problems: rec.console.iter().filter(|m| m.is_problem()).count(),
             request_count: rec.requests.len(),
             console_count: rec.console.len(),
             rec: std::marker::PhantomData,
@@ -367,15 +372,6 @@ impl ReportPage<'_> {
         PANELS_STYLE
     }
 
-    /// The panels' data, ready to write inside a `<script>` element.
-    fn network_json(&self) -> String {
-        panels::script_json(&self.network)
-    }
-
-    fn console_json(&self) -> String {
-        panels::script_json(&self.console)
-    }
-
     /// A summary tile's value, by its label: "1:40.5" for "Duration".
     fn stat(&self, label: &str) -> &str {
         self.stats
@@ -395,12 +391,12 @@ impl ReportPage<'_> {
 
     /// Console rows marked as problems, for the dot on the Console tab.
     fn console_problems(&self) -> usize {
-        count_rows(&self.console, "problem")
+        self.console_problems
     }
 
     /// Failed requests, for the dot on the Network tab.
     fn network_problems(&self) -> usize {
-        count_rows(&self.network, "bad")
+        self.failed_requests
     }
 
     /// The icon class of a timeline row that has no step number.
@@ -477,13 +473,6 @@ impl ReportPage<'_> {
              base-uri 'none'; form-action 'none'"
         )
     }
-}
-
-/// Rows of a panel's data whose `flag` is true.
-fn count_rows(data: &serde_json::Value, flag: &str) -> usize {
-    data["rows"]
-        .as_array()
-        .map_or(0, |rows| rows.iter().filter(|row| row[flag] == true).count())
 }
 
 /// The end reason of a session stopped by `stepcast stop` or the popup.
@@ -1022,6 +1011,11 @@ mod tests {
     use crate::report::model::tests::cdp;
     use serde_json::json;
 
+    /// A panel's data as a value.
+    fn data(json: &str) -> serde_json::Value {
+        serde_json::from_str(json).unwrap()
+    }
+
     fn element(role: &str, name: &str) -> Element {
         Element {
             role: role.into(),
@@ -1258,10 +1252,10 @@ mod tests {
         let page = ReportPage::new(&rec, &|_| None);
         let targets: Vec<_> = page.timeline.iter().map(|r| r.target.as_deref()).collect();
         assert_eq!(targets, [Some("request-1"), Some("console-1")]);
-        assert_eq!(page.network["rows"][0]["id"], "request-1");
-        assert_eq!(page.console["rows"][0]["id"], "console-1");
-        assert_eq!(page.network["rows"][0]["from"], "disk cache");
-        let entry = &page.network["har"]["log"]["entries"][0];
+        assert_eq!(data(&page.network)["rows"][0]["id"], "request-1");
+        assert_eq!(data(&page.console)["rows"][0]["id"], "console-1");
+        assert_eq!(data(&page.network)["rows"][0]["from"], "disk cache");
+        let entry = &data(&page.network)["har"]["log"]["entries"][0];
         let headers = entry["request"]["headers"].as_array().unwrap();
         assert_eq!(headers[0]["name"], "Cookie");
         assert_eq!(
@@ -1290,8 +1284,8 @@ mod tests {
         let page = ReportPage::new(&rec, &|_| None);
         let redacted = page.stats.iter().find(|s| s.label == "Values redacted").unwrap();
         assert_eq!(redacted.value, NONE);
-        assert_eq!(page.network["rows"][0]["state"], "pending");
-        assert!(page.network["rows"][0]["end"].is_null());
+        assert_eq!(data(&page.network)["rows"][0]["state"], "pending");
+        assert!(data(&page.network)["rows"][0]["end"].is_null());
     }
 
     #[test]
@@ -1310,8 +1304,8 @@ mod tests {
         ];
         let rec = Recording::from_records(&records, Some(&SessionMeta::default()));
         let page = ReportPage::new(&rec, &|_| None);
-        assert_eq!(page.network["rows"][0]["state"], "canceled");
-        assert_eq!(page.network["rows"][0]["bad"], false);
+        assert_eq!(data(&page.network)["rows"][0]["state"], "canceled");
+        assert_eq!(data(&page.network)["rows"][0]["bad"], false);
         assert!(page.timeline.is_empty());
     }
 
@@ -1574,7 +1568,7 @@ mod tests {
             "the total"
         );
         let page = ReportPage::new(&rec, &|_| None);
-        let detailed = page.network["rows"]
+        let detailed = data(&page.network)["rows"]
             .as_array()
             .unwrap()
             .iter()
@@ -1608,12 +1602,12 @@ mod tests {
         )];
         let (rec, html) = page(&records, None);
         let page = ReportPage::new(&rec, &|_| None);
-        let entry = &page.network["har"]["log"]["entries"][0];
+        let entry = &data(&page.network)["har"]["log"]["entries"][0];
         assert_eq!(
             entry["request"]["url"].as_str(),
             Some(rec.requests[0].url.as_str())
         );
-        assert_eq!(page.network["rows"][0]["urlCut"], true);
+        assert_eq!(data(&page.network)["rows"][0]["urlCut"], true);
         assert!(html.contains("https://a.test/ppp"));
     }
 
@@ -1668,8 +1662,8 @@ mod tests {
         ];
         let rec = Recording::from_records(&records, None);
         let page = ReportPage::new(&rec, &|_| None);
-        assert_eq!(page.network["rows"][0]["state"], "error");
-        assert_eq!(page.network["rows"][0]["bad"], true);
+        assert_eq!(data(&page.network)["rows"][0]["state"], "error");
+        assert_eq!(data(&page.network)["rows"][0]["bad"], true);
         assert_eq!(page.timeline[0].title, "Request failed: 404");
     }
 

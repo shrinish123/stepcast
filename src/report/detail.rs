@@ -10,6 +10,10 @@ use serde_json::{Map, Value};
 
 /// Stack frames kept of one stack trace.
 pub const MAX_FRAMES: usize = 30;
+/// Stack frames kept of a request's initiator: a page's requests share
+/// deep framework stacks, which would otherwise weigh more than the
+/// requests themselves.
+pub const MAX_INITIATOR_FRAMES: usize = 10;
 /// Characters kept of a URL or function name in a stack frame.
 const MAX_FRAME_TEXT: usize = 500;
 /// Properties kept of one object preview; Chrome itself sends at most 100.
@@ -47,15 +51,45 @@ pub struct Initiator {
     pub stack: Vec<Frame>,
 }
 
-/// Chrome's timing of a request, as recorded, for [`Timing::phases`].
+/// Chrome's timing of a request, as recorded, for [`Timing::phases`]: only
+/// the numbers it needs, so thousands of requests stay small.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Timing {
     /// `requestWillBeSent.timestamp`, in seconds on Chrome's monotonic clock.
     pub sent: Option<f64>,
-    /// `response.timing`: `requestTime` in seconds, the rest in ms after it.
-    pub response: Option<Map<String, Value>>,
+    /// `response.timing`, when the response came with one.
+    pub response: Option<ResponseTiming>,
     /// `loadingFinished.timestamp` or `loadingFailed.timestamp`, in seconds.
     pub finished: Option<f64>,
+}
+
+/// `response.timing`: `request_time` in seconds, the rest in ms after it,
+/// negative when the request had no such part (as Chrome sends them).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ResponseTiming {
+    pub request_time: f64,
+    pub dns: (f64, f64),
+    pub connect: (f64, f64),
+    pub ssl: (f64, f64),
+    pub send: (f64, f64),
+    pub headers_start: f64,
+    pub headers_end: f64,
+}
+
+impl ResponseTiming {
+    /// From `response.timing`; `None` without its `requestTime`.
+    pub fn read(timing: &Value) -> Option<Self> {
+        let at = |name: &str| timing[name].as_f64().unwrap_or(-1.0);
+        Some(Self {
+            request_time: timing["requestTime"].as_f64()?,
+            dns: (at("dnsStart"), at("dnsEnd")),
+            connect: (at("connectStart"), at("connectEnd")),
+            ssl: (at("sslStart"), at("sslEnd")),
+            send: (at("sendStart"), at("sendEnd")),
+            headers_start: at("receiveHeadersStart"),
+            headers_end: at("receiveHeadersEnd"),
+        })
+    }
 }
 
 /// How long each part of a request took, in milliseconds; `None` for the
@@ -77,37 +111,35 @@ pub struct Phases {
 impl Timing {
     /// The phases of the request, when Chrome's response timing was recorded.
     pub fn phases(&self) -> Option<Phases> {
-        let timing = self.response.as_ref()?;
-        let at = |name: &str| timing.get(name).and_then(Value::as_f64).filter(|v| *v >= 0.0);
-        let span = |start: &str, end: &str| match (at(start), at(end)) {
+        let timing = self.response?;
+        let known = |v: f64| (v >= 0.0).then_some(v);
+        let span = |(start, end): (f64, f64)| match (known(start), known(end)) {
             (Some(start), Some(end)) if end >= start => Some(end - start),
             _ => None,
         };
-        let request_time = timing.get("requestTime").and_then(Value::as_f64)?;
         let blocked = self
             .sent
-            .map(|sent| (request_time - sent) * 1000.0)
+            .map(|sent| (timing.request_time - sent) * 1000.0)
             .filter(|ms| *ms >= 0.0);
-        let send_end = at("sendEnd");
+        let send_end = known(timing.send.1);
         // Newer Chrome says when the first header byte came.
-        let headers = at("receiveHeadersStart")
+        let headers = known(timing.headers_start)
             .filter(|v| *v > 0.0)
-            .or_else(|| at("receiveHeadersEnd"));
+            .or_else(|| known(timing.headers_end));
         let wait = match (send_end, headers) {
             (Some(send), Some(headers)) if headers >= send => Some(headers - send),
             _ => None,
         };
-        let headers_end = at("receiveHeadersEnd");
-        let receive = match (self.finished, headers_end) {
-            (Some(finished), Some(end)) => Some(((finished - request_time) * 1000.0 - end).max(0.0)),
+        let receive = match (self.finished, known(timing.headers_end)) {
+            (Some(finished), Some(end)) => Some(((finished - timing.request_time) * 1000.0 - end).max(0.0)),
             _ => None,
         };
         Some(Phases {
             blocked,
-            dns: span("dnsStart", "dnsEnd"),
-            connect: span("connectStart", "connectEnd"),
-            ssl: span("sslStart", "sslEnd"),
-            send: span("sendStart", "sendEnd"),
+            dns: span(timing.dns),
+            connect: span(timing.connect),
+            ssl: span(timing.ssl),
+            send: span(timing.send),
             wait,
             receive,
         })
@@ -127,6 +159,10 @@ fn number(value: &Value) -> Option<u64> {
 /// The frames of a `Runtime.StackTrace`, with those of its async parents
 /// after them, up to [`MAX_FRAMES`].
 pub fn stack(trace: &Value) -> Vec<Frame> {
+    stack_of(trace, MAX_FRAMES)
+}
+
+fn stack_of(trace: &Value, max: usize) -> Vec<Frame> {
     let mut frames = Vec::new();
     let mut trace = trace;
     let mut parent: Option<String> = None;
@@ -136,7 +172,7 @@ pub fn stack(trace: &Value) -> Vec<Frame> {
             break;
         };
         for (i, call) in calls.iter().enumerate() {
-            if frames.len() == MAX_FRAMES {
+            if frames.len() == max {
                 return frames;
             }
             frames.push(Frame {
@@ -177,7 +213,7 @@ pub fn page_frame(stack: &[Frame]) -> Option<&Frame> {
 /// A request's initiator, when Chrome said one.
 pub fn initiator(value: &Value) -> Option<Initiator> {
     let kind = value["type"].as_str()?;
-    let stack = stack(&value["stack"]);
+    let stack = stack_of(&value["stack"], MAX_INITIATOR_FRAMES);
     let url = value["url"]
         .as_str()
         .filter(|u| !u.is_empty())
@@ -288,11 +324,9 @@ mod tests {
     fn phases_follow_chromes_timing() {
         let timing = Timing {
             sent: Some(100.0),
-            response: json!({"requestTime": 100.010, "dnsStart": 0.5, "dnsEnd": 2.5, "connectStart": 2.5,
-                "connectEnd": 10.0, "sslStart": 5.0, "sslEnd": 10.0, "sendStart": 10.5, "sendEnd": 11.0,
-                "receiveHeadersEnd": 61.0, "proxyStart": -1, "proxyEnd": -1})
-            .as_object()
-            .cloned(),
+            response: ResponseTiming::read(&json!({"requestTime": 100.010, "dnsStart": 0.5, "dnsEnd": 2.5,
+                "connectStart": 2.5, "connectEnd": 10.0, "sslStart": 5.0, "sslEnd": 10.0, "sendStart": 10.5,
+                "sendEnd": 11.0, "receiveHeadersEnd": 61.0, "proxyStart": -1, "proxyEnd": -1})),
             finished: Some(100.081),
         };
         let p = timing.phases().unwrap();

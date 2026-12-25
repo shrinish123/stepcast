@@ -104,6 +104,56 @@
     else document.addEventListener('stepcast:ready', () => fn(window.stepcast), { once: true });
   };
 
+  /** Rows drawn before the page first shows; the rest follow in chunks, so a long list does not hold up the page. */
+  const FIRST_ROWS = 200;
+  const CHUNK_ROWS = 1000;
+
+  /**
+   * Appends `build(item)` for each item to `parent`, the first FIRST_ROWS at
+   * once and the rest a chunk per task. Returns a promise of the end, with
+   * `done` set once it is there.
+   */
+  function inChunks(items, build, parent) {
+    let next = 0;
+    const draw = (count) => {
+      const fragment = document.createDocumentFragment();
+      const end = Math.min(items.length, next + count);
+      for (; next < end; next += 1) fragment.append(build(items[next]));
+      parent.append(fragment);
+    };
+    draw(FIRST_ROWS);
+    let promise;
+    if (next >= items.length) {
+      promise = Promise.resolve();
+      promise.done = true;
+      return promise;
+    }
+    promise = new Promise((resolve) => {
+      const step = () => {
+        draw(CHUNK_ROWS);
+        if (next < items.length) {
+          setTimeout(step);
+        } else {
+          promise.done = true;
+          resolve();
+        }
+      };
+      setTimeout(step);
+    });
+    promise.done = false;
+    return promise;
+  }
+
+  /** `fn` run once typing pauses, on a list long enough for a filter to be felt. */
+  function debounced(fn, size) {
+    if (size < 500) return fn;
+    let timer = null;
+    return () => {
+      clearTimeout(timer);
+      timer = setTimeout(fn, 120);
+    };
+  }
+
   // ── Copying ──
 
   const status = el('div', { class: 'dt-toast', role: 'status', 'aria-live': 'polite' });
@@ -618,12 +668,15 @@
 
     // Table.
     const headCells = COLUMNS.map(([key, label]) => {
-      if (key === 'waterfall') return el('th', { scope: 'col', class: 'dt-col-waterfall' }, label);
+      if (key === 'waterfall') return el('div', { role: 'columnheader', class: 'dt-col-waterfall' }, label);
       const button = el('button', { type: 'button', class: 'dt-sort', 'data-key': key }, label);
-      return el('th', { scope: 'col', class: `dt-col-${key}`, 'aria-sort': key === 'at' ? 'ascending' : 'none' }, button);
+      return el('div', { role: 'columnheader', class: `dt-col-${key}`, 'aria-sort': key === 'at' ? 'ascending' : 'none' }, button);
     });
-    const tbody = el('tbody');
-    const table = el('table', { class: 'dt-table' }, el('thead', {}, el('tr', {}, headCells)), tbody);
+    // Rows are grid rows, not table rows: a row out of sight is then skipped
+    // by layout and paint (content-visibility), which keeps thousands cheap.
+    const head = el('div', { class: 'dt-row dt-head', role: 'row' }, headCells);
+    const tbody = el('div', { class: 'dt-body', role: 'rowgroup' });
+    const table = el('div', { class: 'dt-table', role: 'table', 'aria-label': 'Requests', 'aria-rowcount': String(total + 1) }, el('div', { role: 'rowgroup' }, head), tbody);
     const list = el('div', { class: 'dt-list', role: 'region', 'aria-label': 'Requests', tabindex: '0' }, table);
     const pane = el('div', { class: 'dt-pane', hidden: true, role: 'region', 'aria-label': 'Request details' });
     const split = el('div', { class: 'dt-split' }, list, pane);
@@ -631,7 +684,7 @@
     // The table's header sticks below the toolbar, whose height varies.
     new ResizeObserver(() => root.style.setProperty('--dt-toolbar-h', `${toolbar.offsetHeight}px`)).observe(toolbar);
 
-    for (const r of requests) {
+    const buildRow = (r) => {
       const { row, entry } = r;
       const statusText = row.state === 'canceled' ? '(canceled)' : row.state === 'pending' ? '(pending)'
         : row.state === 'failed' ? (row.failure ?? 'failed') : `${r.status}`;
@@ -645,31 +698,33 @@
         class: `dt-wf-bar${row.end === null ? ' open' : ''}`,
         style: `left:${left.toFixed(2)}%;width:${width.toFixed(2)}%;--wait:${Math.min(100, Math.max(0, waitPart)).toFixed(1)}%`,
       }));
-      const tr = el('tr', {
+      const tr = el('div', {
+        role: 'row',
         id: row.id,
         'data-at': row.at,
-        class: [row.bad ? 'bad' : '', row.state === 'canceled' ? 'canceled' : '', row.state === 'pending' ? 'pending' : ''].join(' ').trim() || null,
+        class: ['dt-row', row.bad ? 'bad' : '', row.state === 'canceled' ? 'canceled' : '', row.state === 'pending' ? 'pending' : ''].join(' ').trim(),
         tabindex: '-1',
         'aria-selected': 'false',
       },
-      el('td', { class: 'dt-col-at' }, timeButton(row.at)),
-      el('td', { class: 'dt-col-method', text: entry.request.method }),
-      el('td', { class: 'dt-col-status', title: entry.response.statusText || row.failure || '' }, statusText,
+      el('div', { role: 'cell', class: 'dt-col-at' }, timeButton(row.at)),
+      el('div', { role: 'cell', class: 'dt-col-method', text: entry.request.method }),
+      el('div', { role: 'cell', class: 'dt-col-status', title: entry.response.statusText || row.failure || '' }, statusText,
         entry.response.statusText && r.status ? el('span', { class: 'dt-sub', text: entry.response.statusText }) : null),
-      el('td', { class: 'dt-col-name', title: entry.request.url },
+      el('div', { role: 'cell', class: 'dt-col-name', title: entry.request.url },
         el('span', { class: 'dt-name' }, masked(r.name)), r.where ? el('span', { class: 'dt-sub' }, masked(r.where)) : null),
-      el('td', { class: 'dt-col-type', text: entry._resourceType || '' }),
-      el('td', { class: 'dt-col-initiator', title: entry._initiator?.url ?? '' }, initiatorText(entry._initiator)),
-      el('td', { class: 'dt-col-size num' }, sizeCell),
-      el('td', { class: 'dt-col-duration num', text: duration(r.duration) || (row.state === 'pending' ? 'pending' : '') }),
-      el('td', { class: 'dt-col-waterfall', 'aria-hidden': 'true' }, bar));
+      el('div', { role: 'cell', class: 'dt-col-type', text: entry._resourceType || '' }),
+      el('div', { role: 'cell', class: 'dt-col-initiator', title: entry._initiator?.url ?? '' }, initiatorText(entry._initiator)),
+      el('div', { role: 'cell', class: 'dt-col-size num' }, sizeCell),
+      el('div', { role: 'cell', class: 'dt-col-duration num', text: duration(r.duration) || (row.state === 'pending' ? 'pending' : '') }),
+      el('div', { role: 'cell', class: 'dt-col-waterfall', 'aria-hidden': 'true' }, bar));
       tr.addEventListener('click', (event) => {
         if (event.target.closest('button, a')) return;
         select(r);
       });
       r.tr = tr;
-      tbody.append(tr);
-    }
+      return tr;
+    };
+    const built = inChunks(requests, buildRow, tbody);
 
     const haystack = (r) => {
       if (r.haystack === null) {
@@ -684,6 +739,10 @@
     };
 
     const apply = () => {
+      if (!built.done) {
+        built.then(apply);
+        return;
+      }
       const q = state.query.trim().toLowerCase();
       let count = 0;
       for (const r of requests) {
@@ -700,6 +759,10 @@
       registerRows();
     };
     const registerRows = () => {
+      if (!built.done) {
+        built.then(registerRows);
+        return;
+      }
       const section = root.closest('.panel') ?? root;
       window.stepcast?.registerPanel(section.id, section, requests.filter((r) => !r.tr.hidden).map((r) => r.tr));
     };
@@ -715,6 +778,10 @@
       duration: (r) => r.duration ?? Infinity,
     };
     const sort = () => {
+      if (!built.done) {
+        built.then(sort);
+        return;
+      }
       const value = sortValue[state.sort];
       const ordered = [...requests].sort((a, b) => {
         const x = value(a);
@@ -743,15 +810,15 @@
       }
       apply();
     });
-    search.addEventListener('input', () => {
+    search.addEventListener('input', debounced(() => {
       state.query = search.value;
       apply();
-    });
+    }, total));
     own.addEventListener('change', () => {
       state.ownSite = own.checked;
       apply();
     });
-    table.querySelector('thead').addEventListener('click', (event) => {
+    head.addEventListener('click', (event) => {
       const button = event.target.closest('.dt-sort');
       if (!button) return;
       const key = button.dataset.key;
@@ -761,7 +828,7 @@
     });
     list.addEventListener('keydown', (event) => {
       if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
-      const visible = Array.from(tbody.rows).filter((tr) => !tr.hidden);
+      const visible = Array.from(tbody.children).filter((tr) => !tr.hidden);
       if (visible.length === 0) return;
       const at = visible.findIndex((tr) => tr === state.selected?.tr);
       const next = visible[Math.min(visible.length - 1, Math.max(0, at + (event.key === 'ArrowDown' ? 1 : -1)))];
@@ -993,11 +1060,16 @@
       return lines.join(' \\\n  ');
     }
 
-    apply();
+    shown.textContent = `${total} ${total === 1 ? 'request' : 'requests'}`;
+    built.then(apply);
     return {
       reveal(id) {
         const r = requests.find((x) => x.row.id === id);
         if (!r) return false;
+        if (!built.done) {
+          built.then(() => this.reveal(id));
+          return true;
+        }
         if (r.tr.hidden) {
           state.type = 'all';
           state.statuses.clear();
@@ -1081,7 +1153,7 @@
     root.replaceChildren(toolbar, log);
     const byId = new Map();
 
-    for (const group of groups) {
+    const buildEntry = (group) => {
       const { row } = group;
       const message = el('div', { class: 'dt-msg' });
       if (row.kind === 'exception') {
@@ -1129,9 +1201,10 @@
         });
       }
       group.el = entry;
-      for (const r of group.repeats) byId.set(r.id, group);
-      log.append(entry);
-    }
+      return entry;
+    };
+    for (const group of groups) for (const r of group.repeats) byId.set(r.id, group);
+    const built = inChunks(groups, buildEntry, log);
 
     const haystack = (group) => {
       if (group.haystack === undefined) {
@@ -1142,6 +1215,10 @@
     };
 
     const apply = () => {
+      if (!built.done) {
+        built.then(apply);
+        return;
+      }
       const q = state.query.trim().toLowerCase();
       let count = 0;
       // Closed groups hide what is nested deeper than them, until a message at their depth or above.
@@ -1161,6 +1238,10 @@
       registerRows();
     };
     const registerRows = () => {
+      if (!built.done) {
+        built.then(registerRows);
+        return;
+      }
       const section = root.closest('.panel') ?? root;
       window.stepcast?.registerPanel(section.id, section, groups.filter((g) => !g.el.hidden).map((g) => g.el));
     };
@@ -1174,16 +1255,21 @@
       chip.setAttribute('aria-pressed', String(state.levels.has(key)));
       apply();
     });
-    search.addEventListener('input', () => {
+    search.addEventListener('input', debounced(() => {
       state.query = search.value;
       apply();
-    });
-    apply();
+    }, rows.length));
+    shown.textContent = `${rows.length} ${rows.length === 1 ? 'message' : 'messages'}`;
+    built.then(apply);
 
     return {
       reveal(id) {
         const group = byId.get(id);
         if (!group) return false;
+        if (!built.done) {
+          built.then(() => this.reveal(id));
+          return true;
+        }
         if (group.el.hidden) {
           state.levels.clear();
           state.query = '';
@@ -1209,6 +1295,8 @@
   // ── Mounting ──
 
   const panels = [];
+  // Timed, for anyone measuring how long a large report takes to open.
+  performance.mark('stepcast panels start');
   for (const root of document.querySelectorAll('[data-stepcast-panel]')) {
     const source = document.getElementById(root.dataset.source);
     if (!source) continue;
@@ -1223,6 +1311,7 @@
     const panel = kind === 'network' ? networkPanel(root, data) : kind === 'console' ? consolePanel(root, data) : null;
     if (panel) panels.push({ kind, root, panel });
   }
+  performance.measure('stepcast panels', 'stepcast panels start');
 
   /** Opens the request or console message the address points to, in its pane. */
   const reveal = () => {

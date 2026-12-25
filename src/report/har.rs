@@ -11,13 +11,59 @@
 
 use super::model::{Headers, Recording, Request, ResponseBody};
 use crate::mcp::session_view::iso8601;
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Value, json};
 
 pub const PAGE_ID: &str = "page_1";
 
-/// The HAR document for a recording.
+/// The HAR document for a recording, as a value (for tests and small
+/// sessions); [`Har`] writes the same document without building it.
 pub fn build(rec: &Recording) -> Value {
-    let entries: Vec<Value> = rec.requests.iter().map(entry).collect();
+    serde_json::to_value(Har(rec)).unwrap_or(Value::Null)
+}
+
+/// The HAR document of a recording, serialized one entry at a time, so a
+/// large session never holds the whole document as values.
+pub struct Har<'a>(pub &'a Recording);
+
+impl Serialize for Har<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry("log", &Log(self.0))?;
+        map.end()
+    }
+}
+
+struct Log<'a>(&'a Recording);
+
+impl Serialize for Log<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let head = head(self.0);
+        let mut map = serializer.serialize_map(None)?;
+        for (key, value) in head.as_object().into_iter().flatten() {
+            if key == "comment" {
+                map.serialize_entry("entries", &Entries(self.0))?;
+            }
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
+struct Entries<'a>(&'a Recording);
+
+impl Serialize for Entries<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.requests.len()))?;
+        for request in &self.0.requests {
+            seq.serialize_element(&entry(request))?;
+        }
+        seq.end()
+    }
+}
+
+/// The log's fields but its entries, which go before its comment.
+fn head(rec: &Recording) -> Value {
     let mut comment = "Recorded and redacted by stepcast.".to_owned();
     if !rec.bodies_recorded {
         comment.push_str(" Response bodies were not recorded in this session.");
@@ -29,7 +75,6 @@ pub fn build(rec: &Recording) -> Value {
         ));
     }
     json!({
-        "log": {
             "version": "1.2",
             "creator": {"name": "stepcast", "version": env!("CARGO_PKG_VERSION")},
             "pages": [{
@@ -38,9 +83,7 @@ pub fn build(rec: &Recording) -> Value {
                 "title": if rec.title.is_empty() { &rec.url } else { &rec.title },
                 "pageTimings": {"onContentLoad": -1, "onLoad": -1},
             }],
-            "entries": entries,
             "comment": comment,
-        }
     })
 }
 
@@ -320,10 +363,10 @@ mod tests {
             mime_type: "application/json".into(),
             timing: crate::report::detail::Timing {
                 sent: Some(10.0),
-                response: serde_json::json!({"requestTime": 10.002, "sendStart": 1.0, "sendEnd": 1.5,
-                    "receiveHeadersEnd": 21.5})
-                .as_object()
-                .cloned(),
+                response: crate::report::detail::ResponseTiming::read(
+                    &serde_json::json!({"requestTime": 10.002,
+                    "sendStart": 1.0, "sendEnd": 1.5, "receiveHeadersEnd": 21.5}),
+                ),
                 finished: Some(10.030),
             },
             detail: Some(RequestDetail {
