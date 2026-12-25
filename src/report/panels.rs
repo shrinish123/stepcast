@@ -16,6 +16,7 @@ use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::io::BufWriter;
 
 /// The network panel's data, `{page, har, rows, total, bodies}`, as
 /// gzip-compressed JSON in base64, which the report's script inflates
@@ -34,10 +35,15 @@ pub fn console_packed(rec: &Recording) -> String {
 /// `value` as JSON, gzip-compressed as it is written, in base64: the text
 /// is never held whole, and base64 has nothing HTML would read.
 fn packed(value: &impl Serialize) -> String {
-    let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+    // serde_json writes in small pieces; the compressor wants big ones.
+    let mut gzip = BufWriter::with_capacity(1 << 16, GzEncoder::new(Vec::new(), Compression::default()));
     // Writing to memory cannot fail, nor can serializing these values.
     let _ = serde_json::to_writer(&mut gzip, value);
-    let bytes = gzip.finish().unwrap_or_default();
+    let bytes = gzip
+        .into_inner()
+        .ok()
+        .and_then(|gzip| gzip.finish().ok())
+        .unwrap_or_default();
     STANDARD.encode(bytes)
 }
 

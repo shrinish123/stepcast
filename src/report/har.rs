@@ -98,15 +98,18 @@ impl Serialize for Entries<'_, '_, '_> {
         let rec = self.0.rec;
         let mut seq = serializer.serialize_seq(Some(rec.requests.len()))?;
         for request in &rec.requests {
-            let mut entry = entry(request);
-            if let (Some(table), Some(text)) = (self.0.bodies, kept_body(request))
-                && text.len() >= SHARED_BODY
-            {
-                let content = &mut entry["response"]["content"];
-                if let Some(fields) = content.as_object_mut() {
-                    fields.remove("text");
-                    fields.insert("_bodyRef".into(), json!(table.borrow_mut().index_of(text)));
+            let shared = match (self.0.bodies, kept_body(request)) {
+                (Some(table), Some(text)) if text.len() >= SHARED_BODY => {
+                    Some(table.borrow_mut().index_of(text))
                 }
+                _ => None,
+            };
+            // A shared body is not copied into the entry at all.
+            let mut entry = entry_with(request, shared.is_none());
+            if let Some(index) = shared
+                && let Some(fields) = entry["response"]["content"].as_object_mut()
+            {
+                fields.insert("_bodyRef".into(), json!(index));
             }
             seq.serialize_element(&entry)?;
         }
@@ -172,6 +175,11 @@ pub fn response_headers(request: &Request) -> Option<&Headers> {
 }
 
 pub fn entry(request: &Request) -> Value {
+    entry_with(request, true)
+}
+
+/// [`entry`], with the response body's text left out when `with_text` is false.
+fn entry_with(request: &Request, with_text: bool) -> Value {
     let since_start = |at: f64| (at - request.started_at).max(0.0);
     let phases = request.timing.phases();
     let timings = match &phases {
@@ -231,7 +239,9 @@ pub fn entry(request: &Request) -> Value {
             size,
             ..
         }) => {
-            content["text"] = json!(text);
+            if with_text {
+                content["text"] = json!(text);
+            }
             if *base64 {
                 content["encoding"] = json!("base64");
             }
