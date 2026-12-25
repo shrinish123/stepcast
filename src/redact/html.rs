@@ -166,7 +166,45 @@ impl Redactor {
     /// buttons, token-holding `<meta>` tags and `<textarea>`s masked; each
     /// counts as a redaction. Unchanged text is not copied.
     pub(super) fn redact_html_fields<'a>(&mut self, html: &'a str) -> Cow<'a, str> {
-        // The places to mask, in order, as byte ranges of `html`.
+        let mut out = String::new();
+        let mut copied = 0;
+        for (start, end) in field_ranges(html) {
+            let value = html[start..end].trim();
+            if value.is_empty() || super::is_masked(value) {
+                continue;
+            }
+            out.push_str(&html[copied..start]);
+            out.push_str(&self.mask(value));
+            copied = end;
+        }
+        if copied == 0 {
+            return Cow::Borrowed(html);
+        }
+        out.push_str(&html[copied..]);
+        Cow::Owned(out)
+    }
+
+    /// Masks, counts and remembers the secret field values of `html`, and
+    /// returns them, for text that holds HTML escaped (a script's string),
+    /// where they are then masked as written.
+    pub(super) fn html_field_values(&mut self, html: &str) -> Vec<String> {
+        let mut values = Vec::new();
+        for (start, end) in field_ranges(html) {
+            let value = html[start..end].trim();
+            if value.is_empty() || super::is_masked(value) || values.iter().any(|v| v == value) {
+                continue;
+            }
+            self.mask(value);
+            values.push(value.to_string());
+        }
+        values
+    }
+}
+
+/// The byte ranges of `html` that hold a secret: field and button values,
+/// meta content, textarea text, in order.
+fn field_ranges(html: &str) -> Vec<(usize, usize)> {
+    {
         let mut masks: Vec<(usize, usize)> = Vec::new();
         let mut at = 0;
         while let Some(found) = TAG_START.find_at(html, at) {
@@ -208,23 +246,61 @@ impl Redactor {
                 }
             }
         }
-        let mut out = String::new();
-        let mut copied = 0;
-        for (start, end) in masks {
-            let value = html[start..end].trim();
-            if value.is_empty() || super::is_masked(value) {
-                continue;
-            }
-            out.push_str(&html[copied..start]);
-            out.push_str(&self.mask(value));
-            copied = end;
-        }
-        if copied == 0 {
-            return Cow::Borrowed(html);
-        }
-        out.push_str(&html[copied..]);
-        Cow::Owned(out)
+        masks
     }
+}
+
+/// `text` with the escapes a script or JSON string puts in HTML undone
+/// (`\"`, `\'`, `\/`, `\u003c`, `\u003e`, `\u0022`, `\u0027`, `\u0026`),
+/// and HTML entities when it holds markup written as `&lt;…`; `None` when
+/// it has none.
+pub(super) fn unescaped(text: &str) -> Option<String> {
+    let backslashed = backslash_unescaped(text);
+    let base = backslashed.as_deref().unwrap_or(text);
+    // HTML written inside an attribute: `&lt;input value=&quot;…&quot;&gt;`.
+    if base.contains("&lt;") {
+        let plain = base
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&#x27;", "'")
+            .replace("&amp;", "&");
+        return Some(plain);
+    }
+    backslashed
+}
+
+fn backslash_unescaped(text: &str) -> Option<String> {
+    if !text.contains('\\') {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut changed = false;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let (with, used) = match after.as_bytes().first() {
+            Some(b'"') => ("\"", 1),
+            Some(b'\'') => ("'", 1),
+            Some(b'/') => ("/", 1),
+            Some(b'u') | Some(b'U') if after.len() >= 5 => match after[1..5].to_ascii_lowercase().as_str() {
+                "003c" => ("<", 5),
+                "003e" => (">", 5),
+                "0022" => ("\"", 5),
+                "0027" => ("'", 5),
+                "0026" => ("&", 5),
+                _ => ("\\", 0),
+            },
+            _ => ("\\", 0),
+        };
+        changed |= used > 0;
+        out.push_str(with);
+        rest = &after[used..];
+    }
+    out.push_str(rest);
+    changed.then_some(out)
 }
 
 #[cfg(test)]

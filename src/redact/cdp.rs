@@ -359,24 +359,74 @@ const KEPT_IMAGES: &[&str] = &[
     "image/vnd.microsoft.icon",
 ];
 
-/// Characters a run of a token can be made of: base64 and its URL form,
-/// hex, JWT dots, percent escapes.
-fn in_token(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'+' | b'/' | b'=' | b'.' | b'%' | b'~')
+/// Bytes that end a value in the usual text formats: quotes, whitespace,
+/// and the separators of JSON, query strings, headers and markup.
+fn is_delimiter(c: u8) -> bool {
+    c.is_ascii_whitespace() || matches!(c, b'"' | b'\'' | b',' | b';' | b'&' | b'<' | b'>')
 }
 
-/// Where a body cut short should end: before the run of token characters
-/// at its end, searched back at most 4 KiB.
-fn cut_at_delimiter(body: &str) -> usize {
-    const MAX_RUN: usize = 4096;
-    let bytes = body.as_bytes();
-    let floor = bytes.len().saturating_sub(MAX_RUN);
-    let mut end = bytes.len();
-    while end > floor && in_token(bytes[end - 1]) {
-        end -= 1;
+/// A run longer than this at the end of a cut body is a value of its own
+/// (a long token), masked rather than dropped.
+const MAX_CUT_RUN: usize = 4096;
+
+/// Where the value a body was cut in starts: just after the last delimiter
+/// (`!`, `$`, `\/`, `\u002B` are not delimiters), or 0 when there is none.
+fn cut_value_start(body: &str) -> usize {
+    // Delimiters are ASCII, so the place after one is a character boundary.
+    body.bytes().rposition(is_delimiter).map_or(0, |i| i + 1)
+}
+
+/// Masks the secret form fields, meta tags and textareas of an HTML body,
+/// and of HTML inside other text: in a JSON body, in each string value as
+/// the page reads it (escapes undone, an unclosed tag kept to its string);
+/// in a script or other text, also where it is written escaped (`\"`,
+/// `\u003c`).
+fn mask_html_fields(r: &mut Redactor, mime: &str, body: &mut String) {
+    let trimmed = body.trim_start();
+    let maybe_fields = super::html::has_fields(body) || body.contains("\\u003c") || body.contains("\\u003C");
+    if trimmed.starts_with(['{', '['])
+        && maybe_fields
+        && let Ok(mut value) = serde_json::from_str::<Value>(body)
+    {
+        if mask_html_in_strings(r, &mut value) {
+            *body = value.to_string();
+        }
+        return;
     }
-    // Token characters are ASCII, so `end` is a character boundary.
-    end
+    if (super::html::is_html(mime, body) || super::html::has_fields(body))
+        && let Cow::Owned(masked) = r.redact_html_fields(body)
+    {
+        *body = masked;
+    }
+    if let Some(plain) = super::html::unescaped(body)
+        && super::html::has_fields(&plain)
+    {
+        for secret in r.html_field_values(&plain) {
+            if secret.len() >= 4 && body.contains(&secret) {
+                *body = body.replace(&secret, super::MASK);
+            }
+        }
+    }
+}
+
+/// Masks the HTML fields in every string of a JSON value; whether any changed.
+fn mask_html_in_strings(r: &mut Redactor, value: &mut Value) -> bool {
+    match value {
+        Value::String(text) if super::html::has_fields(text) => match r.redact_html_fields(text) {
+            Cow::Owned(masked) => {
+                *text = masked;
+                true
+            }
+            Cow::Borrowed(_) => false,
+        },
+        Value::Array(items) => items
+            .iter_mut()
+            .fold(false, |changed, item| mask_html_in_strings(r, item) | changed),
+        Value::Object(fields) => fields
+            .values_mut()
+            .fold(false, |changed, item| mask_html_in_strings(r, item) | changed),
+        _ => false,
+    }
 }
 
 /// Whether `bytes` start as a PNG, JPEG, GIF, WebP, AVIF or ICO file does.
@@ -419,17 +469,20 @@ fn response_body(r: &mut Redactor, params: &mut Map<String, Value>) {
         // a token is not shaped like one: what follows the last delimiter
         // goes, so no half-token is left to read.
         if truncated {
-            let keep = cut_at_delimiter(body);
-            body.truncate(keep);
+            // The value it was cut in goes: dropped when short, masked when
+            // a long run (a token of several KiB), so the cut still shows.
+            let start = cut_value_start(body);
+            if body.len() - start <= MAX_CUT_RUN {
+                body.truncate(start);
+            } else {
+                let masked = r.mask(&body[start..]);
+                body.truncate(start);
+                body.push_str(&masked);
+            }
         }
         // Form fields and meta tags first: the text passes would not see a
-        // CSRF token in a `value` attribute. Also an HTML fragment inside
-        // JSON or a script.
-        if (super::html::is_html(&mime, body) || super::html::has_fields(body))
-            && let Cow::Owned(masked) = r.redact_html_fields(body)
-        {
-            *body = masked;
-        }
+        // CSRF token in a `value` attribute.
+        mask_html_fields(r, &mime, body);
         *body = r.redact_body(body, Some(&mime));
         return;
     }
@@ -757,7 +810,31 @@ mod tests {
     #[test]
     fn a_secret_cut_by_the_end_of_a_truncated_body_is_left_out() {
         let jwt_start = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.Sfl";
+        let long_jwt = format!(
+            "eyJhbGciOiJIUzI1NiJ9.{}",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0".repeat(400)
+        );
         for (mime, body, secret) in [
+            (
+                "application/json",
+                r#"{"items":[1,2],"password":"Hu!nt3r$"#.to_string(),
+                "Hu!nt3r",
+            ),
+            (
+                "application/json",
+                r#"{"next":"https:\/\/a.test\/cb?token=Ab12Cd34\/Ef56"#.to_string(),
+                "Ab12Cd34",
+            ),
+            (
+                "application/json",
+                r#"{"key":"QmFzZTY0\u002BWith\u002BPlus"#.to_string(),
+                "QmFzZTY0",
+            ),
+            (
+                "application/json",
+                format!(r#"{{"id_token":"{}"#, &long_jwt[..6000]),
+                "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            ),
             (
                 "application/json",
                 r#"{"items":[1,2],"access_token":"q8Zr4LmN2pXv"#.to_string(),
@@ -781,6 +858,46 @@ mod tests {
             json!({"requestId": "1", "mimeType": "text/plain", "base64Encoded": false, "body": "total 42"});
         let _ = r.redact_cdp_event("Network.responseBody", &mut p);
         assert_eq!(p["body"], "total 42");
+    }
+
+    #[test]
+    fn html_written_escaped_in_json_or_scripts_is_masked() {
+        let cases = [
+            (
+                "application/json",
+                r#"{"html":"\u003cinput type=\"hidden\" name=\"csrf_token\" value=\"q8Zr4LmN2pXv7TkW9sYb\"\u003e","after":"x"}"#,
+            ),
+            (
+                "application/json",
+                r#"{"a":"<textarea>recovery codes 1234","api_key":"AbCdEf0123456789XyZ"}"#,
+            ),
+            (
+                "application/json",
+                r#"{"a":"<input type=hidden name=t value=","password":"Hunter2Hunter2!"}"#,
+            ),
+            (
+                "application/javascript",
+                r#"var f = "<input type=\"hidden\" name=\"authenticity_token\" value=\"q8Zr4LmN2pXv7TkW9sYb\">";"#,
+            ),
+            (
+                "application/javascript",
+                r#"var f = '\u003cmeta name=\u0022csrf-token\u0022 content=\u0022q8Zr4LmN2pXv7TkW9sYb\u0022\u003e';"#,
+            ),
+        ];
+        for (mime, body) in cases {
+            let mut r = Redactor::new();
+            let mut p = json!({"requestId": "1", "mimeType": mime, "base64Encoded": false, "body": body});
+            let _ = r.redact_cdp_event("Network.responseBody", &mut p);
+            let out = p["body"].as_str().unwrap();
+            for secret in [
+                "q8Zr4LmN2pXv7TkW9sYb",
+                "recovery codes",
+                "AbCdEf0123456789XyZ",
+                "Hunter2Hunter2!",
+            ] {
+                assert!(!out.contains(secret), "{secret} in {out}");
+            }
+        }
     }
 
     #[test]
