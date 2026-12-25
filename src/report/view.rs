@@ -476,6 +476,18 @@ fn notices(rec: &Recording) -> Vec<String> {
             "meta.json in the session folder {problem}, so the number of redacted values and of events not saved is unknown."
         ));
     }
+    notices.extend(
+        rec.debugger_free
+            .iter()
+            .map(|stretch| debugger_free_notice(rec, stretch)),
+    );
+    notices.extend(rec.skipped_shots.iter().map(|skipped| {
+        format!(
+            "{} not taken: {}.",
+            plural(skipped.count, "screenshot was", "screenshots were"),
+            skipped.reason
+        )
+    }));
     let mut cut = Vec::new();
     let omitted = rec.requests_omitted();
     if omitted > 0 {
@@ -535,6 +547,34 @@ fn notices(rec: &Recording) -> Vec<String> {
         ));
     }
     notices
+}
+
+/// Within this much of the start, a stretch without the debugger is taken
+/// to cover the session from its start.
+const FROM_THE_START_MS: Millis = 1000.0;
+
+/// What a stretch recorded without the debugger is missing, and why it was.
+fn debugger_free_notice(rec: &Recording, stretch: &model::DebuggerFree) -> String {
+    let start = rec.started_at;
+    let when = match (stretch.from - start < FROM_THE_START_MS, stretch.to) {
+        (true, None) => "This session was recorded".to_string(),
+        (true, Some(to)) => format!("Until {}, this session was recorded", relative(to, start)),
+        (false, None) => format!(
+            "From {} on, this session was recorded",
+            relative(stretch.from, start)
+        ),
+        (false, Some(to)) => format!(
+            "From {} to {}, this session was recorded",
+            relative(stretch.from, start),
+            relative(to, start)
+        ),
+    };
+    format!(
+        "{when} without Chrome's debugger: {}. Meanwhile network requests show no bodies and no cookies, \
+         console messages come from a script in the page (the browser's own messages are missing), \
+         and screenshots were taken only while the tab was the one showing in its window.",
+        stretch.reason
+    )
 }
 
 fn request_id(index: usize) -> String {
@@ -981,7 +1021,7 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 mod tests {
     use super::*;
     use crate::host::store::SessionMeta;
-    use crate::protocol::Record;
+    use crate::protocol::{CaptureMode, Record};
     use crate::report::model::tests::cdp;
     use serde_json::json;
 
@@ -1100,6 +1140,74 @@ mod tests {
             "{:?}",
             page.notices
         );
+    }
+
+    #[test]
+    fn stretches_without_the_debugger_and_skipped_screenshots_are_noted() {
+        let start = session_start();
+        let at = |ms: f64| 1_766_570_400_000.0 + ms;
+        let mode = |ms: f64, mode: CaptureMode, reason: &str| Record::CaptureMode {
+            t: at(ms),
+            mode,
+            reason: reason.into(),
+        };
+        let skipped = |ms: f64| Record::ShotSkipped {
+            t: at(ms),
+            label: "after click".into(),
+            reason: "the tab was not the one showing in its window".into(),
+        };
+        let records = [
+            start.clone(),
+            mode(
+                2_000.0,
+                CaptureMode::NoDebugger,
+                "Chrome cut off the debugger while the tab stayed open",
+            ),
+            skipped(3_000.0),
+            skipped(4_000.0),
+            mode(
+                5_000.0,
+                CaptureMode::Debugger,
+                "Chrome let stepcast debug the tab again",
+            ),
+            mode(7_000.0, CaptureMode::NoDebugger, "DevTools was opened on the tab"),
+            end("stopped"),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let notices = ReportPage::new(&rec, &|_| None).notices;
+        assert!(
+            notices.iter().any(|n| n.starts_with(
+                "From 2.0s to 5.0s, this session was recorded without Chrome's debugger: Chrome cut off the debugger while the tab stayed open. Meanwhile network requests show no bodies"
+            )),
+            "{notices:?}"
+        );
+        assert!(
+            notices.iter().any(|n| n
+                .starts_with("From 7.0s on, this session was recorded without Chrome's debugger: DevTools")),
+            "{notices:?}"
+        );
+        assert!(
+            notices.contains(
+                &"2 screenshots were not taken: the tab was not the one showing in its window.".to_string()
+            ),
+            "{notices:?}"
+        );
+
+        let from_the_start = [
+            start,
+            mode(5.0, CaptureMode::NoDebugger, "Chrome refused the debugger"),
+            end("stopped"),
+        ];
+        let rec = Recording::from_records(&from_the_start, None);
+        let notices = ReportPage::new(&rec, &|_| None).notices;
+        assert!(
+            notices[0].starts_with(
+                "This session was recorded without Chrome's debugger: Chrome refused the debugger."
+            ),
+            "{notices:?}"
+        );
+        // Not the tab closing: the session still ends as it did.
+        assert_eq!(ReportPage::new(&rec, &|_| None).ended, None);
     }
 
     #[test]

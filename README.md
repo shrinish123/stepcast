@@ -207,7 +207,79 @@ one-time codes, auth headers and cookies, API keys and tokens, card numbers)
 and Indian identifiers (Aadhaar, PAN, UPI PINs, bank account numbers), but it
 works by names and patterns and cannot know every format. Review a report
 before you share it. Screenshots and the video are pictures of the page and are
-not redacted at all.
+not redacted. What was typed into form fields is hidden in screenshots: just
+for the moment of each capture, a stylesheet that only the extension can add
+(not part of the page, and gone right after) shows text fields as dots and
+hides the value of selects and date fields. A screenshot is skipped (the
+report says so) when the page does not take that stylesheet in time, and
+without the debugger also when the tab does not paint with it (a hidden
+window). It cannot reach fields inside web components (shadow roots) or rich
+editors, and the video is not covered (its frames from the moment of a
+screenshot show the dots).
+
+Requests for `data:` and `blob:` URLs, whose address is the content itself, and
+requests to or from other extensions' pages are not recorded.
+
+### Pages where Chrome refuses the debugger
+
+stepcast records through Chrome's debugger. Chrome refuses it on a page that
+holds a frame of another extension, and cuts it off the moment such a frame
+appears: password managers (1Password, LastPass, Bitwarden) put one into pages
+with a password field, and Grammarly, Loom and others do the same. stepcast
+then keeps recording without the debugger rather than failing or stopping, and
+tries to attach it again (up to three times: a second after it was cut off, and
+after each new page loads). Any other refusal on a page that can be scripted
+(another debugger already attached, say) is handled the same way; a page that
+cannot be scripted at all, such as `chrome://` pages, still cannot be recorded. The recording only ends when you stop it, close the
+tab, or cancel Chrome's debugging banner.
+
+Without the debugger:
+
+- **Network:** from `chrome.webRequest`: URL, method, status, request and
+  response headers, timing, redirects and why a request failed, but **no
+  request or response bodies**, and Chrome leaves out the Cookie, Referer,
+  Origin, Accept-Language and Accept-Encoding request headers and the
+  Set-Cookie response header. `fetch` and `XMLHttpRequest` both show as XHR.
+  Requests a service worker makes are not seen; the tab's icon request is.
+- **Console:** console calls and uncaught errors come from a small script in
+  the page, which wraps the console methods. It misses calls made before it is
+  injected (once the page has loaded) and through console methods the page
+  replaces later, the browser's own messages (blocked requests, security
+  warnings), and stack traces of console calls; DevTools shows the script as
+  the caller meanwhile. It is removed when the recording ends or the debugger
+  is back.
+- **Screenshots:** from `chrome.tabs.captureVisibleTab`, which captures only
+  the tab its window is showing, at most twice a second: a screenshot of a tab
+  in the background is skipped, and the report says how many were skipped and
+  why.
+- **Steps, page changes and the replay:** recorded as usual (page changes
+  from `chrome.tabs.onUpdated`; a page a service worker serves shows as a
+  change within the page). Step screenshots still wait for the page to
+  settle, on the requests `chrome.webRequest` sees.
+- **Video:** tab capture (recordings started from the popup) goes on. The
+  screencast (recordings an agent starts) needs the debugger: it stops when
+  the debugger is cut off, and does not start without it; the report says so.
+
+The report says which stretch was recorded without the debugger and why, and
+the MCP `get_summary` tool lists those stretches as `debugger_free`.
+
+Two things to know about this mode. Chrome's debugging banner is not shown
+while the debugger is away, so the popup is the only sign that the tab is
+still recorded (and cancelling the banner, which ends a recording, is not
+possible then: stop it from the popup or with `stepcast stop`). And
+screenshots now show what other extensions draw in the page, such as a
+password manager's inline menu with saved logins, which the field covering
+cannot reach.
+
+### Extension permissions
+
+`debugger` (record the tab), `nativeMessaging` (talk to the stepcast app),
+`scripting` (the step listener, the console script without the debugger, and
+the field covering for screenshots), `offscreen` and `tabCapture` (video),
+`storage`, `webRequest` (network requests without the debugger; only observed,
+never blocked or changed, and only for a tab being recorded without it), and
+access to all sites (`<all_urls>`: record any tab, and capture it without the
+debugger).
 
 ## Video
 
@@ -242,7 +314,9 @@ How the tab is filmed:
   tab nobody invoked the extension on: a frame each time the page changes, at
   most 5 a second. Chrome paints no frames for a hidden tab, so the video holds
   its last frame while the tab is hidden (and a video that cannot get a first
-  frame within 5 seconds does not start; the report says why).
+  frame within 5 seconds does not start; the report says why). The screencast
+  comes through the debugger, so it stops on [pages where Chrome refuses
+  it](#pages-where-chrome-refuses-the-debugger).
 
 Either way the extension encodes WebM (VP9, or VP8 where Chrome has no VP9
 encoder) at most 1,280 × 800 pixels and 1 Mbit/s, in an offscreen document, and
@@ -396,7 +470,7 @@ Tools:
 | `add_note` | Adds a note to the step list (`stepcast mark`) |
 | `stop_recording` | Stops, builds the reports, returns their paths, the sessions saved without one (name, folder and reason), and each session's counts |
 | `list_sessions` | Saved sessions, newest first, with start time, URL, title, report and whether each is complete |
-| `get_summary` | Title, URL, duration, counts, end reason, what was dropped or not kept, whether the report has a replay, the video (file, how it was filmed, when it starts, how long), first failed requests and console errors |
+| `get_summary` | Title, URL, duration, counts, end reason, what was dropped or not kept, whether the report has a replay, the video (file, how it was filmed, when it starts, how long), the stretches recorded without the debugger and why (`debugger_free`), screenshots skipped and why, first failed requests and console errors |
 | `get_steps` | Clicks, inputs, submits, notes and navigations, with a suggested Playwright locator |
 | `get_network` | Requests, filtered by `failed_only`, `url_contains`, `resource_type`, `method` |
 | `get_request` | One request: headers, request body, status, timing (headers and body are kept for a session's first 2,000 failed and 2,000 other requests; very long headers are cut to keep the result small, and `export_har` has them in full) |

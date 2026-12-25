@@ -32,6 +32,9 @@
     { "type": "video-start", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568600300.5, "source": "tab", "mime": "video/webm;codecs=vp9" },
     { "type": "video-chunk", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568601300.5, "seq": 0, "data": "GkXfow==" },
     { "type": "video-end", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568603900.5, "reason": "stopped" },
+    { "type": "capture-mode", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568603300.5, "mode": "no-debugger", "reason": "Chrome cut off the debugger while the tab stayed open" },
+    { "type": "shot-skipped", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568603400.5, "label": "after click", "reason": "the tab was not the one showing in its window" },
+    { "type": "capture-mode", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568603500.5, "mode": "debugger", "reason": "Chrome let stepcast debug the tab again" },
     { "type": "session-end", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568604000.5, "reason": "stopped" }
   ],
   "toExtension": [

@@ -77,7 +77,12 @@ function tabName(tab) {
 
 function recordingText(tabs = []) {
   if (tabs.length === 0) return 'Recording';
-  if (tabs.length === 1) return `Recording ${tabName(tabs[0])}${tabs[0].video ? ' with video' : ''}`;
+  if (tabs.length === 1) {
+    const [tab] = tabs;
+    // Chrome refused the debugger (another extension's frame is on the page): the report says what that leaves out.
+    const without = tab.debugger === false ? ', without the debugger (no request bodies)' : '';
+    return `Recording ${tabName(tab)}${tab.video ? ' with video' : ''}${without}`;
+  }
   return `Recording ${tabs.length} tabs: ${tabs.map(tabName).join(', ')}`;
 }
 

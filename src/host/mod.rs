@@ -32,6 +32,7 @@ pub mod control;
 mod files;
 pub mod framing;
 mod log;
+mod noise;
 pub mod replay;
 mod signals;
 pub mod store;
@@ -151,6 +152,8 @@ impl About {
             FromExtension::VideoStart { session, .. } => ("video-start", Some(session), None),
             FromExtension::VideoChunk { session, .. } => ("video-chunk", Some(session), None),
             FromExtension::VideoEnd { session, .. } => ("video-end", Some(session), None),
+            FromExtension::CaptureMode { session, .. } => ("capture-mode", Some(session), None),
+            FromExtension::ShotSkipped { session, .. } => ("shot-skipped", Some(session), None),
         };
         Self {
             kind,

@@ -6,7 +6,9 @@
 // mid-recording; if it is restarted anyway (a crash), the host connection it
 // recorded through is gone too, and `ready` detaches the tabs it left behind.
 // It knows them from chrome.storage.session, where every tab this extension
-// attaches to is noted until it detaches.
+// attaches to is noted until it detaches, and every tab it records without
+// the debugger until that recording ends. Without the debugger, the native
+// messaging port alone keeps the worker alive.
 //
 // Each session belongs to the host connection it began on. When that
 // connection ends, the host saves what it has and forgets the session, so the
@@ -21,6 +23,32 @@
 // ends only once the video has: the host takes no piece of video after the
 // session-end.
 //
+// Without the debugger. Chrome refuses to attach the debugger to a page
+// that holds a frame of another extension, and detaches it (as
+// `target_closed`) the moment such a frame appears: password managers such
+// as 1Password put one into pages with a password field. So a refused attach
+// does not fail the start, and a detach does not end the recording while the
+// tab is still open: it goes on without the debugger, from APIs that need
+// none, until the debugger can be attached again (tried REATTACH_LIMIT times
+// at most: after REATTACH_DELAY_MS, then after each new page). Only a closed
+// tab, the debugging banner cancelled (`canceled_by_user`), a stop or the
+// host leaving end it. Without the debugger:
+// - network requests come from chrome.webRequest (src/network-log.js):
+//   URLs, methods, statuses, headers and timing, without bodies;
+// - console calls and uncaught errors come from a script in the page
+//   (src/page-console.js);
+// - screenshots come from chrome.tabs.captureVisibleTab (src/visible-tab.js),
+//   which captures only the tab its window shows; others are skipped, and
+//   the host is told why;
+// - page changes come from chrome.tabs.onUpdated;
+// - steps come from the step listener, as with the debugger;
+// - a video filmed by tab capture goes on, but a screencast stops.
+// The host is sent a capture-mode message each time the recording changes
+// mode, with the reason, so the report says which stretch was recorded how.
+//
+// Screenshots of either kind are taken with the form fields covered
+// (src/field-mask.js), so typed values do not show in them.
+//
 // Every start ends in exactly one answer: a session-start sent to the host,
 // or an error thrown to the caller. background.js sends that error to the
 // host when the start came from the host (`stepcast start` waits for one of
@@ -28,12 +56,16 @@
 // gives up after START_TIMEOUT_MS, so the answer comes before the host stops
 // waiting.
 
+import { FieldMask, FieldsUncovered, uncoverTab } from './field-mask.js';
 import * as messages from './messages.js';
+import { NetworkLog, isNoiseEvent } from './network-log.js';
+import { MAX_ENTRIES, armConsole, consoleEvent, disarmConsole, droppedEvent } from './page-console.js';
 import { RECORDED_EVENTS } from './recorded-events.js';
 import { captureParams, looksUnchanged, prepareScreenshot } from './screenshots.js';
 import { PAGE_STATES, Settler } from './settle.js';
 import { TimeoutError, withTimeout } from './timing.js';
 import { VideoCapture } from './video.js';
+import { ShotSkipped, VisibleTabCapture } from './visible-tab.js';
 
 /** The domains to enable, and how. */
 const DOMAINS = [
@@ -78,6 +110,16 @@ const SUBFRAME_INJECT_DELAY_MS = 500;
 // (When a step's screenshot is taken is up to src/settle.js.)
 const SCREENSHOT_TIMEOUT_MS = 3000;
 
+// Attempts to attach the debugger again to a tab recorded without it, in
+// all: each one that Chrome refuses, or cuts off again, counts. Attaching
+// shows Chrome's debugging banner again, which resizes the page.
+const REATTACH_LIMIT = 3;
+// The first attempt comes this long after the debugger was cut off; the
+// others after each new page has loaded.
+const REATTACH_DELAY_MS = 1000;
+/** Network requests the debugger reported that are left out (see isNoiseEvent), remembered to leave out their other events too. */
+const MAX_NOISE_IDS = 10000;
+
 /**
  * A session ID that is also a safe folder name for the host, e.g.
  * `2026-12-24T09-30-00-123-t42`. The tab ID keeps two tabs started in the
@@ -97,7 +139,10 @@ function origin(url) {
   }
 }
 
-/** The chrome.storage.session key that notes this extension debugs a tab. */
+/**
+ * The chrome.storage.session key that notes this extension debugs a tab, or
+ * records it without the debugger.
+ */
 const ATTACHED_PREFIX = 'attached-tab-';
 
 /** Notes in chrome.storage.session that this extension debugs `tabId`, or no longer does. */
@@ -173,9 +218,95 @@ async function disarmTab(tabId, ms = SCRIPT_TIMEOUT_MS) {
   }
 }
 
+/** Chrome refused to attach the debugger, or cut it off before the recording began. */
+class DebuggerRefused extends Error {
+  /**
+   * @param {string} reason why, said for people
+   * @param {unknown} [cause] the error from chrome.debugger.attach
+   */
+  constructor(reason, cause) {
+    super(reason);
+    this.cause = cause;
+  }
+}
+
+const OTHER_EXTENSION_FRAME = 'a frame of another extension (a password manager, say) is in the page';
+
+/** Why Chrome refused to attach the debugger, from its error, said for people. */
+export function refusalReason(error) {
+  const message = messages.errorText(error);
+  if (/chrome-extension:\/\/ URL of different extension/i.test(message)) {
+    return `Chrome refused the debugger: ${OTHER_EXTENSION_FRAME}`;
+  }
+  return `Chrome refused the debugger (${message})`;
+}
+
+/** Why Chrome detached the debugger from a tab that is still open, said for people. */
+export function detachReason(reason) {
+  switch (reason) {
+    case 'target_closed':
+      return `Chrome cut off the debugger while the tab stayed open, as it does when, for example, ${OTHER_EXTENSION_FRAME.replace('is in', 'comes into')}`;
+    case 'replaced_with_devtools':
+      return 'DevTools was opened on the tab and took over the debugger';
+    default:
+      return `Chrome cut off the debugger (${reason})`;
+  }
+}
+
+const REATTACHED = 'Chrome let stepcast debug the tab again';
+const SHOT_TOO_SLOW = 'Chrome did not capture the tab in time';
+/** The Settler's ID for a new page the debugger saw requested before it was cut off. */
+const DOCUMENT_ON_ITS_WAY = 'document-before-the-cut-off';
+/** How long after the console script was stopped what it sent is still taken. */
+const CONSOLE_DRAIN_MS = 1000;
+const NO_SCREENCAST =
+  'the tab is recorded without the debugger, and without it only tab capture, for a recording started from the popup, can film it';
+const SCREENCAST_LOST = 'Chrome cut off the debugger, which films the video of a recording an agent starts';
+
 const HOST_GONE = 'the stepcast app disconnected, so nothing could be saved';
 const STILL_SAVING = 'this tab is still saving its last recording; try again in a moment';
 const ENDED_EARLY = 'recording ended before it began: the tab closed or a stop came in';
+
+/** Whether a debugger command failed because Chrome detached the debugger meanwhile. */
+function isDetachError(error) {
+  return /Detached while handling command|Debugger is not attached/i.test(messages.errorText(error));
+}
+
+/** Whether `tabId` is still open. */
+async function tabExists(tabId) {
+  try {
+    await chrome.tabs.get(tabId);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a script can run in the top document of `tabId`: what recording without the debugger needs. */
+async function canScript(tabId, ms) {
+  try {
+    await withTimeout(chrome.scripting.executeScript({ target: { tabId }, func: () => true }), ms, 'the page did not answer');
+    return true;
+  } catch (error) {
+    // A busy page can still be scripted once it answers.
+    return error instanceof TimeoutError;
+  }
+}
+
+/**
+ * The DevTools Protocol ID of the top frame of `tabId`: its page target's
+ * ID, which chrome.debugger.getTargets gives without attaching. Null when
+ * it cannot be told.
+ */
+async function topFrameIdOf(tabId) {
+  try {
+    const targets = await chrome.debugger.getTargets();
+    const page = targets.find((target) => target.tabId === tabId && target.type === 'page');
+    return typeof page?.id === 'string' ? page.id : null;
+  } catch {
+    return null;
+  }
+}
 
 /** Why a video stopped, from why its session ended. */
 function videoEndReason(reason) {
@@ -248,23 +379,57 @@ class Session {
     this.lastShot = null;
     /** Settles once the screenshots taken so far are sent, in the order they were taken. */
     this.shotsSent = Promise.resolve();
+    /**
+     * The debugger: 'attaching' (to begin with, and while it is attached
+     * again), 'attached' once its domains are enabled, or 'detached'. In
+     * any state but 'attached' the tab is recorded without it.
+     */
+    this.debugger = 'attaching';
+    /** Why the recording is without the debugger, until it is announced to the host. */
+    this.noDebuggerReason = null;
+    /** Chrome's reason for the last detach. */
+    this.detachReason = null;
+    /** Attempts made to attach the debugger again. */
+    this.reattaches = 0;
+    this.pendingReattach = null;
+    /** The tab's requests from chrome.webRequest, while without the debugger. */
+    this.network = null;
+    /** Whether the page console script is wanted in the tab (injected, or about to be). */
+    this.consoleArmed = false;
+    /** Disarms of the page console script under way: what they send is still taken. */
+    this.consoleDraining = 0;
+    /** Arming and disarming the page console script, one after another. */
+    this.consoleQueue = Promise.resolve();
+    /** The top-level document the debugger saw requested ({id, url}), until it arrived or ended. */
+    this.documentRequested = null;
+    /** IDs of requests the debugger reported that are left out, with their later events. */
+    this.noise = new Set();
+  }
+
+  /** Whether the tab is recorded without the debugger. */
+  get debuggerFree() {
+    return this.debugger !== 'attached';
   }
 }
 
 export class Recorder {
   /**
    * @param {import('./native-host.js').NativeHost} host
-   * @param {{startTimeoutMs?: number, scriptTimeoutMs?: number, shotTimeoutMs?: number, settle?: object}} [timeouts]
-   *   for tests; `settle` is the Settler's options (src/settle.js)
+   * @param {{startTimeoutMs?: number, scriptTimeoutMs?: number, shotTimeoutMs?: number, settle?: object,
+   *   reattachDelayMs?: number, visibleTabIntervalMs?: number}} [timeouts] for tests; `settle` is the
+   *   Settler's options (src/settle.js)
    * @param {VideoCapture} [video] films the tabs whose recordings ask for it
    */
   constructor(host, timeouts = {}, video = new VideoCapture()) {
     this.host = host;
     this.video = video;
+    this.visibleTab = new VisibleTabCapture({ minIntervalMs: timeouts.visibleTabIntervalMs });
+    this.mask = new FieldMask();
     this.timeouts = {
       start: timeouts.startTimeoutMs ?? START_TIMEOUT_MS,
       script: timeouts.scriptTimeoutMs ?? SCRIPT_TIMEOUT_MS,
       shot: timeouts.shotTimeoutMs ?? SCREENSHOT_TIMEOUT_MS,
+      reattach: timeouts.reattachDelayMs ?? REATTACH_DELAY_MS,
     };
     this.settleOptions = timeouts.settle ?? {};
     /** @type {Map<number, Session>} */
@@ -295,6 +460,9 @@ export class Recorder {
     this.stops = 0;
     chrome.debugger.onEvent.addListener((source, method, params) => this.onDebuggerEvent(source, method, params));
     chrome.debugger.onDetach.addListener((source, reason) => this.onDetach(source, reason));
+    // Without the debugger, nothing else says that the tab closed or loaded a page.
+    chrome.tabs.onRemoved.addListener((tabId) => this.onTabRemoved(tabId));
+    chrome.tabs.onUpdated.addListener((tabId, change, tab) => this.onTabUpdated(tabId, change, tab));
     this.ready = Promise.all([Recorder.releaseOrphanedTabs(), video.closeOrphans()]);
   }
 
@@ -313,7 +481,14 @@ export class Recorder {
       const noted = Object.keys(await chrome.storage.session.get(null)).filter((key) => key.startsWith(ATTACHED_PREFIX));
       const tabIds = noted.map((key) => Number(key.slice(ATTACHED_PREFIX.length))).filter(Number.isInteger);
       await Promise.allSettled(
-        tabIds.map((tabId) => Promise.allSettled([chrome.debugger.detach({ tabId }), disarmTab(tabId)])),
+        tabIds.map((tabId) =>
+          Promise.allSettled([
+            chrome.debugger.detach({ tabId }),
+            disarmTab(tabId),
+            disarmConsole(tabId, SCRIPT_TIMEOUT_MS),
+            uncoverTab(tabId),
+          ]),
+        ),
       );
       await chrome.storage.session.remove(noted);
     } catch {
@@ -377,7 +552,9 @@ export class Recorder {
     await this.injectReplayRecorder(session);
     await this.screenshot(session, 'start');
     if (video && this.isCurrent(session) && !session.stopping) {
-      await this.video.start(session, (message) => this.post(session, message));
+      await this.video.start(session, (message) => this.post(session, message), {
+        noScreencast: session.debuggerFree ? NO_SCREENCAST : null,
+      });
     }
   }
 
@@ -419,7 +596,7 @@ export class Recorder {
   async begin(session, tab, request) {
     try {
       await withTimeout(
-        this.attachAndEnable(session),
+        this.connect(session),
         this.timeouts.start,
         `the tab did not answer within ${Math.round(this.timeouts.start / 1000)} s; a script may be keeping the page busy`,
       );
@@ -434,12 +611,61 @@ export class Recorder {
     session.announced = true;
     this.notice = null;
     this.host.send(messages.sessionStart(session.id, Date.now(), tab, request));
+    if (session.debuggerFree) {
+      this.goWithoutDebugger(session, session.noDebuggerReason);
+      // A page that never loads another (a single-page app) gets one try too.
+      this.scheduleReattach(session, this.timeouts.reattach);
+    }
+  }
+
+  /**
+   * Attaches and enables the domains or, where Chrome refuses the
+   * debugger, makes ready to record without it. Throws when the tab cannot
+   * be recorded either way.
+   */
+  async connect(session) {
+    try {
+      await this.attachAndEnable(session);
+    } catch (error) {
+      if (!(error instanceof DebuggerRefused)) throw error;
+      await this.readyWithoutDebugger(session, error);
+    }
+  }
+
+  /** Makes ready to record `session` without the debugger, which Chrome `refusal`-ed. */
+  async readyWithoutDebugger(session, refusal) {
+    const { tabId } = session.target;
+    const known = this.isCurrent(session);
+    // A page that cannot be scripted (chrome://, the Web Store) has nothing
+    // to record without the debugger either: its start fails as it did.
+    const scriptable = await canScript(tabId, this.timeouts.script);
+    // Asked after the probe, which can wait on a busy page while the tab closes.
+    const open = await tabExists(tabId);
+    if (known && !this.isCurrent(session)) throw new Error(this.endedEarly(session));
+    if (session.abandoned || !open) {
+      if (this.isCurrent(session)) this.sessions.delete(tabId);
+      throw new Error(ENDED_EARLY);
+    }
+    if (!scriptable) {
+      if (this.isCurrent(session)) this.sessions.delete(tabId);
+      throw refusal.cause ?? refusal;
+    }
+    if (!this.hostKnows(session)) throw new Error(HOST_GONE);
+    session.debugger = 'detached';
+    session.noDebuggerReason = refusal.message;
+    this.sessions.set(tabId, session);
+    // Requests the debugger saw start while it was enabled will not end for it.
+    session.settler.forgetRequests();
   }
 
   async attachAndEnable(session) {
     const { tabId } = session.target;
     const attaching = (async () => {
-      await chrome.debugger.attach(session.target, DEBUGGER_VERSION);
+      try {
+        await chrome.debugger.attach(session.target, DEBUGGER_VERSION);
+      } catch (error) {
+        throw new DebuggerRefused(refusalReason(error), error);
+      }
       noteAttached(tabId, true);
       // The start gave up while attaching: undo the attach, as nothing else will.
       if (session.abandoned) {
@@ -461,18 +687,29 @@ export class Recorder {
     // Known from here, so a stop or a closed tab ends it, but announced to
     // the host only once it is recording, so a failure is one error.
     this.sessions.set(tabId, session);
+    session.debugger = 'attached';
+    const cutOff = () => new DebuggerRefused(detachReason(session.detachReason));
     try {
       for (const [domain, params] of DOMAINS) {
         await chrome.debugger.sendCommand(session.target, `${domain}.enable`, params);
-        if (!this.isCurrent(session)) break;
+        if (!this.isCurrent(session) || session.debuggerFree) break;
       }
     } catch (error) {
       if (!this.isCurrent(session)) throw new Error(this.endedEarly(session));
+      // Chrome cut the debugger off meanwhile: recorded without it instead.
+      // Its detach event may come after the command's error.
+      if (isDetachError(error) && session.debugger === 'attached') {
+        session.debugger = 'detached';
+        session.detachReason ??= 'target_closed';
+        noteAttached(tabId, false);
+      }
+      if (session.debuggerFree) throw cutOff();
       this.sessions.delete(tabId);
       await detachQuietly(session.target);
       throw error;
     }
     if (!this.isCurrent(session)) throw new Error(this.endedEarly(session));
+    if (session.debuggerFree) throw cutOff();
   }
 
   /** Why a start that was ended by something else failed: the host left, or a stop or the tab did it. */
@@ -503,9 +740,9 @@ export class Recorder {
     session.stopping = true;
     this.cancelTimers(session);
     if (session.announced) {
-      // Typing and replay events not reported yet are reported now, while
-      // the session takes them.
-      await this.disarmPage(session);
+      // Typing, replay events and console calls not reported yet are
+      // reported now, while the session takes them.
+      await Promise.all([this.disarmPage(session), this.disarmPageConsole(session)]);
       await this.screenshot(session, 'end');
     }
     // The tab may have closed meanwhile, which ended the session already;
@@ -538,6 +775,7 @@ export class Recorder {
     if (session.announced) this.notice = `The last recording ended because ${reason}.`;
     this.video.discard(session.id);
     this.disarmPage(session);
+    this.stopWithoutDebugger(session);
     detachQuietly(session.target);
   }
 
@@ -577,7 +815,22 @@ export class Recorder {
       this.video.onScreencastFrame(session.id, params);
       return;
     }
+    // While the debugger is attached again, chrome.webRequest and the page
+    // script still record, until its domains are enabled.
+    if (session.debugger === 'attaching' && session.announced) return;
+    if (method.startsWith('Network.') && this.isNoise(session, method, params)) return;
     const newDocument = method === 'Page.frameNavigated' && !params?.frame?.parentId;
+    // A new top document on its way, which the tab's page change tells of
+    // if the debugger is cut off before it arrives (see goWithoutDebugger).
+    if (method === 'Network.requestWillBeSent' && params?.type === 'Document' && params.frameId != null && params.frameId === session.topFrame) {
+      session.documentRequested = typeof params.request?.url === 'string' ? { id: params.requestId, url: params.request.url } : null;
+    } else if (
+      newDocument ||
+      // One that ended without replacing the page: a download, a 204.
+      ((method === 'Network.loadingFinished' || method === 'Network.loadingFailed') && params?.requestId === session.documentRequested?.id)
+    ) {
+      session.documentRequested = null;
+    }
     this.trackForSettling(session, method, params, newDocument);
     if (newDocument) session.document += 1;
     if (newDocument) {
@@ -603,6 +856,43 @@ export class Recorder {
     }
   }
 
+  /**
+   * Whether a network event the debugger sent is noise (see isNoiseEvent),
+   * left out with the other events of its request.
+   */
+  isNoise(session, method, params) {
+    const id = params?.requestId;
+    if (typeof id !== 'string') return false;
+    if (method === 'Network.requestWillBeSent' && isNoiseEvent(params)) {
+      // A redirect to noise (an ad blocker's stand-in script): the hop
+      // before it, already recorded, ends with its redirect.
+      if (params.redirectResponse && !session.noise.has(id)) this.endRedirectedHop(session, id, params.redirectResponse);
+      if (session.noise.size < MAX_NOISE_IDS) session.noise.add(id);
+      return true;
+    }
+    if (!session.noise.has(id)) return false;
+    if (method === 'Network.loadingFinished' || method === 'Network.loadingFailed') session.noise.delete(id);
+    return true;
+  }
+
+  /** Ends a recorded request at its `redirect` to noise, as its next hop is left out. */
+  endRedirectedHop(session, id, redirect) {
+    session.settler.requestEnded(id);
+    const now = Date.now();
+    this.post(session, messages.cdp(session.id, now, 'Network.responseReceived', { requestId: id, response: redirect }));
+    this.post(session, messages.cdp(session.id, now, 'Network.loadingFinished', { requestId: id }));
+  }
+
+  /**
+   * Tells the session's Settler of a request chrome.webRequest saw start,
+   * for the frame `frame` says, as trackForSettling does for the debugger's.
+   */
+  requestForSettling(session, params, { top, document, frameOrigin }) {
+    const from = origin(frameOrigin);
+    const foreign = !top && session.topOrigin !== null && from !== null && from !== session.topOrigin;
+    session.settler.requestStarted(params.requestId, { type: params.type, document, foreign });
+  }
+
   /** Tells the session's Settler of the requests and top-level documents it waits for. */
   trackForSettling(session, method, params, newDocument) {
     const { settler } = session;
@@ -625,22 +915,332 @@ export class Recorder {
         if (newDocument) {
           session.topFrame = params.frame?.id ?? session.topFrame;
           session.topOrigin = origin(params.frame?.url);
+          // The page that stood in since a cut-off has come, whoever told of it.
+          settler.requestEnded(DOCUMENT_ON_ITS_WAY);
           settler.documentChanged();
         }
         break;
     }
   }
 
+  /**
+   * Chrome detached the debugger: the person cancelled the debugging banner,
+   * which ends the recording, or the tab closed, or Chrome cut it off with
+   * the tab still open, and the recording goes on without it.
+   */
   onDetach(source, reason) {
-    // The user cancelled the debugging banner, or the tab closed.
     noteAttached(source.tabId, false);
     const session = this.sessions.get(source.tabId);
     if (!session) return;
-    if (session.announced && !session.stopping) {
-      const why = DETACH_REASONS[reason] ?? `Chrome stopped debugging the tab (${reason})`;
-      this.notice = `The last recording ended because ${why}.`;
+    if (session.debugger === 'detached') {
+      // Already without it (the command's error came first): still noted.
+      this.keepNoted(session);
+      return;
     }
-    this.end(session, reason);
+    const was = session.debugger;
+    session.debugger = 'detached';
+    session.detachReason = reason;
+    if (reason === 'canceled_by_user') {
+      if (session.announced && !session.stopping) this.notice = `The last recording ended because ${DETACH_REASONS[reason]}.`;
+      this.end(session, reason);
+      return;
+    }
+    // A start still under way sees it, and goes on without the debugger.
+    if (!session.announced) return;
+    // Cut off again while it was attached again: still without it.
+    if (was === 'attaching') {
+      this.keepNoted(session);
+      return;
+    }
+    this.debuggerLost(session, reason);
+  }
+
+  /** The debugger of a recorded tab is gone for `reason`, other than the banner cancelled. */
+  async debuggerLost(session, reason) {
+    const t = Date.now();
+    const open = await tabExists(session.target.tabId);
+    if (!this.isCurrent(session)) return;
+    if (!open) {
+      this.onTabRemoved(session.target.tabId);
+      return;
+    }
+    this.video.debuggerLost(session.id, SCREENCAST_LOST);
+    // The ends of the requests the debugger saw start will not come. A new
+    // page on its way still holds a step's screenshot, until the tab says it
+    // arrived (or the wait's cap).
+    // It stands in before the others go, so the wait never finds nothing holding it meanwhile.
+    if (session.documentRequested) session.settler.requestStarted(DOCUMENT_ON_ITS_WAY, { type: 'Document', document: true });
+    session.settler.forgetRequests(DOCUMENT_ON_ITS_WAY);
+    // A stop under way ends it; its last screenshot is taken without the
+    // debugger, which the host is told.
+    if (session.stopping) {
+      this.post(session, messages.captureMode(session.id, t, 'no-debugger', detachReason(reason)));
+      return;
+    }
+    this.goWithoutDebugger(session, detachReason(reason), t);
+    this.armPageConsole(session);
+    this.scheduleReattach(session, this.timeouts.reattach);
+  }
+
+  /** The tab of a recording closed. */
+  onTabRemoved(tabId) {
+    const session = this.sessions.get(tabId);
+    if (!session) return;
+    if (session.announced && !session.stopping) this.notice = `The last recording ended because ${DETACH_REASONS.target_closed}.`;
+    this.end(session, 'target_closed');
+  }
+
+  /**
+   * A recorded tab changed (chrome.tabs.onUpdated). With the debugger, its
+   * events say all this; without it, this is how a new page is known: its
+   * address is recorded as a page change, and once it has loaded the page
+   * scripts are injected into it and the debugger is tried again.
+   */
+  onTabUpdated(tabId, change, tab) {
+    const session = this.sessions.get(tabId);
+    if (!session?.announced || session.stopping || !session.debuggerFree) return;
+    const network = session.network;
+    // Chrome names the address only when it changes: a reload, or a form
+    // posted back to its own address, is a page that is loading at the
+    // tab's address, and a new page if its document was requested.
+    // At 'complete' too, in case its request came after the 'loading'.
+    const url = change.url ?? (change.status === 'loading' || change.status === 'complete' ? tab?.url : undefined);
+    let newDocument = false;
+    if (typeof url === 'string') {
+      newDocument = network?.takeDocument(url) === true;
+      if (change.url !== undefined || newDocument) this.postPageChange(session, url, newDocument);
+    }
+    // The injection waits for the new document to be idle; once it has
+    // loaded, it goes in again, in case the first went to the old one. A
+    // step's screenshot can watch the page once it is in (see onDebuggerEvent).
+    if (newDocument || change.status === 'loading' || change.status === 'complete') {
+      const injectedInto = session.document;
+      this.injectStepListener(session).then(() => {
+        if (session.document === injectedInto) session.settler.documentReady();
+      });
+      this.injectReplayRecorder(session);
+    }
+    if (change.status === 'complete') this.scheduleReattach(session, 0);
+  }
+
+  /**
+   * A page change of a tab recorded without the debugger, as the debugger
+   * reports it: a new document (Page.frameNavigated) or a change of address
+   * within the document (Page.navigatedWithinDocument), both of the top frame.
+   */
+  postPageChange(session, url, newDocument) {
+    // The debugger's own ID for the top frame, so the report can tell its
+    // page changes from those of frames inside it, before and after the
+    // debugger is back. Left out when unknown, rather than made up.
+    const frameId = session.topFrame ?? undefined;
+    if (newDocument) {
+      const params = { frame: { id: frameId, url } };
+      this.trackForSettling(session, 'Page.frameNavigated', params, true);
+      session.document += 1;
+      this.post(session, messages.cdp(session.id, Date.now(), 'Page.frameNavigated', params));
+    } else {
+      this.post(session, messages.cdp(session.id, Date.now(), 'Page.navigatedWithinDocument', { frameId, url }));
+    }
+  }
+
+  /**
+   * From `t` on, `session` is recorded without the debugger, because of
+   * `reason`: the host is told, and the APIs that need no debugger begin.
+   */
+  goWithoutDebugger(session, reason, t = Date.now()) {
+    if (!this.isCurrent(session)) return;
+    this.post(session, messages.captureMode(session.id, t, 'no-debugger', reason));
+    // The post finds out when the host is gone, which ends the session.
+    if (!this.isCurrent(session)) return;
+    // The requests feed the step screenshots' wait for the page to settle, as the debugger's do.
+    session.network ??= new NetworkLog(session.target.tabId, (method, params, frame) => {
+      if (frame) this.requestForSettling(session, params, frame);
+      else this.trackForSettling(session, method, params, false);
+      this.post(session, messages.cdp(session.id, Date.now(), method, params));
+    });
+    session.network.start();
+    // The load the debugger saw start (often the one that brought the other
+    // extension's frame) is a new page when the tab says it arrived.
+    session.network.documentRequested(session.documentRequested?.url);
+    session.documentRequested = null;
+    this.keepNoted(session);
+    if (session.topFrame === null) {
+      topFrameIdOf(session.target.tabId).then((id) => {
+        session.topFrame ??= id;
+      });
+    }
+    // The page's origin, so requests of frames from other origins are not waited for.
+    if (session.topOrigin === null) {
+      chrome.tabs.get(session.target.tabId).then(
+        (tab) => {
+          session.topOrigin ??= origin(tab.url);
+        },
+        () => {},
+      );
+    }
+  }
+
+  /**
+   * Notes a tab recorded without the debugger as an attached tab is, so a
+   * restarted worker stops its page scripts; a detach of the debugger
+   * forgets the note, so it is made again.
+   */
+  keepNoted(session) {
+    if (this.isCurrent(session) && session.network && session.debuggerFree) noteAttached(session.target.tabId, true);
+  }
+
+  /** The debugger is back on `session`: the APIs that stood in for it stop. */
+  backToDebugger(session) {
+    session.network?.stopNew();
+    this.disarmPageConsole(session);
+    this.post(session, messages.captureMode(session.id, Date.now(), 'debugger', REATTACHED));
+  }
+
+  /** Stops what records a tab without the debugger, at the end of its recording. */
+  stopWithoutDebugger(session) {
+    if (session.network && session.debuggerFree) noteAttached(session.target.tabId, false);
+    session.network?.stop();
+    session.network = null;
+    this.disarmPageConsole(session);
+  }
+
+  /**
+   * Injects the page console script into the tab, or arms it again, while
+   * it is recorded without the debugger. Arming and disarming run one after
+   * another, so a disarm always comes after the arm before it, and an arm
+   * that a disarm overtook injects nothing more.
+   */
+  armPageConsole(session) {
+    const allowed = () => this.isCurrent(session) && session.announced && !session.stopping && session.debuggerFree;
+    if (!allowed()) return Promise.resolve();
+    session.consoleArmed = true;
+    const wanted = () => session.consoleArmed && allowed();
+    return this.consoleStep(session, () => (wanted() ? armConsole(session.target.tabId, this.timeouts.script, wanted) : null));
+  }
+
+  /**
+   * Stops the page console script, if it is in the tab. What it reports
+   * while it stops (its last batch) is still taken.
+   */
+  disarmPageConsole(session) {
+    if (!session.consoleArmed) return Promise.resolve();
+    session.consoleArmed = false;
+    session.consoleDraining += 1;
+    return this.consoleStep(session, () => disarmConsole(session.target.tabId, this.timeouts.script)).finally(() => {
+      // The relay's last batch is a message of its own, which can come just after.
+      setTimeout(() => {
+        session.consoleDraining -= 1;
+      }, CONSOLE_DRAIN_MS);
+    });
+  }
+
+  /** Runs `step` on the page console script of `session` after the steps before it; never rejects. */
+  consoleStep(session, step) {
+    session.consoleQueue = session.consoleQueue.then(step).catch(() => {});
+    return session.consoleQueue;
+  }
+
+  /**
+   * Console calls and errors content/console-relay.js reported from a tab
+   * recorded without the debugger. Taken while the session stops too, for
+   * those its disarm sends. Returns whether the tab is recorded that way, so
+   * a relay that is not wanted stops.
+   */
+  onPageConsole(tabId, entries, dropped) {
+    const session = this.sessions.get(tabId);
+    // While it stops, what it sends comes from before (the page script stops first).
+    const wanted = session?.consoleDraining > 0 || (session?.consoleArmed && session.debuggerFree);
+    if (!session?.announced || !wanted) return false;
+    const events = (Array.isArray(entries) ? entries.slice(0, MAX_ENTRIES) : []).map((entry) => consoleEvent(entry)).filter(Boolean);
+    if (Number.isSafeInteger(dropped) && dropped > 0) events.push(droppedEvent(dropped));
+    const now = Date.now();
+    for (const [method, params, at] of events) {
+      if (!this.post(session, messages.cdp(session.id, at ?? now, method, params))) break;
+    }
+    return true;
+  }
+
+  /** Tries to attach the debugger again after `delay` ms, unless it was tried REATTACH_LIMIT times already. */
+  scheduleReattach(session, delay) {
+    // Not before the recording went on without it (debuggerLost is still checking the tab).
+    if (!session.network) return;
+    if (session.reattaches >= REATTACH_LIMIT || session.pendingReattach !== null || session.debugger !== 'detached') return;
+    session.pendingReattach = setTimeout(() => {
+      session.pendingReattach = null;
+      this.reattach(session);
+    }, delay);
+  }
+
+  /**
+   * Attaches the debugger to a tab recorded without it again, and records
+   * through it once its domains are enabled. If Chrome refuses, cuts it off
+   * meanwhile, or the recording stops, the tab stays as it was.
+   */
+  async reattach(session) {
+    const { tabId } = session.target;
+    if (!this.isCurrent(session) || session.stopping || session.debugger !== 'detached' || this.lingering.has(tabId)) return;
+    session.reattaches += 1;
+    session.debugger = 'attaching';
+    const stillWanted = () => this.isCurrent(session) && !session.stopping && session.debugger === 'attaching';
+    let gaveUp = false;
+    const attempt = (async () => {
+      await chrome.debugger.attach(session.target, DEBUGGER_VERSION);
+      noteAttached(tabId, true);
+      if (gaveUp || !stillWanted()) {
+        // The stop or the session's end has detached already, or will not.
+        await detachQuietly(session.target);
+        return false;
+      }
+      return true;
+    })();
+    // Like a start's attach, it keeps a new recording of the tab from
+    // starting until it settles, so its late detach cannot end that one.
+    const settled = attempt.then(
+      () => {},
+      () => {},
+    );
+    this.lingering.set(tabId, settled);
+    settled.then(() => {
+      if (this.lingering.get(tabId) === settled) this.lingering.delete(tabId);
+    });
+    let attached = false;
+    try {
+      attached = await withTimeout(attempt, this.timeouts.start, 'attaching again timed out');
+    } catch {
+      // Refused (the other extension's frame is still there) or too slow.
+    }
+    if (!attached) {
+      gaveUp = true;
+      if (session.debugger === 'attaching') session.debugger = 'detached';
+      // A late attach is undone (detachQuietly forgets the note); still without the debugger.
+      settled.then(() => this.keepNoted(session));
+      return;
+    }
+    let enabled = false;
+    try {
+      for (const [domain, params] of DOMAINS) {
+        await withTimeout(
+          chrome.debugger.sendCommand(session.target, `${domain}.enable`, params),
+          this.timeouts.start,
+          'enabling timed out',
+        );
+        if (!stillWanted()) return;
+      }
+      enabled = true;
+    } catch {
+      // Cut off again, or the page did not answer.
+    }
+    // Cut off again (onDetach), or the recording ended (its end detaches).
+    if (!stillWanted()) return;
+    if (!enabled) {
+      // The page did not answer: still without the debugger, which is let go.
+      session.debugger = 'detached';
+      await detachQuietly(session.target);
+      this.keepNoted(session);
+      return;
+    }
+    session.debugger = 'attached';
+    this.backToDebugger(session);
   }
 
   /**
@@ -679,6 +1279,7 @@ export class Recorder {
     this.cancelTimers(session);
     this.sessions.delete(session.target.tabId);
     this.disarmPage(session);
+    this.stopWithoutDebugger(session);
     const tellHost = () => {
       if (session.announced && this.hostKnows(session)) {
         this.host.send(messages.sessionEnd(session.id, t, reason));
@@ -697,6 +1298,11 @@ export class Recorder {
     return session !== undefined && this.video.has(session.id);
   }
 
+  /** Whether the recording of `tabId` goes on without the debugger. */
+  isDebuggerFree(tabId) {
+    return this.sessions.get(tabId)?.debuggerFree === true;
+  }
+
   /** The host saves no more of a session's video (its size limit, a lost piece): stop encoding it. */
   stopVideo(sessionId, reason) {
     return this.video.stop(sessionId, reason);
@@ -711,6 +1317,8 @@ export class Recorder {
     session.settler.cancel();
     clearTimeout(session.pendingInject);
     session.pendingInject = null;
+    clearTimeout(session.pendingReattach);
+    session.pendingReattach = null;
   }
 
   isCurrent(session) {
@@ -750,6 +1358,8 @@ export class Recorder {
         this.timeouts.script,
         'injecting the step listener timed out',
       );
+    // Without the debugger, the page's console is reported by a script in it too.
+    if (session.debuggerFree) this.armPageConsole(session);
     try {
       await inject({ tabId, allFrames: true });
     } catch (error) {
@@ -856,6 +1466,36 @@ export class Recorder {
   }
 
   /**
+   * Captures the tab, with its fields covered, as a base64 JPEG: through
+   * the debugger, or without it with chrome.tabs.captureVisibleTab, which
+   * rejects with a ShotSkipped when the tab is not the one on screen.
+   */
+  async capture(session) {
+    const { tabId } = session.target;
+    const visible = () =>
+      this.visibleTab.capture(tabId, captureParams(), this.timeouts.shot, (take) =>
+        this.mask.around(tabId, take, { waitForPaint: true, required: true }),
+      );
+    if (session.debuggerFree) return visible();
+    try {
+      const { data } = await this.mask.around(tabId, () =>
+        withTimeout(
+          chrome.debugger.sendCommand(session.target, 'Page.captureScreenshot', captureParams()),
+          this.timeouts.shot,
+          'screenshot timed out',
+        ),
+      );
+      return data;
+    } catch (error) {
+      // Chrome cut the debugger off during the capture, as a frame of
+      // another extension came in: captured without it instead (its detach
+      // event, which switches the recording over, may come just after).
+      if ((session.debuggerFree || isDetachError(error)) && !(error instanceof TimeoutError)) return visible();
+      throw error;
+    }
+  }
+
+  /**
    * Takes a screenshot and sends it to the host. With `mayBeUnchanged` (a
    * step's screenshot), one that looks the same as the last screenshot sent
    * of the same document is sent as unchanged, without its picture; the
@@ -870,13 +1510,17 @@ export class Recorder {
     const documentBefore = session.document;
     let data;
     try {
-      ({ data } = await withTimeout(
-        chrome.debugger.sendCommand(session.target, 'Page.captureScreenshot', captureParams()),
-        this.timeouts.shot,
-        'screenshot timed out',
-      ));
-    } catch {
-      // The tab is hidden or closing; skip this screenshot.
+      data = await this.capture(session);
+    } catch (error) {
+      // Without the debugger, the host hears why; with it, the tab is
+      // hidden or closing. Either way this screenshot is skipped.
+      const skipped =
+        error instanceof ShotSkipped || error instanceof FieldsUncovered
+          ? error.message
+          : session.debuggerFree && error instanceof TimeoutError
+            ? SHOT_TOO_SLOW
+            : null;
+      if (skipped && wanted()) this.post(session, messages.shotSkipped(session.id, t, label, skipped));
       return;
     }
     // A new page that came during the capture may or may not be in it:

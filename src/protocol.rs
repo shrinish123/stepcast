@@ -53,6 +53,18 @@ impl VideoSource {
     }
 }
 
+/// How the extension records a tab: through Chrome's debugger, or without
+/// it, which Chrome refuses or cuts off on pages that hold a frame of
+/// another extension (a password manager's, say). Without it, network
+/// requests come from `chrome.webRequest` (no bodies), console calls from a
+/// script in the page, and screenshots only of the tab its window shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureMode {
+    Debugger,
+    NoDebugger,
+}
+
 /// Sent by the extension to the native host.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -164,6 +176,25 @@ pub enum FromExtension {
     VideoEnd {
         session: String,
         t: Millis,
+        #[serde(default, deserialize_with = "null_as_default")]
+        reason: String,
+    },
+    /// From `t` on, the session is recorded in `mode`, for `reason`. A
+    /// session starts with the debugger unless its first `capture-mode`
+    /// says otherwise.
+    CaptureMode {
+        session: String,
+        t: Millis,
+        mode: CaptureMode,
+        #[serde(default, deserialize_with = "null_as_default")]
+        reason: String,
+    },
+    /// A screenshot labelled `label` was not taken, for `reason`: without
+    /// the debugger, Chrome captures only the tab its window shows.
+    ShotSkipped {
+        session: String,
+        t: Millis,
+        label: String,
         #[serde(default, deserialize_with = "null_as_default")]
         reason: String,
     },
@@ -346,6 +377,19 @@ pub enum Record {
         t: Millis,
         reason: String,
         bytes: u64,
+    },
+    /// From `t` on, the session was recorded in `mode`; see
+    /// [`FromExtension::CaptureMode`].
+    CaptureMode {
+        t: Millis,
+        mode: CaptureMode,
+        reason: String,
+    },
+    /// A screenshot that was not taken, and why.
+    ShotSkipped {
+        t: Millis,
+        label: String,
+        reason: String,
     },
 }
 
@@ -666,6 +710,37 @@ mod tests {
             serde_json::to_value(&old).unwrap(),
             json!({"type": "shot", "t": 1.0, "label": "after click", "file": "shots/0001.webp"})
         );
+    }
+
+    #[test]
+    fn capture_modes_and_skipped_screenshots_parse() {
+        let mode: FromExtension = serde_json::from_value(json!({
+            "type": "capture-mode", "session": "s1", "t": 1.0, "mode": "no-debugger", "reason": "refused"
+        }))
+        .unwrap();
+        assert!(matches!(
+            mode,
+            FromExtension::CaptureMode {
+                mode: CaptureMode::NoDebugger,
+                ..
+            }
+        ));
+        let unknown = json!({"type": "capture-mode", "session": "s1", "t": 1.0, "mode": "cdp", "reason": ""});
+        assert!(serde_json::from_value::<FromExtension>(unknown).is_err());
+        let record = Record::CaptureMode {
+            t: 2.0,
+            mode: CaptureMode::Debugger,
+            reason: "again".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&record).unwrap(),
+            json!({"type": "capture-mode", "t": 2.0, "mode": "debugger", "reason": "again"})
+        );
+        let skipped: FromExtension = serde_json::from_value(
+            json!({"type": "shot-skipped", "session": "s1", "t": 1.0, "label": "end", "reason": null}),
+        )
+        .unwrap();
+        assert!(matches!(skipped, FromExtension::ShotSkipped { reason, .. } if reason.is_empty()));
     }
 
     #[test]

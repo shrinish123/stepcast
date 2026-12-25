@@ -71,6 +71,8 @@ function fakeBrowser(tabs) {
         if (!tab) throw new Error(`No tab with id: ${id}.`);
         return tab;
       },
+      onRemoved: event([]),
+      onUpdated: event([]),
     },
     storage: {
       local: {
@@ -99,6 +101,8 @@ function fakeBrowser(tabs) {
         state.scripts.push(injection);
         return [];
       },
+      insertCSS: async () => {},
+      removeCSS: async () => {},
     },
   };
   return state;
@@ -349,7 +353,7 @@ test('the popup is told which tabs are recording', async () => {
   const status = await worker.onPopupMessage({ popup: 'status' });
   assert.equal(status.connected, true);
   assert.equal(status.recording, true);
-  assert.deepEqual(status.tabs, [{ id: 2, title: 'Board', url: 'https://app.test/board', video: false }]);
+  assert.deepEqual(status.tabs, [{ id: 2, title: 'Board', url: 'https://app.test/board', video: false, debugger: true }]);
   // A recorded tab that just closed is left out.
   browser.tabs = [];
   assert.deepEqual((await worker.onPopupMessage({ popup: 'status' })).tabs, []);

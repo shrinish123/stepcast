@@ -59,9 +59,11 @@ fn from_extension_type(msg: &FromExtension) -> &'static str {
         FromExtension::VideoStart { .. } => "video-start",
         FromExtension::VideoChunk { .. } => "video-chunk",
         FromExtension::VideoEnd { .. } => "video-end",
+        FromExtension::CaptureMode { .. } => "capture-mode",
+        FromExtension::ShotSkipped { .. } => "shot-skipped",
     }
 }
-const FROM_EXTENSION_TYPES: [&str; 12] = [
+const FROM_EXTENSION_TYPES: [&str; 14] = [
     "hello",
     "error",
     "session-start",
@@ -74,6 +76,8 @@ const FROM_EXTENSION_TYPES: [&str; 12] = [
     "video-start",
     "video-chunk",
     "video-end",
+    "capture-mode",
+    "shot-skipped",
 ];
 
 fn to_extension_type(msg: &ToExtension) -> &'static str {

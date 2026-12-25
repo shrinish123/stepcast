@@ -1,0 +1,198 @@
+// Hides what was typed into form fields while a screenshot is taken, so a
+// card number or password that the steps and the network redact does not
+// show in the picture of the field. Both ways of taking a screenshot (the
+// debugger's, and chrome.tabs.captureVisibleTab without it) go through here.
+//
+// The fields are covered by a stylesheet that chrome.scripting.insertCSS
+// adds to every frame of the tab just before the capture and removeCSS takes
+// away just after: text fields show their text as discs
+// (-webkit-text-security), and selects and date or time fields show none.
+// It is a user stylesheet, which the page's own !important rules do not
+// override, and which is not in the page's DOM or document.styleSheets: the
+// page's scripts cannot see it, and nothing is left behind when it is taken
+// away, or when the page is replaced before it is. Hidden fields are never
+// drawn, and buttons, checkboxes, radios, sliders and file and colour pickers
+// keep what they show.
+//
+// What it cannot cover: fields inside shadow roots (a document's stylesheet
+// does not reach into them), text typed into rich editors (contenteditable),
+// and the video, which films the page as it is. A video's frames taken while a
+// screenshot is taken show the fields covered for that moment.
+
+import { withTimeout } from './timing.js';
+
+/** Inputs that show what was typed or picked as text. */
+const TEXT_FIELDS =
+  'input:not([type=hidden]):not([type=button]):not([type=submit]):not([type=reset]):not([type=image])' +
+  ':not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]):not([type=file])' +
+  ':not([type=date]):not([type=datetime-local]):not([type=month]):not([type=time]):not([type=week])';
+const PICKED_FIELDS = 'select, input[type=date], input[type=datetime-local], input[type=month], input[type=time], input[type=week]';
+/**
+ * A page's own transitions would fade a colour change in over the capture
+ * (an important user declaration outranks animations, but not transitions).
+ */
+const NO_FADE = 'transition: none !important;';
+
+export const MASK_CSS =
+  `${TEXT_FIELDS}, textarea { -webkit-text-security: disc !important; }\n` +
+  // A placeholder is the page's text, not the person's.
+  `${TEXT_FIELDS}::placeholder, textarea::placeholder { -webkit-text-security: none !important; }\n` +
+  `${PICKED_FIELDS} { color: transparent !important; text-shadow: none !important; ${NO_FADE} }`;
+
+/** How long a capture waits for the fields to be covered before it goes ahead. */
+const COVER_TIMEOUT_MS = 1000;
+/**
+ * The fields could not be covered (the page did not take the stylesheet in
+ * time): a capture that needs them covered is not taken.
+ */
+export class FieldsUncovered extends Error {}
+
+/** How long a capture waits for a frame painted with the fields covered. */
+const PAINT_TIMEOUT_MS = 300;
+
+/** How putting the covering in ended. */
+const COVERED = 'covered';
+const UNSCRIPTABLE = 'unscriptable';
+const TIMED_OUT = 'timed out';
+
+const injection = (tabId, allFrames = true) => ({ target: allFrames ? { tabId, allFrames } : { tabId }, css: MASK_CSS, origin: 'USER' });
+
+/**
+ * Covers the fields of every frame of `tabId`, or of its top document when
+ * some frame refuses (Chrome documents that it skips frames it cannot
+ * script, but every other injection here falls back the same way).
+ */
+async function cover(tabId) {
+  try {
+    await chrome.scripting.insertCSS(injection(tabId));
+  } catch {
+    await chrome.scripting.insertCSS(injection(tabId, false));
+  }
+}
+
+/** Takes the covering off every frame, and off the top document on its own, so no refusing frame keeps it there. */
+function uncover(tabId) {
+  return Promise.allSettled([chrome.scripting.removeCSS(injection(tabId)), chrome.scripting.removeCSS(injection(tabId, false))]);
+}
+
+/**
+ * Whether `tabId` shows a page no extension may script (chrome://, the Web
+ * Store, another extension), which has no typed values of the person's to
+ * hide; a page the person did not give this extension access to is not one.
+ * (Chrome may not name such a page's address to the extension at all: it is
+ * then not taken for one, and its screenshot is skipped.)
+ */
+async function restricted(tabId) {
+  try {
+    const { url = '' } = await chrome.tabs.get(tabId);
+    return /^(chrome|chrome-extension|devtools|chrome-untrusted|edge):/i.test(url) || /^https:\/\/(chromewebstore\.google\.com|chrome\.google\.com\/webstore)/i.test(url);
+  } catch {
+    return false;
+  }
+}
+
+/** Run in the top document: resolves once a frame has been painted since it was called. */
+function nextPaint() {
+  return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))));
+}
+
+/**
+ * Takes the covering off `tabId`, for a tab a previous service worker may
+ * have left covered when it stopped mid-capture; nothing to take off is fine.
+ */
+export function uncoverTab(tabId) {
+  return uncover(tabId);
+}
+
+/** The covering of one tab: how many captures need it, and its inserts and removals, one after another. */
+class Covering {
+  constructor() {
+    this.users = 0;
+    this.queue = Promise.resolve();
+    /** Settles once the stylesheet is in, or could not be put in. */
+    this.covered = Promise.resolve();
+  }
+
+  /** Runs `step` after the steps before it; never rejects (a failed step settles to false). */
+  enqueue(step) {
+    this.queue = this.queue.then(step).catch(() => false);
+    return this.queue;
+  }
+}
+
+export class FieldMask {
+  /** @param {{timeoutMs?: number, paintTimeoutMs?: number}} [options] for tests */
+  constructor({ timeoutMs = COVER_TIMEOUT_MS, paintTimeoutMs = PAINT_TIMEOUT_MS } = {}) {
+    this.timeoutMs = timeoutMs;
+    this.paintTimeoutMs = paintTimeoutMs;
+    /** @type {Map<number, Covering>} by tab ID */
+    this.tabs = new Map();
+  }
+
+  /**
+   * Runs `capture` with the fields of `tabId` covered, and uncovers them
+   * after, however it ends. Captures that overlap share one covering, which
+   * comes off after the last of them. A page that cannot be scripted (a
+   * chrome:// page) or does not answer in time is captured as it is.
+   *
+   * With `waitForPaint`, the capture also waits (briefly) for a frame painted
+   * with the fields covered: chrome.tabs.captureVisibleTab takes the last
+   * frame drawn, while the debugger's capture draws a new one. With
+   * `required`, a page whose fields could not be covered, or that did not
+   * paint with them covered (a hidden window, a busy page), is not
+   * captured: it rejects with a FieldsUncovered. Without it, only a page
+   * that did not answer in time is not captured; one that cannot be
+   * scripted at all (chrome://) is captured as it is.
+   * @template T
+   * @param {number} tabId
+   * @param {() => Promise<T>} capture
+   * @param {{waitForPaint?: boolean, required?: boolean}} [options]
+   * @returns {Promise<T>}
+   */
+  async around(tabId, capture, { waitForPaint = false, required = false } = {}) {
+    let covering = this.tabs.get(tabId);
+    if (!covering) {
+      covering = new Covering();
+      this.tabs.set(tabId, covering);
+    }
+    covering.users += 1;
+    if (covering.users === 1) {
+      covering.covered = covering.enqueue(async () => {
+        try {
+          await cover(tabId);
+          return COVERED;
+        } catch {
+          return UNSCRIPTABLE;
+        }
+      });
+    }
+    try {
+      const covered = await withTimeout(covering.covered, this.timeoutMs, 'covering the fields timed out').catch(() => TIMED_OUT);
+      if (covered === TIMED_OUT) throw new FieldsUncovered('the typed values could not be hidden in time, so the tab was not captured');
+      if (covered === UNSCRIPTABLE && (required || !(await restricted(tabId)))) {
+        throw new FieldsUncovered('stepcast may not script this page, so it could not hide the typed values and did not capture the tab');
+      }
+      if (waitForPaint && covered === COVERED) {
+        // At once, not at the document's idle time: a loading page paints too.
+        const painted = chrome.scripting.executeScript({ target: { tabId }, func: nextPaint, injectImmediately: true });
+        const shown = await withTimeout(painted, this.paintTimeoutMs, 'no frame was painted in time').then(
+          () => true,
+          () => false,
+        );
+        if (required && !shown) {
+          throw new FieldsUncovered('the tab did not paint with its typed values hidden (its window may be hidden, or the page busy), so it was not captured');
+        }
+      }
+      return await capture();
+    } finally {
+      covering.users -= 1;
+      if (covering.users === 0) {
+        // After the insert, even one that timed out, so the page is never left covered.
+        const removed = covering.enqueue(() => uncover(tabId));
+        removed.then(() => {
+          if (this.tabs.get(tabId) === covering && covering.users === 0) this.tabs.delete(tabId);
+        });
+      }
+    }
+  }
+}

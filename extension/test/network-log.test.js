@@ -1,0 +1,181 @@
+// chrome.webRequest events become the DevTools Protocol network events the
+// host redacts and the report reads, and noise is left out.
+
+import assert from 'node:assert/strict';
+import { beforeEach, test } from 'node:test';
+import { MAX_OPEN_REQUESTS, NetworkLog, headerObject, isNoise, isNoiseEvent, withoutFragment } from '../src/network-log.js';
+
+let listeners;
+
+beforeEach(() => {
+  listeners = {};
+  const event = (name) => ({
+    addListener: (listener, filter, extra) => (listeners[name] ??= []).push({ listener, filter, extra }),
+    removeListener: (listener) => {
+      listeners[name] = listeners[name].filter((entry) => entry.listener !== listener);
+    },
+  });
+  globalThis.chrome = {
+    runtime: { getURL: (path) => `chrome-extension://ours/${path}` },
+    webRequest: Object.fromEntries(
+      ['onBeforeRequest', 'onSendHeaders', 'onBeforeRedirect', 'onResponseStarted', 'onCompleted', 'onErrorOccurred'].map((name) => [
+        name,
+        event(name),
+      ]),
+    ),
+  };
+});
+
+function fire(name, details) {
+  for (const { listener } of listeners[name] ?? []) listener({ tabId: 5, frameId: 0, method: 'GET', type: 'script', ...details });
+}
+
+function recording() {
+  const events = [];
+  const log = new NetworkLog(5, (method, params) => events.push([method, params]));
+  log.start();
+  return { log, events, methods: () => events.map(([method]) => method) };
+}
+
+test('it listens for the tab only, asks for headers but no bodies and no extraHeaders, and stops listening', () => {
+  const { log } = recording();
+  const all = Object.values(listeners).flat();
+  assert.equal(all.length, 6);
+  assert.ok(all.every(({ filter }) => filter.tabId === 5 && filter.urls.join() === '<all_urls>'));
+  const extras = all.flatMap(({ extra }) => extra ?? []);
+  assert.deepEqual([...new Set(extras)].sort(), ['requestHeaders', 'responseHeaders']);
+  log.stop();
+  assert.equal(Object.values(listeners).flat().length, 0);
+});
+
+test('a request is one start with its headers, its response and its end', () => {
+  const { events, methods } = recording();
+  const request = { requestId: '1', url: 'https://a.test/api?k=1', method: 'POST', type: 'xmlhttprequest' };
+  fire('onBeforeRequest', request);
+  assert.deepEqual(events, [], 'held back until its headers come');
+  fire('onSendHeaders', { ...request, requestHeaders: [{ name: 'Authorization', value: 'Bearer x' }, { name: 'Accept', value: '*/*' }] });
+  fire('onResponseStarted', {
+    ...request,
+    statusCode: 404,
+    statusLine: 'HTTP/1.1 404 Not Found',
+    fromCache: false,
+    responseHeaders: [{ name: 'Content-Type', value: 'application/json; charset=utf-8' }, { name: 'X-A', value: '1' }, { name: 'X-A', value: '2' }],
+  });
+  fire('onCompleted', { ...request, statusCode: 404 });
+  assert.deepEqual(methods(), ['Network.requestWillBeSent', 'Network.responseReceived', 'Network.loadingFinished']);
+  assert.deepEqual(events[0][1], {
+    requestId: 'webrequest-1',
+    type: 'XHR',
+    request: { url: request.url, method: 'POST', headers: { Authorization: 'Bearer x', Accept: '*/*' } },
+  });
+  assert.deepEqual(events[1][1].response, {
+    url: request.url,
+    status: 404,
+    statusText: 'Not Found',
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'X-A': '1\n2' },
+    mimeType: 'application/json',
+    fromDiskCache: false,
+  });
+  assert.deepEqual(events[2][1], { requestId: 'webrequest-1' });
+});
+
+test('a redirect keeps the request and carries its response into the next hop', () => {
+  const { events, methods } = recording();
+  const first = { requestId: '2', url: 'https://a.test/old', type: 'main_frame' };
+  fire('onBeforeRequest', first);
+  fire('onSendHeaders', { ...first, requestHeaders: [] });
+  fire('onBeforeRedirect', { ...first, statusCode: 301, redirectUrl: 'https://a.test/new', responseHeaders: [{ name: 'Location', value: '/new' }] });
+  const second = { ...first, url: 'https://a.test/new' };
+  fire('onBeforeRequest', second);
+  fire('onSendHeaders', { ...second, requestHeaders: [] });
+  fire('onCompleted', second);
+  assert.deepEqual(methods(), ['Network.requestWillBeSent', 'Network.requestWillBeSent', 'Network.loadingFinished']);
+  assert.equal(events[0][1].documentURL, 'https://a.test/old');
+  assert.equal(events[1][1].request.url, 'https://a.test/new');
+  assert.equal(events[1][1].redirectResponse.status, 301);
+  assert.deepEqual(events[1][1].redirectResponse.headers, { Location: '/new' });
+});
+
+test('a request that fails before its headers is still announced, and a cancelled one is not a failure', () => {
+  const { events, methods } = recording();
+  fire('onBeforeRequest', { requestId: '3', url: 'https://blocked.test/x.js' });
+  fire('onErrorOccurred', { requestId: '3', url: 'https://blocked.test/x.js', error: 'net::ERR_BLOCKED_BY_CLIENT' });
+  fire('onBeforeRequest', { requestId: '4', url: 'https://a.test/slow' });
+  fire('onErrorOccurred', { requestId: '4', url: 'https://a.test/slow', error: 'net::ERR_ABORTED' });
+  assert.deepEqual(methods(), ['Network.requestWillBeSent', 'Network.loadingFailed', 'Network.requestWillBeSent', 'Network.loadingFailed']);
+  assert.deepEqual(events[0][1].request.headers, {});
+  assert.deepEqual(events[1][1], { requestId: 'webrequest-3', errorText: 'net::ERR_BLOCKED_BY_CLIENT', canceled: false });
+  assert.equal(events[3][1].canceled, true);
+});
+
+test('noise is left out: data: and blob: URLs, other extensions, and requests their frames make', () => {
+  const { events } = recording();
+  fire('onBeforeRequest', { requestId: '5', url: 'data:image/png;base64,AAAA' });
+  fire('onBeforeRequest', { requestId: '6', url: 'blob:https://a.test/1' });
+  fire('onBeforeRequest', { requestId: '7', url: 'chrome-extension://other/frame.html' });
+  fire('onBeforeRequest', { requestId: '8', url: 'https://vault.test/sync', initiator: 'chrome-extension://other' });
+  for (const id of ['5', '6', '7', '8']) fire('onCompleted', { requestId: id, url: 'x' });
+  assert.deepEqual(events, []);
+  assert.equal(isNoise('chrome-extension://ours/popup.html'), false, 'our own extension is not noise');
+  assert.equal(isNoise('https://a.test/data:x'), false);
+  assert.equal(isNoiseEvent({ request: { url: 'https://a.test/' }, initiator: { type: 'script', url: 'chrome-extension://other/x.js' } }), true);
+  assert.equal(isNoiseEvent({ request: { url: 'https://a.test/' }, documentURL: 'https://a.test/' }), false);
+});
+
+test('a redirect to noise ends the request at its redirect', () => {
+  const { methods } = recording();
+  const request = { requestId: '9', url: 'https://a.test/img' };
+  fire('onBeforeRequest', request);
+  fire('onSendHeaders', { ...request, requestHeaders: [] });
+  fire('onBeforeRedirect', { ...request, statusCode: 302, responseHeaders: [] });
+  fire('onBeforeRequest', { ...request, url: 'data:image/gif;base64,R0' });
+  assert.deepEqual(methods(), ['Network.requestWillBeSent', 'Network.responseReceived', 'Network.loadingFinished']);
+});
+
+test('after stopNew the requests already started are followed to their end, new ones are not, then it stops listening', () => {
+  const { log, methods } = recording();
+  fire('onBeforeRequest', { requestId: '10', url: 'https://a.test/a' });
+  fire('onSendHeaders', { requestId: '10', url: 'https://a.test/a', requestHeaders: [] });
+  // Started before the debugger's events were taken, announced after: still this log's.
+  fire('onBeforeRequest', { requestId: '11', url: 'https://a.test/b' });
+  log.stopNew();
+  fire('onSendHeaders', { requestId: '11', url: 'https://a.test/b', requestHeaders: [] });
+  fire('onBeforeRequest', { requestId: '12', url: 'https://a.test/c' });
+  fire('onCompleted', { requestId: '12', url: 'https://a.test/c' });
+  fire('onCompleted', { requestId: '10', url: 'https://a.test/a' });
+  assert.ok(log.listening);
+  fire('onErrorOccurred', { requestId: '11', url: 'https://a.test/b', error: 'net::ERR_ABORTED' });
+  assert.deepEqual(methods(), ['Network.requestWillBeSent', 'Network.requestWillBeSent', 'Network.loadingFinished', 'Network.loadingFailed']);
+  assert.equal(log.listening, false);
+});
+
+test('requests in flight are capped', () => {
+  const { log } = recording();
+  for (let i = 0; i < MAX_OPEN_REQUESTS + 10; i += 1) fire('onBeforeRequest', { requestId: String(i), url: `https://a.test/${i}` });
+  assert.equal(log.requests.size, MAX_OPEN_REQUESTS);
+});
+
+test('a page change is a new document only when the tab requested it', () => {
+  const { log } = recording();
+  fire('onBeforeRequest', { requestId: '20', url: 'https://a.test/next', type: 'main_frame' });
+  assert.equal(log.takeDocument('https://a.test/next#section'), true);
+  assert.equal(log.takeDocument('https://a.test/next'), false, 'taken once');
+  assert.equal(log.takeDocument('https://a.test/other'), false);
+  assert.equal(withoutFragment('https://a.test/#x'), 'https://a.test/');
+});
+
+test('headers keep repeats, and leave out what is not text', () => {
+  assert.deepEqual(
+    headerObject([{ name: 'Set-Cookie', value: 'a=1' }, { name: 'Set-Cookie', value: 'b=2' }, { name: 'X-Bin', binaryValue: [1, 2] }, null]),
+    { 'Set-Cookie': 'a=1\nb=2' },
+  );
+  assert.deepEqual(headerObject(undefined), {});
+});
+
+test('a page Chrome prerenders is not the tab’s, and does not make the next page change a new document', () => {
+  const { log, events } = recording();
+  fire('onBeforeRequest', { requestId: '30', url: 'https://a.test/b', type: 'main_frame', frameId: 7, documentLifecycle: 'prerender' });
+  fire('onSendHeaders', { requestId: '30', url: 'https://a.test/b', type: 'main_frame', frameId: 7, documentLifecycle: 'prerender', requestHeaders: [] });
+  assert.deepEqual(events, []);
+  assert.equal(log.takeDocument('https://a.test/b'), false);
+});

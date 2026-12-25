@@ -12,7 +12,7 @@ use super::console;
 use super::text::{clip, cut, truncate};
 use crate::host::replay::ReplayMeta;
 use crate::host::store::SessionMeta;
-use crate::protocol::{Element, Millis, Record, ShotWait, StepKind, VideoSource};
+use crate::protocol::{CaptureMode, Element, Millis, Record, ShotWait, StepKind, VideoSource};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -53,6 +53,12 @@ pub const MAX_OPEN: usize = 20_000;
 /// new ones start with neither, so the requests in flight take at most about
 /// `MAX_OPEN_DETAILED * MAX_TEXT + MAX_OPEN * MAX_NAME` characters of URL.
 const MAX_OPEN_DETAILED: usize = 5_000;
+/// Stretches recorded without the debugger kept; the extension makes a few
+/// at most, so more are not expected.
+pub const MAX_DEBUGGER_FREE: usize = 100;
+/// Reasons kept for screenshots that were not taken; past this, a skipped
+/// screenshot with a new reason is counted under the last one kept.
+pub const MAX_SKIP_REASONS: usize = 20;
 
 /// One recorded session, ready to render.
 #[derive(Debug, Default)]
@@ -86,6 +92,29 @@ pub struct Recording {
     pub video: Option<Video>,
     /// Why a video that was asked for did not start.
     pub video_failed: Option<String>,
+    /// The stretches of the session recorded without the debugger, in order.
+    pub debugger_free: Vec<DebuggerFree>,
+    /// Screenshots that were not taken, by reason, in the order the reasons came.
+    pub skipped_shots: Vec<SkippedShots>,
+}
+
+/// A stretch of a session recorded without Chrome's debugger: network
+/// requests without bodies, console messages from a script in the page,
+/// screenshots only of the tab its window showed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DebuggerFree {
+    pub from: Millis,
+    /// When the debugger was back; `None` when it never was.
+    pub to: Option<Millis>,
+    /// Why the debugger could not be used.
+    pub reason: String,
+}
+
+/// Screenshots that were not taken for the same reason.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkippedShots {
+    pub reason: String,
+    pub count: usize,
 }
 
 /// The video of the tab, saved next to the events file.
@@ -514,6 +543,42 @@ impl RecordingBuilder {
                 Some(_) => {}
                 None => self.recording.video_failed = Some(truncate(reason, MAX_NAME)),
             },
+            Record::CaptureMode { t, mode, reason } => self.capture_mode(*t, *mode, reason),
+            Record::ShotSkipped { reason, .. } => self.shot_skipped(reason),
+        }
+    }
+
+    /// Opens a stretch without the debugger, or closes the open one.
+    fn capture_mode(&mut self, t: Millis, mode: CaptureMode, reason: &str) {
+        let stretches = &mut self.recording.debugger_free;
+        let open = stretches.last().is_some_and(|stretch| stretch.to.is_none());
+        match mode {
+            CaptureMode::Debugger if open => {
+                if let Some(stretch) = stretches.last_mut() {
+                    stretch.to = Some(t);
+                }
+            }
+            CaptureMode::NoDebugger if !open && stretches.len() < MAX_DEBUGGER_FREE => {
+                stretches.push(DebuggerFree {
+                    from: t,
+                    to: None,
+                    reason: truncate(reason, MAX_NAME),
+                });
+            }
+            // Already in that mode, or past the limit.
+            _ => {}
+        }
+    }
+
+    fn shot_skipped(&mut self, reason: &str) {
+        let reason = truncate(reason, MAX_NAME);
+        let skipped = &mut self.recording.skipped_shots;
+        if let Some(known) = skipped.iter_mut().find(|known| known.reason == reason) {
+            known.count += 1;
+        } else if skipped.len() < MAX_SKIP_REASONS {
+            skipped.push(SkippedShots { reason, count: 1 });
+        } else if let Some(last) = skipped.last_mut() {
+            last.count += 1;
         }
     }
 
@@ -952,7 +1017,9 @@ fn record_time(record: &Record) -> Millis {
         | Record::Shot { t, .. }
         | Record::SessionEnd { t, .. }
         | Record::Video { t, .. }
-        | Record::VideoEnd { t, .. } => *t,
+        | Record::VideoEnd { t, .. }
+        | Record::CaptureMode { t, .. }
+        | Record::ShotSkipped { t, .. } => *t,
     }
 }
 
@@ -1620,6 +1687,115 @@ pub(crate) mod tests {
         let cut_short = Recording::from_records(&sample()[..2], None);
         assert_eq!(cut_short.dropped, 0);
         assert_eq!(cut_short.end_reason, None);
+    }
+
+    #[test]
+    fn page_changes_recorded_without_the_debugger_keep_the_top_frame_known() {
+        // Made up from chrome.tabs.onUpdated with the debugger's own top
+        // frame ID, then the debugger's own events once it is back.
+        let rec = build(&[
+            start("https://a.test/login"),
+            cdp(
+                1.0,
+                "Page.frameNavigated",
+                json!({"frame": {"id": "F", "url": "https://a.test/home"}}),
+            ),
+            cdp(
+                2.0,
+                "Page.navigatedWithinDocument",
+                json!({"frameId": "F", "url": "https://a.test/home?tab=2"}),
+            ),
+            cdp(
+                3.0,
+                "Page.navigatedWithinDocument",
+                json!({"frameId": "AD", "url": "https://a.test/ad"}),
+            ),
+        ]);
+        assert_eq!(navigation_urls(&rec), ["https://a.test/home?tab=2"]);
+        assert_eq!(rec.totals.navigations, 2);
+        // Without an ID (unknown), a made-up page change names no frame and
+        // takes back none of the guesses before it.
+        let rec = build(&[
+            start("https://a.test/"),
+            cdp(
+                1.0,
+                "Page.navigatedWithinDocument",
+                json!({"frameId": "F", "url": "https://a.test/#a"}),
+            ),
+            cdp(
+                2.0,
+                "Page.frameNavigated",
+                json!({"frame": {"url": "https://a.test/next"}}),
+            ),
+        ]);
+        assert_eq!(rec.totals.navigations, 2);
+    }
+
+    #[test]
+    fn stretches_without_the_debugger_open_and_close() {
+        let mode = |t: Millis, mode: CaptureMode| Record::CaptureMode {
+            t,
+            mode,
+            reason: format!("at {t}"),
+        };
+        let rec = build(&[
+            start("https://a.test/"),
+            // A session starts with the debugger: this changes nothing.
+            mode(1.0, CaptureMode::Debugger),
+            mode(2.0, CaptureMode::NoDebugger),
+            // Already without it: the first reason stands.
+            mode(3.0, CaptureMode::NoDebugger),
+            mode(4.0, CaptureMode::Debugger),
+            mode(6.0, CaptureMode::NoDebugger),
+        ]);
+        assert_eq!(
+            rec.debugger_free,
+            [
+                DebuggerFree {
+                    from: 2.0,
+                    to: Some(4.0),
+                    reason: "at 2".into()
+                },
+                DebuggerFree {
+                    from: 6.0,
+                    to: None,
+                    reason: "at 6".into()
+                },
+            ]
+        );
+        let many: Vec<Record> = (0..MAX_DEBUGGER_FREE * 2 + 10)
+            .map(|i| {
+                let off = if i % 2 == 0 {
+                    CaptureMode::NoDebugger
+                } else {
+                    CaptureMode::Debugger
+                };
+                mode(i as Millis, off)
+            })
+            .collect();
+        assert_eq!(build(&many).debugger_free.len(), MAX_DEBUGGER_FREE);
+    }
+
+    #[test]
+    fn skipped_screenshots_are_counted_by_reason() {
+        let skipped = |reason: &str| Record::ShotSkipped {
+            t: 1.0,
+            label: "note".into(),
+            reason: reason.into(),
+        };
+        let mut records: Vec<Record> = vec![skipped("hidden"), skipped("closed"), skipped("hidden")];
+        records.extend((0..MAX_SKIP_REASONS + 5).map(|i| skipped(&format!("reason {i}"))));
+        let rec = build(&records);
+        assert_eq!(rec.skipped_shots.len(), MAX_SKIP_REASONS);
+        assert_eq!(
+            rec.skipped_shots[0],
+            SkippedShots {
+                reason: "hidden".into(),
+                count: 2
+            }
+        );
+        let total: usize = rec.skipped_shots.iter().map(|s| s.count).sum();
+        assert_eq!(total, records.len(), "past the limit they are still counted");
     }
 
     #[test]

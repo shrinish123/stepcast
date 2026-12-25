@@ -127,7 +127,13 @@ async function recordedTabs() {
   const tabs = await Promise.all(
     recorder.recordedTabIds.map((id) =>
       chrome.tabs.get(id).then(
-        (tab) => ({ id: tab.id, title: tab.title ?? '', url: tab.url ?? '', video: recorder.hasVideo(tab.id) }),
+        (tab) => ({
+          id: tab.id,
+          title: tab.title ?? '',
+          url: tab.url ?? '',
+          video: recorder.hasVideo(tab.id),
+          debugger: !recorder.isDebuggerFree(tab.id),
+        }),
         () => null,
       ),
     ),
@@ -136,6 +142,13 @@ async function recordedTabs() {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  // Console calls and errors from content/console-relay.js, in a tab recorded without the debugger.
+  if (message?.stepcast === 'console') {
+    const tabId = sender.tab?.id;
+    if (tabId === undefined) return false;
+    reply({ recording: recorder.onPageConsole(tabId, message.entries, message.dropped) });
+    return false;
+  }
   if (message?.stepcast === 'replay') {
     const tabId = sender.tab?.id;
     if (tabId === undefined) return false;
