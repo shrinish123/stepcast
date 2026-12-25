@@ -72,28 +72,9 @@ test('objects are described from their own data properties, without running gett
   assert.deepEqual(object.preview.properties, [
     { name: 'id', type: 'number', value: '3' },
     { name: 'name', type: 'string', value: 'x' },
-    {
-      name: 'nested',
-      type: 'object',
-      value: 'Object',
-      valuePreview: { type: 'object', description: 'Object', overflow: false, properties: [{ name: 'deep', type: 'boolean', value: 'true' }] },
-    },
-    {
-      name: 'list',
-      type: 'object',
-      subtype: 'array',
-      value: 'Array(2)',
-      valuePreview: {
-        type: 'object',
-        subtype: 'array',
-        description: 'Array(2)',
-        overflow: false,
-        properties: [
-          { name: '0', type: 'number', value: '1' },
-          { name: '1', type: 'number', value: '2' },
-        ],
-      },
-    },
+    // Objects inside are named, not read: a Proxy among them would run the page's code.
+    { name: 'nested', type: 'object', value: 'Object' },
+    { name: 'list', type: 'object', subtype: 'array', value: 'Array(2)' },
     { name: 'secret', type: 'accessor', value: '(...)' },
   ]);
   assert.equal(array.subtype, 'array');
@@ -279,7 +260,7 @@ test('an uncaught error carries its stack, read as data', () => {
   assert.deepEqual(event.exceptionDetails.stackTrace.callFrames[0].functionName, 'boom');
 });
 
-test('previews hold up to 100 properties, and a level down 10, no deeper', () => {
+test('previews hold up to 100 properties, and nothing below', () => {
   p.context.wide = Object.fromEntries(Array.from({ length: 120 }, (_, i) => [`k${i}`, i]));
   p.context.deep = { child: Object.fromEntries(Array.from({ length: 15 }, (_, i) => [`c${i}`, { grandchild: i }])), list: Array.from({ length: 12 }, (_, i) => i) };
   p.run('console.log(wide, deep)');
@@ -287,16 +268,12 @@ test('previews hold up to 100 properties, and a level down 10, no deeper', () =>
   assert.equal(wide.preview.properties.length, 100);
   assert.equal(wide.preview.overflow, true);
   const [child, list] = deep.preview.properties;
-  assert.equal(child.valuePreview.properties.length, 10);
-  assert.equal(child.valuePreview.overflow, true);
-  assert.deepEqual(child.valuePreview.properties[0], { name: 'c0', type: 'object', value: 'Object' }, 'no preview two levels down');
-  assert.equal(list.valuePreview.subtype, 'array');
-  assert.equal(list.valuePreview.description, 'Array(12)');
-  assert.equal(list.valuePreview.properties.length, 10);
+  assert.equal(child.valuePreview, undefined);
+  assert.deepEqual(list, { name: 'list', type: 'object', subtype: 'array', value: 'Array(12)' });
 });
 
 test("one call's previews stay within their budget, so the relay passes the call on", () => {
-  p.context.huge = Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`k${i}`, Object.fromEntries(Array.from({ length: 10 }, (_, j) => [`v${j}`, 'x'.repeat(5000)]))]));
+  p.context.huge = Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`k${i}`, 'x'.repeat(5000)]));
   p.run('console.log(huge, huge, huge)');
   const json = JSON.stringify(p.entries[0]);
   assert.ok(json.length < 192 * 1024, `${json.length}`);
