@@ -509,6 +509,10 @@ export class Recorder {
     // Without the debugger, nothing else says that the tab closed or loaded a page.
     chrome.tabs.onRemoved.addListener((tabId) => this.onTabRemoved(tabId));
     chrome.tabs.onUpdated.addListener((tabId, change, tab) => this.onTabUpdated(tabId, change, tab));
+    // A tab switched to or away from may show or hide a recorded one, whose video then films it otherwise.
+    chrome.tabs.onActivated?.addListener(() => {
+      for (const session of this.sessions.values()) this.video.activity(session.id);
+    });
     this.ready = Promise.all([Recorder.releaseOrphanedTabs(), video.closeOrphans()]);
   }
 
@@ -865,6 +869,8 @@ export class Recorder {
     if (!message || !this.post(session, message)) return;
     // The end screenshot is the last one.
     if (session.stopping) return;
+    // A hidden tab's video asks for frames often again, to film what the step does.
+    this.video.activity(session.id);
     // Typing reported as its page was left (`leaving`, at pagehide): the
     // next page has replaced it, or is about to, so a screenshot would show
     // that page under this step. It is skipped, saying so, and a step still
@@ -907,8 +913,10 @@ export class Recorder {
       session.documentRequested = null;
     }
     this.trackForSettling(session, method, params, newDocument);
-    if (newDocument) session.document += 1;
     if (newDocument) {
+      session.document += 1;
+      // A hidden tab's video asks for frames often again, to film the new page come in.
+      this.video.activity(session.id);
       // A new top document replaced the step listener and the replay
       // recorder. Injection waits for the document to be idle, so
       // frameNavigated is early enough; the step's screenshot can watch the

@@ -61,6 +61,7 @@ function fakeChrome() {
     /** chrome.tabs.onRemoved and onUpdated listeners. */
     removed: [],
     updated: [],
+    activated: [],
     /** Stylesheets in each tab, from insertCSS, and every insert and removal. */
     css: new Map(),
     cssCalls: [],
@@ -95,6 +96,7 @@ function fakeChrome() {
       },
       onRemoved: event(state.removed),
       onUpdated: event(state.updated),
+      onActivated: event(state.activated),
     },
     webRequest: Object.fromEntries(
       ['onBeforeRequest', 'onSendHeaders', 'onBeforeRedirect', 'onResponseStarted', 'onCompleted', 'onErrorOccurred'].map(
@@ -783,6 +785,11 @@ function fakeVideo() {
   const video = {
     calls: [],
     filming: new Set(),
+    /** Sessions told of activity in their tab, kept apart from `calls`. */
+    activities: [],
+    activity(id) {
+      video.activities.push(id);
+    },
     /** Resolves a stop once set to resolved; by default at once. */
     stopGate: null,
     closeOrphans: async () => {},
@@ -825,6 +832,21 @@ test('a recording films the tab only when asked, after its session-start', async
   assert.deepEqual(host.types(), ['session-start', 'shot', 'session-start', 'shot', 'video-start']);
   assert.equal(recorder.hasVideo(2), true);
   assert.equal(recorder.hasVideo(1), false);
+});
+
+test('a step, a new page and a tab switched to tell the video of activity in the tab', async () => {
+  const host = fakeHost();
+  const video = fakeVideo();
+  const recorder = new Recorder(host, {}, video);
+  await recorder.start(tab(), null, { video: true });
+  const { id } = recorder.sessions.get(7);
+  recorder.onStep(7, { kind: 'click', element: { tag: 'button' }, url: 'https://app.test/' });
+  for (const listener of fake.events) listener({ tabId: 7 }, 'Page.frameNavigated', { frame: { id: 'FRAME-7', url: 'https://app.test/next' } });
+  // A frame inside the page is not a new page.
+  for (const listener of fake.events) listener({ tabId: 7 }, 'Page.frameNavigated', { frame: { id: 'ad', parentId: 'FRAME-7', url: 'https://ads.test/' } });
+  for (const listener of fake.activated) listener({ tabId: 8, windowId: 1 });
+  assert.deepEqual(video.activities, [id, id, id]);
+  await recorder.stopAll();
 });
 
 test('a stop ends the video before the session, and detaches after', async () => {

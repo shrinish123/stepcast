@@ -351,9 +351,10 @@ How the tab is filmed:
   most 5 a second. Chrome sends no screencast frames for a tab that is not the
   one showing in its window (or whose window is minimised), which is where an
   agent's tab usually is, so for such a tab the extension asks for frames
-  itself through the debugger, up to 2 a second while the picture changes and
-  less and less often, down to one every 8 seconds, while it stays the same. (A video that still gets no first
-  frame within 5 seconds does not start; the report says why.) The screencast
+  itself through the debugger: 2 a second while the picture changes and for 3
+  seconds after each step or new page, and less often, down to one every 2
+  seconds, while it stays the same. (A video that still gets no first frame
+  within 5 seconds does not start; the report says why.) The screencast
   and those frames come through the debugger, so the video stops on [pages
   where Chrome refuses it](#pages-where-chrome-refuses-the-debugger), and does
   not come back with the debugger.
