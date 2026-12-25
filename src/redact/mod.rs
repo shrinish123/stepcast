@@ -55,6 +55,12 @@ pub enum Verdict {
     Drop,
 }
 
+/// JSON keys whose [`FieldKey`] is kept, at most: object keys repeat (every
+/// element of an array has the same ones), so most lookups find theirs.
+const MAX_KNOWN_KEYS: usize = 4096;
+/// Longer keys are not kept: they are rarely repeated (cache keys, URLs).
+const MAX_KNOWN_KEY_LEN: usize = 64;
+
 /// Redacts the events of one session and counts what it replaced.
 #[derive(Debug, Default)]
 pub struct Redactor {
@@ -62,6 +68,17 @@ pub struct Redactor {
     memory: SecretMemory,
     /// How deep the redactor is inside encoded values (`?next=%2Fcb%3Ftoken%3D…`).
     nesting: u8,
+    /// What the rules say about JSON keys met so far ([`Redactor::field_key`]).
+    known_keys: HashMap<String, FieldKey>,
+}
+
+/// What [`Redactor::redact_field`] needs to know about a key. It depends on
+/// the key alone, so it is worked out once per key and kept.
+#[derive(Debug, Clone, Copy)]
+struct FieldKey {
+    facts: rules::KeyFacts,
+    /// [`is_url_key`].
+    url: bool,
 }
 
 impl Redactor {
@@ -112,10 +129,17 @@ impl Redactor {
     /// Whether a value is a remembered secret or has a token shape, whatever
     /// key it is stored under.
     fn is_known_or_token_shaped(&self, value: &str) -> bool {
-        self.memory.contains(value)
-            || rules::TOKEN_SHAPES
-                .iter()
-                .any(|shape| !shape.needs_token_like_value && !shape.secrets(value).is_empty())
+        if self.memory.contains(value) {
+            return true;
+        }
+        let candidates = rules::token_shape_candidates(value);
+        rules::TOKEN_SHAPES.iter().enumerate().any(|(index, shape)| {
+            !shape.needs_token_like_value
+                && candidates
+                    .as_ref()
+                    .is_none_or(|candidates| candidates.matched(index))
+                && !shape.secrets(value).is_empty()
+        })
     }
 
     /// Redacts a header map (`{"Authorization": "..."}`) in place.
@@ -188,7 +212,7 @@ impl Redactor {
                     items.iter_mut().for_each(|item| self.redact_json(item));
                 }
             }
-            Value::String(text) => *text = self.redact_text(text),
+            Value::String(text) => self.redact_string(text),
             _ => {}
         }
     }
@@ -217,30 +241,41 @@ impl Redactor {
         self.redact_keys(map);
     }
 
+    /// What the rules say about `key`, kept for the keys met again.
+    fn field_key(&mut self, key: &str) -> FieldKey {
+        if let Some(known) = self.known_keys.get(key) {
+            return *known;
+        }
+        let field = FieldKey {
+            facts: rules::KeyFacts::of(key),
+            url: is_url_key(key),
+        };
+        if key.len() <= MAX_KNOWN_KEY_LEN {
+            if self.known_keys.len() >= MAX_KNOWN_KEYS {
+                self.known_keys.clear();
+            }
+            self.known_keys.insert(key.to_string(), field);
+        }
+        field
+    }
+
     /// Redacts the value of one field of an object by its key.
     fn redact_field(&mut self, key: &str, child: &mut Value) {
+        let FieldKey { facts, url } = self.field_key(key);
         match child {
-            Value::Number(_) if rules::is_counter_key(key) => {}
+            Value::Number(_) if facts.counter => {}
             // `{"Authorization": "Bearer …"}` keeps its scheme, as the header does.
-            Value::String(text) if rules::is_authorization_key(key) && starts_with_auth_scheme(text) => {
+            Value::String(text) if facts.authorization && starts_with_auth_scheme(text) => {
                 *text = self.redact_credential(key, text)
             }
-            Value::String(text) if rules::is_ordinary_value_for(key, text) => {}
-            Value::Object(fields) if rules::is_sensitive_key(key, KeyContext::Data) && is_schema(fields) => {
-                self.redact_schema(fields)
-            }
-            _ if rules::is_sensitive_key(key, KeyContext::Data) => {
-                self.mask_all(child, rules::recall_for(key))
-            }
-            Value::String(text) if is_url_key(key) => *text = self.redact_url_or_text(text),
-            Value::String(text)
-                if rules::may_hold_shaped_secret(key) && rules::is_shaped_secret(key, text) =>
-            {
+            Value::String(text) if facts.is_ordinary_value(text) => {}
+            Value::Object(fields) if facts.sensitive && is_schema(fields) => self.redact_schema(fields),
+            _ if facts.sensitive => self.mask_all(child, rules::recall_for(key)),
+            Value::String(text) if url => *text = self.redact_url_or_text(text),
+            Value::String(text) if facts.shaped && rules::is_shaped_secret(key, text) => {
                 *text = self.mask(text)
             }
-            Value::Number(n)
-                if rules::may_hold_shaped_secret(key) && rules::is_shaped_secret(key, &n.to_string()) =>
-            {
+            Value::Number(n) if facts.shaped && rules::is_shaped_secret(key, &n.to_string()) => {
                 self.mask_leaf(child, Recall::IfTokenLike)
             }
             _ => self.redact_json(child),
@@ -258,6 +293,9 @@ impl Redactor {
     /// The next number to try is kept per key, so many equal keys cost one
     /// lookup each.
     fn redact_keys(&mut self, map: &mut Map<String, Value>) {
+        if !map.keys().any(|key| may_hide_a_secret(key)) {
+            return;
+        }
         let renamed: Vec<Option<String>> = map
             .keys()
             .map(|key| {

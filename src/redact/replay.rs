@@ -597,7 +597,11 @@ impl Redactor {
         });
         let (masked, hits) = self.memory.mask_in(&strings_redacted, MASK);
         self.count += hits;
-        self.mask_token_shapes(&masked)
+        let current = masked.as_deref().unwrap_or(&strings_redacted);
+        match self.token_shapes_masked(current) {
+            Some(out) => out,
+            None => masked.unwrap_or_else(|| strings_redacted.into_owned()),
+        }
     }
 
     /// Text inside a masked element, as stars, keeping its spaces and line
