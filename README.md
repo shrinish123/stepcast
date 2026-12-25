@@ -224,7 +224,8 @@ printed on the page is in the video). So:
 - From the CLI or an agent, video is off unless asked for: `stepcast start
   --video`, or `video: true` on the MCP `start_recording` tool.
 - `stepcast report --no-video <session>` writes `report-no-video.html`, a copy
-  of the report without the video, for sharing. `report.html` keeps its video,
+  of the report without the video, for sharing; it keeps the page replay, which
+  shows the page's text (see [Replay](#replay)). `report.html` keeps its video,
   and `video.webm` stays in the session folder. (Before this, `--no-video`
   rebuilt `report.html` itself; `stepcast report <session>` puts the video
   back.)

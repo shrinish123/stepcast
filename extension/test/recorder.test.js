@@ -1384,3 +1384,25 @@ test('a new top document gets the step listener, the settle watcher and the repl
   assert.ok(fake.scripts[0].files.includes('content/settle.js'));
   await recorder.stopAll();
 });
+
+test('a closed tab with a replay and a video ends the video, then the session; a late batch is refused', async () => {
+  const video = fakeVideo();
+  const { host, recorder } = await settlingRecorder(video);
+  const id = host.sent[0].session;
+  recorder.onReplay(7, 0, batch(0));
+  video.stopGate = deferred();
+  fake.detaches.forEach((listener) => listener({ tabId: 7 }, 'target_closed'));
+  assert.deepEqual(video.calls.at(-1), ['stop', id, 'its tab was closed']);
+  // The page's last batch, or the disarm's, comes while the video ends: the session is over.
+  assert.deepEqual(recorder.onReplay(7, 0, batch(1)), { recording: false, replay: false });
+  for (let i = 0; i < 20; i += 1) await tick();
+  assert.equal(host.types().includes('session-end'), false, 'the last piece of video comes first');
+  video.stopGate.resolve();
+  for (let i = 0; i < 20; i += 1) await tick();
+  assert.deepEqual(
+    host.sent.filter((m) => m.type === 'replay').map((m) => m.seq),
+    [0],
+  );
+  assert.equal(host.types().at(-1), 'session-end');
+  assert.equal(host.sent.at(-1).reason, 'target_closed');
+});

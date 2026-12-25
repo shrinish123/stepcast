@@ -368,7 +368,10 @@ export class Recorder {
     // The host has its answer; nothing from here on throws.
     await this.injectStepListener(session);
     await this.findTopFrame(session);
-    await this.injectReplayRecorder(session);
+    // Not waited for: rrweb's first snapshot of a large page takes a while,
+    // and the start screenshot and the video should not start late for it.
+    // A recorder that arms after the session ended stops at its first batch.
+    this.injectReplayRecorder(session);
     await this.screenshot(session, 'start');
     if (video && this.isCurrent(session) && !session.stopping) {
       await this.video.start(session, (message) => this.post(session, message));

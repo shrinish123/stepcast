@@ -492,6 +492,19 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
         "the report's, rrweb's replayer and the player"
     );
 
+    // A video too large to embed plays from beside the report, with the replay.
+    File::options()
+        .write(true)
+        .open(dir.join(VIDEO_FILE))
+        .unwrap()
+        .set_len(report::EMBED_VIDEO_BYTES + 1)
+        .unwrap();
+    let html = build(&dir, VideoMode::Auto);
+    assert!(html.contains("src=\"video.webm\""));
+    let beside = self::policy(&html);
+    assert!(beside.contains("media-src 'self' file:;"), "{beside}");
+    assert_eq!(beside.matches("'sha256-").count(), 3);
+
     // Without the video, the replay stays, alone, and no media may load.
     let html = build(&dir, VideoMode::Omit);
     assert!(html.contains(r#"id="replay""#));

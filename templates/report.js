@@ -62,7 +62,8 @@
   const tabs = Array.from(document.querySelectorAll('.tabs a'));
   const markTab = () => {
     const target = location.hash ? document.getElementById(location.hash.slice(1)) : null;
-    const section = target?.closest('section');
+    // The replay and the video are under one link.
+    const section = target?.closest('#media') ?? target?.closest('section');
     for (const tab of tabs) {
       if (section && tab.hash === `#${section.id}`) {
         tab.setAttribute('aria-current', 'true');
@@ -227,6 +228,8 @@
         panel.hidden = panel.id !== id;
       }
       if (at !== null) {
+        // Also for a player still on its way.
+        wanted = at;
         pinnedUntil = null;
         players.get(id)?.show(at, false);
         mark(rowAt(at), false);
@@ -250,11 +253,16 @@
         }
       });
       media.querySelector('.media-switch').addEventListener('keydown', (event) => {
-        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') {
+        const at = tabs.findIndex((tab) => tab.getAttribute('aria-controls') === shown);
+        const step = { ArrowLeft: tabs.length - 1, ArrowRight: 1 }[event.key];
+        let next;
+        if (step !== undefined) {
+          next = tabs[(at + step) % tabs.length];
+        } else if (event.key === 'Home' || event.key === 'End') {
+          next = event.key === 'Home' ? tabs[0] : tabs[tabs.length - 1];
+        } else {
           return;
         }
-        const at = tabs.findIndex((tab) => tab.getAttribute('aria-controls') === shown);
-        const next = tabs[(at + (event.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
         select(next.getAttribute('aria-controls'));
         next.focus();
         event.preventDefault();

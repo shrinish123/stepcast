@@ -1666,7 +1666,7 @@ mod tests {
             r#"id="replay""#,
             r#"id="media""#,
             "replay-events",
-            "#media",
+            r##"href="#media""##,
             "data-at=",
             "data-start=",
             r#"class="seek""#,
