@@ -41,6 +41,12 @@
 export const MAX_TEXT_BYTES = 1024 * 1024;
 /** The pictures sent at most, in bytes. */
 export const MAX_IMAGE_BYTES = 64 * 1024;
+/**
+ * Characters of a text body sent, at most: what the report keeps of one
+ * (MAX_BODY in src/report/model.rs). The rest is not sent (`truncated`),
+ * which keeps the host from redacting four times what anyone sees.
+ */
+export const SENT_TEXT_UNITS = 256 * 1024;
 /** The bodies one recording sends at most, in UTF-16 units of their text (base64 for pictures). */
 export const SESSION_BUDGET_UNITS = 32 * 1024 * 1024;
 /** Bodies read from the debugger at once. */
@@ -178,12 +184,12 @@ export function bodyParams(requestId, mimeType, kind, result, budget) {
   if (kind === 'image') {
     const size = base64 ? base64Length(body) : utf8Length(body);
     if (size > MAX_IMAGE_BYTES) return { ...params, base64Encoded: base64, size, omitted: OMITTED.image };
-    return withinBudget({ ...params, base64Encoded: base64, size }, body, budget);
+    return withinBudget({ ...params, base64Encoded: base64, size }, body, false, budget);
   }
   if (!base64) {
     const size = utf8Length(body);
     if (size > MAX_TEXT_BYTES) return { ...params, size, omitted: tooLarge(size) };
-    return withinBudget({ ...params, size }, body, budget);
+    return withinBudget({ ...params, size }, ...firstPart(body), budget);
   }
   // Text Chrome sent as base64 (it does for a body it could not decode as
   // its charset says, or with no MIME type): sent as text when it is UTF-8.
@@ -191,12 +197,21 @@ export function bodyParams(requestId, mimeType, kind, result, budget) {
   if (encoded > MAX_TEXT_BYTES) return { ...params, base64Encoded: true, size: encoded, omitted: tooLarge(encoded) };
   const text = decodeUtf8(body);
   if (text === null) return { ...params, base64Encoded: true, size: encoded, omitted: OMITTED.binary };
-  return withinBudget({ ...params, size: utf8Length(text) }, text, budget);
+  return withinBudget({ ...params, size: utf8Length(text) }, ...firstPart(text), budget);
 }
 
-function withinBudget(params, body, budget) {
+/** The first SENT_TEXT_UNITS of a text body, never half a character, and whether that is not all of it. */
+function firstPart(text) {
+  if (text.length <= SENT_TEXT_UNITS) return [text, false];
+  let end = SENT_TEXT_UNITS;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return [text.slice(0, end), true];
+}
+
+function withinBudget(params, body, truncated, budget) {
   if (body.length > budget) return { ...params, omitted: OMITTED.budget };
-  return { ...params, body };
+  return truncated ? { ...params, body, truncated: true } : { ...params, body };
 }
 
 /** What is known of one request until it ends. */
@@ -264,6 +279,12 @@ export class ResponseBodies {
     request.status = params.response?.status;
     request.mimeType = typeof params.response?.mimeType === 'string' ? params.response.mimeType : '';
     request.responded = true;
+    // What the server said it sends: at least the bytes on the wire, a
+    // floor for the body when no dataReceived comes (a cached response).
+    const headers = params.response?.headers ?? {};
+    const name = Object.keys(headers).find((key) => key.toLowerCase() === 'content-length');
+    const declared = name === undefined ? NaN : Number(headers[name]);
+    request.declared = Number.isSafeInteger(declared) && declared >= 0 ? declared : null;
   }
 
   /** A Network.dataReceived: counts the bytes of the body. */
@@ -299,7 +320,9 @@ export class ResponseBodies {
     this.requests.delete(id);
     const kind = bodyKind(request);
     if (kind === null) return;
-    const { mimeType, decoded } = request;
+    const { mimeType } = request;
+    // Never read a body known to be too big, from what came in or what the server declared.
+    const decoded = request.decoded ?? (request.declared > MAX_TEXT_BYTES ? request.declared : null);
     const say = (fields) => this.options.post({ requestId: id, mimeType, base64Encoded: false, ...fields }, t);
     if (kind === 'binary' && decoded !== null) say({ base64Encoded: true, size: decoded, omitted: OMITTED.binary });
     // Known to be too big from what came in: not read at all.

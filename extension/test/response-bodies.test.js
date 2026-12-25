@@ -12,6 +12,7 @@ import {
   SESSION_BUDGET_UNITS,
   base64Length,
   bodyKind,
+  SENT_TEXT_UNITS,
   bodyParams,
   decodeUtf8,
   isTextType,
@@ -306,4 +307,14 @@ test('nothing is read while the debugger is away or the recording stops, and a s
   const started = Date.now();
   await log.drain(10);
   assert.ok(Date.now() - started < 500);
+});
+
+test('a text body past SENT_TEXT_UNITS sends its first part, marked, never half a character', () => {
+  const long = `${'a'.repeat(SENT_TEXT_UNITS - 1)}😀tail`;
+  const params = bodyParams('9', 'text/plain', 'text', { body: long, base64Encoded: false }, 10 * SENT_TEXT_UNITS);
+  assert.equal(params.truncated, true);
+  assert.equal(params.body, 'a'.repeat(SENT_TEXT_UNITS - 1), 'the emoji is left out whole');
+  assert.equal(params.size, new TextEncoder().encode(long).length, 'the size is of the whole body');
+  const short = bodyParams('10', 'text/plain', 'text', { body: 'short', base64Encoded: false }, 100);
+  assert.equal(short.truncated, undefined);
 });

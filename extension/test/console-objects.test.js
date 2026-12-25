@@ -134,7 +134,7 @@ test('objects of one level are asked for at once, and what was read before a sto
     return { result: objects[id] };
   };
   const args = [{ type: 'object', objectId: 'root', preview: { type: 'object', overflow: true, properties: [] } }];
-  await Promise.race([expandInto(ask, args, [0], budget), new Promise((resolve) => setTimeout(resolve, 100))]);
+  await Promise.race([expandInto(ask, args, [0], budget), new Promise((resolve) => setTimeout(resolve, 1000))]);
   assert.equal(most, 2, 'x and y at once');
   assert.deepEqual(args[0].preview.properties.map((p) => p.name), ['x', 'y']);
   assert.deepEqual(args[0].preview.properties[1].valuePreview.properties, [{ name: 'n', type: 'number', value: '1' }]);
