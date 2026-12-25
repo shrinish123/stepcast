@@ -77,20 +77,29 @@ fn grew(size: u64) {
 static GLOBAL: Counting = Counting;
 
 /// Instructions retired by this process so far (Apple's rusage v4).
+/// Fails rather than report a count of 0 that would read as a result.
 fn instructions() -> u64 {
     #[cfg(target_os = "macos")]
-    unsafe {
-        let mut info: libc::rusage_info_v4 = std::mem::zeroed();
-        let ok = libc::proc_pid_rusage(
-            libc::getpid(),
-            libc::RUSAGE_INFO_V4,
-            (&raw mut info).cast::<libc::rusage_info_t>(),
+    {
+        // SAFETY: proc_pid_rusage fills at most the struct it is given.
+        let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            libc::proc_pid_rusage(
+                libc::getpid(),
+                libc::RUSAGE_INFO_V4,
+                (&raw mut info).cast::<libc::rusage_info_t>(),
+            )
+        };
+        assert_eq!(
+            ok,
+            0,
+            "proc_pid_rusage failed: {}",
+            std::io::Error::last_os_error()
         );
-        if ok == 0 {
-            return info.ri_instructions;
-        }
+        info.ri_instructions
     }
-    0
+    #[cfg(not(target_os = "macos"))]
+    panic!("the engine benchmarks count instructions with proc_pid_rusage, which only macOS has")
 }
 
 /// What one run of one phase measured.
@@ -271,6 +280,8 @@ fn run_phase(phase: &str, scale: usize, work: &Path) -> Measure {
                 store.handle(msg).expect("handling a message");
                 if caught_up {
                     store.flush().unwrap();
+                } else {
+                    store.flush_due(Instant::now()).unwrap();
                 }
                 latencies
                     .get_mut(kind)

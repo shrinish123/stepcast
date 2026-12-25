@@ -105,6 +105,35 @@ const TEXT_NODE: u64 = 3;
 const CDATA_NODE: u64 = 4;
 const COMMENT_NODE: u64 = 5;
 
+/// Pieces of a text replaced in place, in order.
+#[derive(Default)]
+struct Splice(Vec<(std::ops::Range<usize>, String)>);
+
+impl Splice {
+    /// Notes that `range`, holding `was`, becomes `now` if that differs.
+    fn replace(&mut self, range: std::ops::Range<usize>, was: &str, now: Option<String>) {
+        if let Some(now) = now.filter(|now| now != was) {
+            self.0.push((range, now));
+        }
+    }
+
+    /// The text with the pieces replaced; `None` when there are none.
+    fn apply(self, text: &str) -> Option<String> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0;
+        for (range, now) in self.0 {
+            out.push_str(&text[last..range.start]);
+            out.push_str(&now);
+            last = range.end;
+        }
+        out.push_str(&text[last..]);
+        Some(out)
+    }
+}
+
 /// A URL in CSS: `url(…)`, quoted or not, or an `@import` string, escapes
 /// and all (`url(a\).png?token=…)` is one URL). One of groups 1 to 5 is the
 /// URL.
@@ -331,11 +360,25 @@ struct Placed {
     parent: Option<u64>,
 }
 
+/// The most nodes a [`ReplayPage`] keeps, about 30 MB: a page's document is
+/// a few thousand, but a long session on one page that keeps adding and
+/// removing parts of it leaves behind the nodes inside each removed part,
+/// which rrweb does not list (it removes the part's top node only).
+const MAX_NODES: usize = 500_000;
+
 /// What is known of the document being replayed: each node rrweb has
 /// described, by id, from the last full snapshot on. A new full snapshot
 /// starts it again; until the first, there is no document for incremental
 /// events to change, so they are left out.
-#[derive(Debug, Default)]
+///
+/// Memory stays bounded: past [`MAX_NODES`], the nodes cut off from the
+/// document (inside a part that was removed) are forgotten, which changes
+/// nothing for them: a node cut off is masked, and so is one not known, and
+/// changes to either are left out or masked. What is known of form fields
+/// and editors is kept whole, so a field moved back keeps what made it
+/// secret. If the document itself is still that large, the page is lost
+/// track of, as when events were lost, until the next full snapshot.
+#[derive(Debug)]
 pub struct ReplayPage {
     nodes: HashMap<u64, Placed>,
     /// The elements marked `data-stepcast-mask`, now or before: a mark stays
@@ -358,6 +401,7 @@ pub struct ReplayPage {
     /// The editors (`contenteditable`, not `false`), whose text is typed.
     editors: HashSet<u64>,
     has_snapshot: bool,
+    max_nodes: usize,
     /// The URLs the page shows something from outside masked elements,
     /// redacted, by their hash ([`url_key`]): in attributes and in CSS. An
     /// asset is kept only for one of them.
@@ -365,6 +409,12 @@ pub struct ReplayPage {
     /// The node each constructed stylesheet (rrweb's `styleId`) was adopted
     /// by, so the URLs of one a masked element adopts are not counted.
     style_owners: HashMap<u64, u64>,
+}
+
+impl Default for ReplayPage {
+    fn default() -> Self {
+        Self::with_max_nodes(MAX_NODES)
+    }
 }
 
 /// How long after a secret field is removed a field added in its place
@@ -398,6 +448,69 @@ impl ReplayPage {
         Self::default()
     }
 
+    fn with_max_nodes(max_nodes: usize) -> Self {
+        Self {
+            nodes: HashMap::new(),
+            marked: HashSet::new(),
+            fields: HashMap::new(),
+            secret_ids: HashSet::new(),
+            replaced: Vec::new(),
+            now: 0.0,
+            adding_in_place: false,
+            editors: HashSet::new(),
+            has_snapshot: false,
+            max_nodes,
+            urls: HashSet::new(),
+            style_owners: HashMap::new(),
+        }
+    }
+
+    /// How many nodes the page keeps.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Forgets the nodes cut off from the document, once more than
+    /// [`MAX_NODES`] are kept; loses track of a document still larger than
+    /// three quarters of it.
+    fn bound(&mut self) {
+        if self.nodes.len() <= self.max_nodes {
+            return;
+        }
+        let mut attached: HashMap<u64, bool> = HashMap::with_capacity(self.nodes.len());
+        let ids: Vec<u64> = self.nodes.keys().copied().collect();
+        let mut chain = Vec::new();
+        for id in ids {
+            chain.clear();
+            let mut at = id;
+            // Up to the top document, a node not known, or a known answer.
+            let found = loop {
+                if let Some(&known) = attached.get(&at) {
+                    break known;
+                }
+                if chain.len() >= MAX_DEPTH {
+                    break false;
+                }
+                let Some(placed) = self.nodes.get(&at) else {
+                    break false;
+                };
+                chain.push(at);
+                match placed.parent {
+                    None => break true,
+                    Some(parent) => at = parent,
+                }
+            };
+            for &id in &chain {
+                attached.insert(id, found);
+            }
+        }
+        self.nodes.retain(|id, _| attached.get(id) == Some(&true));
+        if self.nodes.len() > self.max_nodes / 4 * 3 {
+            self.lose_track();
+        }
+    }
+
     /// Forgets the document, for when events of it were lost: the changes
     /// that follow cannot be placed until the next full snapshot.
     pub fn lose_track(&mut self) {
@@ -422,6 +535,7 @@ impl ReplayPage {
         if marked {
             self.marked.insert(id);
         }
+        self.bound();
     }
 
     /// What the element `id` is, for the nodes in it; `Other` for a document.
@@ -877,9 +991,9 @@ impl Redactor {
             _ if text.is_empty() => Some(text),
             // A stylesheet inside a masked element styles the whole page; an
             // element's own style shows images in it.
-            (_, "style") if masked => Some(self.redact_css(&without_css_urls(&text))),
-            (_, "_csstext") => Some(self.counting(!masked, |r| r.redact_css(&text))),
-            (_, "style") => Some(self.redact_css(&text)),
+            (_, "style") if masked => Some(self.redact_css_owned(without_css_urls(&text))),
+            (_, "_csstext") => Some(self.counting(!masked, |r| r.redact_css_owned(text))),
+            (_, "style") => Some(self.redact_css_owned(text)),
             (_, "srcset") => Some(self.redact_srcset(&text, tag == Tag::Image)),
             // A `javascript:` URL is code.
             _ if URL_ATTRIBUTES.contains(&name) && is_javascript_url(&text) => None,
@@ -957,7 +1071,7 @@ impl Redactor {
             _ if text.trim().is_empty() => text,
             // A stylesheet's text is no text the page shows; rrweb does not
             // mask it either.
-            Tag::Style => self.counting(!masked, |r| r.redact_css(&text)),
+            Tag::Style => self.counting(!masked, |r| r.redact_css_owned(text)),
             _ if masked => self.mask_text(&text),
             _ if editor => {
                 let text = self.mask_token_prefixes(&text);
@@ -987,43 +1101,52 @@ impl Redactor {
     /// `--token-color:#fff` as secrets named by their keys, which would break
     /// the page's styles for nothing.
     fn redact_css(&mut self, css: &str) -> String {
+        self.css_changed(css).unwrap_or_else(|| css.to_string())
+    }
+
+    /// [`Redactor::redact_css`] of a CSS text we own, kept as it is when
+    /// nothing in it changes.
+    fn redact_css_owned(&mut self, css: String) -> String {
+        self.css_changed(&css).unwrap_or(css)
+    }
+
+    /// [`Redactor::redact_css`], or `None` when the CSS comes out as it went
+    /// in, as nearly every stylesheet does: the URLs are redacted in turn,
+    /// and the text rebuilt only around those that changed.
+    fn css_changed(&mut self, css: &str) -> Option<String> {
         if css.trim().is_empty() {
-            return css.to_string();
+            return None;
         }
-        let urls_redacted = CSS_URL.replace_all(css, |caps: &regex::Captures| {
-            let whole = caps.get(0).expect("group 0");
+        let mut spliced = Splice::default();
+        for caps in CSS_URL.captures_iter(css) {
             let url = (1..=5)
                 .find_map(|group| caps.get(group))
                 .expect("one URL group matches");
-            let redacted = self.redact_page_url(url.as_str());
-            // The page reads `a\).png` as `a).png`, and asks for that.
-            if redacted.contains('\\') {
-                self.replay_urls
-                    .push(url_key(&CSS_ESCAPE.replace_all(&redacted, "$1")));
-            }
-            format!(
-                "{}{}{}",
-                &whole.as_str()[..url.start() - whole.start()],
-                redacted,
-                &whole.as_str()[url.end() - whole.start()..]
-            )
-        });
+            let changed = self.url_changed(url.as_str());
+            // Every URL a stylesheet names is one the page shows, as redacted.
+            self.note_page_url(changed.as_deref().unwrap_or(url.as_str()));
+            spliced.replace(url.range(), url.as_str(), changed);
+        }
+        let urls_redacted = spliced.apply(css);
         // URLs in other strings: `image-set("…" 1x)`, custom properties.
-        let strings_redacted = CSS_STRING.replace_all(&urls_redacted, |caps: &regex::Captures| {
-            let whole = caps.get(0).expect("group 0");
+        let current = urls_redacted.as_deref().unwrap_or(css);
+        let mut spliced = Splice::default();
+        for caps in CSS_STRING.captures_iter(current) {
+            // A comment has neither group.
             let Some(text) = caps.get(1).or_else(|| caps.get(2)) else {
-                // A comment.
-                return whole.as_str().to_string();
+                continue;
             };
-            if !url::looks_like_url(text.as_str()) {
-                return whole.as_str().to_string();
+            if url::looks_like_url(text.as_str()) {
+                spliced.replace(text.range(), text.as_str(), self.url_changed(text.as_str()));
             }
-            let quote = &whole.as_str()[..1];
-            format!("{quote}{}{quote}", self.redact_url(text.as_str()))
-        });
+        }
+        let strings_redacted = spliced.apply(current).or(urls_redacted);
+        let current = strings_redacted.as_deref().unwrap_or(css);
         // The strings in an `image-set()` are images the page shows.
-        if IMAGE_SET.is_match(&strings_redacted) {
-            for inside in IMAGE_SET.captures_iter(&strings_redacted) {
+        if (current.contains("set(") || current.contains("SET(") || current.contains("Set("))
+            && IMAGE_SET.is_match(current)
+        {
+            for inside in IMAGE_SET.captures_iter(current) {
                 let without_urls = CSS_URL.replace_all(&inside[1], "");
                 for string in CSS_STRING.captures_iter(&without_urls) {
                     if let Some(text) = string.get(1).or_else(|| string.get(2)) {
@@ -1033,13 +1156,11 @@ impl Redactor {
                 }
             }
         }
-        let (masked, hits) = self.memory.mask_in(&strings_redacted, MASK);
+        let (masked, hits) = self.memory.mask_in(current, MASK);
         self.count += hits;
-        let current = masked.as_deref().unwrap_or(&strings_redacted);
-        match self.token_shapes_masked(current) {
-            Some(out) => out,
-            None => masked.unwrap_or_else(|| strings_redacted.into_owned()),
-        }
+        self.token_shapes_masked(masked.as_deref().unwrap_or(current))
+            .or(masked)
+            .or(strings_redacted)
     }
 
     /// Runs `f`; unless `counted`, the URLs it names let no asset through
@@ -1060,8 +1181,17 @@ impl Redactor {
     /// asset through.
     fn redact_page_url(&mut self, url: &str) -> String {
         let redacted = self.redact_url(url);
-        self.replay_urls.push(url_key(&redacted));
+        self.note_page_url(&redacted);
         redacted
+    }
+
+    /// Notes `url`, redacted, as one the page shows; a CSS URL with escapes
+    /// (`a\).png`) also as the page reads it (`a).png`), which it asks for.
+    fn note_page_url(&mut self, url: &str) {
+        self.replay_urls.push(url_key(url));
+        if url.contains('\\') {
+            self.replay_urls.push(url_key(&CSS_ESCAPE.replace_all(url, "$1")));
+        }
     }
 
     /// A `srcset`: each candidate's URL gets the URL pass, its descriptors
@@ -1710,6 +1840,104 @@ fn is_css_property(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Redactor {
+        /// [`Redactor::redact_css`] as it was before it stopped rebuilding
+        /// every URL, noting the URLs the page shows as it did.
+        fn redact_css_as_before(&mut self, css: &str) -> String {
+            if css.trim().is_empty() {
+                return css.to_string();
+            }
+            let urls_redacted = CSS_URL.replace_all(css, |caps: &regex::Captures| {
+                let whole = caps.get(0).expect("group 0");
+                let url = (1..=5)
+                    .find_map(|group| caps.get(group))
+                    .expect("one URL group matches");
+                let redacted = self.redact_page_url(url.as_str());
+                format!(
+                    "{}{}{}",
+                    &whole.as_str()[..url.start() - whole.start()],
+                    redacted,
+                    &whole.as_str()[url.end() - whole.start()..]
+                )
+            });
+            // URLs in other strings: `image-set("…" 1x)`, custom properties.
+            let strings_redacted = CSS_STRING.replace_all(&urls_redacted, |caps: &regex::Captures| {
+                let whole = caps.get(0).expect("group 0");
+                let Some(text) = caps.get(1).or_else(|| caps.get(2)) else {
+                    // A comment.
+                    return whole.as_str().to_string();
+                };
+                if !url::looks_like_url(text.as_str()) {
+                    return whole.as_str().to_string();
+                }
+                let quote = &whole.as_str()[..1];
+                format!("{quote}{}{quote}", self.redact_url(text.as_str()))
+            });
+            if IMAGE_SET.is_match(&strings_redacted) {
+                for inside in IMAGE_SET.captures_iter(&strings_redacted) {
+                    let without_urls = CSS_URL.replace_all(&inside[1], "");
+                    for string in CSS_STRING.captures_iter(&without_urls) {
+                        if let Some(text) = string.get(1).or_else(|| string.get(2)) {
+                            self.replay_urls
+                                .push(url_key(&CSS_ESCAPE.replace_all(text.as_str(), "$1")));
+                        }
+                    }
+                }
+            }
+            let (masked, hits) = self.memory.mask_in(&strings_redacted, MASK);
+            self.count += hits;
+            let current = masked.as_deref().unwrap_or(&strings_redacted);
+            match self.token_shapes_masked(current) {
+                Some(out) => out,
+                None => masked.unwrap_or_else(|| strings_redacted.into_owned()),
+            }
+        }
+    }
+
+    #[test]
+    fn css_is_redacted_as_before() {
+        let pieces = [
+            ".a{color:red}",
+            "url(https://cdn.test/a.png)",
+            "url('https://cdn.test/a.png?token=abc123def456ghi')",
+            "url(\"/img/x.png?v=3\")",
+            "url(data:image/png;base64,iVBORw0KGgo=)",
+            "@import 'https://cdn.test/x.css?sig=s3cr3tSig123';",
+            "@import \"theme.css\";",
+            "content:'sk_live_51HxyzABCDEF0123456789abcd';",
+            "--u:'/p?access_token=SECRET2';",
+            "/* url(https://x.test/?token=abc123def456) */",
+            "content:\"KEEP: a/b\";",
+            "font-family:'Inter';",
+            "background:image-set(\"https://cdn.test/a.png?token=t0k3nValue99\" 1x);",
+            "  ",
+            "\n",
+            "abc123def456ghi",
+            "Bearer abcdefgh12345678ijkl",
+            "content:'\\'';",
+            "url(  https://a.test/b?c=d  )",
+            "mask:url(https://cdn.test/a\\).png?token=abc123def456ghi);",
+            "background:image-set('https://cdn.test/b.png' 1x, url(https://cdn.test/c.png) 2x);",
+        ];
+        let (mut fast, mut slow) = (Redactor::new(), Redactor::new());
+        let mut seed = 0x51ED_2701_9C4A_7B31u64;
+        for _ in 0..4_000 {
+            let mut css = String::new();
+            for _ in 0..1 + seed % 6 {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                css.push_str(pieces[(seed >> 33) as usize % pieces.len()]);
+            }
+            assert_eq!(fast.redact_css(&css), slow.redact_css_as_before(&css), "{css:?}");
+            assert_eq!(fast.count(), slow.count(), "{css:?}");
+            // The URLs the page shows are noted as they were.
+            assert_eq!(fast.replay_urls, slow.replay_urls, "{css:?}");
+            fast.replay_urls.clear();
+            slow.replay_urls.clear();
+        }
+    }
     use crate::redact::MASK;
     use serde_json::json;
 
@@ -1741,6 +1969,82 @@ mod tests {
 
     fn redact(r: &mut Redactor, page: &mut ReplayPage, event: Value) -> Value {
         r.redact_replay_event(page, event).expect("kept")
+    }
+
+    /// A mutation adding a `<div>` with `children` text nodes under the body,
+    /// ids from `first`, and removing the `<div>` added before it, whose text
+    /// nodes rrweb does not list.
+    fn churn(first: u64, children: u64) -> Value {
+        let mut adds =
+            vec![json!({"parentId": 4, "nextId": null, "node": element(first, "div", json!({}), vec![])})];
+        for k in 1..=children {
+            adds.push(json!({"parentId": first, "nextId": null, "node": text(first + k, "row text")}));
+        }
+        let removes = if first > 100 {
+            vec![json!({"parentId": 4, "id": first - children - 1})]
+        } else {
+            vec![]
+        };
+        mutation(json!({"texts": [], "attributes": [], "removes": removes, "adds": adds}))
+    }
+
+    #[test]
+    fn a_long_session_on_one_page_keeps_a_bounded_node_map() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::with_max_nodes(1000);
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(10, "p", json!({}), vec![text(11, "kept")])]),
+        );
+        let mut first = 101;
+        let mut largest = 0;
+        for _ in 0..2000 {
+            redact(&mut r, &mut page, churn(first, 9));
+            largest = largest.max(page.len());
+            first += 10;
+        }
+        assert!(largest <= 1000, "{largest} nodes kept");
+        assert!(page.has_snapshot(), "the document itself is small");
+        // The document's own nodes, and the part added last, are still known.
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({"texts": [
+            {"id": 11, "value": "still here"},
+            {"id": first - 9, "value": "last part"},
+            {"id": 105, "value": "in a part removed long ago"}
+        ], "attributes": [], "removes": [], "adds": []})),
+        );
+        let texts = out["data"]["texts"].as_array().unwrap();
+        assert_eq!(texts[0]["value"], "still here");
+        assert_eq!(texts[1]["value"], "last part");
+        assert!(
+            texts.len() == 2
+                || texts[2]["value"]
+                    .as_str()
+                    .unwrap()
+                    .chars()
+                    .all(|c| c == '*' || c == ' '),
+            "a node cut off is left out or masked: {out}"
+        );
+    }
+
+    #[test]
+    fn a_document_too_large_to_keep_is_lost_track_of() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::with_max_nodes(100);
+        let rows: Vec<Value> = (0..200).map(|k| text(10 + k, "row")).collect();
+        let _ = r.redact_replay_event(&mut page, snapshot(rows));
+        let change = mutation(
+            json!({"texts": [{"id": 11, "value": "x"}], "attributes": [], "removes": [], "adds": []}),
+        );
+        let kept = r.redact_replay_event(&mut page, change);
+        assert!(
+            kept.is_none_or(|out| out["data"]["texts"].as_array().is_none_or(Vec::is_empty)),
+            "nothing is placed on a page that is not tracked"
+        );
+        assert!(page.len() <= 100);
     }
 
     #[test]

@@ -9,6 +9,15 @@
 import { readFileSync } from 'node:fs';
 
 const COLUMNS = {
+  // Per process, as the system counts it: every thread (see run.js).
+  'page process CPU (OS) ms/s': (r) => osRate(r, 'page'),
+  'extension process CPU (OS) ms/s': (r) => osRate(r, 'extension'),
+  'browser CPU (OS) ms/s': (r) => osRate(r, 'browser'),
+  'GPU CPU (OS) ms/s': (r) => osRate(r, 'gpu'),
+  'all CPU (OS) ms/s': (r) => osRate(r, 'all'),
+  // Chrome processes that ended during the scenario, whose CPU after the first reading "all" misses.
+  'processes ended': (r) => r.osCpu?.exited,
+  // From the trace's task events.
   'page main CPU ms/s': (r) => r.cpu?.pageMain / (r.wallMs / 1000),
   'extension scripts in page ms/s': (r) => r.cpu?.pageExtensionScripts / (r.wallMs / 1000),
   'page process CPU ms/s': (r) => r.cpu?.pageProcess / (r.wallMs / 1000),
@@ -29,18 +38,33 @@ const COLUMNS = {
   'start LoAF blocking ms': (r) => r.start?.loafBlockingMs,
   'start long task ms': (r) => r.start?.longTaskMs,
   'page heap MB': (r) => r.memory?.pageHeapMb,
+  // The page renderer by allocator (memory-infra), which resident size on macOS does not show reliably.
+  'page Blink heap MB': (r) => r.memory?.pageAllocatorsMb?.blinkGc,
+  'page PartitionAlloc MB': (r) => r.memory?.pageAllocatorsMb?.partitionAlloc,
   'worker heap MB': (r) => r.memory?.swHeapMb,
   'page RSS MB': (r) => r.memory?.pageRssMb,
   'extension RSS MB': (r) => r.memory?.extensionRssMb,
   'browser RSS MB': (r) => r.memory?.browserRssMb,
   'host RSS MB': (r) => r.memory?.hostRssMb,
   // While the scenario ran; older results only have the whole session's.
-  'host msgs/s': (r) => ((r.window ?? r.host) ? (r.window ?? r.host).messages / (r.wallMs / 1000) : null),
-  'host KB/s': (r) => ((r.window ?? r.host) ? (r.window ?? r.host).bytes / 1024 / (r.wallMs / 1000) : null),
+  // Over the span the tap's counts cover, inside the scenario's marks.
+  'host msgs/s': (r) => (r.window ? r.window.messages / (hostSpanMs(r) / 1000) : null),
+  'host KB/s': (r) => (r.window ? r.window.bytes / 1024 / (hostSpanMs(r) / 1000) : null),
   'saved MB': (r) => (r.savedBytes ?? 0) / 1024 / 1024,
   'stop ms': (r) => r.stop?.ms,
   load: (r) => r.load,
 };
+
+/** CPU ms per second of process `name` of `r`, as the system counts it. */
+function osRate(r, name) {
+  const ms = r.osCpu?.[name];
+  return Number.isFinite(ms) && r.osCpu.spanMs > 0 ? ms / (r.osCpu.spanMs / 1000) : null;
+}
+
+/** The span the host counts of `r` cover, in ms: the tap's save times, or the scenario's for older results. */
+function hostSpanMs(r) {
+  return r.window?.ms > 0 ? r.window.ms : r.wallMs;
+}
 
 function median(values) {
   const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
@@ -58,11 +82,12 @@ function format(stat) {
 
 const [file, ...rest] = process.argv.slice(2);
 const columnsArg = rest[0] === '--columns' ? rest[1].split(',') : null;
-const results = readFileSync(file, 'utf8')
+const all = readFileSync(file, 'utf8')
   .split('\n')
   .filter(Boolean)
-  .map((line) => JSON.parse(line))
-  .filter((r) => !r.error);
+  .map((line) => JSON.parse(line));
+const results = all.filter((r) => !r.error);
+const failures = all.filter((r) => r.error);
 const groups = new Map();
 for (const r of results) {
   const key = `${r.scenario}|${r.variant}|${r.mode}`;
@@ -76,4 +101,14 @@ for (const [key, runs] of groups) {
   const [scenario, variant, mode] = key.split('|');
   const cells = names.map((name) => format(median(runs.map(COLUMNS[name]))));
   console.log(`| ${scenario} | ${variant} | ${mode} | ${runs.length} | ${cells.join(' | ')} |`);
+}
+if (failures.length > 0) {
+  // Left out of the table above, which a failed run would otherwise thin out unseen.
+  console.log(`\n${failures.length} of ${all.length} runs failed:`);
+  const counts = new Map();
+  for (const r of failures) {
+    const key = `${r.scenario} ${r.variant} ${r.mode}: ${r.error}`;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  for (const [key, count] of counts) console.log(`- ${count} × ${key}`);
 }

@@ -17,7 +17,9 @@ use serde::de::{DeserializeOwned, Error as _};
 pub const MAX_DEPTH: usize = 512;
 
 /// The levels serde_json reads with its default limit.
-const SERDE_DEPTH: usize = 128;
+/// (serde_json's limit of 128 counts the levels it may still open, so it
+/// refuses the 128th.)
+const SERDE_DEPTH: usize = 127;
 
 /// How deeply the arrays and objects in `bytes` nest, ignoring brackets
 /// inside strings. Reads JSON that is not valid too, which then fails to parse.
@@ -142,6 +144,25 @@ mod tests {
         assert_eq!(leading_type(br#"{"type":"cdp"#), None);
         assert_eq!(leading_type(br#"{"types":"cdp"}"#), None);
         assert_eq!(leading_type(b""), None);
+    }
+
+    #[test]
+    fn reads_json_at_and_around_serde_depth() {
+        // On a thread with room to spare, as above.
+        let read = std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn(|| {
+                [127, 128, 129, 200]
+                    .map(|levels| (levels, from_slice::<Value>(nested(levels).as_bytes()).is_ok()))
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        for (levels, ok) in read {
+            assert!(ok, "{levels} levels");
+        }
+        assert!(serde_json::from_str::<Value>(&nested(SERDE_DEPTH)).is_ok());
+        assert!(serde_json::from_str::<Value>(&nested(SERDE_DEPTH + 1)).is_err());
     }
 
     #[test]

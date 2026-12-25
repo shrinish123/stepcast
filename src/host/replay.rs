@@ -30,6 +30,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 /// The replay events of a session, one JSON rrweb event per line.
 pub const REPLAY_FILE: &str = "replay.jsonl";
@@ -156,6 +157,8 @@ struct Writer {
     asset_bytes: u64,
     /// The line being written, reused from one event to the next.
     line: Vec<u8>,
+    /// When `file` was last written out ([`super::store::flush_if_due`]).
+    flushed_at: Instant,
 }
 
 impl Writer {
@@ -242,6 +245,7 @@ impl ReplayLog {
                 assets: HashSet::new(),
                 asset_bytes: 0,
                 line: Vec::new(),
+                flushed_at: Instant::now(),
             },
             received: false,
             segments: VecDeque::new(),
@@ -306,9 +310,19 @@ impl ReplayLog {
     }
 
     /// Writes what is buffered to disk.
-    pub(super) fn flush(&mut self) -> Result<()> {
+    pub(super) fn flush(&mut self, now: Instant) -> Result<()> {
         if let Some(file) = &mut self.writer.file {
             file.flush().context("writing replay.jsonl")?;
+        }
+        self.writer.flushed_at = now;
+        Ok(())
+    }
+
+    /// Writes what is buffered if it is due ([`super::store::flush_if_due`]).
+    pub(super) fn flush_due(&mut self, now: Instant) -> Result<()> {
+        if let Some(file) = &mut self.writer.file {
+            super::store::flush_if_due(file, &mut self.writer.flushed_at, now)
+                .context("writing replay.jsonl")?;
         }
         Ok(())
     }
@@ -373,7 +387,7 @@ mod tests {
         save(&mut log, &mut r, "a", 0, snapshot(1));
         // Batch 2 comes before batch 1: held until 1 comes.
         save(&mut log, &mut r, "a", 2, vec![scroll(3)]);
-        log.flush().unwrap();
+        log.flush(Instant::now()).unwrap();
         assert_eq!(times(tmp.path()), [1, 1]);
         save(&mut log, &mut r, "a", 1, vec![scroll(2)]);
         let meta = log.finish().unwrap().unwrap();
@@ -445,7 +459,7 @@ mod tests {
         for seq in 2..=HELD_BATCHES as u64 + 1 {
             save(&mut log, &mut r, "a", seq, vec![scroll(seq)]);
         }
-        log.flush().unwrap();
+        log.flush(Instant::now()).unwrap();
         assert_eq!(times(tmp.path()), [1, 1], "held");
         let next = HELD_BATCHES as u64 + 2;
         save(

@@ -581,7 +581,11 @@ impl Redactor {
                 &text[start + trimmed.len()..]
             ));
         }
-        let names_cookie = text.contains("ookie:") || text.contains("OOKIE:");
+        // `cookie:` in any case, as the pattern reads it: `Set-CooKie:` too.
+        let names_cookie = text
+            .as_bytes()
+            .windows(b"cookie:".len())
+            .any(|w| w.eq_ignore_ascii_case(b"cookie:"));
         if !names_cookie || !COOKIE_LINE.is_match(text) {
             return None;
         }
@@ -1689,6 +1693,25 @@ pub(super) mod tests {
                 assert_eq!(fast.count(), slow.count(), "{text:?}");
             }
         }
+    }
+
+    #[test]
+    fn cookie_lines_in_any_case() {
+        for line in [
+            "Cookie: sid=abc123def456",
+            "cookie: sid=abc123def456",
+            "COOKIE: sid=abc123def456",
+            "CoOkIe: sid=abc123def456",
+            "cOOKIE: sid=abc123def456",
+            "Set-CooKie: sid=abc123def456; Path=/",
+            "request headers:\n  coOKie: sid=abc123def456",
+        ] {
+            let out = Redactor::new().redact_text(line);
+            assert!(!out.contains("abc123def456"), "{line:?} -> {out:?}");
+            assert!(out.contains("sid=[redacted]"), "{line:?} -> {out:?}");
+        }
+        let prose = "the cookie: crumbs everywhere";
+        assert!(Redactor::new().redact_text(prose).contains("crumbs"));
     }
 
     #[test]

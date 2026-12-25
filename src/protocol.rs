@@ -140,6 +140,8 @@ pub enum FromExtension {
         limits: Vec<String>,
     },
     /// A Chrome DevTools Protocol event from the recorded tab.
+    // Also read by `direct::Cdp` (see `FromExtension::from_json`): a change to
+    // these fields or their serde attributes must be made there too.
     Cdp {
         session: String,
         t: Millis,
@@ -167,6 +169,8 @@ pub enum FromExtension {
     /// cannot encode WebP. `unchanged` says it looks the same as the last
     /// screenshot sent, which then stands for it; `data` is empty. A step's
     /// screenshot says how it waited for the page in `wait`.
+    // Also read by `direct::Shot` (see `FromExtension::from_json`): a change to
+    // these fields or their serde attributes must be made there too.
     Shot {
         session: String,
         t: Millis,
@@ -182,6 +186,8 @@ pub enum FromExtension {
     /// starts with a full snapshot of the page; later events change that
     /// snapshot, so they are only of use while every batch before them in
     /// the segment arrived.
+    // Also read by `direct::Replay` (see `FromExtension::from_json`): a change to
+    // these fields or their serde attributes must be made there too.
     Replay {
         session: String,
         /// Names the segment: one recording of one document.
@@ -206,6 +212,8 @@ pub enum FromExtension {
     },
     /// The next piece of a session's video, base64, encoded by `t`. `seq`
     /// counts the pieces from 0, so the host can tell when one went missing.
+    // Also read by `direct::VideoChunk` (see `FromExtension::from_json`): a change to
+    // these fields or their serde attributes must be made there too.
     VideoChunk {
         session: String,
         t: Millis,
@@ -624,6 +632,8 @@ pub enum Record {
         url: String,
         title: String,
     },
+    // Also read by `direct::CdpRecord` (see `Record::from_json`): a change to
+    // these fields or their serde attributes must be made there too.
     Cdp {
         t: Millis,
         method: String,
@@ -845,6 +855,57 @@ mod tests {
                 (Err(_), Err(_)) => {}
                 _ => panic!("{record}: {direct:?} but {through_enum:?}"),
             }
+        }
+        // Each directly read variant, written by serde with and without its
+        // optional fields, reads back the same both ways: a serde attribute
+        // changed on the enum but not in `direct` shows up here.
+        let wait = ShotWait {
+            step: 1.0,
+            ms: 2,
+            outcome: WaitOutcome::NextStep,
+            busy: vec![Busy::Network],
+        };
+        let written = [
+            FromExtension::Cdp {
+                session: "s".into(),
+                t: 1.0,
+                method: "m".into(),
+                params: json!({"a": [1]}),
+            },
+            FromExtension::Replay {
+                session: "s".into(),
+                segment: "g".into(),
+                seq: 3,
+                events: vec![json!({"type": 4})],
+            },
+            FromExtension::VideoChunk {
+                session: "s".into(),
+                t: 2.0,
+                seq: 0,
+                data: "AAAA".into(),
+            },
+            FromExtension::Shot {
+                session: "s".into(),
+                t: 3.0,
+                label: "l".into(),
+                data: "AAAA".into(),
+                unchanged: false,
+                wait: None,
+            },
+            FromExtension::Shot {
+                session: "s".into(),
+                t: 3.0,
+                label: "l".into(),
+                data: String::new(),
+                unchanged: true,
+                wait: Some(wait),
+            },
+        ];
+        for message in written {
+            let bytes = serde_json::to_vec(&message).unwrap();
+            assert!(crate::json::leading_type(&bytes).is_some());
+            assert_eq!(FromExtension::from_json(&bytes).unwrap(), message);
+            assert_eq!(crate::json::from_slice::<FromExtension>(&bytes).unwrap(), message);
         }
         // What the host writes comes back the same.
         let written = Record::Cdp {

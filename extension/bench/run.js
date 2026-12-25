@@ -87,7 +87,7 @@ const killBrowsers = () => {
   for (const child of browsers) child.kill('SIGKILL');
 };
 process.on('exit', killBrowsers);
-for (const signal of ['SIGINT', 'SIGTERM']) {
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   process.on(signal, () => {
     killBrowsers();
     process.exit(1);
@@ -210,7 +210,17 @@ function statsDelta(before, after) {
     const was = before.byType[type] ?? { messages: 0, bytes: 0 };
     if (entry.messages > was.messages) byType[type] = { messages: entry.messages - was.messages, bytes: entry.bytes - was.bytes };
   }
-  return { messages: after.messages - before.messages, bytes: after.bytes - before.bytes, byType };
+  const ms = Number.isFinite(after.savedAt) && Number.isFinite(before.savedAt) ? after.savedAt - before.savedAt : null;
+  return { messages: after.messages - before.messages, bytes: after.bytes - before.bytes, byType, ms };
+}
+
+/**
+ * The CPU time each of Chrome's processes has used so far, in ms, by pid,
+ * as the system counts it (SystemInfo.getProcessInfo), with when it was read.
+ */
+async function processCpuTimes(cdp) {
+  const { processInfo } = await cdp.send('SystemInfo.getProcessInfo');
+  return { at: Date.now(), ms: new Map(processInfo.map((p) => [p.id, { type: p.type, ms: p.cpuTime * 1000 }])) };
 }
 
 /** CPU time `pid` has used, in ms, from ps (to 10 ms); null when it cannot be read. */
@@ -349,18 +359,22 @@ async function measure(context, { options, scenario }) {
   }
   const atStart = await page.evaluate('window.__benchReset()');
   const before = await metrics(page);
-  const hostBefore = readStats(context.statsFile);
-  const hostCpuBefore = await cpuMsOf(hostBefore?.hostPid);
   const load = loadavg()[0];
   // The trace counts only what ran between these marks, and CPU rates divide by the time between them.
   await page.evaluate(`console.timeStamp(${JSON.stringify(START_MARK)})`);
   const t0 = Date.now();
+  // The host's counts and CPU, read just inside the marks; the tap's own
+  // save times say what span its counts cover.
+  const hostBefore = readStats(context.statsFile);
+  const hostCpuBefore = await cpuMsOf(hostBefore?.hostPid);
+  const processesBefore = await processCpuTimes(cdp);
   await SCENARIOS[scenario].drive(page, options.seconds * 1000);
+  const processesAfter = await processCpuTimes(cdp);
+  const hostAfter = readStats(context.statsFile);
+  const hostCpuAfter = await cpuMsOf(hostAfter?.hostPid);
   await page.evaluate(`console.timeStamp(${JSON.stringify(END_MARK)})`);
   let wallMs = Date.now() - t0;
   const after = await metrics(page);
-  const hostAfter = readStats(context.statsFile);
-  const hostCpuAfter = await cpuMsOf(hostAfter?.hostPid);
   if (options.profile) {
     for (const [name, target] of [['page', page], ['worker', sw]]) {
       if (!target) continue;
@@ -383,6 +397,7 @@ async function measure(context, { options, scenario }) {
       page: pagePid,
       extension: workerKey ? threads.get(workerKey).pid : null,
       browser: [...processes.entries()].find(([, p]) => p.name === 'Browser')?.[0],
+      gpu: [...processes.entries()].find(([, p]) => /GPU/.test(p.name ?? ''))?.[0],
     };
   }
   if (options.trace) {
@@ -417,8 +432,33 @@ async function measure(context, { options, scenario }) {
       gpu: gpuPid ? processCpu(threads, gpuPid) : 0,
       all,
     };
-    context.pids = { page: pagePid, extension: extPid, browser: browserPid };
+    context.pids = { page: pagePid, extension: extPid, browser: browserPid, gpu: gpuPid };
   }
+  // The same processes, as the system counts their CPU: every thread, which
+  // the trace's task events do not all show (a worker's own JavaScript and
+  // what it waits on synchronously, such as encoding a canvas, are missing
+  // from them). Per second of the time between the two readings.
+  const pids = context.pids ?? {};
+  const spent = (pid) => {
+    const was = processesBefore.ms.get(pid);
+    const now = processesAfter.ms.get(pid);
+    return was && now ? now.ms - was.ms : null;
+  };
+  // A process that started meanwhile counts all its CPU; one that ended
+  // meanwhile is counted, as what it used after the first reading is lost,
+  // so `all` is short by that much when `exited` is not 0.
+  let allOs = 0;
+  for (const [pid, now] of processesAfter.ms) allOs += now.ms - (processesBefore.ms.get(pid)?.ms ?? 0);
+  const exited = [...processesBefore.ms.keys()].filter((pid) => !processesAfter.ms.has(pid)).length;
+  const osCpu = {
+    spanMs: processesAfter.at - processesBefore.at,
+    exited,
+    page: spent(pids.page),
+    extension: spent(pids.extension),
+    browser: spent(pids.browser),
+    gpu: spent(pids.gpu),
+    all: allOs,
+  };
   const counted = options.countEvents && sw ? await sw.evaluate('globalThis.__benchCounts') : undefined;
   const probe = await page.evaluate('window.__bench');
   const inputs = probe?.inputs ?? [];
@@ -427,6 +467,7 @@ async function measure(context, { options, scenario }) {
     load,
     wallMs,
     cpu,
+    osCpu,
     counted,
     // What the host was sent while the scenario ran (the tap saves its counts every 250 ms).
     window: hostBefore && hostAfter ? statsDelta(hostBefore, hostAfter) : null,
@@ -460,11 +501,35 @@ export function quantile(values, q) {
   return sorted[low] + (sorted[Math.ceil(at)] - sorted[low]) * (at - low);
 }
 
+/**
+ * The page renderer's memory by allocator, in MB, from a memory-infra dump
+ * (after a GC): Blink's heap, PartitionAlloc, malloc, V8. Resident size on
+ * macOS moves with the system's memory compression; these do not.
+ */
+async function rendererAllocators(cdp, pid) {
+  if (!pid) return null;
+  await cdp.send('Tracing.start', {
+    traceConfig: { includedCategories: ['disabled-by-default-memory-infra', '__metadata'], excludedCategories: ['*'], memoryDumpConfig: { triggers: [] } },
+    transferMode: 'ReturnAsStream',
+  });
+  await cdp.send('Tracing.requestMemoryDump', { deterministic: true, levelOfDetail: 'detailed' });
+  const events = await endTrace(cdp);
+  const dump = events.find((e) => e.ph === 'v' && e.pid === pid && e.args?.dumps?.allocators);
+  if (!dump) return null;
+  const size = (name) => {
+    const value = dump.args.dumps.allocators[name]?.attrs?.size?.value;
+    return value ? parseInt(value, 16) / 1048576 : 0;
+  };
+  return { blinkGc: size('blink_gc'), partitionAlloc: size('partition_alloc'), malloc: size('malloc'), v8: size('v8') };
+}
+
 /** Memory after the run, with a GC first. */
 async function memory(context) {
   const { page, sw, pids = {} } = context;
   return {
     pageHeapMb: await heapOf(page),
+    // After the GC just above.
+    pageAllocatorsMb: await rendererAllocators(context.cdp, pids.page).catch(() => null),
     swHeapMb: await heapOf(sw),
     pageRssMb: await rssMb(pids.page),
     extensionRssMb: await rssMb(pids.extension),
@@ -523,8 +588,15 @@ async function oneRun(options, server, plan, index) {
     // A run that failed half-way leaves no browser behind (and with it, its host).
     for (const child of running) if (child.exitCode === null) child.kill('SIGKILL');
     if (!options.keep) {
-      rmSync(join(dir, 'profile'), { recursive: true, force: true });
-      rmSync(homeOf(options, index), { recursive: true, force: true });
+      // Chrome's helpers may still be writing the profile for a moment; a
+      // folder that cannot be removed is left, and never fails the run.
+      for (const folder of [join(dir, 'profile'), homeOf(options, index)]) {
+        try {
+          rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+        } catch (error) {
+          console.warn(`left ${folder}: ${error.message}`);
+        }
+      }
     }
   }
 }
@@ -578,25 +650,28 @@ async function main() {
       await soak(options, server);
       return;
     }
-    // Interleaved: run 1 of every combination, then run 2, and so on. Each
-    // run rotates the order of the modes and variants within a scenario, so
-    // none of them always goes first (or last) after the previous browser.
+    // Interleaved: run 1 of every combination, then run 2, and so on.
+    // Within a scenario, each run rotates the order of the modes, and the
+    // variants of a mode run back to back in alternating order (A B, then
+    // B A: ABBA), so a variant compared with another never always goes
+    // first, or always follows the same mode.
     const plans = [];
     for (let run = 1; run <= options.runs; run += 1) {
       for (const scenario of options.scenarios) {
-        const combinations = [];
-        for (const mode of options.modes) {
+        const shift = (run - 1) % options.modes.length;
+        const modes = [...options.modes.slice(shift), ...options.modes.slice(0, shift)];
+        for (const mode of modes) {
           const variants = mode === 'none' ? [{ name: '-', dir: '' }] : options.variants;
-          for (const variant of variants) combinations.push({ scenario, mode, variant, run });
+          const ordered = run % 2 === 1 ? variants : [...variants].reverse();
+          for (const variant of ordered) plans.push({ scenario, mode, variant, run });
         }
-        const shift = (run - 1) % combinations.length;
-        plans.push(...combinations.slice(shift), ...combinations.slice(0, shift));
       }
     }
     // A file of this invocation's own, so runs of another one never mix in.
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     const results = join(options.out, `results-${stamp}.jsonl`);
     console.log(`results go to ${results}`);
+    let failed = 0;
     for (const [index, plan] of plans.entries()) {
       try {
         const result = await oneRun(options, server, plan, index);
@@ -607,11 +682,16 @@ async function main() {
             `host ${result.host?.messages ?? 0} msgs ${((result.host?.bytes ?? 0) / 1e6).toFixed(2)} MB, load ${result.load.toFixed(0)}`,
         );
       } catch (error) {
+        failed += 1;
         console.error(`${plan.scenario} ${plan.variant.name} ${plan.mode} #${plan.run} failed: ${error.stack}`);
         appendFileSync(results, `${JSON.stringify({ ...plan, variant: plan.variant.name, error: String(error) })}\n`);
       }
     }
     console.log(`results in ${results}`);
+    if (failed > 0) {
+      console.error(`${failed} of ${plans.length} runs failed`);
+      process.exitCode = 1;
+    }
   } finally {
     server.close();
   }

@@ -12,9 +12,13 @@
 set -eu
 
 base=${1:?usage: benches/ab.sh BASE [ROUNDS] [bench flags...]}
-rounds=${2:-5}
 shift
-[ $# -gt 0 ] && shift
+rounds=5
+case ${1:-} in
+'' | -*) ;;
+*[!0-9]*) echo "benches/ab.sh: ROUNDS must be a number, not $1" >&2; exit 2 ;;
+*) rounds=$1; shift ;;
+esac
 work=${WORK:-${TMPDIR:-/tmp}/stepcast-ab}
 root=$(git rev-parse --show-toplevel)
 mkdir -p "$work/bin"

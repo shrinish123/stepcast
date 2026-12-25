@@ -20,11 +20,12 @@ export function capture(level, salt = null) {
 /**
  * Installs the fakes. With `webp: false`, convertToBlob makes a PNG when
  * asked for WebP, as a browser that cannot encode WebP does. `gate(level)`,
- * when given, is awaited before a capture of that level is decoded.
+ * when given, is awaited before a capture of that level is decoded, and
+ * `encodeGate(level)` before a picture of that level is encoded.
  * @returns {{encoded: {type: string, width: number, height: number}[], decoded: number[], uninstall: () => void}}
  *   `decoded` holds the level of each capture decoded
  */
-export function installFakeCanvas({ webp = true, width = 2880, height = 1640, gate = null } = {}) {
+export function installFakeCanvas({ webp = true, width = 2880, height = 1640, gate = null, encodeGate = null } = {}) {
   const encoded = [];
   const decoded = [];
   globalThis.createImageBitmap = async (blob) => {
@@ -51,6 +52,7 @@ export function installFakeCanvas({ webp = true, width = 2880, height = 1640, ga
     }
 
     async convertToBlob({ type }) {
+      if (encodeGate) await encodeGate(this.level);
       const made = type === 'image/webp' && !webp ? 'image/png' : type;
       encoded.push({ type: made, width: this.width, height: this.height });
       return new Blob([new Uint8Array([...MAGIC[made], this.level])], { type: made });
