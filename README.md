@@ -210,9 +210,12 @@ before you share it. Screenshots and the video are pictures of the page and are
 not redacted. What was typed into form fields is hidden in screenshots: just
 for the moment of each capture, a stylesheet that only the extension can add
 (not part of the page, and gone right after) shows text fields as dots and
-hides the value of selects and date fields. It cannot reach fields inside web
-components (shadow roots) or rich editors, and the video is not covered (its
-frames from the moment of a screenshot show the dots).
+hides the value of selects and date fields. A screenshot is skipped (the
+report says so) when the page does not take that stylesheet in time, and
+without the debugger also when the tab does not paint with it (a hidden
+window). It cannot reach fields inside web components (shadow roots) or rich
+editors, and the video is not covered (its frames from the moment of a
+screenshot show the dots).
 
 Requests for `data:` and `blob:` URLs, whose address is the content itself, and
 requests to or from other extensions' pages are not recorded.
@@ -249,7 +252,10 @@ Without the debugger:
   the tab its window is showing, at most twice a second: a screenshot of a tab
   in the background is skipped, and the report says how many were skipped and
   why.
-- **Steps and page changes:** recorded as usual.
+- **Steps, page changes and the replay:** recorded as usual (page changes
+  from `chrome.tabs.onUpdated`; a page a service worker serves shows as a
+  change within the page). Step screenshots still wait for the page to
+  settle, on the requests `chrome.webRequest` sees.
 - **Video:** tab capture (recordings started from the popup) goes on. The
   screencast (recordings an agent starts) needs the debugger: it stops when
   the debugger is cut off, and does not start without it; the report says so.

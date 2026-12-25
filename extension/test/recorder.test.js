@@ -2140,3 +2140,56 @@ test('a screenshot whose capture fails as the debugger is detached is taken with
   assert.equal(fake.visibleCaptures.length, 1);
   await recorder.stopAll();
 });
+
+test('without the debugger a new page gets the replay recorder too', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000 });
+  fake.attachError = new Error(REFUSED);
+  await recorder.start(tab());
+  fake.scripts = [];
+  webRequest('onBeforeRequest', { tabId: 7, requestId: '1', frameId: 0, type: 'main_frame', method: 'GET', url: 'https://app.test/next' });
+  for (const listener of fake.updated) listener(7, { status: 'loading', url: 'https://app.test/next' }, { id: 7, url: 'https://app.test/next' });
+  await until(() => fake.scripts.some((script) => script.files?.some((file) => file.includes('replay'))));
+  await recorder.stopAll();
+});
+
+test('a page load the debugger saw start before it was cut off still holds the step screenshot until it arrives', async () => {
+  const clock = new FakeClock();
+  const host = fakeHost();
+  const recorder = new Recorder(host, { settle: { clock }, visibleTabIntervalMs: 0, reattachDelayMs: 60_000 });
+  fake.scriptResult = (injection) => (injection.func?.name === 'watchSettle' ? [{ result: true }] : []);
+  fake.commandResults['Page.getFrameTree'] = { frameTree: { frame: { id: 'top', url: 'https://app.test/' } } };
+  await recorder.start(tab());
+  recorder.onStep(7, { kind: 'click', element: { tag: 'a' }, url: 'https://app.test/', t: 1 });
+  emit('Network.requestWillBeSent', { requestId: 'doc', type: 'Document', frameId: 'top', request: { method: 'GET', url: 'https://app.test/next' } });
+  await until(() => watches().length === 1);
+  fake.attachError = new Error(REFUSED);
+  cutOff();
+  await until(() => modes(host).length === 1);
+  // The old page says it is quiet: the new one is still on its way.
+  recorder.onPageSettle(7, watches()[0][0], 'quiet');
+  clock.advance(NETWORK_QUIET_MS + 1000);
+  for (let i = 0; i < 20; i += 1) await tick();
+  assert.deepEqual(stepShots(host), []);
+  for (const listener of fake.updated) listener(7, { status: 'loading', url: 'https://app.test/next' }, { id: 7 });
+  for (const listener of fake.updated) listener(7, { status: 'complete' }, { id: 7, url: 'https://app.test/next' });
+  await until(() => watches().length === 2);
+  recorder.onPageSettle(7, watches().at(-1)[0], 'quiet');
+  clock.advance(NETWORK_QUIET_MS);
+  await until(() => stepShots(host).length === 1);
+  assert.equal(stepShots(host)[0].wait.outcome, 'settled');
+  await recorder.stopAll();
+});
+
+test('with the debugger a screenshot whose fields could not be covered in time is skipped, and the host told why', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  recorder.mask.timeoutMs = 10;
+  fake.chrome.scripting.insertCSS = () => new Promise(() => {});
+  await recorder.screenshot(recorder.sessions.get(7), 'note');
+  assert.equal(host.sent.at(-1).type, 'shot-skipped');
+  assert.match(host.sent.at(-1).reason, /typed values could not be hidden/);
+  fake.chrome.scripting.insertCSS = async () => {};
+  await recorder.stopAll();
+});

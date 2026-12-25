@@ -27,12 +27,14 @@ const TEXT_FIELDS =
   ':not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]):not([type=file])' +
   ':not([type=date]):not([type=datetime-local]):not([type=month]):not([type=time]):not([type=week])';
 const PICKED_FIELDS = 'select, input[type=date], input[type=datetime-local], input[type=month], input[type=time], input[type=week]';
+/** A page's own transitions would fade the covering in over the capture. */
+const NO_FADE = 'transition: none !important; animation: none !important;';
 
 export const MASK_CSS =
-  `${TEXT_FIELDS}, textarea { -webkit-text-security: disc !important; }\n` +
+  `${TEXT_FIELDS}, textarea { -webkit-text-security: disc !important; ${NO_FADE} }\n` +
   // A placeholder is the page's text, not the person's.
   `${TEXT_FIELDS}::placeholder, textarea::placeholder { -webkit-text-security: none !important; }\n` +
-  `${PICKED_FIELDS} { color: transparent !important; text-shadow: none !important; }`;
+  `${PICKED_FIELDS} { color: transparent !important; text-shadow: none !important; ${NO_FADE} }`;
 
 /** How long a capture waits for the fields to be covered before it goes ahead. */
 const COVER_TIMEOUT_MS = 1000;
@@ -44,6 +46,11 @@ export class FieldsUncovered extends Error {}
 
 /** How long a capture waits for a frame painted with the fields covered. */
 const PAINT_TIMEOUT_MS = 300;
+
+/** How putting the covering in ended. */
+const COVERED = 'covered';
+const UNSCRIPTABLE = 'unscriptable';
+const TIMED_OUT = 'timed out';
 
 const injection = (tabId, allFrames = true) => ({ target: allFrames ? { tabId, allFrames } : { tabId }, css: MASK_CSS, origin: 'USER' });
 
@@ -112,8 +119,11 @@ export class FieldMask {
    * With `waitForPaint`, the capture also waits (briefly) for a frame painted
    * with the fields covered: chrome.tabs.captureVisibleTab takes the last
    * frame drawn, while the debugger's capture draws a new one. With
-   * `required`, a page whose fields could not be covered is not captured:
-   * it rejects with a FieldsUncovered.
+   * `required`, a page whose fields could not be covered, or that did not
+   * paint with them covered (a hidden window, a busy page), is not
+   * captured: it rejects with a FieldsUncovered. Without it, only a page
+   * that did not answer in time is not captured; one that cannot be
+   * scripted at all (chrome://) is captured as it is.
    * @template T
    * @param {number} tabId
    * @param {() => Promise<T>} capture
@@ -129,16 +139,28 @@ export class FieldMask {
     covering.users += 1;
     if (covering.users === 1) {
       covering.covered = covering.enqueue(async () => {
-        await cover(tabId);
-        return true;
+        try {
+          await cover(tabId);
+          return COVERED;
+        } catch {
+          return UNSCRIPTABLE;
+        }
       });
     }
     try {
-      const covered = await withTimeout(covering.covered, this.timeoutMs, 'covering the fields timed out').catch(() => false);
-      if (required && covered !== true) throw new FieldsUncovered('the typed values could not be hidden in time, so the tab was not captured');
-      if (waitForPaint) {
+      const covered = await withTimeout(covering.covered, this.timeoutMs, 'covering the fields timed out').catch(() => TIMED_OUT);
+      if (covered === TIMED_OUT || (required && covered !== COVERED)) {
+        throw new FieldsUncovered('the typed values could not be hidden in time, so the tab was not captured');
+      }
+      if (waitForPaint && covered === COVERED) {
         const painted = chrome.scripting.executeScript({ target: { tabId }, func: nextPaint });
-        await withTimeout(painted, this.paintTimeoutMs, 'no frame was painted in time').catch(() => {});
+        const shown = await withTimeout(painted, this.paintTimeoutMs, 'no frame was painted in time').then(
+          () => true,
+          () => false,
+        );
+        if (required && !shown) {
+          throw new FieldsUncovered('the tab did not paint with its typed values hidden (its window may be hidden, or the page busy), so it was not captured');
+        }
       }
       return await capture();
     } finally {

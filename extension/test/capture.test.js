@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
-import { FieldMask, MASK_CSS } from '../src/field-mask.js';
+import { FieldMask, FieldsUncovered, MASK_CSS } from '../src/field-mask.js';
 import { NOT_SHOWN, ShotSkipped, VisibleTabCapture } from '../src/visible-tab.js';
 
 /** A promise to resolve by hand. */
@@ -108,11 +108,17 @@ test('captures that overlap share one covering, which comes off after the last',
   assert.deepEqual(fake.log.map(([what]) => what), ['insert', 'remove', 'remove']);
 });
 
-test('a page that does not answer in time is captured as it is, and uncovered once the cover went in', async () => {
+test('a page that does not answer in time is not captured, and is uncovered once the cover went in', async () => {
   const mask = new FieldMask({ timeoutMs: 10 });
   fake.insertGate = deferred();
-  const covered = await mask.around(3, async () => fake.sheets);
-  assert.equal(covered, 0);
+  let captured = false;
+  await assert.rejects(
+    mask.around(3, async () => {
+      captured = true;
+    }),
+    (error) => error instanceof FieldsUncovered,
+  );
+  assert.equal(captured, false);
   assert.deepEqual(fake.log.map(([what]) => what), ['insert'], 'the removal waits for the insert');
   fake.insertGate.resolve();
   for (let i = 0; i < 5; i += 1) await tick();
@@ -226,4 +232,16 @@ test('a capture that needs the fields covered is refused when they could not be'
   fake.insertGate.resolve();
   for (let i = 0; i < 5; i += 1) await tick();
   assert.equal(fake.sheets, 0, 'and uncovered once the cover went in');
+});
+
+test('a capture that needs a frame painted with the fields covered is refused when none comes', async () => {
+  chrome.scripting.executeScript = () => new Promise(() => {});
+  const mask = new FieldMask({ paintTimeoutMs: 10 });
+  await assert.rejects(mask.around(3, async () => 'captured', { waitForPaint: true, required: true }), /did not paint with its typed values hidden/);
+  await tick();
+  assert.equal(fake.sheets, 0);
+});
+
+test('the covering turns off the page’s own transitions, so it is not faded in over the capture', () => {
+  for (const rule of [MASK_CSS.split('\n')[0], MASK_CSS.split('\n')[2]]) assert.match(rule, /transition: none !important; animation: none !important;/);
 });

@@ -56,7 +56,7 @@
 // gives up after START_TIMEOUT_MS, so the answer comes before the host stops
 // waiting.
 
-import { FieldMask, uncoverTab } from './field-mask.js';
+import { FieldMask, FieldsUncovered, uncoverTab } from './field-mask.js';
 import * as messages from './messages.js';
 import { NetworkLog, isNoiseEvent } from './network-log.js';
 import { MAX_ENTRIES, armConsole, consoleEvent, disarmConsole, droppedEvent } from './page-console.js';
@@ -255,6 +255,8 @@ export function detachReason(reason) {
 
 const REATTACHED = 'Chrome let stepcast debug the tab again';
 const SHOT_TOO_SLOW = 'Chrome did not capture the tab in time';
+/** The Settler's ID for a new page the debugger saw requested before it was cut off. */
+const DOCUMENT_ON_ITS_WAY = 'document-before-the-cut-off';
 /** How long after the console script was stopped what it sent is still taken. */
 const CONSOLE_DRAIN_MS = 1000;
 const NO_SCREENCAST =
@@ -941,8 +943,11 @@ export class Recorder {
       return;
     }
     this.video.debuggerLost(session.id, SCREENCAST_LOST);
-    // The ends of the requests the debugger saw start will not come.
+    // The ends of the requests the debugger saw start will not come. A new
+    // page on its way still holds a step's screenshot, until the tab says it
+    // arrived (or the wait's cap).
     session.settler.forgetRequests();
+    if (session.documentRequested) session.settler.requestStarted(DOCUMENT_ON_ITS_WAY, { type: 'Document', document: true });
     // A stop under way ends it; its last screenshot is taken without the debugger.
     if (session.stopping) return;
     this.goWithoutDebugger(session, detachReason(reason), t);
@@ -971,7 +976,8 @@ export class Recorder {
     // Chrome names the address only when it changes: a reload, or a form
     // posted back to its own address, is a page that is loading at the
     // tab's address, and a new page if its document was requested.
-    const url = change.url ?? (change.status === 'loading' ? tab?.url : undefined);
+    // At 'complete' too, in case its request came after the 'loading'.
+    const url = change.url ?? (change.status === 'loading' || change.status === 'complete' ? tab?.url : undefined);
     let newDocument = false;
     if (typeof url === 'string') {
       newDocument = network?.takeDocument(url) === true;
@@ -985,6 +991,7 @@ export class Recorder {
       this.injectStepListener(session).then(() => {
         if (session.document === injectedInto) session.settler.documentReady();
       });
+      this.injectReplayRecorder(session);
     }
     if (change.status === 'complete') this.scheduleReattach(session, 0);
   }
@@ -1001,6 +1008,7 @@ export class Recorder {
     const frameId = session.topFrame ?? undefined;
     if (newDocument) {
       const params = { frame: { id: frameId, url } };
+      session.settler.requestEnded(DOCUMENT_ON_ITS_WAY);
       this.trackForSettling(session, 'Page.frameNavigated', params, true);
       session.document += 1;
       this.post(session, messages.cdp(session.id, Date.now(), 'Page.frameNavigated', params));
@@ -1481,7 +1489,11 @@ export class Recorder {
       // Without the debugger, the host hears why; with it, the tab is
       // hidden or closing. Either way this screenshot is skipped.
       const skipped =
-        error instanceof ShotSkipped ? error.message : session.debuggerFree && error instanceof TimeoutError ? SHOT_TOO_SLOW : null;
+        error instanceof ShotSkipped || error instanceof FieldsUncovered
+          ? error.message
+          : session.debuggerFree && error instanceof TimeoutError
+            ? SHOT_TOO_SLOW
+            : null;
       if (skipped && wanted()) this.post(session, messages.shotSkipped(session.id, t, label, skipped));
       return;
     }

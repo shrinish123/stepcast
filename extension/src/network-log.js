@@ -192,6 +192,11 @@ export class NetworkLog {
     this.documentUrl = null;
   }
 
+  /** Notes that the tab requested `url` for its top frame before this log began (the debugger saw it). */
+  documentRequested(url) {
+    if (typeof url === 'string') this.documentUrl = withoutFragment(url);
+  }
+
   /**
    * Whether the tab's top frame changed to `url` by loading a new document
    * (it was requested), rather than within its document (history.pushState,
@@ -199,11 +204,6 @@ export class NetworkLog {
    * document restored from the back/forward cache is not requested, so it
    * counts as a change within the document.
    */
-  /** Notes that the tab requested `url` for its top frame before this log began (the debugger saw it). */
-  documentRequested(url) {
-    if (typeof url === 'string') this.documentUrl = withoutFragment(url);
-  }
-
   takeDocument(url) {
     const requested = this.documentUrl !== null && this.documentUrl === withoutFragment(url);
     if (requested) this.documentUrl = null;
