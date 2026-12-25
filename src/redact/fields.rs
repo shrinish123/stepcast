@@ -15,13 +15,20 @@ use std::sync::LazyLock;
 
 /// Words in a field's name, id, placeholder or label that mark it secret,
 /// matched as whole words (`SECRET_WORDS` in fields.js).
-const SECRET_WORDS: [&str; 33] = [
+const SECRET_WORDS: [&str; 45] = [
     "password",
     "passwd",
     "pass",
     "pwd",
+    "pw",
+    "pword",
     "passcode",
     "passphrase",
+    "passwort",
+    "kennwort",
+    "senha",
+    "contrasena",
+    "motdepasse",
     "secret",
     "token",
     "apikey",
@@ -29,7 +36,11 @@ const SECRET_WORDS: [&str; 33] = [
     "totp",
     "mfa",
     "2fa",
+    "twofactor",
     "pin",
+    "mnemonic",
+    "credential",
+    "credentials",
     "card",
     "cardnumber",
     "cardno",
@@ -41,6 +52,7 @@ const SECRET_WORDS: [&str; 33] = [
     "cvv2",
     "cvc",
     "cvc2",
+    "ccv",
     "csc",
     "cvn",
     "iban",
@@ -51,8 +63,23 @@ const SECRET_WORDS: [&str; 33] = [
     "pan",
 ];
 
+/// Parts of a word that mark it secret wherever they are in it
+/// (`userPassword`, `authtoken`, `clientsecret`, `otpcode`, `cardcvc`):
+/// `SECRET_PARTS` in fields.js.
+const SECRET_PARTS: [&str; 9] = [
+    "password",
+    "passwd",
+    "token",
+    "secret",
+    "otp",
+    "cvv",
+    "cvc",
+    "creditcard",
+    "cardnum",
+];
+
 /// `SECRET_PHRASES` in fields.js, matched in the hints as they are.
-const SECRET_PHRASES_SOURCE: &str = r"\bcc[\s_-]?(num|number|no)\b|api[\s_-]?key|one[\s_-]?time|(security|verification|auth|recovery)[\s_-]?code|social[\s_-]?security|access[\s_-]?key|private[\s_-]?key|seed[\s_-]?phrase";
+const SECRET_PHRASES_SOURCE: &str = r"\bcc[\s_-]?(num|number|no)\b|api[\s_-]?key|one[\s_-]?time|(security|verification|verify|auth|recovery|backup|sms|mfa|2fa|otp)[\s_-]?code|two[\s_-]?factor|social[\s_-]?security|access[\s_-]?key|private[\s_-]?key|licen[cs]e[\s_-]?key|(recovery|seed|secret|backup)[\s_-]?(phrase|words?)";
 /// `SECRET_WORD_PAIRS` in fields.js, matched in the hints' words.
 const SECRET_WORD_PAIRS_SOURCE: &str =
     r"\b(account|routing) (number|num|no)\b|\bsecurity (answer|question)\b";
@@ -65,8 +92,9 @@ static SECRET_PHRASES: LazyLock<Regex> = LazyLock::new(|| {
 });
 static SECRET_WORD_PAIRS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(SECRET_WORD_PAIRS_SOURCE).expect("secret word pair pattern is valid"));
-static SECRET_AUTOCOMPLETE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(SECRET_AUTOCOMPLETE_SOURCE).expect("autocomplete pattern is valid"));
+static SECRET_AUTOCOMPLETE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!("(?i){SECRET_AUTOCOMPLETE_SOURCE}")).expect("autocomplete pattern is valid")
+});
 
 /// The kinds of form field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +116,8 @@ pub(super) struct FieldHints {
     autocomplete: String,
     maxlength: String,
     inputmode: String,
+    /// rrweb's `data-rr-is-password`: it saw the field's type go from password.
+    was_password: bool,
 }
 
 impl FieldHints {
@@ -102,6 +132,7 @@ impl FieldHints {
             autocomplete: String::new(),
             maxlength: String::new(),
             inputmode: String::new(),
+            was_password: false,
         };
         hints.update(attributes);
         hints
@@ -110,6 +141,11 @@ impl FieldHints {
     /// Takes in changed attributes; `null` removes one.
     pub(super) fn update(&mut self, attributes: &Map<String, Value>) {
         for (name, value) in attributes {
+            if name.eq_ignore_ascii_case("data-rr-is-password") {
+                // Once a password, always: taking the mark away changes nothing.
+                self.was_password |= !value.is_null();
+                continue;
+            }
             let slot = match name.to_ascii_lowercase().as_str() {
                 "type" => &mut self.input_type,
                 "name" => &mut self.name,
@@ -139,9 +175,15 @@ impl FieldHints {
         }
     }
 
-    /// A hidden field, whose value is the page's (a CSRF token), never shown.
-    pub(super) fn is_hidden(&self) -> bool {
-        self.input_type() == "hidden"
+    /// A field whose value is never shown: a hidden one's is the page's (a
+    /// CSRF token), a file picker's names a file on the person's disk.
+    pub(super) fn never_shown(&self) -> bool {
+        matches!(self.input_type().as_str(), "hidden" | "file")
+    }
+
+    /// The field's `name` and `id`, to know a field put in place of another.
+    pub(super) fn identity(&self) -> (&str, &str) {
+        (&self.name, &self.id)
     }
 
     /// Whether the attributes make the field secret, as `looksSecret` in
@@ -149,7 +191,7 @@ impl FieldHints {
     /// style, which a replay does not carry).
     pub(super) fn looks_secret(&self) -> bool {
         let input_type = self.input_type();
-        if input_type == "password" || SECRET_AUTOCOMPLETE.is_match(&self.autocomplete) {
+        if input_type == "password" || self.was_password || SECRET_AUTOCOMPLETE.is_match(&self.autocomplete) {
             return true;
         }
         let code_box = is_zero_or_one(&self.maxlength)
@@ -164,9 +206,24 @@ impl FieldHints {
         // accessible name; this is the start of that text.
         let hints = [self.name.as_str(), &self.id, &self.placeholder, &self.aria_label].join(" ");
         let split = words(&hints);
-        SECRET_PHRASES.is_match(&hints)
+        let numeric = matches!(
+            self.inputmode.trim().to_ascii_lowercase().as_str(),
+            "numeric" | "decimal"
+        ) || matches!(input_type.as_str(), "number" | "tel");
+        // A short numeric "code" is a one-time code.
+        let short_code = numeric
+            && self
+                .maxlength
+                .trim()
+                .parse::<u32>()
+                .is_ok_and(|max| (1..=8).contains(&max))
+            && split.iter().any(|word| word == "code");
+        short_code
+            || SECRET_PHRASES.is_match(&hints)
             || SECRET_WORD_PAIRS.is_match(&split.join(" "))
-            || split.iter().any(|word| SECRET_WORDS.contains(&word.as_str()))
+            || split.iter().any(|word| {
+                SECRET_WORDS.contains(&word.as_str()) || SECRET_PARTS.iter().any(|part| word.contains(part))
+            })
     }
 }
 
@@ -234,6 +291,9 @@ mod tests {
         here.sort_unstable();
         here.dedup();
         assert_eq!(here, js);
+        let parts = js_constant("SECRET_PARTS");
+        let js_parts: Vec<&str> = parts.split('\'').skip(1).step_by(2).collect();
+        assert_eq!(SECRET_PARTS.to_vec(), js_parts);
         assert_eq!(js_regex("SECRET_PHRASES"), SECRET_PHRASES_SOURCE);
         assert!(
             js_constant("SECRET_PHRASES").ends_with("/i"),
@@ -241,6 +301,10 @@ mod tests {
         );
         assert_eq!(js_regex("SECRET_WORD_PAIRS"), SECRET_WORD_PAIRS_SOURCE);
         assert_eq!(js_regex("SECRET_AUTOCOMPLETE"), SECRET_AUTOCOMPLETE_SOURCE);
+        assert!(
+            js_constant("SECRET_AUTOCOMPLETE").ends_with("/i"),
+            "matched ignoring case"
+        );
     }
 
     #[test]
@@ -259,8 +323,52 @@ mod tests {
             json!({"autocomplete": "cc-exp-month"}),
             json!({"maxlength": "1", "inputmode": "numeric"}),
             json!({"maxlength": 1, "type": "tel"}),
+            json!({"autocomplete": "CC-NUMBER"}),
+            json!({"autocomplete": "section-pay billing One-Time-Code"}),
+            json!({"type": "text", "data-rr-is-password": "true"}),
+            json!({"name": "code", "inputmode": "numeric", "maxlength": "6"}),
+            json!({"name": "smscode"}),
+            json!({"name": "two_factor_code"}),
+            json!({"name": "license_key"}),
+            json!({"name": "recovery_phrase"}),
         ] {
             assert!(input(attributes.clone()).looks_secret(), "{attributes}");
+        }
+    }
+
+    #[test]
+    fn names_with_a_secret_inside_are_secret() {
+        for name in [
+            "userpassword",
+            "newpassword",
+            "confirmpassword",
+            "pw",
+            "pword",
+            "passwort",
+            "kennwort",
+            "senha",
+            "contrasena",
+            "motdepasse",
+            "authtoken",
+            "apitoken",
+            "accesstoken",
+            "refreshtoken",
+            "clientsecret",
+            "secretkey",
+            "otpcode",
+            "smscode",
+            "verifycode",
+            "mfacode",
+            "twofactor",
+            "ccv",
+            "creditcardnumber",
+            "cardcvc",
+            "securitycode",
+            "privatekey",
+            "mnemonic",
+            "credential",
+        ] {
+            assert!(input(json!({"name": name})).looks_secret(), "{name}");
         }
     }
 
@@ -274,8 +382,10 @@ mod tests {
             json!({"maxlength": "1"}),
             json!({"maxlength": "1", "inputmode": "text"}),
             json!({"maxlength": "10", "inputmode": "numeric"}),
-            // Case counts in an autocomplete token, as in fields.js.
             json!({"autocomplete": "email"}),
+            json!({"name": "zipcode", "inputmode": "numeric", "maxlength": "6"}),
+            json!({"name": "code", "maxlength": "6"}),
+            json!({"name": "promo_code", "inputmode": "numeric"}),
             json!({}),
         ] {
             assert!(!input(attributes.clone()).looks_secret(), "{attributes}");
@@ -295,8 +405,9 @@ mod tests {
         assert!(hints.looks_secret());
         hints.update(json!({"type": null}).as_object().unwrap());
         assert!(!hints.looks_secret());
-        assert!(input(json!({"type": "hidden"})).is_hidden());
-        assert!(!input(json!({})).is_hidden());
+        assert!(input(json!({"type": "hidden"})).never_shown());
+        assert!(input(json!({"type": "FILE"})).never_shown());
+        assert!(!input(json!({})).never_shown());
     }
 
     #[test]

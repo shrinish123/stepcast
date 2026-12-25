@@ -23,17 +23,21 @@
   // Words in a field's name, id, label or placeholder that mark it as secret.
   // Matched as whole words, so "shipping" does not match "pin".
   const SECRET_WORDS = new Set([
-    'password', 'passwd', 'pass', 'pwd', 'passcode', 'passphrase',
-    'secret', 'token', 'apikey', 'otp', 'totp', 'mfa', '2fa', 'pin',
-    'card', 'cardnumber', 'cardno', 'cardnum', 'creditcard', 'ccnumber', 'ccnum',
-    'cvv', 'cvv2', 'cvc', 'cvc2', 'csc', 'cvn', 'iban', 'ssn', 'acct', 'aadhaar', 'aadhar', 'pan',
+    'password', 'passwd', 'pass', 'pwd', 'pw', 'pword', 'passcode', 'passphrase', 'passwort', 'kennwort',
+    'senha', 'contrasena', 'motdepasse', 'secret', 'token', 'apikey', 'otp', 'totp', 'mfa', '2fa',
+    'twofactor', 'pin', 'mnemonic', 'credential', 'credentials', 'card', 'cardnumber', 'cardno', 'cardnum', 'creditcard',
+    'ccnumber', 'ccnum', 'cvv', 'cvv2', 'cvc', 'cvc2', 'ccv', 'csc', 'cvn', 'iban',
+    'ssn', 'acct', 'aadhaar', 'aadhar', 'pan',
   ]);
+  // Parts of a word that mark it secret wherever they are in it (userPassword,
+  // authtoken, clientsecret, otpcode, cardcvc).
+  const SECRET_PARTS = ['password', 'passwd', 'token', 'secret', 'otp', 'cvv', 'cvc', 'creditcard', 'cardnum'];
   const SECRET_PHRASES =
-    /\bcc[\s_-]?(num|number|no)\b|api[\s_-]?key|one[\s_-]?time|(security|verification|auth|recovery)[\s_-]?code|social[\s_-]?security|access[\s_-]?key|private[\s_-]?key|seed[\s_-]?phrase/i;
+    /\bcc[\s_-]?(num|number|no)\b|api[\s_-]?key|one[\s_-]?time|(security|verification|verify|auth|recovery|backup|sms|mfa|2fa|otp)[\s_-]?code|two[\s_-]?factor|social[\s_-]?security|access[\s_-]?key|private[\s_-]?key|licen[cs]e[\s_-]?key|(recovery|seed|secret|backup)[\s_-]?(phrase|words?)/i;
   // Pairs of whole words, matched in the hints split into words.
   const SECRET_WORD_PAIRS = /\b(account|routing) (number|num|no)\b|\bsecurity (answer|question)\b/;
   // autocomplete tokens for passwords, one-time codes and card details.
-  const SECRET_AUTOCOMPLETE = /\b(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp(-month|-year)?)\b/;
+  const SECRET_AUTOCOMPLETE = /\b(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp(-month|-year)?)\b/i;
 
   const INTERACTIVE_ROLES = [
     'button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox',
@@ -54,6 +58,12 @@
    */
   const previous = globalThis.__stepcastFields;
   const secretOnce = previous?.secretOnce instanceof WeakSet ? previous.secretOnce : new WeakSet();
+  /**
+   * The secret fields by their name and their id (`n:name`, `i:id`): a field
+   * that takes the place of one that left the page, with its name or id (a
+   * show-password button that swaps the field for a text one), is secret too.
+   */
+  const secretNames = previous?.secretNames instanceof Map ? previous.secretNames : new Map();
 
   const clip = (text, max = MAX_NAME) => (typeof text === 'string' ? text : '').replace(/\s+/g, ' ').trim().slice(0, max);
   // Attributes, not properties: a form's `id` or `type` property can be one of
@@ -181,17 +191,38 @@
   function isSecretField(el) {
     if (secretOnce.has(el)) return true;
     const secret = looksSecret(el);
-    if (secret) secretOnce.add(el);
+    if (secret) markSecret(el);
     return secret;
+  }
+
+  /** The keys of `el` in secretNames. */
+  const nameKeys = (el) => [attr(el, 'name') && `n:${attr(el, 'name')}`, attr(el, 'id') && `i:${attr(el, 'id')}`].filter(Boolean);
+
+  /** Whether `el` took the place of a secret field that left the page. */
+  function replacesSecret(el) {
+    return nameKeys(el).some((key) => {
+      const old = secretNames.get(key)?.deref();
+      return Boolean(old) && old !== el && !old.isConnected;
+    });
   }
 
   function looksSecret(el) {
     if (inputType(el) === 'password' || isMasked(el)) return true;
+    // rrweb marks a field it saw turned from a password into text.
+    if (el.hasAttribute?.('data-rr-is-password')) return true;
     if (SECRET_AUTOCOMPLETE.test(attr(el, 'autocomplete'))) return true;
-    if (isCodeBox(el) || masksText(el)) return true;
+    if (isCodeBox(el) || masksText(el) || replacesSecret(el)) return true;
     const hints = [attr(el, 'name'), attr(el, 'id'), attr(el, 'placeholder'), attr(el, 'aria-label'), accessibleName(el)].join(' ');
     const split = words(hints);
-    return SECRET_PHRASES.test(hints) || SECRET_WORD_PAIRS.test(split.join(' ')) || split.some((word) => SECRET_WORDS.has(word));
+    // A short numeric "code" is a one-time code.
+    const numeric = /^(numeric|decimal)$/i.test(attr(el, 'inputmode').trim()) || ['number', 'tel'].includes(inputType(el));
+    const max = Number.parseInt(attr(el, 'maxlength').trim(), 10);
+    if (numeric && max >= 1 && max <= 8 && split.includes('code')) return true;
+    return (
+      SECRET_PHRASES.test(hints) ||
+      SECRET_WORD_PAIRS.test(split.join(' ')) ||
+      split.some((word) => SECRET_WORDS.has(word) || SECRET_PARTS.some((part) => word.includes(part)))
+    );
   }
 
   /** Whether an editor's text is secret: the editor, or the custom field it is part of, looks secret. */
@@ -208,12 +239,26 @@
    * select holding an option the app marked (its step says [redacted]).
    */
   function isSecretValue(el) {
-    return isSecretField(el) || (el.tagName === 'SELECT' && holdsMask(el));
+    // A file picker's value is a path that names the file.
+    return isSecretField(el) || inputType(el) === 'file' || (el.tagName === 'SELECT' && holdsMask(el));
   }
 
-  /** Notes `el` as secret from now on, whatever it looks like later. */
+  /** Notes `el` as secret from now on, whatever it looks like later, and the place it holds. */
   function markSecret(el) {
     secretOnce.add(el);
+    for (const key of nameKeys(el)) secretNames.set(key, new WeakRef(el));
+  }
+
+  /**
+   * Notes every password field in `root` as secret, so one shown as text
+   * before anything is typed into it (a show-password button) stays masked.
+   */
+  function noteSecretFields(root) {
+    try {
+      for (const el of root?.querySelectorAll?.('input[type=password i]') ?? []) markSecret(el);
+    } catch {
+      // A page that cannot be read now is noted field by field instead.
+    }
   }
 
   globalThis.__stepcastFields = Object.freeze({
@@ -223,6 +268,7 @@
     FIELD_ROLES,
     FIELD_ROLE,
     secretOnce,
+    secretNames,
     clip,
     attr,
     inputType,
@@ -237,5 +283,6 @@
     isSecretValue,
     isSecretEditor,
     markSecret,
+    noteSecretFields,
   });
 })();
