@@ -39,7 +39,8 @@
             { "type": 2, "id": 47, "tagName": "p", "attributes": {}, "childNodes": [ { "type": 3, "id": 48, "textContent": "KEEP_editor_text Meeting notes api_key=SECRET_EDITOR_KEY" } ] }
           ] },
           { "type": 2, "id": 49, "tagName": "div", "attributes": { "data-stepcast-mask": "" }, "childNodes": [
-            { "type": 2, "id": 50, "tagName": "span", "attributes": {}, "childNodes": [ { "type": 3, "id": 51, "textContent": "SECRET_MASKED_TEXT" } ] }
+            { "type": 2, "id": 50, "tagName": "span", "attributes": {}, "childNodes": [ { "type": 3, "id": 51, "textContent": "SECRET_MASKED_TEXT" } ] },
+            { "type": 2, "id": 55, "tagName": "img", "attributes": { "src": "https://app.test/private/SECRET_MASKED_IMG.png", "srcset": "https://app.test/private/SECRET_MASKED_SRCSET.png 2x", "style": "background: url(https://app.test/private/SECRET_MASKED_BG.png)" }, "childNodes": [] }
           ] },
           { "type": 2, "id": 52, "tagName": "div", "attributes": { "contenteditable": "true" }, "childNodes": [ { "type": 3, "id": 53, "textContent": "KEEP_before_mask Draft" } ] }
         ] }
@@ -84,5 +85,12 @@
   { "type": 6, "timestamp": 1766568602300, "data": { "plugin": "rrweb/network@1", "payload": { "requests": [ { "name": "https://app.test/api?token=SECRET_PLUGIN" } ] } } },
   { "type": 7, "timestamp": 1766568602400, "data": { "url": "https://app.test/a.css?token=SECRET_ASSET", "payload": { "rr_type": "CssText", "cssTexts": ["SECRET_ASSET_CSS"] } } },
   { "type": 3, "timestamp": 1766568602500, "data": { "source": 4, "width": 1024, "height": 768 } },
+  { "type": 5, "timestamp": 1766568602600, "data": { "tag": "stepcast-asset", "payload": {"url": "https://cdn.app.test/avatar.png?token=SECRET_IMG_TOKEN", "type": "image/svg+xml", "data": "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPjxpbWFnZSBocmVmPSJodHRwczovL2Nkbi5hcHAudGVzdC9wLnBuZz90b2tlbj1TRUNSRVRfU1ZHX0hSRUYiLz48dGV4dD5LRUVQX3N2Z190ZXh0IGFwaV9rZXk9U0VDUkVUX1NWR19LRVk8L3RleHQ+PC9zdmc+", "note": "SECRET_ASSET_FIELD"} } },
+  { "type": 5, "timestamp": 1766568602610, "data": { "tag": "stepcast-asset", "payload": {"url": "https://cdn.app.test/b.png?token=SECRET_INLINE_STYLE", "type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUg=="} } },
+  { "type": 5, "timestamp": 1766568602620, "data": { "tag": "stepcast-asset", "payload": {"url": "https://cdn.app.test/hero.png?X-Amz-Signature=SECRET_CSS_SIG&X-Amz-Expires=300", "type": "text/css", "text": ".KEEP_cdn_rule { background: url(https://cdn.app.test/s.png?token=SECRET_ASSET_CSS_URL) } .k::after { content: \"sk_live_51HxyzABCDEF0123456789abcd\" }"} } },
+  { "type": 5, "timestamp": 1766568602630, "data": { "tag": "stepcast-asset", "payload": {"url": "https://app.test/private/SECRET_MASKED_IMG.png", "type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUg=="} } },
+  { "type": 5, "timestamp": 1766568602640, "data": { "tag": "stepcast-asset", "payload": {"url": "https://app.test/private/SECRET_MASKED_BG.png", "type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUg=="} } },
+  { "type": 5, "timestamp": 1766568602650, "data": { "tag": "stepcast-asset", "payload": {"url": "https://cdn.app.test/b.png?token=SECRET_INLINE_STYLE", "type": "image/png", "data": "PGh0bWw+PHNjcmlwdD5TRUNSRVRfSFRNTF9BU1NFVDwvc2NyaXB0PjwvaHRtbD4="} } },
+  { "type": 5, "timestamp": 1766568602660, "data": { "tag": "stepcast-asset", "payload": {"url": "https://unnamed.app.test/x.png?token=SECRET_UNNAMED", "type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUg=="} } },
   { "type": 4, "data": { "href": "https://app.test/next?code=SECRET_SECOND_META", "width": 1024, "height": 768 }, "timestamp": 1766568603000 }
 ]

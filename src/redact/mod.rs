@@ -35,7 +35,7 @@ mod text;
 mod url;
 
 use memory::{Recall, SecretMemory};
-pub use replay::ReplayPage;
+pub use replay::{MAX_ASSET_BYTES, ReplayPage, asset_url};
 use rules::KeyContext;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -62,6 +62,9 @@ pub struct Redactor {
     memory: SecretMemory,
     /// How deep the redactor is inside encoded values (`?next=%2Fcb%3Ftoken%3D…`).
     nesting: u8,
+    /// The URLs the replay event being redacted names, redacted (see
+    /// `replay`): they let an asset of the page through.
+    replay_urls: Vec<String>,
 }
 
 impl Redactor {

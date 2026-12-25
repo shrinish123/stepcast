@@ -40,6 +40,219 @@
     return JSON.parse(await new Response(stream).text());
   };
 
+  // The page's images, fonts and stylesheets came with the replay as
+  // `stepcast-asset` events (extension/content/replay-assets.js), by URL.
+  // Before rrweb sees the events, each URL the page loaded something from
+  // is swapped for its asset as a data: URL, or emptied when there is none,
+  // so the report never reaches for the network (its Content-Security-Policy
+  // would refuse, and say so in the console, for each one).
+  const ASSET_TAG = 'stepcast-asset';
+  // A transparent pixel, for an image that did not come with the replay: an
+  // empty box of its size rather than a broken image and its alt text.
+  const BLANK_IMAGE = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+  const CSS_URL = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]*))\s*\)/gi;
+  const CSS_IMPORT = /@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]*))\s*\)|"([^"]*)"|'([^']*)')[^;]*;?/gi;
+  const FONT_FACE = /@font-face\s*\{[^}]*\}/gi;
+  /** A URL that loads nothing: a data: URL, a fragment, or none. */
+  const isLocal = (url) => /^\s*(data:|#|$)/i.test(url);
+
+  /** The events without the assets, and a rewriter of URLs to the assets. */
+  const prepare = (all) => {
+    const assets = new Map();
+    const events = [];
+    for (const event of all) {
+      const payload = event?.type === 5 && event.data?.tag === ASSET_TAG ? event.data.payload : null;
+      if (!payload) {
+        events.push(event);
+      } else if (payload.type === 'text/css') {
+        assets.set(payload.url, { css: payload.text });
+      } else {
+        assets.set(payload.url, { data: `data:${payload.type};base64,${payload.data}` });
+      }
+    }
+    const dataUrl = (url) => assets.get(url)?.data ?? null;
+
+    /** CSS with each URL embedded or emptied, and imports inlined or dropped. */
+    const css = (text, depth = 0) => {
+      if (typeof text !== 'string' || !/url\(|@import/i.test(text)) {
+        return text;
+      }
+      let out = text.replace(CSS_IMPORT, (_whole, ...groups) => {
+        const url = groups.slice(0, 5).find((group) => group !== undefined);
+        const sheet = assets.get(url)?.css;
+        return sheet !== undefined && depth < 4 ? css(sheet, depth + 1) : '';
+      });
+      // A web font with none of its files embedded goes, so the text falls
+      // back to the next font, as it does when a font fails to load.
+      out = out.replace(FONT_FACE, (block) => {
+        const urls = Array.from(block.matchAll(CSS_URL), (m) => m[1] ?? m[2] ?? m[3]).filter((url) => !isLocal(url));
+        return urls.length > 0 && !urls.some(dataUrl) ? '' : block;
+      });
+      return out.replace(CSS_URL, (whole, double, single, bare) => {
+        const url = double ?? single ?? bare ?? '';
+        if (isLocal(url)) {
+          return whole;
+        }
+        const data = dataUrl(url);
+        return data ? `url("${data}")` : 'url("")';
+      });
+    };
+
+    /** A srcset with only its embedded candidates, and the first of them. */
+    const srcset = (value) => {
+      const kept = [];
+      let first = null;
+      for (const candidate of String(value).split(/,\s+/)) {
+        const [url, ...descriptors] = candidate.trim().split(/\s+/);
+        const data = isLocal(url) ? url : dataUrl(url);
+        if (url && data) {
+          kept.push([data, ...descriptors].join(' '));
+          first ??= data;
+        }
+      }
+      return { value: kept.join(', '), first };
+    };
+
+    /** The tag names of the document's elements, by id, for attribute changes. */
+    let tags = new Map();
+    /** The text nodes that hold CSS, by id, for text changes. */
+    let styleTexts = new Set();
+
+    /** An element's attributes, in place: what it would load is embedded or emptied. */
+    const attributes = (tag, attrs, added) => {
+      if (!attrs || typeof attrs !== 'object') {
+        return;
+      }
+      // An image whose src did not come shows the first of its srcset that did.
+      let srcsetImage = null;
+      let missingSrc = null;
+      for (const [name, value] of Object.entries(attrs)) {
+        const lower = name.toLowerCase();
+        if (lower === 'style' && value && typeof value === 'object') {
+          for (const [property, declared] of Object.entries(value)) {
+            if (typeof declared === 'string') {
+              value[property] = css(declared);
+            } else if (Array.isArray(declared) && typeof declared[0] === 'string') {
+              declared[0] = css(declared[0]);
+            }
+          }
+          continue;
+        }
+        if (typeof value !== 'string') {
+          continue;
+        }
+        if (lower === 'style' || lower === '_csstext') {
+          attrs[name] = css(value);
+        } else if (lower === 'srcset' && (tag === 'img' || tag === 'source')) {
+          const { value: kept, first } = srcset(value);
+          attrs[name] = kept;
+          srcsetImage = first;
+        } else if (lower === 'href' && tag === 'link' && !isLocal(value)) {
+          const sheet = assets.get(value)?.css;
+          delete attrs[name];
+          // rrweb builds a <link> with `_cssText` as a <style>.
+          if (sheet !== undefined) {
+            attrs._cssText = css(sheet);
+            delete attrs.rel;
+          }
+        } else if (isLocal(value)) {
+          continue;
+        } else if (lower === 'src' && (tag === 'img' || tag === 'input')) {
+          // The page's address follows as the fragment, which loads nothing,
+          // for the page's styles that pick images by it (`img[src$=".svg"]`).
+          const data = dataUrl(value);
+          attrs[name] = data ? `${data}#${value}` : BLANK_IMAGE;
+          missingSrc = data ? null : value;
+        } else if (
+          (lower === 'poster' && tag === 'video') ||
+          (lower === 'background' && /^(body|table|thead|tbody|tfoot|tr|td|th)$/.test(tag)) ||
+          ((lower === 'href' || lower === 'xlink:href') && (tag === 'image' || tag === 'feimage'))
+        ) {
+          const data = dataUrl(value);
+          if (data) {
+            attrs[name] = data;
+          } else {
+            delete attrs[name];
+          }
+        } else if (
+          // Media, frames, scripts and objects are not replayed from their
+          // files, and an SVG <use> cannot take a data: URL.
+          (lower === 'src' && ['video', 'audio', 'source', 'track', 'iframe', 'frame', 'embed', 'script'].includes(tag)) ||
+          (lower === 'data' && tag === 'object') ||
+          ((lower === 'href' || lower === 'xlink:href') && tag === 'use')
+        ) {
+          delete attrs[name];
+        }
+      }
+      if (tag === 'img' && srcsetImage && (missingSrc !== null || !attrs.src)) {
+        attrs.src = missingSrc ? `${srcsetImage}#${missingSrc}` : srcsetImage;
+      }
+      // An image the masked parts of the page or a lost asset left without
+      // a source shows an empty box, not its alt text.
+      if (added && tag === 'img' && !attrs.src && !attrs.srcset) {
+        attrs.src = BLANK_IMAGE;
+      }
+    };
+
+    const node = (serialized) => {
+      if (!serialized || typeof serialized !== 'object') {
+        return;
+      }
+      if (serialized.type === 2) {
+        const tag = String(serialized.tagName).toLowerCase();
+        tags.set(serialized.id, tag);
+        attributes(tag, serialized.attributes, true);
+      } else if (serialized.type === 3 && serialized.isStyle) {
+        styleTexts.add(serialized.id);
+        serialized.textContent = css(serialized.textContent);
+      }
+      if (Array.isArray(serialized.childNodes)) {
+        serialized.childNodes.forEach(node);
+      }
+    };
+    const rules = (list) => {
+      for (const rule of Array.isArray(list) ? list : []) {
+        if (rule && typeof rule.rule === 'string') {
+          rule.rule = css(rule.rule);
+        }
+      }
+    };
+
+    for (const event of events) {
+      const data = event?.data;
+      if (!data) {
+        continue;
+      }
+      if (event.type === 2) {
+        tags = new Map();
+        styleTexts = new Set();
+        node(data.node);
+      } else if (event.type === 3 && data.source === 0) {
+        (data.adds ?? []).forEach((add) => node(add?.node));
+        for (const change of data.attributes ?? []) {
+          attributes(tags.get(change?.id) ?? '', change?.attributes, false);
+        }
+        for (const change of data.texts ?? []) {
+          if (typeof change?.value === 'string' && styleTexts.has(change.id)) {
+            change.value = css(change.value);
+          }
+        }
+      } else if (event.type === 3 && data.source === 8) {
+        rules(data.adds);
+        for (const field of ['replace', 'replaceSync']) {
+          if (typeof data[field] === 'string') {
+            data[field] = css(data[field]);
+          }
+        }
+      } else if (event.type === 3 && data.source === 13 && typeof data.set?.value === 'string') {
+        data.set.value = css(data.set.value);
+      } else if (event.type === 3 && data.source === 15) {
+        (data.styles ?? []).forEach((style) => rules(style?.rules));
+      }
+    }
+    return events;
+  };
+
   const start = (events) => {
     const replayer = new rrwebReplay.Replayer(events, {
       root: stage,
@@ -174,7 +387,9 @@
     panel.dispatchEvent(new CustomEvent('stepcast:player', { bubbles: true, detail: player }));
   };
 
-  unpack(packed.textContent).then(start).catch((error) => {
-    status.textContent = `The replay could not be played: ${error.message}`;
-  });
+  unpack(packed.textContent)
+    .then((events) => start(prepare(events)))
+    .catch((error) => {
+      status.textContent = `The replay could not be played: ${error.message}`;
+    });
 })();

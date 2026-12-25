@@ -14,14 +14,19 @@
 //! The replay has a size limit of its own, apart from the session's: once an
 //! event does not fit, the replay stops there for the rest of the session,
 //! and `meta.json` says when, so the report can say so.
+//!
+//! The page's assets (images, fonts and stylesheets it showed, see
+//! `redact::replay`) are saved once a session each, by URL, within
+//! [`MAX_ASSET_BYTES`] of the replay; one that does not fit is left out
+//! without stopping the replay, which then shows an empty box for it.
 
 use super::log;
 use crate::protocol::Millis;
-use crate::redact::{Redactor, ReplayPage};
+use crate::redact::{Redactor, ReplayPage, asset_url};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -33,6 +38,11 @@ pub const REPLAY_FILE: &str = "replay.jsonl";
 /// this is some megabytes; a long session on a busy page reaches it in about
 /// an hour.
 pub const MAX_REPLAY_BYTES: u64 = 64 << 20;
+
+/// The most of the replay a session's assets take on disk, base64 and all:
+/// about 12 MB of images and fonts, a quarter of the replay's limit, so the
+/// page's own changes keep room.
+pub const MAX_ASSET_BYTES: u64 = 16 << 20;
 
 /// What the replay of a session holds, in `meta.json`.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -141,6 +151,9 @@ struct Writer {
     file: Option<BufWriter<File>>,
     max_bytes: u64,
     meta: ReplayMeta,
+    /// The URLs of the assets saved, and the bytes they take.
+    assets: HashSet<String>,
+    asset_bytes: u64,
 }
 
 impl Writer {
@@ -166,7 +179,17 @@ impl Writer {
             let mut line = serde_json::to_vec(&event)?;
             line.push(b'\n');
             let len = line.len() as u64;
-            if self.meta.bytes + len > self.max_bytes || written + len > room {
+            let fits = self.meta.bytes + len <= self.max_bytes && written + len <= room;
+            if let Some(url) = asset_url(&event) {
+                // Saved once; one that does not fit is left out, and the
+                // replay goes on without it.
+                if !fits || self.assets.contains(url) || self.asset_bytes + len > MAX_ASSET_BYTES {
+                    *unsaved += redactor.count() - before;
+                    continue;
+                }
+                self.assets.insert(url.to_string());
+                self.asset_bytes += len;
+            } else if !fits {
                 *unsaved += redactor.count() - before;
                 self.meta.stopped_at = Some(timestamp.unwrap_or_default());
                 log::info(&format!(
@@ -207,6 +230,8 @@ impl ReplayLog {
                 file: None,
                 max_bytes,
                 meta: ReplayMeta::default(),
+                assets: HashSet::new(),
+                asset_bytes: 0,
             },
             received: false,
             segments: VecDeque::new(),
@@ -475,6 +500,116 @@ mod tests {
         save(&mut log, &mut r, "a", 0, vec![scroll(1)]);
         assert_eq!(log.finish().unwrap().map(|m| m.events), Some(0));
         assert!(!tmp.path().join(REPLAY_FILE).exists());
+    }
+
+    /// A full snapshot showing `urls` as images, then an asset for each, `size` bytes of PNG.
+    fn page_with_assets(t: u64, urls: &[&str], size: usize) -> Vec<Value> {
+        use base64::Engine;
+        let images: Vec<Value> = urls
+            .iter()
+            .enumerate()
+            .map(|(i, url)| json!({"type": 2, "id": 10 + i, "tagName": "img", "attributes": {"src": url}, "childNodes": []}))
+            .collect();
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(size, 0);
+        let data = base64::engine::general_purpose::STANDARD.encode(&png);
+        let mut events = vec![
+            json!({"type": 2, "timestamp": t, "data": {"node": {"type": 0, "id": 1, "childNodes": images}}}),
+        ];
+        for url in urls {
+            events.push(
+                json!({"type": 5, "timestamp": t, "data": {"tag": "stepcast-asset",
+                "payload": {"url": url, "type": "image/png", "data": data}}}),
+            );
+        }
+        events
+    }
+
+    fn asset_urls(dir: &Path) -> Vec<String> {
+        lines(dir)
+            .iter()
+            .filter_map(|e| asset_url(e).map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn an_asset_is_saved_once_a_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut log = ReplayLog::new(tmp.path(), MAX_REPLAY_BYTES);
+        let mut r = Redactor::new();
+        save(
+            &mut log,
+            &mut r,
+            "a",
+            0,
+            page_with_assets(1, &["https://a.test/x.png"], 100),
+        );
+        // The next document shows it again, and a new one.
+        save(
+            &mut log,
+            &mut r,
+            "b",
+            0,
+            page_with_assets(2, &["https://a.test/x.png", "https://a.test/y.png"], 100),
+        );
+        log.finish().unwrap();
+        assert_eq!(
+            asset_urls(tmp.path()),
+            ["https://a.test/x.png", "https://a.test/y.png"]
+        );
+    }
+
+    #[test]
+    fn assets_past_their_budget_are_left_out_and_the_replay_goes_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut log = ReplayLog::new(tmp.path(), MAX_REPLAY_BYTES);
+        let mut r = Redactor::new();
+        // Each about 2.7 MB as base64: six fit in the budget, the rest do not.
+        let urls: Vec<String> = (0..9).map(|i| format!("https://a.test/{i}.png")).collect();
+        let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
+        save(
+            &mut log,
+            &mut r,
+            "a",
+            0,
+            page_with_assets(1, &urls, crate::redact::MAX_ASSET_BYTES),
+        );
+        save(&mut log, &mut r, "a", 1, vec![scroll(5)]);
+        let meta = log.finish().unwrap().unwrap();
+        let kept = asset_urls(tmp.path()).len();
+        assert!((1..9).contains(&kept), "{kept}");
+        let asset_bytes: usize = fs::read_to_string(tmp.path().join(REPLAY_FILE))
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("stepcast-asset"))
+            .map(|line| line.len() + 1)
+            .sum();
+        assert!(asset_bytes as u64 <= MAX_ASSET_BYTES, "{asset_bytes}");
+        assert_eq!(meta.stopped_at, None);
+        assert_eq!(
+            times(tmp.path()).last(),
+            Some(&5),
+            "the page's changes are still saved"
+        );
+    }
+
+    #[test]
+    fn an_asset_that_does_not_fit_the_replay_does_not_stop_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut log = ReplayLog::new(tmp.path(), 20_000);
+        let mut r = Redactor::new();
+        save(
+            &mut log,
+            &mut r,
+            "a",
+            0,
+            page_with_assets(1, &["https://a.test/big.png"], 50_000),
+        );
+        save(&mut log, &mut r, "a", 1, vec![scroll(5)]);
+        let meta = log.finish().unwrap().unwrap();
+        assert!(asset_urls(tmp.path()).is_empty());
+        assert_eq!(meta.stopped_at, None);
+        assert_eq!(times(tmp.path()), [1, 5]);
     }
 
     #[test]

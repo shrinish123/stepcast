@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
-import { REPLAY_BUDGET_UNITS, REPLAY_RECORDER, Recorder } from '../src/recorder.js';
+import { ASSET_BUDGET_BYTES, REPLAY_BUDGET_UNITS, REPLAY_RECORDER, Recorder } from '../src/recorder.js';
 import { NAVIGATION_CAP_MS, NETWORK_QUIET_MS, SETTLE_CAP_MS } from '../src/settle.js';
 import { capture, installFakeCanvas } from './fake-canvas.js';
 import { FakeClock } from './fake-clock.js';
@@ -729,7 +729,7 @@ test('the replay recorder runs in the top document only, rrweb first', async () 
   const replay = fake.scripts.find((script) => scriptKind(script) === 'replay');
   assert.deepEqual(replay.target, { tabId: 7 });
   assert.deepEqual(replay.files, REPLAY_RECORDER);
-  assert.deepEqual(REPLAY_RECORDER, ['vendor/rrweb/record.min.js', 'content/replay.js']);
+  assert.deepEqual(REPLAY_RECORDER, ['vendor/rrweb/record.min.js', 'content/replay-assets.js', 'content/replay.js']);
   await recorder.stopAll();
 });
 
@@ -743,6 +743,22 @@ test('replay batches from the top document reach the host; others are refused', 
   recorder.onReplay(7, 0, { segment: '../x', seq: 1, events: [] });
   const replays = host.sent.filter((message) => message.type === 'replay');
   assert.deepEqual(replays, [{ type: 'replay', session: recorder.sessions.get(7).id, segment: 'seg-1', seq: 0, events: [{ type: 3, timestamp: 0 }] }]);
+  await recorder.stopAll();
+});
+
+test("the page's assets for the replay are read from the page's own copy, for a recorded top document only", async () => {
+  const recorder = new Recorder(fakeHost());
+  fake.commandResults['Page.getFrameTree'] = { frameTree: { frame: { id: 'TOP' } } };
+  fake.commandResults['Page.getResourceContent'] = { content: 'iVBORw==', base64Encoded: true };
+  await recorder.start(tab());
+  const request = { url: 'https://cdn.test/a.png', kind: 'asset' };
+  assert.deepEqual(await recorder.replayAsset(7, 0, 'https://app.test/', request), { type: '', data: 'iVBORw==' });
+  const read = fake.calls.filter(([method]) => method === 'Page.getResourceContent');
+  assert.deepEqual(read, [['Page.getResourceContent', { frameId: 'TOP', url: 'https://cdn.test/a.png' }]]);
+  assert.equal(await recorder.replayAsset(7, 3, 'https://app.test/', request), null, 'a subframe');
+  assert.equal(await recorder.replayAsset(8, 0, 'https://app.test/', request), null, 'a tab not recorded');
+  recorder.sessions.get(7).assetBytes = ASSET_BUDGET_BYTES;
+  assert.equal(await recorder.replayAsset(7, 0, 'https://app.test/', request), null, 'the budget is spent');
   await recorder.stopAll();
 });
 

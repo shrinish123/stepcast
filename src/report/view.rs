@@ -419,8 +419,15 @@ impl ReportPage<'_> {
         } else {
             &SCRIPT_HASHES
         };
+        // The replay's images and fonts are embedded as data: URLs; the
+        // player empties every other URL in it, so nothing is fetched.
+        let fonts = if self.replay.is_some() {
+            " font-src data:;"
+        } else {
+            ""
+        };
         format!(
-            "default-src 'none'; img-src data:;{media} style-src 'unsafe-inline'; script-src {scripts}; \
+            "default-src 'none'; img-src data:;{fonts}{media} style-src 'unsafe-inline'; script-src {scripts}; \
              base-uri 'none'; form-action 'none'"
         )
     }
@@ -1688,6 +1695,7 @@ mod tests {
         assert!(policy.starts_with(
             "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'sha256-"
         ));
+        assert!(!policy.contains("font-src"), "no replay, no fonts: {policy}");
         // The policy must name the hash of the script exactly as the page has it.
         let (_, rest) = html.split_once("<script>").unwrap();
         let (script, _) = rest.split_once("</script>").unwrap();
@@ -1761,6 +1769,16 @@ mod tests {
         assert!(!html.contains(r#"class="media-switch""#));
         assert!(!policy.contains("media-src"), "{policy}");
         assert!(html.contains(".replayer-mouse"), "rrweb's styles");
+        // The replay's embedded fonts may load, as data: URLs only; nothing
+        // else may load from anywhere.
+        assert!(
+            policy.starts_with("default-src 'none'; img-src data:; font-src data:; style-src 'unsafe-inline'; script-src 'sha256-"),
+            "{policy}"
+        );
+        assert!(
+            !policy.contains("http") && !policy.contains("blob:") && !policy.contains('*'),
+            "{policy}"
+        );
     }
 
     #[test]

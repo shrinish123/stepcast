@@ -22,6 +22,14 @@ fn keep_markers(fixture: &str) -> Vec<String> {
         .collect()
 }
 
+/// Standard base64, decoded.
+fn base64_decode(text: &str) -> Vec<u8> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .expect("base64")
+}
+
 /// The `SECRET_…` markers left in `output`, cut short.
 fn leaked(output: &str) -> Vec<&str> {
     output
@@ -133,22 +141,36 @@ fn no_planted_secret_survives_in_the_replay() {
     ] {
         assert!(!output.contains(raw), "{raw} survived\n{output}");
     }
-    // Canvas, font and log events, and custom, plugin and asset events, are
-    // not recorded and so not kept; everything else is.
-    for (kind, source) in [
-        (3, Some(9)),
-        (3, Some(10)),
-        (3, Some(11)),
-        (5, None),
-        (6, None),
-        (7, None),
-    ] {
+    // Canvas, font and log events, plugin and rrweb's asset events, and
+    // custom events other than stepcast's assets, are not recorded and so
+    // not kept; everything else is.
+    for (kind, source) in [(3, Some(9)), (3, Some(10)), (3, Some(11)), (6, None), (7, None)] {
         assert!(
             !kept_types.contains(&(kind, source)),
             "{kind}/{source:?} was kept"
         );
     }
-    assert_eq!(kept_types.len(), 14, "{kept_types:?}");
+    assert!(
+        !output.contains("identify"),
+        "a custom event that is no asset was kept\n{output}"
+    );
+    // Of the assets: the image, the inline style's image and the stylesheet
+    // the page names; not those only a masked element names, nor one the
+    // page never names, nor HTML passed off as an image.
+    assert_eq!(
+        kept_types.iter().filter(|kept| **kept == (5, None)).count(),
+        3,
+        "{kept_types:?}"
+    );
+    assert_eq!(kept_types.len(), 17, "{kept_types:?}");
+    let svg = output
+        .lines()
+        .find(|line| line.contains("image/svg+xml"))
+        .and_then(|line| serde_json::from_str::<Value>(line).ok())
+        .and_then(|event| event["data"]["payload"]["data"].as_str().map(str::to_string))
+        .map(|data| String::from_utf8(base64_decode(&data)).unwrap())
+        .expect("the SVG asset is kept");
+    assert!(svg.contains("KEEP_svg_text") && !svg.contains("SECRET"), "{svg}");
     for kept in [
         "outline: 0".to_string(),
         "--token-color: #047857".into(),

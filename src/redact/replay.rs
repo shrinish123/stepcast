@@ -26,9 +26,15 @@
 //!   option is selected; a `<meta>` element's `content` is dropped; every
 //!   other attribute goes through the key rules by its name, without `data-`
 //!   (`data-api-key`, `data-token`), then the text pass;
+//!   Inside an element marked `data-stepcast-mask` the images go too: the
+//!   `src`, `srcset` and `poster` of its elements, the `href` of an SVG
+//!   `<image>`, and the URLs in their `style`;
 //! - typed text (input events) is masked whatever it holds;
 //! - pointer, scroll, viewport, media and selection events keep their
-//!   numbers only.
+//!   numbers only;
+//! - the images, fonts and stylesheets the page showed, which the extension
+//!   sends as `stepcast-asset` custom events, are checked in [`asset`]: one
+//!   is kept only if the redacted page named its URL outside masked elements.
 //!
 //! A mutation names the nodes it changes by id. [`ReplayPage`] remembers what
 //! each node of the current document is and which node it is in, so text
@@ -39,19 +45,25 @@
 //! marked if the attribute is taken away again or the element is moved,
 //! until the next full snapshot.
 
+mod asset;
+
+pub use asset::{MAX_ASSET_BYTES, asset_url};
+
 use super::{MASK, Redactor, url};
 use regex::Regex;
 use serde_json::{Map, Number, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
-/// rrweb's event types (`EventType` in `@rrweb/types`). Custom, plugin,
-/// asset and annotation events are not recorded and so not kept.
+/// rrweb's event types (`EventType` in `@rrweb/types`). Custom events are
+/// kept only as stepcast's assets; plugin, asset and annotation events are
+/// not recorded and so not kept.
 const DOM_CONTENT_LOADED: u64 = 0;
 const LOAD: u64 = 1;
 const FULL_SNAPSHOT: u64 = 2;
 const INCREMENTAL_SNAPSHOT: u64 = 3;
 const META: u64 = 4;
+const CUSTOM: u64 = 5;
 
 /// rrweb's sources of incremental snapshots (`IncrementalSource`). Canvas,
 /// font and log events are not recorded and so not kept.
@@ -115,6 +127,19 @@ const URL_ATTRIBUTES: [&str; 16] = [
     "dynsrc",
 ];
 
+/// Attributes through which an element shows an image (or plays media): left
+/// out inside a masked element. An SVG `<image>`'s `href` is one too.
+const IMAGE_ATTRIBUTES: [&str; 8] = [
+    "src",
+    "srcset",
+    "rr_src",
+    "poster",
+    "background",
+    "lowsrc",
+    "dynsrc",
+    "data",
+];
+
 /// Input types whose `value` is the label the button shows, not something typed.
 const BUTTON_INPUT_TYPES: [&str; 4] = ["button", "submit", "reset", "image"];
 
@@ -149,6 +174,8 @@ enum Tag {
     Link {
         stylesheet: bool,
     },
+    /// An SVG `<image>` or `<feImage>`, whose `href` is an image.
+    Graphic,
     Other,
 }
 
@@ -167,6 +194,7 @@ impl Tag {
             "link" => Self::Link {
                 stylesheet: attribute("rel").is_some_and(is_stylesheet_rel),
             },
+            "image" | "feimage" => Self::Graphic,
             _ => Self::Other,
         }
     }
@@ -223,6 +251,9 @@ pub struct ReplayPage {
     /// when the attribute is taken away or the element is moved.
     marked: HashSet<u64>,
     has_snapshot: bool,
+    /// The URLs the page names outside masked elements, redacted: in
+    /// attributes and in CSS. An asset is kept only for one of them.
+    urls: HashSet<String>,
 }
 
 impl ReplayPage {
@@ -237,6 +268,7 @@ impl ReplayPage {
         self.nodes = HashMap::new();
         self.marked = HashSet::new();
         self.has_snapshot = false;
+        self.urls = HashSet::new();
     }
 
     /// Whether a full snapshot was read, so changes to it can be.
@@ -306,13 +338,16 @@ impl Redactor {
         let Some(Value::Object(data)) = event.remove("data") else {
             return None;
         };
+        self.replay_urls.clear();
         let data = match kind {
             DOM_CONTENT_LOADED | LOAD => Map::new(),
             META => self.replay_meta(&data)?,
             FULL_SNAPSHOT => self.full_snapshot(page, data)?,
             INCREMENTAL_SNAPSHOT if page.has_snapshot => self.incremental(page, data)?,
+            CUSTOM if page.has_snapshot => self.replay_asset(page, &data)?,
             _ => return None,
         };
+        page.urls.extend(self.replay_urls.drain(..));
         let mut out = Map::new();
         out.insert("type".into(), kind.into());
         out.insert("data".into(), Value::Object(data));
@@ -382,7 +417,8 @@ impl Redactor {
                 page.place(id, Node::Other, parent, false);
             }
             ELEMENT_NODE => {
-                let (tag, marked) = self.replay_element(&mut out, &mut node)?;
+                let in_masked = parent.is_some_and(|parent| page.masked(parent));
+                let (tag, marked) = self.replay_element(&mut out, &mut node, in_masked)?;
                 page.place(id, Node::Element(tag), parent, marked);
                 let children = self.replay_children(page, node.remove("childNodes"), id);
                 out.insert("childNodes".into(), children);
@@ -427,13 +463,15 @@ impl Redactor {
         )
     }
 
-    /// The tag name, attributes and flags of an element node, into `out`.
-    /// Returns what the element is and whether it is marked
-    /// `data-stepcast-mask`, or `None` for a tag name that is not one.
+    /// The tag name, attributes and flags of an element node, into `out`;
+    /// `in_masked` if it is inside a masked element. Returns what the
+    /// element is and whether it is marked `data-stepcast-mask`, or `None`
+    /// for a tag name that is not one.
     fn replay_element(
         &mut self,
         out: &mut Map<String, Value>,
         node: &mut Map<String, Value>,
+        in_masked: bool,
     ) -> Option<(Tag, bool)> {
         let name = node.get("tagName")?.as_str()?.to_string();
         if !is_tag_name(&name) {
@@ -449,17 +487,19 @@ impl Redactor {
         out.insert("tagName".into(), name.into());
         out.insert(
             "attributes".into(),
-            Value::Object(self.attributes(tag, attributes)),
+            Value::Object(self.attributes(tag, attributes, in_masked || marked)),
         );
         copy_flags(out, node, &["isSVG", "needBlock", "isCustom"]);
         Some((tag, marked))
     }
 
-    fn attributes(&mut self, tag: Tag, attributes: Map<String, Value>) -> Map<String, Value> {
+    /// The attributes of an element of kind `tag`, `masked` if it is marked
+    /// `data-stepcast-mask` or inside such an element.
+    fn attributes(&mut self, tag: Tag, attributes: Map<String, Value>, masked: bool) -> Map<String, Value> {
         attributes
             .into_iter()
             .filter_map(|(name, value)| {
-                let value = self.attribute(tag, &name, value)?;
+                let value = self.attribute(tag, &name, value, masked)?;
                 Some((name, value))
             })
             .collect()
@@ -467,7 +507,7 @@ impl Redactor {
 
     /// One attribute of an element of kind `tag`; `None` leaves it out. A
     /// `null` value, which removes the attribute in a mutation, is kept.
-    fn attribute(&mut self, tag: Tag, name: &str, value: Value) -> Option<Value> {
+    fn attribute(&mut self, tag: Tag, name: &str, value: Value, masked: bool) -> Option<Value> {
         if !is_attribute_name(name) {
             return None;
         }
@@ -485,29 +525,42 @@ impl Redactor {
         ) {
             return None;
         }
+        // A masked element's images: what it shows is kept out, as its text is.
+        let image = IMAGE_ATTRIBUTES.contains(&lower.as_str())
+            || (tag == Tag::Graphic && matches!(lower.as_str(), "href" | "xlink:href"));
+        if masked && image && !value.is_null() {
+            return None;
+        }
         match value {
             Value::Null => Some(Value::Null),
             Value::Bool(flag) => Some(Value::Bool(flag)),
             // rrweb's own numbers: scroll positions and media state.
             Value::Number(n) if lower.starts_with("rr_") => Some(Value::Number(n)),
-            Value::Number(n) => self.attribute_text(tag, &lower, n.to_string()).map(Value::String),
-            Value::String(text) => self.attribute_text(tag, &lower, text).map(Value::String),
+            Value::Number(n) => self
+                .attribute_text(tag, &lower, n.to_string(), masked)
+                .map(Value::String),
+            Value::String(text) => self.attribute_text(tag, &lower, text, masked).map(Value::String),
             Value::Object(declarations) if lower == "style" => {
-                Some(Value::Object(self.style_change(declarations)))
+                Some(Value::Object(self.style_change(declarations, masked)))
             }
             _ => None,
         }
     }
 
-    /// The text of an attribute, by its lowercase name `name`.
-    fn attribute_text(&mut self, tag: Tag, name: &str, text: String) -> Option<String> {
+    /// The text of an attribute, by its lowercase name `name`, of an
+    /// element that is `masked` or not.
+    fn attribute_text(&mut self, tag: Tag, name: &str, text: String, masked: bool) -> Option<String> {
         match (tag, name) {
             (Tag::Field { label: false } | Tag::Textarea, "value") => Some(self.mask_typed(&text)),
             _ if text.is_empty() => Some(text),
+            // A stylesheet inside a masked element styles the whole page; an
+            // element's own style shows images in it.
+            (_, "style") if masked => Some(self.redact_css(&without_css_urls(&text))),
             (_, "style" | "_csstext") => Some(self.redact_css(&text)),
+            (_, "srcset") => Some(self.redact_srcset(&text)),
             // A `javascript:` URL is code.
             _ if URL_ATTRIBUTES.contains(&name) && is_javascript_url(&text) => None,
-            _ if URL_ATTRIBUTES.contains(&name) => Some(self.redact_url(&text)),
+            _ if URL_ATTRIBUTES.contains(&name) => Some(self.redact_page_url(&text)),
             _ => {
                 // `data-api-key` is read as the key `api-key`.
                 let key = name.strip_prefix("data-").unwrap_or(name);
@@ -523,16 +576,24 @@ impl Redactor {
 
     /// The `style` of an element changed in a mutation: each property's new
     /// value, a value and its priority, or `false` for a property removed.
-    fn style_change(&mut self, declarations: Map<String, Value>) -> Map<String, Value> {
+    /// A `masked` element's style loses its URLs.
+    fn style_change(&mut self, declarations: Map<String, Value>, masked: bool) -> Map<String, Value> {
+        let css = |r: &mut Self, css: &str| {
+            if masked {
+                r.redact_css(&without_css_urls(css))
+            } else {
+                r.redact_css(css)
+            }
+        };
         declarations
             .into_iter()
             .filter(|(property, _)| is_css_property(property))
             .filter_map(|(property, value)| {
                 let value = match value {
-                    Value::String(css) => self.redact_css(&css).into(),
+                    Value::String(text) => css(self, &text).into(),
                     Value::Array(pair) => match pair.as_slice() {
-                        [Value::String(css), Value::String(priority)] => {
-                            Value::Array(vec![self.redact_css(css).into(), css_priority(priority).into()])
+                        [Value::String(text), Value::String(priority)] => {
+                            Value::Array(vec![css(self, text).into(), css_priority(priority).into()])
                         }
                         _ => return None,
                     },
@@ -578,7 +639,7 @@ impl Redactor {
             format!(
                 "{}{}{}",
                 &whole.as_str()[..url.start() - whole.start()],
-                self.redact_url(url.as_str()),
+                self.redact_page_url(url.as_str()),
                 &whole.as_str()[url.end() - whole.start()..]
             )
         });
@@ -593,11 +654,64 @@ impl Redactor {
                 return whole.as_str().to_string();
             }
             let quote = &whole.as_str()[..1];
-            format!("{quote}{}{quote}", self.redact_url(text.as_str()))
+            format!("{quote}{}{quote}", self.redact_page_url(text.as_str()))
         });
         let (masked, hits) = self.memory.mask_in(&strings_redacted, MASK);
         self.count += hits;
         self.mask_token_shapes(&masked)
+    }
+
+    /// A URL the page names, redacted, and noted as named by the event being
+    /// redacted: an asset is kept only for a URL the page names.
+    fn redact_page_url(&mut self, url: &str) -> String {
+        let redacted = self.redact_url(url);
+        self.replay_urls.push(redacted.clone());
+        redacted
+    }
+
+    /// A `srcset`: each candidate's URL gets the URL pass, its descriptors
+    /// (`2x`, `640w`) are kept. A URL ends at whitespace, and commas at its
+    /// end end the candidate, as browsers read it, so the comma in a `data:`
+    /// URL does not split it.
+    fn redact_srcset(&mut self, srcset: &str) -> String {
+        let mut out = String::with_capacity(srcset.len());
+        let mut rest = srcset;
+        while !rest.is_empty() {
+            let gap = rest.len()
+                - rest
+                    .trim_start_matches(|c: char| c.is_whitespace() || c == ',')
+                    .len();
+            out.push_str(&rest[..gap]);
+            rest = &rest[gap..];
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let (word, after) = rest.split_at(end);
+            let url = word.trim_end_matches(',');
+            if !url.is_empty() {
+                out.push_str(&self.redact_page_url(url));
+            }
+            out.push_str(&word[url.len()..]);
+            rest = after;
+            if url.len() < word.len() {
+                continue;
+            }
+            // Descriptors, up to the comma that ends the candidate.
+            let mut depth = 0i32;
+            let end = rest
+                .char_indices()
+                .find(|&(_, c)| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    c == ',' && depth <= 0
+                })
+                .map_or(rest.len(), |(i, _)| i);
+            let descriptors = &rest[..end];
+            out.push_str(&self.redact_text(descriptors));
+            rest = &rest[end..];
+        }
+        out
     }
 
     /// Text inside a masked element, as stars, keeping its spaces and line
@@ -851,9 +965,10 @@ impl Redactor {
                 };
                 let mut out = Map::new();
                 out.insert("id".into(), id.into());
+                let masked = page.masked(id);
                 out.insert(
                     "attributes".into(),
-                    Value::Object(self.attributes(tag, attributes)),
+                    Value::Object(self.attributes(tag, attributes, masked)),
                 );
                 Some(Value::Object(out))
             })
@@ -926,6 +1041,25 @@ impl Redactor {
         }
         Some(())
     }
+}
+
+/// CSS with its `url(…)`s emptied (`url()`), for the style of a masked
+/// element: the images it shows are kept out of the replay.
+fn without_css_urls(css: &str) -> String {
+    CSS_URL
+        .replace_all(css, |caps: &regex::Captures| {
+            let whole = caps.get(0).expect("group 0").as_str();
+            if whole
+                .get(..4)
+                .is_some_and(|start| start.eq_ignore_ascii_case("url("))
+            {
+                "url()".to_string()
+            } else {
+                // An `@import`, which a `style` attribute cannot hold.
+                String::new()
+            }
+        })
+        .into_owned()
 }
 
 /// A number, as rrweb's times, positions and sizes are.

@@ -1,0 +1,183 @@
+// templates/replay.js, the report's replay player, run in a node:vm context
+// with a fake rrweb replayer: the page's assets are put where the page used
+// them, and every other URL that would load something is emptied, so the
+// report reaches for nothing.
+
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import vm from 'node:vm';
+import { gzipSync } from 'node:zlib';
+
+const SOURCE = readFileSync(new URL('../../templates/replay.js', import.meta.url), 'utf8');
+const BLANK = /^data:image\/gif;base64,/;
+
+/** Plays `events` in the player and resolves to the events rrweb was given. */
+function play(events) {
+  return new Promise((resolve, reject) => {
+    const stub = () => ({
+      hidden: true,
+      textContent: '',
+      style: {},
+      addEventListener() {},
+      setAttribute() {},
+      append() {},
+    });
+    const parts = new Map();
+    const panel = {
+      dataset: { start: '0' },
+      querySelector: (selector) => parts.get(selector) ?? parts.set(selector, stub()).get(selector),
+      dispatchEvent() {},
+    };
+    const packed = { textContent: gzipSync(JSON.stringify(events)).toString('base64') };
+    class Replayer {
+      constructor(given) {
+        this.wrapper = { style: {} };
+        resolve(JSON.parse(JSON.stringify(given)));
+      }
+      getMetaData() {
+        return { startTime: 0, totalTime: 1 };
+      }
+      on() {}
+      pause() {}
+      play() {}
+      isPlaying() {
+        return false;
+      }
+      getCurrentTime() {
+        return 0;
+      }
+    }
+    const context = vm.createContext({
+      document: {
+        getElementById: (id) => ({ replay: panel, 'replay-events': packed })[id] ?? null,
+        querySelectorAll: () => [],
+        createElement: stub,
+      },
+      rrwebReplay: { Replayer },
+      atob,
+      Blob,
+      Response,
+      DecompressionStream,
+      ResizeObserver: class {
+        observe() {}
+      },
+      requestAnimationFrame: () => 0,
+      cancelAnimationFrame() {},
+      CustomEvent: class {},
+      Number,
+      String,
+      Math,
+      JSON,
+      Array,
+      Object,
+      Map,
+      Set,
+      Uint8Array,
+    });
+    vm.runInContext(SOURCE, context);
+    setTimeout(() => reject(new Error(parts.get('.replay-status')?.textContent || 'rrweb was never started')), 2000).unref();
+  });
+}
+
+const asset = (url, type, data) => ({ type: 5, timestamp: 1, data: { tag: 'stepcast-asset', payload: { url, type, data } } });
+const sheet = (url, text) => ({ type: 5, timestamp: 1, data: { tag: 'stepcast-asset', payload: { url, type: 'text/css', text } } });
+const element = (id, tagName, attributes, childNodes = []) => ({ type: 2, id, tagName, attributes, childNodes });
+
+/** Every URL in `value` (any depth) that would load something, but a data: URL. */
+function remoteUrls(value) {
+  const text = JSON.stringify(value);
+  return [...text.matchAll(/https?:\/\/[^"')\s\\]+/g)].map((match) => match[0]);
+}
+
+test('assets replace the URLs the page loaded them from, and leave the events', async () => {
+  const events = [
+    { type: 4, data: { href: 'https://app.test/', width: 800, height: 600 }, timestamp: 1 },
+    {
+      type: 2,
+      timestamp: 1,
+      data: {
+        node: {
+          type: 0,
+          id: 1,
+          childNodes: [
+            element(2, 'html', {}, [
+              element(3, 'head', {}, [
+                element(4, 'link', { rel: 'stylesheet', href: 'https://fonts.test/css' }),
+                element(5, 'link', { rel: 'stylesheet', href: 'https://other.test/x.css' }),
+                element(6, 'style', {}, [{ type: 3, id: 7, isStyle: true, textContent: '.a{background:url(https://app.test/bg.png)} .b{background:url("https://app.test/gone.png")} @import "https://app.test/i.css";' }]),
+              ]),
+              element(8, 'body', {}, [
+                element(9, 'img', { src: 'https://app.test/a.png', alt: 'A' }),
+                element(10, 'img', { src: 'https://app.test/missing.png', alt: 'missing' }),
+                element(11, 'img', { src: 'https://app.test/1x.png', srcset: 'https://app.test/1x.png 1x, https://app.test/2x.png 2x' }),
+                element(12, 'img', { alt: 'masked, so no src' }),
+                element(13, 'div', { style: 'background-image: url(https://app.test/a.png)' }),
+                element(14, 'svg', {}, [element(15, 'use', { href: 'https://app.test/sprite.svg#i' }), element(16, 'use', { href: '#local' })]),
+                element(17, 'video', { src: 'https://app.test/v.mp4', poster: 'https://app.test/p.png' }),
+                element(18, 'image', { href: 'https://app.test/a.png' }),
+                element(19, 'a', { href: 'https://app.test/next' }),
+                element(21, 'div', { background: 'grey' }),
+                element(22, 'td', { background: 'https://app.test/td.png' }),
+              ]),
+            ]),
+          ],
+        },
+      },
+    },
+    {
+      type: 3,
+      timestamp: 2,
+      data: {
+        source: 0,
+        texts: [{ id: 7, value: '.c{background:url(https://app.test/later.png)}' }],
+        attributes: [{ id: 9, attributes: { src: 'https://app.test/swap.png' } }, { id: 13, attributes: { style: { background: ['url(https://app.test/a.png)', 'important'] } } }],
+        removes: [],
+        adds: [{ parentId: 8, nextId: null, node: element(20, 'img', { src: 'https://app.test/a.png' }) }],
+      },
+    },
+    { type: 3, timestamp: 3, data: { source: 8, id: 6, adds: [{ rule: '.d{background:url(https://app.test/a.png)}', index: 0 }] } },
+    { type: 3, timestamp: 3, data: { source: 13, id: 6, index: [0], set: { property: 'background', value: 'url(https://app.test/nope.png)' } } },
+    asset('https://app.test/a.png', 'image/png', 'QUFB'),
+    asset('https://app.test/2x.png', 'image/png', 'MlhY'),
+    asset('https://app.test/bg.png', 'image/png', 'QkdC'),
+    asset('https://fonts.test/inter.woff2', 'font/woff2', 'd09G'),
+    sheet('https://fonts.test/css', '@font-face{font-family:I;src:url("https://fonts.test/inter.woff2") format("woff2")} @font-face{font-family:J;src:url("https://fonts.test/j.woff2")} .e{background:url(https://fonts.test/e.png)}'),
+  ];
+  const given = await play(events);
+  assert.equal(given.length, 5, 'the assets are not events for rrweb');
+  const loadable = remoteUrls(given.slice(1)).filter((url) => url !== 'https://app.test/next' && !/^https:\/\/app\.test\/(a|1x)\.png$/.test(url));
+  assert.deepEqual(loadable, [], 'nothing left to load, but fragments');
+  const [, full, mutation, rule, declaration] = given;
+  const [html] = full.data.node.childNodes;
+  const [head, body] = html.childNodes;
+  const [fonts, other, style] = head.childNodes;
+  assert.deepEqual(Object.keys(fonts.attributes), ['_cssText'], 'an embedded stylesheet becomes rrweb inlined CSS');
+  assert.match(fonts.attributes._cssText, /font-family:I;src:url\("data:font\/woff2;base64,d09G"\)/);
+  assert.doesNotMatch(fonts.attributes._cssText, /font-family:J/, 'a font with no file embedded goes');
+  assert.deepEqual(other.attributes, { rel: 'stylesheet' }, 'one that was not embedded loads nothing');
+  assert.equal(
+    style.childNodes[0].textContent,
+    '.a{background:url("data:image/png;base64,QkdC")} .b{background:url("")} ',
+  );
+  const [img, missing, responsive, masked, div, svg, video, image, link, styled, cell] = body.childNodes;
+  assert.deepEqual(styled.attributes, { background: 'grey' }, 'an attribute styles pick by is kept');
+  assert.deepEqual(cell.attributes, {}, "a table cell's background image that did not come is emptied");
+  assert.equal(img.attributes.src, 'data:image/png;base64,QUFB#https://app.test/a.png', 'its address stays, for selectors');
+  assert.equal(img.attributes.alt, 'A');
+  assert.match(missing.attributes.src, BLANK, 'an empty box, not a broken image');
+  assert.equal(responsive.attributes.srcset, 'data:image/png;base64,MlhY 2x');
+  assert.equal(responsive.attributes.src, 'data:image/png;base64,MlhY#https://app.test/1x.png');
+  assert.match(masked.attributes.src, BLANK);
+  assert.equal(div.attributes.style, 'background-image: url("data:image/png;base64,QUFB")');
+  assert.deepEqual(svg.childNodes.map((use) => use.attributes), [{}, { href: '#local' }]);
+  assert.deepEqual(video.attributes, {});
+  assert.equal(image.attributes.href, 'data:image/png;base64,QUFB');
+  assert.equal(link.attributes.href, 'https://app.test/next', 'a link loads nothing');
+  assert.equal(mutation.data.texts[0].value, '.c{background:url("")}');
+  assert.match(mutation.data.attributes[0].attributes.src, BLANK);
+  assert.deepEqual(mutation.data.attributes[1].attributes.style.background, ['url("data:image/png;base64,QUFB")', 'important']);
+  assert.equal(mutation.data.adds[0].node.attributes.src, 'data:image/png;base64,QUFB#https://app.test/a.png');
+  assert.equal(rule.data.adds[0].rule, '.d{background:url("data:image/png;base64,QUFB")}');
+  assert.equal(declaration.data.set.value, 'url("")');
+});

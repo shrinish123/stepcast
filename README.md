@@ -396,6 +396,12 @@ What it keeps out:
   inside a component's own shadow root. A mark inside a component's shadow
   root does not cover content slotted into it (`<slot>`), in the replay or
   the step list: mark the slotted elements or the component itself.
+- Images inside an element marked `data-stepcast-mask` are kept out like its
+  text: the `src`, `srcset` and `poster` of the elements in it, an SVG
+  `<image>`'s address and the `url(…)`s in their `style` are not recorded,
+  and their files are never read. A background image that a stylesheet rule
+  gives a class belongs to no element and can still show; give a private
+  image as an `<img>` or an inline style.
 - Scripts, comments, event handlers, `javascript:` links and `<meta>`
   contents are not recorded, nor the addresses of `<link>` elements other
   than stylesheets (`preconnect`, `dns-prefetch`), so opening a report never
@@ -409,11 +415,20 @@ What it keeps out:
 
 Limits:
 
-- The report loads nothing from the network, so the replay shows images,
-  fonts and stylesheets only if they came with the page's DOM. Stylesheets
-  from the page's own origin are included; ones from other origins (a CDN)
-  that the page loads without CORS cannot be read, and the replay shows the
-  page without them. Images from the network show as empty boxes.
+- The report loads nothing from the network: the images, fonts and
+  stylesheets the page showed come with the replay, as data. While it
+  records, stepcast reads each image the page displays, each web font it
+  uses, the images its CSS loaded and each stylesheet from another origin
+  (a CDN, Google Fonts), from the page's own copy through the debugger.
+  Without the debugger, the extension asks the server for them itself (with
+  cookies for the page's own origin only, without a referrer); these requests
+  are not the page's and are not in the session's network log. An asset takes
+  at most 2 MB, and a session's at most 16 MB of the replay's 64 MB; past
+  that, and for what could not be read, the replay shows an empty box or the
+  next font. Not included: images loaded by another origin's stylesheet (its
+  fonts are), and SVG sprites in a file of their own (`<use
+  href="icons.svg#…">`). Reports of sessions recorded before this show empty
+  boxes for images.
 - The recorder runs in the extension's own world, apart from the page's
   scripts, so it changes nothing the page sees. Stylesheet rules that page
   scripts insert (CSS-in-JS libraries do) are picked up by checking the page's

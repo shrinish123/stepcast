@@ -61,6 +61,7 @@ import * as messages from './messages.js';
 import { NetworkLog, isNoiseEvent } from './network-log.js';
 import { MAX_ENTRIES, armConsole, consoleEvent, disarmConsole, droppedEvent } from './page-console.js';
 import { RECORDED_EVENTS } from './recorded-events.js';
+import { readReplayAsset } from './replay-assets.js';
 import { captureParams, looksUnchanged, prepareScreenshot } from './screenshots.js';
 import { PAGE_STATES, Settler } from './settle.js';
 import { TimeoutError, withTimeout } from './timing.js';
@@ -83,8 +84,12 @@ const DOMAINS = [
 ];
 const DEBUGGER_VERSION = '1.3';
 const STEP_LISTENER = 'content/steps.js';
-/** rrweb's recorder, then the script that runs it. */
-export const REPLAY_RECORDER = Object.freeze(['vendor/rrweb/record.min.js', 'content/replay.js']);
+/** rrweb's recorder, what collects the page's assets for it, then the script that runs them. */
+export const REPLAY_RECORDER = Object.freeze([
+  'vendor/rrweb/record.min.js',
+  'content/replay-assets.js',
+  'content/replay.js',
+]);
 /**
  * Replay events a session sends at most, in UTF-16 units of JSON. A backstop
  * above the host's own limit for the replay (MAX_REPLAY_BYTES, 64 MiB, in
@@ -92,6 +97,12 @@ export const REPLAY_RECORDER = Object.freeze(['vendor/rrweb/record.min.js', 'con
  * page is no longer recorded for nothing.
  */
 export const REPLAY_BUDGET_UNITS = 80 * 1024 * 1024;
+/**
+ * Bytes of the page's assets a session reads for the replay at most (see
+ * src/replay-assets.js). The host saves at most MAX_ASSET_BYTES of them
+ * (src/host/replay.rs); this bounds what is read from the network.
+ */
+export const ASSET_BUDGET_BYTES = 24 * 1024 * 1024;
 /** Injected with the step listener; tells when the page settled after a step (see src/settle.js). */
 const SETTLE_WATCHER = 'content/settle.js';
 
@@ -359,6 +370,8 @@ class Session {
     this.replayUnits = 0;
     /** Whether the replay reached REPLAY_BUDGET_UNITS. */
     this.replayFull = false;
+    /** Bytes of the page's assets read for the replay, up to ASSET_BUDGET_BYTES. */
+    this.assetBytes = 0;
     /** Whether the page disarm has run; a replay recorder that answers after it stops. */
     this.pageDisarmed = false;
     /** Times each step's screenshot; set by the recorder. */
@@ -1261,6 +1274,28 @@ export class Recorder {
       else this.post(session, message);
     }
     return { recording: this.isCurrent(session) && !session.pageDisarmed, replay: !session.replayFull };
+  }
+
+  /**
+   * An asset of the page for the replay, which content/replay-assets.js in
+   * `tabId`'s frame `frameId`, showing `pageUrl`, asked for: read from the
+   * page's own copy while the debugger is attached, else fetched by this
+   * worker (see src/replay-assets.js). Null when the tab's replay is not
+   * recorded, its asset budget is spent, or the asset cannot be read.
+   * @param {{url?: unknown, kind?: unknown}} request
+   */
+  async replayAsset(tabId, frameId, pageUrl, request) {
+    const session = this.sessions.get(tabId);
+    const wanted = (s) => s && this.isCurrent(s) && !s.pageDisarmed && !s.replayFull && s.assetBytes < ASSET_BUDGET_BYTES;
+    if (frameId !== 0 || !wanted(session)) return null;
+    const cached =
+      session.debugger === 'attached' && session.topFrame
+        ? (url) => chrome.debugger.sendCommand(session.target, 'Page.getResourceContent', { frameId: session.topFrame, url })
+        : null;
+    const asset = await readReplayAsset(request, { pageUrl, cached });
+    if (!asset || !wanted(session)) return null;
+    session.assetBytes += asset.text?.length ?? (asset.data.length * 3) / 4;
+    return asset;
   }
 
   /** A frame in `tabId` loaded a document (see content/steps.js); arm the listener in it. */
