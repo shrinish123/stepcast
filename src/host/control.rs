@@ -481,7 +481,7 @@ fn start(
 fn mark(host: &Mutex<Host>, outbox: &Outbox, text: String) -> Result<ControlResponse> {
     lock(host, "host").require_recording()?;
     send(outbox, &ToExtension::Mark { text }).map_err(|err| disconnected(&err))?;
-    Ok(ControlResponse::Ok)
+    Ok(ControlResponse::ok())
 }
 
 /// Asks the extension to stop recording and waits for the reports, in two
@@ -737,6 +737,7 @@ mod tests {
 
     fn session_start(id: &str) -> FromExtension {
         FromExtension::SessionStart {
+            limits: Vec::new(),
             session: id.into(),
             t: 1.0,
             url: "https://app.test".into(),
@@ -762,7 +763,56 @@ mod tests {
         });
         assert_eq!(f.captured.wait_for_start().0.as_deref(), Some("app"));
         f.extension_sends(session_start("s1"));
-        assert_eq!(client.join().unwrap(), ControlResponse::Ok);
+        assert_eq!(client.join().unwrap(), ControlResponse::ok());
+    }
+
+    #[test]
+    fn start_passes_on_what_the_recording_will_lack() {
+        let f = Fixture::new();
+        let client = f.request_in_background(ControlRequest::Start {
+            url_match: None,
+            video: true,
+        });
+        f.captured.wait_for_start();
+        let FromExtension::SessionStart {
+            session,
+            t,
+            url,
+            title,
+            request,
+            ..
+        } = session_start("s1")
+        else {
+            unreachable!()
+        };
+        let long = "x".repeat(700);
+        f.extension_sends(FromExtension::SessionStart {
+            session,
+            t,
+            url,
+            title,
+            request,
+            limits: vec![
+                "Chrome refused the debugger:\n screenshots are   skipped.\u{1b}[2J".into(),
+                "  ".into(),
+                long,
+                "No video.".into(),
+                "four".into(),
+                "five".into(),
+            ],
+        });
+        let ControlResponse::Ok { limits } = client.join().unwrap() else {
+            panic!("not ok")
+        };
+        // One line each, blank ones dropped, long ones cut, four at most.
+        assert_eq!(limits.len(), 4);
+        // The escape character goes; what it would have done (clear the terminal) cannot.
+        assert_eq!(
+            limits[0],
+            "Chrome refused the debugger: screenshots are skipped.[2J"
+        );
+        assert_eq!(limits[1].chars().count(), 600);
+        assert_eq!(limits[2..], ["No video.", "four"]);
     }
 
     fn hello(protocol: Option<u32>) -> FromExtension {
@@ -806,13 +856,14 @@ mod tests {
         let (_, id) = f.captured.wait_for_start();
         // The hello promised echoes: only the session-start that echoes the request answers it.
         f.extension_sends(FromExtension::SessionStart {
+            limits: Vec::new(),
             session: "s1".into(),
             t: 1.0,
             url: "https://app.test".into(),
             title: String::new(),
             request: Some(id),
         });
-        assert_eq!(client.join().unwrap(), ControlResponse::Ok);
+        assert_eq!(client.join().unwrap(), ControlResponse::ok());
     }
 
     #[test]
@@ -846,13 +897,14 @@ mod tests {
             [ToExtension::Hello { .. }, ToExtension::Start { .. }]
         ));
         f.extension_sends(FromExtension::SessionStart {
+            limits: Vec::new(),
             session: "s1".into(),
             t: 1.0,
             url: "https://app.test".into(),
             title: String::new(),
             request: Some(id),
         });
-        assert_eq!(client.join().unwrap(), ControlResponse::Ok);
+        assert_eq!(client.join().unwrap(), ControlResponse::ok());
     }
 
     #[test]
@@ -904,7 +956,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(reply, ControlResponse::Ok);
+        assert_eq!(reply, ControlResponse::ok());
         assert!(f.captured.messages().contains(&ToExtension::Mark {
             text: "step one".into()
         }));
@@ -1330,13 +1382,14 @@ mod tests {
             .collect();
         let id_of = |m: &str| requests.iter().find(|(n, _)| n == m).unwrap().1;
         f.extension_sends(FromExtension::SessionStart {
+            limits: Vec::new(),
             session: "two".into(),
             t: 1.0,
             url: "https://two.test".into(),
             title: String::new(),
             request: Some(id_of("two")),
         });
-        assert_eq!(second.join().unwrap(), ControlResponse::Ok);
+        assert_eq!(second.join().unwrap(), ControlResponse::ok());
         assert!(!first.is_finished());
         f.extension_sends(FromExtension::Error {
             error: "no tab matches one".into(),
@@ -1402,7 +1455,7 @@ mod tests {
         .join();
         assert!(f.host.is_poisoned());
         let reply = request(&f.socket, &ControlRequest::Mark { text: "x".into() }).unwrap();
-        assert_eq!(reply, ControlResponse::Ok);
+        assert_eq!(reply, ControlResponse::ok());
     }
 
     /// Panics on the first write, as a bug could; works after it.

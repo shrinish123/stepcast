@@ -41,7 +41,7 @@ pub type RequestId = u64;
 ///
 /// 1 is every extension from before the field existed (version 0.1.0),
 /// whose `hello` has no `protocol`.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 
 /// For `skip_serializing_if`: a `false` flag is left out, so messages and
 /// records without it look as they did before it existed (`video`,
@@ -120,6 +120,9 @@ pub enum FromExtension {
     },
     /// A tab started recording. `request` echoes the [`ToExtension::Start`]
     /// that asked for it; a recording started another way (the popup) has none.
+    /// `limits` says, for people, what the recording will lack: a tab Chrome
+    /// refused the debugger has screenshots only while it is the tab showing
+    /// in its window, and no video. Empty, and left out, when it lacks nothing.
     SessionStart {
         session: String,
         t: Millis,
@@ -128,6 +131,12 @@ pub enum FromExtension {
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request: Option<RequestId>,
+        #[serde(
+            default,
+            deserialize_with = "null_as_default",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        limits: Vec<String>,
     },
     /// A Chrome DevTools Protocol event from the recorded tab.
     Cdp {
@@ -456,7 +465,15 @@ pub enum ControlRequest {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum ControlResponse {
-    Ok,
+    /// The request was done. The answer to a `start` lists in `limits`
+    /// what the recording will lack (see [`FromExtension::SessionStart`]),
+    /// for the CLI and the MCP tool to pass on; it is left out when empty,
+    /// so the reply reads as it did before the field existed, and a CLI from
+    /// before it still reads one with `limits` as done.
+    Ok {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        limits: Vec<String>,
+    },
     /// What a `stop` saved. `stop` ends every tab being recorded when it is
     /// asked, and each tab is its own session with its own report; the reply
     /// lists every session that ended while it waited, with a report or
@@ -477,9 +494,14 @@ pub enum ControlResponse {
     },
     /// The request failed: nothing is being recorded, the extension did not
     /// answer in time, or it disconnected.
-    Error {
-        message: String,
-    },
+    Error { message: String },
+}
+
+impl ControlResponse {
+    /// Done, with nothing more to say.
+    pub const fn ok() -> Self {
+        Self::Ok { limits: Vec::new() }
+    }
 }
 
 /// A session that ended without a report, in a [`ControlResponse::Stopped`].

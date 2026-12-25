@@ -236,12 +236,12 @@ mod tests {
         let ids = [waiting.next_id(), waiting.next_id()];
         waiting.wait_for_start(ids[0], one);
         waiting.wait_for_start(ids[1], two);
-        waiting.answer_start(Some(ids[1]), &ControlResponse::Ok);
-        assert_eq!(second.try_recv().unwrap(), ControlResponse::Ok);
+        waiting.answer_start(Some(ids[1]), &ControlResponse::ok());
+        assert_eq!(second.try_recv().unwrap(), ControlResponse::ok());
         assert!(first.try_recv().is_err());
         // A late answer for a start that gave up, and one without an ID, answer nobody.
-        waiting.answer_start(Some(99), &ControlResponse::Ok);
-        waiting.answer_start(None, &ControlResponse::Ok);
+        waiting.answer_start(Some(99), &ControlResponse::ok());
+        waiting.answer_start(None, &ControlResponse::ok());
         assert!(first.try_recv().is_err());
         let error = ControlResponse::Error {
             message: "no tab".into(),
@@ -259,9 +259,9 @@ mod tests {
         waiting.wait_for_start(id, one);
         let id = waiting.next_id();
         waiting.wait_for_start(id, two);
-        waiting.answer_start(None, &ControlResponse::Ok);
-        assert_eq!(first.try_recv().unwrap(), ControlResponse::Ok);
-        assert_eq!(second.try_recv().unwrap(), ControlResponse::Ok);
+        waiting.answer_start(None, &ControlResponse::ok());
+        assert_eq!(first.try_recv().unwrap(), ControlResponse::ok());
+        assert_eq!(second.try_recv().unwrap(), ControlResponse::ok());
     }
 
     fn failed(session: &str) -> FailedSession {
@@ -335,9 +335,9 @@ mod tests {
         let id = waiting.next_id();
         waiting.wait_for_start(id, reply);
         // A recording started from the popup before any echo.
-        waiting.answer_start(None, &ControlResponse::Ok);
+        waiting.answer_start(None, &ControlResponse::ok());
         assert!(answer.try_recv().is_err());
-        waiting.answer_start(Some(id), &ControlResponse::Ok);
-        assert_eq!(answer.try_recv().unwrap(), ControlResponse::Ok);
+        waiting.answer_start(Some(id), &ControlResponse::ok());
+        assert_eq!(answer.try_recv().unwrap(), ControlResponse::ok());
     }
 }

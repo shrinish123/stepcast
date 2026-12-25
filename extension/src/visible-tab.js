@@ -77,7 +77,7 @@ export class VisibleTabCapture {
   }
 }
 
-/** The tab, if it is the one its window shows; otherwise a ShotSkipped. */
+/** The tab, if it is the one its window shows in a window that is not minimised; otherwise a ShotSkipped. */
 async function shownTab(tabId) {
   let tab;
   try {
@@ -86,5 +86,7 @@ async function shownTab(tabId) {
     throw new ShotSkipped('the tab had closed');
   }
   if (!tab.active) throw new ShotSkipped(NOT_SHOWN);
+  const window = await (chrome.windows?.get(tab.windowId) ?? Promise.resolve(null)).catch(() => null);
+  if (window?.state === 'minimized') throw new ShotSkipped(NOT_SHOWN);
   return tab;
 }

@@ -50,6 +50,7 @@ impl Env {
         for name in [FINISHED, RECORDING] {
             store
                 .handle(FromExtension::SessionStart {
+                    limits: Vec::new(),
                     session: name.into(),
                     t: 1000.0,
                     url: "https://app.test".into(),
