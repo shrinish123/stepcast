@@ -162,6 +162,18 @@ pub fn stack(trace: &Value) -> Vec<Frame> {
     frames
 }
 
+/// The frame a reader looks for first: the top one with a script URL that
+/// is the page's, past anonymous code and other extensions' scripts that
+/// wrap `fetch`, `XMLHttpRequest` or the console.
+pub fn page_frame(stack: &[Frame]) -> Option<&Frame> {
+    let named = |f: &&Frame| !f.url.is_empty();
+    stack
+        .iter()
+        .filter(named)
+        .find(|f| !f.url.starts_with("chrome-extension://"))
+        .or_else(|| stack.iter().find(named))
+}
+
 /// A request's initiator, when Chrome said one.
 pub fn initiator(value: &Value) -> Option<Initiator> {
     let kind = value["type"].as_str()?;
@@ -170,11 +182,11 @@ pub fn initiator(value: &Value) -> Option<Initiator> {
         .as_str()
         .filter(|u| !u.is_empty())
         .map(|u| truncate(u, MAX_FRAME_TEXT))
-        .or_else(|| stack.first().map(|frame| frame.url.clone()))
+        .or_else(|| page_frame(&stack).map(|frame| frame.url.clone()))
         .unwrap_or_default();
     let (line, column) = match number(&value["lineNumber"]) {
         Some(line) => (Some(line), number(&value["columnNumber"])),
-        None => match stack.first() {
+        None => match page_frame(&stack) {
             Some(frame) if frame.url == url => (Some(frame.line), Some(frame.column)),
             _ => (None, None),
         },

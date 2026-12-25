@@ -336,8 +336,14 @@ impl Request {
         self.status.is_some_and(|s| s >= 400)
     }
 
+    /// From Chrome's own clock when it gave both ends, which is closer than
+    /// when the events reached the host.
     pub fn duration(&self) -> Option<Millis> {
-        self.finished_at.map(|end| (end - self.started_at).max(0.0))
+        let end = self.finished_at?;
+        Some(match (self.timing.sent, self.timing.finished) {
+            (Some(sent), Some(finished)) if finished >= sent => (finished - sent) * 1000.0,
+            _ => (end - self.started_at).max(0.0),
+        })
     }
 
     /// When the failure became known; see [`Entry::FailedRequest`].
@@ -764,7 +770,7 @@ impl RecordingBuilder {
                         .take(detail::MAX_ARGS)
                         .map(detail::remote_object)
                         .collect(),
-                    location: stack.first().map(|f| (f.url.clone(), f.line, f.column)),
+                    location: detail::page_frame(&stack).map(|f| (f.url.clone(), f.line, f.column)),
                     stack,
                 };
                 self.console(t, ConsoleLevel::parse(kind), ConsoleSource::Page, text, extra);
@@ -783,7 +789,7 @@ impl RecordingBuilder {
                         details["lineNumber"].as_u64().unwrap_or(0),
                         details["columnNumber"].as_u64().unwrap_or(0),
                     )),
-                    None => stack.first().map(|f| (f.url.clone(), f.line, f.column)),
+                    None => detail::page_frame(&stack).map(|f| (f.url.clone(), f.line, f.column)),
                 };
                 let extra = Extra {
                     kind: "exception".into(),
@@ -816,7 +822,7 @@ impl RecordingBuilder {
                         entry["lineNumber"].as_u64().unwrap_or(0),
                         0,
                     )),
-                    None => stack.first().map(|f| (f.url.clone(), f.line, f.column)),
+                    None => detail::page_frame(&stack).map(|f| (f.url.clone(), f.line, f.column)),
                 };
                 let extra = Extra {
                     kind: truncate(entry["source"].as_str().unwrap_or("other"), 50),

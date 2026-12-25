@@ -4,7 +4,8 @@
 //! them further where a row only has room for a line.
 
 use super::embed::{Image, Webm};
-use super::model::{self, ConsoleMessage, ConsoleSource, Entry, Headers, Recording, Request, RequestDetail};
+use super::model::{self, Entry, Recording, Request};
+use super::panels;
 use super::replay::{self, Packed, Replay};
 use super::text::{count, truncate};
 use crate::host::video::{SESSION_ENDED, VIDEO_FILE};
@@ -54,6 +55,9 @@ const SCRIPT: &str = include_str!("../../templates/report.js");
 const RRWEB_REPLAY: &str = include_str!("../../templates/vendor/rrweb/replay.min.js");
 const RRWEB_STYLE: &str = include_str!("../../templates/vendor/rrweb/replay.min.css");
 const PLAYER_SCRIPT: &str = include_str!("../../templates/replay.js");
+/// The network and console panels' script and styles.
+const PANELS_SCRIPT: &str = include_str!("../../templates/panels.js");
+const PANELS_STYLE: &str = include_str!("../../templates/panels.css");
 
 /// `'sha256-…'` for a script, as a Content-Security-Policy names it.
 fn script_hash(script: &str) -> String {
@@ -62,9 +66,12 @@ fn script_hash(script: &str) -> String {
 
 /// The scripts the report runs: its own, and with a replay, rrweb's
 /// replayer and the player that drives it, by their hashes for the policy.
-static SCRIPT_HASHES: LazyLock<String> = LazyLock::new(|| script_hash(SCRIPT));
-static SCRIPT_HASHES_WITH_REPLAY: LazyLock<String> =
-    LazyLock::new(|| [SCRIPT, RRWEB_REPLAY, PLAYER_SCRIPT].map(script_hash).join(" "));
+static SCRIPT_HASHES: LazyLock<String> = LazyLock::new(|| [PANELS_SCRIPT, SCRIPT].map(script_hash).join(" "));
+static SCRIPT_HASHES_WITH_REPLAY: LazyLock<String> = LazyLock::new(|| {
+    [PANELS_SCRIPT, SCRIPT, RRWEB_REPLAY, PLAYER_SCRIPT]
+        .map(script_hash)
+        .join(" ")
+});
 
 /// What a report does with the session's video.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -130,8 +137,14 @@ pub struct ReportPage<'a> {
     pub notices: Vec<String>,
     pub stats: Vec<Stat>,
     pub timeline: Vec<TimelineRow>,
-    pub requests: Vec<RequestRow<'a>>,
-    pub console: Vec<ConsoleRow<'a>>,
+    /// The network panel's data; see [`panels::network`].
+    pub network: serde_json::Value,
+    /// The console panel's data; see [`panels::console`].
+    pub console: serde_json::Value,
+    /// Requests and console messages listed.
+    pub request_count: usize,
+    pub console_count: usize,
+    rec: std::marker::PhantomData<&'a Recording>,
     /// When recording started, in whole milliseconds since the Unix epoch:
     /// the replay's events are timed that way, the rows from the start.
     pub start_ms: i64,
@@ -177,49 +190,9 @@ pub struct TimelineRow {
     pub image: Option<Image>,
 }
 
-pub struct RequestRow<'a> {
-    /// Element `id`, linked from the timeline.
-    pub id: String,
-    pub time: String,
-    pub method: &'a str,
-    pub status: String,
-    pub url: String,
-    /// All of the URL that was kept, for the filter, when `url` is shortened.
-    pub search_url: Option<&'a str>,
-    /// The resource type, and where the response came from when not the network.
-    pub resource_type: String,
-    pub duration: String,
-    /// CSS class: bad, canceled or empty.
-    pub class: &'static str,
-    /// `None` when the headers and body were not kept.
-    pub detail: Option<DetailRows<'a>>,
-}
-
-pub struct DetailRows<'a> {
-    pub full_url: &'a str,
-    pub url_cut: bool,
-    /// `Name: value` lines.
-    pub request_headers: String,
-    pub response_headers: String,
-    pub body: Option<&'a str>,
-    pub body_cut: bool,
-}
-
-pub struct ConsoleRow<'a> {
-    /// Element `id`, linked from the timeline.
-    pub id: String,
-    pub time: String,
-    pub level: &'static str,
-    pub source: &'static str,
-    pub text: &'a str,
-    pub cut: bool,
-    pub problem: bool,
-}
-
 impl<'a> ReportPage<'a> {
     /// `image` finds the screenshot a record names; `None` when it is missing.
     pub fn new(rec: &'a Recording, image: &dyn Fn(&str) -> Option<Image>) -> Self {
-        let start = rec.started_at;
         let title = if rec.title.is_empty() {
             &rec.url
         } else {
@@ -241,18 +214,11 @@ impl<'a> ReportPage<'a> {
             notices,
             stats: stats(rec),
             timeline,
-            requests: rec
-                .requests
-                .iter()
-                .enumerate()
-                .map(|(i, r)| request_row(i, r, start))
-                .collect(),
-            console: rec
-                .console
-                .iter()
-                .enumerate()
-                .map(|(i, m)| console_row(i, m, start))
-                .collect(),
+            network: panels::network(rec),
+            console: panels::console(rec),
+            request_count: rec.requests.len(),
+            console_count: rec.console.len(),
+            rec: std::marker::PhantomData,
             start_ms: rec.started_at.round() as i64,
             replay: None,
             video: None,
@@ -366,6 +332,23 @@ impl ReportPage<'_> {
 
     fn script(&self) -> &'static str {
         SCRIPT
+    }
+
+    fn panels_script(&self) -> &'static str {
+        PANELS_SCRIPT
+    }
+
+    fn panels_style(&self) -> &'static str {
+        PANELS_STYLE
+    }
+
+    /// The panels' data, ready to write inside a `<script>` element.
+    fn network_json(&self) -> String {
+        panels::script_json(&self.network)
+    }
+
+    fn console_json(&self) -> String {
+        panels::script_json(&self.console)
     }
 
     /// Whether the steps have a replay or a video beside them to seek.
@@ -488,6 +471,21 @@ fn notices(rec: &Recording) -> Vec<String> {
             skipped.reason
         )
     }));
+    if rec.totals.console_from_extensions > 0 {
+        notices.push(format!(
+            "{} from other browser extensions' scripts {} left out of the console.",
+            plural(
+                rec.totals.console_from_extensions,
+                "console message",
+                "console messages"
+            ),
+            if rec.totals.console_from_extensions == 1 {
+                "is"
+            } else {
+                "are"
+            }
+        ));
+    }
     let mut cut = Vec::new();
     let omitted = rec.requests_omitted();
     if omitted > 0 {
@@ -854,76 +852,6 @@ fn unlink_pictureless(rows: &mut [TimelineRow]) {
     }
 }
 
-fn request_row(index: usize, r: &Request, start: Millis) -> RequestRow<'_> {
-    let url = truncate(&r.url, MAX_URL);
-    RequestRow {
-        id: request_id(index),
-        time: relative(r.started_at, start),
-        method: &r.method,
-        status: status_label(r),
-        search_url: (url != r.url).then_some(r.url.as_str()),
-        url,
-        resource_type: match r.served_from {
-            Some(from) if r.resource_type.is_empty() => format!("({from})"),
-            Some(from) => format!("{} ({from})", r.resource_type),
-            None => r.resource_type.clone(),
-        },
-        duration: r.duration().map_or_else(|| NONE.to_string(), duration),
-        class: if r.failed() {
-            "bad"
-        } else if r.canceled {
-            "canceled"
-        } else {
-            ""
-        },
-        detail: r.detail.as_ref().map(|d| detail_rows(r, d)),
-    }
-}
-
-fn detail_rows<'a>(r: &'a Request, d: &'a RequestDetail) -> DetailRows<'a> {
-    DetailRows {
-        full_url: &r.url,
-        url_cut: r.url_cut,
-        request_headers: header_text(&d.request_headers),
-        response_headers: header_text(&d.response_headers),
-        body: d.body.as_deref(),
-        body_cut: d.body_cut,
-    }
-}
-
-/// `Name: value` lines, without a newline after the last.
-fn header_text(headers: &Headers) -> String {
-    let mut lines: Vec<String> = headers
-        .list
-        .iter()
-        .map(|(name, value)| format!("{name}: {value}"))
-        .collect();
-    if headers.omitted > 0 {
-        lines.push(format!(
-            "… {} not kept",
-            plural(headers.omitted, "more header", "more headers")
-        ));
-    }
-    lines.join("\n")
-}
-
-fn console_row(index: usize, m: &ConsoleMessage, start: Millis) -> ConsoleRow<'_> {
-    ConsoleRow {
-        id: console_id(index),
-        time: relative(m.at, start),
-        level: m.level.label(),
-        source: match m.source {
-            ConsoleSource::Page => "page",
-            ConsoleSource::Exception => "exception",
-            ConsoleSource::Browser => "browser",
-            ConsoleSource::Network => "network",
-        },
-        text: &m.text,
-        cut: m.cut,
-        problem: m.is_problem(),
-    }
-}
-
 /// "Clicked button “Create project”", "Entered “sam” in textbox “Email”".
 pub fn describe_step(kind: StepKind, element: &Element, value: Option<&str>) -> String {
     let what = if !element.role.is_empty() {
@@ -976,15 +904,6 @@ fn seconds(ms: Millis) -> String {
         (0, 0) => format!("{secs}s"),
         (0, m) => format!("{m}:{secs:0>4}"),
         (h, m) => format!("{h}:{m:02}:{secs:0>4}"),
-    }
-}
-
-/// How long a request took: `85 ms`, then `12.3 s`.
-fn duration(ms: Millis) -> String {
-    if ms.round() < 1000.0 {
-        format!("{ms:.0} ms")
-    } else {
-        format!("{:.1} s", ms / 1000.0)
     }
 }
 
@@ -1074,14 +993,6 @@ mod tests {
         assert_eq!(seconds(59_960.0), "1:00.0", "rounding carries into minutes");
         assert_eq!(seconds(65_300.0), "1:05.3");
         assert_eq!(seconds(3_725_300.0), "1:02:05.3");
-    }
-
-    #[test]
-    fn request_durations() {
-        assert_eq!(duration(0.4), "0 ms");
-        assert_eq!(duration(999.4), "999 ms");
-        assert_eq!(duration(999.6), "1.0 s");
-        assert_eq!(duration(12_345.0), "12.3 s");
     }
 
     #[test]
@@ -1269,28 +1180,25 @@ mod tests {
         let page = ReportPage::new(&rec, &|_| None);
         let targets: Vec<_> = page.timeline.iter().map(|r| r.target.as_deref()).collect();
         assert_eq!(targets, [Some("request-1"), Some("console-1")]);
-        assert_eq!(page.requests[0].id, "request-1");
-        assert_eq!(page.console[0].id, "console-1");
-        assert_eq!(page.requests[0].resource_type, "Script (disk cache)");
-        let headers = &page.requests[0].detail.as_ref().unwrap().request_headers;
-        let (cookie, accept) = headers.split_once('\n').unwrap();
+        assert_eq!(page.network["rows"][0]["id"], "request-1");
+        assert_eq!(page.console["rows"][0]["id"], "console-1");
+        assert_eq!(page.network["rows"][0]["from"], "disk cache");
+        let entry = &page.network["har"]["log"]["entries"][0];
+        let headers = entry["request"]["headers"].as_array().unwrap();
+        assert_eq!(headers[0]["name"], "Cookie");
         assert_eq!(
-            cookie.chars().count(),
-            "Cookie: ".len() + model::MAX_HEADER_VALUE + 1,
+            headers[0]["value"].as_str().unwrap().chars().count(),
+            model::MAX_HEADER_VALUE + 1,
             "cut, with an ellipsis"
         );
-        assert_eq!(accept, "Accept: */*");
+        assert_eq!(headers[1]["value"], "*/*");
 
         let html = page.render().unwrap();
         assert!(html.contains(r##"href="#request-1""##));
         assert!(html.contains(r#"aria-label="Show details of request 1""#));
         assert!(html.contains(r#"aria-label="Show details of console message 1""#));
-        assert!(html.contains(r#"id="request-1""#));
-        assert!(html.contains(r#"id="console-1""#));
-        assert!(
-            html.contains("Accept: */*</pre>"),
-            "no blank line after the last header"
-        );
+        assert!(html.contains(r#"id="network-data""#));
+        assert!(html.contains(r#""id":"console-1""#));
     }
 
     #[test]
@@ -1304,8 +1212,8 @@ mod tests {
         let page = ReportPage::new(&rec, &|_| None);
         let redacted = page.stats.iter().find(|s| s.label == "Values redacted").unwrap();
         assert_eq!(redacted.value, NONE);
-        assert_eq!(page.requests[0].status, "pending");
-        assert_eq!(page.requests[0].duration, NONE);
+        assert_eq!(page.network["rows"][0]["state"], "pending");
+        assert!(page.network["rows"][0]["end"].is_null());
     }
 
     #[test]
@@ -1324,8 +1232,8 @@ mod tests {
         ];
         let rec = Recording::from_records(&records, Some(&SessionMeta::default()));
         let page = ReportPage::new(&rec, &|_| None);
-        assert_eq!(page.requests[0].status, "canceled");
-        assert_eq!(page.requests[0].class, "canceled");
+        assert_eq!(page.network["rows"][0]["state"], "canceled");
+        assert_eq!(page.network["rows"][0]["bad"], false);
         assert!(page.timeline.is_empty());
     }
 
@@ -1587,7 +1495,14 @@ mod tests {
             html.contains("5,002</span><span class=\"stat-label\">Requests"),
             "the total"
         );
-        assert_eq!(html.matches("<details>").count(), model::DETAILED_REQUESTS);
+        let page = ReportPage::new(&rec, &|_| None);
+        let detailed = page.network["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["detail"] == true)
+            .count();
+        assert_eq!(detailed, model::DETAILED_REQUESTS);
     }
 
     #[test]
@@ -1615,10 +1530,13 @@ mod tests {
         )];
         let (rec, html) = page(&records, None);
         let page = ReportPage::new(&rec, &|_| None);
-        assert_eq!(page.requests[0].search_url, Some(rec.requests[0].url.as_str()));
-        assert!(page.requests[0].detail.as_ref().unwrap().url_cut);
-        assert!(html.contains("data-url=\"https://a.test/ppp"));
-        assert!(html.contains("URL (first 4,000 characters)"));
+        let entry = &page.network["har"]["log"]["entries"][0];
+        assert_eq!(
+            entry["request"]["url"].as_str(),
+            Some(rec.requests[0].url.as_str())
+        );
+        assert_eq!(page.network["rows"][0]["urlCut"], true);
+        assert!(html.contains("https://a.test/ppp"));
     }
 
     #[test]
@@ -1672,8 +1590,8 @@ mod tests {
         ];
         let rec = Recording::from_records(&records, None);
         let page = ReportPage::new(&rec, &|_| None);
-        assert_eq!(page.requests[0].status, "404");
-        assert_eq!(page.requests[0].class, "bad");
+        assert_eq!(page.network["rows"][0]["state"], "error");
+        assert_eq!(page.network["rows"][0]["bad"], true);
         assert_eq!(page.timeline[0].title, "Request failed: 404");
     }
 
@@ -1688,15 +1606,25 @@ mod tests {
         assert!(policy.starts_with(
             "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'sha256-"
         ));
-        // The policy must name the hash of the script exactly as the page has it.
-        let (_, rest) = html.split_once("<script>").unwrap();
-        let (script, _) = rest.split_once("</script>").unwrap();
-        assert_eq!(html.matches("<script").count(), 1);
-        let hash = STANDARD.encode(Sha256::digest(script.as_bytes()));
-        assert!(
-            policy.contains(&format!("script-src 'sha256-{hash}';")),
-            "{policy}"
-        );
+        // The policy must name the hash of each script exactly as the page
+        // has it; the panels' JSON is data, which never runs.
+        let mut scripts = 0;
+        for chunk in html.split("<script").skip(1) {
+            let (attributes, rest) = chunk.split_once('>').unwrap();
+            let (script, _) = rest.split_once("</script>").unwrap();
+            let hash = STANDARD.encode(Sha256::digest(script.as_bytes()));
+            if attributes.is_empty() {
+                scripts += 1;
+                assert!(policy.contains(&format!("'sha256-{hash}'")), "{policy}");
+            } else {
+                assert!(
+                    attributes.starts_with(r#" type="application/json""#),
+                    "{attributes}"
+                );
+                assert!(!policy.contains(&hash));
+            }
+        }
+        assert_eq!(scripts, 2, "the panels' and the report's");
         let head = html.split_once("<style>").unwrap().0;
         assert!(head.contains("Content-Security-Policy"), "the policy comes first");
     }
@@ -1744,14 +1672,22 @@ mod tests {
                     "a script runs that the policy does not name"
                 );
             } else {
-                assert_eq!(
-                    attributes,
-                    r#" type="application/octet-stream" id="replay-events""#
+                assert!(
+                    [
+                        r#" type="application/octet-stream" id="replay-events""#,
+                        r#" type="application/json" id="network-data""#,
+                        r#" type="application/json" id="console-data""#,
+                    ]
+                    .contains(&attributes),
+                    "{attributes}"
                 );
                 assert!(!policy.contains(&script_hash(body)));
             }
         }
-        assert_eq!(scripts, 3, "the report's, rrweb's replayer and the player");
+        assert_eq!(
+            scripts, 4,
+            "the panels', the report's, rrweb's replayer and the player"
+        );
         assert!(html.contains(r##"<a href="#media">Replay</a>"##));
         // Rows are timed from the recording's start, which the replay is told.
         assert!(html.contains(r#"data-at="500""#));
@@ -1783,7 +1719,7 @@ mod tests {
         ] {
             assert!(!html.contains(absent), "{absent}");
         }
-        assert_eq!(html.matches("<script").count(), 1);
+        assert_eq!(html.matches("<script>").count(), 2);
     }
 
     #[test]

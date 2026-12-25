@@ -1,0 +1,1226 @@
+// The network and console panels of a stepcast report, drawn from the JSON
+// the report carries (src/report/panels.rs): the session's HAR with a row
+// of report facts beside each request, and the console messages with their
+// arguments, stacks and source.
+//
+// Each panel draws itself into an element with data-stepcast-panel
+// ("network" or "console") and data-source (the id of its JSON), wherever
+// that element sits in the page. Everything recorded is text from the
+// recorded page: it is only ever set as textContent or attribute values,
+// never parsed as HTML.
+//
+// The panels talk to the rest of the report with events on document:
+// - they send `stepcast:seek` ({detail: {at}}, ms after the recording
+//   started) when a row's time is clicked, for the replay and the video;
+// - they listen for `stepcast:playhead` ({detail: {at}}) to mark the rows
+//   still ahead of the player.
+(() => {
+  const MASK = '[redacted]';
+  const hasMedia = () => document.getElementById('media') !== null;
+
+  // ── Small DOM helpers ──
+
+  /** An element with a class, attributes and children (strings become text). */
+  function el(tag, props, ...children) {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(props ?? {})) {
+      if (value === undefined || value === null || value === false) continue;
+      if (key === 'class') node.className = value;
+      else if (key === 'text') node.textContent = value;
+      else if (key === 'style') node.setAttribute('style', value);
+      else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+      else node.setAttribute(key, value === true ? '' : String(value));
+    }
+    for (const child of children.flat(Infinity)) {
+      if (child === null || child === undefined || child === false) continue;
+      node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+    }
+    return node;
+  }
+
+  /** Text with every `[redacted]` in it marked, so a reader sees what was taken out. */
+  function masked(text, cls) {
+    const node = el('span', { class: cls });
+    const parts = String(text).split(MASK);
+    parts.forEach((part, i) => {
+      if (i > 0) node.append(el('span', { class: 'dt-mask', title: 'Redacted by stepcast before it was saved', text: MASK }));
+      if (part) node.append(part);
+    });
+    return node;
+  }
+
+  /** `12.4s` under a minute, then `1:05.3`, as the steps show it. */
+  function clock(ms) {
+    const tenths = Math.round(Math.max(0, ms) / 100);
+    const minutes = Math.floor(tenths / 600);
+    const secs = ((tenths % 600) / 10).toFixed(1);
+    if (minutes === 0) return `${secs}s`;
+    const hours = Math.floor(minutes / 60);
+    const pad = secs.padStart(4, '0');
+    return hours === 0 ? `${minutes}:${pad}` : `${hours}:${String(minutes % 60).padStart(2, '0')}:${pad}`;
+  }
+
+  function duration(ms) {
+    if (ms === null || ms === undefined || !Number.isFinite(ms)) return '';
+    if (ms < 1) return `${ms.toFixed(2)} ms`;
+    if (Math.round(ms) < 1000) return `${Math.round(ms)} ms`;
+    return `${(ms / 1000).toFixed(2)} s`;
+  }
+
+  function bytes(n) {
+    if (n === null || n === undefined || !Number.isFinite(n) || n < 0) return '';
+    if (n < 1000) return `${n} B`;
+    if (n < 1000 * 1000) return `${(n / 1000).toFixed(1)} kB`;
+    return `${(n / 1000 / 1000).toFixed(1)} MB`;
+  }
+
+  /** A time that seeks the replay and the video, or plain text without them. */
+  function timeButton(at) {
+    if (!hasMedia()) return el('span', { class: 'dt-time num', text: clock(at) });
+    return el('button', {
+      type: 'button',
+      class: 'dt-time dt-seek num',
+      'data-at': at,
+      'aria-label': `Show the recording at ${clock(at)}`,
+      title: 'Show this moment in the replay and the video',
+      text: clock(at),
+    });
+  }
+
+  document.addEventListener('click', (event) => {
+    const seek = event.target.closest('.dt-seek');
+    if (seek && seek.dataset.at !== undefined) {
+      event.stopPropagation();
+      document.dispatchEvent(new CustomEvent('stepcast:seek', { detail: { at: Number(seek.dataset.at) } }));
+    }
+  }, true);
+
+  // ── Copying ──
+
+  const status = el('div', { class: 'dt-toast', role: 'status', 'aria-live': 'polite' });
+  let statusTimer = null;
+  function say(text) {
+    if (!status.isConnected) document.body.append(status);
+    status.textContent = text;
+    status.classList.add('shown');
+    clearTimeout(statusTimer);
+    statusTimer = setTimeout(() => status.classList.remove('shown'), 4000);
+  }
+
+  async function copy(text, done) {
+    const note = text.includes(MASK) ? ' Redacted values stay [redacted]: put real ones in before using it.' : '';
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // A file:// page may not have the clipboard API: the old way.
+      const area = el('textarea', { class: 'visually-hidden' });
+      area.value = text;
+      document.body.append(area);
+      area.select();
+      const ok = document.execCommand('copy');
+      area.remove();
+      if (!ok) {
+        say('Could not copy: the browser refused.');
+        return;
+      }
+    }
+    say(`${done}.${note}`);
+  }
+
+  function copyButton(label, text, done) {
+    return el('button', {
+      type: 'button',
+      class: 'dt-button',
+      onclick: (event) => {
+        event.stopPropagation();
+        copy(typeof text === 'function' ? text() : text, done ?? 'Copied');
+      },
+    }, label);
+  }
+
+  // ── Values: JSON trees and console objects ──
+
+  /** A collapsible node: a toggle line and children drawn the first time it opens. */
+  function expandable(summary, children, open) {
+    const node = el('div', { class: 'dt-node' });
+    const toggle = el('button', { type: 'button', class: 'dt-twisty', 'aria-expanded': 'false' }, summary);
+    const body = el('div', { class: 'dt-children', hidden: true });
+    let drawn = false;
+    const set = (expanded) => {
+      if (expanded && !drawn) {
+        body.append(...children());
+        drawn = true;
+      }
+      body.hidden = !expanded;
+      toggle.setAttribute('aria-expanded', String(expanded));
+    };
+    toggle.addEventListener('click', (event) => {
+      event.stopPropagation();
+      const expanded = toggle.getAttribute('aria-expanded') !== 'true';
+      set(expanded);
+      // Alt-click opens or closes everything inside, as in DevTools.
+      if (event.altKey) {
+        for (const inner of body.querySelectorAll('.dt-twisty')) {
+          if ((inner.getAttribute('aria-expanded') === 'true') !== expanded) inner.click();
+        }
+      }
+    });
+    node.append(toggle, body);
+    node.setOpen = set;
+    if (open) set(true);
+    return node;
+  }
+
+  const JSON_ITEMS = 200;
+
+  /** A JSON value as a tree, open `openDepth` levels deep. */
+  function jsonTree(value, key, openDepth, depth = 0) {
+    const label = key === undefined ? [] : [el('span', { class: 'dt-key', text: key }), ': '];
+    if (value === null || typeof value !== 'object') {
+      return el('div', { class: 'dt-leaf' }, label, jsonLeaf(value));
+    }
+    const isArray = Array.isArray(value);
+    const keys = isArray ? value.map((_, i) => i) : Object.keys(value);
+    const summary = isArray ? `Array(${keys.length})` : keys.length === 0 ? '{}' : `{${keys.slice(0, 4).join(', ')}${keys.length > 4 ? ', …' : ''}}`;
+    return expandable([...label, el('span', { class: 'dt-summary', text: summary })], () => {
+      const items = [];
+      const draw = (from) => {
+        const out = [];
+        for (const k of keys.slice(from, from + JSON_ITEMS)) out.push(jsonTree(value[k], String(k), openDepth, depth + 1));
+        if (keys.length > from + JSON_ITEMS) {
+          const more = el('button', { type: 'button', class: 'dt-more', text: `Show ${Math.min(JSON_ITEMS, keys.length - from - JSON_ITEMS)} more of ${keys.length - from - JSON_ITEMS}` });
+          more.addEventListener('click', (event) => {
+            event.stopPropagation();
+            more.replaceWith(...draw(from + JSON_ITEMS));
+          });
+          out.push(more);
+        }
+        return out;
+      };
+      items.push(...draw(0));
+      return items;
+    }, depth < openDepth);
+  }
+
+  function jsonLeaf(value) {
+    if (typeof value === 'string') return el('span', { class: 'dt-string' }, '"', masked(value), '"');
+    if (typeof value === 'number') return el('span', { class: 'dt-number', text: String(value) });
+    if (typeof value === 'boolean') return el('span', { class: 'dt-boolean', text: String(value) });
+    return el('span', { class: 'dt-null', text: 'null' });
+  }
+
+  /** A `Runtime.RemoteObject`'s value as DevTools writes it on one line. */
+  function remoteText(arg) {
+    if (!arg || typeof arg !== 'object') return '';
+    if (typeof arg.value === 'string') return arg.value;
+    if (arg.value !== undefined && arg.value !== null) return String(arg.value);
+    if (arg.unserializableValue) return arg.unserializableValue;
+    if (arg.type === 'undefined') return 'undefined';
+    if (arg.subtype === 'null') return 'null';
+    if (arg.preview && (arg.subtype === undefined || arg.subtype === 'array')) return previewText(arg.preview);
+    return arg.description ?? arg.type ?? '';
+  }
+
+  function previewText(preview) {
+    const props = preview.properties ?? [];
+    const array = preview.subtype === 'array';
+    const parts = props.slice(0, 5).map((p) => {
+      const value = p.type === 'string' ? `'${p.value ?? ''}'` : (p.value ?? (p.valuePreview ? previewText(p.valuePreview) : ''));
+      return array ? value : `${p.name}: ${value}`;
+    });
+    for (const entry of (preview.entries ?? []).slice(0, 5)) {
+      parts.push(`${entry.key ? previewText(entry.key) + ' => ' : ''}${entry.value ? previewText(entry.value) : ''}`);
+    }
+    if (preview.overflow || props.length > 5) parts.push('…');
+    if (props.length === 0 && !(preview.entries?.length) && preview.description && preview.type !== 'object') return preview.description;
+    return array ? `[${parts.join(', ')}]` : `{${parts.join(', ')}}`;
+  }
+
+  /** One value inside a preview: a property, or a Map or Set entry's side. */
+  function previewValue(p) {
+    if (p.valuePreview) return previewNode(p.valuePreview, p.value);
+    return primitive(p.type, p.subtype, p.value ?? '');
+  }
+
+  function primitive(type, subtype, text) {
+    const cls = { string: 'dt-string', number: 'dt-number', bigint: 'dt-number', boolean: 'dt-boolean', undefined: 'dt-null', symbol: 'dt-string', function: 'dt-fn' }[type]
+      ?? (subtype === 'null' ? 'dt-null' : 'dt-object');
+    return type === 'string' ? el('span', { class: cls }, "'", masked(text), "'") : el('span', { class: cls }, masked(text));
+  }
+
+  /** An object preview, expandable to its properties as recorded. */
+  function previewNode(preview, description) {
+    const props = preview.properties ?? [];
+    const entries = preview.entries ?? [];
+    const label = description && description !== 'Object' && preview.subtype !== 'array' ? `${description} ` : preview.subtype === 'array' ? `${description ?? 'Array'} ` : '';
+    return expandable([el('span', { class: 'dt-summary' }, label, masked(previewText(preview)))], () => {
+      const items = props.map((p) => el('div', { class: 'dt-leaf' }, el('span', { class: 'dt-key', text: p.name }), ': ', previewValue(p)));
+      for (const entry of entries) {
+        items.push(el('div', { class: 'dt-leaf' }, entry.key ? previewNode(entry.key, entry.key.description) : '', entry.key ? ' => ' : '', entry.value ? previewNode(entry.value, entry.value.description) : ''));
+      }
+      if (preview.overflow) items.push(el('div', { class: 'dt-leaf dt-note', text: 'More properties were not recorded.' }));
+      if (items.length === 0) items.push(el('div', { class: 'dt-leaf dt-note', text: 'No properties were recorded.' }));
+      return items;
+    }, false);
+  }
+
+  /** A console argument as DevTools shows it: text, a value, or an object to expand. */
+  function remoteNode(arg, top) {
+    if (!arg || typeof arg !== 'object') return el('span');
+    if (arg.type === 'string') return top ? masked(arg.value ?? '') : primitive('string', null, arg.value ?? '');
+    if (arg.type !== 'object' || arg.subtype === 'null') return primitive(arg.type, arg.subtype, remoteText(arg));
+    if (arg.subtype === 'error') return masked(arg.description ?? 'Error', 'dt-error-text');
+    if (arg.preview && (arg.preview.properties?.length || arg.preview.entries?.length || arg.preview.overflow)) return previewNode(arg.preview, arg.description);
+    return primitive('object', arg.subtype, arg.description ?? arg.className ?? 'Object');
+  }
+
+  /** Styles `%c` may set: how text looks, never where anything loads from. */
+  const SAFE_STYLES = new Set(['color', 'background', 'background-color', 'font-weight', 'font-style', 'text-decoration', 'font-size', 'padding', 'border-radius', 'border', 'margin']);
+  function safeStyle(css) {
+    return String(css).split(';').map((rule) => rule.trim()).filter((rule) => {
+      const [name, ...rest] = rule.split(':');
+      const value = rest.join(':');
+      return SAFE_STYLES.has(name?.trim().toLowerCase()) && !/url\s*\(|expression|@import|\\/i.test(value);
+    }).join('; ');
+  }
+
+  /** The arguments of a console call with its format specifiers applied. */
+  function formatArgs(args) {
+    const out = el('span', { class: 'dt-args' });
+    let target = out;
+    let rest = args;
+    if (args[0]?.type === 'string' && /%[sdifoOc%]/.test(args[0].value ?? '')) {
+      const format = args[0].value;
+      rest = args.slice(1);
+      let text = '';
+      const flush = () => {
+        if (text) target.append(masked(text));
+        text = '';
+      };
+      for (let i = 0; i < format.length; i++) {
+        const c = format[i];
+        const spec = format[i + 1];
+        if (c !== '%' || spec === undefined) {
+          text += c;
+          continue;
+        }
+        if (spec === '%') {
+          text += '%';
+          i++;
+          continue;
+        }
+        if (!'sdifoOc'.includes(spec)) {
+          text += c;
+          continue;
+        }
+        if (rest.length === 0) {
+          // DevTools leaves the specifier as typed.
+          text += c + spec;
+          i++;
+          continue;
+        }
+        const arg = rest.shift();
+        i++;
+        if (spec === 's') text += remoteText(arg);
+        else if (spec === 'd' || spec === 'i') text += String(Math.trunc(Number(arg.value ?? arg.unserializableValue ?? NaN)) + 0);
+        else if (spec === 'f') text += String(Number(arg.value ?? arg.unserializableValue ?? NaN));
+        else if (spec === 'c') {
+          flush();
+          target = el('span', { style: safeStyle(remoteText(arg)) });
+          out.append(target);
+        } else {
+          flush();
+          target.append(remoteNode(arg, false));
+        }
+      }
+      flush();
+    }
+    for (const arg of rest) {
+      if (out.childNodes.length) out.append(' ');
+      out.append(remoteNode(arg, true));
+    }
+    return out;
+  }
+
+  // ── URLs ──
+
+  function parseUrl(url) {
+    try {
+      return new URL(url);
+    } catch {
+      return null;
+    }
+  }
+
+  /** The site a host belongs to (`a.example.co.uk` → `example.co.uk`), for "page's domains only". */
+  function site(host) {
+    if (!host || /^[\d.]+$/.test(host) || host.includes(':') || !host.includes('.')) return host;
+    const labels = host.split('.');
+    const two = labels.slice(-2);
+    const second = ['co', 'com', 'net', 'org', 'gov', 'ac', 'edu', 'ne', 'or', 'go'];
+    if (labels.length > 2 && two[1].length === 2 && second.includes(two[0])) return labels.slice(-3).join('.');
+    return two.join('.');
+  }
+
+  function decode(text) {
+    try {
+      return decodeURIComponent(text.replace(/\+/g, ' '));
+    } catch {
+      return text;
+    }
+  }
+
+  function headerValue(headers, name) {
+    const found = (headers ?? []).find((h) => h.name.toLowerCase() === name);
+    return found ? found.value : '';
+  }
+
+  // ── Body views ──
+
+  function parseJson(text) {
+    const trimmed = text.trim();
+    if (!/^[[{]/.test(trimmed)) return undefined;
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** `multipart/form-data` parts as [name, value] pairs, files by their names. */
+  function multipartPairs(text, type) {
+    const boundary = /boundary="?([^";]+)"?/i.exec(type)?.[1] ?? /^--([^\r\n]+)/.exec(text)?.[1];
+    if (!boundary) return null;
+    const pairs = [];
+    for (const part of text.split(`--${boundary}`)) {
+      const split = part.search(/\r?\n\r?\n/);
+      if (split < 0) continue;
+      const head = part.slice(0, split);
+      const name = /name="([^"]*)"/i.exec(head)?.[1];
+      if (name === undefined) continue;
+      const file = /filename="([^"]*)"/i.exec(head)?.[1];
+      const value = part.slice(split).replace(/^\r?\n\r?\n/, '').replace(/\r?\n$/, '');
+      pairs.push([name, file !== undefined ? `(file: ${file || 'unnamed'})` : value]);
+    }
+    return pairs;
+  }
+
+  function pairTable(pairs, caption) {
+    return el('table', { class: 'dt-kv' },
+      el('caption', { class: 'visually-hidden', text: caption }),
+      el('tbody', {}, pairs.map(([name, value]) => el('tr', {}, el('th', { scope: 'row' }, masked(name)), el('td', {}, masked(value))))));
+  }
+
+  /** Text with matches of `query` marked; returns the node and how many it found. */
+  function highlighted(text, query) {
+    const node = el('pre', { class: 'dt-pre' });
+    if (!query) {
+      node.append(masked(text));
+      return [node, 0];
+    }
+    const lower = text.toLowerCase();
+    const q = query.toLowerCase();
+    let at = 0;
+    let found = 0;
+    while (true) {
+      const next = lower.indexOf(q, at);
+      if (next < 0 || found > 5000) break;
+      node.append(masked(text.slice(at, next)), el('mark', { text: text.slice(next, next + q.length) }));
+      at = next + q.length;
+      found++;
+    }
+    node.append(masked(text.slice(at)));
+    return [node, found];
+  }
+
+  /**
+   * A body as a tree (JSON), a table (forms) or text, with a switch to the
+   * raw text and a search inside it.
+   */
+  function bodyView(text, type, { searchable } = {}) {
+    const json = parseJson(text);
+    const lowerType = (type ?? '').toLowerCase();
+    let pairs = null;
+    if (json === undefined) {
+      if (lowerType.includes('x-www-form-urlencoded') || (/^[^\s=&]+=[^\s]*$/.test(text.trim()) && !lowerType.includes('json'))) {
+        pairs = text.trim().split('&').filter(Boolean).map((pair) => {
+          const at = pair.indexOf('=');
+          return at < 0 ? [decode(pair), ''] : [decode(pair.slice(0, at)), decode(pair.slice(at + 1))];
+        });
+      } else if (lowerType.includes('multipart/form-data') || /^--\S+\r?\n/.test(text)) {
+        pairs = multipartPairs(text, type);
+      }
+    }
+    const pretty = json !== undefined || (pairs && pairs.length > 0);
+    const box = el('div', { class: 'dt-body' });
+    const view = el('div', { class: 'dt-body-view' });
+    let mode = pretty ? 'pretty' : 'raw';
+    let query = '';
+    const count = el('span', { class: 'dt-muted num' });
+    const draw = () => {
+      view.replaceChildren();
+      count.textContent = '';
+      if (mode === 'pretty' && !query) {
+        if (json !== undefined) view.append(el('div', { class: 'dt-tree' }, jsonTree(json, undefined, 2)));
+        else view.append(pairTable(pairs, 'Form fields'));
+        return;
+      }
+      let shown = text;
+      if (mode === 'pretty' && json !== undefined) shown = JSON.stringify(json, null, 2);
+      const [node, found] = highlighted(shown, query);
+      view.append(node);
+      if (query) {
+        count.textContent = found === 0 ? 'No matches' : `${found} ${found === 1 ? 'match' : 'matches'}`;
+        view.querySelector('mark')?.scrollIntoView({ block: 'nearest' });
+      }
+    };
+    const bar = el('div', { class: 'dt-body-bar' });
+    if (pretty) {
+      const toggle = el('button', { type: 'button', class: 'dt-button', 'aria-pressed': 'false', text: 'View raw' });
+      toggle.addEventListener('click', () => {
+        mode = mode === 'pretty' ? 'raw' : 'pretty';
+        toggle.textContent = mode === 'pretty' ? 'View raw' : json !== undefined ? 'View tree' : 'View table';
+        toggle.setAttribute('aria-pressed', String(mode === 'raw'));
+        draw();
+      });
+      bar.append(toggle);
+      if (json !== undefined) {
+        const all = el('button', { type: 'button', class: 'dt-button', text: 'Expand all' });
+        all.addEventListener('click', () => {
+          if (mode !== 'pretty' || query) return;
+          // Opening draws children, which may have more to open: go until none is left.
+          for (let pass = 0; pass < 12; pass++) {
+            const closed = Array.from(view.querySelectorAll('.dt-twisty[aria-expanded="false"]'));
+            if (closed.length === 0) break;
+            closed.forEach((t) => t.click());
+          }
+        });
+        const none = el('button', { type: 'button', class: 'dt-button', text: 'Collapse all' });
+        none.addEventListener('click', () => {
+          view.querySelectorAll('.dt-twisty[aria-expanded="true"]').forEach((t) => t.click());
+        });
+        bar.append(all, none);
+      }
+    }
+    if (searchable) {
+      const search = el('input', { type: 'search', class: 'dt-input dt-input-sm', placeholder: 'Find in body', 'aria-label': 'Find in body' });
+      search.addEventListener('input', () => {
+        query = search.value;
+        draw();
+      });
+      bar.append(search, count);
+    }
+    if (bar.childNodes.length) box.append(bar);
+    box.append(view);
+    draw();
+    return box;
+  }
+
+  // ── Network ──
+
+  const TYPES = [
+    ['all', 'All'], ['fetch', 'Fetch/XHR'], ['doc', 'Doc'], ['js', 'JS'], ['css', 'CSS'], ['img', 'Img'],
+    ['media', 'Media'], ['font', 'Font'], ['ws', 'WS'], ['other', 'Other'],
+  ];
+  const STATUSES = [['4xx', '4xx'], ['5xx', '5xx'], ['failed', 'Failed']];
+  const COLUMNS = [
+    ['at', 'Time'], ['method', 'Method'], ['status', 'Status'], ['name', 'Name'], ['type', 'Type'],
+    ['initiator', 'Initiator'], ['size', 'Size'], ['duration', 'Duration'], ['waterfall', 'Waterfall'],
+  ];
+
+  function initiatorText(init) {
+    if (!init) return '';
+    if (!init.url) return init.type;
+    const url = parseUrl(init.url);
+    const file = url ? (url.pathname.split('/').filter(Boolean).pop() ?? url.host) : init.url;
+    return init.lineNumber !== undefined ? `${file}:${init.lineNumber + 1}` : file;
+  }
+
+  function networkPanel(root, data) {
+    const entries = data.har?.log?.entries ?? [];
+    const pageSite = site(parseUrl(data.page)?.hostname ?? '');
+    const requests = data.rows.map((row, i) => {
+      const entry = entries[i] ?? { request: { headers: [] }, response: { headers: [], content: {} } };
+      const url = parseUrl(entry.request.url);
+      const path = url ? url.pathname : entry.request.url;
+      const last = url ? (path.split('/').filter(Boolean).pop() ?? '') : '';
+      return {
+        row,
+        entry,
+        index: i,
+        url,
+        name: url ? `${last || url.host}${url.search}` : entry.request.url,
+        where: url ? `${url.host}${path.slice(0, path.length - last.length)}` : '',
+        site: url ? site(url.hostname) : '',
+        status: entry.response.status,
+        duration: row.dur ?? (row.end !== null ? row.end - row.at : null),
+        size: entry.response._transferSize ?? null,
+        resource: entry.response.content?.size || null,
+        haystack: null,
+      };
+    });
+    const total = requests.length;
+    const maxEnd = Math.max(1, ...requests.map((r) => r.row.end ?? r.row.resp ?? r.row.at));
+    const counts = Object.fromEntries(TYPES.map(([key]) => [key, 0]));
+    for (const r of requests) counts[r.row.cat] = (counts[r.row.cat] ?? 0) + 1;
+    counts.all = total;
+    const statusOf = (r) => {
+      const failed = r.row.state === 'failed';
+      return { '4xx': r.status >= 400 && r.status < 500, '5xx': r.status >= 500, failed };
+    };
+    const statusCounts = { '4xx': 0, '5xx': 0, failed: 0 };
+    for (const r of requests) for (const [key, on] of Object.entries(statusOf(r))) statusCounts[key] += on ? 1 : 0;
+
+    const state = { type: 'all', statuses: new Set(), query: '', ownSite: false, sort: 'at', desc: false, selected: null, tab: 'headers' };
+
+    // Toolbar.
+    const search = el('input', { type: 'search', class: 'dt-input', placeholder: 'Filter by URL, header or body', 'aria-label': 'Filter requests by URL, method, status, header or body' });
+    const typeChips = TYPES.map(([key, label]) => el('button', {
+      type: 'button', class: 'dt-chip', 'data-type': key, 'aria-pressed': String(key === 'all'), disabled: key !== 'all' && counts[key] === 0,
+    }, label, el('span', { class: 'dt-chip-count num', text: String(counts[key] ?? 0) })));
+    const statusChips = STATUSES.map(([key, label]) => el('button', {
+      type: 'button', class: 'dt-chip dt-chip-bad', 'data-status': key, 'aria-pressed': 'false', disabled: statusCounts[key] === 0,
+    }, label, el('span', { class: 'dt-chip-count num', text: String(statusCounts[key]) })));
+    const own = el('input', { type: 'checkbox' });
+    const shown = el('span', { class: 'dt-shown num', 'aria-live': 'polite' });
+    const har = el('button', { type: 'button', class: 'dt-button', title: 'HAR 1.2 with the recorded headers and bodies, redacted as they are here' }, 'Download HAR');
+    har.addEventListener('click', () => {
+      const blob = new Blob([JSON.stringify(data.har, null, 2)], { type: 'application/json' });
+      const link = el('a', { href: URL.createObjectURL(blob), download: 'session.har' });
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+    });
+    const toolbar = el('div', { class: 'dt-toolbar' },
+      search,
+      el('div', { class: 'dt-chips', role: 'group', 'aria-label': 'Request type' }, typeChips),
+      el('div', { class: 'dt-chips', role: 'group', 'aria-label': 'Problems' }, statusChips),
+      pageSite ? el('label', { class: 'dt-check', title: `Only requests to ${pageSite} and its subdomains` }, own, `Page's domains only`) : null,
+      shown,
+      el('span', { class: 'dt-spacer' }),
+      har);
+
+    // Table.
+    const headCells = COLUMNS.map(([key, label]) => {
+      if (key === 'waterfall') return el('th', { scope: 'col', class: 'dt-col-waterfall' }, label);
+      const button = el('button', { type: 'button', class: 'dt-sort', 'data-key': key }, label);
+      return el('th', { scope: 'col', class: `dt-col-${key}`, 'aria-sort': key === 'at' ? 'ascending' : 'none' }, button);
+    });
+    const tbody = el('tbody');
+    const table = el('table', { class: 'dt-table' }, el('thead', {}, el('tr', {}, headCells)), tbody);
+    const list = el('div', { class: 'dt-list', role: 'region', 'aria-label': 'Requests', tabindex: '0' }, table);
+    const pane = el('div', { class: 'dt-pane', hidden: true, role: 'region', 'aria-label': 'Request details' });
+    const split = el('div', { class: 'dt-split' }, list, pane);
+    root.replaceChildren(toolbar, split);
+
+    for (const r of requests) {
+      const { row, entry } = r;
+      const statusText = row.state === 'canceled' ? '(canceled)' : row.state === 'pending' ? '(pending)'
+        : row.state === 'failed' ? (row.failure ?? 'failed') : `${r.status}`;
+      const sizeCell = row.from ? el('span', { class: 'dt-muted', text: `(${row.from})` })
+        : el('span', {}, bytes(r.size) || (row.df ? '' : '—'), r.resource ? el('span', { class: 'dt-sub', text: bytes(r.resource) }) : null);
+      const left = (row.at / maxEnd) * 100;
+      const end = row.end ?? maxEnd;
+      const width = Math.max(((end - row.at) / maxEnd) * 100, 0.4);
+      const waitPart = row.resp !== null && row.end !== null && row.end > row.at ? ((row.resp - row.at) / (row.end - row.at)) * 100 : 100;
+      const bar = el('div', { class: 'dt-wf' }, el('span', {
+        class: `dt-wf-bar${row.end === null ? ' open' : ''}`,
+        style: `left:${left.toFixed(2)}%;width:${width.toFixed(2)}%;--wait:${Math.min(100, Math.max(0, waitPart)).toFixed(1)}%`,
+      }));
+      const tr = el('tr', {
+        id: row.id,
+        class: [row.bad ? 'bad' : '', row.state === 'canceled' ? 'canceled' : '', row.state === 'pending' ? 'pending' : ''].join(' ').trim() || null,
+        tabindex: '-1',
+        'aria-selected': 'false',
+      },
+      el('td', { class: 'dt-col-at' }, timeButton(row.at)),
+      el('td', { class: 'dt-col-method', text: entry.request.method }),
+      el('td', { class: 'dt-col-status', title: entry.response.statusText || row.failure || '' }, statusText,
+        entry.response.statusText && r.status ? el('span', { class: 'dt-sub', text: entry.response.statusText }) : null),
+      el('td', { class: 'dt-col-name', title: entry.request.url },
+        el('span', { class: 'dt-name' }, masked(r.name)), r.where ? el('span', { class: 'dt-sub' }, masked(r.where)) : null),
+      el('td', { class: 'dt-col-type', text: entry._resourceType || '' }),
+      el('td', { class: 'dt-col-initiator', title: entry._initiator?.url ?? '' }, initiatorText(entry._initiator)),
+      el('td', { class: 'dt-col-size num' }, sizeCell),
+      el('td', { class: 'dt-col-duration num', text: duration(r.duration) || (row.state === 'pending' ? 'pending' : '') }),
+      el('td', { class: 'dt-col-waterfall', 'aria-hidden': 'true' }, bar));
+      tr.addEventListener('click', (event) => {
+        if (event.target.closest('button, a')) return;
+        select(r);
+      });
+      r.tr = tr;
+      tbody.append(tr);
+    }
+
+    const haystack = (r) => {
+      if (r.haystack === null) {
+        const e = r.entry;
+        const parts = [e.request.url, e.request.method, String(r.status), e.response.statusText, e._resourceType, r.row.failure ?? ''];
+        for (const h of [...e.request.headers, ...e.response.headers]) parts.push(`${h.name}: ${h.value}`);
+        if (e.request.postData?.text) parts.push(e.request.postData.text);
+        if (e.response.content?.text && e.response.content.encoding !== 'base64') parts.push(e.response.content.text);
+        r.haystack = parts.join('\n').toLowerCase();
+      }
+      return r.haystack;
+    };
+
+    const apply = () => {
+      const q = state.query.trim().toLowerCase();
+      let count = 0;
+      for (const r of requests) {
+        const st = statusOf(r);
+        const show = (state.type === 'all' || r.row.cat === state.type)
+          && (state.statuses.size === 0 || [...state.statuses].some((key) => st[key]))
+          && (!state.ownSite || r.site === pageSite)
+          && (q === '' || haystack(r).includes(q));
+        r.tr.hidden = !show;
+        count += show ? 1 : 0;
+      }
+      shown.textContent = count === total ? `${total} ${total === 1 ? 'request' : 'requests'}` : `Showing ${count} of ${total}`;
+      if (data.total > total) shown.textContent += ` (${data.total} recorded)`;
+    };
+
+    const sortValue = {
+      at: (r) => r.row.at,
+      method: (r) => r.entry.request.method,
+      status: (r) => r.status || (r.row.state === 'failed' ? 1000 : 0),
+      name: (r) => r.name.toLowerCase(),
+      type: (r) => r.entry._resourceType ?? '',
+      initiator: (r) => initiatorText(r.entry._initiator),
+      size: (r) => r.size ?? -1,
+      duration: (r) => r.duration ?? Infinity,
+    };
+    const sort = () => {
+      const value = sortValue[state.sort];
+      const ordered = [...requests].sort((a, b) => {
+        const x = value(a);
+        const y = value(b);
+        const c = x < y ? -1 : x > y ? 1 : a.index - b.index;
+        return state.desc ? -c : c;
+      });
+      tbody.append(...ordered.map((r) => r.tr));
+      for (const th of headCells) {
+        const key = th.querySelector('.dt-sort')?.dataset.key;
+        if (key) th.setAttribute('aria-sort', key === state.sort ? (state.desc ? 'descending' : 'ascending') : 'none');
+      }
+    };
+
+    toolbar.addEventListener('click', (event) => {
+      const chip = event.target.closest('.dt-chip');
+      if (!chip) return;
+      if (chip.dataset.type) {
+        state.type = chip.dataset.type;
+        for (const c of typeChips) c.setAttribute('aria-pressed', String(c === chip));
+      } else {
+        const key = chip.dataset.status;
+        if (state.statuses.has(key)) state.statuses.delete(key);
+        else state.statuses.add(key);
+        chip.setAttribute('aria-pressed', String(state.statuses.has(key)));
+      }
+      apply();
+    });
+    search.addEventListener('input', () => {
+      state.query = search.value;
+      apply();
+    });
+    own.addEventListener('change', () => {
+      state.ownSite = own.checked;
+      apply();
+    });
+    table.querySelector('thead').addEventListener('click', (event) => {
+      const button = event.target.closest('.dt-sort');
+      if (!button) return;
+      const key = button.dataset.key;
+      state.desc = state.sort === key ? !state.desc : false;
+      state.sort = key;
+      sort();
+    });
+    list.addEventListener('keydown', (event) => {
+      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+      const visible = Array.from(tbody.rows).filter((tr) => !tr.hidden);
+      if (visible.length === 0) return;
+      const at = visible.findIndex((tr) => tr === state.selected?.tr);
+      const next = visible[Math.min(visible.length - 1, Math.max(0, at + (event.key === 'ArrowDown' ? 1 : -1)))];
+      const r = requests.find((x) => x.tr === next);
+      if (r) {
+        select(r);
+        next.scrollIntoView({ block: 'nearest' });
+      }
+      event.preventDefault();
+    });
+
+    // Detail pane.
+    const PANE_TABS = [['headers', 'Headers'], ['payload', 'Payload'], ['response', 'Response'], ['timing', 'Timing']];
+
+    function select(r) {
+      if (state.selected) {
+        state.selected.tr.setAttribute('aria-selected', 'false');
+        state.selected.tr.classList.remove('selected');
+      }
+      state.selected = r;
+      if (!r) {
+        pane.hidden = true;
+        split.classList.remove('open');
+        return;
+      }
+      r.tr.setAttribute('aria-selected', 'true');
+      r.tr.classList.add('selected');
+      pane.hidden = false;
+      split.classList.add('open');
+      drawPane(r);
+    }
+
+    function drawPane(r) {
+      const { entry, row } = r;
+      const tabs = el('div', { class: 'dt-tabs', role: 'tablist', 'aria-label': 'Request details' });
+      const body = el('div', { class: 'dt-pane-body', role: 'tabpanel' });
+      const show = (key) => {
+        state.tab = key;
+        for (const t of tabs.children) {
+          const on = t.dataset.tab === key;
+          t.setAttribute('aria-selected', String(on));
+          t.tabIndex = on ? 0 : -1;
+        }
+        body.replaceChildren(...paneTab(r, key));
+        body.scrollTop = 0;
+      };
+      for (const [key, label] of PANE_TABS) {
+        const tab = el('button', { type: 'button', role: 'tab', class: 'dt-tab', 'data-tab': key }, label);
+        tab.addEventListener('click', () => show(key));
+        tabs.append(tab);
+      }
+      tabs.addEventListener('keydown', (event) => {
+        const keys = PANE_TABS.map(([k]) => k);
+        const at = keys.indexOf(state.tab);
+        const step = { ArrowRight: 1, ArrowLeft: keys.length - 1 }[event.key];
+        if (step === undefined) return;
+        show(keys[(at + step) % keys.length]);
+        tabs.querySelector('[aria-selected="true"]').focus();
+        event.preventDefault();
+      });
+      const close = el('button', { type: 'button', class: 'dt-icon-button', 'aria-label': 'Close request details', title: 'Close (Esc)', text: '×' });
+      close.addEventListener('click', () => {
+        const tr = r.tr;
+        select(null);
+        tr.focus();
+      });
+      const actions = el('div', { class: 'dt-actions' },
+        copyButton('Copy URL', entry.request.url, 'URL copied'),
+        copyButton('Copy as cURL', () => curl(entry), 'cURL command copied'),
+        entry.response.content?.text !== undefined ? copyButton('Copy response', () => entry.response.content.text, 'Response copied') : null,
+        entry.request.headers.length ? copyButton('Copy request headers', () => entry.request.headers.map((h) => `${h.name}: ${h.value}`).join('\n'), 'Request headers copied') : null);
+      pane.replaceChildren(
+        el('div', { class: 'dt-pane-head' },
+          el('div', { class: 'dt-pane-title' }, el('span', { class: 'dt-name' }, masked(r.name)), el('span', { class: 'dt-sub' }, entry.request.method, ' · ', row.state === 'ok' || row.state === 'error' ? `${r.status} ${entry.response.statusText ?? ''}` : row.state)),
+          close),
+        actions, tabs, body);
+      show(state.tab);
+    }
+
+    pane.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && state.selected) {
+        const tr = state.selected.tr;
+        select(null);
+        tr.focus();
+      }
+    });
+
+    function section(title, children, { open = true, copyText } = {}) {
+      const node = el('details', { class: 'dt-section', open },
+        el('summary', {}, el('span', { text: title }), copyText ? copyButton('Copy', copyText, `${title} copied`) : null),
+        children);
+      return node;
+    }
+
+    function headerList(headers) {
+      if (!headers.length) return el('p', { class: 'dt-note', text: 'None recorded.' });
+      return el('dl', { class: 'dt-headers' }, headers.map((h) => [el('dt', {}, masked(h.name)), el('dd', {}, masked(h.value))]));
+    }
+
+    function general(pairs) {
+      return el('dl', { class: 'dt-general' }, pairs.filter(([, v]) => v !== '' && v !== null && v !== undefined)
+        .map(([name, value]) => [el('dt', { text: name }), el('dd', {}, value instanceof Node ? value : masked(String(value)))]));
+    }
+
+    function paneTab(r, key) {
+      const { entry, row } = r;
+      const out = [];
+      if (key === 'headers') {
+        const init = entry._initiator;
+        let initiator = '';
+        if (init) {
+          const where = init.url ? `${init.url}${init.lineNumber !== undefined ? `:${init.lineNumber + 1}${init.columnNumber !== undefined ? `:${init.columnNumber + 1}` : ''}` : ''}` : '';
+          initiator = el('span', {}, `${init.type}${where ? ' · ' : ''}`, masked(where));
+          if (init.stack?.callFrames?.length) {
+            initiator = el('div', {}, initiator, stackView(init.stack.callFrames.map((f) => [f.functionName, f.url, f.lineNumber, f.columnNumber, f._asyncFrom ?? null]), false));
+          }
+        }
+        const statusLine = row.state === 'failed' ? `${row.failure ?? 'failed'}` : row.state === 'canceled' ? `canceled${row.failure ? ` (${row.failure})` : ''}`
+          : row.state === 'pending' ? 'pending: no response while recording' : `${r.status} ${entry.response.statusText ?? ''}`.trim();
+        out.push(section('General', general([
+          ['Request URL', entry.request.url + (row.urlCut ? ' … (cut short)' : '')],
+          ['Request method', entry.request.method],
+          ['Status code', el('span', { class: `dt-status ${row.bad ? 'bad' : row.state}` }, statusLine)],
+          ['Remote address', entry.serverIPAddress ?? ''],
+          ['Protocol', entry.request.httpVersion],
+          ['Served from', row.from ?? ''],
+          ['Type', [entry._resourceType, entry.response.content?.mimeType].filter(Boolean).join(' · ')],
+          ['Priority', entry._priority ?? ''],
+          ['Initiator', initiator],
+          ['Started', timeButton(row.at)],
+          ['Duration', duration(r.duration)],
+          ['Transferred', r.size !== null ? `${bytes(r.size)}${r.resource ? ` (${bytes(r.resource)} body)` : ''}` : ''],
+        ])));
+        if (!row.detail) {
+          out.push(el('p', { class: 'dt-note', text: 'Headers and bodies of this request were not kept: the report keeps them for the first 2,000 requests of each kind.' }));
+          return out;
+        }
+        out.push(section(`Response headers (${entry.response.headers.length})`, headerList(entry.response.headers),
+          { copyText: () => entry.response.headers.map((h) => `${h.name}: ${h.value}`).join('\n') }));
+        const note = row.df ? 'Recorded without Chrome\'s debugger: Chrome leaves out Cookie, Referer, Origin, Accept-Language and Accept-Encoding.'
+          : row.wire ? '' : 'Provisional headers: Chrome did not report the headers it sent on the wire, so cookies are not shown.';
+        out.push(section(`Request headers (${entry.request.headers.length})`, [note ? el('p', { class: 'dt-note', text: note }) : null, headerList(entry.request.headers)],
+          { copyText: () => entry.request.headers.map((h) => `${h.name}: ${h.value}`).join('\n') }));
+      } else if (key === 'payload') {
+        const query = entry.request.queryString ?? [];
+        if (query.length) {
+          out.push(section(`Query string parameters (${query.length})`, pairTable(query.map((q) => [decode(q.name), decode(q.value)]), 'Query string parameters')));
+        }
+        const post = entry.request.postData;
+        if (post?.text !== undefined) {
+          out.push(section('Request body', [bodyView(post.text, post.mimeType, { searchable: true }),
+            row.bodyCut ? el('p', { class: 'dt-note', text: 'Cut short: the report keeps the first 256 KiB of a body.' }) : null]));
+        } else if (!row.detail) {
+          out.push(el('p', { class: 'dt-note', text: 'The body of this request was not kept, because of the size limits.' }));
+        } else if (headerValue(entry.request.headers, 'content-length') && !['GET', 'HEAD'].includes(entry.request.method)) {
+          out.push(el('p', { class: 'dt-note', text: row.df ? 'A body was sent, but it is not recorded without the debugger.' : 'A body was sent, but Chrome did not give it (bodies over 64 KiB are left out).' }));
+        }
+        if (out.length === 0) out.push(el('p', { class: 'dt-note', text: 'No query string or body.' }));
+      } else if (key === 'response') {
+        const content = entry.response.content ?? {};
+        if (content.text === undefined) {
+          out.push(el('p', { class: 'dt-note', text: row.responseNote ?? 'No body was recorded.' }));
+        } else if (content.encoding === 'base64') {
+          const type = /^image\/[\w.+-]+$/.test(content.mimeType ?? '') ? content.mimeType : 'image/png';
+          const image = el('img', { class: 'dt-image', alt: `Image response: ${r.name}`, src: `data:${type};base64,${content.text}` });
+          const size = el('p', { class: 'dt-note num' });
+          image.addEventListener('load', () => {
+            size.textContent = `${image.naturalWidth} × ${image.naturalHeight} px · ${bytes(content.size)} · ${type}`;
+          });
+          out.push(el('div', { class: 'dt-image-box' }, image), size);
+        } else {
+          out.push(bodyView(content.text, content.mimeType, { searchable: true }));
+          if (content.comment) out.push(el('p', { class: 'dt-note', text: content.comment.replace(/^stepcast: /, 'Cut short: ').replace(/the body was cut short/, `the report keeps the first 256 KiB of ${bytes(content.size) || 'the body'}.`) }));
+        }
+      } else if (key === 'timing') {
+        out.push(timingView(r));
+      }
+      return out;
+    }
+
+    function timingView(r) {
+      const { entry, row } = r;
+      const t = entry.timings ?? {};
+      const known = (v) => typeof v === 'number' && v >= 0;
+      const phases = [];
+      if (!row.timingNote) {
+        // SSL happens within the connection; drawn inside it, as DevTools does.
+        const connect = known(t.connect) ? t.connect - (known(t.ssl) ? t.ssl : 0) : -1;
+        phases.push(['Queueing and stalled', t.blocked], ['DNS lookup', t.dns], ['Initial connection', connect], ['SSL', t.ssl],
+          ['Request sent', t.send], ['Waiting for server response', t.wait], ['Content download', t.receive]);
+      } else if (row.resp !== null) {
+        phases.push(['Waiting for the response', row.resp - row.at]);
+        if (row.end !== null) phases.push(['Response to end', row.end - row.resp]);
+      } else if (row.end !== null) {
+        phases.push(['Until it ended', row.end - row.at]);
+      }
+      const shown = phases.filter(([, v]) => known(v));
+      const sum = shown.reduce((a, [, v]) => a + v, 0) || 1;
+      let offset = 0;
+      const rows = shown.map(([label, v]) => {
+        const left = (offset / sum) * 100;
+        offset += v;
+        return el('tr', {},
+          el('th', { scope: 'row', text: label }),
+          el('td', { class: 'dt-timing-track' }, el('span', { class: 'dt-timing-bar', style: `left:${left.toFixed(2)}%;width:${Math.max(0.5, (v / sum) * 100).toFixed(2)}%` })),
+          el('td', { class: 'num', text: duration(v) }));
+      });
+      const box = el('div', { class: 'dt-timing' },
+        el('p', { class: 'dt-muted' }, 'Started at ', timeButton(row.at), ' in the recording', r.duration !== null ? ` and took ${duration(r.duration)}.` : ', and had not ended when the recording stopped.'));
+      if (rows.length) {
+        box.append(el('table', { class: 'dt-timing-table' }, el('tbody', {}, rows,
+          el('tr', { class: 'dt-timing-total' }, el('th', { scope: 'row', text: 'Total' }), el('td'), el('td', { class: 'num', text: duration(shown.reduce((a, [, v]) => a + v, 0)) })))));
+      }
+      if (row.timingNote) box.append(el('p', { class: 'dt-note', text: row.timingNote }));
+      return box;
+    }
+
+    function curl(entry) {
+      const quote = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+      const lines = [`curl ${quote(entry.request.url)}`];
+      if (entry.request.method !== 'GET' || entry.request.postData?.text) lines.push(`-X ${entry.request.method}`);
+      for (const h of entry.request.headers) {
+        // HTTP/2 pseudo-headers and what curl works out itself.
+        if (h.name.startsWith(':') || /^(content-length|host|connection)$/i.test(h.name)) continue;
+        lines.push(`-H ${quote(`${h.name}: ${h.value}`)}`);
+      }
+      if (entry.request.postData?.text !== undefined) lines.push(`--data-raw ${quote(entry.request.postData.text)}`);
+      return lines.join(' \\\n  ');
+    }
+
+    apply();
+    return {
+      reveal(id) {
+        const r = requests.find((x) => x.row.id === id);
+        if (!r) return false;
+        if (r.tr.hidden) {
+          state.type = 'all';
+          state.statuses.clear();
+          state.query = '';
+          state.ownSite = false;
+          search.value = '';
+          own.checked = false;
+          for (const c of [...typeChips, ...statusChips]) c.setAttribute('aria-pressed', String(c.dataset.type === 'all'));
+          apply();
+        }
+        select(r);
+        r.tr.scrollIntoView({ block: 'nearest' });
+        return true;
+      },
+      problems(on) {
+        state.statuses = new Set(on ? STATUSES.map(([key]) => key).filter((key) => statusCounts[key] > 0) : []);
+        for (const c of statusChips) c.setAttribute('aria-pressed', String(state.statuses.has(c.dataset.status)));
+        apply();
+      },
+      playhead(at) {
+        for (const r of requests) r.tr.classList.toggle('ahead', r.row.at > at);
+      },
+    };
+  }
+
+  // ── Console ──
+
+  const LEVELS = [['error', 'Errors'], ['warning', 'Warnings'], ['info', 'Info'], ['log', 'Logs'], ['debug', 'Debug']];
+  const LEVEL_NAMES = { error: 'Error', warning: 'Warning', info: 'Info', log: 'Log', debug: 'Debug' };
+
+  function fileOf(url) {
+    const parsed = parseUrl(url);
+    if (!parsed) return url || '(anonymous)';
+    return parsed.pathname.split('/').filter(Boolean).pop() || parsed.host || url;
+  }
+
+  /** A stack as DevTools lists it: `fn @ file:line`, the full URL on hover. */
+  function stackView(frames, open) {
+    const items = frames.map(([fn, url, line, column, asyncFrom]) => el('li', {},
+      asyncFrom ? el('span', { class: 'dt-async', text: `(async) ${asyncFrom}` }) : null,
+      el('span', { class: 'dt-fn', text: fn || '(anonymous)' }), ' @ ',
+      el('span', { class: 'dt-loc', title: `${url}:${line + 1}:${column + 1}` }, masked(`${fileOf(url)}:${line + 1}`))));
+    const node = expandable([el('span', { class: 'dt-summary', text: `Stack trace (${frames.length} ${frames.length === 1 ? 'frame' : 'frames'})` })],
+      () => [el('ol', { class: 'dt-stack' }, items)], open);
+    node.classList.add('dt-stack-node');
+    return node;
+  }
+
+  function stackText(frames) {
+    return frames.map(([fn, url, line, column]) => `    at ${fn || '(anonymous)'} (${url}:${line + 1}:${column + 1})`).join('\n');
+  }
+
+  function consolePanel(root, data) {
+    const rows = data.rows;
+    // Messages logged again and again in a row show once, with a count.
+    const groups = [];
+    for (const row of rows) {
+      const last = groups[groups.length - 1];
+      const same = last && last.row.level === row.level && last.row.text === row.text && last.row.kind === row.kind
+        && JSON.stringify(last.row.loc) === JSON.stringify(row.loc) && last.row.depth === row.depth && !row.kind.startsWith('startGroup');
+      if (same) last.repeats.push(row);
+      else groups.push({ row, repeats: [row] });
+    }
+    const counts = Object.fromEntries(LEVELS.map(([key]) => [key, 0]));
+    for (const row of rows) counts[row.level] = (counts[row.level] ?? 0) + 1;
+    const state = { levels: new Set(), query: '' };
+
+    const search = el('input', { type: 'search', class: 'dt-input', placeholder: 'Filter messages', 'aria-label': 'Filter console messages' });
+    const chips = LEVELS.map(([key, label]) => el('button', {
+      type: 'button', class: `dt-chip dt-level-${key}`, 'data-level': key, 'aria-pressed': 'false', disabled: counts[key] === 0,
+    }, el('span', { class: `dt-glyph ${key}`, 'aria-hidden': 'true' }), label, el('span', { class: 'dt-chip-count num', text: String(counts[key]) })));
+    const shown = el('span', { class: 'dt-shown num', 'aria-live': 'polite' });
+    const toolbar = el('div', { class: 'dt-toolbar' }, search, el('div', { class: 'dt-chips', role: 'group', 'aria-label': 'Levels' }, chips), shown);
+    const log = el('div', { class: 'dt-log', role: 'list', 'aria-label': 'Console messages' });
+    root.replaceChildren(toolbar, log);
+    const byId = new Map();
+
+    for (const group of groups) {
+      const { row } = group;
+      const message = el('div', { class: 'dt-msg' });
+      if (row.kind === 'exception') {
+        // The text holds the message, and its stack when Chrome gave one as text.
+        const [first, ...more] = row.text.split('\n');
+        message.append(masked(first, 'dt-error-text'));
+        if (!row.stack.length && more.length) message.append(el('pre', { class: 'dt-pre dt-error-text' }, masked(more.join('\n'))));
+      } else if (row.source === 'browser' || row.source === 'network' || row.args.length === 0) {
+        message.append(masked(row.text));
+      } else {
+        if (row.kind === 'assert') message.append('Assertion failed: ');
+        if (row.kind === 'trace') message.append('console.trace() ');
+        message.append(formatArgs(row.args));
+      }
+      if (row.cut) message.append(el('span', { class: 'dt-note', text: ' (cut at 4,000 characters)' }));
+      const isGroup = row.kind === 'startGroup' || row.kind === 'startGroupCollapsed';
+      const loc = row.loc && row.loc[0] ? el('span', { class: 'dt-loc', title: `${row.loc[0]}:${row.loc[1] + 1}:${row.loc[2] + 1}` }, masked(`${fileOf(row.loc[0])}:${row.loc[1] + 1}`)) : null;
+      const entry = el('div', {
+        class: `dt-entry level-${row.level}${row.problem ? ' problem' : ''}${isGroup ? ' group' : ''}`,
+        id: row.id,
+        role: 'listitem',
+        'data-depth': row.depth,
+        style: row.depth ? `--depth:${row.depth}` : null,
+      },
+      el('span', { class: `dt-glyph ${row.level}`, role: 'img', 'aria-label': LEVEL_NAMES[row.level] ?? row.level }),
+      timeButton(row.at),
+      el('div', { class: 'dt-entry-main' },
+        el('div', { class: 'dt-entry-line' },
+          group.repeats.length > 1 ? el('span', { class: 'dt-repeat num', title: `Logged ${group.repeats.length} times in a row, from ${clock(row.at)} to ${clock(group.repeats[group.repeats.length - 1].at)}`, text: String(group.repeats.length) }) : null,
+          message),
+        row.stack.length ? stackView(row.stack, row.kind === 'exception' || row.kind === 'trace') : null),
+      el('div', { class: 'dt-entry-side' },
+        row.source !== 'page' ? el('span', { class: 'dt-badge', text: row.kind === 'exception' ? 'uncaught' : row.kind }) : null,
+        loc,
+        copyButton('Copy', () => [row.text, stackText(row.stack)].filter(Boolean).join('\n'), 'Message copied')));
+      if (isGroup) {
+        const toggle = el('button', { type: 'button', class: 'dt-group-toggle', 'aria-expanded': String(row.kind === 'startGroup'), 'aria-label': 'Show the messages in this group' });
+        entry.querySelector('.dt-entry-line').prepend(toggle);
+        group.open = row.kind === 'startGroup';
+        toggle.addEventListener('click', () => {
+          group.open = !group.open;
+          toggle.setAttribute('aria-expanded', String(group.open));
+          apply();
+        });
+      }
+      group.el = entry;
+      for (const r of group.repeats) byId.set(r.id, group);
+      log.append(entry);
+    }
+
+    const haystack = (group) => {
+      if (group.haystack === undefined) {
+        const row = group.row;
+        group.haystack = [row.text, row.loc?.[0] ?? '', ...row.stack.map((f) => `${f[0]} ${f[1]}`)].join('\n').toLowerCase();
+      }
+      return group.haystack;
+    };
+
+    const apply = () => {
+      const q = state.query.trim().toLowerCase();
+      let count = 0;
+      // Closed groups hide what is nested deeper than them, until a message at their depth or above.
+      let hiddenBelow = Infinity;
+      for (const group of groups) {
+        const { row } = group;
+        if (row.depth <= hiddenBelow) hiddenBelow = Infinity;
+        const inClosed = row.depth > hiddenBelow;
+        const show = !inClosed && (state.levels.size === 0 || state.levels.has(row.level)) && (q === '' || haystack(group).includes(q));
+        group.el.hidden = !show;
+        count += show ? group.repeats.length : 0;
+        if ((group.open === false) && hiddenBelow === Infinity && !inClosed) hiddenBelow = row.depth;
+      }
+      const total = rows.length;
+      shown.textContent = count === total ? `${total} ${total === 1 ? 'message' : 'messages'}` : `Showing ${count} of ${total}`;
+      if (data.total > total) shown.textContent += ` (${data.total} recorded)`;
+    };
+
+    toolbar.addEventListener('click', (event) => {
+      const chip = event.target.closest('.dt-chip');
+      if (!chip) return;
+      const key = chip.dataset.level;
+      if (state.levels.has(key)) state.levels.delete(key);
+      else state.levels.add(key);
+      chip.setAttribute('aria-pressed', String(state.levels.has(key)));
+      apply();
+    });
+    search.addEventListener('input', () => {
+      state.query = search.value;
+      apply();
+    });
+    apply();
+
+    return {
+      reveal(id) {
+        const group = byId.get(id);
+        if (!group) return false;
+        if (group.el.hidden) {
+          state.levels.clear();
+          state.query = '';
+          search.value = '';
+          for (const c of chips) c.setAttribute('aria-pressed', 'false');
+          for (const g of groups) if (g.open === false) g.open = true;
+          apply();
+        }
+        for (const old of log.querySelectorAll('.dt-entry.selected')) old.classList.remove('selected');
+        group.el.classList.add('selected');
+        group.el.scrollIntoView({ block: 'nearest' });
+        return true;
+      },
+      problems(on) {
+        state.levels = new Set(on ? ['error'] : []);
+        for (const c of chips) c.setAttribute('aria-pressed', String(state.levels.has(c.dataset.level)));
+        apply();
+      },
+      playhead(at) {
+        for (const group of groups) group.el.classList.toggle('ahead', group.row.at > at);
+      },
+    };
+  }
+
+  // ── Mounting ──
+
+  const panels = [];
+  for (const root of document.querySelectorAll('[data-stepcast-panel]')) {
+    const source = document.getElementById(root.dataset.source);
+    if (!source) continue;
+    let data;
+    try {
+      data = JSON.parse(source.textContent);
+    } catch {
+      root.textContent = 'The report data could not be read.';
+      continue;
+    }
+    const kind = root.dataset.stepcastPanel;
+    const panel = kind === 'network' ? networkPanel(root, data) : kind === 'console' ? consolePanel(root, data) : null;
+    if (panel) panels.push({ kind, root, panel });
+  }
+
+  /** Opens the request or console message the address points to. */
+  const reveal = () => {
+    const id = location.hash.slice(1);
+    if (!/^(request|console)-\d+$/.test(id)) return;
+    const kind = id.startsWith('request') ? 'network' : 'console';
+    for (const { kind: k, panel } of panels) if (k === kind) panel.reveal(id);
+  };
+  window.addEventListener('hashchange', reveal);
+  reveal();
+
+  // The failed requests and console errors tiles show only those; the
+  // requests tile shows every request again.
+  document.addEventListener('click', (event) => {
+    const tile = event.target.closest('a.stat');
+    if (!tile) return;
+    const target = document.getElementById(tile.hash.slice(1));
+    for (const { root, panel } of panels) {
+      if (target && (target.contains(root) || root.contains(target))) panel.problems(tile.hasAttribute('data-problems'));
+    }
+  });
+
+  // Rows ahead of the player are marked once the reader plays or seeks,
+  // not while the player sits at the start on its own.
+  let following = false;
+  document.addEventListener('stepcast:seek', () => {
+    following = true;
+  });
+  document.addEventListener('stepcast:playhead', (event) => {
+    const at = Number(event.detail?.at);
+    if (event.detail?.playing) following = true;
+    if (!following || !Number.isFinite(at)) return;
+    for (const { panel } of panels) panel.playhead(at);
+  });
+})();

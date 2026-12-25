@@ -153,6 +153,7 @@
   .with-media .timeline li[data-at] { cursor: pointer; }
   .timeline li.current { box-shadow: inset 3px 0 0 var(--color-primary); }
   .timeline li.current:not(.problem) { background: var(--color-surface-container-low); }
+  {{ self.panels_style()|safe }}
   {% if replay.is_some() %}{{ self.replay_style()|safe }}{% endif %}
 </style>
 </head>
@@ -227,75 +228,24 @@
 {% if self.has_media() %}</div>{% endif %}
 
 <section class="panel" id="network" aria-labelledby="network-title">
-  <div class="panel-header">
-    <h2 id="network-title">Network</h2>
-    {% if !requests.is_empty() %}
-    <div class="filters" data-rows="network-rows" hidden>
-      <input type="search" class="filter-text" placeholder="Filter by URL, method, status or type" aria-label="Filter requests">
-      <label class="filter-check"><input type="checkbox" class="filter-problems"> Failed only</label>
-      <span class="filter-count" aria-live="polite"></span>
-    </div>
-    {% endif %}
-  </div>
-  {% if requests.is_empty() %}<p class="empty">No requests.</p>{% else %}
-  <div class="table-scroll" tabindex="0" role="region" aria-label="Requests">
-  <table>
-    <thead><tr><th scope="col">Time</th><th scope="col">Method</th><th scope="col">Status</th><th scope="col">URL</th><th scope="col">Type</th><th scope="col">Duration</th></tr></thead>
-    <tbody id="network-rows">
-    {% for r in requests %}
-    <tr id="{{ r.id }}"{% if !r.class.is_empty() %} class="{{ r.class }}"{% endif %}{% if let Some(full) = r.search_url %} data-url="{{ full }}"{% endif %}>
-      <td class="num">{{ r.time }}</td>
-      <td class="s">{{ r.method }}</td>
-      <td class="s">{{ r.status }}</td>
-      <td>
-        {% if let Some(d) = r.detail %}
-        <details>
-          <summary class="s">{{ r.url }}</summary>
-          <span class="label">URL{% if d.url_cut %} (first {{ self.kept_chars() }} characters){% endif %}</span>
-          <pre>{{ d.full_url }}</pre>
-          {% if !d.request_headers.is_empty() %}<span class="label">Request headers</span><pre>{{ d.request_headers }}</pre>{% endif %}
-          {% if let Some(body) = d.body %}<span class="label">Request body{% if d.body_cut %} (first {{ self.kept_chars() }} characters){% endif %}</span><pre>{{ body }}</pre>{% endif %}
-          {% if !d.response_headers.is_empty() %}<span class="label">Response headers</span><pre>{{ d.response_headers }}</pre>{% endif %}
-        </details>
-        {% else %}<span class="s">{{ r.url }}</span>{% endif %}
-      </td>
-      <td class="s">{{ r.resource_type }}</td>
-      <td class="num">{{ r.duration }}</td>
-    </tr>
-    {% endfor %}
-    </tbody>
-  </table>
-  </div>
+  <div class="panel-header"><h2 id="network-title">Network</h2><span class="meta num">{% if request_count == 1 %}1 request{% else %}{{ request_count }} requests{% endif %}</span></div>
+  {% if request_count == 0 %}<p class="empty">No requests.</p>{% else %}
+  <div class="devtools" data-stepcast-panel="network" data-source="network-data"><noscript><p class="empty">Turn on JavaScript to see the requests, their headers, bodies and timing.</p></noscript></div>
   {% endif %}
 </section>
 
 <section class="panel" id="console" aria-labelledby="console-title">
-  <div class="panel-header">
-    <h2 id="console-title">Console</h2>
-    {% if !console.is_empty() %}
-    <div class="filters" data-rows="console-rows" hidden>
-      <input type="search" class="filter-text" placeholder="Filter messages" aria-label="Filter console messages">
-      <label class="filter-check" title="Errors, apart from failed loads already listed under Network"><input type="checkbox" class="filter-problems"> Problems only</label>
-      <span class="filter-count" aria-live="polite"></span>
-    </div>
-    {% endif %}
-  </div>
-  {% if console.is_empty() %}<p class="empty">No console messages.</p>{% else %}
-  <div class="table-scroll" tabindex="0" role="region" aria-label="Console messages">
-  <table>
-    <thead><tr><th scope="col">Time</th><th scope="col">Level</th><th scope="col">Source</th><th scope="col">Message</th></tr></thead>
-    <tbody id="console-rows">
-    {% for m in console %}
-    <tr id="{{ m.id }}"{% if m.problem %} class="bad"{% endif %}><td class="num">{{ m.time }}</td><td class="s">{{ m.level }}</td><td class="s">{{ m.source }}</td><td><div class="console-text s">{{ m.text }}</div>{% if m.cut %}<div class="cut">Cut at {{ self.kept_chars() }} characters.</div>{% endif %}</td></tr>
-    {% endfor %}
-    </tbody>
-  </table>
-  </div>
+  <div class="panel-header"><h2 id="console-title">Console</h2><span class="meta num">{% if console_count == 1 %}1 message{% else %}{{ console_count }} messages{% endif %}</span></div>
+  {% if console_count == 0 %}<p class="empty">No console messages.</p>{% else %}
+  <div class="devtools" data-stepcast-panel="console" data-source="console-data"><noscript><p class="empty">Turn on JavaScript to see the console messages.</p></noscript></div>
   {% endif %}
 </section>
 
-<footer>Recorded locally by stepcast. Secrets in headers, URLs, bodies and console text were redacted before anything was saved.{% if replay.is_some() %} The replay masks what was typed and is redacted the same way, as best it can; it shows the page's text.{% endif %} Screenshots{% if video.is_some() %} and the video{% endif %} show the page as it looked and are not redacted.</footer>
+<footer>Recorded locally by stepcast. Secrets in headers, URLs, request and response bodies and console text were redacted before anything was saved.{% if replay.is_some() %} The replay masks what was typed and is redacted the same way, as best it can; it shows the page's text.{% endif %} Screenshots{% if video.is_some() %} and the video{% endif %} show the page as it looked and are not redacted, nor are images the page loaded.</footer>
 </main>
+<script type="application/json" id="network-data">{{ self.network_json()|safe }}</script>
+<script type="application/json" id="console-data">{{ self.console_json()|safe }}</script>
+<script>{{ self.panels_script()|safe }}</script>
 <script>{{ self.script()|safe }}</script>
 {% if let Some(events) = replay %}<script type="application/octet-stream" id="replay-events">{{ events }}</script>{% for script in self.replay_scripts() %}<script>{{ script|safe }}</script>{% endfor %}{% endif %}
 </body>

@@ -15,49 +15,6 @@
     }
   }
 
-  // Filters above the network and console tables. Without scripts they stay hidden
-  // and every row shows.
-  const filters = [];
-  for (const box of document.querySelectorAll('.filters')) {
-    const rows = Array.from(document.getElementById(box.dataset.rows).rows);
-    const text = box.querySelector('.filter-text');
-    const problems = box.querySelector('.filter-problems');
-    const count = box.querySelector('.filter-count');
-    const searchable = new Map();
-    const textOf = (row) => {
-      if (!searchable.has(row)) {
-        const cells = Array.from(row.querySelectorAll('.s'), (cell) => cell.textContent);
-        // A long URL is shortened on screen; search all of it.
-        if (row.dataset.url) {
-          cells.push(row.dataset.url);
-        }
-        searchable.set(row, cells.join(' ').toLowerCase());
-      }
-      return searchable.get(row);
-    };
-    const apply = () => {
-      const query = text.value.trim().toLowerCase();
-      let shown = 0;
-      for (const row of rows) {
-        const show = (!problems.checked || row.classList.contains('bad'))
-          && (query === '' || textOf(row).includes(query));
-        row.hidden = !show;
-        shown += show ? 1 : 0;
-      }
-      count.textContent = shown === rows.length ? '' : `Showing ${shown} of ${rows.length}`;
-    };
-    const set = (onlyProblems) => {
-      text.value = '';
-      problems.checked = onlyProblems;
-      apply();
-    };
-    text.addEventListener('input', apply);
-    problems.addEventListener('change', apply);
-    box.hidden = false;
-    filters.push({ section: box.closest('section'), set });
-  }
-  const filterOf = (element) => filters.find(({ section }) => section.contains(element));
-
   // Marks the tab of the section the address points into.
   const tabs = Array.from(document.querySelectorAll('.tabs a'));
   const markTab = () => {
@@ -81,13 +38,6 @@
     if (!row || (row.tagName !== 'TR' && row.tagName !== 'LI')) {
       return;
     }
-    if (row.hidden) {
-      filterOf(row)?.set(false);
-    }
-    const details = row.querySelector('details');
-    if (details) {
-      details.open = true;
-    }
     row.scrollIntoView({ block: 'center' });
   };
 
@@ -103,12 +53,6 @@
         location.hash = jump.hash;
       }
       return;
-    }
-    // The failed requests and console errors tiles show only those; the
-    // requests tile shows every request again.
-    const tile = event.target.closest('a.stat');
-    if (tile) {
-      filterOf(document.getElementById(tile.hash.slice(1)))?.set(tile.hasAttribute('data-problems'));
     }
   });
   window.addEventListener('hashchange', reveal);
@@ -186,6 +130,8 @@
       if (id !== shown || !Number.isFinite(at)) {
         return;
       }
+      // The network and console panels mark what is still ahead.
+      document.dispatchEvent(new CustomEvent('stepcast:playhead', { detail: { at, playing } }));
       if (pinnedUntil !== null) {
         const before = playing ? at < pinnedUntil : Math.abs(at - pinnedUntil) <= 0.5;
         if (before) {
@@ -283,13 +229,8 @@
       register(event.target.closest('.panel')?.id, event.detail);
     });
 
-    document.querySelector('.timeline')?.addEventListener('click', (event) => {
-      const row = event.target.closest('li[data-at]');
-      // Links and the screenshot buttons do their own thing.
-      if (!row || (event.target.closest('a, button') && !event.target.closest('.seek'))) {
-        return;
-      }
-      const at = Number(row.dataset.at);
+    /** Shows the moment `at` in every player, with `row` (a step, if any) marked. */
+    const seek = (at, row) => {
       wanted = at;
       pinnedUntil = at;
       mark(row, false);
@@ -300,6 +241,23 @@
       const box = media.getBoundingClientRect();
       if (box.bottom < 0 || box.top > window.innerHeight) {
         media.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      }
+    };
+
+    document.querySelector('.timeline')?.addEventListener('click', (event) => {
+      const row = event.target.closest('li[data-at]');
+      // Links and the screenshot buttons do their own thing.
+      if (!row || (event.target.closest('a, button') && !event.target.closest('.seek'))) {
+        return;
+      }
+      seek(Number(row.dataset.at), row);
+    });
+
+    // A request's or console message's time, from the panels.
+    document.addEventListener('stepcast:seek', (event) => {
+      const at = Number(event.detail?.at);
+      if (Number.isFinite(at)) {
+        seek(at, rowAt(at));
       }
     });
 

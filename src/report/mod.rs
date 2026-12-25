@@ -18,6 +18,7 @@ pub mod detail;
 pub mod embed;
 pub mod har;
 pub mod model;
+mod panels;
 pub mod replay;
 mod text;
 pub mod view;
