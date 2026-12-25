@@ -12,6 +12,7 @@ use super::text::TextKind;
 use super::{MASK, MAX_NESTING, Redactor};
 use regex::Regex;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -229,17 +230,26 @@ impl Redactor {
                 _ => false,
             };
             if separates {
-                out.push_str(&self.redact_pair(&query[start..i]));
+                self.push_pair(&mut out, &query[start..i]);
                 out.push(c);
                 start = i + 1;
             }
         }
-        out.push_str(&self.redact_pair(&query[start..]));
+        self.push_pair(&mut out, &query[start..]);
         out
     }
 
-    /// One `key=value` pair, or a bare value without a key (`?<token>`, `#eyJ…`).
-    fn redact_pair(&mut self, pair: &str) -> String {
+    /// Appends one pair of a query, redacted.
+    fn push_pair(&mut self, out: &mut String, pair: &str) {
+        match self.pair_changed(pair) {
+            Some(redacted) => out.push_str(&redacted),
+            None => out.push_str(pair),
+        }
+    }
+
+    /// One `key=value` pair, or a bare value without a key (`?<token>`,
+    /// `#eyJ…`), redacted; `None` when it is kept as it is.
+    fn pair_changed(&mut self, pair: &str) -> Option<String> {
         let (key, value) = match pair.split_once('=') {
             Some((key, value)) => (Some(key), value),
             None => (None, pair),
@@ -249,27 +259,29 @@ impl Redactor {
         if value.is_empty()
             || (value.starts_with(MASK) && !value[MASK.len()..].contains(char::is_alphanumeric))
         {
-            return pair.to_string();
+            return None;
         }
         let decoded = decode_repeatedly(value);
-        if key.is_some_and(|key| rules::is_ordinary_value_for(key, &decoded)) {
-            return pair.to_string();
+        let facts = key.map(|key| (key, self.query_key(key)));
+        if facts.is_some_and(|(_, facts)| facts.is_ordinary_value(&decoded)) {
+            return None;
         }
-        let masked = if key.is_some_and(|key| {
-            rules::is_sensitive_key(key, KeyContext::Url) || rules::holds_shaped_secret(key, &decoded)
-        }) || self.is_known_or_token_shaped(&decoded)
-        {
+        // `holds_shaped_secret`, with the key's facts known.
+        let named_secret = facts.is_some_and(|(key, facts)| {
+            facts.sensitive || (facts.shaped && rules::is_shaped_secret(key, decoded.trim()))
+        });
+        let masked = if named_secret || self.is_known_or_token_shaped(&decoded) {
             self.mask_key(key.unwrap_or_default(), &decoded)
         } else if self.holds_nested_secret(&decoded) {
             // The secret inside is remembered on its own; the whole value is masked.
             self.mask_only(&decoded)
         } else {
-            return pair.to_string();
+            return None;
         };
-        match key {
+        Some(match key {
             Some(key) => format!("{key}={masked}"),
             None => masked,
-        }
+        })
     }
 
     /// Whether a decoded value holds a secret inside: a URL, query string or
@@ -292,7 +304,7 @@ impl Redactor {
             if let Some(mut json) = json {
                 r.redact_json(&mut json);
             } else if looks_like_url(decoded) || decoded.contains("://") {
-                let _ = r.redact_url(decoded);
+                let _ = r.url_changed(decoded);
             } else if decoded.contains('=')
                 && !decoded.contains(char::is_whitespace)
                 && !looks_like_base64_json(decoded)
@@ -301,7 +313,7 @@ impl Redactor {
             } else {
                 // Free text, and base64 JSON (`state=eyJyZXR1cm5Ubz…`), which
                 // the text passes open.
-                let _ = r.redact_text(decoded);
+                let _ = r.redact_text_changed(decoded, TextKind::Free);
             }
         })
     }
@@ -437,8 +449,12 @@ fn is_path_token(segment: &str) -> bool {
 }
 
 /// Percent-decodes a value up to [`MAX_DECODES`] times while escapes remain,
-/// so a value encoded twice (`%252Freset%253Ftoken%253D…`) is read as it was meant.
-pub(super) fn decode_repeatedly(value: &str) -> String {
+/// so a value encoded twice (`%252Freset%253Ftoken%253D…`) is read as it was
+/// meant. A value without `%` or `+` decodes to itself, and is not copied.
+pub(super) fn decode_repeatedly(value: &str) -> Cow<'_, str> {
+    if !value.contains(['%', '+']) {
+        return Cow::Borrowed(value);
+    }
     let mut decoded = rules::percent_decode(value);
     for _ in 1..MAX_DECODES {
         if !rules::has_percent_escape(&decoded) {
@@ -446,7 +462,7 @@ pub(super) fn decode_repeatedly(value: &str) -> String {
         }
         decoded = rules::percent_decode(&decoded);
     }
-    decoded
+    Cow::Owned(decoded)
 }
 
 /// Whether text after a `;` starts another `name=` pair.

@@ -650,7 +650,7 @@ pub struct KeyFacts {
     pub counter: bool,
     /// [`is_authorization_key`].
     pub authorization: bool,
-    /// [`is_sensitive_key`] in [`KeyContext::Data`].
+    /// [`is_sensitive_key`] in the context the facts are for.
     pub sensitive: bool,
     /// [`may_hold_shaped_secret`].
     pub shaped: bool,
@@ -660,13 +660,13 @@ pub struct KeyFacts {
 }
 
 impl KeyFacts {
-    pub fn of(name: &str) -> Self {
+    /// The facts about `name` as a key in `context`.
+    pub fn of(name: &str, context: KeyContext) -> Self {
         let key = normalize(name);
         Self {
             counter: key.ends_with("tokens"),
             authorization: key.ends_with("authorization") || key == "auth",
-            sensitive: has_sensitive_bracket(name, KeyContext::Data)
-                || is_sensitive_normalized(&key, KeyContext::Data),
+            sensitive: has_sensitive_bracket(name, context) || is_sensitive_normalized(&key, context),
             shaped: is_card_key(&key) || key.starts_with("pan") || key == "vid",
             ordinary: ["pwd", "sid"].into_iter().find(|ordinary| key == *ordinary),
         }
@@ -1195,11 +1195,18 @@ mod tests {
             "signature",
             "hasPassword",
             "trustTokenParams",
+            "code",
+            "sig",
+            "ticket",
+            "oauth_verifier",
+            "page",
+            "limit",
         ];
         for a in parts {
             for b in ["", "_", "-", ".", "X", "2", "[pin]"] {
                 let name = format!("{a}{b}");
-                let facts = KeyFacts::of(&name);
+                let facts = KeyFacts::of(&name, KeyContext::Data);
+                let in_url = KeyFacts::of(&name, KeyContext::Url);
                 assert_eq!(facts.counter, is_counter_key(&name), "{name:?}");
                 assert_eq!(facts.authorization, is_authorization_key(&name), "{name:?}");
                 assert_eq!(
@@ -1207,6 +1214,12 @@ mod tests {
                     is_sensitive_key(&name, KeyContext::Data),
                     "{name:?}"
                 );
+                assert_eq!(
+                    in_url.sensitive,
+                    is_sensitive_key(&name, KeyContext::Url),
+                    "{name:?}"
+                );
+                assert_eq!(in_url.shaped, facts.shaped, "{name:?}");
                 assert_eq!(facts.shaped, may_hold_shaped_secret(&name), "{name:?}");
                 for value in [
                     "/home/sam",

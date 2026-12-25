@@ -325,7 +325,7 @@ impl Redactor {
                 }
                 let decoded = url::decode_repeatedly(encoded);
                 r.holds_secret_inside(|r| {
-                    let _ = r.redact_text(&decoded);
+                    let _ = r.redact_text_changed(&decoded, TextKind::Free);
                 })
             });
             if masked.is_some() {
