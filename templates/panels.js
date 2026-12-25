@@ -154,6 +154,29 @@
     };
   }
 
+  // <curl> (extension/test/panels-curl.test.js runs this part on its own)
+  /** `text` as one POSIX shell word: single-quoted, so nothing in it is expanded. */
+  function shellQuote(text) {
+    return `'${String(text).replace(/'/g, `'\\''`)}'`;
+  }
+
+  /**
+   * A cURL command for a HAR entry. Every part the page chose (method, URL,
+   * headers, body) is quoted: a page can send a method like GET`id`.
+   */
+  function curlCommand(entry) {
+    const lines = [`curl ${shellQuote(entry.request.url)}`];
+    if (entry.request.method !== 'GET' || entry.request.postData?.text) lines.push(`-X ${shellQuote(entry.request.method)}`);
+    for (const h of entry.request.headers) {
+      // HTTP/2 pseudo-headers and what curl works out itself.
+      if (h.name.startsWith(':') || /^(content-length|host|connection)$/i.test(h.name)) continue;
+      lines.push(`-H ${shellQuote(`${h.name}: ${h.value}`)}`);
+    }
+    if (entry.request.postData?.text !== undefined) lines.push(`--data-raw ${shellQuote(entry.request.postData.text)}`);
+    return lines.join(' \\\n  ');
+  }
+  // </curl>
+
   // ── Copying ──
 
   const status = el('div', { class: 'dt-toast', role: 'status', 'aria-live': 'polite' });
@@ -987,7 +1010,7 @@
       const action = (name, label, text, done) => iconButton(name, label, () => copy(typeof text === 'function' ? text() : text, done));
       const actions = el('div', { class: 'dt-actions', role: 'group', 'aria-label': 'Copy' },
         action('link', 'Copy URL', entry.request.url, 'URL copied'),
-        action('terminal', 'Copy as cURL', () => curl(entry), 'cURL command copied'),
+        action('terminal', 'Copy as cURL', () => curlCommand(entry), 'cURL command copied'),
         entry.response.content?.text !== undefined ? action('data-object', 'Copy response', () => entry.response.content.text, 'Response copied') : null,
         entry.request.headers.length ? action('list', 'Copy request headers', () => entry.request.headers.map((h) => `${h.name}: ${h.value}`).join('\n'), 'Request headers copied') : null,
         close);
@@ -1136,19 +1159,6 @@
       }
       if (row.timingNote) box.append(el('p', { class: 'dt-note', text: row.timingNote }));
       return box;
-    }
-
-    function curl(entry) {
-      const quote = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
-      const lines = [`curl ${quote(entry.request.url)}`];
-      if (entry.request.method !== 'GET' || entry.request.postData?.text) lines.push(`-X ${entry.request.method}`);
-      for (const h of entry.request.headers) {
-        // HTTP/2 pseudo-headers and what curl works out itself.
-        if (h.name.startsWith(':') || /^(content-length|host|connection)$/i.test(h.name)) continue;
-        lines.push(`-H ${quote(`${h.name}: ${h.value}`)}`);
-      }
-      if (entry.request.postData?.text !== undefined) lines.push(`--data-raw ${quote(entry.request.postData.text)}`);
-      return lines.join(' \\\n  ');
     }
 
     shown.textContent = `${total} ${total === 1 ? 'request' : 'requests'}`;
