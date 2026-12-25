@@ -910,6 +910,23 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_json_string_value_keeps_what_came() {
+        let html = "<p>Some text and more text.</p>\\n".repeat(10_000);
+        let mut r = Redactor::new();
+        let body = format!(r#"{{"id":1,"html":"{html}<p>token=q8Zr4LmN2pXv7TkW9sYb and the rest"#);
+        let mut p = json!({"requestId": "1", "mimeType": "application/json", "base64Encoded": false, "body": body, "truncated": true});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut p);
+        let out: serde_json::Value = serde_json::from_str(p["body"].as_str().unwrap()).expect("JSON");
+        let kept = out["html"].as_str().unwrap();
+        assert!(kept.len() > 300_000, "the string is kept, not dropped");
+        assert!(
+            !kept.contains("q8Zr4LmN2pXv7TkW9sYb"),
+            "{}",
+            &kept[kept.len() - 80..]
+        );
+    }
+
+    #[test]
     fn html_written_escaped_in_json_or_scripts_is_masked() {
         let cases = [
             (

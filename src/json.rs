@@ -19,7 +19,7 @@ pub const MAX_DEPTH: usize = 512;
 /// The levels serde_json reads with its default limit.
 /// (serde_json's limit of 128 counts the levels it may still open, so it
 /// refuses the 128th.)
-const SERDE_DEPTH: usize = 127;
+pub(crate) const SERDE_DEPTH: usize = 127;
 
 /// How deeply the arrays and objects in `bytes` nest, ignoring brackets
 /// inside strings. Reads JSON that is not valid too, which then fails to parse.
