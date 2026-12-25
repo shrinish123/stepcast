@@ -72,8 +72,28 @@ test('objects are described from their own data properties, without running gett
   assert.deepEqual(object.preview.properties, [
     { name: 'id', type: 'number', value: '3' },
     { name: 'name', type: 'string', value: 'x' },
-    { name: 'nested', type: 'object', value: 'Object' },
-    { name: 'list', type: 'object', value: 'Array(2)' },
+    {
+      name: 'nested',
+      type: 'object',
+      value: 'Object',
+      valuePreview: { type: 'object', description: 'Object', overflow: false, properties: [{ name: 'deep', type: 'boolean', value: 'true' }] },
+    },
+    {
+      name: 'list',
+      type: 'object',
+      subtype: 'array',
+      value: 'Array(2)',
+      valuePreview: {
+        type: 'object',
+        subtype: 'array',
+        description: 'Array(2)',
+        overflow: false,
+        properties: [
+          { name: '0', type: 'number', value: '1' },
+          { name: '1', type: 'number', value: '2' },
+        ],
+      },
+    },
     { name: 'secret', type: 'accessor', value: '(...)' },
   ]);
   assert.equal(array.subtype, 'array');
@@ -199,7 +219,7 @@ test('a large typed array or array is described by its first items, quickly', ()
   assert.equal(typed.subtype, 'array');
   assert.equal(typed.preview.overflow, true);
   assert.deepEqual(typed.preview.properties[0], { name: '0', type: 'number', value: '7' });
-  assert.equal(typed.preview.properties.length, 5);
+  assert.equal(typed.preview.properties.length, 100);
   assert.equal(array.description, 'Array(10000000)');
   assert.equal(view.description, 'DataView(0)');
 });
@@ -219,4 +239,121 @@ test('the wrapper is named stepcast-page-console.js in stack traces, not by its 
   // The frame just below the probe is the one that called it: the wrapper.
   assert.match(stack.split('\n')[2], /wrapper .*\(stepcast-page-console\.js:\d+:\d+\)/);
   assert.equal(SCRIPT.trimEnd().split('\n').at(-1), '//# sourceURL=stepcast-page-console.js');
+});
+
+test('errors, warnings, traces and failed assertions carry the stack of the call, without the wrapper, counted from 0', () => {
+  vm.runInContext(
+    ['function save() {', '  console.error("failed");', '}', 'function click() { save(); }', 'click();', 'console.log("plain");', 'console.trace("here");', 'console.assert(false, "no");'].join('\n'),
+    p.context,
+    { filename: 'https://a.test/app.js' },
+  );
+  const [error, log, trace, assertion] = p.entries;
+  assert.deepEqual(error.stackTrace.callFrames.slice(0, 3), [
+    { functionName: 'save', url: 'https://a.test/app.js', lineNumber: 1, columnNumber: 10 },
+    { functionName: 'click', url: 'https://a.test/app.js', lineNumber: 3, columnNumber: 19 },
+    { functionName: '', url: 'https://a.test/app.js', lineNumber: 4, columnNumber: 0 },
+  ]);
+  assert.ok(p.entries.every((entry) => !JSON.stringify(entry).includes('stepcast-page-console.js')));
+  assert.equal(log.stackTrace, undefined, 'a log has no stack, as it costs');
+  assert.equal(trace.stackTrace.callFrames[0].lineNumber, 6);
+  assert.equal(assertion.stackTrace.callFrames[0].lineNumber, 7);
+});
+
+test('a deep stack is cut at twenty frames', () => {
+  vm.runInContext('function down(n) { if (n === 0) console.warn("deep"); else down(n - 1); } down(40);', p.context, { filename: 'https://a.test/deep.js' });
+  assert.equal(p.entries[0].stackTrace.callFrames.length, 20);
+  assert.ok(p.entries[0].stackTrace.callFrames.every((frame) => frame.functionName === 'down'));
+  assert.equal(p.run('Error.stackTraceLimit'), 10, 'the page’s limit is put back');
+});
+
+test('an uncaught error carries its stack, read as data', () => {
+  const error = vm.runInContext('function boom() { return new TypeError("x"); } boom()', p.context, { filename: 'https://a.test/boom.js' });
+  p.window.dispatchEvent(new p.ErrorEvent('error', { message: 'Uncaught TypeError: x', filename: 'https://a.test/boom.js', lineno: 1, colno: 26, error }));
+  const rejection = new Event('unhandledrejection');
+  rejection.reason = error;
+  p.window.dispatchEvent(rejection);
+  for (const { details } of p.entries) {
+    assert.deepEqual(details.stackTrace.callFrames[0], { functionName: 'boom', url: 'https://a.test/boom.js', lineNumber: 0, columnNumber: 25 });
+  }
+  const [, event] = consoleEvent(p.entries[0]);
+  assert.deepEqual(event.exceptionDetails.stackTrace.callFrames[0].functionName, 'boom');
+});
+
+test('previews hold up to 100 properties, and a level down 10, no deeper', () => {
+  p.context.wide = Object.fromEntries(Array.from({ length: 120 }, (_, i) => [`k${i}`, i]));
+  p.context.deep = { child: Object.fromEntries(Array.from({ length: 15 }, (_, i) => [`c${i}`, { grandchild: i }])), list: Array.from({ length: 12 }, (_, i) => i) };
+  p.run('console.log(wide, deep)');
+  const [wide, deep] = p.entries[0].args;
+  assert.equal(wide.preview.properties.length, 100);
+  assert.equal(wide.preview.overflow, true);
+  const [child, list] = deep.preview.properties;
+  assert.equal(child.valuePreview.properties.length, 10);
+  assert.equal(child.valuePreview.overflow, true);
+  assert.deepEqual(child.valuePreview.properties[0], { name: 'c0', type: 'object', value: 'Object' }, 'no preview two levels down');
+  assert.equal(list.valuePreview.subtype, 'array');
+  assert.equal(list.valuePreview.description, 'Array(12)');
+  assert.equal(list.valuePreview.properties.length, 10);
+});
+
+test("one call's previews stay within their budget, so the relay passes the call on", () => {
+  p.context.huge = Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`k${i}`, Object.fromEntries(Array.from({ length: 10 }, (_, j) => [`v${j}`, 'x'.repeat(5000)]))]));
+  p.run('console.log(huge, huge, huge)');
+  const json = JSON.stringify(p.entries[0]);
+  assert.ok(json.length < 192 * 1024, `${json.length}`);
+  assert.equal(p.entries[0].args[2].preview.overflow, true);
+});
+
+test('the checks keep stacks, subtypes and previews a level down, clipped', () => {
+  const frame = { functionName: 'f'.repeat(3000), url: 'https://a.test/x.js', lineNumber: -3, columnNumber: 1.5, scriptId: 'dropped' };
+  const [, params] = consoleEvent({
+    kind: 'console',
+    type: 'error',
+    stackTrace: { callFrames: [...Array.from({ length: 30 }, () => frame), 'junk'] },
+    args: [
+      {
+        type: 'object',
+        preview: {
+          properties: [
+            {
+              name: 'child',
+              type: 'object',
+              subtype: 'array',
+              value: 'Array(2)',
+              valuePreview: {
+                type: 'object',
+                subtype: 'array',
+                description: 'Array(2)',
+                overflow: false,
+                properties: Array.from({ length: 12 }, (_, i) => ({ name: `${i}`, type: 'object', subtype: 'evil', value: 'Object', valuePreview: { properties: [] } })),
+              },
+            },
+            ...Array.from({ length: 120 }, () => ({ name: 'n', type: 'number', value: '1' })),
+          ],
+        },
+      },
+    ],
+  });
+  assert.equal(params.stackTrace.callFrames.length, 20);
+  assert.deepEqual(params.stackTrace.callFrames[0], { functionName: 'f'.repeat(2000), url: 'https://a.test/x.js', lineNumber: 0, columnNumber: 0 });
+  const { preview } = params.args[0];
+  assert.equal(preview.properties.length, 100);
+  assert.equal(preview.overflow, true);
+  const [child] = preview.properties;
+  assert.equal(child.subtype, 'array');
+  assert.equal(child.valuePreview.description, 'Array(2)');
+  assert.equal(child.valuePreview.properties.length, 10);
+  assert.equal(child.valuePreview.overflow, true);
+  assert.deepEqual(child.valuePreview.properties[0], { name: '0', type: 'object', value: 'Object' }, 'no bad subtype, nothing deeper');
+  assert.equal(consoleEvent({ kind: 'console', type: 'log', args: [], stackTrace: { callFrames: [] } })[1].stackTrace, undefined);
+});
+
+test("an error's stack is read through V8's getter only, never one the page put there", () => {
+  p.run('globalThis.ran = 0; globalThis.sly = new Error("sly"); Object.defineProperty(sly, "stack", { get() { ran += 1; return "    at evil (https://evil.test/x.js:1:1)"; } })');
+  p.run('console.log(sly)');
+  p.window.dispatchEvent(new p.ErrorEvent('error', { message: 'sly', error: p.context.sly }));
+  assert.equal(p.run('ran'), 0);
+  assert.equal(p.entries[0].args[0].description, 'Error: sly');
+  assert.equal(p.entries[1].details.stackTrace, undefined);
+  p.run('console.log(new RangeError("plain"))');
+  assert.match(p.entries[2].args[0].description, /^RangeError: plain\n\s+at /, 'a real error has its stack');
 });

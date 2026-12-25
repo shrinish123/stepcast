@@ -34,9 +34,12 @@
 // tab, the debugging banner cancelled (`canceled_by_user`), a stop or the
 // host leaving end it. Without the debugger:
 // - network requests come from chrome.webRequest (src/network-log.js):
-//   URLs, methods, statuses, headers and timing, without bodies;
+//   URLs, methods, statuses, headers, request bodies, the server's address
+//   and when each event came, and the bodies of the responses the page's
+//   own fetch() and XMLHttpRequest calls read, from a script in the page
+//   (content/page-network.js);
 // - console calls and uncaught errors come from a script in the page
-//   (src/page-console.js);
+//   (src/page-console.js), with the stacks of errors and warnings;
 // - screenshots come from chrome.tabs.captureVisibleTab (src/visible-tab.js),
 //   which captures only the tab its window shows; others are skipped, and
 //   the host is told why;
@@ -45,6 +48,10 @@
 // - a video filmed by tab capture goes on, but a screencast stops.
 // The host is sent a capture-mode message each time the recording changes
 // mode, with the reason, so the report says which stretch was recorded how.
+//
+// With the debugger, each request's response body is read once it ended
+// (src/response-bodies.js), and the objects a console call logs whose
+// previews Chrome cut short are asked for in full (src/console-objects.js).
 //
 // Screenshots of either kind are taken with the form fields covered
 // (src/field-mask.js), so typed values do not show in them.
@@ -56,11 +63,13 @@
 // gives up after START_TIMEOUT_MS, so the answer comes before the host stops
 // waiting.
 
+import { EXPAND_TIMEOUT_MS, MAX_EXPANDING, expandable, withFullerPreviews } from './console-objects.js';
 import { FieldMask, FieldsUncovered, uncoverTab } from './field-mask.js';
 import * as messages from './messages.js';
-import { NetworkLog, isNoiseEvent } from './network-log.js';
+import { NetworkLog, isNoiseEvent, pageBody } from './network-log.js';
 import { MAX_ENTRIES, armConsole, consoleEvent, disarmConsole, droppedEvent } from './page-console.js';
 import { RECORDED_EVENTS } from './recorded-events.js';
+import { OMITTED, ResponseBodies } from './response-bodies.js';
 import { captureParams, looksUnchanged, prepareScreenshot } from './screenshots.js';
 import { PAGE_STATES, Settler } from './settle.js';
 import { TimeoutError, withTimeout } from './timing.js';
@@ -73,9 +82,11 @@ const DOMAINS = [
   // hasPostData): an upload would otherwise travel to the host in full.
   // Network.enable also takes maxTotalBufferSize and maxResourceBufferSize,
   // the memory Chrome keeps response bodies in for Network.getResponseBody.
-  // stepcast never asks for a body, so small values would save memory, but
-  // they are experimental and Chrome checks them against each other; they
-  // are left at Chrome's defaults until that is tried in a real browser.
+  // stepcast asks for some bodies (src/response-bodies.js: documents,
+  // fetch() and XHR text, small pictures) as soon as each request ends, so
+  // Chrome's defaults, which keep them a while, are what it needs; the
+  // values are experimental and Chrome checks them against each other, so
+  // they are left alone.
   ['Network', { maxPostDataSize: 64 * 1024 }],
   ['Runtime', {}],
   ['Log', {}],
@@ -119,6 +130,22 @@ const REATTACH_LIMIT = 3;
 const REATTACH_DELAY_MS = 1000;
 /** Network requests the debugger reported that are left out (see isNoiseEvent), remembered to leave out their other events too. */
 const MAX_NOISE_IDS = 10000;
+// A stop waits this long at most for the response bodies being read, so the
+// bodies they bring are sent before the session ends.
+const BODY_DRAIN_MS = 1000;
+// One read of a response body (Network.getResponseBody) waits this long at most.
+const BODY_TIMEOUT_MS = 3000;
+/** The debugger's console messages, sent in the order they came (see postConsole). */
+const CONSOLE_EVENTS = new Set(['Runtime.consoleAPICalled', 'Runtime.exceptionThrown', 'Log.entryAdded']);
+
+/** Settles when `promise` does, or after `ms`, whichever comes first; never rejects. */
+function capped(promise, ms) {
+  let timer;
+  const cap = new Promise((resolve) => {
+    timer = setTimeout(resolve, ms);
+  });
+  return Promise.race([promise.then(() => {}, () => {}), cap]).finally(() => clearTimeout(timer));
+}
 
 /**
  * A session ID that is also a safe folder name for the host, e.g.
@@ -404,6 +431,18 @@ class Session {
     this.documentRequested = null;
     /** IDs of requests the debugger reported that are left out, with their later events. */
     this.noise = new Set();
+    /** The response bodies read from the debugger, and the decoded sizes of the requests; set by the recorder. */
+    this.bodies = null;
+    /**
+     * Settles once the console messages the debugger sent so far are sent,
+     * in the order they came: one whose objects are being asked for (see
+     * src/console-objects.js) holds back those after it.
+     */
+    this.consoleSent = Promise.resolve();
+    /** Console messages waiting in that order. */
+    this.consoleWaiting = 0;
+    /** Runtime.getProperties calls under way. */
+    this.expanding = 0;
   }
 
   /** Whether the tab is recorded without the debugger. */
@@ -416,7 +455,9 @@ export class Recorder {
   /**
    * @param {import('./native-host.js').NativeHost} host
    * @param {{startTimeoutMs?: number, scriptTimeoutMs?: number, shotTimeoutMs?: number, settle?: object,
-   *   reattachDelayMs?: number, visibleTabIntervalMs?: number}} [timeouts] for tests; `settle` is the
+   *   reattachDelayMs?: number, visibleTabIntervalMs?: number, bodyTimeoutMs?: number, bodyDrainMs?: number,
+   *   expandTimeoutMs?: number}} [timeouts]
+   *   for tests; `settle` is the
    *   Settler's options (src/settle.js)
    * @param {VideoCapture} [video] films the tabs whose recordings ask for it
    */
@@ -430,6 +471,9 @@ export class Recorder {
       script: timeouts.scriptTimeoutMs ?? SCRIPT_TIMEOUT_MS,
       shot: timeouts.shotTimeoutMs ?? SCREENSHOT_TIMEOUT_MS,
       reattach: timeouts.reattachDelayMs ?? REATTACH_DELAY_MS,
+      body: timeouts.bodyTimeoutMs ?? BODY_TIMEOUT_MS,
+      bodyDrain: timeouts.bodyDrainMs ?? BODY_DRAIN_MS,
+      expand: timeouts.expandTimeoutMs ?? EXPAND_TIMEOUT_MS,
     };
     this.settleOptions = timeouts.settle ?? {};
     /** @type {Map<number, Session>} */
@@ -535,6 +579,7 @@ export class Recorder {
     if (!this.host.connected) throw new Error('the stepcast app is not connected, so nothing could be saved');
     const session = new Session(tab.id, this.host.generation);
     session.settler = this.newSettler(session);
+    session.bodies = this.newBodies(session);
     const promise = this.begin(session, tab, request);
     this.starting.set(tab.id, { session, promise });
     try {
@@ -559,6 +604,22 @@ export class Recorder {
   }
 
   /** Times the screenshots of `session`'s steps. */
+  /** Reads the response bodies of `session`'s requests from the debugger, and sends them (see src/response-bodies.js). */
+  newBodies(session) {
+    return new ResponseBodies({
+      read: (requestId) => chrome.debugger.sendCommand(session.target, 'Network.getResponseBody', { requestId }),
+      // Never after the session-end: a body read late is dropped.
+      post: (params, t) => {
+        if (this.isCurrent(session)) this.post(session, messages.cdp(session.id, t, 'Network.responseBody', params));
+      },
+      canRead: () => this.isCurrent(session) && session.announced && !session.stopping && session.debugger === 'attached',
+      timeoutMs: this.timeouts.body,
+      withTimeout,
+      isTimeout: (error) => error instanceof TimeoutError,
+      errorText: messages.errorText,
+    });
+  }
+
   newSettler(session) {
     return new Settler(
       {
@@ -740,9 +801,14 @@ export class Recorder {
     session.stopping = true;
     this.cancelTimers(session);
     if (session.announced) {
-      // Typing, replay events and console calls not reported yet are
-      // reported now, while the session takes them.
-      await Promise.all([this.disarmPage(session), this.disarmPageConsole(session)]);
+      // Typing, replay events, console calls and response bodies not
+      // reported yet are reported now, while the session takes them.
+      await Promise.all([
+        this.disarmPage(session),
+        this.disarmPageConsole(session),
+        session.bodies.drain(this.timeouts.bodyDrain),
+        capped(session.consoleSent, this.timeouts.bodyDrain),
+      ]);
       await this.screenshot(session, 'end');
     }
     // The tab may have closed meanwhile, which ended the session already;
@@ -818,7 +884,15 @@ export class Recorder {
     // While the debugger is attached again, chrome.webRequest and the page
     // script still record, until its domains are enabled.
     if (session.debugger === 'attaching' && session.announced) return;
+    // An event stepcast makes up itself (see src/response-bodies.js), never Chrome's.
+    if (method === 'Network.responseBody') return;
     if (method.startsWith('Network.') && this.isNoise(session, method, params)) return;
+    // Counted for the decoded size of the request's body, not recorded: one
+    // per chunk of every response.
+    if (method === 'Network.dataReceived') {
+      session.bodies.dataReceived(params);
+      return;
+    }
     const newDocument = method === 'Page.frameNavigated' && !params?.frame?.parentId;
     // A new top document on its way, which the tab's page change tells of
     // if the debugger is cut off before it arrives (see goWithoutDebugger).
@@ -851,8 +925,87 @@ export class Recorder {
     } else if (method === 'Page.frameNavigated') {
       this.injectSoon(session);
     }
-    if (RECORDED_EVENTS.has(method)) {
-      this.post(session, messages.cdp(session.id, Date.now(), method, params));
+    if (CONSOLE_EVENTS.has(method)) {
+      this.postConsole(session, Date.now(), method, params);
+    } else if (RECORDED_EVENTS.has(method)) {
+      const t = Date.now();
+      this.post(session, messages.cdp(session.id, t, method, this.withBodySize(session, method, params)));
+      this.followBody(session, method, params, t);
+    }
+  }
+
+  /**
+   * Sends a console message the debugger sent at `t`, after those before it.
+   * A console call whose objects' previews overflow is sent once their
+   * properties have been asked for (src/console-objects.js), unless the
+   * recording stops or too many are asked for already.
+   */
+  postConsole(session, t, method, params) {
+    const send = (sent) => {
+      if (this.isCurrent(session)) this.post(session, messages.cdp(session.id, t, method, sent));
+    };
+    const canAsk = method === 'Runtime.consoleAPICalled' && !session.stopping && session.debugger === 'attached';
+    const indices = canAsk && session.expanding < MAX_EXPANDING ? expandable(params) : [];
+    if (indices.length === 0 && session.consoleWaiting === 0) {
+      send(params);
+      return;
+    }
+    const ready = indices.length === 0 ? Promise.resolve(params) : this.expandConsole(session, params, indices);
+    session.consoleWaiting += 1;
+    session.consoleSent = session.consoleSent
+      .then(() => ready)
+      .then(send, () => send(params))
+      .finally(() => {
+        session.consoleWaiting -= 1;
+      });
+  }
+
+  /** `params` with the previews of the arguments at `indices` made fuller from the debugger; as they are where it does not answer. */
+  async expandConsole(session, params, indices) {
+    session.expanding += indices.length;
+    try {
+      const results = await Promise.all(
+        indices.map((index) =>
+          withTimeout(
+            chrome.debugger.sendCommand(session.target, 'Runtime.getProperties', {
+              objectId: params.args[index].objectId,
+              ownProperties: true,
+              generatePreview: true,
+            }),
+            this.timeouts.expand,
+            'asking for the properties timed out',
+          ).catch(() => null),
+        ),
+      );
+      return withFullerPreviews(params, indices, results);
+    } finally {
+      session.expanding -= indices.length;
+    }
+  }
+
+  /** A Network.loadingFinished with the decoded size of its body, when its dataReceived events said it; other events as they are. */
+  withBodySize(session, method, params) {
+    if (method !== 'Network.loadingFinished') return params;
+    const decoded = session.bodies.decodedLength(params?.requestId);
+    return decoded === null ? params : { ...params, decodedBodyLength: decoded };
+  }
+
+  /** Tells the session's ResponseBodies of a request's progress; one that ended has its body read, after its end was sent. */
+  followBody(session, method, params, t) {
+    const { bodies } = session;
+    switch (method) {
+      case 'Network.requestWillBeSent':
+        bodies.requestWillBeSent(params);
+        break;
+      case 'Network.responseReceived':
+        bodies.responseReceived(params);
+        break;
+      case 'Network.loadingFinished':
+        bodies.loadingFinished(params, t);
+        break;
+      case 'Network.loadingFailed':
+        bodies.loadingFailed(params);
+        break;
     }
   }
 
@@ -870,6 +1023,8 @@ export class Recorder {
       if (session.noise.size < MAX_NOISE_IDS) session.noise.add(id);
       return true;
     }
+    // An ExtraInfo event can come before its request's requestWillBeSent: it
+    // is dropped only once the request is known to be noise.
     if (!session.noise.has(id)) return false;
     if (method === 'Network.loadingFinished' || method === 'Network.loadingFailed') session.noise.delete(id);
     return true;
@@ -878,6 +1033,7 @@ export class Recorder {
   /** Ends a recorded request at its `redirect` to noise, as its next hop is left out. */
   endRedirectedHop(session, id, redirect) {
     session.settler.requestEnded(id);
+    session.bodies.loadingFailed({ requestId: id });
     const now = Date.now();
     this.post(session, messages.cdp(session.id, now, 'Network.responseReceived', { requestId: id, response: redirect }));
     this.post(session, messages.cdp(session.id, now, 'Network.loadingFinished', { requestId: id }));
@@ -965,6 +1121,8 @@ export class Recorder {
       return;
     }
     this.video.debuggerLost(session.id, SCREENCAST_LOST);
+    // Nor will their bodies be read.
+    session.bodies.reset();
     // The ends of the requests the debugger saw start will not come. A new
     // page on its way still holds a step's screenshot, until the tab says it
     // arrived (or the wait's cap).
@@ -1142,11 +1300,12 @@ export class Recorder {
 
   /**
    * Console calls and errors content/console-relay.js reported from a tab
-   * recorded without the debugger. Taken while the session stops too, for
-   * those its disarm sends. Returns whether the tab is recorded that way, so
-   * a relay that is not wanted stops.
+   * recorded without the debugger, and the response bodies of its fetch()
+   * and XMLHttpRequest calls (`bodies`). Taken while the session stops too,
+   * for those its disarm sends. Returns whether the tab is recorded that
+   * way, so a relay that is not wanted stops.
    */
-  onPageConsole(tabId, entries, dropped) {
+  onPageConsole(tabId, entries, dropped, bodies) {
     const session = this.sessions.get(tabId);
     // While it stops, what it sends comes from before (the page script stops first).
     const wanted = session?.consoleDraining > 0 || (session?.consoleArmed && session.debuggerFree);
@@ -1157,7 +1316,30 @@ export class Recorder {
     for (const [method, params, at] of events) {
       if (!this.post(session, messages.cdp(session.id, at ?? now, method, params))) break;
     }
+    if (Array.isArray(bodies)) this.postPageBodies(session, bodies.slice(0, MAX_ENTRIES), now);
     return true;
+  }
+
+  /**
+   * Sends the response bodies the page reported, each as the
+   * Network.responseBody of the request chrome.webRequest saw (by its
+   * address and method); one that matches none is dropped. They take from
+   * the recording's budget for bodies, as the debugger's do.
+   */
+  postPageBodies(session, bodies, now) {
+    for (const entry of bodies) {
+      if (!this.isCurrent(session)) return;
+      const checked = pageBody(entry);
+      const requestId = checked && session.network?.matchBody(checked.url, checked.method);
+      if (!requestId) continue;
+      const { url, method, mimeType, body, size, t } = checked;
+      const params = { requestId, url, method, mimeType, base64Encoded: false };
+      if (session.bodies.spend(body.length)) Object.assign(params, { body, size });
+      else Object.assign(params, { size, omitted: OMITTED.budget });
+      // The page's clock is the browser's, but the page sets the time: a believable one is taken.
+      const at = t !== undefined && t <= now && now - t <= 60 * 1000 ? t : now;
+      if (!this.post(session, messages.cdp(session.id, at, 'Network.responseBody', params))) return;
+    }
   }
 
   /** Tries to attach the debugger again after `delay` ms, unless it was tried REATTACH_LIMIT times already. */
