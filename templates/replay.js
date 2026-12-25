@@ -104,11 +104,14 @@
         return;
       }
       const pane = api.pane();
-      if (pane && pane !== 'steps' && row.classList.contains('problem')) {
+      const box = pane && pane !== 'steps' ? document.getElementById(pane) : null;
+      if (box && row.classList.contains('problem')) {
         const near = Math.max(totalTime, 1) / 200;
-        for (const other of problems) {
+        // The clicked mark's own problem first, then the others at its spot.
+        const candidates = [{ row, offset }, ...problems.filter((other) => other.row !== row)];
+        for (const other of candidates) {
           const linked = Math.abs(other.offset - offset) <= near ? linkedRow(other.row) : null;
-          if (linked?.closest(`#${pane}`)) {
+          if (linked && box.contains(linked)) {
             api.selectRow(linked);
             if (linked.dataset.at === undefined) {
               api.seek(Number(other.row.dataset.at), { row: other.row });
@@ -123,11 +126,19 @@
       if (!row.matches('.step, .note, .problem') || offset < 0 || offset > totalTime) {
         continue;
       }
-      const mark = document.createElement('span');
+      // A problem's mark is a button, so it can be reached from the
+      // keyboard; a step's is only drawn (the step's row does the same).
       const problem = row.classList.contains('problem');
+      const mark = document.createElement(problem ? 'button' : 'span');
       mark.className = problem ? 'replay-mark problem' : 'replay-mark';
       mark.style.left = `${(offset / Math.max(totalTime, 1)) * 100}%`;
       mark.title = row.querySelector('.row-title')?.textContent ?? '';
+      if (problem) {
+        mark.type = 'button';
+        mark.setAttribute('aria-label', `Show ${mark.title || 'the problem'} at ${format(offset)}`);
+      } else {
+        mark.setAttribute('aria-hidden', 'true');
+      }
       mark.addEventListener('click', () => choose(row, offset));
       if (problem) {
         problems.push({ row, offset });
