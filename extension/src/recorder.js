@@ -125,6 +125,8 @@ const KEPT_RESPONSES = 2000;
  * sends each within a second, unless it was left meanwhile.
  */
 const KEPT_ASSET_BODIES = 4;
+/** The longest URL an asset is kept for, as the host (MAX_URL in src/redact/replay/asset.rs). */
+const MAX_ASSET_URL = 4096;
 /** With less than this left of ASSET_BUDGET_UNITS, the page is told to stop asking. */
 const ASSET_BUDGET_SLACK = 32 * 1024;
 /** The kinds of response that can be the page's assets. */
@@ -453,6 +455,8 @@ class Session {
      * image's bytes, nor passes them back.
      */
     this.assetBodies = new Map();
+    /** The URLs of the assets sent this session: each is read and sent once, whatever page shows it. */
+    this.assetUrls = new Set();
     this.assetTokens = 0;
     /** Whether the page disarm has run; a replay recorder that answers after it stops. */
     this.pageDisarmed = false;
@@ -1448,10 +1452,10 @@ export class Recorder {
     return events.filter((event) => {
       const payload = event?.type === 5 && event.data?.tag === 'stepcast-asset' ? event.data.payload : null;
       if (!payload || payload.token === undefined) return true;
-      const asset = session.assetBodies.get(payload.token);
+      const kept = session.assetBodies.get(payload.token);
       session.assetBodies.delete(payload.token);
-      if (!asset) return false;
-      event.data.payload = { url: payload.url, type: payload.type, ...asset };
+      if (!kept) return false;
+      event.data.payload = { url: payload.url, type: payload.type, ...kept.asset };
       return true;
     });
   }
@@ -1467,7 +1471,12 @@ export class Recorder {
     if (method === 'Network.requestWillBeSent') {
       const url = params.request?.url;
       // A redirect sends the request again, under the same id.
-      if (ASSET_RESPONSE_TYPES.has(params.type) && typeof url === 'string' && !session.responding.has(id)) {
+      if (
+        ASSET_RESPONSE_TYPES.has(params.type) &&
+        typeof url === 'string' &&
+        url.length <= MAX_ASSET_URL &&
+        !session.responding.has(id)
+      ) {
         session.responding.set(id, { urls: [url], size: 0, ok: false });
         if (session.responding.size > KEPT_RESPONSES) session.responding.delete(session.responding.keys().next().value);
       }
@@ -1477,8 +1486,9 @@ export class Recorder {
     if (method === 'Network.responseReceived') {
       const { url, status, headers } = params.response ?? {};
       if (!pending || !ASSET_RESPONSE_TYPES.has(params.type) || typeof url !== 'string') return;
-      pending.ok = status >= 200 && status < 300;
-      if (!pending.urls.includes(url)) pending.urls.push(url);
+      // A revalidated one (304) has its body from the cache.
+      pending.ok = (status >= 200 && status < 300) || status === 304;
+      if (!pending.urls.includes(url) && url.length <= MAX_ASSET_URL) pending.urls.push(url);
       const length = Number(headers?.['content-length'] ?? headers?.['Content-Length']);
       if (Number.isFinite(length) && length > 0) pending.size = length;
       return;
@@ -1517,12 +1527,14 @@ export class Recorder {
     if (frameId !== 0 || !wanted(session)) return null;
     if (session.debugger !== 'attached') return { off: true };
     if (ASSET_BUDGET_UNITS - session.assetUnits < ASSET_BUDGET_SLACK) return { full: true };
-    const url = request?.url;
-    if (typeof url !== 'string') return null;
+    // A fragment (`icons.svg#star`) names part of what was loaded.
+    const url = typeof request?.url === 'string' ? request.url.split('#')[0] : null;
+    if (!url) return null;
     const response = session.responses.get(url);
     if (!response) return null;
-    // By response: the URL asked for and the one a redirect ended at are one asset.
-    const again = session.assetsRead.has(response.id);
+    // By response and by URL: the URL asked for and the one a redirect ended
+    // at are one asset, and one a later page loads again was sent already.
+    const again = session.assetsRead.has(response.id) || session.assetUrls.has(url) || session.assetUrls.has(response.url);
     if (again && request.kind !== 'style') return null;
     // Not read in full only to be dropped: past the asset limit, or the budget.
     const units = Math.ceil(response.size / 3) * 4;
@@ -1549,9 +1561,17 @@ export class Recorder {
     session.assetUnits += size;
     session.assetTokens += 1;
     const token = session.assetTokens;
-    session.assetBodies.set(token, asset);
-    // Ones the page never sent (it was left) are forgotten after a while.
-    while (session.assetBodies.size > KEPT_ASSET_BODIES) session.assetBodies.delete(session.assetBodies.keys().next().value);
+    const urls = [...new Set([url, response.url ?? url])];
+    for (const each of urls) session.assetUrls.add(each);
+    session.assetBodies.set(token, { asset, size, urls });
+    // Ones the page never sent (it was left) are forgotten after a while,
+    // and given back: their budget, and their URLs, for a later page.
+    while (session.assetBodies.size > KEPT_ASSET_BODIES) {
+      const [oldest, kept] = session.assetBodies.entries().next().value;
+      session.assetBodies.delete(oldest);
+      session.assetUnits -= kept.size;
+      for (const each of kept.urls) session.assetUrls.delete(each);
+    }
     return asset.text !== undefined ? { token, text: asset.text } : { token, size: Math.floor((asset.data.length * 3) / 4) };
   }
 

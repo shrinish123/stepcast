@@ -837,6 +837,34 @@ test('an asset that would not fit is not read, the page is told when the budget 
   await recorder.stopAll();
 });
 
+test('a revalidated asset is read, a URL sent once is not read again on a later page, and an unsent one is given back', async () => {
+  const recorder = new Recorder(fakeHost());
+  await recorder.start(tab());
+  const session = recorder.sessions.get(7);
+  respond('r1', ['https://cdn.test/icons.svg'], { status: 304 });
+  fake.chrome.debugger.sendCommand = bodies({ r1: { body: '<svg/>', base64Encoded: false }, r2: { body: '<svg/>', base64Encoded: false } });
+  const first = await recorder.replayAsset(7, 0, { url: 'https://cdn.test/icons.svg#star', kind: 'asset' });
+  assert.equal(first.token, 1, 'a 304 has its body from the cache; the fragment names part of it');
+  // The next page loads it again, under a new request.
+  respond('r2', ['https://cdn.test/icons.svg']);
+  const reads = () => fake.calls.filter(([method]) => method === 'Network.getResponseBody').length;
+  const before = reads();
+  assert.equal(await recorder.replayAsset(7, 0, { url: 'https://cdn.test/icons.svg', kind: 'asset' }), null);
+  assert.equal(reads(), before, 'not read again');
+  // Four more, never sent: the oldest is forgotten and its budget given back.
+  const spent = session.assetUnits;
+  for (let i = 0; i < 4; i += 1) {
+    respond(`n${i}`, [`https://cdn.test/n${i}.png`]);
+    fake.chrome.debugger.sendCommand = bodies({ [`n${i}`]: { body: 'QUJD', base64Encoded: true } });
+    await recorder.replayAsset(7, 0, { url: `https://cdn.test/n${i}.png`, kind: 'asset' });
+  }
+  assert.equal(session.assetBodies.size, 4);
+  const svgUnits = Buffer.from('<svg/>').toString('base64').length;
+  assert.equal(session.assetUnits, spent - svgUnits + 4 * 'QUJD'.length);
+  assert.equal(session.assetUrls.has('https://cdn.test/icons.svg'), false, 'a later page may send it');
+  await recorder.stopAll();
+});
+
 test('the replay events a page had not sent come back with the disarm, before the session ends', async () => {
   const host = fakeHost();
   const recorder = new Recorder(host);

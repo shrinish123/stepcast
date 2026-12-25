@@ -59,6 +59,7 @@
 //! until the next full snapshot.
 
 mod asset;
+mod svg;
 
 pub use asset::{MAX_ASSET_BYTES, asset_parts, asset_url};
 
