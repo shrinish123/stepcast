@@ -22,14 +22,6 @@ fn keep_markers(fixture: &str) -> Vec<String> {
         .collect()
 }
 
-/// Standard base64, decoded.
-fn base64_decode(text: &str) -> Vec<u8> {
-    use base64::Engine;
-    base64::engine::general_purpose::STANDARD
-        .decode(text)
-        .expect("base64")
-}
-
 /// The `SECRET_…` markers left in `output`, cut short.
 fn leaked(output: &str) -> Vec<&str> {
     output
@@ -154,24 +146,18 @@ fn no_planted_secret_survives_in_the_replay() {
         !output.contains("identify"),
         "a custom event that is no asset was kept\n{output}"
     );
-    // Of the assets: the image and the stylesheet the page shows; not one
-    // whose address holds a secret, nor one the page only links to, nor
-    // those only a masked element shows, nor one the page never names, nor
-    // HTML passed off as an image.
+    // Of the assets: the stylesheet the page shows; not the SVG with text in
+    // it, nor one whose address holds a secret, nor one the page only links
+    // to, nor those only a masked element shows, nor one the page never
+    // names, nor HTML passed off as an image.
     assert_eq!(
         kept_types.iter().filter(|kept| **kept == (5, None)).count(),
-        2,
+        1,
         "{kept_types:?}"
     );
-    assert_eq!(kept_types.len(), 17, "{kept_types:?}");
-    let svg = output
-        .lines()
-        .find(|line| line.contains("image/svg+xml"))
-        .and_then(|line| serde_json::from_str::<Value>(line).ok())
-        .and_then(|event| event["data"]["payload"]["data"].as_str().map(str::to_string))
-        .map(|data| String::from_utf8(base64_decode(&data)).unwrap())
-        .expect("the SVG asset is kept");
-    assert!(svg.contains("KEEP_svg_text") && !svg.contains("SECRET"), "{svg}");
+    assert_eq!(kept_types.len(), 16, "{kept_types:?}");
+    // An SVG with text is no plain drawing, and is dropped whole.
+    assert!(!output.contains("image/svg+xml"), "{output}");
     for kept in [
         "outline: 0".to_string(),
         "--token-color: #047857".into(),

@@ -20,9 +20,9 @@
 //!   the report could not tell which of them an asset is;
 //! - an image or font is kept only if its bytes are one of the formats
 //!   [`sniff`] knows, whatever the page called it, and at most
-//!   [`MAX_ASSET_BYTES`]. An SVG is text, redacted part by part
-//!   ([`super::svg`]); one that is no longer an SVG after it is dropped. A
-//!   stylesheet gets the CSS pass;
+//!   [`MAX_ASSET_BYTES`]. An SVG is kept only if it is a plain drawing,
+//!   and is written out again from its parts ([`super::svg`]). A stylesheet
+//!   gets the CSS pass, its comments and escapes checked first;
 //! - nothing else of the event is kept.
 //!
 //! Images and fonts are binary and are kept as they are: like the step
@@ -99,7 +99,8 @@ impl Redactor {
             // The URLs in it are the page's too: the fonts and images it
             // names can come after it.
             kept.insert("type".into(), "text/css".into());
-            kept.insert("text".into(), self.redact_css(text).into());
+            let text = self.stylesheet_asset(text)?;
+            kept.insert("text".into(), self.redact_css_owned(text).into());
         } else {
             let encoded = payload.get("data")?.as_str()?;
             if encoded.len() > MAX_ASSET_BYTES.div_ceil(3) * 4 {
@@ -118,10 +119,8 @@ impl Redactor {
                     if !is_svg(&bytes) {
                         return None;
                     }
-                    let text = self.redact_svg(std::str::from_utf8(&bytes).ok()?);
-                    if !is_svg(text.as_bytes()) {
-                        return None;
-                    }
+                    // Kept only as a plain drawing, written out again.
+                    let text = self.sanitize_svg(std::str::from_utf8(&bytes).ok()?)?;
                     (SVG, STANDARD.encode(text))
                 }
             };
@@ -133,6 +132,139 @@ impl Redactor {
         out.insert("payload".into(), Value::Object(kept));
         Some(out)
     }
+}
+
+impl Redactor {
+    /// Another origin's stylesheet, made ready for the CSS pass: its
+    /// comments go, and the text of its `content:` strings gets the text
+    /// pass. One with a CSS escape that stands for a letter (`\\75 rl(` is
+    /// `url(`) is dropped: the passes could not tell what it names.
+    fn stylesheet_asset(&mut self, css: &str) -> Option<String> {
+        let css = without_comments(css);
+        if escapes_a_letter(&css) {
+            return None;
+        }
+        let mut out = String::with_capacity(css.len());
+        let mut last = 0;
+        for found in CONTENT.find_iter(&css) {
+            if found.start() < last {
+                continue;
+            }
+            // The value, up to the `;` or `}` that ends it, strings and all.
+            let start = found.end();
+            let end = value_end(&css, start);
+            out.push_str(&css[last..start]);
+            out.push_str(&self.content_strings(&css[start..end]));
+            last = end;
+        }
+        out.push_str(&css[last..]);
+        Some(out)
+    }
+
+    /// A `content:` value, the text of its quoted strings through the text pass.
+    fn content_strings(&mut self, value: &str) -> String {
+        let mut out = String::with_capacity(value.len());
+        let mut rest = value;
+        while let Some(at) = rest.find(['"', '\'']) {
+            let quote = rest[at..].chars().next().expect("a quote");
+            out.push_str(&rest[..=at]);
+            let inside = &rest[at + 1..];
+            let end = string_end(inside, quote);
+            out.push_str(&self.redact_text(&inside[..end]));
+            rest = &inside[end..];
+            if let Some(after) = rest.strip_prefix(quote) {
+                out.push(quote);
+                rest = after;
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+}
+
+/// A `content` property's name and colon.
+static CONTENT: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bcontent\s*:").expect("content pattern is valid"));
+
+/// Where a string quoted with `quote` that starts at `text` ends (before its
+/// closing quote), escapes and all.
+fn string_end(text: &str, quote: char) -> usize {
+    let mut escaped = false;
+    for (i, c) in text.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            c if c == quote => return i,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// Where a declaration's value that starts at `start` ends: at its `;` or
+/// `}` outside strings.
+fn value_end(css: &str, start: usize) -> usize {
+    let mut rest = start;
+    let bytes = css.as_bytes();
+    while rest < bytes.len() {
+        match bytes[rest] {
+            b';' | b'}' => return rest,
+            quote @ (b'"' | b'\'') => {
+                rest += 1;
+                rest += string_end(&css[rest..], quote as char);
+                rest += 1;
+            }
+            _ => rest += 1,
+        }
+    }
+    css.len()
+}
+
+/// CSS without its comments; strings are read so a `/*` in one is kept. An
+/// unterminated comment takes the rest.
+fn without_comments(css: &str) -> String {
+    if !css.contains("/*") {
+        return css.to_string();
+    }
+    let bytes = css.as_bytes();
+    let mut out = String::with_capacity(css.len());
+    let mut i = 0;
+    let mut last = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                out.push_str(&css[last..i]);
+                i = css[i + 2..].find("*/").map_or(css.len(), |end| i + 2 + end + 2);
+                last = i;
+            }
+            quote @ (b'"' | b'\'') => {
+                i += 1;
+                i = (i + string_end(&css[i..], quote as char) + 1).min(css.len());
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&css[last.min(css.len())..]);
+    out
+}
+
+/// Whether a CSS escape in `css` stands for an ASCII letter (`\\75`, `\\u`).
+fn escapes_a_letter(css: &str) -> bool {
+    let mut rest = css;
+    while let Some(at) = rest.find('\\') {
+        rest = &rest[at + 1..];
+        let hex: String = rest.chars().take_while(char::is_ascii_hexdigit).take(6).collect();
+        let c = if hex.is_empty() {
+            rest.chars().next()
+        } else {
+            u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
+        };
+        if c.is_some_and(|c| c.is_ascii_alphabetic()) {
+            return true;
+        }
+        rest = &rest[rest.chars().next().map_or(0, char::len_utf8)..];
+    }
+    false
 }
 
 const SVG: &str = "image/svg+xml";
@@ -160,7 +292,7 @@ fn sniff(bytes: &[u8]) -> Option<&'static str> {
 
 /// What a binary image or font is, by its first bytes (an SVG is text and
 /// is not one of them).
-fn sniff_binary(bytes: &[u8]) -> Option<&'static str> {
+pub(super) fn sniff_binary(bytes: &[u8]) -> Option<&'static str> {
     Some(match bytes {
         [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, ..] => "image/png",
         [0xff, 0xd8, 0xff, ..] => "image/jpeg",
@@ -466,29 +598,17 @@ mod tests {
     }
 
     #[test]
-    fn an_svg_gets_the_text_pass() {
+    fn an_svg_that_is_more_than_a_drawing_is_dropped() {
         let mut r = Redactor::new();
         let url = "https://app.test/icon.svg";
         let mut page = page_naming(&mut r, &[url]);
-        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><image href="https://cdn.test/p.png?token=SECRETTOK1"/><text>sk_live_51HxyzABCDEF0123456789abcd api_key=SECRETKEY2</text></svg>"#;
-        let event = asset(url, json!({"type": SVG, "data": STANDARD.encode(svg)}));
-        let kept = r.redact_replay_event(&mut page, event).unwrap();
-        let text = String::from_utf8(
-            STANDARD
-                .decode(kept["data"]["payload"]["data"].as_str().unwrap())
-                .unwrap(),
-        )
-        .unwrap();
-        for secret in ["SECRETTOK1", "sk_live_51", "SECRETKEY2"] {
-            assert!(!text.contains(secret), "{text}");
+        for svg in [
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text>api_key=SECRETKEY2</text></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><image href="https://cdn.test/p.png?token=SECRETTOK1"/></svg>"#,
+        ] {
+            let event = asset(url, json!({"type": SVG, "data": STANDARD.encode(svg)}));
+            assert!(r.redact_replay_event(&mut page, event).is_none(), "{svg}");
         }
-        assert!(text.starts_with("<svg"), "{text}");
-        assert_eq!(kept["data"]["payload"]["type"], SVG);
-        // The URLs inside it let no asset through.
-        assert!(
-            r.redact_replay_event(&mut page, png_asset("https://cdn.test/p.png?token=[redacted]"))
-                .is_none()
-        );
     }
 
     #[test]
@@ -502,7 +622,7 @@ mod tests {
             r#"<defs><linearGradient id="paint0_linear_1234_5678" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse">"#,
             r##"<stop stop-color="#0B6E4F"/><stop offset="1" stop-color="#F2C14E"/></linearGradient></defs>"##,
             r#"<path fill-rule="evenodd" clip-rule="evenodd" d="M12 2l3 7h7l-5.5 4.5 2 7.5-6.5-4.5-6.5 4.5 2-7.5L2 9h7z" fill="url(#paint0_linear_1234_5678)"/>"#,
-            r#"<text x="40" y="27" font-family="sans-serif" font-size="18">Acme Projects</text></svg>"#,
+            r#"</svg>"#,
         );
         let event = asset(url, json!({"type": SVG, "data": STANDARD.encode(svg)}));
         let kept = r.redact_replay_event(&mut page, event).unwrap();
@@ -622,6 +742,35 @@ mod tests {
                 "{url} -> {:?}",
                 r.url_changed(url)
             );
+        }
+    }
+
+    #[test]
+    fn another_origins_stylesheet_loses_its_comments_and_its_content_secrets() {
+        let mut r = Redactor::new();
+        let sk = "sk_live_51HxyzABCDEF0123456789abcd";
+        let css = format!(
+            "/* {sk} api_key=SECRETC1 */.a{{content:\"api_key=SECRETC2\"}} .b::after {{ content: 'x {sk}' }} .c{{content:\"/* kept */\"}} .sm\\:flex{{display:flex}} .w-\\[calc\\(100\\%-2rem\\)\\]{{width:1px}} .\\31 0{{a:b}} .i::before{{content:\"\\f101\"}} /* unterminated {sk}"
+        );
+        let out = r.stylesheet_asset(&css).unwrap();
+        for secret in ["SECRETC1", "SECRETC2", "sk_live_51"] {
+            assert!(!out.contains(secret), "{out}");
+        }
+        for kept in [
+            ".sm\\:flex{display:flex}",
+            "\\[calc\\(100\\%-2rem\\)\\]",
+            ".\\31 0{a:b}",
+            "\\f101",
+            "content:\"/* kept */\"",
+        ] {
+            assert!(out.contains(kept), "{kept} in {out}");
+        }
+        // An escape that stands for a letter could spell `url(`: dropped.
+        for escaped in [
+            ".a{background:\\75 rl(https://x.test/?token=SECRETESC1)}",
+            ".a{background:u\\rl(x)}",
+        ] {
+            assert_eq!(r.stylesheet_asset(escaped), None, "{escaped}");
         }
     }
 }
