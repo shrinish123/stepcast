@@ -15,6 +15,9 @@ const MIN_INTERVAL_MS = 550;
 
 export const NOT_SHOWN = 'the tab was not the one showing in its window, and without the debugger Chrome captures only that one';
 
+/** How long Chrome may take over one capture, while the fields stay covered. */
+const CAPTURE_TIMEOUT_MS = 2000;
+
 /** A screenshot not taken, and why, said for people. */
 export class ShotSkipped extends Error {}
 
@@ -56,7 +59,9 @@ export class VisibleTabCapture {
     const before = await shownTab(tabId);
     let dataUrl;
     try {
-      dataUrl = await around(() => chrome.tabs.captureVisibleTab(before.windowId, { format: 'jpeg', quality }));
+      dataUrl = await around(() =>
+        withTimeout(chrome.tabs.captureVisibleTab(before.windowId, { format: 'jpeg', quality }), CAPTURE_TIMEOUT_MS, 'no picture in time'),
+      );
     } catch (error) {
       throw new ShotSkipped(`Chrome could not capture the tab (${error instanceof Error ? error.message : String(error)})`);
     } finally {

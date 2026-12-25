@@ -181,7 +181,7 @@ class DebuggerRefused extends Error {
   }
 }
 
-const OTHER_EXTENSION_FRAME = 'another extension (a password manager, say) has put its own frame into the page';
+const OTHER_EXTENSION_FRAME = 'a frame of another extension (a password manager, say) is in the page';
 
 /** Why Chrome refused to attach the debugger, from its error, said for people. */
 export function refusalReason(error) {
@@ -196,7 +196,7 @@ export function refusalReason(error) {
 export function detachReason(reason) {
   switch (reason) {
     case 'target_closed':
-      return `Chrome cut off the debugger while the tab stayed open, as it does when ${OTHER_EXTENSION_FRAME.replace('has put', 'puts')}`;
+      return `Chrome cut off the debugger while the tab stayed open, as it does when ${OTHER_EXTENSION_FRAME.replace('is in', 'comes into')}`;
     case 'replaced_with_devtools':
       return 'DevTools was opened on the tab and took over the debugger';
     default:

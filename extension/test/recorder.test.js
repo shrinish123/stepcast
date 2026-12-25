@@ -1076,7 +1076,7 @@ test('a refused first attach starts the recording without the debugger, and says
   await recorder.start(tab());
   assert.deepEqual(host.types(), ['session-start', 'capture-mode', 'shot']);
   assert.equal(host.sent[1].mode, 'no-debugger');
-  assert.match(host.sent[1].reason, /Chrome refused the debugger: another extension .* its own frame/);
+  assert.match(host.sent[1].reason, /Chrome refused the debugger: a frame of another extension .* is in the page/);
   // The screenshot came from captureVisibleTab, with the fields covered, and nothing went through the debugger.
   assert.deepEqual(fake.visibleCaptures, [{ masked: true }]);
   assert.equal(fake.calls.some(([call]) => call.endsWith('.enable')), false);
@@ -1289,7 +1289,7 @@ test('the fields are covered around every capture, both ways, and uncovered afte
   await recorder.screenshot(recorder.sessions.get(7), 'note');
   assert.deepEqual(fake.debuggerCaptures, [{ masked: true }, { masked: true }]);
   assert.equal(fake.css.get(7), 0);
-  assert.deepEqual(fake.cssCalls.slice(0, 2), [['insert', 7, 'USER'], ['remove', 7]]);
+  assert.deepEqual(fake.cssCalls.slice(0, 3), [['insert', 7, 'USER'], ['remove', 7], ['remove', 7]]);
   fake.attachError = new Error(REFUSED);
   cutOff();
   await until(() => modes(host).length === 1);

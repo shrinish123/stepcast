@@ -77,6 +77,8 @@ test('fields are covered during the capture, in every frame, as a user styleshee
   assert.deepEqual(fake.log, [
     ['insert', { tabId: 3, allFrames: true }, 'USER'],
     ['remove', { tabId: 3, allFrames: true }, 'USER'],
+    // And off the top document on its own, so a frame that refuses keeps nothing there.
+    ['remove', { tabId: 3 }, 'USER'],
   ]);
 });
 
@@ -103,7 +105,7 @@ test('captures that overlap share one covering, which comes off after the last',
   await a;
   await tick();
   assert.equal(fake.sheets, 0);
-  assert.deepEqual(fake.log.map(([what]) => what), ['insert', 'remove']);
+  assert.deepEqual(fake.log.map(([what]) => what), ['insert', 'remove', 'remove']);
 });
 
 test('a page that does not answer in time is captured as it is, and uncovered once the cover went in', async () => {
@@ -115,7 +117,7 @@ test('a page that does not answer in time is captured as it is, and uncovered on
   fake.insertGate.resolve();
   for (let i = 0; i < 5; i += 1) await tick();
   assert.equal(fake.sheets, 0);
-  assert.deepEqual(fake.log.map(([what]) => what), ['insert', 'remove']);
+  assert.deepEqual(fake.log.map(([what]) => what), ['insert', 'remove', 'remove']);
 });
 
 test('a page that cannot be scripted is captured as it is', async () => {
@@ -170,7 +172,7 @@ test('the capture runs inside the covering, after its turn came', async () => {
   const mask = new FieldMask();
   await capture.capture(3, { quality: 90 }, 1000, (take) => mask.around(3, take));
   await tick();
-  assert.deepEqual(fake.log.map(([what]) => what), ['insert', 'capture', 'remove']);
+  assert.deepEqual(fake.log.map(([what]) => what), ['insert', 'capture', 'remove', 'remove']);
 });
 
 test('the capture can wait for a frame painted with the fields covered', async () => {
@@ -194,4 +196,25 @@ test('a capture whose caller gave up waiting for its turn is not taken later', a
   await assert.rejects(capture.capture(3, { quality: 90 }, 10), /timed out/);
   await new Promise((resolve) => setTimeout(resolve, 120));
   assert.equal(fake.log.filter(([what]) => what === 'capture').length, 1);
+});
+
+test('where some frame refuses the stylesheet, the top document is covered', async () => {
+  const insert = chrome.scripting.insertCSS;
+  chrome.scripting.insertCSS = async (injection) => {
+    if (injection.target.allFrames) {
+      fake.log.push(['refused', injection.target]);
+      throw new Error('Cannot access contents of the page');
+    }
+    return insert(injection);
+  };
+  const mask = new FieldMask();
+  assert.equal(await mask.around(3, async () => fake.sheets), 1);
+  await tick();
+  assert.equal(fake.sheets, 0);
+  assert.deepEqual(fake.log.map(([what, target]) => `${what} ${target.allFrames ? 'all' : 'top'}`), [
+    'refused all',
+    'insert top',
+    'remove all',
+    'remove top',
+  ]);
 });

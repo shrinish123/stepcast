@@ -239,6 +239,14 @@ Without the debugger:
 The report says which stretch was recorded without the debugger and why, and
 the MCP `get_summary` tool lists those stretches as `debugger_free`.
 
+Two things to know about this mode. Chrome's debugging banner is not shown
+while the debugger is away, so the popup is the only sign that the tab is
+still recorded (and cancelling the banner, which ends a recording, is not
+possible then: stop it from the popup or with `stepcast stop`). And
+screenshots now show what other extensions draw in the page, such as a
+password manager's inline menu with saved logins, which the field covering
+cannot reach.
+
 ### Extension permissions
 
 `debugger` (record the tab), `nativeMessaging` (talk to the stepcast app),

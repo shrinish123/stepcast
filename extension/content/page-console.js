@@ -138,9 +138,10 @@
   }
 
   /**
-   * The first own enumerable properties of an object. Found one at a time
-   * and no more than needed: listing every key of a large object first
-   * would cost the page time for each call.
+   * The first own enumerable properties of an object. (for…in still
+   * gathers every key before the loop starts, so a huge dictionary costs
+   * time in proportion; arrays and typed arrays, the usual huge values, are
+   * read by index instead.)
    */
   function preview(value) {
     const properties = [];

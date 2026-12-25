@@ -39,7 +39,25 @@ const COVER_TIMEOUT_MS = 1000;
 /** How long a capture waits for a frame painted with the fields covered. */
 const PAINT_TIMEOUT_MS = 300;
 
-const injection = (tabId) => ({ target: { tabId, allFrames: true }, css: MASK_CSS, origin: 'USER' });
+const injection = (tabId, allFrames = true) => ({ target: allFrames ? { tabId, allFrames } : { tabId }, css: MASK_CSS, origin: 'USER' });
+
+/**
+ * Covers the fields of every frame of `tabId`, or of its top document when
+ * some frame refuses (Chrome documents that it skips frames it cannot
+ * script, but every other injection here falls back the same way).
+ */
+async function cover(tabId) {
+  try {
+    await chrome.scripting.insertCSS(injection(tabId));
+  } catch {
+    await chrome.scripting.insertCSS(injection(tabId, false));
+  }
+}
+
+/** Takes the covering off every frame, and off the top document on its own, so no refusing frame keeps it there. */
+function uncover(tabId) {
+  return Promise.allSettled([chrome.scripting.removeCSS(injection(tabId)), chrome.scripting.removeCSS(injection(tabId, false))]);
+}
 
 /** Run in the top document: resolves once a frame has been painted since it was called. */
 function nextPaint() {
@@ -51,7 +69,7 @@ function nextPaint() {
  * have left covered when it stopped mid-capture; nothing to take off is fine.
  */
 export function uncoverTab(tabId) {
-  return chrome.scripting.removeCSS(injection(tabId)).catch(() => {});
+  return uncover(tabId);
 }
 
 /** The covering of one tab: how many captures need it, and its inserts and removals, one after another. */
@@ -64,7 +82,7 @@ class Covering {
   }
 
   /** Runs `step` after the steps before it; never rejects. */
-  then(step) {
+  enqueue(step) {
     this.queue = this.queue.then(step).catch(() => {});
     return this.queue;
   }
@@ -101,7 +119,7 @@ export class FieldMask {
       this.tabs.set(tabId, covering);
     }
     covering.users += 1;
-    if (covering.users === 1) covering.covered = covering.then(() => chrome.scripting.insertCSS(injection(tabId)));
+    if (covering.users === 1) covering.covered = covering.enqueue(() => cover(tabId));
     try {
       await withTimeout(covering.covered, this.timeoutMs, 'covering the fields timed out').catch(() => {});
       if (waitForPaint) {
@@ -113,7 +131,7 @@ export class FieldMask {
       covering.users -= 1;
       if (covering.users === 0) {
         // After the insert, even one that timed out, so the page is never left covered.
-        const removed = covering.then(() => chrome.scripting.removeCSS(injection(tabId)));
+        const removed = covering.enqueue(() => uncover(tabId));
         removed.then(() => {
           if (this.tabs.get(tabId) === covering && covering.users === 0) this.tabs.delete(tabId);
         });
