@@ -13,15 +13,20 @@ default; set `CHROME` to another), and the host built from this checkout:
 cargo build --release          # in the repository root
 cd extension
 npm run bench -- --runs 5      # every scenario, without the extension, loaded but idle, recording
-npm run bench:summary -- "$TMPDIR/stepcast-bench/results.jsonl"
+npm run bench:summary -- "$TMPDIR"/stepcast-bench/results-<time>.jsonl
 ```
+
+Each invocation writes its results to a file of its own,
+`results-<time>.jsonl` under `--out`, and prints its path.
 
 Each run starts a fresh headless Chrome with a fresh profile and a fresh
 `STEPCAST_HOME` (under `--out`, by default `$TMPDIR/stepcast-bench`). The
 native host is registered in that profile only, through `bench/host-tap.js`,
 which passes every byte through to `target/release/stepcast` and counts the
 messages and bytes the extension sends it. Nothing is installed for your own
-Chrome, and `~/.stepcast` is not touched. Recording starts and stops with
+Chrome, and `~/.stepcast` is not touched. A run's profile and
+`STEPCAST_HOME` are removed when it ends, unless `--keep`; the browsers (and
+with them their hosts) are killed however the benchmark ends. Recording starts and stops with
 the CLI (`stepcast start --match`, `stepcast stop`), as an agent would.
 
 Options:
@@ -32,12 +37,13 @@ Options:
   `--video` (a screencast).
 - `--variant name=dir`, more than once, compares extension folders, e.g. a
   copy of `main` (`git archive origin/main extension | tar -x -C /tmp/base`)
-  against this checkout. Runs of every variant and mode are interleaved.
+  against this checkout. Runs of every variant and mode are interleaved, and
+  each round of runs rotates their order.
 - `--runs`, `--seconds`: how many runs of each, and how long each records.
 - `--profile` saves a sampled CPU profile of the page and the worker next to
   each run (read it with `node bench/profile-summary.js <file>`);
   `--count-events` counts the debugger events and page messages that reach
-  the worker; `--keep` keeps the profile and the trace.
+  the worker; `--keep` keeps the profile, the trace and the saved sessions.
 - `--soak --minutes 30` records one page for that long and samples memory
   once a minute, to find leaks.
 - `node bench/shots.js` times one step screenshot stage by stage: Chrome's
@@ -61,8 +67,11 @@ Pages in `bench/pages/`, served from 127.0.0.1 with their API by
 ## What is measured
 
 The machine these numbers come from is shared and often heavily loaded, so
-the measures are ones load does not inflate, and each run records the load
-average:
+the CPU measures are ones load inflates the least, and each run records the
+load average. The scenario is marked in the trace (`console.timeStamp` in
+the page when it starts and ends); only what ran between the marks counts,
+a task across a mark by its share, and rates are per second of the marked
+span.
 
 - CPU as thread time (`tdur` of each thread's top-level tasks in a Chrome
   trace), per second of the scenario: the page's main thread, its whole
@@ -75,15 +84,21 @@ average:
   first listener runs (input delay), and how long all its listeners take
   ("handler max", which includes the rrweb work a click's DOM changes cause:
   the closest thing to INP the page itself can see), and long animation
-  frames' blocking time.
+  frames' blocking time during the scenario. These are wall-clock times, so
+  load moves them too: compare variants run side by side, not numbers from
+  different days.
+- What starting costs the page, apart: long tasks and long-frame blocking
+  from just before `stepcast start` until the scenario begins (the first
+  snapshot, the scripts going in), over the same wait in the modes that do
+  not record.
 - Memory after a forced GC: the page's and the worker's JS heaps; and the
-  resident size of the page's renderer, the extension's process and the
-  browser process.
+  resident size of the page's renderer, the extension's process, the browser
+  process and the native host.
 - What reaches the host: messages and bytes a second, by type, and the size
   of the saved session.
 
-Wall-clock times (the screenshot stages, `stop ms`) are medians, and move with
-the load.
+Other wall-clock times (the screenshot stages, `stop ms`) are medians, and
+move with the load.
 
 ## Baseline
 

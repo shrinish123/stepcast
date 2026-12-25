@@ -2,7 +2,7 @@
 // Turns bench/run.js results into a Markdown table: the median of each
 // measure over the runs of a scenario, variant and mode, with the lowest and
 // highest in brackets. CPU is in milliseconds of thread time per second of
-// the scenario.
+// the scenario (between the marks bench/run.js puts in the trace).
 //
 //   node bench/summary.js <results.jsonl> [--columns a,b,c]
 
@@ -25,6 +25,9 @@ const COLUMNS = {
   'handler max ms': (r) => r.page?.processingMax,
   'next frame p75 ms': (r) => r.page?.nextFrameP75,
   'LoAF blocking ms': (r) => r.page?.loafBlockingMs,
+  // From just before the recording starts until the scenario: the first snapshot, the scripts going in.
+  'start LoAF blocking ms': (r) => r.start?.loafBlockingMs,
+  'start long task ms': (r) => r.start?.longTaskMs,
   'page heap MB': (r) => r.memory?.pageHeapMb,
   'worker heap MB': (r) => r.memory?.swHeapMb,
   'page RSS MB': (r) => r.memory?.pageRssMb,

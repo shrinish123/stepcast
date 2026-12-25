@@ -41,7 +41,7 @@ function counted(body) {
   // The extension's messages start with their type (messages.js builds
   // them so, and Chrome keeps the order); a message that does not is
   // looked into from the end, where sorted keys would put it.
-  const typeAt = body.indexOf(TYPE) === 1 ? 1 : body.lastIndexOf(TYPE);
+  const typeAt = body.subarray(1, 1 + TYPE.length).equals(TYPE) ? 1 : body.lastIndexOf(TYPE);
   const type = typeAt === -1 ? '?' : valueAt(body, typeAt, TYPE);
   count(stats.byType, type, bytes);
   if (type === 'cdp') {
@@ -50,15 +50,37 @@ function counted(body) {
   }
 }
 
-let pending = Buffer.alloc(0);
+/** Bytes read and not yet counted, as the chunks they came in, and how many. */
+let chunks = [];
+let buffered = 0;
+/** The length of the message being read, once its prefix is in. */
+let expected = null;
+
+/** Joins the first `n` buffered bytes into one buffer (n ≤ buffered) and drops them from the chunks. */
+function takeBytes(n) {
+  const joined = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, buffered);
+  chunks = joined.length > n ? [joined.subarray(n)] : [];
+  buffered -= n;
+  return joined.subarray(0, n);
+}
+
 process.stdin.on('data', (chunk) => {
-  host.stdin.write(chunk);
-  pending = pending.length === 0 ? chunk : Buffer.concat([pending, chunk]);
-  while (pending.length >= 4) {
-    const length = pending.readUInt32LE(0);
-    if (pending.length < 4 + length) break;
-    counted(pending.subarray(4, 4 + length));
-    pending = pending.subarray(4 + length);
+  // Chrome waits while the host is behind, rather than this process holding everything it sends.
+  if (!host.stdin.write(chunk)) {
+    process.stdin.pause();
+    host.stdin.once('drain', () => process.stdin.resume());
+  }
+  chunks.push(chunk);
+  buffered += chunk.length;
+  // Each message is joined once, when all of it is in, however many chunks it came in.
+  for (;;) {
+    if (expected === null) {
+      if (buffered < 4) break;
+      expected = takeBytes(4).readUInt32LE(0);
+    }
+    if (buffered < expected) break;
+    counted(takeBytes(expected));
+    expected = null;
   }
 });
 

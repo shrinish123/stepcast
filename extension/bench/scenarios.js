@@ -15,16 +15,18 @@ async function centre(page, selector) {
   })()`);
 }
 
-let mouse = { x: 100, y: 100 };
+/** Where the mouse is in each page, which starts at (100, 100). */
+const mice = new WeakMap();
 
 /** Moves the mouse to (x, y) in `steps` moves, as a hand does. */
 async function moveTo(page, x, y, steps = 8) {
+  const mouse = mice.get(page) ?? { x: 100, y: 100 };
   for (let i = 1; i <= steps; i += 1) {
     const at = { x: mouse.x + ((x - mouse.x) * i) / steps, y: mouse.y + ((y - mouse.y) * i) / steps };
     await page.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...at });
     await sleep(16);
   }
-  mouse = { x, y };
+  mice.set(page, { x, y });
 }
 
 async function click(page, selector) {

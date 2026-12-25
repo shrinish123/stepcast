@@ -12,10 +12,12 @@ const HERE = fileURLToPath(new URL('.', import.meta.url));
 const EXTENSION = join(HERE, '..');
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.json': 'application/json' };
 
-/** The same answer each time for the same size, built once. */
+/** The same answer each time for the same size, built once; a few sizes are kept. */
 const bigBodies = new Map();
+const KEPT_BODIES = 8;
 function bigBody(kb) {
   if (!bigBodies.has(kb)) {
+    if (bigBodies.size >= KEPT_BODIES) bigBodies.delete(bigBodies.keys().next().value);
     const rows = [];
     let size = 0;
     for (let i = 0; size < kb * 1024; i += 1) {
@@ -42,9 +44,18 @@ async function file(res, path) {
   }
 }
 
+/** What /ext/ serves of the extension: its modules, not node_modules, tests or the benchmark. */
+const EXTENSION_FOLDERS = ['src/', 'vendor/'];
+
 /** Starts the server on a free port; resolves to {url, close}. */
 export function serve() {
+  let host = '';
   const server = createServer((req, res) => {
+    // Only for pages of this server: a page elsewhere cannot reach it through a name that points here.
+    if (req.headers.host !== host) {
+      res.writeHead(403).end();
+      return;
+    }
     const url = new URL(req.url, 'http://localhost');
     if (url.pathname === '/api/items') {
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
@@ -61,8 +72,11 @@ export function serve() {
       const path = normalize(join(root, rel));
       return path.startsWith(root) ? path : null;
     };
+    const extensionPath = url.pathname.slice('/ext/'.length);
     const path = url.pathname.startsWith('/ext/')
-      ? inside(EXTENSION, url.pathname.slice('/ext/'.length))
+      ? EXTENSION_FOLDERS.some((folder) => extensionPath.startsWith(folder))
+        ? inside(EXTENSION, extensionPath)
+        : null
       : inside(join(HERE, 'pages'), url.pathname === '/' ? 'static.html' : url.pathname.slice(1));
     if (!path) res.writeHead(403).end();
     else file(res, path);
@@ -70,6 +84,7 @@ export function serve() {
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {
       const { port } = server.address();
+      host = `127.0.0.1:${port}`;
       resolve({ url: `http://127.0.0.1:${port}`, close: () => server.close() });
     });
   });

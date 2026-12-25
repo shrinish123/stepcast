@@ -8,19 +8,18 @@
 //   node bench/shots.js [--pages static,spa] [--count 15]
 
 import { mkdtempSync, rmSync } from 'node:fs';
-import { homedir, loadavg, tmpdir } from 'node:os';
+import { loadavg, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { launch } from './cdp.js';
+import { CAPTURE_QUALITY } from '../src/screenshots.js';
+import { DEFAULT_CHROME, launch } from './cdp.js';
 import { serve } from './server.js';
 
 const args = process.argv.slice(2);
 const option = (name, fallback) => (args.includes(name) ? args[args.indexOf(name) + 1] : fallback);
 const pages = option('--pages', 'static,spa').split(',');
 const count = Number(option('--count', '15'));
-const chrome =
-  process.env.CHROME ??
-  join(homedir(), 'Library/Caches/ms-playwright/chromium-1259/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing');
+const chrome = process.env.CHROME ?? DEFAULT_CHROME;
 
 /** Runs in a worker: prepareScreenshot's stages, timed, for each capture it is sent. */
 const WORKER = `
@@ -76,7 +75,8 @@ try {
     let size = null;
     for (let i = 0; i < count; i += 1) {
       const t0 = performance.now();
-      const { data } = await page.send('Page.captureScreenshot', { format: 'jpeg', quality: 90 });
+      // As captureParams() asks for it in the worker, where the capture is encoded again.
+      const { data } = await page.send('Page.captureScreenshot', { format: 'jpeg', quality: CAPTURE_QUALITY });
       captures.push(performance.now() - t0);
       const result = await page.evaluate(`new Promise((resolve) => {
         window.__shots.onmessage = ({ data }) => resolve(data);
@@ -92,8 +92,10 @@ try {
     await cdp.send('Target.closeTarget', { targetId });
   }
 } finally {
-  await cdp.send('Browser.close').catch(() => {});
-  child.kill();
+  // The profile is removed only once Chrome has let go of it.
+  const exited = new Promise((done) => (child.exitCode !== null ? done() : child.once('exit', done)));
+  await cdp.send('Browser.close').catch(() => child.kill());
+  await Promise.race([exited, sleep(5000).then(() => child.kill('SIGKILL'))]);
   server.close();
   rmSync(profile, { recursive: true, force: true });
 }

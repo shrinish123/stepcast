@@ -1,18 +1,60 @@
 // Reads a Chrome trace for the benchmark: the CPU time each process and
 // thread spent running tasks, from the thread clock (`tdur`) of top-level
 // tasks, which a loaded machine does not inflate as it does wall time.
+//
+// The trace runs longer than the scenario (starting and ending it takes
+// time, more so under load), so the scenario is marked in it, and only
+// what ran between the marks counts (see scenarioWindow).
 
-const TOP_LEVEL = new Set(['ThreadControllerImpl::RunTask', 'RunTask', 'ThreadPool_RunTask']);
+const TOP_LEVEL = new Set(['ThreadControllerImpl::RunTask', 'RunTask', 'ThreadPool_RunTask', 'TaskGraphRunner::RunTask']);
+
+/** The message of the console.timeStamp() marks bench/run.js puts around the scenario. */
+export const START_MARK = 'stepcast-bench-start';
+export const END_MARK = 'stepcast-bench-end';
+
+/**
+ * The trace times (µs) of the scenario's start and end marks, or null when
+ * either is missing.
+ * @returns {{start: number, end: number} | null}
+ */
+export function scenarioWindow(events) {
+  let start = null;
+  let end = null;
+  for (const event of events) {
+    if (event.name !== 'TimeStamp') continue;
+    const message = event.args?.data?.message;
+    if (message === START_MARK) start ??= event.ts;
+    if (message === END_MARK) end = event.ts;
+  }
+  return start !== null && end !== null && end > start ? { start, end } : null;
+}
+
+/**
+ * The share of `event`'s thread time that falls inside `window`, by the
+ * share of its wall time that does (all of it without a window).
+ */
+function inside(event, window) {
+  const tdur = event.tdur ?? event.dur ?? 0;
+  if (!window) return tdur;
+  const dur = event.dur ?? 0;
+  const from = Math.max(event.ts, window.start);
+  const to = Math.min(event.ts + dur, window.end);
+  if (to <= from) return dur === 0 && event.ts >= window.start && event.ts <= window.end ? tdur : 0;
+  return dur === 0 ? tdur : (tdur * (to - from)) / dur;
+}
+
+/** Sorts by start, an outer event before the ones it holds when they start together. */
+const byStart = (a, b) => a.ts - b.ts || (b.dur ?? 0) - (a.dur ?? 0);
 
 /**
  * @param {object[]} events trace events
+ * @param {{start: number, end: number} | null} [window] count only what ran in it
  * @returns {{threads: Map<string, {pid: number, tid: number, name: string, cpuMs: number, wallMs: number, tasks: number}>,
- *   processes: Map<number, {name: string, labels: string}>, frames: {pid: number, url: string}[]}}
+ *   processes: Map<number, {name: string, labels: string}>}}
  */
-export function cpuByThread(events) {
+export function cpuByThread(events, window = null) {
   const threadNames = new Map();
   const processes = new Map();
-  const frames = [];
   /** @type {Map<string, object[]>} */
   const tasks = new Map();
   for (const event of events) {
@@ -22,12 +64,6 @@ export function cpuByThread(events) {
       if (event.name === 'process_labels') processes.set(event.pid, { ...processes.get(event.pid), labels: event.args?.labels ?? '' });
       continue;
     }
-    if (event.name === 'TracingStartedInBrowser') {
-      for (const frame of event.args?.data?.frames ?? []) frames.push({ pid: frame.processId, url: frame.url ?? '' });
-    }
-    if ((event.name === 'FrameCommittedInBrowser' || event.name === 'CommitLoad') && event.args?.data?.url) {
-      frames.push({ pid: event.args.data.processId ?? event.pid, url: event.args.data.url });
-    }
     if (event.ph === 'X' && TOP_LEVEL.has(event.name)) {
       const key = `${event.pid}:${event.tid}`;
       if (!tasks.has(key)) tasks.set(key, []);
@@ -36,7 +72,7 @@ export function cpuByThread(events) {
   }
   const threads = new Map();
   for (const [key, list] of tasks) {
-    list.sort((a, b) => a.ts - b.ts);
+    list.sort(byStart);
     let cpu = 0;
     let wall = 0;
     let end = -Infinity;
@@ -45,14 +81,16 @@ export function cpuByThread(events) {
       // A task run inside another (a nested loop) is counted with it.
       if (task.ts < end) continue;
       end = task.ts + (task.dur ?? 0);
+      const share = inside(task, window);
+      if (share === 0 && window) continue;
       wall += task.dur ?? 0;
-      cpu += task.tdur ?? task.dur ?? 0;
+      cpu += share;
       count += 1;
     }
     const [pid, tid] = key.split(':').map(Number);
     threads.set(key, { pid, tid, name: threadNames.get(key) ?? '', cpuMs: cpu / 1000, wallMs: wall / 1000, tasks: count });
   }
-  return { threads, processes, frames };
+  return { threads, processes };
 }
 
 /** Sums `cpuMs` of the threads of `pid` whose name `match` accepts (all when none is given). */
@@ -86,18 +124,19 @@ export function findPage(events, pageUrl, extensionOrigin) {
 
 /**
  * Thread time of the scripts from `origin` on thread `pid`:`tid`: the
- * outermost script events (a call, a script run) that name a URL of it.
+ * outermost script events (a call, a script run) that name a URL of it,
+ * within `window` when one is given.
  */
-export function scriptTime(events, pid, tid, origin) {
+export function scriptTime(events, pid, tid, origin, window = null) {
   const calls = events
     .filter((e) => e.pid === pid && e.tid === tid && e.ph === 'X' && (e.name === 'FunctionCall' || e.name === 'EvaluateScript'))
-    .sort((a, b) => a.ts - b.ts);
+    .sort(byStart);
   let end = -Infinity;
   let us = 0;
   for (const call of calls) {
     if (call.ts < end) continue;
     end = call.ts + (call.dur ?? 0);
-    if (String(call.args?.data?.url ?? '').startsWith(origin)) us += call.tdur ?? call.dur ?? 0;
+    if (String(call.args?.data?.url ?? '').startsWith(origin)) us += inside(call, window);
   }
   return us / 1000;
 }

@@ -4,8 +4,18 @@
 
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+
+/** The Chrome for Testing that Playwright downloads, used unless CHROME names another. */
+export const DEFAULT_CHROME = join(
+  homedir(),
+  'Library/Caches/ms-playwright/chromium-1259/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
+);
+
+/** How long a command may go unanswered before it fails, so a hung browser cannot hang a run. */
+const COMMAND_TIMEOUT_MS = 120000;
 
 export class Cdp {
   constructor(ws) {
@@ -17,7 +27,10 @@ export class Cdp {
     this.listeners = new Set();
     ws.addEventListener('message', (event) => this.received(JSON.parse(event.data)));
     ws.addEventListener('close', () => {
-      for (const { reject, method } of this.pending.values()) reject(new Error(`connection closed during ${method}`));
+      for (const { reject, method, timer } of this.pending.values()) {
+        clearTimeout(timer);
+        reject(new Error(`connection closed during ${method}`));
+      }
       this.pending.clear();
     });
   }
@@ -36,6 +49,7 @@ export class Cdp {
       const call = this.pending.get(message.id);
       if (!call) return;
       this.pending.delete(message.id);
+      clearTimeout(call.timer);
       if (message.error) call.reject(new Error(`${call.method}: ${message.error.message}`));
       else call.resolve(message.result);
       return;
@@ -49,7 +63,11 @@ export class Cdp {
     const message = { id, method, params };
     if (sessionId) message.sessionId = sessionId;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, method });
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`${method} was not answered in ${COMMAND_TIMEOUT_MS / 1000} s`));
+      }, COMMAND_TIMEOUT_MS);
+      this.pending.set(id, { resolve, reject, method, timer });
       this.ws.send(JSON.stringify(message));
     });
   }
