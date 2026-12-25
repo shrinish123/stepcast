@@ -216,6 +216,7 @@ test('the wrapper is named stepcast-page-console.js in stack traces, not by its 
   let stack = '';
   const probe = page({ error: () => (stack = new Error('probe').stack) });
   probe.run('console.error("from the page")');
-  assert.match(stack, /stepcast-page-console\.js:\d+:\d+/);
+  // The frame just below the probe is the one that called it: the wrapper.
+  assert.match(stack.split('\n')[2], /wrapper .*\(stepcast-page-console\.js:\d+:\d+\)/);
   assert.equal(SCRIPT.trimEnd().split('\n').at(-1), '//# sourceURL=stepcast-page-console.js');
 });
