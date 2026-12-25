@@ -582,8 +582,15 @@ async function oneRun(options, server, plan, index) {
     // A run that failed half-way leaves no browser behind (and with it, its host).
     for (const child of running) if (child.exitCode === null) child.kill('SIGKILL');
     if (!options.keep) {
-      rmSync(join(dir, 'profile'), { recursive: true, force: true });
-      rmSync(homeOf(options, index), { recursive: true, force: true });
+      // Chrome's helpers may still be writing the profile for a moment; a
+      // folder that cannot be removed is left, and never fails the run.
+      for (const folder of [join(dir, 'profile'), homeOf(options, index)]) {
+        try {
+          rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+        } catch (error) {
+          console.warn(`left ${folder}: ${error.message}`);
+        }
+      }
     }
   }
 }
