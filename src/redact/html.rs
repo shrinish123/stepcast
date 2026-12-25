@@ -184,20 +184,34 @@ impl Redactor {
         Cow::Owned(out)
     }
 
-    /// Masks, counts and remembers the secret field values of `html`, and
-    /// returns them, for text that holds HTML escaped (a script's string),
-    /// where they are then masked as written.
-    pub(super) fn html_field_values(&mut self, html: &str) -> Vec<String> {
-        let mut values = Vec::new();
-        for (start, end) in field_ranges(html) {
-            let value = html[start..end].trim();
-            if value.is_empty() || super::is_masked(value) || values.iter().any(|v| v == value) {
+    /// Masks the secret fields of `source` where it holds HTML written
+    /// escaped (a script's string, a JSON value, an attribute): the fields
+    /// are found in `plain`, its unescaped copy, and the bytes of `source`
+    /// they came from are masked, so only those spans change, however the
+    /// value was escaped. `None` when none is masked.
+    pub(super) fn redact_escaped_html_fields(&mut self, source: &str, plain: &Unescaped) -> Option<String> {
+        let mut out = String::new();
+        let mut copied = 0;
+        for (start, end) in field_ranges(&plain.text) {
+            let field = &plain.text[start..end];
+            let value = field.trim();
+            if value.is_empty() || super::is_masked(value) {
                 continue;
             }
-            self.mask(value);
-            values.push(value.to_string());
+            let start = start + (field.len() - field.trim_start().len());
+            let (from, to) = (plain.map[start], plain.map[start + value.len()]);
+            if from < copied || from >= to {
+                continue;
+            }
+            out.push_str(&source[copied..from]);
+            out.push_str(&self.mask(value));
+            copied = to;
         }
-        values
+        if copied == 0 {
+            return None;
+        }
+        out.push_str(&source[copied..]);
+        Some(out)
     }
 }
 
@@ -250,57 +264,128 @@ fn field_ranges(html: &str) -> Vec<(usize, usize)> {
     }
 }
 
-/// `text` with the escapes a script or JSON string puts in HTML undone
-/// (`\"`, `\'`, `\/`, `\u003c`, `\u003e`, `\u0022`, `\u0027`, `\u0026`),
-/// and HTML entities when it holds markup written as `&lt;…`; `None` when
-/// it has none.
-pub(super) fn unescaped(text: &str) -> Option<String> {
-    let backslashed = backslash_unescaped(text);
-    let base = backslashed.as_deref().unwrap_or(text);
-    // HTML written inside an attribute: `&lt;input value=&quot;…&quot;&gt;`.
-    if base.contains("&lt;") {
-        let plain = base
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
-            .replace("&#x27;", "'")
-            .replace("&amp;", "&");
-        return Some(plain);
-    }
-    backslashed
+/// Text with its escapes undone, and where each of its bytes came from.
+pub(super) struct Unescaped {
+    pub(super) text: String,
+    /// For each byte of `text`, and for its end, the offset in the source
+    /// where the escape (or the character) it came from starts.
+    map: Vec<usize>,
 }
 
-fn backslash_unescaped(text: &str) -> Option<String> {
-    if !text.contains('\\') {
+/// `text` as a page reads it where it holds HTML written escaped: the
+/// escapes of a script or JSON string undone (`\"`, `\/`, `\xHH`, `\uXXXX`
+/// and its surrogate pairs, `\u{…}`), then HTML character references (`&lt;`,
+/// `&quot;`, `&#NN;`, `&#xHH;`), as in `"\u0026lt;input value=…"`. `None`
+/// when it has none. Linear in the text.
+pub(super) fn unescaped(text: &str) -> Option<Unescaped> {
+    let backslashed = backslashes(text);
+    let references = references(backslashed.as_ref().map_or(text, |b| &b.text));
+    match (backslashed, references) {
+        (None, None) => None,
+        (Some(one), None) | (None, Some(one)) => Some(one),
+        (Some(first), Some(second)) => Some(Unescaped {
+            text: second.text,
+            map: second.map.iter().map(|&at| first.map[at]).collect(),
+        }),
+    }
+}
+
+/// Builds an [`Unescaped`]: `decode` reads the escape at the start of the
+/// text it is given (which starts with `marker`) as a character and the
+/// bytes it takes, or `None` when it is no escape.
+fn undo(text: &str, marker: char, decode: impl Fn(&str) -> Option<(char, usize)>) -> Option<Unescaped> {
+    if !text.contains(marker) {
         return None;
     }
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
+    let mut map = Vec::with_capacity(text.len() + 1);
     let mut changed = false;
-    while let Some(at) = rest.find('\\') {
-        out.push_str(&rest[..at]);
-        let after = &rest[at + 1..];
-        let (with, used) = match after.as_bytes().first() {
-            Some(b'"') => ("\"", 1),
-            Some(b'\'') => ("'", 1),
-            Some(b'/') => ("/", 1),
-            Some(b'u') | Some(b'U') if after.len() >= 5 => match after[1..5].to_ascii_lowercase().as_str() {
-                "003c" => ("<", 5),
-                "003e" => (">", 5),
-                "0022" => ("\"", 5),
-                "0027" => ("'", 5),
-                "0026" => ("&", 5),
-                _ => ("\\", 0),
-            },
-            _ => ("\\", 0),
-        };
-        changed |= used > 0;
-        out.push_str(with);
-        rest = &after[used..];
+    let mut at = 0;
+    while let Some(found) = text[at..].find(marker) {
+        let start = at + found;
+        out.push_str(&text[at..start]);
+        map.extend(at..start);
+        let (c, used) = decode(&text[start..]).unwrap_or((marker, 1));
+        changed |= used > 1;
+        out.push(c);
+        map.extend(std::iter::repeat_n(start, c.len_utf8()));
+        at = start + used;
     }
-    out.push_str(rest);
-    changed.then_some(out)
+    out.push_str(&text[at..]);
+    map.extend(at..=text.len());
+    changed.then_some(Unescaped { text: out, map })
+}
+
+/// The escapes of a script or JSON string.
+fn backslashes(text: &str) -> Option<Unescaped> {
+    undo(text, '\\', |escape| {
+        let bytes = escape.as_bytes();
+        let simple = match bytes.get(1)? {
+            b'"' => Some('"'),
+            b'\'' => Some('\''),
+            b'/' => Some('/'),
+            b'\\' => Some('\\'),
+            b'n' => Some('\n'),
+            b't' => Some('\t'),
+            b'r' => Some('\r'),
+            _ => None,
+        };
+        if let Some(c) = simple {
+            return Some((c, 2));
+        }
+        match bytes[1] {
+            b'x' => Some((char::from(u8::from_str_radix(escape.get(2..4)?, 16).ok()?), 4)),
+            b'u' if bytes.get(2) == Some(&b'{') => {
+                // Up to six digits: the search stops there, so it stays linear.
+                let close = bytes[3..]
+                    .iter()
+                    .take(7)
+                    .position(|&b| b == b'}')
+                    .filter(|&n| n >= 1)?;
+                let code = u32::from_str_radix(&escape[3..3 + close], 16).ok()?;
+                Some((char::from_u32(code)?, close + 4))
+            }
+            b'u' => {
+                let unit = |at: usize| u32::from_str_radix(escape.get(at..at + 4)?, 16).ok();
+                let high = unit(2)?;
+                if (0xd800..0xdc00).contains(&high) {
+                    // The second half of a pair is another `\u` escape.
+                    let low = escape.get(6..8).filter(|&u| u == "\\u").and_then(|_| unit(8));
+                    if let Some(low) = low.filter(|low| (0xdc00..0xe000).contains(low)) {
+                        let code = 0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00);
+                        return Some((char::from_u32(code)?, 12));
+                    }
+                }
+                Some((char::from_u32(high).unwrap_or(char::REPLACEMENT_CHARACTER), 6))
+            }
+            _ => None,
+        }
+    })
+}
+
+/// HTML character references.
+fn references(text: &str) -> Option<Unescaped> {
+    undo(text, '&', |reference| {
+        // The longest reference read, `&#x10FFFF;`, is ten bytes.
+        let end = reference.bytes().skip(1).take(10).position(|b| b == b';')? + 1;
+        let name = &reference[1..end];
+        let c = match name {
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            "amp" => '&',
+            "nbsp" => '\u{a0}',
+            _ => {
+                let code = match name.strip_prefix('#')? {
+                    hex if hex.starts_with(['x', 'X']) => u32::from_str_radix(&hex[1..], 16).ok()?,
+                    decimal => decimal.parse().ok()?,
+                };
+                char::from_u32(code)?
+            }
+        };
+        Some((c, end + 1))
+    })
 }
 
 #[cfg(test)]

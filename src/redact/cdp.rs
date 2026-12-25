@@ -399,13 +399,10 @@ fn mask_html_fields(r: &mut Redactor, mime: &str, body: &mut String) {
         *body = masked;
     }
     if let Some(plain) = super::html::unescaped(body)
-        && super::html::has_fields(&plain)
+        && super::html::has_fields(&plain.text)
+        && let Some(masked) = r.redact_escaped_html_fields(body, &plain)
     {
-        for secret in r.html_field_values(&plain) {
-            if secret.len() >= 4 && body.contains(&secret) {
-                *body = body.replace(&secret, super::MASK);
-            }
-        }
+        *body = masked;
     }
 }
 
@@ -964,6 +961,51 @@ mod tests {
                 assert!(!out.contains(secret), "{secret} in {out}");
             }
         }
+    }
+
+    #[test]
+    fn html_written_escaped_is_masked_where_it_is_written() {
+        let script = |body: &str| {
+            let mut r = Redactor::new();
+            let mut p = json!({"requestId": "1", "mimeType": "application/javascript", "base64Encoded": false, "body": body});
+            let _ = r.redact_cdp_event("Network.responseBody", &mut p);
+            p["body"].as_str().unwrap().to_string()
+        };
+        // The value escaped too: `\/`, `\u0026`, `\x3c` and character references.
+        for (body, secret) in [
+            (
+                r#"var f = "\u003cinput type=\u0022hidden\u0022 name=\u0022t\u0022 value=\u0022q8Zr\/4LmN\u00262pXv\u0022\u003e";"#,
+                r"q8Zr\/4LmN\u00262pXv",
+            ),
+            (
+                r#"var f = "\x3cinput type=\x22hidden\x22 name=\x22t\x22 value=\x22q8Zr4LmN2pXv7TkW\x22\x3e";"#,
+                "q8Zr4LmN2pXv7TkW",
+            ),
+            (
+                r#"var f = "&lt;input type=&quot;hidden&quot; value=&quot;q8Zr&#52;LmN&#x32;pXv&quot;&gt;";"#,
+                "q8Zr&#52;LmN&#x32;pXv",
+            ),
+            (
+                r#"var f = "\u0026lt;input type=\u0026quot;password\u0026quot; value=\u0026quot;Hunter2Hunter2\u0026quot;\u0026gt;";"#,
+                "Hunter2Hunter2",
+            ),
+        ] {
+            let out = script(body);
+            assert!(!out.contains(secret), "{secret} in {out}");
+            assert!(out.contains("[redacted]"), "{out}");
+        }
+        // Only the field is masked: the same words elsewhere in the script stay.
+        let out = script(
+            r#"var t = "\u003cinput type=\u0022hidden\u0022 name=\u0022_method\u0022 value=\u0022patch\u0022\u003e\u003ctextarea\u003eWrite here\u003c/textarea\u003e"; function patch(){ return "Write here"; } patch();"#,
+        );
+        assert!(
+            !out.contains(r"value=\u0022patch") && !out.contains(r"\u003eWrite here"),
+            "{out}"
+        );
+        assert!(
+            out.contains("function patch(){ return \"Write here\"; } patch();"),
+            "{out}"
+        );
     }
 
     #[test]
