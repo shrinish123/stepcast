@@ -66,6 +66,8 @@ export const OMITTED = Object.freeze({
   timeout: 'reading the body timed out',
   none: 'Chrome returned no body',
   detached: 'the debugger was cut off before the body was read',
+  evicted: 'Chrome no longer had the body (too many large responses at once)',
+  gone: 'Chrome no longer had the body',
 });
 
 /** Why a text body of `bytes` bytes is left out. */
@@ -394,8 +396,14 @@ export class ResponseBodies {
   }
 }
 
-/** The first line of a debugger error, at most 200 characters: "No resource with given identifier found". */
-function shortError(text) {
+/**
+ * Why a body could not be read, from the debugger's error: said plainly
+ * for the errors Chrome gives when it dropped the body, else the error's
+ * first line, at most 200 characters.
+ */
+export function shortError(text) {
   const line = String(text ?? '').split('\n')[0].trim();
+  if (/evicted from inspector cache/i.test(line)) return OMITTED.evicted;
+  if (/no (resource|data found for resource) with given identifier/i.test(line)) return OMITTED.gone;
   return (line || 'the body could not be read').slice(0, 200);
 }

@@ -14,6 +14,7 @@ import {
   bodyKind,
   SENT_TEXT_UNITS,
   bodyParams,
+  shortError,
   decodeUtf8,
   isTextType,
   tooLarge,
@@ -267,7 +268,7 @@ test('a body Chrome no longer has, or that takes too long, says why it is missin
   assert.deepEqual(
     posted.map(([params]) => [params.requestId, params.omitted]),
     [
-      ['gone', 'No resource with given identifier found'],
+      ['gone', OMITTED.gone],
       ['slow', OMITTED.timeout],
     ],
   );
@@ -317,4 +318,11 @@ test('a text body past SENT_TEXT_UNITS sends its first part, marked, never half 
   assert.equal(params.size, new TextEncoder().encode(long).length, 'the size is of the whole body');
   const short = bodyParams('10', 'text/plain', 'text', { body: 'short', base64Encoded: false }, 100);
   assert.equal(short.truncated, undefined);
+});
+
+test("Chrome's errors for a body it dropped are said plainly", () => {
+  assert.equal(shortError('Request content was evicted from inspector cache'), OMITTED.evicted);
+  assert.equal(shortError('No resource with given identifier found'), OMITTED.gone);
+  assert.equal(shortError('No data found for resource with given identifier'), OMITTED.gone);
+  assert.equal(shortError('Something else\nwith detail'), 'Something else');
 });
