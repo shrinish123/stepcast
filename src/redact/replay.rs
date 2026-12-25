@@ -284,11 +284,25 @@ struct Placed {
     parent: Option<u64>,
 }
 
+/// The most nodes a [`ReplayPage`] keeps, about 30 MB: a page's document is
+/// a few thousand, but a long session on one page that keeps adding and
+/// removing parts of it leaves behind the nodes inside each removed part,
+/// which rrweb does not list (it removes the part's top node only).
+const MAX_NODES: usize = 500_000;
+
 /// What is known of the document being replayed: each node rrweb has
 /// described, by id, from the last full snapshot on. A new full snapshot
 /// starts it again; until the first, there is no document for incremental
 /// events to change, so they are left out.
-#[derive(Debug, Default)]
+///
+/// Memory stays bounded: past [`MAX_NODES`], the nodes cut off from the
+/// document (inside a part that was removed) are forgotten, which changes
+/// nothing for them: a node cut off is masked, and so is one not known, and
+/// changes to either are left out or masked. What is known of form fields
+/// and editors is kept whole, so a field moved back keeps what made it
+/// secret. If the document itself is still that large, the page is lost
+/// track of, as when events were lost, until the next full snapshot.
+#[derive(Debug)]
 pub struct ReplayPage {
     nodes: HashMap<u64, Placed>,
     /// The elements marked `data-stepcast-mask`, now or before: a mark stays
@@ -311,6 +325,13 @@ pub struct ReplayPage {
     /// The editors (`contenteditable`, not `false`), whose text is typed.
     editors: HashSet<u64>,
     has_snapshot: bool,
+    max_nodes: usize,
+}
+
+impl Default for ReplayPage {
+    fn default() -> Self {
+        Self::with_max_nodes(MAX_NODES)
+    }
 }
 
 /// How long after a secret field is removed a field added in its place
@@ -344,6 +365,67 @@ impl ReplayPage {
         Self::default()
     }
 
+    fn with_max_nodes(max_nodes: usize) -> Self {
+        Self {
+            nodes: HashMap::new(),
+            marked: HashSet::new(),
+            fields: HashMap::new(),
+            secret_ids: HashSet::new(),
+            replaced: Vec::new(),
+            now: 0.0,
+            adding_in_place: false,
+            editors: HashSet::new(),
+            has_snapshot: false,
+            max_nodes,
+        }
+    }
+
+    /// How many nodes the page keeps.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Forgets the nodes cut off from the document, once more than
+    /// [`MAX_NODES`] are kept; loses track of a document still larger than
+    /// three quarters of it.
+    fn bound(&mut self) {
+        if self.nodes.len() <= self.max_nodes {
+            return;
+        }
+        let mut attached: HashMap<u64, bool> = HashMap::with_capacity(self.nodes.len());
+        let ids: Vec<u64> = self.nodes.keys().copied().collect();
+        let mut chain = Vec::new();
+        for id in ids {
+            chain.clear();
+            let mut at = id;
+            // Up to the top document, a node not known, or a known answer.
+            let found = loop {
+                if let Some(&known) = attached.get(&at) {
+                    break known;
+                }
+                if chain.len() >= MAX_DEPTH {
+                    break false;
+                }
+                let Some(placed) = self.nodes.get(&at) else {
+                    break false;
+                };
+                chain.push(at);
+                match placed.parent {
+                    None => break true,
+                    Some(parent) => at = parent,
+                }
+            };
+            for &id in &chain {
+                attached.insert(id, found);
+            }
+        }
+        self.nodes.retain(|id, _| attached.get(id) == Some(&true));
+        if self.nodes.len() > self.max_nodes / 4 * 3 {
+            self.lose_track();
+        }
+    }
+
     /// Forgets the document, for when events of it were lost: the changes
     /// that follow cannot be placed until the next full snapshot.
     pub fn lose_track(&mut self) {
@@ -366,6 +448,7 @@ impl ReplayPage {
         if marked {
             self.marked.insert(id);
         }
+        self.bound();
     }
 
     /// What the element `id` is, for the nodes in it; `Other` for a document.
@@ -1487,6 +1570,82 @@ mod tests {
 
     fn redact(r: &mut Redactor, page: &mut ReplayPage, event: Value) -> Value {
         r.redact_replay_event(page, event).expect("kept")
+    }
+
+    /// A mutation adding a `<div>` with `children` text nodes under the body,
+    /// ids from `first`, and removing the `<div>` added before it, whose text
+    /// nodes rrweb does not list.
+    fn churn(first: u64, children: u64) -> Value {
+        let mut adds =
+            vec![json!({"parentId": 4, "nextId": null, "node": element(first, "div", json!({}), vec![])})];
+        for k in 1..=children {
+            adds.push(json!({"parentId": first, "nextId": null, "node": text(first + k, "row text")}));
+        }
+        let removes = if first > 100 {
+            vec![json!({"parentId": 4, "id": first - children - 1})]
+        } else {
+            vec![]
+        };
+        mutation(json!({"texts": [], "attributes": [], "removes": removes, "adds": adds}))
+    }
+
+    #[test]
+    fn a_long_session_on_one_page_keeps_a_bounded_node_map() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::with_max_nodes(1000);
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(10, "p", json!({}), vec![text(11, "kept")])]),
+        );
+        let mut first = 101;
+        let mut largest = 0;
+        for _ in 0..2000 {
+            redact(&mut r, &mut page, churn(first, 9));
+            largest = largest.max(page.len());
+            first += 10;
+        }
+        assert!(largest <= 1000, "{largest} nodes kept");
+        assert!(page.has_snapshot(), "the document itself is small");
+        // The document's own nodes, and the part added last, are still known.
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({"texts": [
+            {"id": 11, "value": "still here"},
+            {"id": first - 9, "value": "last part"},
+            {"id": 105, "value": "in a part removed long ago"}
+        ], "attributes": [], "removes": [], "adds": []})),
+        );
+        let texts = out["data"]["texts"].as_array().unwrap();
+        assert_eq!(texts[0]["value"], "still here");
+        assert_eq!(texts[1]["value"], "last part");
+        assert!(
+            texts.len() == 2
+                || texts[2]["value"]
+                    .as_str()
+                    .unwrap()
+                    .chars()
+                    .all(|c| c == '*' || c == ' '),
+            "a node cut off is left out or masked: {out}"
+        );
+    }
+
+    #[test]
+    fn a_document_too_large_to_keep_is_lost_track_of() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::with_max_nodes(100);
+        let rows: Vec<Value> = (0..200).map(|k| text(10 + k, "row")).collect();
+        let _ = r.redact_replay_event(&mut page, snapshot(rows));
+        let change = mutation(
+            json!({"texts": [{"id": 11, "value": "x"}], "attributes": [], "removes": [], "adds": []}),
+        );
+        let kept = r.redact_replay_event(&mut page, change);
+        assert!(
+            kept.is_none_or(|out| out["data"]["texts"].as_array().is_none_or(Vec::is_empty)),
+            "nothing is placed on a page that is not tracked"
+        );
+        assert!(page.len() <= 100);
     }
 
     #[test]
