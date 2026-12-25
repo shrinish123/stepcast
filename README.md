@@ -585,6 +585,13 @@ change both pins, run `npm install` and `npm run vendor:rrweb` in
 `extension/`, and review the diff; the extension's tests fail while the
 copies differ from the pinned packages.
 
+The report embeds two fonts as small subsets, so it looks the same offline and
+loads nothing: Manrope (SIL Open Font License 1.1) and Material Symbols
+Outlined (Apache License 2.0). They are kept in `templates/vendor/fonts` with
+their licences; `templates/vendor/fonts/build.sh` rebuilds them from pinned
+sources and lists the icons by codepoint.
+
 ## License
 
-MIT
+MIT for stepcast's own code. The fonts and rrweb in `templates/vendor` and
+`extension/vendor` keep their own licences, kept beside them.
