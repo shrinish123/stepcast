@@ -8,10 +8,11 @@
 //!    as `document.cookie` (see below);
 //! 4. URLs, of any scheme, including connection strings, and relative URLs
 //!    with a query or fragment (`/login?next=…`);
-//! 5. token shapes ([`rules::TOKEN_SHAPES`]), and card numbers on their own:
-//!    13 to 19 digits, grouped by spaces or dashes or not, that pass the Luhn
-//!    check and start as a card network's do (2, 3, 4, 5 or 6; a millisecond
-//!    timestamp starts with 1);
+//! 5. token shapes ([`rules::TOKEN_SHAPES`]), and card numbers on their own
+//!    (`card_spans`): 13 to 19 digits in whole groups joined by spaces or
+//!    dashes, that pass the Luhn check and start as a card network's do (2,
+//!    3, 4, 5 or 6; a millisecond timestamp starts with 1), also with more
+//!    digits before or after them (an expiry, a CVV) and glued to letters;
 //! 6. JSON hidden in an encoding: base64 (`eyJ…`, `ew0K…`) and percent
 //!    encoding (`%7B%22…`), opened and masked whole if anything inside is
 //!    secret;
@@ -53,27 +54,6 @@ use std::ops::Range;
 use std::sync::LazyLock;
 
 /// The opening tag of an XML element: `<password>`, `<wsse:Password Type="…">`.
-/// A card number: Luhn-valid, and starting as Visa (4), Mastercard (51-55,
-/// 22-27), American Express and Diners (3), Discover, RuPay and UnionPay (6)
-/// numbers do.
-fn is_card_like(run: &str) -> bool {
-    let mut digits = run.bytes().filter(u8::is_ascii_digit);
-    let first = digits.next().unwrap_or(b'0');
-    let second = digits.next().unwrap_or(b'0');
-    let network = match first {
-        b'3' | b'4' | b'6' => true,
-        b'5' => (b'1'..=b'5').contains(&second),
-        b'2' => (b'2'..=b'7').contains(&second),
-        _ => false,
-    };
-    network && rules::is_card_number(run)
-}
-
-/// A run of 13 to 19 digits, optionally grouped by single spaces or dashes:
-/// what a card number looks like in free text.
-static DIGIT_RUN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b\d(?:[ -]?\d){12,18}\b").expect("digit run pattern is valid"));
-
 static XML_OPEN_TAG: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"<[A-Za-z_][\w.:-]*(?:\s[^<>]*)?>").expect("xml tag pattern is valid"));
 
@@ -143,6 +123,84 @@ pub(super) enum TextKind {
     HeaderValue,
 }
 
+/// The spans of `text` that hold a card number: a window of whole digit
+/// groups (digits, joined by single spaces or dashes) of 13 to 19 digits
+/// that passes the Luhn check and starts as a card network's number does
+/// ([`is_card_like`]). Every window of a run of groups is tried, so digits
+/// before or after the card (an expiry, a CVV, a quantity) do not hide it,
+/// and windows that pass and overlap are masked as one. Digits are told by
+/// their bytes, so a card glued to a letter of any script (`卡号4111…`,
+/// `card_4111…`) is found. One in ten windows passes the Luhn check by
+/// chance; the network's start rules out millisecond timestamps (1…).
+fn card_spans(text: &str) -> Vec<Range<usize>> {
+    let bytes = text.as_bytes();
+    // Fewer than 13 digits in all: no card. Most text stops here.
+    if bytes.iter().filter(|b| b.is_ascii_digit()).nth(12).is_none() {
+        return Vec::new();
+    }
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    let mut groups: Vec<Range<usize>> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        // A run of groups starts here (the byte before is no digit).
+        groups.clear();
+        loop {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            groups.push(start..i);
+            let joined =
+                i + 1 < bytes.len() && matches!(bytes[i], b' ' | b'-') && bytes[i + 1].is_ascii_digit();
+            if !joined {
+                break;
+            }
+            i += 1;
+        }
+        for first in 0..groups.len() {
+            let mut digits = 0;
+            for last in first..groups.len() {
+                digits += groups[last].len();
+                if digits > 19 {
+                    break;
+                }
+                if digits >= 13 {
+                    let span = groups[first].start..groups[last].end;
+                    if is_card_like(&text[span.clone()]) {
+                        match spans.last_mut() {
+                            Some(previous) if previous.end >= span.start => {
+                                previous.end = previous.end.max(span.end)
+                            }
+                            _ => spans.push(span),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    spans
+}
+
+/// A card number: Luhn-valid, and starting as Visa (4), Mastercard (51-55,
+/// 22-27), American Express and Diners (3), Discover, RuPay and UnionPay (6)
+/// numbers do.
+fn is_card_like(run: &str) -> bool {
+    let mut digits = run.bytes().filter(u8::is_ascii_digit);
+    let first = digits.next().unwrap_or(b'0');
+    let second = digits.next().unwrap_or(b'0');
+    let network = match first {
+        b'3' | b'4' | b'6' => true,
+        b'5' => (b'1'..=b'5').contains(&second),
+        b'2' => (b'2'..=b'7').contains(&second),
+        _ => false,
+    };
+    network && rules::is_card_number(run)
+}
+
 impl Redactor {
     /// Redacts free text: see the [module docs](self) for the passes.
     pub fn redact_text(&mut self, text: &str) -> String {
@@ -158,7 +216,9 @@ impl Redactor {
         out = self.redact_cookie_text(&out, kind);
         out = self.redact_urls_in_text(&out);
         out = self.mask_token_shapes(&out);
-        out = self.mask_card_numbers(&out);
+        if let Some(masked) = self.card_numbers_masked(&out) {
+            out = masked;
+        }
         out = self.mask_encoded_json(&out);
         out = self.mask_xml_elements(&out);
         self.mask_key_values(&out)
@@ -252,21 +312,12 @@ impl Redactor {
         out
     }
 
-    /// Card numbers on their own in the text: a run of digits that passes the
-    /// Luhn check and starts as a card network's number does. One in ten runs
-    /// of digits passes the check by chance, so the start rules out
-    /// timestamps and most ids.
-    fn mask_card_numbers(&mut self, text: &str) -> String {
-        if text.len() < 13 || text.bytes().filter(u8::is_ascii_digit).nth(12).is_none() {
-            return text.to_string();
-        }
-        let spans: Vec<Range<usize>> = DIGIT_RUN
-            .find_iter(text)
-            .filter(|run| is_card_like(run.as_str()))
-            .map(|run| run.range())
-            .collect();
+    /// Card numbers on their own in the text, or `None` when there is none
+    /// (the text is not copied then). See [`card_spans`].
+    pub(super) fn card_numbers_masked(&mut self, text: &str) -> Option<String> {
+        let spans = card_spans(text);
         if spans.is_empty() {
-            return text.to_string();
+            return None;
         }
         let mut out = String::with_capacity(text.len());
         let mut last = 0;
@@ -276,7 +327,7 @@ impl Redactor {
             last = span.end;
         }
         out.push_str(&text[last..]);
-        out
+        Some(out)
     }
 
     /// JSON hidden in base64 (`saved eyJhY2Nlc3NfdG9rZW4iOi…`, a payment
@@ -895,6 +946,63 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "a measurement: cargo test --release -- --ignored perf_text_pass --nocapture"]
+    fn perf_text_pass() {
+        use std::time::Instant;
+        let mut log = String::new();
+        let mut i: u64 = 0;
+        while log.len() < 4 << 20 {
+            i += 1;
+            log.push_str(&format!("[{}] GET /api/items/{} 200 in {}ms user=user{} order 40212345{:08} total=₹{}.00 note: résumé ok\n", 1766568600000u64 + i, i * 7919, i % 300, i % 97, i, i % 10000));
+        }
+        let mut json = String::from("[");
+        for k in 0..40_000u64 {
+            json.push_str(&format!(
+                "{{\"id\":{},\"sku\":\"SKU-{}\",\"price\":{}.5,\"desc\":\"Lorem ipsum dolor sit amet\"}},",
+                4_000_000_000_000u64 + k,
+                k,
+                k
+            ));
+        }
+        json.push_str("{}]");
+        let bodies = [
+            ("log 4MB with digits + utf8", log.clone()),
+            ("ascii log 4MB", log.replace('₹', "Rs").replace('é', "e")),
+            ("json 4MB array", json),
+            (
+                "prose 4.5MB",
+                "The quick brown fox jumps over the lazy dog. ".repeat(100_000),
+            ),
+        ];
+        for (label, body) in &bodies {
+            let mut r = Redactor::new();
+            let warm: String = body.chars().take(1000).collect();
+            let _ = r.redact_text(&warm);
+            let t = Instant::now();
+            let mut total = 0;
+            for _ in 0..3 {
+                total += r.redact_text(body).len();
+            }
+            let full = t.elapsed().as_secs_f64() / 3.0;
+            let t = Instant::now();
+            let mut c = 0;
+            for _ in 0..3 {
+                c += r.card_numbers_masked(body).map_or(0, |s| s.len());
+            }
+            let card = t.elapsed().as_secs_f64() / 3.0;
+            let mb = body.len() as f64 / 1e6;
+            println!(
+                "PERF {label}: {mb:.1} MB, text pass {:.1} MB/s ({:.0} ms), card pass alone {:.1} MB/s ({:.0} ms, {:.0}% of pass) [{total} {c}]",
+                mb / full,
+                full * 1e3,
+                mb / card,
+                card * 1e3,
+                100.0 * card / full
+            );
+        }
+    }
+
+    #[test]
     fn card_numbers_on_their_own_are_masked_and_other_digits_kept() {
         let mut r = Redactor::new();
         for card in [
@@ -907,12 +1015,30 @@ mod tests {
             let out = r.redact_text(&format!("paid with {card} today"));
             assert_eq!(out, format!("paid with {MASK} today"), "{card}");
         }
+        for (text, kept_part) in [
+            ("4111 1111 1111 1111 12/27", " 12/27"),
+            ("4111111111111111 123", " 123"),
+            ("card 4111 1111 1111 1111 12 27 123", "card "),
+            ("qty 2 4111 1111 1111 1111", "qty "),
+            ("卡号4111111111111111", "卡号"),
+            ("nº4111111111111111", "nº"),
+            ("card_4111111111111111", "card_"),
+            ("3782 822463 10005", ""),
+            (r#"{"note":"paid 4111111111111111"}"#, "paid "),
+        ] {
+            let out = r.redact_text(text);
+            assert!(!out.contains("4111") && !out.contains("3782"), "{text} -> {out}");
+            assert!(out.contains(MASK) && out.contains(kept_part), "{text} -> {out}");
+        }
         for kept in [
             // A millisecond timestamp, a phone number, an order id that fails Luhn.
             "at 1766568600123 ms",
             "+91 98765 43210",
             "order 4111111111111112",
             "build 20261225143000",
+            "+1 415 555 2671",
+            "1766568600123456",
+            "order 402-1234567-1234567",
         ] {
             assert_eq!(r.redact_text(kept), kept);
         }
