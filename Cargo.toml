@@ -15,11 +15,12 @@ anyhow = "1"
 askama = "0.14"
 base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
+flate2 = "1"
 libc = "0.2"
 regex = "1"
 rmcp = { version = "3.17", default-features = false, features = ["server", "transport-io"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "unbounded_depth"] }
 sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "sync", "time"] }

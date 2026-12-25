@@ -313,8 +313,9 @@ export class NetworkLog {
     this.emit('Network.requestWillBeSent', requestWillBeSent(details, headers, request.redirect), {
       top: details.frameId === 0,
       document: details.frameId === 0 && details.type === 'main_frame',
-      // The origin of the frame a request is for: a frame's resources come from its own document.
-      frameOrigin: details.frameId === 0 ? null : (details.documentUrl ?? details.initiator ?? null),
+      // The origin of the frame a request is for: a frame's own document is
+      // its address, its resources come from that document.
+      frameOrigin: details.frameId === 0 ? null : details.type === 'sub_frame' ? details.url : (details.documentUrl ?? details.initiator ?? null),
     });
     request.redirect = null;
   }

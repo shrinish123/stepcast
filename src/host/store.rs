@@ -1,5 +1,6 @@
 //! Writes each recording to `sessions/<id>/`: redacted events in
-//! `events.jsonl`, screenshots in `shots/`, the tab's video in `video.webm`
+//! `events.jsonl`, screenshots in `shots/`, the page replay in
+//! `replay.jsonl` (see [`super::replay`]), the tab's video in `video.webm`
 //! when one was recorded (see [`super::video`]), and a summary in `meta.json`.
 //!
 //! Everything the extension sends is untrusted page data: every text field is
@@ -10,6 +11,7 @@
 use super::files::{sync_dir, write_atomic};
 use super::log;
 use super::noise::NoiseFilter;
+use super::replay::{MAX_REPLAY_BYTES, ReplayLog, ReplayMeta};
 use super::video::{self, Appended, MAX_VIDEO_BYTES, VIDEO_FILE, Video};
 use crate::image::ImageFormat;
 use crate::protocol::{Element, FromExtension, Millis, Record, ShotWait, StepKind, VideoSource};
@@ -30,7 +32,8 @@ pub const META_FILE: &str = "meta.json";
 /// The folder of a session's screenshots.
 pub const SHOTS_DIR: &str = "shots";
 
-/// The most a single session may take on disk (events and screenshots).
+/// The most a single session may take on disk (events, screenshots and
+/// replay; the video has a limit of its own, [`MAX_VIDEO_BYTES`]).
 pub const MAX_SESSION_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Written when a session ends.
@@ -43,6 +46,9 @@ pub struct SessionMeta {
     /// Events and screenshots not saved because the session reached its size limit.
     #[serde(default)]
     pub dropped: usize,
+    /// The page replay, when one was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<ReplayMeta>,
 }
 
 struct OpenSession {
@@ -58,6 +64,7 @@ struct OpenSession {
     bytes_written: u64,
     max_bytes: u64,
     dropped: usize,
+    replay: ReplayLog,
     last_shot: LastShot,
     video: VideoState,
     max_video_bytes: u64,
@@ -274,6 +281,22 @@ impl OpenSession {
         self.append(&Record::VideoEnd { t, reason, bytes })
     }
 
+    /// Redacts and saves a batch of replay events, within the session's
+    /// size limit as well as the replay's own.
+    fn save_replay(&mut self, segment: &str, seq: u64, events: Vec<serde_json::Value>) -> Result<()> {
+        let room = self.max_bytes.saturating_sub(self.bytes_written);
+        let written = self.replay.save(
+            &mut self.redactor,
+            segment,
+            seq,
+            events,
+            room,
+            &mut self.unsaved_redactions,
+        )?;
+        self.bytes_written += written;
+        Ok(())
+    }
+
     fn finish(mut self, t: Millis, reason: &str) -> Result<PathBuf> {
         if matches!(self.video, VideoState::Recording(_)) {
             self.end_video(t, video::SESSION_ENDED)?;
@@ -283,6 +306,7 @@ impl OpenSession {
         self.events.flush().context("writing events.jsonl")?;
         // Synced before meta.json is written: a session with a meta.json is complete.
         self.events.get_ref().sync_all().context("writing events.jsonl")?;
+        let replay = self.replay.finish()?;
         // And the names of the pictures in their folder; meta.json's own
         // write syncs the session folder, with events.jsonl and shots/ in it.
         sync_dir(&self.dir.join(SHOTS_DIR));
@@ -290,6 +314,7 @@ impl OpenSession {
             redactions: self.redactor.count() - self.unsaved_redactions,
             screenshots: self.screenshots,
             dropped: self.dropped,
+            replay,
         };
         write_atomic(&self.dir.join(META_FILE), &serde_json::to_vec_pretty(&meta)?)
             .context("writing meta.json")?;
@@ -301,6 +326,7 @@ impl OpenSession {
 pub struct SessionStore {
     sessions_dir: PathBuf,
     max_session_bytes: u64,
+    max_replay_bytes: u64,
     max_video_bytes: u64,
     open: HashMap<String, OpenSession>,
     /// How many sessions this host has started.
@@ -317,6 +343,7 @@ impl SessionStore {
         Self {
             sessions_dir: sessions_dir.into(),
             max_session_bytes: MAX_SESSION_BYTES,
+            max_replay_bytes: MAX_REPLAY_BYTES,
             max_video_bytes: MAX_VIDEO_BYTES,
             open: HashMap::new(),
             started: 0,
@@ -328,6 +355,12 @@ impl SessionStore {
     /// Sets the most each session may take on disk (default [`MAX_SESSION_BYTES`]).
     pub fn with_size_limit(mut self, bytes: u64) -> Self {
         self.max_session_bytes = bytes;
+        self
+    }
+
+    /// Sets the most each session's replay may take on disk (default [`MAX_REPLAY_BYTES`]).
+    pub fn with_replay_limit(mut self, bytes: u64) -> Self {
+        self.max_replay_bytes = bytes;
         self
     }
 
@@ -452,6 +485,16 @@ impl SessionStore {
                     })?;
                 }
             }
+            FromExtension::Replay {
+                session,
+                segment,
+                seq,
+                events,
+            } => {
+                if let Some(s) = self.open.get_mut(&session) {
+                    s.save_replay(&segment, seq, events)?;
+                }
+            }
             FromExtension::SessionEnd { session, t, reason } => {
                 if self.open.contains_key(&session) {
                     return self.finish(&session, t, &reason).map(Some);
@@ -537,6 +580,10 @@ impl SessionStore {
                 .events
                 .flush()
                 .with_context(|| format!("writing events.jsonl of session {}", session.id))?;
+            session
+                .replay
+                .flush()
+                .with_context(|| format!("session {}", session.id))?;
         }
         Ok(())
     }
@@ -595,6 +642,7 @@ impl SessionStore {
             bytes_written: 0,
             max_bytes: self.max_session_bytes,
             dropped: 0,
+            replay: ReplayLog::new(dir, self.max_replay_bytes),
             last_shot: LastShot::None,
             video: VideoState::None,
             max_video_bytes: self.max_video_bytes,
@@ -701,7 +749,7 @@ pub fn read_records(dir: &Path) -> Result<Vec<Record>> {
     Ok(bytes
         .split(|&b| b == b'\n')
         .filter(|line| !line.trim_ascii().is_empty())
-        .filter_map(|line| serde_json::from_slice(line).ok())
+        .filter_map(|line| crate::json::from_slice(line).ok())
         .collect())
 }
 
@@ -1399,6 +1447,87 @@ mod tests {
             matches!(saved.as_slice(), [(id, Err(_))] if id == "gone"),
             "{saved:?}"
         );
+    }
+
+    fn replay(id: &str, seq: u64, events: Vec<serde_json::Value>) -> FromExtension {
+        FromExtension::Replay {
+            session: id.into(),
+            segment: "seg-1".into(),
+            seq,
+            events,
+        }
+    }
+
+    fn page_with_text(text: &str) -> Vec<serde_json::Value> {
+        vec![
+            json!({"type": 4, "timestamp": 1100, "data": {"href": "https://app.test/?token=abc", "width": 800, "height": 600}}),
+            json!({"type": 2, "timestamp": 1100, "data": {"node": {"type": 0, "id": 1, "childNodes": [
+                {"type": 3, "id": 2, "textContent": text}
+            ]}, "initialOffset": {"top": 0, "left": 0}}}),
+        ]
+    }
+
+    #[test]
+    fn replay_batches_are_redacted_into_their_own_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        store
+            .handle(replay("s1", 0, page_with_text("key Bearer abc123def456ghi789")))
+            .unwrap();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        let replay = fs::read_to_string(dir.join(super::super::replay::REPLAY_FILE)).unwrap();
+        assert_eq!(replay.lines().count(), 2);
+        assert!(!replay.contains("abc123def456ghi789"), "{replay}");
+        let meta: SessionMeta = serde_json::from_slice(&fs::read(dir.join(META_FILE)).unwrap()).unwrap();
+        let replay_meta = meta.replay.expect("a replay was recorded");
+        assert_eq!(replay_meta.events, 2);
+        assert_eq!(replay_meta.bytes, replay.len() as u64);
+        // The start URL's token, the replay's href and its bearer token.
+        assert_eq!(meta.redactions, 3);
+    }
+
+    #[test]
+    fn a_session_without_a_replay_says_nothing_of_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        let raw = fs::read_to_string(dir.join(META_FILE)).unwrap();
+        assert!(!raw.contains("replay"), "{raw}");
+        assert!(!dir.join(super::super::replay::REPLAY_FILE).exists());
+    }
+
+    #[test]
+    fn the_replay_stops_at_its_own_limit_and_counts_toward_the_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path()).with_replay_limit(200);
+        store.handle(start("s1")).unwrap();
+        let text = "x".repeat(300);
+        store.handle(replay("s1", 0, page_with_text(&text))).unwrap();
+        store
+            .handle(FromExtension::Mark {
+                session: "s1".into(),
+                t: 1200.0,
+                text: "still recorded".into(),
+            })
+            .unwrap();
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        let meta: SessionMeta = serde_json::from_slice(&fs::read(dir.join(META_FILE)).unwrap()).unwrap();
+        let replay_meta = meta.replay.unwrap();
+        assert_eq!(replay_meta.events, 1, "the snapshot did not fit");
+        assert_eq!(replay_meta.stopped_at, Some(1100.0));
+        assert_eq!(meta.dropped, 0, "the events file is not cut short");
+        assert!(matches!(&read_records(&dir).unwrap()[1], Record::Mark { .. }));
+
+        // A session whose limit the replay reaches stops the replay, not the events.
+        let mut store = SessionStore::new(tmp.path()).with_size_limit(400);
+        store.handle(start("s2")).unwrap();
+        store.handle(replay("s2", 0, page_with_text(&text))).unwrap();
+        let dir = store.handle(end("s2")).unwrap().unwrap();
+        let meta: SessionMeta = serde_json::from_slice(&fs::read(dir.join(META_FILE)).unwrap()).unwrap();
+        assert!(meta.replay.unwrap().stopped_at.is_some());
+        assert!(fs::metadata(dir.join(EVENTS_FILE)).unwrap().len() < 400);
     }
 
     fn video_start(id: &str) -> FromExtension {

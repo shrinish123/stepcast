@@ -1,0 +1,308 @@
+// content/replay.js run in a node:vm context with a fake rrweb recorder and
+// just enough of a page: batching, segments, stopping, and the style watcher.
+
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import vm from 'node:vm';
+
+const SOURCE = readFileSync(new URL('../content/replay.js', import.meta.url), 'utf8');
+
+/** rrweb's record(), recording the options it was given; `first` are emitted after its first snapshot. */
+function fakeRecord(first = []) {
+  const record = (options) => {
+    record.calls.push(options);
+    record.emit = options.emit;
+    record.running = true;
+    // rrweb starts with a meta event and a full snapshot.
+    options.emit({ type: 4, data: { href: 'https://app.test/', width: 800, height: 600 }, timestamp: 1 });
+    options.emit({ type: 2, data: { node: { type: 0, id: 1, childNodes: [] } }, timestamp: 1 });
+    for (const event of first) options.emit(event);
+    return () => {
+      record.running = false;
+      record.stops += 1;
+    };
+  };
+  record.calls = [];
+  record.stops = 0;
+  record.running = false;
+  record.ids = new Map();
+  record.mirror = {
+    getId: (node) => record.ids.get(node) ?? -1,
+    getNode: (id) => [...record.ids].find(([, known]) => known === id)?.[0] ?? null,
+  };
+  return record;
+}
+
+/** A stylesheet whose rules can change behind rrweb's back, as insertRule does. */
+function fakeSheet(ownerNode, rules) {
+  return {
+    ownerNode,
+    rules: [...rules],
+    get cssRules() {
+      return this.rules.map((cssText) => ({ cssText }));
+    },
+  };
+}
+
+/** Runs replay.js in a fresh top document. */
+function loadPage({ top = true, first = [] } = {}) {
+  const listeners = [];
+  const window = {
+    addEventListener(type, fn, options) {
+      const entry = { type, fn };
+      listeners.push(entry);
+      options?.signal?.addEventListener('abort', () => listeners.splice(listeners.indexOf(entry), 1));
+    },
+  };
+  const page = {
+    record: fakeRecord(first),
+    runtime: { id: 'extension-id', sent: [], reply: { recording: true, replay: true } },
+    document: { styleSheets: [], visibilityState: 'visible' },
+    timers: [],
+    context: null,
+    inject() {
+      vm.runInContext(SOURCE, page.context);
+    },
+    fire(type, event) {
+      for (const entry of listeners.filter((l) => l.type === type)) entry.fn(event);
+    },
+    /** Runs the interval timers (the style watcher). */
+    tickStyles() {
+      for (const timer of page.timers.filter((t) => t.repeat && !t.cleared)) timer.fn();
+    },
+    /** Runs the pending flush timer, as one second passing would. */
+    tickFlush() {
+      for (const timer of page.timers.filter((t) => !t.repeat && !t.cleared)) {
+        timer.cleared = true;
+        timer.fn();
+      }
+    },
+    get batches() {
+      return page.runtime.sent;
+    },
+    get replay() {
+      return page.context.__stepcastReplay;
+    },
+  };
+  page.runtime.sendMessage = (message) => {
+    if (!page.runtime.id) throw new Error('Extension context invalidated.');
+    page.runtime.sent.push(message);
+    return Promise.resolve(page.runtime.reply);
+  };
+  window.top = top ? window : {};
+  const timer = (repeat) => (fn) => {
+    const handle = { fn, repeat, cleared: false };
+    page.timers.push(handle);
+    return handle;
+  };
+  const clear = (handle) => {
+    if (handle) handle.cleared = true;
+  };
+  page.context = vm.createContext({
+    window,
+    chrome: { runtime: page.runtime },
+    document: page.document,
+    rrwebRecord: { record: page.record },
+    crypto: globalThis.crypto,
+    setTimeout: timer(false),
+    setInterval: timer(true),
+    clearTimeout: clear,
+    clearInterval: clear,
+    AbortController,
+    Date,
+    JSON,
+    Uint32Array,
+  });
+  page.inject();
+  return page;
+}
+
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+/** `value`, made in the page's realm, as plain values of this one, so deepEqual can compare it. */
+const plain = (value) => JSON.parse(JSON.stringify(value));
+
+test('records the top document only, with every input masked', () => {
+  assert.equal(loadPage({ top: false }).record.calls.length, 0);
+  const page = loadPage();
+  assert.equal(page.record.calls.length, 1);
+  const options = page.record.calls[0];
+  assert.equal(options.maskAllInputs, true);
+  assert.equal(options.blockSelector, '[data-stepcast-block]');
+  assert.equal(options.slimDOMOptions.script, true);
+  assert.equal(options.recordCanvas, false);
+  assert.equal(options.inlineImages, false);
+  assert.ok(options.sampling.mousemove >= 50, 'pointer moves are throttled');
+});
+
+test('events go out in numbered batches of one segment, within a second', () => {
+  const page = loadPage();
+  assert.equal(page.batches.length, 0, 'not at once');
+  page.record.emit({ type: 3, data: { source: 3, id: 1, x: 0, y: 10 }, timestamp: 2 });
+  page.tickFlush();
+  page.record.emit({ type: 3, data: { source: 3, id: 1, x: 0, y: 20 }, timestamp: 3 });
+  page.tickFlush();
+  assert.deepEqual(page.batches.map((b) => [b.seq, b.events.length]), [[0, 3], [1, 1]]);
+  const [first, second] = page.batches;
+  assert.equal(first.stepcast, 'replay');
+  assert.match(first.segment, /^[A-Za-z0-9-]{1,64}$/);
+  assert.equal(second.segment, first.segment);
+  assert.equal(first.units, first.events.reduce((sum, event) => sum + JSON.stringify(event).length, 0));
+});
+
+test('a large batch goes out at once', () => {
+  const page = loadPage();
+  page.record.emit({ type: 3, data: { source: 0, adds: [], texts: [{ id: 1, value: 'x'.repeat(600 * 1024) }] }, timestamp: 2 });
+  assert.equal(page.batches.length, 1);
+});
+
+test('a first snapshot too large to send ends the document recording', () => {
+  // rrweb emits the first snapshot before record() returns its stop function.
+  const huge = { type: 2, data: { node: { type: 0, id: 1, textContent: 'x'.repeat(9 * 1024 * 1024) } }, timestamp: 1 };
+  const page = loadPage({ first: [huge] });
+  assert.equal(page.record.running, false, "rrweb's own stop ran");
+  assert.equal(page.record.stops, 1);
+  page.tickStyles();
+  page.tickFlush();
+  assert.equal(page.batches.length, 0);
+});
+
+test('a contenteditable editor is recorded as page text, unless marked to be masked', () => {
+  const { maskTextSelector } = loadPage().record.calls[0];
+  assert.match(maskTextSelector, /^\[data-stepcast-mask\]$/);
+});
+
+test('an event too large to send ends the document recording', () => {
+  const page = loadPage();
+  page.record.emit({ type: 3, data: { source: 0, texts: [{ id: 1, value: 'x'.repeat(9 * 1024 * 1024) }] }, timestamp: 2 });
+  assert.equal(page.record.running, false);
+  page.tickFlush();
+  assert.equal(page.batches.length, 0, 'what was queued goes nowhere');
+});
+
+test('injecting again in a document that records does nothing; a new document starts a new segment', () => {
+  const page = loadPage();
+  page.inject();
+  assert.equal(page.record.calls.length, 1);
+  page.tickFlush();
+  const next = loadPage();
+  next.tickFlush();
+  assert.notEqual(next.batches[0].segment, page.batches[0].segment);
+  assert.equal(next.batches[0].seq, 0);
+});
+
+test('the disarm hands back what was not sent and stops', () => {
+  const page = loadPage();
+  const rest = page.context.__stepcastReplayDisarm();
+  assert.equal(page.record.running, false);
+  assert.deepEqual(plain(rest.events.map((event) => event.type)), [4, 2]);
+  assert.equal(rest.seq, 0);
+  assert.equal(page.context.__stepcastReplayDisarm(), null, 'once');
+  page.tickFlush();
+  assert.equal(page.batches.length, 0);
+});
+
+test('an answer that the replay is full or the tab not recorded stops the recording', async () => {
+  const page = loadPage();
+  page.runtime.reply = { recording: true, replay: false };
+  page.tickFlush();
+  await tick();
+  assert.equal(page.record.running, false);
+  const other = loadPage();
+  other.runtime.reply = { recording: false };
+  other.tickFlush();
+  await tick();
+  assert.equal(other.record.running, false);
+});
+
+test('a page put in the back/forward cache stops, and a new injection after its restore starts again', () => {
+  const page = loadPage();
+  page.fire('pagehide', { persisted: true });
+  assert.equal(page.batches.length, 1, 'what was queued is sent first');
+  assert.equal(page.record.running, false);
+  page.inject();
+  assert.equal(page.record.calls.length, 2);
+  page.tickFlush();
+  assert.notEqual(page.batches[1].segment, page.batches[0].segment);
+  assert.equal(page.batches[1].seq, 0);
+});
+
+test('a reloaded extension stops the copy it left behind', () => {
+  const page = loadPage();
+  page.runtime.id = undefined;
+  page.tickStyles();
+  assert.equal(page.record.running, false);
+});
+
+test('stylesheet rules inserted by page scripts are added to the replay', () => {
+  const page = loadPage();
+  const styleNode = {};
+  page.record.ids.set(styleNode, 42);
+  const sheet = fakeSheet(styleNode, ['.a{color:red}', '.z{color:blue}']);
+  page.document.styleSheets.push(sheet);
+  // A full snapshot notes every stylesheet's rules, as it holds them.
+  page.record.emit({ type: 2, data: {}, timestamp: 5 });
+  page.tickFlush();
+  sheet.rules.splice(1, 0, '.b{color:green}', '.c{margin:0}');
+  sheet.rules.shift();
+  page.tickStyles();
+  page.tickStyles();
+  page.tickFlush();
+  const changes = page.batches.at(-1).events.map((event) => event.data);
+  // Deletions first, in an event of their own: rrweb's replayer applies an
+  // event's insertions before its deletions.
+  assert.deepEqual(plain(changes), [
+    { source: 8, id: 42, removes: [{ index: 0 }] },
+    {
+      source: 8,
+      id: 42,
+      adds: [
+        { rule: '.b{color:green}', index: 0 },
+        { rule: '.c{margin:0}', index: 1 },
+      ],
+    },
+  ]);
+  // Applied in order, the deletions then the insertions give the page's rules.
+  const replayed = ['.a{color:red}', '.z{color:blue}'];
+  for (const change of changes) {
+    for (const { rule, index } of change.adds ?? []) replayed.splice(index, 0, rule);
+    for (const { index } of change.removes ?? []) replayed.splice(index, 1);
+  }
+  assert.deepEqual(replayed, sheet.rules);
+});
+
+test('a stylesheet a mutation adds is noted as rrweb recorded it', () => {
+  const page = loadPage();
+  const styleNode = { sheet: null };
+  styleNode.sheet = fakeSheet(styleNode, ['#done{color:red}']);
+  page.record.ids.set(styleNode, 50);
+  page.document.styleSheets.push(styleNode.sheet);
+  const body = { type: 2, id: 49, tagName: 'div', childNodes: [{ type: 2, id: 50, tagName: 'style', childNodes: [] }] };
+  page.record.emit({ type: 3, data: { source: 0, adds: [{ parentId: 1, nextId: null, node: body }] }, timestamp: 6 });
+  // A rule the page inserts before the watcher first looks.
+  styleNode.sheet.rules.push('.later{}');
+  page.tickStyles();
+  page.tickFlush();
+  const added = page.batches.at(-1).events.filter((event) => event.data.source === 8);
+  assert.deepEqual(plain(added.map((event) => event.data)), [{ source: 8, id: 50, adds: [{ rule: '.later{}', index: 1 }] }]);
+});
+
+test('stylesheets that cannot be read or have no recorded node are left alone', () => {
+  const page = loadPage();
+  const unrecorded = fakeSheet({}, ['.a{}']);
+  const crossOrigin = {
+    ownerNode: {},
+    get cssRules() {
+      throw new Error('SecurityError');
+    },
+  };
+  page.document.styleSheets.push(unrecorded, crossOrigin);
+  page.record.emit({ type: 2, data: {}, timestamp: 5 });
+  page.tickFlush();
+  const sent = page.batches.length;
+  unrecorded.rules.push('.b{}');
+  page.tickStyles();
+  page.tickFlush();
+  assert.equal(page.batches.length, sent);
+});

@@ -105,12 +105,12 @@ export function droppedEvent(count) {
 }
 
 /** Run in the page's world of every frame: stops page-console.js. */
-function disarmPage() {
+function disarmConsoleScript() {
   globalThis.__stepcastConsole?.disarm();
 }
 
 /** Run in the isolated world of every frame: stops console-relay.js after it sent what it has. */
-function disarmRelay() {
+function disarmConsoleRelay() {
   globalThis.__stepcastConsoleRelay?.disarm();
 }
 
@@ -147,6 +147,6 @@ export async function armConsole(tabId, ms, stillWanted = () => true) {
 
 /** Stops reporting the console of `tabId`: what is waiting is sent first. */
 export async function disarmConsole(tabId, ms) {
-  await everyFrame(tabId, { func: disarmPage, world: 'MAIN' }, ms);
-  await everyFrame(tabId, { func: disarmRelay }, ms);
+  await everyFrame(tabId, { func: disarmConsoleScript, world: 'MAIN' }, ms);
+  await everyFrame(tabId, { func: disarmConsoleRelay }, ms);
 }

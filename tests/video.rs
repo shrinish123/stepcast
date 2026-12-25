@@ -323,7 +323,7 @@ fn a_report_without_video_is_as_before() {
     fs::write(dir.join("events.jsonl"), events.join("\n")).unwrap();
     let html = build(dir, VideoMode::Auto);
     assert!(!html.contains("<video"));
-    assert!(!html.contains("with-video\">"));
+    assert!(!html.contains("class=\"with-media\""));
     assert!(!html.contains("data-at="));
     assert!(html.contains("<span class=\"time\">0.2s</span>"));
     assert!(!policy(&html).contains("media-src"));
@@ -365,4 +365,169 @@ fn a_video_that_could_not_start_or_went_missing_is_explained() {
     fs::write(dir.join("events.jsonl"), events.join("\n")).unwrap();
     let html = build(dir, VideoMode::Embed);
     assert!(!html.contains("data:video/webm"));
+}
+
+/// A session with a page replay as well as a video: the report shows both
+/// beside the steps, one at a time with a switch, a step seeks both, and
+/// the policy allows exactly the replay's scripts and the video's source.
+#[test]
+fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = SessionStore::new(tmp.path());
+    handle(
+        &mut store,
+        FromExtension::SessionStart {
+            session: SESSION.into(),
+            t: 1000.0,
+            url: "https://app.test/board".into(),
+            title: "Board".into(),
+            request: None,
+        },
+    );
+    handle(
+        &mut store,
+        FromExtension::VideoStart {
+            session: SESSION.into(),
+            t: 1250.0,
+            source: VideoSource::Tab,
+            mime: "video/webm".into(),
+        },
+    );
+    handle(&mut store, chunk(0, WEBM_START));
+    handle(
+        &mut store,
+        FromExtension::Replay {
+            session: SESSION.into(),
+            segment: "seg-1".into(),
+            seq: 0,
+            events: vec![
+                serde_json::json!({"type": 4, "timestamp": 1100, "data": {"href": "https://app.test/board", "width": 800, "height": 600}}),
+                serde_json::json!({"type": 2, "timestamp": 1100, "data": {"initialOffset": {"top": 0, "left": 0}, "node": {"type": 0, "id": 1, "childNodes": [
+                    {"type": 3, "id": 2, "textContent": "Token: Bearer abcdefghij0123456789"}
+                ]}}}),
+            ],
+        },
+    );
+    handle(
+        &mut store,
+        FromExtension::Step {
+            session: SESSION.into(),
+            t: 2500.0,
+            kind: StepKind::Click,
+            element: Element {
+                role: "button".into(),
+                name: "Add card".into(),
+                ..Element::default()
+            },
+            url: "https://app.test/board".into(),
+            value: None,
+        },
+    );
+    handle(
+        &mut store,
+        FromExtension::VideoEnd {
+            session: SESSION.into(),
+            t: 4900.0,
+            reason: "stopped".into(),
+        },
+    );
+    let dir = handle(
+        &mut store,
+        FromExtension::SessionEnd {
+            session: SESSION.into(),
+            t: 5000.0,
+            reason: "stopped".into(),
+        },
+    )
+    .unwrap();
+
+    let html = build(&dir, VideoMode::Auto);
+    // One column beside the steps holds both, with a switch between them.
+    assert_eq!(html.matches(r#"<div class="with-media">"#).count(), 1);
+    assert!(html.contains(r#"<main class="has-media">"#));
+    assert!(html.contains(r##"<a href="#media">Replay and video</a>"##));
+    assert!(html.contains(r#"<div class="media-switch" role="tablist""#));
+    let replay = html.find(r#"<section class="panel replay" id="replay""#).unwrap();
+    let video = html
+        .find(r#"<section class="panel video-panel" id="video""#)
+        .unwrap();
+    let steps = html.find(r#"id="steps""#).unwrap();
+    assert!(
+        replay < video && video < steps,
+        "the replay, the video, then the steps"
+    );
+    // Each step seeks both, timed from the recording's start.
+    assert!(html.contains(r#"data-start="1000""#));
+    assert!(html.contains("data-offset=\"250\""));
+    assert!(html.contains(r#"data-at="1500""#));
+    assert!(html.contains(r#"aria-label="Show the replay and the video at 1.5s""#));
+    assert!(html.contains("The replay masks what was typed"));
+    assert!(html.contains("Screenshots and the video show the page"));
+    assert!(!html.contains("abcdefghij0123456789"));
+
+    // The policy: every script that runs, by its hash, and the video's source.
+    let policy = policy(&html);
+    assert!(policy.contains("img-src data:;"), "{policy}");
+    assert!(policy.contains("media-src data:;"), "{policy}");
+    let hashes = policy.matches("'sha256-").count();
+    let mut scripts = 0;
+    for chunk in html.split("<script").skip(1) {
+        let (attributes, rest) = chunk.split_once('>').unwrap();
+        let (body, _) = rest.split_once("</script>").unwrap();
+        if attributes.is_empty() {
+            scripts += 1;
+            let hash = format!(
+                "'sha256-{}'",
+                STANDARD.encode(<sha2::Sha256 as sha2::Digest>::digest(body.as_bytes()))
+            );
+            assert!(
+                policy.contains(&hash),
+                "a script runs that the policy does not name"
+            );
+        }
+    }
+    assert_eq!(
+        (scripts, hashes),
+        (3, 3),
+        "the report's, rrweb's replayer and the player"
+    );
+
+    // A video too large to embed plays from beside the report, with the replay.
+    File::options()
+        .write(true)
+        .open(dir.join(VIDEO_FILE))
+        .unwrap()
+        .set_len(report::EMBED_VIDEO_BYTES + 1)
+        .unwrap();
+    let html = build(&dir, VideoMode::Auto);
+    assert!(html.contains("src=\"video.webm\""));
+    let beside = self::policy(&html);
+    assert!(beside.contains("media-src 'self' file:;"), "{beside}");
+    assert_eq!(beside.matches("'sha256-").count(), 3);
+
+    // Without the video, the replay stays, alone, and no media may load.
+    let html = build(&dir, VideoMode::Omit);
+    assert!(html.contains(r#"id="replay""#));
+    assert!(!html.contains("<video"));
+    assert!(!html.contains(r#"class="media-switch""#));
+    assert!(html.contains(r#"aria-label="Show the replay at 1.5s""#));
+    let without = self::policy(&html);
+    assert!(!without.contains("media-src"), "{without}");
+    assert_eq!(without.matches("'sha256-").count(), 3);
+}
+
+/// A video without a replay: one panel, no switch, and only the report's own script.
+#[test]
+fn a_report_with_only_a_video_has_no_replay_scripts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = SessionStore::new(tmp.path());
+    let dir = record(&mut store, &[WEBM_START], Some("stopped"));
+    let html = build(&dir, VideoMode::Auto);
+    assert!(html.contains(r#"<div class="with-media">"#));
+    assert!(html.contains(r##"<a href="#media">Video</a>"##));
+    assert!(!html.contains(r#"class="media-switch""#));
+    assert!(!html.contains(r#"id="replay""#));
+    assert!(!html.contains("data-start="));
+    assert_eq!(html.matches("<script").count(), 1);
+    assert_eq!(policy(&html).matches("'sha256-").count(), 1);
 }

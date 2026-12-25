@@ -229,6 +229,63 @@ fn an_unreadable_meta_json_is_reported() {
     assert!(html.contains("Ended early: the tab was closed"));
 }
 
+#[test]
+fn a_recorded_replay_plays_in_the_report_without_its_secrets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = SessionStore::new(tmp.path());
+    let id = "2026-12-24T10-00-00-000";
+    session(
+        &mut store,
+        FromExtension::SessionStart {
+            session: id.into(),
+            t: 1000.0,
+            url: "https://app.test/".into(),
+            title: "App".into(),
+            request: None,
+        },
+    );
+    let events = vec![
+        json!({"type": 4, "timestamp": 1100, "data": {"href": "https://app.test/", "width": 1280, "height": 720}}),
+        json!({"type": 2, "timestamp": 1100, "data": {"initialOffset": {"top": 0, "left": 0}, "node": {"type": 0, "id": 1, "childNodes": [
+            {"type": 2, "id": 2, "tagName": "html", "attributes": {}, "childNodes": [
+                {"type": 2, "id": 3, "tagName": "body", "attributes": {"data-api-key": "key-9f8e7d6c5b4a3f2e1d0c"}, "childNodes": [
+                    {"type": 3, "id": 4, "textContent": "Token: Bearer abcdefghij0123456789"}
+                ]}
+            ]}
+        ]}}}),
+    ];
+    session(
+        &mut store,
+        FromExtension::Replay {
+            session: id.into(),
+            segment: "seg-1".into(),
+            seq: 0,
+            events,
+        },
+    );
+    let dir = store
+        .handle(FromExtension::SessionEnd {
+            session: id.into(),
+            t: 2000.0,
+            reason: "stopped".into(),
+        })
+        .unwrap()
+        .unwrap();
+    let html = std::fs::read_to_string(report::build(&dir).unwrap()).unwrap();
+    assert!(html.contains(r#"<section class="panel replay" id="replay""#));
+    let (_, rest) = html.split_once(r#"id="replay-events">"#).unwrap();
+    let (packed, _) = rest.split_once("</script>").unwrap();
+    use base64::Engine;
+    let gzip = base64::engine::general_purpose::STANDARD.decode(packed).unwrap();
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(gzip.as_slice()), &mut text).unwrap();
+    let events: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(!text.contains("abcdefghij0123456789"), "{text}");
+    assert!(!text.contains("key-9f8e7d6c5b4a3f2e1d0c"), "{text}");
+    assert!(!html.contains("abcdefghij0123456789"));
+}
+
 /// A WebP, a JPEG (from a browser that cannot encode WebP) and unchanged
 /// screenshots in one session, each embedded with its own type, once.
 #[test]

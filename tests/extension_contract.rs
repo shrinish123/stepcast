@@ -54,6 +54,7 @@ fn from_extension_type(msg: &FromExtension) -> &'static str {
         FromExtension::Step { .. } => "step",
         FromExtension::Mark { .. } => "mark",
         FromExtension::Shot { .. } => "shot",
+        FromExtension::Replay { .. } => "replay",
         FromExtension::SessionEnd { .. } => "session-end",
         FromExtension::VideoStart { .. } => "video-start",
         FromExtension::VideoChunk { .. } => "video-chunk",
@@ -62,7 +63,7 @@ fn from_extension_type(msg: &FromExtension) -> &'static str {
         FromExtension::ShotSkipped { .. } => "shot-skipped",
     }
 }
-const FROM_EXTENSION_TYPES: [&str; 13] = [
+const FROM_EXTENSION_TYPES: [&str; 14] = [
     "hello",
     "error",
     "session-start",
@@ -70,6 +71,7 @@ const FROM_EXTENSION_TYPES: [&str; 13] = [
     "step",
     "mark",
     "shot",
+    "replay",
     "session-end",
     "video-start",
     "video-chunk",
