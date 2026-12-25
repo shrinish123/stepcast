@@ -48,7 +48,7 @@ function fakeSheet(ownerNode, rules) {
 }
 
 /** Runs replay.js in a fresh top document. */
-function loadPage({ top = true, first = [], fields = false } = {}) {
+function loadPage({ top = true, first = [], fields = false, passwords = [] } = {}) {
   const listeners = [];
   const window = {
     addEventListener(type, fn, options) {
@@ -60,7 +60,7 @@ function loadPage({ top = true, first = [], fields = false } = {}) {
   const page = {
     record: fakeRecord(first),
     runtime: { id: 'extension-id', sent: [], reply: { recording: true, replay: true } },
-    document: { styleSheets: [], visibilityState: 'visible' },
+    document: { styleSheets: [], visibilityState: 'visible', querySelectorAll: () => passwords },
     timers: [],
     context: null,
     inject() {
@@ -116,6 +116,7 @@ function loadPage({ top = true, first = [], fields = false } = {}) {
     JSON,
     Uint32Array,
     getComputedStyle: (el) => ({ getPropertyValue: (name) => el.style?.[name] ?? '' }),
+    WeakRef,
   });
   if (fields) vm.runInContext(FIELDS, page.context);
   page.inject();
@@ -191,6 +192,7 @@ class FakeElement {
     this.textContent = text;
     this.innerText = text;
     this.labels = [];
+    this.isConnected = true;
     if (tag === 'input') this.type = type ?? attrs.type ?? 'text';
   }
 
@@ -249,6 +251,32 @@ test('the replay masks the fields whose steps are redacted, and keeps the others
   const marked = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
   assert.equal(maskInputFn('Sam', new FakeElement('input', { attrs: { name: 'name' }, parent: marked })), '***');
   assert.equal(maskInputFn('x', null), '*', 'no element is masked');
+});
+
+test('a file picker, a former password field and a classifier that throws are masked', () => {
+  const page = loadPage({ fields: true });
+  const { maskInputFn, maskTextFn } = page.record.calls[0];
+  assert.equal(maskInputFn('C:\\fakepath\\a.pdf', new FakeElement('input', { attrs: { type: 'file' } })), '*'.repeat(17));
+  assert.equal(maskInputFn('hunter2', new FakeElement('input', { attrs: { 'data-rr-is-password': 'true' } })), '*******');
+  const broken = new FakeElement('input', { attrs: { name: 'q' } });
+  broken.getAttribute = () => {
+    throw new Error('detached');
+  };
+  assert.equal(maskInputFn('abc', broken), '***');
+  const editor = new FakeElement('p', { editable: true });
+  editor.closest = () => {
+    throw new Error('detached');
+  };
+  assert.equal(maskTextFn('ab c', editor), '** *');
+});
+
+test('every password field in the page is noted secret when the recording arms', () => {
+  const field = new FakeElement('input', { attrs: { type: 'password', name: 'pw2' } });
+  const page = loadPage({ fields: true, passwords: [field] });
+  // Shown as text by its button before anything is typed.
+  field.type = 'text';
+  field.attrs.type = 'text';
+  assert.equal(page.record.calls[0].maskInputFn('PWBEFORE', field), '********');
 });
 
 test('a field found secret once stays masked, however the page changes it', () => {

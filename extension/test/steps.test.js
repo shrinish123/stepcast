@@ -70,6 +70,8 @@ class FakeElement {
     // As in the DOM, an element at the top of a shadow tree has no parent element.
     this.parentElement = parent instanceof FakeElement ? parent : null;
     this.style = {};
+    // In the page; a test takes it out to replace it.
+    this.isConnected = true;
     this.isContentEditable = false;
     this.innerText = text;
     this.textContent = text;
@@ -122,7 +124,7 @@ function fakeRuntime(id = 'extension-id') {
 }
 
 /** Runs steps.js in a fresh page; returns the page and what it sent. */
-function loadPage() {
+function loadPage({ fields = true } = {}) {
   const document = { ...eventTarget(), visibilityState: 'visible' };
   const window = eventTarget();
   const page = {
@@ -134,7 +136,7 @@ function loadPage() {
     now: undefined,
     /** Runs steps.js again in the same document, as an injection would. */
     inject() {
-      vm.runInContext(FIELDS, page.context);
+      if (fields) vm.runInContext(FIELDS, page.context);
       vm.runInContext(SOURCE, page.context);
     },
     /**
@@ -170,6 +172,7 @@ function loadPage() {
     AbortController,
     // The page's clock: real time unless a test sets `page.now`.
     Date: { now: () => page.now ?? Date.now() },
+    WeakRef,
   });
   page.inject();
   return page;
@@ -889,4 +892,97 @@ test('a field marked when it got focus is noted secret for the replay too', () =
   page.fire('change', field);
   assert.equal(page.sent[0].value, '[redacted]');
   assert.equal(page.context.__stepcastFields.isSecretField(field), true, 'the replay asks the same classifier');
+});
+
+test('a stale first keystroke, from typing never reported, does not time the next typing', () => {
+  const page = loadPage();
+  const field = new FakeElement('input', { attrs: { name: 'title' }, props: { value: '' } });
+  page.now = 1_000;
+  page.fire('focusin', field);
+  field.value = 'x';
+  page.fire('input', field);
+  // Undone before leaving: no change event, no step.
+  field.value = '';
+  page.fire('focusout', field);
+  page.now = 9_000;
+  page.fire('focusin', field);
+  field.value = 'Draft';
+  page.fire('input', field);
+  page.now = 9_500;
+  page.fire('change', field);
+  assert.deepEqual(page.sent.map((m) => [m.t, m.value]), [[9_000, 'Draft']]);
+});
+
+test('a password field shown as text before anything is typed stays secret', () => {
+  const page = loadPage();
+  const field = new FakeElement('input', { attrs: { type: 'password', name: 'pw2' }, props: { value: '' } });
+  page.document.querySelectorAll = (selector) => (selector.startsWith('input[type=password') ? [field] : []);
+  page.inject();
+  // The show-password button makes it a text field; then the person types.
+  field.type = 'text';
+  field.attrs.type = 'text';
+  page.fire('focusin', field);
+  field.value = 'PWBEFORE_secret2';
+  page.fire('input', field);
+  page.fire('change', field);
+  assert.equal(page.sent[0].value, '[redacted]');
+});
+
+test('a field focused as a password stays secret once shown as text', () => {
+  const page = loadPage();
+  const field = new FakeElement('input', { attrs: { type: 'password', name: 'pw' }, props: { value: '' } });
+  page.fire('focusin', field);
+  field.type = 'text';
+  field.attrs.type = 'text';
+  field.value = 'PWTOGGLE_secret1';
+  page.fire('change', field);
+  assert.equal(page.sent[0].value, '[redacted]');
+});
+
+test('a text field that takes the place of a secret one, by name or id, is secret', () => {
+  const page = loadPage();
+  const old = new FakeElement('input', { attrs: { type: 'password', name: 'p3', id: 'pw3' }, props: { value: 'PWSWAP' } });
+  page.fire('focusin', old);
+  old.isConnected = false;
+  const swapped = new FakeElement('input', { attrs: { type: 'text', name: 'p3', id: 'pw3' }, props: { value: 'PWSWAP_secret3' } });
+  page.fire('change', swapped);
+  assert.equal(page.sent[0].value, '[redacted]');
+  // While the secret one is still in the page, a field of the same name is not its replacement.
+  const other = new FakeElement('input', { attrs: { type: 'password', name: 'q2' }, props: { value: '' } });
+  page.fire('focusin', other);
+  page.fire('change', new FakeElement('input', { attrs: { name: 'q2' }, props: { value: 'plain' } }));
+  assert.equal(page.sent[1].value, 'plain');
+});
+
+test('rrweb\'s mark of a former password field, short numeric codes and secret parts of names are secret', () => {
+  for (const attrs of [
+    { name: 'p', 'data-rr-is-password': 'true' },
+    { name: 'code', inputmode: 'numeric', maxlength: '6' },
+    { name: 'userPassword' },
+    { name: 'authtoken' },
+    { name: 'smscode' },
+    { autocomplete: 'CC-NUMBER' },
+  ]) {
+    const page = loadPage();
+    page.fire('change', new FakeElement('input', { attrs, props: { value: '481516' } }));
+    assert.equal(page.sent[0].value, '[redacted]', JSON.stringify(attrs));
+  }
+  const page = loadPage();
+  page.fire('change', new FakeElement('input', { attrs: { name: 'zipcode', inputmode: 'numeric', maxlength: '6' }, props: { value: '560001' } }));
+  assert.equal(page.sent[0].value, '560001');
+});
+
+test('a file picker reports how many files, never their path', () => {
+  const page = loadPage();
+  const field = new FakeElement('input', { attrs: { type: 'file', name: 'attachment' }, props: { value: 'C:\\fakepath\\salary.pdf', files: [{}] } });
+  page.fire('change', field);
+  assert.equal(page.sent[0].value, '1 file(s)');
+  assert.equal(page.context.__stepcastFields.isSecretValue(field), true, 'the replay masks the path');
+});
+
+test('without the fields classifier, steps are still recorded with every value redacted', () => {
+  const page = loadPage({ fields: false });
+  page.fire('change', new FakeElement('input', { attrs: { name: 'q' }, props: { value: 'plain' } }));
+  page.fire('click', new FakeElement('button', { text: 'Go' }));
+  assert.deepEqual(page.sent.map((m) => [m.kind, m.value ?? null, m.element.name]), [['input', '[redacted]', ''], ['click', null, '']]);
 });

@@ -175,7 +175,6 @@ export class Settler {
     return after === 0 || within(after) || (step.kind === 'input' && within(next.at - step.at));
   }
 
-
   /**
    * A request started (Network.requestWillBeSent). `document` marks the
    * top frame's new document; `foreign` a request of a frame from another

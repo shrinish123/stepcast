@@ -47,7 +47,29 @@
 
   // What an element is called and whether its value is secret, shared with
   // content/replay.js so the steps and the replay mask the same fields.
-  const fields = globalThis.__stepcastFields;
+  // Without it (a stale or partial injection), steps are still recorded,
+  // with every value [redacted] and no element named by its text.
+  const FAIL_CLOSED = {
+    ACTIONABLE: 'a[href],button,input,select,textarea,summary,label,[onclick],[role=button],[role=link]',
+    attr: (el, name) => el.getAttribute?.(name) ?? '',
+    clip: (text, max = 80) => (typeof text === 'string' ? text : '').replace(/\s+/g, ' ').trim().slice(0, max),
+    inputType: (el) => (['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(el.tagName) && typeof el.type === 'string' ? el.type.toLowerCase() : ''),
+    accessibleName: () => '',
+    editingHost(el) {
+      if (!el?.isContentEditable) return null;
+      let host = el;
+      while (host.parentElement?.isContentEditable) host = host.parentElement;
+      return host;
+    },
+    isMasked: () => true,
+    touchesMask: () => true,
+    isSecretEditor: () => true,
+    isSecretField: () => true,
+    isSecretValue: () => true,
+    markSecret: () => {},
+    noteSecretFields: () => {},
+  };
+  const fields = globalThis.__stepcastFields ?? FAIL_CLOSED;
   const { attr, clip, inputType, accessibleName, editingHost, isMasked, touchesMask, isSecretEditor } = fields;
 
   const MAX_VALUE = 200;
@@ -96,14 +118,14 @@
 
   /** The value to report for a changed field, or undefined for none. */
   function changedValue(el) {
+    // The path of a picked file names local folders; the count is enough
+    // (the replay masks the path).
+    if (inputType(el) === 'file') return `${el.files?.length ?? 0} file(s)`;
     // A select holding an option the app marked is secret too.
     if (fields.isSecretValue(el)) return REDACTED;
-    const type = inputType(el);
     if (el.tagName === 'SELECT') {
       return clip([...el.selectedOptions].map((option) => option.label).join(', '), MAX_VALUE);
     }
-    // The path of a picked file names local folders; the count is enough.
-    if (type === 'file') return `${el.files?.length ?? 0} file(s)`;
     if (typeof el.value === 'string') return clip(el.value, MAX_VALUE);
     return undefined;
   }
@@ -241,6 +263,12 @@
       el && el.matches(TEXT_INPUT) && typeof el.value === 'string' ? { el, value: el.value, masked: isMasked(el) } : null;
     // So the replay masks it as its step will, wherever the page moves it.
     if (focused?.masked) fields.markSecret(el);
+    // Classified now, before a show-password button can make it look plain.
+    if (el && typeof el.value === 'string') {
+      fields.isSecretField(el);
+      // Typing that started before, never reported, is not this typing's.
+      typingSince.delete(el);
+    }
   }
 
   /** Reports the focused field's typing, which its change event would report later. */
@@ -328,6 +356,7 @@
     if (edit && editingHost(el) === edit.host) flushEdit();
     // Its change event, if any, came first.
     if (focused?.el === el) focused = null;
+    if (el) typingSince.delete(el);
   }
 
   function onSubmit(event) {
@@ -379,6 +408,9 @@
 
   function arm() {
     arms += 1;
+    // A password field shown as text before anything is typed stays masked;
+    // each injection (a new page, a reattach) looks again.
+    fields.noteSecretFields(document);
     if (controller) return;
     controller = new AbortController();
     watched = new WeakSet();

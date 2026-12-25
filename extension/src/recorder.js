@@ -551,8 +551,7 @@ export class Recorder {
       this.starting.delete(tab.id);
     }
     // The host has its answer; nothing from here on throws.
-    await this.noteEnvironment(session, 'start');
-    await this.injectStepListener(session);
+    await Promise.all([this.noteEnvironment(session, 'start'), this.injectStepListener(session)]);
     await this.findTopFrame(session);
     // Waited for, as before the merge: the recorder's start resolves with
     // the page recorded for the replay. (`stepcast start` is answered at the

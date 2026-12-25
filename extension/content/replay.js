@@ -124,12 +124,22 @@
   }
   const MASKING = {
     maskTextSelector: '[data-stepcast-mask],[contenteditable]:not([contenteditable=false])',
-    maskInputFn: (text, element) => (fields && element && !fields.isSecretValue(element) ? text : '*'.repeat(text.length)),
+    maskInputFn: (text, element) => {
+      try {
+        return fields && element && !fields.isSecretValue(element) ? text : '*'.repeat(text.length);
+      } catch {
+        return '*'.repeat(text.length);
+      }
+    },
     maskTextFn: (text, element) => {
-      if (!fields || !element || fields.isMasked(element)) return stars(text);
-      const host = fields.editingHost(element);
-      // Text inside an editor's non-editable part is page text.
-      return host && secretEditor(host) ? stars(text) : text;
+      try {
+        if (!fields || !element || fields.isMasked(element)) return stars(text);
+        const host = fields.editingHost(element);
+        // Text inside an editor's non-editable part is page text.
+        return host && secretEditor(host) ? stars(text) : text;
+      } catch {
+        return stars(text);
+      }
     },
   };
 
@@ -324,6 +334,8 @@
     if (stopRecording || typeof record !== 'function') return;
     segment = newSegment();
     seq = 0;
+    // A password field shown as text before anything is typed stays masked.
+    fields?.noteSecretFields?.(document);
     controller = new AbortController();
     window.addEventListener('pagehide', onPageHide, { capture: true, signal: controller.signal });
     starting = true;
