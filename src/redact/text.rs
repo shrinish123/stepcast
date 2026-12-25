@@ -174,6 +174,11 @@ fn card_spans(text: &str) -> Vec<Range<usize>> {
     spans
 }
 
+/// Whether `text` is one card number, whole, as [`card_spans`] finds them.
+pub(super) fn is_card_number_text(text: &str) -> bool {
+    card_spans(text).first() == Some(&(0..text.len()))
+}
+
 /// How many bytes at `i` join two groups of a card number's digits: a run
 /// of white space (ASCII, no-break U+00A0, the U+2000 to U+200A spaces,
 /// U+202F, U+3000), or one `-`, `.`, `/`, `+`, or `%20`; `None` for none.

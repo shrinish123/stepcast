@@ -255,6 +255,7 @@ impl Redactor {
                 }
             }
             Value::String(text) => self.redact_string(text),
+            Value::Number(n) if is_card_number_value(n) => self.mask_leaf(value, Recall::IfTokenLike),
             _ => {}
         }
     }
@@ -332,6 +333,7 @@ impl Redactor {
     fn redact_field(&mut self, key: &str, child: &mut Value) {
         let FieldKey { facts, url } = self.field_key(key);
         match child {
+            Value::Number(n) if is_card_number_value(n) => self.mask_leaf(child, Recall::IfTokenLike),
             Value::Number(_) if facts.counter => {}
             // `{"Authorization": "Bearer …"}` keeps its scheme, as the header does.
             Value::String(text) if facts.authorization && starts_with_auth_scheme(text) => {
@@ -529,6 +531,16 @@ impl Redactor {
 
 /// Whether a value is exactly what this module writes in place of a secret:
 /// the mask, or an auth scheme followed by it (`Bearer [redacted]`).
+/// A card number written as a JSON number (`{"n": 4111111111111111}`), as
+/// the text passes find one in text: 13 to 19 digits that pass the Luhn
+/// check and start as a card network's do.
+fn is_card_number_value(n: &serde_json::Number) -> bool {
+    let Some(n) = n.as_u64().filter(|&n| n >= 1_000_000_000_000) else {
+        return false;
+    };
+    text::is_card_number_text(&n.to_string())
+}
+
 /// `AKIA…` or `ASIA…`: an AWS access key ID (20 characters).
 fn is_aws_key_id(value: &str) -> bool {
     value.len() == 20
@@ -703,6 +715,21 @@ fn is_url_key(key: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn card_numbers_stored_as_json_numbers_are_masked() {
+        let mut r = Redactor::new();
+        let mut v = json!({"n": 4111111111111111u64, "tokens": 5555555555554444u64, "list": [4242424242424242u64, 7],
+            "ts": 1700000000000u64, "id": 4111111111111112u64, "big": 12345678901234567u64});
+        r.redact_json(&mut v);
+        assert_eq!(v["n"], MASK);
+        assert_eq!(v["tokens"], MASK);
+        assert_eq!(v["list"], json!([MASK, 7]));
+        // A timestamp, a number failing the Luhn check, one no network starts with: kept.
+        assert_eq!(v["ts"], 1700000000000u64);
+        assert_eq!(v["id"], 4111111111111112u64);
+        assert_eq!(v["big"], 12345678901234567u64);
+    }
 
     #[test]
     fn aws_secret_keys_beside_their_id_or_under_an_aws_name() {

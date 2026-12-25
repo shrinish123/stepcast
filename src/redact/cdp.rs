@@ -888,6 +888,7 @@ mod tests {
             format!("{list}{{\"cfg\":{{\"auth\":{{\"password\":\"Hunter2Hunter2!\",\"more\":{{\"x\":"),
             format!("{list}{{\"s\":\"esc \\\" quote and \\u0041 then"),
             format!("{list}{{\"n\":12345"),
+            format!("{list}{{\"card\":{{\"n\":4111111111111111,\"m\":[5555555555554444,1],\"z\":12"),
         ] {
             let mut r = Redactor::new();
             let mut p = json!({"requestId": "1", "mimeType": "application/json", "base64Encoded": false, "body": cut, "truncated": true});
@@ -898,6 +899,10 @@ mod tests {
                 "a pair before the cut is masked"
             );
             assert!(!out.contains("Hunter2Hunter2!") && !out.contains("Zz9Yy8Xx7Ww6"));
+            assert!(
+                !out.contains("4111111111111111") && !out.contains("5555555555554444"),
+                "card numbers as JSON numbers"
+            );
             let value: serde_json::Value = serde_json::from_str(out).expect("the stored body is JSON again");
             assert!(value.as_array().unwrap().len() > 1000);
             assert!(out.contains("plain text"), "ordinary values stay");
