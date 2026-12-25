@@ -280,10 +280,11 @@ impl SecretMemory {
     }
 
     /// Replaces every remembered value in `text` with `mask`, longest match
-    /// first. Returns the new text and how many values were replaced.
-    pub fn mask_in(&mut self, text: &str, mask: &str) -> (String, usize) {
+    /// first. Returns the new text, `None` when nothing was replaced, and how
+    /// many values were replaced.
+    pub fn mask_in(&mut self, text: &str, mask: &str) -> (Option<String>, usize) {
         if self.known.is_empty() {
-            return (text.to_string(), 0);
+            return (None, 0);
         }
         let mut budget = text
             .len()
@@ -297,7 +298,7 @@ impl SecretMemory {
         }
         let mut found = found.spans;
         if found.is_empty() {
-            return (text.to_string(), 0);
+            return (None, 0);
         }
         // Leftmost first, and the longest of those that start at the same place.
         found.sort_by_key(|span| (span.start, std::cmp::Reverse(span.end)));
@@ -314,7 +315,7 @@ impl SecretMemory {
             hits += 1;
         }
         out.push_str(&text[last..]);
-        (out, hits)
+        (Some(out), hits)
     }
 
     /// The fallback once the budget is spent: every run of characters between
@@ -437,6 +438,12 @@ fn is_password_like(value: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// [`SecretMemory::mask_in`], with the text itself when nothing was masked.
+    fn masked(memory: &mut SecretMemory, text: &str, mask: &str) -> (String, usize) {
+        let (out, hits) = memory.mask_in(text, mask);
+        (out.unwrap_or_else(|| text.to_string()), hits)
+    }
+
     #[test]
     fn only_token_like_values_are_remembered() {
         let mut memory = SecretMemory::default();
@@ -518,7 +525,7 @@ mod tests {
         for direct_search_work in [DIRECT_SEARCH_WORK, 0] {
             memory.recent.direct_search_work = direct_search_work;
             memory.recent.invalidate();
-            let (out, hits) = memory.mask_in(&text, "[m]");
+            let (out, hits) = masked(&mut memory, &text, "[m]");
             assert_eq!(out, format!("a [m] b [m] c third-{suffix}"));
             assert_eq!(hits, 2);
         }
@@ -543,7 +550,7 @@ mod tests {
         let mut memory = SecretMemory::default();
         memory.remember("abcdefgh1234", Recall::IfTokenLike);
         memory.remember("abcdefgh1234SECRETTAIL", Recall::IfTokenLike);
-        let (out, hits) = memory.mask_in("x abcdefgh1234SECRETTAIL y abcdefgh1234", "[m]");
+        let (out, hits) = masked(&mut memory, "x abcdefgh1234SECRETTAIL y abcdefgh1234", "[m]");
         assert_eq!(out, "x [m] y [m]");
         assert_eq!(hits, 2);
     }
@@ -556,7 +563,7 @@ mod tests {
             memory.remember(&format!("filler-value-{i:06}"), Recall::IfTokenLike);
         }
         memory.remember("abcdefgh1234", Recall::IfTokenLike);
-        let (out, _) = memory.mask_in("x abcdefgh1234SECRETTAIL y", "[m]");
+        let (out, _) = masked(&mut memory, "x abcdefgh1234SECRETTAIL y", "[m]");
         assert_eq!(out, "x [m] y");
     }
 
@@ -568,10 +575,15 @@ mod tests {
         for direct_search_work in [DIRECT_SEARCH_WORK, 0] {
             memory.recent.direct_search_work = direct_search_work;
             memory.recent.invalidate();
-            let (out, hits) = memory.mask_in("id 9123456789012345 and xhunter2 and hunter2x", "[m]");
+            let (out, hits) = masked(
+                &mut memory,
+                "id 9123456789012345 and xhunter2 and hunter2x",
+                "[m]",
+            );
             assert_eq!(out, "id 9123456789012345 and xhunter2 and hunter2x");
             assert_eq!(hits, 0);
-            let (out, _) = memory.mask_in(
+            let (out, _) = masked(
+                &mut memory,
                 "user 123456789012, p=hunter2; \"hunter2\" %22hunter2%22 \\\"hunter2\\\"",
                 "[m]",
             );
@@ -589,7 +601,7 @@ mod tests {
         assert!(!memory.contains("token-value-000000"), "oldest forgotten");
         let newest = format!("token-value-{:06}", MAX_ENTRIES + 199);
         assert!(memory.contains(&newest), "newest kept");
-        let (out, hits) = memory.mask_in(&format!("x {newest} y token-value-000000"), "[m]");
+        let (out, hits) = masked(&mut memory, &format!("x {newest} y token-value-000000"), "[m]");
         assert_eq!(out, "x [m] y token-value-000000");
         assert_eq!(hits, 1);
     }
@@ -602,7 +614,7 @@ mod tests {
         }
         let text = "ordinary text without secrets ".repeat(40_000); // about 1.2 MB
         let started = std::time::Instant::now();
-        let (_, hits) = memory.mask_in(&text, "[m]");
+        let (_, hits) = masked(&mut memory, &text, "[m]");
         assert_eq!(hits, 0);
         // A single automaton pass; debug builds included, this stays well under a second.
         assert!(
@@ -625,7 +637,7 @@ mod tests {
             "0".repeat(200_000),
             "0".repeat(20)
         );
-        let (out, hits) = memory.mask_in(&text, "[m]");
+        let (out, hits) = masked(&mut memory, &text, "[m]");
         // The run is longer than every value, so nothing in it is a whole token;
         // the fallback still finds what comes after it.
         assert!(out.ends_with(" then [m] and [m]"), "{}", &out[out.len() - 40..]);

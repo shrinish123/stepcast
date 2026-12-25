@@ -3,7 +3,7 @@
 // the service worker. Only chrome.runtime is available here.
 
 import { PROTOCOL } from '../src/messages.js';
-import { VIDEO_TARGET } from '../src/video-format.js';
+import { MAX_HEIGHT, MAX_WIDTH, VIDEO_TARGET } from '../src/video-format.js';
 import { Encoder } from './encoder.js';
 
 const encoder = new Encoder({
@@ -21,7 +21,20 @@ const encoder = new Encoder({
       write: (bitmap, timestamp) => writer.write(new VideoFrame(bitmap, { timestamp })),
     };
   },
-  decodeJpeg: (jpeg) => createImageBitmap(new Blob([jpeg], { type: 'image/jpeg' })),
+  // Screencast frames fit MAX_WIDTH × MAX_HEIGHT already; those the worker
+  // captures from a hidden tab come at its full size and are scaled to fit.
+  async decodeJpeg(jpeg) {
+    const bitmap = await createImageBitmap(new Blob([jpeg], { type: 'image/jpeg' }));
+    const scale = Math.min(1, MAX_WIDTH / bitmap.width, MAX_HEIGHT / bitmap.height);
+    if (!(scale < 1)) return bitmap;
+    try {
+      const resizeWidth = Math.max(1, Math.round(bitmap.width * scale));
+      const resizeHeight = Math.max(1, Math.round(bitmap.height * scale));
+      return await createImageBitmap(bitmap, { resizeWidth, resizeHeight, resizeQuality: 'medium' });
+    } finally {
+      bitmap.close();
+    }
+  },
   createStream: (tracks) => new MediaStream(tracks),
   // Read from disk when it opens, so it may be newer than the service worker: its protocol says so.
   send: (message) => chrome.runtime.sendMessage({ ...message, protocol: PROTOCOL }),

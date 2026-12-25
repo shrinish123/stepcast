@@ -66,6 +66,29 @@ pub fn from_slice<T: DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<T> {
     Ok(value)
 }
 
+/// The value of `"type"` when it is the first key of the object in `bytes`,
+/// as the extension and the host write every message and record, and holds
+/// no escape: `{"type":"cdp",…}` is `cdp`. `None` otherwise, which is no
+/// error: the caller then reads the type wherever it is.
+pub fn leading_type(bytes: &[u8]) -> Option<&str> {
+    fn skip_space(bytes: &[u8]) -> &[u8] {
+        let start = bytes
+            .iter()
+            .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+            .unwrap_or(bytes.len());
+        &bytes[start..]
+    }
+    let rest = skip_space(bytes).strip_prefix(b"{")?;
+    let rest = skip_space(rest).strip_prefix(b"\"type\"")?;
+    let rest = skip_space(rest).strip_prefix(b":")?;
+    let rest = skip_space(rest).strip_prefix(b"\"")?;
+    let end = rest.iter().position(|&b| b == b'"' || b == b'\\')?;
+    if rest[end] != b'"' {
+        return None;
+    }
+    std::str::from_utf8(&rest[..end]).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,6 +123,25 @@ mod tests {
             .unwrap();
         assert!(value.unwrap());
         assert!(from_slice::<Value>(b"[1, 2]").is_ok());
+    }
+
+    #[test]
+    fn finds_a_leading_type() {
+        assert_eq!(leading_type(br#"{"type":"cdp","t":1}"#), Some("cdp"));
+        assert_eq!(
+            leading_type(b" {\n \"type\" :\t\"video-chunk\" }"),
+            Some("video-chunk")
+        );
+        assert_eq!(
+            leading_type(br#"{"t":1,"type":"cdp"}"#),
+            None,
+            "not the first key"
+        );
+        assert_eq!(leading_type(br#"{"type":"c\u0064p"}"#), None, "an escape");
+        assert_eq!(leading_type(br#"{"type":1}"#), None);
+        assert_eq!(leading_type(br#"{"type":"cdp"#), None);
+        assert_eq!(leading_type(br#"{"types":"cdp"}"#), None);
+        assert_eq!(leading_type(b""), None);
     }
 
     #[test]

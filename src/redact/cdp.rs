@@ -295,8 +295,10 @@ fn object<'a>(parent: &'a mut Map<String, Value>, key: &str) -> Option<&'a mut M
 }
 
 fn url_field(r: &mut Redactor, object: &mut Map<String, Value>, key: &str) {
-    if let Some(Value::String(url)) = object.get_mut(key) {
-        *url = r.redact_url(url);
+    if let Some(Value::String(url)) = object.get_mut(key)
+        && let Some(redacted) = r.url_changed(url)
+    {
+        *url = redacted;
     }
 }
 

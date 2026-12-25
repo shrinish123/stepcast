@@ -43,7 +43,7 @@ use crate::paths::Paths;
 use crate::protocol::{ControlResponse, FailedSession, FromExtension, Millis, PROTOCOL, ToExtension};
 use crate::redact::Redactor;
 use anyhow::{Result, anyhow, bail};
-use framing::Frame;
+use framing::Framed;
 use std::cmp::Ordering as Order;
 use std::collections::HashMap;
 use std::io::{self, BufReader, Read, Write};
@@ -602,15 +602,17 @@ impl Host {
                 ref session,
                 request,
                 t,
+                ref limits,
                 ..
             } => {
                 let session = session.clone();
+                let limits = said_limits(limits);
                 let started = self.store.handle(msg).map(drop);
                 let response = match &started {
                     Ok(()) => {
                         self.note_mismatch(&session, t);
                         self.waiting.session_started(&session);
-                        ControlResponse::Ok
+                        ControlResponse::Ok { limits }
                     }
                     Err(err) => error_response(err),
                 };
@@ -878,6 +880,30 @@ impl Host {
     }
 }
 
+/// Limits a start answer passes on at most, and the characters of each: the
+/// extension's are a sentence or three, but they reach a terminal and an
+/// agent as they are.
+const MAX_LIMITS: usize = 4;
+const MAX_LIMIT_CHARS: usize = 600;
+
+/// The limits of a session-start to pass on: blank ones dropped, at most
+/// [`MAX_LIMITS`], each cut to [`MAX_LIMIT_CHARS`], to one line and to
+/// printable characters (no terminal escapes).
+fn said_limits(limits: &[String]) -> Vec<String> {
+    limits
+        .iter()
+        .map(|limit| {
+            let line: String = limit.split_whitespace().collect::<Vec<_>>().join(" ");
+            line.chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_LIMIT_CHARS)
+                .collect::<String>()
+        })
+        .filter(|limit| !limit.is_empty())
+        .take(MAX_LIMITS)
+        .collect()
+}
+
 fn gone_response(gone: &str) -> ControlResponse {
     ControlResponse::Error {
         message: gone.to_string(),
@@ -1084,8 +1110,10 @@ fn catch<T>(what: impl FnOnce() -> String, f: impl FnOnce() -> Result<T>) -> Res
 /// still written in large pieces. What the host has for the extension is
 /// sent after the host lock is released.
 fn serve_extension<R: Read>(input: &mut BufReader<R>, host: &Mutex<Host>, outbox: &Outbox) -> Result<()> {
-    while let Some(frame) = framing::read_frame(input)? {
-        let msg = parse(frame);
+    // One buffer for every message (see [`framing::read_frame_into`]).
+    let mut body = Vec::new();
+    while let Some(framed) = framing::read_frame_into(input, &mut body)? {
+        let msg = parse(framed, &body);
         let caught_up = input.buffer().is_empty();
         if msg.is_none() && !caught_up {
             continue;
@@ -1118,11 +1146,11 @@ fn serve_extension<R: Read>(input: &mut BufReader<R>, host: &Mutex<Host>, outbox
     Ok(())
 }
 
-/// The message in `frame`, or `None`, logged, when it cannot be read.
-fn parse(frame: Frame) -> Option<FromExtension> {
-    let body = match frame {
-        Frame::Body(body) => body,
-        Frame::TooLarge(len) => {
+/// The message read into `body`, or `None`, logged, when it cannot be read.
+fn parse(framed: Framed, body: &[u8]) -> Option<FromExtension> {
+    match framed {
+        Framed::Body => {}
+        Framed::TooLarge(len) => {
             log::info(&format!(
                 "ignored a message of {len} bytes, more than the {} the host reads",
                 framing::MAX_INCOMING
@@ -1131,8 +1159,8 @@ fn parse(frame: Frame) -> Option<FromExtension> {
         }
     };
     // A replay batch carries the page's DOM, which nests deeper than plain JSON.
-    crate::json::from_slice::<FromExtension>(&body)
-        .map_err(|err| log::info(&describe_unreadable(&body, &err)))
+    FromExtension::from_json(body)
+        .map_err(|err| log::info(&describe_unreadable(body, &err)))
         .ok()
 }
 
@@ -1180,6 +1208,7 @@ mod tests {
 
     fn start(id: &str) -> FromExtension {
         FromExtension::SessionStart {
+            limits: Vec::new(),
             session: id.into(),
             t: 1.0,
             url: "https://app.test".into(),
@@ -1394,7 +1423,7 @@ mod tests {
         let (reply, started) = mpsc::channel();
         host.wait_for_start(reply);
         host.on_extension_message(start("s1"), &outbox).unwrap();
-        assert_eq!(started.try_recv().unwrap(), ControlResponse::Ok);
+        assert_eq!(started.try_recv().unwrap(), ControlResponse::ok());
 
         let (reply, started) = mpsc::channel();
         host.wait_for_start(reply);
@@ -1922,6 +1951,7 @@ mod tests {
         let (reply, second) = mpsc::channel();
         let two = host.wait_for_start(reply);
         let started = FromExtension::SessionStart {
+            limits: Vec::new(),
             session: "s2".into(),
             t: 1.0,
             url: "u".into(),
@@ -1929,7 +1959,7 @@ mod tests {
             request: Some(two),
         };
         host.on_extension_message(started, &outbox).unwrap();
-        assert_eq!(second.try_recv().unwrap(), ControlResponse::Ok);
+        assert_eq!(second.try_recv().unwrap(), ControlResponse::ok());
         assert!(first.try_recv().is_err());
         // A recording started from the popup answers no start.
         host.on_extension_message(start("popup"), &outbox).unwrap();

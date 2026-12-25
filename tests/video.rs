@@ -37,6 +37,7 @@ fn record(store: &mut SessionStore, pieces: &[&[u8]], video_end: Option<&str>) -
     handle(
         store,
         FromExtension::SessionStart {
+            limits: Vec::new(),
             session: SESSION.into(),
             t: 1000.0,
             url: "https://app.test/board".into(),
@@ -156,6 +157,7 @@ fn the_video_stops_at_its_size_limit_and_the_session_goes_on() {
     handle(
         &mut store,
         FromExtension::SessionStart {
+            limits: Vec::new(),
             session: SESSION.into(),
             t: 1000.0,
             url: "https://app.test/".into(),
@@ -377,6 +379,7 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
     handle(
         &mut store,
         FromExtension::SessionStart {
+            limits: Vec::new(),
             session: SESSION.into(),
             t: 1000.0,
             url: "https://app.test/board".into(),

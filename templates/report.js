@@ -336,10 +336,15 @@
       && Math.abs(target - box.scrollTop) <= box.clientHeight
       && now - pane.followedAt > FOLLOW_CHECK_MS;
     pane.followedAt = now;
+    if (Math.abs(target - box.scrollTop) < 1) {
+      return;
+    }
     // Its scroll events, between where it starts and where it goes, are not
-    // the reader's, and a smooth scroll is left to finish; `scrollend` ends
-    // both early.
-    pane.ownScrollUntil = now + (smooth ? 1000 : 150);
+    // the reader's until `scrollend`, however late a busy page delivers
+    // them; the time is only a backstop. A smooth scroll is left to finish.
+    pane.ownScrolling = true;
+    pane.ownScrollUntil = now + 3000;
+    pane.ownScrollTarget = target;
     pane.ownScrollRange = [Math.min(box.scrollTop, target) - 2, Math.max(box.scrollTop, target) + 2];
     pane.smoothUntil = smooth ? now + 1000 : 0;
     box.scrollTo({ top: target, behavior: smooth ? 'smooth' : 'auto' });
@@ -435,7 +440,7 @@
     pane.watched.add(element);
     const byReader = () => {
       pane.scrolledAt = performance.now();
-      pane.ownScrollUntil = 0;
+      pane.ownScrolling = false;
       pane.smoothUntil = 0;
     };
     // A scroll this did not start: a scrollbar dragged, find in page,
@@ -446,13 +451,17 @@
         return;
       }
       const [from, to] = pane.ownScrollRange;
-      const own = performance.now() <= pane.ownScrollUntil && element.scrollTop >= from && element.scrollTop <= to;
+      const top = element.scrollTop;
+      // Its own: inside the way its scroll goes while that runs, or at the
+      // place it went (a smooth scroll can report its last spot twice).
+      const atTarget = Math.abs(top - pane.ownScrollTarget) < 2;
+      const own = performance.now() <= pane.ownScrollUntil && top >= from && top <= to && (pane.ownScrolling || atTarget);
       if (!own) {
         byReader();
       }
     }, { passive: true });
     element.addEventListener('scrollend', () => {
-      pane.ownScrollUntil = 0;
+      pane.ownScrolling = false;
       pane.smoothUntil = 0;
     });
     for (const type of ['wheel', 'touchmove', 'pointerdown']) {
@@ -491,6 +500,8 @@
         placeTimer: 0,
         ownScrollUntil: 0,
         ownScrollRange: [0, 0],
+        ownScrollTarget: 0,
+        ownScrolling: false,
         smoothUntil: 0,
         watched: new WeakSet(),
       };
@@ -531,7 +542,7 @@
    * as it plays. A pinned row stays marked while the player plays up to it,
    * or stands at its moment (another row may share it).
    */
-  const moved = (id, at, playing) => {
+  const moved = (id, at, playing, first = false) => {
     if (id !== shown || !Number.isFinite(at)) {
       return;
     }
@@ -553,8 +564,9 @@
       }
       pinnedUntil = null;
     }
-    // Moved while paused (the position bar, the other player) is a jump.
-    markAll(at, playing ? 'play' : 'jump');
+    // Moved while paused (the position bar, the other player) is a jump;
+    // a player saying where it is as it arrives moves no list.
+    markAll(at, playing ? 'play' : first ? null : 'jump');
   };
 
   const register = (id, player) => {
@@ -567,7 +579,7 @@
     if (wanted !== null) {
       player.show(wanted, false);
     } else {
-      moved(id, player.now() ?? NaN, false);
+      moved(id, player.now() ?? NaN, false, true);
     }
   };
 
@@ -839,6 +851,7 @@
    *   pane, scroll to it and seek to it.
    * - setCount(name, count, problems): the numbers on a pane's tab.
    * - now(): where the player in sight is, or null before it says.
+   * - pane(): the name of the pane in sight.
    *
    * Pane code that may run before this: use window.stepcast if it is
    * there, else wait for the `stepcast:ready` event on document. Rows must
@@ -870,6 +883,7 @@
       }
     },
     now: () => lastAt,
+    pane: () => shownPane,
   };
   document.dispatchEvent(new Event('stepcast:ready'));
 

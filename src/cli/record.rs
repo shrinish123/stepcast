@@ -8,12 +8,14 @@ use anyhow::{Result, anyhow, bail};
 use std::path::Path;
 
 /// Asks the extension to record the first tab whose URL contains `url_match`,
-/// or the active tab, and to film it when `video` is set.
-pub fn start(socket: &Path, url_match: Option<String>, video: bool) -> Result<()> {
-    expect_ok(control::request(
-        socket,
-        &ControlRequest::Start { url_match, video },
-    )?)
+/// or the active tab, and to film it when `video` is set. Returns what the
+/// recording will lack, said for people (screenshots or video Chrome will
+/// not allow), empty when nothing; an older host says nothing either way.
+pub fn start(socket: &Path, url_match: Option<String>, video: bool) -> Result<Vec<String>> {
+    match control::request(socket, &ControlRequest::Start { url_match, video })? {
+        ControlResponse::Ok { limits } => Ok(limits),
+        other => Err(unexpected(other)),
+    }
 }
 
 /// Adds a note to the current recording. The words are joined with spaces.
@@ -71,7 +73,7 @@ fn note(words: &[String]) -> Result<String> {
 
 fn expect_ok(response: ControlResponse) -> Result<()> {
     match response {
-        ControlResponse::Ok => Ok(()),
+        ControlResponse::Ok { .. } => Ok(()),
         other => Err(unexpected(other)),
     }
 }
@@ -219,7 +221,7 @@ mod tests {
 
     #[test]
     fn start_sends_the_match() {
-        let (_tmp, socket, host) = fake_host(ControlResponse::Ok);
+        let (_tmp, socket, host) = fake_host(ControlResponse::ok());
         start(&socket, Some("localhost:3000".into()), false).unwrap();
         assert_eq!(
             sent(host),
@@ -231,8 +233,41 @@ mod tests {
     }
 
     #[test]
+    fn start_returns_what_the_recording_will_lack() {
+        let limits = vec!["No video.".to_owned()];
+        let (_tmp, socket, _host) = fake_host(ControlResponse::Ok {
+            limits: limits.clone(),
+        });
+        assert_eq!(start(&socket, None, true).unwrap(), limits);
+        let (_tmp, socket, _host) = fake_host(ControlResponse::ok());
+        assert!(start(&socket, None, false).unwrap().is_empty());
+    }
+
+    /// A CLI or MCP server from before `limits` (a long-lived MCP server
+    /// meets a host updated meanwhile) still reads a start answer with them
+    /// as done, and an `ok` without them reads as before.
+    #[test]
+    fn a_start_answer_with_limits_is_still_ok_to_an_older_reader() {
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        #[serde(tag = "type", rename_all = "kebab-case")]
+        enum Before {
+            Ok,
+        }
+        let with = serde_json::to_string(&ControlResponse::Ok {
+            limits: vec!["No video.".into()],
+        })
+        .unwrap();
+        assert_eq!(with, r#"{"type":"ok","limits":["No video."]}"#);
+        assert_eq!(serde_json::from_str::<Before>(&with).unwrap(), Before::Ok);
+        assert_eq!(
+            serde_json::to_string(&ControlResponse::ok()).unwrap(),
+            r#"{"type":"ok"}"#
+        );
+    }
+
+    #[test]
     fn start_asks_for_video_when_told_to() {
-        let (_tmp, socket, host) = fake_host(ControlResponse::Ok);
+        let (_tmp, socket, host) = fake_host(ControlResponse::ok());
         start(&socket, None, true).unwrap();
         assert_eq!(
             sent(host),
@@ -245,7 +280,7 @@ mod tests {
 
     #[test]
     fn mark_joins_the_words() {
-        let (_tmp, socket, host) = fake_host(ControlResponse::Ok);
+        let (_tmp, socket, host) = fake_host(ControlResponse::ok());
         mark(&socket, &["Submitted".into(), "the".into(), "form".into()]).unwrap();
         assert_eq!(
             sent(host),
@@ -314,7 +349,7 @@ mod tests {
 
     #[test]
     fn unexpected_replies_are_errors() {
-        assert!(expect_stopped(ControlResponse::Ok).is_err());
+        assert!(expect_stopped(ControlResponse::ok()).is_err());
         let err = expect_ok(stopped_reply(&["x"])).unwrap_err();
         assert!(err.to_string().contains("unexpected reply"), "{err}");
     }

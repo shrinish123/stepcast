@@ -8,7 +8,10 @@
   "scripts": {
     "lint": "eslint .",
     "test": "node --test \"test/**/*.test.js\"",
-    "vendor:rrweb": "node scripts/vendor-rrweb.js"
+    "vendor:rrweb": "node scripts/vendor-rrweb.js",
+    "bench": "node bench/run.js",
+    "bench:summary": "node bench/summary.js",
+    "bench:shots": "node bench/shots.js"
   },
   "devDependencies": {
     "@eslint/js": "^9",

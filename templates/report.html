@@ -228,10 +228,12 @@
   .jump { display: inline-flex; align-items: center; gap: 2px; margin-top: 4px; font-size: 13px; font-weight: 500; text-decoration: none; }
   .jump:hover { text-decoration: underline; }
   .jump::after { content: "\e5cc" / ""; font-family: "Material Symbols Outlined"; font-weight: 200; font-size: 16px; line-height: 1; }
-  .shot-button { display: block; padding: 0; margin: 0 0 6px; border: 1px solid var(--color-outline-variant); border-radius: var(--radius-md); background: var(--color-surface-container-low); cursor: zoom-in; max-width: min(560px, 100%); overflow: hidden; transition: border-color 150ms; }
+  /* A step's screenshot is a small thumbnail, so many steps fit; a click shows it at full width. */
+  .shot-button { display: block; padding: 0; margin: 0 0 6px; border: 1px solid var(--color-outline-variant); border-radius: var(--radius-md); background: var(--color-surface-container-low); cursor: zoom-in; max-width: 100%; overflow: hidden; transition: border-color 150ms; }
   .shot-button:hover { border-color: var(--color-outline); }
-  .shot-button img { display: block; width: 100%; height: auto; }
-  .shot-button[aria-pressed="true"] { max-width: 100%; cursor: zoom-out; }
+  .shot-button img { display: block; width: 128px; height: 80px; max-width: 100%; object-fit: cover; object-position: top left; }
+  .shot-button[aria-pressed="true"] { cursor: zoom-out; }
+  .shot-button[aria-pressed="true"] img { width: 100%; height: auto; object-fit: contain; }
   .timeline li:target { box-shadow: inset 3px 0 0 var(--color-primary); }
   .seek { font: inherit; font-size: 13px; color: var(--color-on-surface-muted); font-variant-numeric: tabular-nums; background: none; border: 0; padding: 1px 0 0; text-align: left; cursor: pointer; border-radius: var(--radius-chip); transition: color 150ms; }
   .seek:hover { color: var(--color-on-surface); text-decoration: underline; text-underline-offset: 3px; }
@@ -294,6 +296,10 @@
   .kv dt { color: var(--color-on-surface-variant); font-size: 13px; }
   .kv dd { margin: 0; overflow-wrap: anywhere; }
   .media-switch { justify-self: start; }
+  /* Under the switch, the tab names the panel: no heading again, and a
+     header with nothing else to say goes. */
+  .media:has(> .media-switch:not([hidden])) > .panel > .panel-header > h2 { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .media:has(> .media-switch:not([hidden])) > .replay > .panel-header:not(:has(.replay-status:not(:empty))) { display: none; }
   .media > .panel[hidden] { display: none; }
   .replay-status:empty { display: none; }
   .replay-stage { position: relative; overflow: hidden; min-height: 160px; background: var(--color-surface-container-high); }
@@ -306,7 +312,8 @@
   .replay-seek { display: block; width: 100%; margin: 0; accent-color: var(--color-on-surface); }
   .replay-marks { position: absolute; left: 0; right: 0; bottom: -2px; height: 10px; pointer-events: none; }
   /* Each mark is a 2px line with a wider area to click. */
-  .replay-mark { position: absolute; top: 0; width: 10px; height: 10px; margin-left: -5px; pointer-events: auto; cursor: pointer; }
+  .replay-mark { position: absolute; top: 0; width: 10px; height: 10px; margin-left: -5px; padding: 0; border: 0; background: none; pointer-events: auto; cursor: pointer; }
+  .replay-mark:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 1px; }
   .replay-mark::before { content: ""; position: absolute; left: 4px; top: 2px; width: 2px; height: 6px; border-radius: 1px; background: var(--color-outline); }
   .replay-mark:hover::before { background: var(--color-on-surface); height: 8px; top: 1px; }
   .replay-mark.problem { z-index: 1; }
@@ -379,7 +386,7 @@
     <div class="replay-stage"><noscript><p class="empty">Turn on JavaScript to play the replay.</p></noscript></div>
     <div class="replay-controls" hidden>
       <button type="button" class="button primary replay-play"><span class="icon i-play" aria-hidden="true"></span><span class="replay-play-label">Play</span></button>
-      <div class="replay-track"><input type="range" class="replay-seek" min="0" max="0" step="100" value="0" aria-label="Replay position"><div class="replay-marks" aria-hidden="true"></div></div>
+      <div class="replay-track"><input type="range" class="replay-seek" min="0" max="0" step="100" value="0" aria-label="Replay position"><div class="replay-marks"></div></div>
       <span class="replay-time num">0:00 / 0:00</span>
       <select class="replay-speed" aria-label="Playback speed"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select>
     </div>

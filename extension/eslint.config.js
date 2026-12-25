@@ -21,7 +21,7 @@ export default [
     languageOptions: { sourceType: 'script' },
   },
   {
-    files: ['test/**/*.js', 'scripts/**/*.js'],
+    files: ['test/**/*.js', 'scripts/**/*.js', 'bench/**/*.js'],
     languageOptions: { globals: { ...globals.node } },
   },
   {

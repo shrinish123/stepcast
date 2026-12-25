@@ -32,7 +32,11 @@
 // none, until the debugger can be attached again (tried REATTACH_LIMIT times
 // at most: after REATTACH_DELAY_MS, then after each new page). Only a closed
 // tab, the debugging banner cancelled (`canceled_by_user`), a stop or the
-// host leaving end it. Without the debugger:
+// host leaving end it. Attempts Chrome refuses do not count towards that
+// limit: they show nothing and take under 3 ms. A tab that is not the one
+// showing in its window (an agent's tab, usually) is also tried again
+// before each of its screenshots, as nothing else can capture it: the frame
+// that kept the debugger out may have gone. Without the debugger:
 // - network requests come from chrome.webRequest (src/network-log.js):
 //   URLs, methods, statuses, headers, request bodies, the server's address
 //   and when each event came, but no response bodies: reading them from the
@@ -41,7 +45,8 @@
 //   (src/page-console.js), with the stacks of errors and warnings;
 // - screenshots come from chrome.tabs.captureVisibleTab (src/visible-tab.js),
 //   which captures only the tab its window shows; others are skipped, and
-//   the host is told why;
+//   the host is told why, unless the debugger could be attached again for
+//   them;
 // - page changes come from chrome.tabs.onUpdated;
 // - steps come from the step listener, as with the debugger;
 // - a video filmed by tab capture goes on, but a screencast stops.
@@ -54,6 +59,11 @@
 //
 // Screenshots of either kind are taken with the form fields covered
 // (src/field-mask.js), so typed values do not show in them.
+//
+// A start that begins without the debugger tells the host what the
+// recording will lack (`limits` in its session-start), which `stepcast
+// start` and the MCP start tool pass on, so an agent knows before it works
+// that its screenshots or its video will be missing.
 //
 // Every start ends in exactly one answer: a session-start sent to the host,
 // or an error thrown to the caller. background.js sends that error to the
@@ -69,7 +79,7 @@ import { NetworkLog, isNoiseEvent } from './network-log.js';
 import { MAX_ENTRIES, armConsole, consoleEvent, disarmConsole, droppedEvent } from './page-console.js';
 import { RECORDED_EVENTS } from './recorded-events.js';
 import { ResponseBodies } from './response-bodies.js';
-import { captureParams, looksUnchanged, prepareScreenshot } from './screenshots.js';
+import { captureParams, looksUnchanged, readScreenshot } from './screenshots.js';
 import { PAGE_STATES, Settler } from './settle.js';
 import { TimeoutError, withTimeout } from './timing.js';
 import { VideoCapture } from './video.js';
@@ -120,9 +130,13 @@ const SUBFRAME_INJECT_DELAY_MS = 500;
 // (When a step's screenshot is taken is up to src/settle.js.)
 const SCREENSHOT_TIMEOUT_MS = 3000;
 
-// Attempts to attach the debugger again to a tab recorded without it, in
-// all: each one that Chrome refuses, or cuts off again, counts. Attaching
-// shows Chrome's debugging banner again, which resizes the page.
+// Attaches Chrome lets through again, in all, to a tab recorded without the
+// debugger. Each shows Chrome's debugging banner, which resizes the page
+// (by 56 px in Chrome for Testing 160), and is cut off again whenever the
+// other extension's frame comes back, so the banner would come and go. An
+// attempt Chrome refuses shows no banner and leaves the page as it is: it
+// does not count (measured in Chrome for Testing: 0.2 ms at the median,
+// under 3 ms, with no change to the page's size).
 const REATTACH_LIMIT = 3;
 // The first attempt comes this long after the debugger was cut off; the
 // others after each new page has loaded.
@@ -288,10 +302,25 @@ const CONSOLE_DRAIN_MS = 1000;
 const NO_SCREENCAST =
   'the tab is recorded without the debugger, and without it only tab capture, for a recording started from the popup, can film it';
 const SCREENCAST_LOST = 'Chrome cut off the debugger, which films the video of a recording an agent starts';
+/** A step's screenshot that would show the next page: see onStep. */
+export const PAGE_LEFT =
+  'the step was reported only as its page was being left, so a screenshot would show the next page instead of what the step did';
+
+const RECORDED_STILL = 'Steps, requests, console messages and the page replay are still recorded.';
+const SHOTS_HIDDEN =
+  'Without it, Chrome captures a tab only while it is the one showing in its window, and this tab is not: its screenshots ' +
+  'are skipped unless it is shown, or Chrome lets stepcast debug it again (asked before each screenshot and after each new page).';
+const SHOTS_WHILE_SHOWN =
+  'Without it, Chrome captures a tab only while it is the one showing in its window: screenshots are skipped while another tab is in front.';
+const NO_VIDEO =
+  'No video either, most likely: Chrome films a tab for stepcast through the debugger, or through tab capture, which it allows only on a tab the stepcast popup was opened on.';
 
 const HOST_GONE = 'the stepcast app disconnected, so nothing could be saved';
 const STILL_SAVING = 'this tab is still saving its last recording; try again in a moment';
 const ENDED_EARLY = 'recording ended before it began: the tab closed or a stop came in';
+
+/** Chrome's refusal while a client is attached to the tab already. */
+const ALREADY_ATTACHED = /Another debugger is already attached/i;
 
 /** Whether a debugger command failed because Chrome detached the debugger meanwhile. */
 function isDetachError(error) {
@@ -303,6 +332,21 @@ async function tabExists(tabId) {
   try {
     await chrome.tabs.get(tabId);
     return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether `tabId` is the tab its window shows, in a window that is not
+ * minimised: the only kind chrome.tabs.captureVisibleTab can capture.
+ */
+async function tabShown(tabId) {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (tab.active !== true) return false;
+    const window = await chrome.windows?.get(tab.windowId);
+    return window?.state !== 'minimized';
   } catch {
     return false;
   }
@@ -399,8 +443,9 @@ class Session {
     /** Counts the top-level documents the tab loaded while recorded. */
     this.document = 0;
     /**
-     * The fingerprint of the last screenshot sent, and the document it shows;
-     * a step's screenshot that looks the same is sent as unchanged.
+     * The fingerprint of the last screenshot sent, the capture it was made
+     * from, and the document it shows; a step's screenshot that looks the
+     * same is sent as unchanged.
      */
     this.lastShot = null;
     /** Settles once the screenshots taken so far are sent, in the order they were taken. */
@@ -418,6 +463,8 @@ class Session {
     /** Attempts made to attach the debugger again. */
     this.reattaches = 0;
     this.pendingReattach = null;
+    /** The attempt to attach the debugger again under way, if any (see reattach). */
+    this.reattaching = null;
     /** The tab's requests from chrome.webRequest, while without the debugger. */
     this.network = null;
     /** Whether the page console script is wanted in the tab (injected, or about to be). */
@@ -506,6 +553,10 @@ export class Recorder {
     // Without the debugger, nothing else says that the tab closed or loaded a page.
     chrome.tabs.onRemoved.addListener((tabId) => this.onTabRemoved(tabId));
     chrome.tabs.onUpdated.addListener((tabId, change, tab) => this.onTabUpdated(tabId, change, tab));
+    // A tab switched to or away from may show or hide a recorded one, whose video then films it otherwise.
+    chrome.tabs.onActivated?.addListener(() => {
+      for (const session of this.sessions.values()) this.video.activity(session.id);
+    });
     this.ready = Promise.all([Recorder.releaseOrphanedTabs(), video.closeOrphans()]);
   }
 
@@ -579,7 +630,7 @@ export class Recorder {
     const session = new Session(tab.id, this.host.generation);
     session.settler = this.newSettler(session);
     session.bodies = this.newBodies(session);
-    const promise = this.begin(session, tab, request);
+    const promise = this.begin(session, tab, request, video);
     this.starting.set(tab.id, { session, promise });
     try {
       await promise;
@@ -652,8 +703,11 @@ export class Recorder {
     }
   }
 
-  /** Attaches and enables the domains, within the start timeout, then sends the session-start. */
-  async begin(session, tab, request) {
+  /**
+   * Attaches and enables the domains, within the start timeout, then sends
+   * the session-start, with what the recording will lack (see limitsOf).
+   */
+  async begin(session, tab, request, video = false) {
     try {
       await withTimeout(
         this.connect(session),
@@ -664,18 +718,36 @@ export class Recorder {
       this.giveUp(session);
       throw error;
     }
+    const limits = await this.limitsOf(session, video && request !== null);
     if (!this.hostKnows(session)) {
       this.abort(session, 'the stepcast app disconnected');
       throw new Error(HOST_GONE);
     }
+    // A stop or the tab's end that came while the limits were found.
+    if (!this.isCurrent(session)) throw new Error(this.endedEarly(session));
     session.announced = true;
     this.notice = null;
-    this.host.send(messages.sessionStart(session.id, Date.now(), tab, request));
+    this.host.send(messages.sessionStart(session.id, Date.now(), tab, request, limits));
     if (session.debuggerFree) {
       this.goWithoutDebugger(session, session.noDebuggerReason);
       // A page that never loads another (a single-page app) gets one try too.
       this.scheduleReattach(session, this.timeouts.reattach);
     }
+  }
+
+  /**
+   * What a recording about to begin will lack, said for people: nothing
+   * with the debugger; without it, the screenshots of a tab that is not
+   * shown, and a video asked for by an agent (`video`), which only the
+   * screencast could film: a start from the popup films by tab capture.
+   */
+  async limitsOf(session, video) {
+    if (!session.debuggerFree) return [];
+    const shown = await tabShown(session.target.tabId);
+    const why = `${session.noDebuggerReason ?? 'Chrome refused the debugger'}.`;
+    const limits = [`${why} ${shown ? SHOTS_WHILE_SHOWN : SHOTS_HIDDEN} ${RECORDED_STILL}`];
+    if (video) limits.push(NO_VIDEO);
+    return limits;
   }
 
   /**
@@ -864,6 +936,16 @@ export class Recorder {
     if (!message || !this.post(session, message)) return;
     // The end screenshot is the last one.
     if (session.stopping) return;
+    // A hidden tab's video asks for frames often again, to film what the step does.
+    this.video.activity(session.id);
+    // Typing reported as its page was left (`leaving`, at pagehide): the
+    // next page has replaced it, or is about to, so a screenshot would show
+    // that page under this step. It is skipped, saying so, and a step still
+    // waiting for its own (a click on a link) goes on waiting.
+    if (step?.leaving === true) {
+      this.post(session, messages.shotSkipped(session.id, Date.now(), `after ${message.kind}`, PAGE_LEFT));
+      return;
+    }
     session.settler.step({ t: message.t, kind: message.kind });
   }
 
@@ -906,8 +988,10 @@ export class Recorder {
       session.documentRequested = null;
     }
     this.trackForSettling(session, method, params, newDocument);
-    if (newDocument) session.document += 1;
     if (newDocument) {
+      session.document += 1;
+      // A hidden tab's video asks for frames often again, to film the new page come in.
+      this.video.activity(session.id);
       // A new top document replaced the step listener and the replay
       // recorder. Injection waits for the document to be idle, so
       // frameNavigated is early enough; the step's screenshot can watch the
@@ -1326,7 +1410,7 @@ export class Recorder {
     return true;
   }
 
-  /** Tries to attach the debugger again after `delay` ms, unless it was tried REATTACH_LIMIT times already. */
+  /** Tries to attach the debugger again after `delay` ms, unless Chrome let it through REATTACH_LIMIT times already. */
   scheduleReattach(session, delay) {
     // Not before the recording went on without it (debuggerLost is still checking the tab).
     if (!session.network) return;
@@ -1340,17 +1424,42 @@ export class Recorder {
   /**
    * Attaches the debugger to a tab recorded without it again, and records
    * through it once its domains are enabled. If Chrome refuses, cuts it off
-   * meanwhile, or the recording stops, the tab stays as it was.
+   * meanwhile, or the recording stops, the tab stays as it was. An attach
+   * Chrome lets through counts towards REATTACH_LIMIT, even one that came
+   * too late and is undone; a refused one does not. One attempt at a time:
+   * a second call while one is under way gets that one's promise.
    */
-  async reattach(session) {
+  reattach(session) {
+    if (session.reattaching) return session.reattaching;
+    const attempt = this.reattachNow(session);
+    session.reattaching = attempt;
+    attempt.finally(() => {
+      if (session.reattaching === attempt) session.reattaching = null;
+    });
+    return attempt;
+  }
+
+  async reattachNow(session) {
     const { tabId } = session.target;
     if (!this.isCurrent(session) || session.stopping || session.debugger !== 'detached' || this.lingering.has(tabId)) return;
-    session.reattaches += 1;
+    if (session.reattaches >= REATTACH_LIMIT) return;
     session.debugger = 'attaching';
     const stillWanted = () => this.isCurrent(session) && !session.stopping && session.debugger === 'attaching';
     let gaveUp = false;
     const attempt = (async () => {
-      await chrome.debugger.attach(session.target, DEBUGGER_VERSION);
+      try {
+        await chrome.debugger.attach(session.target, DEBUGGER_VERSION);
+      } catch (error) {
+        if (!ALREADY_ATTACHED.test(messages.errorText(error))) throw error;
+        // Chrome can keep this extension's own client of an attach it cut
+        // off as the other extension's frame came in, and then refuses
+        // every attach as if another debugger held the tab, until the next
+        // page. Letting that client go (a detach touches only this
+        // extension's) and asking once more gets the debugger back.
+        await chrome.debugger.detach(session.target).catch(() => {});
+        await chrome.debugger.attach(session.target, DEBUGGER_VERSION);
+      }
+      session.reattaches += 1;
       noteAttached(tabId, true);
       if (gaveUp || !stillWanted()) {
         // The stop or the session's end has detached already, or will not.
@@ -1642,7 +1751,7 @@ export class Recorder {
       this.visibleTab.capture(tabId, captureParams(), this.timeouts.shot, (take) =>
         this.mask.around(tabId, take, { waitForPaint: true, required: true }),
       );
-    if (session.debuggerFree) return visible();
+    if (session.debuggerFree && !(await this.debuggerForShot(session))) return visible();
     try {
       const { data } = await this.mask.around(tabId, () =>
         withTimeout(
@@ -1659,6 +1768,32 @@ export class Recorder {
       if ((session.debuggerFree || isDetachError(error)) && !(error instanceof TimeoutError)) return visible();
       throw error;
     }
+  }
+
+  /**
+   * Whether the debugger is back for a screenshot of a tab recorded
+   * without it that is not the one showing in its window, which
+   * captureVisibleTab cannot capture and nothing else can either: Chrome is
+   * asked again first, as the frame that kept it out may have gone (a
+   * password manager's menu that closed). An attempt under way already
+   * (after a new page) is waited for instead. Either is waited for no longer
+   * than a capture is, so the screenshot is still of the moment it was
+   * wanted; an attempt that takes longer goes on, for the next one. Not
+   * while the recording stops.
+   */
+  async debuggerForShot(session) {
+    if (session.stopping) return false;
+    if (await tabShown(session.target.tabId)) return false;
+    let attempt = null;
+    if (session.debugger === 'attaching') attempt = session.reattaching;
+    else if (session.debugger === 'detached' && session.reattaches < REATTACH_LIMIT) attempt = this.reattach(session);
+    if (!attempt) return false;
+    try {
+      await withTimeout(attempt, this.timeouts.shot, 'attaching the debugger again for the screenshot timed out');
+    } catch {
+      return false;
+    }
+    return session.debugger === 'attached' && this.isCurrent(session) && !session.stopping;
   }
 
   /**
@@ -1693,28 +1828,58 @@ export class Recorder {
     // such a screenshot is never taken for unchanged.
     const documentNumber = session.document;
     const sameDocument = documentNumber === documentBefore;
-    // A capture that cannot be prepared in time is sent as captured, so it
-    // never holds up the screenshots after it, or the stop. It is then a
-    // JPEG at the capture quality, larger than usual, but this is rare.
-    const preparing = withTimeout(prepareScreenshot(data), this.timeouts.shot, 'preparing the screenshot timed out');
-    const prepared = preparing.catch(() => ({ data, fingerprint: null }));
-    // Prepared side by side, but compared and sent in the order taken, so
-    // each is compared with the one sent just before it.
+    // A capture that cannot be read or encoded in time is sent as
+    // captured, so it never holds up the screenshots after it, or the stop.
+    // It is then a JPEG at the capture quality, larger than usual, but this
+    // is rare.
+    const asCaptured = { fingerprint: null, encode: async () => data, release() {} };
+    // A step's screenshot captured byte for byte like the last one sent (a
+    // click that changed nothing) is unchanged without being decoded; so it
+    // is not read until it is known to differ.
+    const sameCapture = () => mayBeUnchanged && sameDocument && session.lastShot?.document === documentNumber && session.lastShot.capture === data;
+    // Read side by side, but compared and sent in the order taken, so each
+    // is compared with the one sent just before it. A read that is not
+    // needed after all is let go of unused.
+    let reading = null;
+    const read = () =>
+      (reading ??= withTimeout(readScreenshot(data), this.timeouts.shot, 'reading the screenshot timed out').then(
+        (got) => {
+          if (abandoned) got.release();
+          return got;
+        },
+        () => asCaptured,
+      ));
+    let abandoned = false;
+    if (!(mayBeUnchanged && sameDocument && session.lastShot?.capture === data)) read();
     const sent = session.shotsSent.then(async () => {
-      // A stop does not wait for a screenshot it would not send.
-      if (!wanted()) return;
-      const { data: picture, fingerprint } = await prepared;
-      if (!wanted()) return;
-      const last = session.lastShot;
-      const comparable = mayBeUnchanged && sameDocument && last?.document === documentNumber;
-      if (comparable && looksUnchanged(last.fingerprint, fingerprint)) {
-        this.post(session, messages.unchangedShot(session.id, t, label, wait));
-      } else if (this.post(session, messages.shot(session.id, t, label, picture, wait))) {
-        // One sent without a fingerprint is never repeated as unchanged.
-        session.lastShot = fingerprint ? { fingerprint, document: documentNumber } : null;
+      try {
+        // A stop does not wait for a screenshot it would not send.
+        if (!wanted()) return;
+        if (sameCapture()) {
+          this.post(session, messages.unchangedShot(session.id, t, label, wait));
+          return;
+        }
+        const shot = await read();
+        if (!wanted()) return;
+        const last = session.lastShot;
+        const comparable = mayBeUnchanged && sameDocument && last?.document === documentNumber;
+        if (comparable && looksUnchanged(last.fingerprint, shot.fingerprint)) {
+          this.post(session, messages.unchangedShot(session.id, t, label, wait));
+          return;
+        }
+        // Encoded only now that it is sent whole: most of what a screenshot costs.
+        const picture = await withTimeout(shot.encode(), this.timeouts.shot, 'encoding the screenshot timed out').catch(() => data);
+        if (!wanted()) return;
+        if (this.post(session, messages.shot(session.id, t, label, picture, wait))) {
+          // One sent without a fingerprint is never repeated as unchanged.
+          session.lastShot = shot.fingerprint ? { fingerprint: shot.fingerprint, capture: data, document: documentNumber } : null;
+        }
+        // One the host was not sent leaves the last one sent as it was: an
+        // unchanged one after it stands for that one, as on the host.
+      } finally {
+        abandoned = true;
+        reading?.then((got) => got.release());
       }
-      // One the host was not sent leaves the last one sent as it was: an
-      // unchanged one after it stands for that one, as on the host.
     });
     // One that failed must not hold up the screenshots after it.
     session.shotsSent = sent.catch(() => {});

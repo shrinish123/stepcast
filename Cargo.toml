@@ -34,3 +34,8 @@ opt-level = 3
 lto = "thin"
 strip = true
 
+
+[[bench]]
+name = "engine"
+path = "benches/engine/main.rs"
+harness = false
