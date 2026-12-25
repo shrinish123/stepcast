@@ -327,10 +327,11 @@ const MAX_NODES: usize = 500_000;
 /// Memory stays bounded: past [`MAX_NODES`], the nodes cut off from the
 /// document (inside a part that was removed) are forgotten, which changes
 /// nothing for them: a node cut off is masked, and so is one not known, and
-/// changes to either are left out or masked. What is known of form fields
-/// and editors is kept whole, so a field moved back keeps what made it
-/// secret. If the document itself is still that large, the page is lost
-/// track of, as when events were lost, until the next full snapshot.
+/// changes to either are left out or masked. What is known of the
+/// forgotten form fields goes with them (a field not known is masked);
+/// marks and editors are kept whole, so an element moved back keeps them.
+/// If the document itself is still that large, the page is lost track of,
+/// as when events were lost, until the next full snapshot.
 #[derive(Debug)]
 pub struct ReplayPage {
     nodes: HashMap<u64, Placed>,
@@ -425,7 +426,9 @@ impl ReplayPage {
         if self.snapshotting || self.nodes.len() <= self.max_nodes {
             return;
         }
-        let mut attached: HashMap<u64, bool> = HashMap::with_capacity(self.nodes.len());
+        // Each node's distance from the top document, `None` when cut off
+        // (a node above it is not known). Each node is walked once.
+        let mut depth: HashMap<u64, Option<usize>> = HashMap::with_capacity(self.nodes.len());
         let mut ids: Vec<u64> = self.nodes.keys().copied().collect();
         // In a set order, so a sweep does the same whatever the map's: the
         // newest first, as rrweb numbers nodes as it meets them.
@@ -434,39 +437,41 @@ impl ReplayPage {
         for id in ids {
             chain.clear();
             let mut at = id;
-            // Up to the top document, a node not known, or a known answer.
-            let found = loop {
-                if let Some(&known) = attached.get(&at) {
-                    break known;
-                }
-                if chain.len() >= MAX_DEPTH {
-                    // Deeper than a page goes: this node is masked as cut
-                    // off, but the nodes above it may well be in place, so
-                    // nothing is noted for them.
-                    chain.truncate(1);
-                    break false;
+            // Up to a node whose depth is known, the top document, or a node
+            // not known; a chain longer than the page is a cycle, cut off.
+            let mut next = loop {
+                if let Some(&known) = depth.get(&at) {
+                    break known.map(|d| d + 1);
                 }
                 let Some(placed) = self.nodes.get(&at) else {
-                    break false;
+                    break None;
                 };
+                if chain.len() > self.nodes.len() {
+                    break None;
+                }
                 chain.push(at);
                 match placed.parent {
-                    None => break true,
+                    None => break Some(0),
                     Some(parent) => at = parent,
                 }
             };
-            for &id in &chain {
-                attached.insert(id, found);
+            // From the top of the chain down.
+            for &id in chain.iter().rev() {
+                depth.insert(id, next);
+                next = next.map(|d| d + 1);
             }
         }
-        self.nodes.retain(|id, _| attached.get(id) == Some(&true));
-        // What was known of the forgotten nodes as fields and editors goes
-        // with them: a field not known is masked, as its node is. Marks stay,
-        // as they stay when an element is moved.
+        // A node deeper than MAX_DEPTH is masked as cut off (see `masked`),
+        // and forgotten with them.
+        self.nodes
+            .retain(|id, _| depth.get(id).copied().flatten().is_some_and(|d| d < MAX_DEPTH));
+        // What was known of the forgotten nodes as fields goes with them: a
+        // field not known is masked, as its node is. Marks and editors stay,
+        // as they stay when an element is moved: an editor put back without
+        // its attribute is still an editor.
         let nodes = &self.nodes;
         self.fields.retain(|id, _| nodes.contains_key(id));
         self.secret_ids.retain(|id| nodes.contains_key(id));
-        self.editors.retain(|id| nodes.contains_key(id));
         if self.too_large() {
             self.lose_track();
         }
@@ -724,11 +729,9 @@ impl Redactor {
         if let Some(Value::Object(initial)) = data.get("initialOffset") {
             copy_optional_numbers(&mut offset, initial, &["top", "left"]);
         }
-        if page.too_large() {
-            page.lose_track();
-        } else {
-            page.has_snapshot = true;
-        }
+        page.has_snapshot = true;
+        // Bounded as any page is: swept past the limit, lost if still too large.
+        page.bound();
         let mut out = Map::new();
         out.insert("node".into(), node);
         out.insert("initialOffset".into(), Value::Object(offset));
@@ -1830,6 +1833,113 @@ mod tests {
             "attributes": [], "removes": [], "adds": []})),
         );
         assert_eq!(out["data"]["texts"][0]["value"], "still placed", "{out}");
+    }
+
+    #[test]
+    fn an_editor_swept_and_put_back_is_still_an_editor() {
+        let (mut ra, mut rb) = (Redactor::new(), Redactor::new());
+        let (mut unbounded, mut bounded) = (ReplayPage::new(), ReplayPage::with_max_nodes(40));
+        // What each page shows of the event: the bounded one may leave out
+        // more, never show more.
+        let mut both = |unbounded: &mut ReplayPage, bounded: &mut ReplayPage, event: Value| {
+            let a = ra.redact_replay_event(unbounded, event.clone());
+            let b = rb.redact_replay_event(bounded, event);
+            (
+                a.map(|a| a.to_string()).unwrap_or_default(),
+                b.map(|b| b.to_string()).unwrap_or_default(),
+            )
+        };
+        both(&mut unbounded, &mut bounded, snapshot(vec![]));
+        // A part holding an editor and 30 rows.
+        let mut part = vec![
+            json!({"parentId": 4, "nextId": null, "node": element(50, "div", json!({}), vec![])}),
+            json!({"parentId": 50, "nextId": null, "node": element(51, "div", json!({"contenteditable": "true"}), vec![])}),
+        ];
+        part.extend((0..30).map(|k| json!({"parentId": 50, "nextId": null, "node": text(60 + k, "row")})));
+        both(
+            &mut unbounded,
+            &mut bounded,
+            mutation(json!({"texts": [], "attributes": [], "removes": [], "adds": part})),
+        );
+        // The part is removed, and enough added to sweep it.
+        let rows: Vec<Value> = (0..12)
+            .map(|k| json!({"parentId": 4, "nextId": null, "node": text(100 + k, "row")}))
+            .collect();
+        both(
+            &mut unbounded,
+            &mut bounded,
+            mutation(
+                json!({"texts": [], "attributes": [], "removes": [{"parentId": 4, "id": 50}], "adds": rows}),
+            ),
+        );
+        assert!(
+            bounded.has_snapshot() && bounded.len() < 30,
+            "swept and still tracked"
+        );
+        // The editor comes back without its attribute, with typed text in it.
+        let out = both(
+            &mut unbounded,
+            &mut bounded,
+            mutation(json!({"texts": [], "attributes": [], "removes": [], "adds": [
+                {"parentId": 4, "nextId": null, "node": element(51, "div", json!({}), vec![])},
+                {"parentId": 51, "nextId": null, "node": text(52, "key sk-ab12 typed")},
+            ]})),
+        );
+        assert!(
+            !out.0.contains("sk-ab12"),
+            "the unbounded page masks it: {}",
+            out.0
+        );
+        assert!(!out.1.contains("sk-ab12"), "so does the bounded one: {}", out.1);
+    }
+
+    #[test]
+    fn a_document_below_the_limit_keeps_its_changes() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::with_max_nodes(100);
+        // Between three quarters of the limit and the limit.
+        let rows: Vec<Value> = (0..85).map(|k| text(10 + k, "row")).collect();
+        redact(&mut r, &mut page, snapshot(rows));
+        assert!(page.has_snapshot());
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({"texts": [{"id": 11, "value": "changed"}],
+            "attributes": [], "removes": [], "adds": []})),
+        );
+        assert_eq!(out["data"]["texts"][0]["value"], "changed", "{out}");
+    }
+
+    #[test]
+    fn a_sweep_over_a_very_deep_page_is_linear() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::with_max_nodes(30_000);
+        redact(&mut r, &mut page, snapshot(vec![]));
+        // 20,000 nested elements, then a part removed and more added: a sweep.
+        let adds: Vec<Value> = (0..20_000u64)
+            .map(|k| {
+                let parent = if k == 0 { 4 } else { 1000 + k - 1 };
+                json!({"parentId": parent, "nextId": null, "node": element(1000 + k, "div", json!({}), vec![])})
+            })
+            .collect();
+        redact(
+            &mut r,
+            &mut page,
+            mutation(json!({"texts": [], "attributes": [], "removes": [], "adds": adds})),
+        );
+        let started = std::time::Instant::now();
+        page.max_nodes = 10_000;
+        page.place(900_000, Node::Other, Some(4), false);
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "a sweep took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            page.len() <= 10_000,
+            "the nodes deeper than MAX_DEPTH went: {}",
+            page.len()
+        );
     }
 
     #[test]

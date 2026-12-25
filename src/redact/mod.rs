@@ -83,6 +83,9 @@ pub struct Redactor {
     /// ([`Redactor::redact_cdp_event`]), so a JSON body parsed in it has its
     /// secret-shaped words masked before it is written back.
     aws_event: bool,
+    /// A value whose own masks are counted but not remembered, while the
+    /// secrets inside it are read ([`Redactor::remember_inside`]).
+    not_remembered: Option<String>,
 }
 
 /// How the values of a header are redacted, by its name: in this order,
@@ -155,6 +158,14 @@ impl Redactor {
 
     /// Counts one masked value and remembers it as `recall` allows.
     fn mask_as(&mut self, secret: &str, recall: Recall) -> String {
+        if self
+            .not_remembered
+            .as_deref()
+            .is_some_and(|whole| whole == secret.trim())
+        {
+            self.count += 1;
+            return MASK.to_string();
+        }
         if secret.contains(MASK) {
             // Part of the value was masked by an earlier rule (`AKIA…:[redacted]`);
             // remember the rest on its own.
