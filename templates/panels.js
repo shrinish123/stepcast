@@ -190,6 +190,20 @@
     return el('span', { class: `icon i-${name}`, 'aria-hidden': 'true' });
   }
 
+  /** A small icon button, its label as its name and tooltip. */
+  function iconButton(name, label, onclick) {
+    return el('button', {
+      type: 'button',
+      class: 'button ghost sm icon-only',
+      'aria-label': label,
+      title: label,
+      onclick: (event) => {
+        event.stopPropagation();
+        onclick();
+      },
+    }, icon(name));
+  }
+
   function copyButton(label, text, done, cls = 'button sm') {
     return el('button', {
       type: 'button',
@@ -246,7 +260,7 @@
     }
     const isArray = Array.isArray(value);
     const keys = isArray ? value.map((_, i) => i) : Object.keys(value);
-    const summary = isArray ? `Array(${keys.length})` : keys.length === 0 ? '{}' : `{${keys.slice(0, 4).join(', ')}${keys.length > 4 ? ', …' : ''}}`;
+    const summary = jsonSummary(value);
     return expandable([...label, el('span', { class: 'dt-summary', text: summary })], () => {
       const items = [];
       const draw = (from) => {
@@ -265,6 +279,31 @@
       items.push(...draw(0));
       return items;
     }, depth < openDepth);
+  }
+
+  /** A JSON value on one line as DevTools previews it: `{id: 3, name: "x", …}`, `(3) [1, 2, {…}]`. */
+  function jsonSummary(value, room = 100) {
+    const short = (v) => {
+      if (v === null) return 'null';
+      if (Array.isArray(v)) return v.length ? '[…]' : '[]';
+      if (typeof v === 'object') return Object.keys(v).length ? '{…}' : '{}';
+      if (typeof v === 'string') return `"${v.length > 30 ? `${v.slice(0, 30)}…` : v}"`;
+      return String(v);
+    };
+    const isArray = Array.isArray(value);
+    const keys = isArray ? value.map((_, i) => i) : Object.keys(value);
+    const parts = [];
+    let used = 0;
+    for (const key of keys) {
+      const part = isArray ? short(value[key]) : `${key}: ${short(value[key])}`;
+      if (used + part.length > room && parts.length) {
+        parts.push('…');
+        break;
+      }
+      parts.push(part);
+      used += part.length + 2;
+    }
+    return isArray ? `(${keys.length}) [${parts.join(', ')}]` : `{${parts.join(', ')}}`;
   }
 
   function jsonLeaf(value) {
@@ -625,7 +664,6 @@
       };
     });
     const total = requests.length;
-    const maxEnd = Math.max(1, ...requests.map((r) => r.row.end ?? r.row.resp ?? r.row.at));
     const counts = Object.fromEntries(TYPES.map(([key]) => [key, 0]));
     for (const r of requests) counts[r.row.cat] = (counts[r.row.cat] ?? 0) + 1;
     counts.all = total;
@@ -646,9 +684,17 @@
     const statusChips = STATUSES.map(([key, label]) => el('button', {
       type: 'button', class: 'dt-chip dt-chip-bad', 'data-status': key, 'aria-pressed': 'false', disabled: statusCounts[key] === 0,
     }, label, el('span', { class: 'dt-chip-count num', text: String(statusCounts[key]) })));
+    // Narrow, the chips give way to two menus that do the same.
+    const typeSelect = el('select', { class: 'dt-select', 'aria-label': 'Request type' },
+      TYPES.map(([key, label]) => el('option', { value: key, disabled: key !== 'all' && counts[key] === 0 }, key === 'all' ? `All types · ${total}` : `${label} · ${counts[key] ?? 0}`)));
+    const problemTotal = requests.filter((r) => Object.values(statusOf(r)).some(Boolean)).length;
+    const statusSelect = el('select', { class: 'dt-select', 'aria-label': 'Problems' },
+      el('option', { value: '' }, 'Any status'),
+      el('option', { value: 'all', disabled: problemTotal === 0 }, `Problems · ${problemTotal}`),
+      STATUSES.map(([key, label]) => el('option', { value: key, disabled: statusCounts[key] === 0 }, `${label} · ${statusCounts[key]}`)));
     const own = el('input', { type: 'checkbox' });
     const shown = el('span', { class: 'dt-shown num', 'aria-live': 'polite' });
-    const har = el('button', { type: 'button', class: 'button sm', title: 'HAR 1.2 with the recorded headers and bodies, redacted as they are here' }, icon('download'), 'Download HAR');
+    const har = el('button', { type: 'button', class: 'button sm dt-har', title: 'Download HAR: HAR 1.2 with the recorded headers and bodies, redacted as they are here', 'aria-label': 'Download HAR' }, icon('download'), el('span', { class: 'dt-har-label', text: 'HAR' }));
     har.addEventListener('click', () => {
       const blob = new Blob([JSON.stringify(data.har, null, 2)], { type: 'application/json' });
       const link = el('a', { href: URL.createObjectURL(blob), download: 'session.har' });
@@ -659,17 +705,19 @@
     });
     const toolbar = el('div', { class: 'dt-toolbar' },
       search,
-      el('div', { class: 'dt-chips', role: 'group', 'aria-label': 'Request type' }, typeChips),
-      el('div', { class: 'dt-chips', role: 'group', 'aria-label': 'Problems' }, statusChips),
-      pageSite ? el('label', { class: 'dt-check', title: `Only requests to ${pageSite} and its subdomains` }, own, `Page's domains only`) : null,
+      el('div', { class: 'dt-chips dt-wide-only', role: 'group', 'aria-label': 'Request type' }, typeChips),
+      el('div', { class: 'dt-chips dt-wide-only', role: 'group', 'aria-label': 'Problems' }, statusChips),
+      el('span', { class: 'dt-narrow-only dt-selects' }, typeSelect, statusSelect),
+      pageSite ? el('label', { class: 'dt-check', title: `Only requests to ${pageSite} and its subdomains` }, own, el('span', { class: 'dt-wide-only', text: `Page's domains only` }), el('span', { class: 'dt-narrow-only', text: 'Own site' })) : null,
       shown,
       el('span', { class: 'dt-spacer' }),
       har);
 
     // Table.
+    const nameCount = el('span', { class: 'dt-head-count num' });
     const headCells = COLUMNS.map(([key, label]) => {
       if (key === 'waterfall') return el('div', { role: 'columnheader', class: 'dt-col-waterfall' }, label);
-      const button = el('button', { type: 'button', class: 'dt-sort', 'data-key': key }, label);
+      const button = el('button', { type: 'button', class: 'dt-sort', 'data-key': key }, label, key === 'name' ? nameCount : null);
       return el('div', { role: 'columnheader', class: `dt-col-${key}`, 'aria-sort': key === 'at' ? 'ascending' : 'none' }, button);
     });
     // Rows are grid rows, not table rows: a row out of sight is then skipped
@@ -688,16 +736,12 @@
       const { row, entry } = r;
       const statusText = row.state === 'canceled' ? '(canceled)' : row.state === 'pending' ? '(pending)'
         : row.state === 'failed' ? (row.failure ?? 'failed') : `${r.status}`;
-      const sizeCell = row.from ? el('span', { class: 'dt-muted', text: `(${row.from})` })
-        : el('span', {}, bytes(r.size) || (row.df ? '' : '—'), r.resource ? el('span', { class: 'dt-sub', text: bytes(r.resource) }) : null);
-      const left = (row.at / maxEnd) * 100;
-      const end = row.end ?? maxEnd;
-      const width = Math.max(((end - row.at) / maxEnd) * 100, 0.4);
+      const sizeText = row.from ? `(${row.from})` : bytes(r.size) || (row.df ? '' : '—');
+      const sizeTitle = row.from ? `Served from ${row.from}` : [r.size !== null ? `${bytes(r.size)} transferred` : '', r.resource ? `${bytes(r.resource)} body` : ''].filter(Boolean).join(', ');
       const waitPart = row.resp !== null && row.end !== null && row.end > row.at ? ((row.resp - row.at) / (row.end - row.at)) * 100 : 100;
-      const bar = el('div', { class: 'dt-wf' }, el('span', {
-        class: `dt-wf-bar${row.end === null ? ' open' : ''}`,
-        style: `left:${left.toFixed(2)}%;width:${width.toFixed(2)}%;--wait:${Math.min(100, Math.max(0, waitPart)).toFixed(1)}%`,
-      }));
+      // Placed by placeBars() for the rows shown, so the bars use the time they span.
+      r.bar = el('span', { class: `dt-wf-bar${row.end === null ? ' open' : ''}`, style: `--wait:${Math.min(100, Math.max(0, waitPart)).toFixed(1)}%` });
+      const bar = el('div', { class: 'dt-wf' }, r.bar);
       const tr = el('div', {
         role: 'row',
         id: row.id,
@@ -708,13 +752,12 @@
       },
       el('div', { role: 'cell', class: 'dt-col-at' }, timeButton(row.at)),
       el('div', { role: 'cell', class: 'dt-col-method', text: entry.request.method }),
-      el('div', { role: 'cell', class: 'dt-col-status', title: entry.response.statusText || row.failure || '' }, statusText,
-        entry.response.statusText && r.status ? el('span', { class: 'dt-sub', text: entry.response.statusText }) : null),
+      el('div', { role: 'cell', class: 'dt-col-status', title: [r.status ? `${r.status} ${entry.response.statusText ?? ''}`.trim() : '', row.failure ?? ''].filter(Boolean).join(' · ') }, statusText),
       el('div', { role: 'cell', class: 'dt-col-name', title: entry.request.url },
-        el('span', { class: 'dt-name' }, masked(r.name)), r.where ? el('span', { class: 'dt-sub' }, masked(r.where)) : null),
+        masked(r.name, 'dt-name'), r.where ? masked(r.where, 'dt-host') : null),
       el('div', { role: 'cell', class: 'dt-col-type', text: entry._resourceType || '' }),
       el('div', { role: 'cell', class: 'dt-col-initiator', title: entry._initiator?.url ?? '' }, initiatorText(entry._initiator)),
-      el('div', { role: 'cell', class: 'dt-col-size num' }, sizeCell),
+      el('div', { role: 'cell', class: 'dt-col-size num', title: sizeTitle || null, text: sizeText }),
       el('div', { role: 'cell', class: 'dt-col-duration num', text: duration(r.duration) || (row.state === 'pending' ? 'pending' : '') }),
       el('div', { role: 'cell', class: 'dt-col-waterfall', 'aria-hidden': 'true' }, bar));
       tr.addEventListener('click', (event) => {
@@ -756,7 +799,28 @@
       }
       shown.textContent = count === total ? `${total} ${total === 1 ? 'request' : 'requests'}` : `Showing ${count} of ${total}`;
       if (data.total > total) shown.textContent += ` (${data.total} recorded)`;
+      nameCount.textContent = count === total ? '' : ` ${count} of ${total}`;
+      placeBars();
       registerRows();
+    };
+
+    /** Puts the waterfall bars of the rows shown on the time those rows span. */
+    const placeBars = () => {
+      let from = Infinity;
+      let to = -Infinity;
+      const open = [];
+      for (const r of requests) {
+        if (r.tr.hidden) continue;
+        open.push(r);
+        from = Math.min(from, r.row.at);
+        to = Math.max(to, r.row.end ?? r.row.resp ?? r.row.at);
+      }
+      const span = Math.max(1, to - from);
+      for (const r of open) {
+        const end = r.row.end ?? to;
+        r.bar.style.left = `${(((r.row.at - from) / span) * 100).toFixed(2)}%`;
+        r.bar.style.width = `${Math.max(((end - r.row.at) / span) * 100, 0.6).toFixed(2)}%`;
+      }
     };
     const registerRows = () => {
       if (!built.done) {
@@ -800,18 +864,36 @@
       }
     };
 
+    /** Shows the filter state on both the chips and the menus. */
+    const showFilters = () => {
+      for (const c of typeChips) c.setAttribute('aria-pressed', String(c.dataset.type === state.type));
+      for (const c of statusChips) c.setAttribute('aria-pressed', String(state.statuses.has(c.dataset.status)));
+      typeSelect.value = state.type;
+      const keys = [...state.statuses];
+      statusSelect.value = keys.length === 0 ? '' : keys.length === 1 ? keys[0] : 'all';
+    };
     toolbar.addEventListener('click', (event) => {
       const chip = event.target.closest('.dt-chip');
       if (!chip) return;
       if (chip.dataset.type) {
         state.type = chip.dataset.type;
-        for (const c of typeChips) c.setAttribute('aria-pressed', String(c === chip));
       } else {
         const key = chip.dataset.status;
         if (state.statuses.has(key)) state.statuses.delete(key);
         else state.statuses.add(key);
-        chip.setAttribute('aria-pressed', String(state.statuses.has(key)));
       }
+      showFilters();
+      apply();
+    });
+    typeSelect.addEventListener('change', () => {
+      state.type = typeSelect.value;
+      showFilters();
+      apply();
+    });
+    statusSelect.addEventListener('change', () => {
+      const value = statusSelect.value;
+      state.statuses = new Set(value === 'all' ? STATUSES.map(([key]) => key).filter((key) => statusCounts[key] > 0) : value ? [value] : []);
+      showFilters();
       apply();
     });
     search.addEventListener('input', debounced(() => {
@@ -830,8 +912,10 @@
       state.sort = key;
       sort();
     });
-    list.addEventListener('keydown', (event) => {
+    root.addEventListener('keydown', (event) => {
       if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+      if (event.target.closest('input, select, textarea, [role="tab"]')) return;
+      if (!state.selected && !list.contains(event.target)) return;
       const visible = requests.map((r) => r.tr).filter((tr) => !tr.hidden).sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
       if (visible.length === 0) return;
       const at = visible.findIndex((tr) => tr === state.selected?.tr);
@@ -900,16 +984,19 @@
         tr.focus();
         tr.scrollIntoView({ block: 'nearest' });
       });
-      const actions = el('div', { class: 'dt-actions' },
-        copyButton('Copy URL', entry.request.url, 'URL copied'),
-        copyButton('Copy as cURL', () => curl(entry), 'cURL command copied'),
-        entry.response.content?.text !== undefined ? copyButton('Copy response', () => entry.response.content.text, 'Response copied') : null,
-        entry.request.headers.length ? copyButton('Copy request headers', () => entry.request.headers.map((h) => `${h.name}: ${h.value}`).join('\n'), 'Request headers copied') : null);
+      const action = (name, label, text, done) => iconButton(name, label, () => copy(typeof text === 'function' ? text() : text, done));
+      const actions = el('div', { class: 'dt-actions', role: 'group', 'aria-label': 'Copy' },
+        action('link', 'Copy URL', entry.request.url, 'URL copied'),
+        action('terminal', 'Copy as cURL', () => curl(entry), 'cURL command copied'),
+        entry.response.content?.text !== undefined ? action('data-object', 'Copy response', () => entry.response.content.text, 'Response copied') : null,
+        entry.request.headers.length ? action('list', 'Copy request headers', () => entry.request.headers.map((h) => `${h.name}: ${h.value}`).join('\n'), 'Request headers copied') : null,
+        close);
+      const status = row.state === 'ok' || row.state === 'error' ? `${r.status} ${entry.response.statusText ?? ''}`.trim() : row.state;
       pane.replaceChildren(
         el('div', { class: 'dt-pane-head' },
-          el('div', { class: 'dt-pane-title' }, el('span', { class: 'dt-name' }, masked(r.name)), el('span', { class: 'dt-sub' }, entry.request.method, ' · ', row.state === 'ok' || row.state === 'error' ? `${r.status} ${entry.response.statusText ?? ''}` : row.state)),
-          close),
-        actions, tabs, body);
+          el('div', { class: 'dt-pane-title', title: entry.request.url }, masked(r.name, 'dt-name'), el('span', { class: `dt-pane-status${row.bad ? ' bad' : ''}`, text: `${entry.request.method} · ${status}` })),
+          actions),
+        tabs, body);
       show(state.tab);
     }
 
@@ -1081,7 +1168,7 @@
           state.ownSite = false;
           search.value = '';
           own.checked = false;
-          for (const c of [...typeChips, ...statusChips]) c.setAttribute('aria-pressed', String(c.dataset.type === 'all'));
+          showFilters();
           apply();
         }
         select(r);
@@ -1090,7 +1177,7 @@
       },
       problems(on) {
         state.statuses = new Set(on ? STATUSES.map(([key]) => key).filter((key) => statusCounts[key] > 0) : []);
-        for (const c of statusChips) c.setAttribute('aria-pressed', String(state.statuses.has(c.dataset.status)));
+        showFilters();
         apply();
       },
       registerRows,
@@ -1122,6 +1209,29 @@
 
   function stackText(frames) {
     return frames.map(([fn, url, line, column]) => `    at ${fn || '(anonymous)'} (${url}:${line + 1}:${column + 1})`).join('\n');
+  }
+
+  /**
+   * `console.table(data)` as a table, from the preview of `data`: a row per
+   * item, a column per property of the items (or one Value column). Null
+   * when the preview has no items.
+   */
+  function consoleTable(arg) {
+    const items = arg?.preview?.properties;
+    if (!Array.isArray(items) || items.length === 0) return null;
+    const columns = [];
+    for (const item of items) {
+      for (const p of item.valuePreview?.properties ?? []) if (!columns.includes(p.name) && columns.length < 20) columns.push(p.name);
+    }
+    const valueColumn = items.some((item) => !item.valuePreview);
+    const cell = (p) => el('td', {}, p ? previewValue(p) : '');
+    return el('table', { class: 'dt-console-table' },
+      el('thead', {}, el('tr', {}, el('th', { text: '(index)' }), columns.map((c) => el('th', {}, masked(c))), valueColumn ? el('th', { text: 'Value' }) : null)),
+      el('tbody', {}, items.map((item) => el('tr', {},
+        el('td', {}, masked(item.name)),
+        columns.map((c) => cell(item.valuePreview?.properties?.find((p) => p.name === c))),
+        valueColumn ? (item.valuePreview ? el('td') : cell(item)) : null))),
+      arg.preview.overflow ? el('caption', { class: 'dt-note', text: 'More rows were not recorded.' }) : null);
   }
 
   /** A level's mark: an icon for errors, warnings and info, a dot for the rest. */
@@ -1167,6 +1277,8 @@
         if (!row.stack.length && more.length) message.append(el('pre', { class: 'dt-pre dt-error-text' }, masked(more.join('\n'))));
       } else if (row.source === 'browser' || row.source === 'network' || row.args.length === 0) {
         message.append(masked(row.text));
+      } else if (row.kind === 'table' && consoleTable(row.args[0])) {
+        message.append(consoleTable(row.args[0]));
       } else {
         if (row.kind === 'assert') message.append('Assertion failed: ');
         if (row.kind === 'trace') message.append('console.trace() ');
@@ -1174,7 +1286,19 @@
       }
       if (row.cut) message.append(el('span', { class: 'dt-note', text: ' (cut at 4,000 characters)' }));
       const isGroup = row.kind === 'startGroup' || row.kind === 'startGroupCollapsed';
-      const loc = row.loc && row.loc[0] ? el('span', { class: 'dt-loc', title: `${row.loc[0]}:${row.loc[1] + 1}:${row.loc[2] + 1}` }, masked(`${fileOf(row.loc[0])}:${row.loc[1] + 1}`)) : null;
+      // Errors, warnings and traces show their stack; other messages on a
+      // click on their source.
+      const stackShown = row.level === 'error' || row.level === 'warning' || ['trace', 'assert', 'exception'].includes(row.kind);
+      const stackOnDemand = !stackShown && row.stack.length > 0;
+      const where = row.loc && row.loc[0] ? [`${row.loc[0]}:${row.loc[1] + 1}:${row.loc[2] + 1}`, `${fileOf(row.loc[0])}:${row.loc[1] + 1}`] : null;
+      let loc = null;
+      if (row.request) {
+        loc = el('a', { class: 'jump dt-loc', href: `#${row.request}`, title: 'Show the request in Network' }, 'Show request');
+      } else if (where && stackOnDemand) {
+        loc = el('button', { type: 'button', class: 'dt-loc dt-loc-button', title: `${where[0]}. Show the stack`, 'aria-expanded': 'false' }, masked(where[1]));
+      } else if (where) {
+        loc = el('span', { class: 'dt-loc', title: where[0] }, masked(where[1]));
+      }
       const entry = el('div', {
         class: `dt-entry level-${row.level}${row.problem ? ' problem' : ''}${isGroup ? ' group' : ''}`,
         id: row.id,
@@ -1189,7 +1313,7 @@
         el('div', { class: 'dt-entry-line' },
           group.repeats.length > 1 ? el('span', { class: 'dt-repeat num', title: `Logged ${group.repeats.length} times in a row, from ${clock(row.at)} to ${clock(group.repeats[group.repeats.length - 1].at)}`, text: String(group.repeats.length) }) : null,
           message),
-        row.stack.length ? stackView(row.stack, row.kind === 'exception' || row.kind === 'trace') : null),
+        row.stack.length && stackShown ? stackView(row.stack, row.kind === 'exception' || row.kind === 'trace') : null),
       el('div', { class: 'dt-entry-side' },
         row.source !== 'page' ? el('span', { class: 'dt-badge', text: row.kind === 'exception' ? 'uncaught' : row.kind }) : null,
         loc,
@@ -1202,6 +1326,18 @@
           group.open = !group.open;
           toggle.setAttribute('aria-expanded', String(group.open));
           apply();
+        });
+      }
+      if (loc?.classList.contains('dt-loc-button')) {
+        let stack = null;
+        loc.addEventListener('click', () => {
+          if (!stack) {
+            stack = stackView(row.stack, true);
+            entry.querySelector('.dt-entry-main').append(stack);
+          } else {
+            stack.hidden = !stack.hidden;
+          }
+          loc.setAttribute('aria-expanded', String(!stack.hidden));
         });
       }
       group.el = entry;
