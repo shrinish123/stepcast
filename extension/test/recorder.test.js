@@ -319,13 +319,14 @@ test('a tab whose domains cannot be enabled is one error and no session-start', 
   assert.deepEqual(fake.calls.at(-1), ['detach', 7]);
 });
 
-test('request bodies over 64 KiB are not sent with network events', async () => {
+test('request bodies over 64 KiB are not sent with network events, and the page keeps a few MB of response bodies', async () => {
   const recorder = new Recorder(fakeHost());
   await recorder.start(tab());
-  assert.deepEqual(
-    fake.calls.find(([call]) => call === 'Network.enable'),
-    ['Network.enable', { maxPostDataSize: 65536 }],
-  );
+  const [, params] = fake.calls.find(([call]) => call === 'Network.enable');
+  assert.equal(params.maxPostDataSize, 65536);
+  // Chrome refuses a body limit over the total.
+  assert.ok(params.maxResourceBufferSize <= params.maxTotalBufferSize);
+  assert.ok(params.maxTotalBufferSize <= 32 * 1024 * 1024, 'not the hundreds of MB Chrome keeps by default');
 });
 
 test('a stop that outlives its session leaves the next recording of the tab alone', async () => {

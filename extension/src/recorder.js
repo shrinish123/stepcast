@@ -79,15 +79,21 @@ import { VideoCapture } from './video.js';
 import { ShotSkipped, VisibleTabCapture } from './visible-tab.js';
 
 /** The domains to enable, and how. */
+/** The response bodies the page's renderer keeps for the debugger, in bytes, at most: in all, and of one. */
+const NETWORK_BUFFER_BYTES = 16 * 1024 * 1024;
+const NETWORK_BODY_BYTES = 2 * 1024 * 1024;
+
 const DOMAINS = [
   // Request bodies past 64 KiB are left out (requestWillBeSent says
   // hasPostData): an upload would otherwise travel to the host in full.
-  // Network.enable also takes maxTotalBufferSize and maxResourceBufferSize,
-  // the memory Chrome keeps response bodies in for Network.getResponseBody.
-  // stepcast never asks for a body, so small values would save memory, but
-  // they are experimental and Chrome checks them against each other; they
-  // are left at Chrome's defaults until that is tried in a real browser.
-  ['Network', { maxPostDataSize: 64 * 1024 }],
+  // With the Network domain on, the page's renderer keeps the body of every
+  // response, for Network.getResponseBody, up to maxTotalBufferSize in all
+  // (Chrome's default is hundreds of MB), dropping the oldest past it, and
+  // none larger than maxResourceBufferSize. At Chrome's defaults a page that
+  // fetched 2 MB of JSON every 2 s held 95 MB more after 4 minutes of
+  // recording (see extension/bench/README.md). A body is read, if at all,
+  // as soon as its request ends, so a few MB hold every body still waiting.
+  ['Network', { maxPostDataSize: 64 * 1024, maxTotalBufferSize: NETWORK_BUFFER_BYTES, maxResourceBufferSize: NETWORK_BODY_BYTES }],
   ['Runtime', {}],
   ['Log', {}],
   ['Page', {}],
