@@ -4,9 +4,15 @@ button { width: 100%; padding: 8px; margin-bottom: 8px; border-radius: 6px; bord
 button.primary { background: #1a1a1a; color: #fff; border-color: #1a1a1a; }
 button:disabled { opacity: 0.5; cursor: default; }
 #status, #report { color: #555; font-size: 12px; word-break: break-all; }
+.toggle { display: flex; align-items: center; gap: 6px; margin: 0 0 4px; cursor: pointer; }
+.toggle input { margin: 0; accent-color: #1a1a1a; }
+.toggle:has(input:disabled) { opacity: 0.5; cursor: default; }
+.hint { color: #555; font-size: 12px; }
+.hint[hidden] { display: none; }
 @media (prefers-color-scheme: dark) {
   body { background: #1e1e1e; color: #eee; }
   button { background: #2a2a2a; border-color: #444; }
   button.primary { background: #eee; color: #1a1a1a; }
-  #status, #report { color: #aaa; }
+  #status, #report, .hint { color: #aaa; }
+  .toggle input { accent-color: #eee; }
 }

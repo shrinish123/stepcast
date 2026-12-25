@@ -16,17 +16,42 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-/// Leaves a `false` flag out, so records without it read as before.
-fn is_false(flag: &bool) -> bool {
-    !flag
-}
-
 /// Milliseconds since the Unix epoch, as reported by the browser.
 pub type Millis = f64;
 
 /// Identifies a `start` the host sent to the extension, so that the
 /// extension's answer reaches the CLI request that asked for it.
 pub type RequestId = u64;
+
+/// For `skip_serializing_if`: a `false` flag is left out, so messages and
+/// records without it look as they did before it existed (`video`,
+/// `unchanged`).
+fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
+/// How the extension films the tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoSource {
+    /// `chrome.tabCapture`: the tab as Chrome renders it, for recordings a
+    /// person starts from the popup.
+    Tab,
+    /// The DevTools Protocol's `Page.startScreencast` frames, encoded in the
+    /// extension: for recordings an agent starts, which tab capture refuses
+    /// (it needs the person to have invoked the extension on the tab).
+    Screencast,
+}
+
+impl VideoSource {
+    /// How the report and the MCP tools name it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tab => "tab capture",
+            Self::Screencast => "screencast",
+        }
+    }
+}
 
 /// Sent by the extension to the native host.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -104,6 +129,31 @@ pub enum FromExtension {
         #[serde(default, deserialize_with = "null_as_default")]
         reason: String,
     },
+    /// The video of a session began at `t`: its WebM bytes follow in
+    /// `video-chunk` messages.
+    VideoStart {
+        session: String,
+        t: Millis,
+        source: VideoSource,
+        mime: String,
+    },
+    /// The next piece of a session's video, base64, encoded by `t`. `seq`
+    /// counts the pieces from 0, so the host can tell when one went missing.
+    VideoChunk {
+        session: String,
+        t: Millis,
+        seq: u64,
+        data: String,
+    },
+    /// A session's video stopped (the recording stopped, the tab closed, an
+    /// error); its last piece came before this. Sent without a `video-start`
+    /// when a video was asked for but could not start, with the reason.
+    VideoEnd {
+        session: String,
+        t: Millis,
+        #[serde(default, deserialize_with = "null_as_default")]
+        reason: String,
+    },
 }
 
 /// Sent by the native host to the extension.
@@ -120,15 +170,26 @@ pub enum ToExtension {
     /// or `error` as the answer to every `start` waiting, until the first
     /// echo it sees. Request IDs are below 2^53, so JavaScript echoes them
     /// exactly, and differ from one host process to the next.
+    ///
+    /// `video` asks for a video of the tab too.
     Start {
         #[serde(rename = "match", skip_serializing_if = "Option::is_none")]
         url_match: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request: Option<RequestId>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        video: bool,
     },
     Stop,
     Mark {
         text: String,
+    },
+    /// Stop the video of `session`: the host saves no more of it, because
+    /// it reached its size limit or a piece of it was lost. `reason` says
+    /// which, for people.
+    VideoStop {
+        session: String,
+        reason: String,
     },
     /// A report was built for a finished session.
     Report {
@@ -257,15 +318,34 @@ pub enum Record {
         t: Millis,
         reason: String,
     },
+    /// The video of the tab began at `t`, saved as `file` next to the events
+    /// file.
+    Video {
+        t: Millis,
+        file: String,
+        source: VideoSource,
+        mime: String,
+    },
+    /// The video stopped at `t` with `bytes` saved; `reason` says why (see
+    /// [`crate::host::video`]). Without a [`Record::Video`] before it, a
+    /// video was asked for but did not start, and `reason` says why.
+    VideoEnd {
+        t: Millis,
+        reason: String,
+        bytes: u64,
+    },
 }
 
 /// A request from the CLI to the native host, one JSON line per connection.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum ControlRequest {
+    /// Record a tab; `video` films it too.
     Start {
         #[serde(rename = "match", skip_serializing_if = "Option::is_none")]
         url_match: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        video: bool,
     },
     Mark {
         text: String,
@@ -352,15 +432,17 @@ mod tests {
         let json = serde_json::to_value(ToExtension::Start {
             url_match: Some("smartui".into()),
             request: None,
+            video: false,
         })
         .unwrap();
         assert_eq!(json, json!({"type": "start", "match": "smartui"}));
         let json = serde_json::to_value(ToExtension::Start {
             url_match: None,
             request: Some(7),
+            video: true,
         })
         .unwrap();
-        assert_eq!(json, json!({"type": "start", "request": 7}));
+        assert_eq!(json, json!({"type": "start", "request": 7, "video": true}));
         let json = serde_json::to_value(ToExtension::Stop).unwrap();
         assert_eq!(json, json!({"type": "stop"}));
         let json = serde_json::to_value(ToExtension::ReportFailed {
@@ -440,6 +522,50 @@ mod tests {
             serde_json::to_value(error).unwrap(),
             json!({"type": "error", "error": "no tab"})
         );
+    }
+
+    #[test]
+    fn video_is_off_unless_asked_for() {
+        let old: ControlRequest = serde_json::from_value(json!({"type": "start"})).unwrap();
+        assert_eq!(
+            old,
+            ControlRequest::Start {
+                url_match: None,
+                video: false
+            }
+        );
+        let with_video = ControlRequest::Start {
+            url_match: None,
+            video: true,
+        };
+        let json = serde_json::to_value(&with_video).unwrap();
+        assert_eq!(json, json!({"type": "start", "video": true}));
+        assert_eq!(
+            serde_json::from_value::<ControlRequest>(json).unwrap(),
+            with_video
+        );
+    }
+
+    #[test]
+    fn video_messages_parse() {
+        let start: FromExtension = serde_json::from_value(json!({
+            "type": "video-start", "session": "s1", "t": 1.0, "source": "screencast", "mime": "video/webm"
+        }))
+        .unwrap();
+        assert!(matches!(
+            start,
+            FromExtension::VideoStart {
+                source: VideoSource::Screencast,
+                ..
+            }
+        ));
+        let end: FromExtension =
+            serde_json::from_value(json!({"type": "video-end", "session": "s1", "t": 2.0, "reason": null}))
+                .unwrap();
+        assert!(matches!(end, FromExtension::VideoEnd { reason, .. } if reason.is_empty()));
+        let unknown =
+            json!({"type": "video-start", "session": "s1", "t": 1.0, "source": "desktop", "mime": ""});
+        assert!(serde_json::from_value::<FromExtension>(unknown).is_err());
     }
 
     #[test]

@@ -12,6 +12,10 @@
 // connection ends, the host saves what it has and forgets the session, so the
 // recorder drops it too instead of sending its events to the next host.
 //
+// A recording can include a video of the tab (src/video.js). Its session
+// ends only once the video has: the host takes no piece of video after the
+// session-end.
+//
 // Every start ends in exactly one answer: a session-start sent to the host,
 // or an error thrown to the caller. background.js sends that error to the
 // host when the start came from the host (`stepcast start` waits for one of
@@ -23,6 +27,8 @@ import * as messages from './messages.js';
 import { RECORDED_EVENTS } from './recorded-events.js';
 import { captureParams, looksUnchanged, prepareScreenshot } from './screenshots.js';
 import { PAGE_STATES, Settler } from './settle.js';
+import { TimeoutError, withTimeout } from './timing.js';
+import { VideoCapture } from './video.js';
 
 /** The domains to enable, and how. */
 const DOMAINS = [
@@ -65,17 +71,6 @@ const SCREENSHOT_TIMEOUT_MS = 3000;
  */
 export function newSessionId(tabId, now = new Date()) {
   return `${now.toISOString().replace(/[:.]/g, '-').replace('Z', '')}-t${tabId}`;
-}
-
-class TimeoutError extends Error {}
-
-/** `promise`, or a TimeoutError with the message `what` after `ms`. */
-function withTimeout(promise, ms, what) {
-  let timer;
-  const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new TimeoutError(what)), ms);
-  });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
 /** The origin of `url`, or null for none (about:blank, a value that is not a URL). */
@@ -152,7 +147,13 @@ async function disarmTab(tabId, ms = SCRIPT_TIMEOUT_MS) {
 }
 
 const HOST_GONE = 'the stepcast app disconnected, so nothing could be saved';
+const STILL_SAVING = 'this tab is still saving its last recording; try again in a moment';
 const ENDED_EARLY = 'recording ended before it began: the tab closed or a stop came in';
+
+/** Why a video stopped, from why its session ended. */
+function videoEndReason(reason) {
+  return reason === 'stopped' ? 'stopped' : (DETACH_REASONS[reason] ?? reason);
+}
 
 /** Why Chrome detached the debugger, as the popup says it. */
 const DETACH_REASONS = {
@@ -222,9 +223,11 @@ export class Recorder {
    * @param {import('./native-host.js').NativeHost} host
    * @param {{startTimeoutMs?: number, scriptTimeoutMs?: number, shotTimeoutMs?: number, settle?: object}} [timeouts]
    *   for tests; `settle` is the Settler's options (src/settle.js)
+   * @param {VideoCapture} [video] films the tabs whose recordings ask for it
    */
-  constructor(host, timeouts = {}) {
+  constructor(host, timeouts = {}, video = new VideoCapture()) {
     this.host = host;
+    this.video = video;
     this.timeouts = {
       start: timeouts.startTimeoutMs ?? START_TIMEOUT_MS,
       script: timeouts.scriptTimeoutMs ?? SCRIPT_TIMEOUT_MS,
@@ -246,13 +249,20 @@ export class Recorder {
      * @type {Map<number, Promise<void>>}
      */
     this.lingering = new Map();
+    /**
+     * Tabs whose stopped session is ending: waiting for the last piece of its
+     * video, then detaching. The tab is not started again until then, as
+     * its debugger is still attached.
+     * @type {Map<number, Promise<void>>}
+     */
+    this.closing = new Map();
     /** Why the last recording ended without a stop, for the popup. */
     this.notice = null;
     /** Counts stopAll calls, so a start that waited through one gives up. */
     this.stops = 0;
     chrome.debugger.onEvent.addListener((source, method, params) => this.onDebuggerEvent(source, method, params));
     chrome.debugger.onDetach.addListener((source, reason) => this.onDetach(source, reason));
-    this.ready = Recorder.releaseOrphanedTabs();
+    this.ready = Promise.all([Recorder.releaseOrphanedTabs(), video.closeOrphans()]);
   }
 
   /**
@@ -299,8 +309,10 @@ export class Recorder {
    * @param {chrome.tabs.Tab} tab
    * @param {number | null} [request] the host's start this answers, echoed in
    *   the session-start; none for a start from the popup
+   * @param {{video?: boolean}} [options] `video` films the tab too, once the
+   *   session has started; a video that cannot start does not fail the start
    */
-  async start(tab, request = null) {
+  async start(tab, request = null, { video = false } = {}) {
     // A stop that comes while this start waits below ends it too.
     const stops = this.stops;
     await this.ready;
@@ -309,7 +321,7 @@ export class Recorder {
     while (this.starting.has(tab.id)) await this.starting.get(tab.id).promise.catch(() => {});
     if (this.stops !== stops) throw new Error(ENDED_EARLY);
     const current = this.sessions.get(tab.id);
-    if (current?.stopping) throw new Error('this tab is still saving its last recording; try again in a moment');
+    if (current?.stopping || this.closing.has(tab.id)) throw new Error(STILL_SAVING);
     if (current) throw new Error('already recording this tab');
     if (this.lingering.has(tab.id)) throw new Error(NOT_ANSWERING);
     if (!this.host.connected) throw new Error('the stepcast app is not connected, so nothing could be saved');
@@ -326,6 +338,9 @@ export class Recorder {
     await this.injectStepListener(session);
     await this.findTopFrame(session);
     await this.screenshot(session, 'start');
+    if (video && this.isCurrent(session) && !session.stopping) {
+      await this.video.start(session, (message) => this.post(session, message));
+    }
   }
 
   /** Times the screenshots of `session`'s steps. */
@@ -457,8 +472,15 @@ export class Recorder {
     // The tab may have closed meanwhile, which ended the session already;
     // the tab may even be recorded again by now, so leave its debugger be.
     if (!this.isCurrent(session)) return;
-    this.end(session, reason);
-    await detachQuietly(session.target);
+    // The screencast needs the debugger until the video has ended.
+    const { tabId } = session.target;
+    const closing = this.end(session, reason).then(() => detachQuietly(session.target));
+    this.closing.set(tabId, closing);
+    try {
+      await closing;
+    } finally {
+      if (this.closing.get(tabId) === closing) this.closing.delete(tabId);
+    }
   }
 
   /**
@@ -475,6 +497,7 @@ export class Recorder {
     this.sessions.delete(session.target.tabId);
     // A start that never began is answered with an error instead.
     if (session.announced) this.notice = `The last recording ended because ${reason}.`;
+    this.video.discard(session.id);
     this.disarmStepListener(session);
     detachQuietly(session.target);
   }
@@ -511,6 +534,10 @@ export class Recorder {
   onDebuggerEvent(source, method, params) {
     const session = this.sessions.get(source.tabId);
     if (!session) return;
+    if (method === 'Page.screencastFrame') {
+      this.video.onScreencastFrame(session.id, params);
+      return;
+    }
     const newDocument = method === 'Page.frameNavigated' && !params?.frame?.parentId;
     this.trackForSettling(session, method, params, newDocument);
     if (newDocument) session.document += 1;
@@ -580,15 +607,42 @@ export class Recorder {
     if (session?.announced && !session.stopping) this.injectSoon(session);
   }
 
-  /** Forgets `session` and tells the host it ended. */
+  /**
+   * Forgets `session` and tells the host it ended, after its video has, so
+   * the last piece of video is saved. Resolves once the host has been told.
+   */
   end(session, reason) {
-    if (!this.isCurrent(session)) return;
+    if (!this.isCurrent(session)) return Promise.resolve();
+    const t = Date.now();
     this.cancelTimers(session);
     this.sessions.delete(session.target.tabId);
     this.disarmStepListener(session);
-    if (session.announced && this.hostKnows(session)) {
-      this.host.send(messages.sessionEnd(session.id, Date.now(), reason));
+    const tellHost = () => {
+      if (session.announced && this.hostKnows(session)) {
+        this.host.send(messages.sessionEnd(session.id, t, reason));
+      }
+    };
+    if (!this.video.has(session.id)) {
+      tellHost();
+      return Promise.resolve();
     }
+    return this.video.stop(session.id, videoEndReason(reason)).then(tellHost);
+  }
+
+  /** Whether the recording of `tabId` includes a video. */
+  hasVideo(tabId) {
+    const session = this.sessions.get(tabId);
+    return session !== undefined && this.video.has(session.id);
+  }
+
+  /** The host saves no more of a session's video (its size limit, a lost piece): stop encoding it. */
+  stopVideo(sessionId, reason) {
+    return this.video.stop(sessionId, reason);
+  }
+
+  /** A piece of video, or the end of one, from the offscreen document. */
+  onVideoMessage(message) {
+    this.video.onDocumentMessage(message);
   }
 
   cancelTimers(session) {

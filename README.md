@@ -1,8 +1,8 @@
 # stepcast
 
 Record a browser session as a local, redacted, step-by-step report: the steps,
-screenshots, network requests and console errors, in one HTML file you open with
-a click. Nothing is uploaded.
+screenshots, network requests and console errors, and a video of the tab synced
+with the steps, in one HTML file you open with a click. Nothing is uploaded.
 
 It works the same whether a person is clicking or an AI agent is driving the
 browser (Claude in Chrome, Playwright MCP, or any other tool): stepcast only
@@ -16,7 +16,8 @@ records, it never drives.
 Chrome tab ──► stepcast extension ──native messaging──► stepcast binary ──► ~/.stepcast/sessions/<id>/
               (captures steps,                          (redacts secrets,      events.jsonl
                network, console,                         stores the session,   shots/*.webp
-               screenshots)                              builds the report)    report.html
+               screenshots, video)                       builds the report)    video.webm
+                                                                               report.html
                                          ▲
                      stepcast start / mark / stop (CLI or agent, over a local socket)
 ```
@@ -107,12 +108,14 @@ stepcast start`.
 ## Use
 
 From the extension: click the stepcast icon, then **Record this tab**, and
-**Stop and build report** when you're done.
+**Stop and build report** when you're done. **Record a video of the tab** is on
+by default there and remembered; see [Video](#video).
 
 From a terminal or an AI agent, with the browser open:
 
 ```sh
 stepcast start --match localhost:3000   # record the first tab whose URL contains this
+stepcast start --video                  # the active tab, with a video of it
 stepcast mark "Submitted the signup form"
 stepcast stop                           # prints the report path(s)
 stepcast open                           # opens the latest report
@@ -122,6 +125,8 @@ stepcast list                           # all sessions, oldest first
 stepcast list --json                    # the same, with each report's path
 stepcast report <session>               # builds or rebuilds a session's report
 stepcast report --force <session>       # builds one for a session that never ended
+stepcast report --no-video <session>    # writes report-no-video.html, a copy without the video
+stepcast report --embed-video <session> # rebuilds it as one file, video inside, whatever its size
 ```
 
 `stepcast open` opens the report in your default app for `.html` files, and
@@ -164,7 +169,8 @@ when it closes, the next one takes over. Record in the other profiles from their
 popup, and stop those recordings there too.
 
 Sessions are saved in `~/.stepcast/sessions/<id>/` (`report.html`,
-`events.jsonl`, `shots/`), and the host logs to `~/.stepcast/host.log`.
+`events.jsonl`, `shots/`, and `video.webm` when a video was recorded), and the
+host logs to `~/.stepcast/host.log`.
 `STEPCAST_HOME` moves this folder, but the host only sees it if the browser
 itself was started with it set; otherwise the CLI and the host look in
 different folders, and `stepcast start` says the host is not running. On macOS,
@@ -197,7 +203,66 @@ Redaction is best-effort. It catches common secrets (passwords, PINs and
 one-time codes, auth headers and cookies, API keys and tokens, card numbers)
 and Indian identifiers (Aadhaar, PAN, UPI PINs, bank account numbers), but it
 works by names and patterns and cannot know every format. Review a report
-before you share it.
+before you share it. Screenshots and the video are pictures of the page and are
+not redacted at all.
+
+## Video
+
+A recording can include a video of the tab, which the report plays beside the
+steps: click a step (or its time) to see that moment, and the step on screen is
+marked while the video plays.
+
+**The video is not redacted.** It shows everything that was on screen, including
+anything the page itself displays (a password field shows dots, but a token
+printed on the page is in the video). So:
+
+- From the popup, video is on by default, with a toggle and that note under it;
+  the toggle is remembered.
+- From the CLI or an agent, video is off unless asked for: `stepcast start
+  --video`, or `video: true` on the MCP `start_recording` tool.
+- `stepcast report --no-video <session>` writes `report-no-video.html`, a copy
+  of the report without the video, for sharing. `report.html` keeps its video,
+  and `video.webm` stays in the session folder. (Before this, `--no-video`
+  rebuilt `report.html` itself; `stepcast report <session>` puts the video
+  back.)
+
+How the tab is filmed:
+
+- **Tab capture** (`chrome.tabCapture`) when the recording was started from the
+  popup: the tab as Chrome renders it, up to 15 frames a second. Chrome allows it
+  only on a tab where you invoked the extension, which opening the popup does.
+  It goes on across navigations, and Chrome shows its usual "this tab is being
+  shared" indicator while it runs. No sound is recorded.
+- **Screencast** frames (the DevTools Protocol's `Page.startScreencast`) when an
+  agent started the recording through the CLI or MCP, as tab capture refuses a
+  tab nobody invoked the extension on: a frame each time the page changes, at
+  most 5 a second. Chrome paints no frames for a hidden tab, so the video holds
+  its last frame while the tab is hidden (and a video that cannot get a first
+  frame within 5 seconds does not start; the report says why).
+
+Either way the extension encodes WebM (VP9, or VP8 where Chrome has no VP9
+encoder) at most 1,280 × 800 pixels and 1 Mbit/s, in an offscreen document, and
+streams it to the host a second at a time; the host appends it to `video.webm`
+as it comes, so a recording cut short keeps the video up to its last second.
+A video has its own size limit of 256 MiB (at least half an hour even at the
+1 Mbit/s cap, usually far more): past it the video stops, the rest of the
+session is still recorded, and the report says where the video stops.
+
+Measured with headless Chrome on a busy page (typing, scrolling and resting in
+turn, 1,280 × 600 pixels), a video takes about 1.5 to 2.5 MB a minute:
+
+| Session | `video.webm` | `report.html` |
+|---|---|---|
+| 1 minute | 1.6 MB | 2.4 MB, video inside |
+| 5 minutes | 11.3 MB | 15.4 MB, video inside |
+| 15 minutes | 35.9 MB | 0.35 MB, video beside it; 48.3 MB with `--embed-video` |
+
+A quieter page takes less, as only what changes on screen costs bytes.
+
+The report plays a video of up to 32 MiB from inside itself, so it stays one
+file. A larger video plays from `video.webm` beside `report.html`: keep the two
+together (the report says so if the video is missing), or build one file with
+`stepcast report --embed-video <session>`.
 
 ## Use with AI agents (MCP)
 
@@ -248,11 +313,11 @@ Tools:
 
 | Tool | What it does |
 |---|---|
-| `start_recording` | Starts recording the tab whose URL contains `match`, or the active tab |
+| `start_recording` | Starts recording the tab whose URL contains `match`, or the active tab; `video: true` adds a video of it (not redacted, off by default) |
 | `add_note` | Adds a note to the step list (`stepcast mark`) |
 | `stop_recording` | Stops, builds the reports, returns their paths, the sessions saved without one (name, folder and reason), and each session's counts |
 | `list_sessions` | Saved sessions, newest first, with start time, URL, title, report and whether each is complete |
-| `get_summary` | Title, URL, duration, counts, end reason, what was dropped or not kept, first failed requests and console errors |
+| `get_summary` | Title, URL, duration, counts, end reason, what was dropped or not kept, the video (file, how it was filmed, when it starts, how long), first failed requests and console errors |
 | `get_steps` | Clicks, inputs, submits, notes and navigations, with a suggested Playwright locator |
 | `get_network` | Requests, filtered by `failed_only`, `url_contains`, `resource_type`, `method` |
 | `get_request` | One request: headers, request body, status, timing (headers and body are kept for a session's first 2,000 failed and 2,000 other requests; very long headers are cut to keep the result small, and `export_har` has them in full) |

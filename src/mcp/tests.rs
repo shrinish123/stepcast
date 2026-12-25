@@ -198,6 +198,49 @@ fn get_summary_defaults_to_the_newest_session() {
 }
 
 #[test]
+fn get_summary_says_whether_the_session_has_a_video() {
+    let (_tmp, paths, tools) = setup();
+    assert_eq!(ok(&tools, "get_summary", json!({}))["video"], Value::Null);
+
+    let dir = paths.session(NEWER);
+    fs::create_dir_all(&dir).unwrap();
+    let events = [
+        json!({"type": "session-start", "t": 1000.0, "url": "https://app.test/", "title": "Video"}),
+        json!({"type": "video", "t": 1200.0, "file": "video.webm", "source": "screencast", "mime": "video/webm;codecs=vp9"}),
+        json!({"type": "video-end", "t": 4200.0, "reason": "stopped", "bytes": 4}),
+        json!({"type": "session-end", "t": 4500.0, "reason": "stopped"}),
+    ];
+    let text: String = events.iter().map(|l| format!("{l}\n")).collect();
+    fs::write(dir.join("events.jsonl"), text).unwrap();
+    fs::write(dir.join("video.webm"), [0x1a, 0x45, 0xdf, 0xa3]).unwrap();
+    let video = &ok(&tools, "get_summary", json!({}))["video"];
+    assert_eq!(
+        *video,
+        json!({
+            "recorded": true,
+            "file": dir.join("video.webm").display().to_string(),
+            "bytes": 4,
+            "source": "screencast",
+            "mime": "video/webm;codecs=vp9",
+            "starts_at_ms": 200,
+            "duration_ms": 3000,
+            "end_reason": "stopped",
+        })
+    );
+
+    let failed = [
+        json!({"type": "session-start", "t": 1000.0, "url": "https://app.test/", "title": "Video"}),
+        json!({"type": "video-end", "t": 1100.0, "reason": "no frames came", "bytes": 0}),
+    ];
+    let text: String = failed.iter().map(|l| format!("{l}\n")).collect();
+    fs::write(dir.join("events.jsonl"), text).unwrap();
+    assert_eq!(
+        ok(&tools, "get_summary", json!({}))["video"],
+        json!({"recorded": false, "error": "no frames came"})
+    );
+}
+
+#[test]
 fn get_steps_pages_through_the_timeline() {
     let (_tmp, _paths, tools) = setup();
     let page = ok(&tools, "get_steps", json!({"limit": 2}));
@@ -649,11 +692,28 @@ fn start_recording_names_the_new_session() {
     assert_eq!(
         host.join().unwrap(),
         ControlRequest::Start {
-            url_match: Some("localhost:3000".into())
+            url_match: Some("localhost:3000".into()),
+            video: false
         }
     );
     assert_eq!(out["recording"], true);
     assert_eq!(out["sessions"], json!([NEWER]));
+}
+
+#[test]
+fn start_recording_asks_for_video_only_when_told_to() {
+    let (_tmp, paths, tools) = setup();
+    let host = fake_host(&paths, ControlResponse::Ok, || {});
+    let out = ok(&tools, "start_recording", json!({"video": true}));
+    assert_eq!(
+        host.join().unwrap(),
+        ControlRequest::Start {
+            url_match: None,
+            video: true
+        }
+    );
+    assert_eq!(out["video"], true);
+    assert!(err(&tools, "start_recording", json!({"video": "yes"})).contains("true or false"));
 }
 
 #[test]
@@ -673,7 +733,8 @@ fn start_recording_relays_the_extension_error() {
     assert_eq!(
         host.join().unwrap(),
         ControlRequest::Start {
-            url_match: Some("localhost:9".into())
+            url_match: Some("localhost:9".into()),
+            video: false
         }
     );
 }

@@ -56,6 +56,10 @@ enum Command {
         /// Record the first tab whose URL contains this text (default: the active tab).
         #[arg(long = "match", value_name = "TEXT", value_parser = NonEmptyStringValueParser::new())]
         url_match: Option<String>,
+        /// Record a video of the tab too. The video is not redacted: it shows
+        /// everything on screen. Off by default for recordings started here.
+        #[arg(long)]
+        video: bool,
     },
     /// Add a note to the step list of the current recording.
     Mark {
@@ -113,6 +117,16 @@ enum Command {
         /// being recorded.
         #[arg(long)]
         force: bool,
+        /// Put the session's video inside the report, whatever its size, so
+        /// the report is one file. By default a video over 32 MiB plays from
+        /// video.webm beside the report instead.
+        #[arg(long, conflicts_with = "no_video")]
+        embed_video: bool,
+        /// Write a copy of the report without the session's video, for
+        /// sharing (the video is not redacted): report-no-video.html, beside
+        /// report.html, which keeps its video.
+        #[arg(long)]
+        no_video: bool,
     },
 }
 
@@ -121,8 +135,8 @@ pub fn run() -> Result<()> {
     match cli.command {
         Command::Install { user_data_dir } => install(user_data_dir.as_deref()),
         Command::Uninstall { user_data_dir } => uninstall(user_data_dir.as_deref()),
-        Command::Start { url_match } => {
-            to_host(|socket| record::start(socket, url_match))?;
+        Command::Start { url_match, video } => {
+            to_host(|socket| record::start(socket, url_match, video))?;
             eprintln!("Recording started. Run `stepcast stop` to finish and build the report.");
             Ok(())
         }
@@ -143,14 +157,29 @@ pub fn run() -> Result<()> {
         Command::Open { session, print } => open(&Paths::from_env()?, session.as_deref(), print),
         Command::List { json } => list(&Paths::from_env()?, json),
         Command::Mcp => crate::mcp::run(Paths::from_env()?),
-        Command::Report { session, force } => {
+        Command::Report {
+            session,
+            force,
+            embed_video,
+            no_video,
+        } => {
             let dir = sessions::dir_to_build(&Paths::from_env()?, &session, force)?;
             // The builder's errors say what failed, not where.
-            let report =
-                report::build(&dir).with_context(|| format!("building the report of {}", dir.display()))?;
+            let report = report::build_with(&dir, video_mode(embed_video, no_video))
+                .with_context(|| format!("building the report of {}", dir.display()))?;
             println!("{}", report.display());
             Ok(())
         }
+    }
+}
+
+/// What `stepcast report` does with the video, from its flags (which clap
+/// keeps from both being set).
+fn video_mode(embed_video: bool, no_video: bool) -> report::VideoMode {
+    match (embed_video, no_video) {
+        (true, _) => report::VideoMode::Embed,
+        (_, true) => report::VideoMode::Omit,
+        _ => report::VideoMode::Auto,
     }
 }
 
@@ -341,9 +370,49 @@ mod tests {
     #[test]
     fn start_takes_an_optional_match() {
         let cli = Cli::try_parse_from(["stepcast", "start", "--match", "localhost:3000"]).unwrap();
-        assert!(matches!(cli.command, Command::Start { url_match: Some(m) } if m == "localhost:3000"));
+        assert!(
+            matches!(cli.command, Command::Start { url_match: Some(m), video: false } if m == "localhost:3000")
+        );
         let cli = Cli::try_parse_from(["stepcast", "start"]).unwrap();
-        assert!(matches!(cli.command, Command::Start { url_match: None }));
+        assert!(matches!(
+            cli.command,
+            Command::Start {
+                url_match: None,
+                video: false
+            }
+        ));
+    }
+
+    #[test]
+    fn start_records_video_only_when_asked() {
+        let cli = Cli::try_parse_from(["stepcast", "start", "--video"]).unwrap();
+        assert!(matches!(cli.command, Command::Start { video: true, .. }));
+    }
+
+    #[test]
+    fn report_embeds_or_leaves_out_the_video() {
+        let mode = |args: &[&str]| match Cli::try_parse_from(args).map(|cli| cli.command) {
+            Ok(Command::Report {
+                embed_video,
+                no_video,
+                ..
+            }) => Ok(video_mode(embed_video, no_video)),
+            Ok(_) => panic!("not a report command"),
+            Err(err) => Err(err.kind()),
+        };
+        assert_eq!(mode(&["stepcast", "report", "s"]), Ok(report::VideoMode::Auto));
+        assert_eq!(
+            mode(&["stepcast", "report", "--embed-video", "s"]),
+            Ok(report::VideoMode::Embed)
+        );
+        assert_eq!(
+            mode(&["stepcast", "report", "--no-video", "s"]),
+            Ok(report::VideoMode::Omit)
+        );
+        assert_eq!(
+            mode(&["stepcast", "report", "--embed-video", "--no-video", "s"]),
+            Err(clap::error::ErrorKind::ArgumentConflict)
+        );
     }
 
     #[test]
@@ -384,7 +453,7 @@ mod tests {
     #[test]
     fn report_takes_force() {
         let cli = Cli::try_parse_from(["stepcast", "report", "--force", "s1"]).unwrap();
-        assert!(matches!(cli.command, Command::Report { session, force: true } if session == "s1"));
+        assert!(matches!(cli.command, Command::Report { session, force: true, .. } if session == "s1"));
         let cli = Cli::try_parse_from(["stepcast", "report", "s1"]).unwrap();
         assert!(matches!(cli.command, Command::Report { force: false, .. }));
     }

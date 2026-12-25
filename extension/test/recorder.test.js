@@ -633,6 +633,129 @@ test('the tabs being recorded are the ones the host was told of', async () => {
   assert.deepEqual(recorder.recordedTabIds, [1, 2]);
 });
 
+/** Stands in for src/video.js: records what the recorder asks of it. */
+function fakeVideo() {
+  const video = {
+    calls: [],
+    filming: new Set(),
+    /** Resolves a stop once set to resolved; by default at once. */
+    stopGate: null,
+    closeOrphans: async () => {},
+    has: (id) => video.filming.has(id),
+    async start(session, post) {
+      video.calls.push(['start', session.id]);
+      video.filming.add(session.id);
+      post({ type: 'video-start', session: session.id, t: 1, source: 'tab', mime: 'video/webm' });
+      return 'tab';
+    },
+    async stop(id, reason) {
+      video.calls.push(['stop', id, reason]);
+      if (video.stopGate) await video.stopGate.promise;
+      video.filming.delete(id);
+    },
+    discard(id) {
+      video.calls.push(['discard', id]);
+      video.filming.delete(id);
+    },
+    onScreencastFrame(id, params) {
+      video.calls.push(['frame', id, params.sessionId]);
+    },
+    onDocumentMessage(message) {
+      video.calls.push(['message', message.type]);
+    },
+  };
+  return video;
+}
+
+test('a recording films the tab only when asked, after its session-start', async () => {
+  const host = fakeHost();
+  const video = fakeVideo();
+  const recorder = new Recorder(host, {}, video);
+  await recorder.start(tab(1));
+  assert.deepEqual(video.calls, []);
+  await recorder.start(tab(2), null, { video: true });
+  assert.deepEqual(host.types(), ['session-start', 'shot', 'session-start', 'shot', 'video-start']);
+  assert.equal(recorder.hasVideo(2), true);
+  assert.equal(recorder.hasVideo(1), false);
+});
+
+test('a stop ends the video before the session, and detaches after', async () => {
+  const host = fakeHost();
+  const video = fakeVideo();
+  const recorder = new Recorder(host, {}, video);
+  await recorder.start(tab(), null, { video: true });
+  const id = host.sent[0].session;
+  video.stopGate = deferred();
+  const stopping = recorder.stopAll();
+  while (!video.calls.some(([call]) => call === 'stop')) await tick();
+  assert.deepEqual(video.calls.at(-1), ['stop', id, 'stopped']);
+  assert.equal(host.types().includes('session-end'), false, 'the last piece of video comes first');
+  assert.equal(fake.calls.some(([call]) => call === 'detach'), false, 'the screencast needs the debugger');
+  video.stopGate.resolve();
+  await stopping;
+  assert.equal(host.types().at(-1), 'session-end');
+  assert.deepEqual(fake.calls.at(-1), ['detach', 7]);
+});
+
+test('a closed tab ends its video, then its session', async () => {
+  const host = fakeHost();
+  const video = fakeVideo();
+  const recorder = new Recorder(host, {}, video);
+  await recorder.start(tab(), null, { video: true });
+  for (const listener of fake.detaches) listener({ tabId: 7 }, 'target_closed');
+  assert.deepEqual(video.calls.at(-1), ['stop', host.sent[0].session, 'its tab was closed']);
+  await tick();
+  assert.deepEqual(host.sent.at(-1).type, 'session-end');
+  assert.equal(host.sent.at(-1).reason, 'target_closed');
+});
+
+test('a recording dropped because the host left drops its video', async () => {
+  const host = fakeHost();
+  const video = fakeVideo();
+  const recorder = new Recorder(host, {}, video);
+  await recorder.start(tab(), null, { video: true });
+  recorder.abortAll('the stepcast app disconnected');
+  assert.deepEqual(video.calls.at(-1), ['discard', host.sent[0].session]);
+});
+
+test('screencast frames go to the video, not to the host', async () => {
+  const host = fakeHost();
+  const video = fakeVideo();
+  const recorder = new Recorder(host, {}, video);
+  await recorder.start(tab(), null, { video: true });
+  const before = host.sent.length;
+  for (const listener of fake.events) listener({ tabId: 7 }, 'Page.screencastFrame', { data: '/9j/', sessionId: 3 });
+  assert.deepEqual(video.calls.at(-1), ['frame', host.sent[0].session, 3]);
+  assert.equal(host.sent.length, before);
+  recorder.onVideoMessage({ type: 'chunk' });
+  assert.deepEqual(video.calls.at(-1), ['message', 'chunk']);
+});
+
+test('a stop that comes while the tab starts means no video', async () => {
+  const host = fakeHost();
+  const video = fakeVideo();
+  const recorder = new Recorder(host, {}, video);
+  fake.shotGate = () => recorder.stopAll();
+  await recorder.start(tab(), null, { video: true });
+  assert.equal(video.calls.some(([call]) => call === 'start'), false);
+});
+
+test('a tab whose stopped session is still saving its video cannot start again yet', async () => {
+  const host = fakeHost();
+  const video = fakeVideo();
+  const recorder = new Recorder(host, {}, video);
+  await recorder.start(tab(), null, { video: true });
+  video.stopGate = deferred();
+  const stopping = recorder.stopAll();
+  while (!video.calls.some(([call]) => call === 'stop')) await tick();
+  // Its debugger is still attached: say so rather than fail to attach.
+  await assert.rejects(recorder.start(tab()), /still saving its last recording/);
+  video.stopGate.resolve();
+  await stopping;
+  await recorder.start(tab());
+  assert.equal(recorder.recording, true);
+});
+
 // --- Screenshots that show nothing new -------------------------------------
 
 /** Takes a step in tab 7 and waits for its screenshot to be sent. */
@@ -854,13 +977,13 @@ for (const [what, end] of [
 // --- Screenshots taken once the page has settled ---------------------------
 
 /** A recorder on a fake clock whose page content/settle.js can watch. */
-async function settlingRecorder() {
+async function settlingRecorder(video) {
   const clock = new FakeClock();
   const host = fakeHost();
-  const recorder = new Recorder(host, { settle: { clock } });
+  const recorder = new Recorder(host, { settle: { clock } }, video);
   fake.scriptResult = (injection) => (injection.func?.name === 'watchSettle' ? [{ result: true }] : []);
   fake.commandResults['Page.getFrameTree'] = { frameTree: { frame: { id: 'top', url: 'https://app.test/' } } };
-  await recorder.start(tab());
+  await recorder.start(tab(), null, { video: video !== undefined });
   return { clock, host, recorder };
 }
 
@@ -1078,5 +1201,70 @@ test('an unchanged step screenshot still says how it waited', async (t) => {
     { ...stepShots(host)[0], session: undefined },
     { type: 'shot', session: undefined, t: stepShots(host)[0].t, label: 'after click', data: '', unchanged: true, wait: { step: 1, ms: NETWORK_QUIET_MS, outcome: 'settled' } },
   );
+  await recorder.stopAll();
+});
+
+// --- Settled screenshots and the video together ------------------------------
+
+test('a stop while a step waits ends with the end screenshot, the video, then the session; the step is never taken', async () => {
+  const video = fakeVideo();
+  const { clock, host, recorder } = await settlingRecorder(video);
+  recorder.onStep(7, { kind: 'click', element: { tag: 'button' }, url: 'https://app.test/', t: 1 });
+  emit('Network.requestWillBeSent', { requestId: 'r1', type: 'Fetch', frameId: 'top' });
+  await until(() => watches().length === 1);
+  const [[watch]] = watches();
+  video.stopGate = deferred();
+  const stopping = recorder.stopAll();
+  await until(() => video.calls.some(([call]) => call === 'stop'));
+  assert.deepEqual(shots(host), ['start', 'end']);
+  assert.equal(host.sent.at(-1).label, 'end', 'the end screenshot comes before the video ends');
+  // While the video ends, what would have settled the step comes in.
+  const sent = host.sent.length;
+  emit('Network.loadingFinished', { requestId: 'r1' });
+  recorder.onPageSettle(7, watch, 'quiet');
+  clock.advance(NAVIGATION_CAP_MS);
+  for (let i = 0; i < 20; i += 1) await tick();
+  assert.equal(host.sent.length, sent);
+  video.stopGate.resolve();
+  await stopping;
+  assert.equal(host.types().at(-1), 'session-end');
+  assert.deepEqual(stepShots(host), []);
+  assert.equal(clock.pending, 0);
+});
+
+test("a step's screenshot still being captured when the stop comes is not sent, before or after the session-end", async () => {
+  const video = fakeVideo();
+  const { clock, host, recorder } = await settlingRecorder(video);
+  fake.scriptResult = null;
+  recorder.onStep(7, { kind: 'click', element: { tag: 'button' }, url: 'https://app.test/', t: 1 });
+  await until(() => watches().length === 1);
+  for (let i = 0; i < 5; i += 1) await tick();
+  const capture = deferred();
+  fake.shotGate = () => capture.promise;
+  clock.advance(NETWORK_QUIET_MS);
+  await until(() => fake.calls.filter(([call]) => call === 'Page.captureScreenshot').length === 2);
+  fake.shotGate = null;
+  await recorder.stopAll();
+  assert.equal(host.types().at(-1), 'session-end');
+  capture.resolve();
+  for (let i = 0; i < 20; i += 1) await tick();
+  assert.equal(host.types().at(-1), 'session-end');
+  assert.deepEqual(shots(host), ['start', 'end']);
+});
+
+test("screencast frames go to the video and leave a step's wait as it was", async () => {
+  const video = fakeVideo();
+  const { clock, host, recorder } = await settlingRecorder(video);
+  recorder.onStep(7, { kind: 'click', element: { tag: 'button' }, url: 'https://app.test/', t: 1 });
+  await until(() => watches().length === 1);
+  recorder.onPageSettle(7, watches()[0][0], 'quiet');
+  for (let i = 0; i < 5; i += 1) {
+    emit('Page.screencastFrame', { data: '/9j/', sessionId: i, metadata: {} });
+    clock.advance(NETWORK_QUIET_MS / 5);
+  }
+  await until(() => stepShots(host).length === 1);
+  assert.deepEqual(stepShots(host)[0].wait, { step: 1, ms: NETWORK_QUIET_MS, outcome: 'settled' });
+  assert.equal(video.calls.filter(([call]) => call === 'frame').length, 5);
+  assert.equal(host.sent.some((m) => m.method === 'Page.screencastFrame'), false);
   await recorder.stopAll();
 });

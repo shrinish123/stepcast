@@ -144,12 +144,45 @@ export function sessionEnd(session, t, reason) {
   return { type: 'session-end', session, t: time(t), reason: text(reason) };
 }
 
+/** How src/video.js films a tab: VideoSource in src/protocol.rs. */
+export const VIDEO_SOURCES = Object.freeze(['tab', 'screencast']);
+
+/**
+ * @param {'tab' | 'screencast'} source
+ * @param {string} mime the encoder's type, e.g. video/webm;codecs=vp9
+ */
+export function videoStart(session, t, source, mime) {
+  return {
+    type: 'video-start',
+    session,
+    t: time(t),
+    source: VIDEO_SOURCES.includes(source) ? source : 'screencast',
+    mime: text(mime),
+  };
+}
+
+/**
+ * @param {number} seq the piece's number, from 0; the host stops the video at a gap
+ * @param {string} data base64 WebM bytes
+ */
+export function videoChunk(session, t, seq, data) {
+  // A number that is not a piece's becomes one the host never expects, so
+  // it stops the video rather than save a piece out of place.
+  const piece = Number.isSafeInteger(seq) && seq >= 0 ? seq : Number.MAX_SAFE_INTEGER;
+  return { type: 'video-chunk', session, t: time(t), seq: piece, data: text(data) };
+}
+
+export function videoEnd(session, t, reason) {
+  return { type: 'video-end', session, t: time(t), reason: text(reason) };
+}
+
 /**
  * Checks a message from the host (ToExtension in src/protocol.rs). Returns
  * the command in a normalised form, or null for anything unknown or malformed.
- * @returns {null | {type: 'start', match: string | null, request: number | null} | {type: 'stop'}
+ * @returns {null | {type: 'start', match: string | null, request: number | null, video: boolean} | {type: 'stop'}
  *   | {type: 'mark', text: string} | {type: 'report', session: string, path: string}
- *   | {type: 'report-failed', session: string, reason: string}}
+ *   | {type: 'report-failed', session: string, reason: string}
+ *   | {type: 'video-stop', session: string, reason: string}}
  */
 export function parseHostMessage(message) {
   if (!message || typeof message !== 'object') return null;
@@ -157,8 +190,9 @@ export function parseHostMessage(message) {
     case 'start':
       if (message.match != null && typeof message.match !== 'string') return null;
       if (message.request != null && !isRequestId(message.request)) return null;
+      if (message.video != null && typeof message.video !== 'boolean') return null;
       // An empty match is kept, so it is refused rather than taken for none.
-      return { type: 'start', match: message.match ?? null, request: message.request ?? null };
+      return { type: 'start', match: message.match ?? null, request: message.request ?? null, video: message.video === true };
     case 'stop':
       return { type: 'stop' };
     case 'mark':
@@ -169,6 +203,9 @@ export function parseHostMessage(message) {
     case 'report-failed':
       if (typeof message.session !== 'string' || typeof message.reason !== 'string') return null;
       return { type: 'report-failed', session: message.session, reason: message.reason };
+    case 'video-stop':
+      if (typeof message.session !== 'string' || typeof message.reason !== 'string') return null;
+      return { type: 'video-stop', session: message.session, reason: message.reason };
     default:
       return null;
   }

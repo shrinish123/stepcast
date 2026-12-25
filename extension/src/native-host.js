@@ -22,9 +22,9 @@ const RETRY_MAX_MS = 30000;
 // with a warning. JSON.stringify counts UTF-16 units, and one unit is at most
 // 3 bytes of UTF-8, so 16 Mi units stay well under that.
 export const MAX_MESSAGE_UNITS = 16 * 1024 * 1024;
-// What a shot message holds besides its image data, at most: the session ID,
-// the label and the field names.
-const SHOT_OVERHEAD_UNITS = 1024;
+// What a shot or video-chunk message holds besides its data, at most: the
+// session ID, the label and the field names.
+const DATA_OVERHEAD_UNITS = 1024;
 
 export class NativeHost {
   /**
@@ -132,15 +132,18 @@ export class NativeHost {
   }
 }
 
+/** Messages whose one large part is their base64 `data`. */
+const DATA_MESSAGES = new Set(['shot', 'video-chunk']);
+
 /**
- * Whether `message` is small enough for the host to read it. A screenshot is
- * measured by its image data, the only large part of it, as postMessage
- * serialises the message again anyway; other messages are small, so
- * measuring them in full costs little.
+ * Whether `message` is small enough for the host to read it. A screenshot or
+ * a piece of video is measured by its data, the only large part of it, as
+ * postMessage serialises the message again anyway; other messages are small,
+ * so measuring them in full costs little.
  */
 export function fitsHost(message, limit = MAX_MESSAGE_UNITS) {
-  if (message?.type === 'shot' && typeof message.data === 'string') {
-    return message.data.length + SHOT_OVERHEAD_UNITS <= limit;
+  if (DATA_MESSAGES.has(message?.type) && typeof message.data === 'string') {
+    return message.data.length + DATA_OVERHEAD_UNITS <= limit;
   }
   try {
     return JSON.stringify(message).length <= limit;

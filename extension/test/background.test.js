@@ -22,12 +22,28 @@ function fakePort() {
 }
 
 function fakeBrowser(tabs) {
-  const state = { ports: [], tabs, storage: {}, scripts: [], listeners: { message: [], startup: [], installed: [] } };
+  const state = {
+    ports: [],
+    tabs,
+    storage: {},
+    scripts: [],
+    listeners: { message: [], startup: [], installed: [] },
+    /** Messages to the offscreen document, and whether it is open. */
+    documentMessages: [],
+    documentOpen: false,
+  };
   const event = (list) => ({ addListener: (listener) => list.push(listener) });
   state.chrome = {
     runtime: {
       lastError: undefined,
       getManifest: () => ({ version: '0.1.0' }),
+      getURL: (path) => `chrome-extension://stepcast/${path}`,
+      getContexts: async () => (state.documentOpen ? [{ contextType: 'OFFSCREEN_DOCUMENT' }] : []),
+      // The offscreen document, which starts every video it is asked to.
+      async sendMessage(message) {
+        state.documentMessages.push(message);
+        return message.type === 'start' ? { ok: true, t: 5, mime: 'video/webm;codecs=vp9' } : undefined;
+      },
       connectNative() {
         const port = fakePort();
         state.ports.push(port);
@@ -37,6 +53,15 @@ function fakeBrowser(tabs) {
       onStartup: event(state.listeners.startup),
       onInstalled: event(state.listeners.installed),
     },
+    offscreen: {
+      createDocument: async () => {
+        state.documentOpen = true;
+      },
+      closeDocument: async () => {
+        state.documentOpen = false;
+      },
+    },
+    tabCapture: { getMediaStreamId: async () => 'stream-1' },
     tabs: {
       async query(query) {
         return query.active ? state.tabs.filter((tab) => tab.active) : state.tabs;
@@ -324,7 +349,7 @@ test('the popup is told which tabs are recording', async () => {
   const status = await worker.onPopupMessage({ popup: 'status' });
   assert.equal(status.connected, true);
   assert.equal(status.recording, true);
-  assert.deepEqual(status.tabs, [{ id: 2, title: 'Board', url: 'https://app.test/board' }]);
+  assert.deepEqual(status.tabs, [{ id: 2, title: 'Board', url: 'https://app.test/board', video: false }]);
   // A recorded tab that just closed is left out.
   browser.tabs = [];
   assert.deepEqual((await worker.onPopupMessage({ popup: 'status' })).tabs, []);
@@ -340,4 +365,68 @@ test('popup requests get replies, page messages do not', async () => {
   assert.equal(listener({ popup: 'status' }, { tab: { id: 1 } }, () => {}), false);
   const unknown = await new Promise((resolve) => listener({ popup: 'drive' }, {}, resolve));
   assert.deepEqual(unknown, { ok: false, error: 'unknown request drive' });
+});
+
+test('a start the host asks for films the tab only when told to', async () => {
+  const worker = await startWorker();
+  await worker.onHostMessage({ type: 'start', match: 'mail.test' });
+  assert.deepEqual(port().types(), ['hello', 'session-start', 'shot']);
+  assert.deepEqual(browser.documentMessages, []);
+  await worker.onHostMessage({ type: 'start', match: 'app.test', video: true });
+  assert.deepEqual(port().types(), ['hello', 'session-start', 'shot', 'session-start', 'shot', 'video-start']);
+  assert.deepEqual(port().posted.at(-1), {
+    type: 'video-start',
+    session: port().posted[3].session,
+    t: 5,
+    source: 'tab',
+    mime: 'video/webm;codecs=vp9',
+  });
+  const status = await worker.onPopupMessage({ popup: 'status' });
+  assert.deepEqual(
+    status.tabs.map((tab) => [tab.id, tab.video]),
+    [[1, false], [2, true]],
+  );
+  await worker.recorder.stopAll().catch(() => {});
+});
+
+test('the popup asks for video with its toggle', async () => {
+  const worker = await startWorker();
+  assert.deepEqual(await worker.onPopupMessage({ popup: 'start', tabId: 2, video: true }), { ok: true });
+  assert.equal(browser.documentMessages[0].type, 'start');
+  assert.equal(browser.documentMessages[0].source, 'tab');
+  assert.equal(worker.recorder.hasVideo(2), true);
+});
+
+test('pieces of video reach the host only from the offscreen document', async () => {
+  const worker = await startWorker();
+  await worker.onHostMessage({ type: 'start', video: true });
+  const session = port().posted[1].session;
+  const [listener] = browser.listeners.message;
+  const piece = { stepcast: 'video', type: 'chunk', session, t: 6, seq: 0, data: 'GkXfow==' };
+  const replies = [];
+  assert.equal(listener(piece, { url: 'chrome-extension://stepcast/offscreen/video.html' }, (r) => replies.push(r)), false);
+  listener(piece, { tab: { id: 2 }, url: 'https://app.test/board' }, (r) => replies.push(r));
+  listener(piece, { url: 'chrome-extension://stepcast/popup/popup.html' }, (r) => replies.push(r));
+  assert.deepEqual(replies, [{ ok: true }]);
+  assert.deepEqual(port().types(), ['hello', 'session-start', 'shot', 'video-start', 'video-chunk']);
+});
+
+test('a video the host stops saving is stopped in the document', async () => {
+  const worker = await startWorker();
+  await worker.onHostMessage({ type: 'start', video: true });
+  const session = port().posted[1].session;
+  const stopped = worker.onHostMessage({ type: 'video-stop', session, reason: 'the video reached its size limit' });
+  assert.deepEqual(browser.documentMessages.at(-1), {
+    target: 'stepcast-video',
+    type: 'stop',
+    session,
+    reason: 'the video reached its size limit',
+  });
+  // The document hands over its last piece and ends.
+  const [listener] = browser.listeners.message;
+  const ended = { stepcast: 'video', type: 'ended', session, t: 9, reason: 'the video reached its size limit' };
+  listener(ended, { url: 'chrome-extension://stepcast/offscreen/video.html' }, () => {});
+  await stopped;
+  assert.deepEqual(port().posted.at(-1), { type: 'video-end', session, t: 9, reason: 'the video reached its size limit' });
+  assert.equal(worker.recorder.recording, true, 'the recording goes on without the video');
 });

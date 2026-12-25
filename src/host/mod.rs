@@ -34,6 +34,7 @@ pub mod framing;
 mod log;
 mod signals;
 pub mod store;
+pub mod video;
 mod waiting;
 
 use crate::paths::Paths;
@@ -145,6 +146,9 @@ impl About {
             FromExtension::Mark { session, .. } => ("mark", Some(session), None),
             FromExtension::Shot { session, .. } => ("shot", Some(session), None),
             FromExtension::SessionEnd { session, .. } => ("session-end", Some(session), None),
+            FromExtension::VideoStart { session, .. } => ("video-start", Some(session), None),
+            FromExtension::VideoChunk { session, .. } => ("video-chunk", Some(session), None),
+            FromExtension::VideoEnd { session, .. } => ("video-end", Some(session), None),
         };
         Self {
             kind,
@@ -453,6 +457,33 @@ impl Host {
             FromExtension::SessionEnd { ref session, .. } => {
                 let session = session.clone();
                 self.session_end(session, msg)
+            }
+            FromExtension::VideoStart {
+                session,
+                t,
+                source,
+                mime,
+            } => {
+                if let Some(reason) = self.store.start_video(&session, t, source, &mime)? {
+                    self.outgoing.push(ToExtension::VideoStop { session, reason });
+                }
+                Ok(None)
+            }
+            FromExtension::VideoChunk {
+                session,
+                t,
+                seq,
+                data,
+            } => {
+                // The host saves no more of this video: the extension can
+                // stop encoding it.
+                if let Some(reason) = self.store.add_video(&session, t, seq, &data)? {
+                    self.outgoing.push(ToExtension::VideoStop {
+                        session,
+                        reason: reason.to_string(),
+                    });
+                }
+                Ok(None)
             }
             _ => self.store.handle(msg).map(|_| None),
         }
@@ -1388,6 +1419,46 @@ mod tests {
         assert!(
             matches!(reports.as_slice(), [path] if path.ends_with("s1/report.html")),
             "{reports:?}"
+        );
+    }
+
+    #[test]
+    fn a_video_the_host_stops_saving_is_stopped_in_the_extension() {
+        let (_tmp, paths, mut host, outbox) = setup();
+        host.on_extension_message(start("s1"), &outbox).unwrap();
+        let video_start = FromExtension::VideoStart {
+            session: "s1".into(),
+            t: 1.0,
+            source: crate::protocol::VideoSource::Tab,
+            mime: "video/webm".into(),
+        };
+        let chunk = |seq, data: &str| FromExtension::VideoChunk {
+            session: "s1".into(),
+            t: 1.5,
+            seq,
+            data: data.into(),
+        };
+        host.receive(video_start).unwrap();
+        // The EBML header's ID, base64.
+        host.receive(chunk(0, "GkXfow==")).unwrap();
+        assert!(host.take_outgoing().is_empty());
+        // Piece 1 never came: the rest of the file would be broken.
+        host.receive(chunk(2, "AAAA")).unwrap();
+        assert_eq!(
+            host.take_outgoing(),
+            [ToExtension::VideoStop {
+                session: "s1".into(),
+                reason: video::PIECE_LOST.into(),
+            }]
+        );
+        // Later pieces are ignored, and the extension is told only once.
+        host.receive(chunk(3, "AAAA")).unwrap();
+        assert!(host.take_outgoing().is_empty());
+        assert_eq!(
+            fs::read(paths.session("s1").join(video::VIDEO_FILE))
+                .unwrap()
+                .len(),
+            4
         );
     }
 
