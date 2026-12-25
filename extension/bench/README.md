@@ -102,66 +102,59 @@ move with the load.
 
 ## Baseline
 
-`main` at 9237bc3 (extension 0.1.1), 25 Dec 2026: Chrome for Testing 160,
-Apple Silicon, 3 runs of 15 s each, median [lowest–highest]. The machine's
-load average was 75–380 throughout (other work), which is why the CPU
-measures are thread time; the page's own main-thread time still moves with
-load, as a loaded renderer draws fewer frames, so read "extension scripts in
-page" for what the extension adds there.
+`main` at 2f0c385 (extension 0.1.2, protocol 3, with the replay fix of #40
+and the screenshot changes of #34), 25 Dec 2026: Chrome for Testing 160,
+Apple Silicon, 3 runs of 15 s each, medians. Load average 27–211 (other
+work on the machine). CPU is ms of thread time per second of the marked
+scenario; the page's own main-thread time still moves with load, as a
+loaded renderer draws fewer frames, so read "extension scripts in page" for
+what the extension adds there.
 
-CPU, ms of thread time per second, and input:
+| scenario | mode | page main | ext scripts in page | worker | ext process | browser | GPU | all | handler max ms |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| static | none | 8.0 | 0 | – | – | 10.0 | 11.1 | 34 | 0.1 |
+| static | off | 7.7 | 0 | 0.01 | 0.1 | 6.2 | 11.9 | 40 | 0.1 |
+| static | on | 10.8 | 0.9 | 2.1 | 8.7 | 22.4 | 15.2 | 70 | 1.1 |
+| static | video | 12.2 | 1.0 | 4.5 | 73.9 | 72.5 | 23.9 | 189 | 4.9 |
+| spa | none | 35.6 | 0 | – | – | 10.7 | 19.1 | 86 | 1.6 |
+| spa | off | 36.9 | 0 | 0.1 | 0.2 | 12.9 | 18.5 | 90 | 1.0 |
+| spa | on | 49.7 | 10.5 | 4.4 | 9.9 | 29.0 | 21.1 | 126 | 7.4 |
+| spa | video | 51.7 | 10.7 | 7.4 | 91.4 | 82.2 | 31.4 | 282 | 8.0 |
+| console | none | 6.8 | 0 | – | – | 8.4 | 3.6 | 23 | 2.4 |
+| console | off | 6.3 | 0 | 0.01 | 0.1 | 8.9 | 3.4 | 22 | 2.6 |
+| console | on | 12.6 | 0.6 | 11.1 | 14.0 | 46.5 | 5.0 | 83 | 9.5 |
+| console | video | 13.1 | 0.7 | 11.7 | 38.2 | 76.5 | 7.7 | 140 | 9.0 |
+| json | none | 8.7 | 0 | – | – | 5.5 | 4.9 | 25 | 0.2 |
+| json | off | 9.0 | 0 | 0.01 | 0.1 | 6.7 | 4.6 | 26 | 0.3 |
+| json | on | 10.3 | 1.0 | 2.4 | 4.7 | 15.3 | 7.4 | 50 | 0.7 |
+| json | video | 11.3 | 1.1 | 4.1 | 33.3 | 58.5 | 9.4 | 119 | 0.7 |
 
-| scenario | mode | page main | extension scripts in page | worker | browser | all processes | handler max ms | LoAF blocking ms |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| static | none | 9.1 | 0 | – | 8.5 | 39 | 0.1 | 0 |
-| static | off | 9.5 | 0 | 0.2 | 12.6 | 45 | 0.2 | 0 |
-| static | on | 12.5 | 1.2 | 2.9 | 28.2 | 83 | 6.1 | 83 |
-| spa | none | 51.9 | 0 | – | 15.2 | 113 | 0.8 | 0 |
-| spa | off | 65.0 | 0 | 0.3 | 16.4 | 148 | 1.2 | 0 |
-| spa | on | 76.2 | 27.7 | 5.4 | 29.6 | 161 | 36.6 | 21.7 |
-| console | none | 9.3 | 0 | – | 13.0 | 33 | 3.4 | 0 |
-| console | off | 8.5 | 0 | 0.1 | 12.2 | 33 | 2.5 | 0 |
-| console | on | 13.4 | 0.7 | 15.4 | 54.7 | 101 | 12.2 | 0 |
-| json | none | 11.0 | 0 | – | 7.9 | 40 | 0.3 | 0 |
-| json | off | 9.8 | 0 | 0.1 | 6.8 | 32 | 0.3 | 0 |
-| json | on | 11.7 | 1.1 | 3.0 | 17.1 | 58 | 0.7 | 0 |
+"Ext process" is the worker, the offscreen document and the threads that
+encode the video. Long-frame blocking was 0 during every scenario, and so
+was the start's (the first snapshot of each page now fits in a frame).
 
-Memory after a GC, and what reaches the host:
+Memory after a GC, the host, and what reaches it:
 
-| scenario | mode | page heap MB | worker heap MB | page RSS MB | extension RSS MB | host msgs/s | host KB/s | saved MB |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| static | none | 0.79 | – | 108 | – | – | – | – |
-| static | off | 0.79 | 0.50 | 104 | 69 | 0.07 | 0 | – |
-| static | on | 3.29 | 0.68 | 113 | 81 | 2.2 | 44 | 2.0 |
-| spa | none | 0.68 | – | 119 | – | – | – | – |
-| spa | off | 0.69 | 0.50 | 130 | 70 | 0.07 | 0 | – |
-| spa | on | 3.42 | 0.68 | 158 | 80 | 12.1 | 169 | 5.3 |
-| console | none | 0.72 | – | 101 | – | – | – | – |
-| console | off | 0.72 | 0.50 | 100 | 73 | 0.07 | 0 | – |
-| console | on | 2.49 | 0.67 | 107 | 80 | 333 | 225 | 7.9 |
-| json | none | 0.62 | – | 100 | – | – | – | – |
-| json | off | 0.62 | 0.50 | 102 | 73 | 0.07 | 0 | – |
-| json | on | 2.03 | 0.67 | 122 | 92 | 9.7 | 9.6 | 0.6 |
+| scenario | mode | page heap MB | worker heap MB | page RSS MB | ext RSS MB | host RSS MB | host CPU ms/s | host msgs/s | host KB/s | saved MB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| static | none | 0.79 | – | 104 | – | – | – | – | – | – |
+| static | off | 0.79 | 0.50 | 112 | 69 | 1.5 | 0 | 0 | 0 | – |
+| static | on | 3.29 | 0.69 | 128 | 97 | 4.2 | 0.7 | 2.2 | 43 | 2.0 |
+| static | video | 3.29 | 0.85 | 115 | 122 | 3.6 | 1.3 | 3.0 | 92 | 3.5 |
+| spa | none | 0.68 | – | 152 | – | – | – | – | – | – |
+| spa | off | 0.68 | 0.50 | 148 | 71 | 0.6 | 0 | 0 | 0 | – |
+| spa | on | 3.46 | 0.69 | 179 | 113 | 11.3 | 7.3 | 12.2 | 165 | 4.4 |
+| spa | video | 3.46 | 0.92 | 151 | 139 | 8.7 | 8.0 | 13.1 | 215 | 6.2 |
+| console | none | 0.70 | – | 101 | – | – | – | – | – | – |
+| console | off | 0.72 | 0.50 | 103 | 72 | 1.9 | 0 | 0 | 0 | – |
+| console | on | 2.22 | 0.67 | 114 | 88 | 5.1 | 14.7 | 336 | 227 | 5.7 |
+| console | video | 2.19 | 0.74 | 111 | 124 | 5.0 | 14.7 | 337 | 230 | 5.2 |
+| json | none | 0.62 | – | 101 | – | – | – | – | – | – |
+| json | off | 0.62 | 0.50 | 97 | 65 | 0.6 | 0 | 0 | 0 | – |
+| json | on | 1.80 | 0.68 | 122 | 92 | 5.1 | 1.3 | 9.7 | 9.6 | 0.6 |
+| json | video | 1.80 | 0.76 | 117 | 123 | 5.0 | 1.3 | 10.5 | 12.6 | 0.6 |
 
-Host traffic is counted while the scenario runs (a second set of 3 runs;
-the session's saved size covers it from start to stop).
-
-With video (`--video`, filmed with the debugger's screencast, as for a
-recording an agent starts), against recording without it, ms of thread time
-per second:
-
-| scenario | mode | worker | extension process | browser | GPU | all processes | extension RSS MB | host KB/s |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| static | on | 2.6 | 10.4 | 26.1 | 17.2 | 78 | 88 | 44 |
-| static | video | 4.6 | 80.4 | 76.9 | 25.0 | 201 | 140 | 104 |
-| spa | on | 5.0 | 11.2 | 30.0 | 24.0 | 159 | 85 | 169 |
-| spa | video | 8.4 | 102 | 90.5 | 34.2 | 318 | 136 | 212 |
-| json | on | 2.9 | 5.4 | 16.3 | 7.2 | 51 | 93 | 9.6 |
-| json | video | 4.8 | 46.8 | 56.5 | 11.3 | 139 | 121 | 13.6 |
-
-"Extension process" is the worker, the offscreen document and the threads
-that encode the video (VP9, in software); in the browser, most of the video's
-share is encoding each screencast frame as a JPEG.
+Host CPU is from ps, to 10 ms, so small values are coarse.
 
 What stands out:
 
@@ -169,18 +162,17 @@ What stands out:
   the extension's process alive (about 70 MB resident), as the open
   connection to the host keeps the service worker from being suspended.
 - On a busy page, rrweb in the page is most of what recording costs there
-  (`spa`: 27.7 ms/s of the extension's scripts on the page's main thread),
-  and the DOM changes a click causes are recorded inside that click: the
-  dialog opening held its click for 36.6 ms against 0.8 ms without the
-  extension. `static`'s 83 ms of long-frame blocking is the first snapshot of
-  its 4,000 nodes.
+  (`spa`: 10.5 ms/s of the extension's scripts on the page's main thread;
+  it was 25–31 before #40).
 - Elsewhere the step screenshots dominate: the browser encodes a full-size
   Retina JPEG for each, and the worker decodes it, reads its pixels and
   encodes a WebP (`npm run bench:shots`: about 20 ms to read the pixels and
-  60 ms to encode the WebP, per screenshot).
+  50–70 ms to encode the WebP, per screenshot).
 - A page that logs 200 times a second sends the host one message per call
-  (333 a second); the browser's share of that is mostly the debugger events
-  themselves, not the native messages.
-- A video more than doubles what recording costs the machine: about 70 ms/s
-  more in the extension's process (VP9) and 50 ms/s more in the browser
-  (a JPEG per screencast frame), even on a page that barely changes.
+  (336 a second); the browser's share of that is mostly the debugger events
+  themselves, not the native messages (dropping the messages instead of
+  sending them saved the browser about 6 ms/s, within the noise).
+- A video more than doubles what recording costs the machine: about 65–80
+  ms/s more in the extension's process (decoding each screencast frame and
+  encoding VP9) and 30–55 ms/s more in the browser (a JPEG per screencast
+  frame), even on a page that barely changes.
