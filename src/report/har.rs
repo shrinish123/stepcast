@@ -215,7 +215,7 @@ pub fn entry(request: &Request) -> Value {
             "content": content,
             "redirectURL": header(received_headers, "location").unwrap_or_default(),
             "headersSize": -1,
-            "bodySize": -1,
+            "bodySize": request.encoded_body_size.map_or(-1, |n| n as i64),
         },
         "cache": {},
         "timings": timings,

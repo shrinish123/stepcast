@@ -10,6 +10,7 @@ use super::model::{ConsoleMessage, ConsoleSource, Recording, Request, ResponseBo
 use crate::protocol::Millis;
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{self, Write};
 
 /// The network panel's data, `{page, har, rows, total}`, as JSON ready to
@@ -79,9 +80,16 @@ struct ConsoleRows<'a>(&'a Recording);
 impl Serialize for ConsoleRows<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let rec = self.0;
+        // Failed-load messages link to their request, by Chrome's ID.
+        let requests: HashMap<&str, usize> = rec
+            .requests
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.id.as_str(), i))
+            .collect();
         let mut seq = serializer.serialize_seq(Some(rec.console.len()))?;
         for (i, m) in rec.console.iter().enumerate() {
-            seq.serialize_element(&console_row(i, m, rec.started_at))?;
+            seq.serialize_element(&console_row(i, m, rec.started_at, &requests))?;
         }
         seq.end()
     }
@@ -214,7 +222,7 @@ fn timing_note(r: &Request) -> Option<&'static str> {
     }
 }
 
-fn console_row(index: usize, m: &ConsoleMessage, start: Millis) -> Value {
+fn console_row(index: usize, m: &ConsoleMessage, start: Millis, requests: &HashMap<&str, usize>) -> Value {
     let stack: Vec<Value> = m
         .stack
         .iter()
@@ -237,6 +245,7 @@ fn console_row(index: usize, m: &ConsoleMessage, start: Millis) -> Value {
         "stack": stack,
         "loc": m.location.as_ref().map(|(url, line, column)| json!([url, line, column])),
         "depth": m.depth,
+        "request": m.request.as_deref().and_then(|id| requests.get(id)).map(|i| format!("request-{}", i + 1)),
         "problem": m.is_problem(),
     })
 }

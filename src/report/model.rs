@@ -270,6 +270,8 @@ pub struct Request {
     pub transfer_size: Option<u64>,
     /// Bytes of the body once decoded.
     pub resource_size: Option<u64>,
+    /// Bytes of the body as it came, before decoding (`encodedBodyLength`).
+    pub encoded_body_size: Option<u64>,
     /// Recorded from chrome.webRequest, without the debugger: no timing,
     /// sizes or bodies.
     pub debugger_free: bool,
@@ -428,6 +430,8 @@ pub struct ConsoleMessage {
     pub location: Option<(String, u64, u64)>,
     /// How many `console.group`s it is inside.
     pub depth: usize,
+    /// Chrome's ID of the request a failed-load message is about.
+    pub request: Option<String>,
 }
 
 impl ConsoleMessage {
@@ -702,6 +706,7 @@ impl RecordingBuilder {
                         .filter(|n| *n >= 0.0)
                         .map(|n| n as u64)
                         .or(request.transfer_size);
+                    request.encoded_body_size = params["encodedBodyLength"].as_u64();
                     if let Some(size) = params["decodedBodyLength"].as_u64() {
                         request.resource_size = Some(size);
                     }
@@ -772,6 +777,7 @@ impl RecordingBuilder {
                         .collect(),
                     location: detail::page_frame(&stack).map(|f| (f.url.clone(), f.line, f.column)),
                     stack,
+                    ..Extra::default()
                 };
                 self.console(t, ConsoleLevel::parse(kind), ConsoleSource::Page, text, extra);
                 if kind == "startGroup" || kind == "startGroupCollapsed" {
@@ -801,6 +807,7 @@ impl RecordingBuilder {
                         .collect(),
                     stack,
                     location,
+                    ..Extra::default()
                 };
                 self.console(t, ConsoleLevel::Error, ConsoleSource::Exception, text, extra);
             }
@@ -816,7 +823,11 @@ impl RecordingBuilder {
                     _ => text(&entry["text"]),
                 };
                 let stack = detail::stack(&entry["stackTrace"]);
-                let location = match entry["url"].as_str().filter(|u| !u.is_empty()) {
+                // A failed load names the request, not a line of a script.
+                let location = match entry["url"]
+                    .as_str()
+                    .filter(|u| !u.is_empty() && source != ConsoleSource::Network)
+                {
                     Some(url) => Some((
                         truncate(url, MAX_TEXT),
                         entry["lineNumber"].as_u64().unwrap_or(0),
@@ -837,6 +848,9 @@ impl RecordingBuilder {
                         .unwrap_or_default(),
                     stack,
                     location,
+                    request: entry["networkRequestId"]
+                        .as_str()
+                        .map(|id| truncate(id, MAX_NAME)),
                 };
                 self.console(t, level, source, message, extra);
             }
@@ -1234,6 +1248,7 @@ impl RecordingBuilder {
             stack: extra.stack,
             location: extra.location,
             depth: self.group_depth,
+            request: extra.request,
         });
     }
 
@@ -1278,11 +1293,14 @@ fn wire_headers(detail: &mut RequestDetail, request: bool, wire: Headers) {
 }
 
 /// What a console message has beside its text.
+#[derive(Default)]
 struct Extra {
     kind: String,
     args: Vec<Value>,
     stack: Vec<StackFrame>,
     location: Option<(String, u64, u64)>,
+    /// The request a browser message is about (a failed load).
+    request: Option<String>,
 }
 
 /// What a response (or a redirect) says of a request.
@@ -1450,21 +1468,24 @@ fn headers(headers: &Value) -> Headers {
     let Some(map) = headers.as_object() else {
         return Headers::default();
     };
-    let list = map
-        .iter()
-        .take(MAX_HEADERS)
-        .map(|(name, value)| {
-            let value = match value.as_str() {
-                Some(text) => truncate(text, MAX_HEADER_VALUE),
-                None => truncate(&value.to_string(), MAX_HEADER_VALUE),
-            };
-            (truncate(name, MAX_NAME), value)
-        })
-        .collect();
-    Headers {
-        list,
-        omitted: map.len().saturating_sub(MAX_HEADERS),
+    // Chrome joins a header sent more than once (Set-Cookie) with newlines:
+    // each is listed on its own, as it was sent.
+    let mut list = Vec::new();
+    let mut omitted = 0;
+    for (name, value) in map {
+        let text = match value.as_str() {
+            Some(text) => Cow::Borrowed(text),
+            None => Cow::Owned(value.to_string()),
+        };
+        for line in text.split('\n') {
+            if list.len() == MAX_HEADERS {
+                omitted += 1;
+                continue;
+            }
+            list.push((truncate(name, MAX_NAME), truncate(line, MAX_HEADER_VALUE)));
+        }
     }
+    Headers { list, omitted }
 }
 
 #[cfg(test)]
@@ -1966,6 +1987,50 @@ pub(crate) mod tests {
         assert_eq!(origin("about:blank"), None);
         assert_eq!(origin("file:///tmp/x"), None);
         assert_eq!(origin("://x"), None);
+    }
+
+    #[test]
+    fn headers_sent_twice_are_listed_twice() {
+        let rec = build(&[
+            sent(1.0, "1", "https://a.test/"),
+            cdp(
+                2.0,
+                "Network.responseReceived",
+                json!({"requestId": "1", "response": {"status": 200,
+                "headers": {"Set-Cookie": "a=1; Path=/\nb=2; Path=/", "Content-Type": "text/html"}}}),
+            ),
+            cdp(
+                3.0,
+                "Network.loadingFinished",
+                json!({"requestId": "1", "encodedBodyLength": 120}),
+            ),
+        ]);
+        let request = &rec.requests[0];
+        let headers = &request.detail.as_ref().unwrap().response_headers.list;
+        assert_eq!(
+            headers
+                .iter()
+                .map(|(n, v)| format!("{n}: {v}"))
+                .collect::<Vec<_>>(),
+            [
+                "Set-Cookie: a=1; Path=/",
+                "Set-Cookie: b=2; Path=/",
+                "Content-Type: text/html"
+            ]
+        );
+        assert_eq!(request.encoded_body_size, Some(120));
+    }
+
+    #[test]
+    fn failed_loads_name_their_request_not_a_script_line() {
+        let rec = build(&[cdp(
+            1.0,
+            "Log.entryAdded",
+            json!({"entry": {"source": "network", "level": "error",
+            "text": "Failed to load resource", "url": "https://a.test/missing", "networkRequestId": "7"}}),
+        )]);
+        assert_eq!(rec.console[0].location, None);
+        assert_eq!(rec.console[0].request.as_deref(), Some("7"));
     }
 
     #[test]
