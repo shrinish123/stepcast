@@ -71,8 +71,15 @@ pub fn read_frame_into(input: &mut impl Read, body: &mut Vec<u8>) -> Result<Opti
         }
         return Ok(Some(Framed::TooLarge(len)));
     }
-    body.resize(len, 0);
-    input.read_exact(body).context("reading message body")?;
+    // Read into the buffer's spare room, without zeroing it first.
+    body.reserve(len);
+    let read = input
+        .take(len as u64)
+        .read_to_end(body)
+        .context("reading message body")?;
+    if read < len {
+        bail!("reading message body: the stream ended {read} bytes into a {len}-byte message");
+    }
     Ok(Some(Framed::Body))
 }
 

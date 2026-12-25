@@ -27,6 +27,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// The events of a session, one JSON [`Record`] per line.
 pub const EVENTS_FILE: &str = "events.jsonl";
@@ -74,6 +75,8 @@ struct OpenSession {
     noise: NoiseFilter,
     /// The line being written, reused from one record to the next.
     line: Vec<u8>,
+    /// When `events` was last written out ([`flush_if_due`]).
+    events_flushed: Instant,
 }
 
 /// Where a session's video is.
@@ -100,6 +103,28 @@ enum LastShot {
 /// How much the files a session writes line by line buffer: a busy page
 /// sends a few hundred events a second, written in a few large writes.
 pub(super) const WRITE_BUFFER: usize = 64 * 1024;
+/// While the extension keeps the host busy, a file's buffer is written once
+/// it holds this much...
+pub(super) const FLUSH_BYTES: usize = 8 * 1024;
+/// ...or once what it holds has waited this long. When the host has handled
+/// all the input it has read, every buffer is written. A host that is killed
+/// so loses at most a few KiB, a quarter of a second of events.
+pub(super) const FLUSH_AGE: Duration = Duration::from_millis(250);
+
+/// Writes `file`'s buffer when [`FLUSH_BYTES`] or more wait in it, or any
+/// bytes when it was last written [`FLUSH_AGE`] or more before `now`.
+pub(super) fn flush_if_due(
+    file: &mut BufWriter<File>,
+    flushed_at: &mut Instant,
+    now: Instant,
+) -> std::io::Result<()> {
+    let waiting = file.buffer().len();
+    if waiting >= FLUSH_BYTES || (waiting > 0 && now.duration_since(*flushed_at) >= FLUSH_AGE) {
+        file.flush()?;
+        *flushed_at = now;
+    }
+    Ok(())
+}
 /// A line buffer kept from one record to the next is let go once a record
 /// larger than this has passed, so one large body does not hold its size.
 pub(super) const KEPT_LINE: usize = 2 * 1024 * 1024;
@@ -617,14 +642,30 @@ impl SessionStore {
     /// Writes every open session's buffered events to disk, so a host that
     /// is killed loses at most what it has not handled yet.
     pub fn flush(&mut self) -> Result<()> {
+        let now = Instant::now();
         for session in self.open.values_mut() {
             session
                 .events
                 .flush()
                 .with_context(|| format!("writing events.jsonl of session {}", session.id))?;
+            session.events_flushed = now;
             session
                 .replay
-                .flush()
+                .flush(now)
+                .with_context(|| format!("session {}", session.id))?;
+        }
+        Ok(())
+    }
+
+    /// Writes the buffers of the open sessions that are due ([`flush_if_due`]),
+    /// for a host that has more input to handle before it is idle.
+    pub fn flush_due(&mut self, now: Instant) -> Result<()> {
+        for session in self.open.values_mut() {
+            flush_if_due(&mut session.events, &mut session.events_flushed, now)
+                .with_context(|| format!("writing events.jsonl of session {}", session.id))?;
+            session
+                .replay
+                .flush_due(now)
                 .with_context(|| format!("session {}", session.id))?;
         }
         Ok(())
@@ -690,6 +731,7 @@ impl SessionStore {
             max_video_bytes: self.max_video_bytes,
             noise: NoiseFilter::default(),
             line: Vec::new(),
+            events_flushed: Instant::now(),
         };
         let url = session.redactor.redact_url(url);
         let title = session.redactor.redact_text(title);
@@ -1504,6 +1546,40 @@ mod tests {
         let records = read_records(&tmp.path().join("s1")).unwrap();
         assert!(matches!(records.last(), Some(Record::Mark { text, .. }) if text == "before the crash"));
         assert!(store.is_recording());
+    }
+
+    #[test]
+    fn a_busy_host_writes_its_buffers_by_size_and_age() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        store.flush().unwrap();
+        let events = tmp.path().join("s1").join(EVENTS_FILE);
+        let on_disk = || fs::metadata(&events).unwrap().len();
+        let mark = |text: String| FromExtension::Mark {
+            session: "s1".into(),
+            t: 1.0,
+            text,
+        };
+        let now = Instant::now();
+        // A small line waits while it is young...
+        let before = on_disk();
+        store.handle(mark("a short note".into())).unwrap();
+        store.flush_due(now).unwrap();
+        assert_eq!(on_disk(), before, "nothing due yet");
+        // ...and is written once it has waited long enough.
+        store.flush_due(now + FLUSH_AGE).unwrap();
+        assert!(on_disk() > before, "written by age");
+        // Enough bytes are written at once, however young.
+        let before = on_disk();
+        let later = now + FLUSH_AGE;
+        store.handle(mark("x".repeat(FLUSH_BYTES))).unwrap();
+        store.flush_due(later).unwrap();
+        assert!(on_disk() >= before + FLUSH_BYTES as u64, "written by size");
+        let before = on_disk();
+        store.handle(mark("y".repeat(100))).unwrap();
+        store.flush_due(later).unwrap();
+        assert_eq!(on_disk(), before, "the timer restarted at the last write");
     }
 
     #[test]
