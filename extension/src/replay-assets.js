@@ -3,14 +3,13 @@
 // rules made unreadable, a font it loaded).
 //
 // stepcast never asks a server for anything the page did not: an asset comes
-// only from the copy the page itself loaded, through the debugger, either
-// - from the top frame's resources (Page.getResourceContent), which holds
-//   what the page loaded before the recording started too, or
-// - from the body of a response the page received while the debugger was
-//   attached (Network.getResponseBody), for what the frame's resources no
-//   longer keep (the browser drops a web font's bytes once it is decoded).
-// Neither makes a request. Without the debugger there is nothing to read,
-// and the replay gets no new assets.
+// only from the body of a response the page received while the debugger was
+// attached (Network.getResponseBody), memory-cache hits included. That makes
+// no request. (Page.getResourceContent is not used: on its first call in a
+// document Chrome loads the document's uncacheable stylesheets again, from
+// the network, with cookies.) What the page loaded before the debugger was
+// attached is not to be had, and without the debugger the replay gets no new
+// assets.
 //
 // An asset larger than MAX_ASSET_BYTES is not read: its size is checked
 // before anything is decoded, and base64 the debugger hands over is passed
@@ -20,6 +19,53 @@
 export const MAX_ASSET_BYTES = 2 * 1024 * 1024;
 /** How long one read from the debugger may take. */
 export const READ_TIMEOUT_MS = 10_000;
+
+// `url(…)`, quoted or not, escapes included, `@import "…"`, and the strings
+// of `image-set(…)`, as content/replay-assets.js reads them.
+const CSS_URL = /url\(\s*(?:"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|((?:[^)"'\s\\]|\\.)*))\s*\)/gi;
+const CSS_IMPORT = /@import\s+(?:"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)')/gi;
+const IMAGE_SET = /(?:-webkit-)?image-set\(((?:[^()]|\([^()]*\))*)\)/gi;
+const CSS_STRING = /"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'/g;
+
+/**
+ * `css` with its relative URLs made absolute against `base`, as rrweb does
+ * for the stylesheets it reads; the same as absoluteCss in
+ * content/replay-assets.js, which test/replay-assets.test.js compares.
+ */
+export function absoluteCss(css, base) {
+  if (typeof css !== 'string' || !/url\(|@import|image-set\(/i.test(css)) return css;
+  const unescape = (text) => text.replace(/\\(.)/g, '$1');
+  const absolute = (url) => {
+    const text = unescape(url);
+    if (/^(data:|#|[a-z][a-z0-9+.-]*:)/i.test(text)) return url;
+    try {
+      return new URL(text, base).href.replace(/["\\\n]/g, (c) => `\\${c}`);
+    } catch {
+      return url;
+    }
+  };
+  return css
+    .replace(CSS_URL, (whole, double, single, bare) => {
+      const url = double ?? single ?? bare ?? '';
+      const made = absolute(url);
+      return made === url ? whole : `url("${made}")`;
+    })
+    .replace(CSS_IMPORT, (whole, double, single) => {
+      const url = double ?? single;
+      const made = absolute(url);
+      return made === url ? whole : `@import "${made}"`;
+    })
+    .replace(IMAGE_SET, (whole, inside) =>
+      whole.replace(
+        inside,
+        inside.replace(CSS_STRING, (string, double, single) => {
+          const url = double ?? single;
+          const made = absolute(url);
+          return made === url ? string : `"${made}"`;
+        }),
+      ),
+    );
+}
 
 /** What content/replay-assets.js asks for: an image or font, or a stylesheet's text. */
 const KINDS = new Set(['asset', 'style']);
@@ -70,14 +116,13 @@ function inTime(promise) {
 }
 
 /**
- * Reads the asset at `request.url`, of `request.kind`, from the page's own
- * copy: `resource(url)` reads the top frame's resources, `body()` the
- * response the page received for it (null when none was seen). Returns
+ * Reads the asset at `request.url`, of `request.kind`, from the response the
+ * page received for it: `body()` is Network.getResponseBody for it. Returns
  * `{text}`, `{data}` or null. Nothing here makes a request.
  * @param {{url?: unknown, kind?: unknown}} request
- * @param {{resource: (url: string) => Promise<{content: string, base64Encoded: boolean}>, body?: (() => Promise<{body: string, base64Encoded: boolean}>) | null}} readers
+ * @param {{body: () => Promise<{body: string, base64Encoded: boolean}>}} readers
  */
-export async function readReplayAsset(request, { resource, body = null }) {
+export async function readReplayAsset(request, { body }) {
   const { url, kind } = request ?? {};
   if (typeof url !== 'string' || !KINDS.has(kind) || url.length > 4096) return null;
   let target;
@@ -87,13 +132,6 @@ export async function readReplayAsset(request, { resource, body = null }) {
     return null;
   }
   if (target.protocol !== 'http:' && target.protocol !== 'https:') return null;
-  try {
-    const read = assetOf(kind, await inTime(resource(target.href)));
-    if (read) return read;
-  } catch {
-    // Not among the frame's resources, or its bytes are gone.
-  }
-  if (!body) return null;
   try {
     const response = await inTime(body());
     return assetOf(kind, { content: response?.body, base64Encoded: response?.base64Encoded });

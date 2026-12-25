@@ -332,7 +332,14 @@ impl<'a> ReportPage<'a> {
 
 /// What a replay in the report leaves out.
 fn replay_notices(rec: &Recording, packed: &Packed) -> Vec<String> {
-    let mut notices = Vec::new();
+    // stepcast makes no request the page did not, so it has a copy only of
+    // what the page received while the debugger was attached.
+    let mut notices = vec![
+        "The replay shows the images, fonts and stylesheets the page loaded while it was recorded \
+         with Chrome's debugger. What the page had loaded before recording started shows as empty \
+         boxes, and its text in another font."
+            .to_string(),
+    ];
     let meta = rec.replay.as_ref();
     if let Some(stopped) = meta.and_then(|meta| meta.stopped_at) {
         notices.push(format!(
@@ -1824,6 +1831,9 @@ mod tests {
         assert_eq!(
             page.notices,
             [
+                "The replay shows the images, fonts and stylesheets the page loaded while it was recorded \
+                 with Chrome's debugger. What the page had loaded before recording started shows as empty \
+                 boxes, and its text in another font.",
                 "The replay stops at 1:05.3: it reached its size limit. The steps, screenshots, requests and \
                  console messages go on to the end.",
                 "Some changes to the page did not reach stepcast, so the replay of 2 pages has gaps.",

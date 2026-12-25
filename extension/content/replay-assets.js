@@ -14,24 +14,27 @@
 //   browser's resource timing lists what the page loaded, except what another
 //   origin's stylesheet loaded (web fonts, mostly); a web font counts as
 //   loaded when the page's fonts (document.fonts) have a loaded face of its
-//   family, weight, style and character range. An image in a stylesheet
-//   rule counts only if an element outside masked parts of the page matches
-//   the rule.
-// The service worker reads each from the page's own copy through the
-// debugger (src/replay-assets.js); nothing is ever fetched, from here or from
-// the worker, so stepcast makes no request the page did not. Without the
-// debugger the worker answers that it cannot read, and this stops asking.
+//   family, weight, style and character range; faces are looked at again
+//   each time the page's fonts finish loading. An image a stylesheet rule
+//   names counts only if an element outside masked parts of the page shows
+//   it: matches the rule, and its computed style uses the image.
+// The service worker reads each from the response the page received while
+// the debugger was attached (src/replay-assets.js); nothing is ever fetched,
+// from here or from the worker, so stepcast makes no request the page did
+// not. Without the debugger, or once the session's budget is spent, the
+// worker says so, and this stops asking.
 // Each asset goes out as an rrweb custom event, `stepcast-asset`, among the
 // page's other events. The host checks it (src/redact/replay/asset.rs) and
 // the report's player puts it where the page used it (templates/replay.js).
 //
 // - Nothing inside an element marked `data-stepcast-mask` or
 //   `data-stepcast-block` is read, at any depth: shadow roots and same-origin
-//   frames inside such an element included.
+//   frames inside such an element included, and stylesheets such an element
+//   holds or adopts.
 // - At most MAX_ASSET_BYTES an asset and DOCUMENT_BUDGET_BYTES a document;
 //   the worker and the host have budgets for the session too.
-// - Work on stylesheets waits for the page to be idle, so recording does not
-//   hold up the page's own scripts.
+// - Work on stylesheets waits for the page to be idle and yields as soon as
+//   the idle time is used up, so recording does not hold up the page.
 //
 // It runs in the extension's isolated world, as content/replay.js does: it
 // adds `load` listeners to images, which change nothing the page sees.
@@ -54,12 +57,26 @@
   const MAX_ASSET_BYTES = 2 * 1024 * 1024;
   /** The most bytes of assets one document sends. */
   const DOCUMENT_BUDGET_BYTES = 12 * 1024 * 1024;
-  /** Assets read at once. */
-  const MAX_READS = 4;
+  /** Assets asked for at once; the worker reads one at a time. */
+  const MAX_READS = 2;
   /** An image of at most this many pixels is a tracking pixel, of no use to the replay. */
   const PIXEL_AREA = 4;
-  /** Stylesheet rules one stylesheet has matched against the page at most. */
-  const MAX_RULES_MATCHED = 500;
+  /** Rules of one stylesheet that name an image the page loaded, looked at at most. */
+  const MAX_RULES_MATCHED = 2000;
+  /** Elements a rule matches that are looked at, at most, for whether they show its image. */
+  const MAX_ELEMENTS_MATCHED = 20;
+  /** Where an element's computed style can show an image. */
+  const IMAGE_PROPERTIES = [
+    'background-image',
+    'border-image-source',
+    'list-style-image',
+    'mask-image',
+    '-webkit-mask-image',
+    'content',
+    'cursor',
+  ];
+  /** A pseudo-element a rule can style, whose computed style getComputedStyle reads. */
+  const PSEUDO_ELEMENT = /::?(before|after|marker|first-line|first-letter|placeholder|backdrop|file-selector-button)\b/i;
   /** The kinds of resource-timing entry that can be the page showing something. */
   const SHOWN_INITIATORS = new Set(['img', 'css', 'link', 'other', 'image', 'input', 'video']);
   const MASKED = '[data-stepcast-mask], [data-stepcast-block]';
@@ -223,9 +240,50 @@
   /** Whether CSS text names anything to load. */
   const loadsSomething = (css) => typeof css === 'string' && /url\(|@import|image-set\(/i.test(css);
 
-  /** Runs `job` when the page is idle, or soon. */
+  /** Runs `job(deadline)` when the page is idle, or soon (then with no deadline). */
   const whenIdle = (job) =>
-    typeof requestIdleCallback === 'function' ? requestIdleCallback(job, { timeout: 2000 }) : setTimeout(job, 0);
+    typeof requestIdleCallback === 'function' ? requestIdleCallback(job, { timeout: 2000 }) : setTimeout(() => job(null), 0);
+
+  /** The selectors of a selector list, split at its top-level commas. */
+  function selectors(list) {
+    const parts = [];
+    let depth = 0;
+    let from = 0;
+    for (let i = 0; i < list.length; i += 1) {
+      const c = list[i];
+      if (c === '(' || c === '[') depth += 1;
+      else if (c === ')' || c === ']') depth -= 1;
+      else if (c === ',' && depth === 0) {
+        parts.push(list.slice(from, i));
+        from = i + 1;
+      }
+    }
+    parts.push(list.slice(from));
+    return parts.map((part) => part.trim()).filter(Boolean);
+  }
+
+  /**
+   * The rules of `css` that name any of `urls` (outside @font-face), as
+   * `{selector, urls}`, found around each URL without parsing the whole
+   * stylesheet: a rule's selector is what comes between the end of the
+   * rule or block before it and its `{`.
+   */
+  function rulesNaming(css, urls) {
+    const bySelector = new Map();
+    CSS_URL.lastIndex = 0;
+    for (const match of css.matchAll(CSS_URL)) {
+      const url = unescape(match[1] ?? match[2] ?? match[3] ?? '');
+      if (!urls.has(url)) continue;
+      const open = css.lastIndexOf('{', match.index);
+      if (open < 0 || css.lastIndexOf('}', match.index) > open) continue;
+      const start = Math.max(css.lastIndexOf('}', open), css.lastIndexOf('{', open - 1), css.lastIndexOf(';', open)) + 1;
+      const selector = css.slice(start, open).replace(/\/\*[\s\S]*?\*\//g, '').trim();
+      if (!selector || selector.startsWith('@')) continue;
+      if (!bySelector.has(selector)) bySelector.set(selector, new Set());
+      bySelector.get(selector).add(url);
+    }
+    return [...bySelector].map(([selector, named]) => ({ selector, urls: [...named] }));
+  }
 
   /**
    * Starts collecting the assets of the document rrweb records with `mirror`,
@@ -242,6 +300,8 @@
     let active = 0;
     let spent = 0;
     let stopped = false;
+    /** The <link> elements whose stylesheets are asked for, by URL. */
+    const links = new Map();
 
     /**
      * The resources the page showed, by URL: resource timing's buffer, then
@@ -286,21 +346,60 @@
       return keys;
     };
 
-    /** Whether an element outside masked parts of the page matches `selector`. */
-    const shown = (selector) => {
-      const plain = String(selector).replace(DYNAMIC_SELECTOR, '').trim();
-      if (!plain) return false;
-      try {
-        let checked = 0;
-        for (const element of document.querySelectorAll(plain)) {
-          if (!masked(element)) return true;
-          if ((checked += 1) >= 50) return false;
+    /**
+     * Which of `urls`, named in a rule for `selector`, an element of `root`
+     * outside masked parts of the page shows: it matches the rule (with no
+     * one hovering or typing), and its computed style, or its pseudo-element's,
+     * uses the image. A rule the cascade overrides shows nothing.
+     */
+    const shownBy = (selector, urls, root) => {
+      const shown = new Set();
+      const hrefs = new Map(urls.map((url) => [url, new URL(url, document.baseURI).href]));
+      for (const part of selectors(selector)) {
+        const pseudo = PSEUDO_ELEMENT.exec(part)?.[1];
+        const plain = part.replace(DYNAMIC_SELECTOR, '').trim();
+        if (!plain) continue;
+        let elements;
+        try {
+          elements = root.querySelectorAll(plain);
+        } catch {
+          // A selector this browser cannot match outside a stylesheet.
+          continue;
         }
-      } catch {
-        // A selector this browser cannot match outside a stylesheet.
+        let checked = 0;
+        for (const element of elements) {
+          if ((checked += 1) > MAX_ELEMENTS_MATCHED) break;
+          if (masked(element)) continue;
+          let style;
+          try {
+            style = getComputedStyle(element, pseudo ? `::${pseudo}` : null);
+          } catch {
+            continue;
+          }
+          const used = IMAGE_PROPERTIES.map((property) => style.getPropertyValue(property)).join(' ');
+          for (const [url, href] of hrefs) if (used.includes(href)) shown.add(url);
+          if (shown.size === urls.length) return shown;
+        }
       }
-      return false;
+      return shown;
     };
+
+    /** The @font-face rules seen, by their first file, and the face each is. */
+    const faces = new Map();
+    /** Asks for the file of each face seen that the page's fonts have loaded. */
+    const checkFaces = () => {
+      if (stopped || faces.size === 0) return;
+      const loadedNow = loadedFaces();
+      for (const [url, key] of faces) if (!seen.has(url) && loadedNow.has(key)) want(url, 'asset');
+    };
+    try {
+      document.fonts.addEventListener('loadingdone', checkFaces, { signal: controller.signal });
+    } catch {
+      // No FontFaceSet: faces are looked at when their stylesheet is.
+    }
+
+    /** The stylesheets rrweb's constructed sheets (styleId) belong to: their root and owner. */
+    const constructed = new Map();
 
     /** Asks for `url`, once. */
     function want(url, kind) {
@@ -333,23 +432,28 @@
         // The worker is gone, or could not read it.
       }
       if (stopped) return;
-      if (asset?.off) {
-        // Nothing can be read without the debugger: no more asking.
+      if (asset?.off || asset?.full) {
+        // Nothing can be read without the debugger, or past the budget: no more asking.
         stop();
         return;
       }
+      // The worker keeps what it read, and the event names it by a token.
       if (kind === 'style') {
         if (typeof asset?.text !== 'string' || asset.text.length > MAX_ASSET_BYTES) return;
-        const text = absoluteCss(asset.text, href);
-        if (!spend(text.length)) return;
-        send({ url, type: 'text/css', text });
-        scanStylesheet(text);
+        // Made absolute by the worker.
+        const text = asset.text;
+        // One the host has already is only read for what it names.
+        if (!asset.again) {
+          if (asset.token === undefined || !spend(text.length)) return;
+          send({ url, type: 'text/css', token: asset.token });
+        }
+        const link = links.get(url);
+        scanStylesheet(text, link?.getRootNode?.() ?? document, link ?? null);
         return;
       }
-      const data = typeof asset?.data === 'string' && asset.data.length > 0 ? asset.data : null;
-      const size = data ? Math.floor((data.length * 3) / 4) : 0;
-      if (!data || size > MAX_ASSET_BYTES || !spend(size)) return;
-      send({ url, type: '', data });
+      const size = Number(asset?.size);
+      if (asset?.token === undefined || !(size > 0) || size > MAX_ASSET_BYTES || !spend(size)) return;
+      send({ url, type: '', token: asset.token });
     }
 
     function spend(bytes) {
@@ -368,72 +472,55 @@
     }
 
     /**
-     * A stylesheet's text, when the page is idle: the images of the rules an
-     * element outside masked parts of the page matches, and the fonts the
-     * page uses.
+     * A stylesheet's text, of `root` (a document or shadow root), held or
+     * adopted by `owner`: the fonts the page uses now, and, when the page is
+     * idle, the images of its rules that an element outside masked parts of
+     * the page shows. Nothing, if `owner` is masked.
      */
-    function scanStylesheet(css) {
-      if (!loadsSomething(css)) return;
-      whenIdle(() => {
-        if (!stopped) readStylesheet(css);
-      });
-    }
-
-    function readStylesheet(css) {
-      // A face the page uses: the first file it names, which the browser takes when it can.
+    function scanStylesheet(css, root = document, owner = null) {
+      if (!loadsSomething(css) || (owner && masked(owner))) return;
       if (/@font-face/i.test(css)) {
-        const faces = loadedFaces();
         for (const [, block] of css.matchAll(FONT_FACE)) {
-          const key = faceKey(
-            descriptor(block, 'font-family'),
-            descriptor(block, 'font-weight'),
-            descriptor(block, 'font-style'),
-            descriptor(block, 'unicode-range'),
-          );
           const [first] = cssUrls(descriptor(block, 'src'));
-          if (first && faces.has(key)) want(first, 'asset');
+          if (first && !faces.has(first)) {
+            const key = faceKey(
+              descriptor(block, 'font-family'),
+              descriptor(block, 'font-weight'),
+              descriptor(block, 'font-style'),
+              descriptor(block, 'unicode-range'),
+            );
+            faces.set(first, key);
+          }
         }
+        checkFaces();
       }
       // Quick: nothing the page loaded, or all of it asked for already.
-      const pending = new Set(cssUrls(css).filter((url) => !seen.has(url) && wasLoaded(url)));
+      const pending = new Set(cssUrls(css).filter((url) => !seen.has(url) && !faces.has(url) && wasLoaded(url)));
       if (pending.size === 0) return;
-      let sheet;
-      try {
-        sheet = new CSSStyleSheet();
-        sheet.replaceSync(css);
-      } catch {
-        return;
-      }
-      let matched = 0;
-      const walk = (rules) => {
-        for (const rule of rules ?? []) {
-          // Done once every image the stylesheet names is asked for.
-          if (stopped || matched >= MAX_RULES_MATCHED || pending.size === 0) return;
-          if (rule.selectorText !== undefined && rule.style) {
-            const urls = cssUrls(rule.style.cssText).filter((url) => pending.has(url));
-            if (urls.length > 0) {
-              matched += 1;
-              if (shown(rule.selectorText)) {
-                for (const url of urls) {
-                  pending.delete(url);
-                  want(url, 'asset');
-                }
-              }
-            }
-          }
-          // @media, @supports, @layer and nested rules.
-          if (rule.cssRules) walk(rule.cssRules);
+      const rules = rulesNaming(css, pending).slice(0, MAX_RULES_MATCHED);
+      let next = 0;
+      const work = (deadline) => {
+        if (stopped) return;
+        // Without a deadline (no requestIdleCallback), a few rules a turn.
+        const until = deadline ? () => deadline.timeRemaining() > 1 : ((n) => () => (n -= 1) > 0)(25);
+        while (next < rules.length && until()) {
+          const { selector, urls } = rules[next];
+          next += 1;
+          const open = urls.filter((url) => !seen.has(url));
+          if (open.length > 0) for (const url of shownBy(selector, open, root)) want(url, 'asset');
         }
+        if (next < rules.length) whenIdle(work);
       };
-      walk(sheet.cssRules);
+      whenIdle(work);
     }
 
     /** An <img>: the image it shows, once it has loaded. */
     function scanImage(element, attributes) {
       const consider = () => {
         // An SVG without a size of its own has no natural size either.
+        // A broken image has no natural size; an SVG without a size of its own has 300 by 150.
         const area = element.naturalWidth * element.naturalHeight;
-        if (stopped || masked(element) || (area > 0 && area <= PIXEL_AREA)) return;
+        if (stopped || masked(element) || area <= PIXEL_AREA) return;
         const current = element.currentSrc;
         if (!current) return;
         // As rrweb wrote it, so the URL the host redacts is the replay's.
@@ -454,6 +541,7 @@
           if (!element.sheet) return;
           void element.sheet.cssRules;
         } catch {
+          links.set(href, element);
           want(href, 'style');
         }
       };
@@ -491,7 +579,7 @@
         scanLink(element, get('href'));
       }
       scanOwnCss(get('style'));
-      scanStylesheet(get('_cssText'));
+      scanStylesheet(get('_cssText'), element.getRootNode?.() ?? document, element);
       const pointed = [
         (name === 'image' || name === 'feimage') && (get('href') ?? get('xlink:href')),
         name === 'video' && get('poster'),
@@ -508,15 +596,30 @@
         if (marked(node.attributes)) return;
         scanElement(node.id, node.tagName, node.attributes ?? {});
       } else if (node.type === TEXT_NODE && node.isStyle && loadsSomething(node.textContent)) {
-        if (!masked(mirror.getNode(node.id))) scanStylesheet(node.textContent);
+        const owner = mirror.getNode(node.id)?.parentNode ?? null;
+        if (owner) scanStylesheet(node.textContent, owner.getRootNode?.() ?? document, owner);
       }
       if (Array.isArray(node.childNodes)) for (const child of node.childNodes) scanNode(child);
     }
 
-    function scanRules(rules) {
-      if (!Array.isArray(rules)) return;
+    /** Rules inserted into or adopted with a stylesheet of `root`, held by `owner`. */
+    function scanRules(rules, root, owner) {
+      if (!Array.isArray(rules) || !root) return;
       const css = rules.map((rule) => rule?.rule).filter(loadsSomething);
-      if (css.length > 0) scanStylesheet(css.join('\n'));
+      if (css.length > 0) scanStylesheet(css.join('\n'), root, owner);
+    }
+
+    /**
+     * The root and owner of the node rrweb names `id` holding stylesheets:
+     * a document, a shadow root, its host, or a <style> or <link>.
+     */
+    function ownerOf(id) {
+      const node = mirror.getNode(id);
+      if (!node) return null;
+      if (node.nodeType === 9) return { root: node, owner: null };
+      if (node.nodeType === 11) return { root: node, owner: node.host ?? null };
+      if (node.shadowRoot) return { root: node.shadowRoot, owner: node };
+      return { root: node.getRootNode?.() ?? document, owner: node };
     }
 
     function scan(event) {
@@ -535,15 +638,24 @@
         for (const change of data.texts ?? []) {
           if (!loadsSomething(change?.value)) continue;
           const node = mirror.getNode(change.id);
-          if (node?.parentNode?.nodeName === 'STYLE' && !masked(node)) scanStylesheet(change.value);
+          const owner = node?.parentNode;
+          if (owner?.nodeName === 'STYLE') scanStylesheet(change.value, owner.getRootNode?.() ?? document, owner);
         }
       } else if (data.source === STYLE_SHEET_RULE) {
-        scanRules(data.adds);
-        scanStylesheet(data.replace ?? data.replaceSync);
+        // A constructed stylesheet's rules belong where it was adopted; one
+        // not known to be adopted anywhere is left alone.
+        const where = data.styleId !== undefined ? constructed.get(data.styleId) : ownerOf(data.id);
+        if (!where) return;
+        scanRules(data.adds, where.root, where.owner);
+        const replaced = data.replace ?? data.replaceSync;
+        if (replaced) scanStylesheet(replaced, where.root, where.owner);
       } else if (data.source === ADOPTED_STYLE_SHEET) {
         // A declaration set in a rule (STYLE_DECLARATION) names no selector
         // to match, so its images are not asked for.
-        for (const style of data.styles ?? []) scanRules(style?.rules);
+        const where = ownerOf(data.id);
+        if (!where) return;
+        for (const id of data.styleIds ?? []) constructed.set(id, where);
+        for (const style of data.styles ?? []) scanRules(style?.rules, where.root, where.owner);
       }
     }
 

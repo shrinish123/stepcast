@@ -272,6 +272,9 @@ pub struct ReplayPage {
     /// The URLs the page names outside masked elements, redacted: in
     /// attributes and in CSS. An asset is kept only for one of them.
     urls: HashSet<String>,
+    /// The node each constructed stylesheet (rrweb's `styleId`) was adopted
+    /// by, so the URLs of one a masked element adopts are not counted.
+    style_owners: HashMap<u64, u64>,
 }
 
 impl ReplayPage {
@@ -287,6 +290,7 @@ impl ReplayPage {
         self.marked = HashSet::new();
         self.has_snapshot = false;
         self.urls = HashSet::new();
+        self.style_owners = HashMap::new();
     }
 
     /// Whether a full snapshot was read, so changes to it can be.
@@ -574,11 +578,12 @@ impl Redactor {
             // A stylesheet inside a masked element styles the whole page; an
             // element's own style shows images in it.
             (_, "style") if masked => Some(self.redact_css(&without_css_urls(&text))),
-            (_, "style" | "_csstext") => Some(self.redact_css(&text)),
+            (_, "_csstext") => Some(self.counting(!masked, |r| r.redact_css(&text))),
+            (_, "style") => Some(self.redact_css(&text)),
             (_, "srcset") => Some(self.redact_srcset(&text, tag == Tag::Image)),
             // A `javascript:` URL is code.
             _ if URL_ATTRIBUTES.contains(&name) && is_javascript_url(&text) => None,
-            _ if URL_ATTRIBUTES.contains(&name) && shows_image(tag, name) => {
+            _ if URL_ATTRIBUTES.contains(&name) && shows_image(tag, name) && !masked => {
                 Some(self.redact_page_url(&text))
             }
             _ if URL_ATTRIBUTES.contains(&name) => Some(self.redact_url(&text)),
@@ -636,7 +641,7 @@ impl Redactor {
             _ if text.trim().is_empty() => text,
             // A stylesheet's text is no text the page shows; rrweb does not
             // mask it either.
-            Tag::Style => self.redact_css(&text),
+            Tag::Style => self.counting(!masked, |r| r.redact_css(&text)),
             _ if masked => self.mask_text(&text),
             _ => self.redact_text(&text),
         }
@@ -698,6 +703,17 @@ impl Redactor {
         let (masked, hits) = self.memory.mask_in(&strings_redacted, MASK);
         self.count += hits;
         self.mask_token_shapes(&masked)
+    }
+
+    /// Runs `f`; unless `counted`, the URLs it names let no asset through
+    /// (CSS a masked element holds or adopts).
+    fn counting<T>(&mut self, counted: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        let named = self.replay_urls.len();
+        let out = f(self);
+        if !counted {
+            self.replay_urls.truncate(named);
+        }
+        out
     }
 
     /// A URL the page shows something from (an image's `src`, a stylesheet,
@@ -819,7 +835,17 @@ impl Redactor {
                 copy_optional_numbers(&mut out, &data, &["currentTime", "volume", "playbackRate"]);
                 copy_flags(&mut out, &data, &["muted", "loop"]);
             }
-            STYLE_SHEET_RULE => self.style_sheet_rule(&data, &mut out),
+            STYLE_SHEET_RULE => {
+                // Rules of a stylesheet a masked element holds, or of a
+                // constructed one not known to be adopted outside one, show
+                // nothing an asset may stand for.
+                let owner = match number(data.get("styleId")).and_then(|id| id.as_u64()) {
+                    Some(style) => page.style_owners.get(&style).copied(),
+                    None => data.get("id").and_then(Value::as_u64),
+                };
+                let counted = owner.is_some_and(|owner| !page.masked(owner));
+                self.counting(counted, |r| r.style_sheet_rule(&data, &mut out));
+            }
             STYLE_DECLARATION => self.style_declaration(&data, &mut out)?,
             SELECTION => {
                 let ranges = each_object(data.get("ranges"), |range| {
@@ -831,13 +857,22 @@ impl Redactor {
             }
             ADOPTED_STYLE_SHEET => {
                 copy_numbers(&mut out, &data, &["id"])?;
+                let owner = data.get("id").and_then(Value::as_u64).unwrap_or_default();
+                if let Some(Value::Array(styles)) = data.get("styleIds") {
+                    for style in styles.iter().filter_map(Value::as_u64) {
+                        page.style_owners.insert(style, owner);
+                    }
+                }
+                let counted = !page.masked(owner);
                 out.insert("styleIds".into(), ids(data.get("styleIds")));
                 if data.contains_key("styles") {
-                    let styles = each_object(data.get("styles"), |style| {
-                        let mut kept = Map::new();
-                        copy_numbers(&mut kept, style, &["styleId"])?;
-                        kept.insert("rules".into(), self.added_rules(style.get("rules")));
-                        Some(kept)
+                    let styles = self.counting(counted, |r| {
+                        each_object(data.get("styles"), |style| {
+                            let mut kept = Map::new();
+                            copy_numbers(&mut kept, style, &["styleId"])?;
+                            kept.insert("rules".into(), r.added_rules(style.get("rules")));
+                            Some(kept)
+                        })
                     });
                     out.insert("styles".into(), styles);
                 }

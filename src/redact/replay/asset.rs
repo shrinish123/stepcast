@@ -103,20 +103,25 @@ impl Redactor {
             if encoded.len() > MAX_ASSET_BYTES.div_ceil(3) * 4 {
                 return None;
             }
-            let bytes = STANDARD.decode(encoded).ok()?;
-            if bytes.is_empty() || bytes.len() > MAX_ASSET_BYTES {
+            // Checked, and its first bytes decoded to tell what it is; only an
+            // SVG, which is text, is decoded in full.
+            if encoded.is_empty() || !is_base64(encoded) {
                 return None;
             }
-            let mime = sniff(&bytes)?;
-            // Base64 that decodes is kept as it came, but an SVG's text.
-            let data = if mime == SVG {
-                let text = self.redact_text(std::str::from_utf8(&bytes).ok()?);
-                if !is_svg(text.as_bytes()) {
-                    return None;
+            let head = STANDARD.decode(&encoded[..encoded.len().min(64)]).ok()?;
+            let (mime, data) = match sniff_binary(&head) {
+                Some(mime) => (mime, encoded.to_string()),
+                None => {
+                    let bytes = STANDARD.decode(encoded).ok()?;
+                    if !is_svg(&bytes) {
+                        return None;
+                    }
+                    let text = self.redact_text(std::str::from_utf8(&bytes).ok()?);
+                    if !is_svg(text.as_bytes()) {
+                        return None;
+                    }
+                    (SVG, STANDARD.encode(text))
                 }
-                STANDARD.encode(text)
-            } else {
-                encoded.to_string()
             };
             kept.insert("type".into(), mime.into());
             kept.insert("data".into(), data.into());
@@ -130,9 +135,30 @@ impl Redactor {
 
 const SVG: &str = "image/svg+xml";
 
+/// Whether `text` is standard base64: whole groups of four characters of
+/// its alphabet, padded with `=` at the end only.
+fn is_base64(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return false;
+    }
+    let padding = bytes.iter().rev().take_while(|b| **b == b'=').count();
+    padding <= 2
+        && bytes[..bytes.len() - padding]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
+}
+
 /// What an image or font is, by its first bytes; `None` for anything else
 /// (HTML, scripts, a format the replay has no use for).
+#[cfg(test)]
 fn sniff(bytes: &[u8]) -> Option<&'static str> {
+    sniff_binary(bytes).or_else(|| is_svg(bytes).then_some(SVG))
+}
+
+/// What a binary image or font is, by its first bytes (an SVG is text and
+/// is not one of them).
+fn sniff_binary(bytes: &[u8]) -> Option<&'static str> {
     Some(match bytes {
         [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, ..] => "image/png",
         [0xff, 0xd8, 0xff, ..] => "image/jpeg",
@@ -158,7 +184,6 @@ fn sniff(bytes: &[u8]) -> Option<&'static str> {
         [b'w', b'O', b'F', b'F', ..] => "font/woff",
         [0, 1, 0, 0, ..] | [b't', b'r', b'u', b'e', ..] => "font/ttf",
         [b'O', b'T', b'T', b'O', ..] => "font/otf",
-        _ if is_svg(bytes) => SVG,
         _ => return None,
     })
 }
@@ -268,6 +293,54 @@ mod tests {
                 .is_none(),
             "its address holds a secret"
         );
+    }
+
+    #[test]
+    fn css_a_masked_element_holds_or_adopts_lets_no_asset_through() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let snapshot = json!({"type": 2, "timestamp": 1, "data": {"node": {"type": 0, "id": 1, "childNodes": [
+            {"type": 2, "id": 2, "tagName": "div", "attributes": {"data-stepcast-mask": ""}, "childNodes": [
+                {"type": 2, "id": 3, "tagName": "style", "attributes": {}, "childNodes": [
+                    {"type": 3, "id": 4, "isStyle": true, "textContent": ".a{background:url(https://app.test/style-text.png)}"}]},
+                {"type": 2, "id": 5, "tagName": "style", "attributes": {"_cssText": ".b{background:url(https://app.test/css-text.png)}"}, "childNodes": []},
+                {"type": 2, "id": 6, "tagName": "link", "attributes": {"rel": "stylesheet", "href": "https://app.test/masked.css"}, "childNodes": []}
+            ]},
+            {"type": 2, "id": 7, "tagName": "style", "attributes": {}, "childNodes": []}
+        ]}}});
+        r.redact_replay_event(&mut page, snapshot).unwrap();
+        let rules = |rule: &str| json!([{"rule": rule}]);
+        let events = [
+            // Adopted by the masked element, then a rule inserted into it.
+            json!({"type": 3, "timestamp": 2, "data": {"source": 15, "id": 2, "styleIds": [1],
+                "styles": [{"styleId": 1, "rules": rules(".c{background:url(https://app.test/adopted.png)}")}]}}),
+            json!({"type": 3, "timestamp": 3, "data": {"source": 8, "styleId": 1, "adds": rules(".d{background:url(https://app.test/inserted.png)}")}}),
+            // A constructed stylesheet adopted nowhere known.
+            json!({"type": 3, "timestamp": 3, "data": {"source": 8, "styleId": 9, "adds": rules(".e{background:url(https://app.test/unknown.png)}")}}),
+            // A rule inserted into the masked <style>, and one into the public one.
+            json!({"type": 3, "timestamp": 4, "data": {"source": 8, "id": 3, "adds": rules(".f{background:url(https://app.test/masked-rule.png)}")}}),
+            json!({"type": 3, "timestamp": 4, "data": {"source": 8, "id": 7, "adds": rules(".g{background:url(https://app.test/public-rule.png)}")}}),
+        ];
+        for event in events {
+            assert!(r.redact_replay_event(&mut page, event).is_some());
+        }
+        for (name, kept) in [
+            ("style-text.png", false),
+            ("css-text.png", false),
+            ("masked.css", false),
+            ("adopted.png", false),
+            ("inserted.png", false),
+            ("unknown.png", false),
+            ("masked-rule.png", false),
+            ("public-rule.png", true),
+        ] {
+            let url = format!("https://app.test/{name}");
+            assert_eq!(
+                r.redact_replay_event(&mut page, png_asset(&url)).is_some(),
+                kept,
+                "{url}"
+            );
+        }
     }
 
     #[test]

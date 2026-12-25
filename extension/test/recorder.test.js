@@ -746,46 +746,79 @@ test('replay batches from the top document reach the host; others are refused', 
   await recorder.stopAll();
 });
 
-test("the page's assets for the replay are read from the page's own copy, once, for a recorded top document only", async () => {
+/** Delivers CDP events for tab 7 to the recorder, as Chrome does. */
+const deliver = (method, params) => {
+  for (const listener of fake.events) listener({ tabId: 7 }, method, params);
+};
+
+/** A response the page received, with its redirects, and its body. */
+function respond(id, urls, { type = 'Image', status = 200, size = 100 } = {}) {
+  deliver('Network.requestWillBeSent', { requestId: id, type, request: { url: urls[0] } });
+  for (const url of urls.slice(1)) deliver('Network.requestWillBeSent', { requestId: id, type, request: { url }, redirectResponse: { status: 302 } });
+  deliver('Network.responseReceived', { requestId: id, type, response: { url: urls.at(-1), status, headers: {} } });
+  deliver('Network.loadingFinished', { requestId: id, encodedDataLength: size });
+}
+
+/** sendCommand answering bodies by request id, and recording the commands. */
+function bodies(byId) {
+  return async (target, method, params) => {
+    fake.calls.push([method, params]);
+    if (method === 'Network.getResponseBody') {
+      if (!(params.requestId in byId)) throw new Error('No data found for resource with given identifier');
+      return byId[params.requestId];
+    }
+    return {};
+  };
+}
+
+test("the page's assets for the replay are the bodies of its own responses, by the URL it asked for, read once", async () => {
   const recorder = new Recorder(fakeHost());
-  fake.commandResults['Page.getFrameTree'] = { frameTree: { frame: { id: 'TOP' } } };
-  fake.commandResults['Page.getResourceContent'] = { content: 'iVBORw==', base64Encoded: true };
   await recorder.start(tab());
-  const request = { url: 'https://cdn.test/a.png', kind: 'asset' };
-  assert.deepEqual(await recorder.replayAsset(7, 0, request), { data: 'iVBORw==' });
-  const read = fake.calls.filter(([method]) => method === 'Page.getResourceContent');
-  assert.deepEqual(read, [['Page.getResourceContent', { frameId: 'TOP', url: 'https://cdn.test/a.png' }]]);
-  assert.equal(await recorder.replayAsset(7, 0, request), null, 'once a session: the next page has it already');
+  const session = recorder.sessions.get(7);
+  respond('r1', ['https://app.test/redir?to=a', 'https://cdn.test/a.png']);
+  respond('r2', ['https://app.test/api'], { type: 'XHR' });
+  respond('r3', ['https://app.test/404.png'], { status: 404 });
+  assert.deepEqual([...session.responses.keys()], ['https://app.test/redir?to=a', 'https://cdn.test/a.png'], 'only what can be an asset, and only what loaded');
+  fake.chrome.debugger.sendCommand = bodies({ r1: { body: 'iVBORw==', base64Encoded: true } });
+  const answer = await recorder.replayAsset(7, 0, { url: 'https://app.test/redir?to=a', kind: 'asset' });
+  assert.deepEqual(answer, { token: 1, size: 6 }, 'the bytes stay in the worker');
+  assert.deepEqual(fake.calls.at(-1), ['Network.getResponseBody', { requestId: 'r1' }]);
+  // The page's event names it by the token, and the host gets the asset.
+  const host = recorder.host;
+  const event = (token) => ({ type: 5, timestamp: 2, data: { tag: 'stepcast-asset', payload: { url: 'https://app.test/redir?to=a', type: '', token } } });
+  recorder.onReplay(7, 0, { segment: 'seg-1', seq: 0, events: [event(1), event(1), event(99), { type: 3, timestamp: 3 }], units: 10 });
+  const sent = host.sent.filter((message) => message.type === 'replay').at(-1).events;
+  assert.deepEqual(sent, [
+    { type: 5, timestamp: 2, data: { tag: 'stepcast-asset', payload: { url: 'https://app.test/redir?to=a', type: '', data: 'iVBORw==' } } },
+    { type: 3, timestamp: 3 },
+  ], 'once, and not for a token it does not know');
+  assert.equal(fake.calls.some(([method]) => method === 'Page.getResourceContent'), false, 'which loads stylesheets again');
+  assert.equal(await recorder.replayAsset(7, 0, { url: 'https://cdn.test/a.png', kind: 'asset' }), null, 'once a session');
+  assert.equal(await recorder.replayAsset(7, 0, { url: 'https://app.test/before-start.png', kind: 'asset' }), null, 'no response seen');
   assert.equal(await recorder.replayAsset(7, 3, { url: 'https://cdn.test/b.png', kind: 'asset' }), null, 'a subframe');
-  assert.equal(await recorder.replayAsset(8, 0, request), null, 'a tab not recorded');
-  recorder.sessions.get(7).assetUnits = ASSET_BUDGET_UNITS;
-  assert.equal(await recorder.replayAsset(7, 0, { url: 'https://cdn.test/c.png', kind: 'asset' }), null, 'the budget is spent');
+  assert.equal(await recorder.replayAsset(8, 0, { url: 'https://cdn.test/b.png', kind: 'asset' }), null, 'a tab not recorded');
   await recorder.stopAll();
 });
 
-test('an asset the frame no longer keeps is read from the response the page received; without the debugger nothing is', async () => {
+test('an asset that would not fit is not read, the page is told when the budget is spent, and without the debugger nothing is read', async () => {
   const recorder = new Recorder(fakeHost());
-  fake.commandResults['Page.getFrameTree'] = { frameTree: { frame: { id: 'TOP' } } };
   await recorder.start(tab());
   const session = recorder.sessions.get(7);
-  const deliver = (method, params) => {
-    for (const listener of fake.events) listener({ tabId: 7 }, method, params);
-  };
-  deliver('Network.responseReceived', { requestId: 'r1', type: 'Font', response: { url: 'https://fonts.test/a.woff2', status: 200 } });
-  deliver('Network.loadingFinished', { requestId: 'r1' });
-  deliver('Network.responseReceived', { requestId: 'r2', type: 'XHR', response: { url: 'https://app.test/api', status: 200 } });
-  deliver('Network.loadingFinished', { requestId: 'r2' });
-  assert.deepEqual([...session.responses], [['https://fonts.test/a.woff2', 'r1']], 'only what can be an asset');
-  fake.chrome.debugger.sendCommand = async (target, method, params) => {
-    fake.calls.push([method, params]);
-    if (method === 'Page.getResourceContent') throw new Error('No resource with given URL found');
-    if (method === 'Network.getResponseBody') return { body: 'd09GMg==', base64Encoded: true };
-    return {};
-  };
-  assert.deepEqual(await recorder.replayAsset(7, 0, { url: 'https://fonts.test/a.woff2', kind: 'asset' }), { data: 'd09GMg==' });
-  assert.deepEqual(fake.calls.at(-1), ['Network.getResponseBody', { requestId: 'r1' }]);
+  respond('big', ['https://app.test/big.png'], { size: 3 * 1024 * 1024 });
+  respond('fits', ['https://app.test/fits.png'], { size: 40_000 });
+  respond('css', ['https://cdn.test/a.css'], { type: 'Stylesheet', size: 10 });
+  fake.chrome.debugger.sendCommand = bodies({ big: { body: 'A'.repeat(4), base64Encoded: true }, fits: { body: 'QUJD', base64Encoded: true }, css: { body: '.a{}', base64Encoded: false } });
+  assert.equal(await recorder.replayAsset(7, 0, { url: 'https://app.test/big.png', kind: 'asset' }), null);
+  assert.equal(fake.calls.filter(([method]) => method === 'Network.getResponseBody').length, 0, 'not read only to be dropped');
+  assert.deepEqual(await recorder.replayAsset(7, 0, { url: 'https://cdn.test/a.css', kind: 'style' }), { token: 1, text: '.a{}' });
+  assert.deepEqual(await recorder.replayAsset(7, 0, { url: 'https://cdn.test/a.css', kind: 'style' }), { text: '.a{}', again: true }, 'read for the next page, not sent again');
+  session.assetUnits = ASSET_BUDGET_UNITS - 50_000;
+  assert.equal(await recorder.replayAsset(7, 0, { url: 'https://app.test/fits.png', kind: 'asset' }), null, 'past what is left');
+  session.assetUnits = ASSET_BUDGET_UNITS - 10;
+  assert.deepEqual(await recorder.replayAsset(7, 0, { url: 'https://app.test/fits.png', kind: 'asset' }), { full: true });
+  session.assetUnits = 0;
   session.debugger = 'detached';
-  assert.deepEqual(await recorder.replayAsset(7, 0, { url: 'https://cdn.test/z.png', kind: 'asset' }), { off: true });
+  assert.deepEqual(await recorder.replayAsset(7, 0, { url: 'https://app.test/fits.png', kind: 'asset' }), { off: true });
   session.debugger = 'attached';
   await recorder.stopAll();
 });

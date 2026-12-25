@@ -7,37 +7,20 @@ import { MAX_ASSET_BYTES, assetOf, readReplayAsset } from '../src/replay-assets.
 
 const PNG_BASE64 = 'iVBORw==';
 
-test("the frame's own copy is read first, its base64 passed on as it is", async () => {
-  const asked = [];
-  const resource = async (url) => {
-    asked.push(url);
-    return { content: PNG_BASE64, base64Encoded: true };
-  };
-  let bodies = 0;
-  const body = async () => {
-    bodies += 1;
-    return { body: '', base64Encoded: false };
-  };
-  assert.deepEqual(await readReplayAsset({ url: 'https://cdn.test/a.png', kind: 'asset' }, { resource, body }), { data: PNG_BASE64 });
-  assert.deepEqual(asked, ['https://cdn.test/a.png']);
-  assert.equal(bodies, 0);
-  const sheet = await readReplayAsset({ url: 'https://cdn.test/a.css', kind: 'style' }, { resource: async () => ({ content: '.a{}', base64Encoded: false }) });
-  assert.deepEqual(sheet, { text: '.a{}' });
-  const svg = await readReplayAsset({ url: 'https://cdn.test/a.svg', kind: 'asset' }, { resource: async () => ({ content: '<svg/>', base64Encoded: false }) });
-  assert.deepEqual(svg, { data: Buffer.from('<svg/>').toString('base64') });
-});
-
-test('what the frame no longer keeps comes from the response the page received, and nothing else is tried', async () => {
-  const gone = async () => {
-    throw new Error('No resource with given URL found');
-  };
-  const body = async () => ({ body: 'd09GMg==', base64Encoded: true });
-  assert.deepEqual(await readReplayAsset({ url: 'https://fonts.test/a.woff2', kind: 'asset' }, { resource: gone, body }), { data: 'd09GMg==' });
-  assert.equal(await readReplayAsset({ url: 'https://fonts.test/a.woff2', kind: 'asset' }, { resource: gone }), null);
+test("an asset is the body of the page's own response, its base64 passed on as it is, and nothing is fetched", async () => {
   const original = globalThis.fetch;
   globalThis.fetch = () => assert.fail('nothing may be fetched');
   try {
-    assert.equal(await readReplayAsset({ url: 'https://cdn.test/a.png', kind: 'asset' }, { resource: gone, body: null }), null);
+    const body = async () => ({ body: PNG_BASE64, base64Encoded: true });
+    assert.deepEqual(await readReplayAsset({ url: 'https://cdn.test/a.png', kind: 'asset' }, { body }), { data: PNG_BASE64 });
+    const sheet = await readReplayAsset({ url: 'https://cdn.test/a.css', kind: 'style' }, { body: async () => ({ body: '.a{}', base64Encoded: false }) });
+    assert.deepEqual(sheet, { text: '.a{}' });
+    const svg = await readReplayAsset({ url: 'https://cdn.test/a.svg', kind: 'asset' }, { body: async () => ({ body: '<svg/>', base64Encoded: false }) });
+    assert.deepEqual(svg, { data: Buffer.from('<svg/>').toString('base64') });
+    const gone = async () => {
+      throw new Error('No data found for resource with given identifier');
+    };
+    assert.equal(await readReplayAsset({ url: 'https://cdn.test/a.png', kind: 'asset' }, { body: gone }), null);
   } finally {
     globalThis.fetch = original;
   }
@@ -53,7 +36,7 @@ test('a size past the limit is refused before anything is decoded', () => {
 });
 
 test('what cannot be read is null', async () => {
-  const resource = async () => ({ content: PNG_BASE64, base64Encoded: true });
+  const body = async () => ({ body: PNG_BASE64, base64Encoded: true });
   for (const request of [
     { url: 'javascript:alert(1)', kind: 'asset' },
     { url: 'data:image/png;base64,AAAA', kind: 'asset' },
@@ -62,6 +45,6 @@ test('what cannot be read is null', async () => {
     { url: 42, kind: 'asset' },
     null,
   ]) {
-    assert.equal(await readReplayAsset(request, { resource }), null, JSON.stringify(request));
+    assert.equal(await readReplayAsset(request, { body }), null, JSON.stringify(request));
   }
 });
