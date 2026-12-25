@@ -28,6 +28,7 @@
 mod body;
 mod cdp;
 mod cookies;
+mod html;
 mod memory;
 mod replay;
 mod rules;

@@ -60,7 +60,9 @@ fn apply_rules(
                 r.redact_headers(headers);
             }
             cookie_list(r, params, "associatedCookies");
-            &["/headers", "/associatedCookies"]
+            // Older Chrome sends the cookies it did not attach here, values included.
+            cookie_list(r, params, "blockedCookies");
+            &["/headers", "/associatedCookies", "/blockedCookies"]
         }
         "Network.responseReceived" => {
             if let Some(response) = object(params, "response") {
@@ -354,6 +356,17 @@ const KEPT_IMAGES: &[&str] = &[
     "image/vnd.microsoft.icon",
 ];
 
+/// Whether `bytes` start as a PNG, JPEG, GIF, WebP, AVIF or ICO file does.
+fn is_picture(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(b"\xff\xd8\xff")
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        || (bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && matches!(&bytes[8..12], b"avif" | b"avis"))
+        || bytes.starts_with(b"\x00\x00\x01\x00")
+}
+
 /// A response body: text is redacted as a request body is, by its type and
 /// shape; a raster image is kept if it is base64; any other binary body is
 /// dropped, as there is no telling what it holds.
@@ -378,13 +391,19 @@ fn response_body(r: &mut Redactor, params: &mut Map<String, Value>) {
         return;
     };
     if !base64 {
+        // Form fields and meta tags first: the text passes would not see a
+        // CSRF token in a `value` attribute.
+        if super::html::is_html(&mime, body) {
+            *body = r.redact_html_fields(body);
+        }
         *body = r.redact_body(body, Some(&mime));
         return;
     }
+    // The type is the server's word; the bytes must say they are a picture.
     let image = KEPT_IMAGES.contains(&mime.as_str())
         && base64::engine::general_purpose::STANDARD
             .decode(body.as_bytes())
-            .is_ok();
+            .is_ok_and(|bytes| is_picture(&bytes));
     if !image {
         params.remove("body");
         params.insert("omitted".into(), Value::String("binary body".into()));
@@ -702,6 +721,26 @@ mod tests {
     }
 
     #[test]
+    fn csrf_tokens_in_html_bodies_are_masked() {
+        let mut r = Redactor::new();
+        let html = concat!(
+            "<!doctype html><meta name=\"csrf-token\" content=\"Ab12Cd34Ef56Gh78Ij90\">",
+            "<form><input type=\"hidden\" name=\"authenticity_token\" value=\"Zk3mQ9xL2pR7sV1w==\">",
+            "<input type=\"hidden\" name=\"csrf_token\" value=\"q8Zr4LmN2pXv7TkW9sYb3HcJ\"></form>"
+        );
+        let mut p = json!({"requestId": "1", "mimeType": "text/html", "base64Encoded": false, "body": html});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut p);
+        for secret in [
+            "Ab12Cd34Ef56Gh78Ij90",
+            "Zk3mQ9xL2pR7sV1w==",
+            "q8Zr4LmN2pXv7TkW9sYb3HcJ",
+        ] {
+            assert!(!p.to_string().contains(secret), "{secret}: {p}");
+        }
+        assert!(r.count() >= 3);
+    }
+
+    #[test]
     fn response_images_are_kept_and_other_binary_bodies_dropped() {
         let mut r = Redactor::new();
         let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
@@ -712,6 +751,14 @@ mod tests {
         let _ = r.redact_cdp_event("Network.responseBody", &mut zip);
         assert!(zip.get("body").is_none(), "{zip}");
         assert_eq!(zip["omitted"], "binary body");
+        // JSON served as image/png is not a picture, whatever its type says.
+        let json = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            r#"{"access_token":"q8Zr4LmN2pXv7TkW9sYb3HcJ"}"#,
+        );
+        let mut lie = json!({"requestId": "4", "mimeType": "image/png", "base64Encoded": true, "body": json});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut lie);
+        assert!(lie.get("body").is_none(), "{lie}");
         // An image that is not base64 is not an image.
         let mut fake = json!({"requestId": "3", "mimeType": "image/png", "base64Encoded": true, "body": "password=hunter2!"});
         let _ = r.redact_cdp_event("Network.responseBody", &mut fake);
