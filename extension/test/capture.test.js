@@ -142,6 +142,16 @@ test('the tab on screen is captured as a JPEG at the quality asked for', async (
   assert.deepEqual(fake.log[0].slice(0, 3), ['capture', 9, { format: 'jpeg', quality: 90 }]);
 });
 
+test('the shown tab of a minimised window is skipped, not captured', async () => {
+  globalThis.chrome.windows = { get: async (id) => ({ id, state: id === 9 ? 'minimized' : 'normal' }) };
+  const capture = new VisibleTabCapture({ minIntervalMs: 0 });
+  await assert.rejects(capture.capture(3, { quality: 90 }, 1000), (error) => error instanceof ShotSkipped && error.message === NOT_SHOWN);
+  assert.equal(fake.log.filter(([kind]) => kind === 'capture').length, 0);
+  // Restored, it is captured.
+  globalThis.chrome.windows = { get: async (id) => ({ id, state: 'normal' }) };
+  assert.equal(await capture.capture(3, { quality: 90 }, 1000), '/9j/AA==');
+});
+
 test('a tab that is not the one its window shows is skipped, not captured', async () => {
   const capture = new VisibleTabCapture({ minIntervalMs: 0 });
   fake.tab.active = false;

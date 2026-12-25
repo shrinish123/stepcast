@@ -235,11 +235,16 @@ holds a frame of another extension, and cuts it off the moment such a frame
 appears: password managers (1Password, LastPass, Bitwarden) put one into pages
 with a password field, and Grammarly, Loom and others do the same. stepcast
 then keeps recording without the debugger rather than failing or stopping, and
-tries to attach it again (up to three times: a second after it was cut off, and
-after each new page loads). Any other refusal on a page that can be scripted
-(another debugger already attached, say) is handled the same way; a page that
-cannot be scripted at all, such as `chrome://` pages, still cannot be recorded. The recording only ends when you stop it, close the
-tab, or cancel Chrome's debugging banner.
+tries to attach it again: a second after it was cut off, after each new page
+loads, and, for a tab that is not the one showing in its window, before each
+screenshot (a password manager's menu may have closed meanwhile). Attempts
+Chrome refuses show nothing and are not counted; once Chrome has let the
+debugger in three times and cut it off again, stepcast stops asking, as each
+time shows and hides Chrome's debugging banner, which resizes the page. Any
+other refusal on a page that can be scripted (another debugger already
+attached, say) is handled the same way; a page that cannot be scripted at all,
+such as `chrome://` pages, still cannot be recorded. The recording only ends
+when you stop it, close the tab, or cancel Chrome's debugging banner.
 
 Without the debugger:
 
@@ -258,15 +263,23 @@ Without the debugger:
   is back.
 - **Screenshots:** from `chrome.tabs.captureVisibleTab`, which captures only
   the tab its window is showing, at most twice a second: a screenshot of a tab
-  in the background is skipped, and the report says how many were skipped and
-  why.
+  in the background is skipped (unless Chrome lets the debugger in again for
+  it), and the report says how many were skipped and why. **An agent's tab is
+  usually in the background** (Claude in Chrome, for one, works in a tab of its
+  own group while you look at another), so a recording an agent starts on such
+  a page may have no screenshots at all; the steps, network, console and the
+  page replay are still recorded, and a click on a step in the report plays the
+  replay from that moment. `stepcast start` prints this as a `Limited:` line,
+  and the MCP `start_recording` tool returns it in `limits`, before the work
+  begins.
 - **Steps, page changes and the replay:** recorded as usual (page changes
   from `chrome.tabs.onUpdated`; a page a service worker serves shows as a
   change within the page). Step screenshots still wait for the page to
   settle, on the requests `chrome.webRequest` sees.
 - **Video:** tab capture (recordings started from the popup) goes on. The
   screencast (recordings an agent starts) needs the debugger: it stops when
-  the debugger is cut off, and does not start without it; the report says so.
+  the debugger is cut off, and does not start without it (`stepcast start`
+  says so); the report says so too.
 
 The report says which stretch was recorded without the debugger and why, and
 the MCP `get_summary` tool lists those stretches as `debugger_free`.
@@ -278,6 +291,21 @@ possible then: stop it from the popup or with `stepcast stop`). And
 screenshots now show what other extensions draw in the page, such as a
 password manager's inline menu with saved logins, which the field covering
 cannot reach.
+
+Other tools' overlays are in screenshots in any mode: they are part of the tab
+Chrome captures. Claude in Chrome's "Claude is working" badge, for one, shows in
+the screenshots of a tab it drives, and a password manager's inline button or
+menu in a field shows too.
+
+For agents that drive the browser through the debugger themselves, such as
+Claude in Chrome: Chrome applies the same rule to them. While a password
+manager's inline menu is open on a field (its frame is in the page), Chrome
+refuses them the debugger ("Cannot access a chrome-extension:// URL of
+different extension"), so they cannot click, type, take screenshots or run
+scripts in that tab until the menu closes or the tab goes to another page.
+Navigating the tab needs no debugger, so it is the way out; stepcast keeps
+recording meanwhile. To avoid it, use a browser profile without a password
+manager for agent work, or turn off its inline menu on the site being tested.
 
 ### Extension permissions
 
@@ -320,11 +348,16 @@ How the tab is filmed:
 - **Screencast** frames (the DevTools Protocol's `Page.startScreencast`) when an
   agent started the recording through the CLI or MCP, as tab capture refuses a
   tab nobody invoked the extension on: a frame each time the page changes, at
-  most 5 a second. Chrome paints no frames for a hidden tab, so the video holds
-  its last frame while the tab is hidden (and a video that cannot get a first
-  frame within 5 seconds does not start; the report says why). The screencast
-  comes through the debugger, so it stops on [pages where Chrome refuses
-  it](#pages-where-chrome-refuses-the-debugger).
+  most 5 a second. Chrome sends no screencast frames for a tab that is not the
+  one showing in its window (or whose window is minimised), which is where an
+  agent's tab usually is, so for such a tab the extension asks for frames
+  itself through the debugger: 2 a second while the picture changes and for 3
+  seconds after each step or new page, and less often, down to one every 2
+  seconds, while it stays the same. (A video that still gets no first frame
+  within 5 seconds does not start; the report says why.) The screencast
+  and those frames come through the debugger, so the video stops on [pages
+  where Chrome refuses it](#pages-where-chrome-refuses-the-debugger), and does
+  not come back with the debugger.
 
 Either way the extension encodes WebM (VP9, or VP8 where Chrome has no VP9
 encoder) at most 1,280 × 800 pixels and 1 Mbit/s, in an offscreen document, and
