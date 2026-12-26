@@ -403,14 +403,19 @@ impl Redactor {
         if current.contains('/') {
             let mut changes = Vec::new();
             for caps in rules::RELATIVE_URL_IN_TEXT.captures_iter(current) {
-                let path = caps.get(1).expect("group 1");
-                let redacted = if path.as_str().contains(['?', '#']) {
-                    self.url_changed(path.as_str())
+                let found = caps.get(1).expect("group 1");
+                // A path that ends inside a mask put in by the pass above
+                // (`/s://?auth=[redacted]`, where the pattern stops at `]`)
+                // ends where the mask starts, so the mask stays whole.
+                let range = found.start()..mask_start_cut_at(current, found.end()).unwrap_or(found.end());
+                let path = &current[range.clone()];
+                let redacted = if path.contains(['?', '#']) {
+                    self.url_changed(path)
                 } else {
-                    self.path_changed(path.as_str())
+                    self.path_changed(path)
                 };
                 if let Some(redacted) = redacted {
-                    changes.push((path.range(), redacted));
+                    changes.push((range, redacted));
                 }
             }
             out = splice(current, changes).or(out);
@@ -1132,6 +1137,14 @@ fn decode_entities(text: &str) -> (String, EscapeMap) {
     (decoded, map)
 }
 
+/// Where the mask starts that `at` falls inside, if it does (`at` is after
+/// `[red` in `…[redacted]…`).
+fn mask_start_cut_at(text: &str, at: usize) -> Option<usize> {
+    (1..MASK.len()).find_map(|len| {
+        (text[..at].ends_with(&MASK[..len]) && text[at..].starts_with(&MASK[len..])).then(|| at - len)
+    })
+}
+
 /// `text` with the ranges given a new text replaced by it, in order, or
 /// `None` if none comes out different.
 fn splice(text: &str, changes: Vec<(Range<usize>, String)>) -> Option<String> {
@@ -1669,6 +1682,24 @@ pub(super) mod tests {
         out = r.mask_encoded_json(&out).unwrap_or(out);
         out = r.mask_xml_elements(&out).unwrap_or(out);
         r.mask_key_values(&out).unwrap_or(out)
+    }
+
+    #[test]
+    fn a_relative_url_does_not_cut_a_mask() {
+        // The absolute-URL pass masks `auth`'s value; the relative-URL
+        // pattern, which stops before `]`, read `/s://?auth=[redacted` and
+        // masked that again, leaving a `]` behind, and remembered the cut
+        // mask as a value.
+        for (text, expected) in [
+            ("/s://?auth=: x", "/s://?auth=[redacted] x"),
+            ("x /s://?auth=: x", "x /s://?auth=[redacted] x"),
+            ("/a?auth=: x", "/a?auth=[redacted] x"),
+        ] {
+            let mut r = Redactor::new();
+            assert_eq!(r.redact_text(text), expected);
+            // Nothing of the mask was remembered.
+            assert_eq!(r.redact_text("[redacted"), "[redacted");
+        }
     }
 
     #[test]
