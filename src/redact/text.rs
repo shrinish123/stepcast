@@ -1215,24 +1215,36 @@ pub(super) fn with_masks(original: &str, base: &str, extra: Vec<Range<usize>>) -
 }
 
 /// Whether `masked` shows nothing `other` does not: every piece of it
-/// between masks is found in `other`, in order.
-/// A piece is looked for within one unmasked stretch of `other`, never
-/// across a mask in it.
+/// between masks is found in `other`, in order, and not across a mask of
+/// `other`.
 fn shows_no_more(masked: &str, other: &str) -> bool {
-    let mut stretches = other.split(MASK);
-    let mut current = stretches.next().unwrap_or_default();
+    let mut at = 0;
     masked.split(MASK).filter(|piece| !piece.is_empty()).all(|piece| {
         loop {
-            if let Some(i) = current.find(piece) {
-                current = &current[i + piece.len()..];
+            let Some(i) = other[at..].find(piece) else {
+                break false;
+            };
+            let (start, end) = (at + i, at + i + piece.len());
+            if !in_a_mask(other, start) && !in_a_mask(other, end) {
+                at = end;
                 break true;
             }
-            match stretches.next() {
-                Some(next) => current = next,
-                None => break false,
-            }
+            // Found across a mask: look again from the next character.
+            at = start + piece.chars().next().map_or(1, char::len_utf8);
         }
     })
+}
+
+/// Whether a mask in `text` holds the place between bytes `at - 1` and
+/// `at` (a mask begun before `at` and ending after it).
+fn in_a_mask(text: &str, at: usize) -> bool {
+    let bytes = text.as_bytes();
+    let from = at.saturating_sub(MASK.len() - 1);
+    let to = (at + MASK.len() - 1).min(bytes.len());
+    bytes[from..to]
+        .windows(MASK.len())
+        .enumerate()
+        .any(|(i, window)| window == MASK.as_bytes() && from + i < at && at < from + i + MASK.len())
 }
 
 /// `original` with every range that `a` or `b` masks in it masked; `None`
@@ -1800,6 +1812,11 @@ pub(super) mod tests {
         // A piece found only across a mask of the other text is shown by it.
         assert!(!shows_no_more("acted] x", "[redacted] x"));
         assert!(!shows_no_more("b a", "a [redacted] b"));
+        // Or inside one, or from its start.
+        assert!(!shows_no_more("x redacted y", "x [redacted] y"));
+        assert!(!shows_no_more("[redac", "x [redacted] y"));
+        // Found again after a place across a mask.
+        assert!(shows_no_more("ed] ab", "[redacted] ab ed] ab"));
     }
 
     #[test]
