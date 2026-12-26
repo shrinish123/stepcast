@@ -84,10 +84,11 @@ pub struct Redactor {
     /// secret-shaped words masked before it is written back.
     aws_event: bool,
     /// Set while the inside of a cookie that churns is read
-    /// ([`Redactor::remember_inside`]): secrets found by their shape alone
-    /// (tokens, card numbers) are masked there but not remembered, only
-    /// those found by a name (`password=…`, `"token": "…"`).
-    shapes_unremembered: bool,
+    /// ([`Redactor::remember_inside`]): the secrets found there are masked,
+    /// and only those under a password-like name (`password=…`,
+    /// `"secret": "…"`) are remembered. Tokens there, by name or by shape,
+    /// are as likely to change on every request as the cookie itself.
+    churning_inside: bool,
 }
 
 /// How the values of a header are redacted, by its name: in this order,
@@ -143,17 +144,7 @@ impl Redactor {
 
     /// Masks one secret found by shape, remembering it if it looks like a token.
     fn mask(&mut self, secret: &str) -> String {
-        self.mask_as(secret, self.shape_recall())
-    }
-
-    /// How a secret found by its shape alone is remembered: never inside a
-    /// cookie that churns (see `shapes_unremembered`).
-    fn shape_recall(&self) -> Recall {
-        if self.shapes_unremembered {
-            Recall::Never
-        } else {
-            Recall::IfTokenLike
-        }
+        self.mask_as(secret, Recall::IfTokenLike)
     }
 
     /// Masks the value of a sensitive key, remembering it as the key allows
@@ -170,6 +161,11 @@ impl Redactor {
 
     /// Counts one masked value and remembers it as `recall` allows.
     fn mask_as(&mut self, secret: &str, recall: Recall) -> String {
+        let recall = if self.churning_inside && recall != Recall::IfPasswordLike {
+            Recall::Never
+        } else {
+            recall
+        };
         if secret.contains(MASK) {
             // Part of the value was masked by an earlier rule (`AKIA…:[redacted]`);
             // remember the rest on its own.
@@ -385,7 +381,7 @@ impl Redactor {
                 *text = self.mask(text)
             }
             Value::Number(n) if facts.shaped && rules::is_shaped_secret(key, &n.to_string()) => {
-                self.mask_leaf(child, self.shape_recall())
+                self.mask_leaf(child, Recall::IfTokenLike)
             }
             _ => self.redact_value(child),
         }
