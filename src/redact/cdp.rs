@@ -386,30 +386,43 @@ fn mask_html_fields(r: &mut Redactor, mime: &str, body: &mut String) {
     {
         *body = masked;
     }
-    if let Some(plain) = super::html::unescaped(body)
-        && super::html::has_fields(&plain.text)
-        && let Some(masked) = r.redact_escaped_html_fields(body, &plain)
+    if let Some(plain) = super::html::unescaped_fields(body)
+        && let Some(masked) = r.redact_escaped_html_fields(body, plain)
     {
         *body = masked;
     }
 }
 
 /// Whether a JSON body may hold HTML fields in its strings: markup, or
-/// markup written `\u003c…`.
+/// markup written escaped (`\u003c…`, `\x3c…`, `&lt;…`, and any of them
+/// escaped again inside a string).
 fn may_hold_html_fields(body: &str) -> bool {
-    super::html::has_fields(body) || body.contains("\\u003c") || body.contains("\\u003C")
+    super::html::has_fields(body)
+        || ["\\u003c", "\\u003C", "\\x3c", "\\x3C", "&lt;"]
+            .iter()
+            .any(|escaped| body.contains(escaped))
 }
 
-/// Masks the HTML fields in every string of a JSON value; whether any changed.
+/// Masks the HTML fields in every string of a JSON value, markup in it and
+/// markup written escaped in it (a script, entities); whether any changed.
 fn mask_html_in_strings(r: &mut Redactor, value: &mut Value) -> bool {
     match value {
-        Value::String(text) if super::html::has_fields(text) => match r.redact_html_fields(text) {
-            Cow::Owned(masked) => {
+        Value::String(text) => {
+            let mut changed = false;
+            if super::html::has_fields(text)
+                && let Cow::Owned(masked) = r.redact_html_fields(text)
+            {
                 *text = masked;
-                true
+                changed = true;
             }
-            Cow::Borrowed(_) => false,
-        },
+            if let Some(plain) = super::html::unescaped_fields(text)
+                && let Some(masked) = r.redact_escaped_html_fields(text, plain)
+            {
+                *text = masked;
+                changed = true;
+            }
+            changed
+        }
         Value::Array(items) => items
             .iter_mut()
             .fold(false, |changed, item| mask_html_in_strings(r, item) | changed),
@@ -1016,6 +1029,31 @@ mod tests {
             out.contains("function patch(){ return \"Write here\"; } patch();"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn html_written_escaped_inside_json_strings_is_masked() {
+        for (body, secret) in [
+            (
+                r#"{"page":"var f = \"\\u003cinput type=\\u0022password\\u0022 value=\\u0022Hunter2Hunter2\\u0022\\u003e\";"}"#,
+                "Hunter2Hunter2",
+            ),
+            (
+                r#"{"form":"&lt;input type=&quot;hidden&quot; name=&quot;csrf&quot; value=&quot;q8Zr4LmN2pXv&quot;&gt;"}"#,
+                "q8Zr4LmN2pXv",
+            ),
+            (
+                r#"{"x":"\\x3cinput type=\\x22hidden\\x22 value=\\x22q8Zr4LmN2pXv\\x22\\x3e"}"#,
+                "q8Zr4LmN2pXv",
+            ),
+        ] {
+            let mut r = Redactor::new();
+            let mut p = json!({"requestId": "1", "mimeType": "application/json", "base64Encoded": false, "body": body});
+            let _ = r.redact_cdp_event("Network.responseBody", &mut p);
+            let out = p["body"].as_str().unwrap();
+            assert!(!out.contains(secret), "{out}");
+            serde_json::from_str::<serde_json::Value>(out).expect("still JSON");
+        }
     }
 
     #[test]
