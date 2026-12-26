@@ -143,79 +143,27 @@ impl Redactor {
 }
 
 impl Redactor {
-    /// Another origin's stylesheet, made ready for the CSS pass: its
-    /// comments go; the text of its strings that are not URLs (`content`,
-    /// `quotes`, counter styles, any the page can show) and the values of
-    /// its custom properties get the text pass, escapes read first. One
-    /// with a CSS escape that stands for a letter (`\75 rl(` is `url(`) is
-    /// dropped: the passes could not tell what it names.
+    /// Another origin's stylesheet, by rules that leave nothing to read:
+    /// - its comments go;
+    /// - a string that is not a URL (`content`, `quotes`, counter styles,
+    ///   any the page can show) is emptied if it holds a run of three ASCII
+    ///   letters or digits, or an escape that stands for an ASCII
+    ///   character; an icon's glyph (`"\f101"`) and short symbols stay;
+    /// - a custom property's value is emptied if it holds a quote, or a
+    ///   word that is not a plain keyword, number, length, colour,
+    ///   `var()` or `calc()`;
+    /// - the stylesheet is dropped if a URL in it (in `url()`, `@import` or
+    ///   `image-set()`) holds an escape, or an escape outside a string
+    ///   stands for a letter (`\75 rl(` is `url(`).
+    ///
+    /// Then it gets the CSS pass, as the page's own CSS does.
     fn stylesheet_asset(&mut self, css: &str) -> Option<String> {
         let css = without_comments(css);
-        if escapes_a_letter(&css) {
+        if escaped_url(&css) || escapes_a_letter_outside_strings(&css) {
             return None;
         }
-        let css = self.custom_properties(&css);
-        Some(self.css_strings(&css))
-    }
-
-    /// The values of custom properties (`--brand-name: …`) through the text
-    /// pass, but those that name a URL, which the CSS pass reads.
-    fn custom_properties(&mut self, css: &str) -> String {
-        let mut out = String::with_capacity(css.len());
-        let mut last = 0;
-        for found in CUSTOM_PROPERTY.find_iter(css) {
-            if found.start() < last {
-                continue;
-            }
-            let start = found.end();
-            let end = value_end(css, start);
-            let value = &css[start..end];
-            out.push_str(&css[last..start]);
-            if value.to_ascii_lowercase().contains("url(") {
-                out.push_str(value);
-            } else {
-                let decoded = super::css_unescape(value);
-                let redacted = self.redact_text(&decoded);
-                if redacted == decoded {
-                    out.push_str(value);
-                } else {
-                    out.push_str(&redacted.replace('\\', "\\\\"));
-                }
-            }
-            last = end;
-        }
-        out.push_str(&css[last..]);
-        out
-    }
-
-    /// Every quoted string that is not a URL, its text through the text pass.
-    fn css_strings(&mut self, css: &str) -> String {
-        let bytes = css.as_bytes();
-        let mut out = String::with_capacity(css.len());
-        let mut last = 0;
-        let mut i = 0;
-        while i < bytes.len() {
-            let quote = bytes[i];
-            if quote != b'"' && quote != b'\'' {
-                i += 1;
-                continue;
-            }
-            let start = i + 1;
-            let end = start + string_end(&css[start..], quote as char);
-            let inside = &css[start..end];
-            if !names_a_url(&css[..i]) {
-                let decoded = super::css_unescape(inside);
-                let redacted = self.redact_text(&decoded);
-                if redacted != decoded {
-                    out.push_str(&css[last..start]);
-                    out.push_str(&css_string(&redacted, quote as char));
-                    last = end;
-                }
-            }
-            i = (end + 1).min(bytes.len());
-        }
-        out.push_str(&css[last..]);
-        out
+        let css = plain_custom_properties(&css);
+        Some(plain_strings(&css))
     }
 }
 
@@ -223,6 +171,407 @@ impl Redactor {
 static CUSTOM_PROPERTY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(r"(?:^|[{;\s])--[A-Za-z0-9_-]+\s*:").expect("custom property pattern is valid")
 });
+
+/// Whether a URL in `css` (in `url()`, after `@import`, in an
+/// `image-set()`) holds an escape: what it names could not be read plainly.
+fn escaped_url(css: &str) -> bool {
+    if !css.contains('\\') {
+        return false;
+    }
+    let in_url = |re: &regex::Regex| {
+        re.captures_iter(css).any(|caps| {
+            (1..=5)
+                .filter_map(|g| caps.get(g))
+                .any(|url| url.as_str().contains('\\'))
+        })
+    };
+    if in_url(&super::CSS_URL) || in_url(&super::CSS_URL_ESCAPED) {
+        return true;
+    }
+    super::IMAGE_SET
+        .captures_iter(css)
+        .any(|inside| inside[1].contains('\\'))
+}
+
+/// Custom property values emptied where they hold more than plain values.
+fn plain_custom_properties(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut last = 0;
+    for found in CUSTOM_PROPERTY.find_iter(css) {
+        if found.start() < last {
+            continue;
+        }
+        let start = found.end();
+        let end = value_end(css, start);
+        out.push_str(&css[last..start]);
+        let value = &css[start..end];
+        if is_plain_value(value) {
+            out.push_str(value);
+        }
+        last = end;
+    }
+    out.push_str(&css[last..]);
+    out
+}
+
+/// Words a plain custom property value may hold.
+const PLAIN_WORDS: [&str; 186] = [
+    "absolute",
+    "all",
+    "allowed",
+    "alternate",
+    "attr",
+    "auto",
+    "backwards",
+    "baseline",
+    "bezier",
+    "block",
+    "blur",
+    "bold",
+    "bolder",
+    "border",
+    "both",
+    "bottom",
+    "box",
+    "brightness",
+    "calc",
+    "capitalize",
+    "caption",
+    "cell",
+    "center",
+    "circle",
+    "clamp",
+    "clip",
+    "closest",
+    "collapse",
+    "color",
+    "column",
+    "conic",
+    "contain",
+    "content",
+    "contents",
+    "contrast",
+    "corner",
+    "cover",
+    "crosshair",
+    "cubic",
+    "currentcolor",
+    "cursive",
+    "dashed",
+    "default",
+    "dense",
+    "dotted",
+    "double",
+    "drop",
+    "ease",
+    "ellipse",
+    "emoji",
+    "end",
+    "env",
+    "fantasy",
+    "farthest",
+    "fill",
+    "filter",
+    "fixed",
+    "flex",
+    "forwards",
+    "from",
+    "grab",
+    "grabbing",
+    "gradient",
+    "grayscale",
+    "grid",
+    "groove",
+    "height",
+    "help",
+    "hidden",
+    "hsl",
+    "hsla",
+    "hue",
+    "hwb",
+    "important",
+    "infinite",
+    "inherit",
+    "initial",
+    "inline",
+    "inset",
+    "invert",
+    "italic",
+    "item",
+    "lab",
+    "large",
+    "larger",
+    "layer",
+    "lch",
+    "left",
+    "lighter",
+    "linear",
+    "list",
+    "lowercase",
+    "manipulation",
+    "margin",
+    "masonry",
+    "math",
+    "matrix",
+    "max",
+    "medium",
+    "middle",
+    "min",
+    "mix",
+    "monospace",
+    "move",
+    "none",
+    "normal",
+    "not",
+    "nowrap",
+    "oblique",
+    "oklab",
+    "oklch",
+    "opacity",
+    "outline",
+    "outset",
+    "overline",
+    "padding",
+    "pan",
+    "paused",
+    "perspective",
+    "pointer",
+    "radial",
+    "relative",
+    "repeat",
+    "repeating",
+    "reverse",
+    "revert",
+    "rgb",
+    "rgba",
+    "ridge",
+    "right",
+    "rotate",
+    "round",
+    "row",
+    "ruby",
+    "running",
+    "sans",
+    "saturate",
+    "scale",
+    "scalex",
+    "scaley",
+    "scroll",
+    "separate",
+    "sepia",
+    "serif",
+    "shadow",
+    "side",
+    "size",
+    "skew",
+    "skewx",
+    "skewy",
+    "small",
+    "smaller",
+    "smooth",
+    "solid",
+    "space",
+    "srgb",
+    "start",
+    "static",
+    "steps",
+    "sticky",
+    "stretch",
+    "stroke",
+    "subgrid",
+    "system",
+    "table",
+    "text",
+    "thick",
+    "thin",
+    "through",
+    "top",
+    "touch",
+    "transform",
+    "translate",
+    "translatex",
+    "translatey",
+    "translatez",
+    "transparent",
+    "underline",
+    "unset",
+    "uppercase",
+    "var",
+    "visible",
+    "wait",
+    "width",
+    "wrap",
+    "zoom",
+];
+
+/// Units a number may carry.
+const UNITS: [&str; 22] = [
+    "px", "em", "rem", "ex", "ch", "vh", "vw", "vmin", "vmax", "pt", "pc", "cm", "mm", "in", "deg", "rad",
+    "grad", "turn", "ms", "s", "fr", "x",
+];
+
+/// Whether a custom property's value holds only plain values: no quote, and
+/// every run of three or more ASCII letters or digits a keyword, a colour, a
+/// number with its unit, a hex colour, or a custom property's name.
+fn is_plain_value(value: &str) -> bool {
+    if value.contains(['"', '\'', '\\']) {
+        // Only an empty string, as `--tw-content: ''` is.
+        return matches!(value.trim(), "''" | "\"\"");
+    }
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        let word = &value[start..i];
+        if word.len() < 3 {
+            continue;
+        }
+        let lower = word.to_ascii_lowercase();
+        let before = &value[..start];
+        let plain = PLAIN_WORDS.contains(&lower.as_str())
+            || super::svg::COLOURS.contains(&lower.as_str())
+            // A custom property's name, in var(--name).
+            || before.ends_with("--")
+            || before.ends_with('-') && before[..before.len() - 1].ends_with(|c: char| c.is_ascii_alphanumeric())
+            // #fff, #1a2b3c.
+            || before.ends_with('#') && matches!(word.len(), 3 | 4 | 6 | 8) && word.bytes().all(|c| c.is_ascii_hexdigit())
+            // 12px, 100, 5rem (after "1.").
+            || {
+                let digits = word.bytes().take_while(u8::is_ascii_digit).count();
+                digits > 0 && digits <= 6 && {
+                    let unit = &lower[digits..];
+                    unit.is_empty() || UNITS.contains(&unit)
+                }
+            };
+        if !plain {
+            return false;
+        }
+    }
+    true
+}
+
+/// Strings that are not URLs emptied where they could hold words.
+///
+/// Web fonts need two kinds of string to work, kept by shape alone: a font's
+/// format (`format("woff2")`, one of the formats there are), and a font's
+/// name in `font-family` or `local()` (`"Inter"`, `"Font Awesome 6 Free"`:
+/// words of letters, a short number, no other characters; see
+/// [`is_font_name`]).
+fn plain_strings(css: &str) -> String {
+    let bytes = css.as_bytes();
+    let mut out = String::with_capacity(css.len());
+    let mut last = 0;
+    let mut i = 0;
+    // Where the declaration being read starts.
+    let mut declaration = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'{' | b'}' | b';' => {
+                declaration = i + 1;
+                i += 1;
+            }
+            quote @ (b'"' | b'\'') => {
+                let start = i + 1;
+                let end = start + string_end(&css[start..], quote as char);
+                let text = &css[start..end];
+                let before = css[..i].trim_end();
+                let ends = |word: &str| {
+                    before.len() >= word.len()
+                        && before.as_bytes()[before.len() - word.len()..]
+                            .eq_ignore_ascii_case(word.as_bytes())
+                };
+                let kept = names_a_url(&css[..i])
+                    || is_plain_string(text)
+                    || ((ends("format(") || ends("tech("))
+                        && FONT_FORMATS.contains(&text.to_ascii_lowercase().as_str()))
+                    || ((ends("local(") || in_font_family(&css[declaration..i])) && is_font_name(text));
+                if !kept {
+                    out.push_str(&css[last..start]);
+                    last = end;
+                }
+                i = end + 1;
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&css[last.min(css.len())..]);
+    out
+}
+
+/// The formats and technologies a web font's `src` names.
+const FONT_FORMATS: [&str; 16] = [
+    "woff2",
+    "woff",
+    "truetype",
+    "opentype",
+    "embedded-opentype",
+    "svg",
+    "collection",
+    "woff2-variations",
+    "woff-variations",
+    "truetype-variations",
+    "opentype-variations",
+    "variations",
+    "color-colrv0",
+    "color-colrv1",
+    "color-svg",
+    "features-opentype",
+];
+
+/// Whether `declaration`, up to a string, is a `font-family` one.
+fn in_font_family(declaration: &str) -> bool {
+    declaration
+        .split_once(':')
+        .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("font-family"))
+}
+
+/// Whether a string is shaped as a font's name: up to six words of up to 24
+/// ASCII letters, or numbers of up to two digits, apart by single spaces or
+/// hyphens, and no escapes. A key, a token or a sentence with punctuation is
+/// not one.
+fn is_font_name(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 64
+        && text.split([' ', '-']).count() <= 6
+        && text.split([' ', '-']).all(|word| {
+            (1..=24).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_alphabetic())
+                || (1..=2).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+/// Whether a string's text is plain: no run of three ASCII letters or
+/// digits, and no escape that stands for an ASCII character.
+fn is_plain_string(text: &str) -> bool {
+    let decoded = super::css_unescape(text);
+    if text.contains('\\') {
+        // An escape that reads as ASCII.
+        let mut rest = text;
+        while let Some(at) = rest.find('\\') {
+            let escape: String = rest[at..].chars().take(8).collect();
+            let read = super::css_unescape(&escape);
+            if read.chars().next().is_some_and(|c| c.is_ascii()) {
+                return false;
+            }
+            rest = &rest[at + 1..];
+        }
+    }
+    let mut run = 0;
+    for c in decoded.chars() {
+        run = if c.is_ascii_alphanumeric() { run + 1 } else { 0 };
+        if run >= 3 {
+            return false;
+        }
+    }
+    true
+}
 
 /// Whether a string that starts right after `before` is a URL: in `url(`,
 /// after `@import`, or inside an `image-set(`.
@@ -254,25 +603,6 @@ fn names_a_url(before: &str) -> bool {
         })
 }
 
-/// `text` as the inside of a CSS string quoted with `quote`.
-fn css_string(text: &str, quote: char) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\a "),
-            '\r' => out.push_str("\\d "),
-            '\u{c}' => out.push_str("\\c "),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// Where a string quoted with `quote` that starts at `text` ends (before its
 /// closing quote, or the line break that ends it unclosed), escapes and all.
 fn string_end(text: &str, quote: char) -> usize {
@@ -291,13 +621,14 @@ fn string_end(text: &str, quote: char) -> usize {
 }
 
 /// Where a declaration's value that starts at `start` ends: at its `;` or
-/// `}` outside strings.
+/// `}` outside strings and escapes.
 fn value_end(css: &str, start: usize) -> usize {
     let mut rest = start;
     let bytes = css.as_bytes();
     while rest < bytes.len() {
         match bytes[rest] {
             b';' | b'}' => return rest,
+            b'\\' => rest += 2,
             quote @ (b'"' | b'\'') => {
                 rest += 1;
                 rest += string_end(&css[rest..], quote as char);
@@ -321,6 +652,7 @@ fn without_comments(css: &str) -> String {
     let mut last = 0;
     while i < bytes.len() {
         match bytes[i] {
+            b'\\' => i += 2,
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
                 out.push_str(&css[last..i]);
                 i = css[i + 2..].find("*/").map_or(css.len(), |end| i + 2 + end + 2);
@@ -337,21 +669,29 @@ fn without_comments(css: &str) -> String {
     out
 }
 
-/// Whether a CSS escape in `css` stands for an ASCII letter (`\\75`, `\\u`).
-fn escapes_a_letter(css: &str) -> bool {
-    let mut rest = css;
-    while let Some(at) = rest.find('\\') {
-        rest = &rest[at + 1..];
-        let hex: String = rest.chars().take_while(char::is_ascii_hexdigit).take(6).collect();
-        let c = if hex.is_empty() {
-            rest.chars().next()
-        } else {
-            u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
-        };
-        if c.is_some_and(|c| c.is_ascii_alphabetic()) {
-            return true;
+/// Whether an escape outside strings stands for an ASCII letter (`\75`, `\u`).
+fn escapes_a_letter_outside_strings(css: &str) -> bool {
+    let bytes = css.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                let escape: String = css[i..].chars().take(8).collect();
+                if super::css_unescape(&escape)
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic())
+                {
+                    return true;
+                }
+                i += 2;
+            }
+            quote @ (b'"' | b'\'') => {
+                i += 1;
+                i += string_end(&css[i..], quote as char) + 1;
+            }
+            _ => i += 1,
         }
-        rest = &rest[rest.chars().next().map_or(0, char::len_utf8)..];
     }
     false
 }
@@ -387,22 +727,8 @@ pub(super) fn sniff_binary(bytes: &[u8]) -> Option<&'static str> {
         [0xff, 0xd8, 0xff, ..] => "image/jpeg",
         [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => "image/gif",
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "image/webp",
-        [
-            _,
-            _,
-            _,
-            _,
-            b'f',
-            b't',
-            b'y',
-            b'p',
-            b'a',
-            b'v',
-            b'i',
-            b'f' | b's',
-            ..,
-        ] => "image/avif",
-        [0, 0, 1, 0, ..] => "image/x-icon",
+        // AVIF and ICO hold metadata of their own, which is not read out:
+        // they are not kept.
         [b'w', b'O', b'F', b'2', ..] => "font/woff2",
         [b'w', b'O', b'F', b'F', ..] => "font/woff",
         [0, 1, 0, 0, ..] | [b't', b'r', b'u', b'e', ..] => "font/ttf",
@@ -665,12 +991,13 @@ mod tests {
 
     #[test]
     fn known_formats_are_sniffed() {
-        let cases: [(&[u8], Option<&str>); 12] = [
+        let cases: [(&[u8], Option<&str>); 13] = [
             (PNG, Some("image/png")),
             (b"\xff\xd8\xff\xe0", Some("image/jpeg")),
             (b"GIF89a..", Some("image/gif")),
             (b"RIFF\0\0\0\0WEBPVP8 ", Some("image/webp")),
-            (b"\0\0\0\x20ftypavif", Some("image/avif")),
+            (b"\0\0\0\x20ftypavif", None),
+            (b"\0\0\x01\0\x01\0", None),
             (b"wOF2\0\x01", Some("font/woff2")),
             (b"wOFF\0\x01", Some("font/woff")),
             (b"\0\x01\0\0\0\x10", Some("font/ttf")),
@@ -836,6 +1163,100 @@ mod tests {
     }
 
     #[test]
+    fn another_origins_custom_properties_and_strings_keep_no_words() {
+        let mut r = Redactor::new();
+        // From a reviewer's probes: escaped quotes, semicolons and braces in
+        // custom properties, and the strings after them.
+        for (css, secrets) in [
+            (
+                ".a{--k:\"x\\\" api_key=SECRETV1\"} .b::after{content:\"api_key=SECRETV2\"}",
+                &["SECRETV1", "SECRETV2"][..],
+            ),
+            (
+                ".a{--k:'x\\' password=SECRETV3'} .b::after{content:'password=SECRETV4'}",
+                &["SECRETV3", "SECRETV4"],
+            ),
+            (
+                ".a{--k:x\\; api_key=SECRETV5;color:red} .b::after{content:\"token=SECRETV6\"}",
+                &["SECRETV5", "SECRETV6"],
+            ),
+            (
+                ".a{--k:x\\} api_key=SECRETV7} .b::after{content:\"token=SECRETV8\"}",
+                &["SECRETV7", "SECRETV8"],
+            ),
+            (
+                ".a{--k:\"x\\\" api_key=SECRETV9\"} .b{background:url(\"https://x.test/a.png?token=SECRETV10\")}",
+                &["SECRETV9", "SECRETV10"],
+            ),
+            (
+                ".a{--k:\"api_key=SECRETV11 \\\"\" ; } .b::after{content:\"api_key=SECRETV12\"}",
+                &["SECRETV11", "SECRETV12"],
+            ),
+            // A line break ends a string unclosed; an escaped one does not.
+            (
+                ".a::after{content:\"a\\\nSECRETNL1\"} .b::after{content:\"x\nSECRETNL2\"}",
+                &["SECRETNL1"],
+            ),
+            (".a{--k:plain SECRETW1 words}", &["SECRETW1"]),
+            (".a::after{content:\"\\53 \\45 \\43 \\52\"}", &["\\53 \\45"]),
+        ] {
+            let out = r
+                .stylesheet_asset(css)
+                .map(|css| r.redact_css_owned(css))
+                .unwrap_or_default();
+            for secret in secrets {
+                assert!(!out.contains(secret), "{css} -> {out}");
+            }
+        }
+        // What icon fonts, frameworks and themes use stays.
+        for css in [
+            ".fa-x::before{content:\"\\f00d\"} .q{quotes:\"\\201C\" \"\\201D\"} .s::before{content:\"/\"}",
+            ":root{--tw-ring-offset-shadow:0 0 #0000;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-content:'';--gap:calc(var(--space-2) * 1.5rem);--c:#1a2b3c;--w:100%;--t:transform 150ms ease-in-out}",
+        ] {
+            assert_eq!(r.stylesheet_asset(css).as_deref(), Some(css), "{css}");
+        }
+        // Web fonts: their names and formats stay, by shape.
+        for css in [
+            "@font-face{font-family:\"Inter\";src:local(\"Inter Regular\"),url(https://cdn.test/i.woff2) format(\"woff2\")}",
+            ".fa{font-family:\"Font Awesome 6 Free\",'Material Symbols Outlined',sans-serif}",
+        ] {
+            assert_eq!(r.stylesheet_asset(css).as_deref(), Some(css), "{css}");
+        }
+        // Words go: a custom property's string, and in font names whatever
+        // is not shaped as one, or not in a font's name at all.
+        for (css, out) in [
+            (".a{--f:\"Inter\"}", ".a{--f:}"),
+            (".a{font-family:\"api_key=Zx81Kq0Pw2\"}", ".a{font-family:\"\"}"),
+            (
+                ".a{font-family:\"sk live 51HxyzABCDEF0123456789abcd\"}",
+                ".a{font-family:\"\"}",
+            ),
+            (".a{font-family:\"Inter\\3b x\"}", ".a{font-family:\"\"}"),
+            (
+                ".a{content:\"x;font-family:\" \"Secret Words\"}",
+                ".a{content:\"\" \"\"}",
+            ),
+            (".a{content:\"Secret Words\"}", ".a{content:\"\"}"),
+            (
+                "@font-face{src:url(x.woff) format(\"secret words\")}",
+                "@font-face{src:url(x.woff) format(\"\")}",
+            ),
+        ] {
+            assert_eq!(r.stylesheet_asset(css).as_deref(), Some(out), "{css}");
+        }
+        // A URL with an escape in it is not read: the stylesheet goes.
+        for css in [
+            ".a{background:url(https://x.test/a.png?\\74 oken=SECRETH1)}",
+            ".a{background:url(\"https://x.test/a.png\\3f token\\3d SECRETH4\")}",
+            "@import \"https://x.test/t.css\\3f token\\3d SECRETH8\";",
+            ".a{background:image-set(\"https://x.test/a.png\\3f token\\3d SECRETH9\" 1x)}",
+            ".a{background:url(https://user\\3a pa55w0rd@x.test/a.png)}",
+        ] {
+            assert_eq!(r.stylesheet_asset(css), None, "{css}");
+        }
+    }
+
+    #[test]
     fn another_origins_stylesheet_loses_its_comments_and_its_content_secrets() {
         let mut r = Redactor::new();
         let sk = "sk_live_51HxyzABCDEF0123456789abcd";
@@ -851,7 +1272,9 @@ mod tests {
             "\\[calc\\(100\\%-2rem\\)\\]",
             ".\\31 0{a:b}",
             "\\f101",
-            "content:\"/* kept */\"",
+            // A `/*` in a string is no comment; the string is emptied for
+            // its word.
+            ".c{content:\"\"}",
         ] {
             assert!(out.contains(kept), "{kept} in {out}");
         }

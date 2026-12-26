@@ -75,7 +75,7 @@ const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 const XML_DECLARATION: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
 
 /// CSS's named colours, and the keywords a paint can be.
-const COLOURS: [&str; 152] = [
+pub(super) const COLOURS: [&str; 152] = [
     "none",
     "currentcolor",
     "transparent",

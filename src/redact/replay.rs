@@ -135,22 +135,22 @@ impl Splice {
     }
 }
 
-/// A URL in CSS: `url(…)`, quoted or not, or an `@import` string, escapes
-/// and all (`url(a\).png?token=…)` is one URL). One of groups 1 to 5 is the
-/// URL.
+/// A URL in CSS: `url(…)`, quoted or not, or an `@import` string. One of
+/// groups 1 to 5 is the URL. The redaction of CSS reads URLs with this, as
+/// it always has.
 static CSS_URL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]*))\s*\)|@import\s+(?:"([^"]*)"|'([^']*)')"#)
+        .expect("CSS URL pattern is valid")
+});
+
+/// The same, escapes and all (`url(a\).png)` is one URL), as the page
+/// reads it. Only for noting the URLs the page shows, never for what is
+/// written: the redaction of CSS stays as it was.
+static CSS_URL_ESCAPED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?i)url\(\s*(?:"((?:[^"\\]|\\[0-9A-Fa-f]{1,6}[ \t\r\n\f]?|\\[^0-9A-Fa-f])*)"|'((?:[^'\\]|\\[0-9A-Fa-f]{1,6}[ \t\r\n\f]?|\\[^0-9A-Fa-f])*)'|((?:[^)"'\s\\]|\\[0-9A-Fa-f]{1,6}[ \t\r\n\f]?|\\[^\n0-9A-Fa-f])*))\s*\)|@import\s+(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')"#,
     )
     .expect("CSS URL pattern is valid")
-});
-
-/// The pattern this module matched CSS URLs with before it read escapes
-/// in them. It is run over the CSS as well, so CSS whose quotes are
-/// malformed is never redacted less than it was.
-static OLD_CSS_URL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]*))\s*\)|@import\s+(?:"([^"]*)"|'([^']*)')"#)
-        .expect("CSS URL pattern is valid")
 });
 
 /// A CSS escape: a hex code point (with the one space that may end it), or
@@ -1129,12 +1129,14 @@ impl Redactor {
     /// `--token-color:#fff` as secrets named by their keys, which would break
     /// the page's styles for nothing.
     fn redact_css(&mut self, css: &str) -> String {
+        self.note_css_urls(css);
         self.css_changed(css).unwrap_or_else(|| css.to_string())
     }
 
     /// [`Redactor::redact_css`] of a CSS text we own, kept as it is when
     /// nothing in it changes.
     fn redact_css_owned(&mut self, css: String) -> String {
+        self.note_css_urls(&css);
         self.css_changed(&css).unwrap_or(css)
     }
 
@@ -1145,30 +1147,14 @@ impl Redactor {
         if css.trim().is_empty() {
             return None;
         }
-        // First the pattern without escapes, as before they were read, so
-        // CSS whose quotes are malformed is never redacted less than then;
-        // then the one that reads escapes, which notes the URLs the page
-        // shows.
         let mut spliced = Splice::default();
-        for caps in OLD_CSS_URL.captures_iter(css) {
+        for caps in CSS_URL.captures_iter(css) {
             let url = (1..=5)
                 .find_map(|group| caps.get(group))
                 .expect("one URL group matches");
             spliced.replace(url.range(), url.as_str(), self.url_changed(url.as_str()));
         }
-        let old_redacted = spliced.apply(css);
-        let current = old_redacted.as_deref().unwrap_or(css);
-        let mut spliced = Splice::default();
-        for caps in CSS_URL.captures_iter(current) {
-            let url = (1..=5)
-                .find_map(|group| caps.get(group))
-                .expect("one URL group matches");
-            let changed = self.url_changed(url.as_str());
-            // Every URL a stylesheet names is one the page shows, as redacted.
-            self.note_page_url(changed.as_deref().unwrap_or(url.as_str()));
-            spliced.replace(url.range(), url.as_str(), changed);
-        }
-        let urls_redacted = spliced.apply(current).or(old_redacted);
+        let urls_redacted = spliced.apply(css);
         // URLs in other strings: `image-set("…" 1x)`, custom properties.
         let current = urls_redacted.as_deref().unwrap_or(css);
         let mut spliced = Splice::default();
@@ -1183,15 +1169,36 @@ impl Redactor {
         }
         let strings_redacted = spliced.apply(current).or(urls_redacted);
         let current = strings_redacted.as_deref().unwrap_or(css);
-        // The strings in an `image-set()` are images the page shows.
-        if current
-            .as_bytes()
-            .windows(4)
-            .any(|w| w.eq_ignore_ascii_case(b"set("))
-            && IMAGE_SET.is_match(current)
-        {
-            for inside in IMAGE_SET.captures_iter(current) {
-                let without_urls = CSS_URL.replace_all(&inside[1], "");
+        let (masked, hits) = self.memory.mask_in(current, MASK);
+        self.count += hits;
+        self.token_shapes_masked(masked.as_deref().unwrap_or(current))
+            .or(masked)
+            .or(strings_redacted)
+    }
+
+    /// Notes the URLs `css` shows something from, as the page reads them
+    /// (escapes and all) and as written, and the strings of its
+    /// `image-set()`s. It reads only: what is written of the CSS comes from
+    /// [`Redactor::css_changed`] alone. An asset is kept for one of these
+    /// only if the URL pass leaves its URL as it is (see `asset`).
+    fn note_css_urls(&mut self, css: &str) {
+        let names = css.contains("@import")
+            || css
+                .as_bytes()
+                .windows(4)
+                .any(|w| w.eq_ignore_ascii_case(b"url(") || w.eq_ignore_ascii_case(b"set("));
+        if !names {
+            return;
+        }
+        for caps in CSS_URL_ESCAPED.captures_iter(css) {
+            let url = (1..=5)
+                .find_map(|group| caps.get(group))
+                .expect("one URL group matches");
+            self.note_page_url(url.as_str());
+        }
+        if css.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"set(")) && IMAGE_SET.is_match(css) {
+            for inside in IMAGE_SET.captures_iter(css) {
+                let without_urls = CSS_URL_ESCAPED.replace_all(&inside[1], "");
                 for string in CSS_STRING.captures_iter(&without_urls) {
                     if let Some(text) = string.get(1).or_else(|| string.get(2)) {
                         self.replay_urls.push(url_key(&css_unescape(text.as_str())));
@@ -1199,11 +1206,6 @@ impl Redactor {
                 }
             }
         }
-        let (masked, hits) = self.memory.mask_in(current, MASK);
-        self.count += hits;
-        self.token_shapes_masked(masked.as_deref().unwrap_or(current))
-            .or(masked)
-            .or(strings_redacted)
     }
 
     /// Runs `f`; unless `counted`, the URLs it names let no asset through
@@ -1736,20 +1738,21 @@ fn shows_image(tag: Tag, name: &str) -> bool {
 fn without_css_urls(css: &str) -> String {
     // An `image-set()` names its images as plain strings too.
     let css = IMAGE_SET.replace_all(css, "none");
-    CSS_URL
-        .replace_all(&css, |caps: &regex::Captures| {
-            let whole = caps.get(0).expect("group 0").as_str();
-            if whole
-                .get(..4)
-                .is_some_and(|start| start.eq_ignore_ascii_case("url("))
-            {
-                "url()".to_string()
-            } else {
-                // An `@import`, which a `style` attribute cannot hold.
-                String::new()
-            }
-        })
-        .into_owned()
+    let empty = |caps: &regex::Captures| {
+        let whole = caps.get(0).expect("group 0").as_str();
+        if whole
+            .get(..4)
+            .is_some_and(|start| start.eq_ignore_ascii_case("url("))
+        {
+            "url()".to_string()
+        } else {
+            // An `@import`, which a `style` attribute cannot hold.
+            String::new()
+        }
+    };
+    // Both ways of reading URLs: as the page does, then as redaction does.
+    let css = CSS_URL_ESCAPED.replace_all(&css, empty);
+    CSS_URL.replace_all(&css, empty).into_owned()
 }
 
 /// A number, as rrweb's times, positions and sizes are.
@@ -1886,35 +1889,20 @@ mod tests {
 
     impl Redactor {
         /// [`Redactor::redact_css`] as it was before it stopped rebuilding
-        /// every URL, noting the URLs the page shows as it did.
+        /// every URL.
         fn redact_css_as_before(&mut self, css: &str) -> String {
             if css.trim().is_empty() {
                 return css.to_string();
             }
-            let old_redacted = OLD_CSS_URL
-                .replace_all(css, |caps: &regex::Captures| {
-                    let whole = caps.get(0).expect("group 0");
-                    let url = (1..=5)
-                        .find_map(|group| caps.get(group))
-                        .expect("one URL group matches");
-                    format!(
-                        "{}{}{}",
-                        &whole.as_str()[..url.start() - whole.start()],
-                        self.redact_url(url.as_str()),
-                        &whole.as_str()[url.end() - whole.start()..]
-                    )
-                })
-                .into_owned();
-            let urls_redacted = CSS_URL.replace_all(&old_redacted, |caps: &regex::Captures| {
+            let urls_redacted = CSS_URL.replace_all(css, |caps: &regex::Captures| {
                 let whole = caps.get(0).expect("group 0");
                 let url = (1..=5)
                     .find_map(|group| caps.get(group))
                     .expect("one URL group matches");
-                let redacted = self.redact_page_url(url.as_str());
                 format!(
                     "{}{}{}",
                     &whole.as_str()[..url.start() - whole.start()],
-                    redacted,
+                    self.redact_url(url.as_str()),
                     &whole.as_str()[url.end() - whole.start()..]
                 )
             });
@@ -1931,16 +1919,6 @@ mod tests {
                 let quote = &whole.as_str()[..1];
                 format!("{quote}{}{quote}", self.redact_url(text.as_str()))
             });
-            if IMAGE_SET.is_match(&strings_redacted) {
-                for inside in IMAGE_SET.captures_iter(&strings_redacted) {
-                    let without_urls = CSS_URL.replace_all(&inside[1], "");
-                    for string in CSS_STRING.captures_iter(&without_urls) {
-                        if let Some(text) = string.get(1).or_else(|| string.get(2)) {
-                            self.replay_urls.push(url_key(&css_unescape(text.as_str())));
-                        }
-                    }
-                }
-            }
             let (masked, hits) = self.memory.mask_in(&strings_redacted, MASK);
             self.count += hits;
             let current = masked.as_deref().unwrap_or(&strings_redacted);
@@ -1952,14 +1930,16 @@ mod tests {
     }
 
     #[test]
-    fn malformed_quotes_are_redacted_at_least_as_before_escapes_were_read() {
-        // Minimised from the differential against the pattern without
-        // escapes: each secret stayed with the escape-aware pattern alone.
+    fn malformed_quotes_are_redacted_as_before() {
+        // Minimised from differentials where reading escapes in what is
+        // written redacted less: what is written reads URLs as it always has.
         for (css, secret) in [
             ("url(\"?4111111111111111\\\")", "4111111111111111"),
             ("url('?auth=Zx81Kq0Pw2\\')", "Zx81Kq0Pw2"),
             ("@import \"verifyemail/a1b2c3d4e5f6\\\"", "a1b2c3d4e5f6"),
             ("@import \"?token=\\\"\"?apikey=abc123def456\"", "abc123def456"),
+            ("\"url(\"?token=\\\"\")\"'\"'#sig=Zx81Kq0Pw2'", "Zx81Kq0Pw2"),
+            ("url(?otp=\\\")\"\"?token%3DZx81Kq0Pw2\"", "Zx81Kq0Pw2"),
         ] {
             let out = Redactor::new().redact_css(css);
             assert!(!out.contains(secret), "{css} -> {out}");
@@ -1967,17 +1947,35 @@ mod tests {
     }
 
     #[test]
-    fn css_hex_escapes_are_read_in_urls() {
+    fn the_urls_css_shows_are_noted_as_the_page_reads_them() {
         assert_eq!(css_unescape("a\\31 b\\).png"), "a1b).png");
         assert_eq!(css_unescape("\\75 rl"), "url");
         assert_eq!(css_unescape("\\0 x"), "\u{fffd}x");
-        assert_eq!(css_unescape("plain"), "plain");
         let mut r = Redactor::new();
-        r.redact_css("a{background:url(https://cdn.test/a\\31 b.png)}");
-        assert!(
-            r.replay_urls.contains(&url_key("https://cdn.test/a1b.png")),
-            "the URL as the page reads it"
-        );
+        let css = "a{background:url(https://cdn.test/a\\31 b.png)} b{mask:url('https://cdn.test/c\\).png')} c{background:image-set('https://cdn.test/d.png' 1x)}";
+        let out = r.redact_css(css);
+        assert_eq!(out, css, "what is written is as before");
+        for url in [
+            "https://cdn.test/a1b.png",
+            "https://cdn.test/c).png",
+            "https://cdn.test/d.png",
+        ] {
+            assert!(r.replay_urls.contains(&url_key(url)), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_corpus_of_page_css_is_redacted_exactly_as_before() {
+        // Strings from a reviewer's fuzzed sessions, malformed quotes and
+        // escapes among them, in one session's order: the same text and the
+        // same count as the reference, which is how CSS was always redacted.
+        let corpus: Vec<String> = serde_json::from_str(include_str!("../../tests/fixtures/css_corpus.json"))
+            .expect("corpus is JSON");
+        let (mut fast, mut slow) = (Redactor::new(), Redactor::new());
+        for css in &corpus {
+            assert_eq!(fast.redact_css(css), slow.redact_css_as_before(css), "{css:?}");
+            assert_eq!(fast.count(), slow.count(), "{css:?}");
+        }
     }
 
     #[test]
@@ -2002,8 +2000,6 @@ mod tests {
             "Bearer abcdefgh12345678ijkl",
             "content:'\\'';",
             "url(  https://a.test/b?c=d  )",
-            "mask:url(https://cdn.test/a\\).png?token=abc123def456ghi);",
-            "background:image-set('https://cdn.test/b.png' 1x, url(https://cdn.test/c.png) 2x);",
         ];
         let (mut fast, mut slow) = (Redactor::new(), Redactor::new());
         let mut seed = 0x51ED_2701_9C4A_7B31u64;
@@ -2017,10 +2013,6 @@ mod tests {
             }
             assert_eq!(fast.redact_css(&css), slow.redact_css_as_before(&css), "{css:?}");
             assert_eq!(fast.count(), slow.count(), "{css:?}");
-            // The URLs the page shows are noted as they were.
-            assert_eq!(fast.replay_urls, slow.replay_urls, "{css:?}");
-            fast.replay_urls.clear();
-            slow.replay_urls.clear();
         }
     }
     use crate::redact::MASK;
