@@ -798,6 +798,11 @@ impl Redactor {
     /// knows; `None` drops it (an unknown or malformed event, or a change to a
     /// document that has no full snapshot). See the [module docs](self).
     pub fn redact_replay_event(&mut self, page: &mut ReplayPage, event: Value) -> Option<Value> {
+        self.guarded(|r| r.replay_event(page, event))
+    }
+
+    /// [`Redactor::redact_replay_event`], inside its guard.
+    fn replay_event(&mut self, page: &mut ReplayPage, event: Value) -> Option<Value> {
         let Value::Object(mut event) = event else {
             return None;
         };

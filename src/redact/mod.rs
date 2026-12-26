@@ -110,6 +110,8 @@ pub struct Redactor {
     /// leaves.
     #[cfg(test)]
     panic_in: Option<Reading>,
+    /// Panics caught in second readings ([`Redactor::entry`]).
+    caught_panics: usize,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -294,14 +296,36 @@ impl Redactor {
     /// A value that holds an AWS access key ID anywhere has every
     /// 40-character base64 word in it masked too (see [`Self::redact_cdp_event`]).
     pub fn redact_json(&mut self, value: &mut Value) {
-        let aws = holds_aws_key_id(value);
-        // Read as an event with an AWS key ID is ([`Redactor::entry`]).
-        let was = self.aws_event;
-        self.aws_event = was || aws;
-        self.restoring(|r| r.redact_value(value), |r| r.aws_event = was);
-        if aws {
-            self.mask_aws_secrets(value);
-        }
+        self.guarded(|r| {
+            let aws = holds_aws_key_id(value);
+            // Read as an event with an AWS key ID is ([`Redactor::entry`]).
+            let was = r.aws_event;
+            r.aws_event = was || aws;
+            r.redact_value(value);
+            r.aws_event = was;
+            if aws {
+                r.mask_aws_secrets(value);
+            }
+        });
+    }
+
+    /// How many panics were caught in second readings ([`Redactor::entry`]),
+    /// whose entries came out as their first reading: none, unless a pass is
+    /// broken.
+    pub fn caught_panics(&self) -> usize {
+        self.caught_panics
+    }
+
+    /// Runs `run` (the work of an entry point the host calls) and puts back
+    /// the flags passes set and clear around what they read (an AWS event,
+    /// nesting, a dry run, a churning cookie), also when `run` panics: the
+    /// host catches a panic in one event and goes on with the same redactor,
+    /// and a pass that panicked did not get to clear its flag.
+    pub(super) fn guarded<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        let flags = (self.aws_event, self.nesting, self.dry_run, self.churning_inside);
+        self.restoring(run, |r| {
+            (r.aws_event, r.nesting, r.dry_run, r.churning_inside) = flags;
+        })
     }
 
     /// [`Self::redact_json`] without the look for AWS keys, which the
@@ -661,7 +685,10 @@ impl Redactor {
         self.count = count;
         self.memory.restore_search_state(search);
         (self.nesting, self.dry_run, self.churning_inside) = flags;
-        let Ok(extra) = second else { return first };
+        let Ok(extra) = second else {
+            self.caught_panics += 1;
+            return first;
+        };
         let base = first.clone().unwrap_or_else(|| text.to_string());
         match text::with_masks(text, &base, extra) {
             Some(out) if out != base => {
@@ -752,14 +779,17 @@ impl Redactor {
     /// access key it travels with: nested apart from the ID, in an array, a
     /// console argument or preview, or CSV or other text.
     pub fn redact_cdp_event(&mut self, method: &str, params: &mut Value) -> Verdict {
-        let aws = holds_aws_key_id(params) || cut_in_aws_key_id(method, params);
-        let was = self.aws_event;
-        self.aws_event = was || aws;
-        let verdict = self.restoring(|r| cdp::redact(r, method, params), |r| r.aws_event = was);
-        if aws && verdict == Verdict::Keep {
-            self.mask_aws_secrets(params);
-        }
-        verdict
+        self.guarded(|r| {
+            let aws = holds_aws_key_id(params) || cut_in_aws_key_id(method, params);
+            let was = r.aws_event;
+            r.aws_event = was || aws;
+            let verdict = cdp::redact(r, method, params);
+            r.aws_event = was;
+            if aws && verdict == Verdict::Keep {
+                r.mask_aws_secrets(params);
+            }
+            verdict
+        })
     }
 
     /// Masks the 40-character base64 words in every string of `value`.
@@ -1546,6 +1576,7 @@ mod tests {
                 // Only the second reading: the entry is the first reading.
                 _ => assert_eq!(result.ok().as_deref(), Some(expected.as_str())),
             }
+            assert_eq!(r.caught_panics(), usize::from(panic_in == Reading::New));
             // In events and JSON values with an AWS key ID: only the first
             // reading, so only a panic there.
             if panic_in == Reading::Main {
@@ -1575,6 +1606,38 @@ mod tests {
             let _ = r.redact_text("token=abcdef123456ghij");
             assert_eq!(r.redact_text("see abcdef123456ghij"), "see [redacted]");
         }
+    }
+
+    #[test]
+    fn a_panic_under_a_pass_outside_the_entry_leaves_its_flags_as_before() {
+        // Passes outside an entry raise flags around the entries they read
+        // (JSON in a text: nesting; an ordinary cookie: churning_inside);
+        // a panic in the first reading of such an entry skipped putting
+        // them back, and the entry only puts back what it found.
+        let mut r = Redactor::new();
+        let _ = r.redact_text("password=hunter22");
+        r.panic_in = Some(Reading::Main);
+        let flags = |r: &Redactor| (r.aws_event, r.nesting, r.dry_run, r.churning_inside);
+        let json_in_text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            r.redact_text(r#"{"a": "x hunter22 y"}"#)
+        }));
+        assert!(json_in_text.is_err());
+        assert_eq!(flags(&r), (false, 0, false, false));
+        let mut event = json!({"requestId": "1", "request": {"headers": {"Cookie": "pref=a=x hunter22 y"}}});
+        let cookie = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            r.redact_cdp_event("Network.requestWillBeSent", &mut event)
+        }));
+        assert!(cookie.is_err());
+        assert_eq!(flags(&r), (false, 0, false, false));
+        r.panic_in = None;
+        assert_eq!(r.caught_panics(), 0);
+        // It reads as before: JSON in a text, a cookie, and learns.
+        assert_eq!(
+            r.redact_text(r#"{"a": "x hunter22 y"}"#),
+            r#"{"a":"x [redacted] y"}"#
+        );
+        let _ = r.redact_text("token=abcdef123456ghij");
+        assert_eq!(r.redact_text("see abcdef123456ghij"), "see [redacted]");
     }
 
     #[test]
@@ -1707,7 +1770,7 @@ mod tests {
             seed ^= seed << 17;
             (seed % n as u64) as usize
         };
-        let mut changed = 0;
+        let (mut changed, mut caught) = (0, 0);
         for _ in 0..300 {
             let (mut new, mut old) = (Redactor::new(), Redactor::new());
             old.memory_first_only = true;
@@ -1725,8 +1788,10 @@ mod tests {
                 assert_eq!(new.memory.known_values(), old.memory.known_values(), "{text:?}");
                 changed += usize::from(a != b);
             }
+            caught += new.caught_panics();
         }
         assert!(changed > 20, "texts read differently: {changed}");
+        assert_eq!(caught, 0, "panics caught in second readings");
     }
 
     #[test]
