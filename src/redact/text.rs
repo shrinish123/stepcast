@@ -1207,7 +1207,19 @@ pub(super) fn with_masks(original: &str, base: &str, extra: Vec<Range<usize>>) -
         at = range.end;
     }
     out.push_str(&original[at..]);
-    Some(out)
+    // Text kept between masks may occur more than once, and then be matched
+    // in the wrong place: what comes out must show nothing `base` hides.
+    shows_no_more(&out, base).then_some(out)
+}
+
+/// Whether `masked` shows nothing `other` does not: every piece of it
+/// between masks is found in `other`, in order.
+fn shows_no_more(masked: &str, other: &str) -> bool {
+    let mut at = 0;
+    masked
+        .split(MASK)
+        .filter(|piece| !piece.is_empty())
+        .all(|piece| other[at..].find(piece).map(|i| at += i + piece.len()).is_some())
 }
 
 /// `original` with every range that `a` or `b` masks in it masked; `None`

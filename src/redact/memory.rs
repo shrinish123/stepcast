@@ -382,7 +382,7 @@ impl SecretMemory {
     /// Remembers `value` if `recall` allows it. Returns whether it was added.
     pub fn remember(&mut self, value: &str, recall: Recall) -> bool {
         let value = value.trim();
-        if self.frozen || value.len() > MAX_VALUE_LEN || is_ordinary_value(value) || overlaps_mask(value) {
+        if self.frozen || value.len() > MAX_VALUE_LEN || is_ordinary_value(value) {
             return false;
         }
         let worth_remembering = match recall {
@@ -521,17 +521,6 @@ impl SecretMemory {
     fn len(&self) -> usize {
         self.known.len()
     }
-}
-
-/// Whether `value` holds the mask, or starts with its end or ends with its
-/// start (`]abc…`, `…x[red`): found in a text that has masks in it, it could
-/// be masked across one, leaving neither the mask nor the text around it
-/// whole.
-fn overlaps_mask(value: &str) -> bool {
-    let mask = super::MASK;
-    value.contains(mask)
-        || (1..mask.len())
-            .any(|len| value.starts_with(&mask[mask.len() - len..]) || value.ends_with(&mask[..len]))
 }
 
 /// Bytes that continue a token: a match next to one is part of a longer value.
@@ -870,20 +859,6 @@ mod tests {
         let (out, hits) = memory.mask_in("x ABCDEF0123456789/a1b2c3d4.e5f6g7h8i9j0k y", "[m]");
         assert_eq!(out.as_deref(), Some("x [m] y"));
         assert_eq!(hits, 1);
-    }
-
-    #[test]
-    fn values_overlapping_the_mask_are_not_remembered() {
-        let mut memory = SecretMemory::default();
-        for value in [
-            "]abc123def456",
-            "abc123def456[red",
-            "x[redacted]123456",
-            "ed]abc123def456",
-        ] {
-            assert!(!memory.remember(value, Recall::IfPasswordLike), "{value}");
-        }
-        assert!(memory.remember("[hunter22]", Recall::IfPasswordLike));
     }
 
     #[test]
