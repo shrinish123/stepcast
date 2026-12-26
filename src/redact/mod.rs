@@ -87,6 +87,12 @@ pub struct Redactor {
     /// ([`Redactor::redact_cdp_event`]), so a JSON body parsed in it has its
     /// secret-shaped words masked before it is written back.
     aws_event: bool,
+    /// Set while the inside of a cookie that churns is read
+    /// ([`Redactor::remember_inside`]): the secrets found there are masked,
+    /// and only those under a password-like name (`password=…`,
+    /// `"secret": "…"`) are remembered. Tokens there, by name or by shape,
+    /// are as likely to change on every request as the cookie itself.
+    churning_inside: bool,
 }
 
 /// How the values of a header are redacted, by its name: in this order,
@@ -159,6 +165,11 @@ impl Redactor {
 
     /// Counts one masked value and remembers it as `recall` allows.
     fn mask_as(&mut self, secret: &str, recall: Recall) -> String {
+        let recall = if self.churning_inside && recall != Recall::IfPasswordLike {
+            Recall::Never
+        } else {
+            recall
+        };
         if secret.contains(MASK) {
             // Part of the value was masked by an earlier rule (`AKIA…:[redacted]`);
             // remember the rest on its own.

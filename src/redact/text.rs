@@ -587,11 +587,14 @@ impl Redactor {
                 &text[start + trimmed.len()..]
             ));
         }
-        // `cookie:` in any case, as the pattern reads it: `Set-CooKie:` too.
+        // `cookie:` in any case, as the pattern reads it: `Set-CooKie:` too,
+        // and with a Kelvin sign (U+212A), which the pattern's Unicode case
+        // folding reads as a `k`.
         let names_cookie = text
             .as_bytes()
             .windows(b"cookie:".len())
-            .any(|w| w.eq_ignore_ascii_case(b"cookie:"));
+            .any(|w| w.eq_ignore_ascii_case(b"cookie:"))
+            || text.contains('\u{212A}');
         if !names_cookie || !COOKIE_LINE.is_match(text) {
             return None;
         }
