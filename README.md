@@ -490,6 +490,14 @@ Limits:
   Not included either: images loaded by another origin's stylesheet, and SVG
   sprites in a file of their own (`<use href="icons.svg#…">`). Reports of
   sessions recorded before this show empty boxes for images.
+- What comes with the replay is cut to what draws the page. Images keep only
+  the parts of their format that draw them (no EXIF, XMP, comments, text or
+  thumbnails; an EXIF rotation is written back alone), SVG files only plain
+  drawing elements, and AVIF and ICO images are left out. Another origin's
+  stylesheet loses its comments and the words in its strings and custom
+  properties (a `content: "…"` shows empty), but icon glyphs, font names and
+  font formats; one whose URLs hold escapes is left out. Pixels and colour
+  profiles are kept as they are.
 - The recorder runs in the extension's own world, apart from the page's
   scripts, so it changes nothing the page sees. Stylesheet rules that page
   scripts insert (CSS-in-JS libraries do) are picked up by checking the page's
