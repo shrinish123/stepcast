@@ -379,39 +379,37 @@ impl Redactor {
     /// Absolute URLs of any scheme, then relative ones: those with a query or
     /// fragment get URL redaction, other paths only the path rules (one-time
     /// tokens after `/reset/`, `;jsessionid=`).
+    ///
+    /// Only the URLs that change are replaced, and the text is copied only
+    /// if one does: script bodies hold thousands of `/` (division, comments,
+    /// paths) and almost none of them is a secret.
     fn redact_urls_in_text(&mut self, text: &str) -> Option<String> {
         let mut out = None;
-        if text.contains("://") && rules::URL_IN_TEXT.is_match(text) {
-            let replaced = rules::URL_IN_TEXT
-                .replace_all(text, |caps: &regex::Captures| {
-                    let (whole, url) = (caps.get(0).expect("group 0"), caps.get(1).expect("group 1"));
-                    let prefix = &whole.as_str()[..url.start() - whole.start()];
-                    // A `data://` or `javascript://` URL is redacted as text, by the
-                    // passes below; redacting it as a URL would come back here.
-                    if url::has_opaque_scheme(url.as_str()) {
-                        whole.as_str().to_string()
-                    } else {
-                        format!("{prefix}{}", self.redact_url(url.as_str()))
-                    }
-                })
-                .into_owned();
-            out = Some(replaced);
+        if text.contains("://") {
+            let mut changes = Vec::new();
+            for caps in rules::URL_IN_TEXT.captures_iter(text) {
+                let url = caps.get(1).expect("group 1");
+                // A `data://` or `javascript://` URL is redacted as text, by the
+                // passes below; redacting it as a URL would come back here.
+                if !url::has_opaque_scheme(url.as_str()) {
+                    changes.push((url.range(), self.url_changed(url.as_str())));
+                }
+            }
+            out = splice(text, changes);
         }
         let current = out.as_deref().unwrap_or(text);
-        if current.contains('/') && rules::RELATIVE_URL_IN_TEXT.is_match(current) {
-            let replaced = rules::RELATIVE_URL_IN_TEXT
-                .replace_all(current, |caps: &regex::Captures| {
-                    let (whole, path) = (caps.get(0).expect("group 0"), caps.get(1).expect("group 1"));
-                    let prefix = &whole.as_str()[..path.start() - whole.start()];
-                    let redacted = if path.as_str().contains(['?', '#']) {
-                        self.redact_url(path.as_str())
-                    } else {
-                        self.redact_path(path.as_str())
-                    };
-                    format!("{prefix}{redacted}")
-                })
-                .into_owned();
-            out = Some(replaced);
+        if current.contains('/') {
+            let mut changes = Vec::new();
+            for caps in rules::RELATIVE_URL_IN_TEXT.captures_iter(current) {
+                let path = caps.get(1).expect("group 1");
+                let redacted = if path.as_str().contains(['?', '#']) {
+                    self.url_changed(path.as_str())
+                } else {
+                    self.path_changed(path.as_str())
+                };
+                changes.push((path.range(), redacted));
+            }
+            out = splice(current, changes).or(out);
         }
         out
     }
@@ -1128,6 +1126,28 @@ fn decode_entities(text: &str) -> (String, EscapeMap) {
     }
     decoded.push_str(&text[at..]);
     (decoded, map)
+}
+
+/// `text` with the ranges given a new text replaced by it, in order, or
+/// `None` if none comes out different.
+fn splice(text: &str, changes: Vec<(Range<usize>, Option<String>)>) -> Option<String> {
+    let mut changes = changes
+        .into_iter()
+        .filter_map(|(range, new)| {
+            new.filter(|new| *new != text[range.clone()])
+                .map(|new| (range, new))
+        })
+        .peekable();
+    changes.peek()?;
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (range, new) in changes {
+        out.push_str(&text[at..range.start]);
+        out.push_str(&new);
+        at = range.end;
+    }
+    out.push_str(&text[at..]);
+    Some(out)
 }
 
 #[cfg(test)]

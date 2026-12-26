@@ -809,7 +809,11 @@ mod tests {
             }
             texts += usize::from(expected.1 > 0);
         }
-        assert!(values.len() > MAX_ENTRIES + RECENT_BATCH, "values remembered: {}", values.len());
+        assert!(
+            values.len() > MAX_ENTRIES + RECENT_BATCH,
+            "values remembered: {}",
+            values.len()
+        );
         assert!(texts > 800, "texts with a value: {texts}");
     }
 
