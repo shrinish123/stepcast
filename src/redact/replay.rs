@@ -65,7 +65,7 @@ mod svg;
 pub use asset::{MAX_ASSET_BYTES, asset_parts, asset_url};
 
 use super::fields::{Control, FieldHints};
-use super::{MASK, Redactor, url};
+use super::{Redactor, url};
 use regex::Regex;
 use serde_json::{Map, Number, Value};
 use std::collections::{HashMap, HashSet};
@@ -591,16 +591,25 @@ impl ReplayPage {
     /// A page that knew the parent keeps both for the node, also when it is
     /// later put back without the attributes; this page must too, as its
     /// parent may only have been forgotten (see [`ReplayPage::bound`]).
+    /// The node may come with its children (`childNodes`), which are noted
+    /// too, down to [`MAX_DEPTH`] levels.
     fn note_left_out(&mut self, add: &Map<String, Value>) {
         let Some(node) = add.get("node") else { return };
-        let (Some(id), Some(Value::Object(attributes))) =
-            (node.get("id").and_then(Value::as_u64), node.get("attributes"))
-        else {
-            return;
-        };
-        self.note_mask(id, attributes);
-        if is_editor(attributes) {
-            self.editors.insert(id);
+        let mut stack = vec![(node, 0usize)];
+        while let Some((node, depth)) = stack.pop() {
+            if let (Some(id), Some(Value::Object(attributes))) =
+                (node.get("id").and_then(Value::as_u64), node.get("attributes"))
+            {
+                self.note_mask(id, attributes);
+                if is_editor(attributes) {
+                    self.editors.insert(id);
+                }
+            }
+            if depth + 1 < MAX_DEPTH
+                && let Some(Value::Array(children)) = node.get("childNodes")
+            {
+                stack.extend(children.iter().map(|child| (child, depth + 1)));
+            }
         }
     }
 
@@ -1212,6 +1221,10 @@ impl Redactor {
         if css.trim().is_empty() {
             return None;
         }
+        self.entry(css, |r, css| r.css_stages(css))
+    }
+
+    fn css_stages(&mut self, css: &str) -> Option<String> {
         let mut spliced = Splice::default();
         for caps in CSS_URL.captures_iter(css) {
             let url = (1..=5)
@@ -1234,10 +1247,7 @@ impl Redactor {
         }
         let strings_redacted = spliced.apply(current).or(urls_redacted);
         let current = strings_redacted.as_deref().unwrap_or(css);
-        let (masked, hits) = self.memory.mask_in(current, MASK);
-        self.count += hits;
-        self.token_shapes_masked(masked.as_deref().unwrap_or(current))
-            .or(masked)
+        self.around_memory(current, |r, text| r.token_shapes_masked(text))
             .or(strings_redacted)
     }
 
@@ -2006,13 +2016,8 @@ mod tests {
                 let quote = &whole.as_str()[..1];
                 format!("{quote}{}{quote}", self.redact_url(text.as_str()))
             });
-            let (masked, hits) = self.memory.mask_in(&strings_redacted, MASK);
-            self.count += hits;
-            let current = masked.as_deref().unwrap_or(&strings_redacted);
-            match self.token_shapes_masked(current) {
-                Some(out) => out,
-                None => masked.unwrap_or_else(|| strings_redacted.into_owned()),
-            }
+            self.around_memory(&strings_redacted, |r, text| r.token_shapes_masked(text))
+                .unwrap_or_else(|| strings_redacted.into_owned())
         }
     }
 
@@ -2058,7 +2063,10 @@ mod tests {
         // same count as the reference, which is how CSS was always redacted.
         let corpus: Vec<String> = serde_json::from_str(include_str!("../../tests/fixtures/css_corpus.json"))
             .expect("corpus is JSON");
+        // The first reading only: the CSS rewrite is what is compared.
         let (mut fast, mut slow) = (Redactor::new(), Redactor::new());
+        fast.memory_first_only = true;
+        slow.memory_first_only = true;
         for css in &corpus {
             assert_eq!(fast.redact_css(css), slow.redact_css_as_before(css), "{css:?}");
             assert_eq!(fast.count(), slow.count(), "{css:?}");
@@ -2377,6 +2385,41 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(page.len(), 2 + 1_000 + 1, "only the nodes in the document stay");
+    }
+
+    #[test]
+    fn marks_inside_an_add_left_out_are_kept() {
+        for (attributes, typed) in [
+            (json!({"data-stepcast-mask": ""}), "account number 12345678"),
+            (json!({"contenteditable": "true"}), "key sk-ab12 typed"),
+        ] {
+            let mut r = Redactor::new();
+            let mut page = ReplayPage::new();
+            redact(&mut r, &mut page, snapshot(vec![]));
+            // A part sent whole, under a parent not known: left out, its
+            // inner element's mark or editor flag kept.
+            let part = element(70, "div", json!({}), vec![element(71, "div", attributes, vec![])]);
+            let _ = r.redact_replay_event(
+                &mut page,
+                mutation(json!({"texts": [], "attributes": [], "removes": [], "adds": [
+                    {"parentId": 777, "nextId": null, "node": part},
+                ]})),
+            );
+            let out = redact(
+                &mut r,
+                &mut page,
+                mutation(json!({"texts": [], "attributes": [], "removes": [], "adds": [
+                    {"parentId": 4, "nextId": null, "node": element(71, "div", json!({}), vec![])},
+                    {"parentId": 71, "nextId": null, "node": text(72, typed)},
+                ]})),
+            );
+            let secret = typed
+                .split(' ')
+                .rev()
+                .nth(usize::from(typed.ends_with("typed")))
+                .unwrap();
+            assert!(!out.to_string().contains(secret), "{out}");
+        }
     }
 
     #[test]

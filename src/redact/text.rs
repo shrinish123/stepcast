@@ -305,12 +305,15 @@ impl Redactor {
         if let Some(out) = self.redact_text_as_json(text) {
             return out;
         }
-        let (masked, hits) = self.memory.mask_in(text, MASK);
-        self.count += hits;
-        let mut out = masked;
+        self.around_memory(text, |r, text| r.text_passes(text, kind))
+    }
+
+    /// The passes of the text pipeline after the remembered values.
+    fn text_passes(&mut self, text: &str, kind: TextKind) -> Option<String> {
+        let mut out = None;
         // Which bytes the text holds, to skip the passes it cannot concern:
         // each pass below is skipped only when a byte it must find is absent.
-        let mut bytes = ByteSet::of(out.as_deref().unwrap_or(text));
+        let mut bytes = ByteSet::of(text);
         let then = |out: &mut Option<String>, bytes: &mut ByteSet, next: Option<String>| {
             if let Some(next) = next {
                 *bytes = ByteSet::of(&next);
@@ -1137,6 +1140,120 @@ fn decode_entities(text: &str) -> (String, EscapeMap) {
     (decoded, map)
 }
 
+/// Where `out` masks `original`: `out` is `original` with ranges of it
+/// replaced by [`MASK`], and these are the ranges, in order (empty where a
+/// mask was put between two characters). `None` if `out` is not such a text.
+/// Text kept between two masks is matched where it first occurs.
+pub(super) fn masked_ranges(original: &str, out: &str) -> Option<Vec<Range<usize>>> {
+    let mut pieces = out.split(MASK);
+    let first = pieces.next().unwrap_or_default();
+    if !original.starts_with(first) {
+        return None;
+    }
+    let mut at = first.len();
+    let mut ranges = Vec::new();
+    let mut pieces = pieces.peekable();
+    while let Some(piece) = pieces.next() {
+        let end = if pieces.peek().is_none() {
+            // The last piece ends the text.
+            let end = original.len().checked_sub(piece.len())?;
+            (end >= at && original.ends_with(piece)).then_some(end)?
+        } else {
+            at + original[at..].find(piece)?
+        };
+        ranges.push(at..end);
+        at = end + piece.len();
+    }
+    // Without a mask, `out` must be `original` itself.
+    (!ranges.is_empty() || out == original).then_some(ranges)
+}
+
+/// `base` (`original` with masks in it) with `extra` ranges of `original`
+/// masked too: the result shows nothing either hides. Ranges that overlap
+/// become one mask. `base` itself when `extra` adds nothing, and `None` if
+/// `base` is not `original` with ranges masked.
+pub(super) fn with_masks(original: &str, base: &str, extra: Vec<Range<usize>>) -> Option<String> {
+    let mut ranges = masked_ranges(original, base)?;
+    let covered = |range: &Range<usize>| {
+        if range.start == range.end {
+            return true;
+        }
+        let k = ranges.partition_point(|r| r.end < range.end);
+        k < ranges.len() && ranges[k].start <= range.start
+    };
+    if extra.iter().all(covered) {
+        return Some(base.to_string());
+    }
+    ranges.extend(extra);
+    ranges.sort_by_key(|range| (range.start, range.end));
+    ranges.dedup();
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match merged.last_mut() {
+            // Overlapping, or an empty range inside or at the edge of another.
+            Some(last)
+                if range.start < last.end
+                    || (range.start == range.end && range.start <= last.end)
+                    || (last.start == last.end && last.start == range.start) =>
+            {
+                last.end = last.end.max(range.end);
+            }
+            _ => merged.push(range),
+        }
+    }
+    let mut out = String::with_capacity(original.len());
+    let mut at = 0;
+    for range in merged {
+        out.push_str(&original[at..range.start]);
+        out.push_str(MASK);
+        at = range.end;
+    }
+    out.push_str(&original[at..]);
+    // Text kept between masks may occur more than once, and then be matched
+    // in the wrong place: what comes out must show nothing `base` hides.
+    shows_no_more(&out, base).then_some(out)
+}
+
+/// Whether `masked` shows nothing `other` does not: every piece of it
+/// between masks is found in `other`, in order, and not across a mask of
+/// `other`.
+fn shows_no_more(masked: &str, other: &str) -> bool {
+    let mut at = 0;
+    masked.split(MASK).filter(|piece| !piece.is_empty()).all(|piece| {
+        loop {
+            let Some(i) = other[at..].find(piece) else {
+                break false;
+            };
+            let (start, end) = (at + i, at + i + piece.len());
+            if !in_a_mask(other, start) && !in_a_mask(other, end) {
+                at = end;
+                break true;
+            }
+            // Found across a mask: look again from the next character.
+            at = start + piece.chars().next().map_or(1, char::len_utf8);
+        }
+    })
+}
+
+/// Whether a mask in `text` holds the place between bytes `at - 1` and
+/// `at` (a mask begun before `at` and ending after it).
+fn in_a_mask(text: &str, at: usize) -> bool {
+    let bytes = text.as_bytes();
+    let from = at.saturating_sub(MASK.len() - 1);
+    let to = (at + MASK.len() - 1).min(bytes.len());
+    bytes[from..to]
+        .windows(MASK.len())
+        .enumerate()
+        .any(|(i, window)| window == MASK.as_bytes() && from + i < at && at < from + i + MASK.len())
+}
+
+/// `original` with every range that `a` or `b` masks in it masked; `None`
+/// if either is not `original` with ranges masked.
+#[cfg(test)]
+pub(super) fn union_of_masks(original: &str, a: &str, b: &str) -> Option<String> {
+    with_masks(original, a, masked_ranges(original, b)?)
+}
+
 /// Where the mask starts that `at` falls inside, if it does (`at` is after
 /// `[red` in `…[redacted]…`).
 fn mask_start_cut_at(text: &str, at: usize) -> Option<usize> {
@@ -1672,16 +1789,34 @@ pub(super) mod tests {
         if let Some(out) = r.redact_text_as_json(text) {
             return out.unwrap_or_else(|| text.to_string());
         }
-        let (masked, hits) = r.memory.mask_in(text, MASK);
-        r.count += hits;
-        let mut out = masked.unwrap_or_else(|| text.to_string());
-        out = r.redact_cookie_text(&out, kind).unwrap_or(out);
-        out = r.redact_urls_in_text(&out).unwrap_or(out);
-        out = r.token_shapes_masked(&out).unwrap_or(out);
-        out = r.card_numbers_masked(&out).unwrap_or(out);
-        out = r.mask_encoded_json(&out).unwrap_or(out);
-        out = r.mask_xml_elements(&out).unwrap_or(out);
-        r.mask_key_values(&out).unwrap_or(out)
+        let every_pass = |r: &mut Redactor, text: &str| {
+            let mut out = text.to_string();
+            out = r.redact_cookie_text(&out, kind).unwrap_or(out);
+            out = r.redact_urls_in_text(&out).unwrap_or(out);
+            out = r.token_shapes_masked(&out).unwrap_or(out);
+            out = r.card_numbers_masked(&out).unwrap_or(out);
+            out = r.mask_encoded_json(&out).unwrap_or(out);
+            out = r.mask_xml_elements(&out).unwrap_or(out);
+            out = r.mask_key_values(&out).unwrap_or(out);
+            (out != text).then_some(out)
+        };
+        r.around_memory(text, every_pass)
+            .unwrap_or_else(|| text.to_string())
+    }
+
+    #[test]
+    fn what_a_text_shows_is_read_between_its_masks() {
+        assert!(shows_no_more("a [redacted] b", "a [redacted] b [redacted]"));
+        assert!(shows_no_more("[redacted] b", "a [redacted] b"));
+        assert!(!shows_no_more("a b", "a [redacted] b"));
+        // A piece found only across a mask of the other text is shown by it.
+        assert!(!shows_no_more("acted] x", "[redacted] x"));
+        assert!(!shows_no_more("b a", "a [redacted] b"));
+        // Or inside one, or from its start.
+        assert!(!shows_no_more("x redacted y", "x [redacted] y"));
+        assert!(!shows_no_more("[redac", "x [redacted] y"));
+        // Found again after a place across a mask.
+        assert!(shows_no_more("ed] ab", "[redacted] ab ed] ab"));
     }
 
     #[test]

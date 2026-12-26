@@ -83,9 +83,11 @@ pub struct Redactor {
     known_query_keys: HashMap<String, rules::KeyFacts>,
     /// The same for header names ([`Redactor::header_rule`]).
     known_headers: HashMap<String, HeaderRule>,
-    /// The event being redacted holds an AWS access key ID
-    /// ([`Redactor::redact_cdp_event`]), so a JSON body parsed in it has its
-    /// secret-shaped words masked before it is written back.
+    /// The event or JSON value being redacted holds an AWS access key ID
+    /// ([`Redactor::redact_cdp_event`], [`Redactor::redact_json`]), so a
+    /// JSON body parsed in it has its secret-shaped words masked before it is
+    /// written back, and its entries are read once ([`Redactor::entry`]):
+    /// that pass reads, and remembers from, the texts as they always were.
     aws_event: bool,
     /// Set while the inside of a cookie that churns is read
     /// ([`Redactor::remember_inside`]): the secrets found there are masked,
@@ -96,6 +98,22 @@ pub struct Redactor {
     /// Set while the URL pass only finds out whether it would change a URL
     /// ([`Redactor::url_pass_changes`]): nothing masked is remembered.
     dry_run: bool,
+    /// Which reading is under way ([`Redactor::entry`]).
+    mode: Reading,
+    /// Remembered values masked so far, as main reads them.
+    hits_seen: usize,
+    /// Make the first reading only ([`Redactor::entry`]), as before, to
+    /// compare with.
+    #[cfg(test)]
+    memory_first_only: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    #[default]
+    Entry,
+    Main,
+    New,
 }
 
 /// How the values of a header are redacted, by its name: in this order,
@@ -273,7 +291,11 @@ impl Redactor {
     /// 40-character base64 word in it masked too (see [`Self::redact_cdp_event`]).
     pub fn redact_json(&mut self, value: &mut Value) {
         let aws = holds_aws_key_id(value);
+        // Read as an event with an AWS key ID is ([`Redactor::entry`]).
+        let was = self.aws_event;
+        self.aws_event = was || aws;
         self.redact_value(value);
+        self.aws_event = was;
         if aws {
             self.mask_aws_secrets(value);
         }
@@ -506,6 +528,146 @@ impl Redactor {
         }
     }
 
+    /// Runs `passes` (rules that read the structure of a text) with the
+    /// remembered values in `text` masked, as the reading under way says
+    /// ([`Redactor::entry`]). Outside any reading, `text` is an entry itself.
+    fn around_memory(
+        &mut self,
+        text: &str,
+        mut passes: impl FnMut(&mut Self, &str) -> Option<String>,
+    ) -> Option<String> {
+        if self.mode != Reading::Entry {
+            return self.memory_reading(text, &mut passes);
+        }
+        self.entry(text, |r, t| r.memory_reading(t, &mut passes))
+    }
+
+    /// One reading of `text` by `passes`, as the reading under way says:
+    /// the first (remembered values masked first, as they always were), or
+    /// the second (the passes on the text as it is, then the spans of the
+    /// remembered values in it masked too, overlapping ones as one).
+    fn memory_reading(
+        &mut self,
+        text: &str,
+        passes: &mut dyn FnMut(&mut Self, &str) -> Option<String>,
+    ) -> Option<String> {
+        if self.mode == Reading::New {
+            let out = passes(self, text);
+            let spans = self.memory.spans_in(text);
+            if spans.is_empty() {
+                return out;
+            }
+            let cur = out.clone().unwrap_or_else(|| text.to_string());
+            if let Some(joined) = text::with_masks(text, &cur, spans) {
+                return Some(joined);
+            }
+            let (last, _) = self.memory.mask_in(&cur, MASK);
+            return Some(last.unwrap_or(cur));
+        }
+        let (first, hits) = self.memory.mask_in(text, MASK);
+        self.count += hits;
+        self.hits_seen += hits;
+        let out = passes(self, first.as_deref().unwrap_or(text));
+        out.or(first)
+    }
+
+    /// Redacts one entry text (a text, a URL, a CSS text) with `stages`,
+    /// read twice when a remembered value is met, keeping the masks of both.
+    ///
+    /// Masked first, a remembered value can be a piece of what a pass reads
+    /// (a key's name, a JSON Web Token's header, part of a percent-encoded
+    /// run) and keep it from reading the rest; masked last, it can no longer
+    /// be found where a pass cut through it, or lend a pass the shape it
+    /// needs (`Bearer [redacted]`). So:
+    ///
+    /// - The first reading is the one the redactor always made: remembered
+    ///   values masked first, at every depth. It alone remembers.
+    /// - If it met a remembered value or remembered a new one, a second
+    ///   reading runs the passes on the texts as they are, then masks the
+    ///   remembered values found in them, with nothing remembered.
+    /// - The result masks the ranges either reading masks; if the second
+    ///   cannot be aligned to the text, the first reading is the result.
+    ///
+    /// Inside an event or JSON value that holds an AWS access key ID, an
+    /// entry is its first reading only: their texts are masked again after
+    /// ([`Redactor::mask_aws_secrets`]), remembering what that finds, which
+    /// must read them as they always were.
+    ///
+    /// So an entry never shows what the first reading hides, and the memory
+    /// learns what it always did. Texts met without a remembered value, most
+    /// of them, are read once.
+    pub(super) fn entry(
+        &mut self,
+        text: &str,
+        mut stages: impl FnMut(&mut Self, &str) -> Option<String>,
+    ) -> Option<String> {
+        if self.mode != Reading::Entry {
+            return stages(self, text);
+        }
+        let (generation, hits) = (self.memory.generation(), self.hits_seen);
+        self.mode = Reading::Main;
+        let first = self.restoring(|r| stages(r, text), |r| r.mode = Reading::Entry);
+        #[cfg(test)]
+        if self.memory_first_only {
+            return first;
+        }
+        // An event with an AWS key ID is masked again after its texts
+        // (`mask_aws_secrets`), remembering what that finds: it must read
+        // the texts as they always were.
+        if self.aws_event || (self.hits_seen == hits && self.memory.generation() == generation) {
+            return first;
+        }
+        let search = self.memory.search_state();
+        let count = self.count;
+        let frozen = std::mem::replace(&mut self.memory.frozen, true);
+        self.mode = Reading::New;
+        let extra = self.restoring(
+            |r| {
+                let second = stages(r, text);
+                let mut extra = r.memory.spans_in(text);
+                if let Some(second) = second
+                    && let Some(ranges) = text::masked_ranges(text, &second)
+                {
+                    extra.extend(ranges);
+                }
+                extra
+            },
+            // What the first reading left, so the readings after this one
+            // are made as before.
+            |r| {
+                r.mode = Reading::Entry;
+                r.memory.frozen = frozen;
+                r.count = count;
+                r.memory.restore_search_state(search);
+            },
+        );
+        let base = first.clone().unwrap_or_else(|| text.to_string());
+        match text::with_masks(text, &base, extra) {
+            Some(out) if out != base => {
+                // The masks the second reading added count too.
+                let added = out
+                    .matches(MASK)
+                    .count()
+                    .saturating_sub(base.matches(MASK).count());
+                self.count += added;
+                Some(out)
+            }
+            _ => first,
+        }
+    }
+
+    /// Runs `run`, then `restore`, also when `run` panics (the panic then
+    /// goes on): the host catches a panic in one event and goes on with the
+    /// same redactor, which must not stay in the middle of a reading.
+    fn restoring<T>(&mut self, run: impl FnOnce(&mut Self) -> T, restore: impl FnOnce(&mut Self)) -> T {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut *self)));
+        restore(self);
+        match result {
+            Ok(value) => value,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
     /// A field named like a URL may still hold something else, such as a
     /// curl command. `None` when it comes out as it went in.
     fn url_or_text_changed(&mut self, value: &str) -> Option<String> {
@@ -570,9 +732,10 @@ impl Redactor {
     /// console argument or preview, or CSV or other text.
     pub fn redact_cdp_event(&mut self, method: &str, params: &mut Value) -> Verdict {
         let aws = holds_aws_key_id(params) || cut_in_aws_key_id(method, params);
-        self.aws_event = aws;
+        let was = self.aws_event;
+        self.aws_event = was || aws;
         let verdict = cdp::redact(self, method, params);
-        self.aws_event = false;
+        self.aws_event = was;
         if aws && verdict == Verdict::Keep {
             self.mask_aws_secrets(params);
         }
@@ -1161,6 +1324,367 @@ mod tests {
             r.redact_url("https://a.test/api/k-1234567890abc/info"),
             "https://a.test/api/[redacted]/info"
         );
+    }
+
+    /// Whether `masked` shows nothing `other` does not: every piece of it
+    /// between masks is found in `other`, in order.
+    fn shows_no_more(masked: &str, other: &str) -> bool {
+        let mut at = 0;
+        masked
+            .split(MASK)
+            .filter(|piece| !piece.is_empty())
+            .all(|piece| other[at..].find(piece).map(|i| at += i + piece.len()).is_some())
+    }
+
+    #[test]
+    fn remembered_values_do_not_break_the_rules_after_them() {
+        // A remembered value can be a piece of what a rule reads: a key's
+        // name (`Passwd: access_token`), a value with a separator in it, a
+        // token's header, a run of escapes. The rules read the text before
+        // it is masked too, so these show nothing a fresh redactor hides.
+        let cases: [(&[&str], &str, &str); 5] = [
+            (
+                &["Passwd: access_token"],
+                "access_token=abcd1234efgh",
+                "abcd1234efgh",
+            ),
+            (
+                &["password=PaSsWoRd:"],
+                "PaSsWoRd:GOCSPX-abcdefgh",
+                "GOCSPX-abcdefgh",
+            ),
+            (
+                &["password=hunter22"],
+                "curl -u user:hunter22 https://x.test",
+                "hunter22",
+            ),
+            (
+                &["password=hunter22"],
+                "%7B%22password%3A%22hunter22%22%7DAbc123xyz789QRS456tuv.GhIjKl.ASIAc1",
+                "hunter22",
+            ),
+            (
+                &["token=eyJhbGciOiJIUzI1NiJ9"],
+                "x eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig_abcdEFGH12",
+                "sig_abcdEFGH12",
+            ),
+        ];
+        for (seen, text, secret) in cases {
+            let mut r = Redactor::new();
+            for earlier in seen {
+                let _ = r.redact_text(earlier);
+            }
+            let out = r.redact_text(text);
+            let fresh = Redactor::new().redact_text(text);
+            assert!(!out.contains(secret), "{text:?} -> {out:?}");
+            assert!(
+                shows_no_more(&out, &fresh),
+                "{text:?} -> {out:?}, fresh {fresh:?}"
+            );
+        }
+        // A JSON Web Token's header alone, remembered from a nameless cookie.
+        let mut r = Redactor::new();
+        let mut headers = json!({"Set-Cookie": "eyJhbGciOiJIUzI1NiJ9"});
+        r.redact_headers(&mut headers);
+        assert_eq!(
+            r.redact_text("x eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig_abcdEFGH12"),
+            "x [redacted]"
+        );
+    }
+
+    /// A new redactor and one that makes the first reading only (as
+    /// before), with the same texts read.
+    fn new_and_old(seen: &[&str]) -> (Redactor, Redactor) {
+        let (mut new, mut old) = (Redactor::new(), Redactor::new());
+        old.memory_first_only = true;
+        for r in [&mut new, &mut old] {
+            for text in seen {
+                let _ = r.redact_text(text);
+            }
+        }
+        (new, old)
+    }
+
+    #[test]
+    fn an_event_with_an_aws_key_id_is_read_as_before() {
+        // Its texts are masked again after (40-character base64 words, as
+        // the secret key that goes with the ID), remembering what that
+        // finds: a mask from the second reading cutting such a word kept it
+        // from being masked and remembered.
+        let word = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        let cases: [(&[&str], Value, String); 3] = [
+            // The review's A1: a key name remembered.
+            (
+                &["Passwd: access_token"],
+                json!({"type": "log", "args": [{"type": "string", "value": format!("access_token={word} id AKIAIOSFODNN7EXAMPLE")}]}),
+                format!("secret {word} again"),
+            ),
+            // A3: overlapping remembered values before the word.
+            (
+                &[
+                    "password=ABCDEF0123456789/a1b2c3d4",
+                    "password=a1b2c3d4.e5f6g7h8i9j0k",
+                ],
+                json!({"type": "log", "args": [{"type": "string", "value": "x ABCDEF0123456789/a1b2c3d4.e5f6g7h8i9j0k/wJalrXUtnFEMIK7MDENGbPxRfi y AKIAIOSFODNN7EXAMPLE"}]}),
+                "z e5f6g7h8i9j0k/wJalrXUtnFEMIK7MDENGbPxRfi z".to_string(),
+            ),
+            // The review's fuzz case, minimised (fresh redactor).
+            (
+                &[],
+                json!({"type": "PasS=/VERIFY_EMAIL/1rXyZaaXcac8&+0123456789abcdef0123456789abcdef/VERIFY_EMAIL", "args": [{"value": "AKIAIOSFODNN7EXAMPLE"}]}),
+                "later +0123456789abcdef0123456789abcdef/ text".to_string(),
+            ),
+        ];
+        for (seen, event, later) in cases {
+            let (mut new, mut old) = new_and_old(seen);
+            let (mut a, mut b) = (event.clone(), event.clone());
+            let verdicts = (
+                new.redact_cdp_event("Runtime.consoleAPICalled", &mut a),
+                old.redact_cdp_event("Runtime.consoleAPICalled", &mut b),
+            );
+            assert_eq!(verdicts.0, verdicts.1);
+            assert_eq!(a, b, "{event}");
+            assert_eq!(new.memory.known_values(), old.memory.known_values(), "{event}");
+            assert!(
+                shows_no_more(&new.redact_text(&later), &old.redact_text(&later)),
+                "{later}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_json_value_with_an_aws_key_id_is_read_as_before() {
+        // redact_json masks the base64 words of such a value after it, as
+        // an event does: its entries must be read as they always were.
+        let word = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        let later = format!("secret {word} again");
+        let fuzzed: Value = serde_json::from_str(include_str!("../../tests/fixtures/aws_json_value.json"))
+            .expect("fixture is JSON");
+        let cases: [(&[&str], Value, String); 5] = [
+            // The review's J1-J4: the event cases, through redact_json.
+            (
+                &["Passwd: access_token"],
+                json!({"type": "log", "args": [{"type": "string", "value": format!("access_token={word} id AKIAIOSFODNN7EXAMPLE")}]}),
+                later.clone(),
+            ),
+            (
+                &[
+                    "password=ABCDEF0123456789/a1b2c3d4",
+                    "password=a1b2c3d4.e5f6g7h8i9j0k",
+                ],
+                json!({"m": "x ABCDEF0123456789/a1b2c3d4.e5f6g7h8i9j0k/wJalrXUtnFEMIK7MDENGbPxRfi y AKIAIOSFODNN7EXAMPLE"}),
+                "z e5f6g7h8i9j0k/wJalrXUtnFEMIK7MDENGbPxRfi z".to_string(),
+            ),
+            (
+                &[],
+                json!({"type": "PasS=/VERIFY_EMAIL/1rXyZaaXcac8&+0123456789abcdef0123456789abcdef/VERIFY_EMAIL", "args": [{"value": "AKIAIOSFODNN7EXAMPLE"}]}),
+                "later +0123456789abcdef0123456789abcdef/ text".to_string(),
+            ),
+            (
+                &["Passwd: access_token"],
+                json!({"note": format!("access_token={word}"), "id": "AKIAIOSFODNN7EXAMPLE"}),
+                later,
+            ),
+            // The review's fuzz case (session seed 424242), the value whose
+            // reading left the memory unlike before.
+            (
+                &[],
+                fuzzed,
+                "AAAAAaaaAAAaaAAaaAaAaaAaAaAaAAaaaaaAaaAa".to_string(),
+            ),
+        ];
+        for (seen, value, later) in cases {
+            let (mut new, mut old) = new_and_old(seen);
+            let (mut a, mut b) = (value.clone(), value.clone());
+            new.redact_json(&mut a);
+            old.redact_json(&mut b);
+            assert_eq!(a, b, "{value}");
+            assert_eq!(new.memory.known_values(), old.memory.known_values(), "{value}");
+            assert!(
+                shows_no_more(&new.redact_text(&later), &old.redact_text(&later)),
+                "{later}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_panic_in_a_reading_leaves_the_redactor_as_it_was() {
+        // The host catches a panic in one event and goes on with the same
+        // redactor: one stuck in the second reading would read every entry
+        // after it that way only, and remember nothing.
+        for panic_in in [Reading::Main, Reading::New] {
+            let (mut r, mut old) = new_and_old(&["password=hunter22"]);
+            // As the first reading left it: a panic in the second puts back
+            // what that one took.
+            let _ = old.redact_text_changed("x hunter22 y", text::TextKind::Free);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                r.entry("x hunter22 y", |r, text| {
+                    assert_ne!(r.mode, panic_in, "a pass panics");
+                    r.redact_text_changed(text, text::TextKind::Free)
+                })
+            }));
+            assert!(result.is_err());
+            assert_eq!(r.mode, Reading::Entry);
+            assert!(!r.memory.frozen);
+            if panic_in == Reading::New {
+                assert_eq!(r.memory.search_state(), old.memory.search_state());
+            }
+            // It still learns, and masks what it learnt.
+            let _ = r.redact_text("token=abcdef123456ghij");
+            assert_eq!(r.redact_text("see abcdef123456ghij"), "see [redacted]");
+        }
+    }
+
+    #[test]
+    fn a_second_reading_leaves_the_search_budget_as_it_was() {
+        // Every search moves the choice between a direct search and the
+        // automaton on; extra searches in a second reading made later first
+        // readings choose otherwise, and spend the budget in another order.
+        for (passwords, repeats) in [(13, 700), (13, 650), (14, 600), (20, 400)] {
+            let (mut new, mut old) = new_and_old(&["password=hunter22x"]);
+            for r in [&mut new, &mut old] {
+                for k in 2..2 + passwords {
+                    let _ = r.redact_text(&format!("password={}", "xQ7".repeat(k)));
+                }
+            }
+            let text = format!("{} /hunter22x/ ok", "xQ7".repeat(repeats));
+            for _ in 0..4 {
+                let (a, b) = (new.redact_text(&text), old.redact_text(&text));
+                assert_eq!(
+                    a.contains("hunter22x"),
+                    b.contains("hunter22x"),
+                    "{passwords} {repeats}"
+                );
+                assert!(shows_no_more(&a, &b));
+            }
+        }
+    }
+
+    #[test]
+    fn a_form_body_is_read_as_one_entry() {
+        // The text passes, then the form rules: read as two entries, the
+        // second reading's masks (`ToKeN=` masked) kept the form rules from
+        // masking and remembering the value after them.
+        let body = "ACCESS_TOKEN=ToKeN=<AcCESS_ToKeN";
+        let (mut new, mut old) = (Redactor::new(), Redactor::new());
+        old.memory_first_only = true;
+        for r in [&mut new, &mut old] {
+            let _ = r.redact_text("password:ACCESS_TOKEN");
+        }
+        let (a, b) = (new.redact_body(body, None), old.redact_body(body, None));
+        assert_eq!(a, "[redacted]=[redacted]");
+        assert!(shows_no_more(&a, &b), "{a:?} {b:?}");
+        assert_eq!(new.memory.known_values(), old.memory.known_values());
+    }
+
+    #[test]
+    fn masks_of_two_readings_are_joined() {
+        let union = |original, a, b| text::union_of_masks(original, a, b);
+        let t = "access_token=abcd1234efgh";
+        assert_eq!(
+            union(t, "[redacted]=abcd1234efgh", "access_token=[redacted]").as_deref(),
+            Some("[redacted]=[redacted]")
+        );
+        // Overlapping masks become one, and so do masks side by side, which
+        // say nothing about where one ends; masks the other reading adds
+        // nothing to are kept as they are.
+        assert_eq!(
+            union("a bc d", "a [redacted] d", "a b[redacted]").as_deref(),
+            Some("a [redacted]")
+        );
+        assert_eq!(
+            union("ab", "[redacted][redacted]", "ab").as_deref(),
+            Some("[redacted][redacted]")
+        );
+        assert_eq!(
+            union("abc", "[redacted][redacted]c", "a[redacted]").as_deref(),
+            Some("[redacted]")
+        );
+        assert_eq!(
+            union("abc", "a[redacted]c", "[redacted]bc").as_deref(),
+            Some("[redacted][redacted]c")
+        );
+        assert_eq!(union("ab", "a[redacted]", "ab").as_deref(), Some("a[redacted]"));
+        // Text that is not the original with masks in it.
+        assert_eq!(union("abc", "x[redacted]", "abc"), None);
+        assert_eq!(union("abc", "ab", "a[redacted]"), None);
+        assert_eq!(text::masked_ranges("abc", "ab"), None);
+        assert_eq!(text::masked_ranges("abc", "abc"), Some(vec![]));
+        assert_eq!(union("abc", "abcd", "abc"), None);
+    }
+
+    /// Texts read with the remembered values masked first and last show
+    /// nothing that masking them first only (as before) hides, whatever was
+    /// remembered before.
+    #[test]
+    fn reading_twice_shows_no_more_than_masking_first() {
+        const PIECES: &[&str] = &[
+            "password=hunter22",
+            "hunter22",
+            "Passwd: access_token",
+            "access_token",
+            "=",
+            ": ",
+            " ",
+            "abcd1234efgh",
+            "curl -u user:hunter22",
+            "Bearer ",
+            "abcdefgh12345678",
+            "%22",
+            "%7B%22password%3A%22",
+            "eyJhbGciOiJIUzI1NiJ9",
+            ".eyJzdWIiOiIxIn0",
+            ".sig_abcdEFGH12",
+            "token=",
+            "&",
+            "?",
+            "https://x.test/cb",
+            "4111111111111111",
+            "PaSsWoRd:",
+            "GOCSPX-abcdefgh",
+            "Cookie: sid=",
+            "; theme=dark",
+            "\"",
+            "'",
+            "xapp-BeArEr curl -u user:pa55",
+            "password:ACCESS_TOKEN",
+            "ACCESS_TOKEN=",
+            "ToKeN=",
+            "<AcCESS_ToKeN",
+            "/reset/",
+            "Zk3jd8sK2mQp",
+            "<password>",
+            "</password>",
+            "日本",
+            "\n",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut changed = 0;
+        for _ in 0..300 {
+            let (mut new, mut old) = (Redactor::new(), Redactor::new());
+            old.memory_first_only = true;
+            for _ in 0..12 {
+                let text: String = (0..1 + next(10)).map(|_| PIECES[next(PIECES.len())]).collect();
+                // As text, or as a body (a form body is read by two stages).
+                let (a, b) = if next(2) == 0 {
+                    (new.redact_text(&text), old.redact_text(&text))
+                } else {
+                    (new.redact_body(&text, None), old.redact_body(&text, None))
+                };
+                assert!(shows_no_more(&a, &b), "{text:?}: {a:?} shows more than {b:?}");
+                // The second reading remembers nothing, so both keep the same
+                // values and later texts are read with the same memory.
+                assert_eq!(new.memory.known_values(), old.memory.known_values(), "{text:?}");
+                changed += usize::from(a != b);
+            }
+        }
+        assert!(changed > 20, "texts read differently: {changed}");
     }
 
     #[test]

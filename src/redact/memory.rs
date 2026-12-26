@@ -116,6 +116,10 @@ pub enum Recall {
 pub struct SecretMemory {
     /// Every remembered value, for exact lookups.
     known: HashSet<String>,
+    /// How many values were remembered so far.
+    generation: u64,
+    /// While set, nothing more is remembered ([`SecretMemory::remember`]).
+    pub(super) frozen: bool,
     /// Older values, oldest first, in the large automaton.
     settled: Tier,
     /// The newest values, in the small tier.
@@ -130,6 +134,8 @@ impl Default for SecretMemory {
     fn default() -> Self {
         Self {
             known: HashSet::new(),
+            generation: 0,
+            frozen: false,
             // Searched often and rebuilt rarely: always through its automaton.
             settled: Tier::new(0),
             // Changed on every insert: short texts are searched value by value,
@@ -376,7 +382,7 @@ impl SecretMemory {
     /// Remembers `value` if `recall` allows it. Returns whether it was added.
     pub fn remember(&mut self, value: &str, recall: Recall) -> bool {
         let value = value.trim();
-        if value.len() > MAX_VALUE_LEN || is_ordinary_value(value) {
+        if self.frozen || value.len() > MAX_VALUE_LEN || is_ordinary_value(value) {
             return false;
         }
         let worth_remembering = match recall {
@@ -389,6 +395,7 @@ impl SecretMemory {
             return false;
         }
         self.known.insert(value.to_string());
+        self.generation += 1;
         self.recent.push(value.to_string());
         if self.recent.values.len() >= RECENT_BATCH {
             self.settle_recent();
@@ -409,16 +416,69 @@ impl SecretMemory {
         self.settled.invalidate();
     }
 
+    /// Every remembered value, sorted.
+    #[cfg(test)]
+    pub(super) fn known_values(&self) -> Vec<String> {
+        let mut values: Vec<String> = self.known.iter().cloned().collect();
+        values.sort();
+        values
+    }
+
+    /// The tiers' choice between a direct search and the automaton, which
+    /// every search moves on: a second reading puts it back, so the first
+    /// readings after it choose as they always did.
+    pub(super) fn search_state(&self) -> [(bool, usize); 2] {
+        [
+            (self.settled.built, self.settled.direct_search_left),
+            (self.recent.built, self.recent.direct_search_left),
+        ]
+    }
+
+    pub(super) fn restore_search_state(&mut self, state: [(bool, usize); 2]) {
+        [
+            (self.settled.built, self.settled.direct_search_left),
+            (self.recent.built, self.recent.direct_search_left),
+        ] = state;
+    }
+
+    /// Changes whenever a value is remembered.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn contains(&self, value: &str) -> bool {
         self.known.contains(value.trim())
     }
 
-    /// Replaces every remembered value in `text` with `mask`, longest match
-    /// first. Returns the new text, `None` when nothing was replaced, and how
-    /// many values were replaced.
+    /// Replaces every remembered value in `text` with `mask`
+    /// ([`SecretMemory::spans_in`]). Returns the new text, `None` when nothing
+    /// was replaced, and how many masks were put in.
     pub fn mask_in(&mut self, text: &str, mask: &str) -> (Option<String>, usize) {
-        if self.known.is_empty() {
+        let spans = self.spans(text, false);
+        if spans.is_empty() {
             return (None, 0);
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0;
+        for span in &spans {
+            out.push_str(&text[last..span.start]);
+            out.push_str(mask);
+            last = span.end;
+        }
+        out.push_str(&text[last..]);
+        (Some(out), spans.len())
+    }
+
+    /// Where remembered values occur in `text` as whole tokens, in order:
+    /// values that overlap (a longer value holding part of another) are one
+    /// span over both, so neither is left partly shown.
+    pub fn spans_in(&mut self, text: &str) -> Vec<Range<usize>> {
+        self.spans(text, true)
+    }
+
+    fn spans(&mut self, text: &str, merge: bool) -> Vec<Range<usize>> {
+        if self.known.is_empty() {
+            return Vec::new();
         }
         let mut budget = text
             .len()
@@ -435,25 +495,21 @@ impl SecretMemory {
             self.find_whole_runs(text, &mut found.spans);
         }
         let mut found = found.spans;
-        if found.is_empty() {
-            return (None, 0);
-        }
         // Leftmost first, and the longest of those that start at the same place.
         found.sort_by_key(|span| (span.start, std::cmp::Reverse(span.end)));
-        let mut out = String::with_capacity(text.len());
-        let mut last = 0;
-        let mut hits = 0;
+        let mut spans: Vec<Range<usize>> = Vec::with_capacity(found.len());
         for span in found {
-            if span.start < last {
-                continue;
+            match spans.last_mut() {
+                // Overlapping a value masked already: one mask covers both.
+                Some(last) if span.start < last.end => {
+                    if merge {
+                        last.end = last.end.max(span.end)
+                    }
+                }
+                _ => spans.push(span),
             }
-            out.push_str(&text[last..span.start]);
-            out.push_str(mask);
-            last = span.end;
-            hits += 1;
         }
-        out.push_str(&text[last..]);
-        (Some(out), hits)
+        spans
     }
 
     /// The fallback once the budget is spent: every run of characters between
@@ -815,6 +871,34 @@ mod tests {
             values.len()
         );
         assert!(texts > 800, "texts with a value: {texts}");
+    }
+
+    #[test]
+    fn overlapping_values_are_masked_as_one() {
+        // A composite value (`sid` and a path, remembered from a cookie)
+        // ends inside another (a token): masked first and the other left
+        // out, the rest of the token was shown.
+        let mut memory = SecretMemory::default();
+        assert!(memory.remember("ABCDEF0123456789/a1b2c3d4", Recall::IfTokenLike));
+        assert!(memory.remember("a1b2c3d4.e5f6g7h8i9j0k", Recall::IfTokenLike));
+        let text = "x ABCDEF0123456789/a1b2c3d4.e5f6g7h8i9j0k y";
+        assert_eq!(memory.spans_in(text), vec![2..41]);
+        // Masking first, as the redactor always did, leaves the overlapping
+        // value out: the second reading's spans cover the rest.
+        let (out, hits) = memory.mask_in(text, "[m]");
+        assert_eq!(out.as_deref(), Some("x [m].e5f6g7h8i9j0k y"));
+        assert_eq!(hits, 1);
+    }
+
+    #[test]
+    fn a_frozen_memory_remembers_nothing() {
+        let mut memory = SecretMemory {
+            frozen: true,
+            ..Default::default()
+        };
+        assert!(!memory.remember("abc123def456ghi", Recall::IfTokenLike));
+        memory.frozen = false;
+        assert!(memory.remember("abc123def456ghi", Recall::IfTokenLike));
     }
 
     #[test]

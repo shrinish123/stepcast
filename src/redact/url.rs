@@ -102,6 +102,10 @@ impl Redactor {
     /// [`Redactor::redact_url`], or `None` when the URL comes out as it went
     /// in (most do), so it need not be copied.
     pub(super) fn url_changed(&mut self, url: &str) -> Option<String> {
+        self.entry(url, |r, url| r.url_changed_inner(url))
+    }
+
+    fn url_changed_inner(&mut self, url: &str) -> Option<String> {
         if has_opaque_scheme(url) {
             return self.opaque_url_changed(url);
         }
@@ -174,10 +178,7 @@ impl Redactor {
 
     /// [`Redactor::mask_known_tokens`], or `None` when nothing was masked.
     fn known_tokens_changed(&mut self, text: &str) -> Option<String> {
-        let (masked, hits) = self.memory.mask_in(text, MASK);
-        self.count += hits;
-        self.token_shapes_masked(masked.as_deref().unwrap_or(text))
-            .or(masked)
+        self.around_memory(text, |r, text| r.token_shapes_masked(text))
     }
 
     /// `data:text/html,…?token=…` and `javascript:` URLs are scanned as
