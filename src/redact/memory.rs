@@ -22,6 +22,13 @@
 //! Suffixes rather than prefixes, because tokens of one kind often share a
 //! prefix (a JWT header, `sk_live_`) but end randomly.
 //!
+//! Before either tier is searched, one pass over the text looks up the last
+//! [`GRAM`] bytes before every position in a bit table of the last bytes of
+//! every value ([`EndFilter`]); the automatons then read only the stretches
+//! before the positions where a value could end, which in ordinary text are
+//! few. They find there the same matches, in the same order, as they would
+//! reading the whole text.
+//!
 //! The work per text is bounded: every candidate match costs one unit of a
 //! budget of [`BUDGET_PER_BYTE`] units per byte. Ordinary text spends almost
 //! nothing; pathological text (megabytes of one repeated character that many
@@ -66,6 +73,10 @@ const BUDGET_BASE: usize = 4096;
 const DIRECT_SEARCH_WORK: usize = 1 << 16;
 /// What one value costs a direct search at least, however short the text.
 const DIRECT_SEARCH_MIN_COST: usize = 64;
+/// How many bytes at the end of each value the [`EndFilter`] holds.
+const GRAM: usize = 6;
+/// The [`EndFilter`] holds `2^FILTER_BITS` bits (32 KiB).
+const FILTER_BITS: u32 = 18;
 
 /// Placeholders and words that sit in password fields without being passwords.
 const NOT_PASSWORDS: [&str; 16] = [
@@ -109,6 +120,10 @@ pub struct SecretMemory {
     settled: Tier,
     /// The newest values, in the small tier.
     recent: Tier,
+    /// Where in a text a value of either tier could end.
+    filter: EndFilter,
+    /// The stretches of the last text the automatons read, kept for reuse.
+    stretches: Vec<Range<usize>>,
 }
 
 impl Default for SecretMemory {
@@ -120,8 +135,101 @@ impl Default for SecretMemory {
             // Changed on every insert: short texts are searched value by value,
             // and the automaton is built only for long ones.
             recent: Tier::new(DIRECT_SEARCH_WORK),
+            filter: EndFilter::default(),
+            stretches: Vec::new(),
         }
     }
+}
+
+/// The last [`GRAM`] bytes of every value of both tiers, hashed into a bit
+/// table: where the [`GRAM`] bytes before a position of a text are not in it,
+/// no value ends there. Other bytes may share a bit (and cost a look), but a
+/// value's own are never missing, so nothing is found that the automatons
+/// would not find reading the whole text, and nothing is missed.
+#[derive(Debug, Default)]
+struct EndFilter {
+    /// `2^FILTER_BITS` bits, allocated with the first value.
+    bits: Vec<u64>,
+    /// A value shorter than [`GRAM`] bytes is remembered: it could end anywhere.
+    everywhere: bool,
+    /// The tiers' versions the bits were set from.
+    versions: (u64, u64),
+    /// Read every text whole, as before the filter, to compare with.
+    #[cfg(test)]
+    off: bool,
+}
+
+impl EndFilter {
+    /// Sets the bits from the values of both tiers, if they changed since.
+    fn update(&mut self, settled: &Tier, recent: &Tier) {
+        if self.versions == (settled.version, recent.version) {
+            return;
+        }
+        self.versions = (settled.version, recent.version);
+        self.everywhere = false;
+        if self.bits.is_empty() {
+            self.bits = vec![0; 1 << (FILTER_BITS - 6)];
+        } else {
+            self.bits.fill(0);
+        }
+        for value in settled.values.iter().chain(&recent.values) {
+            let bytes = value.as_bytes();
+            if bytes.len() < GRAM {
+                self.everywhere = true;
+                return;
+            }
+            let slot = filter_slot(gram(&bytes[bytes.len() - GRAM..]));
+            self.bits[slot >> 6] |= 1 << (slot & 63);
+        }
+    }
+
+    /// Sets `out` to the stretches of `text` an automaton must read to find
+    /// every value that ends in it: from [`INDEXED_SUFFIX`] bytes before each
+    /// position where a value could end up to that position, joined where
+    /// they meet.
+    fn stretches(&self, text: &[u8], out: &mut Vec<Range<usize>>) {
+        out.clear();
+        #[cfg(test)]
+        if self.off {
+            out.push(0..text.len());
+            return;
+        }
+        if self.everywhere {
+            out.push(0..text.len());
+            return;
+        }
+        if self.bits.is_empty() || text.len() < GRAM {
+            return;
+        }
+        let mut window = gram(&text[..GRAM - 1]);
+        for (end, &byte) in text.iter().enumerate().skip(GRAM - 1).map(|(i, b)| (i + 1, b)) {
+            window = ((window << 8) | u64::from(byte)) & GRAM_MASK;
+            let slot = filter_slot(window);
+            if self.bits[slot >> 6] & (1 << (slot & 63)) == 0 {
+                continue;
+            }
+            let start = end.saturating_sub(INDEXED_SUFFIX);
+            match out.last_mut() {
+                Some(last) if start <= last.end => last.end = end,
+                _ => out.push(start..end),
+            }
+        }
+    }
+}
+
+/// The low [`GRAM`] bytes of a rolling window.
+const GRAM_MASK: u64 = (1 << (8 * GRAM)) - 1;
+
+/// Up to [`GRAM`] bytes as a number, first byte highest.
+fn gram(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(0, |window, &byte| (window << 8) | u64::from(byte))
+}
+
+/// The bit of the [`EndFilter`] a gram sets.
+fn filter_slot(gram: u64) -> usize {
+    (gram.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - FILTER_BITS)) as usize
 }
 
 /// A list of values and the automaton that finds them, built on first use.
@@ -129,6 +237,12 @@ impl Default for SecretMemory {
 struct Tier {
     values: VecDeque<String>,
     matcher: Option<AhoCorasick>,
+    /// Whether the automaton counts as built since the last change: it is
+    /// built when first needed, but the choice between it and a direct
+    /// search goes by when it was first called for, read or not.
+    built: bool,
+    /// Counts changes, for the [`EndFilter`].
+    version: u64,
     /// How much direct searching is allowed between changes (0: never).
     direct_search_work: usize,
     /// How much of it is left since the last change.
@@ -148,6 +262,8 @@ impl Tier {
         Self {
             values: VecDeque::new(),
             matcher: None,
+            built: false,
+            version: 0,
             direct_search_work,
             direct_search_left: direct_search_work,
         }
@@ -161,12 +277,15 @@ impl Tier {
     /// Drops the automaton after a change; it is rebuilt when next needed.
     fn invalidate(&mut self) {
         self.matcher = None;
+        self.built = false;
+        self.version += 1;
         self.direct_search_left = self.direct_search_work;
     }
 
     /// Adds every whole-token place a value occurs in `text` to `found`,
-    /// overlaps included, spending one unit of `budget` per candidate.
-    fn search(&mut self, text: &str, budget: &mut usize, found: &mut Found) {
+    /// overlaps included, spending one unit of `budget` per candidate. Only
+    /// `stretches` of the text can hold one ([`EndFilter::stretches`]).
+    fn search(&mut self, text: &str, stretches: &[Range<usize>], budget: &mut usize, found: &mut Found) {
         if self.values.is_empty() || found.exhausted {
             return;
         }
@@ -174,9 +293,16 @@ impl Tier {
             .values
             .len()
             .saturating_mul(text.len().max(DIRECT_SEARCH_MIN_COST));
-        if self.matcher.is_none() && direct_cost <= self.direct_search_left {
+        if !self.built && direct_cost <= self.direct_search_left {
             self.direct_search_left -= direct_cost;
+            if stretches.is_empty() {
+                return;
+            }
             return self.search_directly(text, budget, found);
+        }
+        self.built = true;
+        if stretches.is_empty() {
+            return;
         }
         let values = &self.values;
         let matcher = self.matcher.get_or_insert_with(|| {
@@ -188,22 +314,30 @@ impl Tier {
         });
         // Pattern IDs follow the order of `values`; a suffix match counts only
         // when the whole value comes before it and stands as a whole token.
-        for m in matcher.find_overlapping_iter(text) {
-            if *budget == 0 {
-                found.exhausted = true;
-                return;
-            }
-            *budget -= 1;
-            let value = &values[m.pattern().as_usize()];
-            let Some(start) = m.end().checked_sub(value.len()) else {
-                continue;
-            };
-            // The cheap boundary checks first; the comparison only for values
-            // longer than the indexed suffix.
-            if is_whole_token(text.as_bytes(), start, m.end())
-                && (value.len() <= INDEXED_SUFFIX || text.get(start..m.end()) == Some(value.as_str()))
-            {
-                found.spans.push(start..m.end());
+        // A stretch starts at least as far before each place a value could
+        // end as the longest suffix, so the automaton is in the same state
+        // there as if it had read the text from its start, and reports the
+        // same matches in the same order.
+        for stretch in stretches {
+            let offset = stretch.start;
+            for m in matcher.find_overlapping_iter(&text.as_bytes()[stretch.clone()]) {
+                if *budget == 0 {
+                    found.exhausted = true;
+                    return;
+                }
+                *budget -= 1;
+                let end = offset + m.end();
+                let value = &values[m.pattern().as_usize()];
+                let Some(start) = end.checked_sub(value.len()) else {
+                    continue;
+                };
+                // The cheap boundary checks first; the comparison only for
+                // values longer than the indexed suffix.
+                if is_whole_token(text.as_bytes(), start, end)
+                    && (value.len() <= INDEXED_SUFFIX || text.get(start..end) == Some(value.as_str()))
+                {
+                    found.spans.push(start..end);
+                }
             }
         }
     }
@@ -291,8 +425,12 @@ impl SecretMemory {
             .saturating_mul(BUDGET_PER_BYTE)
             .saturating_add(BUDGET_BASE);
         let mut found = Found::default();
-        self.settled.search(text, &mut budget, &mut found);
-        self.recent.search(text, &mut budget, &mut found);
+        self.filter.update(&self.settled, &self.recent);
+        let mut stretches = std::mem::take(&mut self.stretches);
+        self.filter.stretches(text.as_bytes(), &mut stretches);
+        self.settled.search(text, &stretches, &mut budget, &mut found);
+        self.recent.search(text, &stretches, &mut budget, &mut found);
+        self.stretches = stretches;
         if found.exhausted {
             self.find_whole_runs(text, &mut found.spans);
         }
@@ -589,6 +727,94 @@ mod tests {
             );
             assert_eq!(out, "user [m], p=[m]; \"[m]\" %22[m]%22 \\\"[m]\\\"");
         }
+    }
+
+    /// Texts and values that make the search work: values sharing suffixes,
+    /// longer than the indexed suffix, inside and next to other tokens, after
+    /// escapes, in non-ASCII text, and runs that exhaust the budget.
+    #[test]
+    fn the_end_filter_changes_nothing_found() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        const ALPHABET: &[u8] = b"abcXYZ0123456789_-.";
+        let token = |next: &mut dyn FnMut(usize) -> usize, len: usize| -> String {
+            (0..len).map(|_| ALPHABET[next(ALPHABET.len())] as char).collect()
+        };
+        let (mut plain, mut filtered) = (SecretMemory::default(), SecretMemory::default());
+        plain.filter.off = true;
+        let mut values: Vec<String> = Vec::new();
+        let tail = "Zz9-shared-tail-0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut texts = 0;
+        for round in 0..4_000 {
+            // New values now and then, faster at first.
+            if next(if round < 300 { 2 } else { 3 }) == 0 {
+                let value = match next(6) {
+                    0 => format!("{}1", {
+                        let len = 5 + next(5);
+                        token(&mut next, len)
+                    }),
+                    1 => format!("{}{tail}", {
+                        let len = 1 + next(20);
+                        token(&mut next, len)
+                    }),
+                    2 => "a1".repeat(6 + next(8)),
+                    3 => format!("ü{}9", {
+                        let len = 10 + next(10);
+                        token(&mut next, len)
+                    }),
+                    _ => format!("{}7", {
+                        let len = 11 + next(60);
+                        token(&mut next, len)
+                    }),
+                };
+                let added = plain.remember(&value, Recall::IfPasswordLike);
+                assert_eq!(filtered.remember(&value, Recall::IfPasswordLike), added);
+                if added {
+                    values.push(value);
+                }
+            }
+            let mut text = String::new();
+            let pieces = if next(100) == 0 { 1_000 } else { next(30) };
+            for _ in 0..pieces {
+                match next(12) {
+                    0..=2 if !values.is_empty() => text.push_str(&values[next(values.len())]),
+                    3 if !values.is_empty() => {
+                        let value = &values[next(values.len())];
+                        let mut cut = next(value.len());
+                        while !value.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        text.push_str(&value[cut..]);
+                    }
+                    4 => text.push_str(["%22", "\\", "\"", " ", "=", "&", "日本", "\n"][next(8)]),
+                    5 => text.push_str(&"a1".repeat(next(400))),
+                    _ => text.push_str(&{
+                        let len = next(12);
+                        token(&mut next, len)
+                    }),
+                }
+            }
+            let expected = plain.mask_in(&text, "[m]");
+            assert_eq!(filtered.mask_in(&text, "[m]"), expected, "{text:?}");
+            for (a, b) in [
+                (&plain.settled, &filtered.settled),
+                (&plain.recent, &filtered.recent),
+            ] {
+                assert_eq!((a.built, a.direct_search_left), (b.built, b.direct_search_left));
+            }
+            texts += usize::from(expected.1 > 0);
+        }
+        assert!(
+            values.len() > MAX_ENTRIES + RECENT_BATCH,
+            "values remembered: {}",
+            values.len()
+        );
+        assert!(texts > 800, "texts with a value: {texts}");
     }
 
     #[test]
