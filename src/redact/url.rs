@@ -353,7 +353,7 @@ impl Redactor {
     }
 
     /// [`Redactor::redact_path`], or `None` when nothing was masked.
-    fn path_changed(&mut self, path: &str) -> Option<String> {
+    pub(super) fn path_changed(&mut self, path: &str) -> Option<String> {
         let params = self.path_params_changed(path);
         self.path_tokens_changed(params.as_deref().unwrap_or(path))
             .or(params)

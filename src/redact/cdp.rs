@@ -444,6 +444,40 @@ fn is_picture(bytes: &[u8]) -> bool {
         || bytes.starts_with(b"\x00\x00\x01\x00")
 }
 
+/// Whether `base64` is valid standard base64 whose bytes start as a picture
+/// does ([`is_picture`]): what decoding it whole and looking at the start
+/// would say, but decoded a chunk at a time into a small buffer, so an
+/// image of megabytes is not copied to be checked, and not decoded past
+/// its first chunk when that is not a picture.
+fn decodes_to_picture(base64: &[u8]) -> bool {
+    use base64::Engine;
+    /// A multiple of 4: every chunk but the last is whole base64 quads.
+    const CHUNK: usize = 4096;
+    let engine = &base64::engine::general_purpose::STANDARD;
+    let mut buffer = [0u8; CHUNK / 4 * 3];
+    let mut rest = base64;
+    let mut first = true;
+    loop {
+        let last = rest.len() <= CHUNK;
+        let (chunk, tail) = rest.split_at(rest.len().min(CHUNK));
+        // Padding is only valid at the end of the whole text.
+        if !last && chunk.contains(&b'=') {
+            return false;
+        }
+        let Ok(len) = engine.decode_slice(chunk, &mut buffer) else {
+            return false;
+        };
+        if first && !is_picture(&buffer[..len]) {
+            return false;
+        }
+        if last {
+            return true;
+        }
+        first = false;
+        rest = tail;
+    }
+}
+
 /// A response body: text is redacted as a request body is, by its type and
 /// shape; a raster image is kept if it is base64; any other binary body is
 /// dropped, as there is no telling what it holds.
@@ -521,10 +555,7 @@ fn response_body(r: &mut Redactor, params: &mut Map<String, Value>) {
         return;
     }
     // The type is the server's word; the bytes must say they are a picture.
-    let image = KEPT_IMAGES.contains(&mime.as_str())
-        && base64::engine::general_purpose::STANDARD
-            .decode(body.as_bytes())
-            .is_ok_and(|bytes| is_picture(&bytes));
+    let image = KEPT_IMAGES.contains(&mime.as_str()) && decodes_to_picture(body.as_bytes());
     if !image {
         params.remove("body");
         params.insert("omitted".into(), Value::String("binary body".into()));
@@ -576,6 +607,58 @@ fn joined_entries(entries: Option<&Value>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
+
+    /// Decoding a chunk at a time says what decoding the whole text does,
+    /// for valid and broken base64 of pictures and other bytes, of lengths
+    /// around the chunk size.
+    #[test]
+    fn a_picture_is_recognised_as_by_decoding_it_whole() {
+        let engine = &base64::engine::general_purpose::STANDARD;
+        let whole = |text: &[u8]| engine.decode(text).is_ok_and(|bytes| super::is_picture(&bytes));
+        let mut seed = 0x853c_49e6_748f_ea9bu64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let heads: [&[u8]; 4] = [b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF89a", b"not a picture"];
+        let mut pictures = 0;
+        for _ in 0..3_000 {
+            let mut bytes = heads[next(heads.len())].to_vec();
+            let len = [
+                0, 1, 2, 3, 3_060, 3_069, 3_070, 3_071, 3_072, 6_140, 6_150, 20_000,
+            ][next(12)]
+                + next(4);
+            bytes.extend((0..len).map(|_| next(256) as u8));
+            let mut text = engine.encode(&bytes).into_bytes();
+            match next(6) {
+                0 => {
+                    let at = next(text.len());
+                    text[at] = b"=!-_ \n"[next(6)];
+                }
+                1 => {
+                    let cut = 1 + next(3.min(text.len() - 1));
+                    text.truncate(text.len() - cut);
+                }
+                2 => {
+                    let at = next(text.len());
+                    text.insert(at, b'=');
+                }
+                _ => {}
+            }
+            assert_eq!(
+                super::decodes_to_picture(&text),
+                whole(&text),
+                "{} bytes",
+                text.len()
+            );
+            pictures += usize::from(whole(&text));
+        }
+        assert!(pictures > 1_000, "pictures: {pictures}");
+    }
+
     use super::super::{MASK, Redactor, Verdict};
     use serde_json::json;
 
