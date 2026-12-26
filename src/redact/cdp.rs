@@ -663,6 +663,27 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_text_body_with_a_character_across_byte_15_is_redacted() {
+        // Byte 15 falls inside `日`: reading the start as HTML panicked, and
+        // the event was lost.
+        for mime in [Some("text/plain"), None] {
+            let mut r = Redactor::new();
+            let mut params = json!({"requestId": "1", "body": "abcdefghijklmn日本語 password=hunter22", "base64Encoded": false});
+            if let Some(mime) = mime {
+                params["mimeType"] = json!(mime);
+            }
+            assert_eq!(
+                r.redact_cdp_event("Network.responseBody", &mut params),
+                Verdict::Keep
+            );
+            assert_eq!(
+                params["body"],
+                json!(format!("abcdefghijklmn日本語 password={MASK}"))
+            );
+        }
+    }
+
+    #[test]
     fn request_will_be_sent() {
         let mut r = Redactor::new();
         let mut p = json!({
