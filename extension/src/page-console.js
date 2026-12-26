@@ -10,7 +10,10 @@
 // What it misses next to the debugger: calls made before it was injected
 // (at the page's idle time) and through console methods the page replaces
 // later; the browser's own messages (Log.entryAdded: blocked requests,
-// security warnings); and the stack of a console call.
+// security warnings); the stack of a log, info or debug call (errors,
+// warnings, traces and failed assertions have theirs); properties past
+// MAX_PROPERTIES, and anything deeper than one level, which the debugger's
+// previews do not hold either, but DevTools could still expand.
 
 import { TimeoutError, withTimeout } from './timing.js';
 
@@ -24,7 +27,13 @@ const CONSOLE_TYPES = new Set([
 ]);
 const MAX_ARGS = 20;
 const MAX_TEXT = 4000;
-const MAX_PROPERTIES = 5;
+/** Properties of a preview, and of the preview of a value a property holds, as page-console.js reads them. */
+const MAX_PROPERTIES = 100;
+const MAX_NESTED_PROPERTIES = 10;
+/** Levels of nested previews kept below a logged object, as content/page-console.js sends them. */
+const MAX_LEVELS = 1;
+const MAX_FRAMES = 20;
+const MAX_FRAME_TEXT = 2000;
 /** Entries taken from one batch; a page script sends no more than this. */
 export const MAX_ENTRIES = 200;
 
@@ -44,20 +53,64 @@ function remoteObject(value) {
     const kept = text(value[field]);
     if (kept !== undefined) object[field] = kept;
   }
-  const properties = value.preview?.properties;
-  if (Array.isArray(properties)) {
-    object.preview = {
-      type: 'object',
-      ...(object.subtype === 'array' ? { subtype: 'array' } : {}),
-      overflow: value.preview.overflow === true || properties.length > MAX_PROPERTIES,
-      properties: properties.slice(0, MAX_PROPERTIES).map((property) => ({
-        name: text(property?.name) ?? '',
-        type: REMOTE_TYPES.has(property?.type) ? property.type : 'undefined',
-        value: text(property?.value) ?? '',
-      })),
-    };
+  const preview = objectPreview(value.preview, MAX_PROPERTIES, 0);
+  if (preview) {
+    if (object.subtype === 'array') preview.subtype = 'array';
+    else delete preview.subtype;
+    object.preview = preview;
   }
   return object;
+}
+
+/**
+ * A Runtime.ObjectPreview from the page, `limit` properties at most; each
+ * property may hold the preview of its own value (`valuePreview`), down to
+ * MAX_LEVELS levels below the logged object (`level` 0 is its own). Null
+ * when it has no properties list.
+ */
+function objectPreview(value, limit, level) {
+  const top = level === 0;
+  const properties = value?.properties;
+  if (!Array.isArray(properties)) return null;
+  const preview = { type: 'object' };
+  if (SUBTYPES.has(value.subtype)) preview.subtype = value.subtype;
+  if (!top) {
+    const description = text(value.description);
+    if (description !== undefined) preview.description = description;
+  }
+  preview.overflow = value.overflow === true || properties.length > limit;
+  preview.properties = properties.slice(0, limit).map((property) => {
+    const kept = {
+      name: text(property?.name) ?? '',
+      type: REMOTE_TYPES.has(property?.type) ? property.type : 'undefined',
+    };
+    if (SUBTYPES.has(property?.subtype)) kept.subtype = property.subtype;
+    kept.value = text(property?.value) ?? '';
+    if (level < MAX_LEVELS) {
+      const inner = objectPreview(property?.valuePreview, MAX_NESTED_PROPERTIES, level + 1);
+      if (inner) kept.valuePreview = inner;
+    }
+    return kept;
+  });
+  return preview;
+}
+
+/** A Runtime.StackTrace from the page, MAX_FRAMES frames at most, or undefined when it has none. */
+function stackTrace(value) {
+  const frames = value?.callFrames;
+  if (!Array.isArray(frames)) return undefined;
+  const short = (field) => (typeof field === 'string' ? field.slice(0, MAX_FRAME_TEXT) : '');
+  const number = (field) => (Number.isSafeInteger(field) && field >= 0 ? field : 0);
+  const callFrames = frames
+    .slice(0, MAX_FRAMES)
+    .filter((frame) => frame && typeof frame === 'object')
+    .map((frame) => ({
+      functionName: short(frame.functionName),
+      url: short(frame.url),
+      lineNumber: number(frame.lineNumber),
+      columnNumber: number(frame.columnNumber),
+    }));
+  return callFrames.length > 0 ? { callFrames } : undefined;
 }
 
 /** How far the time a page gives an entry may be from now: the page's clock is the browser's, but the page sets it. */
@@ -76,7 +129,10 @@ function entryTime(t, now) {
 export function consoleEvent(entry, now = Date.now()) {
   const t = entryTime(entry?.t, now);
   if (entry?.kind === 'console' && CONSOLE_TYPES.has(entry.type) && Array.isArray(entry.args)) {
-    return ['Runtime.consoleAPICalled', { type: entry.type, args: entry.args.slice(0, MAX_ARGS).map(remoteObject) }, t];
+    const params = { type: entry.type, args: entry.args.slice(0, MAX_ARGS).map(remoteObject) };
+    const stack = stackTrace(entry.stackTrace);
+    if (stack) params.stackTrace = stack;
+    return ['Runtime.consoleAPICalled', params, t];
   }
   if (entry?.kind === 'exception' && entry.details && typeof entry.details === 'object') {
     const { details } = entry;
@@ -90,6 +146,8 @@ export function consoleEvent(entry, now = Date.now()) {
       exceptionDetails.lineNumber = Number.isSafeInteger(details.lineNumber) ? Math.max(0, details.lineNumber) : 0;
       exceptionDetails.columnNumber = Number.isSafeInteger(details.columnNumber) ? Math.max(0, details.columnNumber) : 0;
     }
+    const stack = stackTrace(details.stackTrace);
+    if (stack) exceptionDetails.stackTrace = stack;
     return ['Runtime.exceptionThrown', { exceptionDetails }, t];
   }
   return null;

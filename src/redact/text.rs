@@ -44,6 +44,7 @@
 // module is updated.
 #![allow(clippy::collapsible_if)]
 
+use super::html::EscapeMap;
 use super::rules::{self, KeyContext, ProseRule};
 use super::{MASK, MAX_NESTING, Redactor, is_masked, url};
 use base64::Engine;
@@ -172,6 +173,11 @@ fn card_spans(text: &str) -> Vec<Range<usize>> {
         }
     }
     spans
+}
+
+/// Whether `text` is one card number, whole, as [`card_spans`] finds them.
+pub(super) fn is_card_number_text(text: &str) -> bool {
+    card_spans(text).first() == Some(&(0..text.len()))
 }
 
 /// How many bytes at `i` join two groups of a card number's digits: a run
@@ -365,7 +371,7 @@ impl Redactor {
         let mut value: Value = serde_json::from_str(trimmed).ok()?;
         let before = self.count;
         self.nesting += 1;
-        self.redact_json(&mut value);
+        self.redact_value(&mut value);
         self.nesting -= 1;
         Some((self.count != before).then(|| value.to_string()))
     }
@@ -487,7 +493,7 @@ impl Redactor {
                 let Some(mut json) = decode_base64_json(encoded) else {
                     return false;
                 };
-                r.holds_secret_inside(|r| r.redact_json(&mut json))
+                r.holds_secret_inside(|r| r.redact_value(&mut json))
             });
         }
         let current = out.as_deref().unwrap_or(text);
@@ -669,8 +675,9 @@ impl Redactor {
         if !text.contains([':', '=']) {
             return None;
         }
-        let has_entities =
-            text.contains(['&', '\\']) && ENTITIES.iter().any(|(entity, _)| text.contains(entity));
+        let has_entities = text.contains(['&', '\\'])
+            && super::html::fits(text)
+            && ENTITIES.iter().any(|(entity, _)| text.contains(entity));
         let (secrets, spans): (Vec<(String, String)>, Vec<Range<usize>>) = if has_entities {
             let (decoded, offsets) = decode_entities(text);
             key_value_spans(&decoded)
@@ -678,7 +685,7 @@ impl Redactor {
                 .map(|(span, key)| {
                     (
                         (key, decoded[span.clone()].to_string()),
-                        offsets[span.start]..offsets[span.end],
+                        offsets.source(span.start)..offsets.source(span.end),
                     )
                 })
                 .unzip()
@@ -1094,31 +1101,30 @@ fn credential_after_scheme(text: &str, value: Range<usize>, bare: bool) -> Optio
     }
 }
 
-/// `text` with [`ENTITIES`] decoded, and for each byte of the result (and its
-/// end) the offset in `text` it came from, so spans found in the decoded text
-/// can be masked in the original.
-fn decode_entities(text: &str) -> (String, Vec<usize>) {
+/// `text` with [`ENTITIES`] decoded, and where its bytes came from in
+/// `text`, so spans found in the decoded text can be masked in the original.
+fn decode_entities(text: &str) -> (String, EscapeMap) {
     let mut decoded = String::with_capacity(text.len());
-    let mut offsets = Vec::with_capacity(text.len() + 1);
-    let mut i = 0;
-    while i < text.len() {
-        let entity = text[i..]
-            .starts_with(['&', '\\'])
-            .then(|| ENTITIES.iter().find(|(entity, _)| text[i..].starts_with(entity)))
-            .flatten();
-        let (decoded_char, source_len) = match entity {
-            Some((entity, c)) => (*c, entity.len()),
-            None => {
-                let c = text[i..].chars().next().expect("i is inside text");
-                (c, c.len_utf8())
+    let mut map = EscapeMap::default();
+    let mut at = 0;
+    while let Some(found) = text[at..].find(['&', '\\']) {
+        let i = at + found;
+        decoded.push_str(&text[at..i]);
+        match ENTITIES.iter().find(|(entity, _)| text[i..].starts_with(entity)) {
+            Some((entity, c)) => {
+                map.push(decoded.len(), i, c.len_utf8(), entity.len());
+                decoded.push(*c);
+                at = i + entity.len();
             }
-        };
-        decoded.push(decoded_char);
-        offsets.extend(std::iter::repeat_n(i, decoded_char.len_utf8()));
-        i += source_len;
+            None => {
+                // `&` or `\`, one byte.
+                decoded.push_str(&text[i..i + 1]);
+                at = i + 1;
+            }
+        }
     }
-    offsets.push(text.len());
-    (decoded, offsets)
+    decoded.push_str(&text[at..]);
+    (decoded, map)
 }
 
 #[cfg(test)]
@@ -1718,7 +1724,9 @@ pub(super) mod tests {
     fn entities_map_back_to_the_original() {
         let (decoded, offsets) = decode_entities("a&quot;é&amp;b");
         assert_eq!(decoded, "a\"é&b");
-        assert_eq!(offsets, vec![0, 1, 7, 7, 9, 14, 15]);
+        // Each character of the decoded text, and its end.
+        let starts: Vec<usize> = [0, 1, 2, 4, 5, 6].iter().map(|&at| offsets.source(at)).collect();
+        assert_eq!(starts, [0, 1, 7, 9, 14, 15]);
     }
 
     fn redact(text: &str) -> String {

@@ -302,7 +302,7 @@ impl Redactor {
                 None
             };
             if let Some(mut json) = json {
-                r.redact_json(&mut json);
+                r.redact_value(&mut json);
             } else if looks_like_url(decoded) || decoded.contains("://") {
                 let _ = r.url_changed(decoded);
             } else if decoded.contains('=')

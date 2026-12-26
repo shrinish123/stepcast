@@ -30,7 +30,7 @@ impl Redactor {
         if trimmed.starts_with(['{', '[']) {
             if let Ok(mut value) = serde_json::from_str::<Value>(trimmed) {
                 let before = self.count;
-                self.redact_json(&mut value);
+                self.redact_value(&mut value);
                 return if self.count == before {
                     body.to_string()
                 } else {

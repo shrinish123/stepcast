@@ -210,6 +210,16 @@ nothing on the page, is not saved again: the report says "Screenshot
 unchanged" and links to the earlier one. The first and last screenshots and
 those taken for a note are always saved.
 
+The report's **Network** and **Console** panes beside the player work like
+the browser's devtools: requests with their headers, payload, response body
+(with the debugger: documents, fetch and XHR calls, small images and every
+failed request, up to 256 KiB each), timing, Copy as cURL and a HAR download;
+console messages with their source, stack and the objects they logged. Only
+the rows in sight are in the page, so a session of thousands of requests opens
+as fast as a short one; the browser's own find in page therefore does not see
+the rest. Use the pane's search box instead: it covers every request's URL,
+headers and bodies, and every console message.
+
 Redaction is best-effort. It catches common secrets (passwords, PINs and
 one-time codes, auth headers and cookies, API keys and tokens, card numbers)
 and Indian identifiers (Aadhaar, PAN, UPI PINs, bank account numbers), but it
@@ -249,8 +259,9 @@ when you stop it, close the tab, or cancel Chrome's debugging banner.
 Without the debugger:
 
 - **Network:** from `chrome.webRequest`: URL, method, status, request and
-  response headers, timing, redirects and why a request failed, but **no
-  request or response bodies**, and Chrome leaves out the Cookie, Referer,
+  response headers, request bodies up to 64 KiB, the server's address, timing,
+  redirects and why a request failed, but **no response bodies**, and Chrome
+  leaves out the Cookie, Referer,
   Origin, Accept-Language and Accept-Encoding request headers and the
   Set-Cookie response header. `fetch` and `XMLHttpRequest` both show as XHR.
   Requests a service worker makes are not seen; the tab's icon request is.
@@ -258,7 +269,8 @@ Without the debugger:
   the page, which wraps the console methods. It misses calls made before it is
   injected (once the page has loaded) and through console methods the page
   replaces later, the browser's own messages (blocked requests, security
-  warnings), and stack traces of console calls; DevTools shows the script as
+  warnings), the stacks of `console.log` calls (errors, warnings and traces
+  have theirs), and what objects inside a logged one hold; DevTools shows the script as
   the caller meanwhile. It is removed when the recording ends or the debugger
   is back.
 - **Screenshots:** from `chrome.tabs.captureVisibleTab`, which captures only

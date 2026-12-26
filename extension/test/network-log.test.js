@@ -3,7 +3,7 @@
 
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
-import { MAX_OPEN_REQUESTS, NetworkLog, headerObject, isNoise, isNoiseEvent, withoutFragment } from '../src/network-log.js';
+import { MAX_OPEN_REQUESTS, NetworkLog, headerObject, isNoise, isNoiseEvent, postData, statusProtocol, withoutFragment } from '../src/network-log.js';
 
 let listeners;
 
@@ -37,13 +37,14 @@ function recording() {
   return { log, events, methods: () => events.map(([method]) => method) };
 }
 
-test('it listens for the tab only, asks for headers but no bodies and no extraHeaders, and stops listening', () => {
+test('it listens for the tab only, asks for headers and request bodies but no extraHeaders, and stops listening', () => {
   const { log } = recording();
   const all = Object.values(listeners).flat();
   assert.equal(all.length, 6);
   assert.ok(all.every(({ filter }) => filter.tabId === 5 && filter.urls.join() === '<all_urls>'));
   const extras = all.flatMap(({ extra }) => extra ?? []);
-  assert.deepEqual([...new Set(extras)].sort(), ['requestHeaders', 'responseHeaders']);
+  assert.deepEqual([...new Set(extras)].sort(), ['requestBody', 'requestHeaders', 'responseHeaders']);
+  assert.deepEqual(listeners.onBeforeRequest[0].extra, ['requestBody']);
   log.stop();
   assert.equal(Object.values(listeners).flat().length, 0);
 });
@@ -75,8 +76,58 @@ test('a request is one start with its headers, its response and its end', () => 
     headers: { 'Content-Type': 'application/json; charset=utf-8', 'X-A': '1\n2' },
     mimeType: 'application/json',
     fromDiskCache: false,
+    protocol: 'http/1.1',
   });
   assert.deepEqual(events[2][1], { requestId: 'webrequest-1' });
+});
+
+test("a request carries its initiator, its body, and the server's address and protocol", () => {
+  const { events } = recording();
+  const request = { requestId: '2', url: 'https://a.test/login', method: 'POST', type: 'xmlhttprequest', initiator: 'https://a.test' };
+  const raw = new TextEncoder().encode('{"user":"sam","password":"hunter2"}');
+  fire('onBeforeRequest', { ...request, requestBody: { raw: [{ bytes: raw.slice(0, 10).buffer }, { bytes: raw.slice(10).buffer }] } });
+  fire('onSendHeaders', { ...request, requestHeaders: [] });
+  fire('onResponseStarted', { ...request, statusCode: 200, statusLine: 'HTTP/2 200', ip: '203.0.113.9', responseHeaders: [] });
+  assert.deepEqual(events[0][1], {
+    requestId: 'webrequest-2',
+    type: 'XHR',
+    request: { url: request.url, method: 'POST', headers: {}, hasPostData: true, postData: '{"user":"sam","password":"hunter2"}' },
+    initiator: { type: 'other', url: 'https://a.test' },
+  });
+  assert.equal(events[1][1].response.remoteIPAddress, '203.0.113.9');
+  assert.equal(events[1][1].response.protocol, 'http/2');
+  assert.equal(events[1][1].response.statusText, '');
+});
+
+test('request bodies are sent as the debugger sends them: up to 64 KiB of UTF-8, form data encoded, files never', () => {
+  const bytes = (text) => ({ bytes: new TextEncoder().encode(text).buffer });
+  assert.deepEqual(postData({ formData: { q: ['a b'], tag: ['x', 'y&z'] } }), { hasPostData: true, postData: 'q=a+b&tag=x&tag=y%26z' });
+  assert.deepEqual(postData({ raw: [bytes('ok')] }), { hasPostData: true, postData: 'ok' });
+  assert.deepEqual(postData({ raw: [{ bytes: new Uint8Array(64 * 1024 + 1).buffer }] }), { hasPostData: true });
+  assert.deepEqual(postData({ raw: [{ bytes: new Uint8Array(64 * 1024).buffer }] }).postData.length, 64 * 1024);
+  assert.deepEqual(postData({ raw: [{ bytes: new Uint8Array([0xff, 0xfe]).buffer }] }), { hasPostData: true });
+  assert.deepEqual(postData({ raw: [bytes('a'), { file: '/Users/sam/secret.pdf' }] }), { hasPostData: true });
+  assert.deepEqual(postData({ error: 'Unknown error.' }), { hasPostData: true });
+  assert.equal(postData(undefined), null);
+  assert.equal(postData({ raw: [] }), null);
+  assert.equal(statusProtocol('HTTP/1.1 200 OK'), 'http/1.1');
+  assert.equal(statusProtocol('HTTP/1.0 404'), 'http/1.0');
+  assert.equal(statusProtocol(''), null);
+  assert.equal(statusProtocol(undefined), null);
+});
+
+test('a redirect keeps the body of the hop it led to, not the one before', () => {
+  const { events } = recording();
+  const first = { requestId: '3', url: 'https://a.test/form', method: 'POST', type: 'main_frame' };
+  fire('onBeforeRequest', { ...first, requestBody: { formData: { a: ['1'] } } });
+  fire('onSendHeaders', { ...first, requestHeaders: [] });
+  fire('onBeforeRedirect', { ...first, statusCode: 303, statusLine: 'HTTP/1.1 303 See Other', redirectUrl: 'https://a.test/done', responseHeaders: [] });
+  const next = { ...first, url: 'https://a.test/done', method: 'GET' };
+  fire('onBeforeRequest', next);
+  fire('onSendHeaders', { ...next, requestHeaders: [] });
+  assert.equal(events[0][1].request.postData, 'a=1');
+  assert.equal('postData' in events[1][1].request, false);
+  assert.equal(events[1][1].redirectResponse.status, 303);
 });
 
 test('a redirect keeps the request and carries its response into the next hop', () => {
