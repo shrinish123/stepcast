@@ -179,35 +179,55 @@ fn string_end(bytes: &[u8], from: usize) -> Option<usize> {
 
 /// The end of the text of a string cut short (it starts at `from` and runs
 /// to the end of `bytes`), without an escape the cut broke: a lone `\`, a
-/// `\u` with fewer than four digits, or the first half of a surrogate pair
-/// (`\ud83d` without its `\ude00`), none of which parse.
+/// `\u` with fewer than four digits, or half a surrogate pair (`\ud83d`
+/// whose `\ude00` was cut, or a lone one left before it), none of which
+/// parse.
 fn complete_escapes(bytes: &[u8], from: usize) -> usize {
     let mut escaped = false;
-    // Where the last escape started.
-    let mut last = None;
+    // Where each escape starts.
+    let mut escapes = Vec::new();
     for (n, &b) in bytes[from..].iter().enumerate() {
         match b {
             _ if escaped => escaped = false,
             b'\\' => {
                 escaped = true;
-                last = Some(from + n);
+                escapes.push(from + n);
             }
             _ => {}
         }
     }
-    let end = bytes.len();
-    let Some(at) = last else { return end };
-    if escaped {
-        return at;
-    }
-    if bytes.get(at + 1) == Some(&b'u') {
-        let digits = &bytes[at + 2..end.min(at + 6)];
-        let high_surrogate = digits.len() == 4
-            && matches!(digits[0], b'd' | b'D')
-            && matches!(digits[1], b'8' | b'9' | b'a' | b'b' | b'A' | b'B');
-        if digits.len() < 4 || (high_surrogate && end == at + 6) {
-            return at;
+    // The code unit of a complete `\uXXXX` at `at`.
+    let unit = |at: usize| {
+        let hex = bytes.get(at + 2..at + 6)?;
+        (bytes.get(at + 1) == Some(&b'u') && hex.iter().all(u8::is_ascii_hexdigit))
+            .then(|| u32::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok())
+            .flatten()
+    };
+    let mut end = bytes.len();
+    while let Some(at) = escapes.pop() {
+        let broken = if at + 1 == end {
+            // A lone `\`.
+            true
+        } else if bytes[at + 1] == b'u' {
+            match unit(at).filter(|_| at + 6 <= end) {
+                // Fewer than four digits.
+                None => true,
+                // The first half of a pair, with nothing after it to pair it.
+                Some(0xd800..=0xdbff) => true,
+                // The second half, paired only by a first half just before it.
+                Some(0xdc00..=0xdfff) => {
+                    !(escapes.last() == Some(&(at.wrapping_sub(6)))
+                        && unit(at - 6).is_some_and(|u| (0xd800..0xdc00).contains(&u)))
+                }
+                Some(_) => false,
+            }
+        } else {
+            false
+        };
+        if !broken {
+            break;
         }
+        end = at;
     }
     end
 }
@@ -244,6 +264,10 @@ mod tests {
         assert_eq!(closed(r#"{"s":"a\u00"#), serde_json::json!({"s": "a"}));
         assert_eq!(closed(r#"{"s":"a\u0041"#), serde_json::json!({"s": "aA"}));
         assert_eq!(closed(r#"{"s":"a\ud83d"#), serde_json::json!({"s": "a"}));
+        assert_eq!(closed(r#"{"s":"a \ud83d "#), serde_json::json!({"s": "a "}));
+        assert_eq!(closed(r#"{"s":"a\ud800\ud800"#), serde_json::json!({"s": "a"}));
+        assert_eq!(closed(r#"{"s":"a\udc00"#), serde_json::json!({"s": "a"}));
+        assert_eq!(closed(r#"{"s":"a\ud83d\ude0"#), serde_json::json!({"s": "a"}));
         assert_eq!(
             closed(r#"{"s":"a\ud83d\ude00"#),
             serde_json::json!({"s": "a\u{1f600}"})
