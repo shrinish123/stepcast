@@ -424,6 +424,23 @@ impl SecretMemory {
         values
     }
 
+    /// The tiers' choice between a direct search and the automaton, which
+    /// every search moves on: a second reading puts it back, so the first
+    /// readings after it choose as they always did.
+    pub(super) fn search_state(&self) -> [(bool, usize); 2] {
+        [
+            (self.settled.built, self.settled.direct_search_left),
+            (self.recent.built, self.recent.direct_search_left),
+        ]
+    }
+
+    pub(super) fn restore_search_state(&mut self, state: [(bool, usize); 2]) {
+        [
+            (self.settled.built, self.settled.direct_search_left),
+            (self.recent.built, self.recent.direct_search_left),
+        ] = state;
+    }
+
     /// Changes whenever a value is remembered.
     pub fn generation(&self) -> u64 {
         self.generation

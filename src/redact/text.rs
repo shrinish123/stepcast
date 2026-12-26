@@ -1164,7 +1164,8 @@ pub(super) fn masked_ranges(original: &str, out: &str) -> Option<Vec<Range<usize
         ranges.push(at..end);
         at = end + piece.len();
     }
-    Some(ranges)
+    // Without a mask, `out` must be `original` itself.
+    (!ranges.is_empty() || out == original).then_some(ranges)
 }
 
 /// `base` (`original` with masks in it) with `extra` ranges of `original`
@@ -1215,12 +1216,23 @@ pub(super) fn with_masks(original: &str, base: &str, extra: Vec<Range<usize>>) -
 
 /// Whether `masked` shows nothing `other` does not: every piece of it
 /// between masks is found in `other`, in order.
+/// A piece is looked for within one unmasked stretch of `other`, never
+/// across a mask in it.
 fn shows_no_more(masked: &str, other: &str) -> bool {
-    let mut at = 0;
-    masked
-        .split(MASK)
-        .filter(|piece| !piece.is_empty())
-        .all(|piece| other[at..].find(piece).map(|i| at += i + piece.len()).is_some())
+    let mut stretches = other.split(MASK);
+    let mut current = stretches.next().unwrap_or_default();
+    masked.split(MASK).filter(|piece| !piece.is_empty()).all(|piece| {
+        loop {
+            if let Some(i) = current.find(piece) {
+                current = &current[i + piece.len()..];
+                break true;
+            }
+            match stretches.next() {
+                Some(next) => current = next,
+                None => break false,
+            }
+        }
+    })
 }
 
 /// `original` with every range that `a` or `b` masks in it masked; `None`
@@ -1778,6 +1790,16 @@ pub(super) mod tests {
         };
         r.around_memory(text, every_pass)
             .unwrap_or_else(|| text.to_string())
+    }
+
+    #[test]
+    fn what_a_text_shows_is_read_between_its_masks() {
+        assert!(shows_no_more("a [redacted] b", "a [redacted] b [redacted]"));
+        assert!(shows_no_more("[redacted] b", "a [redacted] b"));
+        assert!(!shows_no_more("a b", "a [redacted] b"));
+        // A piece found only across a mask of the other text is shown by it.
+        assert!(!shows_no_more("acted] x", "[redacted] x"));
+        assert!(!shows_no_more("b a", "a [redacted] b"));
     }
 
     #[test]

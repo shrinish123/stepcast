@@ -601,9 +601,13 @@ impl Redactor {
         if self.memory_first_only {
             return first;
         }
-        if self.hits_seen == hits && self.memory.generation() == generation {
+        // An event with an AWS key ID is masked again after its texts
+        // (`mask_aws_secrets`), remembering what that finds: it must read
+        // the texts as they always were.
+        if self.aws_event || (self.hits_seen == hits && self.memory.generation() == generation) {
             return first;
         }
+        let search = self.memory.search_state();
         let count = self.count;
         let frozen = std::mem::replace(&mut self.memory.frozen, true);
         self.mode = Reading::New;
@@ -618,6 +622,7 @@ impl Redactor {
         {
             extra.extend(ranges);
         }
+        self.memory.restore_search_state(search);
         match text::with_masks(text, &base, extra) {
             Some(out) if out != base => {
                 // The masks the second reading added count too.
@@ -1355,6 +1360,91 @@ mod tests {
         );
     }
 
+    /// A new redactor and one that makes the first reading only (as
+    /// before), with the same texts read.
+    fn new_and_old(seen: &[&str]) -> (Redactor, Redactor) {
+        let (mut new, mut old) = (Redactor::new(), Redactor::new());
+        old.memory_first_only = true;
+        for r in [&mut new, &mut old] {
+            for text in seen {
+                let _ = r.redact_text(text);
+            }
+        }
+        (new, old)
+    }
+
+    #[test]
+    fn an_event_with_an_aws_key_id_is_read_as_before() {
+        // Its texts are masked again after (40-character base64 words, as
+        // the secret key that goes with the ID), remembering what that
+        // finds: a mask from the second reading cutting such a word kept it
+        // from being masked and remembered.
+        let word = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        let cases: [(&[&str], Value, String); 3] = [
+            // The review's A1: a key name remembered.
+            (
+                &["Passwd: access_token"],
+                json!({"type": "log", "args": [{"type": "string", "value": format!("access_token={word} id AKIAIOSFODNN7EXAMPLE")}]}),
+                format!("secret {word} again"),
+            ),
+            // A3: overlapping remembered values before the word.
+            (
+                &[
+                    "password=ABCDEF0123456789/a1b2c3d4",
+                    "password=a1b2c3d4.e5f6g7h8i9j0k",
+                ],
+                json!({"type": "log", "args": [{"type": "string", "value": "x ABCDEF0123456789/a1b2c3d4.e5f6g7h8i9j0k/wJalrXUtnFEMIK7MDENGbPxRfi y AKIAIOSFODNN7EXAMPLE"}]}),
+                "z e5f6g7h8i9j0k/wJalrXUtnFEMIK7MDENGbPxRfi z".to_string(),
+            ),
+            // The review's fuzz case, minimised (fresh redactor).
+            (
+                &[],
+                json!({"type": "PasS=/VERIFY_EMAIL/1rXyZaaXcac8&+0123456789abcdef0123456789abcdef/VERIFY_EMAIL", "args": [{"value": "AKIAIOSFODNN7EXAMPLE"}]}),
+                "later +0123456789abcdef0123456789abcdef/ text".to_string(),
+            ),
+        ];
+        for (seen, event, later) in cases {
+            let (mut new, mut old) = new_and_old(seen);
+            let (mut a, mut b) = (event.clone(), event.clone());
+            let verdicts = (
+                new.redact_cdp_event("Runtime.consoleAPICalled", &mut a),
+                old.redact_cdp_event("Runtime.consoleAPICalled", &mut b),
+            );
+            assert_eq!(verdicts.0, verdicts.1);
+            assert_eq!(a, b, "{event}");
+            assert_eq!(new.memory.known_values(), old.memory.known_values(), "{event}");
+            assert!(
+                shows_no_more(&new.redact_text(&later), &old.redact_text(&later)),
+                "{later}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_second_reading_leaves_the_search_budget_as_it_was() {
+        // Every search moves the choice between a direct search and the
+        // automaton on; extra searches in a second reading made later first
+        // readings choose otherwise, and spend the budget in another order.
+        for (passwords, repeats) in [(13, 700), (13, 650), (14, 600), (20, 400)] {
+            let (mut new, mut old) = new_and_old(&["password=hunter22x"]);
+            for r in [&mut new, &mut old] {
+                for k in 2..2 + passwords {
+                    let _ = r.redact_text(&format!("password={}", "xQ7".repeat(k)));
+                }
+            }
+            let text = format!("{} /hunter22x/ ok", "xQ7".repeat(repeats));
+            for _ in 0..4 {
+                let (a, b) = (new.redact_text(&text), old.redact_text(&text));
+                assert_eq!(
+                    a.contains("hunter22x"),
+                    b.contains("hunter22x"),
+                    "{passwords} {repeats}"
+                );
+                assert!(shows_no_more(&a, &b));
+            }
+        }
+    }
+
     #[test]
     fn a_form_body_is_read_as_one_entry() {
         // The text passes, then the form rules: read as two entries, the
@@ -1402,6 +1492,9 @@ mod tests {
         assert_eq!(union("ab", "a[redacted]", "ab").as_deref(), Some("a[redacted]"));
         // Text that is not the original with masks in it.
         assert_eq!(union("abc", "x[redacted]", "abc"), None);
+        assert_eq!(union("abc", "ab", "a[redacted]"), None);
+        assert_eq!(text::masked_ranges("abc", "ab"), None);
+        assert_eq!(text::masked_ranges("abc", "abc"), Some(vec![]));
         assert_eq!(union("abc", "abcd", "abc"), None);
     }
 
