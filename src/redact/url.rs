@@ -83,7 +83,7 @@ impl Redactor {
     /// app-scheme (`myapp://cb#…`) URLs are all handled; `data:` and
     /// `javascript:` URLs are scanned as text.
     pub fn redact_url(&mut self, url: &str) -> String {
-        self.url_changed(url).unwrap_or_else(|| url.to_string())
+        self.guarded(|r| r.url_changed(url).unwrap_or_else(|| url.to_string()))
     }
 
     /// Whether the URL pass would change `url`, found out without counting or

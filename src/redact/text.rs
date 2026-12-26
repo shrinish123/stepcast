@@ -282,7 +282,7 @@ fn starts_as_card(digits: &[u8]) -> bool {
 impl Redactor {
     /// Redacts free text: see the [module docs](self) for the passes.
     pub fn redact_text(&mut self, text: &str) -> String {
-        self.redact_text_as(text, TextKind::Free)
+        self.guarded(|r| r.redact_text_as(text, TextKind::Free))
     }
 
     pub(super) fn redact_text_as(&mut self, text: &str, kind: TextKind) -> String {
