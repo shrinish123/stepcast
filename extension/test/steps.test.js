@@ -123,8 +123,13 @@ function fakeRuntime(id = 'extension-id') {
   return runtime;
 }
 
-/** Runs steps.js in a fresh page (a frame inside one with `frame`; without content/fields.js unless `fields`); returns the page and what it sent. */
-function loadPage({ fields = true, frame = false } = {}) {
+/**
+ * Runs steps.js in a fresh page (a frame inside one with `frame`; without
+ * content/fields.js unless `fields`); returns the page and what it sent.
+ * `performance` and `navigation` stand for the page's navigation timing and
+ * Navigation API; without them the page reports no page change.
+ */
+function loadPage({ fields = true, frame = false, performance, navigation } = {}) {
   const document = { ...eventTarget(), visibilityState: 'visible' };
   const window = eventTarget();
   window.top = frame ? eventTarget() : window;
@@ -133,6 +138,8 @@ function loadPage({ fields = true, frame = false } = {}) {
     window,
     runtime: fakeRuntime(),
     context: null,
+    /** The page's address. */
+    location: { href: 'https://app.test/page' },
     /** What Date.now() says in the page, when set. */
     now: undefined,
     /** Runs steps.js again in the same document, as an injection would. */
@@ -163,7 +170,7 @@ function loadPage({ fields = true, frame = false } = {}) {
     chrome: { runtime: page.runtime },
     document,
     window,
-    location: { href: 'https://app.test/page' },
+    location: page.location,
     Element: FakeElement,
     ShadowRoot: FakeShadowRoot,
     getComputedStyle: (el) => ({ getPropertyValue: (name) => el.style[name] ?? '' }),
@@ -174,6 +181,8 @@ function loadPage({ fields = true, frame = false } = {}) {
     // The page's clock: real time unless a test sets `page.now`.
     Date: { now: () => page.now ?? Date.now() },
     WeakRef,
+    ...(performance ? { performance } : {}),
+    ...(navigation ? { navigation } : {}),
   });
   page.inject();
   return page;
@@ -1061,4 +1070,96 @@ test('every field in a wrapper put where a secret field was removed is secret', 
   fields.noteAdded(place, wrapper);
   page.fire('change', deep);
   assert.equal(page.sent[0].value, '[redacted]');
+});
+
+/** A page's navigation timing: it arrived at `timeOrigin`, by `type`. */
+const timing = (timeOrigin, type = 'navigate') => ({ timeOrigin, getEntriesByType: (kind) => (kind === 'navigation' ? [{ type, activationStart: 0 }] : []) });
+
+/** The page's Navigation API, at the entry `key` (index `index`). */
+function fakeNavigation(key = 'k0', index = 0) {
+  return { ...eventTarget(), currentEntry: { key, index } };
+}
+
+/** The page reports sent so far, as plain objects. */
+const pageReports = (page) => page.sent.filter((m) => m.stepcast === 'page').map((m) => ({ ...m }));
+
+/** Lets the arrival report, sent once the injection is done, go out. */
+const injected = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+test('the top document reports its arrival once it is armed, with how it came and its history entry', async () => {
+  const page = loadPage({ performance: timing(1000.5, 'reload'), navigation: fakeNavigation('k3', 2) });
+  assert.deepEqual(pageReports(page), [], 'not before the injection is over');
+  await injected();
+  assert.deepEqual(pageReports(page), [
+    { stepcast: 'page', document: true, t: 1000.5, how: 'reload', url: 'https://app.test/page', key: 'k3', index: 2, protocol: PROTOCOL },
+  ]);
+  // An injection into a page already armed reports nothing again.
+  page.inject();
+  await injected();
+  assert.equal(pageReports(page).length, 1);
+});
+
+test('a prerendered page arrived when it was shown', async () => {
+  const performance = timing(1000, 'prerender');
+  performance.getEntriesByType = () => [{ type: 'prerender', activationStart: 250 }];
+  const page = loadPage({ performance });
+  await injected();
+  assert.deepEqual(pageReports(page).map(({ t, how }) => [t, how]), [[1250, 'navigate']]);
+});
+
+test('changes of the address within the document are reported with the entries they leave and reach', async () => {
+  const navigation = fakeNavigation('k0', 0);
+  const page = loadPage({ performance: timing(1000), navigation });
+  await injected();
+  page.now = 5000;
+  page.location.href = 'https://app.test/projects/1';
+  navigation.currentEntry = { key: 'k1', index: 1 };
+  navigation.dispatch('currententrychange', { navigationType: 'push', from: { index: 0 } });
+  navigation.currentEntry = { key: 'k1', index: 1 };
+  navigation.dispatch('currententrychange', { navigationType: 'replace', from: { index: -1 } });
+  navigation.currentEntry = { key: 'k0', index: 0 };
+  page.location.href = 'https://app.test/page';
+  navigation.dispatch('currententrychange', { navigationType: 'traverse', from: { index: 1 } });
+  assert.deepEqual(
+    pageReports(page).slice(1).map(({ document, t, how, url, key, index, from }) => ({ document, t, how, url, key, index, from })),
+    [
+      { document: false, t: 5000, how: 'push', url: 'https://app.test/projects/1', key: 'k1', index: 1, from: 0 },
+      { document: false, t: 5000, how: 'replace', url: 'https://app.test/projects/1', key: 'k1', index: 1, from: -1 },
+      { document: false, t: 5000, how: 'traverse', url: 'https://app.test/page', key: 'k0', index: 0, from: 1 },
+    ],
+  );
+});
+
+test('a frame inside the page reports no page change', async () => {
+  const navigation = fakeNavigation();
+  const page = loadPage({ frame: true, performance: timing(1000), navigation });
+  await injected();
+  navigation.dispatch('currententrychange', { navigationType: 'push', from: { index: 0 } });
+  assert.deepEqual(pageReports(page), []);
+});
+
+test('a disarmed page reports no change, and one back from the back/forward cache arrives again when armed', async () => {
+  const navigation = fakeNavigation();
+  const page = loadPage({ performance: timing(1000), navigation });
+  await injected();
+  page.window.dispatch('pagehide', { persisted: true });
+  page.now = 9000;
+  page.window.dispatch('pageshow', { persisted: true });
+  navigation.dispatch('currententrychange', { navigationType: 'push', from: { index: 0 } });
+  assert.equal(pageReports(page).length, 1, 'stopped, as no recorder armed it again');
+  page.inject();
+  await injected();
+  assert.deepEqual(pageReports(page).slice(1).map(({ t, how, document }) => [t, how, document]), [[9000, 'back_forward', true]]);
+});
+
+test('a page armed again while it was in the back/forward cache reports its return when it is shown', async () => {
+  const page = loadPage({ performance: timing(1000), navigation: fakeNavigation() });
+  await injected();
+  page.window.dispatch('pagehide', { persisted: true });
+  page.inject();
+  await injected();
+  page.now = 9000;
+  page.window.dispatch('pageshow', { persisted: true });
+  await injected();
+  assert.deepEqual(pageReports(page).map(({ t, how }) => [t, how]), [[1000, 'navigate'], [9000, 'back_forward']]);
 });

@@ -421,14 +421,19 @@ pub fn steps(loaded: &Loaded) -> Vec<Value> {
                 element,
                 value,
                 url,
+                navigation,
             } => {
                 let mut item = json!({
                     "index": items.len(),
                     "t_ms": offset(loaded, *at),
                     "kind": step_kind(*kind),
-                    "element": element_json(element),
                     "url": clip(url, MAX_URL),
                 });
+                // A page change has no element: it says what it did instead.
+                match navigation {
+                    Some(navigation) => item["navigation"] = json!(navigation),
+                    None => item["element"] = element_json(element),
+                }
                 if let Some(value) = value {
                     item["value"] = json!(clip(value, MAX_TEXT));
                 }
@@ -530,6 +535,7 @@ fn step_kind(kind: StepKind) -> &'static str {
         StepKind::Click => "click",
         StepKind::Input => "input",
         StepKind::Submit => "submit",
+        StepKind::Navigate => "navigate",
     }
 }
 
@@ -822,6 +828,7 @@ pub(crate) mod tests {
                 },
                 url: "https://app.test/login".into(),
                 value: None,
+                navigation: None,
             },
             FromExtension::Shot {
                 session: id.into(),
@@ -884,6 +891,7 @@ pub(crate) mod tests {
                 },
                 url: "https://app.test/login".into(),
                 value: Some("ana@example.test".into()),
+                navigation: None,
             },
             FromExtension::Cdp {
                 session: id.into(),
@@ -984,6 +992,74 @@ pub(crate) mod tests {
         assert_eq!(items[3]["url"], "https://app.test/home");
         assert_eq!(screenshot_after_step(&items, 0), Some(0));
         assert_eq!(screenshot_after_step(&items, 1), None);
+    }
+
+    #[test]
+    fn page_change_steps_say_what_they_did_and_have_no_element() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path());
+        let id = "2026-12-24T10-00-00-000-t2";
+        let mut store = SessionStore::new(paths.sessions());
+        let t0 = 1_766_570_400_000.0;
+        let msgs = vec![
+            FromExtension::SessionStart {
+                limits: Vec::new(),
+                session: id.into(),
+                t: t0,
+                url: "https://app.test/".into(),
+                title: "App".into(),
+                request: None,
+            },
+            FromExtension::Cdp {
+                session: id.into(),
+                t: t0 + 300.0,
+                method: "Page.navigatedWithinDocument".into(),
+                params: json!({"frameId": "1", "url": "https://app.test/projects/1?token=abc"}),
+            },
+            FromExtension::Shot {
+                session: id.into(),
+                t: t0 + 900.0,
+                label: "after navigate".into(),
+                data: "/9j/4AAQ".into(),
+                unchanged: false,
+                wait: Some(crate::protocol::ShotWait {
+                    step: t0 + 250.0,
+                    ms: 650,
+                    outcome: crate::protocol::WaitOutcome::Settled,
+                    busy: vec![],
+                }),
+            },
+            FromExtension::Step {
+                session: id.into(),
+                t: t0 + 250.0,
+                kind: StepKind::Navigate,
+                element: Element::default(),
+                url: "https://app.test/projects/1?token=abc".into(),
+                value: None,
+                navigation: Some(crate::protocol::Navigation::Back),
+            },
+            FromExtension::SessionEnd {
+                session: id.into(),
+                t: t0 + 2000.0,
+                reason: "stopped".into(),
+            },
+        ];
+        for msg in msgs {
+            store.handle(msg).unwrap();
+        }
+        let items = steps(&load(id, &paths.session(id)).unwrap());
+        assert_eq!(
+            items.len(),
+            1,
+            "the page change it stands for is not an item of its own: {items:?}"
+        );
+        let item = &items[0];
+        assert_eq!(item["kind"], "navigate");
+        assert_eq!(item["navigation"], "back");
+        assert_eq!(item["url"], "https://app.test/projects/1?token=[redacted]");
+        assert_eq!(item["t_ms"], 250);
+        assert_eq!(item["screenshot"], 0);
+        assert!(item.get("element").is_none() && item.get("suggested_locator").is_none());
     }
 
     #[test]

@@ -313,6 +313,28 @@ test("reports about the page reach the recorder from a tab's top frame only", as
   await worker.recorder.stopAll();
 });
 
+test("page changes reach the recorder from a tab's top frame only, and a tab not recorded is told so", async () => {
+  const worker = await startWorker();
+  await worker.onHostMessage({ type: 'start' });
+  const [listener] = browser.listeners.message;
+  const seen = [];
+  const onPage = worker.recorder.onPage;
+  worker.recorder.onPage = (...args) => seen.push(args);
+  try {
+    const report = { stepcast: 'page', document: false, t: 5, how: 'push', url: 'https://app.test/x', protocol: PROTOCOL };
+    const replies = [];
+    assert.equal(listener(report, { tab: { id: 2 }, frameId: 0 }, (reply) => replies.push(reply)), false);
+    listener(report, { tab: { id: 2 }, frameId: 5 }, (reply) => replies.push(reply));
+    listener(report, { tab: { id: 1 }, frameId: 0 }, (reply) => replies.push(reply));
+    listener(report, { frameId: 0 }, (reply) => replies.push(reply));
+    assert.deepEqual(seen.map(([tabId, got]) => [tabId, got.url]), [[2, 'https://app.test/x'], [1, 'https://app.test/x']]);
+    assert.deepEqual(replies, [{ recording: true }, { recording: true }, { recording: false }]);
+  } finally {
+    worker.recorder.onPage = onPage;
+  }
+  await worker.recorder.stopAll();
+});
+
 test('a frame that loads in a recorded tab gets the step listener', async () => {
   const worker = await startWorker();
   await worker.onHostMessage({ type: 'start' });

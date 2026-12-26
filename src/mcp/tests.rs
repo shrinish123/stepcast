@@ -418,6 +418,7 @@ fn click(t: f64, name: &str) -> FromExtension {
         },
         url: "https://app.test/".into(),
         value: None,
+        navigation: None,
     }
 }
 
@@ -1103,6 +1104,7 @@ fn record_huge_values(paths: &Paths, name: &str) {
             },
             url: format!("https://app.test/{}", "\"".repeat(3_000)),
             value: Some(quoted.clone()),
+            navigation: None,
         });
     }
     records.push(Record::SessionEnd {

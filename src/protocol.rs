@@ -41,8 +41,10 @@ pub type RequestId = u64;
 ///
 /// 1 is every extension from before the field existed (version 0.1.0),
 /// whose `hello` has no `protocol`. 3 added limits to `session-start`; 4
-/// added the `environment` message.
-pub const PROTOCOL: u32 = 4;
+/// added the `environment` message; 5 added page-change steps (`navigate`,
+/// with their `navigation`) and the `page` reports the step listener sends
+/// the service worker for them.
+pub const PROTOCOL: u32 = 5;
 
 /// For `skip_serializing_if`: a `false` flag is left out, so messages and
 /// records without it look as they did before it existed (`video`,
@@ -148,7 +150,9 @@ pub enum FromExtension {
         method: String,
         params: Value,
     },
-    /// A click, input or submit seen in the page.
+    /// A click, input or submit seen in the page, or a page change of the
+    /// tab that is a step of its own (`navigate`, to `url`), which says what
+    /// it did in `navigation` and has no element.
     Step {
         session: String,
         t: Millis,
@@ -158,6 +162,8 @@ pub enum FromExtension {
         url: String,
         #[serde(default)]
         value: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        navigation: Option<Navigation>,
     },
     /// A note added by a person or an agent with `stepcast mark`.
     Mark {
@@ -558,6 +564,22 @@ pub enum StepKind {
     Click,
     Input,
     Submit,
+    /// The tab went to another page, or another address in its page, by no
+    /// click, input or submit of the person's: an address typed, back or
+    /// forward, a reload, a page the app moved to by itself (see
+    /// extension/src/navigation.js).
+    Navigate,
+}
+
+/// What a `navigate` step did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Navigation {
+    /// A new page or address: typed, opened by the app, a link from elsewhere.
+    Open,
+    Back,
+    Forward,
+    Reload,
 }
 
 /// How a step's screenshot waited for the page to settle after the step
@@ -645,6 +667,9 @@ pub enum Record {
         element: Element,
         url: String,
         value: Option<String>,
+        /// What a `navigate` step did; `None` for other steps.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        navigation: Option<Navigation>,
     },
     Mark {
         t: Millis,

@@ -79,6 +79,7 @@ import * as messages from './messages.js';
 import { NetworkLog, isNoiseEvent } from './network-log.js';
 import { MAX_ENTRIES, armConsole, consoleEvent, disarmConsole, droppedEvent } from './page-console.js';
 import { RECORDED_EVENTS } from './recorded-events.js';
+import { Navigations } from './navigation.js';
 import { MAX_ASSET_BYTES, absoluteCss, readReplayAsset } from './replay-assets.js';
 import { NETWORK_BODY_BYTES, ResponseBodies } from './response-bodies.js';
 import { captureParams, looksUnchanged, readScreenshot } from './screenshots.js';
@@ -502,6 +503,8 @@ class Session {
     this.pageDisarmed = false;
     /** Times each step's screenshot; set by the recorder. */
     this.settler = null;
+    /** Which page changes are steps (src/navigation.js); set once the session starts. */
+    this.navigations = null;
     /**
      * The ID of the tab's top frame and the origin of its document, once
      * known, to tell its new documents from those of frames inside it, and
@@ -744,7 +747,12 @@ export class Recorder {
   newSettler(session) {
     return new Settler(
       {
-        shoot: (step, wait) => this.screenshot(session, `after ${step.kind}`, { mayBeUnchanged: true, wait }),
+        shoot: (step, wait) => {
+          // A page-change step is sent once its wait is over, with the
+          // address a redirect during the wait took it to.
+          if (step.kind === 'navigate') this.postNavigation(session, step);
+          return this.screenshot(session, `after ${step.kind}`, { mayBeUnchanged: true, wait });
+        },
         watchPage: (watch, { quietMs, forMs }) => this.watchPage(session, watch, quietMs, forMs),
         unwatchPage: (watch) => this.unwatchPage(session, watch),
       },
@@ -798,7 +806,9 @@ export class Recorder {
     if (!this.isCurrent(session)) throw new Error(this.endedEarly(session));
     session.announced = true;
     this.notice = null;
-    this.host.send(messages.sessionStart(session.id, Date.now(), tab, request, limits));
+    const t = Date.now();
+    session.navigations = new Navigations(t);
+    this.host.send(messages.sessionStart(session.id, t, tab, request, limits));
     if (session.debuggerFree) {
       this.goWithoutDebugger(session, session.noDebuggerReason);
       // A page that never loads another (a single-page app) gets one try too.
@@ -941,6 +951,7 @@ export class Recorder {
   async finish(session, reason) {
     if (session.stopping || !this.isCurrent(session)) return;
     session.stopping = true;
+    this.flushNavigation(session);
     this.cancelTimers(session);
     if (session.announced) {
       // Typing, replay events, console calls and response bodies not
@@ -1003,8 +1014,11 @@ export class Recorder {
   onStep(tabId, step) {
     const session = this.sessions.get(tabId);
     if (!session) return;
+    // Page changes come as `page` reports, and only onPage makes them steps.
+    if (step?.kind === 'navigate') return;
     const message = messages.step(session.id, step);
     if (!message || !this.post(session, message)) return;
+    session.navigations?.userStep(message);
     // The end screenshot is the last one.
     if (session.stopping) return;
     // A hidden tab's video asks for frames often again, to film what the step does.
@@ -1018,6 +1032,40 @@ export class Recorder {
       return;
     }
     session.settler.step({ t: message.t, kind: message.kind });
+  }
+
+  /**
+   * A page change content/steps.js in the top document of `tabId` reported
+   * (see src/navigation.js). One that is a step of its own waits for its
+   * screenshot as a step does, and is sent when it is taken.
+   */
+  onPage(tabId, report) {
+    const session = this.sessions.get(tabId);
+    if (!session?.announced || session.stopping || !session.navigations) return;
+    const step = session.navigations.page(report, session.settler.waitingStep);
+    if (!step) return;
+    // A hidden tab's video asks for frames often again, to film the new page come in.
+    this.video.activity(session.id);
+    session.settler.step(step);
+  }
+
+  /** Sends the page-change step `step` (see onPage), once. */
+  postNavigation(session, step) {
+    if (step.sent) return;
+    step.sent = true;
+    const { url, navigation } = step.page;
+    const message = messages.step(session.id, { kind: 'navigate', url, t: step.t, navigation });
+    if (message) this.post(session, message);
+  }
+
+  /**
+   * Sends the page-change step still waiting for its screenshot, as the
+   * recording ends: the wait is dropped, and the last screenshot shows where
+   * it led.
+   */
+  flushNavigation(session) {
+    const step = session.settler.waitingStep;
+    if (step?.kind === 'navigate' && session.announced && this.hostKnows(session)) this.postNavigation(session, step);
   }
 
   /** What content/settle.js in the top frame of `tabId` said about the page, for watch `watch`. */
@@ -1768,6 +1816,7 @@ export class Recorder {
   end(session, reason) {
     if (!this.isCurrent(session)) return Promise.resolve();
     const t = Date.now();
+    this.flushNavigation(session);
     this.cancelTimers(session);
     this.sessions.delete(session.target.tabId);
     this.disarmPage(session);

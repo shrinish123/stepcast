@@ -41,6 +41,7 @@ fn record(home: &std::path::Path) {
             },
             url: "https://app.test/".into(),
             value: None,
+            navigation: None,
         },
         FromExtension::Shot {
             session: SESSION.into(),

@@ -23,9 +23,12 @@
  * host (the worker's hello is old), and from this version on also by the
  * page scripts, whose messages carry their copy (see background.js).
  */
-export const PROTOCOL = 4;
+export const PROTOCOL = 5;
 
-export const STEP_KINDS = Object.freeze(['click', 'input', 'submit']);
+export const STEP_KINDS = Object.freeze(['click', 'input', 'submit', 'navigate']);
+
+/** What a page-change step did (Navigation in src/protocol.rs; see src/navigation.js). */
+export const NAVIGATIONS = Object.freeze(['open', 'back', 'forward', 'reload']);
 
 /** The fields of `Element` in src/protocol.rs, all strings. */
 export const ELEMENT_FIELDS = Object.freeze(['tag', 'role', 'name', 'testid', 'id', 'inputType', 'placeholder']);
@@ -170,14 +173,15 @@ export function cdp(session, t, method, params) {
 }
 
 /**
- * A step reported by content/steps.js, or null when the report is malformed.
- * Long fields are cut short.
- * @param {{kind: string, element?: object, url?: string, t?: number, value?: string}} step
+ * A step reported by content/steps.js, or a page change the recorder made a
+ * step of (kind `navigate`, with its `navigation`: one of NAVIGATIONS, else
+ * 'open'), or null when the report is malformed. Long fields are cut short.
+ * @param {{kind: string, element?: object, url?: string, t?: number, value?: string, navigation?: string}} step
  */
-export function step(session, { kind, element, url, t, value }) {
+export function step(session, { kind, element, url, t, value, navigation }) {
   if (!STEP_KINDS.includes(kind)) return null;
   const source = element && typeof element === 'object' ? element : {};
-  return {
+  const message = {
     type: 'step',
     session,
     t: time(t),
@@ -186,6 +190,8 @@ export function step(session, { kind, element, url, t, value }) {
     url: stepUrl(url),
     value: typeof value === 'string' ? value.slice(0, MAX_STEP_VALUE) : null,
   };
+  if (kind === 'navigate') message.navigation = NAVIGATIONS.includes(navigation) ? navigation : 'open';
+  return message;
 }
 
 export function mark(session, t, note) {

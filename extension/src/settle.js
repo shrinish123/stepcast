@@ -120,6 +120,11 @@ export class Settler {
     return this.wait !== null;
   }
 
+  /** The step waiting for its screenshot, as it was given to step(), or null. */
+  get waitingStep() {
+    return this.wait?.step ?? null;
+  }
+
   /**
    * A step was taken: takes the screenshot of the step still waiting, if
    * any, and waits for this one's.
@@ -169,6 +174,8 @@ export class Settler {
    * that pair goes by when each was reported (`at`).
    */
   sameAction(step, next) {
+    // A page change is a step of its own, sent with its screenshot (src/navigation.js).
+    if (step.kind === 'navigate' || next.kind === 'navigate') return false;
     const within = (ms) => ms >= 0 && ms <= this.limits.sameActionMs;
     const after = next.t - step.t;
     if (next.kind !== 'submit') return after === 0;

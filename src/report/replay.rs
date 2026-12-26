@@ -6,7 +6,8 @@
 //! a tenth or less of the file.
 //!
 //! The host redacted every event before writing it; nothing here reads the
-//! events beyond checking that each line parses.
+//! events beyond checking that each line parses, and noting when the page
+//! changed its elements ([`Packed::changes`]), for where the players open.
 
 use crate::host::replay::REPLAY_FILE;
 use crate::json;
@@ -15,6 +16,7 @@ use base64::display::Base64Display;
 use base64::engine::general_purpose::STANDARD;
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use serde::Deserialize;
 use serde::de::IgnoredAny;
 use std::fmt;
 use std::fs::File;
@@ -41,6 +43,24 @@ pub enum Replay {
     Unreadable(String),
 }
 
+/// Changes of the page's elements kept for [`Packed::changes`]: the first
+/// ones, which is all where the players open needs.
+pub const MAX_CHANGES: usize = 10_000;
+
+/// Elements a new document counts for in [`Change::nodes`]: it replaces
+/// the whole page.
+pub const NEW_DOCUMENT_NODES: u32 = 1_000;
+
+/// The page added or removed elements: rrweb's mutation event with adds or
+/// removes, or the full snapshot of a new document.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Change {
+    /// When, in milliseconds since the Unix epoch, as rrweb times events.
+    pub at: f64,
+    /// How many nodes it added and removed.
+    pub nodes: u32,
+}
+
 /// The replay's events as a gzip-compressed JSON array, which displays as
 /// its base64 text.
 #[derive(Debug)]
@@ -50,6 +70,52 @@ pub struct Packed {
     pub events: usize,
     /// Lines of `replay.jsonl` left out because they did not parse.
     pub skipped: usize,
+    /// The first [`MAX_CHANGES`] changes of the page's elements, in the
+    /// order recorded. The full snapshot each segment starts with counts as
+    /// one, but for the first: it is the page as recording began.
+    pub changes: Vec<Change>,
+}
+
+/// What [`pack`] reads of an event: its kind and time, and for a mutation
+/// how many nodes it adds and removes. Anything else in it is skipped.
+#[derive(Deserialize)]
+struct EventHead {
+    #[serde(rename = "type", default)]
+    kind: Option<u64>,
+    #[serde(default)]
+    timestamp: Option<f64>,
+    #[serde(default)]
+    data: Option<DataHead>,
+}
+
+#[derive(Deserialize)]
+struct DataHead {
+    #[serde(default)]
+    source: Option<u64>,
+    #[serde(default)]
+    adds: Vec<IgnoredAny>,
+    #[serde(default)]
+    removes: Vec<IgnoredAny>,
+}
+
+/// rrweb's event types and the mutation source.
+const FULL_SNAPSHOT: u64 = 2;
+const INCREMENTAL_SNAPSHOT: u64 = 3;
+const MUTATION: u64 = 0;
+
+impl EventHead {
+    /// The change of the page's elements this event is, if any.
+    fn change(&self) -> Option<Change> {
+        let at = self.timestamp.filter(|t| t.is_finite())?;
+        let nodes = match (self.kind?, &self.data) {
+            (FULL_SNAPSHOT, _) => NEW_DOCUMENT_NODES,
+            (INCREMENTAL_SNAPSHOT, Some(data)) if data.source == Some(MUTATION) => {
+                u32::try_from(data.adds.len() + data.removes.len()).unwrap_or(u32::MAX)
+            }
+            _ => return None,
+        };
+        (nodes > 0).then_some(Change { at, nodes })
+    }
 }
 
 impl Packed {
@@ -97,6 +163,8 @@ fn pack(mut reader: impl BufRead, limit: usize) -> io::Result<Packing> {
     let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
     gzip.write_all(b"[")?;
     let (mut events, mut skipped) = (0, 0);
+    let mut changes = Vec::new();
+    let mut snapshots = 0;
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -108,9 +176,26 @@ fn pack(mut reader: impl BufRead, limit: usize) -> io::Result<Packing> {
             continue;
         }
         // Deep, as the page's DOM is; the host read it with the same limit.
-        if json::from_slice::<IgnoredAny>(event).is_err() {
-            skipped += 1;
-            continue;
+        // An event of a shape rrweb never sends is packed as it is.
+        match json::from_slice::<EventHead>(event) {
+            Ok(head) => {
+                let change = head.change();
+                let first_snapshot = head.kind == Some(FULL_SNAPSHOT) && {
+                    snapshots += 1;
+                    snapshots == 1
+                };
+                if let Some(change) = change
+                    && !first_snapshot
+                    && changes.len() < MAX_CHANGES
+                {
+                    changes.push(change);
+                }
+            }
+            Err(_) if json::from_slice::<IgnoredAny>(event).is_ok() => {}
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
         }
         if events > 0 {
             gzip.write_all(b",")?;
@@ -130,6 +215,7 @@ fn pack(mut reader: impl BufRead, limit: usize) -> io::Result<Packing> {
         gzip,
         events,
         skipped,
+        changes,
     }))
 }
 
@@ -186,6 +272,33 @@ mod tests {
             .map(|i| format!("{{\"n\":\"{}\"}}\n", i.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
             .collect();
         assert!(matches!(pack(text.as_bytes(), 50_000).unwrap(), Packing::TooLarge(n) if n > 50_000));
+    }
+
+    #[test]
+    fn the_changes_of_the_page_are_noted_but_its_first_snapshot() {
+        let packed = packed(concat!(
+            "{\"type\":4,\"timestamp\":1,\"data\":{\"href\":\"https://a.test/\"}}\n",
+            "{\"type\":2,\"timestamp\":2,\"data\":{\"node\":{\"id\":1}}}\n",
+            // Text and attribute changes, scrolls and input add no element.
+            "{\"type\":3,\"timestamp\":3,\"data\":{\"source\":0,\"texts\":[{\"id\":2}],\"adds\":[],\"removes\":[]}}\n",
+            "{\"type\":3,\"timestamp\":4,\"data\":{\"source\":3,\"id\":1,\"x\":0,\"y\":5}}\n",
+            "{\"type\":3,\"timestamp\":5,\"data\":{\"source\":0,\"adds\":[{},{},{}],\"removes\":[{\"id\":3}]}}\n",
+            // An event rrweb would not send is packed all the same.
+            "{\"type\":\"odd\",\"timestamp\":6}\n",
+            "[1,2]\n",
+            "{\"type\":2,\"timestamp\":7,\"data\":{\"node\":{\"id\":1}}}\n",
+        ));
+        assert_eq!((packed.events, packed.skipped), (8, 0));
+        assert_eq!(
+            packed.changes,
+            [
+                Change { at: 5.0, nodes: 4 },
+                Change {
+                    at: 7.0,
+                    nodes: NEW_DOCUMENT_NODES
+                }
+            ]
+        );
     }
 
     #[test]

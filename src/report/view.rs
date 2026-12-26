@@ -9,7 +9,7 @@ use super::panels;
 use super::replay::{self, Packed, Replay};
 use super::text::{count, truncate};
 use crate::host::video::{SESSION_ENDED, VIDEO_FILE};
-use crate::protocol::{Busy, Element, Millis, ShotWait, StepKind, WaitOutcome};
+use crate::protocol::{Busy, Element, Millis, Navigation, ShotWait, StepKind, WaitOutcome};
 use askama::Template;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -177,6 +177,9 @@ pub struct ReportPage<'a> {
     /// When recording started, in whole milliseconds since the Unix epoch:
     /// the replay's events are timed that way, the rows from the start.
     pub start_ms: i64,
+    /// Where the replay and the video open, in milliseconds after the
+    /// recording started; see [`opening_moment`]. `None` opens them at 0.
+    pub open_at: Option<i64>,
     /// The page replay, packed, when the report has one.
     pub replay: Option<Packed>,
     /// Shown beside the steps; see [`ReportPage::with_video`].
@@ -253,6 +256,7 @@ impl<'a> ReportPage<'a> {
             console_count: rec.console.len(),
             rec: std::marker::PhantomData,
             start_ms: rec.started_at.round() as i64,
+            open_at: opening_at(rec, None),
             replay: None,
             video: None,
             info: super::info::groups(rec),
@@ -266,6 +270,7 @@ impl<'a> ReportPage<'a> {
             Replay::None => {}
             Replay::Packed(packed) => {
                 self.notices.extend(replay_notices(rec, &packed));
+                self.open_at = opening_at(rec, Some(&packed.changes));
                 self.replay = Some(packed);
             }
             Replay::TooLarge { compressed } => self.notices.push(format!(
@@ -735,9 +740,14 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<Timel
                 element,
                 value,
                 url,
+                navigation,
                 ..
             } => {
                 number += 1;
+                let title = match navigation {
+                    Some(navigation) => describe_navigation(*navigation, url, page),
+                    None => describe_step(*kind, element, value.as_deref()),
+                };
                 let detail = if url.is_empty() || url == page {
                     String::new()
                 } else {
@@ -746,12 +756,7 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<Timel
                 };
                 TimelineRow {
                     numbered: true,
-                    ..plain(
-                        &number.to_string(),
-                        "step",
-                        describe_step(*kind, element, value.as_deref()),
-                        detail,
-                    )
+                    ..plain(&number.to_string(), "step", title, detail)
                 }
             }
             Entry::Note { text, .. } => {
@@ -849,6 +854,138 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<Timel
         rows.push(row);
     }
     rows
+}
+
+/// How long no request must be in flight for the page to have settled, as
+/// a step's screenshot waits (NETWORK_QUIET_MS in extension/src/settle.js).
+const QUIET_MS: Millis = 500.0;
+/// A request open longer than this (a long poll, a stream, a server that
+/// never answers) holds the page up no longer, as a step's screenshot waits
+/// no longer (SETTLE_CAP_MS).
+const LONG_REQUEST_MS: Millis = 3000.0;
+/// A page still busy this long after the recording began is busy by nature
+/// (it polls): its first quiet moment says nothing of its first load.
+const OPENING_CAP_MS: Millis = 10_000.0;
+/// Requests that may stay open as long as the page, or that it does not
+/// wait for (IGNORED_REQUEST_TYPES in extension/src/settle.js).
+const UNAWAITED: [&str; 6] = [
+    "WebSocket",
+    "EventSource",
+    "Media",
+    "Ping",
+    "CSPViolationReport",
+    "Prefetch",
+];
+
+/// [`opening_moment`] in whole milliseconds after the recording started.
+fn opening_at(rec: &Recording, changes: Option<&[replay::Change]>) -> Option<i64> {
+    opening_moment(rec, changes).map(|at| (at - rec.started_at).round() as i64)
+}
+
+/// Nodes a burst of changes adds and removes, at least, to be the page
+/// coming in rather than a toast or a badge.
+const MIN_CHANGED_NODES: u32 = 5;
+
+/// Where the replay and the video open: the first meaningful moment, not
+/// the first frame, which shows what was on screen when recording began,
+/// often a page still loading (a spinner).
+///
+/// With a replay, that is once the page last came in before the first step:
+/// the end of the last burst of changes to its elements (bursts are
+/// [`QUIET_MS`] apart, and add or remove [`MIN_CHANGED_NODES`] at least)
+/// that began within [`OPENING_CAP_MS`] of the start, and before the first
+/// step or note, [`QUIET_MS`] after it. A spinner turns into the page then,
+/// even when the request it waited for began before the recording, which
+/// the network does not show. Without a replay, the network says it: once
+/// the requests in flight at the start were quiet for [`QUIET_MS`], if that
+/// came within [`OPENING_CAP_MS`]. Either way never after the first step or
+/// note, if that came within [`OPENING_CAP_MS`]: the page as the person
+/// acted on it.
+///
+/// `None` when nothing came in after the start: the players open at 0.
+/// Either way the reader can go back to 0.
+pub fn opening_moment(rec: &Recording, changes: Option<&[replay::Change]>) -> Option<Millis> {
+    let start = rec.started_at;
+    let first_step = rec
+        .timeline
+        .iter()
+        .find(|entry| matches!(entry, Entry::Step { .. } | Entry::Note { .. }))
+        .map(Entry::at);
+    let came_in = match changes {
+        Some(changes) => last_burst_end(changes, start, first_step),
+        None => network_quiet(rec, start),
+    };
+    let at = match (came_in, first_step.filter(|step| *step <= start + OPENING_CAP_MS)) {
+        (Some(came_in), Some(step)) => came_in.min(step),
+        (came_in, _) => came_in?,
+    };
+    (at > start + QUIET_MS && at < rec.ended_at).then_some(at)
+}
+
+/// [`QUIET_MS`] after the last burst of changes to the page's elements that
+/// began after `start`, within [`OPENING_CAP_MS`] and before `until`.
+fn last_burst_end(changes: &[replay::Change], start: Millis, until: Option<Millis>) -> Option<Millis> {
+    let cap = (start + OPENING_CAP_MS).min(until.unwrap_or(Millis::INFINITY));
+    let mut last = None;
+    // The burst being read: when it last changed, and the nodes it changed.
+    let mut burst: Option<(Millis, u32)> = None;
+    for change in changes.iter().filter(|c| c.at > start) {
+        if let Some((to, nodes)) = &mut burst
+            && change.at - *to < QUIET_MS
+        {
+            *to = change.at;
+            *nodes = nodes.saturating_add(change.nodes);
+            continue;
+        }
+        // A burst begins: the one before it is over.
+        if let Some((to, nodes)) = burst.take()
+            && nodes >= MIN_CHANGED_NODES
+        {
+            last = Some(to);
+        }
+        if change.at >= cap {
+            break;
+        }
+        burst = Some((change.at, change.nodes));
+    }
+    if let Some((to, nodes)) = burst
+        && nodes >= MIN_CHANGED_NODES
+    {
+        last = Some(to);
+    }
+    last.map(|to| to + QUIET_MS)
+}
+
+/// When the requests in flight from `start` on were first quiet for
+/// [`QUIET_MS`]; never (infinity) when not within [`OPENING_CAP_MS`];
+/// `None` when they were quiet from the start.
+fn network_quiet(rec: &Recording, start: Millis) -> Option<Millis> {
+    let mut busy: Vec<(Millis, Millis)> = rec
+        .requests
+        .iter()
+        .filter(|r| !UNAWAITED.contains(&r.resource_type.as_str()))
+        .map(|r| {
+            let end = r.finished_at.unwrap_or(Millis::INFINITY);
+            (r.started_at.max(start), end.min(r.started_at + LONG_REQUEST_MS))
+        })
+        .filter(|(from, to)| to > from)
+        .collect();
+    busy.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // The end of the first stretch of requests that one at least QUIET_MS
+    // long follows.
+    let mut until = start;
+    for (from, to) in busy {
+        if from - until >= QUIET_MS {
+            break;
+        }
+        until = until.max(to);
+    }
+    let settled = until + QUIET_MS;
+    match until > start {
+        false => None,
+        true if settled <= start + OPENING_CAP_MS => Some(settled),
+        true => Some(Millis::INFINITY),
+    }
 }
 
 /// How a step's screenshot waited for the page, as its row says it:
@@ -961,6 +1098,50 @@ pub fn describe_step(kind: StepKind, element: &Element, value: Option<&str>) -> 
         }
         (StepKind::Input, None) => format!("Changed {target}"),
         (StepKind::Submit, _) => format!("Submitted {target}"),
+        // Named by describe_navigation, which knows the page it left.
+        (StepKind::Navigate, _) => "Opened a page".into(),
+    }
+}
+
+/// "Opened /projects/123", "Went back to /projects", "Reloaded /projects":
+/// a page-change step to `url`, from the page `from`. A page on the same
+/// site is named by its path, query and #hash; one elsewhere by its host too.
+pub fn describe_navigation(navigation: Navigation, url: &str, from: &str) -> String {
+    let page = truncate(&page_name(url, from), MAX_STEP_NAME);
+    match navigation {
+        Navigation::Open => format!("Opened {page}"),
+        Navigation::Back => format!("Went back to {page}"),
+        Navigation::Forward => format!("Went forward to {page}"),
+        Navigation::Reload => format!("Reloaded {page}"),
+    }
+}
+
+/// `url` as short as it reads unmistakably after `from`: its path, query
+/// and #hash on the same site (`/projects/123?tab=runs`), with its host on
+/// another (`docs.example.com/start`), or whole when it has no host
+/// (`about:blank`). An empty address is "a page".
+fn page_name(url: &str, from: &str) -> String {
+    let Some(site) = model::origin(url) else {
+        return if url.is_empty() {
+            "a page".into()
+        } else {
+            url.into()
+        };
+    };
+    let rest = &url[site.len()..];
+    let path = if rest.starts_with('/') {
+        rest.to_string()
+    } else {
+        format!("/{rest}")
+    };
+    if model::origin(from).is_some_and(|other| other.eq_ignore_ascii_case(site)) {
+        return path;
+    }
+    let host = &site[site.find("://").map_or(0, |i| i + 3)..];
+    if path == "/" {
+        host.into()
+    } else {
+        format!("{host}{path}")
     }
 }
 
@@ -1629,6 +1810,7 @@ mod tests {
             element: element("button", "Go"),
             url: url.into(),
             value: None,
+            navigation: None,
         };
         let records = [
             session_start(),
@@ -1833,6 +2015,7 @@ mod tests {
             element: element("button", "Save"),
             url: "https://a.test/".into(),
             value: None,
+            navigation: None,
         }
     }
 
@@ -2019,5 +2202,225 @@ mod tests {
         let mut one = timeline(&rec, &|file| shots.get(file));
         limit_screenshots(&mut one, 50).unwrap();
         assert!(one.iter().all(|r| r.image.is_none()), "not even one fits");
+    }
+
+    fn navigate_at(t: Millis, url: &str, navigation: Navigation) -> Record {
+        Record::Step {
+            t,
+            kind: StepKind::Navigate,
+            element: Element::default(),
+            url: url.into(),
+            value: None,
+            navigation: Some(navigation),
+        }
+    }
+
+    #[test]
+    fn page_change_steps_name_the_page_they_went_to() {
+        let from = "https://app.test/projects";
+        let open = |url| describe_navigation(Navigation::Open, url, from);
+        assert_eq!(open("https://app.test/projects/123"), "Opened /projects/123");
+        assert_eq!(
+            open("https://app.test/projects/123?tab=runs#log"),
+            "Opened /projects/123?tab=runs#log"
+        );
+        assert_eq!(open("https://APP.test?x=1"), "Opened /?x=1");
+        assert_eq!(
+            open("https://docs.example.com/start"),
+            "Opened docs.example.com/start"
+        );
+        assert_eq!(open("https://docs.example.com"), "Opened docs.example.com");
+        assert_eq!(open("about:blank"), "Opened about:blank");
+        assert_eq!(open(""), "Opened a page");
+        assert_eq!(
+            describe_navigation(
+                Navigation::Back,
+                "https://app.test/projects",
+                "https://app.test/projects/123"
+            ),
+            "Went back to /projects"
+        );
+        assert_eq!(
+            describe_navigation(Navigation::Forward, from, from),
+            "Went forward to /projects"
+        );
+        assert_eq!(
+            describe_navigation(Navigation::Reload, from, from),
+            "Reloaded /projects"
+        );
+        let long = format!("https://app.test/{}", "a".repeat(500));
+        assert!(open(&long).chars().count() <= "Opened ".len() + MAX_STEP_NAME + 1);
+    }
+
+    #[test]
+    fn page_change_steps_are_numbered_steps_with_the_address_they_reached() {
+        let records = [
+            session_start(),
+            step_at(1_766_570_400_100.0),
+            navigate_at(1_766_570_400_300.0, "https://a.test/projects/7", Navigation::Open),
+            navigate_at(
+                1_766_570_400_600.0,
+                "https://a.test/projects/7",
+                Navigation::Reload,
+            ),
+            navigate_at(1_766_570_400_800.0, "https://a.test/", Navigation::Back),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        let rows: Vec<_> = page
+            .timeline
+            .iter()
+            .map(|r| (r.marker.as_str(), r.class, r.title.as_str(), r.detail.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("1", "step", "Clicked button “Save”", ""),
+                ("2", "step", "Opened /projects/7", "https://a.test/projects/7"),
+                ("3", "step", "Reloaded /projects/7", ""),
+                ("4", "step", "Went back to /", "https://a.test/"),
+            ]
+        );
+        assert_eq!(page.stats.iter().find(|s| s.label == "Steps").unwrap().value, "4");
+    }
+
+    /// A request of `kind` from `from` to `to` ms after the recording started, unfinished without `to`.
+    fn request(id: &str, kind: &str, from: f64, to: Option<f64>) -> Vec<Record> {
+        let start = 1_766_570_400_000.0;
+        let mut records = vec![cdp(
+            start + from,
+            "Network.requestWillBeSent",
+            json!({"requestId": id, "type": kind, "request": {"method": "GET", "url": format!("https://a.test/{id}")}}),
+        )];
+        if let Some(to) = to {
+            records.push(cdp(
+                start + to,
+                "Network.loadingFinished",
+                json!({"requestId": id}),
+            ));
+        }
+        records
+    }
+
+    /// The end of a recording `ms` after it started.
+    fn end_at(ms: f64) -> Record {
+        Record::SessionEnd {
+            t: 1_766_570_400_000.0 + ms,
+            reason: "stopped".into(),
+        }
+    }
+
+    fn opening(records: &[Vec<Record>]) -> Option<i64> {
+        let mut all = vec![session_start()];
+        all.extend(records.iter().flatten().cloned());
+        all.push(end_at(60_000.0));
+        let rec = Recording::from_records(&all, None);
+        ReportPage::new(&rec, &|_| None).open_at
+    }
+
+    #[test]
+    fn the_players_open_once_the_page_first_settled_or_at_the_first_step() {
+        let start = 1_766_570_400_000.0;
+        // A page loading as recording began: its document, then its API calls.
+        let loading = [
+            request("doc", "Document", 0.0, Some(150.0)),
+            request("app.js", "Script", 100.0, Some(300.0)),
+            request("api", "Fetch", 450.0, Some(700.0)),
+        ];
+        assert_eq!(opening(&loading), Some(700 + 500));
+        // A step before then opens there: the page as the person acted on it.
+        let mut with_step = loading.to_vec();
+        with_step.push(vec![step_at(start + 600.0)]);
+        assert_eq!(opening(&with_step), Some(600));
+        // Quiet from the start, or nothing at all: at 0.
+        assert_eq!(opening(&[request("late", "Fetch", 800.0, Some(900.0))]), None);
+        assert_eq!(opening(&[]), None);
+        // A socket, a request that never ends, and one that lasts: the page
+        // does not wait for the first two, nor past a step's cap for the last.
+        let open_ended = [
+            request("ws", "WebSocket", 0.0, None),
+            request("poll", "XHR", 0.0, None),
+            request("slow", "Fetch", 100.0, Some(900.0)),
+        ];
+        assert_eq!(opening(&open_ended), Some(3000 + 500));
+    }
+
+    #[test]
+    fn a_page_busy_past_the_cap_opens_at_its_first_step() {
+        let start = 1_766_570_400_000.0;
+        let mut polling: Vec<Vec<Record>> = (0..60)
+            .map(|i| {
+                let from = f64::from(i) * 300.0;
+                request(&format!("p{i}"), "Fetch", from, Some(from + 250.0))
+            })
+            .collect();
+        assert_eq!(opening(&polling), None, "no step, and never quiet in time");
+        polling.push(vec![step_at(start + 950.0)]);
+        assert_eq!(opening(&polling), Some(950));
+    }
+
+    fn change(after: f64, nodes: u32) -> replay::Change {
+        replay::Change {
+            at: 1_766_570_400_000.0 + after,
+            nodes,
+        }
+    }
+
+    fn opening_with(changes: &[replay::Change], step: Option<f64>) -> Option<i64> {
+        let mut records = vec![session_start()];
+        records.extend(step.map(|after| step_at(1_766_570_400_000.0 + after)));
+        records.push(end_at(60_000.0));
+        let rec = Recording::from_records(&records, None);
+        opening_at(&rec, Some(changes))
+    }
+
+    #[test]
+    fn with_a_replay_the_players_open_once_the_page_last_came_in_before_the_first_step() {
+        // A spinner waiting on a request from before the recording, then
+        // the app: what the replay shows, though the network does not.
+        let spinner = [change(150.0, 2), change(1800.0, 40), change(1900.0, 12)];
+        assert_eq!(opening_with(&spinner, Some(4000.0)), Some(1900 + 500));
+        assert_eq!(opening_with(&spinner, None), Some(1900 + 500));
+        // The person acted while it came in.
+        assert_eq!(opening_with(&spinner, Some(1850.0)), Some(1850));
+        // A badge or a toast is not the page coming in, nor is a change after the first step.
+        assert_eq!(
+            opening_with(&[change(150.0, 2), change(2000.0, 3)], Some(4000.0)),
+            None
+        );
+        assert_eq!(opening_with(&[change(5000.0, 40)], Some(4000.0)), None);
+        // Nor one past the cap: the page had come in long before.
+        assert_eq!(opening_with(&[change(OPENING_CAP_MS + 1.0, 40)], None), None);
+        assert_eq!(opening_with(&[], Some(4000.0)), None);
+        // A page that keeps changing until the first step opens there.
+        let busy: Vec<_> = (0..40).map(|i| change(f64::from(i) * 200.0, 6)).collect();
+        assert_eq!(opening_with(&busy, Some(3000.0)), Some(3000));
+    }
+
+    #[test]
+    fn the_media_say_where_they_open() {
+        let start = 1_766_570_400_000.0;
+        let rec = Recording::from_records(
+            &[session_start(), step_at(start + 4000.0), end_at(60_000.0)],
+            None,
+        );
+        let lines = format!(
+            "{REPLAY_LINES}{{\"type\":2,\"timestamp\":{},\"data\":{{}}}}\n{{\"type\":3,\"timestamp\":{},\"data\":{{\"source\":0,\"adds\":[{{}},{{}},{{}},{{}},{{}},{{}}],\"removes\":[]}}}}\n",
+            start + 100.0,
+            start + 1800.0
+        );
+        let html = ReportPage::new(&rec, &|_| None)
+            .with_replay(&rec, replay_of(&lines))
+            .render()
+            .unwrap();
+        assert!(
+            html.contains(r#"id="media" aria-label="Replay" data-open-at="2300">"#),
+            "{html}"
+        );
+        let html = ReportPage::new(&rec, &|_| None)
+            .with_replay(&rec, replay_of(REPLAY_LINES))
+            .render()
+            .unwrap();
+        assert!(!html.contains("data-open-at"), "nothing came in");
     }
 }

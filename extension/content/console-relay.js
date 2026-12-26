@@ -40,7 +40,7 @@
   // PROTOCOL in src/messages.js, which this classic script cannot import:
   // sent with each message, so a service worker older than this file is
   // found out. test/protocol.test.js keeps the copies equal.
-  const PROTOCOL = 4;
+  const PROTOCOL = 5;
 
   let armed = false;
   let batch = [];

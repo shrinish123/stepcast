@@ -188,7 +188,21 @@ different folders, and `stepcast start` says the host is not running. On macOS,
 run `launchctl setenv STEPCAST_HOME /path/to/folder` and restart the browser so
 apps started from the Dock or Finder get it too.
 
-After each click, input or submit, stepcast waits for the page to settle
+A change of the tab's page that no click, input or submit caused is a step of
+its own, titled by what it did: "Opened /projects/123" (an address typed, or a
+page the app moved to by itself, with `history.pushState` or a new `#hash`),
+"Went back to /projects", "Went forward to /projects/123", "Reloaded
+/projects". The step listener in the page reports each change through the
+Navigation API, so this works with Chrome's debugger and without it. A change
+within 3 seconds of a click, input or submit whose screenshot is still waiting
+(or within a second of one, whatever its screenshot does) is that step's
+result, and not a second step; a redirect while a page-change step waits for
+its screenshot is folded into it, which then names where it ended up; and an
+address only replaced (`history.replaceState`, an app keeping its filters in the
+address) is no step. Its address goes through the same redaction as any other.
+Page changes that are no step still show in the report as "Opened page" rows.
+
+After each step, stepcast waits for the page to settle
 before it takes the step's screenshot: no request in flight for half a second
 (connections that stay open, such as WebSockets, server-sent events, media
 streams and beacons, are not waited for, nor are requests of frames from
@@ -286,7 +300,8 @@ Without the debugger:
   begins.
 - **Steps, page changes and the replay:** recorded as usual (page changes
   from `chrome.tabs.onUpdated`; a page a service worker serves shows as a
-  change within the page). Step screenshots still wait for the page to
+  change within the page; page-change steps come from the page itself, as
+  with the debugger). Step screenshots still wait for the page to
   settle, on the requests `chrome.webRequest` sees.
 - **Video:** tab capture (recordings started from the popup) goes on. The
   screencast (recordings an agent starts) needs the debugger: it stops when
@@ -400,7 +415,14 @@ together (the report says so if the video is missing), or build one file with
 The report plays back what the page did between screenshots: a replay of the
 page recorded with rrweb, which writes down the page's DOM and its changes, not
 pixels. Press Play or drag the position bar; click a step (or its time) to play
-from just before it. The step the replay is at is marked as it plays. A
+from just before it. The step the replay is at is marked as it plays. The
+replay and the video open at the first meaningful moment rather than at 0,
+which often shows a page still loading: once the page last came in (a burst of
+elements added or removed, such as a spinner turning into the app) within the
+first 10 seconds and before the first step, or at the first step if the person
+acted first. Without a replay, the network decides: once the requests in
+flight at the start were quiet for half a second. A page that showed nothing
+new opens at 0. Dragging the position bar back still reaches 0. A
 recording always has a replay, with or without a video, except of pages Chrome
 does not let extensions script (`chrome://` pages, the Web Store).
 
@@ -583,7 +605,7 @@ Tools:
 | `stop_recording` | Stops, builds the reports, returns their paths, the sessions saved without one (name, folder and reason), and each session's counts |
 | `list_sessions` | Saved sessions, newest first, with start time, URL, title, report and whether each is complete |
 | `get_summary` | Title, URL, duration, where it was recorded (`environment`: browser and version, OS and version, viewport, screen, pixel ratio, zoom, language, time zone, connection, page at the start and end, local start and end times), counts, end reason, what was dropped or not kept, whether the report has a replay, the video (file, how it was filmed, when it starts, how long), the stretches recorded without the debugger and why (`debugger_free`), screenshots skipped and why, first failed requests and console errors |
-| `get_steps` | Clicks, inputs, submits, notes and navigations, with a suggested Playwright locator |
+| `get_steps` | Clicks, inputs, submits, page-change steps (`navigate`: open, back, forward, reload), notes and navigations, with a suggested Playwright locator |
 | `get_network` | Requests, filtered by `failed_only`, `url_contains`, `resource_type`, `method` |
 | `get_request` | One request: headers, request body, status, timing (headers and body are kept for a session's first 2,000 failed and 2,000 other requests; very long headers are cut to keep the result small, and `export_har` has them in full) |
 | `get_console` | Console messages, from a lowest `level` up |

@@ -15,12 +15,17 @@ use super::text::{clip, cut, truncate};
 use crate::host::replay::ReplayMeta;
 use crate::host::store::SessionMeta;
 use crate::protocol::{
-    CaptureMode, Element, Environment, EnvironmentPhase, Millis, Record, ShotWait, Size, StepKind,
-    VideoSource,
+    CaptureMode, Element, Environment, EnvironmentPhase, Millis, Navigation, Record, ShotWait, Size,
+    StepKind, VideoSource,
 };
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+
+/// Page changes this close together, with nothing between them, share a
+/// row: a redirect chain, a router that replaces the address it just set.
+/// Further apart, each is a page the tab showed for a while.
+pub const JOIN_PAGE_CHANGES_MS: Millis = 1000.0;
 
 /// Characters kept of a URL, note or console message.
 pub const MAX_TEXT: usize = 4000;
@@ -278,7 +283,11 @@ pub enum Entry {
         kind: StepKind,
         element: Element,
         value: Option<String>,
+        /// The page the step was taken on; for a page-change step, the page
+        /// it went to.
         url: String,
+        /// What a page-change step did; `None` for the other kinds.
+        navigation: Option<Navigation>,
     },
     Note {
         at: Millis,
@@ -609,8 +618,11 @@ pub struct RecordingBuilder {
     /// index and frame: those of other frames are taken out once it is.
     guessed: Vec<(usize, Option<String>)>,
     /// The timeline index and frame of the last page-change row, which the
-    /// next page change of that frame joins if nothing came between.
+    /// next page change of that frame joins if nothing came between, within
+    /// [`JOIN_PAGE_CHANGES_MS`] of the last change it stands for.
     last_navigation: Option<(usize, Option<String>)>,
+    /// When the last page change was reported.
+    last_page_change: Option<Millis>,
     /// The tab's own address as far as the records tell: where recording
     /// started, then each page the top frame opened.
     page_url: Option<String>,
@@ -670,6 +682,7 @@ impl RecordingBuilder {
                 element,
                 url,
                 value,
+                navigation,
             } => {
                 self.recording.totals.steps += 1;
                 self.list_step(Entry::Step {
@@ -678,6 +691,10 @@ impl RecordingBuilder {
                     element: clip_element(element),
                     value: value.as_deref().map(|v| truncate(v, MAX_NAME)),
                     url: truncate(url, MAX_TEXT),
+                    navigation: match kind {
+                        StepKind::Navigate => Some(navigation.unwrap_or(Navigation::Open)),
+                        _ => None,
+                    },
                 });
             }
             Record::Mark { t, text } => {
@@ -1039,7 +1056,12 @@ impl RecordingBuilder {
         let rec = &mut self.recording;
         rec.totals.navigations += 1;
         let last = rec.timeline.len().checked_sub(1);
+        let soon = self
+            .last_page_change
+            .replace(at)
+            .is_some_and(|before| at - before <= JOIN_PAGE_CHANGES_MS);
         if let Some((index, last_frame)) = &self.last_navigation
+            && soon
             && Some(*index) == last
             && last_frame.as_deref() == frame
             && let Some(Entry::Navigation {
@@ -1386,6 +1408,7 @@ impl RecordingBuilder {
         }
         // Stable sort keeps screenshots after the step they follow when times tie.
         rec.timeline.sort_by(|a, b| a.at().total_cmp(&b.at()));
+        fold_page_changes(&mut rec.timeline);
         place_late_screenshots(&mut rec.timeline);
         // A session cut short has no start or end record: use the events it has.
         rec.started_at = self.started.or(self.first_seen).unwrap_or_default();
@@ -1456,6 +1479,53 @@ fn respond(request: &mut Request, response: &Value) {
     }
 }
 
+/// How long before a page-change step the page change it stands for may
+/// have been reported: a page back from the back/forward cache is shown,
+/// and so timed, a moment after Chrome reports it.
+const PAGE_CHANGE_SLACK_MS: Millis = 1000.0;
+
+/// Takes out the page-change rows a page-change step stands for: the page
+/// changes reported from just before the step until its screenshot was
+/// taken (a redirect while it waited, which the step names instead), or,
+/// without a screenshot, until the next step or note. A step or note in
+/// between ends its reach either way. `timeline` is in time order.
+fn fold_page_changes(timeline: &mut Vec<Entry>) {
+    let is_step = |entry: &Entry| matches!(entry, Entry::Step { .. } | Entry::Note { .. });
+    let mut folded = vec![false; timeline.len()];
+    for (i, entry) in timeline.iter().enumerate() {
+        let Entry::Step {
+            at,
+            kind: StepKind::Navigate,
+            ..
+        } = entry
+        else {
+            continue;
+        };
+        for j in (0..i).rev() {
+            let before = &timeline[j];
+            if is_step(before) || before.at() < at - PAGE_CHANGE_SLACK_MS {
+                break;
+            }
+            if matches!(before, Entry::Navigation { .. }) {
+                folded[j] = true;
+            }
+        }
+        for (j, after) in timeline.iter().enumerate().skip(i + 1) {
+            match after {
+                _ if is_step(after) => break,
+                Entry::Screenshot { wait: Some(wait), .. } if wait.step == *at => break,
+                Entry::Navigation { .. } => folded[j] = true,
+                _ => {}
+            }
+        }
+    }
+    let mut index = 0;
+    timeline.retain(|_| {
+        index += 1;
+        !folded[index - 1]
+    });
+}
+
 /// Moves each step's screenshot that was taken after a later step back to
 /// just before that step, so it follows the step whose result it shows. The
 /// later step coming first is what made the extension take it then (a
@@ -1523,7 +1593,7 @@ fn clip_element(element: &Element) -> Element {
 
 /// `https://a.test:8080` of `https://a.test:8080/x?y`; `None` for an address
 /// without a host, such as `about:blank` or `data:`.
-fn origin(url: &str) -> Option<&str> {
+pub(super) fn origin(url: &str) -> Option<&str> {
     let (scheme, rest) = url.split_once("://")?;
     let host = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     (!scheme.is_empty() && host > 0).then(|| &url[..scheme.len() + 3 + host])
@@ -1664,6 +1734,7 @@ pub(crate) mod tests {
                 element: Element::default(),
                 url: "https://app.test/".into(),
                 value: None,
+                navigation: None,
             },
             cdp(
                 1250.0,
@@ -1729,6 +1800,7 @@ pub(crate) mod tests {
                 element: Element::default(),
                 url: String::new(),
                 value: None,
+                navigation: None,
             },
             cdp(
                 9.0,
@@ -1977,6 +2049,7 @@ pub(crate) mod tests {
                 element: Element::default(),
                 url: "https://docs.test/guide".into(),
                 value: None,
+                navigation: None,
             });
         }
         records.push(note(20_000.0));
@@ -2453,6 +2526,7 @@ pub(crate) mod tests {
             element: Element::default(),
             url: String::new(),
             value: None,
+            navigation: None,
         };
         let shot = |t: Millis, label: &str, wait: Option<(Millis, WaitOutcome)>| Record::Shot {
             t,
@@ -2660,5 +2734,134 @@ pub(crate) mod tests {
             json!({"requestId": "1", "request": {"method": "GET", "url": "https://a.test/", "headers": {"A": "b"}}}),
         ));
         assert!(builder.open["1"].1.detail.is_none());
+    }
+
+    fn navigate(t: Millis, url: &str, navigation: Navigation) -> Record {
+        Record::Step {
+            t,
+            kind: StepKind::Navigate,
+            element: Element::default(),
+            url: url.into(),
+            value: None,
+            navigation: Some(navigation),
+        }
+    }
+
+    fn top_frame(t: Millis, url: &str) -> Record {
+        cdp(
+            t,
+            "Page.frameNavigated",
+            json!({"frame": {"id": "top", "url": url}}),
+        )
+    }
+
+    fn within_document(t: Millis, url: &str) -> Record {
+        cdp(
+            t,
+            "Page.navigatedWithinDocument",
+            json!({"frameId": "top", "url": url}),
+        )
+    }
+
+    fn step_shot(t: Millis, step: Millis) -> Record {
+        Record::Shot {
+            t,
+            label: "after navigate".into(),
+            file: "shots/0001.webp".into(),
+            unchanged: false,
+            wait: Some(ShotWait {
+                step,
+                ms: (t - step) as u64,
+                outcome: crate::protocol::WaitOutcome::Settled,
+                busy: vec![],
+            }),
+        }
+    }
+
+    #[test]
+    fn a_page_change_step_stands_for_the_page_changes_it_waited_through() {
+        let rec = build(&[
+            start("https://app.test/"),
+            // Sent once its screenshot was taken, after the page changes it stands for.
+            top_frame(1300.0, "https://app.test/"),
+            within_document(1400.0, "https://app.test/dashboard"),
+            step_shot(1900.0, 1000.0),
+            navigate(1000.0, "https://app.test/dashboard", Navigation::Open),
+            // Later, and not a step: a replaced address.
+            within_document(5000.0, "https://app.test/dashboard?tab=2"),
+        ]);
+        assert_eq!(kinds(&rec), ["step", "shot", "nav"]);
+        assert_eq!(navigation_urls(&rec), ["https://app.test/dashboard?tab=2"]);
+        assert!(matches!(
+            &rec.timeline[0],
+            Entry::Step { navigation: Some(Navigation::Open), url, .. } if url == "https://app.test/dashboard"
+        ));
+        assert_eq!(rec.totals.navigations, 3, "every page change is still counted");
+    }
+
+    #[test]
+    fn a_page_change_a_click_caused_stays_a_row_of_its_own() {
+        let click = Record::Step {
+            t: 1000.0,
+            kind: StepKind::Click,
+            element: Element::default(),
+            url: "https://app.test/".into(),
+            value: None,
+            navigation: None,
+        };
+        let rec = build(&[
+            start("https://app.test/"),
+            click,
+            top_frame(1200.0, "https://app.test/next"),
+            step_shot(1800.0, 1000.0),
+            // Back from the back/forward cache: Chrome said so a moment before the page did.
+            top_frame(4950.0, "https://app.test/"),
+            navigate(5000.0, "https://app.test/", Navigation::Back),
+        ]);
+        assert_eq!(kinds(&rec), ["step", "nav", "shot", "step"]);
+        assert_eq!(navigation_urls(&rec), ["https://app.test/next"]);
+        assert!(matches!(
+            &rec.timeline[3],
+            Entry::Step {
+                navigation: Some(Navigation::Back),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn page_changes_far_apart_are_rows_of_their_own() {
+        let rec = build(&[
+            start("https://app.test/"),
+            within_document(1000.0, "https://app.test/a"),
+            within_document(1000.0 + JOIN_PAGE_CHANGES_MS, "https://app.test/b"),
+            within_document(2500.0 + JOIN_PAGE_CHANGES_MS, "https://app.test/c"),
+        ]);
+        assert_eq!(
+            navigation_rows(&rec),
+            [
+                ("https://app.test/a", "https://app.test/b", 2),
+                ("https://app.test/c", "https://app.test/c", 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn only_page_change_steps_say_what_they_did() {
+        let rec = build(&[Record::Step {
+            t: 1.0,
+            kind: StepKind::Navigate,
+            element: Element::default(),
+            url: "https://app.test/".into(),
+            value: None,
+            navigation: None,
+        }]);
+        assert!(matches!(
+            &rec.timeline[0],
+            Entry::Step {
+                navigation: Some(Navigation::Open),
+                ..
+            }
+        ));
     }
 }
