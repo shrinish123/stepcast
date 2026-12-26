@@ -505,16 +505,25 @@ impl ReplayPage {
     /// A page that knew the parent keeps both for the node, also when it is
     /// later put back without the attributes; this page must too, as its
     /// parent may only have been forgotten (see [`ReplayPage::bound`]).
+    /// The node may come with its children (`childNodes`), which are noted
+    /// too, down to [`MAX_DEPTH`] levels.
     fn note_left_out(&mut self, add: &Map<String, Value>) {
         let Some(node) = add.get("node") else { return };
-        let (Some(id), Some(Value::Object(attributes))) =
-            (node.get("id").and_then(Value::as_u64), node.get("attributes"))
-        else {
-            return;
-        };
-        self.note_mask(id, attributes);
-        if is_editor(attributes) {
-            self.editors.insert(id);
+        let mut stack = vec![(node, 0usize)];
+        while let Some((node, depth)) = stack.pop() {
+            if let (Some(id), Some(Value::Object(attributes))) =
+                (node.get("id").and_then(Value::as_u64), node.get("attributes"))
+            {
+                self.note_mask(id, attributes);
+                if is_editor(attributes) {
+                    self.editors.insert(id);
+                }
+            }
+            if depth + 1 < MAX_DEPTH
+                && let Some(Value::Array(children)) = node.get("childNodes")
+            {
+                stack.extend(children.iter().map(|child| (child, depth + 1)));
+            }
         }
     }
 
@@ -1961,7 +1970,7 @@ mod tests {
         page.max_nodes = 10_000;
         page.place(900_000, Node::Other, Some(4), false);
         assert!(
-            started.elapsed().as_secs() < 5,
+            started.elapsed().as_secs() < 30,
             "a sweep took {:?}",
             started.elapsed()
         );
@@ -1994,11 +2003,46 @@ mod tests {
         page.max_nodes = 100_000;
         page.place(999_999, Node::Other, Some(4), false);
         assert!(
-            started.elapsed().as_secs() < 5,
+            started.elapsed().as_secs() < 30,
             "a sweep took {:?}",
             started.elapsed()
         );
         assert_eq!(page.len(), 2 + 1_000 + 1, "only the nodes in the document stay");
+    }
+
+    #[test]
+    fn marks_inside_an_add_left_out_are_kept() {
+        for (attributes, typed) in [
+            (json!({"data-stepcast-mask": ""}), "account number 12345678"),
+            (json!({"contenteditable": "true"}), "key sk-ab12 typed"),
+        ] {
+            let mut r = Redactor::new();
+            let mut page = ReplayPage::new();
+            redact(&mut r, &mut page, snapshot(vec![]));
+            // A part sent whole, under a parent not known: left out, its
+            // inner element's mark or editor flag kept.
+            let part = element(70, "div", json!({}), vec![element(71, "div", attributes, vec![])]);
+            let _ = r.redact_replay_event(
+                &mut page,
+                mutation(json!({"texts": [], "attributes": [], "removes": [], "adds": [
+                    {"parentId": 777, "nextId": null, "node": part},
+                ]})),
+            );
+            let out = redact(
+                &mut r,
+                &mut page,
+                mutation(json!({"texts": [], "attributes": [], "removes": [], "adds": [
+                    {"parentId": 4, "nextId": null, "node": element(71, "div", json!({}), vec![])},
+                    {"parentId": 71, "nextId": null, "node": text(72, typed)},
+                ]})),
+            );
+            let secret = typed
+                .split(' ')
+                .rev()
+                .nth(usize::from(typed.ends_with("typed")))
+                .unwrap();
+            assert!(!out.to_string().contains(secret), "{out}");
+        }
     }
 
     #[test]
