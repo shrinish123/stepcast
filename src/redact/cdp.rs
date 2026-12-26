@@ -505,6 +505,10 @@ fn response_body(r: &mut Redactor, params: &mut Map<String, Value>) {
                 mask_html_in_strings(r, &mut value);
             }
             r.redact_value(&mut value);
+            // Read parsed, so an escape (`\n`) does not join the word after it.
+            if r.aws_event {
+                r.mask_aws_secrets(&mut value);
+            }
             if r.count != before {
                 *body = value.to_string();
             }

@@ -79,6 +79,10 @@ pub struct Redactor {
     known_query_keys: HashMap<String, rules::KeyFacts>,
     /// The same for header names ([`Redactor::header_rule`]).
     known_headers: HashMap<String, HeaderRule>,
+    /// The event being redacted holds an AWS access key ID
+    /// ([`Redactor::redact_cdp_event`]), so a JSON body parsed in it has its
+    /// secret-shaped words masked before it is written back.
+    aws_event: bool,
 }
 
 /// How the values of a header are redacted, by its name: in this order,
@@ -546,7 +550,9 @@ impl Redactor {
     /// console argument or preview, or CSV or other text.
     pub fn redact_cdp_event(&mut self, method: &str, params: &mut Value) -> Verdict {
         let aws = holds_aws_key_id(params) || cut_in_aws_key_id(method, params);
+        self.aws_event = aws;
         let verdict = cdp::redact(self, method, params);
+        self.aws_event = false;
         if aws && verdict == Verdict::Keep {
             self.mask_aws_secrets(params);
         }
@@ -554,7 +560,7 @@ impl Redactor {
     }
 
     /// Masks the 40-character base64 words in every string of `value`.
-    fn mask_aws_secrets(&mut self, value: &mut Value) {
+    pub(super) fn mask_aws_secrets(&mut self, value: &mut Value) {
         match value {
             Value::String(text) => {
                 let spans = aws_secret_spans(text);
@@ -581,8 +587,18 @@ impl Redactor {
 /// A card number written as a JSON number (`{"n": 4111111111111111}`), as
 /// the text passes find one in text: 13 to 19 digits that pass the Luhn
 /// check and start as a card network's do.
+/// A sign or a fraction of zeros does not hide one (`-4111…`, `4111….0`).
 fn is_card_number_value(n: &serde_json::Number) -> bool {
-    let Some(n) = n.as_u64().filter(|&n| n >= 1_000_000_000_000) else {
+    let whole = n
+        .as_u64()
+        .or_else(|| n.as_i64().map(i64::unsigned_abs))
+        .or_else(|| {
+            // A float holds whole numbers exactly up to 2^53, past every 16-digit card.
+            n.as_f64()
+                .filter(|f| f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0)
+                .map(|f| f.abs() as u64)
+        });
+    let Some(n) = whole.filter(|&n| n >= 1_000_000_000_000) else {
         return false;
     };
     text::is_card_number_text(&n.to_string())
@@ -634,43 +650,107 @@ fn cut_in_aws_key_id(method: &str, params: &Value) -> bool {
 
 fn text_holds_aws_key_id(text: &str) -> bool {
     let bytes = text.as_bytes();
-    let word = |b: &u8| b.is_ascii_alphanumeric();
     ["AKIA", "ASIA"].iter().any(|prefix| {
         text.match_indices(prefix).any(|(at, _)| {
-            (at == 0 || !word(&bytes[at - 1]))
+            word_starts(bytes, at)
                 && bytes
                     .get(at..at + 20)
                     .is_some_and(|id| id.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
-                && bytes.get(at + 20).is_none_or(|b| !word(b))
+                && bytes.get(at + 20).is_none_or(|b| !b.is_ascii_alphanumeric())
         })
     })
 }
 
+/// Whether a word starts at `at`: after no letter or digit, or after an
+/// escape of a string (`\n`, `\t`, `\u000a`), whose last letter is not the
+/// word's.
+fn word_starts(bytes: &[u8], at: usize) -> bool {
+    let Some(&before) = at.checked_sub(1).and_then(|i| bytes.get(i)) else {
+        return true;
+    };
+    !before.is_ascii_alphanumeric()
+        || (at >= 2 && bytes[at - 2] == b'\\' && matches!(before, b'n' | b't' | b'r' | b'b' | b'f'))
+        || (at >= 6
+            && &bytes[at - 6..at - 4] == b"\\u"
+            && bytes[at - 4..at].iter().all(u8::is_ascii_hexdigit))
+}
+
+/// How many bytes the escape at `at` (a `\`) takes, and whether it stands for
+/// `/` (`\/`, `\u002f`, `\x2f`), which is part of a base64 word.
+fn escape_at(bytes: &[u8], at: usize) -> (usize, bool) {
+    let hex = |from: usize, n: usize| {
+        bytes
+            .get(from..from + n)
+            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+    };
+    match bytes.get(at + 1) {
+        Some(b'/') => (2, true),
+        Some(b'u') if hex(at + 2, 4).is_some() => (6, bytes[at + 2..at + 6].eq_ignore_ascii_case(b"002f")),
+        Some(b'x') if hex(at + 2, 2).is_some() => (4, bytes[at + 2..at + 4].eq_ignore_ascii_case(b"2f")),
+        Some(_) => (2, false),
+        None => (1, false),
+    }
+}
+
 /// The spans of `text` that are shaped like an AWS secret access key: a
 /// word of exactly 40 characters of base64 with a lower-case letter and a
-/// digit or capital in it (not a word of letters only).
+/// digit or capital in it (not a word of letters only). Text may be written
+/// escaped (a script, a JSON body): an escape ends a word (`\n`, `\t`, `\"`)
+/// but `\/` and `\u002f` are a `/` inside it, as `%2F`, `%2B` and `%3D`
+/// are `/`, `+` and `=` in a URL-encoded one.
 fn aws_secret_spans(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
-    let in_word = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+' | b'=');
+    // `=` is only padding, at the end: `b=wJalr…` is a key and a value.
+    let in_word = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+');
     let mut spans = Vec::new();
     if bytes.len() < 40 {
         return spans;
     }
     let mut i = 0;
     while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += escape_at(bytes, i).0;
+            continue;
+        }
         if !in_word(bytes[i]) {
             i += 1;
             continue;
         }
         let start = i;
-        while i < bytes.len() && in_word(bytes[i]) {
-            i += 1;
+        let (mut chars, mut lower, mut other) = (0, false, false);
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_word(b) {
+                lower |= b.is_ascii_lowercase();
+                other |= b.is_ascii_uppercase() || b.is_ascii_digit();
+                chars += 1;
+                i += 1;
+            } else if b == b'=' {
+                // Padding ends the word; an `=` the word goes on after
+                // splits it (`key=value`).
+                let run = bytes[i..].iter().take_while(|&&c| c == b'=').count();
+                if bytes.get(i + run).is_some_and(|&c| in_word(c)) {
+                    break;
+                }
+                chars += run;
+                i += run;
+                break;
+            } else if b == b'\\' && escape_at(bytes, i).1 {
+                chars += 1;
+                i += escape_at(bytes, i).0;
+            } else if b == b'%'
+                && bytes
+                    .get(i + 1..i + 3)
+                    .is_some_and(|h| matches!(h, b"2F" | b"2f" | b"2B" | b"2b" | b"3D" | b"3d"))
+            {
+                // URL-encoded `/`, `+` or `=` (a form or query value).
+                chars += 1;
+                i += 3;
+            } else {
+                break;
+            }
         }
-        let word = &bytes[start..i];
-        if word.len() == 40
-            && word.iter().any(u8::is_ascii_lowercase)
-            && word.iter().any(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        {
+        if chars == 40 && lower && other {
             spans.push((start, i));
         }
     }
@@ -880,6 +960,28 @@ mod tests {
             "body": format!(r#"{{"list":[{{"v":"{secret}","id":"AKIAIOSF"#)});
         let _ = r.redact_cdp_event("Network.responseBody", &mut params);
         assert!(!params.to_string().contains("wJalrXUtnFEMI"), "{params}");
+        // Written escaped: `\n` and `\t` end a word, `\/` and `\u002f` are inside it.
+        let escaped = secret.replace('/', r"\/");
+        for body in [
+            format!(r#"{{"csv":"id,secret\n{id},{secret}\n"}}"#),
+            format!(r#"{{"log":"k={id}\t{secret}"}}"#),
+            format!("a={id}&b={}", secret.replace('/', "%2F")),
+            format!(r#"var k="ids\n{id}\u000a", log="{secret}";"#),
+            format!(r#"{{"k":"x\n{id}","log":"line1\n{secret}"}}"#),
+            format!(
+                r#"var k="{id}", log="line1\n{secret}", e="{escaped}", u="{}";"#,
+                secret.replace('/', r"\u002f")
+            ),
+        ] {
+            let mut r = Redactor::new();
+            let mut params = json!({"requestId": "1", "mimeType": "application/javascript", "base64Encoded": false, "body": body});
+            let _ = r.redact_cdp_event("Network.responseBody", &mut params);
+            let out = params["body"].as_str().unwrap();
+            assert!(
+                !out.contains("wJalrXUtnFEMI") && !out.contains("bPxRfiCYEXAMPLEKEY"),
+                "{out}"
+            );
+        }
         // Without an ID in the event, a 40-character word stays (a hash, a nonce).
         let mut r = Redactor::new();
         let mut params = json!({"type": "log", "args": [{"type": "string", "value": secret}]});
@@ -890,6 +992,12 @@ mod tests {
     #[test]
     fn card_numbers_stored_as_json_numbers_are_masked() {
         let mut r = Redactor::new();
+        let mut signed: Value = serde_json::from_str(
+            r#"{"a": -4111111111111111, "b": 4111111111111111.0, "c": 4.111111111111111e15}"#,
+        )
+        .unwrap();
+        r.redact_json(&mut signed);
+        assert_eq!(signed, json!({"a": MASK, "b": MASK, "c": MASK}));
         let mut v = json!({"n": 4111111111111111u64, "tokens": 5555555555554444u64, "list": [4242424242424242u64, 7],
             "ts": 1700000000000u64, "id": 4111111111111112u64, "big": 12345678901234567u64});
         r.redact_json(&mut v);
