@@ -1962,7 +1962,7 @@ mod tests {
         page.max_nodes = 10_000;
         page.place(900_000, Node::Other, Some(4), false);
         assert!(
-            started.elapsed().as_secs() < 30,
+            started.elapsed().as_secs() < 5,
             "a sweep took {:?}",
             started.elapsed()
         );
@@ -1995,7 +1995,7 @@ mod tests {
         page.max_nodes = 100_000;
         page.place(999_999, Node::Other, Some(4), false);
         assert!(
-            started.elapsed().as_secs() < 30,
+            started.elapsed().as_secs() < 5,
             "a sweep took {:?}",
             started.elapsed()
         );

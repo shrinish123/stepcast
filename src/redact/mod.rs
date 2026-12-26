@@ -97,10 +97,6 @@ pub struct Redactor {
     memory_first_only: bool,
 }
 
-/// Beyond this many nested texts read twice ([`Redactor::around_memory`]),
-/// texts are read once, with remembered values masked first and last.
-const MAX_READING_TWICE: u8 = 2;
-
 /// How the values of a header are redacted, by its name: in this order,
 /// auth challenges are kept, cookies masked per cookie, credentials keep
 /// their scheme, other sensitive headers are masked whole, URL headers get
@@ -517,9 +513,21 @@ impl Redactor {
     /// run) and keep it from reading the rest; masked last, it can no longer
     /// be found where a pass cut through it, or lend a pass the shape it
     /// needs (`Bearer [redacted]`). So when the text holds one, the text is
-    /// read both ways and the masks of both are kept: the result masks at
-    /// least what each way does. When it holds none, the passes run once and
-    /// the values they remembered are masked after them.
+    /// read both ways and the masks of both are kept: for the same remembered
+    /// values, the result masks at least what masking first does.
+    ///
+    /// - The second reading remembers nothing: what it would learn, the
+    ///   first reading (as before) did not, and values learnt from text read
+    ///   unmasked could mask key names in later texts and break the passes
+    ///   there.
+    /// - The remembered values of the second reading are found in `text`
+    ///   itself, not in what the passes made of it.
+    /// - Texts inside either reading (a URL's query values, a decoded run)
+    ///   are read once, with the remembered values masked first and last, so
+    ///   readings do not multiply with depth.
+    ///
+    /// When the text holds no remembered value, the passes run once and the
+    /// values they remembered are masked after them.
     fn around_memory(
         &mut self,
         text: &str,
@@ -542,22 +550,29 @@ impl Redactor {
             self.count += hits;
             return last.or(out);
         };
-        let masked_first = passes(self, &first).unwrap_or(first);
-        if self.reading_twice >= MAX_READING_TWICE {
+        if self.reading_twice > 0 {
+            let masked_first = passes(self, &first).unwrap_or(first);
             let (last, hits) = self.memory.mask_in(&masked_first, MASK);
             self.count += hits;
             return Some(last.unwrap_or(masked_first));
         }
+        self.reading_twice += 1;
+        let masked_first = passes(self, &first).unwrap_or(first);
         // The second reading masks what the first did, or more: its count
         // is not added again.
         let count = self.count;
-        self.reading_twice += 1;
+        let frozen = std::mem::replace(&mut self.memory.frozen, true);
         let passed = passes(self, text);
+        self.memory.frozen = frozen;
         self.reading_twice -= 1;
-        let (last, _) = self.memory.mask_in(passed.as_deref().unwrap_or(text), MASK);
+        let mut extra = self.memory.spans_in(text);
         self.count = count;
-        let masked_last = last.or(passed).unwrap_or_else(|| text.to_string());
-        Some(text::union_of_masks(text, &masked_first, &masked_last).unwrap_or(masked_first))
+        if let Some(passed) = passed
+            && let Some(ranges) = text::masked_ranges(text, &passed)
+        {
+            extra.extend(ranges);
+        }
+        Some(text::with_masks(text, &masked_first, extra).unwrap_or(masked_first))
     }
 
     fn url_or_text_changed(&mut self, value: &str) -> Option<String> {
@@ -1290,13 +1305,18 @@ mod tests {
             Some("[redacted]=[redacted]")
         );
         // Overlapping masks become one, and so do masks side by side, which
-        // say nothing about where one ends.
+        // say nothing about where one ends; masks the other reading adds
+        // nothing to are kept as they are.
         assert_eq!(
             union("a bc d", "a [redacted] d", "a b[redacted]").as_deref(),
             Some("a [redacted]")
         );
         assert_eq!(
             union("ab", "[redacted][redacted]", "ab").as_deref(),
+            Some("[redacted][redacted]")
+        );
+        assert_eq!(
+            union("abc", "[redacted][redacted]c", "a[redacted]").as_deref(),
             Some("[redacted]")
         );
         assert_eq!(
@@ -1365,6 +1385,9 @@ mod tests {
                 let text: String = (0..1 + next(10)).map(|_| PIECES[next(PIECES.len())]).collect();
                 let (a, b) = (new.redact_text(&text), old.redact_text(&text));
                 assert!(shows_no_more(&a, &b), "{text:?}: {a:?} shows more than {b:?}");
+                // The second reading remembers nothing, so both keep the same
+                // values and later texts are read with the same memory.
+                assert_eq!(new.memory.known_values(), old.memory.known_values(), "{text:?}");
                 changed += usize::from(a != b);
             }
         }

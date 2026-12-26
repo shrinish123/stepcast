@@ -406,14 +406,19 @@ impl Redactor {
         if current.contains('/') {
             let mut changes = Vec::new();
             for caps in rules::RELATIVE_URL_IN_TEXT.captures_iter(current) {
-                let path = caps.get(1).expect("group 1");
-                let redacted = if path.as_str().contains(['?', '#']) {
-                    self.url_changed(path.as_str())
+                let found = caps.get(1).expect("group 1");
+                // A path that ends inside a mask put in by a pass before
+                // (`/s://?auth=[redacted]`, where the pattern stops at `]`)
+                // ends where the mask starts, so the mask stays whole.
+                let range = found.start()..mask_start_cut_at(current, found.end()).unwrap_or(found.end());
+                let path = &current[range.clone()];
+                let redacted = if path.contains(['?', '#']) {
+                    self.url_changed(path)
                 } else {
-                    self.path_changed(path.as_str())
+                    self.path_changed(path)
                 };
                 if let Some(redacted) = redacted {
-                    changes.push((path.range(), redacted));
+                    changes.push((range, redacted));
                 }
             }
             out = splice(current, changes).or(out);
@@ -1139,7 +1144,7 @@ fn decode_entities(text: &str) -> (String, EscapeMap) {
 /// replaced by [`MASK`], and these are the ranges, in order (empty where a
 /// mask was put between two characters). `None` if `out` is not such a text.
 /// Text kept between two masks is matched where it first occurs.
-fn masked_ranges(original: &str, out: &str) -> Option<Vec<Range<usize>>> {
+pub(super) fn masked_ranges(original: &str, out: &str) -> Option<Vec<Range<usize>>> {
     let mut pieces = out.split(MASK);
     let first = pieces.next().unwrap_or_default();
     if !original.starts_with(first) {
@@ -1162,15 +1167,22 @@ fn masked_ranges(original: &str, out: &str) -> Option<Vec<Range<usize>>> {
     Some(ranges)
 }
 
-/// `original` with every range that `a` or `b` masks in it masked: the
-/// result shows nothing either of them hides. Ranges that overlap become one
-/// mask. `None` if `a` or `b` is not `original` with ranges masked.
-pub(super) fn union_of_masks(original: &str, a: &str, b: &str) -> Option<String> {
-    if a == b {
-        return Some(a.to_string());
+/// `base` (`original` with masks in it) with `extra` ranges of `original`
+/// masked too: the result shows nothing either hides. Ranges that overlap
+/// become one mask. `base` itself when `extra` adds nothing, and `None` if
+/// `base` is not `original` with ranges masked.
+pub(super) fn with_masks(original: &str, base: &str, extra: Vec<Range<usize>>) -> Option<String> {
+    let mut ranges = masked_ranges(original, base)?;
+    let covered = |range: &Range<usize>| {
+        range.start == range.end
+            || ranges
+                .iter()
+                .any(|r| r.start <= range.start && range.end <= r.end)
+    };
+    if extra.iter().all(covered) {
+        return Some(base.to_string());
     }
-    let mut ranges = masked_ranges(original, a)?;
-    ranges.extend(masked_ranges(original, b)?);
+    ranges.extend(extra);
     ranges.sort_by_key(|range| (range.start, range.end));
     ranges.dedup();
     let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
@@ -1196,6 +1208,21 @@ pub(super) fn union_of_masks(original: &str, a: &str, b: &str) -> Option<String>
     }
     out.push_str(&original[at..]);
     Some(out)
+}
+
+/// `original` with every range that `a` or `b` masks in it masked; `None`
+/// if either is not `original` with ranges masked.
+#[cfg(test)]
+pub(super) fn union_of_masks(original: &str, a: &str, b: &str) -> Option<String> {
+    with_masks(original, a, masked_ranges(original, b)?)
+}
+
+/// Where the mask starts that `at` falls inside, if it does (`at` is after
+/// `[red` in `…[redacted]…`).
+fn mask_start_cut_at(text: &str, at: usize) -> Option<usize> {
+    (1..MASK.len()).find_map(|len| {
+        (text[..at].ends_with(&MASK[..len]) && text[at..].starts_with(&MASK[len..])).then(|| at - len)
+    })
 }
 
 /// `text` with the ranges given a new text replaced by it, in order, or
@@ -1738,6 +1765,17 @@ pub(super) mod tests {
         };
         r.around_memory(text, every_pass)
             .unwrap_or_else(|| text.to_string())
+    }
+
+    #[test]
+    fn a_relative_url_does_not_cut_a_mask() {
+        for (text, expected) in [
+            ("/s://?auth=: x", "/s://?auth=[redacted] x"),
+            ("x /s://?auth=: x", "x /s://?auth=[redacted] x"),
+            ("/a?auth=: x", "/a?auth=[redacted] x"),
+        ] {
+            assert_eq!(Redactor::new().redact_text(text), expected);
+        }
     }
 
     #[test]
