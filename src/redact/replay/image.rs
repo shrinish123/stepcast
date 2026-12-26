@@ -6,14 +6,18 @@
 //! that does not read as one is dropped.
 //!
 //! - PNG keeps its header, palette, transparency, image data and end, its
-//!   colour chunks (`gAMA`, `cHRM`, `sRGB`, `iCCP`, `sBIT`) and its animation
-//!   chunks (`acTL`, `fcTL`, `fdAT`).
+//!   colour chunks (`gAMA`, `cHRM`, `sRGB`, `sBIT`) and its animation chunks
+//!   (`acTL`, `fcTL`, `fdAT`).
 //! - JPEG keeps its frame, Huffman, quantization, restart, arithmetic-coding
-//!   and scan segments, a JFIF `APP0` without a thumbnail, `APP2` ICC
-//!   profiles and the `APP14` Adobe colour segment.
+//!   and scan segments, a JFIF `APP0` without a thumbnail and the `APP14`
+//!   Adobe colour segment.
 //! - GIF keeps its frames, their graphic control and the `NETSCAPE2.0` or
 //!   `ANIMEXTS1.0` loop count.
-//! - WebP keeps `VP8X`, `VP8 `, `VP8L`, `ALPH`, `ANIM`, `ANMF` and `ICCP`.
+//! - WebP keeps `VP8X`, `VP8 `, `VP8L`, `ALPH`, `ANIM` and `ANMF`, a frame
+//!   with only its header and image chunks.
+//!
+//! No colour profile is kept (ICC profiles hold text of their own): a
+//! wide-gamut image may show its colours a little off, as sRGB.
 //!
 //! A JPEG's or PNG's EXIF orientation, when it turns the picture, is written
 //! back alone, so the image is drawn the way up it was.
@@ -31,9 +35,9 @@ pub(super) fn without_metadata(bytes: &[u8], mime: &str) -> Option<Vec<u8>> {
 }
 
 /// The PNG chunks kept.
-const PNG_KEPT: [&[u8; 4]; 13] = [
-    b"IHDR", b"PLTE", b"tRNS", b"IDAT", b"IEND", b"gAMA", b"cHRM", b"sRGB", b"iCCP", b"sBIT", b"acTL",
-    b"fcTL", b"fdAT",
+const PNG_KEPT: [&[u8; 4]; 12] = [
+    b"IHDR", b"PLTE", b"tRNS", b"IDAT", b"IEND", b"gAMA", b"cHRM", b"sRGB", b"sBIT", b"acTL", b"fcTL",
+    b"fdAT",
 ];
 
 fn png(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -62,7 +66,6 @@ fn png(bytes: &[u8]) -> Option<Vec<u8>> {
             }
         }
         if PNG_KEPT.contains(&kind) {
-            let data = &chunk[8..8 + length];
             // Chunks of a set size hold nothing more.
             let fits = match kind {
                 b"IHDR" => length == 13,
@@ -80,16 +83,7 @@ fn png(bytes: &[u8]) -> Option<Vec<u8>> {
             if !fits {
                 return None;
             }
-            if kind == b"iCCP" {
-                // The profile without the name it was given.
-                let name = data
-                    .iter()
-                    .position(|b| *b == 0)
-                    .filter(|n| (1..=79).contains(n))?;
-                out.extend(png_chunk(b"iCCP", &[b"ICC\0", &data[name + 1..]].concat()));
-            } else {
-                out.extend_from_slice(chunk);
-            }
+            out.extend_from_slice(chunk);
         }
         at = end;
         if kind == b"IEND" {
@@ -234,7 +228,6 @@ fn jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
             0xe1 if data.starts_with(b"Exif\0\0") => {
                 orientation = orientation.or_else(|| exif_orientation(&data[6..]));
             }
-            0xe2 if data.starts_with(b"ICC_PROFILE\0") => out.extend_from_slice(segment),
             // Adobe's colour transform: its 12 bytes.
             0xee if data.len() >= 12 && data.starts_with(b"Adobe") => {
                 out.extend_from_slice(&[0xff, 0xee, 0, 14]);
@@ -372,7 +365,27 @@ fn gif(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The WebP chunks kept.
-const WEBP_KEPT: [&[u8; 4]; 7] = [b"VP8X", b"VP8 ", b"VP8L", b"ALPH", b"ANIM", b"ANMF", b"ICCP"];
+const WEBP_KEPT: [&[u8; 4]; 6] = [b"VP8X", b"VP8 ", b"VP8L", b"ALPH", b"ANIM", b"ANMF"];
+
+/// The chunks a WebP animation frame (`ANMF`) keeps after its header.
+const WEBP_FRAME_KEPT: [&[u8; 4]; 3] = [b"ALPH", b"VP8 ", b"VP8L"];
+
+/// An `ANMF` chunk's data rebuilt: its 16-byte header and its image chunks.
+fn webp_frame(data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = data.get(..16)?.to_vec();
+    let mut at = 16;
+    while at + 8 <= data.len() {
+        let kind: [u8; 4] = data[at..at + 4].try_into().ok()?;
+        let length = u32::from_le_bytes(data[at + 4..at + 8].try_into().ok()?) as usize;
+        let end = at.checked_add(8)?.checked_add(length + (length & 1))?;
+        let chunk = data.get(at..end)?;
+        if WEBP_FRAME_KEPT.contains(&&kind) {
+            out.extend_from_slice(chunk);
+        }
+        at = end;
+    }
+    (at == data.len()).then_some(out)
+}
 
 fn webp(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
@@ -393,9 +406,18 @@ fn webp(bytes: &[u8]) -> Option<Vec<u8>> {
                 return None;
             }
             let mut chunk = chunk.to_vec();
-            // VP8X says which chunks follow: no EXIF, no XMP now.
+            // VP8X says which chunks follow: no ICC profile, EXIF or XMP now.
             if &kind == b"VP8X" && chunk.len() > 8 {
-                chunk[8] &= !0x0c;
+                chunk[8] &= !0x2c;
+            }
+            if &kind == b"ANMF" {
+                let frame = webp_frame(chunk.get(8..8 + length)?)?;
+                chunk = b"ANMF".to_vec();
+                chunk.extend_from_slice(&u32::try_from(frame.len()).ok()?.to_le_bytes());
+                chunk.extend_from_slice(&frame);
+                if frame.len() % 2 == 1 {
+                    chunk.push(0);
+                }
             }
             chunks.extend_from_slice(&chunk);
         }
@@ -471,15 +493,11 @@ mod tests {
         for secret in (1..=9).map(|n| format!("SECRETJPG{n}")) {
             assert!(!text.contains(&secret), "{text}");
         }
-        for kept in [
-            "JFIF",
-            "ICC_PROFILE",
-            "profile",
-            "Adobe",
-            "quant",
-            "entropy",
-            "more",
-        ] {
+        assert!(
+            !text.contains("ICC_PROFILE") && !text.contains("profile"),
+            "no colour profile"
+        );
+        for kept in ["JFIF", "Adobe", "quant", "entropy", "more"] {
             assert!(text.contains(kept), "{kept}");
         }
         assert!(!text.contains("Exif"), "no orientation to keep");
@@ -582,13 +600,16 @@ mod tests {
         };
         assert!(png(b"").is_some());
         assert_eq!(png(b"SECRET"), None);
-        // An ICC profile's name goes.
+        // No colour profile is kept.
         let mut iccp = b"\x89PNG\r\n\x1a\n".to_vec();
         iccp.extend(png_chunk(b"IHDR", b"0123456789ABC"));
         iccp.extend(png_chunk(b"iCCP", b"SECRET name\0\0profile"));
         iccp.extend(png_chunk(b"IEND", b""));
         let out = String::from_utf8_lossy(&without_metadata(&iccp, "image/png").unwrap()).into_owned();
-        assert!(!out.contains("SECRET") && out.contains("ICC\0\0profile"), "{out}");
+        assert!(
+            !out.contains("SECRET") && !out.contains("iCCP") && !out.contains("profile"),
+            "{out}"
+        );
         // A quantization table with text after it.
         let mut jpeg = vec![0xff, 0xd8, 0xff, 0xdb, 0, 73, 0];
         jpeg.extend_from_slice(&[1; 64]);
@@ -628,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn webp_loses_exif_and_xmp() {
+    fn webp_loses_exif_xmp_and_colour_profile() {
         let chunk = |kind: &[u8; 4], data: &[u8]| {
             let mut out = kind.to_vec();
             out.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -638,12 +659,18 @@ mod tests {
             }
             out
         };
-        let mut body = chunk(b"VP8X", &[0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let mut body = chunk(b"VP8X", &[0x2e, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         body.extend(chunk(b"VP8 ", b"frame"));
         body.extend(chunk(b"EXIF", b"SECRETWEBP1"));
         body.extend(chunk(b"XMP ", b"SECRETWEBP2"));
         body.extend(chunk(b"prVt", b"SECRETWEBP3"));
-        body.extend(chunk(b"ICCP", b"profile"));
+        body.extend(chunk(b"ICCP", b"SECRETWEBP4 profile"));
+        // An animation frame: its header, then its image, and more.
+        let mut frame = b"0123456789ABCDEF".to_vec();
+        frame.extend(chunk(b"ALPH", b"alpha"));
+        frame.extend(chunk(b"VP8L", b"lossless"));
+        frame.extend(chunk(b"prVt", b"SECRETWEBP5"));
+        body.extend(chunk(b"ANMF", &frame));
         let mut webp = b"RIFF".to_vec();
         webp.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
         webp.extend_from_slice(b"WEBP");
@@ -651,10 +678,22 @@ mod tests {
         let out = without_metadata(&webp, "image/webp").unwrap();
         let text = String::from_utf8_lossy(&out);
         assert!(
-            !text.contains("SECRETWEBP") && text.contains("frame") && text.contains("profile"),
+            !text.contains("SECRETWEBP")
+                && !text.contains("profile")
+                && ["frame", "0123456789ABCDEF", "alpha", "lossless"]
+                    .iter()
+                    .all(|kept| text.contains(kept)),
             "{text}"
         );
-        assert_eq!(out[20] & 0x0c, 0, "VP8X no longer says EXIF or XMP follow");
+        assert_eq!(
+            out[20] & 0x2c,
+            0,
+            "VP8X no longer says an ICC profile, EXIF or XMP follow"
+        );
+        assert_eq!(out[20] & 0x02, 0x02, "the animation flag stays");
+        let anmf = out.windows(4).position(|w| w == b"ANMF").unwrap();
+        let length = u32::from_le_bytes(out[anmf + 4..anmf + 8].try_into().unwrap()) as usize;
+        assert_eq!(length, 16 + 8 + 6 + 8 + 8, "header, ALPH and VP8L");
         assert_eq!(
             u32::from_le_bytes(out[4..8].try_into().unwrap()) as usize,
             out.len() - 8

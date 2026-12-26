@@ -1082,7 +1082,7 @@ impl Redactor {
             (_, "style") if masked => Some(self.redact_css_owned(without_css_urls(&text))),
             (_, "_csstext") => Some(self.counting(!masked, |r| r.redact_css_owned(text))),
             (_, "style") => Some(self.redact_css_owned(text)),
-            (_, "srcset") => Some(self.redact_srcset(&text, tag == Tag::Image)),
+            (_, "srcset") => self.redact_srcset(&text, tag == Tag::Image),
             // A `javascript:` URL is code.
             _ if URL_ATTRIBUTES.contains(&name) && is_javascript_url(&text) => None,
             _ if URL_ATTRIBUTES.contains(&name) && shows_image(tag, name) && !masked => {
@@ -1279,19 +1279,11 @@ impl Redactor {
         out
     }
 
-    /// A URL the page shows something from (an image's `src`, a stylesheet,
-    /// a `url()`), redacted, and noted as named by the event being redacted:
-    /// an asset is kept only for a URL the page shows. A link (`<a href>`)
-    /// or a form's `action` names a URL without showing it, and lets no
-    /// asset through.
-    fn redact_page_url(&mut self, url: &str) -> String {
-        let redacted = self.redact_url(url);
-        self.note_page_url(&redacted);
-        redacted
-    }
-
-    /// Notes `url`, redacted, as one the page shows; a CSS URL with escapes
-    /// (`a\).png`) also as the page reads it (`a).png`), which it asks for.
+    /// Notes `url`, redacted, as one the page shows (an image's `src`, a
+    /// `url()`), and a CSS URL with escapes (`a\).png`) also as the page
+    /// reads it (`a).png`), which it asks for. An asset is kept only for a
+    /// URL the page shows; a link (`<a href>`) or a form's `action` names a
+    /// URL without showing it.
     fn note_page_url(&mut self, url: &str) {
         self.replay_urls.push(url_key(url));
         if url.contains('\\') {
@@ -1299,54 +1291,23 @@ impl Redactor {
         }
     }
 
-    /// A `srcset`: each candidate's URL gets the URL pass, its descriptors
-    /// (`2x`, `640w`) are kept. A URL ends at whitespace, and commas at its
-    /// end end the candidate, as browsers read it, so the comma in a `data:`
-    /// URL does not split it.
-    fn redact_srcset(&mut self, srcset: &str, shown: bool) -> String {
-        let mut out = String::with_capacity(srcset.len());
-        let mut rest = srcset;
-        while !rest.is_empty() {
-            let gap = rest.len()
-                - rest
-                    .trim_start_matches(|c: char| c.is_whitespace() || c == ',')
-                    .len();
-            out.push_str(&rest[..gap]);
-            rest = &rest[gap..];
-            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            let (word, after) = rest.split_at(end);
-            let url = word.trim_end_matches(',');
-            if !url.is_empty() {
-                let redacted = if shown {
-                    self.redact_page_url(url)
-                } else {
-                    self.redact_url(url)
-                };
-                out.push_str(&redacted);
+    /// A `srcset`: through the text pass whole, as any attribute is, exactly
+    /// as it always was. When it is an image's (`shown`), the candidate URLs
+    /// it comes out with are noted ([`srcset_urls`]): a URL the text pass
+    /// changed names no response, so its asset is not kept, and neither is
+    /// one the URL pass would change (see `asset`).
+    fn redact_srcset(&mut self, srcset: &str, shown: bool) -> Option<String> {
+        let mut value = Value::String(srcset.to_string());
+        self.redact_field("srcset", &mut value);
+        let Value::String(text) = value else {
+            return None;
+        };
+        if shown {
+            for url in srcset_urls(&text) {
+                self.replay_urls.push(url_key(url));
             }
-            out.push_str(&word[url.len()..]);
-            rest = after;
-            if url.len() < word.len() {
-                continue;
-            }
-            // Descriptors, up to the comma that ends the candidate.
-            let mut depth = 0i32;
-            let end = rest
-                .char_indices()
-                .find(|&(_, c)| {
-                    match c {
-                        '(' => depth += 1,
-                        ')' => depth -= 1,
-                        _ => {}
-                    }
-                    c == ',' && depth <= 0
-                })
-                .map_or(rest.len(), |(i, _)| i);
-            let descriptors = &rest[..end];
-            out.push_str(&self.redact_text(descriptors));
-            rest = &rest[end..];
         }
-        out
+        Some(text)
     }
 
     /// Text inside a masked element, as stars, keeping its spaces and line
@@ -1787,7 +1748,7 @@ fn url_key(url: &str) -> u64 {
 
 /// Whether the attribute `name` of an element of kind `tag` is an address the
 /// page shows something from, which lets an asset through (see
-/// [`Redactor::redact_page_url`]).
+/// [`Redactor::note_page_url`]).
 fn shows_image(tag: Tag, name: &str) -> bool {
     matches!(
         (tag, name),
@@ -1801,6 +1762,43 @@ fn shows_image(tag: Tag, name: &str) -> bool {
 
 /// CSS with its `url(…)`s emptied (`url()`), for the style of a masked
 /// element: the images it shows are kept out of the replay.
+/// The URLs of a `srcset`'s candidates. A URL ends at whitespace, and commas
+/// at its end end the candidate, as browsers read it, so the comma in a
+/// `data:` URL does not split it.
+fn srcset_urls(srcset: &str) -> Vec<&str> {
+    let mut urls = Vec::new();
+    let mut rest = srcset;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if rest.is_empty() {
+            return urls;
+        }
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let (word, after) = rest.split_at(end);
+        let url = word.trim_end_matches(',');
+        if !url.is_empty() {
+            urls.push(url);
+        }
+        rest = after;
+        if url.len() < word.len() {
+            continue;
+        }
+        let mut depth = 0i32;
+        let end = rest
+            .char_indices()
+            .find(|&(_, c)| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                c == ',' && depth <= 0
+            })
+            .map_or(rest.len(), |(i, _)| i);
+        rest = &rest[end..];
+    }
+}
+
 fn without_css_urls(css: &str) -> String {
     // An `image-set()` names its images as plain strings too.
     let css = IMAGE_SET.replace_all(css, "none");

@@ -493,7 +493,8 @@ Limits:
   asks a server for anything itself: it copies the responses the page
   received while it recorded with Chrome's debugger (images the page
   displays, images its CSS shows on elements outside masked parts, web fonts
-  in use, stylesheets from other origins such as a CDN or Google Fonts). What
+  in use, and the `@font-face` rules of stylesheets from other origins such as
+  Google Fonts). What
   the page had loaded before recording started is not there, so the first
   page shows empty boxes for those images and its text in another font; the
   report says so. Without the debugger the replay gets none of these. An
@@ -503,13 +504,16 @@ Limits:
   sprites in a file of their own (`<use href="icons.svg#…">`). Reports of
   sessions recorded before this show empty boxes for images.
 - What comes with the replay is cut to what draws the page. Images keep only
-  the parts of their format that draw them (no EXIF, XMP, comments, text or
-  thumbnails; an EXIF rotation is written back alone), SVG files only plain
-  drawing elements, and AVIF and ICO images are left out. Another origin's
-  stylesheet loses its comments and the words in its strings and custom
-  properties (a `content: "…"` shows empty), but icon glyphs, font names and
-  font formats; one whose URLs hold escapes is left out. Pixels and colour
-  profiles are kept as they are.
+  the parts of their format that draw them: no EXIF, XMP, comments, text,
+  thumbnails or colour profiles, so a wide-gamut photo may show its colours a
+  little off; an EXIF rotation is written back alone. SVG files keep only
+  plain drawing elements. AVIF and ICO images are left out. Web fonts come as
+  the page loaded them (they are public files). A stylesheet from another
+  origin, such as a CDN library, keeps only its `@font-face` rules, written
+  out again from their font name, sources, weight, style, stretch, display
+  and unicode range; its other rules are not embedded, so a CDN library's
+  styling is missing from the replay. The page's own stylesheets come with
+  the replay as the page's CSS.
 - The recorder runs in the extension's own world, apart from the page's
   scripts, so it changes nothing the page sees. Stylesheet rules that page
   scripts insert (CSS-in-JS libraries do) are picked up by checking the page's
