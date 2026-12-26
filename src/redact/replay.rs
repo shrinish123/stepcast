@@ -1079,7 +1079,10 @@ impl Redactor {
             _ if text.is_empty() => Some(text),
             // A stylesheet inside a masked element styles the whole page; an
             // element's own style shows images in it.
-            (_, "style") if masked => Some(self.redact_css_owned(without_css_urls(&text))),
+            // Nothing a masked element's style names lets anything through.
+            (_, "style") if masked => {
+                Some(self.counting(false, |r| r.redact_css_owned(without_css_urls(&text))))
+            }
             (_, "_csstext") => Some(self.counting(!masked, |r| r.redact_css_owned(text))),
             (_, "style") => Some(self.redact_css_owned(text)),
             (_, "srcset") => self.redact_srcset(&text, tag == Tag::Image),
@@ -1110,7 +1113,7 @@ impl Redactor {
     fn style_change(&mut self, declarations: Map<String, Value>, masked: bool) -> Map<String, Value> {
         let css = |r: &mut Self, css: &str| {
             if masked {
-                r.redact_css(&without_css_urls(css))
+                r.counting(false, |r| r.redact_css(&without_css_urls(css)))
             } else {
                 r.redact_css(css)
             }
@@ -1757,7 +1760,11 @@ fn url_key(url: &str) -> u64 {
 /// A font family the page's CSS uses, noted with its URLs ([`url_key`]); no
 /// URL holds a NUL.
 fn family_key(family: &str) -> u64 {
-    url_key(&format!("\0font-family\0{family}"))
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    "\0font-family\0".hash(&mut hasher);
+    family.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Whether the attribute `name` of an element of kind `tag` is an address the

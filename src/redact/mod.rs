@@ -93,6 +93,9 @@ pub struct Redactor {
     /// `"secret": "…"`) are remembered. Tokens there, by name or by shape,
     /// are as likely to change on every request as the cookie itself.
     churning_inside: bool,
+    /// Set while the URL pass only finds out whether it would change a URL
+    /// ([`Redactor::url_pass_changes`]): nothing masked is remembered.
+    dry_run: bool,
 }
 
 /// How the values of a header are redacted, by its name: in this order,
@@ -170,7 +173,9 @@ impl Redactor {
         } else {
             recall
         };
-        if secret.contains(MASK) {
+        if self.dry_run {
+            // Only finding out: counted (and the count put back), not remembered.
+        } else if secret.contains(MASK) {
             // Part of the value was masked by an earlier rule (`AKIA…:[redacted]`);
             // remember the rest on its own.
             for piece in secret.split(MASK) {

@@ -87,11 +87,16 @@ impl Redactor {
     }
 
     /// Whether the URL pass would change `url`, found out without counting or
-    /// remembering anything: a new redactor applies the rules, and the
-    /// secrets this one remembers are only looked for.
+    /// remembering anything: the pass itself runs, with what this redactor
+    /// remembers (in any encoding it decodes), but what it masks is not
+    /// remembered and the count is put back.
     pub(super) fn url_pass_changes(&mut self, url: &str) -> bool {
-        Self::new().url_changed(url).is_some_and(|changed| changed != url)
-            || self.memory.mask_in(url, MASK).1 > 0
+        let (count, dry_run) = (self.count, self.dry_run);
+        self.dry_run = true;
+        let changed = self.url_changed(url).is_some_and(|changed| changed != url);
+        self.dry_run = dry_run;
+        self.count = count;
+        changed
     }
 
     /// [`Redactor::redact_url`], or `None` when the URL comes out as it went

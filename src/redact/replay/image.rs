@@ -441,16 +441,19 @@ fn webp(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut chunks = Vec::new();
     let mut at = 12;
     // VP8X and ANIM are kept once each.
-    let mut seen: Vec<[u8; 4]> = Vec::new();
+    let (mut extended, mut animation) = (false, false);
     while at + 8 <= end {
         let kind: [u8; 4] = bytes[at..at + 4].try_into().ok()?;
         let length = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().ok()?) as usize;
         let padded = length + (length & 1);
         let chunk_end = at.checked_add(8)?.checked_add(padded)?;
         let chunk = bytes.get(at..chunk_end.min(end))?;
-        let repeated = matches!(&kind, b"VP8X" | b"ANIM") && seen.contains(&kind);
+        let repeated = match &kind {
+            b"VP8X" => std::mem::replace(&mut extended, true),
+            b"ANIM" => std::mem::replace(&mut animation, true),
+            _ => false,
+        };
         if WEBP_KEPT.contains(&&kind) && !repeated {
-            seen.push(kind);
             if (&kind == b"VP8X" && length != 10) || (&kind == b"ANIM" && length != 6) {
                 return None;
             }

@@ -179,46 +179,83 @@ fn font_faces(css: &str) -> Vec<(String, String)> {
 /// each trailing run of words is named: some are not families, which only
 /// lets a font through that the page may not use.
 pub(super) fn families_named(css: &str, mut name: impl FnMut(&str)) {
+    // The name and colon only: the value is read on to the next `;`, `{` or
+    // `}` by hand, which is cheaper than a capture.
     static DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:^|[{;\s])(?:font-family|font|--[a-z0-9_-]+)\s*:([^;{}]*)")
+        Regex::new(r"(?i)(?:^|[{;\s])(?:font-family|font|--[a-z0-9_-]+)\s*:")
             .expect("font declaration pattern is valid")
     });
     if !css.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"font")) && !css.contains("--") {
         return;
     }
     let faces = font_face_blocks(css);
-    for caps in DECLARATION.captures_iter(css) {
-        let value = caps.get(1).expect("the value group matches");
-        if faces.iter().any(|face| face.contains(&value.start())) {
+    // The faces are in order and apart, and so are the declarations.
+    let mut face = 0;
+    let mut from = 0;
+    while let Some(declaration) = DECLARATION.find_at(css, from) {
+        let at = declaration.end();
+        let end = css[at..].find([';', '{', '}']).map_or(css.len(), |len| at + len);
+        from = end;
+        while faces.get(face).is_some_and(|f| f.end < at) {
+            face += 1;
+        }
+        if faces.get(face).is_some_and(|f| f.start <= at) {
             continue;
         }
-        for item in value.as_str().split(',') {
+        let value = &css[at..end];
+        for item in value.split(',') {
             if item.contains(['\\', '(']) {
                 continue;
             }
-            let item = item.replace(['"', '\''], " ").to_ascii_lowercase();
-            let words: Vec<&str> = item.split_whitespace().filter(|w| *w != "!important").collect();
-            for start in words.len().saturating_sub(6)..words.len() {
-                let family = words[start..].join(" ");
-                if is_font_name(&family) {
-                    name(&family);
+            // Its words, without quotes, apart by single spaces.
+            let mut words = String::with_capacity(item.len());
+            for word in item
+                .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+                .filter(|word| !word.is_empty() && !word.eq_ignore_ascii_case("!important"))
+            {
+                if !words.is_empty() {
+                    words.push(' ');
+                }
+                words.push_str(word);
+            }
+            words.make_ascii_lowercase();
+            // Each trailing run of up to six words, shortest first; a name is
+            // at most 64 bytes long.
+            let starts = words.rmatch_indices(' ').take(5).map(|(at, _)| at + 1).chain([0]);
+            for start in starts {
+                let family = &words[start..];
+                if family.len() > 64 {
+                    break;
+                }
+                if is_font_name(family) {
+                    name(family);
                 }
             }
         }
     }
 }
 
-/// Where the `@font-face` rules of `css` are, at any depth.
+/// Where the `@font-face` rules of `css` are, at any depth, in order and
+/// apart: each from its `@` to its closing brace (or the end of `css`). The
+/// next is looked for after the end of the last, so the text is read once.
 fn font_face_blocks(css: &str) -> Vec<std::ops::Range<usize>> {
     static FONT_FACE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)@font-face\s*\{").expect("@font-face pattern is valid"));
     if !css.contains('@') {
         return Vec::new();
     }
-    FONT_FACE
-        .find_iter(css)
-        .map(|face| face.start()..block_end(css, face.end()))
-        .collect()
+    let mut blocks = Vec::new();
+    let mut from = 0;
+    while let Some(face) = FONT_FACE.find_at(css, from) {
+        let end = block_end(css, face.end());
+        blocks.push(face.start()..end);
+        if end >= css.len() {
+            break;
+        }
+        // Past the closing brace, which is ASCII.
+        from = end + 1;
+    }
+    blocks
 }
 
 /// The bodies (between the braces) of the top-level `@font-face` rules of
@@ -433,13 +470,40 @@ fn font_src(value: &str) -> Option<String> {
     Some(sources.join(","))
 }
 
-/// Whether a `data:` URL holds a font: base64 whose bytes are one of the
-/// fonts [`sniff_binary`] knows.
+/// Whether a `data:` URL holds a font: of a font's type (`font/woff2`,
+/// `application/font-woff`, `application/x-font-ttf`), with a `charset` or
+/// not, in base64 whose bytes are one of the fonts [`sniff_binary`] knows.
 fn is_font_data(url: &str) -> bool {
     let Some((header, encoded)) = url.split_once(',') else {
         return false;
     };
-    if !header.to_ascii_lowercase().ends_with(";base64") || encoded.is_empty() || !is_base64(encoded) {
+    let header = header.to_ascii_lowercase();
+    let Some(header) = header
+        .strip_prefix("data:")
+        .and_then(|h| h.strip_suffix(";base64"))
+    else {
+        return false;
+    };
+    let mut parts = header.split(';');
+    let subtype = |name: &str| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'+'))
+    };
+    let font_type = parts.next().is_some_and(|mime| {
+        mime.strip_prefix("font/")
+            .or_else(|| mime.strip_prefix("application/x-font-"))
+            .or_else(|| mime.strip_prefix("application/font-"))
+            .is_some_and(subtype)
+    });
+    // Only a charset, which no secret hides in.
+    let parameters = parts.all(|parameter| {
+        parameter
+            .strip_prefix("charset=")
+            .is_some_and(|value| value.len() <= 20 && subtype(value))
+    });
+    if !font_type || !parameters || encoded.is_empty() || !is_base64(encoded) {
         return false;
     }
     let head = &encoded[..encoded.len().min(64)];
@@ -1376,5 +1440,149 @@ mod tests {
         assert!(r.redact_replay_event(&mut page, event).is_none());
         assert_eq!(r.count(), before);
         assert_eq!(r.memory.mask_in("x Zq8Kd0Lm3NwP x", crate::redact::MASK).1, 0);
+    }
+
+    #[test]
+    fn a_font_in_a_data_url_has_a_fonts_type() {
+        let font = STANDARD.encode(b"wOF2\0\0\0\0rest");
+        for header in [
+            "font/woff2",
+            "FONT/WOFF2",
+            "application/font-woff",
+            "application/x-font-ttf",
+            "font/woff2;charset=utf-8",
+        ] {
+            let css = format!("@font-face{{font-family:A;src:url(data:{header};base64,{font})}}");
+            assert!(rebuilt(&css).is_some(), "{css}");
+        }
+        for header in [
+            "font/woff2;token=Zx81Kq0Pw2LmNb7Vc6Xz",
+            "font/woff2;token=sk_live_51HxyzABCDEF0123456789abcd",
+            "font/woff2;sk_live_51HxyzABCDEF0123456789abcd",
+            "font/woff2;user=jane.doe@example.com",
+            "?token=Zx81Kq0Pw2LmNb7Vc6Xz",
+            "Hunter22Secret",
+            "",
+            "font/",
+            "application/octet-stream",
+            "text/plain",
+            "font/woff2;charset=Zx81Kq0Pw2LmNb7Vc6Xz0123",
+        ] {
+            let css = format!("@font-face{{font-family:A;src:url(data:{header};base64,{font})}}");
+            assert_eq!(rebuilt(&css), None, "{css}");
+        }
+    }
+
+    #[test]
+    fn a_remembered_secret_in_any_encoding_lets_no_asset_through() {
+        let secrets = [
+            "correct horse battery",
+            "Hunter22/Secret==",
+            "Zq8Kd0Lm3NwP",
+            "p@ss:w0rd!x",
+        ];
+        for secret in secrets {
+            let escaped: String = secret
+                .bytes()
+                .map(|b| {
+                    if b.is_ascii_alphanumeric() {
+                        (b as char).to_string()
+                    } else {
+                        format!("%{b:02X}")
+                    }
+                })
+                .collect();
+            let all: String = secret.bytes().map(|b| format!("%{b:02X}")).collect();
+            let twice = escaped.replace('%', "%25");
+            let urls = [
+                format!("https://cdn.test/a.png?q={secret}"),
+                format!("https://cdn.test/a.png?q={escaped}"),
+                format!("https://cdn.test/a.png?q={}", secret.replace(' ', "+")),
+                format!("https://cdn.test/a.png?q={all}"),
+                format!("https://cdn.test/a.png?q={twice}"),
+                format!("https://cdn.test/a.png?{escaped}"),
+                format!("https://cdn.test/a.png#q={escaped}"),
+                format!("https://cdn.test/a.png#{escaped}"),
+                format!("https://cdn.test/u/{escaped}/a.png"),
+                format!("https://cdn.test/a.png?q=x,{escaped}"),
+                format!("https://cdn.test/a.png?next=%2Fcb%3Fq%3D{twice}"),
+            ];
+            for url in urls.iter().filter(|url| !url.contains(' ')) {
+                for (attribute, learn_first) in
+                    [("style", true), ("style", false), ("src", false), ("src", true)]
+                {
+                    let mut r = Redactor::new();
+                    let learn = |r: &mut Redactor| r.redact_json(&mut json!({"password": secret}));
+                    if learn_first {
+                        learn(&mut r);
+                    }
+                    let mut page = ReplayPage::new();
+                    let value = if attribute == "style" {
+                        format!("background:url('{url}')")
+                    } else {
+                        url.clone()
+                    };
+                    let tag = if attribute == "style" { "div" } else { "img" };
+                    let snapshot = json!({"type": 2, "timestamp": 1, "data": {"node": {"type": 0, "id": 1, "childNodes": [
+                        {"type": 2, "id": 2, "tagName": tag, "attributes": {attribute: value}, "childNodes": []}
+                    ]}}});
+                    r.redact_replay_event(&mut page, snapshot).unwrap();
+                    if !learn_first {
+                        learn(&mut r);
+                    }
+                    if !r.url_changed(url).is_some_and(|changed| &changed != url) {
+                        continue;
+                    }
+                    let (count, remembered) = (r.count(), r.memory.len());
+                    let event = asset(url, json!({"type": "image/png", "data": STANDARD.encode(PNG)}));
+                    assert!(
+                        r.redact_replay_event(&mut page, event).is_none(),
+                        "{attribute} {learn_first} {url}"
+                    );
+                    assert_eq!((r.count(), r.memory.len()), (count, remembered), "{url}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reading_the_families_of_a_large_sheet_is_linear() {
+        // A second at most, optimised; read twice over (quadratically), any
+        // of these took minutes. An unoptimised build is several times slower.
+        let limit = std::time::Duration::from_secs(if cfg!(debug_assertions) { 6 } else { 1 });
+        for (name, css) in [
+            ("unclosed @font-face{", "@font-face{".repeat(1 << 20 >> 4)),
+            ("unclosed @font-face{a", "@font-face{a".repeat(1 << 20 >> 4)),
+            ("@font-face{font:a}", "@font-face{font:a}".repeat(1 << 20 >> 4)),
+            (
+                "@font-face{}a{font:b}",
+                "@font-face{}a{font:b}".repeat(1 << 20 >> 4),
+            ),
+            ("@font-face{\"", "@font-face{\"".repeat(1 << 20 >> 4)),
+            (
+                "a{font:b c d e f g h}",
+                "a{font:b c d e f g h}".repeat(1 << 20 >> 4),
+            ),
+            ("--x: words", format!("a{{--x:{}}}", "ab ".repeat(1 << 20 >> 2))),
+        ] {
+            let start = std::time::Instant::now();
+            families_named(&css, |_| {});
+            let _ = rebuilt(&css);
+            let took = start.elapsed();
+            assert!(took < limit, "{name}: {took:?}");
+        }
+    }
+
+    #[test]
+    fn a_masked_elements_style_names_no_family() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let snapshot = json!({"type": 2, "timestamp": 1, "data": {"node": {"type": 0, "id": 1, "childNodes": [
+            {"type": 2, "id": 2, "tagName": "div", "attributes": {"data-stepcast-mask": "", "style": "font-family:Roboto Web"}, "childNodes": []}
+        ]}}});
+        r.redact_replay_event(&mut page, snapshot).unwrap();
+        let css = "@font-face{font-family:\"Roboto Web\";src:url(https://cdn.test/r.woff2)}";
+        let event = asset("https://cdn.test/f.css", json!({"type": "text/css", "text": css}));
+        assert!(r.redact_replay_event(&mut page, event).is_none());
     }
 }
