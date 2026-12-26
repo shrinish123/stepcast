@@ -426,9 +426,12 @@ impl ReplayPage {
         if self.snapshotting || self.nodes.len() <= self.max_nodes {
             return;
         }
-        // Each node's distance from the top document, `None` when cut off
-        // (a node above it is not known). Each node is walked once.
-        let mut depth: HashMap<u64, Option<usize>> = HashMap::with_capacity(self.nodes.len());
+        // Each node's distance from the top document, or CUT_OFF: a node
+        // above it is not known, or its parents form a cycle. A node is
+        // marked CUT_OFF while its walk is in progress, so a walk that meets
+        // it again is a cycle. Each node is walked once.
+        const CUT_OFF: u32 = u32::MAX;
+        let mut depth: HashMap<u64, u32> = HashMap::with_capacity(self.nodes.len());
         let mut ids: Vec<u64> = self.nodes.keys().copied().collect();
         // In a set order, so a sweep does the same whatever the map's: the
         // newest first, as rrweb numbers nodes as it meets them.
@@ -437,34 +440,37 @@ impl ReplayPage {
         for id in ids {
             chain.clear();
             let mut at = id;
-            // Up to a node whose depth is known, the top document, or a node
-            // not known; a chain longer than the page is a cycle, cut off.
+            // Up to a node whose depth is known (or in progress), the top
+            // document, or a node not known.
             let mut next = loop {
                 if let Some(&known) = depth.get(&at) {
-                    break known.map(|d| d + 1);
+                    break if known == CUT_OFF { CUT_OFF } else { known + 1 };
                 }
                 let Some(placed) = self.nodes.get(&at) else {
-                    break None;
+                    break CUT_OFF;
                 };
-                if chain.len() > self.nodes.len() {
-                    break None;
-                }
                 chain.push(at);
+                depth.insert(at, CUT_OFF);
                 match placed.parent {
-                    None => break Some(0),
+                    None => break 0,
                     Some(parent) => at = parent,
                 }
             };
-            // From the top of the chain down.
+            // From the top of the chain down. Past MAX_DEPTH, a node is cut
+            // off anyway (see `masked`), which also keeps the count in range.
             for &id in chain.iter().rev() {
                 depth.insert(id, next);
-                next = next.map(|d| d + 1);
+                next = if next == CUT_OFF || next as usize >= MAX_DEPTH {
+                    CUT_OFF
+                } else {
+                    next + 1
+                };
             }
         }
         // A node deeper than MAX_DEPTH is masked as cut off (see `masked`),
         // and forgotten with them.
         self.nodes
-            .retain(|id, _| depth.get(id).copied().flatten().is_some_and(|d| d < MAX_DEPTH));
+            .retain(|id, _| depth.get(id).is_some_and(|&d| (d as usize) < MAX_DEPTH));
         // What was known of the forgotten nodes as fields goes with them: a
         // field not known is masked, as its node is. Marks and editors stay,
         // as they stay when an element is moved: an editor put back without
@@ -492,6 +498,24 @@ impl ReplayPage {
         self.replaced = Vec::new();
         self.editors = HashSet::new();
         self.has_snapshot = false;
+    }
+
+    /// What an add left out (its parent is not known) says of its node
+    /// that outlives it: a `data-stepcast-mask` mark, and being an editor.
+    /// A page that knew the parent keeps both for the node, also when it is
+    /// later put back without the attributes; this page must too, as its
+    /// parent may only have been forgotten (see [`ReplayPage::bound`]).
+    fn note_left_out(&mut self, add: &Map<String, Value>) {
+        let Some(node) = add.get("node") else { return };
+        let (Some(id), Some(Value::Object(attributes))) =
+            (node.get("id").and_then(Value::as_u64), node.get("attributes"))
+        else {
+            return;
+        };
+        self.note_mask(id, attributes);
+        if is_editor(attributes) {
+            self.editors.insert(id);
+        }
     }
 
     /// Whether a full snapshot was read, so changes to it can be.
@@ -1310,7 +1334,10 @@ impl Redactor {
                 match page.nodes.get(&parent).map(|placed| placed.node) {
                     Some(Node::Element(_) | Node::Other) => {}
                     // A text node has no children.
-                    Some(Node::Text(_)) => continue,
+                    Some(Node::Text(_)) => {
+                        page.note_left_out(&add);
+                        continue;
+                    }
                     None => {
                         still_waiting.push(add);
                         continue;
@@ -1354,6 +1381,9 @@ impl Redactor {
                 kept.push(Value::Object(out));
             }
             if still_waiting.is_empty() || still_waiting.len() == before {
+                for add in &still_waiting {
+                    page.note_left_out(add);
+                }
                 return kept;
             }
             waiting = still_waiting;
@@ -1940,6 +1970,55 @@ mod tests {
             "the nodes deeper than MAX_DEPTH went: {}",
             page.len()
         );
+    }
+
+    #[test]
+    fn a_sweep_over_parent_cycles_is_linear() {
+        // Self-loops and 2-cycles, as a page can make by moving a node into
+        // itself or into its own child: cut off, and each walked once.
+        let mut page = ReplayPage::with_max_nodes(200_000);
+        page.place(1, Node::Other, None, false);
+        page.place(4, Node::Element(Tag::Other), Some(1), false);
+        for k in 0..60_000u64 {
+            page.place(100_000 + k, Node::Element(Tag::Other), Some(100_000 + k), false);
+        }
+        for k in 0..30_000u64 {
+            let (a, b) = (300_000 + 2 * k, 300_001 + 2 * k);
+            page.place(a, Node::Element(Tag::Other), Some(b), false);
+            page.place(b, Node::Element(Tag::Other), Some(a), false);
+        }
+        for k in 0..1_000u64 {
+            page.place(900_000 + k, Node::Element(Tag::Other), Some(4), false);
+        }
+        let started = std::time::Instant::now();
+        page.max_nodes = 100_000;
+        page.place(999_999, Node::Other, Some(4), false);
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "a sweep took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(page.len(), 2 + 1_000 + 1, "only the nodes in the document stay");
+    }
+
+    #[test]
+    fn a_mark_on_an_add_left_out_is_kept() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(&mut r, &mut page, snapshot(vec![]));
+        // Its parent is not known, so the add is left out; its mark stays.
+        let _ = r.redact_replay_event(&mut page, mutation(json!({"texts": [], "attributes": [], "removes": [], "adds": [
+            {"parentId": 777, "nextId": null, "node": element(70, "div", json!({"data-stepcast-mask": ""}), vec![])},
+        ]})));
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({"texts": [], "attributes": [], "removes": [], "adds": [
+                {"parentId": 4, "nextId": null, "node": element(70, "div", json!({}), vec![])},
+                {"parentId": 70, "nextId": null, "node": text(71, "account number 12345678")},
+            ]})),
+        );
+        assert!(!out.to_string().contains("12345678"), "{out}");
     }
 
     #[test]

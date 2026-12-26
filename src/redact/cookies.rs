@@ -91,15 +91,36 @@ impl Redactor {
     /// inside it (a card number, a reset token, `password=…`) are remembered
     /// and masked where they appear again (in a URL, a stylesheet), as they
     /// would be had the value not been masked whole. Nothing is counted: the
-    /// value is masked once. Unless `whole` allows it, a secret that is the
-    /// whole value (a tracking cookie's token) is not remembered.
-    fn remember_inside(&mut self, value: &str, whole: bool) {
-        self.not_remembered = (!whole).then(|| value.trim().to_string());
+    /// value is masked once.
+    ///
+    /// `sensitive` says the cookie's name is: inside other cookies, which
+    /// churn (tracking ids, signed preferences, JWTs), only the secrets
+    /// found by a name are remembered, so they cannot push real secrets out
+    /// of the memory; and a value without a separator, an escape or a
+    /// tag, which could hold no such name, is not read at all.
+    fn remember_inside(&mut self, value: &str, sensitive: bool) {
+        if !sensitive && !may_name_a_secret(value) {
+            return;
+        }
+        // Inside a cookie inside a cookie, the outer one's rule holds too.
+        let outer = self.shapes_unremembered;
+        self.shapes_unremembered = outer || !sensitive;
         self.holds_secret_inside(|r| {
             let _ = r.redact_text_changed(value, TextKind::Free);
         });
-        self.not_remembered = None;
+        self.shapes_unremembered = outer;
     }
+}
+
+/// Whether text could hold a secret found by its name: a `key=value` or
+/// `key: value` pair, an XML element, or encoded JSON (percent escapes, or
+/// base64 of `{"`, `{\r\n`, `{\n `, `[{"`), the only ways the text passes
+/// find one by its name.
+fn may_name_a_secret(value: &str) -> bool {
+    value.contains(['=', ':', '<', '%', '{', '['])
+        || ["eyJ", "ew0K", "ewog", "W3si"]
+            .iter()
+            .any(|prefix| value.contains(prefix))
 }
 
 /// Splits a `Set-Cookie` line at commas that start another cookie
@@ -161,9 +182,21 @@ mod tests {
             r.redact_text("password=Tr0ub4dor&3xyz"),
             "password=[redacted]&3xyz"
         );
+        // Bare, quoted, prefixed, piped, as a bearer token, after a
+        // tracking id: found by shape inside a cookie that churns.
+        let shapes: [fn(&str, u32) -> String; 7] = [
+            |j, _| format!("_x={j}; theme=dark"),
+            |j, _| format!("_x=\"{j}\"; theme=dark"),
+            |j, _| format!("_x=v1.{j}; theme=dark"),
+            |j, _| format!("_x=s%3A{j}; theme=dark"),
+            |j, i| format!("_x={i}|{j}; theme=dark"),
+            |j, _| format!("_x=Bearer%20{j}; theme=dark"),
+            |j, i| format!("_ga=GA1.1.{i}.{j}; theme=dark"),
+        ];
         for i in 0..2000 {
             let jwt = format!("eyJhbGciOiJIUzI1NiJ9.eyJpZCI6{i:08}fQ.c2lnbmF0dXJl{i:08}");
-            let mut headers = serde_json::json!({"Cookie": format!("_x={jwt}; theme=dark")});
+            let cookie = shapes[i as usize % shapes.len()](&jwt, i);
+            let mut headers = serde_json::json!({"Cookie": cookie});
             r.redact_headers(&mut headers);
             assert!(!headers.to_string().contains(&jwt));
         }
