@@ -133,22 +133,31 @@ fn no_planted_secret_survives_in_the_replay() {
     ] {
         assert!(!output.contains(raw), "{raw} survived\n{output}");
     }
-    // Canvas, font and log events, and custom, plugin and asset events, are
-    // not recorded and so not kept; everything else is.
-    for (kind, source) in [
-        (3, Some(9)),
-        (3, Some(10)),
-        (3, Some(11)),
-        (5, None),
-        (6, None),
-        (7, None),
-    ] {
+    // Canvas, font and log events, plugin and rrweb's asset events, and
+    // custom events other than stepcast's assets, are not recorded and so
+    // not kept; everything else is.
+    for (kind, source) in [(3, Some(9)), (3, Some(10)), (3, Some(11)), (6, None), (7, None)] {
         assert!(
             !kept_types.contains(&(kind, source)),
             "{kind}/{source:?} was kept"
         );
     }
-    assert_eq!(kept_types.len(), 15, "{kept_types:?}");
+    assert!(
+        !output.contains("identify"),
+        "a custom event that is no asset was kept\n{output}"
+    );
+    // Of the assets: the stylesheet the page shows; not the SVG with text in
+    // it, nor one whose address holds a secret, nor one the page only links
+    // to, nor those only a masked element shows, nor one the page never
+    // names, nor HTML passed off as an image.
+    assert_eq!(
+        kept_types.iter().filter(|kept| **kept == (5, None)).count(),
+        1,
+        "{kept_types:?}"
+    );
+    assert_eq!(kept_types.len(), 16, "{kept_types:?}");
+    // An SVG with text is no plain drawing, and is dropped whole.
+    assert!(!output.contains("image/svg+xml"), "{output}");
     for kept in [
         "outline: 0".to_string(),
         "--token-color: #047857".into(),

@@ -38,7 +38,7 @@ mod text;
 mod url;
 
 use memory::{Recall, SecretMemory};
-pub use replay::ReplayPage;
+pub use replay::{MAX_ASSET_BYTES, ReplayPage, asset_parts, asset_url};
 use rules::KeyContext;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -73,6 +73,10 @@ pub struct Redactor {
     memory: SecretMemory,
     /// How deep the redactor is inside encoded values (`?next=%2Fcb%3Ftoken%3D…`).
     nesting: u8,
+    /// The URLs the replay event being redacted shows something from,
+    /// redacted, by their hash (see `replay`): they let an asset of the page
+    /// through.
+    replay_urls: Vec<u64>,
     /// What the rules say about JSON keys met so far ([`Redactor::field_key`]).
     known_keys: HashMap<String, FieldKey>,
     /// The same for query and form keys ([`Redactor::query_key`]).
@@ -89,6 +93,9 @@ pub struct Redactor {
     /// `"secret": "…"`) are remembered. Tokens there, by name or by shape,
     /// are as likely to change on every request as the cookie itself.
     churning_inside: bool,
+    /// Set while the URL pass only finds out whether it would change a URL
+    /// ([`Redactor::url_pass_changes`]): nothing masked is remembered.
+    dry_run: bool,
     /// How many [`Redactor::around_memory`] calls are reading a text twice.
     reading_twice: u8,
     /// Mask remembered values first only, as before [`Redactor::around_memory`],
@@ -172,7 +179,9 @@ impl Redactor {
         } else {
             recall
         };
-        if secret.contains(MASK) {
+        if self.dry_run {
+            // Only finding out: counted (and the count put back), not remembered.
+        } else if secret.contains(MASK) {
             // Part of the value was masked by an earlier rule (`AKIA…:[redacted]`);
             // remember the rest on its own.
             for piece in secret.split(MASK) {

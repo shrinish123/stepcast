@@ -86,6 +86,19 @@ impl Redactor {
         self.url_changed(url).unwrap_or_else(|| url.to_string())
     }
 
+    /// Whether the URL pass would change `url`, found out without counting or
+    /// remembering anything: the pass itself runs, with what this redactor
+    /// remembers (in any encoding it decodes), but what it masks is not
+    /// remembered and the count is put back.
+    pub(super) fn url_pass_changes(&mut self, url: &str) -> bool {
+        let (count, dry_run) = (self.count, self.dry_run);
+        self.dry_run = true;
+        let changed = self.url_changed(url).is_some_and(|changed| changed != url);
+        self.dry_run = dry_run;
+        self.count = count;
+        changed
+    }
+
     /// [`Redactor::redact_url`], or `None` when the URL comes out as it went
     /// in (most do), so it need not be copied.
     pub(super) fn url_changed(&mut self, url: &str) -> Option<String> {

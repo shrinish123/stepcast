@@ -1,0 +1,836 @@
+//! An SVG asset, kept only if it is a plain drawing: a strict allowlist,
+//! fail closed. SVG is a document of its own (text, styles, scripts, nested
+//! documents in data: URLs, entities), and redacting it part by part left
+//! ways around every pass, so it is not redacted at all: an SVG is embedded
+//! only if it holds nothing a pass would have to read, and is written out
+//! again from what was parsed, not copied.
+//!
+//! What is kept: the elements of [`ELEMENTS`] (shapes, groups, gradients,
+//! clip paths, masks, patterns, `<use>` and `<image>`); geometry and
+//! presentation attributes whose values parse as numbers, lengths, path
+//! data, transforms, colours, keywords or `url(#id)`; `id` and `class`
+//! values of plain names the text pass leaves as they are; the SVG and XLink
+//! namespaces; `href` to a same-document `#id`, or on `<image>` a base64
+//! `data:` PNG, JPEG, GIF or WebP whose bytes are one; a `style` attribute of
+//! such declarations; whitespace between elements; an `<?xml?>` declaration,
+//! written out as the canonical one. Comments and `data-*` attributes are
+//! left out of what is written (a Font Awesome licence comment, Heroicons'
+//! `data-slot`), as they show nothing.
+//!
+//! `<title>` and `<desc>` are left out too, with their text. Numbers are
+//! kept as the drawing they are, whatever their digits (`x="0.4111…"`, a
+//! `viewBox` of four spaced numbers), but for a number of 13 or more integer
+//! digits.
+//!
+//! Anything else drops the asset, and the replay shows an empty box, as for
+//! any asset that did not come: text (any non-blank character between
+//! tags), `<text>`, `<style>`, `<script>`, `<title>`, `<foreignObject>` or
+//! any element not listed, an attribute not listed (event handlers, unknown
+//! names, other case), a value that does not parse, a number of 13 or more
+//! integer digits (a card number is no coordinate), a CDATA section, a
+//! processing instruction other than the declaration, a doctype, a
+//! character or entity reference other than XML's five, a duplicate
+//! attribute, an unquoted value, or anything left unterminated.
+//!
+//! The scanner reads the text once, from left to right: its time is linear
+//! in the asset's size whatever it holds.
+
+use super::Redactor;
+use std::collections::HashSet;
+
+/// The elements an SVG asset may hold.
+const ELEMENTS: [&str; 19] = [
+    "svg",
+    "g",
+    "path",
+    "rect",
+    "circle",
+    "ellipse",
+    "line",
+    "polyline",
+    "polygon",
+    "defs",
+    "use",
+    "symbol",
+    "clipPath",
+    "mask",
+    "linearGradient",
+    "radialGradient",
+    "stop",
+    "pattern",
+    "image",
+];
+
+/// How deep elements may nest.
+const MAX_DEPTH: usize = 256;
+
+/// The most attributes one tag may have; a drawing's have a handful.
+const MAX_ATTRIBUTES: usize = 64;
+
+/// The most integer digits a number may have.
+const MAX_INTEGER_DIGITS: usize = 12;
+
+const SVG_NS: &str = "http://www.w3.org/2000/svg";
+const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
+const XML_DECLARATION: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
+
+/// CSS's named colours, and the keywords a paint can be.
+const COLOURS: [&str; 152] = [
+    "none",
+    "currentcolor",
+    "transparent",
+    "inherit",
+    "aliceblue",
+    "antiquewhite",
+    "aqua",
+    "aquamarine",
+    "azure",
+    "beige",
+    "bisque",
+    "black",
+    "blanchedalmond",
+    "blue",
+    "blueviolet",
+    "brown",
+    "burlywood",
+    "cadetblue",
+    "chartreuse",
+    "chocolate",
+    "coral",
+    "cornflowerblue",
+    "cornsilk",
+    "crimson",
+    "cyan",
+    "darkblue",
+    "darkcyan",
+    "darkgoldenrod",
+    "darkgray",
+    "darkgreen",
+    "darkgrey",
+    "darkkhaki",
+    "darkmagenta",
+    "darkolivegreen",
+    "darkorange",
+    "darkorchid",
+    "darkred",
+    "darksalmon",
+    "darkseagreen",
+    "darkslateblue",
+    "darkslategray",
+    "darkslategrey",
+    "darkturquoise",
+    "darkviolet",
+    "deeppink",
+    "deepskyblue",
+    "dimgray",
+    "dimgrey",
+    "dodgerblue",
+    "firebrick",
+    "floralwhite",
+    "forestgreen",
+    "fuchsia",
+    "gainsboro",
+    "ghostwhite",
+    "gold",
+    "goldenrod",
+    "gray",
+    "green",
+    "greenyellow",
+    "grey",
+    "honeydew",
+    "hotpink",
+    "indianred",
+    "indigo",
+    "ivory",
+    "khaki",
+    "lavender",
+    "lavenderblush",
+    "lawngreen",
+    "lemonchiffon",
+    "lightblue",
+    "lightcoral",
+    "lightcyan",
+    "lightgoldenrodyellow",
+    "lightgray",
+    "lightgreen",
+    "lightgrey",
+    "lightpink",
+    "lightsalmon",
+    "lightseagreen",
+    "lightskyblue",
+    "lightslategray",
+    "lightslategrey",
+    "lightsteelblue",
+    "lightyellow",
+    "lime",
+    "limegreen",
+    "linen",
+    "magenta",
+    "maroon",
+    "mediumaquamarine",
+    "mediumblue",
+    "mediumorchid",
+    "mediumpurple",
+    "mediumseagreen",
+    "mediumslateblue",
+    "mediumspringgreen",
+    "mediumturquoise",
+    "mediumvioletred",
+    "midnightblue",
+    "mintcream",
+    "mistyrose",
+    "moccasin",
+    "navajowhite",
+    "navy",
+    "oldlace",
+    "olive",
+    "olivedrab",
+    "orange",
+    "orangered",
+    "orchid",
+    "palegoldenrod",
+    "palegreen",
+    "paleturquoise",
+    "palevioletred",
+    "papayawhip",
+    "peachpuff",
+    "peru",
+    "pink",
+    "plum",
+    "powderblue",
+    "purple",
+    "rebeccapurple",
+    "red",
+    "rosybrown",
+    "royalblue",
+    "saddlebrown",
+    "salmon",
+    "sandybrown",
+    "seagreen",
+    "seashell",
+    "sienna",
+    "silver",
+    "skyblue",
+    "slateblue",
+    "slategray",
+    "slategrey",
+    "snow",
+    "springgreen",
+    "steelblue",
+    "tan",
+    "teal",
+    "thistle",
+    "tomato",
+    "turquoise",
+    "violet",
+    "wheat",
+    "white",
+    "whitesmoke",
+    "yellow",
+    "yellowgreen",
+];
+
+/// What an attribute (or a `style` declaration) may hold.
+#[derive(Clone, Copy)]
+enum Kind {
+    /// One number, or a length with its unit.
+    Length,
+    /// Numbers, separated by spaces or commas.
+    Numbers,
+    /// Exactly four numbers.
+    ViewBox,
+    Path,
+    Transform,
+    /// A colour, a paint keyword, or `url(#id)` with a colour after it.
+    Paint,
+    /// `url(#id)` or `none`.
+    Reference,
+    /// One of these words.
+    Keyword(&'static [&'static str]),
+    /// A plain name (or names) the text pass leaves as it is.
+    Name,
+    /// `#id` the text pass leaves as it is; on `<image>` also a binary data: image.
+    Href,
+    Style,
+    /// Exactly this.
+    Exactly(&'static str),
+}
+
+const UNITS: &[&str] = &["userSpaceOnUse", "objectBoundingBox"];
+const RULES: &[&str] = &["nonzero", "evenodd", "inherit"];
+
+/// What each attribute may hold; one not here drops the asset.
+fn attribute_kind(name: &str) -> Option<Kind> {
+    use Kind::*;
+    Some(match name {
+        "width" | "height" | "x" | "y" | "x1" | "x2" | "y1" | "y2" | "cx" | "cy" | "r" | "rx" | "ry"
+        | "fx" | "fy" | "fr" | "offset" | "stroke-width" | "stroke-miterlimit" | "stroke-dashoffset"
+        | "opacity" | "fill-opacity" | "stroke-opacity" | "stop-opacity" | "pathLength" | "refX" | "refY" => {
+            Length
+        }
+        "points" | "stroke-dasharray" => Numbers,
+        "viewBox" => ViewBox,
+        "d" => Path,
+        "transform" | "gradientTransform" | "patternTransform" => Transform,
+        "fill" | "stroke" | "stop-color" | "color" => Paint,
+        "clip-path" | "mask" => Reference,
+        "fill-rule" | "clip-rule" => Keyword(RULES),
+        "stroke-linecap" => Keyword(&["butt", "round", "square", "inherit"]),
+        "stroke-linejoin" => Keyword(&["miter", "round", "bevel", "miter-clip", "arcs", "inherit"]),
+        "gradientUnits"
+        | "patternUnits"
+        | "patternContentUnits"
+        | "maskUnits"
+        | "maskContentUnits"
+        | "clipPathUnits" => Keyword(UNITS),
+        "spreadMethod" => Keyword(&["pad", "reflect", "repeat"]),
+        "visibility" => Keyword(&["visible", "hidden", "collapse", "inherit"]),
+        "display" => Keyword(&["none", "inline", "block", "inherit"]),
+        "overflow" => Keyword(&["visible", "hidden", "auto", "scroll", "inherit"]),
+        "shape-rendering" => Keyword(&[
+            "auto",
+            "optimizeSpeed",
+            "crispEdges",
+            "geometricPrecision",
+            "inherit",
+        ]),
+        "vector-effect" => Keyword(&["none", "non-scaling-stroke"]),
+        "preserveAspectRatio" => Keyword(&[
+            "none", "xMinYMin", "xMidYMin", "xMaxYMin", "xMinYMid", "xMidYMid", "xMaxYMid", "xMinYMax",
+            "xMidYMax", "xMaxYMax", "meet", "slice",
+        ]),
+        "aria-hidden" | "focusable" => Keyword(&["true", "false"]),
+        "role" => Keyword(&["img", "presentation", "none"]),
+        "version" => Keyword(&["1.0", "1.1"]),
+        "id" | "class" => Name,
+        "href" | "xlink:href" => Href,
+        "style" => Style,
+        "xmlns" => Exactly(SVG_NS),
+        "xmlns:xlink" => Exactly(XLINK_NS),
+        _ => return None,
+    })
+}
+
+/// One parsed attribute, its value decoded.
+struct Attribute<'a> {
+    name: &'a str,
+    value: String,
+}
+
+/// Reads an SVG document from left to right.
+struct Scanner<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Scanner<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            bytes: text.as_bytes(),
+            at: 0,
+        }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.text[self.at..]
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.at).copied()
+    }
+
+    fn eat(&mut self, prefix: &str) -> bool {
+        if self.rest().starts_with(prefix) {
+            self.at += prefix.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Skips XML whitespace and returns it.
+    fn whitespace(&mut self) -> &'a str {
+        let start = self.at;
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.at += 1;
+        }
+        &self.text[start..self.at]
+    }
+
+    /// A name: a letter or `_`, then letters, digits, `-`, `_`, `.`, `:`.
+    fn name(&mut self) -> Option<&'a str> {
+        let start = self.at;
+        match self.peek() {
+            Some(c) if c.is_ascii_alphabetic() || c == b'_' => self.at += 1,
+            _ => return None,
+        }
+        while matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b':'))
+        {
+            self.at += 1;
+        }
+        Some(&self.text[start..self.at])
+    }
+
+    /// A quoted value, its five XML entities decoded; `None` for anything
+    /// else in it (`<`, another reference) or no closing quote.
+    fn value(&mut self) -> Option<String> {
+        let quote = self.peek().filter(|c| matches!(c, b'"' | b'\''))?;
+        self.at += 1;
+        let start = self.at;
+        let end = start + self.bytes[start..].iter().position(|c| *c == quote)?;
+        self.at = end + 1;
+        decode(&self.text[start..end])
+    }
+
+    /// Skips the rest of an element called `name` whose start tag's name was
+    /// just read: its attributes, what it holds, and its end tag; `None` if
+    /// it never ends.
+    fn skip_element(&mut self, name: &str) -> Option<()> {
+        let mut quote = None;
+        loop {
+            let c = self.peek()?;
+            self.at += 1;
+            match (quote, c) {
+                (Some(q), c) if c == q => quote = None,
+                (Some(_), _) => {}
+                (None, b'"' | b'\'') => quote = Some(c),
+                (None, b'>') => break,
+                _ => {}
+            }
+        }
+        if self.bytes[self.at - 2] == b'/' {
+            return Some(());
+        }
+        let close = format!("</{name}");
+        loop {
+            let at = self.rest().find(&close)?;
+            self.at += at + close.len();
+            self.whitespace();
+            if self.eat(">") {
+                return Some(());
+            }
+        }
+    }
+
+    /// Skips a comment (after its `<!--`), `None` if it never ends.
+    fn comment(&mut self) -> Option<()> {
+        let end = self.rest().find("-->")?;
+        self.at += end + 3;
+        Some(())
+    }
+}
+
+/// An attribute value with XML's five entities decoded; `None` for `<` or
+/// any other reference.
+fn decode(raw: &str) -> Option<String> {
+    if raw.contains('<') {
+        return None;
+    }
+    if !raw.contains('&') {
+        return Some(raw.to_string());
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let (entity, c) = [
+            ("&amp;", '&'),
+            ("&lt;", '<'),
+            ("&gt;", '>'),
+            ("&quot;", '"'),
+            ("&apos;", '\''),
+        ]
+        .into_iter()
+        .find(|(entity, _)| rest.starts_with(entity))?;
+        out.push(c);
+        rest = &rest[entity.len()..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// A value written back into a double-quoted attribute.
+fn encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Reads numbers off `text`: `Some(count)` if it is only numbers and
+/// separators (and, with `letters`, those letters), `None` otherwise or for
+/// a number of more than [`MAX_INTEGER_DIGITS`] integer digits.
+fn numbers(text: &str, letters: &[u8]) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut count = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b',') || letters.contains(&c) {
+            i += 1;
+            continue;
+        }
+        // A number: sign, digits, a point and digits, an exponent.
+        let start = i;
+        if matches!(c, b'+' | b'-') {
+            i += 1;
+        }
+        let integer = bytes[i..].iter().take_while(|c| c.is_ascii_digit()).count();
+        i += integer;
+        let mut fraction = 0;
+        if bytes.get(i) == Some(&b'.') {
+            i += 1;
+            fraction = bytes[i..].iter().take_while(|c| c.is_ascii_digit()).count();
+            i += fraction;
+        }
+        if integer + fraction == 0 || integer > MAX_INTEGER_DIGITS {
+            return None;
+        }
+        if matches!(bytes.get(i), Some(b'e' | b'E')) && !letters.contains(&bytes[i]) {
+            i += 1;
+            if matches!(bytes.get(i), Some(b'+' | b'-')) {
+                i += 1;
+            }
+            let exponent = bytes[i..].iter().take_while(|c| c.is_ascii_digit()).count();
+            if exponent == 0 || exponent > 3 {
+                return None;
+            }
+            i += exponent;
+        }
+        debug_assert!(i > start);
+        count += 1;
+    }
+    Some(count)
+}
+
+/// One number or length (`12`, `-1.5e-3`, `24px`, `50%`), or `auto`.
+fn is_length(value: &str) -> bool {
+    let value = value.trim();
+    if value == "auto" || value == "inherit" {
+        return true;
+    }
+    let number = ["px", "em", "ex", "pt", "pc", "cm", "mm", "in", "%"]
+        .iter()
+        .find_map(|unit| value.strip_suffix(unit))
+        .unwrap_or(value);
+    !number.contains([' ', ',']) && numbers(number, &[]) == Some(1)
+}
+
+/// Transform functions: `rotate(45 12 12) translate(1,2)`.
+fn is_transform(value: &str) -> bool {
+    let mut rest = value.trim();
+    if rest.is_empty() {
+        return false;
+    }
+    while !rest.is_empty() {
+        let Some(name) = ["matrix", "translate", "scale", "rotate", "skewX", "skewY"]
+            .into_iter()
+            .find(|name| rest.starts_with(name))
+        else {
+            return false;
+        };
+        rest = rest[name.len()..].trim_start();
+        let Some(inside) = rest.strip_prefix('(') else {
+            return false;
+        };
+        let Some(end) = inside.find(')') else {
+            return false;
+        };
+        if !matches!(numbers(&inside[..end], &[]), Some(1..=6)) {
+            return false;
+        }
+        rest = inside[end + 1..].trim_start_matches([' ', '\t', '\n', '\r', ',']);
+    }
+    true
+}
+
+/// A colour: a name, `#rgb` to `#rrggbbaa`, or `rgb()`/`hsl()` of numbers.
+fn is_colour(value: &str) -> bool {
+    let value = value.trim();
+    let lower = value.to_ascii_lowercase();
+    if COLOURS.contains(&lower.as_str()) {
+        return true;
+    }
+    if let Some(hex) = value.strip_prefix('#') {
+        return matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|c| c.is_ascii_hexdigit());
+    }
+    ["rgb(", "rgba(", "hsl(", "hsla("].iter().any(|start| {
+        lower
+            .strip_prefix(start)
+            .and_then(|rest| rest.strip_suffix(')'))
+            .is_some_and(|inside| {
+                matches!(
+                    numbers(&inside.replace(['%', '/'], " ").replace("deg", " "), &[]),
+                    Some(3 | 4)
+                )
+            })
+    })
+}
+
+impl Redactor {
+    /// An SVG asset written out again from its allowlisted parts, or `None`
+    /// to drop it (see the [module docs](self)).
+    pub(super) fn sanitize_svg(&mut self, svg: &str) -> Option<String> {
+        let mut scan = Scanner::new(svg.strip_prefix('\u{feff}').unwrap_or(svg));
+        let mut out = String::with_capacity(svg.len());
+        scan.whitespace();
+        if scan.rest().starts_with("<?xml") {
+            self.svg_declaration(&mut scan)?;
+            out.push_str(XML_DECLARATION);
+        }
+        let mut stack: Vec<&str> = Vec::new();
+        let mut seen_root = false;
+        loop {
+            let blank = scan.whitespace();
+            if !stack.is_empty() {
+                out.push_str(blank);
+            }
+            match scan.peek() {
+                None => break,
+                Some(b'<') => {}
+                // Text: no element kept holds any.
+                Some(_) => return None,
+            }
+            if scan.eat("<!--") {
+                scan.comment()?;
+                continue;
+            }
+            if scan.eat("</") {
+                let name = scan.name()?;
+                scan.whitespace();
+                if !scan.eat(">") || stack.pop() != Some(name) {
+                    return None;
+                }
+                out.push_str("</");
+                out.push_str(name);
+                out.push('>');
+                continue;
+            }
+            // CDATA, a doctype, a processing instruction.
+            if scan.rest().starts_with("<!") || scan.rest().starts_with("<?") || seen_root && stack.is_empty()
+            {
+                return None;
+            }
+            scan.at += 1;
+            let name = scan.name()?;
+            // A title or description is text for assistive tools, not the
+            // drawing: left out with what it holds, as a comment is.
+            if seen_root && matches!(name, "title" | "desc") {
+                scan.skip_element(name)?;
+                continue;
+            }
+            if !ELEMENTS.contains(&name) || (!seen_root && name != "svg") || stack.len() >= MAX_DEPTH {
+                return None;
+            }
+            seen_root = true;
+            let attributes = self.svg_attributes(&mut scan, name)?;
+            out.push('<');
+            out.push_str(name);
+            for attribute in &attributes {
+                out.push(' ');
+                out.push_str(attribute.name);
+                out.push_str("=\"");
+                out.push_str(&encode(&attribute.value));
+                out.push('"');
+            }
+            if scan.eat("/>") {
+                out.push_str("/>");
+            } else if scan.eat(">") {
+                out.push('>');
+                stack.push(name);
+            } else {
+                return None;
+            }
+        }
+        (seen_root && stack.is_empty()).then_some(out)
+    }
+
+    /// The `<?xml …?>` declaration: only `version`, `encoding` and
+    /// `standalone`, with their usual values.
+    fn svg_declaration(&mut self, scan: &mut Scanner) -> Option<()> {
+        scan.eat("<?xml");
+        loop {
+            let gap = scan.whitespace();
+            if scan.eat("?>") {
+                return Some(());
+            }
+            if gap.is_empty() {
+                return None;
+            }
+            let name = scan.name()?;
+            scan.whitespace();
+            if !scan.eat("=") {
+                return None;
+            }
+            scan.whitespace();
+            let value = scan.value()?;
+            let fine = match name {
+                "version" => matches!(value.as_str(), "1.0" | "1.1"),
+                "encoding" => value.eq_ignore_ascii_case("utf-8"),
+                "standalone" => matches!(value.as_str(), "yes" | "no"),
+                _ => false,
+            };
+            if !fine {
+                return None;
+            }
+        }
+    }
+
+    /// The attributes of a start tag, checked; `data-*` ones are left out.
+    fn svg_attributes<'a>(&mut self, scan: &mut Scanner<'a>, element: &str) -> Option<Vec<Attribute<'a>>> {
+        let mut kept: Vec<Attribute<'a>> = Vec::new();
+        // Every attribute the tag names, `data-*` ones too, for duplicates;
+        // a tag with more than MAX_ATTRIBUTES drops the asset.
+        let mut names: HashSet<&str> = HashSet::new();
+        loop {
+            let gap = scan.whitespace();
+            if matches!(scan.peek(), Some(b'/' | b'>')) {
+                return Some(kept);
+            }
+            if gap.is_empty() {
+                return None;
+            }
+            let name = scan.name()?;
+            scan.whitespace();
+            if !scan.eat("=") {
+                return None;
+            }
+            scan.whitespace();
+            let value = scan.value()?;
+            if !names.insert(name) || names.len() > MAX_ATTRIBUTES {
+                return None;
+            }
+            if name.starts_with("data-") {
+                continue;
+            }
+            let kind = attribute_kind(name)?;
+            // An <image>'s data: picture, written out without its metadata.
+            if matches!(kind, Kind::Href) && element == "image" && value.starts_with("data:") {
+                kept.push(Attribute {
+                    name,
+                    value: data_image(&value)?,
+                });
+                continue;
+            }
+            if !self.svg_fits(kind, &value, element) {
+                return None;
+            }
+            kept.push(Attribute { name, value });
+        }
+    }
+
+    /// Whether `value` is what `kind` allows, on an `element`.
+    fn svg_fits(&mut self, kind: Kind, value: &str, element: &str) -> bool {
+        match kind {
+            Kind::Length => is_length(value),
+            Kind::Numbers => value.trim() == "none" || numbers(value, &[]).is_some_and(|n| n > 0),
+            Kind::ViewBox => numbers(value, &[]) == Some(4),
+            Kind::Path => numbers(value, b"MmZzLlHhVvCcSsQqTtAa").is_some(),
+            Kind::Transform => is_transform(value),
+            Kind::Paint => {
+                let value = value.trim();
+                match value.strip_prefix("url(") {
+                    Some(rest) => rest.split_once(')').is_some_and(|(id, after)| {
+                        self.svg_fragment(id.trim()) && (after.trim().is_empty() || is_colour(after))
+                    }),
+                    None => is_colour(value),
+                }
+            }
+            Kind::Reference => {
+                let value = value.trim();
+                value == "none"
+                    || value
+                        .strip_prefix("url(")
+                        .and_then(|rest| rest.strip_suffix(')'))
+                        .is_some_and(|id| self.svg_fragment(id.trim()))
+            }
+            Kind::Keyword(words) => {
+                let words_in: Vec<&str> = value.split_ascii_whitespace().collect();
+                !words_in.is_empty() && words_in.iter().all(|word| words.contains(word))
+            }
+            Kind::Name => {
+                value
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b' ' | b'.' | b':'))
+                    && self.svg_unchanged(value)
+            }
+            Kind::Href => self.svg_fragment(value),
+            Kind::Style => self.svg_style_fits(value, element),
+            Kind::Exactly(expected) => value == expected,
+        }
+    }
+
+    /// `#id`, a plain name the text pass leaves as it is.
+    fn svg_fragment(&mut self, value: &str) -> bool {
+        value.strip_prefix('#').is_some_and(|id| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                && self.svg_unchanged(id)
+        })
+    }
+
+    /// Whether the text pass leaves `text` as it is.
+    /// Counts no redaction: a value that would change drops the asset.
+    fn svg_unchanged(&mut self, text: &str) -> bool {
+        let count = self.count;
+        let unchanged = self.redact_text(text) == text;
+        self.count = count;
+        unchanged
+    }
+
+    /// A `style` attribute: declarations of presentation properties only.
+    fn svg_style_fits(&mut self, style: &str, element: &str) -> bool {
+        style.split(';').all(|declaration| {
+            let declaration = declaration.trim();
+            if declaration.is_empty() {
+                return true;
+            }
+            let Some((property, value)) = declaration.split_once(':') else {
+                return false;
+            };
+            let property = property.trim();
+            let value = value.trim().trim_end_matches("!important").trim();
+            let presentation = !matches!(
+                property,
+                "id" | "class" | "href" | "xlink:href" | "style" | "xmlns" | "d"
+            ) && !property.contains(':');
+            presentation
+                && attribute_kind(property)
+                    .is_some_and(|kind| !matches!(kind, Kind::Style | Kind::Name | Kind::Href))
+                && attribute_kind(property).is_some_and(|kind| self.svg_fits(kind, value, element))
+        })
+    }
+}
+
+/// A base64 `data:` PNG, JPEG, GIF or WebP whose bytes are one, written out
+/// again without the image's metadata; `None` for anything else.
+fn data_image(value: &str) -> Option<String> {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    let (kind, data) = value.strip_prefix("data:image/")?.split_once(";base64,")?;
+    let bytes = STANDARD.decode(data.trim()).ok()?;
+    let mime = match (kind, super::asset::sniff_binary(&bytes)?) {
+        ("png", mime @ "image/png")
+        | ("jpeg" | "jpg", mime @ "image/jpeg")
+        | ("gif", mime @ "image/gif")
+        | ("webp", mime @ "image/webp") => mime,
+        _ => return None,
+    };
+    let clean = super::image::without_metadata(&bytes, mime)?;
+    Some(format!("data:image/{kind};base64,{}", STANDARD.encode(clean)))
+}
+
+#[cfg(test)]
+mod tests;

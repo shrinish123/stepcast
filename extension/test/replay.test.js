@@ -52,7 +52,7 @@ function fakeSheet(ownerNode, rules) {
 }
 
 /** Runs replay.js in a fresh top document. */
-function loadPage({ top = true, first = [], fields = false, passwords = [] } = {}) {
+function loadPage({ top = true, first = [], fields = false, passwords = [], collectAssets } = {}) {
   const listeners = [];
   const window = {
     addEventListener(type, fn, options) {
@@ -110,6 +110,7 @@ function loadPage({ top = true, first = [], fields = false, passwords = [] } = {
     chrome: { runtime: page.runtime },
     document: page.document,
     rrwebRecord: { record: page.record },
+    __stepcastReplayAssets: collectAssets,
     crypto: globalThis.crypto,
     setTimeout: timer(false),
     setInterval: timer(true),
@@ -456,4 +457,50 @@ test('stylesheets that cannot be read or have no recorded node are left alone', 
   page.tickStyles();
   page.tickFlush();
   assert.equal(page.batches.length, sent);
+});
+
+test("the page's assets are collected from rrweb's events, and asked of the worker with the protocol", async () => {
+  const made = [];
+  const collectAssets = (options) => {
+    const collector = { options, scanned: [], stopped: 0, scan: (event) => collector.scanned.push(event.type), stop: () => (collector.stopped += 1) };
+    made.push(collector);
+    return collector;
+  };
+  const page = loadPage({ collectAssets });
+  const [collector] = made;
+  assert.deepEqual(collector.scanned, [4, 2], 'from the first snapshot on');
+  assert.equal(collector.options.mirror, page.record.mirror);
+  page.runtime.reply = { type: 'image/png', data: 'QUJD' };
+  assert.deepEqual(plain(await collector.options.request('https://app.test/a.png', 'asset')), { type: 'image/png', data: 'QUJD' });
+  const [asked] = plain(page.runtime.sent);
+  assert.equal(asked.stepcast, 'replay-asset');
+  assert.equal(asked.url, 'https://app.test/a.png');
+  assert.equal(asked.kind, 'asset');
+  assert.equal(typeof asked.protocol, 'number');
+  // What it sends goes out among the page's events.
+  collector.options.emit({ type: 5, data: { tag: 'stepcast-asset', payload: {} }, timestamp: 3 });
+  page.tickFlush();
+  assert.deepEqual(plain(page.batches.at(-1).events.map((event) => event.type)), [4, 2, 5]);
+  page.context.__stepcastReplayDisarm();
+  assert.equal(collector.stopped, 1, 'it stops with the recording');
+});
+
+test('without the asset collector the replay records as before', () => {
+  const page = loadPage({ collectAssets: () => {
+    throw new Error('broken');
+  } });
+  assert.equal(page.record.running, true);
+});
+
+test('CSS that page scripts insert has its URLs made absolute before it is sent', () => {
+  const collectAssets = () => ({ scan() {}, stop() {} });
+  collectAssets.absoluteCss = (css, base) => css.replace(/url\(([^)]*)\)/g, (_, url) => `url("${new URL(url, base).href}")`);
+  const page = loadPage({ collectAssets });
+  page.document.baseURI = 'https://app.test/dir/page';
+  page.record.emit({ type: 3, data: { source: 8, id: 4, adds: [{ rule: '.a { background: url(img/x.png) }', index: 0 }] }, timestamp: 2 });
+  page.record.emit({ type: 3, data: { source: 13, id: 4, index: [0], set: { property: 'background', value: 'url(/y.png)' } }, timestamp: 3 });
+  page.tickFlush();
+  const events = plain(page.batches.at(-1).events);
+  assert.equal(events.at(-2).data.adds[0].rule, '.a { background: url("https://app.test/dir/img/x.png") }');
+  assert.equal(events.at(-1).data.set.value, 'url("https://app.test/y.png")');
 });

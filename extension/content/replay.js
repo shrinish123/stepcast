@@ -34,6 +34,9 @@
 // its hooks live in this world. The style watcher below finds such changes in
 // the page's stylesheets and adds them to the replay itself, as far as a
 // change in a stylesheet's number of top-level rules shows them.
+//
+// The images, fonts and stylesheets the page shows from elsewhere are added
+// to the replay as data by content/replay-assets.js, injected before this.
 (() => {
   if (window.top !== window) return;
   const previous = globalThis.__stepcastReplay;
@@ -52,6 +55,8 @@
   const PROTOCOL = 4;
   // vendor/rrweb/record.min.js defines rrwebRecord, whose record() starts recording.
   const record = globalThis.rrwebRecord?.record;
+  // content/replay-assets.js defines what collects the page's assets.
+  const collectAssets = globalThis.__stepcastReplayAssets;
 
   // `customElements` is null in an isolated world, and rrweb calls
   // customElements.get() for every element it serializes, in a try: each
@@ -70,8 +75,11 @@
   // rrweb's numbers for the events this script makes or looks at.
   const FULL_SNAPSHOT = 2;
   const INCREMENTAL_SNAPSHOT = 3;
+  const CUSTOM = 5;
   const MUTATION = 0;
   const STYLE_SHEET_RULE = 8;
+  const STYLE_DECLARATION = 13;
+  const ADOPTED_STYLE_SHEET = 15;
   const ELEMENT_NODE = 2;
 
   /** Events are sent at least this often while the page changes. */
@@ -103,7 +111,10 @@
       headMetaDescKeywords: true,
     },
     // Same-origin stylesheets travel with the snapshot, so the replay works
-    // offline; the report loads nothing from the network.
+    // offline; the report loads nothing from the network. Images, fonts and
+    // other origins' stylesheets come from content/replay-assets.js, not
+    // rrweb's inlineImages, which sets crossorigin on the page's own images
+    // (the page would load them again) and inlines a snapshot's images only.
     inlineStylesheet: true,
     inlineImages: false,
     recordCanvas: false,
@@ -172,6 +183,8 @@
   let styleTimer = null;
   /** Aborts the page listeners while recording. */
   let controller = null;
+  /** Collects the page's assets while recording. */
+  let assets = null;
 
   /** A name for one recording of one document, unlike any other. */
   function newSegment() {
@@ -179,7 +192,30 @@
     return `${Date.now().toString(36)}-${[...random].map((n) => n.toString(36)).join('')}`;
   }
 
+  /**
+   * CSS that page scripts inserted names URLs as written, relative to the
+   * page; the report has no page to resolve them against, so they are made
+   * absolute here, as rrweb does for the stylesheets it reads.
+   */
+  const absoluteCss = (css, base = document.baseURI) => (collectAssets?.absoluteCss ? collectAssets.absoluteCss(css, base) : css);
+
+  function absoluteRules(rules) {
+    if (!Array.isArray(rules)) return;
+    for (const rule of rules) if (typeof rule?.rule === 'string') rule.rule = absoluteCss(rule.rule);
+  }
+
   function onEvent(event) {
+    if (event?.type === INCREMENTAL_SNAPSHOT) {
+      const data = event.data;
+      if (data?.source === STYLE_SHEET_RULE) {
+        absoluteRules(data.adds);
+        for (const field of ['replace', 'replaceSync']) if (typeof data[field] === 'string') data[field] = absoluteCss(data[field]);
+      } else if (data?.source === STYLE_DECLARATION && typeof data.set?.value === 'string') {
+        data.set.value = absoluteCss(data.set.value);
+      } else if (data?.source === ADOPTED_STYLE_SHEET) {
+        for (const style of data.styles ?? []) absoluteRules(style?.rules);
+      }
+    }
     let units;
     try {
       units = JSON.stringify(event).length;
@@ -194,7 +230,14 @@
     queuedUnits += units;
     if (event.type === FULL_SNAPSHOT) styles.reset();
     else if (event.type === INCREMENTAL_SNAPSHOT && event.data?.source === MUTATION) styles.noteAdded(event.data.adds);
-    if (queuedUnits >= BATCH_UNITS) flush();
+    try {
+      assets?.scan(event);
+    } catch {
+      // A page this script did not foresee; the replay goes on without its assets.
+    }
+    // An asset goes at once: the worker holds its bytes until the event that
+    // names it arrives.
+    if (queuedUnits >= BATCH_UNITS || event.type === CUSTOM) flush();
     else flushTimer ??= setTimeout(flush, FLUSH_MS);
   }
 
@@ -213,6 +256,19 @@
   function flush() {
     const batch = take();
     if (batch) post(batch);
+  }
+
+  /**
+   * Asks the service worker for an asset of the page, for
+   * content/replay-assets.js; resolves to what it read, or null.
+   */
+  function requestAsset(url, kind) {
+    try {
+      return runtime.sendMessage({ stepcast: 'replay-asset', url, kind, protocol: PROTOCOL });
+    } catch {
+      // The extension was reloaded.
+      return Promise.resolve(null);
+    }
   }
 
   /** Sends a batch; an answer that the tab or its replay is not recorded stops the recording. */
@@ -294,7 +350,11 @@
         if (!after || id < 0) continue;
         this.noted.set(sheet, after);
         const timestamp = Date.now();
-        for (const data of ruleChanges(id, before, after)) onEvent({ type: INCREMENTAL_SNAPSHOT, data, timestamp });
+        for (const data of ruleChanges(id, before, after)) {
+          // A rule's URLs are relative to its stylesheet.
+          for (const add of data.adds ?? []) add.rule = absoluteCss(add.rule, sheet.href || document.baseURI);
+          onEvent({ type: INCREMENTAL_SNAPSHOT, data, timestamp });
+        }
       }
     },
   };
@@ -355,6 +415,11 @@
     starting = true;
     stoppedWhileStarting = false;
     try {
+      assets = collectAssets?.({ mirror: record.mirror, emit: onEvent, request: requestAsset }) ?? null;
+    } catch {
+      assets = null;
+    }
+    try {
       stopRecording = record({ ...OPTIONS, ...MASKING, emit: onEvent }) ?? null;
     } catch {
       stopRecording = null;
@@ -394,6 +459,8 @@
     queuedUnits = 0;
     controller?.abort();
     controller = null;
+    assets?.stop();
+    assets = null;
   }
 
   /** Stops recording and hands back the events not sent yet, for the recorder to send. */

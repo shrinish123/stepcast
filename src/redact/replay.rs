@@ -27,6 +27,9 @@
 //!   element's `content` is dropped; every
 //!   other attribute goes through the key rules by its name, without `data-`
 //!   (`data-api-key`, `data-token`), then the text pass;
+//!   Inside an element marked `data-stepcast-mask` the images go too: the
+//!   `src`, `srcset` and `poster` of its elements, the `href` of an SVG
+//!   `<image>`, and the URLs in their `style`;
 //! - a field's `value` changed in a mutation, and a textarea's text changed
 //!   in one, are always masked: scripts that keep them in step with the
 //!   field (React) would show every keystroke, a token's first letters
@@ -41,7 +44,10 @@
 //!   value its step shows does, so the replay shows what the step list
 //!   prints and masks what it says `[redacted]`;
 //! - pointer, scroll, viewport, media and selection events keep their
-//!   numbers only.
+//!   numbers only;
+//! - the images, fonts and stylesheets the page showed, which the extension
+//!   sends as `stepcast-asset` custom events, are checked in [`asset`]: one
+//!   is kept only if the redacted page named its URL outside masked elements.
 //!
 //! A mutation names the nodes it changes by id. [`ReplayPage`] remembers what
 //! each node of the current document is and which node it is in, so text
@@ -52,6 +58,12 @@
 //! marked if the attribute is taken away again or the element is moved,
 //! until the next full snapshot.
 
+mod asset;
+mod image;
+mod svg;
+
+pub use asset::{MAX_ASSET_BYTES, asset_parts, asset_url};
+
 use super::fields::{Control, FieldHints};
 use super::{Redactor, url};
 use regex::Regex;
@@ -59,13 +71,15 @@ use serde_json::{Map, Number, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
-/// rrweb's event types (`EventType` in `@rrweb/types`). Custom, plugin,
-/// asset and annotation events are not recorded and so not kept.
+/// rrweb's event types (`EventType` in `@rrweb/types`). Custom events are
+/// kept only as stepcast's assets; plugin, asset and annotation events are
+/// not recorded and so not kept.
 const DOM_CONTENT_LOADED: u64 = 0;
 const LOAD: u64 = 1;
 const FULL_SNAPSHOT: u64 = 2;
 const INCREMENTAL_SNAPSHOT: u64 = 3;
 const META: u64 = 4;
+const CUSTOM: u64 = 5;
 
 /// rrweb's sources of incremental snapshots (`IncrementalSource`). Canvas,
 /// font and log events are not recorded and so not kept.
@@ -122,10 +136,49 @@ impl Splice {
 }
 
 /// A URL in CSS: `url(…)`, quoted or not, or an `@import` string. One of
-/// groups 1 to 4 is the URL.
+/// groups 1 to 5 is the URL. The redaction of CSS reads URLs with this, as
+/// it always has.
 static CSS_URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]*))\s*\)|@import\s+(?:"([^"]*)"|'([^']*)')"#)
         .expect("CSS URL pattern is valid")
+});
+
+/// The same, escapes and all (`url(a\).png)` is one URL), as the page
+/// reads it. Only for noting the URLs the page shows, never for what is
+/// written: the redaction of CSS stays as it was.
+static CSS_URL_ESCAPED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)url\(\s*(?:"((?:[^"\\]|\\[0-9A-Fa-f]{1,6}[ \t\r\n\f]?|\\[^0-9A-Fa-f])*)"|'((?:[^'\\]|\\[0-9A-Fa-f]{1,6}[ \t\r\n\f]?|\\[^0-9A-Fa-f])*)'|((?:[^)"'\s\\]|\\[0-9A-Fa-f]{1,6}[ \t\r\n\f]?|\\[^\n0-9A-Fa-f])*))\s*\)|@import\s+(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')"#,
+    )
+    .expect("CSS URL pattern is valid")
+});
+
+/// A CSS escape: a hex code point (with the one space that may end it), or
+/// any other character but a newline or a hex digit.
+static CSS_ESCAPE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\\(?:([0-9A-Fa-f]{1,6})[ \t\r\n\f]?|([^\n0-9A-Fa-f]))").expect("CSS escape pattern is valid")
+});
+
+/// CSS text with its escapes read (`\\75 rl` is `url`, `a\\).png` is `a).png`).
+fn css_unescape(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\\') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    CSS_ESCAPE.replace_all(text, |caps: &regex::Captures| match (caps.get(1), caps.get(2)) {
+        (Some(hex), _) => u32::from_str_radix(hex.as_str(), 16)
+            .ok()
+            .filter(|code| *code != 0)
+            .and_then(char::from_u32)
+            .unwrap_or('\u{fffd}')
+            .to_string(),
+        (_, Some(c)) => c.as_str().to_string(),
+        _ => String::new(),
+    })
+}
+
+/// `image-set(…)`, whose images can be plain strings; group 1 is what is in it.
+static IMAGE_SET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:-webkit-)?image-set\(((?:[^()]|\([^()]*\))*)\)").expect("image-set pattern is valid")
 });
 
 /// A quoted string in CSS, escapes and all; group 1 or 2 is its text. A
@@ -169,6 +222,19 @@ const URL_ATTRIBUTES: [&str; 16] = [
     "dynsrc",
 ];
 
+/// Attributes through which an element shows an image (or plays media): left
+/// out inside a masked element. An SVG `<image>`'s `href` is one too.
+const IMAGE_ATTRIBUTES: [&str; 8] = [
+    "src",
+    "srcset",
+    "rr_src",
+    "poster",
+    "background",
+    "lowsrc",
+    "dynsrc",
+    "data",
+];
+
 /// Input types whose `value` is the label the button shows, not something typed.
 const BUTTON_INPUT_TYPES: [&str; 4] = ["button", "submit", "reset", "image"];
 
@@ -204,6 +270,12 @@ enum Tag {
     Link {
         stylesheet: bool,
     },
+    /// An SVG `<image>` or `<feImage>`, whose `href` is an image.
+    Graphic,
+    /// `<img>` or `<source>`, whose `src` and `srcset` are images.
+    Image,
+    /// `<video>`, whose `poster` is an image.
+    Video,
     Other,
 }
 
@@ -225,6 +297,9 @@ impl Tag {
             "link" => Self::Link {
                 stylesheet: attribute("rel").is_some_and(is_stylesheet_rel),
             },
+            "image" | "feimage" => Self::Graphic,
+            "img" | "source" => Self::Image,
+            "video" => Self::Video,
             _ => Self::Other,
         }
     }
@@ -356,6 +431,13 @@ pub struct ReplayPage {
     editors: HashSet<u64>,
     has_snapshot: bool,
     max_nodes: usize,
+    /// The URLs the page shows something from outside masked elements,
+    /// redacted, by their hash ([`url_key`]): in attributes and in CSS. An
+    /// asset is kept only for one of them.
+    urls: HashSet<u64>,
+    /// The node each constructed stylesheet (rrweb's `styleId`) was adopted
+    /// by, so the URLs of one a masked element adopts are not counted.
+    style_owners: HashMap<u64, u64>,
     /// Set while a full snapshot is read: it is bounded as a whole, after.
     snapshotting: bool,
 }
@@ -409,6 +491,8 @@ impl ReplayPage {
             editors: HashSet::new(),
             has_snapshot: false,
             max_nodes,
+            urls: HashSet::new(),
+            style_owners: HashMap::new(),
             snapshotting: false,
         }
     }
@@ -498,6 +582,8 @@ impl ReplayPage {
         self.replaced = Vec::new();
         self.editors = HashSet::new();
         self.has_snapshot = false;
+        self.urls = HashSet::new();
+        self.style_owners = HashMap::new();
     }
 
     /// What an add left out (its parent is not known) says of its node
@@ -721,13 +807,16 @@ impl Redactor {
         let Some(Value::Object(data)) = event.remove("data") else {
             return None;
         };
+        self.replay_urls.clear();
         let data = match kind {
             DOM_CONTENT_LOADED | LOAD => Map::new(),
             META => self.replay_meta(&data)?,
             FULL_SNAPSHOT => self.full_snapshot(page, data)?,
             INCREMENTAL_SNAPSHOT if page.has_snapshot => self.incremental(page, data)?,
+            CUSTOM if page.has_snapshot => self.replay_asset(page, &data)?,
             _ => return None,
         };
+        page.urls.extend(self.replay_urls.drain(..));
         let mut out = Map::new();
         out.insert("type".into(), kind.into());
         out.insert("data".into(), Value::Object(data));
@@ -906,24 +995,26 @@ impl Redactor {
         out.insert("tagName".into(), name.into());
         out.insert(
             "attributes".into(),
-            Value::Object(self.attributes(tag, attributes, typed_secret)),
+            Value::Object(self.attributes(tag, attributes, typed_secret, in_marked || marked)),
         );
         copy_flags(out, node, &["isSVG", "needBlock", "isCustom"]);
         Some((tag, marked, field, editor))
     }
 
     /// The attributes of an element of kind `tag`; `typed_secret` masks
-    /// what was typed into a field (its `value`).
+    /// what was typed into a field (its `value`), and `masked` (it is marked
+    /// `data-stepcast-mask` or inside such an element) keeps its images out.
     fn attributes(
         &mut self,
         tag: Tag,
         attributes: Map<String, Value>,
         typed_secret: bool,
+        masked: bool,
     ) -> Map<String, Value> {
         attributes
             .into_iter()
             .filter_map(|(name, value)| {
-                let value = self.attribute(tag, &name, value, typed_secret)?;
+                let value = self.attribute(tag, &name, value, typed_secret, masked)?;
                 Some((name, value))
             })
             .collect()
@@ -931,7 +1022,14 @@ impl Redactor {
 
     /// One attribute of an element of kind `tag`; `None` leaves it out. A
     /// `null` value, which removes the attribute in a mutation, is kept.
-    fn attribute(&mut self, tag: Tag, name: &str, value: Value, typed_secret: bool) -> Option<Value> {
+    fn attribute(
+        &mut self,
+        tag: Tag,
+        name: &str,
+        value: Value,
+        typed_secret: bool,
+        masked: bool,
+    ) -> Option<Value> {
         if !is_attribute_name(name) {
             return None;
         }
@@ -949,34 +1047,61 @@ impl Redactor {
         ) {
             return None;
         }
+        // A masked element's images: what it shows is kept out, as its text is.
+        let image = IMAGE_ATTRIBUTES.contains(&lower.as_str())
+            || (tag == Tag::Graphic && matches!(lower.as_str(), "href" | "xlink:href"));
+        if masked && image && !value.is_null() {
+            return None;
+        }
         match value {
             Value::Null => Some(Value::Null),
             Value::Bool(flag) => Some(Value::Bool(flag)),
             // rrweb's own numbers: scroll positions and media state.
             Value::Number(n) if lower.starts_with("rr_") => Some(Value::Number(n)),
             Value::Number(n) => self
-                .attribute_text(tag, &lower, n.to_string(), typed_secret)
+                .attribute_text(tag, &lower, n.to_string(), typed_secret, masked)
                 .map(Value::String),
             Value::String(text) => self
-                .attribute_text(tag, &lower, text, typed_secret)
+                .attribute_text(tag, &lower, text, typed_secret, masked)
                 .map(Value::String),
             Value::Object(declarations) if lower == "style" => {
-                Some(Value::Object(self.style_change(declarations)))
+                Some(Value::Object(self.style_change(declarations, masked)))
             }
             _ => None,
         }
     }
 
-    /// The text of an attribute, by its lowercase name `name`.
-    fn attribute_text(&mut self, tag: Tag, name: &str, text: String, typed_secret: bool) -> Option<String> {
+    /// The text of an attribute, by its lowercase name `name`, of an
+    /// element that is `masked` or not.
+    fn attribute_text(
+        &mut self,
+        tag: Tag,
+        name: &str,
+        text: String,
+        typed_secret: bool,
+        masked: bool,
+    ) -> Option<String> {
         match (tag, name) {
             (Tag::Field { label: false, .. } | Tag::Textarea, "value") => {
                 Some(self.typed(&text, typed_secret))
             }
             _ if text.is_empty() => Some(text),
-            (_, "style" | "_csstext") => Some(self.redact_css_owned(text)),
+            // A stylesheet inside a masked element styles the whole page; an
+            // element's own style shows images in it.
+            // Nothing a masked element's style names lets anything through.
+            (_, "style") if masked => {
+                Some(self.counting(false, |r| r.redact_css_owned(without_css_urls(&text))))
+            }
+            (_, "_csstext") => Some(self.counting(!masked, |r| r.redact_css_owned(text))),
+            (_, "style") => Some(self.redact_css_owned(text)),
+            (_, "srcset") => self.redact_srcset(&text, tag == Tag::Image),
             // A `javascript:` URL is code.
             _ if URL_ATTRIBUTES.contains(&name) && is_javascript_url(&text) => None,
+            _ if URL_ATTRIBUTES.contains(&name) && shows_image(tag, name) && !masked => {
+                let url = self.url_changed(&text).unwrap_or(text);
+                self.replay_urls.push(url_key(&url));
+                Some(url)
+            }
             _ if URL_ATTRIBUTES.contains(&name) => Some(self.url_changed(&text).unwrap_or(text)),
             _ => {
                 // `data-api-key` is read as the key `api-key`.
@@ -993,16 +1118,24 @@ impl Redactor {
 
     /// The `style` of an element changed in a mutation: each property's new
     /// value, a value and its priority, or `false` for a property removed.
-    fn style_change(&mut self, declarations: Map<String, Value>) -> Map<String, Value> {
+    /// A `masked` element's style loses its URLs.
+    fn style_change(&mut self, declarations: Map<String, Value>, masked: bool) -> Map<String, Value> {
+        let css = |r: &mut Self, css: &str| {
+            if masked {
+                r.counting(false, |r| r.redact_css(&without_css_urls(css)))
+            } else {
+                r.redact_css(css)
+            }
+        };
         declarations
             .into_iter()
             .filter(|(property, _)| is_css_property(property))
             .filter_map(|(property, value)| {
                 let value = match value {
-                    Value::String(css) => self.redact_css_owned(css).into(),
+                    Value::String(text) => css(self, &text).into(),
                     Value::Array(pair) => match pair.as_slice() {
-                        [Value::String(css), Value::String(priority)] => {
-                            Value::Array(vec![self.redact_css(css).into(), css_priority(priority).into()])
+                        [Value::String(text), Value::String(priority)] => {
+                            Value::Array(vec![css(self, text).into(), css_priority(priority).into()])
                         }
                         _ => return None,
                     },
@@ -1038,7 +1171,7 @@ impl Redactor {
             _ if text.trim().is_empty() => text,
             // A stylesheet's text is no text the page shows; rrweb does not
             // mask it either.
-            Tag::Style => self.redact_css_owned(text),
+            Tag::Style => self.counting(!masked, |r| r.redact_css_owned(text)),
             _ if masked => self.mask_text(&text),
             _ if editor => {
                 let text = self.mask_token_prefixes(&text);
@@ -1068,12 +1201,16 @@ impl Redactor {
     /// `--token-color:#fff` as secrets named by their keys, which would break
     /// the page's styles for nothing.
     fn redact_css(&mut self, css: &str) -> String {
+        self.note_css_urls(css);
+        self.note_css_families(css);
         self.css_changed(css).unwrap_or_else(|| css.to_string())
     }
 
     /// [`Redactor::redact_css`] of a CSS text we own, kept as it is when
     /// nothing in it changes.
     fn redact_css_owned(&mut self, css: String) -> String {
+        self.note_css_urls(&css);
+        self.note_css_families(&css);
         self.css_changed(&css).unwrap_or(css)
     }
 
@@ -1108,6 +1245,86 @@ impl Redactor {
         let current = strings_redacted.as_deref().unwrap_or(css);
         self.around_memory(current, |r, text| r.token_shapes_masked(text))
             .or(strings_redacted)
+    }
+
+    /// Notes the URLs `css` shows something from, as the page reads them
+    /// (escapes and all) and as written, and the strings of its
+    /// `image-set()`s. It reads only: what is written of the CSS comes from
+    /// [`Redactor::css_changed`] alone. An asset is kept for one of these
+    /// only if the URL pass leaves its URL as it is (see `asset`).
+    fn note_css_urls(&mut self, css: &str) {
+        let names = css.contains("@import")
+            || css
+                .as_bytes()
+                .windows(4)
+                .any(|w| w.eq_ignore_ascii_case(b"url(") || w.eq_ignore_ascii_case(b"set("));
+        if !names {
+            return;
+        }
+        for caps in CSS_URL_ESCAPED.captures_iter(css) {
+            let url = (1..=5)
+                .find_map(|group| caps.get(group))
+                .expect("one URL group matches");
+            self.note_page_url(url.as_str());
+        }
+        if css.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"set(")) && IMAGE_SET.is_match(css) {
+            for inside in IMAGE_SET.captures_iter(css) {
+                let without_urls = CSS_URL_ESCAPED.replace_all(&inside[1], "");
+                for string in CSS_STRING.captures_iter(&without_urls) {
+                    if let Some(text) = string.get(1).or_else(|| string.get(2)) {
+                        self.replay_urls.push(url_key(&css_unescape(text.as_str())));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Notes the font families `css` uses ([`asset::families_named`]): only
+    /// those let another origin's `@font-face` through.
+    fn note_css_families(&mut self, css: &str) {
+        asset::families_named(css, |family| self.replay_urls.push(family_key(family)));
+    }
+
+    /// Runs `f`; unless `counted`, the URLs it names let no asset through
+    /// (CSS a masked element holds or adopts).
+    fn counting<T>(&mut self, counted: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        let named = self.replay_urls.len();
+        let out = f(self);
+        if !counted {
+            self.replay_urls.truncate(named);
+        }
+        out
+    }
+
+    /// Notes `url`, redacted, as one the page shows (an image's `src`, a
+    /// `url()`), and a CSS URL with escapes (`a\).png`) also as the page
+    /// reads it (`a).png`), which it asks for. An asset is kept only for a
+    /// URL the page shows; a link (`<a href>`) or a form's `action` names a
+    /// URL without showing it.
+    fn note_page_url(&mut self, url: &str) {
+        self.replay_urls.push(url_key(url));
+        if url.contains('\\') {
+            self.replay_urls.push(url_key(&css_unescape(url)));
+        }
+    }
+
+    /// A `srcset`: through the text pass whole, as any attribute is, exactly
+    /// as it always was. When it is an image's (`shown`), the candidate URLs
+    /// it comes out with are noted ([`srcset_urls`]): a URL the text pass
+    /// changed names no response, so its asset is not kept, and neither is
+    /// one the URL pass would change (see `asset`).
+    fn redact_srcset(&mut self, srcset: &str, shown: bool) -> Option<String> {
+        let mut value = Value::String(srcset.to_string());
+        self.redact_field("srcset", &mut value);
+        let Value::String(text) = value else {
+            return None;
+        };
+        if shown {
+            for url in srcset_urls(&text) {
+                self.replay_urls.push(url_key(url));
+            }
+        }
+        Some(text)
     }
 
     /// Text inside a masked element, as stars, keeping its spaces and line
@@ -1186,7 +1403,17 @@ impl Redactor {
                 copy_optional_numbers(&mut out, &data, &["currentTime", "volume", "playbackRate"]);
                 copy_flags(&mut out, &data, &["muted", "loop"]);
             }
-            STYLE_SHEET_RULE => self.style_sheet_rule(&data, &mut out),
+            STYLE_SHEET_RULE => {
+                // Rules of a stylesheet a masked element holds, or of a
+                // constructed one not known to be adopted outside one, show
+                // nothing an asset may stand for.
+                let owner = match number(data.get("styleId")).and_then(|id| id.as_u64()) {
+                    Some(style) => page.style_owners.get(&style).copied(),
+                    None => data.get("id").and_then(Value::as_u64),
+                };
+                let counted = owner.is_some_and(|owner| !page.masked(owner));
+                self.counting(counted, |r| r.style_sheet_rule(&data, &mut out));
+            }
             STYLE_DECLARATION => self.style_declaration(&data, &mut out)?,
             SELECTION => {
                 let ranges = each_object(data.get("ranges"), |range| {
@@ -1198,13 +1425,22 @@ impl Redactor {
             }
             ADOPTED_STYLE_SHEET => {
                 copy_numbers(&mut out, &data, &["id"])?;
+                let owner = data.get("id").and_then(Value::as_u64).unwrap_or_default();
+                if let Some(Value::Array(styles)) = data.get("styleIds") {
+                    for style in styles.iter().filter_map(Value::as_u64) {
+                        page.style_owners.insert(style, owner);
+                    }
+                }
+                let counted = !page.masked(owner);
                 out.insert("styleIds".into(), ids(data.get("styleIds")));
                 if data.contains_key("styles") {
-                    let styles = each_object(data.get("styles"), |style| {
-                        let mut kept = Map::new();
-                        copy_numbers(&mut kept, style, &["styleId"])?;
-                        kept.insert("rules".into(), self.added_rules(style.get("rules")));
-                        Some(kept)
+                    let styles = self.counting(counted, |r| {
+                        each_object(data.get("styles"), |style| {
+                            let mut kept = Map::new();
+                            copy_numbers(&mut kept, style, &["styleId"])?;
+                            kept.insert("rules".into(), r.added_rules(style.get("rules")));
+                            Some(kept)
+                        })
                     });
                     out.insert("styles".into(), styles);
                 }
@@ -1440,9 +1676,10 @@ impl Redactor {
                 // its step does.
                 let mut out = Map::new();
                 out.insert("id".into(), id.into());
+                let masked = page.masked(id);
                 out.insert(
                     "attributes".into(),
-                    Value::Object(self.attributes(tag, attributes, true)),
+                    Value::Object(self.attributes(tag, attributes, true, masked)),
                 );
                 Some(Value::Object(out))
             })
@@ -1515,6 +1752,98 @@ impl Redactor {
         }
         Some(())
     }
+}
+
+/// A URL as [`ReplayPage`] notes it: a 64-bit hash, so noting the URLs a page
+/// shows copies none of them.
+fn url_key(url: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// A font family the page's CSS uses, noted with its URLs ([`url_key`]); no
+/// URL holds a NUL.
+fn family_key(family: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    "\0font-family\0".hash(&mut hasher);
+    family.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Whether the attribute `name` of an element of kind `tag` is an address the
+/// page shows something from, which lets an asset through (see
+/// [`Redactor::note_page_url`]).
+fn shows_image(tag: Tag, name: &str) -> bool {
+    matches!(
+        (tag, name),
+        (Tag::Image | Tag::Field { label: true, .. }, "src")
+            | (Tag::Video, "poster")
+            | (Tag::Graphic, "href" | "xlink:href")
+            | (Tag::Link { stylesheet: true }, "href")
+            | (_, "background")
+    )
+}
+
+/// CSS with its `url(…)`s emptied (`url()`), for the style of a masked
+/// element: the images it shows are kept out of the replay.
+/// The URLs of a `srcset`'s candidates. A URL ends at whitespace, and commas
+/// at its end end the candidate, as browsers read it, so the comma in a
+/// `data:` URL does not split it.
+fn srcset_urls(srcset: &str) -> Vec<&str> {
+    let mut urls = Vec::new();
+    let mut rest = srcset;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if rest.is_empty() {
+            return urls;
+        }
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let (word, after) = rest.split_at(end);
+        let url = word.trim_end_matches(',');
+        if !url.is_empty() {
+            urls.push(url);
+        }
+        rest = after;
+        if url.len() < word.len() {
+            continue;
+        }
+        let mut depth = 0i32;
+        let end = rest
+            .char_indices()
+            .find(|&(_, c)| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                c == ',' && depth <= 0
+            })
+            .map_or(rest.len(), |(i, _)| i);
+        rest = &rest[end..];
+    }
+}
+
+fn without_css_urls(css: &str) -> String {
+    // An `image-set()` names its images as plain strings too.
+    let css = IMAGE_SET.replace_all(css, "none");
+    let empty = |caps: &regex::Captures| {
+        let whole = caps.get(0).expect("group 0").as_str();
+        if whole
+            .get(..4)
+            .is_some_and(|start| start.eq_ignore_ascii_case("url("))
+        {
+            "url()".to_string()
+        } else {
+            // An `@import`, which a `style` attribute cannot hold.
+            String::new()
+        }
+    };
+    // Both ways of reading URLs: as the page does, then as redaction does.
+    let css = CSS_URL_ESCAPED.replace_all(&css, empty);
+    CSS_URL.replace_all(&css, empty).into_owned()
 }
 
 /// A number, as rrweb's times, positions and sizes are.
@@ -1685,6 +2014,55 @@ mod tests {
             });
             self.around_memory(&strings_redacted, |r, text| r.token_shapes_masked(text))
                 .unwrap_or_else(|| strings_redacted.into_owned())
+        }
+    }
+
+    #[test]
+    fn malformed_quotes_are_redacted_as_before() {
+        // Minimised from differentials where reading escapes in what is
+        // written redacted less: what is written reads URLs as it always has.
+        for (css, secret) in [
+            ("url(\"?4111111111111111\\\")", "4111111111111111"),
+            ("url('?auth=Zx81Kq0Pw2\\')", "Zx81Kq0Pw2"),
+            ("@import \"verifyemail/a1b2c3d4e5f6\\\"", "a1b2c3d4e5f6"),
+            ("@import \"?token=\\\"\"?apikey=abc123def456\"", "abc123def456"),
+            ("\"url(\"?token=\\\"\")\"'\"'#sig=Zx81Kq0Pw2'", "Zx81Kq0Pw2"),
+            ("url(?otp=\\\")\"\"?token%3DZx81Kq0Pw2\"", "Zx81Kq0Pw2"),
+        ] {
+            let out = Redactor::new().redact_css(css);
+            assert!(!out.contains(secret), "{css} -> {out}");
+        }
+    }
+
+    #[test]
+    fn the_urls_css_shows_are_noted_as_the_page_reads_them() {
+        assert_eq!(css_unescape("a\\31 b\\).png"), "a1b).png");
+        assert_eq!(css_unescape("\\75 rl"), "url");
+        assert_eq!(css_unescape("\\0 x"), "\u{fffd}x");
+        let mut r = Redactor::new();
+        let css = "a{background:url(https://cdn.test/a\\31 b.png)} b{mask:url('https://cdn.test/c\\).png')} c{background:image-set('https://cdn.test/d.png' 1x)}";
+        let out = r.redact_css(css);
+        assert_eq!(out, css, "what is written is as before");
+        for url in [
+            "https://cdn.test/a1b.png",
+            "https://cdn.test/c).png",
+            "https://cdn.test/d.png",
+        ] {
+            assert!(r.replay_urls.contains(&url_key(url)), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_corpus_of_page_css_is_redacted_exactly_as_before() {
+        // Strings from a reviewer's fuzzed sessions, malformed quotes and
+        // escapes among them, in one session's order: the same text and the
+        // same count as the reference, which is how CSS was always redacted.
+        let corpus: Vec<String> = serde_json::from_str(include_str!("../../tests/fixtures/css_corpus.json"))
+            .expect("corpus is JSON");
+        let (mut fast, mut slow) = (Redactor::new(), Redactor::new());
+        for css in &corpus {
+            assert_eq!(fast.redact_css(css), slow.redact_css_as_before(css), "{css:?}");
+            assert_eq!(fast.count(), slow.count(), "{css:?}");
         }
     }
 
