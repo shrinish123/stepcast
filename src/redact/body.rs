@@ -49,9 +49,15 @@ impl Redactor {
         if looks_like_form && !lower_type.contains("json") {
             // A body that only looks like a form may be other text without
             // spaces (`user:sam;password:hunter2`, `v=1&<password>…</password>`):
-            // the text passes read it first, then the form rules.
-            let text = self.redact_text(trimmed);
-            return self.redact_query(&text);
+            // the text passes read it first, then the form rules. Both read
+            // it as one entry ([`Redactor::entry`]), so the form rules read
+            // what the text passes made of it as they always did.
+            return self
+                .entry(trimmed, |r, text| {
+                    let text = r.redact_text(text);
+                    Some(r.redact_query(&text))
+                })
+                .unwrap_or_else(|| trimmed.to_string());
         }
         self.redact_text(body)
     }

@@ -1356,6 +1356,23 @@ mod tests {
     }
 
     #[test]
+    fn a_form_body_is_read_as_one_entry() {
+        // The text passes, then the form rules: read as two entries, the
+        // second reading's masks (`ToKeN=` masked) kept the form rules from
+        // masking and remembering the value after them.
+        let body = "ACCESS_TOKEN=ToKeN=<AcCESS_ToKeN";
+        let (mut new, mut old) = (Redactor::new(), Redactor::new());
+        old.memory_first_only = true;
+        for r in [&mut new, &mut old] {
+            let _ = r.redact_text("password:ACCESS_TOKEN");
+        }
+        let (a, b) = (new.redact_body(body, None), old.redact_body(body, None));
+        assert_eq!(a, "[redacted]=[redacted]");
+        assert!(shows_no_more(&a, &b), "{a:?} {b:?}");
+        assert_eq!(new.memory.known_values(), old.memory.known_values());
+    }
+
+    #[test]
     fn masks_of_two_readings_are_joined() {
         let union = |original, a, b| text::union_of_masks(original, a, b);
         let t = "access_token=abcd1234efgh";
@@ -1422,6 +1439,10 @@ mod tests {
             "\"",
             "'",
             "xapp-BeArEr curl -u user:pa55",
+            "password:ACCESS_TOKEN",
+            "ACCESS_TOKEN=",
+            "ToKeN=",
+            "<AcCESS_ToKeN",
             "/reset/",
             "Zk3jd8sK2mQp",
             "<password>",
@@ -1442,7 +1463,12 @@ mod tests {
             old.memory_first_only = true;
             for _ in 0..12 {
                 let text: String = (0..1 + next(10)).map(|_| PIECES[next(PIECES.len())]).collect();
-                let (a, b) = (new.redact_text(&text), old.redact_text(&text));
+                // As text, or as a body (a form body is read by two stages).
+                let (a, b) = if next(2) == 0 {
+                    (new.redact_text(&text), old.redact_text(&text))
+                } else {
+                    (new.redact_body(&text, None), old.redact_body(&text, None))
+                };
                 assert!(shows_no_more(&a, &b), "{text:?}: {a:?} shows more than {b:?}");
                 // The second reading remembers nothing, so both keep the same
                 // values and later texts are read with the same memory.
