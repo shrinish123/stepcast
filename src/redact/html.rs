@@ -51,10 +51,14 @@ pub(super) fn is_html(mime: &str, body: &str) -> bool {
     if !mime.is_empty() && mime != "text/plain" {
         return false;
     }
-    let start = body.trim_start();
-    let start = &start[..start.len().min(15)];
-    let lower = start.to_ascii_lowercase();
-    lower.starts_with("<!doctype html") || lower.starts_with("<html") || lower.starts_with("<!--")
+    // Bytes, not characters: the first 15 may end inside one (`日本…`).
+    let start = body.trim_start().as_bytes();
+    let starts_with = |prefix: &[u8]| {
+        start
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    };
+    starts_with(b"<!doctype html") || starts_with(b"<html") || starts_with(b"<!--")
 }
 
 /// Whether any text, HTML or not (JSON or a script with an HTML fragment
@@ -589,6 +593,19 @@ mod tests {
         assert!(super::is_html("", "  <!DOCTYPE html><p>"));
         assert!(super::is_html("", "<!-- built --><html>"));
         assert!(!super::is_html("application/json", "<html>"));
+        assert!(super::is_html("text/plain", "<HTML lang=en>"));
+        assert!(super::is_html("", "<!doctype HTML>"));
+        assert!(!super::is_html("", "<htm"));
+        // The first 15 bytes may end inside a character.
+        for start in [
+            "abcdefghijklmn日本語",
+            "<!doctype htm日本",
+            "日本語のテキスト",
+            "a\u{1F600}\u{1F600}\u{1F600}\u{1F600}",
+        ] {
+            assert!(!super::is_html("", start), "{start}");
+            assert!(!super::is_html("text/plain", start), "{start}");
+        }
         assert!(super::has_fields(
             r#"{"html":"<form><INPUT type=hidden value=x>"}"#
         ));
