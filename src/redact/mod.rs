@@ -89,7 +89,17 @@ pub struct Redactor {
     /// `"secret": "…"`) are remembered. Tokens there, by name or by shape,
     /// are as likely to change on every request as the cookie itself.
     churning_inside: bool,
+    /// How many [`Redactor::around_memory`] calls are reading a text twice.
+    reading_twice: u8,
+    /// Mask remembered values first only, as before [`Redactor::around_memory`],
+    /// to compare with.
+    #[cfg(test)]
+    memory_first_only: bool,
 }
+
+/// Beyond this many nested texts read twice ([`Redactor::around_memory`]),
+/// texts are read once, with remembered values masked first and last.
+const MAX_READING_TWICE: u8 = 2;
 
 /// How the values of a header are redacted, by its name: in this order,
 /// auth challenges are kept, cookies masked per cookie, credentials keep
@@ -499,6 +509,57 @@ impl Redactor {
 
     /// A field named like a URL may still hold something else, such as a
     /// curl command. `None` when it comes out as it went in.
+    /// Runs `passes` (rules that read the structure of a text) and masks the
+    /// remembered values in `text`, keeping what either way masks.
+    ///
+    /// Masked first, a remembered value can be a piece of what a pass reads
+    /// (a key's name, a JSON Web Token's header, part of a percent-encoded
+    /// run) and keep it from reading the rest; masked last, it can no longer
+    /// be found where a pass cut through it, or lend a pass the shape it
+    /// needs (`Bearer [redacted]`). So when the text holds one, the text is
+    /// read both ways and the masks of both are kept: the result masks at
+    /// least what each way does. When it holds none, the passes run once and
+    /// the values they remembered are masked after them.
+    fn around_memory(
+        &mut self,
+        text: &str,
+        mut passes: impl FnMut(&mut Self, &str) -> Option<String>,
+    ) -> Option<String> {
+        let generation = self.memory.generation();
+        let (first, hits) = self.memory.mask_in(text, MASK);
+        self.count += hits;
+        #[cfg(test)]
+        if self.memory_first_only {
+            let out = passes(self, first.as_deref().unwrap_or(text));
+            return out.or(first);
+        }
+        let Some(first) = first else {
+            let out = passes(self, text);
+            if self.memory.generation() == generation {
+                return out;
+            }
+            let (last, hits) = self.memory.mask_in(out.as_deref().unwrap_or(text), MASK);
+            self.count += hits;
+            return last.or(out);
+        };
+        let masked_first = passes(self, &first).unwrap_or(first);
+        if self.reading_twice >= MAX_READING_TWICE {
+            let (last, hits) = self.memory.mask_in(&masked_first, MASK);
+            self.count += hits;
+            return Some(last.unwrap_or(masked_first));
+        }
+        // The second reading masks what the first did, or more: its count
+        // is not added again.
+        let count = self.count;
+        self.reading_twice += 1;
+        let passed = passes(self, text);
+        self.reading_twice -= 1;
+        let (last, _) = self.memory.mask_in(passed.as_deref().unwrap_or(text), MASK);
+        self.count = count;
+        let masked_last = last.or(passed).unwrap_or_else(|| text.to_string());
+        Some(text::union_of_masks(text, &masked_first, &masked_last).unwrap_or(masked_first))
+    }
+
     fn url_or_text_changed(&mut self, value: &str) -> Option<String> {
         if url::looks_like_url(value) {
             self.url_changed(value)
@@ -1152,6 +1213,162 @@ mod tests {
             r.redact_url("https://a.test/api/k-1234567890abc/info"),
             "https://a.test/api/[redacted]/info"
         );
+    }
+
+    /// Whether `masked` shows nothing `other` does not: every piece of it
+    /// between masks is found in `other`, in order.
+    fn shows_no_more(masked: &str, other: &str) -> bool {
+        let mut at = 0;
+        masked
+            .split(MASK)
+            .filter(|piece| !piece.is_empty())
+            .all(|piece| other[at..].find(piece).map(|i| at += i + piece.len()).is_some())
+    }
+
+    #[test]
+    fn remembered_values_do_not_break_the_rules_after_them() {
+        // A remembered value can be a piece of what a rule reads: a key's
+        // name (`Passwd: access_token`), a value with a separator in it, a
+        // token's header, a run of escapes. The rules read the text before
+        // it is masked too, so these show nothing a fresh redactor hides.
+        let cases: [(&[&str], &str, &str); 5] = [
+            (
+                &["Passwd: access_token"],
+                "access_token=abcd1234efgh",
+                "abcd1234efgh",
+            ),
+            (
+                &["password=PaSsWoRd:"],
+                "PaSsWoRd:GOCSPX-abcdefgh",
+                "GOCSPX-abcdefgh",
+            ),
+            (
+                &["password=hunter22"],
+                "curl -u user:hunter22 https://x.test",
+                "hunter22",
+            ),
+            (
+                &["password=hunter22"],
+                "%7B%22password%3A%22hunter22%22%7DAbc123xyz789QRS456tuv.GhIjKl.ASIAc1",
+                "hunter22",
+            ),
+            (
+                &["token=eyJhbGciOiJIUzI1NiJ9"],
+                "x eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig_abcdEFGH12",
+                "sig_abcdEFGH12",
+            ),
+        ];
+        for (seen, text, secret) in cases {
+            let mut r = Redactor::new();
+            for earlier in seen {
+                let _ = r.redact_text(earlier);
+            }
+            let out = r.redact_text(text);
+            let fresh = Redactor::new().redact_text(text);
+            assert!(!out.contains(secret), "{text:?} -> {out:?}");
+            assert!(
+                shows_no_more(&out, &fresh),
+                "{text:?} -> {out:?}, fresh {fresh:?}"
+            );
+        }
+        // A JSON Web Token's header alone, remembered from a nameless cookie.
+        let mut r = Redactor::new();
+        let mut headers = json!({"Set-Cookie": "eyJhbGciOiJIUzI1NiJ9"});
+        r.redact_headers(&mut headers);
+        assert_eq!(
+            r.redact_text("x eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig_abcdEFGH12"),
+            "x [redacted]"
+        );
+    }
+
+    #[test]
+    fn masks_of_two_readings_are_joined() {
+        let union = |original, a, b| text::union_of_masks(original, a, b);
+        let t = "access_token=abcd1234efgh";
+        assert_eq!(
+            union(t, "[redacted]=abcd1234efgh", "access_token=[redacted]").as_deref(),
+            Some("[redacted]=[redacted]")
+        );
+        // Overlapping masks become one, and so do masks side by side, which
+        // say nothing about where one ends.
+        assert_eq!(
+            union("a bc d", "a [redacted] d", "a b[redacted]").as_deref(),
+            Some("a [redacted]")
+        );
+        assert_eq!(
+            union("ab", "[redacted][redacted]", "ab").as_deref(),
+            Some("[redacted]")
+        );
+        assert_eq!(
+            union("abc", "a[redacted]c", "[redacted]bc").as_deref(),
+            Some("[redacted][redacted]c")
+        );
+        assert_eq!(union("ab", "a[redacted]", "ab").as_deref(), Some("a[redacted]"));
+        // Text that is not the original with masks in it.
+        assert_eq!(union("abc", "x[redacted]", "abc"), None);
+        assert_eq!(union("abc", "abcd", "abc"), None);
+    }
+
+    /// Texts read with the remembered values masked first and last show
+    /// nothing that masking them first only (as before) hides, whatever was
+    /// remembered before.
+    #[test]
+    fn reading_twice_shows_no_more_than_masking_first() {
+        const PIECES: &[&str] = &[
+            "password=hunter22",
+            "hunter22",
+            "Passwd: access_token",
+            "access_token",
+            "=",
+            ": ",
+            " ",
+            "abcd1234efgh",
+            "curl -u user:hunter22",
+            "Bearer ",
+            "abcdefgh12345678",
+            "%22",
+            "%7B%22password%3A%22",
+            "eyJhbGciOiJIUzI1NiJ9",
+            ".eyJzdWIiOiIxIn0",
+            ".sig_abcdEFGH12",
+            "token=",
+            "&",
+            "?",
+            "https://x.test/cb",
+            "4111111111111111",
+            "PaSsWoRd:",
+            "GOCSPX-abcdefgh",
+            "Cookie: sid=",
+            "; theme=dark",
+            "\"",
+            "'",
+            "xapp-BeArEr curl -u user:pa55",
+            "/reset/",
+            "Zk3jd8sK2mQp",
+            "<password>",
+            "</password>",
+            "日本",
+            "\n",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut changed = 0;
+        for _ in 0..300 {
+            let (mut new, mut old) = (Redactor::new(), Redactor::new());
+            old.memory_first_only = true;
+            for _ in 0..12 {
+                let text: String = (0..1 + next(10)).map(|_| PIECES[next(PIECES.len())]).collect();
+                let (a, b) = (new.redact_text(&text), old.redact_text(&text));
+                assert!(shows_no_more(&a, &b), "{text:?}: {a:?} shows more than {b:?}");
+                changed += usize::from(a != b);
+            }
+        }
+        assert!(changed > 50, "texts read differently: {changed}");
     }
 
     #[test]

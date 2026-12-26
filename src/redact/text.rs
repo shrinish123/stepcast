@@ -305,12 +305,15 @@ impl Redactor {
         if let Some(out) = self.redact_text_as_json(text) {
             return out;
         }
-        let (masked, hits) = self.memory.mask_in(text, MASK);
-        self.count += hits;
-        let mut out = masked;
+        self.around_memory(text, |r, text| r.text_passes(text, kind))
+    }
+
+    /// The passes of the text pipeline after the remembered values.
+    fn text_passes(&mut self, text: &str, kind: TextKind) -> Option<String> {
+        let mut out = None;
         // Which bytes the text holds, to skip the passes it cannot concern:
         // each pass below is skipped only when a byte it must find is absent.
-        let mut bytes = ByteSet::of(out.as_deref().unwrap_or(text));
+        let mut bytes = ByteSet::of(text);
         let then = |out: &mut Option<String>, bytes: &mut ByteSet, next: Option<String>| {
             if let Some(next) = next {
                 *bytes = ByteSet::of(&next);
@@ -1130,6 +1133,69 @@ fn decode_entities(text: &str) -> (String, EscapeMap) {
     (decoded, map)
 }
 
+/// Where `out` masks `original`: `out` is `original` with ranges of it
+/// replaced by [`MASK`], and these are the ranges, in order (empty where a
+/// mask was put between two characters). `None` if `out` is not such a text.
+/// Text kept between two masks is matched where it first occurs.
+fn masked_ranges(original: &str, out: &str) -> Option<Vec<Range<usize>>> {
+    let mut pieces = out.split(MASK);
+    let first = pieces.next().unwrap_or_default();
+    if !original.starts_with(first) {
+        return None;
+    }
+    let mut at = first.len();
+    let mut ranges = Vec::new();
+    let mut pieces = pieces.peekable();
+    while let Some(piece) = pieces.next() {
+        let end = if pieces.peek().is_none() {
+            // The last piece ends the text.
+            let end = original.len().checked_sub(piece.len())?;
+            (end >= at && original.ends_with(piece)).then_some(end)?
+        } else {
+            at + original[at..].find(piece)?
+        };
+        ranges.push(at..end);
+        at = end + piece.len();
+    }
+    Some(ranges)
+}
+
+/// `original` with every range that `a` or `b` masks in it masked: the
+/// result shows nothing either of them hides. Ranges that overlap become one
+/// mask. `None` if `a` or `b` is not `original` with ranges masked.
+pub(super) fn union_of_masks(original: &str, a: &str, b: &str) -> Option<String> {
+    if a == b {
+        return Some(a.to_string());
+    }
+    let mut ranges = masked_ranges(original, a)?;
+    ranges.extend(masked_ranges(original, b)?);
+    ranges.sort_by_key(|range| (range.start, range.end));
+    ranges.dedup();
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match merged.last_mut() {
+            // Overlapping, or an empty range inside or at the edge of another.
+            Some(last)
+                if range.start < last.end
+                    || (range.start == range.end && range.start <= last.end)
+                    || (last.start == last.end && last.start == range.start) =>
+            {
+                last.end = last.end.max(range.end);
+            }
+            _ => merged.push(range),
+        }
+    }
+    let mut out = String::with_capacity(original.len());
+    let mut at = 0;
+    for range in merged {
+        out.push_str(&original[at..range.start]);
+        out.push_str(MASK);
+        at = range.end;
+    }
+    out.push_str(&original[at..]);
+    Some(out)
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -1638,16 +1704,19 @@ pub(super) mod tests {
         if let Some(out) = r.redact_text_as_json(text) {
             return out.unwrap_or_else(|| text.to_string());
         }
-        let (masked, hits) = r.memory.mask_in(text, MASK);
-        r.count += hits;
-        let mut out = masked.unwrap_or_else(|| text.to_string());
-        out = r.redact_cookie_text(&out, kind).unwrap_or(out);
-        out = r.redact_urls_in_text(&out).unwrap_or(out);
-        out = r.token_shapes_masked(&out).unwrap_or(out);
-        out = r.card_numbers_masked(&out).unwrap_or(out);
-        out = r.mask_encoded_json(&out).unwrap_or(out);
-        out = r.mask_xml_elements(&out).unwrap_or(out);
-        r.mask_key_values(&out).unwrap_or(out)
+        let every_pass = |r: &mut Redactor, text: &str| {
+            let mut out = text.to_string();
+            out = r.redact_cookie_text(&out, kind).unwrap_or(out);
+            out = r.redact_urls_in_text(&out).unwrap_or(out);
+            out = r.token_shapes_masked(&out).unwrap_or(out);
+            out = r.card_numbers_masked(&out).unwrap_or(out);
+            out = r.mask_encoded_json(&out).unwrap_or(out);
+            out = r.mask_xml_elements(&out).unwrap_or(out);
+            out = r.mask_key_values(&out).unwrap_or(out);
+            (out != text).then_some(out)
+        };
+        r.around_memory(text, every_pass)
+            .unwrap_or_else(|| text.to_string())
     }
 
     #[test]

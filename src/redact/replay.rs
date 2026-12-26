@@ -53,7 +53,7 @@
 //! until the next full snapshot.
 
 use super::fields::{Control, FieldHints};
-use super::{MASK, Redactor, url};
+use super::{Redactor, url};
 use regex::Regex;
 use serde_json::{Map, Number, Value};
 use std::collections::{HashMap, HashSet};
@@ -1106,10 +1106,7 @@ impl Redactor {
         }
         let strings_redacted = spliced.apply(current).or(urls_redacted);
         let current = strings_redacted.as_deref().unwrap_or(css);
-        let (masked, hits) = self.memory.mask_in(current, MASK);
-        self.count += hits;
-        self.token_shapes_masked(masked.as_deref().unwrap_or(current))
-            .or(masked)
+        self.around_memory(current, |r, text| r.token_shapes_masked(text))
             .or(strings_redacted)
     }
 
@@ -1686,13 +1683,8 @@ mod tests {
                 let quote = &whole.as_str()[..1];
                 format!("{quote}{}{quote}", self.redact_url(text.as_str()))
             });
-            let (masked, hits) = self.memory.mask_in(&strings_redacted, MASK);
-            self.count += hits;
-            let current = masked.as_deref().unwrap_or(&strings_redacted);
-            match self.token_shapes_masked(current) {
-                Some(out) => out,
-                None => masked.unwrap_or_else(|| strings_redacted.into_owned()),
-            }
+            self.around_memory(&strings_redacted, |r, text| r.token_shapes_masked(text))
+                .unwrap_or_else(|| strings_redacted.into_owned())
         }
     }
 

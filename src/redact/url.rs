@@ -161,10 +161,7 @@ impl Redactor {
 
     /// [`Redactor::mask_known_tokens`], or `None` when nothing was masked.
     fn known_tokens_changed(&mut self, text: &str) -> Option<String> {
-        let (masked, hits) = self.memory.mask_in(text, MASK);
-        self.count += hits;
-        self.token_shapes_masked(masked.as_deref().unwrap_or(text))
-            .or(masked)
+        self.around_memory(text, |r, text| r.token_shapes_masked(text))
     }
 
     /// `data:text/html,…?token=…` and `javascript:` URLs are scanned as

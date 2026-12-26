@@ -105,6 +105,8 @@ pub enum Recall {
 pub struct SecretMemory {
     /// Every remembered value, for exact lookups.
     known: HashSet<String>,
+    /// How many values were remembered so far.
+    generation: u64,
     /// Older values, oldest first, in the large automaton.
     settled: Tier,
     /// The newest values, in the small tier.
@@ -115,6 +117,7 @@ impl Default for SecretMemory {
     fn default() -> Self {
         Self {
             known: HashSet::new(),
+            generation: 0,
             // Searched often and rebuilt rarely: always through its automaton.
             settled: Tier::new(0),
             // Changed on every insert: short texts are searched value by value,
@@ -255,6 +258,7 @@ impl SecretMemory {
             return false;
         }
         self.known.insert(value.to_string());
+        self.generation += 1;
         self.recent.push(value.to_string());
         if self.recent.values.len() >= RECENT_BATCH {
             self.settle_recent();
@@ -273,6 +277,11 @@ impl SecretMemory {
             }
         }
         self.settled.invalidate();
+    }
+
+    /// Changes whenever a value is remembered.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn contains(&self, value: &str) -> bool {
