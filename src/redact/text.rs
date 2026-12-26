@@ -391,8 +391,10 @@ impl Redactor {
                 let url = caps.get(1).expect("group 1");
                 // A `data://` or `javascript://` URL is redacted as text, by the
                 // passes below; redacting it as a URL would come back here.
-                if !url::has_opaque_scheme(url.as_str()) {
-                    changes.push((url.range(), self.url_changed(url.as_str())));
+                if !url::has_opaque_scheme(url.as_str())
+                    && let Some(redacted) = self.url_changed(url.as_str())
+                {
+                    changes.push((url.range(), redacted));
                 }
             }
             out = splice(text, changes);
@@ -407,7 +409,9 @@ impl Redactor {
                 } else {
                     self.path_changed(path.as_str())
                 };
-                changes.push((path.range(), redacted));
+                if let Some(redacted) = redacted {
+                    changes.push((path.range(), redacted));
+                }
             }
             out = splice(current, changes).or(out);
         }
@@ -1130,13 +1134,10 @@ fn decode_entities(text: &str) -> (String, EscapeMap) {
 
 /// `text` with the ranges given a new text replaced by it, in order, or
 /// `None` if none comes out different.
-fn splice(text: &str, changes: Vec<(Range<usize>, Option<String>)>) -> Option<String> {
+fn splice(text: &str, changes: Vec<(Range<usize>, String)>) -> Option<String> {
     let mut changes = changes
         .into_iter()
-        .filter_map(|(range, new)| {
-            new.filter(|new| *new != text[range.clone()])
-                .map(|new| (range, new))
-        })
+        .filter(|(range, new)| *new != text[range.clone()])
         .peekable();
     changes.peek()?;
     let mut out = String::with_capacity(text.len());
