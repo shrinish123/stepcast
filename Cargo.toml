@@ -25,6 +25,11 @@ sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "sync", "time"] }
 
+# The report packs its data with gzip; unoptimized, compression makes the
+# tests that build large reports several times slower.
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 strip = true

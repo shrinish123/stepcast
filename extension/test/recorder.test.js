@@ -1736,6 +1736,127 @@ test('requests for data: and blob: URLs and other extensions are left out, with 
   await recorder.stopAll();
 });
 
+test('a finished request is sent with its decoded size, then its body, read from the debugger', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  host.sent = [];
+  fake.commandResults['Network.getResponseBody'] = { body: '{"ok":true}', base64Encoded: false };
+  const send = (method, params) => {
+    for (const listener of fake.events) listener({ tabId: 7 }, method, params);
+  };
+  const finished = { requestId: 'api', timestamp: 5, encodedDataLength: 40 };
+  send('Network.requestWillBeSentExtraInfo', { requestId: 'api', headers: { Cookie: 'sid=1' } });
+  send('Network.requestWillBeSent', { requestId: 'api', type: 'Fetch', request: { method: 'GET', url: 'https://app.test/api' } });
+  send('Network.responseReceived', { requestId: 'api', type: 'Fetch', response: { status: 200, mimeType: 'application/json' } });
+  send('Network.responseReceivedExtraInfo', { requestId: 'api', headers: { 'Set-Cookie': 'sid=2' } });
+  send('Network.dataReceived', { requestId: 'api', dataLength: 6, encodedDataLength: 0 });
+  send('Network.dataReceived', { requestId: 'api', dataLength: 5, encodedDataLength: 0 });
+  send('Network.loadingFinished', finished);
+  // Not Chrome's: never taken from the debugger.
+  send('Network.responseBody', { requestId: 'api', body: 'made up' });
+  await until(() => host.sent.some((m) => m.method === 'Network.responseBody'));
+  assert.deepEqual(host.sent.map((m) => m.method), [
+    'Network.requestWillBeSentExtraInfo',
+    'Network.requestWillBeSent',
+    'Network.responseReceived',
+    'Network.responseReceivedExtraInfo',
+    'Network.loadingFinished',
+    'Network.responseBody',
+  ]);
+  const [end, body] = host.sent.slice(-2);
+  assert.deepEqual(end.params, { requestId: 'api', timestamp: 5, encodedDataLength: 40, decodedBodyLength: 11 });
+  assert.deepEqual(finished, { requestId: 'api', timestamp: 5, encodedDataLength: 40 }, "Chrome's params are left as they are");
+  assert.deepEqual(body.params, { requestId: 'api', mimeType: 'application/json', base64Encoded: false, body: '{"ok":true}', size: 11 });
+  assert.equal(body.t, end.t, 'at the time the request finished');
+  assert.deepEqual(fake.calls.filter(([call]) => call === 'Network.getResponseBody'), [['Network.getResponseBody', { requestId: 'api' }]]);
+  // A script's body is not read, and an ExtraInfo of a request known as noise is dropped.
+  send('Network.requestWillBeSent', { requestId: 'js', type: 'Script', request: { method: 'GET', url: 'https://app.test/app.js' } });
+  send('Network.responseReceived', { requestId: 'js', type: 'Script', response: { status: 200, mimeType: 'text/javascript' } });
+  send('Network.loadingFinished', { requestId: 'js' });
+  send('Network.requestWillBeSent', { requestId: 'ext', request: { url: 'chrome-extension://abcdef/frame.html' } });
+  send('Network.responseReceivedExtraInfo', { requestId: 'ext', headers: {} });
+  await tick();
+  assert.equal(fake.calls.filter(([call]) => call === 'Network.getResponseBody').length, 1);
+  assert.deepEqual(host.sent.slice(6).map((m) => [m.method, m.params.requestId]), [
+    ['Network.requestWillBeSent', 'js'],
+    ['Network.responseReceived', 'js'],
+    ['Network.loadingFinished', 'js'],
+  ]);
+  await recorder.stopAll();
+});
+
+test('a stop sends the bodies being read before the session ends, and reads no more', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  const gate = deferred();
+  fake.commandGates['Network.getResponseBody'] = gate;
+  fake.commandResults['Network.getResponseBody'] = { body: '<p>hi</p>', base64Encoded: false };
+  const send = (method, params) => {
+    for (const listener of fake.events) listener({ tabId: 7 }, method, params);
+  };
+  const finish = (id) => {
+    send('Network.requestWillBeSent', { requestId: id, type: 'Document', request: { method: 'GET', url: `https://app.test/${id}` } });
+    send('Network.responseReceived', { requestId: id, type: 'Document', response: { status: 200, mimeType: 'text/html' } });
+    send('Network.loadingFinished', { requestId: id });
+  };
+  finish('doc');
+  await called('Network.getResponseBody');
+  const stopping = recorder.stopAll();
+  finish('late');
+  gate.resolve();
+  await stopping;
+  const types = host.sent.map((m) => m.method ?? m.type);
+  assert.ok(types.indexOf('Network.responseBody') < types.indexOf('session-end'), types.join());
+  assert.equal(host.sent.filter((m) => m.method === 'Network.responseBody').length, 1);
+  assert.equal(fake.calls.filter(([call]) => call === 'Network.getResponseBody').length, 1, 'nothing read once stopping');
+});
+
+test('a logged object whose preview overflows is sent with its properties from the debugger, in order with the rest', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  host.sent = [];
+  const gate = deferred();
+  fake.commandGates['Runtime.getProperties'] = gate;
+  fake.commandResults['Runtime.getProperties'] = {
+    result: Array.from({ length: 7 }, (_, i) => ({ name: `k${i}`, enumerable: true, isOwn: true, value: { type: 'number', value: i, description: `${i}` } })),
+  };
+  const send = (method, params) => {
+    for (const listener of fake.events) listener({ tabId: 7 }, method, params);
+  };
+  const big = { type: 'object', className: 'Object', description: 'Object', objectId: 'obj-1', preview: { type: 'object', description: 'Object', overflow: true, properties: [] } };
+  send('Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value: 'first' }, big] });
+  send('Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value: 'second' }] });
+  send('Page.loadEventFired', {});
+  await called('Runtime.getProperties');
+  assert.deepEqual(fake.calls.find(([call]) => call === 'Runtime.getProperties'), ['Runtime.getProperties', { objectId: 'obj-1', ownProperties: true, generatePreview: true }]);
+  assert.deepEqual(host.sent.map((m) => m.method), ['Page.loadEventFired'], 'the console waits for its first message');
+  gate.resolve();
+  await until(() => host.sent.length === 3);
+  const [first, second] = host.sent.slice(1);
+  assert.deepEqual([first.params.args[0].value, second.params.args[0].value], ['first', 'second']);
+  assert.deepEqual(first.params.args[1].preview.properties.map((p) => p.name), ['k0', 'k1', 'k2', 'k3', 'k4', 'k5', 'k6']);
+  assert.equal(first.params.args[1].preview.overflow, false);
+  assert.ok(first.t <= second.t);
+  await recorder.stopAll();
+});
+
+test('a stop sends the console messages waiting for their objects before the session ends', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { expandTimeoutMs: 50 });
+  await recorder.start(tab());
+  fake.commandGates['Runtime.getProperties'] = deferred();
+  const big = { type: 'object', objectId: 'obj-1', preview: { type: 'object', overflow: true, properties: [{ name: 'a', type: 'number', value: '1' }] } };
+  for (const listener of fake.events) listener({ tabId: 7 }, 'Runtime.consoleAPICalled', { type: 'log', args: [big] });
+  await recorder.stopAll();
+  const types = host.sent.map((m) => m.method ?? m.type);
+  assert.ok(types.includes('Runtime.consoleAPICalled') && types.indexOf('Runtime.consoleAPICalled') < types.indexOf('session-end'), types.join());
+  // Chrome did not answer in time: sent as Chrome previewed it.
+  assert.deepEqual(host.sent.find((m) => m.method === 'Runtime.consoleAPICalled').params.args[0].preview.properties, big.preview.properties);
+});
+
 test('console calls the page script reports are recorded only while the debugger is away', async () => {
   const host = fakeHost();
   const recorder = new Recorder(host);

@@ -11,6 +11,7 @@ use super::rules::{self, KeyContext};
 use super::{Redactor, Verdict};
 use base64::Engine;
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 
 pub(super) fn redact(r: &mut Redactor, method: &str, params: &mut Value) -> Verdict {
     let Some(fields) = params.as_object_mut() else {
@@ -41,7 +42,7 @@ fn apply_rules(
             url_field(r, params, "documentURL");
             if let Some(initiator) = params.get_mut("initiator") {
                 // Initiator URLs and stack frames point at the page that made the request.
-                r.redact_json(initiator);
+                r.redact_value(initiator);
             }
             &[
                 "/request/url",
@@ -60,7 +61,9 @@ fn apply_rules(
                 r.redact_headers(headers);
             }
             cookie_list(r, params, "associatedCookies");
-            &["/headers", "/associatedCookies"]
+            // Older Chrome sends the cookies it did not attach here, values included.
+            cookie_list(r, params, "blockedCookies");
+            &["/headers", "/associatedCookies", "/blockedCookies"]
         }
         "Network.responseReceived" => {
             if let Some(response) = object(params, "response") {
@@ -125,6 +128,12 @@ fn apply_rules(
             &[]
         }
         "Runtime.exceptionThrown" => &[],
+        // Not a DevTools event: the extension sends it after a request
+        // finished, with the body Network.getResponseBody gave.
+        "Network.responseBody" => {
+            response_body(r, params);
+            &["/body"]
+        }
         _ => return None,
     };
     Some(handled)
@@ -140,7 +149,7 @@ fn general_pass(r: &mut Redactor, params: &mut Value, handled: &[&str]) {
         .iter()
         .filter_map(|pointer| Some((*pointer, params.pointer_mut(pointer)?.take())))
         .collect();
-    r.redact_json(params);
+    r.redact_value(params);
     for (pointer, value) in set_aside {
         if let Some(slot) = params.pointer_mut(pointer) {
             *slot = value;
@@ -334,6 +343,191 @@ fn response_fields(r: &mut Redactor, response: &mut Map<String, Value>) {
     // Raw header text and TLS details duplicate the maps above or add nothing to a report.
     for key in ["headersText", "requestHeadersText", "securityDetails"] {
         response.remove(key);
+    }
+}
+
+/// Raster image types whose bytes are kept as they came, base64, for the
+/// report to show: a picture is not text to redact, as a screenshot is not.
+/// SVG is text, and is redacted as text.
+const KEPT_IMAGES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/avif",
+    "image/x-icon",
+    "image/vnd.microsoft.icon",
+];
+
+/// Bytes that end a value in the usual text formats: quotes, whitespace,
+/// and the separators of JSON, query strings, headers and markup.
+fn is_delimiter(c: u8) -> bool {
+    c.is_ascii_whitespace() || matches!(c, b'"' | b'\'' | b',' | b';' | b'&' | b'<' | b'>')
+}
+
+/// A run longer than this at the end of a cut body is a value of its own
+/// (a long token), masked rather than dropped.
+const MAX_CUT_RUN: usize = 4096;
+
+/// Where the value a body was cut in starts: just after the last delimiter
+/// (`!`, `$`, `\/`, `\u002B` are not delimiters), or 0 when there is none.
+fn cut_value_start(body: &str) -> usize {
+    // Delimiters are ASCII, so the place after one is a character boundary.
+    body.bytes().rposition(is_delimiter).map_or(0, |i| i + 1)
+}
+
+/// Masks the secret form fields, meta tags and textareas of an HTML body,
+/// and of HTML inside other text that is not JSON (a JSON body's strings are
+/// read by [`mask_html_in_strings`]): in a script or other text, also where
+/// it is written escaped (`\"`, `\u003c`).
+fn mask_html_fields(r: &mut Redactor, mime: &str, body: &mut String) {
+    if (super::html::is_html(mime, body) || super::html::has_fields(body))
+        && let Cow::Owned(masked) = r.redact_html_fields(body)
+    {
+        *body = masked;
+    }
+    if let Some(plain) = super::html::unescaped_fields(body)
+        && let Some(masked) = r.redact_escaped_html_fields(body, plain)
+    {
+        *body = masked;
+    }
+}
+
+/// Whether a JSON body may hold HTML fields in its strings: markup, or
+/// markup written escaped (`\u003c…`, `\x3c…`, `&lt;…`, and any of them
+/// escaped again inside a string).
+fn may_hold_html_fields(body: &str) -> bool {
+    super::html::has_fields(body)
+        || ["\\u003c", "\\u003C", "\\x3c", "\\x3C", "&lt;"]
+            .iter()
+            .any(|escaped| body.contains(escaped))
+}
+
+/// Masks the HTML fields in every string of a JSON value, markup in it and
+/// markup written escaped in it (a script, entities); whether any changed.
+fn mask_html_in_strings(r: &mut Redactor, value: &mut Value) -> bool {
+    match value {
+        Value::String(text) => {
+            let mut changed = false;
+            if super::html::has_fields(text)
+                && let Cow::Owned(masked) = r.redact_html_fields(text)
+            {
+                *text = masked;
+                changed = true;
+            }
+            if let Some(plain) = super::html::unescaped_fields(text)
+                && let Some(masked) = r.redact_escaped_html_fields(text, plain)
+            {
+                *text = masked;
+                changed = true;
+            }
+            changed
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .fold(false, |changed, item| mask_html_in_strings(r, item) | changed),
+        Value::Object(fields) => fields
+            .values_mut()
+            .fold(false, |changed, item| mask_html_in_strings(r, item) | changed),
+        _ => false,
+    }
+}
+
+/// Whether `bytes` start as a PNG, JPEG, GIF, WebP, AVIF or ICO file does.
+fn is_picture(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(b"\xff\xd8\xff")
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        || (bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && matches!(&bytes[8..12], b"avif" | b"avis"))
+        || bytes.starts_with(b"\x00\x00\x01\x00")
+}
+
+/// A response body: text is redacted as a request body is, by its type and
+/// shape; a raster image is kept if it is base64; any other binary body is
+/// dropped, as there is no telling what it holds.
+fn response_body(r: &mut Redactor, params: &mut Map<String, Value>) {
+    let mime = params
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .map(|m| {
+            m.split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_default();
+    let base64 = params
+        .get("base64Encoded")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let truncated = params.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+    let Some(Value::String(body)) = params.get_mut("body") else {
+        params.remove("body");
+        return;
+    };
+    if !base64 {
+        // A body sent only in part may end inside a secret, and a piece of
+        // a token is not shaped like one: what follows the last delimiter
+        // goes, so no half-token is left to read.
+        if truncated {
+            // The value it was cut in goes: dropped when short, masked when
+            // a long run (a token of several KiB), so the cut still shows.
+            let start = cut_value_start(body);
+            if body.len() - start <= MAX_CUT_RUN {
+                body.truncate(start);
+            } else {
+                let masked = r.mask(&body[start..]);
+                body.truncate(start);
+                body.push_str(&masked);
+            }
+            // A JSON body is closed again where its last complete value
+            // ended, so the JSON rules read it (nested keys, name and value
+            // pairs); one that cannot be is left to the text passes.
+            // (One nested past the parser's depth limit falls through too:
+            // the closers it gained do not change what those passes find.)
+            if body.trim_start().starts_with(['{', '['])
+                && let Some(closed) = super::repair::close_json(body)
+            {
+                *body = closed;
+            }
+        }
+        // A JSON body is parsed once for both passes: the HTML fields in
+        // its strings, then the JSON rules.
+        let trimmed = body.trim();
+        if trimmed.starts_with(['{', '['])
+            && let Ok(mut value) = serde_json::from_str::<Value>(trimmed)
+        {
+            let before = r.count;
+            if may_hold_html_fields(body) {
+                mask_html_in_strings(r, &mut value);
+            }
+            r.redact_value(&mut value);
+            // Read parsed, so an escape (`\n`) does not join the word after it.
+            if r.aws_event {
+                r.mask_aws_secrets(&mut value);
+            }
+            if r.count != before {
+                *body = value.to_string();
+            }
+            return;
+        }
+        // Form fields and meta tags first: the text passes would not see a
+        // CSRF token in a `value` attribute.
+        mask_html_fields(r, &mime, body);
+        *body = r.redact_body(body, Some(&mime));
+        return;
+    }
+    // The type is the server's word; the bytes must say they are a picture.
+    let image = KEPT_IMAGES.contains(&mime.as_str())
+        && base64::engine::general_purpose::STANDARD
+            .decode(body.as_bytes())
+            .is_ok_and(|bytes| is_picture(&bytes));
+    if !image {
+        params.remove("body");
+        params.insert("omitted".into(), Value::String("binary body".into()));
     }
 }
 
@@ -622,5 +816,302 @@ mod tests {
                 "value": {"type": "string", "description": "hunter2", "overflow": false, "properties": []}}]}}]});
         let _ = r.redact_cdp_event("Runtime.consoleAPICalled", &mut p);
         assert!(!p.to_string().contains("hunter2"), "{p}");
+    }
+
+    #[test]
+    fn response_bodies_are_redacted_by_their_type() {
+        let mut r = Redactor::new();
+        let mut p = json!({"requestId": "1", "mimeType": "application/json", "base64Encoded": false,
+            "body": "{\"user\":\"sam\",\"access_token\":\"9fK2mQ7xL4pR8sV1wZ3yT6uN\"}", "size": 52});
+        assert!(matches!(
+            r.redact_cdp_event("Network.responseBody", &mut p),
+            Verdict::Keep
+        ));
+        assert!(!p.to_string().contains("9fK2mQ7xL4pR8sV1wZ3yT6uN"), "{p}");
+        assert!(p["body"].as_str().unwrap().contains("sam"), "{p}");
+        // What a body held is remembered, as a request body's is.
+        let mut later =
+            json!({"request": {"url": "https://x.test/?t=9fK2mQ7xL4pR8sV1wZ3yT6uN", "headers": {}}});
+        let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut later);
+        assert!(!later.to_string().contains("9fK2mQ7xL4pR8sV1wZ3yT6uN"), "{later}");
+
+        let mut html = json!({"requestId": "2", "mimeType": "text/html; charset=utf-8", "base64Encoded": false,
+            "body": "<p>password: hunter2hunter2</p>"});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut html);
+        assert!(!html.to_string().contains("hunter2hunter2"), "{html}");
+    }
+
+    #[test]
+    fn a_secret_cut_by_the_end_of_a_truncated_body_is_left_out() {
+        let jwt_start = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.Sfl";
+        let long_jwt = format!(
+            "eyJhbGciOiJIUzI1NiJ9.{}",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0".repeat(400)
+        );
+        for (mime, body, secret) in [
+            (
+                "application/json",
+                r#"{"items":[1,2],"password":"Hu!nt3r$"#.to_string(),
+                "Hu!nt3r",
+            ),
+            (
+                "application/json",
+                r#"{"next":"https:\/\/a.test\/cb?token=Ab12Cd34\/Ef56"#.to_string(),
+                "Ab12Cd34",
+            ),
+            (
+                "application/json",
+                r#"{"key":"QmFzZTY0\u002BWith\u002BPlus"#.to_string(),
+                "QmFzZTY0",
+            ),
+            (
+                "application/json",
+                format!(r#"{{"id_token":"{}"#, &long_jwt[..6000]),
+                "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            ),
+            (
+                "application/json",
+                r#"{"items":[1,2],"access_token":"q8Zr4LmN2pXv"#.to_string(),
+                "q8Zr4LmN2pXv",
+            ),
+            (
+                "text/html",
+                r#"<input type="hidden" name="authenticity_token" value="Zk3mQ9xL2p"#.to_string(),
+                "Zk3mQ9xL2p",
+            ),
+            ("text/plain", format!("see {jwt_start}"), "Sfl"),
+        ] {
+            let mut r = Redactor::new();
+            let mut p = json!({"requestId": "1", "mimeType": mime, "base64Encoded": false, "body": body, "truncated": true});
+            let _ = r.redact_cdp_event("Network.responseBody", &mut p);
+            assert!(!p["body"].as_str().unwrap().contains(secret), "{mime}: {p}");
+        }
+        // Not truncated: the end is the end, and nothing is cut.
+        let mut r = Redactor::new();
+        let mut p =
+            json!({"requestId": "1", "mimeType": "text/plain", "base64Encoded": false, "body": "total 42"});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut p);
+        assert_eq!(p["body"], "total 42");
+    }
+
+    #[test]
+    fn a_cut_json_body_is_closed_so_its_pairs_and_nested_keys_are_read() {
+        let pair = |i: usize| {
+            format!(
+                r#"{{"id":{i},"name":"api_key","value":"Q1w2E3r4T5y6U7i8O9p{i:04}","note":"plain text {i}"}}"#
+            )
+        };
+        let mut list = String::from("[");
+        while list.len() < 300 * 1024 {
+            let i = list.len();
+            list.push_str(&pair(i));
+            list.push(',');
+        }
+        for cut in [
+            format!("{list}{{\"id\":1,\"name\":\"api_key\",\"value\":\"Zz9Yy8Xx7Ww6"),
+            format!("{list}{{\"cfg\":{{\"auth\":{{\"password\":\"Hunter2Hunter2!\",\"more\":{{\"x\":"),
+            format!("{list}{{\"s\":\"esc \\\" quote and \\u0041 then"),
+            format!("{list}{{\"n\":12345"),
+            format!("{list}{{\"card\":{{\"n\":4111111111111111,\"m\":[5555555555554444,1],\"z\":12"),
+        ] {
+            let mut r = Redactor::new();
+            let mut p = json!({"requestId": "1", "mimeType": "application/json", "base64Encoded": false, "body": cut, "truncated": true});
+            let _ = r.redact_cdp_event("Network.responseBody", &mut p);
+            let out = p["body"].as_str().unwrap();
+            assert!(
+                !out.contains("Q1w2E3r4T5y6U7i8O9p"),
+                "a pair before the cut is masked"
+            );
+            assert!(!out.contains("Hunter2Hunter2!") && !out.contains("Zz9Yy8Xx7Ww6"));
+            assert!(
+                !out.contains("4111111111111111") && !out.contains("5555555555554444"),
+                "card numbers as JSON numbers"
+            );
+            let value: serde_json::Value = serde_json::from_str(out).expect("the stored body is JSON again");
+            assert!(value.as_array().unwrap().len() > 1000);
+            assert!(out.contains("plain text"), "ordinary values stay");
+        }
+    }
+
+    #[test]
+    fn a_cut_json_string_value_keeps_what_came() {
+        let html = "<p>Some text and more text.</p>\\n".repeat(10_000);
+        let mut r = Redactor::new();
+        let body = format!(r#"{{"id":1,"html":"{html}<p>token=q8Zr4LmN2pXv7TkW9sYb and the rest"#);
+        let mut p = json!({"requestId": "1", "mimeType": "application/json", "base64Encoded": false, "body": body, "truncated": true});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut p);
+        let out: serde_json::Value = serde_json::from_str(p["body"].as_str().unwrap()).expect("JSON");
+        let kept = out["html"].as_str().unwrap();
+        assert!(kept.len() > 300_000, "the string is kept, not dropped");
+        assert!(
+            !kept.contains("q8Zr4LmN2pXv7TkW9sYb"),
+            "{}",
+            &kept[kept.len() - 80..]
+        );
+    }
+
+    #[test]
+    fn html_written_escaped_in_json_or_scripts_is_masked() {
+        let cases = [
+            (
+                "application/json",
+                r#"{"html":"\u003cinput type=\"hidden\" name=\"csrf_token\" value=\"q8Zr4LmN2pXv7TkW9sYb\"\u003e","after":"x"}"#,
+            ),
+            (
+                "application/json",
+                r#"{"a":"<textarea>recovery codes 1234","api_key":"AbCdEf0123456789XyZ"}"#,
+            ),
+            (
+                "application/json",
+                r#"{"a":"<input type=hidden name=t value=","password":"Hunter2Hunter2!"}"#,
+            ),
+            (
+                "application/javascript",
+                r#"var f = "<input type=\"hidden\" name=\"authenticity_token\" value=\"q8Zr4LmN2pXv7TkW9sYb\">";"#,
+            ),
+            (
+                "application/javascript",
+                r#"var f = '\u003cmeta name=\u0022csrf-token\u0022 content=\u0022q8Zr4LmN2pXv7TkW9sYb\u0022\u003e';"#,
+            ),
+        ];
+        for (mime, body) in cases {
+            let mut r = Redactor::new();
+            let mut p = json!({"requestId": "1", "mimeType": mime, "base64Encoded": false, "body": body});
+            let _ = r.redact_cdp_event("Network.responseBody", &mut p);
+            let out = p["body"].as_str().unwrap();
+            for secret in [
+                "q8Zr4LmN2pXv7TkW9sYb",
+                "recovery codes",
+                "AbCdEf0123456789XyZ",
+                "Hunter2Hunter2!",
+            ] {
+                assert!(!out.contains(secret), "{secret} in {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn html_written_escaped_is_masked_where_it_is_written() {
+        let script = |body: &str| {
+            let mut r = Redactor::new();
+            let mut p = json!({"requestId": "1", "mimeType": "application/javascript", "base64Encoded": false, "body": body});
+            let _ = r.redact_cdp_event("Network.responseBody", &mut p);
+            p["body"].as_str().unwrap().to_string()
+        };
+        // The value escaped too: `\/`, `\u0026`, `\x3c` and character references.
+        for (body, secret) in [
+            (
+                r#"var f = "\u003cinput type=\u0022hidden\u0022 name=\u0022t\u0022 value=\u0022q8Zr\/4LmN\u00262pXv\u0022\u003e";"#,
+                r"q8Zr\/4LmN\u00262pXv",
+            ),
+            (
+                r#"var f = "\x3cinput type=\x22hidden\x22 name=\x22t\x22 value=\x22q8Zr4LmN2pXv7TkW\x22\x3e";"#,
+                "q8Zr4LmN2pXv7TkW",
+            ),
+            (
+                r#"var f = "&lt;input type=&quot;hidden&quot; value=&quot;q8Zr&#52;LmN&#x32;pXv&quot;&gt;";"#,
+                "q8Zr&#52;LmN&#x32;pXv",
+            ),
+            (
+                r#"var f = "\u0026lt;input type=\u0026quot;password\u0026quot; value=\u0026quot;Hunter2Hunter2\u0026quot;\u0026gt;";"#,
+                "Hunter2Hunter2",
+            ),
+        ] {
+            let out = script(body);
+            assert!(!out.contains(secret), "{secret} in {out}");
+            assert!(out.contains("[redacted]"), "{out}");
+        }
+        // Only the field is masked: the same words elsewhere in the script stay.
+        let out = script(
+            r#"var t = "\u003cinput type=\u0022hidden\u0022 name=\u0022_method\u0022 value=\u0022patch\u0022\u003e\u003ctextarea\u003eWrite here\u003c/textarea\u003e"; function patch(){ return "Write here"; } patch();"#,
+        );
+        assert!(
+            !out.contains(r"value=\u0022patch") && !out.contains(r"\u003eWrite here"),
+            "{out}"
+        );
+        assert!(
+            out.contains("function patch(){ return \"Write here\"; } patch();"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn html_written_escaped_inside_json_strings_is_masked() {
+        for (body, secret) in [
+            (
+                r#"{"page":"var f = \"\\u003cinput type=\\u0022password\\u0022 value=\\u0022Hunter2Hunter2\\u0022\\u003e\";"}"#,
+                "Hunter2Hunter2",
+            ),
+            (
+                r#"{"form":"&lt;input type=&quot;hidden&quot; name=&quot;csrf&quot; value=&quot;q8Zr4LmN2pXv&quot;&gt;"}"#,
+                "q8Zr4LmN2pXv",
+            ),
+            (
+                r#"{"x":"\\x3cinput type=\\x22hidden\\x22 value=\\x22q8Zr4LmN2pXv\\x22\\x3e"}"#,
+                "q8Zr4LmN2pXv",
+            ),
+        ] {
+            let mut r = Redactor::new();
+            let mut p = json!({"requestId": "1", "mimeType": "application/json", "base64Encoded": false, "body": body});
+            let _ = r.redact_cdp_event("Network.responseBody", &mut p);
+            let out = p["body"].as_str().unwrap();
+            assert!(!out.contains(secret), "{out}");
+            serde_json::from_str::<serde_json::Value>(out).expect("still JSON");
+        }
+    }
+
+    #[test]
+    fn html_fragments_in_json_bodies_are_masked() {
+        let mut r = Redactor::new();
+        let body = r#"{"html":"<form><input type=\"hidden\" name=\"csrf_token\" value=\"q8Zr4LmN2pXv7TkW9sYb\"></form>"}"#;
+        let mut p =
+            json!({"requestId": "1", "mimeType": "application/json", "base64Encoded": false, "body": body});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut p);
+        assert!(!p.to_string().contains("q8Zr4LmN2pXv7TkW9sYb"), "{p}");
+    }
+
+    #[test]
+    fn csrf_tokens_in_html_bodies_are_masked() {
+        let mut r = Redactor::new();
+        let html = concat!(
+            "<!doctype html><meta name=\"csrf-token\" content=\"Ab12Cd34Ef56Gh78Ij90\">",
+            "<form><input type=\"hidden\" name=\"authenticity_token\" value=\"Zk3mQ9xL2pR7sV1w==\">",
+            "<input type=\"hidden\" name=\"csrf_token\" value=\"q8Zr4LmN2pXv7TkW9sYb3HcJ\"></form>"
+        );
+        let mut p = json!({"requestId": "1", "mimeType": "text/html", "base64Encoded": false, "body": html});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut p);
+        for secret in [
+            "Ab12Cd34Ef56Gh78Ij90",
+            "Zk3mQ9xL2pR7sV1w==",
+            "q8Zr4LmN2pXv7TkW9sYb3HcJ",
+        ] {
+            assert!(!p.to_string().contains(secret), "{secret}: {p}");
+        }
+        assert!(r.count() >= 3);
+    }
+
+    #[test]
+    fn response_images_are_kept_and_other_binary_bodies_dropped() {
+        let mut r = Redactor::new();
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let mut p = json!({"requestId": "1", "mimeType": "image/png", "base64Encoded": true, "body": png});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut p);
+        assert_eq!(p["body"], png);
+        let mut zip = json!({"requestId": "2", "mimeType": "application/zip", "base64Encoded": true, "body": "UEsDBBQAAAAI"});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut zip);
+        assert!(zip.get("body").is_none(), "{zip}");
+        assert_eq!(zip["omitted"], "binary body");
+        // JSON served as image/png is not a picture, whatever its type says.
+        let json = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            r#"{"access_token":"q8Zr4LmN2pXv7TkW9sYb3HcJ"}"#,
+        );
+        let mut lie = json!({"requestId": "4", "mimeType": "image/png", "base64Encoded": true, "body": json});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut lie);
+        assert!(lie.get("body").is_none(), "{lie}");
+        // An image that is not base64 is not an image.
+        let mut fake = json!({"requestId": "3", "mimeType": "image/png", "base64Encoded": true, "body": "password=hunter2!"});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut fake);
+        assert!(!fake.to_string().contains("hunter2"), "{fake}");
     }
 }

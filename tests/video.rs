@@ -491,8 +491,8 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
     }
     assert_eq!(
         (scripts, hashes),
-        (4, 4),
-        "the theme's, the report's, rrweb's replayer and the player"
+        (5, 5),
+        "the theme's, the panels', the report's, rrweb's replayer and the player"
     );
 
     // A video too large to embed plays from beside the report, with the replay.
@@ -506,7 +506,7 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
     assert!(html.contains("src=\"video.webm\""));
     let beside = self::policy(&html);
     assert!(beside.contains("media-src 'self' file:;"), "{beside}");
-    assert_eq!(beside.matches("'sha256-").count(), 4);
+    assert_eq!(beside.matches("'sha256-").count(), 5);
 
     // Without the video, the replay stays, alone, and no media may load.
     let html = build(&dir, VideoMode::Omit);
@@ -516,7 +516,7 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
     assert!(html.contains(r#"aria-label="Show the replay at 1.5s""#));
     let without = self::policy(&html);
     assert!(!without.contains("media-src"), "{without}");
-    assert_eq!(without.matches("'sha256-").count(), 4);
+    assert_eq!(without.matches("'sha256-").count(), 5);
 }
 
 /// A video without a replay: one panel, no switch, and only the report's own script.
@@ -531,7 +531,7 @@ fn a_report_with_only_a_video_has_no_replay_scripts() {
     assert!(!html.contains(r#"class="media-switch""#));
     assert!(!html.contains(r#"id="replay""#));
     assert!(!html.contains("data-start="));
-    // The theme's and the page's own.
-    assert_eq!(html.matches("<script").count(), 2);
-    assert_eq!(policy(&html).matches("'sha256-").count(), 2);
+    // The theme's, the panels' and the page's own; the panels' data does not run.
+    assert_eq!(html.matches("<script>").count(), 3);
+    assert_eq!(policy(&html).matches("'sha256-").count(), 3);
 }

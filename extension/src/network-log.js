@@ -5,16 +5,27 @@
 // redaction rules apply to them, field for field.
 //
 // What chrome.webRequest gives, and so what these requests have: the URL,
-// method, resource type, request and response headers, status, whether the
-// response came from the cache, redirects, and why a request failed. Not
-// their bodies (the `requestBody` option is not asked for), and without the
-// `extraHeaders` option Chrome leaves out Cookie, Referer, Origin,
-// Accept-Language and Accept-Encoding from the request headers and
-// Set-Cookie from the response headers, as the debugger's
-// Network.requestWillBeSent leaves out cookies too. fetch() and
-// XMLHttpRequest are one type to chrome.webRequest, shown as XHR. Requests a
-// service worker makes have no tab, so they are not seen; the tab's icon,
-// which Chrome fetches for the page, is.
+// method, resource type, request and response headers, status and status
+// text, the server's IP address and the protocol (`http/1.1`, `h2`, from the
+// status line), the origin that made the request (`initiator`, of type
+// `other`: webRequest does not say whether a script or the parser did),
+// whether the response came from the cache, redirects, and why a request
+// failed. And the request's body, from the `requestBody` option of
+// onBeforeRequest, up to 64 KiB as the debugger's maxPostDataSize (a bigger
+// one, an uploaded file or one that is not UTF-8 says only hasPostData);
+// form data Chrome parsed is sent as application/x-www-form-urlencoded.
+//
+// What it does not give, and so what these requests lack next to the
+// debugger's: the bodies of responses; the timing of each phase (DNS,
+// connection, TLS, waiting, download), only when each event came; the sizes
+// of the response, encoded or decoded; the initiator's stack; and, without
+// the `extraHeaders` option, Cookie, Referer, Origin, Accept-Language and
+// Accept-Encoding from the request headers and Set-Cookie from the response
+// headers (the debugger's Network.requestWillBeSent leaves out cookies too,
+// but its ExtraInfo events carry them). fetch() and XMLHttpRequest are one
+// type to chrome.webRequest, shown as XHR. Requests a service worker makes
+// have no tab, so they are not seen; the tab's icon, which Chrome fetches
+// for the page, is.
 //
 // Chrome sends a request's events in this order: onBeforeRequest,
 // onSendHeaders (with the request headers), then onBeforeRedirect, or
@@ -27,7 +38,7 @@
 
 /** The webRequest events listened to, and what each one asks Chrome to include. */
 const EVENTS = [
-  ['onBeforeRequest', []],
+  ['onBeforeRequest', ['requestBody']],
   ['onSendHeaders', ['requestHeaders']],
   ['onBeforeRedirect', ['responseHeaders']],
   ['onResponseStarted', ['responseHeaders']],
@@ -121,7 +132,7 @@ function contentType(headers) {
 /** The response part of a debugger event, from a webRequest event that has a status. */
 function response(details) {
   const headers = headerObject(details.responseHeaders);
-  return {
+  const response = {
     url: details.url,
     status: details.statusCode,
     statusText: statusText(details.statusLine),
@@ -129,6 +140,61 @@ function response(details) {
     mimeType: contentType(headers),
     fromDiskCache: details.fromCache === true,
   };
+  if (typeof details.ip === 'string' && details.ip !== '') response.remoteIPAddress = details.ip;
+  const protocol = statusProtocol(details.statusLine);
+  if (protocol) response.protocol = protocol;
+  return response;
+}
+
+/** `http/1.1` of `HTTP/1.1 200 OK`, as the debugger names protocols, or null. */
+export function statusProtocol(line) {
+  const first = typeof line === 'string' ? line.trim().split(/\s+/)[0] : '';
+  return /^[A-Za-z][\w.+/-]*$/.test(first ?? '') ? first.toLowerCase() : null;
+}
+
+/** Request bodies sent at most, in bytes, as the debugger's maxPostDataSize (src/recorder.js). */
+export const MAX_POST_DATA_BYTES = 64 * 1024;
+
+/**
+ * A request's body from onBeforeRequest's `requestBody`, as the debugger
+ * sends it: `{hasPostData: true, postData?}`, or null when it has none.
+ * postData is the body as UTF-8 text, up to MAX_POST_DATA_BYTES; a body that
+ * is bigger, holds a file, or is not UTF-8 says only hasPostData. Form data
+ * Chrome parsed is sent as application/x-www-form-urlencoded.
+ */
+export function postData(requestBody) {
+  if (!requestBody || typeof requestBody !== 'object') return null;
+  const has = { hasPostData: true };
+  if (requestBody.formData && typeof requestBody.formData === 'object') {
+    const form = new URLSearchParams();
+    for (const [name, values] of Object.entries(requestBody.formData)) {
+      for (const value of Array.isArray(values) ? values : [values]) form.append(name, typeof value === 'string' ? value : String(value));
+    }
+    const text = form.toString();
+    return new TextEncoder().encode(text).length <= MAX_POST_DATA_BYTES ? { ...has, postData: text } : has;
+  }
+  if (!Array.isArray(requestBody.raw)) return requestBody.error ? has : null;
+  if (requestBody.raw.length === 0) return null;
+  const parts = [];
+  let size = 0;
+  for (const part of requestBody.raw) {
+    // A file being uploaded: Chrome gives its path, never its bytes.
+    if (!(part?.bytes instanceof ArrayBuffer)) return has;
+    size += part.bytes.byteLength;
+    if (size > MAX_POST_DATA_BYTES) return has;
+    parts.push(new Uint8Array(part.bytes));
+  }
+  const bytes = new Uint8Array(size);
+  let at = 0;
+  for (const part of parts) {
+    bytes.set(part, at);
+    at += part.length;
+  }
+  try {
+    return { ...has, postData: new TextDecoder('utf-8', { fatal: true }).decode(bytes) };
+  } catch {
+    return has;
+  }
 }
 
 /** `Not Found` of `HTTP/1.1 404 Not Found`. */
@@ -136,14 +202,18 @@ function statusText(line) {
   return typeof line === 'string' ? line.replace(/^\S+\s+\d+\s*/, '') : '';
 }
 
-/** Network.requestWillBeSent for one hop of a request, with the redirect that led to it, if any. */
-export function requestWillBeSent(details, requestHeaders, redirect) {
+/**
+ * Network.requestWillBeSent for one hop of a request, with the redirect that
+ * led to it, if any, and its body (see postData), if it has one.
+ */
+export function requestWillBeSent(details, requestHeaders, redirect, body = null) {
   const params = {
     requestId: requestId(details),
     type: RESOURCE_TYPES[details.type] ?? 'Other',
-    request: { url: details.url, method: details.method, headers: headerObject(requestHeaders) },
+    request: { url: details.url, method: details.method, headers: headerObject(requestHeaders), ...(body ?? {}) },
   };
   if (details.frameId === 0 && details.type === 'main_frame') params.documentURL = details.url;
+  if (typeof details.initiator === 'string') params.initiator = { type: 'other', url: details.initiator };
   if (redirect) params.redirectResponse = response(redirect);
   return params;
 }
@@ -158,12 +228,24 @@ export function loadingFailed(details) {
   return { requestId: requestId(details), errorText: error, canceled: error === 'net::ERR_ABORTED' };
 }
 
-/** One request being followed: its hop not yet announced, and the redirect that led to it. */
+/**
+ * One request being followed: its hop not yet announced, the redirect that
+ * led to it, and its body, taken from onBeforeRequest at once (an upload's
+ * bytes are not kept).
+ */
 class Followed {
   constructor(details) {
-    this.details = details;
     this.announced = false;
     this.redirect = null;
+    this.hop(details);
+  }
+
+  /** The request's next hop (or its first) begins, with `details` from onBeforeRequest. */
+  hop(details) {
+    const { requestBody, ...rest } = details;
+    this.details = rest;
+    this.body = postData(requestBody);
+    this.announced = false;
   }
 }
 
@@ -273,8 +355,7 @@ export class NetworkLog {
       }
       if (request) {
         // The next hop of a redirect: announced with its headers, carrying the redirect.
-        request.details = details;
-        request.announced = false;
+        request.hop(details);
         return;
       }
       if (!this.taking || this.requests.size >= MAX_OPEN_REQUESTS) return;
@@ -312,7 +393,7 @@ export class NetworkLog {
     if (request.announced) return;
     request.announced = true;
     const { details } = request;
-    this.emit('Network.requestWillBeSent', requestWillBeSent(details, headers, request.redirect), {
+    this.emit('Network.requestWillBeSent', requestWillBeSent(details, headers, request.redirect, request.body), {
       top: details.frameId === 0,
       document: details.frameId === 0 && details.type === 'main_frame',
       // The origin of the frame a request is for: a frame's own document is
