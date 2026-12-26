@@ -262,6 +262,13 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     reply(recorder.onReplay(tabId, sender.frameId, message));
     return false;
   }
+  // An image, font or stylesheet the page showed, which content/replay-assets.js asks for the replay.
+  if (message?.stepcast === 'replay-asset') {
+    const tabId = sender.tab?.id;
+    if (tabId === undefined) return false;
+    recorder.replayAsset(tabId, sender.frameId, message).then(reply, () => reply(null));
+    return true;
+  }
   // content/settle.js watches the top document only; a report from a frame inside it is not about the page.
   if (message?.stepcast === 'settle') {
     if (sender.tab?.id !== undefined && sender.frameId === 0) recorder.onPageSettle(sender.tab.id, message.watch, message.state);

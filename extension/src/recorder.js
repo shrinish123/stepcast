@@ -79,6 +79,7 @@ import * as messages from './messages.js';
 import { NetworkLog, isNoiseEvent } from './network-log.js';
 import { MAX_ENTRIES, armConsole, consoleEvent, disarmConsole, droppedEvent } from './page-console.js';
 import { RECORDED_EVENTS } from './recorded-events.js';
+import { MAX_ASSET_BYTES, absoluteCss, readReplayAsset } from './replay-assets.js';
 import { NETWORK_BODY_BYTES, ResponseBodies } from './response-bodies.js';
 import { captureParams, looksUnchanged, readScreenshot } from './screenshots.js';
 import { PAGE_STATES, Settler } from './settle.js';
@@ -109,7 +110,9 @@ export { NETWORK_BODY_BYTES };
 const DOMAINS = [
   // Request bodies past 64 KiB are left out (requestWillBeSent says
   // hasPostData): an upload would otherwise travel to the host in full.
-  // The response bodies kept are capped (see NETWORK_BUFFER_BYTES).
+  // The response bodies kept are capped (see NETWORK_BUFFER_BYTES). The
+  // replay reads the bodies of the page's images and stylesheets from them
+  // (see replayAsset), so its largest asset is NETWORK_BODY_BYTES too.
   ['Network', { maxPostDataSize: 64 * 1024, maxTotalBufferSize: NETWORK_BUFFER_BYTES, maxResourceBufferSize: NETWORK_BODY_BYTES }],
   ['Runtime', {}],
   ['Log', {}],
@@ -119,8 +122,13 @@ const DEBUGGER_VERSION = '1.3';
 /** Whether a field is secret, for the step listener and the replay recorder alike (see content/fields.js). */
 const FIELDS = 'content/fields.js';
 const STEP_LISTENER = 'content/steps.js';
-/** The fields' classifier, rrweb's recorder, then the script that runs it. */
-export const REPLAY_RECORDER = Object.freeze([FIELDS, 'vendor/rrweb/record.min.js', 'content/replay.js']);
+/** The fields' classifier, rrweb's recorder, what collects the page's assets for it, then the script that runs them. */
+export const REPLAY_RECORDER = Object.freeze([
+  FIELDS,
+  'vendor/rrweb/record.min.js',
+  'content/replay-assets.js',
+  'content/replay.js',
+]);
 /**
  * Replay events a session sends at most, in UTF-16 units of JSON. A backstop
  * above the host's own limit for the replay (MAX_REPLAY_BYTES, 64 MiB, in
@@ -128,6 +136,25 @@ export const REPLAY_RECORDER = Object.freeze([FIELDS, 'vendor/rrweb/record.min.j
  * page is no longer recorded for nothing.
  */
 export const REPLAY_BUDGET_UNITS = 80 * 1024 * 1024;
+/**
+ * Base64 characters of the page's assets a session reads for the replay at
+ * most (see src/replay-assets.js): the host's MAX_ASSET_BYTES
+ * (src/host/replay.rs), which saves no more.
+ */
+export const ASSET_BUDGET_UNITS = 8 * 1024 * 1024;
+/** Responses the page received that a session remembers, for their bodies (see replayAsset). */
+const KEPT_RESPONSES = 2000;
+/**
+ * Assets read and not sent yet that a session keeps, at most: the page
+ * sends each within a second, unless it was left meanwhile.
+ */
+const KEPT_ASSET_BODIES = 4;
+/** The longest URL an asset is kept for, as the host (MAX_URL in src/redact/replay/asset.rs). */
+const MAX_ASSET_URL = 4096;
+/** With less than this left of ASSET_BUDGET_UNITS, the page is told to stop asking. */
+const ASSET_BUDGET_SLACK = 32 * 1024;
+/** The kinds of response that can be the page's assets. */
+const ASSET_RESPONSE_TYPES = new Set(['Image', 'Font', 'Stylesheet', 'Media', 'Other']);
 /** Injected with the step listener; tells when the page settled after a step (see src/settle.js). */
 const SETTLE_WATCHER = 'content/settle.js';
 
@@ -448,6 +475,29 @@ class Session {
     this.replayUnits = 0;
     /** Whether the replay reached REPLAY_BUDGET_UNITS. */
     this.replayFull = false;
+    /** Base64 characters of the page's assets read for the replay, up to ASSET_BUDGET_UNITS. */
+    this.assetUnits = 0;
+    /** The responses read for the replay, and those being read, by request id: each is read once a session. */
+    this.assetsRead = new Set();
+    /**
+     * The responses the page received while the debugger was attached that
+     * can be its assets: the URLs a request was sent to (the first, and the
+     * one a redirect ended at), by request id, until it finishes; then
+     * `{id, size}` by each of those URLs, the latest KEPT_RESPONSES.
+     */
+    this.responding = new Map();
+    this.responses = new Map();
+    /** The read of the page's assets going on: one at a time, so this worker holds one body at once. */
+    this.assetRead = Promise.resolve();
+    /**
+     * The assets read and not sent yet, by the token the page put in its
+     * replay event in their place (see fillAssets): the page never holds an
+     * image's bytes, nor passes them back.
+     */
+    this.assetBodies = new Map();
+    /** The URLs of the assets sent this session: each is read and sent once, whatever page shows it. */
+    this.assetUrls = new Set();
+    this.assetTokens = 0;
     /** Whether the page disarm has run; a replay recorder that answers after it stops. */
     this.pageDisarmed = false;
     /** Times each step's screenshot; set by the recorder. */
@@ -995,6 +1045,14 @@ export class Recorder {
     if (method === 'Network.dataReceived') {
       session.bodies.dataReceived(params);
       return;
+    }
+    if (
+      method === 'Network.requestWillBeSent' ||
+      method === 'Network.responseReceived' ||
+      method === 'Network.loadingFinished' ||
+      method === 'Network.loadingFailed'
+    ) {
+      this.noteResponse(session, method, params);
     }
     const newDocument = method === 'Page.frameNavigated' && !params?.frame?.parentId;
     // A new top document on its way, which the tab's page change tells of
@@ -1555,12 +1613,146 @@ export class Recorder {
     if (frameId !== 0 || session.replayFull) return { recording: true, replay: false };
     const message = messages.replay(session.id, batch);
     if (message) {
+      message.events = this.fillAssets(session, message.events);
       const units = Number.isSafeInteger(batch.units) && batch.units > 0 ? batch.units : 0;
       session.replayUnits += units;
       if (session.replayUnits > REPLAY_BUDGET_UNITS) session.replayFull = true;
       else this.post(session, message);
     }
     return { recording: this.isCurrent(session) && !session.pageDisarmed, replay: !session.replayFull };
+  }
+
+  /**
+   * `events` with each asset event's token replaced by the asset it stands
+   * for, which is then forgotten; an asset event whose asset is not known
+   * (sent already, or forgotten) is left out.
+   */
+  fillAssets(session, events) {
+    if (!events.some((event) => event?.type === 5)) return events;
+    return events.filter((event) => {
+      const payload = event?.type === 5 && event.data?.tag === 'stepcast-asset' ? event.data.payload : null;
+      if (!payload || payload.token === undefined) return true;
+      const kept = session.assetBodies.get(payload.token);
+      session.assetBodies.delete(payload.token);
+      if (!kept) return false;
+      event.data.payload = { url: payload.url, type: payload.type, ...kept.asset };
+      return true;
+    });
+  }
+
+  /**
+   * Notes a response the page received that can be one of its assets, for
+   * replayAsset: by the URL the page asked for, which is the one its DOM
+   * names, and by the one a redirect ended at.
+   */
+  noteResponse(session, method, params) {
+    const id = params?.requestId;
+    if (typeof id !== 'string') return;
+    if (method === 'Network.requestWillBeSent') {
+      const url = params.request?.url;
+      // A redirect sends the request again, under the same id.
+      if (
+        ASSET_RESPONSE_TYPES.has(params.type) &&
+        typeof url === 'string' &&
+        url.length <= MAX_ASSET_URL &&
+        !session.responding.has(id)
+      ) {
+        session.responding.set(id, { urls: [url], size: 0, ok: false });
+        if (session.responding.size > KEPT_RESPONSES) session.responding.delete(session.responding.keys().next().value);
+      }
+      return;
+    }
+    const pending = session.responding.get(id);
+    if (method === 'Network.responseReceived') {
+      const { url, status, headers } = params.response ?? {};
+      if (!pending || !ASSET_RESPONSE_TYPES.has(params.type) || typeof url !== 'string') return;
+      // A revalidated one (304) has its body from the cache.
+      pending.ok = (status >= 200 && status < 300) || status === 304;
+      if (!pending.urls.includes(url) && url.length <= MAX_ASSET_URL) pending.urls.push(url);
+      const length = Number(headers?.['content-length'] ?? headers?.['Content-Length']);
+      if (Number.isFinite(length) && length > 0) pending.size = length;
+      return;
+    }
+    session.responding.delete(id);
+    if (!pending?.ok || method === 'Network.loadingFailed') return;
+    const size = Math.max(pending.size, Number(params.encodedDataLength) || 0);
+    // A stylesheet's URLs are relative to where a redirect ended.
+    const final = pending.urls.at(-1);
+    for (const url of pending.urls) {
+      session.responses.delete(url);
+      session.responses.set(url, { id, size, url: final });
+    }
+    while (session.responses.size > KEPT_RESPONSES) session.responses.delete(session.responses.keys().next().value);
+  }
+
+  /**
+   * An asset of the page for the replay, which content/replay-assets.js in
+   * `tabId`'s frame `frameId` asked for: the body of a response the page
+   * received while the debugger was attached (Network.getResponseBody,
+   * which makes no request; see src/replay-assets.js). Nothing is ever
+   * fetched, and what the page loaded before the debugger was attached is
+   * not to be had. Answers `{off: true}` while the debugger is not attached
+   * and `{full: true}` once the asset budget is nearly spent, so the page
+   * stops asking. The page gets a token to put in its replay event in the
+   * asset's place (see fillAssets), and a stylesheet's text, made absolute,
+   * to look through; one read already comes back marked `again`, for the
+   * fonts and images the next page finds in it, and is not sent again.
+   * Null when the tab's replay is not recorded, the asset was read already,
+   * would not fit, or cannot be read.
+   * @param {{url?: unknown, kind?: unknown}} request
+   */
+  async replayAsset(tabId, frameId, request) {
+    const session = this.sessions.get(tabId);
+    const wanted = (s) => s && this.isCurrent(s) && !s.pageDisarmed && !s.replayFull;
+    if (frameId !== 0 || !wanted(session)) return null;
+    if (session.debugger !== 'attached') return { off: true };
+    if (ASSET_BUDGET_UNITS - session.assetUnits < ASSET_BUDGET_SLACK) return { full: true };
+    // A fragment (`icons.svg#star`) names part of what was loaded.
+    const url = typeof request?.url === 'string' ? request.url.split('#')[0] : null;
+    if (!url) return null;
+    const response = session.responses.get(url);
+    if (!response) return null;
+    // By response and by URL: the URL asked for and the one a redirect ended
+    // at are one asset, and one a later page loads again was sent already.
+    const again = session.assetsRead.has(response.id) || session.assetUrls.has(url) || session.assetUrls.has(response.url);
+    if (again && request.kind !== 'style') return null;
+    // Not read in full only to be dropped: past the asset limit, or the budget.
+    const units = Math.ceil(response.size / 3) * 4;
+    if (response.size > MAX_ASSET_BYTES || (!again && session.assetUnits + units > ASSET_BUDGET_UNITS)) return null;
+    session.assetsRead.add(response.id);
+    const { target } = session;
+    // Checked again in turn: the reads before it may have spent the budget.
+    const read = session.assetRead.then(() =>
+      wanted(session) && (again || session.assetUnits + units <= ASSET_BUDGET_UNITS)
+        ? readReplayAsset(request, {
+            body: () => chrome.debugger.sendCommand(target, 'Network.getResponseBody', { requestId: response.id }),
+          })
+        : null,
+    );
+    session.assetRead = read.catch(() => null);
+    const asset = await read;
+    // One that could not be read may be read later (a page that loads it again).
+    if (!asset && !again) session.assetsRead.delete(response.id);
+    if (!asset || !wanted(session)) return null;
+    if (asset.text !== undefined) asset.text = absoluteCss(asset.text, response.url ?? url);
+    if (again) return { text: asset.text, again: true };
+    const size = asset.text?.length ?? asset.data.length;
+    if (session.assetUnits + size > ASSET_BUDGET_UNITS) return null;
+    session.assetUnits += size;
+    session.assetTokens += 1;
+    const token = session.assetTokens;
+    const urls = [...new Set([url, response.url ?? url])];
+    for (const each of urls) session.assetUrls.add(each);
+    session.assetBodies.set(token, { asset, size, urls });
+    // Ones the page never sent (it was left) are forgotten after a while,
+    // and given back: their budget, and their URLs, for a later page.
+    while (session.assetBodies.size > KEPT_ASSET_BODIES) {
+      const [oldest, kept] = session.assetBodies.entries().next().value;
+      session.assetBodies.delete(oldest);
+      session.assetUnits -= kept.size;
+      for (const each of kept.urls) session.assetUrls.delete(each);
+    }
+    return asset.text !== undefined ? { token, text: asset.text } : { token, size: Math.floor((asset.data.length * 3) / 4) };
   }
 
   /** A frame in `tabId` loaded a document (see content/steps.js); arm the listener in it. */

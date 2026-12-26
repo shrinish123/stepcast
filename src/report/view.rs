@@ -332,7 +332,14 @@ impl<'a> ReportPage<'a> {
 
 /// What a replay in the report leaves out.
 fn replay_notices(rec: &Recording, packed: &Packed) -> Vec<String> {
-    let mut notices = Vec::new();
+    // stepcast makes no request the page did not, so it has a copy only of
+    // what the page received while the debugger was attached.
+    let mut notices = vec![
+        "The replay shows the images, fonts and stylesheets the page loaded while it was recorded \
+         with Chrome's debugger. What the page had loaded before recording started shows as empty \
+         boxes, and its text in another font."
+            .to_string(),
+    ];
     let meta = rec.replay.as_ref();
     if let Some(stopped) = meta.and_then(|meta| meta.stopped_at) {
         notices.push(format!(
@@ -468,8 +475,17 @@ impl ReportPage<'_> {
         } else {
             &SCRIPT_HASHES
         };
+        // The page's own fonts are embedded. The replay's images and fonts
+        // are too, and the player shows each from a blob: URL it makes once;
+        // it empties every other URL in the replay, so nothing is fetched
+        // from anywhere.
+        let local = if self.replay.is_some() {
+            "data: blob:"
+        } else {
+            "data:"
+        };
         format!(
-            "default-src 'none'; img-src data:; font-src data:;{media} style-src 'unsafe-inline'; script-src {scripts}; \
+            "default-src 'none'; img-src {local}; font-src {local};{media} style-src 'unsafe-inline'; script-src {scripts}; \
              base-uri 'none'; form-action 'none'"
         )
     }
@@ -637,7 +653,8 @@ fn debugger_free_notice(rec: &Recording, stretch: &model::DebuggerFree) -> Strin
         "{when} without Chrome's debugger: {}. Meanwhile network requests show no response bodies, cookies, sizes \
          or timing breakdown; \
          console messages come from a script in the page (the browser's own messages are missing), \
-         and screenshots were taken only while the tab was the one showing in its window.",
+         screenshots were taken only while the tab was the one showing in its window, \
+         and the replay saved none of the page's images and web fonts.",
         stretch.reason
     )
 }
@@ -1766,6 +1783,7 @@ mod tests {
         assert!(policy.starts_with(
             "default-src 'none'; img-src data:; font-src data:; style-src 'unsafe-inline'; script-src 'sha256-"
         ));
+        assert!(!policy.contains("blob:"), "no replay, no blob: URLs: {policy}");
         // The policy must name the hash of each script exactly as the page
         // has it: the theme's in the head, the panels' and the page's own;
         // the panels' JSON is data, which never runs.
@@ -1871,6 +1889,15 @@ mod tests {
         assert!(!html.contains(r#"class="media-switch""#));
         assert!(!policy.contains("media-src"), "{policy}");
         assert!(html.contains(".replayer-mouse"), "rrweb's styles");
+        // The replay's embedded fonts may load, as data: URLs only; nothing
+        // else may load from anywhere.
+        assert!(
+            policy.starts_with(
+                "default-src 'none'; img-src data: blob:; font-src data: blob:; style-src 'unsafe-inline'; script-src 'sha256-"
+            ),
+            "{policy}"
+        );
+        assert!(!policy.contains("http") && !policy.contains('*'), "{policy}");
     }
 
     #[test]
@@ -1916,6 +1943,9 @@ mod tests {
         assert_eq!(
             page.notices,
             [
+                "The replay shows the images, fonts and stylesheets the page loaded while it was recorded \
+                 with Chrome's debugger. What the page had loaded before recording started shows as empty \
+                 boxes, and its text in another font.",
                 "The replay stops at 1:05.3: it reached its size limit. The steps, screenshots, requests and \
                  console messages go on to the end.",
                 "Some changes to the page did not reach stepcast, so the replay of 2 pages has gaps.",
