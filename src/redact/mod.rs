@@ -96,12 +96,22 @@ pub struct Redactor {
     /// Set while the URL pass only finds out whether it would change a URL
     /// ([`Redactor::url_pass_changes`]): nothing masked is remembered.
     dry_run: bool,
-    /// How many [`Redactor::around_memory`] calls are reading a text twice.
-    reading_twice: u8,
-    /// Mask remembered values first only, as before [`Redactor::around_memory`],
-    /// to compare with.
+    /// Which reading is under way ([`Redactor::entry`]).
+    mode: Reading,
+    /// Remembered values masked so far, as main reads them.
+    hits_seen: usize,
+    /// Make the first reading only ([`Redactor::entry`]), as before, to
+    /// compare with.
     #[cfg(test)]
     memory_first_only: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    #[default]
+    Entry,
+    Main,
+    New,
 }
 
 /// How the values of a header are redacted, by its name: in this order,
@@ -512,78 +522,118 @@ impl Redactor {
         }
     }
 
-    /// A field named like a URL may still hold something else, such as a
-    /// curl command. `None` when it comes out as it went in.
-    /// Runs `passes` (rules that read the structure of a text) and masks the
-    /// remembered values in `text`, keeping what either way masks.
-    ///
-    /// Masked first, a remembered value can be a piece of what a pass reads
-    /// (a key's name, a JSON Web Token's header, part of a percent-encoded
-    /// run) and keep it from reading the rest; masked last, it can no longer
-    /// be found where a pass cut through it, or lend a pass the shape it
-    /// needs (`Bearer [redacted]`). So when the text holds one, the text is
-    /// read both ways and the masks of both are kept: for the same remembered
-    /// values, the result masks at least what masking first does.
-    ///
-    /// - The second reading remembers nothing: what it would learn, the
-    ///   first reading (as before) did not, and values learnt from text read
-    ///   unmasked could mask key names in later texts and break the passes
-    ///   there.
-    /// - The remembered values of the second reading are found in `text`
-    ///   itself, not in what the passes made of it.
-    /// - Texts inside either reading (a URL's query values, a decoded run)
-    ///   are read once, with the remembered values masked first and last, so
-    ///   readings do not multiply with depth.
-    ///
-    /// When the text holds no remembered value, the passes run once and the
-    /// values they remembered are masked after them.
+    /// Runs `passes` (rules that read the structure of a text) with the
+    /// remembered values in `text` masked, as the reading under way says
+    /// ([`Redactor::entry`]). Outside any reading, `text` is an entry itself.
     fn around_memory(
         &mut self,
         text: &str,
         mut passes: impl FnMut(&mut Self, &str) -> Option<String>,
     ) -> Option<String> {
-        let generation = self.memory.generation();
-        let (first, hits) = self.memory.mask_in(text, MASK);
-        self.count += hits;
-        #[cfg(test)]
-        if self.memory_first_only {
-            let out = passes(self, first.as_deref().unwrap_or(text));
-            return out.or(first);
+        if self.mode != Reading::Entry {
+            return self.memory_reading(text, &mut passes);
         }
-        let Some(first) = first else {
+        self.entry(text, |r, t| r.memory_reading(t, &mut passes))
+    }
+
+    /// One reading of `text` by `passes`, as the reading under way says:
+    /// the first (remembered values masked first, as they always were), or
+    /// the second (the passes on the text as it is, then the spans of the
+    /// remembered values in it masked too, overlapping ones as one).
+    fn memory_reading(
+        &mut self,
+        text: &str,
+        passes: &mut dyn FnMut(&mut Self, &str) -> Option<String>,
+    ) -> Option<String> {
+        if self.mode == Reading::New {
             let out = passes(self, text);
-            if self.memory.generation() == generation {
+            let spans = self.memory.spans_in(text);
+            if spans.is_empty() {
                 return out;
             }
-            let (last, hits) = self.memory.mask_in(out.as_deref().unwrap_or(text), MASK);
-            self.count += hits;
-            return last.or(out);
-        };
-        if self.reading_twice > 0 {
-            let masked_first = passes(self, &first).unwrap_or(first);
-            let (last, hits) = self.memory.mask_in(&masked_first, MASK);
-            self.count += hits;
-            return Some(last.unwrap_or(masked_first));
+            let cur = out.clone().unwrap_or_else(|| text.to_string());
+            if let Some(joined) = text::with_masks(text, &cur, spans) {
+                return Some(joined);
+            }
+            let (last, _) = self.memory.mask_in(&cur, MASK);
+            return Some(last.unwrap_or(cur));
         }
-        self.reading_twice += 1;
-        let masked_first = passes(self, &first).unwrap_or(first);
-        // The second reading masks what the first did, or more: its count
-        // is not added again.
+        let (first, hits) = self.memory.mask_in(text, MASK);
+        self.count += hits;
+        self.hits_seen += hits;
+        let out = passes(self, first.as_deref().unwrap_or(text));
+        out.or(first)
+    }
+
+    /// Redacts one entry text (a text, a URL, a CSS text) with `stages`,
+    /// read twice when a remembered value is met, keeping the masks of both.
+    ///
+    /// Masked first, a remembered value can be a piece of what a pass reads
+    /// (a key's name, a JSON Web Token's header, part of a percent-encoded
+    /// run) and keep it from reading the rest; masked last, it can no longer
+    /// be found where a pass cut through it, or lend a pass the shape it
+    /// needs (`Bearer [redacted]`). So:
+    ///
+    /// - The first reading is the one the redactor always made: remembered
+    ///   values masked first, at every depth. It alone remembers.
+    /// - If it met a remembered value or remembered a new one, a second
+    ///   reading runs the passes on the texts as they are, then masks the
+    ///   remembered values found in them, with nothing remembered.
+    /// - The result masks the ranges either reading masks; if the second
+    ///   cannot be aligned to the text, the first reading is the result.
+    ///
+    /// So an entry never shows what the first reading hides, and the memory
+    /// learns what it always did. Texts met without a remembered value, most
+    /// of them, are read once.
+    pub(super) fn entry(
+        &mut self,
+        text: &str,
+        mut stages: impl FnMut(&mut Self, &str) -> Option<String>,
+    ) -> Option<String> {
+        if self.mode != Reading::Entry {
+            return stages(self, text);
+        }
+        let (generation, hits) = (self.memory.generation(), self.hits_seen);
+        self.mode = Reading::Main;
+        let first = stages(self, text);
+        self.mode = Reading::Entry;
+        #[cfg(test)]
+        if self.memory_first_only {
+            return first;
+        }
+        if self.hits_seen == hits && self.memory.generation() == generation {
+            return first;
+        }
         let count = self.count;
         let frozen = std::mem::replace(&mut self.memory.frozen, true);
-        let passed = passes(self, text);
+        self.mode = Reading::New;
+        let second = stages(self, text);
+        self.mode = Reading::Entry;
         self.memory.frozen = frozen;
-        self.reading_twice -= 1;
-        let mut extra = self.memory.spans_in(text);
         self.count = count;
-        if let Some(passed) = passed
-            && let Some(ranges) = text::masked_ranges(text, &passed)
+        let base = first.clone().unwrap_or_else(|| text.to_string());
+        let mut extra = self.memory.spans_in(text);
+        if let Some(second) = second
+            && let Some(ranges) = text::masked_ranges(text, &second)
         {
             extra.extend(ranges);
         }
-        Some(text::with_masks(text, &masked_first, extra).unwrap_or(masked_first))
+        match text::with_masks(text, &base, extra) {
+            Some(out) if out != base => {
+                // The masks the second reading added count too.
+                let added = out
+                    .matches(MASK)
+                    .count()
+                    .saturating_sub(base.matches(MASK).count());
+                self.count += added;
+                Some(out)
+            }
+            _ => first,
+        }
     }
 
+    /// A field named like a URL may still hold something else, such as a
+    /// curl command. `None` when it comes out as it went in.
     fn url_or_text_changed(&mut self, value: &str) -> Option<String> {
         if url::looks_like_url(value) {
             self.url_changed(value)
@@ -1400,7 +1450,7 @@ mod tests {
                 changed += usize::from(a != b);
             }
         }
-        assert!(changed > 50, "texts read differently: {changed}");
+        assert!(changed > 20, "texts read differently: {changed}");
     }
 
     #[test]

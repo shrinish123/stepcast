@@ -437,7 +437,7 @@ impl SecretMemory {
     /// ([`SecretMemory::spans_in`]). Returns the new text, `None` when nothing
     /// was replaced, and how many masks were put in.
     pub fn mask_in(&mut self, text: &str, mask: &str) -> (Option<String>, usize) {
-        let spans = self.spans_in(text);
+        let spans = self.spans(text, false);
         if spans.is_empty() {
             return (None, 0);
         }
@@ -456,6 +456,10 @@ impl SecretMemory {
     /// values that overlap (a longer value holding part of another) are one
     /// span over both, so neither is left partly shown.
     pub fn spans_in(&mut self, text: &str) -> Vec<Range<usize>> {
+        self.spans(text, true)
+    }
+
+    fn spans(&mut self, text: &str, merge: bool) -> Vec<Range<usize>> {
         if self.known.is_empty() {
             return Vec::new();
         }
@@ -480,7 +484,11 @@ impl SecretMemory {
         for span in found {
             match spans.last_mut() {
                 // Overlapping a value masked already: one mask covers both.
-                Some(last) if span.start < last.end => last.end = last.end.max(span.end),
+                Some(last) if span.start < last.end => {
+                    if merge {
+                        last.end = last.end.max(span.end)
+                    }
+                }
                 _ => spans.push(span),
             }
         }
@@ -856,8 +864,12 @@ mod tests {
         let mut memory = SecretMemory::default();
         assert!(memory.remember("ABCDEF0123456789/a1b2c3d4", Recall::IfTokenLike));
         assert!(memory.remember("a1b2c3d4.e5f6g7h8i9j0k", Recall::IfTokenLike));
-        let (out, hits) = memory.mask_in("x ABCDEF0123456789/a1b2c3d4.e5f6g7h8i9j0k y", "[m]");
-        assert_eq!(out.as_deref(), Some("x [m] y"));
+        let text = "x ABCDEF0123456789/a1b2c3d4.e5f6g7h8i9j0k y";
+        assert_eq!(memory.spans_in(text), vec![2..41]);
+        // Masking first, as the redactor always did, leaves the overlapping
+        // value out: the second reading's spans cover the rest.
+        let (out, hits) = memory.mask_in(text, "[m]");
+        assert_eq!(out.as_deref(), Some("x [m].e5f6g7h8i9j0k y"));
         assert_eq!(hits, 1);
     }
 

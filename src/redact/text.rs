@@ -1174,10 +1174,11 @@ pub(super) fn masked_ranges(original: &str, out: &str) -> Option<Vec<Range<usize
 pub(super) fn with_masks(original: &str, base: &str, extra: Vec<Range<usize>>) -> Option<String> {
     let mut ranges = masked_ranges(original, base)?;
     let covered = |range: &Range<usize>| {
-        range.start == range.end
-            || ranges
-                .iter()
-                .any(|r| r.start <= range.start && range.end <= r.end)
+        if range.start == range.end {
+            return true;
+        }
+        let k = ranges.partition_point(|r| r.end < range.end);
+        k < ranges.len() && ranges[k].start <= range.start
     };
     if extra.iter().all(covered) {
         return Some(base.to_string());

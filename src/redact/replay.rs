@@ -1221,6 +1221,10 @@ impl Redactor {
         if css.trim().is_empty() {
             return None;
         }
+        self.entry(css, |r, css| r.css_stages(css))
+    }
+
+    fn css_stages(&mut self, css: &str) -> Option<String> {
         let mut spliced = Splice::default();
         for caps in CSS_URL.captures_iter(css) {
             let url = (1..=5)
@@ -2059,7 +2063,10 @@ mod tests {
         // same count as the reference, which is how CSS was always redacted.
         let corpus: Vec<String> = serde_json::from_str(include_str!("../../tests/fixtures/css_corpus.json"))
             .expect("corpus is JSON");
+        // The first reading only: the CSS rewrite is what is compared.
         let (mut fast, mut slow) = (Redactor::new(), Redactor::new());
+        fast.memory_first_only = true;
+        slow.memory_first_only = true;
         for css in &corpus {
             assert_eq!(fast.redact_css(css), slow.redact_css_as_before(css), "{css:?}");
             assert_eq!(fast.count(), slow.count(), "{css:?}");
