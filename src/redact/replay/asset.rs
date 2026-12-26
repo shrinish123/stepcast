@@ -33,7 +33,9 @@
 use super::{Redactor, ReplayPage};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use regex::Regex;
 use serde_json::{Map, Value};
+use std::sync::LazyLock;
 
 /// The tag of stepcast's asset events, as `content/replay-assets.js` sends them.
 pub const ASSET_TAG: &str = "stepcast-asset";
@@ -88,9 +90,7 @@ impl Redactor {
         }
         // Only a URL the page shows, checked first: an asset dropped here
         // counts no redaction and teaches the redactor nothing.
-        if !page.urls.contains(&super::url_key(url))
-            || self.url_changed(url).is_some_and(|changed| changed != url)
-        {
+        if !page.urls.contains(&super::url_key(url)) || self.url_pass_changes(url) {
             return None;
         }
         let mut kept = Map::new();
@@ -103,7 +103,7 @@ impl Redactor {
             // The URLs in it are the page's too: the fonts and images it
             // names can come after it.
             kept.insert("type".into(), "text/css".into());
-            let text = self.stylesheet_asset(text)?;
+            let text = stylesheet_asset(page, text)?;
             kept.insert("text".into(), self.redact_css_owned(text).into());
         } else {
             let encoded = payload.get("data")?.as_str()?;
@@ -146,18 +146,79 @@ impl Redactor {
     }
 }
 
-impl Redactor {
-    /// Another origin's stylesheet, kept only for its web fonts: its
-    /// top-level `@font-face` rules, each written out again from the
-    /// descriptors it is allowed ([`font_face`]), and nothing else. `None`
-    /// when it has none. A stylesheet of the page's own origin comes with
-    /// rrweb's snapshot, as the page's CSS; this is for libraries on a CDN
-    /// (Google Fonts, icon fonts), whose other rules are not embedded.
-    fn stylesheet_asset(&mut self, css: &str) -> Option<String> {
-        let css = without_comments(css);
-        let rules: Vec<String> = top_level_font_faces(&css).filter_map(font_face).collect();
-        (!rules.is_empty()).then(|| rules.join("\n"))
+/// Another origin's stylesheet, kept only for the web fonts the page uses:
+/// its top-level `@font-face` rules, each written out again from the
+/// descriptors it is allowed ([`font_face`]), and only those whose family
+/// the page's own CSS names (`font-family`, `font`, a custom property; see
+/// [`families_named`]) before it. `None` when none is left, or when the
+/// rules come to more than [`MAX_ASSET_BYTES`]. A stylesheet of the page's
+/// own origin comes with rrweb's snapshot, as the page's CSS; this is for
+/// libraries on a CDN (Google Fonts, icon fonts), whose other rules are not
+/// embedded, so an icon font, which only those rules use, is not either.
+fn stylesheet_asset(page: &ReplayPage, css: &str) -> Option<String> {
+    let rules: Vec<String> = font_faces(css)
+        .into_iter()
+        .filter(|(family, _)| page.urls.contains(&super::family_key(family)))
+        .map(|(_, rule)| rule)
+        .collect();
+    let text = rules.join("\n");
+    (!rules.is_empty() && text.len() <= MAX_ASSET_BYTES).then_some(text)
+}
+
+/// The top-level `@font-face` rules of `css` written out again
+/// ([`font_face`]), each with its family's name.
+fn font_faces(css: &str) -> Vec<(String, String)> {
+    let css = without_comments(css);
+    top_level_font_faces(&css).filter_map(font_face).collect()
+}
+
+/// Calls `name` with each font family `css` names in a `font-family` or
+/// `font` declaration or a custom property (which a `var()` may put in
+/// one), outside `@font-face` rules (which define a family, and use none),
+/// in lower case. A family in a `font` shorthand comes after its sizes, so
+/// each trailing run of words is named: some are not families, which only
+/// lets a font through that the page may not use.
+pub(super) fn families_named(css: &str, mut name: impl FnMut(&str)) {
+    static DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:^|[{;\s])(?:font-family|font|--[a-z0-9_-]+)\s*:([^;{}]*)")
+            .expect("font declaration pattern is valid")
+    });
+    if !css.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"font")) && !css.contains("--") {
+        return;
     }
+    let faces = font_face_blocks(css);
+    for caps in DECLARATION.captures_iter(css) {
+        let value = caps.get(1).expect("the value group matches");
+        if faces.iter().any(|face| face.contains(&value.start())) {
+            continue;
+        }
+        for item in value.as_str().split(',') {
+            if item.contains(['\\', '(']) {
+                continue;
+            }
+            let item = item.replace(['"', '\''], " ").to_ascii_lowercase();
+            let words: Vec<&str> = item.split_whitespace().filter(|w| *w != "!important").collect();
+            for start in words.len().saturating_sub(6)..words.len() {
+                let family = words[start..].join(" ");
+                if is_font_name(&family) {
+                    name(&family);
+                }
+            }
+        }
+    }
+}
+
+/// Where the `@font-face` rules of `css` are, at any depth.
+fn font_face_blocks(css: &str) -> Vec<std::ops::Range<usize>> {
+    static FONT_FACE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)@font-face\s*\{").expect("@font-face pattern is valid"));
+    if !css.contains('@') {
+        return Vec::new();
+    }
+    FONT_FACE
+        .find_iter(css)
+        .map(|face| face.start()..block_end(css, face.end()))
+        .collect()
 }
 
 /// The bodies (between the braces) of the top-level `@font-face` rules of
@@ -234,13 +295,14 @@ fn block_end(css: &str, start: usize) -> usize {
     css.len()
 }
 
-/// An `@font-face` rule written out again from the body of one: only
+/// An `@font-face` rule written out again from the body of one, and its
+/// family's name in lower case: only
 /// `font-family`, `src`, `font-weight`, `font-style`, `font-stretch`,
 /// `font-display` and `unicode-range`, each only with a value of the shape
 /// it allows; other descriptors are left out. `None` when the body holds an
 /// escape, a nested block, a descriptor of the list with another value, or
 /// no `font-family` or `src`.
-fn font_face(body: &str) -> Option<String> {
+fn font_face(body: &str) -> Option<(String, String)> {
     if body.contains(['\\', '{', '}']) {
         return None;
     }
@@ -269,13 +331,14 @@ fn font_face(body: &str) -> Option<String> {
             _ => {}
         }
     }
-    let mut rule = format!("@font-face{{font-family:\"{}\";src:{}", family?, src?);
+    let family = family?;
+    let mut rule = format!("@font-face{{font-family:\"{family}\";src:{}", src?);
     for other in others {
         rule.push(';');
         rule.push_str(&other);
     }
     rule.push('}');
-    Some(rule)
+    Some((family.to_ascii_lowercase(), rule))
 }
 
 /// `text` split at `separator` outside strings and parentheses.
@@ -334,6 +397,14 @@ fn font_src(value: &str) -> Option<String> {
             {
                 return None;
             }
+            // A font inside the sheet is kept only if it is one.
+            if url
+                .get(..5)
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+                && !is_font_data(url)
+            {
+                return None;
+            }
             out = format!("url(\"{url}\")");
             for name in ["format", "tech"] {
                 rest = rest.trim_start();
@@ -362,13 +433,33 @@ fn font_src(value: &str) -> Option<String> {
     Some(sources.join(","))
 }
 
+/// Whether a `data:` URL holds a font: base64 whose bytes are one of the
+/// fonts [`sniff_binary`] knows.
+fn is_font_data(url: &str) -> bool {
+    let Some((header, encoded)) = url.split_once(',') else {
+        return false;
+    };
+    if !header.to_ascii_lowercase().ends_with(";base64") || encoded.is_empty() || !is_base64(encoded) {
+        return false;
+    }
+    let head = &encoded[..encoded.len().min(64)];
+    STANDARD
+        .decode(head)
+        .ok()
+        .and_then(|bytes| sniff_binary(&bytes))
+        .is_some_and(|mime| mime.starts_with("font/"))
+}
+
 /// The inside of `name(…)` at the start of `rest`, which moves past it.
 fn function<'a>(rest: &mut &'a str, name: &str) -> Option<&'a str> {
-    let head = rest.get(..name.len() + 1)?;
-    if !head[..name.len()].eq_ignore_ascii_case(name) || !head.ends_with('(') {
+    // Bytes are compared: `rest` may start with any character (`微软雅黑`).
+    let n = name.len();
+    let bytes = rest.as_bytes();
+    if bytes.get(n) != Some(&b'(') || !bytes[..n].eq_ignore_ascii_case(name.as_bytes()) {
         return None;
     }
-    let after = &rest[name.len() + 1..];
+    // Past the ASCII name and `(`, a character boundary.
+    let after = &rest[n + 1..];
     // Its closing parenthesis, outside strings; no other may open inside.
     let bytes = after.as_bytes();
     let mut i = 0;
@@ -636,6 +727,13 @@ mod tests {
         ]}, "initialOffset": {"top": 0, "left": 0}}});
         r.redact_replay_event(&mut page, snapshot).unwrap();
         page
+    }
+
+    /// The `@font-face` rules of another origin's stylesheet as written out
+    /// again, whatever families the page uses.
+    fn rebuilt(css: &str) -> Option<String> {
+        let rules: Vec<String> = font_faces(css).into_iter().map(|(_, rule)| rule).collect();
+        (!rules.is_empty()).then(|| rules.join("\n"))
     }
 
     fn asset(url: &str, payload: Value) -> Value {
@@ -933,7 +1031,8 @@ mod tests {
         let mut r = Redactor::new();
         let mut page = ReplayPage::new();
         let snapshot = json!({"type": 2, "timestamp": 1, "data": {"node": {"type": 0, "id": 1, "childNodes": [
-            {"type": 2, "id": 2, "tagName": "link", "attributes": {"rel": "stylesheet", "href": "https://fonts.test/css?family=A"}, "childNodes": []}
+            {"type": 2, "id": 2, "tagName": "link", "attributes": {"rel": "stylesheet", "href": "https://fonts.test/css?family=A"}, "childNodes": []},
+            {"type": 2, "id": 3, "tagName": "p", "attributes": {"style": "font: 700 1rem/1.4 'A', sans-serif"}, "childNodes": []}
         ]}}});
         r.redact_replay_event(&mut page, snapshot).unwrap();
         let font = "https://fonts.test/a.woff2";
@@ -1045,11 +1144,10 @@ mod tests {
 
     #[test]
     fn another_origins_stylesheet_keeps_only_its_font_faces_rebuilt() {
-        let mut r = Redactor::new();
         // Google Fonts' shape, with what else a CDN sheet holds around it.
         let css = "/* SECRETC1 */ @font-face {\n  font-family: 'Roboto Web';\n  font-style: normal;\n  font-weight: 100 900;\n  font-display: swap;\n  src: local(\"Roboto\"), url(https://cdn.test/r.woff2) format('woff2'), url(\"https://cdn.test/r.woff\") format(\"woff\") tech(variations);\n  unicode-range: U+0000-00FF, U+0131, u+4??;\n  size-adjust: 90%;\n  ascent-override: SECRETC2;\n}\n.a::after{content:\"Logged in as Jane Doe\"} :root{--k:SECRETC3} @media print{@font-face{font-family:x;src:url(y)}}";
         assert_eq!(
-            r.stylesheet_asset(css).as_deref(),
+            rebuilt(css).as_deref(),
             Some(
                 "@font-face{font-family:\"Roboto Web\";src:local(\"Roboto\"),url(\"https://cdn.test/r.woff2\") format(\"woff2\"),url(\"https://cdn.test/r.woff\") format(\"woff\") tech(\"variations\");font-style:normal;font-weight:100 900;font-display:swap;unicode-range:U+0000-00FF,U+0131,U+4??}"
             )
@@ -1076,7 +1174,7 @@ mod tests {
             "font-family:A;src:url(a.woff2);x:{y}",
         ] {
             let css = format!("@font-face{{{face}}}");
-            assert_eq!(r.stylesheet_asset(&css), None, "{css}");
+            assert_eq!(rebuilt(&css), None, "{css}");
         }
         // Anything else is not embedded at all: what earlier rounds kept,
         // emptied, and the reviewers' ways around that.
@@ -1093,16 +1191,190 @@ mod tests {
             "@import \"https://x.test/t.css\\3f token\\3d SECRETH8\";",
             "@font-face{font-family:A;src:url(a.woff2)",
         ] {
-            assert_eq!(r.stylesheet_asset(css), None, "{css}");
+            assert_eq!(rebuilt(css), None, "{css}");
         }
         // A `@font-face` in a string or a block is not one.
         assert_eq!(
-            r.stylesheet_asset(".a::after{content:\"@font-face{font-family:A;src:url(a)}\"}"),
+            rebuilt(".a::after{content:\"@font-face{font-family:A;src:url(a)}\"}"),
             None
         );
         assert_eq!(
-            r.stylesheet_asset("@supports (x){@font-face{font-family:A;src:url(a)}}"),
+            rebuilt("@supports (x){@font-face{font-family:A;src:url(a)}}"),
             None
         );
+    }
+
+    #[test]
+    fn any_characters_in_an_at_font_face_are_read_without_a_panic() {
+        for face in [
+            "font-family:A;src:微软雅黑",
+            "font-family:A;src:lo微al(B)",
+            "font-family:A;src:url(a.woff2) 微软雅黑(woff2)",
+            "font-family:A;src:url(a.woff2) fé(woff2)",
+            "font-family:微软雅黑;src:url(a.woff2)",
+            "font-family:A;src:local(é),url(a.woff2) format(ü)",
+            "font-family:A;src:ur\u{301}l(a)",
+            "font-family:A;src:tech(é",
+        ] {
+            let css = format!("@font-face{{{face}}} .é{{font-family:A}}");
+            assert_eq!(rebuilt(&css), None, "{css}");
+            families_named(&css, |_| {});
+        }
+        assert_eq!(
+            rebuilt("@font-face{font-family:A;src:url(https://cdn.test/é.woff2)}").as_deref(),
+            Some("@font-face{font-family:\"A\";src:url(\"https://cdn.test/é.woff2\")}")
+        );
+    }
+
+    #[test]
+    fn the_at_font_face_rebuild_never_panics() {
+        // Pieces of @font-face rules, multi-byte characters among them,
+        // put together at random, and cut at random bytes.
+        const PIECES: [&str; 40] = [
+            "@font-face",
+            "{",
+            "}",
+            ";",
+            ":",
+            ",",
+            "(",
+            ")",
+            "\"",
+            "'",
+            "\\",
+            "/*",
+            "*/",
+            " ",
+            "\n",
+            "font-family",
+            "src",
+            "url",
+            "local",
+            "format",
+            "tech",
+            "font-weight",
+            "font-style",
+            "unicode-range",
+            "U+",
+            "0-7F",
+            "woff2",
+            "oblique",
+            "10deg",
+            "微软雅黑",
+            "é",
+            "ü",
+            "🙂",
+            "data:font/woff2;base64,d09GMg==",
+            "@media",
+            "--k",
+            "font",
+            "var(",
+            "Roboto Web",
+            "!important",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..20_000 {
+            let mut css = String::new();
+            for _ in 0..(next() % 40) {
+                css.push_str(PIECES[(next() % PIECES.len() as u64) as usize]);
+            }
+            let _ = rebuilt(&css);
+            families_named(&css, |_| {});
+            let bytes = css.as_bytes();
+            let cut = (next() as usize) % (bytes.len() + 1);
+            let cut = String::from_utf8_lossy(&bytes[..cut]).into_owned();
+            let _ = rebuilt(&cut);
+            families_named(&cut, |_| {});
+        }
+    }
+
+    #[test]
+    fn a_cdn_font_is_kept_only_for_a_family_the_page_uses() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let snapshot = json!({"type": 2, "timestamp": 1, "data": {"node": {"type": 0, "id": 1, "childNodes": [
+            {"type": 2, "id": 2, "tagName": "link", "attributes": {"rel": "stylesheet", "href": "https://cdn.test/f.css"}, "childNodes": []},
+            {"type": 2, "id": 3, "tagName": "style", "attributes": {}, "childNodes": [
+                {"type": 3, "id": 4, "textContent": ":root{--brand:\"Roboto Web\",sans-serif} h1{font-family:var(--brand)} @font-face{font-family:\"Icons\";src:url(i.woff2)}"}
+            ]}
+        ]}}});
+        r.redact_replay_event(&mut page, snapshot).unwrap();
+        // Roboto Web is used, through a custom property; the icon font only
+        // by the CDN's own rules, and an @font-face names a family it does
+        // not use.
+        let css = "@font-face{font-family:\"Roboto Web\";src:url(https://cdn.test/r.woff2)} @font-face{font-family:Icons;src:url(https://cdn.test/i.woff2)} .fa{font-family:Icons}";
+        let kept = r
+            .redact_replay_event(
+                &mut page,
+                asset("https://cdn.test/f.css", json!({"type": "text/css", "text": css})),
+            )
+            .unwrap();
+        assert_eq!(
+            kept["data"]["payload"]["text"],
+            "@font-face{font-family:\"Roboto Web\";src:url(\"https://cdn.test/r.woff2\")}"
+        );
+        let font = |url: &str| {
+            asset(
+                url,
+                json!({"type": "font/woff2", "data": STANDARD.encode(b"wOF2xxxx")}),
+            )
+        };
+        assert!(
+            r.redact_replay_event(&mut page, font("https://cdn.test/r.woff2"))
+                .is_some()
+        );
+        assert!(
+            r.redact_replay_event(&mut page, font("https://cdn.test/i.woff2"))
+                .is_none()
+        );
+        // A sheet whose families the page never uses is not embedded.
+        let css = "@font-face{font-family:Icons;src:url(https://cdn.test/i.woff2)}";
+        let event = asset("https://cdn.test/f.css", json!({"type": "text/css", "text": css}));
+        assert!(r.redact_replay_event(&mut page, event).is_none());
+    }
+
+    #[test]
+    fn a_font_in_a_data_url_is_kept_only_if_it_is_one() {
+        let font = STANDARD.encode(b"wOF2\0\0\0\0rest");
+        assert!(
+            rebuilt(&format!(
+                "@font-face{{font-family:A;src:url(data:font/woff2;base64,{font})}}"
+            ))
+            .is_some()
+        );
+        for src in [
+            format!("data:font/woff2;base64,{}", STANDARD.encode(b"api_key=SECRETD1")),
+            "data:font/woff2,SECRETD2".to_string(),
+            "data:text/plain;base64,U0VDUkVURDM=".to_string(),
+            format!("data:font/woff2;base64,{font}x"),
+        ] {
+            let css = format!("@font-face{{font-family:A;src:url({src})}}");
+            assert_eq!(rebuilt(&css), None, "{css}");
+        }
+    }
+
+    #[test]
+    fn a_dropped_asset_counts_nothing_and_teaches_nothing() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        // The page reads `to\6b en` as `token`, and asks for the unescaped URL.
+        let snapshot = json!({"type": 2, "timestamp": 1, "data": {"node": {"type": 0, "id": 1, "childNodes": [
+            {"type": 2, "id": 2, "tagName": "div", "attributes": {"style": "background:url(https://cdn.test/a.png?to\\6b en=Zq8Kd0Lm3NwP)"}, "childNodes": []}
+        ]}}});
+        r.redact_replay_event(&mut page, snapshot).unwrap();
+        let before = r.count();
+        let event = asset(
+            "https://cdn.test/a.png?token=Zq8Kd0Lm3NwP",
+            json!({"type": "image/png", "data": STANDARD.encode(PNG)}),
+        );
+        assert!(r.redact_replay_event(&mut page, event).is_none());
+        assert_eq!(r.count(), before);
+        assert_eq!(r.memory.mask_in("x Zq8Kd0Lm3NwP x", crate::redact::MASK).1, 0);
     }
 }

@@ -511,9 +511,13 @@ Limits:
   the page loaded them (they are public files). A stylesheet from another
   origin, such as a CDN library, keeps only its `@font-face` rules, written
   out again from their font name, sources, weight, style, stretch, display
-  and unicode range; its other rules are not embedded, so a CDN library's
-  styling is missing from the replay. The page's own stylesheets come with
-  the replay as the page's CSS.
+  and unicode range, and only for a font family the page's own CSS uses
+  (in `font-family`, `font` or a custom property). Its other rules are not
+  embedded, so a CDN library's styling is missing from the replay, and so are
+  fonts only those rules use, such as icon fonts (their icons show as blank
+  boxes or letters). A font inside such a stylesheet (a `data:` URL) is kept
+  only if it is one. The page's own stylesheets come with the replay as the
+  page's CSS.
 - The recorder runs in the extension's own world, apart from the page's
   scripts, so it changes nothing the page sees. Stylesheet rules that page
   scripts insert (CSS-in-JS libraries do) are picked up by checking the page's

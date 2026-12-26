@@ -1190,6 +1190,7 @@ impl Redactor {
     /// the page's styles for nothing.
     fn redact_css(&mut self, css: &str) -> String {
         self.note_css_urls(css);
+        self.note_css_families(css);
         self.css_changed(css).unwrap_or_else(|| css.to_string())
     }
 
@@ -1197,6 +1198,7 @@ impl Redactor {
     /// nothing in it changes.
     fn redact_css_owned(&mut self, css: String) -> String {
         self.note_css_urls(&css);
+        self.note_css_families(&css);
         self.css_changed(&css).unwrap_or(css)
     }
 
@@ -1266,6 +1268,12 @@ impl Redactor {
                 }
             }
         }
+    }
+
+    /// Notes the font families `css` uses ([`asset::families_named`]): only
+    /// those let another origin's `@font-face` through.
+    fn note_css_families(&mut self, css: &str) {
+        asset::families_named(css, |family| self.replay_urls.push(family_key(family)));
     }
 
     /// Runs `f`; unless `counted`, the URLs it names let no asset through
@@ -1744,6 +1752,12 @@ fn url_key(url: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     url.hash(&mut hasher);
     hasher.finish()
+}
+
+/// A font family the page's CSS uses, noted with its URLs ([`url_key`]); no
+/// URL holds a NUL.
+fn family_key(family: &str) -> u64 {
+    url_key(&format!("\0font-family\0{family}"))
 }
 
 /// Whether the attribute `name` of an element of kind `tag` is an address the

@@ -49,6 +49,11 @@ fn png(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut at = SIGNATURE.len();
     let mut orientation = None;
     let mut written = false;
+    // Chunks of a set size are kept once each (fcTL once per frame), so
+    // repeats of them carry nothing.
+    let mut seen: Vec<[u8; 4]> = Vec::new();
+    let mut frame_since_control = true;
+    let (mut colour_type, mut palette) = (None, 0);
     loop {
         let header = bytes.get(at..at + 8)?;
         let length = u32::from_be_bytes(header[..4].try_into().ok()?) as usize;
@@ -65,7 +70,30 @@ fn png(bytes: &[u8]) -> Option<Vec<u8>> {
                 out.extend(png_chunk(b"eXIf", &orientation_exif(orientation)));
             }
         }
-        if PNG_KEPT.contains(&kind) {
+        let once = matches!(
+            kind,
+            b"IHDR" | b"PLTE" | b"tRNS" | b"gAMA" | b"cHRM" | b"sRGB" | b"sBIT" | b"acTL"
+        );
+        let repeated = once && seen.contains(kind);
+        let extra_control = kind == b"fcTL" && !frame_since_control;
+        // Transparency of the length the colour type gives it.
+        let transparency_fits = match colour_type {
+            Some(0) => length == 2,
+            Some(2) => length == 6,
+            Some(3) => (1..=palette).contains(&length),
+            _ => false,
+        };
+        if PNG_KEPT.contains(&kind) && !repeated && !extra_control && (kind != b"tRNS" || transparency_fits) {
+            if once {
+                seen.push(*kind);
+            }
+            match kind {
+                b"IHDR" if length == 13 => colour_type = Some(chunk[17]),
+                b"PLTE" => palette = length / 3,
+                b"fcTL" => frame_since_control = false,
+                b"IDAT" | b"fdAT" => frame_since_control = true,
+                _ => {}
+            }
             // Chunks of a set size hold nothing more.
             let fits = match kind {
                 b"IHDR" => length == 13,
@@ -169,6 +197,8 @@ fn jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut out = vec![0xff, 0xd8];
     let mut at = 2;
     let mut orientation = None;
+    // The frame, JFIF and Adobe segments are kept once each.
+    let (mut frame, mut jfif, mut adobe) = (false, false, false);
     loop {
         // Fill bytes before a marker.
         while bytes.get(at) == Some(&0xff) && bytes.get(at + 1) == Some(&0xff) {
@@ -207,6 +237,7 @@ fn jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
         }
         match marker {
             // SOFn, DHT, DAC, DQT, DNL, DRI, SOS.
+            0xc0..=0xcf if !matches!(marker, 0xc4 | 0xc8 | 0xcc) && std::mem::replace(&mut frame, true) => {}
             0xc0..=0xcf | 0xda..=0xdd if marker != 0xc8 => {
                 if marker == 0xda {
                     // The orientation goes before the image data.
@@ -221,7 +252,12 @@ fn jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
                 out.extend_from_slice(segment);
             }
             // JFIF, without a thumbnail: as written, cut to its fields.
-            0xe0 if data.len() >= 14 && data.starts_with(b"JFIF\0") && data[12] == 0 && data[13] == 0 => {
+            0xe0 if data.len() >= 14
+                && data.starts_with(b"JFIF\0")
+                && data[12] == 0
+                && data[13] == 0
+                && !std::mem::replace(&mut jfif, true) =>
+            {
                 out.extend_from_slice(&[0xff, 0xe0, 0, 16]);
                 out.extend_from_slice(&data[..14]);
             }
@@ -229,7 +265,10 @@ fn jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
                 orientation = orientation.or_else(|| exif_orientation(&data[6..]));
             }
             // Adobe's colour transform: its 12 bytes.
-            0xee if data.len() >= 12 && data.starts_with(b"Adobe") => {
+            0xee if data.len() >= 12
+                && data.starts_with(b"Adobe")
+                && !std::mem::replace(&mut adobe, true) =>
+            {
                 out.extend_from_slice(&[0xff, 0xee, 0, 14]);
                 out.extend_from_slice(&data[..12]);
             }
@@ -308,6 +347,8 @@ fn gif(bytes: &[u8]) -> Option<Vec<u8>> {
         at += 3 << ((flags & 0x07) + 1);
     }
     let mut out = bytes.get(..at)?.to_vec();
+    // One graphic control per frame, and one loop count.
+    let (mut control, mut looping) = (false, false);
     // A run of sub-blocks, from `at`; returns where it ends.
     let blocks = |mut at: usize| -> Option<usize> {
         loop {
@@ -330,12 +371,15 @@ fn gif(bytes: &[u8]) -> Option<Vec<u8>> {
                 // Only the fields of what is kept: its first sub-block.
                 let kept = match label {
                     // Graphic control: delay, disposal, transparency.
-                    0xf9 if bytes.get(at + 2) == Some(&4) => Some(7),
+                    0xf9 if bytes.get(at + 2) == Some(&4) && !std::mem::replace(&mut control, true) => {
+                        Some(7)
+                    }
                     // The loop count.
                     0xff if matches!(
                         bytes.get(at + 2..at + 14),
                         Some(b"\x0bNETSCAPE2.0" | b"\x0bANIMEXTS1.0")
-                    ) && bytes.get(at + 14) == Some(&3) =>
+                    ) && bytes.get(at + 14) == Some(&3)
+                        && !std::mem::replace(&mut looping, true) =>
                     {
                         Some(18)
                     }
@@ -357,6 +401,7 @@ fn gif(bytes: &[u8]) -> Option<Vec<u8>> {
                 // The LZW code size, then the data.
                 let end = blocks(end + 1)?;
                 out.extend_from_slice(bytes.get(at..end)?);
+                control = false;
                 at = end;
             }
             _ => return None,
@@ -395,13 +440,17 @@ fn webp(bytes: &[u8]) -> Option<Vec<u8>> {
     let end = 8usize.checked_add(size)?.min(bytes.len());
     let mut chunks = Vec::new();
     let mut at = 12;
+    // VP8X and ANIM are kept once each.
+    let mut seen: Vec<[u8; 4]> = Vec::new();
     while at + 8 <= end {
         let kind: [u8; 4] = bytes[at..at + 4].try_into().ok()?;
         let length = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().ok()?) as usize;
         let padded = length + (length & 1);
         let chunk_end = at.checked_add(8)?.checked_add(padded)?;
         let chunk = bytes.get(at..chunk_end.min(end))?;
-        if WEBP_KEPT.contains(&&kind) {
+        let repeated = matches!(&kind, b"VP8X" | b"ANIM") && seen.contains(&kind);
+        if WEBP_KEPT.contains(&&kind) && !repeated {
+            seen.push(kind);
             if (&kind == b"VP8X" && length != 10) || (&kind == b"ANIM" && length != 6) {
                 return None;
             }
@@ -619,6 +668,98 @@ mod tests {
     }
 
     #[test]
+    fn parts_of_a_set_size_are_kept_once() {
+        let crc_chunk = |kind: &[u8; 4], data: &[u8]| png_chunk(kind, data);
+        // PNG: a second header, colour chunk or loop count is left out, an
+        // fcTL is kept once per frame, and transparency only as long as
+        // the colour type gives it.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(crc_chunk(b"IHDR", b"\0\0\0\x01\0\0\0\x01\x08\x03\0\0\0"));
+        png.extend(crc_chunk(b"IHDR", b"\0\0\0\x01\0\0\0\x01\x08\x02\0\0\0"));
+        png.extend(crc_chunk(b"PLTE", b"\x01\x02\x03\x04\x05\x06"));
+        png.extend(crc_chunk(b"tRNS", b"\x10\x11\x12"));
+        png.extend(crc_chunk(b"tRNS", b"\x13"));
+        for n in 0..3u8 {
+            png.extend(crc_chunk(b"cHRM", &[n; 32]));
+        }
+        png.extend(crc_chunk(b"acTL", &[0, 0, 0, 1, 0, 0, 0, 0]));
+        png.extend(crc_chunk(b"acTL", &[9; 8]));
+        png.extend(crc_chunk(b"fcTL", &[1; 26]));
+        png.extend(crc_chunk(b"fcTL", &[2; 26]));
+        png.extend(crc_chunk(b"IDAT", b"pixels"));
+        png.extend(crc_chunk(b"fcTL", &[3; 26]));
+        png.extend(crc_chunk(b"fdAT", b"\0\0\0\x01more"));
+        png.extend(crc_chunk(b"IEND", b""));
+        let out = without_metadata(&png, "image/png").unwrap();
+        let count = |kind: &[u8]| out.windows(4).filter(|w| *w == kind).count();
+        assert_eq!(
+            [
+                count(b"IHDR"),
+                count(b"cHRM"),
+                count(b"acTL"),
+                count(b"fcTL"),
+                count(b"tRNS")
+            ],
+            [1, 1, 1, 2, 1],
+            "a 3-byte tRNS is longer than a 2-colour palette; the 1-byte one fits"
+        );
+        assert!(!out.windows(3).any(|w| w == b"\x10\x11\x12"));
+        assert!(out.windows(26).any(|w| w == [1; 26]) && out.windows(26).any(|w| w == [3; 26]));
+        assert!(!out.windows(26).any(|w| w == [2; 26]) && !out.windows(8).any(|w| w == [9; 8]));
+        // GIF: one graphic control per frame.
+        let mut gif = b"GIF89a\x01\0\x01\0\0\0\0".to_vec();
+        for n in 1..=3u8 {
+            gif.extend_from_slice(&[0x21, 0xf9, 4, n, 0, 0, 0, 0]);
+        }
+        gif.extend_from_slice(b"\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0");
+        gif.extend_from_slice(&[0x21, 0xf9, 4, 4, 0, 0, 0, 0]);
+        gif.extend_from_slice(b"\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3b");
+        let out = without_metadata(&gif, "image/gif").unwrap();
+        let controls: Vec<u8> = out
+            .windows(4)
+            .filter(|w| w[..3] == [0x21, 0xf9, 4])
+            .map(|w| w[3])
+            .collect();
+        assert_eq!(controls, [1, 4]);
+        // JPEG: one JFIF and one Adobe segment.
+        let segment = |marker: u8, data: &[u8]| {
+            let mut out = vec![0xff, marker];
+            out.extend_from_slice(&((data.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(data);
+            out
+        };
+        let mut jpeg = vec![0xff, 0xd8];
+        jpeg.extend(segment(0xe0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0"));
+        jpeg.extend(segment(0xe0, b"JFIF\0\x02\x02\0\0\x01\0\x01\0\0"));
+        jpeg.extend(segment(0xee, b"Adobe\0\x64\0\0\0\0\x01"));
+        jpeg.extend(segment(0xee, b"Adobe\0\x65\0\0\0\0\x02"));
+        jpeg.extend_from_slice(&[0xff, 0xd9]);
+        let out = without_metadata(&jpeg, "image/jpeg").unwrap();
+        assert_eq!(out.windows(4).filter(|w| *w == b"JFIF").count(), 1);
+        assert_eq!(out.windows(5).filter(|w| *w == b"Adobe").count(), 1);
+        assert!(out.windows(2).any(|w| w == [1, 1]) && !out.windows(2).any(|w| w == [2, 2]));
+        // WebP: one VP8X and one ANIM.
+        let chunk = |kind: &[u8; 4], data: &[u8]| {
+            let mut out = kind.to_vec();
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(data);
+            out
+        };
+        let mut body = b"WEBP".to_vec();
+        body.extend(chunk(b"VP8X", &[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        body.extend(chunk(b"VP8X", &[0x02, 0, 0, 0, 7, 7, 7, 7, 7, 7]));
+        body.extend(chunk(b"ANIM", &[0, 0, 0, 0, 0, 0]));
+        body.extend(chunk(b"ANIM", &[8, 8, 8, 8, 8, 8]));
+        let mut webp = b"RIFF".to_vec();
+        webp.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        webp.extend(body);
+        let out = without_metadata(&webp, "image/webp").unwrap();
+        assert_eq!(out.windows(4).filter(|w| *w == b"VP8X").count(), 1);
+        assert_eq!(out.windows(4).filter(|w| *w == b"ANIM").count(), 1);
+        assert!(!out.windows(6).any(|w| w == [7; 6] || w == [8; 6]));
+    }
+
+    #[test]
     fn avif_and_ico_are_not_kept() {
         assert_eq!(without_metadata(b"\0\0\0\x20ftypavif", "image/avif"), None);
         assert_eq!(without_metadata(b"\0\0\x01\0\x01\0", "image/x-icon"), None);
@@ -640,7 +781,11 @@ mod tests {
         for secret in (1..=6).map(|n| format!("SECRETGIF{n}")) {
             assert!(!text.contains(&secret), "{text}");
         }
-        assert!(text.contains("NETSCAPE2.0") && text.contains("ANIMEXTS1.0"));
+        // One loop count is kept: the first.
+        assert!(
+            text.contains("NETSCAPE2.0") && !text.contains("ANIMEXTS1.0"),
+            "{text}"
+        );
         assert!(
             out.windows(8).any(|w| w == b"\x21\xf9\x04\0\0\0\0\0"),
             "graphic control"

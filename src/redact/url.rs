@@ -86,6 +86,14 @@ impl Redactor {
         self.url_changed(url).unwrap_or_else(|| url.to_string())
     }
 
+    /// Whether the URL pass would change `url`, found out without counting or
+    /// remembering anything: a new redactor applies the rules, and the
+    /// secrets this one remembers are only looked for.
+    pub(super) fn url_pass_changes(&mut self, url: &str) -> bool {
+        Self::new().url_changed(url).is_some_and(|changed| changed != url)
+            || self.memory.mask_in(url, MASK).1 > 0
+    }
+
     /// [`Redactor::redact_url`], or `None` when the URL comes out as it went
     /// in (most do), so it need not be copied.
     pub(super) fn url_changed(&mut self, url: &str) -> Option<String> {
