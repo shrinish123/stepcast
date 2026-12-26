@@ -106,6 +106,10 @@ pub struct Redactor {
     /// compare with.
     #[cfg(test)]
     memory_first_only: bool,
+    /// Panic in this reading, in the middle of a pass, to test what a panic
+    /// leaves.
+    #[cfg(test)]
+    panic_in: Option<Reading>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -294,8 +298,7 @@ impl Redactor {
         // Read as an event with an AWS key ID is ([`Redactor::entry`]).
         let was = self.aws_event;
         self.aws_event = was || aws;
-        self.redact_value(value);
-        self.aws_event = was;
+        self.restoring(|r| r.redact_value(value), |r| r.aws_event = was);
         if aws {
             self.mask_aws_secrets(value);
         }
@@ -551,6 +554,14 @@ impl Redactor {
         text: &str,
         passes: &mut dyn FnMut(&mut Self, &str) -> Option<String>,
     ) -> Option<String> {
+        #[cfg(test)]
+        if self.panic_in == Some(self.mode) {
+            // As a pass that set its flags and did not get to put them back.
+            self.nesting += 1;
+            self.dry_run = true;
+            self.churning_inside = true;
+            panic!("a pass panics");
+        }
         if self.mode == Reading::New {
             let out = passes(self, text);
             let spans = self.memory.spans_in(text);
@@ -605,8 +616,17 @@ impl Redactor {
             return stages(self, text);
         }
         let (generation, hits) = (self.memory.generation(), self.hits_seen);
+        // Flags the passes set and put back around what they read; a panic
+        // in a pass skips the putting back.
+        let flags = (self.nesting, self.dry_run, self.churning_inside);
         self.mode = Reading::Main;
-        let first = self.restoring(|r| stages(r, text), |r| r.mode = Reading::Entry);
+        let first = self.restoring(
+            |r| stages(r, text),
+            |r| {
+                r.mode = Reading::Entry;
+                (r.nesting, r.dry_run, r.churning_inside) = flags;
+            },
+        );
         #[cfg(test)]
         if self.memory_first_only {
             return first;
@@ -621,26 +641,27 @@ impl Redactor {
         let count = self.count;
         let frozen = std::mem::replace(&mut self.memory.frozen, true);
         self.mode = Reading::New;
-        let extra = self.restoring(
-            |r| {
-                let second = stages(r, text);
-                let mut extra = r.memory.spans_in(text);
-                if let Some(second) = second
-                    && let Some(ranges) = text::masked_ranges(text, &second)
-                {
-                    extra.extend(ranges);
-                }
-                extra
-            },
-            // What the first reading left, so the readings after this one
-            // are made as before.
-            |r| {
-                r.mode = Reading::Entry;
-                r.memory.frozen = frozen;
-                r.count = count;
-                r.memory.restore_search_state(search);
-            },
-        );
+        // A panic in the second reading is caught: the first reading is the
+        // entry's result then, and the event is not lost.
+        let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let r = &mut *self;
+            let second = stages(r, text);
+            let mut extra = r.memory.spans_in(text);
+            if let Some(second) = second
+                && let Some(ranges) = text::masked_ranges(text, &second)
+            {
+                extra.extend(ranges);
+            }
+            extra
+        }));
+        // What the first reading left, so the readings after this one are
+        // made as before.
+        self.mode = Reading::Entry;
+        self.memory.frozen = frozen;
+        self.count = count;
+        self.memory.restore_search_state(search);
+        (self.nesting, self.dry_run, self.churning_inside) = flags;
+        let Ok(extra) = second else { return first };
         let base = first.clone().unwrap_or_else(|| text.to_string());
         match text::with_masks(text, &base, extra) {
             Some(out) if out != base => {
@@ -734,8 +755,7 @@ impl Redactor {
         let aws = holds_aws_key_id(params) || cut_in_aws_key_id(method, params);
         let was = self.aws_event;
         self.aws_event = was || aws;
-        let verdict = cdp::redact(self, method, params);
-        self.aws_event = was;
+        let verdict = self.restoring(|r| cdp::redact(r, method, params), |r| r.aws_event = was);
         if aws && verdict == Verdict::Keep {
             self.mask_aws_secrets(params);
         }
@@ -1511,21 +1531,43 @@ mod tests {
     fn a_panic_in_a_reading_leaves_the_redactor_as_it_was() {
         // The host catches a panic in one event and goes on with the same
         // redactor: one stuck in the second reading would read every entry
-        // after it that way only, and remember nothing.
+        // after it that way only, and remember nothing; flags a pass set
+        // (nesting, a dry run, a churning cookie, an AWS event) would stay
+        // set for every event after it.
+        let text = "x hunter22 y";
         for panic_in in [Reading::Main, Reading::New] {
             let (mut r, mut old) = new_and_old(&["password=hunter22"]);
-            // As the first reading left it: a panic in the second puts back
-            // what that one took.
-            let _ = old.redact_text_changed("x hunter22 y", text::TextKind::Free);
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                r.entry("x hunter22 y", |r, text| {
-                    assert_ne!(r.mode, panic_in, "a pass panics");
-                    r.redact_text_changed(text, text::TextKind::Free)
-                })
-            }));
-            assert!(result.is_err());
+            let expected = old.redact_text(text);
+            r.panic_in = Some(panic_in);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.redact_text(text)));
+            match panic_in {
+                // The redactor's own reading: the panic goes on, to the host.
+                Reading::Main => assert!(result.is_err()),
+                // Only the second reading: the entry is the first reading.
+                _ => assert_eq!(result.ok().as_deref(), Some(expected.as_str())),
+            }
+            // In events and JSON values with an AWS key ID: only the first
+            // reading, so only a panic there.
+            if panic_in == Reading::Main {
+                let mut value = json!({"m": "x hunter22 y AKIAIOSFODNN7EXAMPLE"});
+                let mut event = json!({"type": "log", "args": [{"type": "string", "value": "x hunter22 y AKIAIOSFODNN7EXAMPLE"}]});
+                assert!(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.redact_json(&mut value)))
+                        .is_err()
+                );
+                assert!(!r.aws_event);
+                assert!(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        r.redact_cdp_event("Runtime.consoleAPICalled", &mut event)
+                    }))
+                    .is_err()
+                );
+                assert!(!r.aws_event);
+            }
+            r.panic_in = None;
             assert_eq!(r.mode, Reading::Entry);
             assert!(!r.memory.frozen);
+            assert_eq!((r.nesting, r.dry_run, r.churning_inside), (0, false, false));
             if panic_in == Reading::New {
                 assert_eq!(r.memory.search_state(), old.memory.search_state());
             }
