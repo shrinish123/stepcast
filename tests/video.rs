@@ -228,7 +228,10 @@ fn the_video_stops_at_its_size_limit_and_the_session_goes_on() {
         ),
         "{html}"
     );
-    assert!(html.contains("1.0s, by screencast"), "{html}");
+    assert!(
+        html.contains("Recorded, 1.0s by screencast"),
+        "the Info pane: {html}"
+    );
 }
 
 #[test]
@@ -244,13 +247,19 @@ fn a_small_video_is_embedded_and_synced_with_the_steps() {
     assert!(html.contains("data-at=\"1500\""));
     assert!(html.contains("data-at=\"3000\""));
     assert!(html.contains("aria-label=\"Show the video at 1.5s\""));
-    assert!(html.contains("The video isn't redacted"));
-    assert!(html.contains("3.7s, by tab capture"));
-    assert!(html.contains("Screenshots and the video show the page"));
+    // The footer says the video isn't redacted, and links to the Info
+    // pane's Redaction group; the player needs no caption (its length is on
+    // its own controls) and no note of its own.
+    assert!(html.contains(
+        "Known secrets in text were redacted. Screenshots, the video and page images are not redacted."
+    ));
+    assert!(html.contains(r##"<a href="#info-redaction">About redaction</a>"##));
+    assert!(!html.contains("3.7s, by tab capture"), "no caption on the player");
+    assert!(!html.contains("video-note"));
     assert!(policy(&html).contains("media-src data:;"), "{}", policy(&html));
     assert!(!policy(&html).contains("'self'"));
     // Played from inside the page, so there is nothing to miss beside it.
-    assert!(!html.contains("class=\"video-note video-missing\""));
+    assert!(!html.contains("class=\"video-missing\""));
 }
 
 #[test]
@@ -270,7 +279,7 @@ fn a_large_video_plays_from_beside_the_report_unless_embedding_is_asked_for() {
     assert!(html.contains("src=\"video.webm\""), "{html}");
     assert!(!html.contains("data:video/webm"));
     assert!(policy(&html).contains("media-src 'self' file:;"));
-    assert!(html.contains("class=\"video-note video-missing\" role=\"alert\" hidden"));
+    assert!(html.contains("class=\"video-missing\" role=\"alert\" hidden"));
 
     // `stepcast report --embed-video`: one file, whatever the size.
     let html = build(&dir, VideoMode::Embed);
@@ -332,7 +341,7 @@ fn a_report_without_video_is_as_before() {
     assert!(!html.contains("data-at="));
     assert!(html.contains("<span class=\"time\">0.2s</span>"));
     assert!(!policy(&html).contains("media-src"));
-    assert!(html.contains("Screenshots show the page"));
+    assert!(html.contains("Screenshots and page images are not redacted."));
 }
 
 #[test]
@@ -468,8 +477,11 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
     assert!(html.contains("data-offset=\"250\""));
     assert!(html.contains(r#"data-at="1500""#));
     assert!(html.contains(r#"aria-label="Show the replay and the video at 1.5s""#));
-    assert!(html.contains("The replay masks what was typed"));
-    assert!(html.contains("Screenshots and the video show the page"));
+    assert!(
+        html.contains("What was typed into secret fields"),
+        "the Info pane's Replay row"
+    );
+    assert!(html.contains("Screenshots, the video and page images are not redacted."));
     assert!(!html.contains("abcdefghij0123456789"));
 
     // The policy: every script that runs, by its hash, and the video's source.

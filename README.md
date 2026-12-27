@@ -549,7 +549,7 @@ Limits:
   Google Fonts). What
   the page had loaded before recording started is not there, so the first
   page shows empty boxes for those images and its text in another font; the
-  report says so. Without the debugger the replay gets none of these. An
+  report's Info pane says so. Without the debugger the replay gets none of these. An
   image whose address holds a secret (a signed URL) is left out. An asset
   takes at most 1 MB, and a session's at most 8 MB of the replay's 64 MB.
   Not included either: images loaded by another origin's stylesheet, and SVG
