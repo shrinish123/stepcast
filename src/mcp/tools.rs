@@ -12,6 +12,7 @@ use crate::host::control;
 use crate::host::store::{EVENTS_FILE, META_FILE};
 use crate::image::ImageFormat;
 use crate::paths::Paths;
+use crate::protocol::FailedSession;
 use crate::report::REPORT_FILE;
 use crate::report::embed::Screenshots;
 use crate::report::model::{DETAILED_REQUESTS, MAX_TEXT as MAX_BODY_CHARS};
@@ -218,7 +219,8 @@ impl Tools {
             })
             .collect();
         Ok(Output::Json(json!({
-            "stopped": true,
+            // False when a tab did not stop in time and records on.
+            "stopped": !stopped.failed.iter().any(FailedSession::is_still_recording),
             "report": stopped.reports.last(),
             "reports": stopped.reports,
             "failed": stopped.failed,
@@ -782,7 +784,7 @@ pub fn definitions() -> Vec<ToolDef> {
             input_schema: object(json!({}), &[]),
             output_schema: output(
                 json!({
-                    "stopped": {"type": "boolean"},
+                    "stopped": {"type": "boolean", "description": "False when a tab listed in `failed` is still being recorded."},
                     "report": {"type": ["string", "null"], "description": "Path of the newest report built, null when none was."},
                     "reports": {"type": "array", "items": {"type": "string"}, "description": "Every report built, oldest first."},
                     "failed": {
@@ -798,7 +800,7 @@ pub fn definitions() -> Vec<ToolDef> {
                             "required": ["session", "dir", "reason"],
                         },
                     },
-                    "sessions": {"type": "array", "items": {"type": "object"}, "description": "Every session that ended, by name: the ones with a report and the ones in `failed`."},
+                    "sessions": {"type": "array", "items": {"type": "object"}, "description": "Every session named in the reply: the ones with a report and the ones in `failed`."},
                     "next": {"type": "string"},
                 }),
                 &["stopped", "report", "reports", "failed", "sessions"],
