@@ -40,7 +40,8 @@ pub fn dir(paths: &Paths, name: &str) -> Result<PathBuf> {
 
 /// Whether the session in `dir` has ended (see the module docs).
 pub fn is_complete(dir: &Path) -> bool {
-    dir.join(META_FILE).is_file()
+    // Not through a link, which the report does not read either.
+    fs::symlink_metadata(dir.join(META_FILE)).is_ok_and(|meta| meta.is_file())
 }
 
 /// The folder of the session called `name`, for building its report. A
@@ -331,6 +332,15 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_linked_meta_json_does_not_end_a_session() {
+        let (tmp, paths) = paths_with_sessions(&["s1"]);
+        fs::write(tmp.path().join(META_FILE), "{}").unwrap();
+        std::os::unix::fs::symlink(tmp.path().join(META_FILE), paths.session("s1").join(META_FILE)).unwrap();
+        assert!(!list(&paths).unwrap()[0].complete);
+        assert!(dir_to_build(&paths, "s1", false).is_err());
     }
 
     #[test]

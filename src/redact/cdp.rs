@@ -101,6 +101,7 @@ fn apply_rules(
         }
         "Network.loadingFinished"
         | "Network.loadingFailed"
+        | "Network.requestServedFromCache"
         | "Page.loadEventFired"
         | "Page.domContentEventFired" => {
             // Timing and error codes only.

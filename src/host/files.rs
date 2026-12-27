@@ -16,7 +16,7 @@ static TEMP_FILES: AtomicU64 = AtomicU64::new(0);
 /// Writes `contents` to `path` through a temporary file in the same folder,
 /// so a reader never finds the file half written, and makes it durable: the
 /// file and then its folder are synced, so a crash of the system right after
-/// does not leave an empty file or the old one.
+/// does not leave an empty file or the old one. Only its owner can read it.
 pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     let name = path
         .file_name()
@@ -24,7 +24,11 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
         .unwrap_or_default();
     let n = TEMP_FILES.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
-    let written = File::create_new(&tmp)
+    let written = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
         .and_then(|mut file| {
             file.write_all(contents)?;
             file.sync_all()
@@ -110,6 +114,9 @@ mod tests {
         write_atomic(&path, b"two").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "two");
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+        // `latest` names a session folder, in a data folder others may read.
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

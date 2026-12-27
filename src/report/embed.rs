@@ -4,13 +4,15 @@
 //! front: each one is read and base64-encoded only while the page is written,
 //! straight into the output file. The video is read the same way, once.
 
+use crate::host::files::open_regular;
 use crate::host::video::VIDEO_FILE;
 use crate::image::ImageFormat;
 use askama::filters::HtmlSafe;
 use base64::display::Base64Display;
 use base64::engine::general_purpose::STANDARD;
 use std::fmt;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 /// The folder screenshots are saved in, inside the session folder.
@@ -43,14 +45,29 @@ impl<'a> Screenshots<'a> {
         }
         let format = ImageFormat::of_file(relative)?;
         let path = self.session_dir.join(relative);
-        // Only regular files: a link could point anywhere.
+        // Only regular files: a link could point anywhere. One that cannot
+        // be opened is as good as missing.
         let meta = fs::symlink_metadata(&path).ok()?;
-        meta.file_type().is_file().then_some(Image {
+        (meta.file_type().is_file() && open_regular(&path).is_ok()).then_some(Image {
             path,
             format,
             size: meta.len(),
         })
     }
+}
+
+/// Stands in for a screenshot that could not be read.
+const MISSING_PICTURE: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='320' height='200'>\
+    <rect width='320' height='200' fill='#e9e7e2'/>\
+    <text x='160' y='105' fill='#4d4d4d' font-family='sans-serif' font-size='16' text-anchor='middle'>\
+    Screenshot missing</text></svg>";
+
+/// The bytes of `path`, only if it is still a regular file: it was checked
+/// when it was found, and may have been swapped for a link since.
+fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    open_regular(path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// A screenshot on disk that displays as its `data:` URL.
@@ -72,6 +89,11 @@ impl Image {
         &self.path
     }
 
+    /// Opens the file, refusing a link put in its place since it was found.
+    pub fn open(&self) -> io::Result<File> {
+        open_regular(&self.path)
+    }
+
     /// Its format, as its file name says.
     pub fn format(&self) -> ImageFormat {
         self.format
@@ -80,15 +102,13 @@ impl Image {
 
 impl fmt::Display for Image {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // `Screenshots::get` saw the file; if it vanished since, rendering fails
-        // rather than writing a broken image.
-        let bytes = fs::read(&self.path).map_err(|_| fmt::Error)?;
-        write!(
-            f,
-            "data:{};base64,{}",
-            self.format.mime_type(),
-            Base64Display::new(&bytes, &STANDARD)
-        )
+        // `Screenshots::get` opened the file. Should it be gone, unreadable or a
+        // link by now, the picture says so: one screenshot must not fail the report.
+        let (mime, bytes) = match read_regular(&self.path) {
+            Ok(bytes) => (self.format.mime_type(), bytes),
+            Err(_) => ("image/svg+xml", MISSING_PICTURE.as_bytes().to_vec()),
+        };
+        write!(f, "data:{mime};base64,{}", Base64Display::new(&bytes, &STANDARD))
     }
 }
 
@@ -106,7 +126,7 @@ pub fn video(session_dir: &Path, file: &str) -> Option<Webm> {
     }
     let path = session_dir.join(VIDEO_FILE);
     let meta = fs::symlink_metadata(&path).ok()?;
-    (meta.file_type().is_file() && meta.len() > 0).then_some(Webm {
+    (meta.file_type().is_file() && meta.len() > 0 && open_regular(&path).is_ok()).then_some(Webm {
         path,
         size: meta.len(),
     })
@@ -133,7 +153,7 @@ impl Webm {
 
 impl fmt::Display for Webm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let bytes = fs::read(&self.path).map_err(|_| fmt::Error)?;
+        let bytes = read_regular(&self.path).map_err(|_| fmt::Error)?;
         write!(
             f,
             "data:video/webm;base64,{}",
@@ -207,12 +227,37 @@ mod tests {
     }
 
     #[test]
-    fn a_vanished_file_fails_to_render() {
+    fn a_file_swapped_for_a_link_is_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::create_dir_all(dir.join("shots")).unwrap();
+        fs::write(dir.join("shots/0001.jpg"), [0xff]).unwrap();
+        fs::write(dir.join(VIDEO_FILE), [0x1a]).unwrap();
+        fs::write(dir.join("secret"), "secret").unwrap();
+        let jpeg = Screenshots::new(dir).get("shots/0001.jpg").unwrap();
+        let webm = video(dir, VIDEO_FILE).unwrap();
+        for file in ["shots/0001.jpg", VIDEO_FILE] {
+            fs::remove_file(dir.join(file)).unwrap();
+            std::os::unix::fs::symlink(dir.join("secret"), dir.join(file)).unwrap();
+        }
+        assert!(jpeg.open().is_err());
+        // The link is not followed: the picture says it is missing.
+        assert!(jpeg.to_string().starts_with("data:image/svg+xml;base64,"));
+        assert!(fmt::write(&mut String::new(), format_args!("{webm}")).is_err());
+    }
+
+    #[test]
+    fn a_vanished_file_renders_as_missing() {
         let tmp = tempfile::tempdir().unwrap();
         fs::create_dir_all(tmp.path().join("shots")).unwrap();
         fs::write(tmp.path().join("shots/0001.jpg"), [0xff]).unwrap();
         let jpeg = Screenshots::new(tmp.path()).get("shots/0001.jpg").unwrap();
         fs::remove_file(tmp.path().join("shots/0001.jpg")).unwrap();
-        assert!(fmt::write(&mut String::new(), format_args!("{jpeg}")).is_err());
+        let url = jpeg.to_string();
+        let data = url
+            .strip_prefix("data:image/svg+xml;base64,")
+            .expect("a placeholder");
+        let svg = base64::Engine::decode(&STANDARD, data).unwrap();
+        assert!(String::from_utf8(svg).unwrap().contains("Screenshot missing"));
     }
 }

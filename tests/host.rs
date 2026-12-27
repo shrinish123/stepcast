@@ -3,13 +3,47 @@
 
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 use stepcast::host::{control, framing};
 use stepcast::protocol::{ControlRequest, ControlResponse, PROTOCOL, Record};
+
+/// The longest a read from the host may take. It answers at once, so one that
+/// sends nothing is waiting for a message that will not come.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The host's stdout up to a deadline: a read past it fails instead of hanging.
+struct Deadline<'a> {
+    stdout: &'a mut ChildStdout,
+    until: Instant,
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        let mut fd = libc::pollfd {
+            fd: self.stdout.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let millis = libc::c_int::try_from(left.as_millis()).unwrap_or(libc::c_int::MAX);
+        // SAFETY: `fd` is the one pollfd the count names, and lives across the call.
+        match unsafe { libc::poll(&mut fd, 1, millis) } {
+            0 => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the host sent nothing in time",
+            )),
+            // An interrupted call is retried by the caller.
+            -1 => Err(io::Error::last_os_error()),
+            _ => self.stdout.read(buf),
+        }
+    }
+}
 
 struct Host {
     child: Child,
@@ -56,10 +90,17 @@ impl Host {
         self.stdin.as_mut().unwrap().write_all(&frame).unwrap();
     }
 
+    fn stdout_within(&mut self, timeout: Duration) -> Deadline<'_> {
+        Deadline {
+            stdout: &mut self.stdout,
+            until: Instant::now() + timeout,
+        }
+    }
+
     /// Reads the next message the host sends to the extension.
     fn receive(&mut self) -> Value {
-        framing::read(&mut self.stdout)
-            .unwrap()
+        let read = framing::read(&mut self.stdout_within(READ_TIMEOUT));
+        read.unwrap_or_else(|err| panic!("reading from the host: {err:#}\nhost.log:\n{}", self.log()))
             .expect("the host closed stdout")
     }
 
@@ -109,6 +150,17 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// Whether a host accepts connections on `socket`. Its file is not enough: it
+/// appears when the socket is bound, and a connection is refused until the
+/// socket listens. The host ignores a connection that sends nothing.
+fn serving(socket: &Path) -> bool {
+    UnixStream::connect(socket).is_ok()
+}
+
+fn wait_until_served(socket: &Path) {
+    wait_until("the socket is served", || serving(socket));
+}
+
 fn records(dir: &Path) -> Vec<Record> {
     stepcast::host::store::read_records(dir).unwrap()
 }
@@ -143,7 +195,7 @@ fn a_recording_stopped_from_the_cli_is_saved_and_the_host_exits_cleanly() {
     say_hello(&mut host);
     start_session(&mut host, "s1", 3);
     let socket = host.socket();
-    wait_until("the socket is served", || socket.exists());
+    wait_until_served(&socket);
 
     let cli = thread::spawn(move || control::request(&socket, &ControlRequest::Stop).unwrap());
     assert_eq!(host.receive(), json!({"type": "stop"}));
@@ -172,6 +224,29 @@ fn a_recording_stopped_from_the_cli_is_saved_and_the_host_exits_cleanly() {
 }
 
 #[test]
+fn a_socket_file_nobody_listens_on_is_not_served_yet() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("host.sock");
+    // Bound and not listening, as the host's is between its bind and its listen:
+    // the file is there, and a connection is refused. A datagram socket stays
+    // so, where a listener dropped here could live on in a host another test
+    // is starting.
+    let _bound = UnixDatagram::bind(&socket).unwrap();
+    assert!(socket.exists());
+    assert!(!serving(&socket));
+}
+
+#[test]
+fn a_read_from_a_silent_host_fails_at_its_deadline() {
+    let mut host = Host::start();
+    let err = framing::read::<Value>(&mut host.stdout_within(Duration::from_millis(100))).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("the host sent nothing in time"),
+        "{err:#}"
+    );
+}
+
+#[test]
 fn a_killed_host_has_already_written_its_events() {
     let mut host = Host::start();
     say_hello(&mut host);
@@ -191,7 +266,7 @@ fn sigterm_saves_open_sessions() {
     start_session(&mut host, "s1", 5);
     wait_for_marks(&host, "s1", 5);
     let socket = host.socket();
-    wait_until("the socket is served", || socket.exists());
+    wait_until_served(&socket);
     host.signal(libc::SIGTERM);
     assert_eq!(host.wait_for_exit().code(), Some(128 + libc::SIGTERM));
 
@@ -224,7 +299,7 @@ fn an_extension_error_cannot_forge_or_flood_log_lines() {
     assert!(log.contains("extension error: \"line one\\n"), "{log}");
     // Nothing is left to read: the host wrote nothing to the extension.
     let mut rest = Vec::new();
-    host.stdout.read_to_end(&mut rest).unwrap();
+    host.stdout_within(READ_TIMEOUT).read_to_end(&mut rest).unwrap();
     assert!(rest.is_empty());
 }
 
@@ -252,7 +327,7 @@ fn a_browser_that_stops_reading_does_not_keep_the_host_from_saving_and_exiting()
     start_session(&mut host, "s2", 1);
     wait_for_marks(&host, "s2", 1);
     let socket = host.socket();
-    wait_until("the socket is served", || socket.exists());
+    wait_until_served(&socket);
     // Nobody reads the host's stdout: marks fill the pipe, and their writes block.
     for _ in 0..8 {
         let socket = socket.clone();
@@ -308,7 +383,7 @@ fn an_out_of_date_extension_is_logged_and_stepcast_start_refuses_it() {
     // The hello of extension 0.1.0, from before the protocol.
     host.send(json!({"type": "hello", "version": "0.1.0", "requests": true}));
     let socket = host.socket();
-    wait_until("the socket is served", || socket.exists());
+    wait_until_served(&socket);
     let start = Command::new(env!("CARGO_BIN_EXE_stepcast"))
         .arg("start")
         .env("STEPCAST_HOME", host.path(""))
@@ -339,6 +414,6 @@ fn an_out_of_date_extension_is_logged_and_stepcast_start_refuses_it() {
     host.wait_for_exit();
     // Nothing went to the extension: no hello it would not know, and no start.
     let mut rest = Vec::new();
-    host.stdout.read_to_end(&mut rest).unwrap();
+    host.stdout_within(READ_TIMEOUT).read_to_end(&mut rest).unwrap();
     assert!(rest.is_empty());
 }

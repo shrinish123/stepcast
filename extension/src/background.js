@@ -171,7 +171,9 @@ async function findTab(match) {
     // A tab already recorded answers "already recording this tab".
     return hits.find((tab) => !recorder.busy(tab.id)) ?? hits[0];
   }
-  const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  let [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  // A DevTools window that was focused last has no tab of its own.
+  if (!active) [active] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!active) throw new Error('there is no tab to record');
   return active;
 }
@@ -180,8 +182,7 @@ async function findTab(match) {
 export async function onPopupMessage(message) {
   switch (message.popup) {
     case 'status': {
-      const { lastReport } = await chrome.storage.local.get('lastReport');
-      const { reportFailed } = await chrome.storage.local.get('reportFailed');
+      const { lastReport, reportFailed } = await chrome.storage.local.get(['lastReport', 'reportFailed']);
       // Checked as a start checks them, so the popup gives the same advice;
       // only a start stops anything over it.
       const onDisk = await differingFiles();
