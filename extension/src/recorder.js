@@ -1329,7 +1329,14 @@ export class Recorder {
         );
       }
     });
-    const enables = CHILD_DOMAINS.map(([domain, enable]) => send(`${domain}.enable`, enable));
+    // A worker running already when it is followed has its console from its
+    // copies in its page's Log (see keepsCopy), not from its Runtime:
+    // enabling that makes Chrome send its whole past console again, tens of
+    // thousands of lines from a busy one, which held up the page's own.
+    const fromCopies = type === 'worker' && !waiting;
+    if (fromCopies) child.console = 'copies';
+    const domains = fromCopies ? CHILD_DOMAINS.filter(([domain]) => domain === 'Network') : CHILD_DOMAINS;
+    const enables = domains.map(([domain, enable]) => send(`${domain}.enable`, enable));
     const resumed = waiting
       ? send('Runtime.runIfWaitingForDebugger', undefined, this.timeouts.childResume).catch(async () => {
           // Let go of instead, which lets it run too; and said.
@@ -1340,11 +1347,11 @@ export class Recorder {
       : null;
     const results = await Promise.allSettled(enables);
     await Promise.all([nested, resumed]);
-    const runtime = CHILD_DOMAINS.findIndex(([domain]) => domain === 'Runtime');
+    const runtime = domains.findIndex(([domain]) => domain === 'Runtime');
     // Unless it was turned off meanwhile, as over its budget.
     if (child.console === 'pending') child.console = results[runtime].status === 'fulfilled';
     const failed = results
-      .map((result, i) => (result.status === 'rejected' ? `${CHILD_DOMAINS[i][0]}: ${messages.errorText(result.reason)}` : null))
+      .map((result, i) => (result.status === 'rejected' ? `${domains[i][0]}: ${messages.errorText(result.reason)}` : null))
       .filter(Boolean);
     if (failed.length > 0 && session.children.get(sessionId) === child && this.isCurrent(session)) {
       this.notRecorded(session, child, `Chrome did not let stepcast record it (${failed.join('; ')})`);
@@ -1451,6 +1458,7 @@ export class Recorder {
   keepsCopy(session, entry, now) {
     const id = entry?.workerId;
     let quieted = false;
+    let owner = null;
     for (const child of session.children.values()) {
       if (child.targetId !== id) continue;
       const at = entry?.timestamp;
@@ -1459,6 +1467,7 @@ export class Recorder {
       if (recorded && !child.refusedLines.has(entry?.text)) return false;
       child.refusedLines.delete(entry?.text);
       quieted = child.console === 'off';
+      owner = child;
       break;
     }
     // From before the recording began (Chrome sends a Log's past as it is
@@ -1487,7 +1496,10 @@ export class Recorder {
     }
     bucket.rate = quieted ? QUIETED_COPIES_RATE : COPIES_RATE;
     bucket.burst = quieted ? QUIETED_COPIES_BURST : COPIES_BURST;
-    return bucket.take(1, now);
+    if (bucket.take(1, now)) return true;
+    // A followed worker's line lost: said, once for the worker.
+    if (owner) this.childLeftOut(session, owner, THROTTLED);
+    return false;
   }
 
   /** Notes a worker's console line left out, whose copy in its page's Log is then kept instead (see keepsCopy). */

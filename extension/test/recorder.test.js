@@ -3975,3 +3975,17 @@ test('frames and workers running before they were followed are said to have been
   assert.deepEqual(notes, ['what the frames and workers running already did in the first 250 ms of the recording, before they were followed, was not recorded']);
   await recorder.stopAll();
 });
+
+test("a worker running already when followed has its console from its copies: its Runtime would send its whole past again", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  attachChild('W1', 'worker', 'https://cdn.test/w.js', { waiting: false });
+  await until(() => childCommands('W1').includes('Network.enable'));
+  await tick();
+  assert.deepEqual(childCommands('W1'), ['Target.setAutoAttach', 'Network.enable']);
+  host.sent = [];
+  emitFrom(null, 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: 'from its copy', timestamp: Date.now(), workerId: 'T-W1' } });
+  assert.deepEqual(host.sent.filter((m) => m.method === 'Log.entryAdded').map((m) => m.params.entry.text), ['from its copy']);
+  await recorder.stopAll();
+});
