@@ -3269,8 +3269,8 @@ test('frames and workers past their caps are let go of and said not recorded, an
   assert.deepEqual(
     host.sent.filter((m) => m.method === 'Target.notRecorded').map((m) => [m.params.stepcastTarget, m.params.reason]),
     [
-      [{ type: 'worker', origin: 'https://app.test' }, `the page had ${workers} workers recorded already`],
-      [{ type: 'iframe', origin: `https://ad${frames}.test` }, `the page had ${frames} frames on other sites recorded already`],
+      [{ type: 'worker', origin: 'https://app.test' }, `the page had ${workers} workers recorded already, so its requests were not recorded, nor its console messages and errors but for those Chrome copied into its page`],
+      [{ type: 'iframe', origin: `https://ad${frames}.test` }, `the page had ${frames} frames on other sites recorded already, so its requests were not recorded, nor its console messages and errors but for those Chrome copied into its page`],
     ],
   );
   await recorder.stopAll();
@@ -3335,7 +3335,7 @@ test("Chrome's major version is read from its user agent", () => {
   assert.equal(chromeMajor(undefined), null);
 });
 
-test("while Chrome follows the tab's workers, its copies of their console in the page's Log are left out; without, they stay", async () => {
+test("Chrome's copies of a recorded worker's console in the page's Log are left out; those of a worker not recorded stay", async () => {
   const host = fakeHost();
   const recorder = new Recorder(host);
   await recorder.start(tab());
@@ -3344,10 +3344,10 @@ test("while Chrome follows the tab's workers, its copies of their console in the
   host.sent = [];
   const copy = (workerId) => ({ entry: { source: 'worker', level: 'info', text: 'password hunter2', workerId } });
   emitFrom(null, 'Log.entryAdded', copy('T-W1'));
-  // One of a worker that is in no list (a failed or slow attach) is left out too: it is said not recorded.
+  // One of a worker that is not recorded is all there is of its line.
   emitFrom(null, 'Log.entryAdded', copy('T-OTHER'));
   emitFrom(null, 'Log.entryAdded', { entry: { source: 'javascript', level: 'error', text: 'boom' } });
-  assert.deepEqual(host.sent.map((m) => m.params.entry.text), ['boom']);
+  assert.deepEqual(host.sent.map((m) => m.params.entry.text), ['password hunter2', 'boom']);
   await recorder.stopAll();
   // Where Chrome follows no child, the copy is all there is of a worker's console, as before.
   const old = fakeHost();
@@ -3412,7 +3412,7 @@ test('a service worker, which other tabs share, is let go on, let go of and said
   assert.deepEqual(notes, [{ stepcastTarget: { type: 'service_worker', origin: 'https://app.test' }, reason: SHARED_NOT_RECORDED }]);
 });
 
-test("Chrome's copies of the console of a frame's workers in the frame's Log are left out, whatever became of the worker", async () => {
+test("Chrome's copies of a recorded worker's console in its frame's Log are left out; a worker not followed keeps them", async () => {
   const host = fakeHost();
   const recorder = new Recorder(host);
   await recorder.start(tab());
@@ -3424,13 +3424,13 @@ test("Chrome's copies of the console of a frame's workers in the frame's Log are
   emitFrom('F1', 'Log.entryAdded', copy('T-W1'));
   await released('W1');
   emitFrom('F1', 'Log.entryAdded', copy('T-W1'));
-  emitFrom('F1', 'Log.entryAdded', copy('T-NEVER-ATTACHED'));
+  emitFrom('F1', 'Log.entryAdded', { ...copy('T-NEVER-ATTACHED'), entry: { ...copy('T-NEVER-ATTACHED').entry, text: 'not followed' } });
   emitFrom('F1', 'Log.entryAdded', { entry: { source: 'network', level: 'error', text: 'net::ERR_FAILED' } });
-  assert.deepEqual(host.sent.map((m) => m.params.entry.text), ['net::ERR_FAILED']);
+  assert.deepEqual(host.sent.map((m) => m.params.entry.text), ['not followed', 'net::ERR_FAILED'], "only the recorded worker's copies are left out");
   await recorder.stopAll();
 });
 
-test("a worker whose Runtime domain could not be enabled is said not recorded, and its copies are left out", async () => {
+test("a worker whose Runtime domain could not be enabled is said not recorded, and its copies are kept: all there is of its console", async () => {
   const host = fakeHost();
   const recorder = new Recorder(host);
   await recorder.start(tab());
@@ -3440,14 +3440,14 @@ test("a worker whose Runtime domain could not be enabled is said not recorded, a
   await until(() => recorder.sessions.get(7).children.get('W1').console === false);
   host.sent = [];
   emitFrom(null, 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: 'password hunter2', workerId: 'T-W1' } });
-  assert.deepEqual(host.sent, []);
+  assert.deepEqual(host.sent.map((m) => m.params.entry.text), ['password hunter2']);
   const notes = host.all.filter((m) => m.method === 'Target.notRecorded').map((m) => m.params);
   assert.equal(notes.length, 1);
   assert.match(notes[0].reason, /Runtime: Runtime.enable failed in the child/);
   await recorder.stopAll();
 });
 
-test("a frame whose workers Chrome refuses to follow says so, and their copies are left out", async () => {
+test("a frame whose workers Chrome refuses to follow says so, and their copies are kept", async () => {
   const host = fakeHost();
   const recorder = new Recorder(host);
   await recorder.start(tab());
@@ -3464,7 +3464,7 @@ test("a frame whose workers Chrome refuses to follow says so, and their copies a
   assert.equal(note.reason, 'Chrome refused to follow the workers of the frame that started it (Not allowed)');
   host.sent = [];
   emitFrom('F1', 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: 'password hunter2', workerId: 'T-W9' } });
-  assert.deepEqual(host.sent, []);
+  assert.deepEqual(host.sent.map((m) => m.params.entry.text), ['password hunter2']);
   await recorder.stopAll();
 });
 
@@ -3481,7 +3481,7 @@ test("a child whose resume does not come in time is let go of, forgotten and sai
   ]);
   host.sent = [];
   emitFrom(null, 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: 'password hunter2', workerId: 'T-W1' } });
-  assert.deepEqual(host.sent, []);
+  assert.deepEqual(host.sent.map((m) => m.params.entry.text), ['password hunter2'], 'its copies are all there is of its console');
   fake.commandGates['Runtime.runIfWaitingForDebugger'].resolve();
   await recorder.stopAll();
 });
@@ -3806,26 +3806,84 @@ test('a worker logging many times its budget is stopped at the source within its
   await recorder.stopAll();
 });
 
-test("Chrome's copies of the workers' console are left out from the start, before they are followed; kept if Chrome refuses to follow them", async () => {
+test("a copy of a worker's line from before its own console was recorded is kept; one after, left out", async () => {
   const host = fakeHost();
   const recorder = new Recorder(host);
-  fake.commandGates['Target.setAutoAttach'] = deferred();
-  const started = recorder.start(tab());
-  await called('Target.setAutoAttach');
-  const copy = { entry: { source: 'worker', level: 'info', text: 'password hunter2', workerId: 'T-W' } };
-  emitFrom(null, 'Log.entryAdded', copy);
-  fake.commandGates['Target.setAutoAttach'].resolve();
-  await started;
-  assert.equal(host.all.some((m) => m.params?.entry?.text === 'password hunter2'), false);
+  await recorder.start(tab());
+  attachChild('W1', 'worker', 'https://app.test/w.js');
+  await released('W1');
+  const since = recorder.sessions.get(7).children.get('W1').since;
+  host.sent = [];
+  const copy = (text, timestamp) => ({ entry: { source: 'worker', level: 'info', text, timestamp, workerId: 'T-W1' } });
+  emitFrom(null, 'Log.entryAdded', copy('before it was followed', since - 500));
+  emitFrom(null, 'Log.entryAdded', copy('after', since + 500));
+  assert.deepEqual(host.sent.map((m) => m.params.entry.text), ['before it was followed']);
   await recorder.stopAll();
-  delete fake.commandGates['Target.setAutoAttach'];
-  const refused = fakeHost();
-  const other = new Recorder(refused);
-  fake.failCommand = 'Target.setAutoAttach';
-  await other.start(tab());
-  emitFrom(null, 'Log.entryAdded', copy);
-  assert.equal(refused.all.some((m) => m.params?.entry?.text === 'password hunter2'), true, 'all there is of it');
-  await other.stopAll();
+});
+
+test("copies of a quieted worker's console are kept within a small budget, and its errors always", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  attachChild('W1', 'worker', 'https://app.test/hot.js');
+  await released('W1');
+  for (let n = 0; n < 150; n += 1) emitFrom('W1', 'Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value: `hot ${n}` }] });
+  assert.equal(recorder.sessions.get(7).children.get('W1').console, 'off');
+  host.sent = [];
+  for (let n = 0; n < 50; n += 1) emitFrom(null, 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: `copy ${n}`, workerId: 'T-W1' } });
+  emitFrom(null, 'Log.entryAdded', { entry: { source: 'worker', level: 'error', text: 'Uncaught Error: boom', workerId: 'T-W1' } });
+  const texts = host.sent.map((m) => m.params.entry.text);
+  assert.ok(texts.length > 1 && texts.length <= 12, String(texts.length));
+  assert.equal(texts.at(-1), 'Uncaught Error: boom');
+  await recorder.stopAll();
+});
+
+test("a child's errors and exceptions are kept beyond its console budget", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  attachChild('F1', 'iframe', 'https://pay.test/');
+  await released('F1');
+  for (let n = 0; n < 45; n += 1) emitFrom('F1', 'Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value: `line ${n}` }] });
+  host.sent = [];
+  emitFrom('F1', 'Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value: 'over' }] });
+  emitFrom('F1', 'Runtime.consoleAPICalled', { type: 'error', args: [{ type: 'string', value: 'card declined' }] });
+  emitFrom('F1', 'Runtime.exceptionThrown', { exceptionDetails: { text: 'Uncaught', exception: { description: 'Error: payment failed' } } });
+  await until(() => host.sent.filter((m) => m.method !== 'Target.notRecorded').length === 2);
+  assert.deepEqual(host.sent.filter((m) => m.method !== 'Target.notRecorded').map((m) => m.method), ['Runtime.consoleAPICalled', 'Runtime.exceptionThrown']);
+  await recorder.stopAll();
+});
+
+test("a burst of requests within one second never lets a child go; the page's own worker is never let go of", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  const session = recorder.sessions.get(7);
+  session.topOrigin = 'https://app.test';
+  attachChild('F1', 'iframe', 'https://pay.test/');
+  attachChild('W1', 'worker', 'https://app.test/w.js');
+  await Promise.all([released('F1'), released('W1')]);
+  for (let n = 0; n < 40; n += 1) emitFrom('F1', 'Network.requestWillBeSent', { requestId: `b${n}`, type: 'Fetch', request: { url: 'https://pay.test/x' } });
+  assert.equal(session.children.has('F1'), true, 'a one-second burst');
+  const worker = session.children.get('W1');
+  worker.limits.hot.request.seconds = 3;
+  worker.limits.hot.request.start = Date.now();
+  for (let n = 0; n < 40; n += 1) emitFrom('W1', 'Network.requestWillBeSent', { requestId: `w${n}`, type: 'Fetch', request: { url: 'https://app.test/x' } });
+  assert.equal(session.children.has('W1'), true);
+  await recorder.stopAll();
+});
+
+test('a quieted console is turned on again after a while', async () => {
+  const recorder = new Recorder(fakeHost(), { consoleCoolDownMs: 20 });
+  await recorder.start(tab());
+  attachChild('W1', 'worker', 'https://app.test/hot.js');
+  await released('W1');
+  for (let n = 0; n < 150; n += 1) emitFrom('W1', 'Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value: `hot ${n}` }] });
+  const child = recorder.sessions.get(7).children.get('W1');
+  assert.equal(child.console, 'off');
+  await until(() => child.console === true);
+  assert.deepEqual(childCommands('W1').filter((m) => /\.(enable|disable)$/.test(m)).slice(-4), ['Runtime.disable', 'Log.disable', 'Runtime.enable', 'Log.enable']);
+  await recorder.stopAll();
 });
 
 test("a frame's Log flooded with copies of its workers' console is turned off at the source, its console still recorded", async () => {
@@ -3840,5 +3898,33 @@ test("a frame's Log flooded with copies of its workers' console is turned off at
   host.sent = [];
   emitFrom('F1', 'Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value: 'own' }] });
   assert.deepEqual(host.sent.map((m) => m.params.args[0].value), ['own']);
+  await recorder.stopAll();
+});
+
+test("idle children take no share: one busy frame among 39 quiet ones gets a busy frame's budget", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  for (let n = 0; n < 39; n += 1) attachChild(`AD${n}`, 'iframe', `https://ad${n}.test/`);
+  attachChild('PAY', 'iframe', 'https://pay.test/');
+  await released('PAY');
+  host.sent = [];
+  for (let n = 0; n < 12; n += 1) emitFrom('PAY', 'Network.requestWillBeSent', { requestId: `p${n}`, type: 'Fetch', request: { url: 'https://pay.test/x' } });
+  assert.equal(host.sent.filter((m) => m.method === 'Network.requestWillBeSent').length, 12);
+  await recorder.stopAll();
+});
+
+test('frames and workers running before they were followed are said to have been missed for that long, once', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  const session = recorder.sessions.get(7);
+  assert.ok(session.followedAt >= session.startedAt);
+  session.startedAt = session.followedAt - 250;
+  attachChild('F1', 'iframe', 'https://widget.test/', { waiting: false });
+  attachChild('F2', 'iframe', 'https://other.test/', { waiting: false });
+  await until(() => host.sent.some((m) => m.method === 'Target.notRecorded'));
+  const notes = host.sent.filter((m) => m.method === 'Target.notRecorded').map((m) => m.params.reason);
+  assert.deepEqual(notes, ['what the frames and workers running already did in the first 250 ms of the recording, before they were followed, was not recorded']);
   await recorder.stopAll();
 });

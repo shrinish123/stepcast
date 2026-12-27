@@ -245,10 +245,10 @@ recorded none of them. 27 Dec 2026, an Embody Linux machine (4 cores,
 Chrome for Testing 159), 3 runs of 15 s each, medians [min–max], machine
 otherwise idle. The extension process's own CPU (OS) column is not
 measured on Linux, so the worker's (from the trace) stands in. On `frames`
-main records Chrome's copy of the dedicated worker's console in the page's
-Log, with 38 `console.log('password', pw)` values unmasked in it (issue
-#86), and nothing else of the frame or the workers. The service and shared
-workers are said not recorded.
+main records Chrome's text copy of the dedicated worker's console in the
+page's Log (in these runs, before #94 masked such copies, with 38
+`console.log('password', pw)` values in it) and nothing else of the frame
+or the workers. The service and shared workers are said not recorded.
 
 | scenario | variant | worker CPU ms/s | browser CPU (OS) ms/s | all CPU (OS) ms/s | host msgs/s | host KB/s | worker heap MB |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -265,8 +265,11 @@ workers are said not recorded.
   differs.
 - Each child has budgets of its own for console messages (10 a second,
   64 KiB), requests (4 a second) and their bodies (one read at a time,
-  8 MiB in all), and its fair share of all children's (30 messages,
-  12 requests, 256 KiB a second). One far over a budget is stopped at the
-  source: its console (Runtime and Log turned off), or itself (let go of).
+  8 MiB in all), and its fair share of the children active in the last
+  5 s (30 messages, 12 requests, 256 KiB a second). Errors, failed
+  assertions, exceptions and failed requests are kept beyond those, 10 a
+  second each. One far over its console budget has its console turned off
+  at the source for 10 s at a time; one over its request budget for 3 s
+  running is let go of, but never the page's own worker.
   The recorder follows 48 frames and 16 workers at most, and the host saves
   128 MiB of their events at most.

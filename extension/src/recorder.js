@@ -180,17 +180,38 @@ export const SHARED_NOT_RECORDED = 'every tab of its site can use it, so recordi
 /** Why some of a child's requests and console messages were left out (see src/child-limits.js). */
 export const THROTTLED = `it sent more than its share of what stepcast records of frames and workers (${ALL_CONSOLE} console messages and ${ALL_REQUESTS} requests a second for all of them), so some of its requests and console messages were left out; its failed requests are kept`;
 /** Why a child's console is no longer recorded: it stayed over its budget (see src/child-limits.js). */
-export const QUIETED = 'it logged far more than stepcast records for several seconds, so its console was no longer recorded';
+export const QUIETED =
+  'it logged far more than stepcast records, so its console messages and errors were not recorded for a while (ten seconds at a time), but for the errors Chrome copied into its page';
 /** Why a child's Log is no longer recorded: Chrome copied its workers' console into it far too fast. */
 export const LOG_OFF =
   "Chrome copied its workers' console into its Log far too fast, so its Log (messages of the browser, such as failed loads) was no longer recorded";
 /** Why a child is no longer followed: its requests stayed over their budget. */
-export const LET_GO_HOT = 'it made far more requests than stepcast records for several seconds, so it was no longer followed';
+export const LET_GO_HOT =
+  'it made far more requests than stepcast records for several seconds running, so it was no longer followed: none of its later requests, console messages or errors were recorded';
 /** Why a child that did not start in time was let go of. */
 export const NOT_STARTED = 'it did not start in time once followed, so it was let go of';
 /** Failed requests (400 or above, or not answered) of children kept beyond their budgets, a second and in a burst. */
 const ERROR_STUBS_RATE = 10;
 const ERROR_STUBS_BURST = 40;
+/** Console errors, failed assertions and exceptions of children kept beyond their budgets, a second and in a burst. */
+const ERRORS_RATE = 10;
+const ERRORS_BURST = 40;
+/** How long a child's console stays off once it was over its budget (see stopIfHot), before it is turned on again. */
+const CONSOLE_COOL_DOWN_MS = 10000;
+/** A child that sent nothing for this long takes no share of the children's budgets (see activeChildren). */
+const ACTIVE_MS = 5000;
+/**
+ * Chrome's copies, in a Log, of the console of one worker whose own console
+ * is not being recorded (past the cap, not followed yet, or turned off)
+ * kept a second and in a burst; errors always.
+ */
+const COPIES_RATE = 20;
+const COPIES_BURST = 60;
+/** The same, for a worker whose console was turned off as over its budget. */
+const QUIETED_COPIES_RATE = 2;
+const QUIETED_COPIES_BURST = 10;
+/** Workers whose copies are counted at once, at most. */
+const MAX_COPY_BUCKETS = 500;
 /** How long an ExtraInfo event of a request not seen start is held, to learn whose request it is. */
 const EXTRA_HOLD_MS = 2000;
 /** ExtraInfo events held at most. */
@@ -338,6 +359,13 @@ const MAX_REFUSED_PENDING = 100;
 function remember(set, id) {
   set.add(id);
   if (set.size > KEPT_CHILD_REQUESTS) set.delete(set.values().next().value);
+}
+
+/** Whether a console event is an error: console.error or console.assert, an exception, or a Log entry of level error. */
+function isConsoleError(method, params) {
+  if (method === 'Runtime.exceptionThrown') return true;
+  if (method === 'Runtime.consoleAPICalled') return params?.type === 'error' || params?.type === 'assert';
+  return params?.entry?.level === 'error';
 }
 
 /** Whether a console event is Chrome's copy, in a page's or frame's Log, of what one of its dedicated workers logged. */
@@ -724,6 +752,17 @@ class Session {
     this.childrenFollowed = false;
     /** Whether Chrome refused to follow them (Target.setAutoAttach failed). */
     this.childrenRefused = false;
+    /** The children's console errors and exceptions kept beyond their budgets (see onChildEvent). */
+    this.childErrors = new TokenBucket(ERRORS_RATE, ERRORS_BURST);
+    /** Chrome's copies of workers' console kept, by worker target id (see keepsCopy). */
+    this.copyBuckets = new Map();
+    /** The children active lately, counted at most once a second (see activeChildren). */
+    this.active = { at: 0, count: 0 };
+    /** When the session started, and when Chrome began following its frames and workers. */
+    this.startedAt = 0;
+    this.followedAt = 0;
+    /** Whether the gap between the two was said (see onChildAttached). */
+    this.gapSaid = false;
     /** The children's console messages waiting to be sent in order, apart from the page's (see postConsole). */
     this.childConsole = { consoleSent: Promise.resolve(), consoleWaiting: 0, expanding: 0 };
     /** Children's events left out by those limits. */
@@ -743,7 +782,7 @@ export class Recorder {
    * @param {import('./native-host.js').NativeHost} host
    * @param {{startTimeoutMs?: number, scriptTimeoutMs?: number, shotTimeoutMs?: number, settle?: object,
    *   reattachDelayMs?: number, visibleTabIntervalMs?: number, bodyTimeoutMs?: number, bodyDrainMs?: number,
-   *   expandTimeoutMs?: number, childResumeTimeoutMs?: number, childSessions?: boolean}} [timeouts]
+   *   expandTimeoutMs?: number, childResumeTimeoutMs?: number, consoleCoolDownMs?: number, childSessions?: boolean}} [timeouts]
    *   for tests; `settle` is the
    *   Settler's options (src/settle.js); `childSessions` whether to record
    *   frames on other sites and workers (by default, where Chrome can)
@@ -764,6 +803,7 @@ export class Recorder {
       expand: timeouts.expandTimeoutMs ?? EXPAND_TIMEOUT_MS,
       flush: timeouts.flushGraceMs ?? FLUSH_GRACE_MS,
       childResume: timeouts.childResumeTimeoutMs ?? CHILD_RESUME_TIMEOUT_MS,
+      consoleCoolDown: timeouts.consoleCoolDownMs ?? CONSOLE_COOL_DOWN_MS,
     };
     this.settleOptions = timeouts.settle ?? {};
     const major = chromeMajor();
@@ -1025,6 +1065,7 @@ export class Recorder {
     this.notice = null;
     const t = Date.now();
     session.navigations = new Navigations(t);
+    session.startedAt = t;
     this.host.send(messages.sessionStart(session.id, t, tab, request, limits));
     for (const message of session.notRecordedWaiting.splice(0)) this.post(session, message);
     if (session.debuggerFree) {
@@ -1156,6 +1197,7 @@ export class Recorder {
       return;
     }
     try {
+      session.followedAt = Date.now();
       await chrome.debugger.sendCommand(session.target, 'Target.setAutoAttach', AUTO_ATTACH);
       session.childrenFollowed = true;
     } catch (error) {
@@ -1242,12 +1284,27 @@ export class Recorder {
     if (!wanted || this.childrenOfType(session, type) >= cap) {
       if (wanted) {
         const kinds = type === 'iframe' ? 'frames on other sites' : 'workers';
-        this.notRecorded(session, child, `the page had ${cap} ${kinds} recorded already`);
+        this.notRecorded(
+          session,
+          child,
+          `the page had ${cap} ${kinds} recorded already, so its requests were not recorded, nor its console messages and errors but for those Chrome copied into its page`,
+        );
       }
       await this.letGo(through, debuggee, waiting);
       return;
     }
     session.children.set(sessionId, child);
+    // One running already when Chrome began following the tab's frames and
+    // workers (after the start screenshot): what it did before was missed.
+    if (!waiting && !session.gapSaid && session.followedAt > session.startedAt && Date.now() - session.followedAt < 3000) {
+      session.gapSaid = true;
+      const ms = Math.round(session.followedAt - session.startedAt);
+      this.notRecorded(
+        session,
+        null,
+        `what the frames and workers running already did in the first ${ms} ms of the recording, before they were followed, was not recorded`,
+      );
+    }
     const send = (method, commandParams, ms = this.timeouts.start) =>
       withTimeout(chrome.debugger.sendCommand(debuggee, method, commandParams), ms, 'it did not answer');
     // A worker a frame on another site starts is that frame's child. Asked
@@ -1275,7 +1332,8 @@ export class Recorder {
     const results = await Promise.allSettled(enables);
     await Promise.all([nested, resumed]);
     const runtime = CHILD_DOMAINS.findIndex(([domain]) => domain === 'Runtime');
-    child.console = results[runtime].status === 'fulfilled';
+    // Unless it was turned off meanwhile, as over its budget.
+    if (child.console === 'pending') child.console = results[runtime].status === 'fulfilled';
     const failed = results
       .map((result, i) => (result.status === 'rejected' ? `${CHILD_DOMAINS[i][0]}: ${messages.errorText(result.reason)}` : null))
       .filter(Boolean);
@@ -1370,6 +1428,50 @@ export class Recorder {
     }
   }
 
+  /**
+   * Whether Chrome's copy, in a Log, of what a worker logged (`entry`) is
+   * kept. It is left out where the worker's console is recorded from its
+   * own session (a child whose Runtime is on, or being turned on, since
+   * before the line was logged): the same line twice. Otherwise it is all
+   * there is of the line (a worker past the cap, one not followed yet, one
+   * whose console is off or failed), and kept, within COPIES_RATE a worker,
+   * QUIETED_COPIES_RATE for one whose console was turned off as over its
+   * budget; an error always. The host masks a copy's text as console
+   * arguments (#94).
+   */
+  keepsCopy(session, entry, now) {
+    const id = entry?.workerId;
+    let quieted = false;
+    for (const child of session.children.values()) {
+      if (child.targetId !== id) continue;
+      const at = entry?.timestamp;
+      if ((child.console === true || child.console === 'pending') && !(Number.isFinite(at) && at < child.since)) return false;
+      quieted = child.console === 'off';
+      break;
+    }
+    if (entry?.level === 'error') return true;
+    const key = typeof id === 'string' ? id : '';
+    let bucket = session.copyBuckets.get(key);
+    if (!bucket) {
+      bucket = new TokenBucket(COPIES_RATE, COPIES_BURST, now);
+      session.copyBuckets.set(key, bucket);
+      if (session.copyBuckets.size > MAX_COPY_BUCKETS) session.copyBuckets.delete(session.copyBuckets.keys().next().value);
+    }
+    bucket.rate = quieted ? QUIETED_COPIES_RATE : COPIES_RATE;
+    bucket.burst = quieted ? QUIETED_COPIES_BURST : COPIES_BURST;
+    return bucket.take(1, now);
+  }
+
+  /** The children that sent anything in the last ACTIVE_MS, at least 1, among which their budgets are shared. */
+  activeChildren(session, now) {
+    if (now - session.active.at >= 1000) {
+      let n = 0;
+      for (const child of session.children.values()) if (now - (child.lastActive ?? 0) < ACTIVE_MS) n += 1;
+      session.active = { at: now, count: Math.max(1, n) };
+    }
+    return session.active.count;
+  }
+
   /** The debugger session the request `requestId` came from: a child's, or the tab's. */
   debuggeeOf(session, requestId) {
     return session.childRequests.get(requestId)?.debuggee ?? session.target;
@@ -1406,10 +1508,13 @@ export class Recorder {
       const at = params?.timestamp ?? params?.entry?.timestamp;
       if (Number.isFinite(at) && at < child.since) return;
       // Chrome copies the console of a worker it starts into its Log too, as
-      // text. Its workers are followed (each recorded from its own session,
-      // or said not recorded), so the copy is left out: the same lines
-      // again, which mask worse as text.
+      // text: kept only where the worker's own console is not recorded (see
+      // keepsCopy).
       if (isWorkerCopy(method, params)) {
+        if (this.keepsCopy(session, params.entry, now)) {
+          this.postConsole(session, now, method, params, child);
+          return;
+        }
         // Copies of busy workers can come by the hundred a second: past
         // that, the child's Log is turned off at the source, as its
         // console's is when it stays over its budget (see childOverLimit).
@@ -1427,9 +1532,14 @@ export class Recorder {
         this.stopIfHot(session, child, 'console');
         return;
       }
-      if (!child.limits.admit('console', consoleBytes(method, params), session.children.size, now)) {
-        this.childOverLimit(session, child, 'console');
-        return;
+      child.lastActive = now;
+      if (!child.limits.admit('console', consoleBytes(method, params), this.activeChildren(session, now), now)) {
+        // An error, a failed assertion or an exception is kept beyond the
+        // budget, as a failed request is (see admitChildRequest).
+        if (!(isConsoleError(method, params) && session.childErrors.take(1, now))) {
+          this.childOverLimit(session, child, 'console');
+          return;
+        }
       }
       this.postConsole(session, now, method, params, child);
     } else if (method.startsWith('Network.') && RECORDED_EVENTS.has(method)) {
@@ -1485,7 +1595,8 @@ export class Recorder {
       return false;
     }
     if (method !== 'Network.requestWillBeSent') return true;
-    if (child.limits.admit('request', 0, session.children.size, now)) {
+    child.lastActive = now;
+    if (child.limits.admit('request', 0, this.activeChildren(session, now), now)) {
       remember(child.admitted, id);
       return true;
     }
@@ -1529,7 +1640,21 @@ export class Recorder {
       child.console = 'off';
       for (const domain of ['Runtime', 'Log']) chrome.debugger.sendCommand(child.debuggee, `${domain}.disable`).catch(() => {});
       this.childLeftOut(session, child, QUIETED);
-    } else if (stream === 'request' && session.children.get(child.sessionId) === child) {
+      // Turned on again after a while: a page that logged a burst at its
+      // start is recorded again once it calms down.
+      setTimeout(() => {
+        if (!this.isCurrent(session) || session.stopping || session.children.get(child.sessionId) !== child) return;
+        child.console = true;
+        child.limits = new ChildLimits();
+        child.since = Date.now();
+        for (const domain of ['Runtime', 'Log']) chrome.debugger.sendCommand(child.debuggee, `${domain}.enable`).catch(() => {});
+      }, this.timeouts.consoleCoolDown);
+    } else if (
+      stream === 'request' &&
+      session.children.get(child.sessionId) === child &&
+      // The page's own worker is part of the page: never let go of.
+      !(child.type === 'worker' && child.tag.origin !== undefined && child.tag.origin === session.topOrigin)
+    ) {
       const through = child.parent === null ? session.target : { tabId: session.target.tabId, sessionId: child.parent };
       this.onChildDetached(session, child.sessionId);
       this.childLeftOut(session, child, LET_GO_HOT);
@@ -1896,12 +2021,9 @@ export class Recorder {
     }
     if (CONSOLE_EVENTS.has(method)) {
       // Chrome copies a dedicated worker's console into its page's Log, as
-      // text. Where Chrome follows the tab's workers, each is recorded from
-      // its own session or said not recorded, so the copy is left out (from
-      // the start, before they are followed, too): it would be the same
-      // lines again, and its text masks worse. Kept only where Chrome
-      // cannot or will not follow them, as all there is of their console.
-      if (isWorkerCopy(method, params) && (session.stopping || (this.childSessions && !session.childrenRefused))) return;
+      // text: kept only where the worker's own console is not recorded (see
+      // keepsCopy).
+      if (isWorkerCopy(method, params) && (session.stopping || !this.keepsCopy(session, params.entry, Date.now()))) return;
       this.postConsole(session, Date.now(), method, params);
     } else if (RECORDED_EVENTS.has(method)) {
       const t = Date.now();

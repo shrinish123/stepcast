@@ -42,9 +42,11 @@ const HOT_REFUSALS = Object.freeze({ console: 20, request: 8, copies: 60 });
  * Refusals within one second that make a child hot at once, without
  * waiting HOT_SECONDS: one sending many times its budget (a worker logging
  * a hundred lines a second) would otherwise pile up thousands of events in
- * the extension, under a loaded CPU, before it is stopped.
+ * the extension, under a loaded CPU, before it is stopped. Never for
+ * requests: a burst of them (a page's first load, a retry loop) is let go
+ * of only after a streak, as letting a child go loses all that follows.
  */
-const HOT_BURST = Object.freeze({ console: 60, request: 24, copies: 120 });
+const HOT_BURST = Object.freeze({ console: 60, request: Infinity, copies: 120 });
 
 /** A token bucket: `rate` tokens a second, `burst` at most, full to begin with. */
 export class TokenBucket {
@@ -70,7 +72,7 @@ export class TokenBucket {
   }
 }
 
-/** Sets `bucket` to the fair share, among `children`, of `all` a second, `own` at most. */
+/** Sets `bucket` to the fair share, among `children` (those active lately), of `all` a second, `own` at most. */
 function share(bucket, all, own, children) {
   bucket.rate = Math.min(own, all / Math.max(1, children));
   bucket.burst = Math.max(1, bucket.rate * BURST_SECONDS);
