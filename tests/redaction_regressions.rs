@@ -1197,3 +1197,19 @@ fn an_ifsc_flag_is_not_an_ifsc() {
         MASK
     );
 }
+
+#[test]
+fn a_value_encoded_twice_after_a_key_is_remembered() {
+    let mut r = Redactor::new();
+    let _ = r.redact_url("javascript:x/MToken=%252Freset%253Ftoken%253DZx81Kq0Pw2;A=<p");
+    let out = r.redact_text("see %252Freset%253Ftoken%253DZx81Kq0Pw2");
+    assert!(!out.contains("Zx81Kq0Pw2"), "{out}");
+}
+
+#[test]
+fn passcode_is_followed_by_a_key_and_nested_error_messages() {
+    let out = text("passcode is otp_code: 482913");
+    assert!(!out.contains("482913"), "{out}");
+    let out = json(json!({"auth": {"user": {"error": "x", "message": "Zx81Kq0Pw2LmNb7Vc6Xz"}}}));
+    assert!(!out.to_string().contains("Zx81Kq0Pw2LmNb7Vc6Xz"), "{out}");
+}
