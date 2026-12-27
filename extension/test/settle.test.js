@@ -436,6 +436,18 @@ test('a page load from before the lookback is dropped at the cap while the step 
   assert.equal(clock.pending, 0);
 });
 
+test('a slow page whose request came just before its click times out; it is not dropped as overdue', () => {
+  const { s, clock, calls, quiet, step } = settler();
+  // The step's own request reaches the recorder before the step does.
+  s.requestStarted('doc', { type: 'Document', document: true });
+  clock.advance(50);
+  step('click');
+  quiet();
+  clock.advance(NAVIGATION_CAP_MS);
+  assert.deepEqual(calls.shots.map((shot) => [shot.outcome, shot.ms, shot.busy]), [[TIMED_OUT, NAVIGATION_CAP_MS, ['navigation', 'network']]]);
+  assert.equal(clock.pending, 0);
+});
+
 test('a page load dropped at the cap leaves what else keeps the page busy', () => {
   const { s, clock, calls, step } = settler();
   s.requestStarted('hung', { type: 'Document', document: true });

@@ -1082,6 +1082,8 @@ export class Recorder {
     if (!step) return;
     // A hidden tab's video asks for frames often again, to film the new page come in.
     this.video.activity(session.id);
+    // As in onStep, so a redirect still to come is told from a frame's request.
+    if (session.topFrame === null && !session.debuggerFree) this.findTopFrame(session);
     session.settler.step(step);
   }
 
