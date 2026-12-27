@@ -179,13 +179,46 @@ impl EndFilter {
             self.bits.fill(0);
         }
         for value in settled.values.iter().chain(&recent.values) {
-            let bytes = value.as_bytes();
-            if bytes.len() < GRAM {
-                self.everywhere = true;
+            if !self.set(value) {
                 return;
             }
-            let slot = filter_slot(gram(&bytes[bytes.len() - GRAM..]));
-            self.bits[slot >> 6] |= 1 << (slot & 63);
+        }
+    }
+
+    /// Sets the bit of one value; `false` when the value is too short for
+    /// one, and could end anywhere.
+    fn set(&mut self, value: &str) -> bool {
+        let bytes = value.as_bytes();
+        if bytes.len() < GRAM {
+            self.everywhere = true;
+            return false;
+        }
+        let slot = filter_slot(gram(&bytes[bytes.len() - GRAM..]));
+        self.bits[slot >> 6] |= 1 << (slot & 63);
+        true
+    }
+
+    /// Takes in a value just added to the tiers, which moved them from the
+    /// versions `before` to `after`: if the bits were up to date, the new
+    /// value's bit is set and they are again, as [`EndFilter::update`] would
+    /// leave them (the bits of a set of values are those of its values, in
+    /// any order). Otherwise they are set afresh at the next update.
+    fn added(&mut self, value: &str, before: (u64, u64), after: (u64, u64)) {
+        if self.versions != before || self.bits.is_empty() {
+            return;
+        }
+        if !self.everywhere {
+            self.set(value);
+        }
+        self.versions = after;
+    }
+
+    /// The tiers moved from `before` to `after` without their values
+    /// changing as a set (the newest moved to the settled tier): the bits
+    /// are as up to date as they were.
+    fn moved(&mut self, before: (u64, u64), after: (u64, u64)) {
+        if self.versions == before {
+            self.versions = after;
         }
     }
 
@@ -350,23 +383,60 @@ impl Tier {
 
     /// The same search, value by value, for short texts.
     fn search_directly(&self, text: &str, budget: &mut usize, found: &mut Found) {
+        let bytes = text.as_bytes();
         for value in self.values.iter().filter(|value| value.len() <= text.len()) {
-            let mut from = 0;
-            while let Some(offset) = text[from..].find(value.as_str()) {
+            // One unit of the budget per place the value occurs; `false` once it is spent.
+            let mut take = |start: usize| {
                 if *budget == 0 {
                     found.exhausted = true;
-                    return;
+                    return false;
                 }
                 *budget -= 1;
-                let start = from + offset;
-                if is_whole_token(text.as_bytes(), start, start + value.len()) {
+                if is_whole_token(bytes, start, start + value.len()) {
                     found.spans.push(start..start + value.len());
                 }
-                // Search again from the next character, so overlaps are found.
-                from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+                true
+            };
+            let spent = if text.len() <= BYTE_SCAN_MAX_LEN {
+                !occurrences_by_byte(text, value).all(&mut take)
+            } else {
+                !occurrences_by_find(text, value).all(&mut take)
+            };
+            if spent {
+                return;
             }
         }
     }
+}
+
+/// Texts up to this long are searched for a value by comparing at each
+/// place its first byte matches ([`occurrences_by_byte`]); longer ones with
+/// `str::find` ([`occurrences_by_find`]), whose cost does not grow with the
+/// value's length.
+const BYTE_SCAN_MAX_LEN: usize = 256;
+
+/// Where `value` starts in `text`, overlaps included, in order, found by
+/// comparing at each place the first byte matches. A direct search reads
+/// short texts against a few dozen values, where setting up a substring
+/// searcher per value (as `str::find` does) costs more than the search. It
+/// finds what [`occurrences_by_find`] finds: a value is UTF-8, so its first
+/// byte matches only where a character starts, and that search, starting
+/// again from the next character after each match, finds every place.
+fn occurrences_by_byte<'a>(text: &'a str, value: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let (text, value) = (text.as_bytes(), value.as_bytes());
+    let places = (text.len() + 1).saturating_sub(value.len());
+    (0..places).filter(move |&start| value.first() == Some(&text[start]) && text[start..].starts_with(value))
+}
+
+/// Where `value` starts in `text`, overlaps included, in order, found with `str::find`.
+fn occurrences_by_find<'a>(text: &'a str, value: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let start = from + text.get(from..)?.find(value)?;
+        // Search again from the next character, so overlaps are found.
+        from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+        Some(start)
+    })
 }
 
 /// The last [`INDEXED_SUFFIX`] bytes of `value`, cut at a character boundary.
@@ -396,7 +466,9 @@ impl SecretMemory {
         }
         self.known.insert(value.to_string());
         self.generation += 1;
+        let before = self.versions();
         self.recent.push(value.to_string());
+        self.filter.added(value, before, self.versions());
         if self.recent.values.len() >= RECENT_BATCH {
             self.settle_recent();
         }
@@ -406,14 +478,25 @@ impl SecretMemory {
     /// Moves the newest values into the large automaton, forgetting the oldest
     /// values beyond the cap. The large automaton is rebuilt on its next use.
     fn settle_recent(&mut self) {
+        let before = self.versions();
         self.settled.values.append(&mut self.recent.values);
         self.recent.invalidate();
+        let mut forgot = false;
         while self.settled.values.len() > MAX_ENTRIES - RECENT_BATCH {
             if let Some(oldest) = self.settled.values.pop_front() {
                 self.known.remove(&oldest);
+                forgot = true;
             }
         }
         self.settled.invalidate();
+        if !forgot {
+            self.filter.moved(before, self.versions());
+        }
+    }
+
+    /// The versions of both tiers, which the [`EndFilter`] follows.
+    fn versions(&self) -> (u64, u64) {
+        (self.settled.version, self.recent.version)
     }
 
     /// Every remembered value, sorted.
@@ -871,6 +954,61 @@ mod tests {
             values.len()
         );
         assert!(texts > 800, "texts with a value: {texts}");
+    }
+
+    /// The end filter takes in each new value as it is remembered instead of
+    /// being set afresh from every value: its bits must be those it would
+    /// have been set to, through batches moving to the settled tier and the
+    /// oldest values being forgotten at the cap.
+    #[test]
+    fn the_end_filter_kept_up_to_date_is_the_one_set_afresh() {
+        let mut memory = SecretMemory::default();
+        let mut rebuilds = 0;
+        for i in 0..3 * MAX_ENTRIES {
+            memory.remember(
+                &format!("secret-{i:06}-{}", "x".repeat(i % 7)),
+                Recall::IfTokenLike,
+            );
+            if i % 5 == 0 {
+                // A search, which brings the filter up to date.
+                let _ = memory.spans_in("some text");
+            }
+            let kept_up = memory.filter.versions == (memory.settled.version, memory.recent.version);
+            rebuilds += usize::from(!kept_up);
+            memory.filter.update(&memory.settled, &memory.recent);
+            let mut afresh = EndFilter::default();
+            afresh.update(&memory.settled, &memory.recent);
+            assert_eq!(memory.filter.bits, afresh.bits, "after value {i}");
+            assert_eq!(memory.filter.everywhere, afresh.everywhere, "after value {i}");
+        }
+        // Only forgetting values sets the filter afresh: once per batch past the cap.
+        assert!(rebuilds <= 3 * MAX_ENTRIES / RECENT_BATCH, "{rebuilds} rebuilds");
+    }
+
+    /// The byte scan of short texts finds the places `str::find` finds, in
+    /// non-ASCII text, with overlaps, and for values as long as the text.
+    #[test]
+    fn the_byte_scan_finds_what_str_find_finds() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        const PIECES: [&str; 8] = ["a", "aa", "b", "é", "日本", "a1", "\"", "ü"];
+        let piece = |next: &mut dyn FnMut(usize) -> usize, count: usize| -> String {
+            (0..count).map(|_| PIECES[next(PIECES.len())]).collect()
+        };
+        for _ in 0..20_000 {
+            let len = next(40);
+            let text = piece(&mut next, len);
+            let len = 1 + next(4);
+            let value = piece(&mut next, len);
+            let by_byte: Vec<usize> = occurrences_by_byte(&text, &value).collect();
+            let by_find: Vec<usize> = occurrences_by_find(&text, &value).collect();
+            assert_eq!(by_byte, by_find, "{value:?} in {text:?}");
+        }
     }
 
     #[test]
