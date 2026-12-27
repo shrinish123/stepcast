@@ -41,15 +41,22 @@ impl<'a> Screenshots<'a> {
         }
         let format = ImageFormat::of_file(relative)?;
         let path = self.session_dir.join(relative);
-        // Only regular files: a link could point anywhere.
+        // Only regular files: a link could point anywhere. One that cannot
+        // be opened is as good as missing.
         let meta = fs::symlink_metadata(&path).ok()?;
-        meta.file_type().is_file().then_some(Image {
+        (meta.file_type().is_file() && fs::File::open(&path).is_ok()).then_some(Image {
             path,
             format,
             size: meta.len(),
         })
     }
 }
+
+/// Stands in for a screenshot that could not be read.
+const MISSING_PICTURE: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='320' height='200'>\
+    <rect width='320' height='200' fill='#e9e7e2'/>\
+    <text x='160' y='105' fill='#4d4d4d' font-family='sans-serif' font-size='16' text-anchor='middle'>\
+    Screenshot missing</text></svg>";
 
 /// A screenshot on disk that displays as its `data:` URL.
 #[derive(Debug, Clone, PartialEq)]
@@ -78,15 +85,13 @@ impl Image {
 
 impl fmt::Display for Image {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // `Screenshots::get` saw the file; if it vanished since, rendering fails
-        // rather than writing a broken image.
-        let bytes = fs::read(&self.path).map_err(|_| fmt::Error)?;
-        write!(
-            f,
-            "data:{};base64,{}",
-            self.format.mime_type(),
-            Base64Display::new(&bytes, &STANDARD)
-        )
+        // `Screenshots::get` opened the file. Should it be gone or unreadable
+        // by now, the picture says so: one screenshot must not fail the report.
+        let (mime, bytes) = match fs::read(&self.path) {
+            Ok(bytes) => (self.format.mime_type(), bytes),
+            Err(_) => ("image/svg+xml", MISSING_PICTURE.as_bytes().to_vec()),
+        };
+        write!(f, "data:{mime};base64,{}", Base64Display::new(&bytes, &STANDARD))
     }
 }
 
@@ -104,7 +109,7 @@ pub fn video(session_dir: &Path, file: &str) -> Option<Webm> {
     }
     let path = session_dir.join(VIDEO_FILE);
     let meta = fs::symlink_metadata(&path).ok()?;
-    (meta.file_type().is_file() && meta.len() > 0).then_some(Webm {
+    (meta.file_type().is_file() && meta.len() > 0 && fs::File::open(&path).is_ok()).then_some(Webm {
         path,
         size: meta.len(),
     })
@@ -205,12 +210,17 @@ mod tests {
     }
 
     #[test]
-    fn a_vanished_file_fails_to_render() {
+    fn a_vanished_file_renders_as_missing() {
         let tmp = tempfile::tempdir().unwrap();
         fs::create_dir_all(tmp.path().join("shots")).unwrap();
         fs::write(tmp.path().join("shots/0001.jpg"), [0xff]).unwrap();
         let jpeg = Screenshots::new(tmp.path()).get("shots/0001.jpg").unwrap();
         fs::remove_file(tmp.path().join("shots/0001.jpg")).unwrap();
-        assert!(fmt::write(&mut String::new(), format_args!("{jpeg}")).is_err());
+        let url = jpeg.to_string();
+        let data = url
+            .strip_prefix("data:image/svg+xml;base64,")
+            .expect("a placeholder");
+        let svg = base64::Engine::decode(&STANDARD, data).unwrap();
+        assert!(String::from_utf8(svg).unwrap().contains("Screenshot missing"));
     }
 }

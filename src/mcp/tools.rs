@@ -841,6 +841,7 @@ pub fn definitions() -> Vec<ToolDef> {
                     "redactions": {"type": ["integer", "null"]},
                     "dropped_events": {"type": "integer"},
                     "meta_problem": {"type": ["string", "null"]},
+                    "skipped_lines": {"type": "integer", "description": "Lines of events.jsonl that could not be read and are left out."},
                     "report": {"type": ["string", "null"]},
                     "replay": {"type": ["object", "null"], "properties": {
                         "events": {"type": "integer"},
@@ -903,7 +904,7 @@ pub fn definitions() -> Vec<ToolDef> {
                 "Lists the session's network requests in the order they started: index (for \
                  get_request), method, URL, status, failure (Chrome's error, such as \
                  net::ERR_FAILED with the CORS reason), whether it failed (an error or a status of 400 \
-                 or more, not counting cancelled requests), served_from (service worker, disk cache, \
+                 or more, not counting cancelled requests), served_from (service worker, memory cache, disk cache, \
                  prefetch cache or early hints, when not the network), resource type, start time and \
                  duration. A very large session lists its first requests and counts the rest \
                  (requests_omitted). \

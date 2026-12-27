@@ -31,8 +31,9 @@ pub const JOIN_PAGE_CHANGES_MS: Millis = 1000.0;
 pub const MAX_TEXT: usize = 4000;
 /// Characters kept of one request or response body.
 pub const MAX_BODY: usize = 256 * 1024;
-/// Characters of request and response bodies one report keeps in all; past
-/// this, bodies are left out and the report says so.
+/// Characters of bodies one report keeps in all; past this, response bodies
+/// are left out and the report says so. Request bodies count toward it, but
+/// only [`MAX_BODY`] each limits them.
 pub const MAX_BODIES: usize = 24 * 1024 * 1024;
 /// Characters kept of a header value.
 pub const MAX_HEADER_VALUE: usize = 2000;
@@ -101,6 +102,8 @@ pub struct Recording {
     /// Why `meta.json` is there but could not be used (`is not valid JSON
     /// (column 17)`), without quoting it.
     pub meta_problem: Option<String>,
+    /// Lines of the events file that could not be read and are left out.
+    pub skipped_lines: Option<SkippedLines>,
     /// Why the session ended (`stopped`, `target_closed`, ...); `None` when it
     /// has no end record because the host or browser stopped first.
     pub end_reason: Option<String>,
@@ -222,6 +225,16 @@ pub struct DebuggerFree {
     pub to: Option<Millis>,
     /// Why the debugger could not be used.
     pub reason: String,
+}
+
+/// Lines of the events file that are no record this stepcast knows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkippedLines {
+    pub count: usize,
+    /// The number of the first one, from 1.
+    pub first_line: usize,
+    /// What is wrong with it, without quoting it.
+    pub first_problem: String,
 }
 
 /// Screenshots that were not taken for the same reason.
@@ -814,6 +827,14 @@ impl RecordingBuilder {
                     let response = &params["response"];
                     request.responded_at = Some(t);
                     respond(request, response);
+                    if request.error_status() {
+                        self.break_navigation();
+                    }
+                }
+            }
+            "Network.requestServedFromCache" => {
+                if let Some(request) = self.open_request(params) {
+                    request.served_from = Some(MEMORY_CACHE);
                 }
             }
             "Network.loadingFinished" => {
@@ -867,6 +888,10 @@ impl RecordingBuilder {
                     request.timing.finished = params["timestamp"].as_f64();
                     request.canceled = params["canceled"].as_bool().unwrap_or(false);
                     request.failure = Some(truncate(&failure_text(params), MAX_NAME));
+                    // An error status broke the row when it came.
+                    if !request.canceled && !request.error_status() {
+                        self.break_navigation();
+                    }
                     self.settle(request);
                 }
             }
@@ -1046,6 +1071,13 @@ impl RecordingBuilder {
             };
         }
         self.main_frame = Some(id.to_string());
+    }
+
+    /// Keeps the next page change out of the row before: a failed request
+    /// is listed where it happened, between the two, not after a row that
+    /// covers both sides of it.
+    fn break_navigation(&mut self) {
+        self.last_navigation = None;
     }
 
     /// Lists a page change of the tab: joins it to the row before when that
@@ -1449,7 +1481,8 @@ fn respond(request: &mut Request, response: &Value) {
     request.status = status(response);
     request.status_text = short_text(&response["statusText"]);
     request.mime_type = short_text(&response["mimeType"]);
-    request.served_from = served_from(response);
+    // A memory cache answer is told by an event of its own, not the response.
+    request.served_from = served_from(response).or(request.served_from);
     request.protocol = short_text(&response["protocol"]);
     if let Some(ip) = response["remoteIPAddress"].as_str().filter(|ip| !ip.is_empty()) {
         let ip = if ip.contains(':') && !ip.starts_with('[') {
@@ -1478,6 +1511,10 @@ fn respond(request: &mut Request, response: &Value) {
         }
     }
 }
+
+/// What [`Request::served_from`] says of `Network.requestServedFromCache`,
+/// which Chrome sends for its memory cache only.
+const MEMORY_CACHE: &str = "memory cache";
 
 /// How long before a page-change step the page change it stands for may
 /// have been reported: a page back from the back/forward cache is shown,
@@ -2827,6 +2864,84 @@ pub(crate) mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_failed_request_ends_a_row_of_page_changes() {
+        let sent = |t, id: &str| {
+            cdp(
+                t,
+                "Network.requestWillBeSent",
+                json!({"requestId": id, "type": "Fetch", "request": {"method": "GET", "url": "https://app.test/api"}}),
+            )
+        };
+        let status = |t, id: &str, status: u16| {
+            cdp(
+                t,
+                "Network.responseReceived",
+                json!({"requestId": id, "response": {"status": status}}),
+            )
+        };
+        let failed = |t, id: &str, canceled: bool| {
+            cdp(
+                t,
+                "Network.loadingFailed",
+                json!({"requestId": id, "errorText": "net::ERR_FAILED", "canceled": canceled}),
+            )
+        };
+        for failure in [status(1300.0, "1", 500), failed(1300.0, "1", false)] {
+            let rec = build(&[
+                start("https://app.test/"),
+                sent(900.0, "1"),
+                within_document(1000.0, "https://app.test/a"),
+                within_document(1200.0, "https://app.test/b"),
+                failure,
+                within_document(1400.0, "https://app.test/c"),
+            ]);
+            let order: Vec<_> = rec
+                .timeline
+                .iter()
+                .map(|entry| match entry {
+                    Entry::Navigation { count, .. } => *count,
+                    Entry::FailedRequest { .. } => 0,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(order, [2, 0, 1], "two pages, the failure, one page");
+        }
+        // Neither a success nor a request the page gave up on ends the row.
+        let rec = build(&[
+            start("https://app.test/"),
+            sent(900.0, "1"),
+            sent(900.0, "2"),
+            within_document(1000.0, "https://app.test/a"),
+            status(1100.0, "1", 200),
+            failed(1100.0, "2", true),
+            within_document(1200.0, "https://app.test/b"),
+        ]);
+        assert_eq!(
+            navigation_rows(&rec),
+            [("https://app.test/a", "https://app.test/b", 2)]
+        );
+    }
+
+    #[test]
+    fn a_memory_cache_answer_says_so() {
+        let rec = build(&[
+            cdp(
+                1.0,
+                "Network.requestWillBeSent",
+                json!({"requestId": "1", "type": "Image", "request": {"method": "GET", "url": "https://app.test/a.png"}}),
+            ),
+            cdp(2.0, "Network.requestServedFromCache", json!({"requestId": "1"})),
+            cdp(
+                3.0,
+                "Network.responseReceived",
+                json!({"requestId": "1", "response": {"status": 200}}),
+            ),
+            cdp(4.0, "Network.loadingFinished", json!({"requestId": "1"})),
+        ]);
+        assert_eq!(rec.requests[0].served_from, Some("memory cache"));
     }
 
     #[test]

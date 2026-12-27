@@ -286,6 +286,35 @@ fn report_builds_finished_sessions_and_needs_force_for_the_rest() {
 }
 
 #[test]
+fn report_no_video_prints_the_copy_and_leaves_the_report_there_too() {
+    let env = Env::new().with_sessions();
+    for (args, name) in [
+        (&["report", "--no-video", FINISHED][..], FINISHED),
+        (&["report", "--force", "--no-video", RECORDING][..], RECORDING),
+    ] {
+        let run = env.run(args);
+        run.success();
+        let copy = env.session(name).join("report-no-video.html");
+        assert_eq!(run.stdout(), format!("{}\n", copy.display()));
+        assert!(copy.is_file());
+        // `open` and `list` look for this one.
+        assert!(env.session(name).join("report.html").is_file());
+        assert!(run.stderr().contains("had no report yet"), "{}", run.stderr());
+        assert!(
+            env.run(&["open", "--print", name])
+                .success()
+                .stdout()
+                .ends_with("report.html\n")
+        );
+        // Built already, it is left as it is.
+        fs::write(env.session(name).join("report.html"), "as it was").unwrap();
+        env.run(args).success();
+        let kept = fs::read_to_string(env.session(name).join("report.html")).unwrap();
+        assert_eq!(kept, "as it was");
+    }
+}
+
+#[test]
 fn open_opens_reports_with_the_desktop_opener() {
     let env = Env::new().with_sessions();
     env.fake_opener();

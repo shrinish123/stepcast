@@ -7,8 +7,10 @@
 //! Memory does not grow with the session's size (up to 1 GiB of events):
 //! records are read one line at a time, and the model keeps only what the
 //! report shows, within the limits in [`model`], which also caps the requests
-//! still in flight. What is kept can still reach some tens of megabytes for
-//! a session that hits every limit with the longest values. Screenshots are
+//! still in flight. Those limits are per value, per request and per list;
+//! only response bodies have one in all. So a session made to hit every limit
+//! with the longest headers and request bodies can keep hundreds of
+//! megabytes, up to about what its events file holds. Screenshots are
 //! read one at a time while the page is written, and past
 //! [`view::MAX_SCREENSHOT_BYTES`] some are left out. The page replay is
 //! packed in memory, compressed, up to [`replay::MAX_EMBEDDED_BYTES`].
@@ -29,7 +31,7 @@ use crate::protocol::Record;
 use anyhow::{Context, Result, anyhow};
 use askama::Template;
 use embed::Screenshots;
-use model::{Recording, RecordingBuilder};
+use model::{Recording, RecordingBuilder, SkippedLines};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter};
 use std::path::{Path, PathBuf};
@@ -139,21 +141,26 @@ pub fn read_recording(session_dir: &Path) -> Result<Recording> {
     let file = File::open(session_dir.join(EVENTS_FILE)).context("opening events.jsonl")?;
     // Each record is folded in and dropped before the next line is read.
     let mut builder = RecordingBuilder::default();
-    for_each_record(BufReader::new(file), |record| builder.add(&record))?;
+    let skipped = for_each_record(BufReader::new(file), |record| builder.add(&record))?;
     let meta = read_meta(session_dir);
     let mut recording = builder.finish(meta.as_ref().ok().and_then(Option::as_ref));
     // Shown as a notice in the report.
     recording.meta_problem = meta.err();
+    recording.skipped_lines = skipped;
     Ok(recording)
 }
 
 /// Calls `add` with each record in a JSON Lines stream. Blank lines are
 /// skipped. A last line without its newline that does not parse, or is not
-/// even UTF-8, was cut off mid-write when the host stopped, and is left out;
-/// any other bad line is an error naming its line number.
-fn for_each_record(mut reader: impl BufRead, mut add: impl FnMut(Record)) -> Result<()> {
+/// even UTF-8, was cut off mid-write when the host stopped, and is left out.
+/// Any other bad line (damaged, or a record type from a newer stepcast) is
+/// skipped too, as `store::read_records` skips it, and returned to be said in
+/// the report. A stream with bad lines and not one record is an error.
+fn for_each_record(mut reader: impl BufRead, mut add: impl FnMut(Record)) -> Result<Option<SkippedLines>> {
     let mut line = Vec::new();
     let mut number = 0;
+    let mut records = 0usize;
+    let mut skipped: Option<SkippedLines> = None;
     loop {
         number += 1;
         line.clear();
@@ -162,17 +169,37 @@ fn for_each_record(mut reader: impl BufRead, mut add: impl FnMut(Record)) -> Res
             .context("reading events.jsonl")?
             == 0
         {
-            return Ok(());
+            break;
         }
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
         // As deep as the host reads what it writes (see `crate::json`).
         match Record::from_json(&line) {
-            Ok(record) => add(record),
-            Err(_) if line.last() != Some(&b'\n') => return Ok(()),
-            Err(err) => return Err(anyhow!("{EVENTS_FILE} line {number}: {}", describe(&err))),
+            Ok(record) => {
+                records += 1;
+                add(record);
+            }
+            Err(_) if line.last() != Some(&b'\n') => break,
+            Err(err) => match &mut skipped {
+                Some(skipped) => skipped.count += 1,
+                None => {
+                    skipped = Some(SkippedLines {
+                        count: 1,
+                        first_line: number,
+                        first_problem: describe(&err),
+                    });
+                }
+            },
         }
+    }
+    match skipped {
+        Some(skipped) if records == 0 => Err(anyhow!(
+            "{EVENTS_FILE} line {}: {}",
+            skipped.first_line,
+            skipped.first_problem
+        )),
+        skipped => Ok(skipped),
     }
 }
 
@@ -212,6 +239,12 @@ mod tests {
         Ok(out)
     }
 
+    fn skipped(text: impl AsRef<[u8]>) -> SkippedLines {
+        for_each_record(text.as_ref(), |_| {})
+            .unwrap()
+            .expect("lines were skipped")
+    }
+
     const MARK: &str = r#"{"type":"mark","t":1.0,"text":"a"}"#;
 
     #[test]
@@ -239,30 +272,47 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_line_in_the_middle_is_an_error() {
-        let err = records(format!("{MARK}\nnot json\n{MARK}\n")).unwrap_err();
+    fn a_bad_line_in_the_middle_is_skipped_and_counted() {
+        let newer = r#"{"type":"from-a-newer-stepcast","t":1.5}"#;
+        let text = format!("{MARK}\nnot json\n{newer}\n{MARK}\n");
+        assert_eq!(records(&text).unwrap().len(), 2);
+        let bad = skipped(&text);
         assert_eq!(
-            err.to_string(),
-            "events.jsonl line 2: is not valid JSON (column 2)"
+            (bad.count, bad.first_line, bad.first_problem.as_str()),
+            (2, 2, "is not valid JSON (column 2)")
         );
-        assert!(records("not json\n").is_err(), "a complete last line must parse");
         let bad_utf8 = [
             format!("{MARK}\n").as_bytes(),
             b"{\"type\":\"mark\",\"t\":1,\"text\":\"\xff\"}\n",
         ]
         .concat();
-        let err = records(&bad_utf8).unwrap_err().to_string();
-        assert!(err.starts_with("events.jsonl line 2: "), "{err}");
+        assert_eq!(records(&bad_utf8).unwrap().len(), 1);
+        assert_eq!(skipped(&bad_utf8).first_line, 2);
     }
 
     #[test]
-    fn errors_do_not_quote_the_line() {
+    fn a_stream_with_no_record_at_all_is_an_error() {
+        let err = records("not json\n").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "events.jsonl line 1: is not valid JSON (column 2)"
+        );
+    }
+
+    #[test]
+    fn neither_errors_nor_skips_quote_the_line() {
         let secret = r#"{"type":"mark","t":"token-abc123","text":"x"}"#;
         let err = records(format!("{secret}\n")).unwrap_err().to_string();
         assert!(!err.contains("token-abc123"), "{err}");
         assert!(
             err.starts_with("events.jsonl line 1: is not a stepcast record (column "),
             "{err}"
+        );
+        let bad = skipped(format!("{MARK}\n{secret}\n"));
+        assert!(
+            !bad.first_problem.contains("token-abc123"),
+            "{}",
+            bad.first_problem
         );
     }
 
