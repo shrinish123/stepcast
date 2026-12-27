@@ -795,6 +795,11 @@ pub enum ControlResponse {
     Ok {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         limits: Vec<String>,
+        /// `false` when the session started with redaction off; left out
+        /// otherwise. A host from before the field never says it, so a CLI
+        /// that asked for redaction off learns that it was not.
+        #[serde(default = "yes", skip_serializing_if = "is_true")]
+        redacted: bool,
     },
     /// What a `stop` saved. `stop` ends every tab being recorded when it is
     /// asked, and each tab is its own session with its own report; the reply
@@ -822,7 +827,10 @@ pub enum ControlResponse {
 impl ControlResponse {
     /// Done, with nothing more to say.
     pub const fn ok() -> Self {
-        Self::Ok { limits: Vec::new() }
+        Self::Ok {
+            limits: Vec::new(),
+            redacted: true,
+        }
     }
 }
 

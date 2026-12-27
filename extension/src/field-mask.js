@@ -78,26 +78,56 @@ export function maskCss(uncover) {
     `${text} { -webkit-text-fill-color: transparent !important; text-shadow: none !important; ${NO_FADE} }\n` +
     // A placeholder is the page's text, not the person's: drawn in its own colour.
     `${text}::placeholder { -webkit-text-fill-color: currentcolor !important; }\n` +
-    `${picked} { color: transparent !important; -webkit-text-fill-color: transparent !important; text-shadow: none !important; ${NO_FADE} }`
+    `${picked} { color: transparent !important; -webkit-text-fill-color: transparent !important; text-shadow: none !important; ${NO_FADE} }\n` +
+    // Selected text is drawn in the page's ::selection colour, over the transparent fill.
+    `${text}::selection { color: transparent !important; -webkit-text-fill-color: transparent !important; text-shadow: none !important; }`
   );
 }
 
 /**
  * Run in each frame of the tab: gives `uncover` to the fields matching
- * `selector` that content/fields.js finds not secret, so the covering
- * leaves them out. Every field is read before any is changed, so the reads
- * share one layout. Nothing is given once the covering came off (this ran
- * late), nor in a frame without content/fields.js.
+ * `selector` that content/fields.js finds not secret, and whose value does
+ * not hold a secret by its shape, so the covering leaves them out. Every
+ * field is read before any is changed, so the reads share one layout.
+ * Nothing is given once the covering came off (this ran late), in a frame
+ * without content/fields.js, or in one whose fields.js is not of a
+ * recording with redaction on (a frame left from one with it off).
+ *
+ * The shapes are a small copy of the host's (src/redact/rules.rs and the
+ * card numbers of src/redact/text.rs): what the host masks in a step's
+ * value, a card number typed in a notes box or a token in a plain field,
+ * stays covered in the picture too.
  */
 function uncoverOrdinaryFields(uncover, selector) {
   const done = globalThis.__stepcastUncovered;
   if (done instanceof Set && done.has(uncover)) return 0;
   const fields = globalThis.__stepcastFields;
-  if (typeof fields?.isSecretValue !== 'function') return 0;
+  if (typeof fields?.isSecretValue !== 'function' || fields.mode?.showSecrets !== false) return 0;
+  const TOKEN =
+    /eyJ[\w-]{5,}\.[\w-]*\.[\w-]{5,}|(?:Bearer|Basic|Token)\s+[\w.~+/=-]{8,}|sk-(?:proj-|ant-)?[\w-]{20,}|ya29\.[\w-]{20,}|(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|whsec_[\w+/=]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|xox[abpers]-[\w-]{10,}|xapp-[\w-]{10,}|glpat-[\w-]{16,}|npm_[A-Za-z0-9]{30,}|SG\.[\w-]{16,}\.[\w-]{16,}|hf_[A-Za-z0-9]{30,}|GOCSPX-[\w-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[\w-]{35}|-----BEGIN [A-Z ]*PRIVATE KEY/;
+  const luhn = (digits) => {
+    let sum = 0;
+    for (let i = 0; i < digits.length; i += 1) {
+      let d = digits.charCodeAt(digits.length - 1 - i) - 48;
+      if (i % 2 === 1) d = d * 2 > 9 ? d * 2 - 9 : d * 2;
+      sum += d;
+    }
+    return sum % 10 === 0;
+  };
+  const shaped = (value) => {
+    if (typeof value !== 'string' || value.length < 8) return false;
+    if (TOKEN.test(value)) return true;
+    // 13 to 19 digits, spaced or dashed as cards are written, that start as a
+    // card network's number does and pass the Luhn check (as the host finds them).
+    return (value.match(/(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)/g) ?? []).some((run) => {
+      const digits = run.replace(/\D/g, '');
+      return /^(?:[346]|5[1-5]|2[2-7])/.test(digits) && luhn(digits);
+    });
+  };
   const ordinary = [];
   for (const el of document.querySelectorAll(selector)) {
     try {
-      if (!fields.isSecretValue(el)) ordinary.push(el);
+      if (!fields.isSecretValue(el) && !shaped(el.value)) ordinary.push(el);
     } catch {
       // Not known to be ordinary: it stays covered.
     }

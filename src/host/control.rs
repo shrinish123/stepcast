@@ -534,7 +534,9 @@ fn start(
             match host.check_extension() {
                 Some(compatible) => {
                     compatible?;
-                    break host.wait_for_start(reply);
+                    let id = host.wait_for_start(reply);
+                    host.note_start_redaction(id, redact);
+                    break id;
                 }
                 None if Instant::now() >= deadline => bail!("{NO_HELLO}"),
                 None => {}
@@ -921,7 +923,7 @@ mod tests {
             ],
             redact: true,
         });
-        let ControlResponse::Ok { limits } = client.join().unwrap() else {
+        let ControlResponse::Ok { limits, .. } = client.join().unwrap() else {
             panic!("not ok")
         };
         // One line each, blank ones dropped, long ones cut, four at most.

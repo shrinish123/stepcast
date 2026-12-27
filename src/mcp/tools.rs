@@ -150,16 +150,16 @@ impl Tools {
         let before = self.session_names()?;
         // The host answers once the extension has started recording (or
         // failed to), within about 15 seconds.
-        let limits = record::start(&self.socket(), url_match.clone(), video, redact).map_err(host_error)?;
+        let started = record::start(&self.socket(), url_match.clone(), video, redact).map_err(host_error)?;
         // The session folder is created before the host answers.
-        let started: Vec<String> = self.session_names()?.difference(&before).cloned().collect();
+        let sessions: Vec<String> = self.session_names()?.difference(&before).cloned().collect();
         Ok(Output::Json(json!({
             "recording": true,
             "match": url_match,
             "video": video,
-            "redact": redact,
-            "sessions": started,
-            "limits": limits,
+            "redact": started.redacted,
+            "sessions": sessions,
+            "limits": started.limits,
             "next": "Do the work in the browser, call add_note at key moments, then stop_recording.",
         })))
     }
@@ -746,7 +746,7 @@ pub fn definitions() -> Vec<ToolDef> {
                     "recording": {"type": "boolean"},
                     "match": {"type": ["string", "null"]},
                     "video": {"type": "boolean", "description": "Whether a video was asked for; get_summary says whether one was recorded."},
-                    "redact": {"type": "boolean", "description": "false: the recording has redaction off."},
+                    "redact": {"type": "boolean", "description": "false: the recording has redaction off. true after asking for false means the stepcast app or extension is too old to turn it off."},
                     "sessions": {"type": "array", "items": {"type": "string"}, "description": "Names of the sessions this started."},
                     "limits": {"type": "array", "items": {"type": "string"}, "description": "What this recording will lack and why, such as screenshots or a video Chrome does not allow for this tab. Empty when nothing. Tell the user before relying on screenshots."},
                     "next": {"type": "string"},

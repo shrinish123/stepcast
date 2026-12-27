@@ -31,7 +31,8 @@ let settingsLoaded = false;
 
 // Video is on unless turned off: a person recording from here usually wants
 // to see what happened. The toggle's tooltip says the video isn't redacted.
-// Secrets are hidden unless turned off, for a test account.
+// Secrets are hidden unless turned off, for a test account: for one
+// recording only, so the next one hides them again unless turned off again.
 chrome.storage.local
   .get([VIDEO_SETTING, REDACT_SETTING])
   .catch(() => ({}))
@@ -159,7 +160,14 @@ startButton.addEventListener('click', () =>
   press(
     async () => {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      return tab ? ask({ popup: 'start', tabId: tab.id, video: videoToggle.checked, redact: redactToggle.checked }) : { ok: false, error: 'no active tab' };
+      if (!tab) return { ok: false, error: 'no active tab' };
+      const reply = await ask({ popup: 'start', tabId: tab.id, video: videoToggle.checked, redact: redactToggle.checked });
+      // Off was for this recording: the next one hides secrets unless turned off again.
+      if (reply.ok && !redactToggle.checked) {
+        redactToggle.checked = true;
+        await chrome.storage.local.set({ [REDACT_SETTING]: true }).catch(() => {});
+      }
+      return reply;
     },
     (reply) => (reply.ok ? null : `Could not start: ${reply.error}`),
   ),

@@ -325,7 +325,15 @@ pub(crate) struct Host {
     log_redactor: Redactor,
     failures: Failures,
     extension: Extension,
+    /// The `start` requests that asked for a recording with redaction on
+    /// (all but `--no-redact`), until their session-start: one that says
+    /// redaction is off anyway is recorded with it on.
+    redacted_starts: std::collections::HashSet<WaitId>,
 }
+
+/// `start` requests noted in [`Host::redacted_starts`] at most; past it the
+/// oldest unanswered ones (abandoned) are forgotten, all at once.
+const MAX_REDACTED_STARTS: usize = 256;
 
 impl Host {
     pub fn new(paths: Paths) -> Self {
@@ -339,7 +347,20 @@ impl Host {
             log_redactor: Redactor::new(),
             failures: Failures::default(),
             extension: Extension::Unknown,
+            redacted_starts: std::collections::HashSet::new(),
         }
+    }
+
+    /// Notes that the `start` `id` asked for redaction on (`redact`), so its
+    /// session is redacted whatever its session-start says.
+    pub fn note_start_redaction(&mut self, id: WaitId, redact: bool) {
+        if !redact {
+            return;
+        }
+        if self.redacted_starts.len() >= MAX_REDACTED_STARTS {
+            self.redacted_starts.clear();
+        }
+        self.redacted_starts.insert(id);
     }
 
     /// A host whose extension has said hello, of this host's protocol.
@@ -660,9 +681,25 @@ impl Host {
     /// back as an [`Ended`], saved and recorded as the latest session, whose
     /// report the caller builds and hands to [`Host::report_built`].
     /// Messages that come after [`Host::shutdown`] are ignored.
-    pub fn receive(&mut self, msg: FromExtension) -> Result<Option<Ended>> {
+    pub fn receive(&mut self, mut msg: FromExtension) -> Result<Option<Ended>> {
         if self.gone.is_some() {
             return Ok(None);
+        }
+        // Fail closed: a start that asked for redaction gets it.
+        if let FromExtension::SessionStart {
+            request: Some(id),
+            redact,
+            session,
+            ..
+        } = &mut msg
+            && self.redacted_starts.remove(id)
+            && !*redact
+        {
+            log::info(&format!(
+                "session {}: the extension said redaction is off, but its start asked for it on; redacting it",
+                log::quote(session)
+            ));
+            *redact = true;
         }
         match msg {
             FromExtension::Hello {
@@ -704,6 +741,7 @@ impl Host {
                 request,
                 t,
                 ref limits,
+                redact,
                 ..
             } => {
                 let session = session.clone();
@@ -713,7 +751,10 @@ impl Host {
                     Ok(()) => {
                         self.note_mismatch(&session, t);
                         self.waiting.session_started(&session);
-                        ControlResponse::Ok { limits }
+                        ControlResponse::Ok {
+                            limits,
+                            redacted: redact,
+                        }
                     }
                     Err(err) => error_response(err),
                 };
@@ -1358,6 +1399,31 @@ mod tests {
             Ok(ControlResponse::Stopped { reports, failed }) => (reports, failed),
             other => panic!("stop was not answered with what it saved: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_start_that_asked_for_redaction_gets_it_whatever_the_extension_says() {
+        let (_tmp, paths, mut host, _outbox) = setup();
+        let started = |id: &str, request, redact| FromExtension::SessionStart {
+            limits: Vec::new(),
+            session: id.into(),
+            t: 1.0,
+            url: "https://app.test/?token=abc123secret".into(),
+            title: String::new(),
+            request: Some(request),
+            redact,
+        };
+        host.note_start_redaction(5, true);
+        host.receive(started("s1", 5, false)).unwrap();
+        // A start that asked for redaction off gets what the extension says.
+        host.note_start_redaction(6, false);
+        host.receive(started("s2", 6, false)).unwrap();
+        let first = read_records(&paths.sessions().join("s1")).unwrap();
+        assert!(
+            matches!(&first[0], Record::SessionStart { redacted: true, url, .. } if !url.contains("abc123secret"))
+        );
+        let second = read_records(&paths.sessions().join("s2")).unwrap();
+        assert!(matches!(&second[0], Record::SessionStart { redacted: false, .. }));
     }
 
     #[test]

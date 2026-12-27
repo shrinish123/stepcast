@@ -7,19 +7,29 @@ use crate::report::REPORT_FILE;
 use anyhow::{Result, anyhow, bail};
 use std::path::Path;
 
+/// What a `start` began.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Started {
+    /// What the recording will lack, said for people (screenshots or video
+    /// Chrome will not allow), empty when nothing; an older host says
+    /// nothing either way.
+    pub limits: Vec<String>,
+    /// Whether the recording is redacted: true unless the host says it
+    /// started with redaction off (a host older than that setting never does).
+    pub redacted: bool,
+}
+
 /// Asks the extension to record the first tab whose URL contains `url_match`,
 /// or the active tab, to film it when `video` is set, and to record it with
-/// redaction off when `redact` is not. Returns what the recording will
-/// lack, said for people (screenshots or video Chrome will not allow),
-/// empty when nothing; an older host says nothing either way.
-pub fn start(socket: &Path, url_match: Option<String>, video: bool, redact: bool) -> Result<Vec<String>> {
+/// redaction off when `redact` is not.
+pub fn start(socket: &Path, url_match: Option<String>, video: bool, redact: bool) -> Result<Started> {
     let request = ControlRequest::Start {
         url_match,
         video,
         redact,
     };
     match control::request(socket, &request)? {
-        ControlResponse::Ok { limits } => Ok(limits),
+        ControlResponse::Ok { limits, redacted } => Ok(Started { limits, redacted }),
         other => Err(unexpected(other)),
     }
 }
@@ -241,8 +251,11 @@ mod tests {
 
     #[test]
     fn start_asks_for_redaction_off() {
-        let (_tmp, socket, host) = fake_host(ControlResponse::ok());
-        start(&socket, None, false, false).unwrap();
+        let (_tmp, socket, host) = fake_host(ControlResponse::Ok {
+            limits: Vec::new(),
+            redacted: false,
+        });
+        assert!(!start(&socket, None, false, false).unwrap().redacted);
         assert_eq!(
             sent(host),
             ControlRequest::Start {
@@ -258,10 +271,11 @@ mod tests {
         let limits = vec!["No video.".to_owned()];
         let (_tmp, socket, _host) = fake_host(ControlResponse::Ok {
             limits: limits.clone(),
+            redacted: true,
         });
-        assert_eq!(start(&socket, None, true, true).unwrap(), limits);
+        assert_eq!(start(&socket, None, true, true).unwrap().limits, limits);
         let (_tmp, socket, _host) = fake_host(ControlResponse::ok());
-        assert!(start(&socket, None, false, true).unwrap().is_empty());
+        assert!(start(&socket, None, false, true).unwrap().limits.is_empty());
     }
 
     /// A CLI or MCP server from before `limits` (a long-lived MCP server
@@ -276,6 +290,7 @@ mod tests {
         }
         let with = serde_json::to_string(&ControlResponse::Ok {
             limits: vec!["No video.".into()],
+            redacted: true,
         })
         .unwrap();
         assert_eq!(with, r#"{"type":"ok","limits":["No video."]}"#);

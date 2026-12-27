@@ -319,10 +319,11 @@ test('a covering left by a worker that stopped mid-capture is taken off from its
 
 /** A frame of fields for the covering to ask about: `secret` says which content/fields.js finds secret. */
 function frameWith(fields) {
-  const elements = fields.map(({ name, secret, throws = false }) => ({
+  const elements = fields.map(({ name, secret, throws = false, value = '' }) => ({
     name,
     secret,
     throws,
+    value,
     attrs: {},
     setAttribute(attr, value) {
       this.attrs[attr] = value;
@@ -335,6 +336,7 @@ function frameWith(fields) {
     elements,
     globals: {
       __stepcastFields: {
+        mode: { showSecrets: false },
         isSecretValue: (el) => {
           if (el.throws) throw new Error('could not read it');
           return el.secret;
@@ -427,4 +429,36 @@ test('a frame without content/fields.js keeps all its fields covered', async () 
   chrome.scripting.executeScript = async ({ func, args }) => [{ result: frame.run(func, args) }];
   const mask = new FieldMask();
   assert.deepEqual(await mask.around(3, async () => uncovered(frame)), []);
+});
+
+test('selected text in a covered field is transparent too, whatever ::selection colour the page gives it', () => {
+  const selection = MASK_CSS.split('\n').find((rule) => rule.includes('::selection'));
+  assert.match(selection, /, textarea\):not\(\[data-stepcast-uncover-test\]\)::selection \{ color: transparent !important; -webkit-text-fill-color: transparent !important; text-shadow: none !important; \}/);
+});
+
+test('a field whose value holds a card number or a token by its shape stays covered, as the host masks it in the step', async () => {
+  const frame = frameWith([
+    { name: 'notes', secret: false, value: 'pay with 4111 1111 1111 1111 please' },
+    { name: 'dashed', secret: false, value: '5555-5555-5555-4444' },
+    { name: 'token', secret: false, value: 'ghp_0123456789abcdefghijABCDEFGHIJ' },
+    { name: 'jwt', secret: false, value: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlMTIz' },
+    { name: 'bearer', secret: false, value: 'Bearer abcdefgh12345678' },
+    { name: 'aws', secret: false, value: 'AKIAIOSFODNN7EXAMPLE' },
+    { name: 'search', secret: false, value: 'TE-1234 builds' },
+    { name: 'not luhn', secret: false, value: '4111 1111 1111 1112' },
+    { name: 'order id', secret: false, value: '12345678901234567890' },
+    { name: 'phone', secret: false, value: '+91 98765 43210' },
+  ]);
+  chrome.scripting.executeScript = async ({ func, args }) => [{ result: frame.run(func, args) }];
+  const mask = new FieldMask();
+  assert.deepEqual(await mask.around(3, async () => uncovered(frame)), ['search', 'not luhn', 'order id', 'phone']);
+});
+
+test('a frame whose classifier is not of a recording with redaction on uncovers nothing', async () => {
+  for (const mode of [{ showSecrets: true }, undefined]) {
+    const frame = frameWith([{ name: 'search', secret: false }]);
+    frame.globals.__stepcastFields.mode = mode;
+    chrome.scripting.executeScript = async ({ func, args }) => [{ result: frame.run(func, args) }];
+    assert.deepEqual(await new FieldMask().around(3, async () => uncovered(frame)), [], JSON.stringify(mode));
+  }
 });

@@ -262,10 +262,12 @@ and Indian identifiers (Aadhaar, PAN, UPI PINs, bank account numbers), but it
 works by names and patterns and cannot know every format. Review a report
 before you share it. Screenshots and the video are pictures of the page and are
 not redacted. What was typed into secret form fields (a password, a card
-number, a one-time code: the fields whose steps say `[redacted]`) is hidden in
-screenshots: just for the moment of each capture, a stylesheet that only the
+number, a one-time code: the fields whose steps say `[redacted]`), and any
+field whose value holds a card number or a token by its shape (a card number
+typed in a notes box, an API key in a plain field), is hidden in screenshots: just for the moment of each capture, a stylesheet that only the
 extension can add (not part of the page, and gone right after) draws their
-text transparent and hides the value of such selects and date fields. Other
+text transparent, selected text included, and hides the value of such selects
+and date fields. Other
 fields, such as a search box, show what was typed, as their steps do. A field
 the extension could not classify in time stays hidden. A screenshot is skipped
 (the report says so) when the page does not take that stylesheet in time, and
@@ -278,7 +280,7 @@ screenshot show the secret fields blank).
 
 For a test account, when whoever reads the report may see everything, a
 recording can be made with redaction off: turn off "Hide secrets" in the
-popup (it is remembered for the next recording), run `stepcast start
+popup (for that recording only: it is on again for the next one), run `stepcast start
 --no-redact`, or pass `redact: false` to the MCP `start_recording` tool.
 Nothing is masked then: steps, the replay, screenshots, requests (headers,
 cookies, bodies), URLs and titles are saved as the page had them, without any

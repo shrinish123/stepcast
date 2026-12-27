@@ -791,7 +791,7 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<Timel
                 number += 1;
                 let title = match navigation {
                     Some(navigation) => describe_navigation(*navigation, url, page),
-                    None => describe_step(*kind, element, value.as_deref()),
+                    None => describe_step(*kind, element, value.as_deref(), rec.unredacted),
                 };
                 let mut detail = if url.is_empty() || url == page {
                     String::new()
@@ -1215,7 +1215,9 @@ fn unlink_pictureless(rows: &mut [TimelineRow]) {
 }
 
 /// "Clicked button “Create project”", "Entered “sam” in textbox “Email”".
-pub fn describe_step(kind: StepKind, element: &Element, value: Option<&str>) -> String {
+/// A password's value shows only in a session recorded with redaction off
+/// (`unredacted`).
+pub fn describe_step(kind: StepKind, element: &Element, value: Option<&str>, unredacted: bool) -> String {
     let what = if !element.role.is_empty() {
         element.role.as_str()
     } else if !element.tag.is_empty() {
@@ -1229,8 +1231,8 @@ pub fn describe_step(kind: StepKind, element: &Element, value: Option<&str>) -> 
         format!("{what} “{}”", truncate(&element.name, MAX_STEP_NAME))
     };
     // The extension never sends password values; if one slips through, it
-    // still does not reach a report people share.
-    let secret = element.input_type.eq_ignore_ascii_case("password");
+    // still does not reach a report people share, unless redaction was off.
+    let secret = !unredacted && element.input_type.eq_ignore_ascii_case("password");
     match (kind, value) {
         (StepKind::Click, _) => format!("Clicked {target}"),
         (StepKind::Input, Some(_)) if secret => format!("Entered a password in {target}"),
@@ -1357,15 +1359,20 @@ mod tests {
     #[test]
     fn step_descriptions() {
         assert_eq!(
-            describe_step(StepKind::Click, &element("button", "Create project"), None),
+            describe_step(StepKind::Click, &element("button", "Create project"), None, false),
             "Clicked button “Create project”"
         );
         assert_eq!(
-            describe_step(StepKind::Input, &element("textbox", "Email"), Some("sam@x.test")),
+            describe_step(
+                StepKind::Input,
+                &element("textbox", "Email"),
+                Some("sam@x.test"),
+                false
+            ),
             "Entered “sam@x.test” in textbox “Email”"
         );
         assert_eq!(
-            describe_step(StepKind::Submit, &Element::default(), None),
+            describe_step(StepKind::Submit, &Element::default(), None, false),
             "Submitted element"
         );
     }
@@ -1377,8 +1384,13 @@ mod tests {
             ..element("textbox", "Password")
         };
         assert_eq!(
-            describe_step(StepKind::Input, &field, Some("hunter2")),
+            describe_step(StepKind::Input, &field, Some("hunter2"), false),
             "Entered a password in textbox “Password”"
+        );
+        // Recorded with redaction off: the value is what the person asked to see.
+        assert_eq!(
+            describe_step(StepKind::Input, &field, Some("hunter2"), true),
+            "Entered “hunter2” in textbox “Password”"
         );
     }
 

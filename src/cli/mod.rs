@@ -166,11 +166,16 @@ pub fn run() -> Result<()> {
             video,
             no_redact,
         } => {
-            let limits = to_host(|socket| record::start(socket, url_match, video, !no_redact))?;
+            let started = to_host(|socket| record::start(socket, url_match, video, !no_redact))?;
             eprintln!("Recording started. Run `stepcast stop` to finish and build the report.");
-            if no_redact {
+            if !started.redacted {
                 eprintln!("Redaction is off: secrets are not hidden in this recording.");
+            } else if no_redact {
+                eprintln!(
+                    "Redaction is on: the stepcast app or extension is older than --no-redact. Run `stepcast install` and reload the extension to record with it off."
+                );
             }
+            let limits = started.limits;
             // What Chrome will not let the recording capture, said before
             // the work begins rather than found in the report afterwards.
             // Printable characters only, whatever the host sent.
