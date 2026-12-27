@@ -53,6 +53,24 @@
 // The host is sent a capture-mode message each time the recording changes
 // mode, with the reason, so the report says which stretch was recorded how.
 //
+// Frames on other sites and workers. Chrome runs a frame of another site in
+// a process of its own (Stripe Elements, an embedded login, an ad), and each
+// worker in a thread of its own, and the tab's own debugger session sees none
+// of their requests and console messages. So the recorder asks Chrome to
+// attach to each of them as it appears, as a child session of the tab's
+// (Target.setAutoAttach, flattened: Chrome 125 lets extensions do so), held
+// at its start until Network, Runtime and Log are enabled in it; its events
+// are recorded as the tab's are, with the frame's or worker's kind and origin
+// (`stepcastTarget`), and those of a child that could not be recorded are
+// said in a Target.notRecorded event. Frames of the page's own site share its
+// process, and its session, already. Chrome attaches no shared worker (every
+// tab of its site can use one), and stepcast does not either: those running
+// for the page are said not recorded (see noteSharedWorkers). Without the
+// debugger, chrome.webRequest still sees the requests of every frame and of
+// dedicated workers, and the page console script runs in every frame; the
+// report says what that misses (service and shared workers' requests,
+// workers' console messages).
+//
 // With the debugger, each request's response body is read once it ended
 // (src/response-bodies.js), and the objects a console call logs whose
 // previews Chrome cut short are asked for in full (src/console-objects.js).
@@ -120,6 +138,33 @@ const DOMAINS = [
   ['Page', {}],
 ];
 const DEBUGGER_VERSION = '1.3';
+/**
+ * Attaches to the tab's frames on other sites and its workers as they come,
+ * as child sessions of the tab's, each paused at its start until its domains
+ * are enabled (see onChildAttached), so its first requests are recorded too.
+ */
+const AUTO_ATTACH = Object.freeze({ autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+/** The domains enabled in a child session, as in the tab's but for Page: a frame's page changes are not the tab's. */
+const CHILD_DOMAINS = DOMAINS.filter(([domain]) => domain !== 'Page');
+/** The kinds of child target recorded; others (prerendered pages, worklets) are let go. */
+const CHILD_TYPES = new Set(['iframe', 'worker', 'shared_worker', 'service_worker']);
+/**
+ * Child sessions a recording holds at once. Each keeps a buffer of response
+ * bodies of its own (NETWORK_BUFFER_BYTES at most), so a page of many ad
+ * frames would otherwise hold many; the frames past it are said not recorded.
+ */
+export const MAX_CHILDREN = 64;
+/** Requests of child sessions remembered, to read their bodies from the session they came from. */
+const KEPT_CHILD_REQUESTS = 2000;
+/** Frames and workers said not recorded in a session, at most: one page can make many alike. */
+const MAX_NOT_RECORDED = 50;
+/** Why a shared worker is not recorded (see noteSharedWorkers). */
+export const SHARED_WORKER_NOT_RECORDED =
+  "Chrome does not attach a tab's debugger to shared workers, and stepcast does not attach to one on its own, as every tab of its site can use it";
+/** How long the end of a recording waits to look for shared workers. */
+const SHARED_WORKERS_END_MS = 500;
+/** The first Chrome whose chrome.debugger takes child sessions (DebuggerSession.sessionId). */
+export const CHILD_SESSIONS_CHROME = 125;
 /** Whether a field is secret, for the step listener and the replay recorder alike (see content/fields.js). */
 const FIELDS = 'content/fields.js';
 const STEP_LISTENER = 'content/steps.js';
@@ -216,6 +261,12 @@ export function newSessionId(tabId, now = new Date()) {
   return `${now.toISOString().replace(/[:.]/g, '-').replace('Z', '')}-t${tabId}`;
 }
 
+/** The major version of the Chrome this runs in, from its user agent; null where it does not say. */
+export function chromeMajor(userAgent = globalThis.navigator?.userAgent) {
+  const match = /\bChrome\/(\d+)/.exec(typeof userAgent === 'string' ? userAgent : '');
+  return match ? Number(match[1]) : null;
+}
+
 /** The origin of `url`, or null for none (about:blank, a value that is not a URL). */
 function origin(url) {
   try {
@@ -224,6 +275,22 @@ function origin(url) {
   } catch {
     return null;
   }
+}
+
+/**
+ * `params` of an event from the child session `child`, with which frame or
+ * worker it came from: `{type, origin}`, Chrome's kind of target (`iframe`,
+ * `worker`, `service_worker`, `shared_worker`) and the origin of its address,
+ * never more of it. Events of the tab's own session have none.
+ */
+function tagged(params, child) {
+  return { ...params, stepcastTarget: child.tag };
+}
+
+/** What a child session's `stepcastTarget` says of the target Chrome describes in `info`. */
+function targetTag(type, url) {
+  const from = origin(url);
+  return from ? { type, origin: from } : { type };
 }
 
 /**
@@ -563,6 +630,20 @@ class Session {
     this.consoleWaiting = 0;
     /** Runtime.getProperties calls under way. */
     this.expanding = 0;
+    /**
+     * The child sessions recorded, by session id: the tab's frames on other
+     * sites and its workers (see onChildAttached), each `{sessionId, parent,
+     * type, tag, targetId, debuggee, open}`: `parent` the session id it was
+     * attached through (null for the tab's), `tag` its `stepcastTarget`
+     * (see tagged), `open` its requests not ended.
+     */
+    this.children = new Map();
+    /** Which child session each of their requests came from, by request id, for its body. */
+    this.childRequests = new Map();
+    /** What was said not recorded (see notRecorded), so each is said once. */
+    this.notRecordedSaid = new Set();
+    /** Target.notRecorded events made before the session-start, sent after it. */
+    this.notRecordedWaiting = [];
   }
 
   /** Whether the tab is recorded without the debugger. */
@@ -576,9 +657,10 @@ export class Recorder {
    * @param {import('./native-host.js').NativeHost} host
    * @param {{startTimeoutMs?: number, scriptTimeoutMs?: number, shotTimeoutMs?: number, settle?: object,
    *   reattachDelayMs?: number, visibleTabIntervalMs?: number, bodyTimeoutMs?: number, bodyDrainMs?: number,
-   *   expandTimeoutMs?: number}} [timeouts]
+   *   expandTimeoutMs?: number, childSessions?: boolean}} [timeouts]
    *   for tests; `settle` is the
-   *   Settler's options (src/settle.js)
+   *   Settler's options (src/settle.js); `childSessions` whether to record
+   *   frames on other sites and workers (by default, where Chrome can)
    * @param {VideoCapture} [video] films the tabs whose recordings ask for it
    */
   constructor(host, timeouts = {}, video = new VideoCapture()) {
@@ -596,6 +678,10 @@ export class Recorder {
       expand: timeouts.expandTimeoutMs ?? EXPAND_TIMEOUT_MS,
     };
     this.settleOptions = timeouts.settle ?? {};
+    const major = chromeMajor();
+    /** Whether Chrome takes child sessions from extensions (see AUTO_ATTACH). */
+    this.childSessions = timeouts.childSessions ?? (major === null || major >= CHILD_SESSIONS_CHROME);
+    this.chromeMajor = major;
     /** @type {Map<number, Session>} */
     this.sessions = new Map();
     /**
@@ -714,6 +800,7 @@ export class Recorder {
     // The host has its answer; nothing from here on throws.
     await Promise.all([this.noteEnvironment(session, 'start'), this.injectStepListener(session)]);
     await this.findTopFrame(session);
+    this.noteSharedWorkers(session);
     // Waited for, as before the merge: the recorder's start resolves with
     // the page recorded for the replay. (`stepcast start` is answered at the
     // session-start, before this.) On a page slow to snapshot, this holds
@@ -731,10 +818,14 @@ export class Recorder {
   /** Reads the response bodies of `session`'s requests from the debugger, and sends them (see src/response-bodies.js). */
   newBodies(session) {
     return new ResponseBodies({
-      read: (requestId) => chrome.debugger.sendCommand(session.target, 'Network.getResponseBody', { requestId }),
+      // From the session the request came from: a worker's body is in the worker.
+      read: (requestId) =>
+        chrome.debugger.sendCommand(this.debuggeeOf(session, requestId), 'Network.getResponseBody', { requestId }),
       // Never after the session-end: a body read late is dropped.
       post: (params, t) => {
-        if (this.isCurrent(session)) this.post(session, messages.cdp(session.id, t, 'Network.responseBody', params));
+        if (!this.isCurrent(session)) return;
+        const child = session.childRequests.get(params.requestId);
+        this.post(session, messages.cdp(session.id, t, 'Network.responseBody', child ? tagged(params, child) : params));
       },
       canRead: () => this.isCurrent(session) && session.announced && !session.stopping && session.debugger === 'attached',
       timeoutMs: this.timeouts.body,
@@ -809,6 +900,7 @@ export class Recorder {
     const t = Date.now();
     session.navigations = new Navigations(t);
     this.host.send(messages.sessionStart(session.id, t, tab, request, limits));
+    for (const message of session.notRecordedWaiting.splice(0)) this.post(session, message);
     if (session.debuggerFree) {
       this.goWithoutDebugger(session, session.noDebuggerReason);
       // A page that never loads another (a single-page app) gets one try too.
@@ -907,6 +999,7 @@ export class Recorder {
         await chrome.debugger.sendCommand(session.target, `${domain}.enable`, params);
         if (!this.isCurrent(session) || session.debuggerFree) break;
       }
+      if (this.isCurrent(session) && !session.debuggerFree) await this.autoAttach(session);
     } catch (error) {
       if (!this.isCurrent(session)) throw new Error(this.endedEarly(session));
       // Chrome cut the debugger off meanwhile: recorded without it instead.
@@ -923,6 +1016,230 @@ export class Recorder {
     }
     if (!this.isCurrent(session)) throw new Error(this.endedEarly(session));
     if (session.debuggerFree) throw cutOff();
+  }
+
+  /**
+   * Has Chrome attach to the tab's frames on other sites and its workers, as
+   * they come (see onChildAttached). Where it cannot, the recording goes on
+   * without them and says so; a detach meanwhile is thrown, as the domains'
+   * is.
+   */
+  async autoAttach(session) {
+    if (!this.childSessions) {
+      const browser = this.chromeMajor === null ? 'this Chrome' : `Chrome ${this.chromeMajor}`;
+      this.notRecorded(session, null, `${browser} does not let extensions follow them (Chrome ${CHILD_SESSIONS_CHROME} does)`);
+      return;
+    }
+    try {
+      await chrome.debugger.sendCommand(session.target, 'Target.setAutoAttach', AUTO_ATTACH);
+    } catch (error) {
+      if (isDetachError(error)) throw error;
+      this.notRecorded(session, null, `Chrome refused to follow them (${messages.errorText(error)})`);
+    }
+  }
+
+  /**
+   * Tells the host that the requests and console messages of the frame or
+   * worker of `child` (or, for null, of the tab's frames on other sites and
+   * workers) are not recorded, and why (a clause the report puts after what
+   * it is about), in a Target.notRecorded event: once for each,
+   * MAX_NOT_RECORDED at most. Kept until the session-start when it comes
+   * before.
+   */
+  notRecorded(session, child, reason) {
+    const key = JSON.stringify([child?.tag ?? null, reason]);
+    if (session.notRecordedSaid.has(key) || session.notRecordedSaid.size >= MAX_NOT_RECORDED) return;
+    session.notRecordedSaid.add(key);
+    const message = messages.cdp(session.id, Date.now(), 'Target.notRecorded', child ? { stepcastTarget: child.tag, reason } : { reason });
+    if (session.announced) this.post(session, message);
+    else session.notRecordedWaiting.push(message);
+  }
+
+  /**
+   * Chrome attached to a frame on another site or a worker of the tab (see
+   * AUTO_ATTACH), through the tab's session or, for `parent`, a child's.
+   * Its domains are enabled, it is asked to attach to its own frames and
+   * workers, and then it is let go on from its start, whatever failed: a
+   * frame left paused would never load. A kind that is not recorded, or one
+   * past MAX_CHILDREN, is let go of; one whose domains could not all be
+   * enabled is said not recorded.
+   * @param {string | null} parent the child session it came through, if any
+   */
+  async onChildAttached(session, parent, params) {
+    const sessionId = params?.sessionId;
+    if (typeof sessionId !== 'string') return;
+    const { tabId } = session.target;
+    const debuggee = { tabId, sessionId };
+    const through = parent === null ? session.target : { tabId, sessionId: parent };
+    const info = params.targetInfo ?? {};
+    const type = typeof info.type === 'string' ? info.type : 'other';
+    const waiting = params.waitingForDebugger === true;
+    const child = { sessionId, parent, type, tag: targetTag(type, info.url), targetId: info.targetId, debuggee, open: new Set() };
+    const wanted = this.isCurrent(session) && !session.stopping && CHILD_TYPES.has(type);
+    if (!wanted || session.children.size >= MAX_CHILDREN) {
+      if (wanted) this.notRecorded(session, child, `the page had ${MAX_CHILDREN} frames on other sites and workers recorded already`);
+      await this.letGo(through, debuggee, waiting);
+      return;
+    }
+    session.children.set(sessionId, child);
+    const known = () => session.children.get(sessionId) === child;
+    const failed = [];
+    for (const [domain, enable] of CHILD_DOMAINS) {
+      try {
+        await withTimeout(chrome.debugger.sendCommand(debuggee, `${domain}.enable`, enable), this.timeouts.start, 'it did not answer');
+      } catch (error) {
+        failed.push(`${domain}: ${messages.errorText(error)}`);
+      }
+      if (!known()) break;
+    }
+    // A worker a frame on another site starts is that frame's child.
+    if (known()) {
+      await withTimeout(chrome.debugger.sendCommand(debuggee, 'Target.setAutoAttach', AUTO_ATTACH), this.timeouts.start, '').catch(
+        () => {},
+      );
+    }
+    if (waiting) {
+      try {
+        await chrome.debugger.sendCommand(debuggee, 'Runtime.runIfWaitingForDebugger');
+      } catch {
+        // Let go of instead, which lets it run too.
+        await chrome.debugger.sendCommand(through, 'Target.detachFromTarget', { sessionId }).catch(() => {});
+      }
+    }
+    if (failed.length > 0 && known() && this.isCurrent(session)) {
+      this.notRecorded(session, child, `Chrome did not let stepcast record it (${failed.join('; ')})`);
+    }
+  }
+
+  /** Lets a child session go on from its start, and detaches from it. */
+  async letGo(through, debuggee, waiting) {
+    if (waiting) await chrome.debugger.sendCommand(debuggee, 'Runtime.runIfWaitingForDebugger').catch(() => {});
+    await chrome.debugger.sendCommand(through, 'Target.detachFromTarget', { sessionId: debuggee.sessionId }).catch(() => {});
+  }
+
+  /**
+   * A child session ended (its frame went, its worker stopped), with the
+   * children attached through it: the requests it had not ended are ended
+   * for the step screenshots' wait, and their bodies will not be read.
+   */
+  onChildDetached(session, sessionId) {
+    const child = session.children.get(sessionId);
+    if (!child) return;
+    session.children.delete(sessionId);
+    for (const id of child.open) {
+      session.settler.requestEnded(id);
+      session.bodies.loadingFailed({ requestId: id });
+    }
+    for (const [id, owner] of session.childRequests) {
+      if (owner === child) session.childRequests.delete(id);
+    }
+    for (const other of [...session.children.values()]) {
+      if (other.parent === sessionId) this.onChildDetached(session, other.sessionId);
+    }
+  }
+
+  /** Forgets every child session: they went with the tab's debugger. */
+  forgetChildren(session) {
+    session.children.clear();
+    session.childRequests.clear();
+  }
+
+  /** A child's target changed (a frame loaded another site's page): its events say the new origin. */
+  onChildChanged(session, info) {
+    if (typeof info?.targetId !== 'string') return;
+    for (const child of session.children.values()) {
+      if (child.targetId === info.targetId) child.tag = targetTag(child.type, info.url);
+    }
+  }
+
+  /** Whether the target `targetId` is one of the session's children. */
+  isRecordedTarget(session, targetId) {
+    if (typeof targetId !== 'string') return false;
+    for (const child of session.children.values()) {
+      if (child.targetId === targetId) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Says not recorded the shared workers running for the page's origin, or
+   * for that of one of its frames on other sites (see
+   * SHARED_WORKER_NOT_RECORDED): chrome.debugger.getTargets lists them as
+   * workers of no tab, and service workers, which are attached as the
+   * tab's children, by their title. Looked for at the start, after each
+   * page load and at the end, so one the page started at some point is
+   * found unless it stopped first. Never rejects.
+   */
+  async noteSharedWorkers(session) {
+    if (!this.isCurrent(session) || !session.announced) return;
+    let targets;
+    try {
+      targets = await chrome.debugger.getTargets();
+    } catch {
+      return;
+    }
+    if (!this.isCurrent(session)) return;
+    const origins = new Set([session.topOrigin, ...[...session.children.values()].map((child) => child.tag.origin)]);
+    origins.delete(null);
+    origins.delete(undefined);
+    for (const target of Array.isArray(targets) ? targets : []) {
+      if (target?.type !== 'worker' || target.tabId !== undefined || /^Service Worker /.test(target.title ?? '')) continue;
+      const from = origin(target.url);
+      if (from && origins.has(from)) this.notRecorded(session, { tag: { type: 'shared_worker', origin: from } }, SHARED_WORKER_NOT_RECORDED);
+    }
+  }
+
+  /** The debugger session the request `requestId` came from: a child's, or the tab's. */
+  debuggeeOf(session, requestId) {
+    return session.childRequests.get(requestId)?.debuggee ?? session.target;
+  }
+
+  /**
+   * An event of the child session `sessionId`: its network events and
+   * console messages are recorded as the tab's are (see onDebuggerEvent),
+   * tagged with the frame or worker they came from. A worker's requests are
+   * waited for by a step's screenshot when it is the page's own, as the
+   * page's are; those of frames on other sites, and of service and shared
+   * workers, as those of frames from other origins, are not.
+   */
+  onChildEvent(session, sessionId, method, params) {
+    const child = session.children.get(sessionId);
+    if (!child) return;
+    if (session.debugger === 'attaching' && session.announced) return;
+    if (method === 'Network.responseBody') return;
+    if (method.startsWith('Network.')) {
+      if (this.isNoise(session, method, params)) return;
+      this.noteChildRequest(session, child, method, params);
+    }
+    if (method === 'Network.dataReceived') {
+      session.bodies.dataReceived(params);
+      return;
+    }
+    if (CONSOLE_EVENTS.has(method)) {
+      this.postConsole(session, Date.now(), method, params, child);
+    } else if (method.startsWith('Network.') && RECORDED_EVENTS.has(method)) {
+      const t = Date.now();
+      this.post(session, messages.cdp(session.id, t, method, tagged(this.withBodySize(session, method, params), child)));
+      this.followBody(session, method, params, t);
+    }
+  }
+
+  /** Notes which child a request came from, and tells the Settler of it. */
+  noteChildRequest(session, child, method, params) {
+    const id = params?.requestId;
+    if (typeof id !== 'string') return;
+    if (!session.childRequests.has(id)) {
+      session.childRequests.set(id, child);
+      if (session.childRequests.size > KEPT_CHILD_REQUESTS) session.childRequests.delete(session.childRequests.keys().next().value);
+    }
+    if (method === 'Network.requestWillBeSent') {
+      if (child.open.size < KEPT_CHILD_REQUESTS) child.open.add(id);
+      const foreign = child.type !== 'worker' || child.tag.origin === undefined || child.tag.origin !== session.topOrigin;
+      session.settler.requestStarted(id, { type: params.type, document: false, foreign });
+    } else if (method === 'Network.loadingFinished' || method === 'Network.loadingFailed') {
+      child.open.delete(id);
+      session.settler.requestEnded(id);
+    }
   }
 
   /** Why a start that was ended by something else failed: the host left, or a stop or the tab did it. */
@@ -962,6 +1279,7 @@ export class Recorder {
         session.bodies.drain(this.timeouts.bodyDrain),
         // Console calls whose objects are being read wait for them, as long as a read may take.
         capped(session.consoleSent, Math.max(this.timeouts.bodyDrain, EXPAND_TOTAL_MS + 250)),
+        capped(this.noteSharedWorkers(session), SHARED_WORKERS_END_MS),
       ]);
       await this.screenshot(session, 'end');
     }
@@ -1078,6 +1396,24 @@ export class Recorder {
   onDebuggerEvent(source, method, params) {
     const session = this.sessions.get(source.tabId);
     if (!session) return;
+    // The tab's frames on other sites and its workers (see onChildAttached),
+    // told of by the session they were attached through.
+    if (method === 'Target.attachedToTarget') {
+      this.onChildAttached(session, source.sessionId ?? null, params);
+      return;
+    }
+    if (method === 'Target.detachedFromTarget') {
+      this.onChildDetached(session, params?.sessionId);
+      return;
+    }
+    if (method === 'Target.targetInfoChanged') {
+      this.onChildChanged(session, params?.targetInfo);
+      return;
+    }
+    if (typeof source.sessionId === 'string') {
+      this.onChildEvent(session, source.sessionId, method, params);
+      return;
+    }
     if (method === 'Page.screencastFrame') {
       this.video.onScreencastFrame(session.id, params);
       return;
@@ -1134,10 +1470,14 @@ export class Recorder {
       this.injectStepListener(session);
       this.injectReplayRecorder(session);
       this.noteEnvironment(session, 'change');
+      this.noteSharedWorkers(session);
     } else if (method === 'Page.frameNavigated') {
       this.injectSoon(session);
     }
     if (CONSOLE_EVENTS.has(method)) {
+      // Chrome copies a dedicated worker's console into its page's Log, as
+      // text: recorded from the worker's own session instead, once.
+      if (method === 'Log.entryAdded' && params?.entry?.source === 'worker' && this.isRecordedTarget(session, params.entry.workerId)) return;
       this.postConsole(session, Date.now(), method, params);
     } else if (RECORDED_EVENTS.has(method)) {
       const t = Date.now();
@@ -1147,14 +1487,15 @@ export class Recorder {
   }
 
   /**
-   * Sends a console message the debugger sent at `t`, after those before it.
+   * Sends a console message the debugger sent at `t`, after those before it;
+   * one of the child session `child` is tagged with its frame or worker.
    * A console call whose objects' previews overflow is sent once their
    * properties have been asked for (src/console-objects.js), unless the
    * recording stops or too many are asked for already.
    */
-  postConsole(session, t, method, params) {
+  postConsole(session, t, method, params, child = null) {
     const send = (sent) => {
-      if (this.isCurrent(session)) this.post(session, messages.cdp(session.id, t, method, sent));
+      if (this.isCurrent(session)) this.post(session, messages.cdp(session.id, t, method, child ? tagged(sent, child) : sent));
     };
     const canAsk = method === 'Runtime.consoleAPICalled' && !session.stopping && session.debugger === 'attached';
     const indices = canAsk && session.expanding < MAX_EXPANDING ? expandable(params) : [];
@@ -1162,7 +1503,8 @@ export class Recorder {
       send(params);
       return;
     }
-    const ready = indices.length === 0 ? Promise.resolve(params) : this.expandConsole(session, params, indices);
+    const ready =
+      indices.length === 0 ? Promise.resolve(params) : this.expandConsole(session, params, indices, child?.debuggee ?? session.target);
     session.consoleWaiting += 1;
     session.consoleSent = session.consoleSent
       .then(() => ready)
@@ -1172,12 +1514,16 @@ export class Recorder {
       });
   }
 
-  /** `params` with the previews of the arguments at `indices` made fuller from the debugger; as they are where it does not answer. */
-  async expandConsole(session, params, indices) {
+  /**
+   * `params` with the previews of the arguments at `indices` made fuller
+   * from the debugger session `debuggee` they were logged in; as they are
+   * where it does not answer.
+   */
+  async expandConsole(session, params, indices, debuggee = session.target) {
     session.expanding += indices.length;
     const ask = (objectId) =>
       withTimeout(
-        chrome.debugger.sendCommand(session.target, 'Runtime.getProperties', { objectId, ownProperties: true, generatePreview: true }),
+        chrome.debugger.sendCommand(debuggee, 'Runtime.getProperties', { objectId, ownProperties: true, generatePreview: true }),
         this.timeouts.expand,
         'asking for the properties timed out',
       ).catch(() => null);
@@ -1305,9 +1651,16 @@ export class Recorder {
    * the tab still open, and the recording goes on without it.
    */
   onDetach(source, reason) {
+    // A child session's end, should Chrome say it here too: the tab's debugger stays.
+    if (typeof source.sessionId === 'string') {
+      const session = this.sessions.get(source.tabId);
+      if (session) this.onChildDetached(session, source.sessionId);
+      return;
+    }
     noteAttached(source.tabId, false);
     const session = this.sessions.get(source.tabId);
     if (!session) return;
+    this.forgetChildren(session);
     if (session.debugger === 'detached') {
       // Already without it (the command's error came first): still noted.
       this.keepNoted(session);
@@ -1400,6 +1753,7 @@ export class Recorder {
     }
     if (change.status === 'complete') {
       this.noteEnvironment(session, 'change');
+      this.noteSharedWorkers(session);
       this.scheduleReattach(session, 0);
     }
   }
@@ -1575,6 +1929,8 @@ export class Recorder {
     if (!this.isCurrent(session) || session.stopping || session.debugger !== 'detached' || this.lingering.has(tabId)) return;
     if (session.reattaches >= REATTACH_LIMIT) return;
     session.debugger = 'attaching';
+    // The children of the last attach went with it.
+    this.forgetChildren(session);
     const stillWanted = () => this.isCurrent(session) && !session.stopping && session.debugger === 'attaching';
     let gaveUp = false;
     const attempt = (async () => {
@@ -1632,6 +1988,8 @@ export class Recorder {
         );
         if (!stillWanted()) return;
       }
+      await withTimeout(this.autoAttach(session), this.timeouts.start, 'enabling timed out');
+      if (!stillWanted()) return;
       enabled = true;
     } catch {
       // Cut off again, or the page did not answer.
