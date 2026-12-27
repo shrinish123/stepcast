@@ -23,8 +23,14 @@ class TracedBlob extends Blob {
 /** blob: URLs the player made, by play(). */
 let made = 0;
 
-/** Plays `events` in the player and resolves to the events rrweb was given. */
-function play(events) {
+/** The parts of the panel the last play() looked up, by selector. */
+let lastParts = new Map();
+
+/**
+ * Plays `events` in the player and resolves to the events rrweb was given.
+ * The replay lasts `totalTime`; each time it is paused at is put in `pauses`.
+ */
+function play(events, { totalTime = 1, pauses = [] } = {}) {
   return new Promise((resolve, reject) => {
     // Any element the player looks up: every method answers another one.
     const stub = () => {
@@ -34,7 +40,10 @@ function play(events) {
         style: {},
         dataset: {},
         classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
-        addEventListener() {},
+        listeners: {},
+        addEventListener(type, listener) {
+          this.listeners[type] = listener;
+        },
         removeEventListener() {},
         setAttribute() {},
         removeAttribute() {},
@@ -46,6 +55,7 @@ function play(events) {
       return element;
     };
     const parts = new Map();
+    lastParts = parts;
     const panel = {
       dataset: { start: '0' },
       querySelector: (selector) => parts.get(selector) ?? parts.set(selector, stub()).get(selector),
@@ -58,10 +68,12 @@ function play(events) {
         resolve(JSON.parse(JSON.stringify(given)));
       }
       getMetaData() {
-        return { startTime: 0, totalTime: 1 };
+        return { startTime: 0, totalTime };
       }
       on() {}
-      pause() {}
+      pause(at) {
+        pauses.push(at);
+      }
       play() {}
       isPlaying() {
         return false;
@@ -250,4 +262,16 @@ test('a CSS hex escape in a URL is read as the page reads it', async () => {
     asset('https://app.test/a1b.png', 'image/png', 'QUFB'),
   ]);
   assert.equal(given[0].data.node.childNodes[0].attributes.style, 'background:url("blob:test/image/png/QUFB")');
+});
+
+test('scrubbing to the end shows the events at the very end, as the text an editor settled to', async () => {
+  const pauses = [];
+  await play([{ type: 4, timestamp: 0, data: { href: 'https://app.test/', width: 800, height: 600 } }], { totalTime: 5000, pauses });
+  const seek = lastParts.get('.replay-seek');
+  for (const value of ['2500', '5000', '9000']) {
+    seek.value = value;
+    seek.listeners.input();
+  }
+  // rrweb applies the events before the time paused at: the end is past the last.
+  assert.deepEqual(pauses.slice(-3), [2500, 5001, 5001]);
 });

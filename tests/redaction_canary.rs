@@ -106,7 +106,7 @@ fn no_planted_secret_survives_in_the_replay() {
     let mut kept_types = Vec::new();
     // As the host writes them: the text typed into editors once it settled,
     // before the event after it and at the end.
-    let mut settled = |redactor: &mut Redactor, page: &mut ReplayPage, until: f64, output: &mut String| {
+    let settled = |redactor: &mut Redactor, page: &mut ReplayPage, until: f64, output: &mut String| {
         if let Some(event) = redactor.settle_replay_edits(page, until) {
             output.push_str(&event.to_string());
             output.push('\n');

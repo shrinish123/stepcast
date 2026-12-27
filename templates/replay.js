@@ -471,7 +471,10 @@
     };
     const pauseAt = (offset) => {
       const at = Math.min(Math.max(offset, 0), totalTime);
-      replayer.pause(at);
+      // rrweb applies the events before the time paused at, not those at
+      // it: at the end, past it, so the last (the text an editor settled
+      // to as the recording ended) shows.
+      replayer.pause(at >= totalTime ? totalTime + 1 : at);
       setButton();
       show(at);
       player.moved(fromReplay(at), false);

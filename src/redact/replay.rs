@@ -597,13 +597,21 @@ impl ReplayPage {
     /// Forgets the document, for when events of it were lost: the changes
     /// that follow cannot be placed until the next full snapshot.
     pub fn lose_track(&mut self) {
+        // What was typed into editors before the loss still settles.
+        self.keep_held();
+        self.start_over();
+    }
+
+    /// Forgets the document, keeping only the editor text read before
+    /// ([`ReplayPage::keep_held`]), which goes out with the next settled text.
+    fn start_over(&mut self) {
         self.nodes = HashMap::new();
         self.marked = HashSet::new();
         self.fields = HashMap::new();
         self.secret_ids = HashSet::new();
         self.replaced = Vec::new();
         self.editors = HashSet::new();
-        self.edits = editor::Edits::default();
+        self.edits.start_over();
         self.secret_removed = HashSet::new();
         self.secret_removed_order = std::collections::VecDeque::new();
         self.has_snapshot = false;
@@ -876,7 +884,9 @@ impl Redactor {
         page: &mut ReplayPage,
         mut data: Map<String, Value>,
     ) -> Option<Map<String, Value>> {
-        page.lose_track();
+        // A new document: what was held in the old one is shown by this one.
+        page.start_over();
+        page.edits.drop_lost();
         // Bounded once read whole: a sweep halfway would lose track of the
         // page, and the end of the walk would then take it up again.
         page.snapshotting = true;
@@ -913,7 +923,7 @@ impl Redactor {
         if let Some(parent) = parent
             && in_editor
         {
-            page.edits.note_child(parent, id, page.snapshotting);
+            page.edits.note_child(parent, id);
         }
         let mut out = Map::new();
         out.insert("type".into(), kind.into());
@@ -978,7 +988,7 @@ impl Redactor {
                             self.text_in(tag, masked, typed_secret, true, text)
                         } else {
                             // Added as the page is typed into: held until it settles.
-                            page.edits.touch(editor, id, page.now + editor::SETTLE_MS);
+                            page.edits.touch(editor, id, page.now);
                             editor::held(&text)
                         }
                     }
@@ -1583,8 +1593,7 @@ impl Redactor {
             copy_numbers(&mut kept, remove, &["parentId", "id"])?;
             copy_flags(&mut kept, remove, &["isShadow"]);
             if let Some(id) = remove.get("id").and_then(Value::as_u64) {
-                page.edits
-                    .forget(remove.get("parentId").and_then(Value::as_u64), id);
+                page.edits.forget(id);
                 page.nodes.remove(&id);
             }
             Some(kept)
@@ -1613,7 +1622,7 @@ impl Redactor {
             let value = match (change.get("value")?, editor) {
                 (Value::String(text), Some(editor)) => {
                     page.edits.note_text(id, text);
-                    page.edits.touch(editor, id, page.now + editor::SETTLE_MS);
+                    page.edits.touch(editor, id, page.now);
                     Value::String(editor::held(text))
                 }
                 (Value::String(text), None) => Value::String(self.text_in(
@@ -3526,6 +3535,11 @@ mod tests {
         );
         let raw = out.to_string();
         assert!(shows_part(&raw, split[2], 4).is_none(), "{raw}");
+        assert_eq!(
+            raw.matches("[redacted]").count(),
+            1,
+            "one mask for the token: {raw}"
+        );
         assert!(
             raw.contains("key = ") && raw.contains("done"),
             "the rest is kept: {raw}"
@@ -3565,6 +3579,8 @@ mod tests {
         let shown: String = texts.iter().map(|(_, t)| t.as_str()).collect();
         assert!(shows_part(&shown, split[2], 4).is_none(), "{settled}");
         assert!(texts.iter().all(|(id, _)| [44, 46, 48].contains(id)), "{settled}");
+        // One mask for the token, in the node it starts in.
+        assert_eq!(shown, "[redacted]", "{settled}");
 
         // A piece shown already is masked again once the rest comes.
         let mut r = Redactor::new();
@@ -3626,6 +3642,118 @@ mod tests {
                 .all(|t| raw.contains(t)),
             "{raw}"
         );
+    }
+
+    #[test]
+    fn adv5_a_node_settles_on_its_own_while_another_in_the_editor_keeps_changing() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                14,
+                "div",
+                json!({"contenteditable": "true"}),
+                vec![
+                    element(20, "p", json!({}), vec![text(15, "")]),
+                    element(
+                        21,
+                        "span",
+                        json!({"class": "word-count"}),
+                        vec![text(17, "0 words")],
+                    ),
+                ],
+            )]),
+        );
+        redact(
+            &mut r,
+            &mut page,
+            mutation_at(3000, json!({"texts": [{"id": 15, "value": "hello world"}]})),
+        );
+        // A live counter changes every second from then on.
+        let mut shown = Vec::new();
+        for t in (3000..=40_000).step_by(1000) {
+            if let Some(settled) = r.settle_replay_edits(&mut page, t as f64) {
+                shown.extend(texts_of(&settled).into_iter().map(|(id, text)| (t, id, text)));
+            }
+            let count = format!("{} words", t / 1000);
+            redact(
+                &mut r,
+                &mut page,
+                mutation_at(t, json!({"texts": [{"id": 17, "value": count}]})),
+            );
+        }
+        // The typed text settles 2 s after it was typed, whatever the counter does.
+        assert_eq!(shown[0], (5000, 15, "hello world".to_string()), "{shown:?}");
+        // The counter, never at rest, shows once it has been held for 30 s.
+        assert!(
+            shown
+                .iter()
+                .any(|(t, id, text)| *id == 17 && *t == 33_000 && text == "32 words"),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
+    fn adv5_text_held_when_the_page_is_lost_track_of_still_settles() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                14,
+                "div",
+                json!({"contenteditable": "true"}),
+                vec![text(15, "")],
+            )]),
+        );
+        redact(
+            &mut r,
+            &mut page,
+            mutation_at(
+                3000,
+                json!({"texts": [{"id": 15, "value": "typed before the gap sk_live_51HxYzAbCdEfGhIjKlMnOpQr"}]}),
+            ),
+        );
+        // A batch was lost: what follows waits for the next snapshot, but the
+        // text typed before it goes out with the next settled text.
+        page.lose_track();
+        assert!(!page.has_snapshot());
+        let settled = r.settle_replay_edits(&mut page, 3100.0).expect("settled");
+        let texts = texts_of(&settled);
+        assert_eq!(texts.len(), 1, "{settled}");
+        assert!(
+            texts[0].1.starts_with("typed before the gap ") && !texts[0].1.contains("51HxYz"),
+            "{settled}"
+        );
+        assert_eq!(settled["timestamp"], json!(3000));
+        assert!(r.settle_replay_edits(&mut page, f64::INFINITY).is_none(), "once");
+        // A new snapshot drops what was held: it shows the page's text itself.
+        let dropped = mutation_at(4000, json!({"texts": [{"id": 15, "value": "x"}]}));
+        assert!(
+            r.redact_replay_event(&mut page, dropped).is_none(),
+            "no document to change"
+        );
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                14,
+                "div",
+                json!({"contenteditable": "true"}),
+                vec![text(15, "")],
+            )]),
+        );
+        redact(
+            &mut r,
+            &mut page,
+            mutation_at(5000, json!({"texts": [{"id": 15, "value": "held"}]})),
+        );
+        page.lose_track();
+        redact(&mut r, &mut page, snapshot(vec![]));
+        assert!(r.settle_replay_edits(&mut page, f64::INFINITY).is_none());
     }
 
     #[test]

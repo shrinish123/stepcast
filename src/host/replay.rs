@@ -409,13 +409,14 @@ impl ReplayLog {
     /// Saves the text of the editors still being typed into, as it is,
     /// then flushes and syncs the file, for a session that ends, and says
     /// what it holds: `None` when no replay was recorded at all. A segment
-    /// still waiting for a batch lost it. The session has `room` more bytes.
+    /// still waiting for a batch lost it. The session has `room` more bytes;
+    /// the bytes written are returned too.
     pub(super) fn finish(
         &mut self,
         redactor: &mut Redactor,
         room: u64,
         unsaved: &mut usize,
-    ) -> Result<Option<ReplayMeta>> {
+    ) -> Result<(Option<ReplayMeta>, u64)> {
         let mut written = 0;
         for segment in &mut self.segments {
             self.writer.settle(
@@ -434,7 +435,7 @@ impl ReplayLog {
         for segment in self.segments.drain(..) {
             self.writer.meta.broken_segments += usize::from(segment.lost_any());
         }
-        Ok(self.received.then(|| self.writer.meta.clone()))
+        Ok((self.received.then(|| self.writer.meta.clone()), written))
     }
 }
 
@@ -465,7 +466,7 @@ mod tests {
 
     fn finish(log: &mut ReplayLog, r: &mut Redactor) -> Option<ReplayMeta> {
         let mut unsaved = 0;
-        log.finish(r, u64::MAX, &mut unsaved).unwrap()
+        log.finish(r, u64::MAX, &mut unsaved).unwrap().0
     }
 
     fn save(log: &mut ReplayLog, r: &mut Redactor, segment: &str, seq: u64, events: Vec<Value>) -> u64 {
@@ -676,6 +677,38 @@ mod tests {
         assert_eq!(shown[1], (last + 3000, "all done".to_string()));
         let times = times(tmp.path());
         assert!(times.windows(2).all(|w| w[0] <= w[1]), "in order: {times:?}");
+    }
+
+    #[test]
+    fn editor_text_held_when_a_batch_is_lost_is_still_saved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut log = ReplayLog::new(tmp.path(), MAX_REPLAY_BYTES);
+        let mut r = Redactor::new();
+        let editor = json!({"type": 2, "timestamp": 10, "data": {"node": {"type": 0, "id": 1, "childNodes": [
+            {"type": 2, "tagName": "div", "attributes": {"contenteditable": "true"}, "id": 2, "childNodes": [
+                {"type": 3, "textContent": "", "id": 3}
+            ]}
+        ]}, "initialOffset": {"top": 0, "left": 0}}});
+        let typed = json!({"type": 3, "timestamp": 100, "data": {"source": 0, "texts": [{"id": 3, "value": "typed in one go"}],
+            "attributes": [], "removes": [], "adds": []}});
+        save(&mut log, &mut r, "a", 0, vec![editor]);
+        save(&mut log, &mut r, "a", 1, vec![typed]);
+        // Batch 2 never comes; past the batches held, it is taken as lost.
+        for seq in 3..=HELD_BATCHES as u64 + 2 {
+            save(&mut log, &mut r, "a", seq, vec![scroll(200 + seq)]);
+        }
+        finish(&mut log, &mut r).unwrap();
+        let saved = lines(tmp.path());
+        let settled: Vec<&Value> = saved
+            .iter()
+            .filter(|e| {
+                e["data"]["texts"]
+                    .get(0)
+                    .is_some_and(|t| t["value"] == "typed in one go")
+            })
+            .collect();
+        assert_eq!(settled.len(), 1, "{saved:?}");
+        assert_eq!(settled[0]["timestamp"], json!(100));
     }
 
     #[test]
