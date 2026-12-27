@@ -28,6 +28,7 @@ fn record(home: &std::path::Path) {
             url: "https://app.test/".into(),
             title: "App".into(),
             request: None,
+            redact: true,
         },
         FromExtension::Step {
             session: SESSION.into(),

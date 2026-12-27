@@ -206,6 +206,8 @@ pub struct ReportPage<'a> {
     /// The player's shape before it loads: `1280 / 720`, the first viewport
     /// recorded. `None` when none was.
     pub stage_ratio: Option<String>,
+    /// Recorded with redaction off: the footer says nothing was redacted.
+    pub unredacted: bool,
 }
 
 pub struct TimelineRow {
@@ -281,6 +283,7 @@ impl<'a> ReportPage<'a> {
             request_count: rec.requests.len(),
             console_count: rec.console.len(),
             rec: std::marker::PhantomData,
+            unredacted: rec.unredacted,
             start_ms: rec.started_at.round() as i64,
             end_ms: rec.ended_at.max(rec.started_at).round() as i64,
             replay_stopped_ms: rec
@@ -660,9 +663,20 @@ fn skipped_shot_notices(rec: &Recording) -> Vec<String> {
         })
         .collect()
 }
+/// The notice of a report of a session recorded with redaction off.
+pub const SECRETS_SHOWN: &str = "Secrets are not hidden in this report.";
+/// The notice of a report the host redacted although the extension recorded
+/// with redaction off (its version does not match the app's).
+pub const SHOTS_UNCOVERED: &str = "The extension recorded with redaction off, so the screenshots may show what was typed in every field. The rest of the report is redacted.";
 
 fn notices(rec: &Recording) -> Vec<String> {
     let mut notices = Vec::new();
+    // First: whoever the report is passed on to must see it before anything else.
+    if rec.unredacted {
+        notices.push(SECRETS_SHOWN.to_string());
+    } else if rec.shots_uncovered {
+        notices.push(SHOTS_UNCOVERED.to_string());
+    }
     if rec.dropped > 0 {
         let events = if rec.dropped == 1 {
             "event was"
@@ -905,8 +919,14 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
                 let (title, full_title) = match navigation {
                     Some(navigation) => (describe_navigation(*navigation, url, page), None),
                     None => {
-                        let title = describe_step(*kind, element, value.as_deref());
-                        let full = describe_step_named(*kind, element, value.as_deref(), MAX_STEP_NAME);
+                        let title = describe_step(*kind, element, value.as_deref(), rec.unredacted);
+                        let full = describe_step_named(
+                            *kind,
+                            element,
+                            value.as_deref(),
+                            MAX_STEP_NAME,
+                            rec.unredacted,
+                        );
                         let full_title = (full != title).then_some(full);
                         (title, full_title)
                     }
@@ -1315,8 +1335,8 @@ fn megabytes(bytes: u64) -> String {
 
 /// "Clicked button “Create project”", "Entered “sam” in textbox “Email”",
 /// with the element's name cut at a word past [`MAX_SHOWN_NAME`].
-pub fn describe_step(kind: StepKind, element: &Element, value: Option<&str>) -> String {
-    describe_step_named(kind, element, value, MAX_SHOWN_NAME)
+pub fn describe_step(kind: StepKind, element: &Element, value: Option<&str>, unredacted: bool) -> String {
+    describe_step_named(kind, element, value, MAX_SHOWN_NAME, unredacted)
 }
 
 /// A name cut at a word near `max` characters, with an ellipsis: `Submit
@@ -1330,7 +1350,15 @@ fn short_name(text: &str, max: usize) -> String {
     format!("{}…", cut[..at_word.unwrap_or(cut.len())].trim_end())
 }
 
-fn describe_step_named(kind: StepKind, element: &Element, value: Option<&str>, name_max: usize) -> String {
+/// A password's value shows only in a session recorded with redaction off
+/// (`unredacted`).
+fn describe_step_named(
+    kind: StepKind,
+    element: &Element,
+    value: Option<&str>,
+    name_max: usize,
+    unredacted: bool,
+) -> String {
     let what = if !element.role.is_empty() {
         element.role.as_str()
     } else if !element.tag.is_empty() {
@@ -1344,8 +1372,8 @@ fn describe_step_named(kind: StepKind, element: &Element, value: Option<&str>, n
         format!("{what} “{}”", short_name(&element.name, name_max))
     };
     // The extension never sends password values; if one slips through, it
-    // still does not reach a report people share.
-    let secret = element.input_type.eq_ignore_ascii_case("password");
+    // still does not reach a report people share, unless redaction was off.
+    let secret = !unredacted && element.input_type.eq_ignore_ascii_case("password");
     match (kind, value) {
         (StepKind::Click, _) => format!("Clicked {target}"),
         (StepKind::Input, Some(_)) if secret => format!("Entered a password in {target}"),
@@ -1472,15 +1500,20 @@ mod tests {
     #[test]
     fn step_descriptions() {
         assert_eq!(
-            describe_step(StepKind::Click, &element("button", "Create project"), None),
+            describe_step(StepKind::Click, &element("button", "Create project"), None, false),
             "Clicked button “Create project”"
         );
         assert_eq!(
-            describe_step(StepKind::Input, &element("textbox", "Email"), Some("sam@x.test")),
+            describe_step(
+                StepKind::Input,
+                &element("textbox", "Email"),
+                Some("sam@x.test"),
+                false
+            ),
             "Entered “sam@x.test” in textbox “Email”"
         );
         assert_eq!(
-            describe_step(StepKind::Submit, &Element::default(), None),
+            describe_step(StepKind::Submit, &Element::default(), None, false),
             "Submitted element"
         );
     }
@@ -1492,8 +1525,13 @@ mod tests {
             ..element("textbox", "Password")
         };
         assert_eq!(
-            describe_step(StepKind::Input, &field, Some("hunter2")),
+            describe_step(StepKind::Input, &field, Some("hunter2"), false),
             "Entered a password in textbox “Password”"
+        );
+        // Recorded with redaction off: the value is what the person asked to see.
+        assert_eq!(
+            describe_step(StepKind::Input, &field, Some("hunter2"), true),
+            "Entered “hunter2” in textbox “Password”"
         );
     }
 
@@ -1602,6 +1640,7 @@ mod tests {
             t: 1_766_570_400_000.0,
             url: "https://a.test/".into(),
             title: String::new(),
+            redacted: true,
         }
     }
 
@@ -1610,6 +1649,41 @@ mod tests {
             t: 1_766_570_401_000.0,
             reason: reason.into(),
         }
+    }
+
+    #[test]
+    fn a_report_recorded_with_redaction_off_says_so_first() {
+        let rec = Recording::from_records(&[session_start(), end("stopped")], Some(&SessionMeta::default()));
+        assert!(ReportPage::new(&rec, &|_| None).notices.is_empty());
+        let meta = SessionMeta {
+            redacted: false,
+            dropped: 1,
+            ..SessionMeta::default()
+        };
+        let rec = Recording::from_records(&[session_start(), end("stopped")], Some(&meta));
+        let page = ReportPage::new(&rec, &|_| None);
+        assert_eq!(page.notices.len(), 2);
+        assert_eq!(page.notices[0], SECRETS_SHOWN);
+        let html = page.render().unwrap();
+        assert!(html.contains("Nothing in this report was redacted."));
+        assert!(!html.contains("Known secrets in text were redacted."));
+        let redaction = page
+            .info
+            .iter()
+            .flat_map(|group| &group.rows)
+            .find(|row| row.label == "Redaction")
+            .expect("redaction row");
+        assert!(redaction.value.starts_with("Off for this recording"));
+    }
+
+    #[test]
+    fn a_report_redacted_against_what_the_extension_said_warns_about_its_screenshots() {
+        let meta = SessionMeta {
+            shots_uncovered: true,
+            ..SessionMeta::default()
+        };
+        let rec = Recording::from_records(&[session_start(), end("stopped")], Some(&meta));
+        assert_eq!(ReportPage::new(&rec, &|_| None).notices, [SHOTS_UNCOVERED]);
     }
 
     #[test]
@@ -2358,6 +2432,7 @@ mod tests {
                 t: 1_766_570_400_000.0,
                 url: "https://smartui.lambdatest.com/projects".into(),
                 title: "Projects".into(),
+                redacted: true,
             },
             navigate_at(
                 1_766_570_400_300.0,
@@ -2853,6 +2928,7 @@ mod tests {
                 t: 0.0,
                 url: "https://app.test/".into(),
                 title: "App".into(),
+                redacted: true,
             },
             Record::Video {
                 t: 0.0,

@@ -52,7 +52,7 @@
   // PROTOCOL in src/messages.js, which this classic script cannot import:
   // sent with each message, so a service worker older than this file is
   // found out. test/protocol.test.js keeps the copies equal.
-  const PROTOCOL = 6;
+  const PROTOCOL = 7;
   // vendor/rrweb/record.min.js defines rrwebRecord, whose record() starts recording.
   const record = globalThis.rrwebRecord?.record;
   // content/replay-assets.js defines what collects the page's assets.
@@ -205,15 +205,15 @@
   }
 
   /**
-   * Takes out of a mutation the attribute content/fields.js sets on a field
-   * for a moment during a screenshot (data-stepcast-uncover-…). Returns
-   * whether anything is left of it.
+   * Takes out of a mutation the attribute src/field-mask.js sets on the
+   * fields it leaves uncovered during a screenshot (data-stepcast-uncover-…).
+   * Returns whether anything is left of it.
    */
   function withoutUncover(data) {
     if (!Array.isArray(data.attributes)) return true;
     data.attributes = data.attributes.filter((change) => {
       if (change?.attributes && typeof change.attributes === 'object') {
-        for (const name of Object.keys(change.attributes)) if (name.startsWith('data-stepcast-uncover')) delete change.attributes[name];
+        for (const name of Object.keys(change.attributes)) if (name.startsWith('data-stepcast-uncover-')) delete change.attributes[name];
       }
       return !change?.attributes || Object.keys(change.attributes).length > 0;
     });

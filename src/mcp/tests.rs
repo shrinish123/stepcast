@@ -451,6 +451,7 @@ fn record_newer(paths: &Paths, msgs: Vec<FromExtension>) {
         url: "https://app.test/".into(),
         title: "App".into(),
         request: None,
+        redact: true,
     };
     let end = FromExtension::SessionEnd {
         session: NEWER.into(),
@@ -924,7 +925,8 @@ fn start_recording_names_the_new_session() {
         host.join().unwrap(),
         ControlRequest::Start {
             url_match: Some("localhost:3000".into()),
-            video: false
+            video: false,
+            redact: true,
         }
     );
     assert_eq!(out["recording"], true);
@@ -940,6 +942,7 @@ fn start_recording_says_what_the_recording_will_lack() {
         &paths,
         ControlResponse::Ok {
             limits: limits.clone(),
+            redacted: true,
         },
         || {},
     );
@@ -957,11 +960,41 @@ fn start_recording_asks_for_video_only_when_told_to() {
         host.join().unwrap(),
         ControlRequest::Start {
             url_match: None,
-            video: true
+            video: true,
+            redact: true,
         }
     );
     assert_eq!(out["video"], true);
     assert!(err(&tools, "start_recording", json!({"video": "yes"})).contains("true or false"));
+}
+
+#[test]
+fn start_recording_turns_redaction_off_only_when_told_to() {
+    let (_tmp, paths, tools) = setup();
+    let host = fake_host(
+        &paths,
+        ControlResponse::Ok {
+            limits: Vec::new(),
+            redacted: false,
+        },
+        || {},
+    );
+    let out = ok(&tools, "start_recording", json!({"redact": false}));
+    assert_eq!(
+        host.join().unwrap(),
+        ControlRequest::Start {
+            url_match: None,
+            video: false,
+            redact: false,
+        }
+    );
+    assert_eq!(out["redact"], false);
+    for bad in [json!("false"), json!(0)] {
+        assert!(
+            err(&tools, "start_recording", json!({"redact": bad})).contains("true or false"),
+            "{bad}"
+        );
+    }
 }
 
 #[test]
@@ -982,7 +1015,8 @@ fn start_recording_relays_the_extension_error() {
         host.join().unwrap(),
         ControlRequest::Start {
             url_match: Some("localhost:9".into()),
-            video: false
+            video: false,
+            redact: true,
         }
     );
 }
@@ -1286,6 +1320,7 @@ fn record_huge_values(paths: &Paths, name: &str) {
         t: 0.0,
         url: format!("https://app.test/{}", "u".repeat(3_000)),
         title: quoted.clone(),
+        redacted: true,
     }];
     for i in 0..20 {
         let t = f64::from(i);

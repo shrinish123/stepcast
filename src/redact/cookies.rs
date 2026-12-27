@@ -27,6 +27,9 @@ impl Redactor {
     /// some servers fold them into one line with commas
     /// (`sid=…; Path=/, token=…; Path=/`), which is split too.
     pub(super) fn redact_cookies(&mut self, header: &str, value: &str) -> String {
+        if self.off {
+            return value.to_string();
+        }
         let set_cookie = header.eq_ignore_ascii_case("set-cookie");
         value
             .split('\n')

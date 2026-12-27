@@ -99,6 +99,12 @@ pub struct Recording {
     pub totals: Totals,
     /// `None` when the session has no readable `meta.json`, so the count is unknown.
     pub redactions: Option<usize>,
+    /// The session was recorded with redaction off (its start record or
+    /// `meta.json` says so): nothing in it was masked.
+    pub unredacted: bool,
+    /// The host redacted the session against what the extension said, so
+    /// its screenshots may show every field (`meta.json`).
+    pub shots_uncovered: bool,
     /// Events and screenshots not saved because the session reached its size
     /// limit: the recording stops short of what happened.
     pub dropped: usize,
@@ -776,9 +782,15 @@ impl RecordingBuilder {
     pub fn add(&mut self, record: &Record) {
         self.seen(record_time(record));
         match record {
-            Record::SessionStart { t, url, title } => {
+            Record::SessionStart {
+                t,
+                url,
+                title,
+                redacted,
+            } => {
                 self.started = Some(*t);
                 let rec = &mut self.recording;
+                rec.unredacted |= !redacted;
                 rec.url = truncate(url, MAX_TEXT);
                 rec.title = truncate(title, MAX_NAME);
                 if !url.is_empty() {
@@ -1598,6 +1610,8 @@ impl RecordingBuilder {
         let rec = &mut self.recording;
         rec.requests.sort_by(|a, b| a.started_at.total_cmp(&b.started_at));
         rec.redactions = meta.map(|m| m.redactions);
+        rec.unredacted |= meta.is_some_and(|m| !m.redacted);
+        rec.shots_uncovered = meta.is_some_and(|m| m.shots_uncovered);
         rec.dropped = meta.map_or(0, |m| m.dropped);
         rec.child_events_dropped = meta.map_or(0, |m| m.child_events_dropped);
         rec.replay = meta.and_then(|m| m.replay.clone());
@@ -1947,6 +1961,7 @@ pub(crate) mod tests {
             t: 0.0,
             url: url.into(),
             title: String::new(),
+            redacted: true,
         }
     }
 
@@ -2104,6 +2119,7 @@ pub(crate) mod tests {
                 t: 1000.0,
                 url: "https://app.test/".into(),
                 title: "App".into(),
+                redacted: true,
             },
             cdp(
                 1100.0,
@@ -2805,6 +2821,27 @@ pub(crate) mod tests {
         let rec = build(records);
         assert_eq!(rec.started_at, 1100.0);
         assert_eq!(rec.duration(), 1900.0);
+    }
+
+    #[test]
+    fn a_session_recorded_with_redaction_off_says_so() {
+        assert!(!build(&sample()).unredacted);
+        let mut records = sample();
+        records[0] = Record::SessionStart {
+            t: 1000.0,
+            url: "https://app.test/".into(),
+            title: "App".into(),
+            redacted: false,
+        };
+        assert!(build(&records).unredacted, "from the start record");
+        let meta = SessionMeta {
+            redacted: false,
+            ..SessionMeta::default()
+        };
+        assert!(
+            Recording::from_records(&sample(), Some(&meta)).unredacted,
+            "from meta.json"
+        );
     }
 
     #[test]

@@ -11,7 +11,7 @@ const MESSAGES_JS: &str = include_str!("../extension/src/messages.js");
 
 /// The protocol and the fixture as they were when the protocol was last
 /// raised; see [`a_changed_fixture_is_a_reason_to_raise_the_protocol`].
-const PINNED_FIXTURE: (u32, u64) = (6, 1859433301181412137);
+const PINNED_FIXTURE: (u32, u64) = (7, 1202037927812681988);
 
 /// The names in `RECORDED_EVENTS`. Every entry must be a plain quoted string,
 /// so a list this parser cannot read fails the test instead of shrinking it.
@@ -228,6 +228,15 @@ fn the_fixture_carries_the_start_request_both_ways() {
             .any(|m| m["type"] == "start" && m["video"] == true),
         "no start asking for video"
     );
+    // `redact` is left out when true, so the round trips pass without it.
+    for (direction, kind) in [("toExtension", "start"), ("fromExtension", "session-start")] {
+        assert!(
+            fixture(direction)
+                .iter()
+                .any(|m| m["type"] == kind && m["redact"] == false),
+            "no {kind} with redaction off"
+        );
+    }
     assert!(
         fixture("fromExtension")
             .iter()

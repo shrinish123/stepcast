@@ -77,6 +77,12 @@ pub const REDACTION_ID: &str = "info-redaction";
 /// footer's sentence (which says what is not). The replay's masking is said
 /// on its own row, under Recording.
 fn redaction_rows(rec: &Recording) -> Vec<InfoRow> {
+    if rec.unredacted {
+        return vec![InfoRow::new(
+            "Redaction",
+            "Off for this recording: every value is as the page had it",
+        )];
+    }
     vec![
         InfoRow::new(
             "Values redacted",
@@ -335,11 +341,13 @@ fn replay_row(rec: &Recording) -> InfoRow {
     }
     // stepcast makes no request the page did not, so the replay has a copy
     // only of what the page loaded while it was recorded with the debugger.
-    notes.push(
-        "what was typed into secret fields (passwords, card numbers, one-time codes) is masked, as in \
-         the steps, and its text is redacted as best it can"
-            .to_string(),
-    );
+    if !rec.unredacted {
+        notes.push(
+            "what was typed into secret fields (passwords, card numbers, one-time codes) is masked, as in \
+             the steps, and its text is redacted as best it can"
+                .to_string(),
+        );
+    }
     notes.push(
         "images, fonts and stylesheets the page loaded before recording started, or without \
          Chrome's debugger, show as empty boxes"
