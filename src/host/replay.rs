@@ -672,8 +672,9 @@ mod tests {
             })
             .collect();
         assert_eq!(shown.len(), 2, "{shown:?}");
-        // Settled two seconds after the last key, before the scroll after it.
-        assert_eq!(shown[0].0, last + 2000);
+        // Settled two seconds after the last key, at the next point of the
+        // half-second grid, before the scroll after it.
+        assert_eq!(shown[0].0, (last + 2000).div_ceil(500) * 500);
         assert_eq!(shown[1], (last + 3000, "all done".to_string()));
         let times = times(tmp.path());
         assert!(times.windows(2).all(|w| w[0] <= w[1]), "in order: {times:?}");

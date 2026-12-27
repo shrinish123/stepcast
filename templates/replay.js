@@ -495,17 +495,23 @@
     });
     seek.max = String(totalTime);
     let resume = false;
+    // The slider moves in steps, so its right end can fall short of the
+    // end by up to a step: there, it is the end.
+    const seeked = () => {
+      const at = Number(seek.value);
+      return at + (Number(seek.step) || 0) > totalTime ? totalTime : at;
+    };
     seek.addEventListener('input', () => {
       if (!scrubbing) {
         resume = playing();
         scrubbing = true;
       }
-      pauseAt(Number(seek.value));
+      pauseAt(seeked());
     });
     seek.addEventListener('change', () => {
       scrubbing = false;
       if (resume) {
-        play(Number(seek.value));
+        play(seeked());
       }
     });
     speed.addEventListener('change', () => replayer.setConfig({ speed: Number(speed.value) }));

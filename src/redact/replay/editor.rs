@@ -9,8 +9,9 @@
 //! its prefixes. So text a mutation puts in an editor goes out as stars,
 //! keeping its length and spaces, and its text as it settled goes out later,
 //! redacted, in a mutation of its own ([`Redactor::settle_replay_edits`]):
-//! once the text node did not change for [`SETTLE_MS`] (or, a node the page
-//! keeps changing, [`MAX_HOLD_MS`] after it first did), once the editor lost
+//! once the text node did not change for [`SETTLE_MS`], at the next point
+//! of a [`BUCKET_MS`] grid (or, a node the page keeps changing, up to its
+//! last space [`MAX_HOLD_MS`] after it first did), once the editor lost
 //! focus (rrweb's blur), or when the page, the session or the page's track
 //! (a lost batch) ends. What the replay shows of an editor is then what the
 //! text pass shows of its text at rest, never a state of it halfway through
@@ -29,10 +30,11 @@
 //! snapshot's editors are read whole, a line break between blocks. The
 //! order is kept for the nodes inside editors only, as linked siblings, from
 //! the snapshot and from the `previousId` and `nextId` of each node added,
-//! so a change to an editor costs the same whatever its size.
+//! so a change to an editor costs the same whatever its size. A node sent
+//! again keeps the masks it was sent with while its text is the same.
 
 use super::{Node, ReplayPage, TOKEN_PREFIX, Tag};
-use crate::redact::text::{TextKind, masked_ranges, with_masks};
+use crate::redact::text::{masked_ranges, with_masks};
 use crate::redact::{MASK, Redactor};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -50,9 +52,23 @@ pub(super) const SETTLE_MS: f64 = 2000.0;
 /// (a live counter, a collaborator typing) still shows.
 pub(super) const MAX_HOLD_MS: f64 = 30_000.0;
 
-/// The text read around a node that settles, on its line, each way, in
-/// bytes: a line of a highlighter split into many nodes is read whole.
-const CONTEXT: usize = 8 << 10;
+/// Nodes settle on a grid of this many milliseconds, each at the first
+/// point of it past its own time, never before: nodes added one after
+/// another (text streamed in) settle together, read once.
+const BUCKET_MS: f64 = 500.0;
+
+/// The text read around the nodes that settle, on their line, each way, in
+/// bytes: a token split across a highlighter's nodes is read whole.
+const CONTEXT: usize = 2 << 10;
+
+/// The most text nodes read past the last one settling, each way, whatever
+/// their length: a line streamed in a character a node costs no more.
+const CONTEXT_NODES: usize = 64;
+
+/// How far up or down the tree a step of reading the text in order goes: a
+/// line's text is not this deep, and a malformed event that makes the nodes
+/// a loop costs no more than this.
+const MAX_STEP: usize = 256;
 
 /// The most nodes passed over each way to find that text: elements with no
 /// text in them (and a malformed loop) end the reading.
@@ -108,6 +124,10 @@ pub(super) struct Edits {
     pending: ById<Hold>,
     /// No node of `pending` settles before this.
     next_due: f64,
+    /// For a node whose text was sent with masks a secret read across nodes
+    /// put in (its cuts), those cuts, while its text stays the same: a node
+    /// sent again keeps them, whatever the text read around it then.
+    sent_cuts: ById<Vec<Cut>>,
     /// What was held when the page was lost track of (a lost batch), read
     /// then, to go out with the next settled text.
     lost: Vec<Settling>,
@@ -132,6 +152,10 @@ struct Hold {
     due: f64,
     /// When it first changed since it last settled.
     first: f64,
+    /// When it last changed.
+    last: f64,
+    /// It settles at [`MAX_HOLD_MS`], still changing: its last word stays held.
+    capped: bool,
 }
 
 /// Text nodes settling, read out of the page: their text in context, and
@@ -145,6 +169,9 @@ pub(super) struct Settling {
     masked: Vec<(u64, String)>,
     /// The text nodes changed.
     changed: HashSet<u64>,
+    /// Of those held too long, where the word still being typed starts: it
+    /// stays held.
+    partial: HashMap<u64, usize>,
 }
 
 /// Text of an editor read in a piece: its text nodes joined in order, and
@@ -165,13 +192,15 @@ impl Edits {
 
     /// Notes the text of the text node `id`, in an editor.
     pub(super) fn note_text(&mut self, id: u64, text: &str) {
-        self.texts.insert(id, text.to_string());
+        if self.texts.get(&id).is_none_or(|old| old != text) {
+            self.sent_cuts.remove(&id);
+            self.texts.insert(id, text.to_string());
+        }
     }
 
     /// Notes `id` as the last child of `parent`, which is in an editor.
     pub(super) fn note_child(&mut self, parent: u64, id: u64) {
-        self.unlink(id);
-        self.link(parent, id, self.links.get(&parent).and_then(|p| p.last), None);
+        self.link(parent, id, Place::End);
     }
 
     /// Takes `id` out of its parent's children, if it is among them.
@@ -199,9 +228,19 @@ impl Edits {
         }
     }
 
-    /// Puts `id` (not among any children) in `parent`, between `previous`
-    /// and `next`, siblings already there (`None`: an end).
-    fn link(&mut self, parent: u64, id: u64, previous: Option<u64>, next: Option<u64>) {
+    /// Puts `id` in `parent`, at `place`, out of where it was: a node added
+    /// twice in a mutation is moved, never linked twice.
+    fn link(&mut self, parent: u64, id: u64, place: Place) {
+        self.unlink(id);
+        let place = match place {
+            Place::After(p) | Place::Before(p) if p == id || !self.is_in(p, parent) => Place::End,
+            place => place,
+        };
+        let (previous, next) = match place {
+            Place::After(p) => (Some(p), self.links[&p].next),
+            Place::Before(n) => (self.links[&n].previous, Some(n)),
+            Place::End => (self.links.get(&parent).and_then(|p| p.last), None),
+        };
         let node = self.links.entry(id).or_default();
         node.parent = Some(parent);
         node.previous = previous;
@@ -237,28 +276,31 @@ impl Edits {
         for &(_, id, ..) in &added {
             self.unlink(id);
         }
+        // A node listed twice is placed where it is listed last.
+        let mut last: HashMap<u64, usize> = HashMap::with_capacity(added.len());
+        for (k, &(_, id, ..)) in added.iter().enumerate() {
+            last.insert(id, k);
+        }
         let mut waiting: HashMap<u64, Vec<usize>> = HashMap::new();
         let mut placed = vec![false; added.len()];
         let mut ready: Vec<usize> = (0..added.len()).rev().collect();
         while let Some(k) = ready.pop() {
             let (parent, id, previous, next) = added[k];
-            if placed[k] {
+            if placed[k] || last[&id] != k {
                 continue;
             }
-            let after = previous.filter(|&p| self.is_in(p, parent));
-            let before = next.filter(|&n| self.is_in(n, parent));
+            let after = previous.filter(|&p| p != id && self.is_in(p, parent));
+            let before = next.filter(|&n| n != id && self.is_in(n, parent));
             let at = match (after, before) {
-                (Some(p), _) => Some((Some(p), self.links[&p].next)),
-                (None, Some(n)) => Some((self.links[&n].previous, Some(n))),
+                (Some(p), _) => Some(Place::After(p)),
+                (None, Some(n)) => Some(Place::Before(n)),
                 // Neither named: the end.
-                _ if previous.is_none() && next.is_none() => {
-                    Some((self.links.get(&parent).and_then(|p| p.last), None))
-                }
+                _ if previous.is_none() && next.is_none() => Some(Place::End),
                 _ => None,
             };
             match at {
-                Some((p, n)) => {
-                    self.link(parent, id, p, n);
+                Some(place) => {
+                    self.link(parent, id, place);
                     placed[k] = true;
                     if let Some(after) = waiting.remove(&id) {
                         ready.extend(after.into_iter().rev());
@@ -272,7 +314,7 @@ impl Edits {
             }
         }
         for (k, &(parent, id, ..)) in added.iter().enumerate() {
-            if !placed[k] {
+            if !placed[k] && last[&id] == k {
                 self.note_child(parent, id);
             }
         }
@@ -287,6 +329,7 @@ impl Edits {
             self.texts.remove(&node);
             self.blocks.remove(&node);
             self.pending.remove(&node);
+            self.sent_cuts.remove(&node);
             if let Some(link) = self.links.remove(&node) {
                 let mut kid = link.first;
                 // Bounded, in case a malformed event made the siblings a loop.
@@ -306,19 +349,45 @@ impl Edits {
         let was_empty = self.pending.is_empty();
         let hold = self.pending.entry(node).or_insert(Hold {
             editor,
-            due: now,
+            due: f64::NEG_INFINITY,
             first: now,
+            last: now,
+            capped: false,
         });
+        let old = hold.due;
+        let rest = on_grid(now + SETTLE_MS);
         hold.editor = editor;
-        hold.due = (now + SETTLE_MS).min(hold.first + MAX_HOLD_MS);
+        hold.last = now;
+        hold.capped = hold.first + MAX_HOLD_MS < rest;
+        hold.due = if hold.capped {
+            hold.first + MAX_HOLD_MS
+        } else {
+            rest
+        };
         let due = hold.due;
-        self.next_due = if was_empty { due } else { self.next_due.min(due) };
+        if was_empty {
+            self.next_due = due;
+        } else if old == self.next_due && due > old {
+            // The first due was put off: the next is another's, maybe.
+            self.next_due = self.first_due();
+        } else {
+            self.next_due = self.next_due.min(due);
+        }
+    }
+
+    /// When the first node held settles.
+    fn first_due(&self) -> f64 {
+        self.pending
+            .values()
+            .map(|hold| hold.due)
+            .fold(f64::INFINITY, f64::min)
     }
 
     /// The editor `editor` lost focus at `now`: its text settles then.
     pub(super) fn blur(&mut self, editor: u64, now: f64) {
         for hold in self.pending.values_mut().filter(|hold| hold.editor == editor) {
             hold.due = hold.due.min(now);
+            hold.capped = false;
             self.next_due = self.next_due.min(hold.due);
         }
     }
@@ -335,6 +404,7 @@ impl Edits {
         self.texts.retain(|&id, _| keep(id));
         self.blocks.retain(|&id| keep(id));
         self.pending.retain(|&id, _| keep(id));
+        self.sent_cuts.retain(|&id, _| keep(id));
     }
 
     /// Forgets the document's editors, keeping what was held when the page
@@ -364,7 +434,7 @@ impl Edits {
             return Some(first);
         }
         let mut at = node;
-        for _ in 0..super::MAX_DEPTH {
+        for _ in 0..MAX_STEP {
             if at == root {
                 return None;
             }
@@ -387,7 +457,7 @@ impl Edits {
             return link.parent;
         };
         // The last node inside the sibling before.
-        for _ in 0..super::MAX_DEPTH {
+        for _ in 0..MAX_STEP {
             match self.links.get(&at).and_then(|link| link.last) {
                 Some(last) => at = last,
                 None => break,
@@ -399,7 +469,7 @@ impl Edits {
     /// The nearest element around `node` that breaks a line, or `root`.
     fn line_of(&self, node: u64, root: u64) -> u64 {
         let mut at = node;
-        for _ in 0..super::MAX_DEPTH {
+        for _ in 0..MAX_STEP {
             if at == root {
                 return root;
             }
@@ -411,6 +481,19 @@ impl Edits {
         }
         root
     }
+}
+
+/// Where a node goes among its parent's children.
+#[derive(Debug, Clone, Copy)]
+enum Place {
+    After(u64),
+    Before(u64),
+    End,
+}
+
+/// The first point of the [`BUCKET_MS`] grid at or past `at`.
+fn on_grid(at: f64) -> f64 {
+    (at / BUCKET_MS).ceil() * BUCKET_MS
 }
 
 /// Text nodes read in order, joined: a line break between two in different
@@ -560,12 +643,34 @@ impl ReplayPage {
         for (id, _) in &due {
             self.edits.pending.remove(id);
         }
-        self.edits.next_due = self
-            .edits
-            .pending
-            .values()
-            .map(|hold| hold.due)
-            .fold(f64::INFINITY, f64::min);
+        // A node held too long that is still being typed into shows up to
+        // its last space: the word after it stays held, as when typed.
+        let mut partial = HashMap::new();
+        for &(id, hold) in &due {
+            if !hold.capped || !until.is_finite() {
+                continue;
+            }
+            let at = self.edits.texts.get(&id).map_or(0, |text| {
+                text.rfind(char::is_whitespace)
+                    .map_or(0, |k| k + text[k..].chars().next().map_or(1, char::len_utf8))
+            });
+            let text_len = self.edits.texts.get(&id).map_or(0, String::len);
+            if at < text_len {
+                let rest = on_grid(hold.last + SETTLE_MS);
+                let cap = hold.due + MAX_HOLD_MS;
+                self.edits.pending.insert(
+                    id,
+                    Hold {
+                        first: hold.due,
+                        due: rest.min(cap),
+                        capped: cap < rest,
+                        ..hold
+                    },
+                );
+                partial.insert(id, at);
+            }
+        }
+        self.edits.next_due = self.edits.first_due();
         let mut settling = Settling {
             // At the end, a node due later settles with the last event.
             at: due
@@ -579,6 +684,7 @@ impl ReplayPage {
                 })
                 .fold(f64::MIN, f64::max),
             changed: due.iter().map(|(id, _)| *id).collect(),
+            partial,
             ..Settling::default()
         };
         let mut read: HashSet<u64> = HashSet::new();
@@ -602,30 +708,39 @@ impl ReplayPage {
 
     /// The text of the editor `root` around its text node `id`, on its line
     /// (in the element that breaks it, see [`is_block`]): [`CONTEXT`] bytes
-    /// each way past the last node of `changed` met that is not `read`
-    /// already. Words on two lines are not one word, and the line is all
+    /// or [`CONTEXT_NODES`] nodes, whichever comes first, each way past the
+    /// last node of `changed` met that is not `read` already. Words on two lines are not one word, and the line is all
     /// that is read, so a change costs the same in a long document.
     fn read_around(&self, id: u64, root: u64, changed: &HashSet<u64>, read: &HashSet<u64>) -> Chunk {
         let extends = |node: u64| changed.contains(&node) && !read.contains(&node);
         let edits = &self.edits;
+        // A malformed event can make the nodes a loop: each is read once.
+        let mut seen = IdSet::default();
+        seen.insert(id);
         // Back from the node, then on from it.
         let line = edits.line_of(id, root);
         let mut back = Vec::new();
-        let (mut left, mut at) = (CONTEXT, id);
+        let (mut left, mut nodes_left, mut at) = (CONTEXT, CONTEXT_NODES, id);
         for _ in 0..MAX_VISITS {
             let Some(node) = edits.before(at, root) else { break };
+            if !seen.insert(node) {
+                break;
+            }
             at = node;
-            if let (Some(text), Some(tag)) = (edits.texts.get(&node), self.held_text(node)) {
+            let Some(text) = edits.texts.get(&node) else {
+                continue;
+            };
+            if let Some(tag) = self.held_text(node) {
                 if edits.line_of(node, root) != line {
                     break;
                 }
                 back.push((node, tag, text));
-                left = if extends(node) {
-                    CONTEXT
+                (left, nodes_left) = if extends(node) {
+                    (CONTEXT, CONTEXT_NODES)
                 } else {
-                    left.saturating_sub(text.len())
+                    (left.saturating_sub(text.len()), nodes_left - 1)
                 };
-                if left == 0 {
+                if left == 0 || nodes_left == 0 {
                     break;
                 }
             }
@@ -636,21 +751,27 @@ impl ReplayPage {
         }
         let tag = self.held_text(id).unwrap_or(Tag::Other);
         joining.push(id, tag, &edits.texts[&id], line);
-        let (mut left, mut at) = (CONTEXT, id);
+        let (mut left, mut nodes_left, mut at) = (CONTEXT, CONTEXT_NODES, id);
         for _ in 0..MAX_VISITS {
             let Some(node) = edits.after(at, root) else { break };
+            if !seen.insert(node) {
+                break;
+            }
             at = node;
-            if let (Some(text), Some(tag)) = (edits.texts.get(&node), self.held_text(node)) {
+            let Some(text) = edits.texts.get(&node) else {
+                continue;
+            };
+            if let Some(tag) = self.held_text(node) {
                 if edits.line_of(node, root) != line {
                     break;
                 }
                 joining.push(node, tag, text, line);
-                left = if extends(node) {
-                    CONTEXT
+                (left, nodes_left) = if extends(node) {
+                    (CONTEXT, CONTEXT_NODES)
                 } else {
-                    left.saturating_sub(text.len())
+                    (left.saturating_sub(text.len()), nodes_left - 1)
                 };
-                if left == 0 {
+                if left == 0 || nodes_left == 0 {
                     break;
                 }
             }
@@ -663,10 +784,17 @@ impl ReplayPage {
         let edits = &self.edits;
         let mut joining = Joining::default();
         let mut at = root;
+        let mut seen = IdSet::default();
         for _ in 0..edits.links.len() + 1 {
             let Some(node) = edits.after(at, root) else { break };
+            if !seen.insert(node) {
+                break;
+            }
             at = node;
-            if let (Some(text), Some(tag)) = (edits.texts.get(&node), self.held_text(node)) {
+            let Some(text) = edits.texts.get(&node) else {
+                continue;
+            };
+            if let Some(tag) = self.held_text(node) {
                 if joining.joined.len() + text.len() > MAX_JOINED {
                     return None;
                 }
@@ -702,7 +830,7 @@ impl Redactor {
             let mut texts = Vec::new();
             for settling in settled {
                 at = at.max(settling.at);
-                for (id, text) in r.settled_texts(settling) {
+                for (id, text) in r.settled_texts(settling, &mut page.edits.sent_cuts) {
                     let mut change = Map::new();
                     change.insert("id".into(), id.into());
                     change.insert("value".into(), text.into());
@@ -727,8 +855,9 @@ impl Redactor {
     }
 
     /// The settled text of the nodes changed, and of any other node read
-    /// with them that a secret read across nodes now touches.
-    fn settled_texts(&mut self, settling: Settling) -> Vec<(u64, String)> {
+    /// with them that a secret read across nodes now touches. `sent_cuts`
+    /// holds, and gets, the cuts each node was last sent with.
+    fn settled_texts(&mut self, settling: Settling, sent_cuts: &mut ById<Vec<Cut>>) -> Vec<(u64, String)> {
         let mut out: Vec<(u64, String)> = settling
             .masked
             .iter()
@@ -739,6 +868,9 @@ impl Redactor {
         for chunk in &settling.chunks {
             let mut cuts = self.cuts(chunk);
             for (id, tag, span) in &chunk.spans {
+                if !settling.changed.contains(id) && !cuts.contains_key(id) {
+                    continue;
+                }
                 let node = nodes
                     .entry(*id)
                     .or_insert_with(|| (*tag, &chunk.joined[span.clone()], Vec::new()));
@@ -747,18 +879,40 @@ impl Redactor {
         }
         let mut nodes: Vec<_> = nodes.into_iter().collect();
         nodes.sort_unstable_by_key(|(id, _)| *id);
-        for (id, (tag, raw, extra)) in nodes {
+        for (id, (tag, raw, mut extra)) in nodes {
             if settling.changed.contains(&id) {
-                let base = self.text_in(tag, false, true, true, raw.to_string());
-                out.push((id, self.masked_more(raw, base, extra)));
+                // Changed, or put back: the cuts it had went with its text,
+                // but for one held part way, whose text is the same.
+                let Some(&held_from) = settling.partial.get(&id) else {
+                    let base = self.text_in(tag, false, true, true, raw.to_string());
+                    remember(sent_cuts, id, &extra);
+                    out.push((id, self.masked_more(raw, base, extra)));
+                    continue;
+                };
+                let shown = &raw[..held_from];
+                extra.extend(sent_cuts.get(&id).cloned().unwrap_or_default());
+                let extra: Vec<Cut> = extra
+                    .into_iter()
+                    .filter(|(range, _)| range.start < held_from)
+                    .map(|(range, started)| (range.start..range.end.min(held_from), started))
+                    .collect();
+                let base = self.text_in(tag, false, true, true, shown.to_string());
+                let text = self.masked_more(shown, base, extra);
+                out.push((id, text + &held(&raw[held_from..])));
             } else if !extra.is_empty() {
                 // Shown already: sent again only if a secret read across
-                // nodes masks more of it.
+                // nodes masks more of it, with the masks it was sent with
+                // kept, whatever the text read around it now.
                 let before = self.count;
                 let base = self.text_in(tag, false, true, true, raw.to_string());
+                let old = sent_cuts.get(&id).cloned().unwrap_or_default();
+                let was = self.masked_more(raw, base.clone(), old.clone());
+                extra.extend(old);
+                let text = self.masked_more(raw, base, extra.clone());
                 self.count = before;
-                let text = self.masked_more(raw, base.clone(), extra);
-                if text != base {
+                if text != was {
+                    self.count += 1;
+                    remember(sent_cuts, id, &extra);
                     out.push((id, text));
                 }
             }
@@ -795,14 +949,13 @@ impl Redactor {
         if spans.len() < 2 {
             return cuts;
         }
+        // Read as a node's text is ([`Redactor::editor_text_pass`]), and
+        // placed back in the nodes. A pass that does more than put masks in
+        // (JSON read and written again) cannot be placed: the token
+        // prefixes still can.
         let before = self.count;
-        let prefixed = self.mask_token_prefixes(joined);
-        let out = self
-            .redact_text_changed(&prefixed, TextKind::Free)
-            .unwrap_or(prefixed);
+        let out = self.editor_text_pass(joined);
         self.count = before;
-        // A pass that does more than put masks in (JSON read and written
-        // again) cannot be placed: the token prefixes still can.
         let ranges = masked_ranges(joined, &out)
             .unwrap_or_else(|| TOKEN_PREFIX.find_iter(joined).map(|m| m.range()).collect());
         for range in ranges.into_iter().filter(|range| !range.is_empty()) {
@@ -826,7 +979,7 @@ impl Redactor {
 
     /// Masks, in the snapshot `node` of `page` read just now, what a secret
     /// read across the text nodes of each editor touches.
-    pub(super) fn mask_snapshot_editors(&mut self, page: &ReplayPage, node: &mut Value) {
+    pub(super) fn mask_snapshot_editors(&mut self, page: &mut ReplayPage, node: &mut Value) {
         let mut patches: HashMap<u64, String> = HashMap::new();
         for editor in page.outer_editors() {
             let Some(chunk) = page.read_whole(editor) else {
@@ -839,6 +992,7 @@ impl Redactor {
                 let before = self.count;
                 let base = self.text_in(*tag, false, true, true, raw.to_string());
                 self.count = before;
+                remember(&mut page.edits.sent_cuts, *id, &extra);
                 let text = self.masked_more(raw, base.clone(), extra);
                 if text != base {
                     patches.insert(*id, text);
@@ -860,6 +1014,15 @@ impl Redactor {
                 stack.extend(children.iter_mut());
             }
         }
+    }
+}
+
+/// Notes the cuts `extra` the node `id` was sent with (none: forgets them).
+fn remember(sent_cuts: &mut ById<Vec<Cut>>, id: u64, extra: &[Cut]) {
+    if extra.is_empty() {
+        sent_cuts.remove(&id);
+    } else {
+        sent_cuts.insert(id, extra.to_vec());
     }
 }
 

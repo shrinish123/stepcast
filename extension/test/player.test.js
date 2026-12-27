@@ -266,12 +266,22 @@ test('a CSS hex escape in a URL is read as the page reads it', async () => {
 
 test('scrubbing to the end shows the events at the very end, as the text an editor settled to', async () => {
   const pauses = [];
-  await play([{ type: 4, timestamp: 0, data: { href: 'https://app.test/', width: 800, height: 600 } }], { totalTime: 5000, pauses });
+  await play([{ type: 4, timestamp: 0, data: { href: 'https://app.test/', width: 800, height: 600 } }], { totalTime: 5050, pauses });
   const seek = lastParts.get('.replay-seek');
-  for (const value of ['2500', '5000', '9000']) {
-    seek.value = value;
+  // As <input type=range step=100> does: a value snaps down to a step, within max.
+  seek.step = '100';
+  let value = '0';
+  Object.defineProperty(seek, 'value', {
+    get: () => value,
+    set: (v) => {
+      value = String(Math.floor(Math.min(Number(v), Number(seek.max)) / 100) * 100);
+    },
+  });
+  for (const at of ['2500', '5049', '5050', '9000']) {
+    seek.value = at;
     seek.listeners.input();
   }
-  // rrweb applies the events before the time paused at: the end is past the last.
-  assert.deepEqual(pauses.slice(-3), [2500, 5001, 5001]);
+  // The end snaps to 5000; rrweb applies the events before the time paused
+  // at, so the end is paused past the last.
+  assert.deepEqual(pauses.slice(-4), [2500, 5051, 5051, 5051]);
 });

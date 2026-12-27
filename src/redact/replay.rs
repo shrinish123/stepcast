@@ -1250,15 +1250,40 @@ impl Redactor {
             // mask it either.
             Tag::Style => self.counting(!masked, |r| r.redact_css_owned(text)),
             _ if masked => self.mask_text(&text),
-            _ if editor => {
-                let text = self.mask_token_prefixes(&text);
-                self.redact_text_changed(&text, super::text::TextKind::Free)
-                    .unwrap_or(text)
-            }
+            _ if editor => self.editor_text_pass(&text),
             _ => self
                 .redact_text_changed(&text, super::text::TextKind::Free)
                 .unwrap_or(text),
         }
+    }
+
+    /// The text pass of editor text, with every word that starts as a known
+    /// token masked too, whatever its length. Both read the text as it is:
+    /// a token's prefix masked first would hide from the text pass what is
+    /// glued to it (a card number right after a token). Counted as the masks
+    /// it shows.
+    pub(super) fn editor_text_pass(&mut self, text: &str) -> String {
+        if !TOKEN_PREFIX.is_match(text) {
+            return self
+                .redact_text_changed(text, super::text::TextKind::Free)
+                .unwrap_or_else(|| text.to_string());
+        }
+        let before = self.count;
+        let passed = self
+            .redact_text_changed(text, super::text::TextKind::Free)
+            .unwrap_or_else(|| text.to_string());
+        let prefixed = self.mask_token_prefixes(text);
+        let out = super::text::masked_ranges(text, &passed)
+            .and_then(|ranges| super::text::with_masks(text, &prefixed, ranges))
+            .unwrap_or_else(|| {
+                // A pass that did more than put masks in (JSON read and written
+                // again) is run over the prefixes masked, as it always was.
+                self.redact_text_changed(&prefixed, super::text::TextKind::Free)
+                    .unwrap_or(prefixed)
+            });
+        let masks = out.matches(super::MASK).count();
+        self.count = before + masks.saturating_sub(text.matches(super::MASK).count()).max(1);
+        out
     }
 
     /// `text` with every word that starts as a known token masked.
@@ -3416,11 +3441,12 @@ mod tests {
                         "{token} at {end}: {out}"
                     );
                 }
-                assert!(r.settle_replay_edits(&mut page, (last + 1000) as f64).is_none());
-                let settled = r
-                    .settle_replay_edits(&mut page, (last + 2000) as f64)
-                    .expect("settled");
-                assert_eq!(settled["timestamp"], json!(last + 2000));
+                // Two seconds after the last key, at the next point of the
+                // half-second grid.
+                let due = (last + 2000).div_ceil(500) * 500;
+                assert!(r.settle_replay_edits(&mut page, (due - 1) as f64).is_none());
+                let settled = r.settle_replay_edits(&mut page, due as f64).expect("settled");
+                assert_eq!(settled["timestamp"], json!(due));
                 let texts = texts_of(&settled);
                 assert_eq!(texts.len(), 1, "{settled}");
                 assert!(texts[0].1.starts_with("note "), "{settled}");
@@ -3686,13 +3712,17 @@ mod tests {
         }
         // The typed text settles 2 s after it was typed, whatever the counter does.
         assert_eq!(shown[0], (5000, 15, "hello world".to_string()), "{shown:?}");
-        // The counter, never at rest, shows once it has been held for 30 s.
+        // The counter, never at rest, shows once it has been held for 30 s,
+        // but for its last word, which may still be being typed.
         assert!(
             shown
                 .iter()
-                .any(|(t, id, text)| *id == 17 && *t == 33_000 && text == "32 words"),
+                .any(|(t, id, text)| *id == 17 && *t == 33_000 && text == "32 *****"),
             "{shown:?}"
         );
+        // At the end, all of it.
+        let settled = r.settle_replay_edits(&mut page, f64::INFINITY).expect("settled");
+        assert_eq!(texts_of(&settled), [(17, "40 words".to_string())]);
     }
 
     #[test]
@@ -3754,6 +3784,122 @@ mod tests {
         page.lose_track();
         redact(&mut r, &mut page, snapshot(vec![]));
         assert!(r.settle_replay_edits(&mut page, f64::INFINITY).is_none());
+    }
+
+    #[test]
+    fn adv6_a_node_sent_again_keeps_the_masks_it_was_sent_with() {
+        // A card number split across two nodes, the second long enough that
+        // text typed after it is read with it but not with the first half.
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let long = format!("1111 1111 {}tok AKIA", "lorem ipsum ".repeat(180));
+        let span = |id: u64, t: u64, piece: &str| element(id, "span", json!({}), vec![text(t, piece)]);
+        let out = redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                14,
+                "div",
+                json!({"contenteditable": "true"}),
+                vec![element(
+                    20,
+                    "div",
+                    json!({}),
+                    vec![
+                        span(21, 22, "pay 4111 1111 "),
+                        span(23, 24, &long),
+                        span(25, 26, "IOSFODNN7EXAMPLE"),
+                        span(27, 28, ""),
+                    ],
+                )],
+            )]),
+        );
+        assert!(!out.to_string().contains("1111 1111"), "{out}");
+        redact(
+            &mut r,
+            &mut page,
+            mutation_at(3000, json!({"texts": [{"id": 28, "value": " typed"}]})),
+        );
+        let settled = r.settle_replay_edits(&mut page, f64::INFINITY).expect("settled");
+        assert!(texts_of(&settled).iter().any(|(id, _)| *id == 28), "{settled}");
+        assert!(!settled.to_string().contains("1111 1111"), "{settled}");
+        assert!(!settled.to_string().contains("IOSFODNN7"), "{settled}");
+    }
+
+    #[test]
+    fn adv6_a_token_prefix_hides_nothing_glued_to_it_from_the_text_pass() {
+        // Found by a differential against main: a prefix masked first left
+        // the rest of a card number, or of a token, for the text pass to miss.
+        // Made up, and put together here so that no scanner takes them for keys.
+        let glued_key = [
+            "pay whsec_",
+            "SG",
+            ".1M6IsyZYfA04WIHwg3HFcu",
+            ".9SdtEYPm8KKnIMOfBjqXHRMXRgh3E7Rmq5VkjOGpOKB ",
+        ]
+        .concat();
+        for (typed, secret) in [
+            (
+                " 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x5500 0000 0000 0004 ok",
+                "0000 0000 0004",
+            ),
+            (glued_key.as_str(), "9SdtEYPm8KKnIMOfBjqX"),
+        ] {
+            let mut r = Redactor::new();
+            let mut page = ReplayPage::new();
+            redact(
+                &mut r,
+                &mut page,
+                snapshot(vec![element(
+                    14,
+                    "div",
+                    json!({"contenteditable": "true"}),
+                    vec![text(15, "")],
+                )]),
+            );
+            redact(
+                &mut r,
+                &mut page,
+                mutation_at(3000, json!({"texts": [{"id": 15, "value": typed}]})),
+            );
+            let settled = r.settle_replay_edits(&mut page, f64::INFINITY).expect("settled");
+            assert!(shows_part(&settled.to_string(), secret, 4).is_none(), "{settled}");
+            // As the text pass alone masks it.
+            let alone = Redactor::new().redact_text(typed);
+            assert!(shows_part(&alone, secret, 4).is_none(), "{alone}");
+        }
+    }
+
+    #[test]
+    fn adv6_a_malformed_stream_settles_quickly() {
+        // Nodes added under themselves and their own children, and twice in
+        // one mutation naming each other: a settle reads each node once.
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                14,
+                "div",
+                json!({"contenteditable": "true"}),
+                vec![element(20, "span", json!({}), vec![text(21, "a")])],
+            )]),
+        );
+        let mut adds = Vec::new();
+        for k in 0..200u64 {
+            let id = 100 + k;
+            adds.push(json!({"parentId": 20, "nextId": 20, "previousId": id, "node": element(id, "span", json!({}), vec![])}));
+            adds.push(json!({"parentId": id, "nextId": null, "node": text(1000 + k, "tok AKIA")}));
+            adds.push(json!({"parentId": 20, "nextId": id, "previousId": 20, "node": element(id, "span", json!({}), vec![])}));
+        }
+        adds.push(json!({"parentId": 150, "nextId": null, "node": element(20, "span", json!({}), vec![])}));
+        let start = std::time::Instant::now();
+        let _ = r.redact_replay_event(&mut page, mutation_at(3000, json!({"adds": adds})));
+        let _ = r.settle_replay_edits(&mut page, f64::INFINITY);
+        let took = start.elapsed();
+        let limit = std::time::Duration::from_secs(if cfg!(debug_assertions) { 6 } else { 1 });
+        assert!(took < limit, "{took:?}");
     }
 
     #[test]
