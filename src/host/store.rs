@@ -60,6 +60,11 @@ pub struct SessionMeta {
     /// true, so meta.json reads as it did before the field.
     #[serde(default = "redacted_by_default", skip_serializing_if = "is_redacted")]
     pub redacted: bool,
+    /// The host redacted the session although the extension said redaction
+    /// was off (its `start` asked for it on): the extension may have taken
+    /// the screenshots without covering any field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shots_uncovered: bool,
 }
 
 impl Default for SessionMeta {
@@ -70,6 +75,7 @@ impl Default for SessionMeta {
             dropped: 0,
             replay: None,
             redacted: true,
+            shots_uncovered: false,
         }
     }
 }
@@ -100,6 +106,8 @@ struct OpenSession {
     video: VideoState,
     max_video_bytes: u64,
     noise: NoiseFilter,
+    /// See [`SessionMeta::shots_uncovered`].
+    shots_uncovered: bool,
     /// The line being written, reused from one record to the next.
     line: Vec<u8>,
     /// When `events` was last written out ([`flush_if_due`]).
@@ -407,6 +415,7 @@ impl OpenSession {
             dropped: self.dropped,
             replay,
             redacted: !self.redactor.is_off(),
+            shots_uncovered: self.shots_uncovered,
         };
         write_atomic(&self.dir.join(META_FILE), &serde_json::to_vec_pretty(&meta)?)
             .context("writing meta.json")?;
@@ -664,6 +673,14 @@ impl SessionStore {
             .collect()
     }
 
+    /// Notes that session `id` was redacted against what the extension
+    /// said (see [`SessionMeta::shots_uncovered`]).
+    pub fn note_shots_uncovered(&mut self, id: &str) {
+        if let Some(session) = self.open.get_mut(id) {
+            session.shots_uncovered = true;
+        }
+    }
+
     pub fn is_recording(&self) -> bool {
         !self.open.is_empty()
     }
@@ -786,6 +803,7 @@ impl SessionStore {
             video: VideoState::None,
             max_video_bytes: self.max_video_bytes,
             noise: NoiseFilter::default(),
+            shots_uncovered: false,
             line: Vec::new(),
             events_flushed: Instant::now(),
         };

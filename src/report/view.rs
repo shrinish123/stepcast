@@ -581,12 +581,17 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 
 /// The notice of a report of a session recorded with redaction off.
 pub const SECRETS_SHOWN: &str = "Secrets are not hidden in this report.";
+/// The notice of a report the host redacted although the extension recorded
+/// with redaction off (its version does not match the app's).
+pub const SHOTS_UNCOVERED: &str = "The extension recorded with redaction off, so the screenshots may show what was typed in every field. The rest of the report is redacted.";
 
 fn notices(rec: &Recording) -> Vec<String> {
     let mut notices = Vec::new();
     // First: whoever the report is passed on to must see it before anything else.
     if rec.unredacted {
         notices.push(SECRETS_SHOWN.to_string());
+    } else if rec.shots_uncovered {
+        notices.push(SHOTS_UNCOVERED.to_string());
     }
     if rec.dropped > 0 {
         let events = if rec.dropped == 1 {
@@ -1533,6 +1538,16 @@ mod tests {
             .find(|row| row.label == "Redaction")
             .expect("redaction row");
         assert!(redaction.value.starts_with("Off for this recording"));
+    }
+
+    #[test]
+    fn a_report_redacted_against_what_the_extension_said_warns_about_its_screenshots() {
+        let meta = SessionMeta {
+            shots_uncovered: true,
+            ..SessionMeta::default()
+        };
+        let rec = Recording::from_records(&[session_start(), end("stopped")], Some(&meta));
+        assert_eq!(ReportPage::new(&rec, &|_| None).notices, [SHOTS_UNCOVERED]);
     }
 
     #[test]

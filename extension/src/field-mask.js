@@ -86,48 +86,130 @@ export function maskCss(uncover) {
 
 /**
  * Run in each frame of the tab: gives `uncover` to the fields matching
- * `selector` that content/fields.js finds not secret, and whose value does
- * not hold a secret by its shape, so the covering leaves them out. Every
- * field is read before any is changed, so the reads share one layout.
- * Nothing is given once the covering came off (this ran late), in a frame
- * without content/fields.js, or in one whose fields.js is not of a
- * recording with redaction on (a frame left from one with it off).
+ * `selector` that content/fields.js finds not secret and whose value is
+ * clearly plain text, so the covering leaves them out. Every field is read
+ * before any is changed, so the reads share one layout. Nothing is given
+ * once the covering came off (this ran late), in a frame without
+ * content/fields.js, or in one whose fields.js is not of a recording with
+ * redaction on (a frame left from one with it off).
  *
- * The shapes are a small copy of the host's (src/redact/rules.rs and the
- * card numbers of src/redact/text.rs): what the host masks in a step's
- * value, a card number typed in a notes box or a token in a plain field,
- * stays covered in the picture too.
+ * Clearly plain is a conservative check, not a copy of the host's rules: a
+ * value stays covered if, with spaces, dots, dashes, slashes, `%20` and
+ * no-break spaces taken out, it has a run of 6 or more digits (cards, codes,
+ * phone and account numbers); if it has a run of 16 or more letters and
+ * digits that mixes both, or a run with `_` and a digit (tokens, keys);
+ * if it has `name=` or `name:` with a name that looks secret (pass, pwd,
+ * secret, token, key, auth, otp, pin, cvv, session, sig); if it has an
+ * http(s) address with a query string, or an address with a user and
+ * password; if a word starts with a known token prefix and `_`, `-` or `.`,
+ * or a word with a digit follows bearer, basic, token or bot;
+ * or if it is longer than 20,000 characters. Every check is one pass over
+ * the value. Plain words, slugs and short references ("TE-40514") show.
  */
 function uncoverOrdinaryFields(uncover, selector) {
   const done = globalThis.__stepcastUncovered;
   if (done instanceof Set && done.has(uncover)) return 0;
   const fields = globalThis.__stepcastFields;
   if (typeof fields?.isSecretValue !== 'function' || fields.mode?.showSecrets !== false) return 0;
-  const TOKEN =
-    /eyJ[\w-]{5,}\.[\w-]*\.[\w-]{5,}|(?:Bearer|Basic|Token)\s+[\w.~+/=-]{8,}|sk-(?:proj-|ant-)?[\w-]{20,}|ya29\.[\w-]{20,}|(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|whsec_[\w+/=]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|xox[abpers]-[\w-]{10,}|xapp-[\w-]{10,}|glpat-[\w-]{16,}|npm_[A-Za-z0-9]{30,}|SG\.[\w-]{16,}\.[\w-]{16,}|hf_[A-Za-z0-9]{30,}|GOCSPX-[\w-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[\w-]{35}|-----BEGIN [A-Z ]*PRIVATE KEY/;
-  const luhn = (digits) => {
-    let sum = 0;
-    for (let i = 0; i < digits.length; i += 1) {
-      let d = digits.charCodeAt(digits.length - 1 - i) - 48;
-      if (i % 2 === 1) d = d * 2 > 9 ? d * 2 - 9 : d * 2;
-      sum += d;
+  const SECRET_KEYS = ['pass', 'pwd', 'secret', 'token', 'key', 'auth', 'otp', 'pin', 'cvv', 'session', 'sig'];
+  const PREFIXES = new Set(['sk', 'pk', 'rk', 'ghp', 'gho', 'ghu', 'ghs', 'ghr', 'github', 'glpat', 'xoxa', 'xoxb', 'xoxe', 'xoxp', 'xoxr', 'xoxs', 'xapp', 'npm', 'hf', 'shpat', 'shpss', 'shpca', 'shppa', 'sbp', 'whsec', 'sg', 'SG', 'ya29', 'eyJ', 'AKIA', 'ASIA', 'AIza', 'EAA', 'GOCSPX']);
+  const SCHEMES = new Set(['bearer', 'basic', 'token', 'bot']);
+  const isDigit = (c) => c >= 48 && c <= 57;
+  const isLetter = (c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+  const isSpace = (c) => c === 32 || c === 9 || c === 10 || c === 13 || c === 160;
+  const plain = (value) => {
+    if (typeof value !== 'string' || value === '') return true;
+    if (value.length > 20000) return false;
+    const n = value.length;
+    // (a) digits, across separators.
+    let digits = 0;
+    for (let i = 0; i < n; i += 1) {
+      const c = value.charCodeAt(i);
+      if (isDigit(c)) {
+        digits += 1;
+        if (digits >= 6) return false;
+      } else if (c === 37 && value.charCodeAt(i + 1) === 50 && value.charCodeAt(i + 2) === 48) {
+        i += 2; // %20
+      } else if (!(isSpace(c) || c === 46 || c === 45 || c === 47)) {
+        digits = 0;
+      }
     }
-    return sum % 10 === 0;
-  };
-  const shaped = (value) => {
-    if (typeof value !== 'string' || value.length < 8) return false;
-    if (TOKEN.test(value)) return true;
-    // 13 to 19 digits, spaced or dashed as cards are written, that start as a
-    // card network's number does and pass the Luhn check (as the host finds them).
-    return (value.match(/(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)/g) ?? []).some((run) => {
-      const digits = run.replace(/\D/g, '');
-      return /^(?:[346]|5[1-5]|2[2-7])/.test(digits) && luhn(digits);
-    });
+    // (b) long mixed runs of letters and digits; runs with _ and a digit.
+    let run = 0;
+    let letters = false;
+    let numbers = false;
+    let word = 0;
+    let underscore = false;
+    let wordDigit = false;
+    for (let i = 0; i <= n; i += 1) {
+      const c = i < n ? value.charCodeAt(i) : 32;
+      if (isDigit(c) || isLetter(c)) {
+        run += 1;
+        letters ||= isLetter(c);
+        numbers ||= isDigit(c);
+      } else {
+        if (run >= 16 && letters && numbers) return false;
+        run = 0;
+        letters = false;
+        numbers = false;
+      }
+      if (isDigit(c) || isLetter(c) || c === 95 || c === 45) {
+        word += 1;
+        underscore ||= c === 95;
+        wordDigit ||= isDigit(c);
+      } else {
+        if (word >= 8 && underscore && wordDigit) return false;
+        word = 0;
+        underscore = false;
+        wordDigit = false;
+      }
+    }
+    // (c) name=value or name: value with a secret-looking name.
+    for (let i = 0; i < n; i += 1) {
+      const c = value.charCodeAt(i);
+      if (c !== 61 && c !== 58) continue;
+      let start = i;
+      while (start > 0 && i - start < 64) {
+        const p = value.charCodeAt(start - 1);
+        if (!(isDigit(p) || isLetter(p) || p === 95 || p === 45)) break;
+        start -= 1;
+      }
+      const name = value.slice(start, i).toLowerCase();
+      if (name && SECRET_KEYS.some((key) => name.includes(key))) return false;
+    }
+    // (d) addresses with a query string or a password; (e) token prefixes,
+    // and a credential after its scheme ("bearer abc123def456").
+    let from = 0;
+    let scheme = false;
+    for (let i = 0; i <= n; i += 1) {
+      const c = i < n ? value.charCodeAt(i) : 32;
+      if (!isSpace(c)) continue;
+      if (i > from) {
+        const w = value.slice(from, i);
+        const at = w.indexOf('://');
+        if (at !== -1) {
+          const rest = w.slice(at + 3);
+          const slash = rest.indexOf('/');
+          const authority = slash === -1 ? rest : rest.slice(0, slash);
+          if (authority.includes('@')) return false;
+          if (/^https?$/i.test(w.slice(0, at)) && rest.includes('?')) return false;
+        }
+        let end = 0;
+        while (end < w.length && end < 12 && (isLetter(w.charCodeAt(end)) || isDigit(w.charCodeAt(end)))) end += 1;
+        const sep = w.charCodeAt(end);
+        if ((sep === 95 || sep === 45 || sep === 46) && end + 1 < w.length && PREFIXES.has(w.slice(0, end))) return false;
+        if (PREFIXES.has(w.slice(0, 3)) && w.length >= 20 && ['EAA', 'eyJ'].includes(w.slice(0, 3))) return false;
+        if (scheme && w.length >= 8 && /\d/.test(w)) return false;
+        scheme = SCHEMES.has(w.toLowerCase());
+      }
+      from = i + 1;
+    }
+    return true;
   };
   const ordinary = [];
   for (const el of document.querySelectorAll(selector)) {
     try {
-      if (!fields.isSecretValue(el) && !shaped(el.value)) ordinary.push(el);
+      if (!fields.isSecretValue(el) && plain(el.value)) ordinary.push(el);
     } catch {
       // Not known to be ordinary: it stays covered.
     }

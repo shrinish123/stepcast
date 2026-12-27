@@ -99,6 +99,9 @@ pub struct Recording {
     /// The session was recorded with redaction off (its start record or
     /// `meta.json` says so): nothing in it was masked.
     pub unredacted: bool,
+    /// The host redacted the session against what the extension said, so
+    /// its screenshots may show every field (`meta.json`).
+    pub shots_uncovered: bool,
     /// Events and screenshots not saved because the session reached its size
     /// limit: the recording stops short of what happened.
     pub dropped: usize,
@@ -1450,6 +1453,7 @@ impl RecordingBuilder {
         rec.requests.sort_by(|a, b| a.started_at.total_cmp(&b.started_at));
         rec.redactions = meta.map(|m| m.redactions);
         rec.unredacted |= meta.is_some_and(|m| !m.redacted);
+        rec.shots_uncovered = meta.is_some_and(|m| m.shots_uncovered);
         rec.dropped = meta.map_or(0, |m| m.dropped);
         rec.replay = meta.and_then(|m| m.replay.clone());
         for (index, request) in rec.requests.iter().enumerate() {

@@ -686,6 +686,7 @@ impl Host {
             return Ok(None);
         }
         // Fail closed: a start that asked for redaction gets it.
+        let mut overridden = false;
         if let FromExtension::SessionStart {
             request: Some(id),
             redact,
@@ -700,6 +701,7 @@ impl Host {
                 log::quote(session)
             ));
             *redact = true;
+            overridden = true;
         }
         match msg {
             FromExtension::Hello {
@@ -747,6 +749,9 @@ impl Host {
                 let session = session.clone();
                 let limits = said_limits(limits);
                 let started = self.store.handle(msg).map(drop);
+                if overridden {
+                    self.store.note_shots_uncovered(&session);
+                }
                 let response = match &started {
                     Ok(()) => {
                         self.note_mismatch(&session, t);
@@ -1425,6 +1430,14 @@ mod tests {
         );
         let second = read_records(&paths.sessions().join("s2")).unwrap();
         assert!(matches!(&second[0], Record::SessionStart { redacted: false, .. }));
+        host.receive(FromExtension::SessionEnd {
+            session: "s1".into(),
+            t: 2.0,
+            reason: "stopped".into(),
+        })
+        .unwrap();
+        let meta = fs::read_to_string(paths.sessions().join("s1").join("meta.json")).unwrap();
+        assert!(meta.contains("\"shots_uncovered\": true"), "{meta}");
     }
 
     #[test]

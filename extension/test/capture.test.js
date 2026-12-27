@@ -436,22 +436,71 @@ test('selected text in a covered field is transparent too, whatever ::selection 
   assert.match(selection, /, textarea\):not\(\[data-stepcast-uncover-test\]\)::selection \{ color: transparent !important; -webkit-text-fill-color: transparent !important; text-shadow: none !important; \}/);
 });
 
-test('a field whose value holds a card number or a token by its shape stays covered, as the host masks it in the step', async () => {
+/** What a value shows as under the covering: the reviewer's must-cover list, and plain text that must show. */
+const MUST_COVER = [
+  ["card spaced", "4111 1111 1111 1111"],
+  ["card + cvv", "4111 1111 1111 1111 123"],
+  ["card + expiry", "4111 1111 1111 1111 12/29"],
+  ["card + mm yy", "4111111111111111 12 29"],
+  ["qty before card", "2 4111 1111 1111 1111"],
+  ["card dots", "4111.1111.1111.1111"],
+  ["card slashes", "4111/1111/1111/1111"],
+  ["card double space", "4111  1111  1111  1111"],
+  ["card newlines", "4111\n1111\n1111\n1111"],
+  ["card nbsp", "4111\u00a01111\u00a01111\u00a01111"],
+  ["card %20", "4111%201111%201111%201111"],
+  ["amex", "3782 822463 10005"],
+  ["bearer lower", "authorization: bearer abc123def456ghi"],
+  ["Bot token", "Bot abc123DEF456ghi789"],
+  ['shopify', `shpat${'_'}${'0123456789abcdef'.repeat(2)}`],
+  ['supabase', `sbp${'_'}${'a1'.repeat(20)}`],
+  ['mapbox', ['sk', 'eyJ1IjoiZXhhbXBsZSJ9aaaa', 'abcdefghij1234567890'].join('.')],
+  ['facebook', `EAA${'Gm0PX4ZCpsBAKZC9xq7rT2bVnLmQ8sW'}`],
+  ['telegram', ['123456789', 'AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw'].join(':')],
+  ['discord', ['MTA1NzQ2OTg4NDk2NzY4MDAxNQ', 'GkVbnD', 'aB3dEfGhIjKlMnOpQrStUvWxYz0123456789'].join('.')],
+  ["password=", "password=hunter2sunshine"],
+  ["url token", "https://app.test/cb?access_token=a8Fk29dLqPz71mNvXc04"],
+  ["conn string", "postgres://admin:S3cretPass99@db.local/app"],
+  ["otp text", "Your OTP is 482913"],
+  ["aadhaar", "aadhaar 2345 6789 0123"],
+  ["phone", "+91 98765 43210"],
+  ["uuid", "550e8400-e29b-41d4-a716-446655440000"],
+  ["order", "ORD-2026-000123456"],
+  ['github', `ghp${'_'}0123456789abcdefghijABCDEFGHIJ`],
+  ["jwt", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlMTIz"],
+  ['bare bearer', 'bearer abc123def456ghi'],
+  ['longer than 20,000 characters', 'x '.repeat(10001)],
+];
+const CLEARLY_PLAIN = [
+  ["Basic information", "Basic information"],
+  ["Token expiration", "Token expiration"],
+  ["Bearer authentication", "Bearer authentication"],
+  ["task slug", "task-management-dashboard-v2"],
+  ["risk slug", "risk-assessment-report-2026"],
+  ["help address", "https://app.test/help/desk-booking-for-new-employees"],
+  ["search", "TE-40514"],
+  ["words", "blue mug"],
+  ["empty", ""],
+];
+
+test('only clearly plain values are uncovered: digits, tokens, secrets by name, addresses with queries or passwords stay covered', async () => {
+  const all = [...MUST_COVER, ...CLEARLY_PLAIN];
+  const frame = frameWith(all.map(([name, value]) => ({ name, secret: false, value })));
+  chrome.scripting.executeScript = async ({ func, args }) => [{ result: frame.run(func, args) }];
+  const shown = await new FieldMask().around(3, async () => uncovered(frame));
+  assert.deepEqual(shown, CLEARLY_PLAIN.map(([name]) => name));
+});
+
+test('the plain-text check is linear: a long value costs a single pass', async () => {
   const frame = frameWith([
-    { name: 'notes', secret: false, value: 'pay with 4111 1111 1111 1111 please' },
-    { name: 'dashed', secret: false, value: '5555-5555-5555-4444' },
-    { name: 'token', secret: false, value: 'ghp_0123456789abcdefghijABCDEFGHIJ' },
-    { name: 'jwt', secret: false, value: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlMTIz' },
-    { name: 'bearer', secret: false, value: 'Bearer abcdefgh12345678' },
-    { name: 'aws', secret: false, value: 'AKIAIOSFODNN7EXAMPLE' },
-    { name: 'search', secret: false, value: 'TE-1234 builds' },
-    { name: 'not luhn', secret: false, value: '4111 1111 1111 1112' },
-    { name: 'order id', secret: false, value: '12345678901234567890' },
-    { name: 'phone', secret: false, value: '+91 98765 43210' },
+    { name: 'eyJ', secret: false, value: 'eyJ'.repeat(6000) },
+    { name: 'text', secret: false, value: 'lorem ipsum ab '.repeat(1300) },
+    { name: 'colons', secret: false, value: 'a:'.repeat(9000) },
   ]);
   chrome.scripting.executeScript = async ({ func, args }) => [{ result: frame.run(func, args) }];
-  const mask = new FieldMask();
-  assert.deepEqual(await mask.around(3, async () => uncovered(frame)), ['search', 'not luhn', 'order id', 'phone']);
+  const started = performance.now();
+  await new FieldMask().around(3, async () => uncovered(frame));
+  assert.ok(performance.now() - started < 200, `${performance.now() - started} ms`);
 });
 
 test('a frame whose classifier is not of a recording with redaction on uncovers nothing', async () => {

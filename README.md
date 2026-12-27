@@ -261,15 +261,21 @@ one-time codes, auth headers and cookies, API keys and tokens, card numbers)
 and Indian identifiers (Aadhaar, PAN, UPI PINs, bank account numbers), but it
 works by names and patterns and cannot know every format. Review a report
 before you share it. Screenshots and the video are pictures of the page and are
-not redacted. What was typed into secret form fields (a password, a card
-number, a one-time code: the fields whose steps say `[redacted]`), and any
-field whose value holds a card number or a token by its shape (a card number
-typed in a notes box, an API key in a plain field), is hidden in screenshots: just for the moment of each capture, a stylesheet that only the
-extension can add (not part of the page, and gone right after) draws their
-text transparent, selected text included, and hides the value of such selects
-and date fields. Other
-fields, such as a search box, show what was typed, as their steps do. A field
-the extension could not classify in time stays hidden. A screenshot is skipped
+not redacted. In screenshots a form field shows its text only when it is
+neither secret (a password, a card number, a one-time code: the fields whose
+steps say `[redacted]`) nor holds a value that could be one. Just for the
+moment of each capture, a stylesheet that only the extension can add (not
+part of the page, and gone right after) draws the text of every other field
+transparent, selected text included, and hides the value of such selects and
+date fields. Could be one is a deliberately broad check, not the host's
+redaction: a run of 6 or more digits (spaces, dots, dashes and slashes
+between them do not count), a long mix of letters and digits, `name=` or
+`name:` with a secret-looking name, an address with a query string or a
+password, a known token prefix or a credential after `Bearer`, or more than
+20,000 characters. So a search
+box with "blue mug" or "TE-40514" shows what was searched, while a phone
+number or an order ID in a plain field stays covered, and so does a field
+the extension could not check in time. A screenshot is skipped
 (the report says so) when the page does not take that stylesheet in time, and
 without the debugger also when the tab does not paint with it (a hidden
 window). It cannot reach fields inside web components (shadow roots) or rich
@@ -280,7 +286,8 @@ screenshot show the secret fields blank).
 
 For a test account, when whoever reads the report may see everything, a
 recording can be made with redaction off: turn off "Hide secrets" in the
-popup (for that recording only: it is on again for the next one), run `stepcast start
+popup (for that recording only: the popup never stores it, so it is on again
+for the next one), run `stepcast start
 --no-redact`, or pass `redact: false` to the MCP `start_recording` tool.
 Nothing is masked then: steps, the replay, screenshots, requests (headers,
 cookies, bodies), URLs and titles are saved as the page had them, without any

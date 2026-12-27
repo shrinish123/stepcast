@@ -18,38 +18,32 @@ const stopButton = document.getElementById('stop');
 const videoToggle = document.getElementById('video');
 const redactToggle = document.getElementById('redact');
 
-/** chrome.storage.local keys of the toggles, kept between popups. */
+/** chrome.storage.local key of the video toggle, kept between popups. */
 const VIDEO_SETTING = 'recordVideo';
-const REDACT_SETTING = 'hideSecrets';
 
 /**
- * Whether the toggles show the saved settings yet. Until then video is off,
- * secrets are hidden, and the start button waits, so a quick click never
- * films a person who turned video off.
+ * Whether the video toggle shows the saved setting yet. Until then it is
+ * off and the start button waits, so a quick click never films a person who
+ * turned video off.
  */
 let settingsLoaded = false;
 
 // Video is on unless turned off: a person recording from here usually wants
 // to see what happened. The toggle's tooltip says the video isn't redacted.
-// Secrets are hidden unless turned off, for a test account: for one
-// recording only, so the next one hides them again unless turned off again.
+// Secrets are hidden unless turned off, for a test account, in this popup:
+// that choice is never stored, so every recording hides them unless the
+// person turns it off for that one.
 chrome.storage.local
-  .get([VIDEO_SETTING, REDACT_SETTING])
+  .get(VIDEO_SETTING)
   .catch(() => ({}))
   .then((stored) => {
     videoToggle.checked = stored[VIDEO_SETTING] !== false;
-    redactToggle.checked = stored[REDACT_SETTING] !== false;
     settingsLoaded = true;
     refresh();
   });
-for (const [toggle, key] of [
-  [videoToggle, VIDEO_SETTING],
-  [redactToggle, REDACT_SETTING],
-]) {
-  toggle.addEventListener('change', () => {
-    chrome.storage.local.set({ [key]: toggle.checked }).catch(() => {});
-  });
-}
+videoToggle.addEventListener('change', () => {
+  chrome.storage.local.set({ [VIDEO_SETTING]: videoToggle.checked }).catch(() => {});
+});
 
 const BUILDING = 'Building report…';
 
@@ -163,10 +157,7 @@ startButton.addEventListener('click', () =>
       if (!tab) return { ok: false, error: 'no active tab' };
       const reply = await ask({ popup: 'start', tabId: tab.id, video: videoToggle.checked, redact: redactToggle.checked });
       // Off was for this recording: the next one hides secrets unless turned off again.
-      if (reply.ok && !redactToggle.checked) {
-        redactToggle.checked = true;
-        await chrome.storage.local.set({ [REDACT_SETTING]: true }).catch(() => {});
-      }
+      if (reply.ok) redactToggle.checked = true;
       return reply;
     },
     (reply) => (reply.ok ? null : `Could not start: ${reply.error}`),
