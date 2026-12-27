@@ -16,7 +16,6 @@ const reportEl = document.getElementById('report');
 const startButton = document.getElementById('start');
 const stopButton = document.getElementById('stop');
 const videoToggle = document.getElementById('video');
-const videoNote = document.getElementById('video-note');
 
 /** chrome.storage.local key of the video toggle, kept between popups. */
 const VIDEO_SETTING = 'recordVideo';
@@ -29,18 +28,16 @@ const VIDEO_SETTING = 'recordVideo';
 let videoSettingLoaded = false;
 
 // On unless turned off: a person recording from here usually wants to see
-// what happened. The note about redaction shows while it is on.
+// what happened. The toggle's tooltip says the video isn't redacted.
 chrome.storage.local
   .get(VIDEO_SETTING)
   .catch(() => ({}))
   .then((stored) => {
     videoToggle.checked = stored[VIDEO_SETTING] !== false;
-    videoNote.hidden = !videoToggle.checked;
     videoSettingLoaded = true;
     refresh();
   });
 videoToggle.addEventListener('change', () => {
-  videoNote.hidden = !videoToggle.checked;
   chrome.storage.local.set({ [VIDEO_SETTING]: videoToggle.checked }).catch(() => {});
 });
 
@@ -97,21 +94,36 @@ function stateText(state) {
   // The extension and the app do not match: recording would lose most of the session.
   if (state.mismatch && !state.recording) return `Can't record: ${state.mismatch}.`;
   if (state.recording) return recordingText(state.tabs);
-  return state.notice ? `Ready. ${state.notice}` : 'Ready';
+  // Ready says nothing the Record button does not: only a notice shows.
+  return state.notice ?? '';
+}
+
+/** Sets `el`'s text only when it changes, so a screen reader hears each change once, not every refresh. */
+function setText(el, text) {
+  if (el.textContent !== text) el.textContent = text;
 }
 
 function render(state) {
   // A stop forgets the last report, so one known now is this stop's answer:
   // "Building report…" no longer holds, even if it came before the reply.
   const answered = result.text === BUILDING && Boolean(state.lastReport || state.reportFailed);
-  statusEl.textContent = Date.now() < result.until && !answered ? result.text : stateText(state);
+  setText(statusEl, Date.now() < result.until && !answered ? result.text : stateText(state));
+  // One button, the one that applies, in one place: Stop while recording.
+  // Focus on the button that goes moves to the one that takes its place.
+  const focused = document.activeElement === startButton || document.activeElement === stopButton;
+  startButton.hidden = state.recording;
+  stopButton.hidden = !state.recording;
+  if (focused) (state.recording ? stopButton : startButton).focus();
   startButton.disabled = pending || !state.connected || Boolean(state.mismatch) || state.recording || !videoSettingLoaded;
-  // It applies to the next recording, which cannot start until this one stops.
+  // It applies to the next recording, which cannot start until this one
+  // stops: out of sight meanwhile, as the status says whether this one has
+  // video, but keeping its place so the button below does not move.
+  videoToggle.closest('label').classList.toggle('kept-out', state.recording);
   videoToggle.disabled = state.recording || !videoSettingLoaded;
   stopButton.disabled = pending || !state.recording;
-  if (state.lastReport) reportEl.textContent = `Last report: ${state.lastReport}`;
-  else if (state.reportFailed) reportEl.textContent = `No report: ${state.reportFailed}`;
-  else reportEl.textContent = '';
+  if (state.lastReport) setText(reportEl, `Last report: ${state.lastReport}`);
+  else if (state.reportFailed) setText(reportEl, `No report: ${state.reportFailed}`);
+  else setText(reportEl, '');
 }
 
 async function refresh() {
