@@ -74,6 +74,12 @@ enum Command {
         /// everything on screen. Off by default for recordings started here.
         #[arg(long)]
         video: bool,
+        /// Record with redaction off: passwords, tokens, cookies, typed
+        /// values and screenshots are saved as the page had them, and the
+        /// report says so. For test accounts, when whoever reads the report
+        /// may see everything.
+        #[arg(long)]
+        no_redact: bool,
     },
     /// Add a note to the step list of the current recording.
     Mark {
@@ -155,9 +161,16 @@ pub fn run() -> Result<()> {
     match cli.command {
         Command::Install { user_data_dir } => install(user_data_dir.as_deref()),
         Command::Uninstall { user_data_dir } => uninstall(user_data_dir.as_deref()),
-        Command::Start { url_match, video } => {
-            let limits = to_host(|socket| record::start(socket, url_match, video))?;
+        Command::Start {
+            url_match,
+            video,
+            no_redact,
+        } => {
+            let limits = to_host(|socket| record::start(socket, url_match, video, !no_redact))?;
             eprintln!("Recording started. Run `stepcast stop` to finish and build the report.");
+            if no_redact {
+                eprintln!("Redaction is off: secrets are not hidden in this recording.");
+            }
             // What Chrome will not let the recording capture, said before
             // the work begins rather than found in the report afterwards.
             // Printable characters only, whatever the host sent.
@@ -458,16 +471,23 @@ mod tests {
     fn start_takes_an_optional_match() {
         let cli = Cli::try_parse_from(["stepcast", "start", "--match", "localhost:3000"]).unwrap();
         assert!(
-            matches!(cli.command, Command::Start { url_match: Some(m), video: false } if m == "localhost:3000")
+            matches!(cli.command, Command::Start { url_match: Some(m), video: false, no_redact: false } if m == "localhost:3000")
         );
         let cli = Cli::try_parse_from(["stepcast", "start"]).unwrap();
         assert!(matches!(
             cli.command,
             Command::Start {
                 url_match: None,
-                video: false
+                video: false,
+                no_redact: false
             }
         ));
+    }
+
+    #[test]
+    fn start_turns_redaction_off_only_when_asked() {
+        let cli = Cli::try_parse_from(["stepcast", "start", "--no-redact"]).unwrap();
+        assert!(matches!(cli.command, Command::Start { no_redact: true, .. }));
     }
 
     #[test]

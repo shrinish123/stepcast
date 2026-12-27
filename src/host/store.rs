@@ -43,7 +43,7 @@ pub const SHOTS_DIR: &str = "shots";
 pub const MAX_SESSION_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Written when a session ends.
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionMeta {
     /// Values masked in the records that were saved; masks in records the
     /// size limit dropped are not counted.
@@ -55,6 +55,31 @@ pub struct SessionMeta {
     /// The page replay, when one was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay: Option<ReplayMeta>,
+    /// Whether the session was redacted: `false` for one recorded with
+    /// redaction off, which saved what the tab sent as it is. Left out when
+    /// true, so meta.json reads as it did before the field.
+    #[serde(default = "redacted_by_default", skip_serializing_if = "is_redacted")]
+    pub redacted: bool,
+}
+
+impl Default for SessionMeta {
+    fn default() -> Self {
+        Self {
+            redactions: 0,
+            screenshots: 0,
+            dropped: 0,
+            replay: None,
+            redacted: true,
+        }
+    }
+}
+
+fn redacted_by_default() -> bool {
+    true
+}
+
+fn is_redacted(redacted: &bool) -> bool {
+    *redacted
 }
 
 struct OpenSession {
@@ -381,6 +406,7 @@ impl OpenSession {
             screenshots: self.screenshots,
             dropped: self.dropped,
             replay,
+            redacted: !self.redactor.is_off(),
         };
         write_atomic(&self.dir.join(META_FILE), &serde_json::to_vec_pretty(&meta)?)
             .context("writing meta.json")?;
@@ -447,9 +473,10 @@ impl SessionStore {
                 t,
                 url,
                 title,
+                redact,
                 ..
             } => {
-                self.start(&session, t, &url, &title)?;
+                self.start(&session, t, &url, &title, redact)?;
             }
             FromExtension::Cdp {
                 session,
@@ -690,7 +717,9 @@ impl SessionStore {
         Ok(())
     }
 
-    fn start(&mut self, id: &str, t: Millis, url: &str, title: &str) -> Result<()> {
+    /// Opens session `id`; `redact` false records it with redaction off
+    /// ([`Redactor::off`]).
+    fn start(&mut self, id: &str, t: Millis, url: &str, title: &str, redact: bool) -> Result<()> {
         if self.open.contains_key(id) {
             bail!("session {id} is already being recorded");
         }
@@ -707,7 +736,9 @@ impl SessionStore {
         // The folder is this session's from here on. A start that fails or
         // panics after this removes it: it holds no more than the start, and
         // a folder without meta.json would look like a recording forever.
-        let opened = panic::catch_unwind(AssertUnwindSafe(|| self.open_session(id, &dir, t, url, title)));
+        let opened = panic::catch_unwind(AssertUnwindSafe(|| {
+            self.open_session(id, &dir, t, url, title, redact)
+        }));
         match opened {
             Ok(Ok(session)) => {
                 self.open.insert(id.to_string(), session);
@@ -732,6 +763,7 @@ impl SessionStore {
         t: Millis,
         url: &str,
         title: &str,
+        redact: bool,
     ) -> Result<OpenSession> {
         // The new folder's name lasts through a crash of the system, as its files do.
         sync_dir(&self.sessions_dir);
@@ -743,7 +775,7 @@ impl SessionStore {
             started: self.started,
             dir: dir.to_path_buf(),
             events: BufWriter::with_capacity(WRITE_BUFFER, events),
-            redactor: Redactor::new(),
+            redactor: if redact { Redactor::new() } else { Redactor::off() },
             unsaved_redactions: 0,
             screenshots: 0,
             bytes_written: 0,
@@ -759,7 +791,12 @@ impl SessionStore {
         };
         let url = session.redactor.redact_url(url);
         let title = session.redactor.redact_text(title);
-        session.append(&Record::SessionStart { t, url, title })?;
+        session.append(&Record::SessionStart {
+            t,
+            url,
+            title,
+            redacted: redact,
+        })?;
         #[cfg(test)]
         if self.panic_in == Some("session-start") {
             panic!("a bug while starting a session");
@@ -831,7 +868,7 @@ fn redact_step(
         StepKind::Navigate => Some(navigation.unwrap_or(Navigation::Open)),
         _ => None,
     };
-    let is_password = element.input_type.eq_ignore_ascii_case("password");
+    let is_password = !redactor.is_off() && element.input_type.eq_ignore_ascii_case("password");
     let value = value.map(|v| {
         if is_password {
             MASK.to_string()
@@ -959,6 +996,7 @@ mod tests {
             url: "https://app.test/login?token=abc".into(),
             title: "Login".into(),
             request: None,
+            redact: true,
         }
     }
 
@@ -1019,6 +1057,104 @@ mod tests {
         let meta: SessionMeta = serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
         assert_eq!(meta.screenshots, 1);
         assert_eq!(meta.redactions, 3);
+    }
+
+    #[test]
+    fn a_session_recorded_with_redaction_off_is_saved_as_it_came_and_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        let FromExtension::SessionStart {
+            session,
+            t,
+            limits,
+            request,
+            ..
+        } = start("s1")
+        else {
+            unreachable!()
+        };
+        store
+            .handle(FromExtension::SessionStart {
+                session,
+                t,
+                url: "https://app.test/cb?access_token=abc123secret".into(),
+                title: "Token abc123secret".into(),
+                request,
+                limits,
+                redact: false,
+            })
+            .unwrap();
+        let params = json!({"requestId": "1", "request": {"url": "https://app.test/api?token=xyz789", "method": "POST",
+            "headers": {"Authorization": "Bearer secret-token-123", "Cookie": "sid=s3cr3t"},
+            "postData": "{\"password\":\"hunter2\"}"}});
+        store
+            .handle(FromExtension::Cdp {
+                session: "s1".into(),
+                t: 1100.0,
+                method: "Network.requestWillBeSent".into(),
+                params: params.clone(),
+            })
+            .unwrap();
+        store
+            .handle(FromExtension::Step {
+                session: "s1".into(),
+                t: 1200.0,
+                kind: StepKind::Input,
+                element: Element {
+                    input_type: "password".into(),
+                    name: "Password".into(),
+                    ..Element::default()
+                },
+                url: "https://app.test/login?otp=123456".into(),
+                value: Some("hunter2".into()),
+                navigation: None,
+            })
+            .unwrap();
+        let dir = store
+            .handle(FromExtension::SessionEnd {
+                session: "s1".into(),
+                t: 2000.0,
+                reason: "stopped".into(),
+            })
+            .unwrap()
+            .expect("session folder");
+        let records = read_records(&dir).unwrap();
+        assert_eq!(
+            records[0],
+            Record::SessionStart {
+                t: 1000.0,
+                url: "https://app.test/cb?access_token=abc123secret".into(),
+                title: "Token abc123secret".into(),
+                redacted: false,
+            }
+        );
+        assert!(matches!(&records[1], Record::Cdp { params: p, .. } if *p == params));
+        assert!(matches!(&records[2], Record::Step { value: Some(v), url, .. }
+            if v == "hunter2" && url == "https://app.test/login?otp=123456"));
+        let raw = fs::read_to_string(dir.join(META_FILE)).unwrap();
+        let meta: SessionMeta = serde_json::from_str(&raw).unwrap();
+        assert!(!meta.redacted);
+        assert_eq!(meta.redactions, 0);
+        assert!(raw.contains("\"redacted\": false"), "{raw}");
+    }
+
+    #[test]
+    fn a_session_recorded_as_usual_writes_meta_and_its_start_as_before() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        let dir = store
+            .handle(FromExtension::SessionEnd {
+                session: "s1".into(),
+                t: 2000.0,
+                reason: "stopped".into(),
+            })
+            .unwrap()
+            .expect("session folder");
+        let meta = fs::read_to_string(dir.join(META_FILE)).unwrap();
+        assert!(!meta.contains("\"redacted\""), "{meta}");
+        let events = fs::read_to_string(dir.join(EVENTS_FILE)).unwrap();
+        assert!(!events.contains("\"redacted\""), "{events}");
     }
 
     #[test]

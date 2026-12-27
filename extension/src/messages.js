@@ -23,7 +23,7 @@
  * host (the worker's hello is old), and from this version on also by the
  * page scripts, whose messages carry their copy (see background.js).
  */
-export const PROTOCOL = 6;
+export const PROTOCOL = 7;
 
 export const STEP_KINDS = Object.freeze(['click', 'input', 'submit', 'navigate']);
 
@@ -157,8 +157,10 @@ export const MAX_LIMIT_LENGTH = 600;
  * @param {number | null} [request] the host's start this answers, if any
  * @param {string[]} [limits] what the recording will lack, said for people
  *   (see limitsOf in src/recorder.js); left out when there is nothing
+ * @param {boolean} [redact] false for a recording with redaction off, which
+ *   the host then saves as it comes; left out when on
  */
-export function sessionStart(session, t, tab, request, limits = []) {
+export function sessionStart(session, t, tab, request, limits = [], redact = true) {
   // A tab still loading its first page has no `url` yet, only `pendingUrl`.
   const message = { type: 'session-start', session, t: time(t), url: text(tab.url || tab.pendingUrl), title: text(tab.title) };
   const said = (Array.isArray(limits) ? limits : [])
@@ -166,6 +168,7 @@ export function sessionStart(session, t, tab, request, limits = []) {
     .slice(0, MAX_LIMITS)
     .map((limit) => limit.slice(0, MAX_LIMIT_LENGTH));
   if (said.length > 0) message.limits = said;
+  if (redact === false) message.redact = false;
   return answering(message, request);
 }
 
@@ -315,7 +318,7 @@ export function videoEnd(session, t, reason) {
  * Checks a message from the host (ToExtension in src/protocol.rs). Returns
  * the command in a normalised form, or null for anything unknown or malformed.
  * @returns {null | {type: 'hello', protocol: number, version: string}
- *   | {type: 'start', match: string | null, request: number | null, video: boolean} | {type: 'stop'}
+ *   | {type: 'start', match: string | null, request: number | null, video: boolean, redact: boolean} | {type: 'stop'}
  *   | {type: 'mark', text: string} | {type: 'report', session: string, path: string}
  *   | {type: 'report-failed', session: string, reason: string}
  *   | {type: 'video-stop', session: string, reason: string}}
@@ -331,8 +334,16 @@ export function parseHostMessage(message) {
       if (message.match != null && typeof message.match !== 'string') return null;
       if (message.request != null && !isRequestId(message.request)) return null;
       if (message.video != null && typeof message.video !== 'boolean') return null;
+      if (message.redact != null && typeof message.redact !== 'boolean') return null;
       // An empty match is kept, so it is refused rather than taken for none.
-      return { type: 'start', match: message.match ?? null, request: message.request ?? null, video: message.video === true };
+      // Redaction is off only when the host says so in as many words.
+      return {
+        type: 'start',
+        match: message.match ?? null,
+        request: message.request ?? null,
+        video: message.video === true,
+        redact: message.redact !== false,
+      };
     case 'stop':
       return { type: 'stop' };
     case 'mark':

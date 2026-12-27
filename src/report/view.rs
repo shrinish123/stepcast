@@ -576,8 +576,15 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{} {}", count(n), if n == 1 { one } else { many })
 }
 
+/// The notice of a report of a session recorded with redaction off.
+pub const SECRETS_SHOWN: &str = "Secrets are not hidden in this report.";
+
 fn notices(rec: &Recording) -> Vec<String> {
     let mut notices = Vec::new();
+    // First: whoever the report is passed on to must see it before anything else.
+    if rec.unredacted {
+        notices.push(SECRETS_SHOWN.to_string());
+    }
     if rec.dropped > 0 {
         let events = if rec.dropped == 1 {
             "event was"
@@ -1477,6 +1484,7 @@ mod tests {
             t: 1_766_570_400_000.0,
             url: "https://a.test/".into(),
             title: String::new(),
+            redacted: true,
         }
     }
 
@@ -1485,6 +1493,21 @@ mod tests {
             t: 1_766_570_401_000.0,
             reason: reason.into(),
         }
+    }
+
+    #[test]
+    fn a_report_recorded_with_redaction_off_says_so_first() {
+        let rec = Recording::from_records(&[session_start(), end("stopped")], Some(&SessionMeta::default()));
+        assert!(ReportPage::new(&rec, &|_| None).notices.is_empty());
+        let meta = SessionMeta {
+            redacted: false,
+            dropped: 1,
+            ..SessionMeta::default()
+        };
+        let rec = Recording::from_records(&[session_start(), end("stopped")], Some(&meta));
+        let page = ReportPage::new(&rec, &|_| None);
+        assert_eq!(page.notices.len(), 2);
+        assert_eq!(page.notices[0], SECRETS_SHOWN);
     }
 
     #[test]
@@ -2471,6 +2494,7 @@ mod tests {
                 t: 0.0,
                 url: "https://app.test/".into(),
                 title: "App".into(),
+                redacted: true,
             },
             Record::Video {
                 t: 0.0,

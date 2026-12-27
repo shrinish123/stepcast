@@ -8,6 +8,7 @@
 <body>
   <p id="status" aria-live="polite">Checking…</p>
   <label class="toggle" title="The video isn't redacted: it shows everything this tab displays."><input type="checkbox" id="video" disabled> Record a video of the tab</label>
+  <label class="toggle" title="Masks passwords, card numbers, tokens and cookies in the report. Turn off for test accounts, to see every value."><input type="checkbox" id="redact" checked disabled> Hide secrets</label>
   <button id="start" class="primary">Record this tab</button>
   <button id="stop" class="primary" hidden>Stop and build report</button>
   <p id="report"></p>

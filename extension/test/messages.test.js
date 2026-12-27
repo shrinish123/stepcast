@@ -12,7 +12,7 @@ const fixture = JSON.parse(readFileSync(new URL('../../tests/fixtures/extension-
 const builders = {
   hello: (m) => messages.hello(m.version),
   error: (m) => messages.error(new Error(m.error), m.request),
-  'session-start': (m) => messages.sessionStart(m.session, m.t, { url: m.url, title: m.title, id: 42 }, m.request, m.limits),
+  'session-start': (m) => messages.sessionStart(m.session, m.t, { url: m.url, title: m.title, id: 42 }, m.request, m.limits, m.redact),
   cdp: (m) => messages.cdp(m.session, m.t, m.method, m.params),
   // content/steps.js sends no value for a click.
   step: (m) =>
@@ -61,12 +61,16 @@ test('every host message in the fixture is understood', () => {
     assert.ok(parsed, JSON.stringify(message));
     assert.equal(parsed.type, message.type);
   }
-  assert.deepEqual(messages.parseHostMessage({ type: 'start' }), { type: 'start', match: null, request: null, video: false });
-  assert.deepEqual(messages.parseHostMessage({ type: 'start', match: 'app' }), { type: 'start', match: 'app', request: null, video: false });
-  assert.deepEqual(messages.parseHostMessage({ type: 'start', request: 0 }), { type: 'start', match: null, request: 0, video: false });
-  assert.deepEqual(messages.parseHostMessage({ type: 'start', video: true }), { type: 'start', match: null, request: null, video: true });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start' }), { type: 'start', match: null, request: null, video: false, redact: true });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', match: 'app' }), { type: 'start', match: 'app', request: null, video: false, redact: true });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', request: 0 }), { type: 'start', match: null, request: 0, video: false, redact: true });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', video: true }), { type: 'start', match: null, request: null, video: true, redact: true });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', redact: false }), { type: 'start', match: null, request: null, video: false, redact: false });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', redact: true }), { type: 'start', match: null, request: null, video: false, redact: true });
+  assert.equal(messages.parseHostMessage({ type: 'start', redact: 'no' }), null);
+  assert.equal(messages.parseHostMessage({ type: 'start', redact: 0 }), null);
   // Kept, so background.js can refuse it rather than record the active tab.
-  assert.deepEqual(messages.parseHostMessage({ type: 'start', match: '' }), { type: 'start', match: '', request: null, video: false });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', match: '' }), { type: 'start', match: '', request: null, video: false, redact: true });
   assert.deepEqual(messages.parseHostMessage({ type: 'video-stop', session: 's', reason: 'the video reached its size limit' }), {
     type: 'video-stop',
     session: 's',

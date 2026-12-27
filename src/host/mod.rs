@@ -1328,6 +1328,7 @@ mod tests {
             url: "https://app.test".into(),
             title: String::new(),
             request: None,
+            redact: true,
         }
     }
 
@@ -2073,6 +2074,7 @@ mod tests {
             url: "u".into(),
             title: String::new(),
             request: Some(two),
+            redact: true,
         };
         host.on_extension_message(started, &outbox).unwrap();
         assert_eq!(second.try_recv().unwrap(), ControlResponse::ok());
@@ -2438,6 +2440,7 @@ mod tests {
                 url: "https://app.test".into(),
                 title: String::new(),
                 request: None,
+                redact: true,
             })
             .unwrap();
         };
@@ -2525,6 +2528,7 @@ mod tests {
             url: "https://app.test".into(),
             title: String::new(),
             request,
+            redact: true,
         }
     }
 

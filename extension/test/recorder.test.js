@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
-import { ASSET_BUDGET_UNITS, NETWORK_BODY_BYTES, REPLAY_BUDGET_UNITS, REPLAY_RECORDER, Recorder } from '../src/recorder.js';
+import { ASSET_BUDGET_UNITS, NETWORK_BODY_BYTES, REPLAY_BUDGET_UNITS, REPLAY_RECORDER, Recorder, SHOW_SECRETS } from '../src/recorder.js';
 import { NAVIGATION_CAP_MS, NETWORK_QUIET_MS, SETTLE_CAP_MS } from '../src/settle.js';
 import { capture, installFakeCanvas } from './fake-canvas.js';
 import { FakeClock } from './fake-clock.js';
@@ -514,7 +514,7 @@ test('typing the listener reports as it is disarmed still reaches the host', asy
   await recorder.start(tab());
   fake.chrome.scripting.executeScript = async (injection) => {
     fake.scripts.push(injection);
-    if (injection.func) recorder.onStep(7, { kind: 'input', element: { tag: 'div' }, url: 'https://app.test/', value: 'draft' });
+    if (injection.func?.name === 'disarmPage') recorder.onStep(7, { kind: 'input', element: { tag: 'div' }, url: 'https://app.test/', value: 'draft' });
     return [];
   };
   await recorder.stopAll();
@@ -529,7 +529,7 @@ test('a closed tab or a gone host disarms the step listener too', async () => {
   await recorder.start(tab(2));
   closeTab(1);
   recorder.abortAll('the stepcast app disconnected');
-  const disarmed = fake.scripts.filter((script) => script.func).map((script) => script.target.tabId);
+  const disarmed = fake.scripts.filter((script) => script.func?.name === 'disarmPage').map((script) => script.target.tabId);
   assert.deepEqual(disarmed, [1, 2]);
 });
 
@@ -750,6 +750,31 @@ test('the replay recorder runs in the top document only, the fields classifier a
   assert.deepEqual(replay.files, REPLAY_RECORDER);
   assert.deepEqual(REPLAY_RECORDER, ['content/fields.js', 'vendor/rrweb/record.min.js', 'content/replay-assets.js', 'content/replay.js']);
   await recorder.stopAll();
+});
+
+test('a recording with redaction off injects content/show-secrets.js just before the fields classifier, covers no field, and says so', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab(), null, { redact: false });
+  assert.equal(host.sent[0].type, 'session-start');
+  assert.equal(host.sent[0].redact, false);
+  const listener = fake.scripts.find((script) => scriptKind(script) === 'inject');
+  assert.deepEqual(listener.files, [SHOW_SECRETS, 'content/fields.js', 'content/steps.js']);
+  const replay = fake.scripts.find((script) => scriptKind(script) === 'replay');
+  assert.deepEqual(replay.files, [SHOW_SECRETS, ...REPLAY_RECORDER]);
+  assert.equal(host.types().includes('shot'), true, 'the start screenshot is taken');
+  assert.deepEqual(fake.cssCalls, [], 'with nothing covered');
+  assert.equal(recorder.isRedacted(7), false);
+  await recorder.stopAll();
+  // The next recording of the tab, as usual: every rule back in force.
+  fake.scripts = [];
+  const next = fakeHost();
+  const again = new Recorder(next);
+  await again.start(tab());
+  assert.equal('redact' in next.sent[0], false);
+  assert.deepEqual(fake.scripts.find((script) => scriptKind(script) === 'inject').files, ['content/fields.js', 'content/steps.js']);
+  assert.ok(fake.cssCalls.some(([what]) => what === 'insert'), 'the start screenshot covers the secret fields');
+  await again.stopAll();
 });
 
 test('replay batches from the top document reach the host; others are refused', async () => {
@@ -2962,7 +2987,7 @@ test('typing reported after the disarm is answered still reaches the host when t
   fake.failCommand = 'Page.captureScreenshot';
   fake.chrome.scripting.executeScript = async (injection) => {
     // The listener's step is a message of its own, which comes after the disarm's answer.
-    if (injection.func) {
+    if (injection.func?.name === 'disarmPage') {
       setTimeout(() => recorder.onStep(7, { kind: 'input', element: { tag: 'div' }, url: 'https://app.test/', value: 'draft' }), 20);
     }
     return [];

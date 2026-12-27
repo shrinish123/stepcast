@@ -57,8 +57,11 @@
 // (src/response-bodies.js), and the objects a console call logs whose
 // previews Chrome cut short are asked for in full (src/console-objects.js).
 //
-// Screenshots of either kind are taken with the form fields covered
-// (src/field-mask.js), so typed values do not show in them.
+// Screenshots of either kind are taken with the secret form fields covered
+// (src/field-mask.js), so a password or card number does not show in them.
+// A recording made with redaction off (the popup's "Hide secrets" turned
+// off, `stepcast start --no-redact`) covers nothing, and the page scripts
+// mask nothing either (content/show-secrets.js).
 //
 // A start that begins without the debugger tells the host what the
 // recording will lack (`limits` in its session-start), which `stepcast
@@ -122,6 +125,11 @@ const DOMAINS = [
 const DEBUGGER_VERSION = '1.3';
 /** Whether a field is secret, for the step listener and the replay recorder alike (see content/fields.js). */
 const FIELDS = 'content/fields.js';
+/**
+ * Injected just before FIELDS for a recording with redaction off: it tells
+ * that run of fields.js that nothing is secret (see content/show-secrets.js).
+ */
+export const SHOW_SECRETS = 'content/show-secrets.js';
 const STEP_LISTENER = 'content/steps.js';
 /** The fields' classifier, rrweb's recorder, what collects the page's assets for it, then the script that runs them. */
 export const REPLAY_RECORDER = Object.freeze([
@@ -130,6 +138,11 @@ export const REPLAY_RECORDER = Object.freeze([
   'content/replay-assets.js',
   'content/replay.js',
 ]);
+
+/** `files` to inject for `session`, with SHOW_SECRETS before FIELDS when its redaction is off. */
+function forSession(session, files) {
+  return session.redact ? files : files.flatMap((file) => (file === FIELDS ? [SHOW_SECRETS, FIELDS] : [file]));
+}
 /**
  * Replay events a session sends at most, in UTF-16 units of JSON. A backstop
  * above the host's own limit for the replay (MAX_REPLAY_BYTES, 64 MiB, in
@@ -471,6 +484,11 @@ class Session {
   constructor(tabId, generation) {
     this.id = uniqueSessionId(tabId);
     this.target = { tabId };
+    /**
+     * Whether typed values are masked and fields covered in screenshots:
+     * false for a recording the person asked to make with redaction off.
+     */
+    this.redact = true;
     /** The host connection this session was started on. */
     this.generation = generation;
     /** Whether the host has been sent this session's session-start. */
@@ -697,10 +715,13 @@ export class Recorder {
    * @param {chrome.tabs.Tab} tab
    * @param {number | null} [request] the host's start this answers, echoed in
    *   the session-start; none for a start from the popup
-   * @param {{video?: boolean}} [options] `video` films the tab too, once the
-   *   session has started; a video that cannot start does not fail the start
+   * @param {{video?: boolean, redact?: boolean}} [options] `video` films the
+   *   tab too, once the session has started; a video that cannot start does
+   *   not fail the start. `redact: false` records the tab with redaction off:
+   *   no typed value masked, no field covered in a screenshot, and the host
+   *   told so in the session-start.
    */
-  async start(tab, request = null, { video = false } = {}) {
+  async start(tab, request = null, { video = false, redact = true } = {}) {
     // A stop that comes while this start waits below ends it too.
     const stops = this.stops;
     const deadline = Date.now() + this.timeouts.start;
@@ -719,6 +740,7 @@ export class Recorder {
     if (this.lingering.has(tab.id)) throw new Error(NOT_ANSWERING);
     if (!this.host.connected) throw new Error('the stepcast app is not connected, so nothing could be saved');
     const session = new Session(tab.id, this.host.generation);
+    session.redact = redact !== false;
     session.settler = this.newSettler(session);
     session.bodies = this.newBodies(session);
     const promise = this.begin(session, tab, request, video, deadline);
@@ -837,7 +859,7 @@ export class Recorder {
     this.notice = null;
     const t = Date.now();
     session.navigations = new Navigations(t);
-    this.host.send(messages.sessionStart(session.id, t, tab, request, limits));
+    this.host.send(messages.sessionStart(session.id, t, tab, request, limits, session.redact));
     if (session.debuggerFree) {
       this.goWithoutDebugger(session, session.noDebuggerReason);
       // A page that never loads another (a single-page app) gets one try too.
@@ -1906,6 +1928,11 @@ export class Recorder {
     return session !== undefined && this.video.has(session.id);
   }
 
+  /** Whether the recording of `tabId` hides secrets (it has redaction on). */
+  isRedacted(tabId) {
+    return this.sessions.get(tabId)?.redact !== false;
+  }
+
   /** Whether the recording of `tabId` goes on without the debugger. */
   isDebuggerFree(tabId) {
     return this.sessions.get(tabId)?.debuggerFree === true;
@@ -1965,7 +1992,7 @@ export class Recorder {
       withTimeout(chrome.scripting.executeScript({ target, files }), this.timeouts.script, 'injecting the step listener timed out');
     // The settle watcher watches the top document only. It is asked for
     // first, so it is there before the step listener can report anything.
-    const inject = (target) => Promise.all([run({ tabId }, [SETTLE_WATCHER]), run(target, [FIELDS, STEP_LISTENER])]);
+    const inject = (target) => Promise.all([run({ tabId }, [SETTLE_WATCHER]), run(target, forSession(session, [FIELDS, STEP_LISTENER]))]);
     // Without the debugger, the page's console is reported by a script in it too.
     if (session.debuggerFree) this.armPageConsole(session);
     try {
@@ -2002,7 +2029,7 @@ export class Recorder {
     if (!this.isCurrent(session) || !session.announced || session.stopping || session.replayFull) return;
     try {
       await withTimeout(
-        chrome.scripting.executeScript({ target: { tabId: session.target.tabId }, files: REPLAY_RECORDER }),
+        chrome.scripting.executeScript({ target: { tabId: session.target.tabId }, files: forSession(session, REPLAY_RECORDER) }),
         this.timeouts.script,
         'injecting the replay recorder timed out',
       );
@@ -2074,19 +2101,19 @@ export class Recorder {
   }
 
   /**
-   * Captures the tab, with its fields covered, as a base64 JPEG: through
-   * the debugger, or without it with chrome.tabs.captureVisibleTab, which
-   * rejects with a ShotSkipped when the tab is not the one on screen.
+   * Captures the tab, with its secret fields covered, as a base64 JPEG:
+   * through the debugger, or without it with chrome.tabs.captureVisibleTab,
+   * which rejects with a ShotSkipped when the tab is not the one on screen.
+   * A recording with redaction off covers nothing.
    */
   async capture(session) {
     const { tabId } = session.target;
+    const covered = (take, options) => (session.redact ? this.mask.around(tabId, take, options) : take());
     const visible = () =>
-      this.visibleTab.capture(tabId, captureParams(), this.timeouts.shot, (take) =>
-        this.mask.around(tabId, take, { waitForPaint: true, required: true }),
-      );
+      this.visibleTab.capture(tabId, captureParams(), this.timeouts.shot, (take) => covered(take, { waitForPaint: true, required: true }));
     if (session.debuggerFree && !(await this.debuggerForShot(session))) return visible();
     try {
-      const { data } = await this.mask.around(tabId, () =>
+      const { data } = await covered(() =>
         withTimeout(
           chrome.debugger.sendCommand(session.target, 'Page.captureScreenshot', captureParams()),
           this.timeouts.shot,

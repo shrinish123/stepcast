@@ -44,14 +44,28 @@ pub type RequestId = u64;
 /// added the `environment` message; 5 added page-change steps (`navigate`,
 /// with their `navigation`) and the `page` reports the step listener sends
 /// the service worker for them; 6 added `typing` to those reports, and
-/// `replace` for a document that replaced the one before it.
-pub const PROTOCOL: u32 = 6;
+/// `replace` for a document that replaced the one before it; 7 added
+/// `redact` to `start` and `session-start`, for a recording made with
+/// redaction off.
+pub const PROTOCOL: u32 = 7;
 
 /// For `skip_serializing_if`: a `false` flag is left out, so messages and
 /// records without it look as they did before it existed (`video`,
 /// `unchanged`).
 fn is_false(flag: &bool) -> bool {
     !*flag
+}
+
+/// For `skip_serializing_if`: a `true` flag that is true by default
+/// (`redact`) is left out, so messages and records of a session recorded
+/// as usual look as they did before it existed.
+fn is_true(flag: &bool) -> bool {
+    *flag
+}
+
+/// For `#[serde(default = "...")]`: a missing `redact` is redaction on.
+fn yes() -> bool {
+    true
 }
 
 /// How the extension films the tab.
@@ -127,6 +141,10 @@ pub enum FromExtension {
     /// `limits` says, for people, what the recording will lack: a tab Chrome
     /// refused the debugger has screenshots only while it is the tab showing
     /// in its window, and no video. Empty, and left out, when it lacks nothing.
+    /// `redact: false` says the person turned redaction off for this
+    /// recording (the popup's "Hide secrets", or the start that asked for
+    /// it): the host then saves what the tab sent as it is. Left out, it is
+    /// on.
     SessionStart {
         session: String,
         t: Millis,
@@ -141,6 +159,8 @@ pub enum FromExtension {
             skip_serializing_if = "Vec::is_empty"
         )]
         limits: Vec<String>,
+        #[serde(default = "yes", skip_serializing_if = "is_true")]
+        redact: bool,
     },
     /// A Chrome DevTools Protocol event from the recorded tab.
     // Also read by `direct::Cdp` (see `FromExtension::from_json`): a change to
@@ -525,7 +545,10 @@ pub enum ToExtension {
     /// echo it sees. Request IDs are below 2^53, so JavaScript echoes them
     /// exactly, and differ from one host process to the next.
     ///
-    /// `video` asks for a video of the tab too.
+    /// `video` asks for a video of the tab too. `redact: false` asks for a
+    /// recording with redaction off: the extension masks no typed value
+    /// and covers no field in the screenshots, and says so in its
+    /// `session-start`. Left out, it is on.
     Start {
         #[serde(rename = "match", skip_serializing_if = "Option::is_none")]
         url_match: Option<String>,
@@ -533,6 +556,8 @@ pub enum ToExtension {
         request: Option<RequestId>,
         #[serde(default, skip_serializing_if = "is_false")]
         video: bool,
+        #[serde(default = "yes", skip_serializing_if = "is_true")]
+        redact: bool,
     },
     Stop,
     Mark {
@@ -650,10 +675,14 @@ pub struct Element {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Record {
+    /// `redacted: false` for a session recorded with redaction off, whose
+    /// records are saved as the tab sent them; left out when true.
     SessionStart {
         t: Millis,
         url: String,
         title: String,
+        #[serde(default = "yes", skip_serializing_if = "is_true")]
+        redacted: bool,
     },
     // Also read by `direct::CdpRecord` (see `Record::from_json`): a change to
     // these fields or their serde attributes must be made there too.
@@ -737,12 +766,15 @@ pub enum Record {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum ControlRequest {
-    /// Record a tab; `video` films it too.
+    /// Record a tab; `video` films it too; `redact: false` records it with
+    /// redaction off (left out, it is on).
     Start {
         #[serde(rename = "match", skip_serializing_if = "Option::is_none")]
         url_match: Option<String>,
         #[serde(default, skip_serializing_if = "is_false")]
         video: bool,
+        #[serde(default = "yes", skip_serializing_if = "is_true")]
+        redact: bool,
     },
     Mark {
         text: String,
@@ -982,6 +1014,7 @@ mod tests {
             url_match: Some("smartui".into()),
             request: None,
             video: false,
+            redact: true,
         })
         .unwrap();
         assert_eq!(json, json!({"type": "start", "match": "smartui"}));
@@ -989,9 +1022,18 @@ mod tests {
             url_match: None,
             request: Some(7),
             video: true,
+            redact: true,
         })
         .unwrap();
         assert_eq!(json, json!({"type": "start", "request": 7, "video": true}));
+        let json = serde_json::to_value(ToExtension::Start {
+            url_match: None,
+            request: Some(8),
+            video: false,
+            redact: false,
+        })
+        .unwrap();
+        assert_eq!(json, json!({"type": "start", "request": 8, "redact": false}));
         let json = serde_json::to_value(ToExtension::Stop).unwrap();
         assert_eq!(json, json!({"type": "stop"}));
         let json = serde_json::to_value(ToExtension::ReportFailed {
@@ -1115,18 +1157,60 @@ mod tests {
             old,
             ControlRequest::Start {
                 url_match: None,
-                video: false
+                video: false,
+                redact: true,
             }
         );
         let with_video = ControlRequest::Start {
             url_match: None,
             video: true,
+            redact: true,
         };
         let json = serde_json::to_value(&with_video).unwrap();
         assert_eq!(json, json!({"type": "start", "video": true}));
         assert_eq!(
             serde_json::from_value::<ControlRequest>(json).unwrap(),
             with_video
+        );
+    }
+
+    #[test]
+    fn redaction_is_on_unless_turned_off() {
+        let old: ControlRequest = serde_json::from_value(json!({"type": "start"})).unwrap();
+        assert!(matches!(old, ControlRequest::Start { redact: true, .. }));
+        let off = ControlRequest::Start {
+            url_match: None,
+            video: false,
+            redact: false,
+        };
+        let json = serde_json::to_value(&off).unwrap();
+        assert_eq!(json, json!({"type": "start", "redact": false}));
+        assert_eq!(serde_json::from_value::<ControlRequest>(json).unwrap(), off);
+
+        let start = |extra: Value| {
+            let mut msg = json!({"type": "session-start", "session": "s", "t": 1, "url": "https://a.test"});
+            msg.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<FromExtension>(msg).unwrap()
+        };
+        assert!(matches!(
+            start(json!({})),
+            FromExtension::SessionStart { redact: true, .. }
+        ));
+        assert!(matches!(
+            start(json!({"redact": true})),
+            FromExtension::SessionStart { redact: true, .. }
+        ));
+        let off = start(json!({"redact": false}));
+        assert!(matches!(off, FromExtension::SessionStart { redact: false, .. }));
+        assert_eq!(serde_json::to_value(&off).unwrap()["redact"], json!(false));
+        // A session recorded as usual reads as it did before the field.
+        assert!(
+            serde_json::to_value(start(json!({})))
+                .unwrap()
+                .get("redact")
+                .is_none()
         );
     }
 

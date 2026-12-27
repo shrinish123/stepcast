@@ -128,6 +128,7 @@ From a terminal or an AI agent, with the browser open:
 ```sh
 stepcast start --match localhost:3000   # record the first tab whose URL contains this
 stepcast start --video                  # the active tab, with a video of it
+stepcast start --no-redact              # redaction off: every value as the page had it
 stepcast mark "Submitted the signup form"
 stepcast stop                           # prints the report path(s)
 stepcast open                           # opens the latest report
@@ -260,15 +261,31 @@ one-time codes, auth headers and cookies, API keys and tokens, card numbers)
 and Indian identifiers (Aadhaar, PAN, UPI PINs, bank account numbers), but it
 works by names and patterns and cannot know every format. Review a report
 before you share it. Screenshots and the video are pictures of the page and are
-not redacted. What was typed into form fields is hidden in screenshots: just
-for the moment of each capture, a stylesheet that only the extension can add
-(not part of the page, and gone right after) shows text fields as dots and
-hides the value of selects and date fields. A screenshot is skipped (the
-report says so) when the page does not take that stylesheet in time, and
+not redacted. What was typed into secret form fields (a password, a card
+number, a one-time code: the fields whose steps say `[redacted]`) is hidden in
+screenshots: just for the moment of each capture, a stylesheet that only the
+extension can add (not part of the page, and gone right after) draws their
+text transparent and hides the value of such selects and date fields. Other
+fields, such as a search box, show what was typed, as their steps do. A field
+the extension could not classify in time stays hidden. A screenshot is skipped
+(the report says so) when the page does not take that stylesheet in time, and
 without the debugger also when the tab does not paint with it (a hidden
 window). It cannot reach fields inside web components (shadow roots) or rich
 editors, and the video is not covered (its frames from the moment of a
-screenshot show the dots).
+screenshot show the secret fields blank).
+
+### Redaction off
+
+For a test account, when whoever reads the report may see everything, a
+recording can be made with redaction off: turn off "Hide secrets" in the
+popup (it is remembered for the next recording), run `stepcast start
+--no-redact`, or pass `redact: false` to the MCP `start_recording` tool.
+Nothing is masked then: steps, the replay, screenshots, requests (headers,
+cookies, bodies), URLs and titles are saved as the page had them, without any
+redaction work. The report says "Secrets are not hidden in this report", the
+session's `meta.json` has `"redacted": false`, and the MCP `get_summary` says
+so too. The replay is still rebuilt from the parts it knows, which keeps the
+page's scripts and event handlers out of the report.
 
 Requests for `data:` and `blob:` URLs, whose address is the content itself, and
 requests to or from other extensions' pages are not recorded.
@@ -630,7 +647,7 @@ Tools:
 
 | Tool | What it does |
 |---|---|
-| `start_recording` | Starts recording the tab whose URL contains `match`, or the active tab; `video: true` adds a video of it (not redacted, off by default) |
+| `start_recording` | Starts recording the tab whose URL contains `match`, or the active tab; `video: true` adds a video of it (not redacted, off by default); `redact: false` records with redaction off (on by default) |
 | `add_note` | Adds a note to the step list (`stepcast mark`) |
 | `stop_recording` | Stops, builds the reports, returns their paths, the sessions saved without one (name, folder and reason), and each session's counts |
 | `list_sessions` | Saved sessions, newest first, with start time, URL, title, report and whether each is complete |

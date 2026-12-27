@@ -497,7 +497,11 @@ fn write_reply(conn: &mut impl Write, response: &ControlResponse) -> Result<()> 
 
 fn respond(request: ControlRequest, host: &Mutex<Host>, outbox: &Outbox) -> ControlResponse {
     let result = match request {
-        ControlRequest::Start { url_match, video } => start(host, outbox, url_match, video),
+        ControlRequest::Start {
+            url_match,
+            video,
+            redact,
+        } => start(host, outbox, url_match, video, redact),
         ControlRequest::Mark { text } => mark(host, outbox, text),
         ControlRequest::Stop => stop(host, outbox),
     };
@@ -509,7 +513,7 @@ fn respond(request: ControlRequest, host: &Mutex<Host>, outbox: &Outbox) -> Cont
 /// Asks the extension to record a tab and waits until it starts. The
 /// request's ID goes with the command, so the extension's answer reaches
 /// this request and no other `start` waiting. `video` asks the extension to
-/// film the tab too.
+/// film the tab too; `redact` false, to record it with redaction off.
 ///
 /// An extension that speaks another protocol is refused before it is asked
 /// (see [`crate::protocol::PROTOCOL`]); one that has not said hello yet, a
@@ -519,6 +523,7 @@ fn start(
     outbox: &Outbox,
     url_match: Option<String>,
     video: bool,
+    redact: bool,
 ) -> Result<ControlResponse> {
     let (reply, answer) = mpsc::channel();
     let deadline = Instant::now() + HELLO_WAIT;
@@ -542,6 +547,7 @@ fn start(
         url_match,
         request: Some(id),
         video,
+        redact,
     };
     if let Some(reply) = command(host, outbox, id, &msg, &answer)? {
         return Ok(reply);
@@ -853,6 +859,7 @@ mod tests {
             url: "https://app.test".into(),
             title: String::new(),
             request: None,
+            redact: true,
         }
     }
 
@@ -870,6 +877,7 @@ mod tests {
         let client = f.request_in_background(ControlRequest::Start {
             url_match: Some("app".into()),
             video: false,
+            redact: true,
         });
         assert_eq!(f.captured.wait_for_start().0.as_deref(), Some("app"));
         f.extension_sends(session_start("s1"));
@@ -882,6 +890,7 @@ mod tests {
         let client = f.request_in_background(ControlRequest::Start {
             url_match: None,
             video: true,
+            redact: true,
         });
         f.captured.wait_for_start();
         let FromExtension::SessionStart {
@@ -910,6 +919,7 @@ mod tests {
                 "four".into(),
                 "five".into(),
             ],
+            redact: true,
         });
         let ControlResponse::Ok { limits } = client.join().unwrap() else {
             panic!("not ok")
@@ -942,6 +952,7 @@ mod tests {
             &ControlRequest::Start {
                 url_match: None,
                 video: false,
+                redact: true,
             },
         )
         .unwrap();
@@ -960,6 +971,7 @@ mod tests {
         let client = f.request_in_background(ControlRequest::Start {
             url_match: None,
             video: false,
+            redact: true,
         });
         thread::sleep(HELLO_WAIT / 3);
         f.extension_sends(hello(Some(crate::protocol::PROTOCOL)));
@@ -972,6 +984,7 @@ mod tests {
             url: "https://app.test".into(),
             title: String::new(),
             request: Some(id),
+            redact: true,
         });
         assert_eq!(client.join().unwrap(), ControlResponse::ok());
     }
@@ -989,6 +1002,7 @@ mod tests {
         let client = f.request_in_background(ControlRequest::Start {
             url_match: None,
             video: false,
+            redact: true,
         });
         thread::sleep(HELLO_WAIT / 3);
         // The extension, which waits for that answer, would take a start
@@ -1013,6 +1027,7 @@ mod tests {
             url: "https://app.test".into(),
             title: String::new(),
             request: Some(id),
+            redact: true,
         });
         assert_eq!(client.join().unwrap(), ControlResponse::ok());
     }
@@ -1026,6 +1041,7 @@ mod tests {
             &ControlRequest::Start {
                 url_match: None,
                 video: false,
+                redact: true,
             },
         )
         .unwrap();
@@ -1045,6 +1061,7 @@ mod tests {
         let client = f.request_in_background(ControlRequest::Start {
             url_match: None,
             video: false,
+            redact: true,
         });
         f.captured.wait_for_start();
         f.extension_sends(FromExtension::Error {
@@ -1153,6 +1170,7 @@ mod tests {
             &ControlRequest::Start {
                 url_match: None,
                 video: false,
+                redact: true,
             },
         )
         .unwrap();
@@ -1559,10 +1577,12 @@ mod tests {
         let first = f.request_in_background(ControlRequest::Start {
             url_match: Some("one".into()),
             video: false,
+            redact: true,
         });
         let second = f.request_in_background(ControlRequest::Start {
             url_match: Some("two".into()),
             video: false,
+            redact: true,
         });
         let requests: Vec<(String, u64)> = wait_for_messages(&f.captured, 2)
             .into_iter()
@@ -1583,6 +1603,7 @@ mod tests {
             url: "https://two.test".into(),
             title: String::new(),
             request: Some(id_of("two")),
+            redact: true,
         });
         assert_eq!(second.join().unwrap(), ControlResponse::ok());
         assert!(!first.is_finished());
@@ -1683,6 +1704,7 @@ mod tests {
         let start = ControlRequest::Start {
             url_match: None,
             video: false,
+            redact: true,
         };
         assert_eq!(request(&paths.control_socket(), &start).unwrap(), disconnected);
         // A frame may have been cut short: the extension is taken as gone.
@@ -1815,6 +1837,7 @@ mod tests {
         let client = f.request_in_background(ControlRequest::Start {
             url_match: None,
             video: false,
+            redact: true,
         });
         let (_, id) = f.captured.wait_for_start();
         let reply = client.join().unwrap();

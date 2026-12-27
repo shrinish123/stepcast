@@ -8,11 +8,17 @@ use anyhow::{Result, anyhow, bail};
 use std::path::Path;
 
 /// Asks the extension to record the first tab whose URL contains `url_match`,
-/// or the active tab, and to film it when `video` is set. Returns what the
-/// recording will lack, said for people (screenshots or video Chrome will
-/// not allow), empty when nothing; an older host says nothing either way.
-pub fn start(socket: &Path, url_match: Option<String>, video: bool) -> Result<Vec<String>> {
-    match control::request(socket, &ControlRequest::Start { url_match, video })? {
+/// or the active tab, to film it when `video` is set, and to record it with
+/// redaction off when `redact` is not. Returns what the recording will
+/// lack, said for people (screenshots or video Chrome will not allow),
+/// empty when nothing; an older host says nothing either way.
+pub fn start(socket: &Path, url_match: Option<String>, video: bool, redact: bool) -> Result<Vec<String>> {
+    let request = ControlRequest::Start {
+        url_match,
+        video,
+        redact,
+    };
+    match control::request(socket, &request)? {
         ControlResponse::Ok { limits } => Ok(limits),
         other => Err(unexpected(other)),
     }
@@ -222,12 +228,27 @@ mod tests {
     #[test]
     fn start_sends_the_match() {
         let (_tmp, socket, host) = fake_host(ControlResponse::ok());
-        start(&socket, Some("localhost:3000".into()), false).unwrap();
+        start(&socket, Some("localhost:3000".into()), false, true).unwrap();
         assert_eq!(
             sent(host),
             ControlRequest::Start {
                 url_match: Some("localhost:3000".into()),
-                video: false
+                video: false,
+                redact: true,
+            }
+        );
+    }
+
+    #[test]
+    fn start_asks_for_redaction_off() {
+        let (_tmp, socket, host) = fake_host(ControlResponse::ok());
+        start(&socket, None, false, false).unwrap();
+        assert_eq!(
+            sent(host),
+            ControlRequest::Start {
+                url_match: None,
+                video: false,
+                redact: false,
             }
         );
     }
@@ -273,7 +294,8 @@ mod tests {
             sent(host),
             ControlRequest::Start {
                 url_match: None,
-                video: true
+                video: true,
+                redact: true,
             }
         );
     }

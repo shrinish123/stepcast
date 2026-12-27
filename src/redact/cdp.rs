@@ -15,6 +15,32 @@ use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::ops::Range;
 
+/// The event types stepcast stores: [`apply_rules`] has the rules of each,
+/// and drops every other type, as a redactor that masks nothing does too
+/// ([`is_known`]).
+const KNOWN: [&str; 15] = [
+    "Network.requestWillBeSent",
+    "Network.requestWillBeSentExtraInfo",
+    "Network.responseReceived",
+    "Network.responseReceivedExtraInfo",
+    "Network.loadingFinished",
+    "Network.loadingFailed",
+    "Network.requestServedFromCache",
+    "Page.loadEventFired",
+    "Page.domContentEventFired",
+    "Page.frameNavigated",
+    "Page.navigatedWithinDocument",
+    "Runtime.consoleAPICalled",
+    "Log.entryAdded",
+    "Runtime.exceptionThrown",
+    "Network.responseBody",
+];
+
+/// Whether stepcast stores events of type `method`.
+pub(super) fn is_known(method: &str) -> bool {
+    KNOWN.contains(&method)
+}
+
 pub(super) fn redact(r: &mut Redactor, method: &str, params: &mut Value) -> Verdict {
     let Some(fields) = params.as_object_mut() else {
         return Verdict::Drop;
@@ -33,6 +59,9 @@ fn apply_rules(
     method: &str,
     params: &mut Map<String, Value>,
 ) -> Option<&'static [&'static str]> {
+    if !is_known(method) {
+        return None;
+    }
     let handled: &[&str] = match method {
         "Network.requestWillBeSent" => {
             if let Some(request) = object(params, "request") {
@@ -1004,6 +1033,7 @@ fn joined_entries(entries: Option<&Value>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::{KNOWN, Map, Redactor, Value, Verdict, apply_rules, is_known};
     use base64::Engine as _;
 
     /// Decoding a chunk at a time says what decoding the whole text does,
@@ -1913,5 +1943,77 @@ mod tests {
         let mut fake = json!({"requestId": "3", "mimeType": "image/png", "base64Encoded": true, "body": "password=hunter2!"});
         let _ = r.redact_cdp_event("Network.responseBody", &mut fake);
         assert!(!fake.to_string().contains("hunter2"), "{fake}");
+    }
+
+    #[test]
+    fn every_known_event_has_its_rules_and_no_other_is_kept() {
+        let mut r = Redactor::new();
+        for method in KNOWN {
+            assert!(apply_rules(&mut r, method, &mut Map::new()).is_some(), "{method}");
+        }
+        for method in [
+            "Network.webSocketFrameSent",
+            "Page.screencastFrame",
+            "",
+            "network.requestwillbesent",
+        ] {
+            assert!(!is_known(method));
+            assert!(apply_rules(&mut r, method, &mut Map::new()).is_none(), "{method}");
+        }
+    }
+
+    #[test]
+    fn a_redactor_that_masks_nothing_keeps_known_events_as_they_came() {
+        let mut off = Redactor::off();
+        let mut event = serde_json::json!({
+            "requestId": "1",
+            "request": {
+                "url": "https://api.test/me?access_token=abc123secret",
+                "headers": {"Authorization": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl", "Cookie": "sid=s3cr3t"},
+                "postData": "{\"password\":\"hunter2\",\"card\":\"4111 1111 1111 1111\"}"
+            }
+        });
+        let before = event.clone();
+        assert_eq!(
+            off.redact_cdp_event("Network.requestWillBeSent", &mut event),
+            Verdict::Keep
+        );
+        assert_eq!(event, before);
+        let mut body = serde_json::json!({"requestId": "1", "body": "{\"token\":\"ghp_0123456789abcdefghijklmnopqrstuvwxyz\"}"});
+        let before = body.clone();
+        assert_eq!(
+            off.redact_cdp_event("Network.responseBody", &mut body),
+            Verdict::Keep
+        );
+        assert_eq!(body, before);
+        let mut extra = serde_json::json!({"requestId": "1", "headers": {"set-cookie": "sid=s3cr3t"}, "headersText": "HTTP/1.1 200\r\nset-cookie: sid=s3cr3t"});
+        let before = extra.clone();
+        assert_eq!(
+            off.redact_cdp_event("Network.responseReceivedExtraInfo", &mut extra),
+            Verdict::Keep
+        );
+        assert_eq!(extra, before);
+        assert_eq!(
+            off.redact_cdp_event("Network.webSocketFrameSent", &mut serde_json::json!({})),
+            Verdict::Drop
+        );
+        assert_eq!(
+            off.redact_cdp_event("Network.loadingFinished", &mut serde_json::json!(1)),
+            Verdict::Drop
+        );
+        assert_eq!(off.count(), 0);
+        // The same event with redaction on is masked, as always.
+        let mut on = Redactor::new();
+        let mut event = before_on();
+        assert_eq!(
+            on.redact_cdp_event("Network.requestWillBeSent", &mut event),
+            Verdict::Keep
+        );
+        assert_ne!(event, before_on());
+        assert!(on.count() > 0);
+    }
+
+    fn before_on() -> Value {
+        serde_json::json!({"request": {"url": "https://api.test/me?access_token=abc123secret", "headers": {"Authorization": "Bearer abc.def.ghi"}}})
     }
 }

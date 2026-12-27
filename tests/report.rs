@@ -47,6 +47,7 @@ fn builds_a_self_contained_report() {
             url: "https://app.test/projects".into(),
             title: "Projects".into(),
             request: None,
+            redact: true,
         },
     );
     session(
@@ -291,6 +292,7 @@ fn a_recorded_replay_plays_in_the_report_without_its_secrets() {
             url: "https://app.test/".into(),
             title: "App".into(),
             request: None,
+            redact: true,
         },
     );
     let events = vec![
@@ -359,6 +361,7 @@ fn a_session_with_webp_jpeg_and_unchanged_screenshots_embeds_each_picture_once()
             url: "https://app.test/".into(),
             title: "App".into(),
             request: None,
+            redact: true,
         },
     );
     for msg in [
