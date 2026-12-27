@@ -243,7 +243,7 @@
   .devtools.tabbed > .panel { flex: 1 1 auto; min-height: 0; margin: 0; border: 0; border-radius: 0; overflow: auto; }
   .devtools.tabbed > .panel[hidden] { display: none; }
   /* A link to a pane focuses it, for keyboards; its tab already shows which. */
-  .devtools.tabbed > .panel:focus { outline: none; }
+  .devtools.tabbed > .panel:focus, .info-group:focus { outline: none; }
   .devtools.tabbed > .panel > .panel-header { position: sticky; top: 0; z-index: 2; background: var(--color-surface-container); }
   /* The tab says what the pane is: its heading stays for screen readers, and
      a header with nothing else in it goes. */
