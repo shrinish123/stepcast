@@ -98,23 +98,32 @@ function stateText(state) {
   return state.notice ?? '';
 }
 
+/** Sets `el`'s text only when it changes, so a screen reader hears each change once, not every refresh. */
+function setText(el, text) {
+  if (el.textContent !== text) el.textContent = text;
+}
+
 function render(state) {
   // A stop forgets the last report, so one known now is this stop's answer:
   // "Building report…" no longer holds, even if it came before the reply.
   const answered = result.text === BUILDING && Boolean(state.lastReport || state.reportFailed);
-  statusEl.textContent = Date.now() < result.until && !answered ? result.text : stateText(state);
+  setText(statusEl, Date.now() < result.until && !answered ? result.text : stateText(state));
   // One button, the one that applies, in one place: Stop while recording.
+  // Focus on the button that goes moves to the one that takes its place.
+  const focused = document.activeElement === startButton || document.activeElement === stopButton;
   startButton.hidden = state.recording;
   stopButton.hidden = !state.recording;
+  if (focused) (state.recording ? stopButton : startButton).focus();
   startButton.disabled = pending || !state.connected || Boolean(state.mismatch) || state.recording || !videoSettingLoaded;
   // It applies to the next recording, which cannot start until this one
-  // stops: hidden meanwhile, as the status says whether this one has video.
-  videoToggle.closest('label').hidden = state.recording;
+  // stops: out of sight meanwhile, as the status says whether this one has
+  // video, but keeping its place so the button below does not move.
+  videoToggle.closest('label').classList.toggle('kept-out', state.recording);
   videoToggle.disabled = state.recording || !videoSettingLoaded;
   stopButton.disabled = pending || !state.recording;
-  if (state.lastReport) reportEl.textContent = `Last report: ${state.lastReport}`;
-  else if (state.reportFailed) reportEl.textContent = `No report: ${state.reportFailed}`;
-  else reportEl.textContent = '';
+  if (state.lastReport) setText(reportEl, `Last report: ${state.lastReport}`);
+  else if (state.reportFailed) setText(reportEl, `No report: ${state.reportFailed}`);
+  else setText(reportEl, '');
 }
 
 async function refresh() {

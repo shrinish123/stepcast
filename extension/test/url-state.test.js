@@ -54,6 +54,24 @@ for (const file of ['report.js', 'panels.js']) {
     assert.equal(p.calls.length, 0);
   });
 
+  test(`${file}: a choice the reader made drops the hash, so a reload keeps that choice`, () => {
+    const p = page(file, 'file:///s/report.html?pane=network#request-6');
+    p.setParams({ pane: 'info' }, true);
+    assert.equal(p.calls.at(-1).url, '/s/report.html?pane=info');
+    assert.equal(p.location.hash, '');
+    // Only the hash to drop: still written.
+    const q = page(file, 'file:///s/report.html?level=error#console-2');
+    q.setParams({ level: 'error' }, true);
+    assert.equal(q.calls.length, 1);
+    assert.equal(q.calls[0].url, '/s/report.html?level=error');
+  });
+
+  test(`${file}: a view written back after Back keeps the hash it went to`, () => {
+    const p = page(file, 'file:///s/report.html#request-2');
+    p.setParams({ pane: 'network' });
+    assert.equal(p.calls.at(-1).url, '/s/report.html?pane=network#request-2');
+  });
+
   test(`${file}: a page that may not change its address keeps working`, () => {
     const p = page(file, 'file:///s/report.html', { refuse: true });
     assert.doesNotThrow(() => p.setParams({ pane: 'console' }));

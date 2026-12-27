@@ -73,9 +73,11 @@ pub fn groups(rec: &Recording) -> Vec<InfoGroup> {
 /// The id of the Info pane's Redaction heading, which the footer links to.
 pub const REDACTION_ID: &str = "info-redaction";
 
-/// What was redacted before anything was saved, and what could not be.
+/// What was redacted before anything was saved, in more detail than the
+/// footer's sentence (which says what is not). The replay's masking is said
+/// on its own row, under Recording.
 fn redaction_rows(rec: &Recording) -> Vec<InfoRow> {
-    let mut rows = vec![
+    vec![
         InfoRow::new(
             "Values redacted",
             rec.redactions.map_or_else(|| UNKNOWN.into(), super::text::count),
@@ -84,21 +86,11 @@ fn redaction_rows(rec: &Recording) -> Vec<InfoRow> {
             "Redacted",
             "Secrets in headers, URLs, request and response bodies and console text, before anything was saved",
         ),
-    ];
-    if rec.replay.is_some() {
-        rows.push(InfoRow::new(
-            "Replay",
-            "What was typed into secret fields (passwords, card numbers, one-time codes) is masked, as in the \
-             steps, and the rest is redacted the same way, as best it can. It shows the page's text.",
-        ));
-    }
-    let pictures = if rec.video.is_some() {
-        "Screenshots, the video and images the page loaded show the page as it looked"
-    } else {
-        "Screenshots and images the page loaded show the page as it looked"
-    };
-    rows.push(InfoRow::new("Not redacted", pictures));
-    rows
+        InfoRow::new(
+            "Before sharing",
+            "Look the report over: redaction finds known kinds of secrets, not every one",
+        ),
+    ]
 }
 
 fn browser_rows(rec: &Recording, env: &Environments, any: Option<&Environment>) -> Vec<InfoRow> {
@@ -343,6 +335,11 @@ fn replay_row(rec: &Recording) -> InfoRow {
     }
     // stepcast makes no request the page did not, so the replay has a copy
     // only of what the page loaded while it was recorded with the debugger.
+    notes.push(
+        "what was typed into secret fields (passwords, card numbers, one-time codes) is masked, as in \
+         the steps, and its text is redacted as best it can"
+            .to_string(),
+    );
     notes.push(
         "images, fonts and stylesheets the page loaded before recording started, or without \
          Chrome's debugger, show as empty boxes"

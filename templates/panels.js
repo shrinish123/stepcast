@@ -29,17 +29,22 @@
   const param = (key) => new URLSearchParams(location.search).get(key) ?? '';
 
   // <url-state> (the same as in templates/report.js; extension/test/url-state.test.js)
-  /** Sets each key of `values` in the query, taking out the empty ones. */
-  function setParams(values) {
+  /**
+   * Sets each key of `values` in the query, taking out the empty ones.
+   * `dropHash` for a choice the reader made: a row the address pointed to
+   * must not pull the view back to its pane on a reload.
+   */
+  function setParams(values, dropHash = false) {
     const query = new URLSearchParams(location.search);
     for (const [key, value] of Object.entries(values)) {
       if (value) query.set(key, value);
       else query.delete(key);
     }
     const search = query.toString();
-    if (search === location.search.slice(1)) return;
+    const hash = dropHash ? '' : location.hash;
+    if (search === location.search.slice(1) && hash === location.hash) return;
     try {
-      history.replaceState(history.state, '', `${location.pathname}${search ? `?${search}` : ''}${location.hash}`);
+      history.replaceState(history.state, '', `${location.pathname}${search ? `?${search}` : ''}${hash}`);
     } catch {
       // A page that may not change its address: the filters last until it is closed.
     }
@@ -1167,7 +1172,15 @@
 
     /** The requests the filters and the search leave, in the order the list is sorted in. */
     let view = requests;
-    const apply = () => {
+    /** The filters as the query keeps them; `dropHash` when the reader set them. */
+    const saveParams = (dropHash = false) => setParams({
+      type: state.type === 'all' ? '' : state.type,
+      status: [...state.statuses].join(','),
+      requests: state.query.trim(),
+      site: state.ownSite ? 'same' : '',
+    }, dropHash);
+    /** Filters, sorts and draws the list; `byUser` when the reader changed a filter. */
+    const apply = (byUser = false) => {
       const q = state.query.trim().toLowerCase();
       // Case-insensitive, without lowercasing the bodies.
       const pattern = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
@@ -1191,12 +1204,7 @@
       const count = view.length;
       // A count only when it says something: a filter is on, or the list is cut short.
       shown.textContent = count !== total ? `Showing ${count} of ${total}` : data.total > total ? `Listing ${total} of ${data.total}` : '';
-      setParams({
-        type: state.type === 'all' ? '' : state.type,
-        status: [...state.statuses].join(','),
-        requests: state.query.trim(),
-        site: state.ownSite ? 'same' : '',
-      });
+      saveParams(byUser);
       nameCount.textContent = count === total ? '' : ` ${count} of ${total}`;
       placeBars();
       rows.setItems(view);
@@ -1268,26 +1276,26 @@
         else state.statuses.add(key);
       }
       showFilters();
-      apply();
+      apply(true);
     });
     typeSelect.addEventListener('change', () => {
       state.type = typeSelect.value;
       showFilters();
-      apply();
+      apply(true);
     });
     statusSelect.addEventListener('change', () => {
       const value = statusSelect.value;
       state.statuses = new Set(value === 'all' ? STATUSES.map(([key]) => key).filter((key) => statusCounts[key] > 0) : value ? [value] : []);
       showFilters();
-      apply();
+      apply(true);
     });
     search.addEventListener('input', debounced(() => {
       state.query = search.value;
-      apply();
+      apply(true);
     }, total));
     own.addEventListener('change', () => {
       state.ownSite = own.checked;
-      apply();
+      apply(true);
     });
     head.addEventListener('click', (event) => {
       const button = event.target.closest('.dt-sort');
@@ -1561,6 +1569,7 @@
         apply();
       },
       registerRows,
+      saveParams,
     };
   }
 
@@ -1753,7 +1762,10 @@
     };
 
     let view = groups;
-    const apply = () => {
+    /** The filters as the query keeps them; `dropHash` when the reader set them. */
+    const saveParams = (dropHash = false) => setParams({ level: [...state.levels].join(','), messages: state.query.trim() }, dropHash);
+    /** Filters and draws the list; `byUser` when the reader changed a filter. */
+    const apply = (byUser = false) => {
       const q = state.query.trim().toLowerCase();
       let count = 0;
       const list = [];
@@ -1775,7 +1787,7 @@
       // A count only when it says something: a filter is on, or the list is cut short.
       const filtered = state.levels.size > 0 || q !== '';
       shown.textContent = filtered ? `Showing ${count} of ${total}` : data.total > total ? `Listing ${total} of ${data.total}` : '';
-      setParams({ level: [...state.levels].join(','), messages: state.query.trim() });
+      saveParams(byUser);
       messages.setItems(view);
       playback?.refresh();
     };
@@ -1821,11 +1833,11 @@
       if (state.levels.has(key)) state.levels.delete(key);
       else state.levels.add(key);
       chip.setAttribute('aria-pressed', String(state.levels.has(key)));
-      apply();
+      apply(true);
     });
     search.addEventListener('input', debounced(() => {
       state.query = search.value;
-      apply();
+      apply(true);
     }, rows.length));
     apply();
     playback = followPlayback(paneBox, messages, (group) => group.row.at, () => true);
@@ -1855,6 +1867,7 @@
         apply();
       },
       registerRows,
+      saveParams,
     };
   }
 
@@ -1954,7 +1967,12 @@
   };
 
   whenReady(() => {
-    window.addEventListener('hashchange', reveal);
+    // Back may bring an older query with its hash: write the filters shown
+    // into it again.
+    window.addEventListener('hashchange', async () => {
+      await reveal();
+      for (const { panel } of panels.values()) panel.saveParams();
+    });
     reveal();
   });
 

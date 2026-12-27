@@ -49,8 +49,12 @@
   // survives a reload and can be shared. A file:// page keeps its query too.
   const params = new URLSearchParams(location.search);
   // <url-state> (the same as in templates/panels.js; extension/test/url-state.test.js)
-  /** Sets each key of `values` in the query, taking out the empty ones. */
-  function setParams(values) {
+  /**
+   * Sets each key of `values` in the query, taking out the empty ones.
+   * `dropHash` for a choice the reader made: a row the address pointed to
+   * must not pull the view back to its pane on a reload.
+   */
+  function setParams(values, dropHash = false) {
     const query = new URLSearchParams(location.search);
     for (const [key, value] of Object.entries(values)) {
       if (value) {
@@ -60,11 +64,12 @@
       }
     }
     const search = query.toString();
-    if (search === location.search.slice(1)) {
+    const hash = dropHash ? '' : location.hash;
+    if (search === location.search.slice(1) && hash === location.hash) {
       return;
     }
     try {
-      history.replaceState(history.state, '', `${location.pathname}${search ? `?${search}` : ''}${location.hash}`);
+      history.replaceState(history.state, '', `${location.pathname}${search ? `?${search}` : ''}${hash}`);
     } catch {
       // A page that may not change its address: the view lasts until it is closed.
     }
@@ -93,10 +98,25 @@
     for (const [id, pane] of panes) {
       pane.element.hidden = id !== name;
     }
-    setParams({ pane: name === devtoolsTabs[0]?.getAttribute('aria-controls') ? '' : name });
     // The row the playhead is at, in sight in the pane just shown.
     place(panes.get(name));
     follow(panes.get(name), true);
+  };
+
+  /** The pane and the player in sight, as the query keeps them: empty for the first of each. */
+  const viewParams = () => ({
+    pane: shownPane === devtoolsTabs[0]?.getAttribute('aria-controls') ? '' : shownPane ?? '',
+    media: shown === mediaPanels[0]?.id ? '' : shown ?? '',
+  });
+
+  /** A pane or a player the reader chose: shown, and kept in the address without its hash. */
+  const choosePane = (name) => {
+    selectPane(name);
+    setParams(viewParams(), true);
+  };
+  const chooseMedia = (id) => {
+    selectMedia(id);
+    setParams(viewParams(), true);
   };
 
   /** The pane holding `element`, if any. */
@@ -624,7 +644,6 @@
     for (const panel of mediaPanels) {
       panel.hidden = panel.id !== id;
     }
-    setParams({ media: id === mediaPanels[0]?.id ? '' : id });
     if (at !== null) {
       // Also for a player still on its way.
       wanted = at;
@@ -649,10 +668,10 @@
     switcher.addEventListener('click', (event) => {
       const tab = event.target.closest('.media-tab');
       if (tab) {
-        selectMedia(tab.getAttribute('aria-controls'));
+        chooseMedia(tab.getAttribute('aria-controls'));
       }
     });
-    tabKeys(switcher, mediaTabs, () => shown, selectMedia);
+    tabKeys(switcher, mediaTabs, () => shown, chooseMedia);
     if (mediaPanels.some((panel) => panel.id === params.get('media'))) {
       selectMedia(params.get('media'));
     }
@@ -705,10 +724,10 @@
     tabList.addEventListener('click', (event) => {
       const tab = event.target.closest('[role="tab"]');
       if (tab) {
-        selectPane(tab.getAttribute('aria-controls'));
+        choosePane(tab.getAttribute('aria-controls'));
       }
     });
-    tabKeys(tabList, devtoolsTabs, () => shownPane, selectPane);
+    tabKeys(tabList, devtoolsTabs, () => shownPane, choosePane);
 
     // Full width below the player, or beside it.
     const widen = devtools.querySelector('.devtools-widen');
@@ -816,8 +835,14 @@
       reveal();
     }
   });
-  window.addEventListener('hashchange', reveal);
+  // A link or Back went to another hash: show it, then write the view
+  // into the address, as Back may have brought an older query with it.
+  window.addEventListener('hashchange', () => {
+    reveal();
+    setParams(viewParams());
+  });
   reveal();
+  setParams(viewParams());
 
   /**
    * window.stepcast, for the panes' own code (a pane is a section in

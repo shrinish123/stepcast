@@ -239,8 +239,7 @@ impl DigitRun {
             let mut plain = [0u32; 2];
             let mut doubled = [0u32; 2];
             let mut count = 0usize;
-            for last in first..self.groups.len() {
-                let group = &self.groups[last];
+            for group in &self.groups[first..] {
                 if count + group.len() > 19 {
                     break;
                 }
