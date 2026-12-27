@@ -1556,17 +1556,164 @@ test('a key that writes nothing makes no insertion a script makes into the field
   assert.deepEqual(stepsSent(page), []);
 });
 
-test('a fill submitted by a click the person made happen is sent with the submit; one with no act of theirs is not', () => {
-  for (const isActive of [true, false]) {
+/** A form holding one field, as the page would: its `contains` knows only that field. */
+function formWith(page, label) {
+  const form = new FakeElement('form');
+  const field = new FakeElement('input', { attrs: { 'aria-label': label }, parent: form, props: { value: '' } });
+  const button = new FakeElement('button', { parent: form, text: 'Go' });
+  form.contains = (el) => el === field || el === button || el === form;
+  return { form, field, button };
+}
+
+/** A password manager's fill: the value, with events of its own. */
+function fill(page, field, value) {
+  field.value = value;
+  page.fire('input', field, { trusted: false });
+}
+
+test('a fill submitted after the person clicked in its form is sent with the submit', () => {
+  const page = loadPage();
+  page.context.navigator = { userActivation: { isActive: true } };
+  const { form, field } = formWith(page, 'Email');
+  page.fire('pointerdown', field);
+  page.fire('focusin', field);
+  page.fire('click', field);
+  fill(page, field, 'pm@example.test');
+  page.fire('submit', form);
+  assert.deepEqual(stepsSent(page).filter(([kind]) => kind !== 'click'), [['input', 'pm@example.test'], ['submit', null]]);
+});
+
+test('a fill a page submits in the activation window of an act elsewhere is not sent', () => {
+  const cases = {
+    'no act of the person at all': (page) => {
+      page.context.navigator = { userActivation: { isActive: false } };
+    },
+    'a click outside the form': (page) => {
+      page.fire('click', new FakeElement('button', { text: 'Plain button' }));
+    },
+    'a click in the form before focus went in by script': (page, { button }) => {
+      page.fire('click', button);
+    },
+    'a key that writes into another field': (page, { field }) => {
+      page.fire('click', field);
+      page.fire('keydown', new FakeElement('input', { attrs: { 'aria-label': 'Beta' } }), { key: 'k' });
+    },
+    'a click inside a frame from another site (seen by no listener here)': () => {},
+  };
+  for (const [name, act] of Object.entries(cases)) {
     const page = loadPage();
-    page.context.navigator = { userActivation: { isActive } };
-    const form = new FakeElement('form');
-    const email = new FakeElement('input', { attrs: { 'aria-label': 'Email' }, parent: form, props: { value: '' } });
-    form.contains = (el) => el === email;
-    page.fire('focusin', email);
-    email.value = 'pm@example.test';
-    page.fire('input', email, { trusted: false });
+    page.context.navigator = { userActivation: { isActive: true } };
+    const parts = formWith(page, 'Amount');
+    act(page, parts);
+    // The page's timer: focus(), a value, an input event, requestSubmit().
+    page.fire('focusin', parts.field);
+    if (name === 'a key that writes into another field') page.fire('click', parts.field);
+    fill(page, parts.field, 'ACTFORGE');
+    page.fire('submit', parts.form);
+    assert.deepEqual(stepsSent(page).filter(([kind]) => kind === 'input'), [], name);
+  }
+});
+
+/**
+ * The screenshot covering (MASK_CSS in src/field-mask.js) over the page's
+ * own styles: a field shows discs and the marker unless it has the uncover
+ * attribute, read the moment styles are asked for. `covered()` turns it on
+ * and off; the elements get attribute setters that log what was set.
+ */
+function withCovering(page, ...elements) {
+  let on = false;
+  const log = [];
+  for (const el of elements) {
+    el.setAttribute = (name, value) => {
+      el.attrs[name] = String(value);
+      log.push(`set ${name}`);
+    };
+    el.removeAttribute = (name) => {
+      delete el.attrs[name];
+      log.push(`removed ${name}`);
+    };
+  }
+  page.context.getComputedStyle = (el) => ({
+    getPropertyValue: (name) => {
+      const covering = on && !el.hasAttribute('data-stepcast-uncover');
+      if (covering && name === '-webkit-text-security') return 'disc';
+      if (covering && name === '--stepcast-covered') return '1';
+      return el.style[name] ?? '';
+    },
+  });
+  return { covered: (value) => (on = value), log };
+}
+
+test('a field read while the screenshot covering is on is read through it, and not made secret for good', () => {
+  const page = loadPage();
+  const dest = new FakeElement('input', { attrs: { 'aria-label': 'Dest' }, props: { value: '' } });
+  const covering = withCovering(page, dest);
+  covering.covered(true);
+  assert.equal(page.context.__stepcastFields.isSecretField(dest), false, 'plain under the discs');
+  assert.deepEqual(covering.log, ['set data-stepcast-uncover', 'removed data-stepcast-uncover']);
+  assert.equal(dest.hasAttribute('data-stepcast-uncover'), false);
+  covering.covered(false);
+  page.fire('focusin', dest);
+  page.fire('beforeinput', dest);
+  dest.value = 'PASTEDTEXT';
+  page.fire('input', dest, { beforeinput: false });
+  page.fire('change', dest);
+  assert.deepEqual(stepsSent(page), [['input', 'PASTEDTEXT']]);
+});
+
+test('a field the page masks while the covering is on is secret: what it looked like before does not stand', () => {
+  const page = loadPage();
+  const { isSecretField } = page.context.__stepcastFields;
+  const pin = new FakeElement('input', { attrs: { 'aria-label': 'Entry' }, props: { value: '' } });
+  const plain = new FakeElement('input', { attrs: { 'aria-label': 'Dest' }, props: { value: '' } });
+  const covering = withCovering(page, pin, plain);
+  assert.equal(isSecretField(pin), false, 'plain before the capture');
+  covering.covered(true);
+  // The page shows it as dots during the capture (a class, a style, a PIN at its sixth digit).
+  pin.style['-webkit-text-security'] = 'disc';
+  assert.equal(isSecretField(pin), true);
+  assert.equal(isSecretField(plain), false, 'plain stays plain under the covering');
+});
+
+test('a covering that cannot be read through leaves the field unsure: secret this once, not for good', () => {
+  const page = loadPage();
+  const { isSecretField } = page.context.__stepcastFields;
+  const dest = new FakeElement('input', { attrs: { 'aria-label': 'Dest' }, props: { value: '' } });
+  withCovering(page, dest);
+  // A covering of an older extension, which has no uncover attribute.
+  dest.style['-webkit-text-security'] = 'disc';
+  dest.style['--stepcast-covered'] = '1';
+  assert.equal(isSecretField(dest), true);
+  delete dest.style['-webkit-text-security'];
+  delete dest.style['--stepcast-covered'];
+  assert.equal(isSecretField(dest), false);
+});
+
+test('a fill submitted after the person typed elsewhere, then clicked into the field, is sent', async () => {
+  const page = loadPage();
+  page.context.navigator = { userActivation: { isActive: true } };
+  const { form, field } = formWith(page, 'Username');
+  const search = new FakeElement('input', { attrs: { 'aria-label': 'Search' } });
+  page.fire('keydown', search, { key: 'a' });
+  await keyHandled();
+  page.fire('pointerdown', field);
+  page.fire('focusin', field);
+  page.fire('click', field);
+  fill(page, field, 'PMAFTERTYPING');
+  page.fire('submit', form);
+  assert.deepEqual(stepsSent(page).filter(([kind]) => kind === 'input'), [['input', 'PMAFTERTYPING']]);
+});
+
+test('a fill submitted after the person reached the field with Tab is sent; one after Tab and a click elsewhere is not', () => {
+  for (const clickElsewhere of [false, true]) {
+    const page = loadPage();
+    page.context.navigator = { userActivation: { isActive: true } };
+    const { form, field } = formWith(page, 'Username');
+    page.fire('keydown', new FakeElement('input', { attrs: { 'aria-label': 'Search' } }), { key: 'Tab' });
+    page.fire('focusin', field);
+    if (clickElsewhere) page.fire('click', new FakeElement('button', { text: 'Plain button' }));
+    fill(page, field, 'PMAFTERTAB');
     page.fire('submit', form);
-    assert.deepEqual(stepsSent(page), isActive ? [['input', 'pm@example.test'], ['submit', null]] : [['submit', null]]);
+    assert.deepEqual(stepsSent(page).filter(([kind]) => kind === 'input'), clickElsewhere ? [] : [['input', 'PMAFTERTAB']], String(clickElsewhere));
   }
 });
