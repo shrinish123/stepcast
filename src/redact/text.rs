@@ -584,19 +584,12 @@ impl Redactor {
             let masked = self.mask_runs(current, &PERCENT_RUN, |r, run| {
                 let encoded = &run.text[run.start..run.end];
                 let lower = encoded.to_ascii_lowercase();
-                // `{"`, `[{`, `["` or `=`, encoded once or twice (`token%253D…`).
-                if ![
-                    "%7b%22",
-                    "%5b%7b",
-                    "%5b%22",
-                    "%3d",
-                    "%257b%2522",
-                    "%255b%257b",
-                    "%255b%2522",
-                    "%253d",
-                ]
-                .iter()
-                .any(|escape| lower.contains(escape))
+                // `{"`, `[{`, `["` or `=`, encoded once, or twice (`token%253D…`,
+                // where the `%` is `%25`).
+                let once = ["%7b%22", "%5b%7b", "%5b%22", "%3d"];
+                let twice = ["%257b%2522", "%255b%257b", "%255b%2522", "%253d"];
+                if !once.iter().any(|escape| lower.contains(escape))
+                    && !(lower.contains("%25") && twice.iter().any(|escape| lower.contains(escape)))
                 {
                     return false;
                 }
