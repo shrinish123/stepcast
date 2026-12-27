@@ -36,7 +36,9 @@ impl<'a> Screenshots<'a> {
         let inside_shots = matches!(components.next(), Some(Component::Normal(dir)) if dir == SHOTS_DIR)
             && matches!(components.next(), Some(Component::Normal(_)))
             && components.next().is_none();
-        if !inside_shots {
+        // Nor through a link put in place of `shots/` itself.
+        let shots = fs::symlink_metadata(self.session_dir.join(SHOTS_DIR));
+        if !inside_shots || !shots.is_ok_and(|meta| meta.is_dir()) {
             return None;
         }
         let format = ImageFormat::of_file(relative)?;

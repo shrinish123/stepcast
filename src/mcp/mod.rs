@@ -145,7 +145,7 @@ fn tool_list() -> Vec<Tool> {
         .map(|def| {
             let annotations = ToolAnnotations::with_title(def.title)
                 .read_only(def.read_only)
-                .destructive(false)
+                .destructive(def.destructive)
                 .idempotent(def.idempotent)
                 .open_world(false);
             Tool::new(def.name, def.description, schema(def.input_schema))

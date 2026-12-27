@@ -266,6 +266,8 @@ pub struct Totals {
     pub console_from_extensions: usize,
     /// Steps and notes.
     pub steps: usize,
+    /// The notes among [`Self::steps`].
+    pub notes: usize,
     /// Steps and notes past [`LISTED_STEPS`].
     pub timeline_omitted: usize,
     /// Changes of the tab's address, listed or not.
@@ -569,6 +571,11 @@ impl Recording {
         self.totals.steps
     }
 
+    /// The steps that are not notes, listed or not.
+    pub fn action_steps(&self) -> usize {
+        self.totals.steps - self.totals.notes
+    }
+
     pub fn failed_requests(&self) -> usize {
         self.totals.failed_requests
     }
@@ -699,6 +706,7 @@ impl RecordingBuilder {
             }
             Record::Mark { t, text } => {
                 self.recording.totals.steps += 1;
+                self.recording.totals.notes += 1;
                 self.list_step(Entry::Note {
                     at: *t,
                     text: truncate(text, MAX_TEXT),
@@ -2631,6 +2639,8 @@ pub(crate) mod tests {
         assert_eq!(rec.console_omitted(), 6);
         assert_eq!(rec.console_errors(), LISTED_CONSOLE + 3);
         assert_eq!(rec.steps(), LISTED_STEPS + 2);
+        assert_eq!(rec.totals.notes, LISTED_STEPS + 2);
+        assert_eq!(rec.action_steps(), 0);
         assert_eq!(rec.totals.timeline_omitted, 2);
         let k = kinds(&rec);
         assert_eq!(k.iter().filter(|k| **k == "note").count(), LISTED_STEPS);

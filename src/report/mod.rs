@@ -24,6 +24,7 @@ pub mod replay;
 mod text;
 pub mod view;
 
+use crate::host::files::open_regular;
 use crate::host::store::SessionMeta;
 use crate::protocol::Record;
 use anyhow::{Context, Result, anyhow};
@@ -31,7 +32,7 @@ use askama::Template;
 use embed::Screenshots;
 use model::{Recording, RecordingBuilder};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, BufWriter};
+use std::io::{self, BufRead, BufReader, BufWriter, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use view::ReportPage;
@@ -79,7 +80,7 @@ pub fn build_with(session_dir: &Path, video: VideoMode) -> Result<PathBuf> {
         .with_replay(&recording, replay::load(session_dir))
         .with_video(&recording, found, video);
 
-    remove_stale_partials(session_dir, SystemTime::now());
+    remove_stale_partials(session_dir, PARTIAL_PREFIX, PARTIAL_SUFFIX, SystemTime::now());
     let file = match video {
         VideoMode::Omit => NO_VIDEO_REPORT_FILE,
         VideoMode::Auto | VideoMode::Embed => REPORT_FILE,
@@ -108,17 +109,17 @@ pub fn build_with(session_dir: &Path, video: VideoMode) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Removes temporary report files older than [`STALE_PARTIAL`]: a build that
-/// was killed leaves its file behind. One that cannot be removed now is left
-/// for the next build.
-fn remove_stale_partials(session_dir: &Path, now: SystemTime) {
+/// Removes temporary files named `prefix...suffix` older than
+/// [`STALE_PARTIAL`]: a build or export that was killed leaves its file
+/// behind. One that cannot be removed now is left for the next one.
+pub(crate) fn remove_stale_partials(session_dir: &Path, prefix: &str, suffix: &str, now: SystemTime) {
     let Ok(entries) = fs::read_dir(session_dir) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !(name.starts_with(PARTIAL_PREFIX) && name.ends_with(PARTIAL_SUFFIX)) {
+        if !(name.starts_with(prefix) && name.ends_with(suffix)) {
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };
@@ -136,7 +137,7 @@ fn remove_stale_partials(session_dir: &Path, now: SystemTime) {
 /// more than its records would take in memory all at once. `stepcast mcp`
 /// reads sessions through this too.
 pub fn read_recording(session_dir: &Path) -> Result<Recording> {
-    let file = File::open(session_dir.join(EVENTS_FILE)).context("opening events.jsonl")?;
+    let file = open_regular(&session_dir.join(EVENTS_FILE)).context("opening events.jsonl")?;
     // Each record is folded in and dropped before the next line is read.
     let mut builder = RecordingBuilder::default();
     for_each_record(BufReader::new(file), |record| builder.add(&record))?;
@@ -192,7 +193,11 @@ fn describe(err: &serde_json::Error) -> String {
 /// `meta.json` is written when a session ends; a session cut short has none,
 /// which is `Ok(None)`. An error says why one that is there cannot be used.
 fn read_meta(session_dir: &Path) -> Result<Option<SessionMeta>, String> {
-    let bytes = match fs::read(session_dir.join(META_FILE)) {
+    let read = open_regular(&session_dir.join(META_FILE)).and_then(|mut file| {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let bytes = match read {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(format!("could not be read ({})", err.kind())),
@@ -284,7 +289,7 @@ mod tests {
             .unwrap()
             .set_modified(later)
             .unwrap();
-        remove_stale_partials(dir, later);
+        remove_stale_partials(dir, PARTIAL_PREFIX, PARTIAL_SUFFIX, later);
         assert!(!old.exists(), "left by a build that was killed");
         assert!(fresh.exists(), "a build still writing it");
         assert!(other.exists(), "not a report's");
