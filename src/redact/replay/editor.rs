@@ -736,6 +736,8 @@ impl ReplayPage {
         };
         let mut read: HashSet<u64> = HashSet::new();
         let mut reader = Reader::default();
+        let holds: HashMap<u64, Hold> = due.iter().copied().collect();
+        let mut put_off = false;
         for (id, hold) in due {
             if read.contains(&id) {
                 continue;
@@ -749,7 +751,53 @@ impl ReplayPage {
             }
             let chunk = self.read_around(id, hold.editor, &settling.changed, &read, &mut reader);
             read.extend(chunk.spans.iter().map(|(id, ..)| *id));
+            // A line settles as a whole: while a node read with these is
+            // still being typed into (a character a node, as some editors
+            // write), they wait for it, up to their own cap, as one node's
+            // text waits for its next keystroke. A line elsewhere does not
+            // hold them back.
+            let still = chunk
+                .spans
+                .iter()
+                .filter(|(id, ..)| !settling.changed.contains(id))
+                .filter_map(|(id, ..)| self.edits.pending.get(id))
+                .map(|hold| hold.due)
+                .fold(f64::NEG_INFINITY, f64::max);
+            if until.is_finite() && still > until {
+                let waiting: Vec<u64> = chunk
+                    .spans
+                    .iter()
+                    .map(|(id, ..)| *id)
+                    .filter(|id| holds.get(id).is_some_and(|hold| !hold.capped))
+                    .collect();
+                if waiting.len()
+                    == chunk
+                        .spans
+                        .iter()
+                        .filter(|(id, ..)| holds.contains_key(id))
+                        .count()
+                {
+                    for id in waiting {
+                        let hold = holds[&id];
+                        let cap = hold.first + MAX_HOLD_MS;
+                        settling.changed.remove(&id);
+                        self.edits.pending.insert(
+                            id,
+                            Hold {
+                                due: still.min(cap),
+                                capped: cap < still,
+                                ..hold
+                            },
+                        );
+                    }
+                    put_off = true;
+                    continue;
+                }
+            }
             settling.chunks.push(chunk);
+        }
+        if put_off {
+            self.edits.next_due = self.edits.first_due();
         }
         settling.held = read
             .into_iter()
