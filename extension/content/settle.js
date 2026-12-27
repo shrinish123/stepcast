@@ -157,6 +157,8 @@
   function onMutation(watch, records) {
     if (current !== watch) return;
     for (const record of records) {
+      // A field content/fields.js reads through the screenshot covering, for a moment: nothing shows.
+      if (record.attributeName === 'data-stepcast-uncover') continue;
       if (record.type !== 'childList') {
         watch.changed.add(record.target);
         continue;
