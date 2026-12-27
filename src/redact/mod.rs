@@ -835,6 +835,11 @@ impl Redactor {
             if aws && verdict == Verdict::Keep {
                 r.mask_aws_secrets(params);
             }
+            // Last, so it hides nothing from the passes that remember: the
+            // AWS pass remembers the secret access key in a worker's text.
+            if method == "Log.entryAdded" && verdict == Verdict::Keep {
+                cdp::worker_console_entry(r, params);
+            }
             verdict
         })
     }
