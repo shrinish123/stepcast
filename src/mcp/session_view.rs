@@ -422,6 +422,7 @@ pub fn steps(loaded: &Loaded) -> Vec<Value> {
                 value,
                 url,
                 navigation,
+                via,
             } => {
                 let mut item = json!({
                     "index": items.len(),
@@ -429,10 +430,14 @@ pub fn steps(loaded: &Loaded) -> Vec<Value> {
                     "kind": step_kind(*kind),
                     "url": clip(url, MAX_URL),
                 });
-                // A page change has no element: it says what it did instead.
+                // A page change has no element: it says what it did instead,
+                // and the addresses it passed on its way.
                 match navigation {
                     Some(navigation) => item["navigation"] = json!(navigation),
                     None => item["element"] = element_json(element),
+                }
+                if !via.is_empty() {
+                    item["via"] = json!(via.iter().map(|url| clip(url, MAX_URL)).collect::<Vec<_>>());
                 }
                 if let Some(value) = value {
                     item["value"] = json!(clip(value, MAX_TEXT));
@@ -1012,6 +1017,12 @@ pub(crate) mod tests {
             },
             FromExtension::Cdp {
                 session: id.into(),
+                t: t0 + 280.0,
+                method: "Page.navigatedWithinDocument".into(),
+                params: json!({"frameId": "1", "url": "https://app.test/projects"}),
+            },
+            FromExtension::Cdp {
+                session: id.into(),
                 t: t0 + 300.0,
                 method: "Page.navigatedWithinDocument".into(),
                 params: json!({"frameId": "1", "url": "https://app.test/projects/1?token=abc"}),
@@ -1059,6 +1070,7 @@ pub(crate) mod tests {
         assert_eq!(item["url"], "https://app.test/projects/1?token=[redacted]");
         assert_eq!(item["t_ms"], 250);
         assert_eq!(item["screenshot"], 0);
+        assert_eq!(item["via"], json!(["https://app.test/projects"]));
         assert!(item.get("element").is_none() && item.get("suggested_locator").is_none());
     }
 
