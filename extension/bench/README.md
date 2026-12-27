@@ -275,3 +275,59 @@ or the workers. The service and shared workers are said not recorded.
   page's own worker.
   The recorder follows 48 frames and 16 workers at most, and the host saves
   128 MiB of their events at most.
+
+### What a video costs in memory
+
+Where the memory of a recording with `--video` goes, and what VP8 instead
+of VP9 saves. 28 Dec 2026, Apple Silicon, Chrome for Testing 160, headless,
+the machine heavily loaded (load average 40–160). The page adds 40 nodes
+and drops as many every 100 ms, fetches every 200 ms (2 KB answers) and
+logs every 300 ms, for 40 s; the CLI starts and stops the recording, as an
+agent would. Footprint is the per-process `MEM` column of `top` (physical
+footprint), sampled every 2 s, at its peak. Resident size moved by up to
+230 MB between runs of the same thing with the system's memory
+compression, so it is only listed. Allocators are a memory-infra dump at
+the end of the run, after a GC.
+
+Each process, with one part of the recording off at a time (MB, the
+range over the runs):
+
+| process | no extension | recording, no video | video, VP9 (main) | video, VP8 |
+| --- | --- | --- | --- | --- |
+| extension (worker, offscreen document), malloc | – | 13–14 | 114–115 | 60–62 |
+| extension, peak footprint | – | 39–59 | 142–147 | 112–121 |
+| GPU: gpu + IOSurface + IOAccelerator | 71–76 | 72–77 | 96–113 | 97–113 |
+| page renderer: malloc + Blink + V8 + PartitionAlloc | 29–31 | 46–48 | 42–48 | 46–48 |
+| page renderer, peak footprint | 50–61 | 106–109 | 108–109 | 105–109 |
+
+- The video encoder is most of it: Chrome's VP9 encoder holds about
+  100 MB in the extension's process for a 1280 × 800 video, VP8's about
+  47 MB. It does not depend on what the page does: encoding the same frame
+  over and over held as much. A 960-pixel-wide video held 84 MB with VP9,
+  so it grows with the size; the size is left as it is.
+- The GPU process holds 25–40 MB more while the screencast runs, the same
+  whatever the document does with the frames (decoded with `ImageDecoder`
+  instead of `createImageBitmap`, or not encoded at all).
+- The page's renderer holds about 15 MB more after a GC, but its footprint
+  grows by about 1.6 MB a second while recording, to about 108 MB after
+  40 s, where without the extension the page's garbage is given back as it
+  goes (50–61 MB). Turning off rrweb took about 17 MB off that peak;
+  turning off the Network domain, the Runtime and Log domains, the step
+  listener, the response bodies or the screenshots, one at a time,
+  changed nothing. Whether it levels off in a longer recording is not
+  measured here.
+
+Before and after, three runs each, interleaved, medians [runs]:
+
+| | no extension | main (VP9) | VP8 |
+| --- | --- | --- | --- |
+| all processes, peak footprint, MB | 405 [399, 405, 410] | 630 [625, 630, 632] | 605 [599, 605, 607] |
+| extension process, peak footprint, MB | – | 145 [142, 145, 146] | 114 [112, 114, 121] |
+| extension process, malloc at the end, MB | – | 114.6 [113.7, 114.6, 114.9] | 61.9 [61.5, 61.9, 62.2] |
+| all processes, peak resident size, MB | 810 [701, 810, 929] | 936 [931, 936, 940] | 992 [876, 992, 1045] |
+| CPU of all processes, s | 2.7 [2.54, 2.7, 3.2] | 8.8 [8.67, 8.8, 8.93] | 8.92 [8.87, 8.92, 9.01] |
+| video, KB | – | 946 [872, 946, 1,070] | 1,123 [1,123, 1,123, 1,126] |
+
+Every recording of both recorded the same: all 211 requests with their
+bodies, all 142 console lines, the 4 steps, 6 screenshots and the video
+(215–225 frames, 1280 × 600).
