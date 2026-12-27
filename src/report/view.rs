@@ -185,6 +185,9 @@ pub struct ReportPage<'a> {
     /// When recording started, in whole milliseconds since the Unix epoch:
     /// the replay's events are timed that way, the rows from the start.
     pub start_ms: i64,
+    /// When recording stopped, the same way: the player runs to it, past
+    /// the replay's last change, so the last steps can be reached.
+    pub end_ms: i64,
     /// Where the replay and the video open, in milliseconds after the
     /// recording started; see [`opening_moment`]. `None` opens them at 0.
     pub open_at: Option<i64>,
@@ -271,6 +274,7 @@ impl<'a> ReportPage<'a> {
             console_count: rec.console.len(),
             rec: std::marker::PhantomData,
             start_ms: rec.started_at.round() as i64,
+            end_ms: rec.ended_at.max(rec.started_at).round() as i64,
             open_at: opening_at(rec, None),
             replay: None,
             video: None,
@@ -1855,6 +1859,30 @@ mod tests {
         let html = page.render().unwrap();
         assert!(!html.contains("<img"), "no screenshot is embedded");
         assert!(!html.contains(r#"id="shots""#));
+    }
+
+    #[test]
+    fn the_player_runs_from_the_start_to_the_end_of_the_recording() {
+        // The page went quiet a long while before the last note: the player
+        // still reaches it (replay.js pads its events to data-end).
+        let records = [
+            session_start(),
+            Record::Mark {
+                t: 1_766_570_400_900.0,
+                text: "late note".into(),
+            },
+            end("stopped"),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let html = ReportPage::new(&rec, &|_| None)
+            .with_replay(&rec, replay_of(REPLAY_LINES))
+            .render()
+            .unwrap();
+        assert!(
+            html.contains(r#"data-start="1766570400000" data-end="1766570401000""#),
+            "{html}"
+        );
+        assert!(html.contains(r#"data-at="900""#), "the note on the same clock");
     }
 
     #[test]

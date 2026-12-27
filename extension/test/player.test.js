@@ -51,7 +51,7 @@ function play(events, hooks = null) {
     };
     const parts = new Map(hooks?.stage ? [['.replay-stage', hooks.stage]] : []);
     const panel = {
-      dataset: { start: '0' },
+      dataset: { start: '0', ...(hooks?.end ? { end: String(hooks.end) } : {}) },
       querySelector: (selector) => parts.get(selector) ?? parts.set(selector, stub()).get(selector),
       dispatchEvent() {},
     };
@@ -280,4 +280,16 @@ test('a stage the report shaped keeps its height: the page is scaled to fit insi
   await new Promise((r) => setTimeout(r, 0));
   other.replayer.handlers.resize({ width: 1280, height: 600 });
   assert.equal(plain.style.height, '300px', 'without a shape the stage takes the page\'s height');
+});
+
+test('the player runs to the end of the recording, past the replay\'s last change', async () => {
+  const meta = { type: 4, data: { href: 'https://app.test/', width: 800, height: 600 }, timestamp: 1000 };
+  const given = await play([meta, { type: 2, data: { node: { type: 0, id: 1, childNodes: [] } }, timestamp: 1000 }], { end: 9000 });
+  const end = given.at(-1);
+  assert.equal(end.type, 5, 'a custom event');
+  assert.equal(end.timestamp, 9000);
+  assert.equal(end.data.tag, 'stepcast-end');
+  // Already reaching the end: nothing added.
+  const same = await play([meta], { end: 500 });
+  assert.equal(same.length, 1);
 });

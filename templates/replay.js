@@ -20,6 +20,9 @@
   // When recording started, in ms since the epoch, as rrweb times its events;
   // the steps are timed from it.
   const recordingStart = Number(panel.dataset.start) || 0;
+  // When recording stopped: the player runs to it, holding the page as it
+  // last changed, so a step after the page went quiet can be shown.
+  const recordingEnd = Number(panel.dataset.end) || 0;
   // A step plays from a moment before it, so the replay shows it happen.
   const LEAD_MS = 1000;
 
@@ -336,6 +339,10 @@
   };
 
   const start = (events) => {
+    const last = events.reduce((latest, event) => Math.max(latest, Number(event.timestamp) || 0), 0);
+    if (recordingEnd > last && events.length > 0) {
+      events.push({ type: 5, timestamp: recordingEnd, data: { tag: 'stepcast-end', payload: {} } });
+    }
     const replayer = new rrwebReplay.Replayer(events, {
       root: stage,
       showWarning: false,
@@ -381,6 +388,10 @@
     // Where the replay is, and where a step is in it, in ms from its start.
     const toReplay = (at) => at + recordingStart - startTime;
     const fromReplay = (offset) => offset + startTime - recordingStart;
+    // The position bar and the clock run on the steps' clock, from when
+    // recording started (the replay may start a little later) to its end.
+    const lead = Math.max(0, startTime - recordingStart);
+    const span = Math.max(totalTime + lead, 1);
     // The steps' rows, and the problems the report lists in the panel for
     // their marks (failed requests and console errors are not steps).
     const rows = Array.from(document.querySelectorAll('.timeline li[data-at], .replay-problems > li[data-at]'), (row) => ({
@@ -423,18 +434,19 @@
     };
     for (const { row, offset } of rows) {
       const problem = row.dataset.target !== undefined;
-      if (!(problem || row.matches('.step, .note')) || offset < 0 || offset > totalTime) {
+      const at = offset + lead;
+      if (!(problem || row.matches('.step, .note')) || at < 0 || at > span) {
         continue;
       }
       // A problem's mark is a button, so it can be reached from the
       // keyboard; a step's is only drawn (the step's row does the same).
       const mark = document.createElement(problem ? 'button' : 'span');
       mark.className = problem ? 'replay-mark problem' : 'replay-mark';
-      mark.style.left = `${(offset / Math.max(totalTime, 1)) * 100}%`;
+      mark.style.left = `${(at / span) * 100}%`;
       mark.title = (problem ? row.textContent : row.querySelector('.row-title')?.textContent) ?? '';
       if (problem) {
         mark.type = 'button';
-        mark.setAttribute('aria-label', `Show ${mark.title || 'the problem'} at ${format(offset)}`);
+        mark.setAttribute('aria-label', `Show ${mark.title || 'the problem'} at ${format(at)}`);
       } else {
         mark.setAttribute('aria-hidden', 'true');
       }
@@ -447,12 +459,12 @@
 
     let scrubbing = false;
     const show = (offset) => {
-      const at = Math.min(Math.max(offset, 0), totalTime);
+      const at = Math.min(Math.max(offset, 0), totalTime) + lead;
       if (!scrubbing) {
         seek.value = String(at);
       }
       seek.setAttribute('aria-valuetext', format(at));
-      clock.textContent = `${format(at)} / ${format(totalTime)}`;
+      clock.textContent = `${format(at)} / ${format(span)}`;
     };
 
     const playing = () => replayer.isPlaying();
@@ -496,19 +508,19 @@
       const offset = replayer.getCurrentTime();
       play(offset >= totalTime ? 0 : offset);
     });
-    seek.max = String(totalTime);
+    seek.max = String(span);
     let resume = false;
     seek.addEventListener('input', () => {
       if (!scrubbing) {
         resume = playing();
         scrubbing = true;
       }
-      pauseAt(Number(seek.value));
+      pauseAt(Number(seek.value) - lead);
     });
     seek.addEventListener('change', () => {
       scrubbing = false;
       if (resume) {
-        play(Number(seek.value));
+        play(Number(seek.value) - lead);
       }
     });
     speed.addEventListener('change', () => replayer.setConfig({ speed: Number(speed.value) }));
