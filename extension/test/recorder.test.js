@@ -3775,3 +3775,18 @@ test("a child's console objects wait in an order of their own, never holding up 
   fake.commandGates['Runtime.getProperties'].resolve();
   await recorder.stopAll();
 });
+
+test('a child repeating one console line without end is stopped at the source too', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  attachChild('W1', 'worker', 'https://app.test/hot.js');
+  await released('W1');
+  const child = recorder.sessions.get(7).children.get('W1');
+  child.limits.hot.console.seconds = 3;
+  child.limits.hot.console.start = Date.now();
+  for (let n = 0; n < 50; n += 1) emitFrom('W1', 'Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value: 'same' }] });
+  assert.equal(child.console, 'off');
+  assert.deepEqual(childCommands('W1').filter((m) => m.endsWith('.disable')), ['Runtime.disable', 'Log.disable']);
+  await recorder.stopAll();
+});

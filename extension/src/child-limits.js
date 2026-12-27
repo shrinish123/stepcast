@@ -107,6 +107,12 @@ export class ChildLimits {
     return ok;
   }
 
+  /** Counts one of `stream` left out otherwise (a folded repeat) towards its streak over budget. */
+  refuse(stream, now = Date.now()) {
+    this.roll(stream, now);
+    this.hot[stream].refused += 1;
+  }
+
   /** Starts a new second of `stream` once one has passed; a second with no traffic at all ends a streak. */
   roll(stream, now) {
     const hot = this.hot[stream];

@@ -1402,7 +1402,9 @@ export class Recorder {
       // again, which mask worse as text.
       if (isWorkerCopy(method, params)) return;
       if (child.limits.isRepeat(consoleSignature(method, params), now)) {
+        child.limits.refuse('console', now);
         this.childLeftOut(session, child, FOLDED);
+        this.stopIfHot(session, child, 'console');
         return;
       }
       if (!child.limits.admit('console', consoleBytes(method, params), session.children.size, now)) {
@@ -1497,6 +1499,11 @@ export class Recorder {
    */
   childOverLimit(session, child, stream) {
     this.childLeftOut(session, child, THROTTLED);
+    this.stopIfHot(session, child, stream);
+  }
+
+  /** Stops `child`'s `stream` at the source once it has stayed over its budget (see childOverLimit). */
+  stopIfHot(session, child, stream) {
     if (!child.limits.isHot(stream)) return;
     if (stream === 'console' && child.console !== 'off') {
       child.console = 'off';
