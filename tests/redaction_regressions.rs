@@ -911,15 +911,14 @@ fn pr_83_round_2_aws_words_beside_added_masks_are_masked_and_remembered() {
 fn pr_83_round_2_added_passes_do_not_change_an_ordinary_rules_decision() {
     // A URL inside a query value is opened only to see whether it holds a
     // secret: the passes that mask more do not run there, so the value is
-    // kept, as on main (the secret is encoded twice inside it, past what the
+    // kept, as on main (the secret is encoded four times inside it, past what the
     // ordinary rules decode).
     let mut r = Redactor::new();
     let _ = r.redact_body(
         r#"{"password": "correct horse battery"}"#,
         Some("application/json"),
     );
-    let url =
-        "https://a.test/r?next=https%3A%2F%2Fb.test%2Fu%2Fcorrect%2520horse%2520battery%2Fa.png&lang=en";
+    let url = "https://a.test/r?next=https%3A%2F%2Fb.test%2Fu%2Fcorrect%25252520horse%25252520battery%2Fa.png&lang=en";
     assert_eq!(r.redact_url(url), url);
 }
 
