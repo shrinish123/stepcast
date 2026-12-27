@@ -23,8 +23,12 @@ class TracedBlob extends Blob {
 /** blob: URLs the player made, by play(). */
 let made = 0;
 
-/** Plays `events` in the player and resolves to the events rrweb was given. */
-function play(events) {
+/**
+ * Plays `events` in the player and resolves to the events rrweb was given.
+ * With `hooks`, its `stage` is the player's stage, and the replayer and its
+ * event handlers are put on it once rrweb starts.
+ */
+function play(events, hooks = null) {
   return new Promise((resolve, reject) => {
     // Any element the player looks up: every method answers another one.
     const stub = () => {
@@ -45,7 +49,7 @@ function play(events) {
       element.querySelector = () => stub();
       return element;
     };
-    const parts = new Map();
+    const parts = new Map(hooks?.stage ? [['.replay-stage', hooks.stage]] : []);
     const panel = {
       dataset: { start: '0' },
       querySelector: (selector) => parts.get(selector) ?? parts.set(selector, stub()).get(selector),
@@ -55,12 +59,16 @@ function play(events) {
     class Replayer {
       constructor(given) {
         this.wrapper = { style: {} };
+        this.handlers = {};
+        if (hooks) hooks.replayer = this;
         resolve(JSON.parse(JSON.stringify(given)));
       }
       getMetaData() {
         return { startTime: 0, totalTime: 1 };
       }
-      on() {}
+      on(type, handler) {
+        this.handlers[type] = handler;
+      }
       pause() {}
       play() {}
       isPlaying() {
@@ -250,4 +258,26 @@ test('a CSS hex escape in a URL is read as the page reads it', async () => {
     asset('https://app.test/a1b.png', 'image/png', 'QUFB'),
   ]);
   assert.equal(given[0].data.node.childNodes[0].attributes.style, 'background:url("blob:test/image/png/QUFB")');
+});
+
+test('a stage the report shaped keeps its height: the page is scaled to fit inside it', async () => {
+  const meta = { type: 4, data: { href: 'https://app.test/', width: 1280, height: 600 }, timestamp: 1 };
+  const shaped = { style: { aspectRatio: '1280 / 700' }, clientWidth: 640, clientHeight: 350, querySelector: () => null, append() {} };
+  const hooks = { stage: shaped };
+  await play([meta], hooks);
+  await new Promise((r) => setTimeout(r, 0));
+  hooks.replayer.handlers.resize({ width: 1280, height: 600 });
+  assert.equal(hooks.replayer.wrapper.style.transform, 'scale(0.5)');
+  assert.equal(shaped.style.height, undefined, 'the stage is not resized');
+  // Taller than the shape: fitted by its height.
+  hooks.replayer.handlers.resize({ width: 1280, height: 1400 });
+  assert.equal(hooks.replayer.wrapper.style.transform, 'scale(0.25)');
+  assert.equal(shaped.style.height, undefined);
+
+  const plain = { style: {}, clientWidth: 640, clientHeight: 0, querySelector: () => null, append() {} };
+  const other = { stage: plain };
+  await play([meta], other);
+  await new Promise((r) => setTimeout(r, 0));
+  other.replayer.handlers.resize({ width: 1280, height: 600 });
+  assert.equal(plain.style.height, '300px', 'without a shape the stage takes the page\'s height');
 });

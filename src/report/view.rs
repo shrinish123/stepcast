@@ -2059,6 +2059,41 @@ mod tests {
     }
 
     #[test]
+    fn the_player_keeps_the_shape_of_the_tallest_viewport() {
+        use crate::protocol::{Environment, Size};
+        let size = |width, height| Some(Size { width, height });
+        let at = |viewport| Environment {
+            viewport,
+            ..Default::default()
+        };
+        let env = model::Environments {
+            first: Some((0.0, at(size(1280, 617)))),
+            changes: vec![model::ViewChange {
+                at: 5.0,
+                viewport: size(1280, 700),
+                zoom: None,
+                device_pixel_ratio: None,
+            }],
+            last: Some((9.0, crate::protocol::EnvironmentPhase::End, at(size(1280, 600)))),
+            ..Default::default()
+        };
+        assert_eq!(stage_ratio(&env).as_deref(), Some("1280 / 700"));
+        // Nothing recorded, or nothing sensible: the stage takes the page's height.
+        assert_eq!(stage_ratio(&model::Environments::default()), None);
+        let zero = model::Environments {
+            first: Some((0.0, at(size(0, 600)))),
+            ..Default::default()
+        };
+        assert_eq!(stage_ratio(&zero), None);
+
+        let mut page = ReportPage::new(&Recording::default(), &|_| None);
+        page.stage_ratio = Some("1280 / 700".into());
+        page.replay = None;
+        let html = page.render().unwrap();
+        assert!(!html.contains("aspect-ratio: 1280 / 700"), "no player, no stage");
+    }
+
+    #[test]
     fn panes_with_no_rows_are_left_out() {
         let (_, html) = page(&[session_start()], None);
         for absent in [
