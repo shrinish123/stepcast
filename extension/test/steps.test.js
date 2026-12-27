@@ -1448,9 +1448,12 @@ test('the same message typed again is sent again when the person clicks away', (
   page.fire('input', box, { beforeinput: false });
   page.fire('keydown', box, { key: 'Enter' });
   box.value = '';
-  page.fire('beforeinput', box);
-  box.value = 'yes';
-  page.fire('input', box, { beforeinput: false });
+  // Typed again a key at a time, then left by a click elsewhere.
+  for (const typedSoFar of ['y', 'ye', 'yes']) {
+    page.fire('beforeinput', box);
+    box.value = typedSoFar;
+    page.fire('input', box, { beforeinput: false });
+  }
   page.fire('change', box);
   assert.deepEqual(stepsSent(page), [['input', 'yes'], ['input', 'yes']]);
 });
@@ -1464,4 +1467,18 @@ test('clearing a search field with its cancel button is a step', () => {
   page.fire('input', find, { beforeinput: false });
   page.fire('change', find);
   assert.deepEqual(stepsSent(page), [['input', '']]);
+});
+
+test('a value reported at Enter is not reported again by events the browser sends after it', () => {
+  const page = loadPage();
+  const name = new FakeElement('input', { attrs: { 'aria-label': 'Name' }, props: { value: '' } });
+  page.fire('focusin', name);
+  page.fire('beforeinput', name);
+  name.value = '日本';
+  page.fire('input', name, { beforeinput: false });
+  page.fire('keydown', name, { key: 'Enter' });
+  // An IME may say it is about to change the field once more, and change nothing.
+  page.fire('beforeinput', name);
+  page.fire('change', name);
+  assert.deepEqual(stepsSent(page), [['input', '日本']]);
 });

@@ -378,10 +378,9 @@
     typingInto = editingHost(el) ?? el;
     if (focused?.el === el && focused.reported) {
       // Typing again after a report (a chat box the page cleared): the same
-      // text sent twice is two steps, however it is reported.
+      // text sent twice is two steps.
       focused.value = el.value;
       focused.reported = false;
-      focused.flushed = undefined;
     }
   }
 
@@ -573,6 +572,9 @@
     if (focused && el === focused.el) {
       focused.typed = true;
       focused.url ??= location.href;
+      // A value typed since the last one reported, however it is reported
+      // (a click away, a blur), is a step even if it says the same.
+      if (el.value !== focused.flushed) focused.flushed = undefined;
     }
   }
 
