@@ -264,22 +264,31 @@ impl Waiting {
     }
 
     /// Ends the wait of the `stop` request `id` with what ended while it
-    /// waited, plus `unfinished` of the sessions it still waits for. `None`,
-    /// leaving nothing to answer it with, when it was answered already or no
-    /// session has ended with a report or a failure.
+    /// waited, plus `unfinished` of the sessions it still waits for and of
+    /// those in `unbuilt`, whose reports are being built. `None`, leaving
+    /// nothing to answer it with, when it was answered already or no session
+    /// has ended since it was asked.
     pub fn take_partial(
         &mut self,
         id: WaitId,
+        unbuilt: &[String],
         unfinished: impl Fn(&str) -> Option<FailedSession>,
     ) -> Option<ControlResponse> {
         let at = self.stop.iter().position(|w| w.id == id)?;
         let mut waiter = self.stop.remove(at);
-        if waiter.saved.is_empty() && waiter.failed.is_empty() {
+        let ended: Vec<&String> = unbuilt.iter().filter(|s| !waiter.ended_before(s)).collect();
+        if waiter.saved.is_empty() && waiter.failed.is_empty() && ended.is_empty() {
             return None;
         }
-        waiter
-            .failed
-            .extend(waiter.sessions.iter().filter_map(|s| unfinished(s)));
+        // Those that started after it was asked are not in its sessions.
+        let later = ended.into_iter().filter(|s| !waiter.sessions.contains(s));
+        let listed: Vec<_> = waiter
+            .sessions
+            .iter()
+            .chain(later)
+            .filter_map(|s| unfinished(s))
+            .collect();
+        waiter.failed.extend(listed);
         waiter.reply()
     }
 

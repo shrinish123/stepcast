@@ -26,8 +26,10 @@
 //   addresses typed one after the other are two steps;
 // - it only replaces the address (history.replaceState) with no step
 //   waiting: an app keeping its filters or scroll position in the address;
-// - it only changes the #hash, within HASH_QUIET_MS of the last change of
-//   the #hash: a page that keeps its scroll position in the address.
+// - it only changes the #hash to an anchor, within HASH_QUIET_MS of the last
+//   change of the #hash: a page that keeps its scroll position in the
+//   address. A #hash that names a route (`#/projects`, `#!/projects`) is a
+//   page of a hash router, and a step like any other.
 //
 // Back or forward: within a document the page says which, by the indexes
 // of the history entries it leaves and arrives at. A document that arrives
@@ -129,6 +131,9 @@ const within = (step, t, ms) => step !== null && Number.isFinite(step?.t) && t >
 /** `url` without its #hash. */
 const withoutHash = (url) => url.split('#')[0];
 
+/** Whether `url`'s #hash names a route of a hash router (`#/…`, `#!/…`) rather than an anchor. */
+const routeHash = (url) => /#!?\//.test(url);
+
 /**
  * One recorded tab's page changes.
  */
@@ -182,7 +187,8 @@ export class Navigations {
     const navigation = this.navigation(report, key);
     const redirect = report.how === 'replace';
     // A change of the #hash alone, and whether the #hash had been still long enough.
-    const hashOnly = navigation === 'open' && report.document !== true && previous !== null && withoutHash(previous) === withoutHash(url);
+    const hashOnly =
+      navigation === 'open' && report.document !== true && previous !== null && withoutHash(previous) === withoutHash(url) && !routeHash(url);
     const hashQuiet = t - this.hashChanged >= HASH_QUIET_MS;
     if (hashOnly) this.hashChanged = t;
     const pending = waiting?.kind === 'navigate' && waiting.page ? waiting : null;

@@ -12,6 +12,7 @@ use crate::host::control;
 use crate::host::store::{EVENTS_FILE, META_FILE};
 use crate::image::ImageFormat;
 use crate::paths::Paths;
+use crate::protocol::FailedSession;
 use crate::report::REPORT_FILE;
 use crate::report::embed::Screenshots;
 use crate::report::model::{DETAILED_REQUESTS, MAX_TEXT as MAX_BODY_CHARS};
@@ -218,7 +219,8 @@ impl Tools {
             })
             .collect();
         Ok(Output::Json(json!({
-            "stopped": true,
+            // False when a tab did not stop in time and records on.
+            "stopped": !stopped.failed.iter().any(FailedSession::is_still_recording),
             "report": stopped.reports.last(),
             "reports": stopped.reports,
             "failed": stopped.failed,
@@ -322,9 +324,16 @@ impl Tools {
     }
 
     fn get_steps(&self, args: &Args<'_>) -> ToolResult {
-        let (offset, limit) = args.page(50, 200)?;
+        let (mut offset, limit) = args.page(50, 200)?;
+        let step = args.number("step", usize::MAX)?;
+        if step.is_some() && args.get("offset").is_some() {
+            return Err("give offset or step, not both".into());
+        }
         let loaded = self.load(args)?;
         let items = view::steps(&loaded);
+        if let Some(step) = step {
+            offset = view::step_item(&items, step)?;
+        }
         let total = items.len();
         let mut result = paged(items.into_iter().skip(offset).take(limit), total, offset);
         result["session"] = json!(loaded.name);
@@ -465,14 +474,11 @@ impl Tools {
             (Some(index), None) => index,
             (None, Some(step)) => {
                 let items = view::steps(&loaded);
-                if step >= items.len() {
-                    return Err(format!(
-                        "no step {step}: the session has {} step items (see get_steps)",
-                        items.len()
-                    ));
-                }
-                view::screenshot_after_step(&items, step)
-                    .ok_or_else(|| format!("no screenshot was taken after step {step}"))?
+                let item = &items[view::step_item(&items, step)?];
+                let shot = item["screenshot"]
+                    .as_u64()
+                    .ok_or_else(|| format!("no screenshot was taken after step {step}"))?;
+                shot as usize
             }
             (None, None) => count - 1,
         };
@@ -782,7 +788,7 @@ pub fn definitions() -> Vec<ToolDef> {
             input_schema: object(json!({}), &[]),
             output_schema: output(
                 json!({
-                    "stopped": {"type": "boolean"},
+                    "stopped": {"type": "boolean", "description": "False when a tab listed in `failed` is still being recorded."},
                     "report": {"type": ["string", "null"], "description": "Path of the newest report built, null when none was."},
                     "reports": {"type": "array", "items": {"type": "string"}, "description": "Every report built, oldest first."},
                     "failed": {
@@ -798,7 +804,7 @@ pub fn definitions() -> Vec<ToolDef> {
                             "required": ["session", "dir", "reason"],
                         },
                     },
-                    "sessions": {"type": "array", "items": {"type": "object"}, "description": "Every session that ended, by name: the ones with a report and the ones in `failed`."},
+                    "sessions": {"type": "array", "items": {"type": "object"}, "description": "Every session named in the reply: the ones with a report and the ones in `failed`."},
                     "next": {"type": "string"},
                 }),
                 &["stopped", "report", "reports", "failed", "sessions"],
@@ -911,6 +917,10 @@ pub fn definitions() -> Vec<ToolDef> {
                  the tab in a row (redirects, route changes a click made) share one navigation item: \
                  `url` is the last page and, when it stands for more than one, `count` says how many \
                  and `first_url` is the first page. t_ms is the time since the session started. \
+                 A step (not a note or a `navigation` item) has `step`, its number in the report, from \
+                 1: what a user means by \"step 3\". It differs from `index`, the item's position in \
+                 this list, from 0. Pass `step` to start the list at that step, or to get_screenshot \
+                 for the screenshot taken after it. \
                  A step may carry `screenshot` (an index for get_screenshot) with `screenshot_wait` (how \
                  long it waited for the page to settle; see get_screenshot), `problems_after` (indexes \
                  of failed requests and console errors that came before the next item; see get_request \
@@ -919,7 +929,12 @@ pub fn definitions() -> Vec<ToolDef> {
                  getByText): a suggestion to check, not a guarantee. {PAGED} {UNTRUSTED_NOTE}"
             ),
             input_schema: object(
-                json!({"session": session_arg(), "limit": limit_arg(50, 200), "offset": offset_arg()}),
+                json!({
+                    "session": session_arg(),
+                    "limit": limit_arg(50, 200),
+                    "offset": offset_arg(),
+                    "step": {"type": "integer", "minimum": 1, "description": "Start at this step, by its number in the report (an item's `step`); instead of offset."},
+                }),
                 &[],
             ),
             output_schema: page_output(json!({"type": "object"})),
@@ -1065,9 +1080,10 @@ pub fn definitions() -> Vec<ToolDef> {
             title: "Get a screenshot from a session",
             description: format!(
                 "Returns one screenshot of the recorded tab as an image (WebP; JPEG in older sessions), \
-                 with its label and time. Choose it by `index` (0 is the first), or by `step` (a step's \
-                 index from get_steps, for the screenshot taken after it); with neither, the last \
-                 screenshot. `unchanged` means the page looked the same as in the screenshot before, \
+                 with its label and time. Choose it by `index` (the screenshot's own number, 0 is the \
+                 first, as an item's `screenshot` in get_steps), or by `step` (a step's number in the \
+                 report, from 1, as an item's `step` in get_steps, for the screenshot taken after it); \
+                 with neither, the last screenshot. `unchanged` means the page looked the same as in the screenshot before, \
                  and that screenshot's image is returned. A step's screenshot is taken once the page \
                  has settled after the step; its `wait` says how long it waited (`waited_ms`) and how \
                  the wait ended: `settled` (no request in flight and no DOM change or animation), \
@@ -1081,7 +1097,7 @@ pub fn definitions() -> Vec<ToolDef> {
                 json!({
                     "session": session_arg(),
                     "index": {"type": "integer", "minimum": 0, "description": "Screenshot number, from 0."},
-                    "step": {"type": "integer", "minimum": 0, "description": "A step's index from get_steps: the screenshot taken after that step."},
+                    "step": {"type": "integer", "minimum": 1, "description": "A step's number in the report (`step` in get_steps, not `index`): the screenshot taken after that step."},
                 }),
                 &[],
             ),
