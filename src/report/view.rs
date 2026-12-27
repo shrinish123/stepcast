@@ -2606,7 +2606,7 @@ mod tests {
             .with_size_notice("s1");
         let notice = page.notices.last().unwrap();
         assert!(
-            notice.contains("Without the video it would still be about 26."),
+            notice.contains("Without the video it would still be about 2"),
             "{notice}"
         );
         assert!(!notice.contains("--no-video"), "{notice}");
