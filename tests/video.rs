@@ -247,11 +247,13 @@ fn a_small_video_is_embedded_and_synced_with_the_steps() {
     assert!(html.contains("data-at=\"1500\""));
     assert!(html.contains("data-at=\"3000\""));
     assert!(html.contains("aria-label=\"Show the video at 1.5s\""));
-    // The footer says the video isn't redacted; the player needs no caption
-    // (its length is on its own controls) and no note of its own.
+    // The footer says the video isn't redacted, and links to the Info
+    // pane's Redaction group; the player needs no caption (its length is on
+    // its own controls) and no note of its own.
     assert!(html.contains(
         "Known secrets in text were redacted. Screenshots, the video and page images are not redacted."
     ));
+    assert!(html.contains(r##"<a href="#info-redaction">About redaction</a>"##));
     assert!(!html.contains("3.7s, by tab capture"), "no caption on the player");
     assert!(!html.contains("video-note"));
     assert!(policy(&html).contains("media-src data:;"), "{}", policy(&html));

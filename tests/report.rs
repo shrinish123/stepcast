@@ -176,8 +176,13 @@ fn rebuilds_a_session_cut_short() {
     assert!(html.contains("before crash"));
     assert_eq!(html.matches("Screenshot missing").count(), 2);
     assert!(!html.contains("<img"));
-    assert!(html.contains("<span class=\"stat-value\">0.4s</span>"), "{html}");
-    assert!(html.contains("<span class=\"stat-value\">—</span><span class=\"stat-label\">Values redacted"));
+    // Info says how long it ran, and that the count of redacted values is
+    // unknown without meta.json.
+    assert!(html.contains("<dt>Duration</dt><dd>0.4s</dd>"), "{html}");
+    assert!(
+        html.contains("<dt>Values redacted</dt><dd>not recorded</dd>"),
+        "{html}"
+    );
     assert!(html.contains("The recording did not finish normally"));
 }
 
