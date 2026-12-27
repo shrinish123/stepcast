@@ -8,7 +8,8 @@
 //!    as `document.cookie` (see below);
 //! 4. URLs, of any scheme, including connection strings, and relative URLs
 //!    with a query or fragment (`/login?next=…`);
-//! 5. token shapes ([`rules::TOKEN_SHAPES`]), and card numbers on their own
+//! 5. token shapes ([`rules::TOKEN_SHAPES`]), passwords told in a sentence
+//!    ("Your password is hunter22"), and card numbers on their own
 //!    (`card_spans`): 13 to 19 digits in whole groups joined by spaces or
 //!    dashes, that pass the Luhn check and start as a card network's do (2,
 //!    3, 4, 5 or 6; a millisecond timestamp starts with 1), also with more
@@ -147,11 +148,12 @@ const WRITTEN_SEPARATORS: [&str; 10] = [
     "&#58;", "&#x3a;", "&#x3A;", "&colon;", "&#61;", "&#x3d;", "&#x3D;", "&equals;", "\u{FF1A}", "\u{FF1D}",
 ];
 
-/// Whether `text` holds a separator written as an entity or in full width.
+/// Whether `text` holds a separator written as an entity or in full width:
+/// each kind is looked for only where the text can hold it.
 fn has_written_separator(text: &str) -> bool {
-    WRITTEN_SEPARATORS
-        .iter()
-        .any(|separator| text.contains(separator))
+    let (entities, full_width) = WRITTEN_SEPARATORS.split_at(8);
+    (!text.is_ascii() && full_width.iter().any(|separator| text.contains(separator)))
+        || (text.contains('&') && entities.iter().any(|separator| text.contains(separator)))
 }
 
 /// What a text is, where that changes how it is read.
@@ -372,6 +374,11 @@ impl Redactor {
         }
         let next = self.token_shapes_masked(out.as_deref().unwrap_or(text));
         then(&mut out, &mut bytes, next);
+        // "Your password is …": a `p` and white space at least.
+        if bytes.any(b"pP") && bytes.any(b" \t\r\n") {
+            let next = self.passwords_in_prose_masked(out.as_deref().unwrap_or(text));
+            then(&mut out, &mut bytes, next);
+        }
         // Card numbers on their own: digits, thirteen at least (the pass
         // counts them first).
         if bytes.any(b"0123456789") {
@@ -395,7 +402,7 @@ impl Redactor {
         }
         // A separator, also written as an entity (`&#58;`) or full width (`：`).
         let current = out.as_deref().unwrap_or(text);
-        if bytes.any(b":=") || ((bytes.has(b'&') || bytes.non_ascii) && has_written_separator(current)) {
+        if bytes.any(b":=") || has_written_separator(current) {
             let next = self.mask_key_values(current);
             then(&mut out, &mut bytes, next);
         }
@@ -483,7 +490,11 @@ impl Redactor {
             let secrets: Vec<Range<usize>> = shape
                 .secrets(current)
                 .into_iter()
-                .filter(|span| shape.accepts(&current[span.clone()]))
+                .filter(|span| {
+                    let secret = &current[span.clone()];
+                    secret != MASK
+                        && (!shape.needs_token_like_value || rules::is_credential_after_scheme(secret))
+                })
                 .collect();
             if secrets.is_empty() {
                 continue;
@@ -500,6 +511,24 @@ impl Redactor {
             out = Some(masked);
         }
         out
+    }
+
+    /// Passwords told in a sentence ([`rules::PASSWORD_IN_PROSE`]), or
+    /// `None` when there is none. They are remembered as passwords are.
+    fn passwords_in_prose_masked(&mut self, text: &str) -> Option<String> {
+        // Most texts name no password: one search that allocates nothing.
+        if !rules::PASSWORD_IN_PROSE.is_match(text) {
+            return None;
+        }
+        let mut changes = Vec::new();
+        for caps in rules::PASSWORD_IN_PROSE.captures_iter(text) {
+            let found = caps.get(1).expect("group 1");
+            let secret = found.as_str();
+            if !secret.contains(MASK) && rules::is_password_in_prose(secret) {
+                changes.push((found.range(), self.mask_key("password", secret)));
+            }
+        }
+        splice(text, changes)
     }
 
     /// Card numbers on their own in the text, or `None` when there is none
@@ -770,29 +799,22 @@ impl Redactor {
     }
 }
 
-/// The ASCII bytes a text holds, and whether it holds any other, found in
-/// one pass, so that a pass looking for `</` or `://` is skipped without a
-/// search when `<` or `/` is absent.
+/// The ASCII bytes a text holds, found in one pass, so that a pass looking
+/// for `</` or `://` is skipped without a search when `<` or `/` is absent.
 #[derive(Clone, Copy)]
-struct ByteSet {
-    ascii: u128,
-    non_ascii: bool,
-}
+struct ByteSet(u128);
 
 impl ByteSet {
     fn of(text: &str) -> Self {
-        let (ascii, non_ascii) = text.bytes().fold((0, false), |(set, other), b| {
-            if b.is_ascii() {
-                (set | (1u128 << b), other)
-            } else {
-                (set, true)
-            }
-        });
-        Self { ascii, non_ascii }
+        Self(
+            text.bytes()
+                .filter(u8::is_ascii)
+                .fold(0, |set, b| set | (1u128 << b)),
+        )
     }
 
     fn has(self, b: u8) -> bool {
-        b.is_ascii() && self.ascii & (1u128 << b) != 0
+        b.is_ascii() && self.0 & (1u128 << b) != 0
     }
 
     /// Whether the text holds any of `bytes`.
@@ -1934,7 +1956,11 @@ pub(super) mod tests {
             let secrets: Vec<Range<usize>> = shape
                 .secrets(&out)
                 .into_iter()
-                .filter(|span| shape.accepts(&out[span.clone()]))
+                .filter(|span| {
+                    let secret = &out[span.clone()];
+                    secret != MASK
+                        && (!shape.needs_token_like_value || rules::is_credential_after_scheme(secret))
+                })
                 .collect();
             let mut masked = String::with_capacity(out.len());
             let mut last = 0;

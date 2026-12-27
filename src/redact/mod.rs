@@ -221,7 +221,7 @@ impl Redactor {
         }
         let candidates = rules::token_shape_candidates(value);
         rules::TOKEN_SHAPES.iter().enumerate().any(|(index, shape)| {
-            shape.value_check.is_none() && candidates.may_match(index) && !shape.secrets(value).is_empty()
+            !shape.needs_token_like_value && candidates.may_match(index) && !shape.secrets(value).is_empty()
         })
     }
 
@@ -348,7 +348,7 @@ impl Redactor {
 
     fn redact_object(&mut self, map: &mut Map<String, Value>) {
         let secret_name = secret_name_of_field(map);
-        let shaped_value = secret_name.is_none() && holds_shaped_value(map);
+        let shaped_value = secret_name.is_none() && self.holds_shaped_value(map);
         let secret_code = holds_secret_code(map);
         let bank_account = holds_bank_account(map);
         // An LLM's log probabilities: `{"token": "Hello", "logprob": -0.1}`.
@@ -389,6 +389,27 @@ impl Redactor {
             self.redact_field(key, child);
         }
         self.redact_keys(map);
+    }
+
+    /// Whether an object that holds a name and a value has a value of the
+    /// shape its name may hold ([`rules::is_shaped_secret`]): a console
+    /// preview property `{"name": "pan", "value": "ABCDE1234F"}`, a form
+    /// field `{"field": "cardNumber", …}` of a card number. What the name
+    /// may hold is kept with the other facts about it: every property of a
+    /// console preview has a name.
+    fn holds_shaped_value(&mut self, map: &Map<String, Value>) -> bool {
+        let Some(name) = field_name(map) else {
+            return false;
+        };
+        let value = map.get("value");
+        if !matches!(value, Some(Value::String(_) | Value::Number(_))) || !self.field_key(name).facts.shaped {
+            return false;
+        }
+        match value {
+            Some(Value::String(text)) => rules::is_shaped_secret(name, text.trim()),
+            Some(Value::Number(n)) => rules::is_shaped_secret(name, &n.to_string()),
+            _ => false,
+        }
     }
 
     /// What the rules say about `key`, kept for the keys met again.
@@ -1047,31 +1068,18 @@ fn field_name(map: &Map<String, Value>) -> Option<&str> {
         .or_else(|| map.get("key")?.get("description")?.as_str())
 }
 
-/// Whether an object that holds a name and a value has a value of the shape
-/// its name may hold ([`rules::is_shaped_secret`]): a console preview
-/// property `{"name": "pan", "value": "ABCDE1234F"}`, a form field
-/// `{"field": "cardNumber", …}` of a card number.
-fn holds_shaped_value(map: &Map<String, Value>) -> bool {
-    let Some(name) = field_name(map) else {
-        return false;
-    };
-    rules::may_hold_shaped_secret(name)
-        && match map.get("value") {
-            Some(Value::String(text)) => rules::is_shaped_secret(name, text.trim()),
-            Some(Value::Number(n)) => rules::is_shaped_secret(name, &n.to_string()),
-            _ => false,
-        }
-}
-
 /// Whether an object holds an Indian bank's IFSC (`{"account": …, "ifsc":
 /// …}`): its account number may then sit under a plain `account` or `acc`.
 fn holds_bank_account(map: &Map<String, Value>) -> bool {
-    map.keys().any(|key| key.to_ascii_lowercase().contains("ifsc"))
+    map.keys()
+        .any(|key| key.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"ifsc")))
 }
 
 /// Keys that hold an account number beside an IFSC ([`holds_bank_account`]).
 fn is_account_key(key: &str) -> bool {
-    ["account", "acc", "acct", "ac", "accountid", "account_id"].contains(&key.to_ascii_lowercase().as_str())
+    ["account", "acc", "acct", "ac", "accountid", "account_id"]
+        .iter()
+        .any(|name| key.eq_ignore_ascii_case(name))
 }
 
 /// An Indian bank account number: 9 to 18 digits, as a string or a number.

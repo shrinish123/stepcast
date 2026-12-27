@@ -973,7 +973,7 @@ pub fn is_credential_after_scheme(value: &str) -> bool {
 /// ordinary word, and letters with digits or symbols, or digits alone
 /// (`hunter22`, `p@ssword`, `482913`), but not a hyphenated word
 /// (`case-sensitive`) or a range (`10-128`).
-fn is_password_in_prose(value: &str) -> bool {
+pub fn is_password_in_prose(value: &str) -> bool {
     let digits = value.bytes().any(|b| b.is_ascii_digit());
     let letters = value.bytes().any(|b| b.is_ascii_alphabetic());
     let symbols = value.bytes().any(|b| !b.is_ascii_alphanumeric() && b != b'-');
@@ -1052,18 +1052,12 @@ pub struct TokenShape {
     /// (`eyJ`, `Bearer`) lets the regex engine skip ordinary text quickly, so
     /// it is the first, cheap check.
     prefilter: Option<Regex>,
-    /// Also require the captured value to pass this check, so prose such as
+    /// Also require the captured value to look like a token, so prose such as
     /// "Basic authentication required" is left alone.
-    pub value_check: Option<fn(&str) -> bool>,
+    pub needs_token_like_value: bool,
 }
 
 impl TokenShape {
-    /// Whether a captured value is a secret of this shape: not a mask, and
-    /// passing the shape's value check if it has one.
-    pub fn accepts(&self, secret: &str) -> bool {
-        secret != super::MASK && self.value_check.is_none_or(|check| check(secret))
-    }
-
     /// The secrets (first capture groups) of the matches in `text`, in order.
     ///
     /// Where a token may start is part of each pattern ([`TOKEN_START`]), not
@@ -1148,54 +1142,56 @@ pub const TOKEN_START: &str = r"(?:^|[^A-Za-z0-9]|%[0-9A-Fa-f]{2}|\\u00[0-9A-Fa-
 
 pub static TOKEN_SHAPES: LazyLock<Vec<TokenShape>> = LazyLock::new(|| {
     let regex = |pattern: &str| Regex::new(pattern).expect("token pattern is valid");
-    let token_like: Option<fn(&str) -> bool> = Some(is_credential_after_scheme);
-    let shape = |pattern: &str, value_check| TokenShape {
+    let shape = |pattern: &str, needs_token_like_value| TokenShape {
         pattern: regex(pattern),
         prefilter: None,
-        value_check,
+        needs_token_like_value,
     };
     // A shape that only matches where a token can start.
-    let at_start = |pattern: &str, value_check| TokenShape {
+    let at_start = |pattern: &str, needs_token_like_value| TokenShape {
         pattern: regex(&format!("{TOKEN_START}{pattern}")),
         prefilter: Some(regex(pattern)),
-        value_check,
+        needs_token_like_value,
     };
     vec![
         // Authorization schemes: Bearer <token>, Basic <base64>, Token <token>,
         // Discord's Bot <token>, also URL-encoded (`Bearer%20…`, `Bearer+…`).
         at_start(
             r"(?:Bearer|bearer|BEARER|Basic|Token|Bot)(?:\s|%20|\+)+([A-Za-z0-9._~+/=-]{8,})",
-            token_like,
+            true,
         ),
         // JSON Web Tokens, and JWEs: an empty encrypted key (`eyJ….. …`) and five parts.
         at_start(
             r"(eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{5,}(?:\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)?)",
-            None,
+            false,
         ),
         // Prefixed API keys: OpenAI, Anthropic, Stripe (keys and webhook secrets),
         // GitHub, Slack, GitLab, npm, SendGrid, Hugging Face, Shopify, Google OAuth
         // access tokens and client secrets, Supabase, Mapbox secret and temporary tokens
         at_start(
             r"(sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|ya29\.[A-Za-z0-9_-]{20,}|(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|whsec_[A-Za-z0-9+/=]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abpers]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{30,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{30,}|shp(?:at|ss|ca|pa)_[A-Fa-f0-9]{32}|GOCSPX-[A-Za-z0-9_-]{20,}|sbp_[A-Za-z0-9]{30,}|(?:sk|tk)\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})",
-            None,
+            false,
         ),
         // Discord bot and user tokens: a base64 user id, a timestamp and an HMAC.
         at_start(
             r"([MNO][A-Za-z0-9_-]{23,27}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,40})(?-u:\b)",
-            None,
+            false,
         ),
         // Facebook access tokens: mixed case or digits, so a run of `EAAAA…` in
         // base64 data is not one.
-        at_start(r"(EAA[A-Za-z0-9]{20,})", token_like),
+        at_start(r"(EAA[A-Za-z0-9]{20,})", true),
         // AWS access key IDs (long-term and STS) and Google API keys. The ASCII
         // word boundary keeps the search fast on non-ASCII text.
-        at_start(r"((?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})(?-u:\b)", None),
+        at_start(
+            r"((?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})(?-u:\b)",
+            false,
+        ),
         // Telegram bot tokens, also inside `api.telegram.org/bot<token>/`.
-        shape(r"(?:^|[^0-9])([0-9]{8,10}:AA[A-Za-z0-9_-]{30,})", None),
+        shape(r"(?:^|[^0-9])([0-9]{8,10}:AA[A-Za-z0-9_-]{30,})", false),
         // Kubernetes bearer tokens sent as a WebSocket subprotocol.
         shape(
             r"base64url\.bearer\.authorization\.k8s\.io\.([A-Za-z0-9_-]+)",
-            None,
+            false,
         ),
         // PEM and PGP private keys: the BEGIN line, then base64 lines (raw, escaped
         // `\n` or joined with spaces) and `Proc-Type:` or `Version:` headers, up to
@@ -1203,46 +1199,50 @@ pub static TOKEN_SHAPES: LazyLock<Vec<TokenShape>> = LazyLock::new(|| {
         // base64 goes, not to the end of the text.
         shape(
             r"(-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----(?:[A-Za-z0-9+/=:, \t]|-[A-Za-z0-9]|\r?\n|\\+[nr])*(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----)?)",
-            None,
+            false,
         ),
         // Twilio auth tokens, which are plain hex: only right after their name.
         shape(
             r#"(?-u:\b)(?i:auth[ _-]?token)["']?\s*[:=]?\s*["']?([0-9a-f]{32})(?-u:\b)"#,
-            None,
+            false,
         ),
         // Command lines: `curl -u user:password`, `mysql -pPASSWORD`.
         shape(
             r#"(?-u:\b)curl(?:\s[^\n]*?)?\s(?:-u|--user)(?:\s+|=)['"]?[^\s:'"]*:([^\s'"]+)"#,
-            None,
+            false,
         ),
         shape(
             r#"(?-u:\b)mysql(?:dump|admin|sh)?\s(?:[^\n]*?\s)?-p([^\s'"-][^\s'"]*)"#,
-            None,
+            false,
         ),
         // One-time codes and PINs in messages: "Your OTP is 482913", "UPI PIN 1234".
         // A bare `PIN 560001` is an Indian postal code and is left alone.
         shape(
             r"(?-u:\b)(?i:otp|one[- ]time (?:password|passcode|code|pin)|verification code|security code|login code|auth(?:entication)? code|upi pin|m-?pin)(?:\s+(?:is|was))?\s*[:=#-]?\s*(\d{4,8})(?-u:\b)",
-            None,
+            false,
         ),
         // Aadhaar (also misspelt `adhaar`, `adhar`) and PAN numbers right
         // after their name, without a `key:`.
         shape(
             r"(?-u:\b)(?i:a?adhaa?r)(?:\s+(?i:no|number|num|card|uid))?\.?\s*[:#-]?\s*(\d{4}[ -]?\d{4}[ -]?\d{4})(?-u:\b)",
-            None,
-        ),
-        // A password told in a message, without a `key:`: "Your password is
-        // hunter22". Only a value with digits or symbols, so "password is
-        // incorrect" and "password was changed" are left alone.
-        shape(
-            r#"(?-u:\b)(?i:pass(?:word|wd|code))\s+(?i:is|was)\s*:?\s*([^\s"'<>]{5,}[^\s"'<>.,;:!?)])"#,
-            Some(is_password_in_prose),
+            false,
         ),
         shape(
             r"(?-u:\b)(?:PAN|Pan|pan)(?:\s+(?i:no|number|card))?\.?\s*[:#-]?\s*([A-Z]{5}[0-9]{4}[A-Z])(?-u:\b)",
-            None,
+            false,
         ),
     ]
+});
+
+/// A password told in a message, without a `key:`: "Your password is
+/// hunter22", "Your passcode was 482913". Group 1 is the candidate, which is
+/// the password only if [`is_password_in_prose`] says so, so "password is
+/// incorrect" and "password was changed" are left alone. Kept apart from
+/// [`TOKEN_SHAPES`], which every short text is checked against at once: few
+/// texts name a password, and the pattern's literal finds those quickly.
+pub static PASSWORD_IN_PROSE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?-u:\b)(?i:pass(?:word|wd|code))\s+(?i:is|was)\s*:?\s*([^\s"'<>]{5,}[^\s"'<>.,;:!?)])"#)
+        .expect("password pattern is valid")
 });
 
 /// A key followed by its separator in free text: `password=`, `auth_token: `,
