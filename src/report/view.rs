@@ -930,9 +930,11 @@ pub fn opening_moment(rec: &Recording, changes: Option<&[replay::Change]>) -> Op
         Some(changes) => first_rested_burst(changes, start, first_step),
         None => network_quiet(rec, start),
     };
-    let at = match (came_in, first_step.filter(|step| *step <= start + OPENING_CAP_MS)) {
-        (Some(came_in), Some(step)) => came_in.min(step),
-        (came_in, _) => came_in?,
+    // Never after the first step. A page whose network never rested in
+    // time opens at the first step only if that came within the cap.
+    let at = match (came_in?, first_step) {
+        (came_in, Some(step)) if came_in.is_finite() || step <= start + OPENING_CAP_MS => came_in.min(step),
+        (came_in, _) => came_in,
     };
     (at > start + QUIET_MS && at < rec.ended_at).then_some(at)
 }
@@ -941,12 +943,12 @@ pub fn opening_moment(rec: &Recording, changes: Option<&[replay::Change]>) -> Op
 /// have come in, rather than be changing all along.
 const RESTED_MS: Millis = 1500.0;
 
-/// The bursts of changes to the page's elements after `start`: changes
-/// less than [`QUIET_MS`] apart are one. Each is (first change, last
-/// change, nodes changed).
-fn bursts(changes: &[replay::Change], start: Millis) -> Vec<(Millis, Millis, u32)> {
+/// The bursts of changes to the page's elements after `start` and before
+/// `until`: changes less than [`QUIET_MS`] apart are one. Each is (first
+/// change, last change, nodes changed).
+fn bursts(changes: &[replay::Change], start: Millis, until: Millis) -> Vec<(Millis, Millis, u32)> {
     let mut bursts: Vec<(Millis, Millis, u32)> = Vec::new();
-    for change in changes.iter().filter(|c| c.at > start) {
+    for change in changes.iter().filter(|c| c.at > start && c.at < until) {
         match bursts.last_mut() {
             Some((_, to, nodes)) if change.at - *to < QUIET_MS => {
                 *to = change.at;
@@ -961,14 +963,13 @@ fn bursts(changes: &[replay::Change], start: Millis) -> Vec<(Millis, Millis, u32
 /// [`QUIET_MS`] after the first burst of changes to the page's elements
 /// that began after `start`, within [`OPENING_CAP_MS`] and before `step`,
 /// changed [`MIN_CHANGED_NODES`] at least, and was followed by
-/// [`RESTED_MS`] without a change, or by `step` sooner.
+/// [`RESTED_MS`] without a change, or by `step` or the cap sooner.
 fn first_rested_burst(changes: &[replay::Change], start: Millis, step: Option<Millis>) -> Option<Millis> {
+    // Only what came before the cap and the first step: a page still
+    // changing then opens at the end of what was seen, never later.
     let cap = (start + OPENING_CAP_MS).min(step.unwrap_or(Millis::INFINITY));
-    let bursts = bursts(changes, start);
-    for (i, &(from, to, nodes)) in bursts.iter().enumerate() {
-        if from >= cap {
-            break;
-        }
+    let bursts = bursts(changes, start, cap);
+    for (i, &(_, to, nodes)) in bursts.iter().enumerate() {
         if nodes < MIN_CHANGED_NODES {
             continue;
         }
@@ -2463,6 +2464,11 @@ mod tests {
             change(5000.0, 40),
         ];
         assert_eq!(opening_with(&restless, None), Some(2200 + 500));
+        // A page that never stops changing opens by the cap, never after
+        // the first step, however late that came.
+        let storm: Vec<_> = (0..100).map(|i| change(f64::from(i) * 200.0, 6)).collect();
+        assert!(opening_with(&storm, Some(14_000.0)).is_some_and(|at| at <= 10_500));
+        assert_eq!(opening_with(&storm, Some(6_000.0)), Some(6_000));
         // A page that keeps changing until the first step opens there.
         let busy: Vec<_> = (0..40).map(|i| change(f64::from(i) * 200.0, 6)).collect();
         assert_eq!(opening_with(&busy, Some(3000.0)), Some(3000));

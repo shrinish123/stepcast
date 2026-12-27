@@ -366,6 +366,7 @@ test('typing sent as the page goes away says so; other steps do not', () => {
   field.value = 'shoes';
   page.fire('change', field);
   field.value = 'red shoes';
+  page.fire('input', field);
   page.window.dispatch('pagehide', { isTrusted: true });
   assert.deepEqual(
     page.sent.map((m) => [m.kind, m.value ?? null, m.leaving ?? false]),
@@ -382,6 +383,7 @@ test('typing sent as the page goes away says so; other steps do not', () => {
   const box = new FakeElement('input', { attrs: { name: 'query' }, props: { value: '' } });
   inner.fire('focusin', box);
   box.value = 'socks';
+  inner.fire('input', box);
   inner.window.dispatch('pagehide', { isTrusted: true });
   assert.equal(inner.sent.length, 1);
   assert.equal(inner.sent[0].leaving, undefined);
@@ -606,6 +608,7 @@ test('whether an editor or field is marked is noted when typed in, not when sent
   const field = new FakeElement('input', { attrs: { name: 'title' }, parent: panel, props: { value: '' } });
   form.fire('focusin', field);
   field.value = 'private title';
+  form.fire('input', field);
   field.parentElement = null;
   field.parentNode = null;
   form.window.dispatch('pagehide', { isTrusted: true });
@@ -618,6 +621,7 @@ test('a field marked when it got focus is redacted at its change, after the mark
   const field = new FakeElement('input', { attrs: { name: 'title' }, parent: panel, props: { value: '' } });
   page.fire('focusin', field);
   field.value = 'private title';
+  page.fire('input', field);
   delete panel.attrs['data-stepcast-mask'];
   page.fire('change', field);
   assert.deepEqual(page.sent.map((m) => m.value), ['[redacted]']);
@@ -749,6 +753,7 @@ test('typing in a focused field with no change event yet is sent when disarmed o
     page.fire('focusout', pin);
     page.fire('focusin', field);
     field.value = 'Quarterly plan';
+    page.fire('input', field);
     leave(page);
     assert.deepEqual(page.sent.map((m) => m.value), ['[redacted]', 'Quarterly plan']);
   }
@@ -1198,4 +1203,52 @@ test('a document that took the place of the last one arrives as a replace', asyn
   const page = loadPage({ performance: timing(1000), navigation });
   await injected();
   assert.equal(pageReports(page)[0].how, 'replace');
+});
+
+test('a value a script wrote into a focused field is no typing: not a step, and it hides no page change', async () => {
+  const navigation = fakeNavigation();
+  const page = loadPage({ performance: timing(1000), navigation });
+  await injected();
+  // A made-up focusin is ignored; a focus() the script made is not, but nothing was typed.
+  const forged = new FakeElement('input', { props: { value: '' } });
+  page.fire('focusin', forged, { trusted: false });
+  forged.value = 'zzz';
+  const field = new FakeElement('input', { attrs: { 'aria-label': 'Amount' }, props: { value: '' } });
+  page.fire('focusin', field);
+  field.value = 'FORGEDVALUE';
+  navigation.dispatch('currententrychange', { isTrusted: true, navigationType: 'push', from: { index: 0 } });
+  page.window.dispatch('pagehide', { isTrusted: true });
+  assert.deepEqual(page.sent.filter((m) => m.stepcast === 'step'), []);
+  assert.equal(pageReports(page).at(-1).typing, undefined);
+});
+
+test('Enter in a field outside a form reports what was typed before the page acts on it', async () => {
+  const navigation = fakeNavigation();
+  const page = loadPage({ performance: timing(1000), navigation });
+  await injected();
+  const field = new FakeElement('input', { attrs: { type: 'search' }, props: { value: '' } });
+  page.fire('focusin', field);
+  field.value = 'enter';
+  page.fire('input', field);
+  page.fire('keydown', field, { key: 'Enter' });
+  // Chrome fires change at Enter too: what was typed is one step.
+  page.fire('change', field);
+  navigation.dispatch('currententrychange', { isTrusted: true, navigationType: 'push', from: { index: 0 } });
+  const sent = page.sent.filter((m) => m.stepcast === 'step' || m.stepcast === 'page').slice(1);
+  assert.deepEqual(sent.map((m) => [m.stepcast, m.value ?? null, m.typing ?? false]), [
+    ['step', 'enter', false],
+    ['page', null, false],
+  ]);
+});
+
+test('typing is reported on the page it was typed on, though a click changed the address first', () => {
+  const page = loadPage();
+  const field = new FakeElement('input', { attrs: { type: 'search' }, props: { value: '' } });
+  page.fire('focusin', field);
+  field.value = 'cast';
+  page.fire('input', field);
+  // A suggestion that keeps the focus in the field, and opens its page.
+  page.location.href = 'https://app.test/item/2';
+  page.window.dispatch('pagehide', { isTrusted: true });
+  assert.equal(page.sent.at(-1).url, 'https://app.test/page');
 });

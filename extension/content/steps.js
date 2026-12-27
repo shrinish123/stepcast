@@ -225,8 +225,8 @@
    */
   let leaving = false;
 
-  function send(kind, el, value, t) {
-    const step = { stepcast: 'step', kind, element: describe(el), url: location.href, t, value };
+  function send(kind, el, value, t, url = location.href) {
+    const step = { stepcast: 'step', kind, element: describe(el), url, t, value };
     if (leaving) step.leaving = true;
     post(step);
   }
@@ -271,9 +271,9 @@
    * Sends a step, timed `t`: now, or, for typing, its first keystroke.
    * Typing that came first is reported first.
    */
-  function report(kind, el, value, t = Date.now()) {
+  function report(kind, el, value, t = Date.now(), url = location.href) {
     flushEdit();
-    send(kind, el, value, t);
+    send(kind, el, value, t, url);
   }
 
   /**
@@ -314,7 +314,14 @@
   // Enter may send what was typed (a chat box), and the page clears the
   // editor before the next event: keep its text from before the page acts.
   function onKeyDown(event) {
-    if (!event.isTrusted || event.key !== 'Enter' || event.shiftKey || event.isComposing || !edit) return;
+    if (!event.isTrusted || event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
+    // Enter in a plain field may make the page act (a search outside a
+    // form): what was typed is reported first, so the page's change is its.
+    if (focused && eventElement(event) === focused.el) {
+      flushField();
+      return;
+    }
+    if (!edit) return;
     if (editingHost(eventElement(event)) !== edit.host) return;
     const text = normalized(edit.host.textContent ?? '');
     if (!text) return;
@@ -323,16 +330,23 @@
     edit.atEnterSecret = edit.secret || isSecretEditor(edit.host);
   }
 
-  /** The plain text field that has focus and its value then, for typing that has no change event yet. */
+  /**
+   * The plain text field that has focus and its value then, for typing that
+   * has no change event yet. `typed` once a trusted input event came (a
+   * value a script wrote is no typing), and `url` the page's address then.
+   */
   let focused = null;
 
   function onFocusIn(event) {
+    if (!event.isTrusted) return;
     watchShadowRoots(event);
     const el = eventElement(event);
     // Whether it is marked is noted now: the page may take it out of the
     // marked element before its typing is reported.
     focused =
-      el && el.matches(TEXT_INPUT) && typeof el.value === 'string' ? { el, value: el.value, masked: isMasked(el) } : null;
+      el && el.matches(TEXT_INPUT) && typeof el.value === 'string'
+        ? { el, value: el.value, masked: isMasked(el), typed: false, url: null }
+        : null;
     // So the replay masks it as its step will, wherever the page moves it.
     if (focused?.masked) fields.markSecret(el);
     // Classified now, before a show-password button can make it look plain.
@@ -345,14 +359,19 @@
 
   /** Reports the focused field's typing, which its change event would report later. */
   function flushField() {
-    if (!focused || focused.el.value === focused.value) return;
+    if (!focused?.typed || focused.el.value === focused.value) return;
+    const { url } = focused;
     focused.value = focused.el.value;
-    report('input', focused.el, focused.masked ? REDACTED : changedValue(focused.el), typingStart(focused.el));
+    focused.flushed = focused.value;
+    focused.typed = false;
+    focused.url = null;
+    // On the page it was typed on, which a click on a suggestion may have changed since.
+    report('input', focused.el, focused.masked ? REDACTED : changedValue(focused.el), typingStart(focused.el), url ?? location.href);
   }
 
   /** Whether there is typing not yet reported, in an editor or a field. */
   function typingPending() {
-    return edit !== null || (focused !== null && focused.el.value !== focused.value);
+    return edit !== null || (focused?.typed === true && focused.el.value !== focused.value);
   }
 
   /** Typing not yet reported, in an editor or a field. */
@@ -441,11 +460,15 @@
     if (!el) return;
     // Marked when it got focus, even if the page took the mark away since.
     const masked = focused?.el === el && focused.masked;
+    // Already reported, at Enter (which fires change in Chrome) or as the
+    // page acted: not a second time.
+    if (focused?.el === el && focused.flushed === el.value) return;
     // Reported now; typing after this is new.
-    if (focused?.el === el) focused.value = el.value;
+    const url = focused?.el === el ? focused.url : null;
+    if (focused?.el === el) Object.assign(focused, { value: el.value, typed: false, url: null });
     // A checkbox or radio change is already its click.
     if (['checkbox', 'radio'].includes(inputType(el))) return;
-    report('input', el, masked ? REDACTED : changedValue(el), typingStart(el));
+    report('input', el, masked ? REDACTED : changedValue(el), typingStart(el), url ?? location.href);
   }
 
   function onInput(event) {
@@ -459,6 +482,10 @@
     // The first keystroke times the field's step (a checkbox's click is its step).
     if (el && typeof el.value === 'string' && !['checkbox', 'radio'].includes(inputType(el)) && !typingSince.has(el)) {
       typingSince.set(el, Date.now());
+    }
+    if (focused && el === focused.el) {
+      focused.typed = true;
+      focused.url ??= location.href;
     }
   }
 

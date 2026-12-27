@@ -174,3 +174,16 @@ test('the step kept is the latest by time: typing reported late does not stand f
   nav.userStep({ t: START + 1000, kind: 'input' });
   assert.equal(nav.page(changed(START + 5500, 'https://app.test/a', 'push'), null), null);
 });
+
+test('a hash router’s pages are steps however soon they follow one another', () => {
+  const nav = tracker();
+  const urls = [];
+  for (const [i, hash] of ['#/typed1', '#/typed2', '#!/app1', '#!/app2'].entries()) {
+    const step = nav.page(changed(START + 1000 + i * 1200, `https://app.test/hash${hash}`, 'push'), null);
+    if (step) urls.push(step.page.url);
+  }
+  assert.equal(urls.length, 4);
+  // Anchors still rest first.
+  assert.ok(nav.page(changed(START + 10_000, 'https://app.test/hash#intro', 'push'), null));
+  assert.equal(nav.page(changed(START + 10_500, 'https://app.test/hash#usage', 'push'), null), null);
+});
