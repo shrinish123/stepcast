@@ -347,8 +347,12 @@ impl Redactor {
     }
 
     fn redact_object(&mut self, map: &mut Map<String, Value>) {
-        let secret_name = secret_name_of_field(map);
-        let shaped_value = secret_name.is_none() && self.holds_shaped_value(map);
+        let field_name = field_name(map);
+        let secret_name = field_name
+            .filter(|name| rules::is_sensitive_key(name, KeyContext::Data))
+            .map(str::to_string);
+        let shaped_value =
+            secret_name.is_none() && field_name.is_some_and(|name| self.holds_shaped_value(name, map));
         let secret_code = holds_secret_code(map);
         let bank_account = holds_bank_account(map);
         // An LLM's log probabilities: `{"token": "Hello", "logprob": -0.1}`.
@@ -391,16 +395,13 @@ impl Redactor {
         self.redact_keys(map);
     }
 
-    /// Whether an object that holds a name and a value has a value of the
-    /// shape its name may hold ([`rules::is_shaped_secret`]): a console
+    /// Whether an object that holds a name (`name`, see [`field_name`]) and a
+    /// value has a value of the shape the name may hold ([`rules::is_shaped_secret`]): a console
     /// preview property `{"name": "pan", "value": "ABCDE1234F"}`, a form
     /// field `{"field": "cardNumber", …}` of a card number. What the name
     /// may hold is kept with the other facts about it: every property of a
     /// console preview has a name.
-    fn holds_shaped_value(&mut self, map: &Map<String, Value>) -> bool {
-        let Some(name) = field_name(map) else {
-            return false;
-        };
+    fn holds_shaped_value(&mut self, name: &str, map: &Map<String, Value>) -> bool {
         let value = map.get("value");
         if !matches!(value, Some(Value::String(_) | Value::Number(_))) || !self.field_key(name).facts.shaped {
             return false;
@@ -1047,8 +1048,11 @@ pub(super) fn is_masked(value: &str) -> bool {
             .is_some_and(|(scheme, rest)| rest == MASK && rules::is_scheme_word(scheme))
 }
 
-/// The name in an object that holds a name and a value (see
-/// [`secret_name_of_field`]).
+/// The name in an object that holds a name and a value. A sensitive name
+/// makes the `value` a secret: a settings entry `{"key": "smtp_password",
+/// "value": …}`, a form field `{"field": "otp", "value": …}`, a Chrome
+/// console property `{"name": "password", "value": "hunter2"}`, or a console
+/// Map entry `{"key": {"description": "password"}, "value": {…}}`.
 fn field_name(map: &Map<String, Value>) -> Option<&str> {
     const NAME_FIELDS: [&str; 7] = [
         "name",
@@ -1071,15 +1075,19 @@ fn field_name(map: &Map<String, Value>) -> Option<&str> {
 /// Whether an object holds an Indian bank's IFSC (`{"account": …, "ifsc":
 /// …}`): its account number may then sit under a plain `account` or `acc`.
 fn holds_bank_account(map: &Map<String, Value>) -> bool {
-    map.keys()
-        .any(|key| key.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"ifsc")))
+    // Most objects have no account key, which one byte of each key tells.
+    map.keys().any(|key| is_account_key(key))
+        && map
+            .keys()
+            .any(|key| key.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"ifsc")))
 }
 
 /// Keys that hold an account number beside an IFSC ([`holds_bank_account`]).
 fn is_account_key(key: &str) -> bool {
-    ["account", "acc", "acct", "ac", "accountid", "account_id"]
-        .iter()
-        .any(|name| key.eq_ignore_ascii_case(name))
+    key.starts_with(['a', 'A'])
+        && ["account", "acc", "acct", "ac", "accountid", "account_id"]
+            .iter()
+            .any(|name| key.eq_ignore_ascii_case(name))
 }
 
 /// An Indian bank account number: 9 to 18 digits, as a string or a number.
@@ -1122,16 +1130,6 @@ fn is_word_pieces(items: &[Value]) -> bool {
                 piece.chars().count() <= 24 && !(letters && digits) && !memory::is_token_like(piece)
             })
         })
-}
-
-/// The sensitive name of an object that holds a name and a value, whose
-/// `value` is then the secret: a settings entry `{"key": "smtp_password",
-/// "value": …}`, a form field `{"field": "otp", "value": …}`, a Chrome
-/// console property `{"name": "password", "value": "hunter2"}`, or a console
-/// Map entry `{"key": {"description": "password"}, "value": {…}}`.
-fn secret_name_of_field(map: &Map<String, Value>) -> Option<String> {
-    let name = field_name(map)?;
-    rules::is_sensitive_key(name, KeyContext::Data).then(|| name.to_string())
 }
 
 /// The sensitive name of a two-element array `[name, value]`, as FormData,

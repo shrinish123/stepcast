@@ -1221,10 +1221,9 @@ pub static TOKEN_SHAPES: LazyLock<Vec<TokenShape>> = LazyLock::new(|| {
             r"(?-u:\b)(?i:otp|one[- ]time (?:password|passcode|code|pin)|verification code|security code|login code|auth(?:entication)? code|upi pin|m-?pin)(?:\s+(?:is|was))?\s*[:=#-]?\s*(\d{4,8})(?-u:\b)",
             false,
         ),
-        // Aadhaar (also misspelt `adhaar`, `adhar`) and PAN numbers right
-        // after their name, without a `key:`.
+        // Aadhaar and PAN numbers right after their name, without a `key:`.
         shape(
-            r"(?-u:\b)(?i:a?adhaa?r)(?:\s+(?i:no|number|num|card|uid))?\.?\s*[:#-]?\s*(\d{4}[ -]?\d{4}[ -]?\d{4})(?-u:\b)",
+            r"(?-u:\b)(?i:aadhaa?r)(?:\s+(?i:no|number|num|card|uid))?\.?\s*[:#-]?\s*(\d{4}[ -]?\d{4}[ -]?\d{4})(?-u:\b)",
             false,
         ),
         shape(

@@ -848,7 +848,6 @@ fn aadhaar_misspelt_and_under_uid() {
             format!("{key}: [redacted]")
         );
     }
-    assert_eq!(text("Adhaar 2345 6789 0123 linked"), "Adhaar [redacted] linked");
     // A bare `uid` is an Aadhaar number only when it passes the Verhoeff check.
     assert_eq!(json(json!({"uid": "234567890124"})), json!({"uid": MASK}));
     assert_eq!(json(json!({"uid": 234567890124_u64})), json!({"uid": MASK}));

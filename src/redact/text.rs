@@ -142,6 +142,9 @@ static ENTITY_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
     AhoCorasick::new(ENTITIES.iter().map(|(entity, _)| entity)).expect("entities form a valid automaton")
 });
 
+/// The shortest text [`rules::PASSWORD_IN_PROSE`] can match: `passwd is 123456`.
+const MIN_PASSWORD_IN_PROSE: usize = 15;
+
 /// The separators of [`ENTITIES`]: `:` and `=` as HTML character references
 /// (`password&#58; …`) and in full width (`password：…`, U+FF1A and U+FF1D).
 const WRITTEN_SEPARATORS: [&str; 10] = [
@@ -149,11 +152,13 @@ const WRITTEN_SEPARATORS: [&str; 10] = [
 ];
 
 /// Whether `text` holds a separator written as an entity or in full width:
-/// each kind is looked for only where the text can hold it.
-fn has_written_separator(text: &str) -> bool {
+/// each kind is looked for only where the text can hold it, entities only
+/// if it `may_hold_entities` (holds a `&`, as the caller may know already).
+fn has_written_separator(text: &str, may_hold_entities: bool) -> bool {
     let (entities, full_width) = WRITTEN_SEPARATORS.split_at(8);
-    (!text.is_ascii() && full_width.iter().any(|separator| text.contains(separator)))
-        || (text.contains('&') && entities.iter().any(|separator| text.contains(separator)))
+    // The first byte of both full-width separators in UTF-8.
+    (text.as_bytes().contains(&0xEF) && full_width.iter().any(|separator| text.contains(separator)))
+        || (may_hold_entities && entities.iter().any(|separator| text.contains(separator)))
 }
 
 /// What a text is, where that changes how it is read.
@@ -374,9 +379,11 @@ impl Redactor {
         }
         let next = self.token_shapes_masked(out.as_deref().unwrap_or(text));
         then(&mut out, &mut bytes, next);
-        // "Your password is …": a `p` and white space at least.
-        if bytes.any(b"pP") && bytes.any(b" \t\r\n") {
-            let next = self.passwords_in_prose_masked(out.as_deref().unwrap_or(text));
+        // "Your password is …": a `p` and white space at least, and as long
+        // as `passwd is 123456`.
+        let current = out.as_deref().unwrap_or(text);
+        if current.len() >= MIN_PASSWORD_IN_PROSE && bytes.any(b"pP") && bytes.any(b" \t\r\n") {
+            let next = self.passwords_in_prose_masked(current);
             then(&mut out, &mut bytes, next);
         }
         // Card numbers on their own: digits, thirteen at least (the pass
@@ -402,7 +409,7 @@ impl Redactor {
         }
         // A separator, also written as an entity (`&#58;`) or full width (`：`).
         let current = out.as_deref().unwrap_or(text);
-        if bytes.any(b":=") || has_written_separator(current) {
+        if bytes.any(b":=") || has_written_separator(current, bytes.has(b'&')) {
             let next = self.mask_key_values(current);
             then(&mut out, &mut bytes, next);
         }
@@ -761,10 +768,12 @@ impl Redactor {
     /// `\u0022`-escaped quotes (`{&quot;password&quot;:&quot;…&quot;}`) are read
     /// as quotes.
     fn mask_key_values(&mut self, text: &str) -> Option<String> {
-        if !text.contains([':', '=']) && !has_written_separator(text) {
+        if !text.contains([':', '=']) && !has_written_separator(text, true) {
             return None;
         }
-        let has_entities = text.contains(['&', '\\', '\u{FF1A}', '\u{FF1D}'])
+        let bytes = text.as_bytes();
+        // `&`, `\`, or the first byte of a full-width separator.
+        let has_entities = (bytes.contains(&b'&') || bytes.contains(&b'\\') || bytes.contains(&0xEF))
             && super::html::fits(text)
             && ENTITY_MATCHER.is_match(text);
         let (secrets, spans): (Vec<(String, String)>, Vec<Range<usize>>) = if has_entities {
