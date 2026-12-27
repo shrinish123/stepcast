@@ -13,16 +13,23 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Parser, Subcommand};
 use sessions::Session;
-use std::io::{self, IsTerminal, Write};
+use std::fs::File;
+use std::io::{self, IsTerminal, Read, Seek, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// How long `open` watches the desktop's opener for a failure before leaving
-/// it running: some `xdg-open`s stay for as long as the browser they started.
-/// Long, so that an opener slow to fail on a busy machine is still heard.
-const OPENER_GRACE: Duration = Duration::from_secs(8);
+/// it running. macOS's `open` always exits, so the wait is long there: an
+/// opener slow to fail on a busy machine is still heard. With no desktop
+/// helper `xdg-open` runs the browser itself and stays as long as it does,
+/// so elsewhere one still running after a moment has succeeded.
+const OPENER_GRACE: Duration = Duration::from_secs(if cfg!(target_os = "macos") { 8 } else { 2 });
+
+/// Most of the opener's first line of errors that is passed on, in bytes.
+const MAX_OPENER_ERROR: u64 = 500;
 
 #[derive(Parser)]
 #[command(
@@ -370,18 +377,40 @@ fn open_in_browser(file: &Path) -> Result<()> {
     // Its stdout goes nowhere: ours carries only the report's path.
     command.arg(file).stdin(Stdio::null()).stdout(Stdio::null());
     // Nor may it hold a piped stderr, when left running: whoever reads ours
-    // would see no end of it until the browser closed.
+    // would see no end of it until the browser closed. What it says goes to
+    // a file instead, to be passed on if it fails. With no terminal to run
+    // a text browser in, it also gets its own process group, so that a
+    // Ctrl-C meant for us does not close the browser with it.
+    let mut errors = None;
     if !io::stderr().is_terminal() {
-        command.stderr(Stdio::null());
+        command.process_group(0);
+        // Without a file for them, the errors are only lost.
+        errors = tempfile::tempfile().ok();
+        let stderr = errors.as_ref().and_then(|file| file.try_clone().ok());
+        command.stderr(stderr.map_or_else(Stdio::null, Stdio::from));
     }
     let status = command
         .spawn()
         .and_then(|mut child| exit_within(&mut child, OPENER_GRACE))
         .with_context(|| format!("running {opener} to open {}", file.display()))?;
     if let Some(status) = status.filter(|status| !status.success()) {
-        bail!("{opener} could not open {} ({status})", file.display());
+        let said = errors
+            .and_then(first_line)
+            .map_or_else(String::new, |line| format!(": {line}"));
+        bail!("{opener} could not open {} ({status}){said}", file.display());
     }
     Ok(())
+}
+
+/// The first line written to `file` that says anything.
+fn first_line(mut file: File) -> Option<String> {
+    file.rewind().ok()?;
+    let mut said = Vec::new();
+    file.take(MAX_OPENER_ERROR).read_to_end(&mut said).ok()?;
+    let said = String::from_utf8_lossy(&said);
+    let line = said.lines().map(str::trim).find(|line| !line.is_empty())?;
+    // It goes to a log or an agent: no escape sequences.
+    Some(line.chars().filter(|c| !c.is_control()).collect())
 }
 
 /// The exit status of `child`, or `None` when it is still running after `grace`.

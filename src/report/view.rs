@@ -2338,6 +2338,17 @@ mod tests {
         assert_eq!(page.stats.iter().find(|s| s.label == "Steps").unwrap().value, "4");
     }
 
+    /// In the narrow layout's two columns, seven tiles (with Notes) would
+    /// leave a grey cell beside the last.
+    #[test]
+    fn an_odd_last_summary_tile_fills_its_row_when_narrow() {
+        let rec = Recording::default();
+        let html = ReportPage::new(&rec, &|_| None).render().unwrap();
+        let narrow = html.split_once("@media (max-width: 640px)").unwrap().1;
+        let narrow = narrow.split_once("@media").unwrap().0;
+        assert!(narrow.contains(".stats > li:last-child:nth-child(odd) { grid-column: 1 / -1; }"));
+    }
+
     #[test]
     fn notes_are_counted_apart_from_steps_and_not_numbered() {
         let mark = Record::Mark {

@@ -1,15 +1,18 @@
 //! Tests of the MCP tools against sessions recorded through the host's store,
 //! and of the recording tools against a stand-in for the host's control socket.
 
-use super::session_view::tests::{PIXEL_WEBP, SESSION, record_sample};
+use super::session_view::{
+    self as view,
+    tests::{PIXEL_WEBP, SESSION, record_sample},
+};
 use super::tools::{Output, ToolResult, Tools, definitions};
 use super::{to_result, tool_list};
 use crate::host::store::SessionStore;
 use crate::image::ImageFormat;
 use crate::paths::Paths;
 use crate::protocol::{
-    Busy, ControlRequest, ControlResponse, Element, FailedSession, FromExtension, ShotWait, StepKind,
-    WaitOutcome,
+    Busy, ControlRequest, ControlResponse, Element, FailedSession, FromExtension, Navigation, ShotWait,
+    StepKind, WaitOutcome,
 };
 use crate::report::model::LISTED_STEPS;
 use serde_json::{Map, Value, json};
@@ -388,15 +391,13 @@ fn get_screenshot_returns_the_jpeg_of_an_older_session() {
     assert_eq!(info["label"], "after click");
     assert_eq!(info["t_ms"], 150);
     assert_eq!(info["unchanged"], false);
-    assert_eq!(by(json!({"step": 0})).1, jpeg);
+    assert_eq!(by(json!({"step": 1})).1, jpeg);
     assert_eq!(by(json!({})).1, jpeg, "the last screenshot by default");
 
     assert!(err(&tools, "get_screenshot", json!({"index": 1})).contains("has 1"));
-    assert!(
-        err(&tools, "get_screenshot", json!({"step": 1})).contains("no screenshot was taken after step 1")
-    );
+    assert!(err(&tools, "get_screenshot", json!({"step": 0})).contains("no step 0"));
     assert!(err(&tools, "get_screenshot", json!({"step": 99})).contains("no step 99"));
-    assert!(err(&tools, "get_screenshot", json!({"index": 0, "step": 0})).contains("not both"));
+    assert!(err(&tools, "get_screenshot", json!({"index": 0, "step": 1})).contains("not both"));
 
     // Only files inside shots/ are read, whatever the events file says.
     let events = paths.session(SESSION).join("events.jsonl");
@@ -506,7 +507,7 @@ fn a_click_that_opens_a_page_keeps_its_screenshot() {
     assert_eq!(items[0]["screenshot"], 0);
     assert_eq!(items[0]["screenshot_wait"]["outcome"], "settled");
     assert!(items[1].get("screenshot").is_none());
-    let (info, _, _) = screenshot(&tools, json!({"session": NEWER, "step": 0}));
+    let (info, _, _) = screenshot(&tools, json!({"session": NEWER, "step": 1}));
     assert_eq!(info["index"], 0);
 }
 
@@ -563,7 +564,7 @@ fn screenshots_say_how_they_waited_for_the_page_and_belong_to_their_own_step() {
             ),
         ]
     );
-    let (info, _, _) = screenshot(&tools, json!({"session": NEWER, "step": 1}));
+    let (info, _, _) = screenshot(&tools, json!({"session": NEWER, "step": 2}));
     assert_eq!(info["index"], 1);
     assert_eq!(info["unchanged"], true);
     assert_eq!(info["t_ms"], 900);
@@ -598,16 +599,108 @@ fn a_screenshot_of_a_step_past_the_listed_ones_is_not_said_to_be_a_listed_steps_
     // Listed with the step before it, whose wait it was not.
     assert_eq!(items[0]["screenshot"], 0);
     assert!(items[0].get("screenshot_wait").is_none(), "{}", items[0]);
-    let (info, _, _) = screenshot(&tools, json!({"session": NEWER, "step": last}));
+    let (info, _, _) = screenshot(&tools, json!({"session": NEWER, "step": LISTED_STEPS}));
     assert_eq!(info["index"], 0);
     // The screenshot itself still says which step it waited for.
     assert_eq!(info["wait"]["step_t_ms"], unlisted.round() as i64 - 1000);
     let e = err(
         &tools,
         "get_screenshot",
-        json!({"session": NEWER, "step": LISTED_STEPS}),
+        json!({"session": NEWER, "step": LISTED_STEPS + 1}),
     );
     assert!(e.contains("no step"), "{e}");
+}
+
+/// The report numbers steps only, while `index` counts notes and page
+/// changes too: "step 3" must mean the same to both.
+#[test]
+fn steps_and_screenshots_are_found_by_the_number_the_report_shows() {
+    let (_tmp, paths, tools) = setup();
+    let note = |t: f64| FromExtension::Mark {
+        session: NEWER.into(),
+        t,
+        text: "Look here".into(),
+    };
+    let page_change = |t: f64, url: &str| FromExtension::Cdp {
+        session: NEWER.into(),
+        t,
+        method: "Page.frameNavigated".into(),
+        params: json!({"frame": {"id": "top", "url": url}}),
+    };
+    let typed = FromExtension::Step {
+        session: NEWER.into(),
+        t: 1700.0,
+        kind: StepKind::Navigate,
+        element: Element::default(),
+        url: "https://app.test/typed".into(),
+        value: None,
+        navigation: Some(Navigation::Open),
+    };
+    record_newer(
+        &paths,
+        vec![
+            note(1050.0),
+            click(1100.0, "First"),
+            note(1200.0),
+            page_change(1600.0, "https://app.test/redirected"),
+            typed,
+            note(1800.0),
+            note(1850.0),
+            click(2100.0, "Third"),
+            shot_after_click(2500.0, false, None),
+        ],
+    );
+
+    let steps = ok(&tools, "get_steps", json!({"session": NEWER}));
+    let items = steps["items"].as_array().unwrap();
+    let numbered: Vec<_> = items
+        .iter()
+        .map(|item| (item["kind"].as_str().unwrap(), item["step"].as_u64()))
+        .collect();
+    assert_eq!(
+        numbered,
+        [
+            ("note", None),
+            ("click", Some(1)),
+            ("note", None),
+            ("navigation", None),
+            ("navigate", Some(2)),
+            ("note", None),
+            ("note", None),
+            ("click", Some(3)),
+        ]
+    );
+
+    let loaded = view::load(NEWER, &paths.session(NEWER)).unwrap();
+    let page = crate::report::view::ReportPage::new(&loaded.recording, &|_| None);
+    let shown: Vec<_> = page
+        .timeline
+        .iter()
+        .filter(|row| row.numbered)
+        .map(|row| row.marker.parse::<u64>().unwrap())
+        .collect();
+    let listed: Vec<_> = items.iter().filter_map(|item| item["step"].as_u64()).collect();
+    assert_eq!(listed, shown);
+
+    let from = ok(
+        &tools,
+        "get_steps",
+        json!({"session": NEWER, "step": 3, "limit": 1}),
+    );
+    assert_eq!(from["items"][0]["element"]["name"], "Third");
+    assert_eq!(from["offset"], items.len() - 1);
+    let (info, _, _) = screenshot(&tools, json!({"session": NEWER, "step": 3}));
+    assert_eq!(info["index"], 0);
+    let none = err(&tools, "get_screenshot", json!({"session": NEWER, "step": 2}));
+    assert!(none.contains("no screenshot was taken after step 2"), "{none}");
+    let past = err(&tools, "get_steps", json!({"session": NEWER, "step": 4}));
+    assert!(past.contains("the session has 3 steps"), "{past}");
+    let both = err(
+        &tools,
+        "get_steps",
+        json!({"session": NEWER, "step": 1, "offset": 0}),
+    );
+    assert!(both.contains("not both"), "{both}");
 }
 
 #[test]
@@ -615,14 +708,14 @@ fn get_screenshot_returns_webp_and_says_which_are_unchanged() {
     let (_tmp, paths, tools) = setup();
     record_webp_session(&paths);
     let by = |args: Value| screenshot(&tools, args);
-    let (info, webp, format) = by(json!({"session": NEWER, "step": 0}));
+    let (info, webp, format) = by(json!({"session": NEWER, "step": 1}));
     assert_eq!(format, ImageFormat::Webp);
     assert!(webp.starts_with(b"RIFF"));
     assert_eq!(
         (info["index"].clone(), info["unchanged"].clone()),
         (json!(0), json!(false))
     );
-    let (info, repeated, format) = by(json!({"session": NEWER, "step": 1}));
+    let (info, repeated, format) = by(json!({"session": NEWER, "step": 2}));
     assert_eq!(
         (info["index"].clone(), info["unchanged"].clone()),
         (json!(1), json!(true))

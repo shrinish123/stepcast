@@ -369,6 +369,18 @@ pub(crate) fn serve_when_free(
     outbox: Outbox,
     retry: Duration,
 ) -> ControlSlot {
+    serve_when_free_pausing(path, host, outbox, retry, || thread::sleep(LOCK_RETRY))
+}
+
+/// [`serve_when_free`], with what it does between two tries for a socket
+/// being probed, so that a test can end the probe there.
+fn serve_when_free_pausing(
+    path: PathBuf,
+    host: Arc<Mutex<Host>>,
+    outbox: Outbox,
+    retry: Duration,
+    pause: impl FnMut(),
+) -> ControlSlot {
     let state = Arc::new(Mutex::new(SlotState::default()));
     let connections = Arc::new(Connections::default());
     let slot = ControlSlot {
@@ -405,7 +417,7 @@ pub(crate) fn serve_when_free(
     };
     // A failure to open or lock the file is left to the thread below to report.
     if let Ok(file) = open_ownership_file(&path)
-        && let Ok(true) = lock_past_probes(&file, || thread::sleep(LOCK_RETRY))
+        && let Ok(true) = lock_past_probes(&file, pause)
     {
         match serve_slot(&path, file) {
             Ok(()) => return slot,
@@ -1356,6 +1368,21 @@ mod tests {
         // A host that keeps the socket is given up on.
         let second = open_ownership_file(&path).unwrap();
         assert!(!lock_past_probes(&second, || {}).unwrap());
+
+        // A starting host serves through such a probe before it goes on.
+        drop(file);
+        let probe = File::open(ownership_file(&path)).unwrap();
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_SH) }, 0);
+        let mut probe = Some(probe);
+        let slot = serve_when_free_pausing(
+            path,
+            f.host.clone(),
+            f.outbox.clone(),
+            Duration::from_millis(10),
+            || drop(probe.take()),
+        );
+        assert!(slot.is_serving());
     }
 
     #[test]

@@ -405,12 +405,16 @@ fn video(loaded: &Loaded) -> Value {
     })
 }
 
-/// Steps, notes and navigations in time order. Each item says which
+/// Steps, notes and navigations in time order. A step carries `step`, the
+/// number the report shows for it: notes and navigations have none, so it is
+/// not the item's `index`. Each item says which
 /// screenshot followed it and which failed requests and console errors came
 /// before the next item, by their indexes in `get_network` and `get_console`.
 pub fn steps(loaded: &Loaded) -> Vec<Value> {
     let mut items: Vec<Value> = Vec::new();
     let mut shot = 0;
+    // Counted as the report's timeline counts them (see [`crate::report::view`]).
+    let mut number = 0;
     // The item index and time of each step, for screenshots that name their step.
     let mut step_items: Vec<(usize, Millis)> = Vec::new();
     for entry in &loaded.recording.timeline {
@@ -424,8 +428,10 @@ pub fn steps(loaded: &Loaded) -> Vec<Value> {
                 navigation,
                 via,
             } => {
+                number += 1;
                 let mut item = json!({
                     "index": items.len(),
+                    "step": number,
                     "t_ms": offset(loaded, *at),
                     "kind": step_kind(*kind),
                     "url": clip(url, MAX_URL),
@@ -530,9 +536,16 @@ fn attach_problem(items: &mut [Value], kind: &str, index: usize) {
     }
 }
 
-/// The screenshot that followed step item `step`, as numbered by [`steps`].
-pub fn screenshot_after_step(items: &[Value], step: usize) -> Option<usize> {
-    items.get(step)?.get("screenshot")?.as_u64().map(|i| i as usize)
+/// The position in `items` (as [`steps`] lists them) of the step the report
+/// numbers `number`.
+pub fn step_item(items: &[Value], number: usize) -> Result<usize, String> {
+    items
+        .iter()
+        .position(|item| item["step"].as_u64() == Some(number as u64))
+        .ok_or_else(|| {
+            let count = items.iter().filter(|item| item.get("step").is_some()).count();
+            format!("no step {number}: the session has {count} steps, numbered from 1 (see get_steps)")
+        })
 }
 
 fn step_kind(kind: StepKind) -> &'static str {
@@ -1038,8 +1051,9 @@ pub(crate) mod tests {
         assert_eq!(items[2]["suggested_locator"], r#"page.getByTestId("email")"#);
         assert_eq!(items[2]["value"], "ana@example.test");
         assert_eq!(items[3]["url"], "https://app.test/home");
-        assert_eq!(screenshot_after_step(&items, 0), Some(0));
-        assert_eq!(screenshot_after_step(&items, 1), None);
+        // Found by the report's number, which skips the note.
+        assert_eq!(step_item(&items, 2), Ok(2));
+        assert!(items[1].get("screenshot").is_none());
     }
 
     #[test]

@@ -617,12 +617,12 @@ Tools:
 | `stop_recording` | Stops, builds the reports, returns their paths, the sessions saved without one (name, folder and reason), and each session's counts |
 | `list_sessions` | Saved sessions, newest first, with start time, URL, title, report and whether each is complete |
 | `get_summary` | Title, URL, duration, where it was recorded (`environment`: browser and version, OS and version, viewport, screen, pixel ratio, zoom, language, time zone, connection, page at the start and end, local start and end times), counts, end reason, what was dropped or not kept, whether the report has a replay, the video (file, how it was filmed, when it starts, how long), the stretches recorded without the debugger and why (`debugger_free`), screenshots skipped and why, first failed requests and console errors |
-| `get_steps` | Clicks, inputs, submits, page-change steps (`navigate`: open, back, forward, reload), notes and navigations, with a suggested Playwright locator |
+| `get_steps` | Clicks, inputs, submits, page-change steps (`navigate`: open, back, forward, reload), notes and navigations, with a suggested Playwright locator. Steps carry `step`, their number in the report |
 | `get_network` | Requests, filtered by `failed_only`, `url_contains`, `resource_type`, `method` |
 | `get_request` | One request: headers, request body, status, timing (headers and body are kept for a session's first 2,000 failed and 2,000 other requests; very long headers are cut to keep the result small, and `export_har` has them in full) |
 | `get_console` | Console messages, from a lowest `level` up |
 | `export_har` | Writes `session.har` (HAR 1.2) into the session folder |
-| `get_screenshot` | A screenshot as an image (WebP; JPEG in older sessions), by `index` or by `step` |
+| `get_screenshot` | A screenshot as an image (WebP; JPEG in older sessions), by `index` or by `step` (the number in the report) |
 
 The reading tools take an optional `session` (a name from `list_sessions`; by
 default the most recently started session) and page long results with `limit`
