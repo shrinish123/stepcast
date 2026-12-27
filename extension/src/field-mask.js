@@ -36,22 +36,36 @@ const NO_FADE = 'transition: none !important;';
 /**
  * Set on the covered text fields with their discs, so content/fields.js can
  * tell this covering from a page that shows its own field as dots (a secret
- * field), and does not take a field read during a capture for one.
+ * field), and does not take a field read during a capture for one. Its value
+ * is the covering's uncover attribute.
  */
 export const COVERED_MARKER = '--stepcast-covered';
 
 /**
- * A field with this attribute is not covered: content/fields.js sets it for
- * the moment it reads how the page itself styles a field during a capture,
- * and content/replay.js leaves the change out of the replay.
+ * How the attribute a field is left uncovered by begins. Each covering
+ * names its own, with a random end (see uncoverAttribute): content/fields.js
+ * sets it for the moment it reads how the page itself styles a field during
+ * a capture, and content/replay.js and content/settle.js leave the change
+ * out. A page cannot keep its fields out of the covering by setting one
+ * beforehand, as it cannot know the name.
  */
-export const UNCOVER_ATTRIBUTE = 'data-stepcast-uncover';
+export const UNCOVER_PREFIX = 'data-stepcast-uncover-';
 
-export const MASK_CSS =
-  `:is(${TEXT_FIELDS}, textarea):not([${UNCOVER_ATTRIBUTE}]) { -webkit-text-security: disc !important; ${COVERED_MARKER}: 1 !important; }\n` +
-  // A placeholder is the page's text, not the person's.
-  `${TEXT_FIELDS}::placeholder, textarea::placeholder { -webkit-text-security: none !important; }\n` +
-  `${PICKED_FIELDS} { color: transparent !important; text-shadow: none !important; ${NO_FADE} }`;
+/** A new uncover attribute, for one covering. */
+export function uncoverAttribute() {
+  const random = crypto.getRandomValues(new Uint32Array(2));
+  return `${UNCOVER_PREFIX}${[...random].map((n) => n.toString(36)).join('')}`;
+}
+
+/** The covering stylesheet, which leaves out a field with the attribute `uncover`. */
+export function maskCss(uncover) {
+  return (
+    `:is(${TEXT_FIELDS}, textarea):not([${uncover}]) { -webkit-text-security: disc !important; ${COVERED_MARKER}: ${uncover} !important; }\n` +
+    // A placeholder is the page's text, not the person's.
+    `${TEXT_FIELDS}::placeholder, textarea::placeholder { -webkit-text-security: none !important; }\n` +
+    `${PICKED_FIELDS} { color: transparent !important; text-shadow: none !important; ${NO_FADE} }`
+  );
+}
 
 /** How long a capture waits for the fields to be covered before it goes ahead. */
 const COVER_TIMEOUT_MS = 1000;
@@ -69,24 +83,38 @@ const COVERED = 'covered';
 const UNSCRIPTABLE = 'unscriptable';
 const TIMED_OUT = 'timed out';
 
-const injection = (tabId, allFrames = true) => ({ target: allFrames ? { tabId, allFrames } : { tabId }, css: MASK_CSS, origin: 'USER' });
+const injection = (tabId, css, allFrames = true) => ({ target: allFrames ? { tabId, allFrames } : { tabId }, css, origin: 'USER' });
 
 /**
- * Covers the fields of every frame of `tabId`, or of its top document when
- * some frame refuses (Chrome documents that it skips frames it cannot
- * script, but every other injection here falls back the same way).
+ * The covering stylesheet of each tab is noted in chrome.storage.session
+ * while it is in, so a service worker started after one that stopped
+ * mid-capture can take it off: Chrome removes only the exact sheet inserted.
  */
-async function cover(tabId) {
+const COVER_PREFIX = 'cover-tab-';
+
+function noteCover(tabId, css) {
+  const key = `${COVER_PREFIX}${tabId}`;
+  return (css === null ? chrome.storage?.session?.remove(key) : chrome.storage?.session?.set({ [key]: css }))?.catch(() => {});
+}
+
+/**
+ * Covers the fields of every frame of `tabId` with `css`, or of its top
+ * document when some frame refuses (Chrome documents that it skips frames
+ * it cannot script, but every other injection here falls back the same way).
+ */
+async function cover(tabId, css) {
+  await noteCover(tabId, css);
   try {
-    await chrome.scripting.insertCSS(injection(tabId));
+    await chrome.scripting.insertCSS(injection(tabId, css));
   } catch {
-    await chrome.scripting.insertCSS(injection(tabId, false));
+    await chrome.scripting.insertCSS(injection(tabId, css, false));
   }
 }
 
-/** Takes the covering off every frame, and off the top document on its own, so no refusing frame keeps it there. */
-function uncover(tabId) {
-  return Promise.allSettled([chrome.scripting.removeCSS(injection(tabId)), chrome.scripting.removeCSS(injection(tabId, false))]);
+/** Takes the covering `css` off every frame, and off the top document on its own, so no refusing frame keeps it there. */
+async function uncover(tabId, css) {
+  await Promise.allSettled([chrome.scripting.removeCSS(injection(tabId, css)), chrome.scripting.removeCSS(injection(tabId, css, false))]);
+  await noteCover(tabId, null);
 }
 
 /**
@@ -114,8 +142,10 @@ function nextPaint() {
  * Takes the covering off `tabId`, for a tab a previous service worker may
  * have left covered when it stopped mid-capture; nothing to take off is fine.
  */
-export function uncoverTab(tabId) {
-  return uncover(tabId);
+export async function uncoverTab(tabId) {
+  const key = `${COVER_PREFIX}${tabId}`;
+  const css = (await chrome.storage?.session?.get(key).catch(() => ({})))?.[key];
+  if (typeof css === 'string') await uncover(tabId, css);
 }
 
 /** The covering of one tab: how many captures need it, and its inserts and removals, one after another. */
@@ -125,6 +155,8 @@ class Covering {
     this.queue = Promise.resolve();
     /** Settles once the stylesheet is in, or could not be put in. */
     this.covered = Promise.resolve();
+    /** The stylesheet put in, with an uncover attribute of its own. */
+    this.css = null;
   }
 
   /** Runs `step` after the steps before it; never rejects (a failed step settles to false). */
@@ -171,9 +203,11 @@ export class FieldMask {
     }
     covering.users += 1;
     if (covering.users === 1) {
+      const css = maskCss(uncoverAttribute());
+      covering.css = css;
       covering.covered = covering.enqueue(async () => {
         try {
-          await cover(tabId);
+          await cover(tabId, css);
           return COVERED;
         } catch {
           return UNSCRIPTABLE;
@@ -202,7 +236,8 @@ export class FieldMask {
       covering.users -= 1;
       if (covering.users === 0) {
         // After the insert, even one that timed out, so the page is never left covered.
-        const removed = covering.enqueue(() => uncover(tabId));
+        const { css } = covering;
+        const removed = covering.enqueue(() => uncover(tabId, css));
         removed.then(() => {
           if (this.tabs.get(tabId) === covering && covering.users === 0) this.tabs.delete(tabId);
         });
