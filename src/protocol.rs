@@ -43,8 +43,9 @@ pub type RequestId = u64;
 /// whose `hello` has no `protocol`. 3 added limits to `session-start`; 4
 /// added the `environment` message; 5 added page-change steps (`navigate`,
 /// with their `navigation`) and the `page` reports the step listener sends
-/// the service worker for them.
-pub const PROTOCOL: u32 = 5;
+/// the service worker for them; 6 added `typing` to those reports, and
+/// `replace` for a document that replaced the one before it.
+pub const PROTOCOL: u32 = 6;
 
 /// For `skip_serializing_if`: a `false` flag is left out, so messages and
 /// records without it look as they did before it existed (`video`,
