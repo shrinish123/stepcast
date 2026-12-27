@@ -11,8 +11,8 @@ use crate::host::store::SessionStore;
 use crate::image::ImageFormat;
 use crate::paths::Paths;
 use crate::protocol::{
-    Busy, ControlRequest, ControlResponse, Element, FailedSession, FromExtension, Navigation, ShotWait,
-    StepKind, WaitOutcome,
+    Busy, ControlRequest, ControlResponse, Element, FailedSession, FromExtension, Navigation,
+    STILL_RECORDING, ShotWait, StepKind, WaitOutcome,
 };
 use crate::report::model::LISTED_STEPS;
 use serde_json::{Map, Value, json};
@@ -1069,10 +1069,34 @@ fn stop_recording_with_no_report_built_returns_a_null_report() {
     );
     let out = ok(&tools, "stop_recording", json!({}));
     host.join().unwrap();
+    assert_eq!(out["stopped"], true);
     assert_eq!(out["report"], Value::Null);
     assert_eq!(out["reports"], json!([]));
     assert_eq!(out["failed"][0]["session"], SESSION);
     assert_eq!(out["sessions"][0]["session"], SESSION);
+}
+
+#[test]
+fn stop_recording_says_a_tab_still_recording_was_not_stopped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    record_sample(&paths, SESSION, false);
+    let tools = Tools::new(paths.clone());
+    let host = fake_host(
+        &paths,
+        ControlResponse::Stopped {
+            reports: Vec::new(),
+            failed: vec![FailedSession {
+                session: SESSION.into(),
+                dir: paths.session(SESSION).display().to_string(),
+                reason: format!("session {SESSION} {STILL_RECORDING}: the extension did not end it in time"),
+            }],
+        },
+        || {},
+    );
+    let out = ok(&tools, "stop_recording", json!({}));
+    host.join().unwrap();
+    assert_eq!(out["stopped"], false, "{out}");
 }
 
 #[test]

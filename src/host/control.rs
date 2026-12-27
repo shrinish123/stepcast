@@ -49,6 +49,10 @@ const START_TIMEOUT: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(15)
 };
+/// What a `start` that waited that long fails with. The extension may still
+/// begin, and the host cannot always stop it then (see `Host::late_start`).
+const START_TOO_LATE: &str = "the extension did not start recording in time; \
+     if it starts late it may keep recording: run `stepcast stop`";
 /// How long `stop` waits for the extension to end the recorded sessions.
 const STOP_TIMEOUT: Duration = if cfg!(test) {
     Duration::from_secs(3)
@@ -548,9 +552,7 @@ fn start(
         // failed to: the host remembers the request (see `Host::late_start`).
         None => {
             lock(host, "host").abandon_start(id);
-            answer
-                .try_recv()
-                .map_err(|_| anyhow::anyhow!("the extension did not start recording in time"))
+            answer.try_recv().map_err(|_| anyhow::anyhow!("{START_TOO_LATE}"))
         }
     }
 }
@@ -1817,7 +1819,8 @@ mod tests {
         let (_, id) = f.captured.wait_for_start();
         let reply = client.join().unwrap();
         assert!(
-            matches!(&reply, ControlResponse::Error { message } if message.contains("in time")),
+            matches!(&reply, ControlResponse::Error { message }
+                if message.contains("in time") && message.ends_with("run `stepcast stop`")),
             "{reply:?}"
         );
         id
@@ -1837,6 +1840,14 @@ mod tests {
         let id = start_that_times_out(&f);
         f.extension_sends(answering(id, "late"));
         assert!(f.captured.messages().contains(&ToExtension::Stop));
+        // It becomes the latest session: its report says why it is there.
+        f.host.lock().unwrap().flush();
+        let paths = f.host.lock().unwrap().paths.clone();
+        let events = fs::read_to_string(paths.session("late").join("events.jsonl")).unwrap();
+        assert!(
+            events.contains("had given up") && events.contains("stopped it"),
+            "{events}"
+        );
     }
 
     #[test]
