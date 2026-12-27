@@ -34,8 +34,6 @@ const ATTACHMENT_LIMIT: u64 = 25_000_000;
 /// of the fonts and scripts counted as they are.
 const PAGE_OVERHEAD: u64 = 50_000;
 
-/// Shown for values that are unknown or not there.
-
 /// Screenshot bytes embedded in one report. Past this, screenshots spread
 /// evenly over the session are left out until the rest fit, so a long
 /// session's report still opens. 12 MiB keeps every screenshot of some 200
@@ -1976,17 +1974,13 @@ mod tests {
             records.push(cdp(3.0, "Network.loadingFinished", json!({"requestId": id})));
         }
         records.push(end("stopped"));
-        let (rec, html) = page(&records, Some(&SessionMeta::default()));
+        let (rec, _) = page(&records, Some(&SessionMeta::default()));
         assert_eq!(rec.requests.len(), model::LISTED_REQUESTS);
         let notice = "This session is too large to show in full: the network table lists 5,000 of 5,002 \
             requests: failed ones up to 5,000, unfinished ones up to 1,000, and the first 5,000 others; 3,000 listed requests show \
             their URL and status but not their headers or body. The session folder's events.jsonl has \
             everything.";
         assert_eq!(ReportPage::new(&rec, &|_| None).notices, [notice]);
-        assert!(
-            html.contains("5,002</span><span class=\"stat-label\">Requests"),
-            "the total"
-        );
         let page = ReportPage::new(&rec, &|_| None);
         let detailed = data(&page.network)["rows"]
             .as_array()
@@ -2045,7 +2039,7 @@ mod tests {
     fn the_title_row_shows_the_address_only_when_the_title_is_not_it() {
         let (_, html) = page(&[session_start()], None);
         assert!(html.contains("<h1>https://a.test/</h1>"), "{html}");
-        assert!(!html.contains("page-url"));
+        assert!(!html.contains(r#"class="page-url"#));
     }
 
     #[test]

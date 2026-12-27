@@ -339,7 +339,7 @@ fn a_report_without_video_is_as_before() {
     assert!(!html.contains("data-at="));
     assert!(html.contains("<span class=\"time\">0.2s</span>"));
     assert!(!policy(&html).contains("media-src"));
-    assert!(html.contains("Screenshots show the page"));
+    assert!(html.contains("Screenshots and images the page loaded show the page as it looked"));
 }
 
 #[test]
