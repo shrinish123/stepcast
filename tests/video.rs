@@ -228,7 +228,10 @@ fn the_video_stops_at_its_size_limit_and_the_session_goes_on() {
         ),
         "{html}"
     );
-    assert!(html.contains("1.0s, by screencast"), "{html}");
+    assert!(
+        html.contains("Recorded, 1.0s by screencast"),
+        "the Info pane: {html}"
+    );
 }
 
 #[test]
@@ -251,7 +254,7 @@ fn a_small_video_is_embedded_and_synced_with_the_steps() {
         html.contains("Screenshots and the video show the page"),
         "the footer's tooltip"
     );
-    assert!(!html.contains("by tab capture"));
+    assert!(!html.contains("3.7s, by tab capture"), "no caption on the player");
     assert!(!html.contains("video-note"));
     assert!(policy(&html).contains("media-src data:;"), "{}", policy(&html));
     assert!(!policy(&html).contains("'self'"));

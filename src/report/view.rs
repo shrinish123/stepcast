@@ -1994,8 +1994,9 @@ mod tests {
     fn empty_sessions_render() {
         let (_, html) = page(&[], None);
         assert!(html.contains("Nothing was recorded."));
-        assert!(html.contains("No requests."));
-        assert!(html.contains("No console messages."));
+        // Panes with nothing in them are left out, not shown empty.
+        assert!(!html.contains("No requests."));
+        assert!(!html.contains("No console messages."));
     }
 
     #[test]
@@ -2308,9 +2309,13 @@ mod tests {
             "the theme's, the panels', the report's, rrweb's replayer and the player"
         );
         assert!(html.contains(r#"<section class="media" id="media" aria-label="Replay">"#));
-        // The devtools panel is beside it, with a tab for each pane.
-        for pane in ["steps", "console", "network", "info"] {
+        // The devtools panel is beside it, with a tab for each pane that has
+        // rows: this session has no requests or console messages.
+        for pane in ["steps", "info"] {
             assert!(html.contains(&format!(r#"aria-controls="{pane}""#)), "{pane}");
+        }
+        for pane in ["console", "network"] {
+            assert!(!html.contains(&format!(r#"aria-controls="{pane}""#)), "{pane}");
         }
         // Rows are timed from the recording's start, which the replay is told.
         assert!(html.contains(r#"data-at="500""#));
@@ -2473,7 +2478,7 @@ mod tests {
         let mut rows = timeline(&rec, &|file| shots.get(file));
         limit_screenshots(&mut rows, 450);
         assert_eq!(rows[1].title, "Screenshot not included");
-        assert_eq!(rows[1].detail, "shot 1");
+        assert_eq!(rows[1].detail, "Shot 1");
         assert_eq!(
             limited(&tmp, &rec, 50).0,
             [0, 9],

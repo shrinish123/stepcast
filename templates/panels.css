@@ -112,6 +112,7 @@
   .dt-pane-title { min-width: 0; flex: 1; }
   .dt-pane-title .dt-name { font-size: 14px; }
   .dt-actions { display: flex; flex: none; gap: 2px; }
+  .dt-initiator { display: inline-flex; flex-wrap: wrap; gap: 0 8px; }
   .dt-pane-status { display: flex; gap: 8px; font-size: 12px; color: var(--color-on-surface-muted); }
   .dt-pane-status.bad { color: var(--color-error); }
   .dt-tabs { display: flex; gap: 16px; padding: 0 16px; border-bottom: 1px solid var(--color-outline-variant); }

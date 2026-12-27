@@ -107,7 +107,9 @@ function render(state) {
   startButton.hidden = state.recording;
   stopButton.hidden = !state.recording;
   startButton.disabled = pending || !state.connected || Boolean(state.mismatch) || state.recording || !videoSettingLoaded;
-  // It applies to the next recording, which cannot start until this one stops.
+  // It applies to the next recording, which cannot start until this one
+  // stops: hidden meanwhile, as the status says whether this one has video.
+  videoToggle.closest('label').hidden = state.recording;
   videoToggle.disabled = state.recording || !videoSettingLoaded;
   stopButton.disabled = pending || !state.recording;
   if (state.lastReport) reportEl.textContent = `Last report: ${state.lastReport}`;

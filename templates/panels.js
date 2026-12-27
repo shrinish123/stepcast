@@ -1428,7 +1428,7 @@
         let initiator = '';
         if (init) {
           const where = init.url ? `${init.url}${init.lineNumber !== undefined ? `:${init.lineNumber + 1}${init.columnNumber !== undefined ? `:${init.columnNumber + 1}` : ''}` : ''}` : '';
-          initiator = el('span', {}, `${init.type}${where ? ' · ' : ''}`, masked(where));
+          initiator = el('span', { class: 'dt-initiator' }, el('span', { text: init.type }), where ? masked(where) : null);
           if (init.stack?.callFrames?.length) {
             initiator = el('div', {}, initiator, stackView(init.stack.callFrames.map((f) => [f.functionName, f.url, f.lineNumber, f.columnNumber, f._asyncFrom ?? null]), false));
           }

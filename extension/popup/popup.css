@@ -20,3 +20,4 @@ button[hidden] { display: none; }
 .toggle { display: flex; align-items: center; gap: 6px; margin: 0 0 10px; cursor: pointer; }
 .toggle input { margin: 0; accent-color: var(--color-primary); }
 .toggle:has(input:disabled) { opacity: 0.5; cursor: default; }
+.toggle[hidden] { display: none; }
