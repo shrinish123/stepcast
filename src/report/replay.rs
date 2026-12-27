@@ -9,6 +9,7 @@
 //! events beyond checking that each line parses, and noting when the page
 //! changed its elements ([`Packed::changes`]), for where the players open.
 
+use crate::host::files::open_regular;
 use crate::host::replay::REPLAY_FILE;
 use crate::json;
 use askama::filters::HtmlSafe;
@@ -19,7 +20,6 @@ use flate2::write::GzEncoder;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use std::fmt;
-use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 
@@ -144,7 +144,7 @@ impl HtmlSafe for Packed {}
 
 /// Reads and packs the replay of the session in `session_dir`.
 pub fn load(session_dir: &Path) -> Replay {
-    let file = match File::open(session_dir.join(REPLAY_FILE)) {
+    let file = match open_regular(&session_dir.join(REPLAY_FILE)) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Replay::None,
         Err(err) => return Replay::Unreadable(format!("{REPLAY_FILE} could not be opened ({})", err.kind())),

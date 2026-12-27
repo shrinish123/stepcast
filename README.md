@@ -48,8 +48,9 @@ Nightly; on Linux also Dev). On Linux it looks in `$XDG_CONFIG_HOME` (default
 Chrome and Chromium read before `$XDG_CONFIG_HOME`: if you set it, register
 with `stepcast install --user-data-dir "$CHROME_CONFIG_HOME/google-chrome"` (or
 `chromium`, and so on; see below). Chromium installed as a snap or Flatpak is
-not supported, as its sandbox keeps it from reading that folder. Run it again after moving the binary.
-`stepcast uninstall` removes the registration and keeps your sessions.
+not supported, as its sandbox keeps it from reading that folder. Run it again
+after moving the binary. `stepcast uninstall` removes the registration and keeps
+your sessions.
 
 Then load the extension: open `chrome://extensions`, turn on Developer mode,
 click "Load unpacked" and choose the `extension/` folder. Do this in every
@@ -198,11 +199,19 @@ page the app moved to by itself, with `history.pushState` or a new `#hash`),
 Navigation API, so this works with Chrome's debugger and without it. A change
 within 3 seconds of a click, input or submit whose screenshot is still waiting
 (or within a second of one, whatever its screenshot does) is that step's
-result, and not a second step; a redirect while a page-change step waits for
-its screenshot is folded into it, which then names where it ended up; and an
-address only replaced (`history.replaceState`, an app keeping its filters in the
-address) is no step. Its address goes through the same redaction as any other.
-Page changes that are no step still show in the report as "Opened page" rows.
+result, and not a second step; so is a change the page makes while typing is
+not reported yet (search as you type that keeps the query in the address). A
+redirect while a page-change step waits for its screenshot (a page put in
+place of it, or one opened within a second of it) is folded into it, which
+then names where it ended up and lists the addresses it passed ("via
+/callback"); a page opened later is a step of its own, even while the one
+before still waits. An address only replaced (`history.replaceState`, an app
+keeping its filters in the address) is no step, and neither is a `#hash` that
+changes again within 2 seconds of the last change (a page keeping its scroll
+position in the address). Only the browser's own events count: a page script
+cannot make up a page change. Its address goes through the same redaction as
+any other. Page changes that are no step still show in the report as "Opened
+page" rows.
 
 After each step, stepcast waits for the page to settle
 before it takes the step's screenshot: no request in flight for half a second
@@ -428,10 +437,12 @@ page recorded with rrweb, which writes down the page's DOM and its changes, not
 pixels. Press Play or drag the position bar; click a step (or its time) to play
 from just before it. The step the replay is at is marked as it plays. The
 replay and the video open at the first meaningful moment rather than at 0,
-which often shows a page still loading: once the page last came in (a burst of
-elements added or removed, such as a spinner turning into the app) within the
-first 10 seconds and before the first step, or at the first step if the person
-acted first. Without a replay, the network decides: once the requests in
+which often shows a page still loading: once the page first came in and
+rested (the first burst of elements added or removed, such as a spinner
+turning into the app, within the first 10 seconds, that the page then left
+alone for 1.5 seconds), or at the first step if the person acted first. A page
+that keeps changing, such as a carousel, opens after its first change that
+rested. Without a replay, the network decides: once the requests in
 flight at the start were quiet for half a second. A page that showed nothing
 new opens at 0. Dragging the position bar back still reaches 0. A
 recording always has a replay, with or without a video, except of pages Chrome

@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { NAVIGATIONS } from '../src/messages.js';
-import { CAUSE_MS, NAVIGATIONS as TRACKER_NAVIGATIONS, Navigations, RECENT_MS } from '../src/navigation.js';
+import { CAUSE_MS, HASH_QUIET_MS, MAX_HISTORY, NAVIGATIONS as TRACKER_NAVIGATIONS, Navigations, RECENT_MS, REDIRECT_MS } from '../src/navigation.js';
 
 const START = 1_000_000;
 
@@ -112,4 +112,65 @@ test('a report that is not one is ignored', () => {
   for (const report of [null, {}, { t: START + 1, url: 'x', how: 'teleport' }, { t: 'soon', url: 'x', how: 'push' }, { t: START + 1, how: 'push' }]) {
     assert.equal(nav.page(report, null), null);
   }
+});
+
+test('a change the page made while typing was not reported yet is the typing’s', () => {
+  const nav = tracker();
+  assert.equal(nav.page({ ...changed(START + 100, 'https://app.test/search?q=s', 'push'), typing: true }, null), null);
+  // Typing does not hide back, nor a new document.
+  assert.equal(nav.page({ ...changed(START + 5000, 'https://app.test/', 'traverse', { key: 'k0', index: 0, from: 1 }), typing: true }, null).page.navigation, 'back');
+});
+
+test('two pages opened one after the other are two steps, even while the first one waits', () => {
+  const nav = tracker();
+  const first = nav.page(arrived(START + 1000, 'https://app.test/poll'), null);
+  const waiting = { ...first, at: 0 };
+  const second = nav.page(arrived(START + 1000 + REDIRECT_MS + 500, 'https://app.test/next'), waiting);
+  assert.equal(first.page.url, 'https://app.test/poll');
+  assert.deepEqual(second.page, { url: 'https://app.test/next', navigation: 'open' });
+});
+
+test('a page a script put in place of a waiting one is its redirect, whenever it came; alone it is a step', () => {
+  const nav = tracker();
+  const first = nav.page(arrived(START + 1000, 'https://app.test/r3'), null);
+  const waiting = { ...first, at: 0 };
+  assert.equal(nav.page(arrived(START + 4000, 'https://app.test/landing', 'replace'), waiting), null);
+  assert.equal(first.page.url, 'https://app.test/landing');
+  assert.deepEqual(nav.page(arrived(START + 20000, 'https://app.test/login', 'replace'), null).page, {
+    url: 'https://app.test/login',
+    navigation: 'open',
+  });
+});
+
+test('a #hash that keeps changing is one step until it rests', () => {
+  const nav = tracker();
+  const steps = [];
+  for (let i = 0; i < 30; i += 1) {
+    const step = nav.page(changed(START + 1000 + i * 500, `https://app.test/#s${i}`, 'push'), null);
+    if (step) steps.push(step.page.url);
+  }
+  assert.deepEqual(steps, ['https://app.test/#s0']);
+  assert.equal(nav.page(changed(START + 1000 + 29 * 500 + HASH_QUIET_MS, 'https://app.test/#top', 'push'), null).page.url, 'https://app.test/#top');
+  // A new path is no #hash change.
+  assert.ok(nav.page(changed(START + 1000 + 29 * 500 + HASH_QUIET_MS + 10, 'https://app.test/other#top', 'push'), null));
+});
+
+test('the history keeps the entries around the tab only, and a push costs the same however long the session', () => {
+  const nav = tracker();
+  const started = performance.now();
+  for (let i = 1; i <= 50_000; i += 1) {
+    nav.page(changed(START + i * 10_000, `https://app.test/p/${i}`, 'push', { key: `k${i}`, index: i, from: i - 1 }), null);
+  }
+  assert.ok(performance.now() - started < 1500, 'well under the seconds a copy per push took');
+  assert.equal(nav.history.keys.length, MAX_HISTORY);
+  assert.equal(nav.history.keys.at(-1), 'k50000');
+  // Back across documents to a page still kept.
+  assert.equal(nav.page(arrived(START + 600_000_000, 'https://app.test/p/49990', 'back_forward', 'k49990'), null).page.navigation, 'back');
+});
+
+test('the step kept is the latest by time: typing reported late does not stand for a later click', () => {
+  const nav = tracker();
+  nav.userStep({ t: START + 5000, kind: 'click' });
+  nav.userStep({ t: START + 1000, kind: 'input' });
+  assert.equal(nav.page(changed(START + 5500, 'https://app.test/a', 'push'), null), null);
 });

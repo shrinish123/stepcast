@@ -279,6 +279,8 @@ pub struct Totals {
     pub console_from_extensions: usize,
     /// Steps and notes.
     pub steps: usize,
+    /// The notes among [`Self::steps`].
+    pub notes: usize,
     /// Steps and notes past [`LISTED_STEPS`].
     pub timeline_omitted: usize,
     /// Changes of the tab's address, listed or not.
@@ -301,6 +303,9 @@ pub enum Entry {
         url: String,
         /// What a page-change step did; `None` for the other kinds.
         navigation: Option<Navigation>,
+        /// The addresses a page-change step passed on its way to `url`
+        /// (redirects while its screenshot waited), oldest first.
+        via: Vec<String>,
     },
     Note {
         at: Millis,
@@ -582,6 +587,11 @@ impl Recording {
         self.totals.steps
     }
 
+    /// The steps that are not notes, listed or not.
+    pub fn action_steps(&self) -> usize {
+        self.totals.steps - self.totals.notes
+    }
+
     pub fn failed_requests(&self) -> usize {
         self.totals.failed_requests
     }
@@ -708,10 +718,12 @@ impl RecordingBuilder {
                         StepKind::Navigate => Some(navigation.unwrap_or(Navigation::Open)),
                         _ => None,
                     },
+                    via: Vec::new(),
                 });
             }
             Record::Mark { t, text } => {
                 self.recording.totals.steps += 1;
+                self.recording.totals.notes += 1;
                 self.list_step(Entry::Note {
                     at: *t,
                     text: truncate(text, MAX_TEXT),
@@ -1521,18 +1533,26 @@ const MEMORY_CACHE: &str = "memory cache";
 /// and so timed, a moment after Chrome reports it.
 const PAGE_CHANGE_SLACK_MS: Millis = 1000.0;
 
-/// Takes out the page-change rows a page-change step stands for: the page
-/// changes reported from just before the step until its screenshot was
-/// taken (a redirect while it waited, which the step names instead), or,
-/// without a screenshot, until the next step or note. A step or note in
-/// between ends its reach either way. `timeline` is in time order.
+/// Addresses a page-change step keeps of the pages it passed on its way.
+pub const MAX_VIA: usize = 10;
+
+/// Takes out the page-change rows a page-change step stands for, and keeps
+/// the addresses they passed on the step (`via`): the rows reported from
+/// the step until its screenshot was taken (redirects while it waited,
+/// which the step names the end of), or, without a screenshot, until the
+/// next step or note; and a row of the step's own address reported just
+/// before it (a page back from the back/forward cache is reported by
+/// Chrome a moment before the page says so). A step or note in between
+/// ends its reach either way. `timeline` is in time order.
 fn fold_page_changes(timeline: &mut Vec<Entry>) {
     let is_step = |entry: &Entry| matches!(entry, Entry::Step { .. } | Entry::Note { .. });
     let mut folded = vec![false; timeline.len()];
+    let mut passed: Vec<(usize, Vec<String>)> = Vec::new();
     for (i, entry) in timeline.iter().enumerate() {
         let Entry::Step {
             at,
             kind: StepKind::Navigate,
+            url: step_url,
             ..
         } = entry
         else {
@@ -1543,17 +1563,33 @@ fn fold_page_changes(timeline: &mut Vec<Entry>) {
             if is_step(before) || before.at() < at - PAGE_CHANGE_SLACK_MS {
                 break;
             }
-            if matches!(before, Entry::Navigation { .. }) {
+            if matches!(before, Entry::Navigation { url, count: 1, .. } if url == step_url) {
                 folded[j] = true;
             }
         }
+        let mut via: Vec<String> = Vec::new();
         for (j, after) in timeline.iter().enumerate().skip(i + 1) {
             match after {
                 _ if is_step(after) => break,
                 Entry::Screenshot { wait: Some(wait), .. } if wait.step == *at => break,
-                Entry::Navigation { .. } => folded[j] = true,
+                Entry::Navigation { url, first, .. } => {
+                    folded[j] = true;
+                    via.extend(first.iter().cloned());
+                    via.push(url.clone());
+                }
                 _ => {}
             }
+        }
+        via.dedup();
+        via.retain(|url| url != step_url);
+        via.truncate(MAX_VIA);
+        if !via.is_empty() {
+            passed.push((i, via));
+        }
+    }
+    for (i, addresses) in passed {
+        if let Entry::Step { via, .. } = &mut timeline[i] {
+            *via = addresses;
         }
     }
     let mut index = 0;
@@ -2668,6 +2704,8 @@ pub(crate) mod tests {
         assert_eq!(rec.console_omitted(), 6);
         assert_eq!(rec.console_errors(), LISTED_CONSOLE + 3);
         assert_eq!(rec.steps(), LISTED_STEPS + 2);
+        assert_eq!(rec.totals.notes, LISTED_STEPS + 2);
+        assert_eq!(rec.action_steps(), 0);
         assert_eq!(rec.totals.timeline_omitted, 2);
         let k = kinds(&rec);
         assert_eq!(k.iter().filter(|k| **k == "note").count(), LISTED_STEPS);
@@ -2831,7 +2869,8 @@ pub(crate) mod tests {
         assert_eq!(navigation_urls(&rec), ["https://app.test/dashboard?tab=2"]);
         assert!(matches!(
             &rec.timeline[0],
-            Entry::Step { navigation: Some(Navigation::Open), url, .. } if url == "https://app.test/dashboard"
+            Entry::Step { navigation: Some(Navigation::Open), url, via, .. }
+                if url == "https://app.test/dashboard" && via == &["https://app.test/".to_string()]
         ));
         assert_eq!(rec.totals.navigations, 3, "every page change is still counted");
     }
@@ -2942,6 +2981,52 @@ pub(crate) mod tests {
             cdp(4.0, "Network.loadingFinished", json!({"requestId": "1"})),
         ]);
         assert_eq!(rec.requests[0].served_from, Some("memory cache"));
+    }
+
+    #[test]
+    fn two_page_change_steps_in_a_row_keep_their_own_pages() {
+        let rec = build(&[
+            start("https://app.test/"),
+            navigate(1000.0, "https://app.test/poll", Navigation::Open),
+            top_frame(1020.0, "https://app.test/poll"),
+            navigate(2500.0, "https://app.test/next", Navigation::Open),
+            top_frame(2520.0, "https://app.test/next"),
+            // The first one's screenshot, taken when the second came.
+            step_shot(2600.0, 1000.0),
+            step_shot(3100.0, 2500.0),
+        ]);
+        assert_eq!(kinds(&rec), ["step", "shot", "step", "shot"]);
+        let urls: Vec<_> = rec
+            .timeline
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Step { url, via, .. } => Some((url.as_str(), via.len())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(urls, [("https://app.test/poll", 0), ("https://app.test/next", 0)]);
+    }
+
+    #[test]
+    fn a_page_change_step_takes_back_only_a_row_of_its_own_address() {
+        let click = Record::Step {
+            t: 1000.0,
+            kind: StepKind::Click,
+            element: Element::default(),
+            url: "https://app.test/".into(),
+            value: None,
+            navigation: None,
+        };
+        let rec = build(&[
+            start("https://app.test/"),
+            click,
+            within_document(1100.0, "https://app.test/a"),
+            step_shot(1600.0, 1000.0),
+            // The app pushes another address of its own, a moment later.
+            within_document(1700.0, "https://app.test/b"),
+            navigate(1750.0, "https://app.test/b", Navigation::Open),
+        ]);
+        assert_eq!(navigation_urls(&rec), ["https://app.test/a"]);
     }
 
     #[test]

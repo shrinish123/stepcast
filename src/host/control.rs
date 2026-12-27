@@ -64,6 +64,15 @@ const STOP_CLIENT_TIMEOUT: Duration =
     Duration::from_secs(STOP_TIMEOUT.as_secs() + REPORT_TIMEOUT.as_secs() + 15);
 /// How long the host waits for a client to send its request or read the reply.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the CLI tries to connect while a host holds the ownership lock
+/// but is not listening yet: one starting up, or taking the socket over.
+const CONNECT_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(2)
+};
+/// How often it tries meanwhile.
+const CONNECT_POLL: Duration = Duration::from_millis(20);
 /// The largest request the host reads, in bytes.
 pub const MAX_REQUEST: usize = 64 * 1024;
 /// How long the accept loop pauses after an error, such as running out of file descriptors.
@@ -162,7 +171,6 @@ fn check_socket_path(socket: &Path) -> Result<()> {
 /// another open file holds it. The lock lasts until `file` is closed.
 /// (`File::try_lock` does the same from Rust 1.89, newer than this crate's
 /// `rust-version`.)
-#[cfg(test)]
 fn try_lock_exclusive(file: &File) -> io::Result<bool> {
     // SAFETY: flock only takes a descriptor, which `file` keeps open for the call.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
@@ -333,6 +341,10 @@ impl Drop for ControlSlot {
 /// Chrome profile, or one still exiting) owns it, and trying again every
 /// `retry` when the socket cannot be made. A path too long for a socket is
 /// logged once and never served.
+///
+/// A socket that is free is served before this returns, so a host that goes
+/// on to read the extension's `hello` logs "connected" only once the CLI can
+/// reach it.
 pub(crate) fn serve_when_free(
     path: PathBuf,
     host: Arc<Mutex<Host>>,
@@ -345,41 +357,48 @@ pub(crate) fn serve_when_free(
         state: state.clone(),
         connections: connections.clone(),
     };
-    thread::spawn(move || {
-        if let Err(err) = check_socket_path(&path) {
-            log::info(&format!("the CLI cannot reach this host: {err:#}"));
-            return;
-        }
-        let mut told = false;
-        let mut tell = |err: anyhow::Error| {
-            if !told {
-                log::info(&format!("control socket unavailable, will retry: {err:#}"));
-                told = true;
-            }
+    if let Err(err) = check_socket_path(&path) {
+        log::info(&format!("the CLI cannot reach this host: {err:#}"));
+        return slot;
+    }
+    // Serves the socket, now that it is owned, unless the slot was released.
+    let serve_slot = move |path: &Path, ownership: File| -> Result<()> {
+        let Ok(mut state) = state.lock() else {
+            return Ok(());
         };
+        if !state.closed {
+            state.server = Some(serve_owned(
+                path,
+                ownership,
+                host.clone(),
+                outbox.clone(),
+                connections.clone(),
+            )?);
+            log::info(&format!("control socket ready at {}", path.display()));
+        }
+        Ok(())
+    };
+    let mut told = false;
+    let mut tell = move |err: anyhow::Error| {
+        if !told {
+            log::info(&format!("control socket unavailable, will retry: {err:#}"));
+            told = true;
+        }
+    };
+    // A failure to open or lock the file is left to the thread below to report.
+    if let Ok(file) = open_ownership_file(&path)
+        && let Ok(true) = try_lock_exclusive(&file)
+    {
+        match serve_slot(&path, file) {
+            Ok(()) => return slot,
+            Err(err) => tell(err),
+        }
+    }
+    thread::spawn(move || {
         loop {
             // Blocks while another host owns the socket, without the slot's lock.
-            match wait_for_ownership(&path) {
-                Ok(ownership) => {
-                    let Ok(mut state) = state.lock() else { return };
-                    if state.closed {
-                        return;
-                    }
-                    match serve_owned(
-                        &path,
-                        ownership,
-                        host.clone(),
-                        outbox.clone(),
-                        connections.clone(),
-                    ) {
-                        Ok(server) => {
-                            log::info(&format!("control socket ready at {}", path.display()));
-                            state.server = Some(server);
-                            return;
-                        }
-                        Err(err) => tell(err),
-                    }
-                }
+            match wait_for_ownership(&path).and_then(|ownership| serve_slot(&path, ownership)) {
+                Ok(()) => return,
                 Err(err) => tell(err),
             }
             thread::sleep(retry);
@@ -620,11 +639,36 @@ pub const NOT_RUNNING: &str =
 
 /// Connects to the host's socket. No socket, or one nobody listens on, means
 /// no host is running: say what to do rather than quote the system error.
+/// While a host owns the socket but is not listening yet, it is waited for,
+/// up to [`CONNECT_WAIT`].
 fn connect(socket: &Path) -> Result<UnixStream> {
-    UnixStream::connect(socket).or_else(|err| match err.kind() {
-        ErrorKind::NotFound | ErrorKind::ConnectionRefused => bail!("{NOT_RUNNING}"),
-        _ => Err(err).with_context(|| format!("connecting to {}", socket.display())),
-    })
+    let deadline = Instant::now() + CONNECT_WAIT;
+    loop {
+        let err = match UnixStream::connect(socket) {
+            Ok(conn) => return Ok(conn),
+            Err(err) => err,
+        };
+        if !matches!(err.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) {
+            return Err(err).with_context(|| format!("connecting to {}", socket.display()));
+        }
+        if Instant::now() >= deadline || !is_owned(socket) {
+            bail!("{NOT_RUNNING}");
+        }
+        thread::sleep(CONNECT_POLL);
+    }
+}
+
+/// Whether a host owns `socket`: its lock is held. The system frees the lock
+/// of a host that died, so a socket left behind does not count. A shared lock
+/// is asked for, so that two clients asking at once do not take each other
+/// for a host.
+fn is_owned(socket: &Path) -> bool {
+    let Ok(file) = File::open(ownership_file(socket)) else {
+        return false;
+    };
+    // SAFETY: flock only takes a descriptor, which `file` keeps open for the call.
+    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+    locked != 0 && io::Error::last_os_error().kind() == ErrorKind::WouldBlock
 }
 
 #[cfg(test)]
@@ -1277,6 +1321,59 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         (slot, path)
+    }
+
+    #[test]
+    fn a_free_socket_is_served_before_the_host_goes_on() {
+        let f = Fixture::new();
+        let path = f.socket.with_file_name("ready.sock");
+        // No waiting: the host reads `hello`, and logs it, right after this.
+        let slot = serve_when_free(
+            path.clone(),
+            f.host.clone(),
+            f.outbox.clone(),
+            Duration::from_millis(10),
+        );
+        assert!(slot.is_serving());
+        assert!(UnixStream::connect(&path).is_ok());
+    }
+
+    #[test]
+    fn a_host_that_owns_the_socket_but_is_not_listening_yet_is_waited_for() {
+        let f = Fixture::new();
+        // Nothing at the path (NotFound), then a stale file (ConnectionRefused).
+        for stale in [false, true] {
+            let path = f.socket.with_file_name(format!("starting-{stale}.sock"));
+            if stale {
+                drop(UnixListener::bind(&path).unwrap());
+            }
+            let ownership = take_ownership(&path).unwrap();
+            let (at, host, outbox) = (path.clone(), f.host.clone(), f.outbox.clone());
+            let starting = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(100));
+                serve_owned(&at, ownership, host, outbox, Arc::default()).unwrap()
+            });
+            let connected = connect(&path);
+            let _server = starting.join().unwrap();
+            assert!(connected.is_ok(), "stale={stale}: {connected:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_host_is_reported_at_once_and_a_stuck_one_after_the_wait() {
+        let f = Fixture::new();
+        let path = f.socket.with_file_name("gone.sock");
+        // Left by a host that died: its lock file is there, but not locked.
+        drop(take_ownership(&path).unwrap());
+        drop(UnixListener::bind(&path).unwrap());
+        let started = Instant::now();
+        assert_eq!(connect(&path).unwrap_err().to_string(), NOT_RUNNING);
+        assert!(started.elapsed() < CONNECT_WAIT, "{:?}", started.elapsed());
+
+        let _owner = take_ownership(&path).unwrap();
+        let started = Instant::now();
+        assert_eq!(connect(&path).unwrap_err().to_string(), NOT_RUNNING);
+        assert!(started.elapsed() >= CONNECT_WAIT, "{:?}", started.elapsed());
     }
 
     #[test]

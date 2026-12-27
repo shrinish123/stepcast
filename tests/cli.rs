@@ -276,6 +276,14 @@ fn report_builds_finished_sessions_and_needs_force_for_the_rest() {
         listed[1]["complete"], false,
         "a forced report does not end the session"
     );
+    let run = env.run(&["list"]);
+    assert!(
+        run.success()
+            .stdout()
+            .contains(&format!("{RECORDING}  (interrupted, report built)\n")),
+        "{}",
+        run.stdout()
+    );
 
     for missing in ["missing", "../stepcast", ".hidden"] {
         let run = env.run(&["report", missing]);
@@ -532,7 +540,11 @@ fn stop_fails_when_every_session_was_saved_without_a_report() {
     assert_eq!(run.stdout(), "", "nothing was built, so no path");
     assert_eq!(
         run.stderr(),
-        format!("stepcast: {}\n{}\n", reason(FINISHED), reason(RECORDING))
+        format!(
+            "stepcast: {}\nstepcast: {}\n",
+            reason(FINISHED),
+            reason(RECORDING)
+        )
     );
 }
 
@@ -655,6 +667,16 @@ fn install_into_a_user_data_dir() {
     fs::write(profile.join("Local State"), "{}").unwrap();
     let run = env.run(&["install", "--user-data-dir", "playwright-profile"]);
     run.success();
+    // The binary under test is in a build folder: the command to run again
+    // names the folder too.
+    assert!(
+        run.stderr().contains(&format!(
+            "`stepcast install --user-data-dir \"{}\"`",
+            profile.display()
+        )),
+        "{}",
+        run.stderr()
+    );
     assert!(!run.stderr().contains("Local State"), "{}", run.stderr());
     let manifest = profile.join("NativeMessagingHosts/dev.stepcast.host.json");
     assert!(
@@ -679,8 +701,76 @@ fn install_into_a_user_data_dir() {
     run.success();
     assert_eq!(run.stdout(), format!("stepcast was not registered in {dir}.\n"));
 
-    // A folder that is gone is not an error either.
+    // A folder that is gone is not an error either. It is named in full.
     let run = env.run(&["uninstall", "--user-data-dir", "deleted-profile"]);
     run.success();
-    assert_eq!(run.stdout(), "stepcast was not registered in deleted-profile.\n");
+    assert_eq!(
+        run.stdout(),
+        format!(
+            "stepcast was not registered in {}.\n",
+            env.root.join("deleted-profile").display()
+        )
+    );
+}
+
+#[test]
+fn open_keeps_the_openers_output_off_stdout_and_does_not_wait_for_it() {
+    let env = Env::new().with_sessions();
+    let bin = env.fake_opener();
+    env.run(&["report", FINISHED]).success();
+    // Talks on stdout, then stays, as some `xdg-open`s do with their browser.
+    // It lets go of stderr so that only stepcast is waited for here.
+    for name in ["open", "xdg-open"] {
+        fs::write(
+            bin.join(name),
+            "#!/bin/sh\necho 'Opening in existing browser session.'\nexec sleep 30 2>/dev/null\n",
+        )
+        .unwrap();
+    }
+    let started = std::time::Instant::now();
+    let run = env.run(&["open", FINISHED]);
+    run.success();
+    assert_eq!(run.stdout(), format!("{}\n", env.report_path(FINISHED)));
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+}
+
+#[test]
+fn open_fails_when_the_opener_does() {
+    let env = Env::new().with_sessions();
+    let bin = env.fake_opener();
+    env.run(&["report", FINISHED]).success();
+    for name in ["open", "xdg-open"] {
+        fs::write(bin.join(name), "#!/bin/sh\nexit 3\n").unwrap();
+    }
+    let run = env.run(&["open", FINISHED]);
+    run.failure(1);
+    assert!(run.stderr().contains("could not open"), "{}", run.stderr());
+}
+
+#[test]
+fn install_works_from_a_deleted_folder() {
+    let env = Env::new();
+    fs::create_dir_all(env.chrome_dir()).unwrap();
+    let gone = env.root.join("gone");
+    fs::create_dir_all(&gone).unwrap();
+    let output = Command::new("/bin/sh")
+        .args(["-c", r#"rmdir "$PWD" && exec "$0" install"#])
+        .arg(env!("CARGO_BIN_EXE_stepcast"))
+        .current_dir(&gone)
+        .env_clear()
+        .env("HOME", env.home())
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    let run = Run(output);
+    run.success();
+    assert!(!gone.exists());
+    assert!(
+        run.stdout().contains(&format!(
+            "The browser will start {}\n",
+            env!("CARGO_BIN_EXE_stepcast")
+        )),
+        "{}",
+        run.stdout()
+    );
 }

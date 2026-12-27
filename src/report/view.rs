@@ -797,6 +797,7 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<Timel
                 value,
                 url,
                 navigation,
+                via,
                 ..
             } => {
                 number += 1;
@@ -804,12 +805,24 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<Timel
                     Some(navigation) => describe_navigation(*navigation, url, page),
                     None => describe_step(*kind, element, value.as_deref()),
                 };
-                let detail = if url.is_empty() || url == page {
+                let mut detail = if url.is_empty() || url == page {
                     String::new()
                 } else {
                     page = url;
                     truncate(url, MAX_URL)
                 };
+                if !via.is_empty() {
+                    let passed: Vec<String> = via
+                        .iter()
+                        .map(|address| truncate(&page_name(address, url), MAX_STEP_NAME))
+                        .collect();
+                    let line = format!("via {}", passed.join(", "));
+                    detail = if detail.is_empty() {
+                        line
+                    } else {
+                        format!("{detail}\n{line}")
+                    };
+                }
                 TimelineRow {
                     numbered: true,
                     ..plain(&number.to_string(), "step", title, detail)
@@ -947,17 +960,19 @@ const MIN_CHANGED_NODES: u32 = 5;
 /// the first frame, which shows what was on screen when recording began,
 /// often a page still loading (a spinner).
 ///
-/// With a replay, that is once the page last came in before the first step:
-/// the end of the last burst of changes to its elements (bursts are
-/// [`QUIET_MS`] apart, and add or remove [`MIN_CHANGED_NODES`] at least)
-/// that began within [`OPENING_CAP_MS`] of the start, and before the first
-/// step or note, [`QUIET_MS`] after it. A spinner turns into the page then,
-/// even when the request it waited for began before the recording, which
-/// the network does not show. Without a replay, the network says it: once
-/// the requests in flight at the start were quiet for [`QUIET_MS`], if that
-/// came within [`OPENING_CAP_MS`]. Either way never after the first step or
-/// note, if that came within [`OPENING_CAP_MS`]: the page as the person
-/// acted on it.
+/// With a replay, that is once the page first came in and rested: the end
+/// of the first burst of changes to its elements (bursts are [`QUIET_MS`]
+/// apart, and add or remove [`MIN_CHANGED_NODES`] at least) that began
+/// within [`OPENING_CAP_MS`] of the start, and that the page then left
+/// alone for [`RESTED_MS`], or until the first step or note; [`QUIET_MS`]
+/// after it. A spinner turns into the page then, even when the request it
+/// waited for began before the recording, which the network does not show;
+/// a page that keeps changing (a carousel, a feed) opens after its first
+/// change that rested, not its last. Without a replay, the network says it:
+/// once the requests in flight at the start were quiet for [`QUIET_MS`], if
+/// that came within [`OPENING_CAP_MS`]. Either way never after the first
+/// step or note, if that came within [`OPENING_CAP_MS`]: the page as the
+/// person acted on it.
 ///
 /// `None` when nothing came in after the start: the players open at 0.
 /// Either way the reader can go back to 0.
@@ -969,7 +984,7 @@ pub fn opening_moment(rec: &Recording, changes: Option<&[replay::Change]>) -> Op
         .find(|entry| matches!(entry, Entry::Step { .. } | Entry::Note { .. }))
         .map(Entry::at);
     let came_in = match changes {
-        Some(changes) => last_burst_end(changes, start, first_step),
+        Some(changes) => first_rested_burst(changes, start, first_step),
         None => network_quiet(rec, start),
     };
     let at = match (came_in, first_step.filter(|step| *step <= start + OPENING_CAP_MS)) {
@@ -979,38 +994,48 @@ pub fn opening_moment(rec: &Recording, changes: Option<&[replay::Change]>) -> Op
     (at > start + QUIET_MS && at < rec.ended_at).then_some(at)
 }
 
-/// [`QUIET_MS`] after the last burst of changes to the page's elements that
-/// began after `start`, within [`OPENING_CAP_MS`] and before `until`.
-fn last_burst_end(changes: &[replay::Change], start: Millis, until: Option<Millis>) -> Option<Millis> {
-    let cap = (start + OPENING_CAP_MS).min(until.unwrap_or(Millis::INFINITY));
-    let mut last = None;
-    // The burst being read: when it last changed, and the nodes it changed.
-    let mut burst: Option<(Millis, u32)> = None;
+/// How long the page must be left alone after a burst of changes for it to
+/// have come in, rather than be changing all along.
+const RESTED_MS: Millis = 1500.0;
+
+/// The bursts of changes to the page's elements after `start`: changes
+/// less than [`QUIET_MS`] apart are one. Each is (first change, last
+/// change, nodes changed).
+fn bursts(changes: &[replay::Change], start: Millis) -> Vec<(Millis, Millis, u32)> {
+    let mut bursts: Vec<(Millis, Millis, u32)> = Vec::new();
     for change in changes.iter().filter(|c| c.at > start) {
-        if let Some((to, nodes)) = &mut burst
-            && change.at - *to < QUIET_MS
-        {
-            *to = change.at;
-            *nodes = nodes.saturating_add(change.nodes);
-            continue;
+        match bursts.last_mut() {
+            Some((_, to, nodes)) if change.at - *to < QUIET_MS => {
+                *to = change.at;
+                *nodes = nodes.saturating_add(change.nodes);
+            }
+            _ => bursts.push((change.at, change.at, change.nodes)),
         }
-        // A burst begins: the one before it is over.
-        if let Some((to, nodes)) = burst.take()
-            && nodes >= MIN_CHANGED_NODES
-        {
-            last = Some(to);
-        }
-        if change.at >= cap {
+    }
+    bursts
+}
+
+/// [`QUIET_MS`] after the first burst of changes to the page's elements
+/// that began after `start`, within [`OPENING_CAP_MS`] and before `step`,
+/// changed [`MIN_CHANGED_NODES`] at least, and was followed by
+/// [`RESTED_MS`] without a change, or by `step` sooner.
+fn first_rested_burst(changes: &[replay::Change], start: Millis, step: Option<Millis>) -> Option<Millis> {
+    let cap = (start + OPENING_CAP_MS).min(step.unwrap_or(Millis::INFINITY));
+    let bursts = bursts(changes, start);
+    for (i, &(from, to, nodes)) in bursts.iter().enumerate() {
+        if from >= cap {
             break;
         }
-        burst = Some((change.at, change.nodes));
+        if nodes < MIN_CHANGED_NODES {
+            continue;
+        }
+        let next = bursts.get(i + 1).map_or(Millis::INFINITY, |next| next.0);
+        let rested = next - to >= RESTED_MS || step.is_some_and(|step| step <= next);
+        if rested {
+            return Some(to + QUIET_MS);
+        }
     }
-    if let Some((to, nodes)) = burst
-        && nodes >= MIN_CHANGED_NODES
-    {
-        last = Some(to);
-    }
-    last.map(|to| to + QUIET_MS)
+    None
 }
 
 /// When the requests in flight from `start` on were first quiet for
@@ -2452,6 +2477,39 @@ mod tests {
     }
 
     #[test]
+    fn a_page_change_step_says_what_it_passed_on_its_way() {
+        let t = 1_766_570_400_300.0;
+        let records = [
+            session_start(),
+            navigate_at(t, "https://a.test/app/dashboard", Navigation::Open),
+            cdp(
+                t + 100.0,
+                "Page.navigatedWithinDocument",
+                json!({"frameId": "top", "url": "https://a.test/callback"}),
+            ),
+            cdp(
+                t + 200.0,
+                "Page.navigatedWithinDocument",
+                json!({"frameId": "top", "url": "https://a.test/app/dashboard"}),
+            ),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        let rows: Vec<_> = page
+            .timeline
+            .iter()
+            .map(|r| (r.title.as_str(), r.detail.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [(
+                "Opened /app/dashboard",
+                "https://a.test/app/dashboard\nvia /callback"
+            )]
+        );
+    }
+
+    #[test]
     fn page_change_steps_are_numbered_steps_with_the_address_they_reached() {
         let records = [
             session_start(),
@@ -2574,7 +2632,7 @@ mod tests {
     }
 
     #[test]
-    fn with_a_replay_the_players_open_once_the_page_last_came_in_before_the_first_step() {
+    fn with_a_replay_the_players_open_once_the_page_first_came_in_and_rested() {
         // A spinner waiting on a request from before the recording, then
         // the app: what the replay shows, though the network does not.
         let spinner = [change(150.0, 2), change(1800.0, 40), change(1900.0, 12)];
@@ -2591,6 +2649,19 @@ mod tests {
         // Nor one past the cap: the page had come in long before.
         assert_eq!(opening_with(&[change(OPENING_CAP_MS + 1.0, 40)], None), None);
         assert_eq!(opening_with(&[], Some(4000.0)), None);
+        // A carousel opens after its first slide that rested, not its last.
+        let carousel: Vec<_> = (0..7)
+            .map(|i| change(1500.0 + f64::from(i) * 2000.0, 30))
+            .collect();
+        assert_eq!(opening_with(&carousel, None), Some(1500 + 500));
+        // A change the page did not rest after is not the page come in.
+        let restless = [
+            change(800.0, 40),
+            change(1500.0, 40),
+            change(2200.0, 40),
+            change(5000.0, 40),
+        ];
+        assert_eq!(opening_with(&restless, None), Some(2200 + 500));
         // A page that keeps changing until the first step opens there.
         let busy: Vec<_> = (0..40).map(|i| change(f64::from(i) * 200.0, 6)).collect();
         assert_eq!(opening_with(&busy, Some(3000.0)), Some(3000));
