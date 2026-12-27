@@ -136,7 +136,8 @@ enum Command {
         embed_video: bool,
         /// Write a copy of the report without the session's video, for
         /// sharing (the video is not redacted): report-no-video.html, beside
-        /// report.html, which keeps its video.
+        /// report.html, which keeps its video. A session with no report.html
+        /// yet gets that too.
         #[arg(long)]
         no_video: bool,
     },
@@ -185,8 +186,17 @@ pub fn run() -> Result<()> {
         } => {
             let dir = sessions::dir_to_build(&Paths::from_env()?, &session, force)?;
             // The builder's errors say what failed, not where.
-            let report = report::build_with(&dir, video_mode(embed_video, no_video))
-                .with_context(|| format!("building the report of {}", dir.display()))?;
+            let build = |video| {
+                report::build_with(&dir, video)
+                    .with_context(|| format!("building the report of {}", dir.display()))
+            };
+            // A copy to share is beside the session's report, not instead of
+            // it: `open` and `list` look for that one.
+            if no_video && !dir.join(report::REPORT_FILE).is_file() {
+                let full = build(report::VideoMode::Auto)?;
+                eprintln!("Built {} too: the session had no report yet.", full.display());
+            }
+            let report = build(video_mode(embed_video, no_video))?;
             println!("{}", report.display());
             Ok(())
         }

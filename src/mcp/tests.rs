@@ -1270,15 +1270,13 @@ fn a_session_that_fails_to_load_is_not_cached() {
     let (_tmp, paths, tools) = setup();
     let events = paths.session(SESSION).join("events.jsonl");
     let good = fs::read_to_string(&events).unwrap();
-    let (first_line, rest) = good.split_at(good.find('\n').unwrap() + 1);
-    let mark = r#"{"type":"mark","t":1766570400450,"text":"ok"}"#;
-    let bad = "x".repeat(mark.len());
-    fs::write(&events, format!("{first_line}{bad}\n{rest}")).unwrap();
+    // Not one record in it: a bad line among good ones is only skipped.
+    fs::write(&events, format!("{}\n", "x".repeat(good.len() - 1))).unwrap();
     let written = fs::metadata(&events).unwrap().modified().unwrap();
     assert!(tools.session(Some(SESSION)).is_err());
     // Fixed in place, with the same size and time: the same stamp. Had the
     // error been kept, this would fail again.
-    fs::write(&events, format!("{first_line}{mark}\n{rest}")).unwrap();
+    fs::write(&events, good).unwrap();
     fs::File::options()
         .write(true)
         .open(&events)
