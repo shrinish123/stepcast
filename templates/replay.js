@@ -23,6 +23,8 @@
   // When recording stopped: the player runs to it, holding the page as it
   // last changed, so a step after the page went quiet can be shown.
   const recordingEnd = Number(panel.dataset.end) || 0;
+  // When the replay stopped at its size limit, if it did.
+  const stoppedAt = Number(panel.dataset.stopped) || null;
   // A step plays from a moment before it, so the replay shows it happen.
   const LEAD_MS = 1000;
 
@@ -465,6 +467,13 @@
       }
       seek.setAttribute('aria-valuetext', format(at));
       clock.textContent = `${format(at)} / ${format(span)}`;
+      // Past the replay's end at its size limit, the page shown is stale.
+      const stopped = stoppedAt !== null && at > stoppedAt - recordingStart;
+      if (stopped) {
+        stage.dataset.stoppedLabel = `Replay stopped at ${format(stoppedAt - recordingStart)}`;
+      } else {
+        delete stage.dataset.stoppedLabel;
+      }
     };
 
     const playing = () => replayer.isPlaying();

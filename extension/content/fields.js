@@ -79,7 +79,14 @@
   const REPLACE_WINDOW_MS = 1000;
   const MAX_KEPT = 64;
 
-  const clip = (text, max = MAX_NAME) => (typeof text === 'string' ? text : '').replace(/\s+/g, ' ').trim().slice(0, max);
+  // A name cut short ends at a word, with an ellipsis, never mid-word.
+  const clip = (text, max = MAX_NAME) => {
+    const flat = (typeof text === 'string' ? text : '').replace(/\s+/g, ' ').trim();
+    if (flat.length <= max) return flat;
+    const cut = flat.slice(0, max - 1);
+    const space = cut.lastIndexOf(' ');
+    return `${(space > max / 2 ? cut.slice(0, space) : cut).trimEnd()}…`;
+  };
   // Attributes, not properties: a form's `id` or `type` property can be one of
   // its controls (a field named "id"), which is not a string.
   const attr = (el, name) => el.getAttribute?.(name) ?? '';

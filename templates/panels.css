@@ -3,8 +3,9 @@
   .dt-root { --dt-top: var(--nav-h, 0px); container-type: inline-size; font-size: 13px; line-height: 18px; }
   /* Beside the player the pane itself scrolls; below the page's bar otherwise. */
   .with-media > .devtools .dt-root { --dt-top: 0px; }
-  /* One line, at every width: the search gives way first, the chips scroll
-     sideways, and Same site and the download button keep their size. */
+  /* Wide: one line, the search giving way first. Beside the player: the
+     search and the download button on the first line, then the chips on
+     their own line(s), never hidden, then Same site. */
   .dt-toolbar { position: sticky; top: var(--dt-top); z-index: 3; display: flex; flex-wrap: nowrap; align-items: center; gap: 8px; padding: 6px 12px; border-bottom: 1px solid var(--color-outline-variant); background: var(--color-surface-container-low); }
   .dt-spacer { flex: 1 1 0; }
   .dt-input { font: inherit; height: var(--control-h-sm, 28px); flex: 1 1 160px; width: 160px; min-width: 72px; max-width: 280px; padding: 0 10px; color: var(--color-on-surface); background: var(--color-surface-container); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-md); }
@@ -13,11 +14,17 @@
   .dt-input-sm { flex: none; width: 180px; }
   .dt-toolbar .dt-check, .dt-toolbar .dt-har, .dt-toolbar .dt-shown { flex: none; white-space: nowrap; }
   @container (max-width: 879px) {
+    .dt-toolbar { flex-wrap: wrap; row-gap: 6px; }
+    .dt-toolbar > .dt-input { order: 1; max-width: none; }
+    .dt-toolbar > .dt-har { order: 2; }
+    .dt-toolbar > .dt-chips { order: 3; flex: 1 1 100%; flex-wrap: wrap; overflow: visible; }
+    .dt-toolbar > .dt-check { order: 4; }
+    .dt-toolbar > .dt-spacer, .dt-toolbar > .dt-shown { order: 5; }
     .dt-har-label, .dt-toolbar .dt-chip-label { display: none; }
     .dt-toolbar .dt-chip { padding: 0 8px; }
     .dt-shown { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   }
-  .dt-chips { display: inline-flex; flex: 0 1 auto; flex-wrap: nowrap; gap: 4px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+  .dt-chips { display: inline-flex; flex: 0 1 auto; flex-wrap: wrap; gap: 4px; min-width: 0; }
   .dt-chips > .dt-chip { flex: none; }
   .dt-chip { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; font: inherit; font-size: 12.5px; font-weight: 500; color: var(--color-on-surface-variant); background: var(--color-surface-container); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-full, 999px); cursor: pointer; transition: border-color 150ms, background-color 150ms, color 150ms; }
   .dt-chip:hover { border-color: var(--color-outline); color: var(--color-on-surface); }

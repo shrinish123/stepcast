@@ -4,7 +4,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { NAVIGATIONS } from '../src/messages.js';
-import { CAUSE_MS, HASH_QUIET_MS, MAX_HISTORY, NAVIGATIONS as TRACKER_NAVIGATIONS, Navigations, RECENT_MS, REDIRECT_MS } from '../src/navigation.js';
+import { CAUSE_MS, HASH_QUIET_MS, MAX_HISTORY, NAVIGATIONS as TRACKER_NAVIGATIONS, Navigations, RECENT_MS,
+  SUBMIT_LOAD_MS, REDIRECT_MS } from '../src/navigation.js';
 
 const START = 1_000_000;
 
@@ -53,10 +54,21 @@ test('a page change a click caused is that click’s, while its screenshot waits
   assert.equal(nav.page(changed(START + 1000 + CAUSE_MS - 1, 'https://app.test/a', 'push'), click), null);
   // A link: the new document's navigation began at once.
   assert.equal(nav.page(arrived(START + 1010, 'https://app.test/b'), null), null);
-  // Long after the click, with its screenshot taken.
-  assert.ok(nav.page(changed(START + 1000 + RECENT_MS + 1, 'https://app.test/c', 'push'), null));
-  // Still waiting, but too long after it.
-  assert.ok(nav.page(changed(START + 1000 + CAUSE_MS + 1, 'https://app.test/d', 'push'), click));
+  // A slow single-page app: long after the click, still the click's, until
+  // the person does something else.
+  assert.equal(nav.page(changed(START + 1000 + RECENT_MS + 1, 'https://app.test/c', 'push'), null), null);
+  assert.equal(nav.page(changed(START + 1000 + CAUSE_MS + 1, 'https://app.test/d', 'push'), click), null);
+  // A new page loaded long after it, with no step (an address typed): a step.
+  assert.ok(nav.page(arrived(START + 30000, 'https://app.test/e'), null));
+});
+
+test('the page a submitted form loads within a few seconds is that submit', () => {
+  const nav = tracker();
+  nav.userStep({ t: START + 1000, kind: 'submit' });
+  assert.equal(nav.page(arrived(START + 1000 + 1200, 'https://app.test/done'), null), null);
+  const late = tracker();
+  late.userStep({ t: START + 1000, kind: 'submit' });
+  assert.ok(late.page(arrived(START + 1000 + SUBMIT_LOAD_MS + 1, 'https://app.test/done'), null));
 });
 
 test('an in-app back button is its click; the browser’s back button is a step', () => {

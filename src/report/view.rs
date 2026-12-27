@@ -21,8 +21,11 @@ use std::sync::LazyLock;
 const MAX_TITLE: usize = 120;
 const MAX_HEADER_URL: usize = 300;
 const MAX_TIMELINE_TEXT: usize = 300;
-/// Characters of an element name or typed value in a step description.
+/// Characters of a typed value or a page name in a step description.
 const MAX_STEP_NAME: usize = 80;
+/// Characters of an element's name in a step's row, cut at a word; the
+/// row's tooltip has the whole description.
+const MAX_SHOWN_NAME: usize = 40;
 /// The heading of a session that has neither a page title nor an address.
 const UNTITLED: &str = "Untitled session";
 
@@ -188,6 +191,9 @@ pub struct ReportPage<'a> {
     /// When recording stopped, the same way: the player runs to it, past
     /// the replay's last change, so the last steps can be reached.
     pub end_ms: i64,
+    /// When the replay stopped at its size limit, the same way; past it the
+    /// player says so instead of showing a page that has since changed.
+    pub replay_stopped_ms: Option<i64>,
     /// Where the replay and the video open, in milliseconds after the
     /// recording started; see [`opening_moment`]. `None` opens them at 0.
     pub open_at: Option<i64>,
@@ -207,13 +213,15 @@ pub struct TimelineRow {
     /// for seeking the replay and the video.
     pub at: i64,
     pub time: String,
-    /// The step number, or a symbol for page changes.
+    /// The step number; empty for a note.
     pub marker: String,
     /// The marker is a step number, read out as "Step 3".
     pub numbered: bool,
-    /// CSS class: step, note or nav.
+    /// CSS class: step or note.
     pub class: &'static str,
     pub title: String,
+    /// The whole title, for the row's tooltip, when `title` cut a long name.
+    pub full_title: Option<String>,
     /// Empty when there is nothing more to say: "via /callback".
     pub detail: String,
 }
@@ -275,6 +283,11 @@ impl<'a> ReportPage<'a> {
             rec: std::marker::PhantomData,
             start_ms: rec.started_at.round() as i64,
             end_ms: rec.ended_at.max(rec.started_at).round() as i64,
+            replay_stopped_ms: rec
+                .replay
+                .as_ref()
+                .and_then(|meta| meta.stopped_at)
+                .map(|at| at.round() as i64),
             open_at: opening_at(rec, None),
             replay: None,
             video: None,
@@ -500,7 +513,6 @@ impl ReportPage<'_> {
     /// The icon class of a timeline row that has no step number.
     fn marker_icon(&self, class: &str) -> &'static str {
         match class {
-            "nav" => "i-arrow-forward",
             "note" => "i-edit-note",
             _ => "i-info",
         }
@@ -514,7 +526,6 @@ impl ReportPage<'_> {
         &FONT_FACES
     }
 
-    /// Whether the steps have a replay or a video beside them to seek.
     /// Any notice with something to say: an empty one never draws a box.
     fn has_notices(&self) -> bool {
         self.notices.iter().any(|notice| !notice.trim().is_empty())
@@ -527,6 +538,8 @@ impl ReportPage<'_> {
             + usize::from(!self.shots.is_empty())
     }
 
+    /// Whether the steps have a player beside them to seek: a replay, a
+    /// video, or the screenshots in its place.
     fn has_media(&self) -> bool {
         self.replay.is_some() || self.video.is_some() || !self.shots.is_empty()
     }
@@ -814,6 +827,10 @@ fn console_id(index: usize) -> String {
     format!("console-{}", index + 1)
 }
 
+/// How soon after a click a submit is that click's (its form's submit
+/// button), not a second act.
+const SUBMIT_AFTER_CLICK_MS: Millis = 50.0;
+
 /// What the person did, in order: their steps (page changes they made
 /// among them) and notes, one row each. Problems
 /// are the Console and Network panes' (the header links to them, the
@@ -823,8 +840,18 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
     let mut number = 0;
     // A step shows its page only when it is not the one already shown.
     let mut page = rec.url.as_str();
+    // When the last step was a click: the submit it set off is that click.
+    let mut clicked: Option<Millis> = None;
     let mut rows = Vec::with_capacity(rec.timeline.len());
     for entry in &rec.timeline {
+        if let Entry::Step { kind, .. } = entry {
+            let same_act =
+                *kind == StepKind::Submit && clicked.is_some_and(|t| entry.at() - t <= SUBMIT_AFTER_CLICK_MS);
+            clicked = (*kind == StepKind::Click).then(|| entry.at());
+            if same_act {
+                continue;
+            }
+        }
         let plain = |marker: &str, class, title: String| TimelineRow {
             at: (entry.at() - start).round() as i64,
             time: relative(entry.at(), start),
@@ -832,6 +859,7 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
             numbered: false,
             class,
             title,
+            full_title: None,
             detail: String::new(),
         };
         let row = match entry {
@@ -845,9 +873,14 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
                 ..
             } => {
                 number += 1;
-                let title = match navigation {
-                    Some(navigation) => describe_navigation(*navigation, url, page),
-                    None => describe_step(*kind, element, value.as_deref()),
+                let (title, full_title) = match navigation {
+                    Some(navigation) => (describe_navigation(*navigation, url, page), None),
+                    None => {
+                        let title = describe_step(*kind, element, value.as_deref());
+                        let full = describe_step_named(*kind, element, value.as_deref(), MAX_STEP_NAME);
+                        let full_title = (full != title).then_some(full);
+                        (title, full_title)
+                    }
                 };
                 // The title names the page a page change went to; the
                 // address itself is the Network pane's and the header's.
@@ -865,6 +898,7 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
                 };
                 TimelineRow {
                     numbered: true,
+                    full_title,
                     detail,
                     ..plain(&number.to_string(), "step", title)
                 }
@@ -1250,8 +1284,24 @@ fn megabytes(bytes: u64) -> String {
     format!("{}.{}", count(whole), tenths % 10)
 }
 
-/// "Clicked button “Create project”", "Entered “sam” in textbox “Email”".
+/// "Clicked button “Create project”", "Entered “sam” in textbox “Email”",
+/// with the element's name cut at a word past [`MAX_SHOWN_NAME`].
 pub fn describe_step(kind: StepKind, element: &Element, value: Option<&str>) -> String {
+    describe_step_named(kind, element, value, MAX_SHOWN_NAME)
+}
+
+/// A name cut at a word near `max` characters, with an ellipsis: `Submit
+/// your application for the…`.
+fn short_name(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    let at_word = cut.rfind(' ').filter(|&space| space > cut.len() / 2);
+    format!("{}…", cut[..at_word.unwrap_or(cut.len())].trim_end())
+}
+
+fn describe_step_named(kind: StepKind, element: &Element, value: Option<&str>, name_max: usize) -> String {
     let what = if !element.role.is_empty() {
         element.role.as_str()
     } else if !element.tag.is_empty() {
@@ -1262,7 +1312,7 @@ pub fn describe_step(kind: StepKind, element: &Element, value: Option<&str>) -> 
     let target = if element.name.is_empty() {
         what.to_string()
     } else {
-        format!("{what} “{}”", truncate(&element.name, MAX_STEP_NAME))
+        format!("{what} “{}”", short_name(&element.name, name_max))
     };
     // The extension never sends password values; if one slips through, it
     // still does not reach a report people share.
@@ -1913,6 +1963,56 @@ mod tests {
         assert!(html.contains(rtl), "{html}");
         assert_eq!(page.timeline[0].class, "note");
         assert!(page.timeline[0].title.chars().count() <= MAX_TIMELINE_TEXT + 1);
+    }
+
+    #[test]
+    fn a_click_on_a_submit_button_is_one_step_and_long_names_are_cut_at_a_word() {
+        let click = |t: Millis, name: &str| Record::Step {
+            t,
+            kind: StepKind::Click,
+            element: element("button", name),
+            url: "https://a.test/".into(),
+            value: None,
+            navigation: None,
+        };
+        let submit = |t: Millis| Record::Step {
+            t,
+            kind: StepKind::Submit,
+            element: Element::default(),
+            url: "https://a.test/".into(),
+            value: None,
+            navigation: None,
+        };
+        let long = "Submit your application for the summer internship programme today";
+        let records = [
+            session_start(),
+            click(1_766_570_400_100.0, "Pay 12.00"),
+            submit(1_766_570_400_101.0),
+            // A submit on its own (Enter in a field) is a step.
+            submit(1_766_570_400_900.0),
+            click(1_766_570_401_000.0, long),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        let rows: Vec<_> = page
+            .timeline
+            .iter()
+            .map(|r| (r.marker.as_str(), r.title.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("1", "Clicked button “Pay 12.00”"),
+                ("2", "Submitted element"),
+                ("3", "Clicked button “Submit your application for the…”"),
+            ]
+        );
+        assert_eq!(
+            page.timeline[2].full_title.as_deref(),
+            Some(format!("Clicked button “{long}”").as_str())
+        );
+        let html = page.render().unwrap();
+        assert!(html.contains(&format!(r#"title="Clicked button “{long}”""#)));
     }
 
     #[test]

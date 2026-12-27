@@ -199,7 +199,6 @@
   .timeline li.note .marker { border-style: dashed; border-color: var(--color-outline); }
   .row-title { font-weight: 500; overflow-wrap: anywhere; }
   .detail { color: var(--color-on-surface-variant); font-size: 13px; line-height: 18px; overflow-wrap: anywhere; white-space: pre-wrap; }
-  .timeline li.nav .row-title { color: var(--color-on-surface-variant); }
   /* The console's "Show request" link. */
   .jump { display: inline-flex; align-items: center; gap: 2px; margin-top: 4px; font-size: 13px; font-weight: 500; text-decoration: none; }
   .jump:hover { text-decoration: underline; }
@@ -292,6 +291,9 @@
      has loaded. */
   .replay-status { position: absolute; left: 0; right: 0; top: 50%; z-index: 1; margin: 0; padding: 0 var(--space-panel-x); text-align: center; transform: translateY(-50%); }
   .replay-status:empty { display: none; }
+  /* Past where a replay stopped at its size limit: said over the stage, not
+     a page that has since changed. */
+  .replay-stage[data-stopped-label]::after { content: attr(data-stopped-label); position: absolute; inset: 0; z-index: 1; display: grid; place-items: center; color: var(--color-on-surface-variant); font-size: 13px; background: color-mix(in srgb, var(--color-surface-container-high) 94%, transparent); }
   /* The stage keeps the recorded page's shape (an aspect-ratio from the
      report, its tallest viewport) before and after the replay loads. */
   /* Never taller than most of the window: a tall page (a phone's) is
@@ -371,7 +373,7 @@
 <section class="media" id="media" aria-label="{{ self.media_title() }}"{% if let Some(at) = open_at %} data-open-at="{{ at }}"{% endif %}>
   {% if self.media_count() > 1 %}<div class="media-switch" role="tablist" aria-label="Show" hidden>{% if replay.is_some() %}<button type="button" role="tab" class="media-tab" id="media-tab-replay" aria-controls="replay" aria-selected="true">Replay</button>{% endif %}{% if video.is_some() %}<button type="button" role="tab" class="media-tab" id="media-tab-video" aria-controls="video" aria-selected="false" tabindex="-1">Video</button>{% endif %}{% if !shots.is_empty() %}<button type="button" role="tab" class="media-tab" id="media-tab-shots" aria-controls="shots" aria-selected="false" tabindex="-1">Screenshots</button>{% endif %}</div>{% endif %}
   {% if replay.is_some() %}
-  <section class="panel replay" id="replay" aria-labelledby="replay-title" data-start="{{ start_ms }}" data-end="{{ end_ms }}">
+  <section class="panel replay" id="replay" aria-labelledby="replay-title" data-start="{{ start_ms }}" data-end="{{ end_ms }}"{% if let Some(stopped) = replay_stopped_ms %} data-stopped="{{ stopped }}"{% endif %}>
     <h2 id="replay-title" class="visually-hidden">Replay</h2>
     <div class="replay-stage"{% if let Some(ratio) = stage_ratio %} style="aspect-ratio: {{ ratio }}"{% endif %}><p class="replay-status meta" role="status">Loading the replay…</p><noscript><p class="empty">Turn on JavaScript to play the replay.</p></noscript></div>
     {% if !problems.is_empty() %}<ul class="replay-problems" hidden>{% for mark in problems %}<li data-at="{{ mark.at }}" data-target="{{ mark.target }}">{{ mark.title }}</li>{% endfor %}</ul>{% endif %}
@@ -417,7 +419,7 @@
       {% if self.has_media() %}<button type="button" class="seek" aria-label="Show {{ self.media_name() }} at {{ row.time }}">{{ row.time }}</button>{% else %}<span class="time">{{ row.time }}</span>{% endif %}
       {% if row.numbered %}<span class="marker"><span class="visually-hidden">Step </span>{{ row.marker }}</span>{% else %}<span class="marker icon {{ self.marker_icon(row.class) }}" aria-hidden="true"></span>{% endif %}
       <div>
-        <div class="row-title">{% if row.class == "note" %}<span class="visually-hidden">Note: </span>{% endif %}{{ row.title }}</div>
+        <div class="row-title"{% if let Some(full) = row.full_title %} title="{{ full }}"{% endif %}>{% if row.class == "note" %}<span class="visually-hidden">Note: </span>{% endif %}{{ row.title }}</div>
         {% if !row.detail.is_empty() %}<div class="detail">{{ row.detail }}</div>{% endif %}
       </div>
     </li>
