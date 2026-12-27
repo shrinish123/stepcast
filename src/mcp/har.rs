@@ -3,12 +3,15 @@
 //! same one a report's "Download HAR" saves.
 
 use super::session_view::Loaded;
+use crate::report::remove_stale_partials;
 use anyhow::{Context, Result};
 #[cfg(test)]
 use serde_json::Value;
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+#[cfg(test)]
+use std::fs;
+use std::io::BufWriter;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 #[cfg(test)]
 use crate::report::har::{PAGE_ID, query_string};
@@ -23,31 +26,35 @@ pub fn build(loaded: &Loaded) -> Value {
     crate::report::har::build(&loaded.recording)
 }
 
-/// Writes `session.har` into the session folder and returns its path. The
-/// file is written next to it first, as a new file (never through a link
-/// left there), and moved into place.
+/// Temporary files an export is written into, `.session-XXXXXX.har.partial`.
+const PARTIAL_PREFIX: &str = ".session-";
+const PARTIAL_SUFFIX: &str = ".har.partial";
+
+/// Writes `session.har` into the session folder and returns its path. It is
+/// written to a temporary file of its own first (never through a link left
+/// there) and moved into place, so two exports at once do not touch each
+/// other's. Temporary files left by exports that were killed are removed.
 pub fn write(loaded: &Loaded) -> Result<PathBuf> {
     let path = loaded.dir.join(HAR_FILE);
-    let partial = loaded.dir.join(format!("{HAR_FILE}.partial"));
-    // Left over from an export that was cut short.
-    let _ = fs::remove_file(&partial);
+    remove_stale_partials(&loaded.dir, PARTIAL_PREFIX, PARTIAL_SUFFIX, SystemTime::now());
+    let partial = tempfile::Builder::new()
+        .prefix(PARTIAL_PREFIX)
+        .suffix(PARTIAL_SUFFIX)
+        .tempfile_in(&loaded.dir)
+        .context("creating a temporary file for the HAR")?;
     // Written as it is serialized: a large session is never held whole.
-    let written = File::create_new(&partial)
-        .map_err(anyhow::Error::from)
-        .and_then(|file| {
-            let mut out = BufWriter::new(file);
-            serde_json::to_writer_pretty(&mut out, &crate::report::har::Har(&loaded.recording))?;
-            out.flush()?;
-            Ok(())
-        })
-        .with_context(|| format!("writing {}", partial.display()))
-        .and_then(|()| {
-            fs::rename(&partial, &path).with_context(|| format!("moving it to {}", path.display()))
-        });
-    if written.is_err() {
-        let _ = fs::remove_file(&partial);
-    }
-    written?;
+    // Dropping `partial` on an error removes it.
+    let mut out = BufWriter::new(partial);
+    serde_json::to_writer_pretty(&mut out, &crate::report::har::Har(&loaded.recording))
+        .context("writing the HAR")?;
+    let partial = out
+        .into_inner()
+        .map_err(std::io::IntoInnerError::into_error)
+        .context("writing the HAR")?;
+    partial
+        .persist(&path)
+        .map_err(|err| err.error)
+        .with_context(|| format!("moving the HAR to {}", path.display()))?;
     Ok(path)
 }
 
@@ -183,7 +190,41 @@ mod tests {
         assert_eq!(path, paths.session(SESSION).join(HAR_FILE));
         let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(value["log"]["entries"].as_array().unwrap().len(), 2);
-        assert!(!paths.session(SESSION).join("session.har.partial").exists());
+        assert!(partials(&paths.session(SESSION)).is_empty());
+    }
+
+    fn partials(dir: &std::path::Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".partial"))
+            .collect()
+    }
+
+    #[test]
+    fn exports_at_once_do_not_delete_each_others_file() {
+        let (_tmp, paths) = sample_paths();
+        let dir = paths.session(SESSION);
+        // What an export in progress has, under the name every export once shared.
+        fs::write(dir.join("session.har.partial"), "half").unwrap();
+        let loaded = load(SESSION, &dir).unwrap();
+        write(&loaded).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("session.har.partial")).unwrap(),
+            "half"
+        );
+        fs::remove_file(dir.join("session.har.partial")).unwrap();
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..25 {
+                        write(&loaded).unwrap();
+                    }
+                });
+            }
+        });
+        assert!(partials(&dir).is_empty());
     }
 
     #[test]

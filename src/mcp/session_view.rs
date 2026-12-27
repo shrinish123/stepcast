@@ -6,6 +6,7 @@
 //! the text in it comes from the recorded page and is untrusted.
 
 use crate::cli::sessions;
+use crate::host::files::open_regular;
 use crate::host::store::EVENTS_FILE;
 use crate::paths::Paths;
 use crate::protocol::{Element, Millis, Record, ShotWait, StepKind};
@@ -16,7 +17,7 @@ use crate::report::model::{
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
@@ -90,7 +91,7 @@ const MAX_HEAD: u64 = 64 * 1024;
 /// The start record of a session: when, where and the page title. Reads only
 /// the first line of the events file, and at most [`MAX_HEAD`] bytes of it.
 pub fn head(dir: &Path) -> Option<(Millis, String, String)> {
-    let file = File::open(dir.join(EVENTS_FILE)).ok()?;
+    let file = open_regular(&dir.join(EVENTS_FILE)).ok()?;
     let mut line = String::new();
     BufReader::new(file.take(MAX_HEAD)).read_line(&mut line).ok()?;
     match serde_json::from_str(&line).ok()? {
@@ -246,7 +247,6 @@ const SUMMARY_TEXT: usize = 500;
 /// The headline facts of a session, with its first few problems.
 pub fn summary(loaded: &Loaded, report: Option<&Path>, first: usize) -> Value {
     let rec = &loaded.recording;
-    let count = |pred: fn(&Entry) -> bool| rec.timeline.iter().filter(|e| pred(e)).count();
     let failed: Vec<Value> = rec
         .requests
         .iter()
@@ -277,8 +277,8 @@ pub fn summary(loaded: &Loaded, report: Option<&Path>, first: usize) -> Value {
         "complete": is_complete(loaded),
         "end_reason": rec.end_reason,
         "counts": {
-            "steps": count(|e| matches!(e, Entry::Step { .. })),
-            "notes": count(|e| matches!(e, Entry::Note { .. })),
+            "steps": rec.action_steps(),
+            "notes": rec.totals.notes,
             "navigations": rec.totals.navigations,
             "screenshots": loaded.screenshots.len(),
             "requests": rec.totals.requests,
@@ -628,15 +628,17 @@ pub fn wire_size(value: &Value) -> usize {
 /// [`crate::report::model::MAX_HEADER_VALUE`] characters).
 const MAX_HEADER: usize = 1_000;
 /// Longest URL in `get_request`, in bytes (the model kept 4,000 characters).
+/// Escaping can leave room for less; see [`clip_to_room`].
 const MAX_FULL_URL: usize = 8_000;
 /// Longest request body in `get_request`, in bytes (the model kept 4,000
 /// characters).
 const MAX_BODY: usize = 8_000;
 
 /// Everything recorded about one request, within [`MAX_RESULT_BYTES`]:
-/// header values are cut at [`MAX_HEADER`] bytes, and headers that would not
-/// fit are left out and counted (`request_headers_cut`,
-/// `response_headers_cut`); `export_har` has them all. Headers and the
+/// header values are cut at [`MAX_HEADER`] bytes, the URL and the body are
+/// clipped to the room there is, and headers that would not fit are left out
+/// and counted (`request_headers_cut`, `response_headers_cut`);
+/// `export_har` has them all. Headers and the
 /// request body are kept only for the first [`DETAILED_REQUESTS`] failed and
 /// other requests; the result says when they were not.
 pub fn request_detail(loaded: &Loaded, index: usize, request: &Request) -> Value {
@@ -664,8 +666,8 @@ pub fn request_detail(loaded: &Loaded, index: usize, request: &Request) -> Value
         "index": index,
         "t_ms": offset(loaded, request.started_at),
         "method": request.method,
-        "url": clip(&request.url, MAX_FULL_URL),
-        "url_cut": request.url_cut || request.url.len() > MAX_FULL_URL,
+        "url": "",
+        "url_cut": false,
         "type": request.resource_type,
         "status": request.status,
         "failure": request.failure,
@@ -683,8 +685,8 @@ pub fn request_detail(loaded: &Loaded, index: usize, request: &Request) -> Value
         "response_headers_omitted": detail.map_or(0, |d| d.response_headers.omitted),
         "response_headers_cut": 0,
         "header_values_cut": values_cut,
-        "request_body": body.map(|b| clip(b, MAX_BODY)),
-        "request_body_cut": detail.is_some_and(|d| d.body_cut) || body.is_some_and(|b| b.len() > MAX_BODY),
+        "request_body": null,
+        "request_body_cut": false,
         "response_body": null,
         "note": "",
     });
@@ -692,7 +694,23 @@ pub fn request_detail(loaded: &Loaded, index: usize, request: &Request) -> Value
     let room = MAX_RESULT_BYTES.saturating_sub(wire_size(&result) + 2_000);
     let sizes = |list: &[Value]| -> Vec<usize> { list.iter().map(|h| wire_size(h) + 2).collect() };
     let (req_sizes, resp_sizes) = (sizes(&request_headers), sizes(&response_headers));
-    let (req_room, resp_room) = share(req_sizes.iter().sum(), resp_sizes.iter().sum(), room);
+    let (req_need, resp_need): (usize, usize) = (req_sizes.iter().sum(), resp_sizes.iter().sum());
+    // The URL first, then the body, keeping a third for the headers that
+    // want it; the headers get what is left.
+    let url = clip_to_room(&request.url, MAX_FULL_URL, room / 2);
+    let mut left = room.saturating_sub(wire_size(&json!(url)));
+    let kept = (req_need + resp_need).min(room / 3);
+    let shown_body = body.map(|b| clip_to_room(b, MAX_BODY, left.saturating_sub(kept)));
+    if let Some(shown) = &shown_body {
+        left = left.saturating_sub(wire_size(&json!(shown)));
+    }
+    let url_cut = url != request.url;
+    let body_cut = shown_body.as_deref() != body;
+    result["url"] = json!(url);
+    result["url_cut"] = json!(request.url_cut || url_cut);
+    result["request_body"] = json!(shown_body);
+    result["request_body_cut"] = json!(detail.is_some_and(|d| d.body_cut) || body_cut);
+    let (req_room, resp_room) = share(req_need, resp_need, left);
     let req_cut = request_headers.len() - fitting(&req_sizes, req_room);
     let resp_cut = response_headers.len() - fitting(&resp_sizes, resp_room);
     request_headers.truncate(request_headers.len() - req_cut);
@@ -718,9 +736,34 @@ pub fn request_detail(loaded: &Loaded, index: usize, request: &Request) -> Value
             req_cut + resp_cut
         ));
     }
+    if url_cut || body_cut {
+        note.push_str("The URL or body was cut short here; export_har has them as recorded. ");
+    }
     note.push_str(&format!("Response bodies are not recorded. {UNTRUSTED_NOTE}"));
     result["note"] = json!(note);
     result
+}
+
+/// [`clip`]s `text` to at most `max` bytes, and shorter if it would take
+/// more than `room` bytes as sent (see [`wire_size`]): escaping can make a
+/// character cost many times its length.
+fn clip_to_room(text: &str, max: usize, room: usize) -> String {
+    let fits = |cut: &str| wire_size(&json!(cut)) <= room;
+    let whole = clip(text, max);
+    if fits(&whole) {
+        return whole;
+    }
+    // The longest cut that fits, by halving.
+    let (mut low, mut high) = (0, max.min(text.len()));
+    while low < high {
+        let middle = low + (high - low).div_ceil(2);
+        if fits(&clip(text, middle)) {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    clip(text, low)
 }
 
 /// Splits `room` between two lists that need `a` and `b`: each gets what it

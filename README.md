@@ -48,8 +48,9 @@ Nightly; on Linux also Dev). On Linux it looks in `$XDG_CONFIG_HOME` (default
 Chrome and Chromium read before `$XDG_CONFIG_HOME`: if you set it, register
 with `stepcast install --user-data-dir "$CHROME_CONFIG_HOME/google-chrome"` (or
 `chromium`, and so on; see below). Chromium installed as a snap or Flatpak is
-not supported, as its sandbox keeps it from reading that folder. Run it again after moving the binary.
-`stepcast uninstall` removes the registration and keeps your sessions.
+not supported, as its sandbox keeps it from reading that folder. Run it again
+after moving the binary. `stepcast uninstall` removes the registration and keeps
+your sessions.
 
 Then load the extension: open `chrome://extensions`, turn on Developer mode,
 click "Load unpacked" and choose the `extension/` folder. Do this in every

@@ -107,7 +107,8 @@ fn tool_definitions_suit_mcp_clients() {
         assert_eq!(tool.input_schema["additionalProperties"], false, "{name}");
         assert_eq!(tool.output_schema.as_ref().unwrap()["type"], "object", "{name}");
         let annotations = tool.annotations.as_ref().unwrap();
-        assert_eq!(annotations.destructive_hint, Some(false), "{name}");
+        // Only the export replaces something: the session.har before it.
+        assert_eq!(annotations.destructive_hint, Some(name == "export_har"), "{name}");
         assert!(tool.title.is_some(), "{name}");
     }
     let reading = [
@@ -856,7 +857,14 @@ fn stop_recording_returns_every_stopped_session_with_counts() {
     assert_eq!(sessions[1]["session"], NEWER);
     assert_eq!(sessions[1]["report"], report.display().to_string());
     assert_eq!(sessions[1]["complete"], true);
-    assert_eq!(sessions[1]["steps"], 3);
+    // The note is not a step, here as in get_summary.
+    assert_eq!(sessions[1]["steps"], 2);
+    assert_eq!(sessions[1]["notes"], 1);
+    // Read once: the reading tools called next find it in memory.
+    assert_eq!(tools.cached(), [SESSION, NEWER].map(|name| paths.session(name)));
+    let summary = ok(&tools, "get_summary", json!({"session": NEWER}));
+    assert_eq!(summary["counts"]["steps"], 2);
+    assert_eq!(summary["counts"]["notes"], 1);
     assert_eq!(sessions[1]["failed_requests"], 1);
     assert_eq!(sessions[1]["console_errors"], 1);
     assert_eq!(sessions[1]["dropped_events"], 0);
@@ -901,7 +909,8 @@ fn stop_recording_lists_sessions_saved_without_a_report() {
     assert_eq!(sessions[0]["report"], Value::Null);
     // The reading tools work on a session saved without a report.
     assert_eq!(sessions[0]["complete"], true);
-    assert_eq!(sessions[0]["steps"], 3);
+    assert_eq!(sessions[0]["steps"], 2);
+    assert_eq!(sessions[0]["notes"], 1);
     assert_eq!(sessions[1]["report"], report.display().to_string());
     let summary = ok(&tools, "get_summary", json!({"session": failure.session}));
     assert_eq!(summary["report"], Value::Null);
@@ -1320,4 +1329,117 @@ fn steps_show_page_changes_joined_in_one_row() {
     let summary = ok(&tools, "get_summary", json!({"session": NEWER}));
     assert_eq!(summary["counts"]["navigations"], 3);
     assert_eq!(summary["omitted"]["navigations"], 0);
+}
+
+#[test]
+fn summary_counts_steps_and_notes_past_the_listed_rows() {
+    use crate::protocol::Record;
+    use crate::report::model::LISTED_STEPS;
+    let (_tmp, paths, tools) = setup();
+    let dir = paths.session(NEWER);
+    fs::create_dir_all(&dir).unwrap();
+    let mark = serde_json::to_string(&Record::Mark {
+        t: 1.0,
+        text: "n".into(),
+    })
+    .unwrap();
+    fs::write(
+        dir.join("events.jsonl"),
+        format!("{mark}\n").repeat(LISTED_STEPS + 3),
+    )
+    .unwrap();
+    let summary = ok(&tools, "get_summary", json!({"session": NEWER}));
+    assert_eq!(summary["counts"]["notes"], LISTED_STEPS + 3);
+    assert_eq!(summary["counts"]["steps"], 0);
+}
+
+#[test]
+fn get_request_clips_a_url_and_body_that_escaping_makes_huge() {
+    use crate::protocol::Record;
+    let (_tmp, paths, tools) = setup();
+    let dir = paths.session(NEWER);
+    fs::create_dir_all(&dir).unwrap();
+    // Each control character is sent as 13 bytes.
+    let record = Record::Cdp {
+        t: 1.0,
+        method: "Network.requestWillBeSent".into(),
+        params: json!({"requestId": "1", "type": "Fetch", "request": {
+            "method": "POST",
+            "url": format!("https://app.test/{}", "p".repeat(3_900)),
+            "headers": {"X-One": "v".repeat(2_000)},
+            "postData": "\u{1}".repeat(4_000),
+        }}),
+    };
+    let text = serde_json::to_string(&record).unwrap() + "\n";
+    fs::write(dir.join("events.jsonl"), text).unwrap();
+    let args = json!({"session": NEWER, "index": 0});
+    let size = sent_size(&tools, "get_request", args.clone());
+    assert!(size < CLIENT_LIMIT, "{size} bytes");
+    let detail = ok(&tools, "get_request", args);
+    assert!(
+        super::session_view::wire_size(&detail) <= super::session_view::MAX_RESULT_BYTES,
+        "{}",
+        super::session_view::wire_size(&detail)
+    );
+    assert_eq!(detail["request_body_cut"], true);
+    let body = detail["request_body"].as_str().unwrap();
+    assert!(
+        body.starts_with('\u{1}') && body.contains("more bytes"),
+        "{}",
+        body.len()
+    );
+    // The URL and the one header still fit whole.
+    assert_eq!(detail["url"].as_str().unwrap().len(), 17 + 3_900);
+    assert_eq!(detail["url_cut"], false);
+    assert_eq!(detail["request_headers_cut"], 0);
+    assert!(detail["note"].as_str().unwrap().contains("cut short here"));
+}
+
+#[test]
+fn links_inside_a_session_folder_are_not_followed() {
+    use std::os::unix::fs::symlink;
+    for file in ["events.jsonl", "meta.json"] {
+        let (tmp, paths, tools) = setup();
+        let inside = paths.session(SESSION).join(file);
+        let outside = tmp.path().join(file);
+        fs::rename(&inside, &outside).unwrap();
+        symlink(&outside, &inside).unwrap();
+        if file == "events.jsonl" {
+            let e = err(&tools, "get_summary", json!({"session": SESSION}));
+            assert!(e.contains("not a regular file"), "{e}");
+            assert!(crate::report::build(&paths.session(SESSION)).is_err());
+            let listed = ok(&tools, "list_sessions", json!({}));
+            assert_eq!(listed["items"][0]["url"], Value::Null);
+        } else {
+            let summary = ok(&tools, "get_summary", json!({"session": SESSION}));
+            assert!(
+                summary["meta_problem"]
+                    .as_str()
+                    .is_some_and(|p| p.contains("could not be read")),
+                "{summary}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_linked_screenshot_folder_is_not_followed() {
+    let (tmp, paths, tools) = setup();
+    let inside = paths.session(SESSION).join("shots");
+    let outside = tmp.path().join("shots");
+    fs::rename(&inside, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &inside).unwrap();
+    let e = err(&tools, "get_screenshot", json!({"session": SESSION}));
+    assert!(e.contains("missing from the session folder"), "{e}");
+}
+
+#[test]
+fn a_huge_offset_reads_as_the_end() {
+    let (_tmp, _paths, tools) = setup();
+    for offset in [json!(1e30), json!(u64::MAX), json!(1_000)] {
+        let page = ok(&tools, "get_steps", json!({"offset": offset}));
+        assert_eq!(page["offset"], page["total"], "{offset}");
+        assert_eq!(page["returned"], 0);
+        assert_eq!(page["next_offset"], Value::Null);
+    }
 }
