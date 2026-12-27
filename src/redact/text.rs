@@ -56,6 +56,7 @@
 use super::html::EscapeMap;
 use super::rules::{self, KeyContext, ProseRule};
 use super::{MASK, MAX_NESTING, Redactor, is_masked, url};
+use aho_corasick::AhoCorasick;
 use base64::Engine;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use regex::Regex;
@@ -133,6 +134,12 @@ const ENTITIES: [(&str, char); 21] = [
     ("\u{FF1A}", ':'),
     ("\u{FF1D}", '='),
 ];
+
+/// [`ENTITIES`] in one automaton: a text full of `&` (a long query string)
+/// is read once for all of them, not once for each.
+static ENTITY_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    AhoCorasick::new(ENTITIES.iter().map(|(entity, _)| entity)).expect("entities form a valid automaton")
+});
 
 /// The separators of [`ENTITIES`]: `:` and `=` as HTML character references
 /// (`password&#58; …`) and in full width (`password：…`, U+FF1A and U+FF1D).
@@ -730,7 +737,7 @@ impl Redactor {
         }
         let has_entities = text.contains(['&', '\\', '\u{FF1A}', '\u{FF1D}'])
             && super::html::fits(text)
-            && ENTITIES.iter().any(|(entity, _)| text.contains(entity));
+            && ENTITY_MATCHER.is_match(text);
         let (secrets, spans): (Vec<(String, String)>, Vec<Range<usize>>) = if has_entities {
             let (decoded, offsets) = decode_entities(text);
             key_value_spans(&decoded)
