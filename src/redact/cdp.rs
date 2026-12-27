@@ -7,11 +7,12 @@
 // module is updated.
 #![allow(clippy::collapsible_if)]
 
-use super::rules::{self, KeyContext};
-use super::{Redactor, Verdict};
+use super::rules::{self, KeyContext, ProseRule};
+use super::{MASK, Redactor, Verdict};
 use base64::Engine;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
+use std::ops::Range;
 
 pub(super) fn redact(r: &mut Redactor, method: &str, params: &mut Value) -> Verdict {
     let Some(fields) = params.as_object_mut() else {
@@ -21,6 +22,9 @@ pub(super) fn redact(r: &mut Redactor, method: &str, params: &mut Value) -> Verd
         return Verdict::Drop;
     };
     general_pass(r, params, handled);
+    if method == "Log.entryAdded" {
+        worker_console_entry(r, params);
+    }
     Verdict::Keep
 }
 
@@ -126,6 +130,8 @@ fn apply_rules(
             {
                 console_args(r, args);
             }
+            // A worker's console text is read again after the general pass
+            // ([`worker_console_entry`]).
             &[]
         }
         "Runtime.exceptionThrown" => &[],
@@ -201,6 +207,180 @@ fn console_args(r: &mut Redactor, args: &mut [Value]) {
         }
         pending = string_arg(arg).and_then(secret_named_at_end);
     }
+}
+
+/// Masks, in a worker's `Log.entryAdded` text as the general pass left it,
+/// the console arguments that are the values of secrets named before them
+/// ([`worker_console_text`]). Running after the text pass, it only adds
+/// masks to what that pass made of the text. Only a worker's entries hold
+/// console arguments as text; the others are Chrome's own sentences.
+fn worker_console_entry(r: &mut Redactor, params: &mut Value) {
+    let Some(entry) = params.get_mut("entry").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if entry.get("source").and_then(Value::as_str) != Some("worker") {
+        return;
+    }
+    if let Some(Value::String(text)) = entry.get_mut("text") {
+        if let Some(masked) = worker_console_text(r, text) {
+            *text = masked;
+        }
+    }
+}
+
+/// Masks the values of secrets named in a worker's console message, as
+/// Chrome copies a dedicated worker's console into the page's
+/// `Log.entryAdded` (`source: "worker"`): one text, the arguments joined by
+/// single spaces, a format string left as it is and its arguments after it
+/// (`console.log("password: %s", pw)` is `password: %s hunter2`), objects as
+/// `[object Object]`. Where one argument ends and the next starts is lost,
+/// so they are read back from the words, as [`console_args`] reads them:
+/// - a placeholder labelled by a secret's name (`password: %s`) takes an
+///   argument after the format string; as where the format string ends is
+///   not known either, every word from the one it would take to the end is
+///   masked;
+/// - a word that names a secret, alone or with the word before it (`API
+///   key`), and with or without `:`, `=`, `is` (`password`, `token:`,
+///   `OTP is`), labels the next word. A labelled value is read as prose as
+///   the `key: value` pass reads it ([`rules::prose_rule`]). After a bare
+///   name the next word may as well be the rest of a sentence (`password
+///   reset email sent`), so a plain word is masked only where it can hold a
+///   password and the text is nothing but the name and that word
+///   (`console.log("password", "sunshine")`); a value of any other shape (a
+///   token, a number, symbols) is masked wherever it is.
+///
+/// Masks already in the text are kept and never read as values. Returns the
+/// masked text, or `None` if nothing was masked.
+fn worker_console_text(r: &mut Redactor, text: &str) -> Option<String> {
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    for piece in text.split(' ') {
+        pieces.push(start..start + piece.len());
+        start += piece.len() + 1;
+    }
+    let word = |i: usize| &text[pieces[i].clone()];
+    // What to mask, each span with the name it is masked under, and which
+    // pieces are values already.
+    let mut spans: Vec<(Range<usize>, String)> = Vec::new();
+    let mut values = vec![false; pieces.len()];
+
+    // A format string's labelled placeholders take the words after it.
+    let mut text_start = 0;
+    let mut taken = 0;
+    let mut labelled: Option<(usize, String)> = None;
+    for (at, placeholder) in placeholders(text) {
+        if placeholder != "%%" {
+            if labelled.is_none() {
+                labelled = secret_named_at_end(&text[text_start..at]).map(|name| (taken, name));
+            }
+            taken += 1;
+        }
+        text_start = at + placeholder.len();
+    }
+    if let Some((nth, name)) = labelled {
+        let after = (0..pieces.len()).filter(|&i| pieces[i].start > text_start);
+        for i in after.skip(nth) {
+            values[i] = true;
+            spans.push((pieces[i].clone(), name.clone()));
+        }
+    }
+
+    // A secret's name labels the word after it.
+    let last = pieces.len() - 1;
+    for i in 0..last {
+        let value_at = i + 1;
+        if values[i] || values[value_at] {
+            continue;
+        }
+        // The value without the quotes, brackets and comma around it, as
+        // in `{password: 'hunter2'}` or `token: abc, user: sam`.
+        let value = word(value_at);
+        let opened = value.trim_start_matches(['\'', '"', '`', '(', '[', '{']);
+        let inner = opened.trim_end_matches(['\'', '"', '`', ')', ']', '}', ',', ';']);
+        if inner.is_empty() || value.contains(MASK) {
+            continue;
+        }
+        // A word with a value in it (`token=abc`, `[redacted]`) labels nothing.
+        let names_only =
+            |word: &str| !word.trim_end_matches([':', '=']).contains([':', '=']) && !word.contains(MASK);
+        let label = word(i);
+        if !names_only(label) {
+            continue;
+        }
+        let (name, label_start) = match secret_named_at_end(label) {
+            Some(name) => (name, pieces[i].start),
+            None if i > 0 && names_only(word(i - 1)) => {
+                match secret_named_at_end(&text[pieces[i - 1].start..pieces[i].end]) {
+                    Some(name) => (name, pieces[i - 1].start),
+                    None => continue,
+                }
+            }
+            None => continue,
+        };
+        // `Authorization: Bearer …` is left to the text pass, which keeps the
+        // scheme; a name that may hold a secret of a known shape (`card`)
+        // masks only a value of that shape.
+        if rules::is_authorization_key(&name)
+            || rules::is_auth_scheme(inner)
+            || inner.get(..2).is_some_and(super::text::is_format_placeholder)
+            || (!rules::is_sensitive_key(&name, KeyContext::Data) && !rules::is_shaped_secret(&name, inner))
+        {
+            continue;
+        }
+        let separated =
+            label.ends_with([':', '=']) || ["is", "was"].iter().any(|verb| label.eq_ignore_ascii_case(verb));
+        let rule = rules::prose_rule(&name);
+        let value_start = pieces[value_at].start + (value.len() - opened.len());
+        if rule == ProseRule::Never && (separated || label_start == 0) {
+            // A phrase runs to the end of the text.
+            spans.push((value_start..text.len(), name));
+            break;
+        }
+        let core = inner.trim_matches(|c: char| !c.is_alphanumeric());
+        if core.is_empty()
+            || rules::is_prose_word(core)
+            || (rules::is_counter_key(&name) && core.bytes().all(|b| b.is_ascii_digit()))
+            || rules::is_ordinary_value_for(&name, inner)
+            // A GraphQL variable: `login(password: $password)`.
+            || inner.starts_with('$')
+        {
+            continue;
+        }
+        let alone = label_start == 0 && value_at == last;
+        let plain = core.len() <= 16 && core.bytes().all(|b| b.is_ascii_alphabetic());
+        let small_count = core.len() <= 3 && core.bytes().all(|b| b.is_ascii_digit());
+        // A sentence goes on after a value with nothing closing it.
+        let continues = value_at < last
+            && inner.len() == opened.len()
+            && word(value_at + 1).starts_with(|c: char| c.is_ascii_lowercase());
+        let prose = match rule {
+            ProseRule::ProseWordsOnly => plain && !separated && !alone,
+            _ if (plain || small_count) && continues => true,
+            _ => plain && !separated,
+        };
+        if !prose {
+            values[value_at] = true;
+            spans.push((value_start..value_start + inner.len(), name));
+        }
+    }
+
+    if spans.is_empty() {
+        return None;
+    }
+    spans.sort_by_key(|(span, _)| span.start);
+    let mut masked = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (span, name) in spans {
+        let secret = &text[span.clone()];
+        if span.start < copied || secret.is_empty() || super::is_masked(secret) {
+            continue;
+        }
+        masked.push_str(&text[copied..span.start]);
+        masked.push_str(&r.mask_as(secret, rules::recall_for(&name)));
+        copied = span.end;
+    }
+    masked.push_str(&text[copied..]);
+    Some(masked)
 }
 
 /// The text of a string console argument (`{"type": "string", "value": …}`).
@@ -840,6 +1020,124 @@ mod tests {
             assert!(!v.to_string().contains("SECRET"), "{v}");
         }
         assert_eq!(console["args"][0]["value"], format!("auth Bearer {MASK}"));
+    }
+
+    /// A worker's `Log.entryAdded` entry as Chrome 160 sends it for a
+    /// dedicated worker's console call, with `text` in place.
+    fn worker_entry(text: &str) -> serde_json::Value {
+        json!({"entry": {"source": "worker", "level": "info", "text": text,
+            "timestamp": 1798339153087.129, "url": "http://127.0.0.1:8000/worker.js", "lineNumber": 1,
+            "stackTrace": {"callFrames": [{"functionName": "", "scriptId": "3",
+                "url": "http://127.0.0.1:8000/worker.js", "lineNumber": 1, "columnNumber": 8}]},
+            "workerId": "FE814BE6C39669ED9B5ABC99EC90106E"}})
+    }
+
+    fn worker_text(r: &mut Redactor, text: &str) -> String {
+        let mut p = worker_entry(text);
+        assert_eq!(r.redact_cdp_event("Log.entryAdded", &mut p), Verdict::Keep);
+        p["entry"]["text"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn worker_console_arguments_in_log_entries_are_masked() {
+        // The texts are what Chrome sent for each call, in the comment.
+        for (text, masked) in [
+            // console.log('password', 'x')
+            ("password x", "password [redacted]"),
+            // console.log('password', secret) in the bench `frames` page
+            ("password SECRET_WORKER_CONSOLE_7f3a9c21", "password [redacted]"),
+            ("Password: hunter2", "Password: [redacted]"),
+            // console.log('token:', t)
+            ("token: SECRET_T_2", "token: [redacted]"),
+            // console.log('api_key=', k)
+            ("api_key= SECRET_K_3", "api_key= [redacted]"),
+            ("API key SECRET_K_3", "API key [redacted]"),
+            ("pin 4321", "pin [redacted]"),
+            ("card 4111 1111 1111 1111", "card [redacted]"),
+            ("card 4111111111111111", "card [redacted]"),
+            ("upi pin 4321 entered", "upi pin [redacted] entered"),
+            // A secret's name in the middle: console.log('user', 'ana', 'password', pw, 'ok')
+            (
+                "user ana password SECRET_PW_1 ok",
+                "user ana password [redacted] ok",
+            ),
+            (
+                "login user: ana password: SECRET_PW_1 ok",
+                "login user: ana password: [redacted] ok",
+            ),
+            (
+                "round 3 session abc123def456 token: SECRET_T_2 done",
+                "round 3 session [redacted] token: [redacted] done",
+            ),
+            // A format string is not applied: console.log('password: %s', pw)
+            ("password: %s SECRET_PW_1", "password: %s [redacted]"),
+            // console.log('user %s password %s', 'ana', '', pw): an empty argument is a word too.
+            (
+                "user %s password %s ana  SECRET_PW_1",
+                "user %s password %s ana  [redacted]",
+            ),
+            // Where the format string ends is not known: what follows its placeholder is masked.
+            (
+                "password: %s, thanks ana SECRET_PW_1",
+                "password: %s, [redacted] [redacted] [redacted]",
+            ),
+            ("mnemonic abandon ability able about", "mnemonic [redacted]"),
+            // console.log({password: p}) is `[object Object]`; JavaScript-like text of one is masked too.
+            ("{password: 'SECRET_PW_1'}", "{password: '[redacted]'}"),
+            (
+                "{api_key: 'SECRET_K_3', round: 3}",
+                "{api_key: '[redacted]', round: 3}",
+            ),
+            // The text pass still runs.
+            (
+                "WORKER round 3: Authorization: Bearer SECRET_WORKER_LOGTEXT_7f3a9c21",
+                "WORKER round 3: Authorization: Bearer [redacted]",
+            ),
+            ("Error: boom api_key=SECRET_K_3", "Error: boom api_key=[redacted]"),
+        ] {
+            let mut r = Redactor::new();
+            assert_eq!(worker_text(&mut r, text), masked, "{text}");
+        }
+        // A masked value is remembered and masked where it shows again.
+        let mut r = Redactor::new();
+        let _ = worker_text(&mut r, "password SECRET_WORKER_CONSOLE_7f3a9c21");
+        let mut later = json!({"type": "log", "args": [{"type": "string", "value": "sent SECRET_WORKER_CONSOLE_7f3a9c21"}]});
+        let _ = r.redact_cdp_event("Runtime.consoleAPICalled", &mut later);
+        assert!(!later.to_string().contains("SECRET"), "{later}");
+    }
+
+    #[test]
+    fn ordinary_worker_log_lines_are_kept() {
+        for text in [
+            "password reset email sent",
+            "change your password here",
+            "password is required",
+            "Token refreshed",
+            "token expired, signing in again",
+            "session 3 updates",
+            "token 1 of 3",
+            "please note your recovery phrase now",
+            "[object Object]",
+            "[object Object] 1,a",
+            "n 3 true null undefined",
+            "WORKER round 3 done",
+            "password: %s",
+            "pwd: /home/sam/project",
+            "login(password: $password, otp: $otp)",
+            "Card added",
+            "card 3 of 5",
+            "KEEP_added_item token=[redacted] KEEP_added_item",
+            "KEEP_label API key panel KEEP_label API key panel",
+        ] {
+            let mut r = Redactor::new();
+            assert_eq!(worker_text(&mut r, text), text);
+            assert_eq!(r.count(), 0, "{text}");
+        }
+        // Other entries are Chrome's own sentences, which only the text pass reads.
+        let text = "[DOM] Input elements should have autocomplete attributes (suggested: \"current-password\"): (More info: https://goo.gl/9p2vKq)";
+        let mut p = json!({"entry": {"source": "rendering", "level": "verbose", "text": text}});
+        let _ = Redactor::new().redact_cdp_event("Log.entryAdded", &mut p);
+        assert_eq!(p["entry"]["text"], text);
     }
 
     #[test]
