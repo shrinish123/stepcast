@@ -348,7 +348,7 @@ test('typing not yet sent is sent when the page is hidden or goes away', () => {
       page.document.visibilityState = 'hidden';
       page.document.dispatch('visibilitychange', {});
     },
-    (page) => page.window.dispatch('pagehide', {}),
+    (page) => page.window.dispatch('pagehide', { isTrusted: true }),
   ]) {
     const page = loadPage();
     const box = editor('draft');
@@ -366,7 +366,7 @@ test('typing sent as the page goes away says so; other steps do not', () => {
   field.value = 'shoes';
   page.fire('change', field);
   field.value = 'red shoes';
-  page.window.dispatch('pagehide', {});
+  page.window.dispatch('pagehide', { isTrusted: true });
   assert.deepEqual(
     page.sent.map((m) => [m.kind, m.value ?? null, m.leaving ?? false]),
     [
@@ -382,7 +382,7 @@ test('typing sent as the page goes away says so; other steps do not', () => {
   const box = new FakeElement('input', { attrs: { name: 'query' }, props: { value: '' } });
   inner.fire('focusin', box);
   box.value = 'socks';
-  inner.window.dispatch('pagehide', {});
+  inner.window.dispatch('pagehide', { isTrusted: true });
   assert.equal(inner.sent.length, 1);
   assert.equal(inner.sent[0].leaving, undefined);
 });
@@ -495,17 +495,17 @@ test('an answer that comes after the listener was armed again does not disarm it
 
 test('a page back from the back/forward cache disarms, unless it is armed again', () => {
   const page = loadPage();
-  page.window.dispatch('pagehide', { persisted: true });
-  page.window.dispatch('pageshow', { persisted: true });
+  page.window.dispatch('pagehide', { isTrusted: true, persisted: true });
+  page.window.dispatch('pageshow', { isTrusted: true, persisted: true });
   assert.equal(listenerCount(page), 0);
 
   const again = loadPage();
-  again.window.dispatch('pagehide', { persisted: true });
+  again.window.dispatch('pagehide', { isTrusted: true, persisted: true });
   again.inject();
-  again.window.dispatch('pageshow', { persisted: true });
+  again.window.dispatch('pageshow', { isTrusted: true, persisted: true });
   assert.notEqual(listenerCount(again), 0);
   // A page that was never in the cache is left alone.
-  again.window.dispatch('pageshow', { persisted: false });
+  again.window.dispatch('pageshow', { isTrusted: true, persisted: false });
   assert.notEqual(listenerCount(again), 0);
 });
 
@@ -608,7 +608,7 @@ test('whether an editor or field is marked is noted when typed in, not when sent
   field.value = 'private title';
   field.parentElement = null;
   field.parentNode = null;
-  form.window.dispatch('pagehide', {});
+  form.window.dispatch('pagehide', { isTrusted: true });
   assert.deepEqual(form.sent.map((m) => m.value), ['[redacted]']);
 });
 
@@ -739,7 +739,7 @@ test('an element is not named by marked text', () => {
 });
 
 test('typing in a focused field with no change event yet is sent when disarmed or the page goes away', () => {
-  for (const leave of [(page) => page.context.__stepcastDisarm(), (page) => page.window.dispatch('pagehide', {})]) {
+  for (const leave of [(page) => page.context.__stepcastDisarm(), (page) => page.window.dispatch('pagehide', { isTrusted: true })]) {
     const page = loadPage();
     const field = new FakeElement('input', { attrs: { name: 'title' }, props: { value: '' } });
     const pin = new FakeElement('input', { attrs: { name: 'pin' }, props: { value: '' } });
@@ -892,7 +892,7 @@ test('typing a page script reports first is still timed at its first keystroke',
   field.value = 'Draft';
   page.fire('input', field);
   page.now = 4_000;
-  page.window.dispatch('pagehide', {});
+  page.window.dispatch('pagehide', { isTrusted: true });
   assert.deepEqual(page.sent.map((m) => [m.kind, m.t, m.value]), [['input', 1_000, 'Draft']]);
 });
 
@@ -1114,12 +1114,12 @@ test('changes of the address within the document are reported with the entries t
   page.now = 5000;
   page.location.href = 'https://app.test/projects/1';
   navigation.currentEntry = { key: 'k1', index: 1 };
-  navigation.dispatch('currententrychange', { navigationType: 'push', from: { index: 0 } });
+  navigation.dispatch('currententrychange', { isTrusted: true, navigationType: 'push', from: { index: 0 } });
   navigation.currentEntry = { key: 'k1', index: 1 };
-  navigation.dispatch('currententrychange', { navigationType: 'replace', from: { index: -1 } });
+  navigation.dispatch('currententrychange', { isTrusted: true, navigationType: 'replace', from: { index: -1 } });
   navigation.currentEntry = { key: 'k0', index: 0 };
   page.location.href = 'https://app.test/page';
-  navigation.dispatch('currententrychange', { navigationType: 'traverse', from: { index: 1 } });
+  navigation.dispatch('currententrychange', { isTrusted: true, navigationType: 'traverse', from: { index: 1 } });
   assert.deepEqual(
     pageReports(page).slice(1).map(({ document, t, how, url, key, index, from }) => ({ document, t, how, url, key, index, from })),
     [
@@ -1134,7 +1134,7 @@ test('a frame inside the page reports no page change', async () => {
   const navigation = fakeNavigation();
   const page = loadPage({ frame: true, performance: timing(1000), navigation });
   await injected();
-  navigation.dispatch('currententrychange', { navigationType: 'push', from: { index: 0 } });
+  navigation.dispatch('currententrychange', { isTrusted: true, navigationType: 'push', from: { index: 0 } });
   assert.deepEqual(pageReports(page), []);
 });
 
@@ -1142,10 +1142,10 @@ test('a disarmed page reports no change, and one back from the back/forward cach
   const navigation = fakeNavigation();
   const page = loadPage({ performance: timing(1000), navigation });
   await injected();
-  page.window.dispatch('pagehide', { persisted: true });
+  page.window.dispatch('pagehide', { isTrusted: true, persisted: true });
   page.now = 9000;
-  page.window.dispatch('pageshow', { persisted: true });
-  navigation.dispatch('currententrychange', { navigationType: 'push', from: { index: 0 } });
+  page.window.dispatch('pageshow', { isTrusted: true, persisted: true });
+  navigation.dispatch('currententrychange', { isTrusted: true, navigationType: 'push', from: { index: 0 } });
   assert.equal(pageReports(page).length, 1, 'stopped, as no recorder armed it again');
   page.inject();
   await injected();
@@ -1155,11 +1155,47 @@ test('a disarmed page reports no change, and one back from the back/forward cach
 test('a page armed again while it was in the back/forward cache reports its return when it is shown', async () => {
   const page = loadPage({ performance: timing(1000), navigation: fakeNavigation() });
   await injected();
-  page.window.dispatch('pagehide', { persisted: true });
+  page.window.dispatch('pagehide', { isTrusted: true, persisted: true });
   page.inject();
   await injected();
   page.now = 9000;
-  page.window.dispatch('pageshow', { persisted: true });
+  page.window.dispatch('pageshow', { isTrusted: true, persisted: true });
   await injected();
   assert.deepEqual(pageReports(page).map(({ t, how }) => [t, how]), [[1000, 'navigate'], [9000, 'back_forward']]);
+});
+
+test('page events a script made up report nothing, and cannot stop the listener', async () => {
+  const navigation = fakeNavigation();
+  const page = loadPage({ performance: timing(1000), navigation });
+  await injected();
+  for (let i = 0; i < 3; i += 1) page.window.dispatch('pageshow', { persisted: true });
+  navigation.dispatch('currententrychange', { navigationType: 'reload', from: { index: 0 } });
+  navigation.dispatch('currententrychange', { navigationType: 'traverse', from: { index: 0 } });
+  page.window.dispatch('pagehide', { persisted: true });
+  page.window.dispatch('pageshow', { persisted: true });
+  await injected();
+  assert.equal(pageReports(page).length, 1, 'only the arrival');
+  page.fire('click', new FakeElement('button', { text: 'Save' }));
+  assert.equal(page.sent.at(-1).kind, 'click', 'still listening');
+});
+
+test('a change of the address while typing is not reported yet says so', async () => {
+  const navigation = fakeNavigation();
+  const page = loadPage({ performance: timing(1000), navigation });
+  await injected();
+  const field = new FakeElement('input', { attrs: { type: 'search' }, props: { value: '' } });
+  page.fire('focusin', field);
+  field.value = 'step';
+  page.fire('input', field);
+  navigation.dispatch('currententrychange', { isTrusted: true, navigationType: 'push', from: { index: 0 } });
+  page.fire('change', field);
+  navigation.dispatch('currententrychange', { isTrusted: true, navigationType: 'push', from: { index: 1 } });
+  assert.deepEqual(pageReports(page).slice(1).map((r) => r.typing), [true, undefined]);
+});
+
+test('a document that took the place of the last one arrives as a replace', async () => {
+  const navigation = { ...fakeNavigation(), activation: { navigationType: 'replace' } };
+  const page = loadPage({ performance: timing(1000), navigation });
+  await injected();
+  assert.equal(pageReports(page)[0].how, 'replace');
 });

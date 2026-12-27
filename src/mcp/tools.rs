@@ -877,7 +877,8 @@ pub fn definitions() -> Vec<ToolDef> {
                  navigations. A page change no click, input or submit caused (an address typed, back \
                  or forward, a reload, a page the app opened by itself) is a step of kind `navigate`, \
                  with `url` (where it went, after any redirect while its screenshot waited) and \
-                 `navigation`: open, back, forward or reload; it has no element. Other page changes of \
+                 `navigation`: open, back, forward or reload; it has no element, and `via` lists \
+                 the addresses it passed on its way, when a redirect took it on. Other page changes of \
                  the tab in a row (redirects, route changes a click made) share one navigation item: \
                  `url` is the last page and, when it stands for more than one, `count` says how many \
                  and `first_url` is the first page. t_ms is the time since the session started. \
