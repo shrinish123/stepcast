@@ -192,6 +192,13 @@ impl Redactor {
 
     /// Counts one masked value and remembers it as `recall` allows.
     fn mask_as(&mut self, secret: &str, recall: Recall) -> String {
+        self.remember_as(secret, recall);
+        self.count += 1;
+        MASK.to_string()
+    }
+
+    /// Remembers a masked value as `recall` allows, without counting it.
+    fn remember_as(&mut self, secret: &str, recall: Recall) {
         let recall = if self.churning_inside && recall != Recall::IfPasswordLike {
             Recall::Never
         } else {
@@ -209,8 +216,6 @@ impl Redactor {
         } else {
             self.memory.remember(secret, recall);
         }
-        self.count += 1;
-        MASK.to_string()
     }
 
     /// Whether a value is a remembered secret or has a token shape, whatever
@@ -779,10 +784,11 @@ impl Redactor {
                         continue;
                     }
                     // Facts about the secret (`type`, `status`, `expires_at`,
-                    // `username`), and what is wrong with it (`{"password":
-                    // {"error": "Too short"}}`), are redacted as ordinary
-                    // fields, not masked.
-                    if rules::is_metadata_key(key) || (error && is_error_key(key)) {
+                    // `username`), and a sentence saying what is wrong with it
+                    // (`{"password": {"error": "Too short"}}`), are redacted
+                    // as ordinary fields, not masked.
+                    if rules::is_metadata_key(key) || (error && is_error_key(key) && is_error_message(child))
+                    {
                         self.redact_field(key, child);
                         continue;
                     }
@@ -1077,9 +1083,15 @@ fn field_name(map: &Map<String, Value>) -> Option<&str> {
 fn holds_bank_account(map: &Map<String, Value>) -> bool {
     // Most objects have no account key, which one byte of each key tells.
     map.keys().any(|key| is_account_key(key))
-        && map
-            .keys()
-            .any(|key| key.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"ifsc")))
+        && map.keys().any(|key| {
+            // `ifsc`, `ifscCode`, `beneficiary_ifsc`, but not `ifscVerified`.
+            let name: String = key
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            name.ends_with("ifsc") || name.ends_with("ifsccode")
+        })
 }
 
 /// Keys that hold an account number beside an IFSC ([`holds_bank_account`]).
@@ -1102,11 +1114,55 @@ fn is_account_number(value: &Value) -> bool {
 
 /// Whether an object under a sensitive key says what is wrong with it, as
 /// form libraries report errors: `{"error": "Too short"}`, `{"errors": […]}`,
-/// or React Hook Form's `{"type": "minLength", "message": "Too short"}`.
+/// or React Hook Form's `{"type": "minLength", "message": "Too short"}` (one
+/// of its rule names as the `type`, not any `type`).
 fn describes_an_error(map: &Map<String, Value>) -> bool {
+    const RULES: [&str; 8] = [
+        "required",
+        "minLength",
+        "maxLength",
+        "min",
+        "max",
+        "pattern",
+        "validate",
+        "value",
+    ];
     map.keys()
         .any(|key| is_error_key(key) && key != "message" && key != "messages")
-        || (map.contains_key("message") && map.contains_key("type"))
+        || (map.contains_key("message")
+            && map
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|rule| RULES.contains(&rule)))
+}
+
+/// Whether an error report's value is a message in words (`"Too short"`,
+/// `["Must have a digit"]`): two words at least, none of them a token, a
+/// number of four digits or more, or a word with digits or symbols that a
+/// password could be (`'Tr0ub4dor&3' is too common`). Anything else under a
+/// sensitive key stays masked.
+fn is_error_message(value: &Value) -> bool {
+    let is_message = |text: &str| {
+        let mut words = 0;
+        let plain = text.split_whitespace().all(|word| {
+            words += 1;
+            let word = word.trim_matches(|c: char| {
+                matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '(' | ')' | '"' | '\'')
+            });
+            let digits = word.bytes().filter(u8::is_ascii_digit).count();
+            word.bytes()
+                .all(|b| b.is_ascii_alphabetic() || b == b'-' || b == b'\'')
+                || (digits == word.len() && digits < 4)
+        });
+        plain && words >= 2
+    };
+    match value {
+        Value::String(text) => is_message(text),
+        Value::Array(items) => {
+            !items.is_empty() && items.iter().all(|item| item.as_str().is_some_and(is_message))
+        }
+        _ => false,
+    }
 }
 
 /// The keys of an error report ([`describes_an_error`]).
@@ -1119,15 +1175,22 @@ fn is_error_key(key: &str) -> bool {
 
 /// Whether an array under `tokens` is a tokenizer's output,
 /// word pieces such as `["Hello", "world"]`, rather than a list of secrets:
-/// two pieces or more, all short strings, none of them token-like or a
-/// mix of letters and digits (`hunter22`).
+/// two pieces or more, all short strings, none of them token-like, a mix of
+/// letters and digits (`hunter22`), a number of four digits or more (backup
+/// codes, `38291047`), or a long word of mixed case (`aZqLmWpRtY`).
 fn is_word_pieces(items: &[Value]) -> bool {
     items.len() >= 2
         && items.iter().all(|item| {
             item.as_str().is_some_and(|piece| {
                 let letters = piece.bytes().any(|b| b.is_ascii_alphabetic());
-                let digits = piece.bytes().any(|b| b.is_ascii_digit());
-                piece.chars().count() <= 24 && !(letters && digits) && !memory::is_token_like(piece)
+                let digits = piece.bytes().filter(u8::is_ascii_digit).count();
+                let mixed_case = piece.bytes().skip(1).any(|b| b.is_ascii_uppercase())
+                    && piece.bytes().any(|b| b.is_ascii_lowercase());
+                piece.chars().count() <= 24
+                    && !(letters && digits > 0)
+                    && digits < 4
+                    && !(mixed_case && piece.len() > 8)
+                    && !memory::is_token_like(piece)
             })
         })
 }

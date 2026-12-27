@@ -153,7 +153,9 @@ fn is_harmless(key: &str) -> bool {
 /// Keys in JSON, form bodies and URLs whose values are secrets. Form keys
 /// such as `card[cvc]` are also checked by their last bracketed part.
 pub fn is_sensitive_key(name: &str, context: KeyContext) -> bool {
-    has_sensitive_bracket(name, context) || is_sensitive_normalized(&normalize(name), context)
+    has_sensitive_bracket(name, context)
+        || is_sensitive_normalized(&normalize(name), context)
+        || ends_in_account_abbreviation(name)
 }
 
 /// `card[cvc]`, `user[password]`: the last bracketed part of a form key.
@@ -171,7 +173,10 @@ pub fn may_hold_secret(name: &str, context: KeyContext) -> bool {
         return false;
     }
     let key = normalize(name);
-    is_shaped_key(&key) || is_sensitive_normalized(&key, context) || has_sensitive_bracket(name, context)
+    is_shaped_key(&key)
+        || is_sensitive_normalized(&key, context)
+        || has_sensitive_bracket(name, context)
+        || ends_in_account_abbreviation(name)
 }
 
 /// Substrings that mark a secret wherever they appear in a normalized key.
@@ -278,18 +283,16 @@ fn is_sensitive_normalized(key: &str, context: KeyContext) -> bool {
         "passport",
     ];
     // Words that are secrets at the end of a key: `_myapp_session`, `connect.sid`,
-    // `card_no`, `account_no`, `acc_no`, `bank_ac_no`, `iban`, `passport_no`,
-    // `panNo`, `panCard`, and driving licence numbers (`dl_number`, `dlNo`).
-    const SUFFIXES: [&str; 17] = [
+    // `card_no`, `account_no`, `acc_no`, `iban`, `passport_no`, `panNo`,
+    // `panCard`, and driving licence numbers (`dl_number`, `dlNo`). `ac_no`
+    // needs its word boundaries: see [`ends_in_account_abbreviation`].
+    const SUFFIXES: [&str; 14] = [
         "session",
         "sid",
         "cardno",
         "accountno",
         "acctno",
         "accno",
-        "acno",
-        "acnum",
-        "acnumber",
         "iban",
         "passportno",
         "panno",
@@ -310,9 +313,7 @@ fn is_sensitive_normalized(key: &str, context: KeyContext) -> bool {
     let base = key.trim_end_matches(|c: char| c.is_ascii_digit());
     let named_secret = SECRET_PARTS_MATCHER.is_match(key)
         || EXACT.contains(&base)
-        || SUFFIXES
-            .iter()
-            .any(|suffix| base.ends_with(suffix) && !is_other_word_ending_in(base, suffix))
+        || SUFFIXES.iter().any(|suffix| base.ends_with(suffix))
         || is_password_suffix(base)
         || is_pin_suffix(base)
         || is_one_time_code(base)
@@ -321,10 +322,51 @@ fn is_sensitive_normalized(key: &str, context: KeyContext) -> bool {
     named_secret && !is_harmless(key)
 }
 
-/// Keys that end in a secret suffix but name something else: a MAC address
-/// number (`macNo`) is not an account number (`ac_no`).
-fn is_other_word_ending_in(key: &str, suffix: &str) -> bool {
-    suffix.starts_with("ac") && key.strip_suffix(suffix).is_some_and(|rest| rest.ends_with('m'))
+/// Keys that end in the words `ac no`, `ac num` or `ac number`, a bank
+/// account number (`ac_no`, `bank_ac_no`, `fromAcNo`, `beneficiaryAcNumber`,
+/// `ACNO`). The words are read from the key as written, since `macNo` and
+/// `MAC_NO` (a MAC address number) end in the same letters.
+fn ends_in_account_abbreviation(name: &str) -> bool {
+    const NUMBERS: [&str; 3] = ["no", "num", "number"];
+    let words = key_words(name);
+    let last = |n: usize| words.len().checked_sub(n).map(|i| words[i].to_ascii_lowercase());
+    match (last(2), last(1)) {
+        (Some(ac), Some(number)) if ac == "ac" && NUMBERS.contains(&number.as_str()) => true,
+        (_, Some(word)) => word
+            .strip_prefix("ac")
+            .is_some_and(|number| NUMBERS.contains(&number)),
+        _ => false,
+    }
+}
+
+/// The words of a key as written: split at separators, at a lowercase letter
+/// or digit followed by a capital (`fromAcNo`), and before the last capital
+/// of a run followed by a lowercase letter (`ACNo` is `AC`, `No`).
+fn key_words(name: &str) -> Vec<&str> {
+    let bytes = name.as_bytes();
+    // Separators are ASCII, so every cut is at a character boundary.
+    let separates = |b: u8| b.is_ascii() && !b.is_ascii_alphanumeric();
+    let mut words = Vec::new();
+    let mut start = 0;
+    for i in 0..=bytes.len() {
+        let boundary = i == bytes.len()
+            || separates(bytes[i])
+            || (i > start
+                && bytes[i].is_ascii_uppercase()
+                && (!bytes[i - 1].is_ascii_uppercase()
+                    || bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase)));
+        if boundary {
+            if i > start {
+                words.push(&name[start..i]);
+            }
+            start = if i < bytes.len() && separates(bytes[i]) {
+                i + 1
+            } else {
+                i
+            };
+        }
+    }
+    words
 }
 
 /// `pass` at the end of a key is a password (`pass1`, `userPass`, `user_pass`),
@@ -792,7 +834,9 @@ impl KeyFacts {
         Self {
             counter: key.ends_with("tokens"),
             authorization: key.ends_with("authorization") || key == "auth",
-            sensitive: has_sensitive_bracket(name, context) || is_sensitive_normalized(&key, context),
+            sensitive: has_sensitive_bracket(name, context)
+                || is_sensitive_normalized(&key, context)
+                || ends_in_account_abbreviation(name),
             shaped: is_shaped_key(&key),
             ordinary: KEYS_WITH_ORDINARY_VALUES
                 .into_iter()
@@ -971,14 +1015,20 @@ pub fn is_credential_after_scheme(value: &str) -> bool {
 /// Whether the word after "password is" is a password rather than a word of
 /// the sentence: six characters at least (the pattern asks for them), not an
 /// ordinary word, and letters with digits or symbols, or digits alone
-/// (`hunter22`, `p@ssword`, `482913`), but not a hyphenated word
-/// (`case-sensitive`) or a range (`10-128`).
+/// (`hunter22`, `p@ssword`, `482913`). Words joined by `-` or `/`, each
+/// plain letters or plain digits, and words in brackets are prose:
+/// `case-sensitive`, `10-128`, `6-digit`, `weak/strong`, `null/undefined`,
+/// `(optional`.
 pub fn is_password_in_prose(value: &str) -> bool {
+    let value = value.trim_start_matches(['(', '[']);
+    let plain_parts = value.split(['-', '/']).all(|part| {
+        part.bytes().all(|b| b.is_ascii_alphabetic()) || part.bytes().all(|b| b.is_ascii_digit())
+    });
     let digits = value.bytes().any(|b| b.is_ascii_digit());
     let letters = value.bytes().any(|b| b.is_ascii_alphabetic());
-    let symbols = value.bytes().any(|b| !b.is_ascii_alphanumeric() && b != b'-');
-    let only_digits = value.bytes().all(|b| b.is_ascii_digit());
-    !is_prose_word(value) && (only_digits || (letters && (digits || symbols)))
+    let symbols = value.bytes().any(|b| !b.is_ascii_alphanumeric());
+    let only_digits = value.len() >= 6 && value.bytes().all(|b| b.is_ascii_digit());
+    !is_prose_word(value) && (only_digits || (!plain_parts && letters && (digits || symbols)))
 }
 
 /// HTTP headers that carry credentials or session state.

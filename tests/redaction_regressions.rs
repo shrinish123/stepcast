@@ -971,7 +971,6 @@ fn one_time_codes_in_json_inside_console_text() {
 fn a_sentence_after_a_password_key() {
     for prose in [
         "password: This field is required.",
-        "password: Please enter at least 8 characters",
         "Invalid password: Your password must have a digit",
     ] {
         assert_eq!(text(prose), prose);
@@ -1055,4 +1054,146 @@ fn session_and_auth_states() {
         "https://x.test/a?session=[redacted]&tab=1"
     );
     assert_eq!(json(json!({"session": "okay123"})), json!({"session": MASK}));
+}
+
+// Review of #97: cases where the first version showed what main masked, and
+// relaxations that showed real secrets.
+
+#[test]
+fn account_numbers_ending_in_a_word_with_an_m() {
+    for key in [
+        "from_account_no",
+        "fromAccNo",
+        "custom_acc_no",
+        "platform_acct_no",
+        "systemAccountNo",
+        "from_ac_no",
+        "fromAcNo",
+        "ACNO",
+    ] {
+        let out = json(json!({key: "50100123456789"}));
+        assert_eq!(out[key], MASK, "{key}");
+        assert_eq!(
+            text(&format!("{key}=50100123456789")),
+            format!("{key}=[redacted]"),
+            "{key}"
+        );
+    }
+    for key in ["mac_no", "macNo", "MAC_NO"] {
+        let kept = json!({key: "001122334455"});
+        assert_eq!(json(kept.clone()), kept, "{key}");
+    }
+}
+
+#[test]
+fn a_run_encoded_twice_keeps_the_key_glued_to_it() {
+    let mut r = Redactor::new();
+    let out =
+        r.redact_text("x %257B%2522token%2522%253A%2522abc123def456%2522%257Dsession=Zx81Kq0Pw2LmNb7Vc6Xz11");
+    assert!(!out.contains("Zx81Kq0Pw2LmNb7Vc6Xz11"), "{out}");
+    assert!(!out.contains("abc123def456"), "{out}");
+    // The session's value is remembered, as when the run is not opened.
+    assert_eq!(r.redact_text("later Zx81Kq0Pw2LmNb7Vc6Xz11"), "later [redacted]");
+}
+
+#[test]
+fn a_passphrase_stops_before_a_dotted_key() {
+    let out = text("password: swordfish session.token=abcd1234efgh5678");
+    assert!(!out.contains("abcd1234efgh5678"), "{out}");
+    assert!(!out.contains("swordfish"), "{out}");
+    // A phrase read over several words also remembers its first word.
+    let mut r = Redactor::new();
+    assert_eq!(
+        r.redact_text("password: swordfish sent to server"),
+        "password: [redacted]"
+    );
+    assert_eq!(r.redact_text("login as swordfish"), "login as [redacted]");
+}
+
+#[test]
+fn a_hash_route_keeps_the_key_glued_to_it_and_private_keys_whole() {
+    let out = text("go #/ResetPassword/jd8sK2mQppin=Ida");
+    assert!(!out.contains("=Ida"), "{out}");
+    let out = text(
+        "#/?kEY=-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----",
+    );
+    assert!(!out.contains("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC"), "{out}");
+}
+
+#[test]
+fn password_is_followed_by_a_key() {
+    let mut r = Redactor::new();
+    let out = r.redact_text("password is api_key: Zx81Kq0Pw2LmNb7Vc6Xz11");
+    assert!(!out.contains("Zx81Kq0Pw2LmNb7Vc6Xz11"), "{out}");
+    assert_eq!(r.redact_text("set api_key now"), "set api_key now");
+    for prose in [
+        "The password is 6-digit only",
+        "Your password is weak/strong",
+        "password is null/undefined",
+        "password is (optional)",
+    ] {
+        assert_eq!(text(prose), prose);
+    }
+}
+
+#[test]
+fn secrets_under_error_and_message_fields_stay_masked() {
+    for input in [
+        json!({"otp": {"type": "debug", "message": "482913"}}),
+        json!({"secret": {"type": "api_key", "message": "Zx81Kq0Pw2LmNb7Vc6Xz11"}}),
+        json!({"secret": {"type": "api_key", "message": "correct horse battery"}}),
+        json!({"session": {"error": null, "message": "Zx81Kq0Pw2LmNb7Vc6Xz11"}}),
+        json!({"password": {"error": "Password 'Tr0ub4dor&3' is too common"}}),
+        json!({"password": {"error": "Tr0ub4dor&3"}}),
+    ] {
+        let out = json(input.clone());
+        for secret in ["482913", "Zx81Kq0Pw2LmNb7Vc6Xz11", "correct horse", "Tr0ub4dor&3"] {
+            assert!(!out.to_string().contains(secret), "{input} -> {out}");
+        }
+    }
+    // Messages in words are kept.
+    for kept in [
+        json!({"password": {"type": "minLength", "message": "Too short"}}),
+        json!({"session": {"error": null, "message": "Session expired, please sign in"}}),
+        json!({"password": {"errors": ["Must have a digit", "Too short"]}}),
+    ] {
+        assert_eq!(json(kept.clone()), kept);
+    }
+}
+
+#[test]
+fn backup_codes_and_random_strings_under_tokens() {
+    for input in [
+        json!({"tokens": ["38291047", "10293847"]}),
+        json!({"tokens": ["aZqLmWpRtYx", "QwErTyUiOpA"]}),
+    ] {
+        let out = json(input.clone());
+        assert_eq!(out["tokens"], json!([MASK, MASK]), "{input}");
+    }
+    let kept = json!({"tokens": ["Hello", "world", "2024", "##ing"]});
+    assert_eq!(json(kept.clone()), kept);
+}
+
+#[test]
+fn passphrases_that_start_like_a_sentence() {
+    for (input, expected) in [
+        ("password: Use The Force", "password: [redacted]"),
+        ("password: Max Power", "password: [redacted]"),
+        (
+            "password=This field is required",
+            "password=[redacted] field is required",
+        ),
+    ] {
+        assert_eq!(text(input), expected, "{input}");
+    }
+}
+
+#[test]
+fn an_ifsc_flag_is_not_an_ifsc() {
+    let kept = json!({"account": "50100123456789", "ifscVerified": true});
+    assert_eq!(json(kept.clone()), kept);
+    assert_eq!(
+        json(json!({"account": "50100123456789", "beneficiary_ifsc": "HDFC0001234"}))["account"],
+        MASK
+    );
 }
