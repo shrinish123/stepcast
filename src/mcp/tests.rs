@@ -150,7 +150,12 @@ fn unknown_tools_and_arguments_are_refused() {
         "{e}"
     );
     let e = err(&tools, "stop_recording", json!({"now": true}));
-    assert!(e.contains("takes no arguments"), "{e}");
+    assert!(
+        e.contains("unknown argument \"now\"") && e.contains("title, description"),
+        "{e}"
+    );
+    let e = err(&tools, "start_recording", json!({"title": "x"}));
+    assert!(e.contains("unknown argument \"title\""), "{e}");
     assert!(err(&tools, "get_steps", json!({"limit": "ten"})).contains("whole number"));
     assert!(err(&tools, "get_steps", json!({"limit": 0})).contains("at least 1"));
     assert!(err(&tools, "get_steps", json!({"limit": 5000})).contains("at most 200"));
