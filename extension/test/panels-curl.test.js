@@ -16,6 +16,16 @@ const context = {};
 vm.runInNewContext(`${part}; this.curlCommand = curlCommand;`, context);
 const { curlCommand } = context;
 
+// The shells these tests run commands in; CI installs zsh on Linux. A
+// missing one fails the test by name rather than leaving it untested.
+const installed = (command) => spawnSync(command, ['--version']).status === 0;
+function need(...commands) {
+  for (const command of commands) assert.ok(installed(command), `${command} is not installed: install it to run this test`);
+}
+
+/** Runs `script` in `shell` and returns the NUL-terminated words it printed. */
+const wordsFrom = (shell, script) => execFileSync(shell, ['-c', script], { encoding: 'utf8' }).split('\0').slice(0, -1);
+
 test('every part of a cURL command is quoted for the shell', () => {
   const dir = mkdtempSync(join(tmpdir(), 'stepcast-curl-'));
   const marker = join(dir, 'ran');
@@ -29,15 +39,21 @@ test('every part of a cURL command is quoted for the shell', () => {
     },
   };
   const command = curlCommand(entry);
-  // Run it with curl swapped for printf, which prints each word it gets on a line of its own.
-  const words = execFileSync('sh', ['-c', command.replace(/^curl /, `printf '%s\\0' `)], { encoding: 'utf8' }).split('\0').slice(0, -1);
+  // Run it with curl swapped for printf, which prints each word it gets, NUL after each.
+  const script = command.replace(/^curl /, `printf '%s\\0' `);
+  need('bash', 'zsh');
+  for (const shell of ['bash', 'zsh']) {
+    assert.deepEqual(wordsFrom(shell, script), [
+      entry.request.url,
+      '-X', entry.request.method,
+      '-H', `X-Evil: ${evil}`,
+      '--data-raw', entry.request.postData.text,
+    ], shell);
+  }
+  // A plain sh may not know $'…' (dash, Ubuntu's sh, does not) and then gets
+  // other words, but it must run nothing from the request either.
+  execFileSync('sh', ['-c', script]);
   assert.equal(existsSync(marker), false, 'nothing in the request ran');
-  assert.deepEqual(words, [
-    entry.request.url,
-    '-X', entry.request.method,
-    '-H', `X-Evil: ${evil}`,
-    '--data-raw', entry.request.postData.text,
-  ]);
 });
 
 test('a GET without a body leaves the method out, HEAD is --head, a compressed answer --compressed', () => {
@@ -48,6 +64,7 @@ test('a GET without a body leaves the method out, HEAD is --head, a compressed a
 });
 
 test('control characters never reach the terminal raw, and run back as the same bytes', () => {
+  need('bash', 'zsh');
   const values = {
     ctrl: 'a\u0003b\u001b[201~c\u0015d\u0004e',
     newline: 'a\nb\r\nc',
@@ -64,7 +81,7 @@ test('control characters never reach the terminal raw, and run back as the same 
     // eslint-disable-next-line no-control-regex -- the control characters are what is checked for
     assert.equal(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(raw), false, `${name}: ${JSON.stringify(command)}`);
     for (const shell of ['bash', 'zsh']) {
-      const words = execFileSync(shell, ['-c', `curl() { printf '%s\\0' "$@"; }; ${command}`], { encoding: 'utf8' }).split('\0').slice(0, -1);
+      const words = wordsFrom(shell, `curl() { printf '%s\\0' "$@"; }; ${command}`);
       assert.deepEqual(words, ['https://a.test/p', '-X', 'POST', '-H', `X-V: ${value}`, '--data-raw', value], `${name} in ${shell}`);
     }
   }
@@ -76,7 +93,7 @@ test('half a surrogate pair is written as U+FFFD', () => {
     const command = curlCommand(entry);
     assert.match(command, /\\xef\\xbf\\xbd/, command);
     assert.doesNotMatch(command, /\\xed\\x[ab]/, command);
-    const words = execFileSync('bash', ['-c', `curl() { printf '%s\\0' "$@"; }; ${command}`], { encoding: 'utf8' }).split('\0').slice(0, -1);
+    const words = wordsFrom('bash', `curl() { printf '%s\\0' "$@"; }; ${command}`);
     assert.deepEqual(words, ['https://a.test/p', '-H', `X-V: ${value.replace(/[\ud800-\udfff]/gu, '\ufffd')}`]);
   }
   // A whole pair is one character, written as its four bytes.
@@ -86,11 +103,12 @@ test('half a surrogate pair is written as U+FFFD', () => {
 // What a person does with a copied command: paste it into an interactive
 // shell. Interactive bash does history expansion (!), also inside $'…', and
 // a raw control character acts before the line is read.
-const shells = ['/bin/bash', '/bin/zsh'].filter((path) => existsSync(path));
-const python = spawnSync('python3', ['--version']).status === 0;
+// paste.py starts these two paths, so on macOS it is the system's bash 3.2.
+const shells = ['/bin/bash', '/bin/zsh'];
 // Bracketed paste came with bash 4.4 (readline 7).
 const bashBrackets = existsSync('/bin/bash') && Number(spawnSync('/bin/bash', ['-c', 'echo ${BASH_VERSINFO[0]}${BASH_VERSINFO[1]}'], { encoding: 'utf8' }).stdout.trim()) >= 44;
-test('pasted into interactive bash and zsh, a command runs curl and nothing else', { skip: !python || shells.length === 0 }, () => {
+test('pasted into interactive bash and zsh, a command runs curl and nothing else', () => {
+  need('python3', ...shells);
   const dir = mkdtempSync(join(tmpdir(), 'stepcast-paste-'));
   const pwned = (name) => join(dir, `PWNED-${name}`);
   const values = {
