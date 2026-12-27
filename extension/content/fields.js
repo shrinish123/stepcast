@@ -20,6 +20,8 @@
 // replaced. Nothing here listens or sends.
 (() => {
   const MAX_NAME = 80;
+  /** How much of a name secret detection reads: past any cut for showing. */
+  const SECRET_NAME_MAX = 400;
   /** What an app marks an element with to keep its text out. */
   const MASK = '[data-stepcast-mask]';
   /** Node.DOCUMENT_FRAGMENT_NODE: what a shadow root is. */
@@ -99,7 +101,14 @@
   const REPLACE_WINDOW_MS = 1000;
   const MAX_KEPT = 64;
 
-  const clip = (text, max = MAX_NAME) => (typeof text === 'string' ? text : '').replace(/\s+/g, ' ').trim().slice(0, max);
+  // A name cut short ends at a word, with an ellipsis, never mid-word.
+  const clip = (text, max = MAX_NAME) => {
+    const flat = (typeof text === 'string' ? text : '').replace(/\s+/g, ' ').trim();
+    if (flat.length <= max) return flat;
+    const cut = flat.slice(0, max - 1);
+    const space = cut.lastIndexOf(' ');
+    return `${(space > max / 2 ? cut.slice(0, space) : cut).trimEnd()}…`;
+  };
   // Attributes, not properties: a form's `id` or `type` property can be one of
   // its controls (a field named "id"), which is not a string.
   const attr = (el, name) => el.getAttribute?.(name) ?? '';
@@ -108,11 +117,16 @@
     return FORM_CONTROL.has(el.tagName) && typeof el.type === 'string' ? el.type.toLowerCase() : '';
   }
 
-  function accessibleName(el) {
+  /**
+   * The element's name, cut to `max` with an ellipsis at a word for showing.
+   * Secret detection reads it whole (SECRET_NAME_MAX): a cut must never
+   * hide a "password" near its end.
+   */
+  function accessibleName(el, max = MAX_NAME) {
     // A marked element's names are page text the app keeps out.
     if (isMasked(el)) return '';
     const label = attr(el, 'aria-label');
-    if (label) return clip(label);
+    if (label) return clip(label, max);
     const labelledBy = attr(el, 'aria-labelledby');
     if (labelledBy) {
       // The labelling elements share the element's document or shadow root.
@@ -123,19 +137,20 @@
           .map((id) => root.getElementById?.(id))
           .map((labelling) => (labelling && !touchesMask(labelling) ? labelling.innerText : ''))
           .join(' '),
+        max,
       );
       if (text) return text;
     }
     const labels = FORM_CONTROL.has(el.tagName) ? [...(el.labels ?? [])] : [];
-    const labelText = clip(labels.map((l) => (touchesMask(l) ? '' : l.innerText)).join(' '));
+    const labelText = clip(labels.map((l) => (touchesMask(l) ? '' : l.innerText)).join(' '), max);
     if (labelText) return labelText;
-    if (el.tagName === 'INPUT' && ['button', 'submit', 'reset'].includes(inputType(el))) return clip(el.value);
+    if (el.tagName === 'INPUT' && ['button', 'submit', 'reset'].includes(inputType(el))) return clip(el.value, max);
     // Own text only for something one acts on, such as a button: innerText of
     // anything else (a form, a page-wide wrapper) can be the whole page, which
     // costs a layout and would carry the page's text out as a name. A field's
     // own text is its value (or, for a select, every option): never its name.
-    const ownText = !isField(el) && el.matches(ACTIONABLE) && !isLarge(el) && !holdsMask(el) ? clip(el.innerText) : '';
-    return ownText || clip(attr(el, 'placeholder')) || clip(attr(el, 'title')) || clip(attr(el, 'alt')) || clip(attr(el, 'name'));
+    const ownText = !isField(el) && el.matches(ACTIONABLE) && !isLarge(el) && !holdsMask(el) ? clip(el.innerText, max) : '';
+    return ownText || clip(attr(el, 'placeholder'), max) || clip(attr(el, 'title'), max) || clip(attr(el, 'alt'), max) || clip(attr(el, 'name'), max);
   }
 
   /** Whether the element holds what the person typed or picked. */
@@ -290,7 +305,7 @@
     if (SECRET_AUTOCOMPLETE.test(attr(el, 'autocomplete'))) return true;
     if (isCodeBox(el) || replacesSecret(el)) return true;
     if (masksText(el)) return true;
-    const hints = [attr(el, 'name'), attr(el, 'id'), attr(el, 'placeholder'), attr(el, 'aria-label'), accessibleName(el)].join(' ');
+    const hints = [attr(el, 'name'), attr(el, 'id'), attr(el, 'placeholder'), attr(el, 'aria-label'), accessibleName(el, SECRET_NAME_MAX)].join(' ');
     const split = words(hints);
     // A short numeric "code" is a one-time code.
     const numeric = /^(numeric|decimal)$/i.test(attr(el, 'inputmode').trim()) || ['number', 'tel'].includes(inputType(el));

@@ -1736,3 +1736,21 @@ test('a fill is not sent when a key of the person\'s wrote somewhere else after 
   page.fire('submit', form);
   assert.deepEqual(stepsSent(page).filter(([kind]) => kind === 'input'), []);
 });
+
+test('a long label is read whole for secrets: a cut for showing never hides "password" or "CVV" at its end', () => {
+  const page = loadPage();
+  const fields = page.context.__stepcastFields;
+  for (const word of ['password', 'token', 'CVV', 'passcode']) {
+    for (let end = 76; end <= 84; end += 1) {
+      const head = 'Enter the value sent to you by the administrator for this account and workspace now'
+        .slice(0, end - word.length - 1);
+      const label = new FakeElement('label', { text: `${head} ${word} then continue to the next page` });
+      const field = new FakeElement('input', { props: { value: '', labels: [label] } });
+      assert.equal(fields.isSecretField(field), true, `${word} ending at ${end}`);
+      // Shown, the name is cut at a word, with an ellipsis.
+      const name = fields.accessibleName(field);
+      assert.ok(Array.from(name).length <= 80, name);
+      assert.ok(name.endsWith('…'), name);
+    }
+  }
+});

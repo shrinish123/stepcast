@@ -9,22 +9,23 @@ use super::panels;
 use super::replay::{self, Packed, Replay};
 use super::text::{count, truncate};
 use crate::host::video::{SESSION_ENDED, VIDEO_FILE};
-use crate::protocol::{Busy, Element, Millis, Navigation, ShotWait, StepKind, WaitOutcome};
+use crate::protocol::{Element, Millis, Navigation, StepKind};
 use askama::Template;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
-/// Characters of a URL shown on one line; the details show all that was kept.
-const MAX_URL: usize = 160;
 /// Characters of the page title and address shown at the top.
 const MAX_TITLE: usize = 120;
 const MAX_HEADER_URL: usize = 300;
 const MAX_TIMELINE_TEXT: usize = 300;
-/// Characters of an element name or typed value in a step description.
+/// Characters of a typed value or a page name in a step description.
 const MAX_STEP_NAME: usize = 80;
+/// Characters of an element's name in a step's row, cut at a word; the
+/// row's tooltip has the whole description.
+const MAX_SHOWN_NAME: usize = 40;
 /// The heading of a session that has neither a page title nor an address.
 const UNTITLED: &str = "Untitled session";
 
@@ -163,6 +164,15 @@ pub struct ReportPage<'a> {
     /// Reasons the report may not show everything that happened.
     pub notices: Vec<String>,
     pub timeline: Vec<TimelineRow>,
+    /// Failed requests and console errors, marked under the replay's position bar.
+    pub problems: Vec<ProblemMark>,
+    /// The screenshots, shown in the player's place without a replay or a
+    /// video, and left out of the page with one.
+    pub shots: Vec<ShotFrame>,
+    /// The notices about the screenshots, which go with them.
+    shot_notices: Vec<String>,
+    /// Where the header's address links to, when it is http or https.
+    pub url_href: Option<String>,
     /// The network panel's data, packed; see [`panels::network_packed`].
     pub network: String,
     /// The console panel's data, packed; see [`panels::console_packed`].
@@ -178,6 +188,12 @@ pub struct ReportPage<'a> {
     /// When recording started, in whole milliseconds since the Unix epoch:
     /// the replay's events are timed that way, the rows from the start.
     pub start_ms: i64,
+    /// When recording stopped, the same way: the player runs to it, past
+    /// the replay's last change, so the last steps can be reached.
+    pub end_ms: i64,
+    /// When the replay stopped at its size limit, the same way; past it the
+    /// player says so instead of showing a page that has since changed.
+    pub replay_stopped_ms: Option<i64>,
     /// Where the replay and the video open, in milliseconds after the
     /// recording started; see [`opening_moment`]. `None` opens them at 0.
     pub open_at: Option<i64>,
@@ -187,6 +203,9 @@ pub struct ReportPage<'a> {
     pub video: Option<VideoView>,
     /// The Info pane: where and how the session was recorded.
     pub info: Vec<super::info::InfoGroup>,
+    /// The player's shape before it loads: `1280 / 720`, the first viewport
+    /// recorded. `None` when none was.
+    pub stage_ratio: Option<String>,
     /// Recorded with redaction off: the footer says nothing was redacted.
     pub unredacted: bool,
 }
@@ -195,31 +214,40 @@ pub struct TimelineRow {
     /// When it happened, in whole milliseconds after the recording started,
     /// for seeking the replay and the video.
     pub at: i64,
-    /// Element `id`, for a screenshot that later unchanged ones link to.
-    pub id: Option<String>,
-    /// The `id` of the network or console row with the details, for a
-    /// problem; of the screenshot it repeats, for an unchanged one.
-    pub target: Option<String>,
-    /// What the details link leads to, for screen readers: "request 3", or
-    /// the time of the screenshot an unchanged one repeats.
-    pub target_label: String,
     pub time: String,
-    /// The step number, or a symbol for navigations and problems.
+    /// The step number; empty for a note.
     pub marker: String,
     /// The marker is a step number, read out as "Step 3".
     pub numbered: bool,
-    /// CSS class: step, note, nav, shot or problem.
+    /// CSS class: step or note.
     pub class: &'static str,
     pub title: String,
-    /// Empty when there is nothing more to say.
+    /// The whole title, for the row's tooltip, when `title` cut a long name.
+    pub full_title: Option<String>,
+    /// Empty when there is nothing more to say: "via /callback".
     pub detail: String,
-    /// More about the row, for its tooltip: how long a screenshot waited
-    /// for the page to settle. Empty for none.
-    pub hint: String,
+}
+
+/// A problem's mark under the replay's position bar: when, what, and the
+/// network or console row with its details.
+pub struct ProblemMark {
+    pub at: i64,
+    pub title: String,
+    pub target: String,
+}
+
+/// A screenshot shown in the player's place when the report has neither a
+/// replay nor a video: a step shows the first one taken at or after it.
+pub struct ShotFrame {
     /// Written out as a `data:` URL while the page renders.
-    pub image: Option<Image>,
+    pub image: Image,
+    /// When it was taken, and when unchanged ones repeated it, in whole ms
+    /// after the recording started, space-separated for `data-times`.
+    pub times: String,
+    /// "After click", for its alt text.
+    pub label: String,
     /// A note's screenshot, which the budget does not thin out.
-    pub pinned: bool,
+    pinned: bool,
 }
 
 impl<'a> ReportPage<'a> {
@@ -229,10 +257,11 @@ impl<'a> ReportPage<'a> {
             .into_iter()
             .find(|text| !text.is_empty())
             .unwrap_or(UNTITLED);
-        let mut timeline = timeline(rec, image);
+        let mut shots = shot_frames(rec, image);
+        let mut shot_notices = skipped_shot_notices(rec);
+        shot_notices.extend(limit_screenshots(&mut shots, MAX_SCREENSHOT_BYTES));
         let mut notices = notices(rec);
-        notices.extend(limit_screenshots(&mut timeline, MAX_SCREENSHOT_BYTES));
-        unlink_pictureless(&mut timeline);
+        notices.extend(shot_notices.iter().cloned());
         Self {
             title: truncate(title, MAX_TITLE),
             url: truncate(&rec.url, MAX_HEADER_URL),
@@ -242,7 +271,11 @@ impl<'a> ReportPage<'a> {
                 .filter(|reason| !reason.is_empty() && *reason != NORMAL_END)
                 .map(end_reason),
             notices,
-            timeline,
+            timeline: timeline(rec),
+            problems: problem_marks(rec),
+            shots,
+            shot_notices,
+            url_href: link_href(&rec.url),
             network: panels::network_packed(rec),
             console: panels::console_packed(rec),
             failed_requests: rec.requests.iter().filter(|r| r.failed()).count(),
@@ -252,11 +285,27 @@ impl<'a> ReportPage<'a> {
             rec: std::marker::PhantomData,
             unredacted: rec.unredacted,
             start_ms: rec.started_at.round() as i64,
+            end_ms: rec.ended_at.max(rec.started_at).round() as i64,
+            replay_stopped_ms: rec
+                .replay
+                .as_ref()
+                .and_then(|meta| meta.stopped_at)
+                .map(|at| at.round() as i64),
             open_at: opening_at(rec, None),
             replay: None,
             video: None,
             info: super::info::groups(rec),
+            stage_ratio: stage_ratio(&rec.environment),
         }
+    }
+
+    /// A replay or a video shows each step's moment: the screenshots stay in
+    /// the session folder (MCP's get_screenshot reads them there), out of
+    /// the page, and so do the notices about them.
+    fn drop_shots(&mut self) {
+        self.shots.clear();
+        let said = std::mem::take(&mut self.shot_notices);
+        self.notices.retain(|notice| !said.contains(notice));
     }
 
     /// Adds the session's replay, as [`replay::load`] read it, and says what
@@ -265,6 +314,14 @@ impl<'a> ReportPage<'a> {
         match replay {
             Replay::None => {}
             Replay::Packed(packed) => {
+                // A replay that stopped early or has gaps does not show every
+                // moment: the screenshots stay, beside it.
+                let meta = rec.replay.as_ref();
+                let whole = packed.skipped == 0
+                    && meta.is_none_or(|meta| meta.stopped_at.is_none() && meta.broken_segments == 0);
+                if whole {
+                    self.drop_shots();
+                }
                 self.notices.extend(replay_notices(rec, &packed));
                 self.open_at = opening_at(rec, Some(&packed.changes));
                 self.replay = Some(packed);
@@ -321,6 +378,7 @@ impl<'a> ReportPage<'a> {
                 relative(end, start)
             ));
         }
+        self.drop_shots();
         self.video = Some(VideoView {
             src,
             offset: (video.started_at - start).round() as i64,
@@ -336,12 +394,7 @@ impl<'a> ReportPage<'a> {
     pub fn with_size_notice(mut self, session: &str) -> Self {
         // Base64 makes four bytes of every three.
         let base64 = |bytes: u64| bytes.div_ceil(3) * 4;
-        let shots: u64 = self
-            .timeline
-            .iter()
-            .filter_map(|row| row.image.as_ref())
-            .map(|image| base64(image.size()))
-            .sum();
+        let shots: u64 = self.shots.iter().map(|frame| base64(frame.image.size())).sum();
         let mut data = self.network.len() + self.console.len() + FONT_FACES.len();
         data += SCRIPT.len() + THEME_SCRIPT.len() + PANELS_SCRIPT.len() + PANELS_STYLE.len();
         if let Some(replay) = &self.replay {
@@ -455,23 +508,15 @@ impl ReportPage<'_> {
         super::info::REDACTION_ID
     }
 
-    /// Console rows marked as problems, for the dot on the Console tab.
-    fn console_problems(&self) -> usize {
-        self.console_problems
-    }
-
-    /// Failed requests, for the dot on the Network tab.
-    fn network_problems(&self) -> usize {
-        self.failed_requests
+    /// A count on a tab, as the header writes it: `2,000`.
+    fn number(&self, n: &usize) -> String {
+        count(*n)
     }
 
     /// The icon class of a timeline row that has no step number.
     fn marker_icon(&self, class: &str) -> &'static str {
         match class {
-            "nav" => "i-arrow-forward",
-            "shot" => "i-camera",
             "note" => "i-edit-note",
-            "problem" => "i-error",
             _ => "i-info",
         }
     }
@@ -484,26 +529,51 @@ impl ReportPage<'_> {
         &FONT_FACES
     }
 
-    /// Whether the steps have a replay or a video beside them to seek.
+    /// Any notice with something to say: an empty one never draws a box.
+    fn has_notices(&self) -> bool {
+        self.notices.iter().any(|notice| !notice.trim().is_empty())
+    }
+
+    /// More than one player: a switch shows one at a time.
+    fn media_count(&self) -> usize {
+        usize::from(self.replay.is_some())
+            + usize::from(self.video.is_some())
+            + usize::from(!self.shots.is_empty())
+    }
+
+    /// Whether the steps have a player beside them to seek: a replay, a
+    /// video, or the screenshots in its place.
     fn has_media(&self) -> bool {
-        self.replay.is_some() || self.video.is_some()
+        self.replay.is_some() || self.video.is_some() || !self.shots.is_empty()
     }
 
     /// What is beside the steps, for its heading and the section link.
     fn media_title(&self) -> &'static str {
-        match (self.replay.is_some(), self.video.is_some()) {
-            (true, true) => "Replay and video",
-            (true, false) => "Replay",
-            _ => "Video",
+        match (
+            self.replay.is_some(),
+            self.video.is_some(),
+            !self.shots.is_empty(),
+        ) {
+            (true, true, _) => "Replay and video",
+            (true, false, true) => "Replay and screenshots",
+            (true, false, false) => "Replay",
+            (false, true, _) => "Video",
+            (false, false, _) => "Screenshots",
         }
     }
 
     /// What a step's time shows: "Show the replay at 1.5s".
     fn media_name(&self) -> &'static str {
-        match (self.replay.is_some(), self.video.is_some()) {
-            (true, true) => "the replay and the video",
-            (true, false) => "the replay",
-            _ => "the video",
+        match (
+            self.replay.is_some(),
+            self.video.is_some(),
+            !self.shots.is_empty(),
+        ) {
+            (true, true, _) => "the replay and the video",
+            (true, false, true) => "the replay and the screenshot",
+            (true, false, false) => "the replay",
+            (false, true, _) => "the video",
+            (false, false, _) => "the screenshot",
         }
     }
 
@@ -579,6 +649,20 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{} {}", count(n), if n == 1 { one } else { many })
 }
 
+/// Screenshots that were not taken: said only while the report shows
+/// screenshots (see [`ReportPage::drop_shots`]).
+fn skipped_shot_notices(rec: &Recording) -> Vec<String> {
+    rec.skipped_shots
+        .iter()
+        .map(|skipped| {
+            format!(
+                "{} not taken: {}.",
+                plural(skipped.count, "screenshot was", "screenshots were"),
+                skipped.reason
+            )
+        })
+        .collect()
+}
 /// The notice of a report of a session recorded with redaction off.
 pub const SECRETS_SHOWN: &str = "Secrets are not hidden in this report.";
 /// The notice of a report the host redacted although the extension recorded
@@ -638,13 +722,6 @@ fn notices(rec: &Recording) -> Vec<String> {
             .map(|stretch| debugger_free_notice(rec, stretch)),
     );
     notices.extend(not_recorded_notice(rec));
-    notices.extend(rec.skipped_shots.iter().map(|skipped| {
-        format!(
-            "{} not taken: {}.",
-            plural(skipped.count, "screenshot was", "screenshots were"),
-            skipped.reason
-        )
-    }));
     if rec.totals.console_from_extensions > 0 {
         notices.push(format!(
             "{} from other browser extensions' scripts {} left out of the console.",
@@ -786,6 +863,19 @@ fn debugger_free_notice(rec: &Recording, stretch: &model::DebuggerFree) -> Strin
     )
 }
 
+/// The viewport the session started with (else the last one read), as a
+/// CSS aspect-ratio: `1280 / 720`. The page keeps its shape at first paint;
+/// the stage's height is capped by CSS, and a page that changed size later
+/// is scaled to fit inside it.
+fn stage_ratio(env: &model::Environments) -> Option<String> {
+    env.first
+        .iter()
+        .filter_map(|(_, e)| e.viewport)
+        .chain(env.last.iter().filter_map(|(_, _, e)| e.viewport))
+        .find(|size| size.width > 0 && size.height > 0)
+        .map(|size| format!("{} / {}", size.width, size.height))
+}
+
 fn request_id(index: usize) -> String {
     format!("request-{}", index + 1)
 }
@@ -794,37 +884,26 @@ fn console_id(index: usize) -> String {
     format!("console-{}", index + 1)
 }
 
-/// The id of the `number`th screenshot shown, from 1.
-fn shot_id(number: usize) -> String {
-    format!("shot-{number}")
-}
-
-fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<TimelineRow> {
+/// What the person did, in order: their steps (page changes they made
+/// among them) and notes, one row each. Problems
+/// are the Console and Network panes' (the header links to them, the
+/// replay marks them), and screenshots the player's (see [`shot_frames`]).
+fn timeline(rec: &Recording) -> Vec<TimelineRow> {
     let start = rec.started_at;
     let mut number = 0;
     // A step shows its page only when it is not the one already shown.
     let mut page = rec.url.as_str();
-    // The row id and time of each screenshot shown, by file, for the
-    // unchanged ones that repeat it.
-    let mut shown: HashMap<&str, (String, String)> = HashMap::new();
-    let mut shots = 0;
     let mut rows = Vec::with_capacity(rec.timeline.len());
     for entry in &rec.timeline {
-        let time = relative(entry.at(), start);
-        let plain = |marker: &str, class, title: String, detail: String| TimelineRow {
+        let plain = |marker: &str, class, title: String| TimelineRow {
             at: (entry.at() - start).round() as i64,
-            id: None,
-            target: None,
-            target_label: String::new(),
-            time: time.clone(),
+            time: relative(entry.at(), start),
             marker: marker.to_string(),
             numbered: false,
             class,
             title,
-            detail,
-            hint: String::new(),
-            image: None,
-            pinned: false,
+            full_title: None,
+            detail: String::new(),
         };
         let row = match entry {
             Entry::Step {
@@ -837,123 +916,166 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<Timel
                 ..
             } => {
                 number += 1;
-                let title = match navigation {
-                    Some(navigation) => describe_navigation(*navigation, url, page),
-                    None => describe_step(*kind, element, value.as_deref(), rec.unredacted),
+                let (title, full_title) = match navigation {
+                    Some(navigation) => (describe_navigation(*navigation, url, page), None),
+                    None => {
+                        let title = describe_step(*kind, element, value.as_deref(), rec.unredacted);
+                        let full = describe_step_named(
+                            *kind,
+                            element,
+                            value.as_deref(),
+                            MAX_STEP_NAME,
+                            rec.unredacted,
+                        );
+                        let full_title = (full != title).then_some(full);
+                        (title, full_title)
+                    }
                 };
-                let mut detail = if url.is_empty() || url == page {
+                // The title names the page a page change went to; the
+                // address itself is the Network pane's and the header's.
+                if !url.is_empty() {
+                    page = url;
+                }
+                let detail = if via.is_empty() {
                     String::new()
                 } else {
-                    page = url;
-                    truncate(url, MAX_URL)
-                };
-                if !via.is_empty() {
                     let passed: Vec<String> = via
                         .iter()
                         .map(|address| truncate(&page_name(address, url), MAX_STEP_NAME))
                         .collect();
-                    let line = format!("via {}", passed.join(", "));
-                    detail = if detail.is_empty() {
-                        line
-                    } else {
-                        format!("{detail}\n{line}")
-                    };
-                }
+                    format!("via {}", passed.join(", "))
+                };
                 TimelineRow {
                     numbered: true,
-                    ..plain(&number.to_string(), "step", title, detail)
+                    full_title,
+                    detail,
+                    ..plain(&number.to_string(), "step", title)
                 }
             }
             // Not numbered: a note is not a step.
             // The dashed marker says it is a note; screen readers hear "Note".
-            Entry::Note { text, .. } => plain("", "note", truncate(text, MAX_TIMELINE_TEXT), String::new()),
-            Entry::Navigation {
-                url, count, first, ..
-            } => {
+            Entry::Note { text, .. } => plain("", "note", truncate(text, MAX_TIMELINE_TEXT)),
+            // A page change no step of the person's made (a redirect, an app
+            // moving on) is not a step; one a click made is that click's.
+            Entry::Navigation { url, .. } => {
                 page = url;
-                match first {
-                    Some(first) if *count > 1 => plain(
-                        "→",
-                        "nav",
-                        format!("Opened {} pages", self::count(*count)),
-                        format!("From {}\nto {}", truncate(first, MAX_URL), truncate(url, MAX_URL)),
-                    ),
-                    _ => plain("→", "nav", "Opened page".into(), truncate(url, MAX_URL)),
-                }
+                continue;
             }
-            Entry::Screenshot {
-                label,
-                file,
-                unchanged,
-                wait,
-                ..
-            } => {
-                let detail = if label.is_empty() {
-                    format!("At {time}")
-                } else {
-                    shot_label(label)
-                };
-                let hint = wait.as_ref().map(describe_wait).unwrap_or_default();
-                // Not embedded again: the row links to the one it repeats.
-                if *unchanged {
-                    match shown.get(file.as_str()) {
-                        Some((id, at)) => TimelineRow {
-                            target: Some(id.clone()),
-                            target_label: at.clone(),
-                            hint,
-                            ..plain("", "shot", format!("Screenshot unchanged since {at}"), detail)
-                        },
-                        None => TimelineRow {
-                            hint,
-                            ..plain("", "shot", "Screenshot unchanged".into(), detail)
-                        },
-                    }
-                } else {
-                    let image = image(file);
-                    let title = if image.is_some() {
-                        "Screenshot"
-                    } else {
-                        "Screenshot missing"
-                    };
-                    shots += 1;
-                    let id = shot_id(shots);
-                    shown.insert(file, (id.clone(), time.clone()));
-                    TimelineRow {
-                        id: Some(id),
-                        image,
-                        pinned: label == NOTE_LABEL,
-                        hint,
-                        ..plain("", "shot", title.into(), detail)
-                    }
-                }
-            }
-            Entry::ConsoleError { index, .. } => TimelineRow {
-                target: Some(console_id(*index)),
-                target_label: format!("console message {}", index + 1),
-                ..plain(
-                    "!",
-                    "problem",
-                    "Console error".into(),
-                    truncate(&rec.console[*index].text, MAX_TIMELINE_TEXT),
-                )
-            },
-            Entry::FailedRequest { index, .. } => {
-                let request = &rec.requests[*index];
-                TimelineRow {
-                    target: Some(request_id(*index)),
-                    target_label: format!("request {}", index + 1),
-                    ..plain(
-                        "!",
-                        "problem",
-                        format!("Request failed: {}", status_label(request)),
-                        format!("{} {}", request.method, truncate(&request.url, MAX_URL)),
-                    )
-                }
-            }
+            Entry::Screenshot { .. } | Entry::ConsoleError { .. } | Entry::FailedRequest { .. } => continue,
         };
         rows.push(row);
     }
     rows
+}
+
+/// The failed requests and console errors, for the replay's position bar.
+fn problem_marks(rec: &Recording) -> Vec<ProblemMark> {
+    let start = rec.started_at;
+    rec.timeline
+        .iter()
+        .filter_map(|entry| {
+            let at = (entry.at() - start).round() as i64;
+            match entry {
+                Entry::ConsoleError { index, .. } => Some(ProblemMark {
+                    at,
+                    title: format!(
+                        "Console error: {}",
+                        truncate(&rec.console[*index].text, MAX_TIMELINE_TEXT)
+                    ),
+                    target: console_id(*index),
+                }),
+                Entry::FailedRequest { index, .. } => Some(ProblemMark {
+                    at,
+                    title: format!("Request failed: {}", status_label(&rec.requests[*index])),
+                    target: request_id(*index),
+                }),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The session's screenshots, each once, with every moment it shows: an
+/// unchanged one adds its time to the one it repeats. One missing from the
+/// session folder is left out.
+fn shot_frames(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<ShotFrame> {
+    let start = rec.started_at;
+    let mut frames: Vec<ShotFrame> = Vec::new();
+    let mut by_file: HashMap<&str, usize> = HashMap::new();
+    for entry in &rec.timeline {
+        let Entry::Screenshot {
+            label,
+            file,
+            unchanged,
+            ..
+        } = entry
+        else {
+            continue;
+        };
+        let at = (entry.at() - start).round() as i64;
+        if let Some(&n) = by_file.get(file.as_str()) {
+            frames[n].times.push_str(&format!(" {at}"));
+            continue;
+        }
+        if *unchanged {
+            continue;
+        }
+        let Some(image) = image(file) else {
+            continue;
+        };
+        by_file.insert(file, frames.len());
+        frames.push(ShotFrame {
+            image,
+            times: at.to_string(),
+            label: if label.is_empty() {
+                format!("At {}", relative(entry.at(), start))
+            } else {
+                shot_label(label)
+            },
+            pinned: label == NOTE_LABEL,
+        });
+    }
+    frames
+}
+
+/// Where an address links to: itself, when it is an http or https URL with
+/// a host. Any other scheme (`javascript:`, `data:`, `file:`) stays text.
+/// A redacted host (`[redacted]`) is no host, so its address stays text.
+pub fn link_href(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let allowed = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+    // Nothing that reads one way and goes another: spaces, control
+    // characters, bidi overrides, or a backslash (which browsers take as a /).
+    let tricky = |c: char| {
+        c.is_whitespace()
+            || c.is_control()
+            || c == '\\'
+            || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    };
+    let clean = !url.chars().any(tricky);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // A user name or password in it (`accounts.google.com@evil.test`) can
+    // pass one site off as another: shown, never followed.
+    if authority.contains('@') {
+        return None;
+    }
+    let host_port = authority;
+    let host = match host_port.strip_prefix('[') {
+        // An IPv6 address: hex digits, colons and dots.
+        Some(v6) => v6.split_once(']').map(|(addr, _)| addr).filter(|addr| {
+            !addr.is_empty()
+                && addr
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        }),
+        None => host_port.split(':').next().filter(|name| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        }),
+    };
+    (allowed && clean && host.is_some()).then(|| url.to_string())
 }
 
 /// How long no request must be in flight for the page to have settled, as
@@ -1131,34 +1253,6 @@ fn shot_label(label: &str) -> String {
     }
 }
 
-/// How a step's screenshot waited for the page, for its row's tooltip:
-/// `Settled after 1.2s`, `Page still busy after 3.0s (network)`.
-fn describe_wait(wait: &ShotWait) -> String {
-    let after = seconds(wait.ms as Millis);
-    let busy = || {
-        let reasons: Vec<&str> = wait
-            .busy
-            .iter()
-            .map(|busy| match busy {
-                Busy::Navigation => "new page loading",
-                Busy::Network => "network",
-                Busy::Dom => "page changing",
-                Busy::Animation => "animations",
-            })
-            .collect();
-        if reasons.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", reasons.join(", "))
-        }
-    };
-    match wait.outcome {
-        WaitOutcome::Settled => format!("Settled after {after}"),
-        WaitOutcome::Timeout => format!("Page still busy after {after}{}", busy()),
-        WaitOutcome::NextStep => format!("Taken at the next step, after {after}{}", busy()),
-    }
-}
-
 /// The label of the screenshot taken for a note (see `Recorder.mark` in
 /// extension/src/recorder.js).
 const NOTE_LABEL: &str = "note";
@@ -1168,11 +1262,11 @@ const NOTE_LABEL: &str = "note";
 /// others that fit are spread evenly over the session. Notes too many for the
 /// budget are thinned in the same way; the first and last never are. Every
 /// screenshot stays in the session folder.
-fn limit_screenshots(rows: &mut [TimelineRow], budget: u64) -> Option<String> {
-    let shots: Vec<(usize, u64, bool)> = rows
+fn limit_screenshots(frames: &mut Vec<ShotFrame>, budget: u64) -> Option<String> {
+    let shots: Vec<(usize, u64, bool)> = frames
         .iter()
         .enumerate()
-        .filter_map(|(i, row)| row.image.as_ref().map(|image| (i, image.size(), row.pinned)))
+        .map(|(i, frame)| (i, frame.image.size(), frame.pinned))
         .collect();
     let total: u64 = shots.iter().map(|(_, size, _)| size).sum();
     if total <= budget {
@@ -1197,16 +1291,9 @@ fn limit_screenshots(rows: &mut [TimelineRow], budget: u64) -> Option<String> {
             room -= shots[n].1;
         }
     }
-    let mut kept = 0;
-    for ((i, ..), keep) in shots.iter().zip(keep) {
-        if keep {
-            kept += 1;
-            continue;
-        }
-        let row = &mut rows[*i];
-        row.image = None;
-        row.title = "Screenshot not included".into();
-    }
+    let kept = keep.iter().filter(|keep| **keep).count();
+    let mut keep = keep.into_iter();
+    frames.retain(|_| keep.next().unwrap_or(false));
     Some(format!(
         "The screenshots take {} MB, more than a report holds: {} of {} are shown, the first, the last and \
          those of notes before others, which are spread evenly over the session. \
@@ -1246,26 +1333,32 @@ fn megabytes(bytes: u64) -> String {
     format!("{}.{}", count(whole), tenths % 10)
 }
 
-/// Takes the link off unchanged screenshots whose earlier screenshot has no
-/// picture in the report (left out, or missing), so none leads to a row
-/// without one; they still say when the page last looked that way.
-fn unlink_pictureless(rows: &mut [TimelineRow]) {
-    let pictureless: HashSet<String> = rows
-        .iter()
-        .filter(|row| row.image.is_none())
-        .filter_map(|row| row.id.clone())
-        .collect();
-    for row in rows {
-        if row.class == "shot" && row.target.as_ref().is_some_and(|id| pictureless.contains(id)) {
-            row.target = None;
-        }
-    }
+/// "Clicked button “Create project”", "Entered “sam” in textbox “Email”",
+/// with the element's name cut at a word past [`MAX_SHOWN_NAME`].
+pub fn describe_step(kind: StepKind, element: &Element, value: Option<&str>, unredacted: bool) -> String {
+    describe_step_named(kind, element, value, MAX_SHOWN_NAME, unredacted)
 }
 
-/// "Clicked button “Create project”", "Entered “sam” in textbox “Email”".
+/// A name cut at a word near `max` characters, with an ellipsis: `Submit
+/// your application for the…`.
+fn short_name(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    let at_word = cut.rfind(' ').filter(|&space| space > cut.len() / 2);
+    format!("{}…", cut[..at_word.unwrap_or(cut.len())].trim_end())
+}
+
 /// A password's value shows only in a session recorded with redaction off
 /// (`unredacted`).
-pub fn describe_step(kind: StepKind, element: &Element, value: Option<&str>, unredacted: bool) -> String {
+fn describe_step_named(
+    kind: StepKind,
+    element: &Element,
+    value: Option<&str>,
+    name_max: usize,
+    unredacted: bool,
+) -> String {
     let what = if !element.role.is_empty() {
         element.role.as_str()
     } else if !element.tag.is_empty() {
@@ -1276,7 +1369,7 @@ pub fn describe_step(kind: StepKind, element: &Element, value: Option<&str>, unr
     let target = if element.name.is_empty() {
         what.to_string()
     } else {
-        format!("{what} “{}”", truncate(&element.name, MAX_STEP_NAME))
+        format!("{what} “{}”", short_name(&element.name, name_max))
     };
     // The extension never sends password values; if one slips through, it
     // still does not reach a report people share, unless redaction was off.
@@ -1785,7 +1878,7 @@ mod tests {
     }
 
     #[test]
-    fn problems_link_to_their_details() {
+    fn problems_are_marked_on_the_replay_not_listed_as_steps() {
         let records = [
             cdp(
                 1.0,
@@ -1806,8 +1899,20 @@ mod tests {
         ];
         let rec = Recording::from_records(&records, None);
         let page = ReportPage::new(&rec, &|_| None);
-        let targets: Vec<_> = page.timeline.iter().map(|r| r.target.as_deref()).collect();
-        assert_eq!(targets, [Some("request-1"), Some("console-1")]);
+        // The steps list what the person did; problems are the panes'.
+        assert!(page.timeline.is_empty());
+        let marks: Vec<_> = page
+            .problems
+            .iter()
+            .map(|mark| (mark.target.as_str(), mark.title.as_str()))
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                ("request-1", "Request failed: 404"),
+                ("console-1", "Console error: Uncaught boom")
+            ]
+        );
         assert_eq!(data(&page.network)["rows"][0]["id"], "request-1");
         assert_eq!(data(&page.console)["rows"][0]["id"], "console-1");
         assert_eq!(data(&page.network)["rows"][0]["from"], "disk cache");
@@ -1822,9 +1927,9 @@ mod tests {
         assert_eq!(headers[1]["value"], "*/*");
 
         let html = page.render().unwrap();
-        assert!(html.contains(r##"href="#request-1""##));
-        assert!(html.contains(r#"aria-label="Show details of request 1""#));
-        assert!(html.contains(r#"aria-label="Show details of console message 1""#));
+        assert!(!html.contains(r##"<a class="jump" href="#request-1""##));
+        // Without a replay there is no position bar to mark them on.
+        assert!(!html.contains("replay-problems"));
         assert!(html.contains(r#"id="network-data""#));
         assert!(html.contains(r#"id="console-data""#));
     }
@@ -1871,200 +1976,278 @@ mod tests {
     }
 
     #[test]
-    fn missing_screenshots_say_so() {
-        let records = [
-            Record::Shot {
-                t: 1.0,
-                label: "after save".into(),
-                file: "shots/0001.jpg".into(),
-                unchanged: false,
-                wait: None,
-            },
-            Record::Shot {
-                t: 1500.0,
-                label: String::new(),
-                file: "shots/0002.jpg".into(),
-                unchanged: false,
-                wait: None,
-            },
-        ];
-        let (rec, html) = page(&records, None);
-        let page = ReportPage::new(&rec, &|_| None);
-        assert_eq!(page.timeline[0].title, "Screenshot missing");
-        assert_eq!(page.timeline[0].detail, "After save");
-        assert_eq!(page.timeline[1].detail, "At 1.5s", "never empty");
-        assert!(html.contains("Screenshot missing"));
-        assert!(!html.contains("<img"));
-    }
-
-    #[test]
-    fn step_screenshots_say_how_long_they_waited_for_the_page() {
-        let shot = |t: f64, label: &str, wait: Option<ShotWait>| Record::Shot {
-            t,
-            label: label.into(),
-            file: "shots/0001.webp".into(),
-            unchanged: false,
-            wait,
-        };
-        let wait = |ms: u64, outcome: WaitOutcome, busy: Vec<Busy>| {
-            Some(ShotWait {
-                step: 0.0,
-                ms,
-                outcome,
-                busy,
-            })
-        };
-        let records = [
-            shot(0.0, "start", None),
-            shot(1.0, "after click", wait(1234, WaitOutcome::Settled, vec![])),
-            shot(
-                2.0,
-                "after submit",
-                wait(3000, WaitOutcome::Timeout, vec![Busy::Network, Busy::Dom]),
-            ),
-            shot(
-                3.0,
-                "after click",
-                wait(
-                    10000,
-                    WaitOutcome::Timeout,
-                    vec![Busy::Navigation, Busy::Animation],
-                ),
-            ),
-            shot(
-                4.0,
-                "after input",
-                wait(80, WaitOutcome::NextStep, vec![Busy::Network]),
-            ),
-        ];
-        let (rec, html) = page(&records, None);
-        let page = ReportPage::new(&rec, &|_| None);
-        // The caption is the label in the reader's words; how long the
-        // screenshot waited is the row's tooltip, never joined to it by a dot.
-        let rows: Vec<(&str, &str)> = page
-            .timeline
-            .iter()
-            .map(|row| (row.detail.as_str(), row.hint.as_str()))
-            .collect();
-        assert_eq!(
-            rows,
-            [
-                ("Recording started", ""),
-                ("After click", "Settled after 1.2s"),
-                (
-                    "After submit",
-                    "Page still busy after 3.0s (network, page changing)"
-                ),
-                (
-                    "After click",
-                    "Page still busy after 10.0s (new page loading, animations)"
-                ),
-                ("After typing", "Taken at the next step, after 0.1s (network)"),
-            ]
-        );
-        assert!(html.contains(r#"title="Settled after 1.2s""#));
-        assert!(!html.contains(" · "), "no words joined by a dot");
-    }
-
-    #[test]
-    fn unchanged_screenshots_link_to_the_one_they_repeat() {
+    fn screenshots_stand_in_for_a_player_without_one() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("shots")).unwrap();
         std::fs::write(tmp.path().join("shots/0001.webp"), b"RIFF\x04\0\0\0WEBP").unwrap();
         std::fs::write(tmp.path().join("shots/0002.jpg"), [0xff, 0xd8, 0xff]).unwrap();
         let shot = |t: f64, label: &str, file: &str, unchanged| Record::Shot {
-            t,
+            t: 1_766_570_400_000.0 + t,
             label: label.into(),
             file: file.into(),
             unchanged,
             wait: None,
         };
         let records = [
-            shot(1000.0, "start", "shots/0001.webp", false),
-            shot(2000.0, "after click", "shots/0001.webp", true),
-            shot(3000.0, "after input", "shots/0002.jpg", false),
-            shot(4000.0, "after submit", "shots/0002.jpg", true),
-            // Names a screenshot no row shows (an edited events file).
+            session_start(),
+            shot(0.0, "start", "shots/0001.webp", false),
+            step_at(1_766_570_400_500.0),
+            shot(1000.0, "after click", "shots/0001.webp", true),
+            shot(2000.0, "after input", "shots/0002.jpg", false),
+            shot(3000.0, "", "shots/0002.jpg", true),
+            // Missing from the folder, and named by an unchanged one only (an edited events file).
+            shot(4000.0, "after submit", "shots/0003.webp", false),
             shot(5000.0, "after click", "shots/0009.webp", true),
         ];
         let rec = Recording::from_records(&records, None);
         let shots = crate::report::embed::Screenshots::new(tmp.path());
         let page = ReportPage::new(&rec, &|file| shots.get(file));
-        let rows: Vec<_> = page
-            .timeline
+        // The steps list the step alone.
+        let classes: Vec<_> = page.timeline.iter().map(|r| r.class).collect();
+        assert_eq!(classes, ["step"]);
+        // Each picture once, with every moment it shows.
+        let frames: Vec<_> = page
+            .shots
             .iter()
-            .map(|r| {
-                (
-                    r.id.as_deref(),
-                    r.title.as_str(),
-                    r.target.as_deref(),
-                    r.image.is_some(),
-                )
-            })
+            .map(|f| (f.label.as_str(), f.times.as_str()))
             .collect();
         assert_eq!(
-            rows,
-            [
-                (Some("shot-1"), "Screenshot", None, true),
-                (None, "Screenshot unchanged since 0.0s", Some("shot-1"), false),
-                (Some("shot-2"), "Screenshot", None, true),
-                (None, "Screenshot unchanged since 2.0s", Some("shot-2"), false),
-                (None, "Screenshot unchanged", None, false),
-            ]
+            frames,
+            [("Recording started", "0 1000"), ("After typing", "2000 3000")]
         );
-        assert_eq!(page.timeline[1].detail, "After click");
 
         let html = page.render().unwrap();
+        assert!(
+            html.contains(r#"<section class="panel shots-panel" id="shots""#),
+            "{html}"
+        );
         assert_eq!(html.matches("<img").count(), 2, "each picture is embedded once");
-        assert!(html.contains("data:image/webp;base64,"));
-        assert!(html.contains("data:image/jpeg;base64,"));
-        assert!(html.contains(r#"<li class="shot" id="shot-1">"#));
-        assert!(html.contains(
-            r##"<a class="jump" href="#shot-1" aria-label="Show the screenshot from 0.0s">Show screenshot</a>"##
-        ));
-        assert!(html.contains("Screenshot unchanged since 2.0s"));
+        // None hidden in the markup: without scripts every one shows, and
+        // report.js shows one at a time.
+        assert!(html.contains(r#"data-times="0 1000" decoding="async">"#));
+        assert!(html.contains(r#"data-times="2000 3000" decoding="async">"#));
+        assert!(!html.contains(" hidden><img"));
+        // A step's time shows its moment in them.
+        assert!(html.contains(r#"aria-label="Show the screenshot at 0.5s""#));
+        assert!(html.contains(r#"<section class="media" id="media" aria-label="Screenshots""#));
     }
 
     #[test]
-    fn unchanged_screenshots_do_not_link_to_a_row_without_a_picture() {
+    fn with_a_replay_or_a_video_the_screenshots_stay_in_the_session_folder() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("shots")).unwrap();
-        std::fs::write(tmp.path().join("shots/0002.webp"), vec![0; 100]).unwrap();
-        let shot = |t: f64, file: &str, unchanged| Record::Shot {
+        std::fs::write(tmp.path().join("shots/0001.webp"), b"RIFF\x04\0\0\0WEBP").unwrap();
+        let skipped = |t: Millis| Record::ShotSkipped {
             t,
             label: "after click".into(),
-            file: file.into(),
-            unchanged,
-            wait: None,
+            reason: "the tab was in the background".into(),
         };
         let records = [
-            // Missing from the folder.
-            shot(1000.0, "shots/0001.webp", false),
-            shot(2000.0, "shots/0001.webp", true),
-            shot(3000.0, "shots/0002.webp", false),
-            shot(4000.0, "shots/0002.webp", true),
-            // The same file twice (an edited events file) gets two ids.
-            shot(5000.0, "shots/0002.webp", false),
+            session_start(),
+            Record::Shot {
+                t: 1_766_570_400_100.0,
+                label: "start".into(),
+                file: "shots/0001.webp".into(),
+                unchanged: false,
+                wait: None,
+            },
+            skipped(1_766_570_400_200.0),
+            skipped(1_766_570_400_300.0),
         ];
         let rec = Recording::from_records(&records, None);
         let shots = crate::report::embed::Screenshots::new(tmp.path());
         let page = ReportPage::new(&rec, &|file| shots.get(file));
-        let ids: Vec<_> = page.timeline.iter().map(|r| r.id.as_deref()).collect();
-        assert_eq!(ids, [Some("shot-1"), None, Some("shot-2"), None, Some("shot-3")]);
-        let targets: Vec<_> = page.timeline.iter().map(|r| r.target.as_deref()).collect();
-        assert_eq!(targets, [None, None, None, Some("shot-2"), None]);
-        assert_eq!(page.timeline[1].title, "Screenshot unchanged since 0.0s");
+        assert_eq!(page.shots.len(), 1);
+        assert!(
+            page.notices
+                .iter()
+                .any(|n| n.starts_with("2 screenshots were not taken"))
+        );
 
-        // Left out by the budget: no link either.
-        let mut rows = timeline(&rec, &|file| shots.get(file));
-        limit_screenshots(&mut rows, 0).unwrap();
-        assert!(rows.iter().any(|r| r.image.is_some()), "the first is kept");
-        // The one linked to was the last, which is kept: leave it out too.
-        for row in &mut rows {
-            row.image = None;
+        let page = page.with_replay(&rec, replay_of(REPLAY_LINES));
+        assert!(page.shots.is_empty());
+        assert!(
+            !page
+                .notices
+                .iter()
+                .any(|n| n.contains("screenshots were not taken")),
+            "nothing to say of pictures the page does not show: {:?}",
+            page.notices
+        );
+        let html = page.render().unwrap();
+        assert!(!html.contains("<img"), "no screenshot is embedded");
+        assert!(!html.contains(r#"id="shots""#));
+    }
+
+    #[test]
+    fn real_world_long_strings_render_whole_and_escaped() {
+        let chunk =
+            "https://a.test/_next/static/chunks/179935843cc22102f824f8bbe007cfe17997c36a-chunk-AYG3.js";
+        let token = format!("AmplitudeEngagement{}", "x".repeat(400));
+        let rtl = "שגיאה בטעינת המשתמש 😀🔥 مرحبا";
+        let long_url = format!(
+            "https://a.test/api/search?q={}",
+            "a%20very%20long%20query%20".repeat(80)
+        );
+        let at = |ms: f64| 1_766_570_400_000.0 + ms;
+        let log = |ms: f64, level: &str, text: &str| {
+            cdp(
+                at(ms),
+                "Runtime.consoleAPICalled",
+                json!({"type": level, "args": [{"type": "string", "value": text}],
+                    "stackTrace": {"callFrames": [{"functionName": "f", "url": chunk, "lineNumber": 0, "columnNumber": 1}]}}),
+            )
+        };
+        let records = [
+            session_start(),
+            log(100.0, "warning", &token),
+            log(200.0, "error", rtl),
+            cdp(
+                at(300.0),
+                "Network.requestWillBeSent",
+                json!({"requestId": "1", "request": {"method": "GET", "url": long_url}}),
+            ),
+            Record::Mark {
+                t: at(400.0),
+                text: format!("{rtl} {}", &token[..120]),
+            },
+            end("stopped"),
+        ];
+        let (rec, html) = page(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        // The panes get the strings whole (they cut them for display).
+        let console = data(&page.console).to_string();
+        assert!(console.contains(&token) && console.contains(rtl) && console.contains("chunk-AYG3.js"));
+        assert!(data(&page.network).to_string().contains(&long_url[..1000]));
+        // The step list gets the note, cut to its length, in one piece.
+        assert!(html.contains(rtl), "{html}");
+        assert_eq!(page.timeline[0].class, "note");
+        assert!(page.timeline[0].title.chars().count() <= MAX_TIMELINE_TEXT + 1);
+    }
+
+    #[test]
+    fn a_click_on_a_submit_button_is_one_step_and_long_names_are_cut_at_a_word() {
+        let click = |t: Millis, name: &str| Record::Step {
+            t,
+            kind: StepKind::Click,
+            element: element("button", name),
+            url: "https://a.test/".into(),
+            value: None,
+            navigation: None,
+        };
+        let submit = |t: Millis| Record::Step {
+            t,
+            kind: StepKind::Submit,
+            element: Element::default(),
+            url: "https://a.test/".into(),
+            value: None,
+            navigation: None,
+        };
+        let long = "Submit your application for the summer internship programme today";
+        let records = [
+            session_start(),
+            click(1_766_570_400_100.0, "Pay 12.00"),
+            submit(1_766_570_400_101.0),
+            // A submit on its own (Enter in a field) is a step.
+            submit(1_766_570_400_900.0),
+            click(1_766_570_401_000.0, long),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        let rows: Vec<_> = page
+            .timeline
+            .iter()
+            .map(|r| (r.marker.as_str(), r.title.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("1", "Clicked button “Pay 12.00”"),
+                ("2", "Submitted element"),
+                ("3", "Clicked button “Submit your application for the summer…”"),
+            ]
+        );
+        assert_eq!(
+            page.timeline[2].full_title.as_deref(),
+            Some(format!("Clicked button “{long}”").as_str())
+        );
+        let html = page.render().unwrap();
+        assert!(html.contains(&format!(r#"title="Clicked button “{long}”""#)));
+    }
+
+    #[test]
+    fn an_empty_notice_draws_no_box() {
+        let rec = Recording::from_records(&[session_start(), end("stopped")], None);
+        let mut page = ReportPage::new(&rec, &|_| None);
+        page.notices = vec![String::new(), "  ".into()];
+        let html = page.render().unwrap();
+        assert!(!html.contains(r#"<div class="notices">"#));
+        page.notices.push("Something to say.".into());
+        let html = page.render().unwrap();
+        assert_eq!(html.matches(r#"<p class="notice""#).count(), 1);
+    }
+
+    #[test]
+    fn the_player_runs_from_the_start_to_the_end_of_the_recording() {
+        // The page went quiet a long while before the last note: the player
+        // still reaches it (replay.js pads its events to data-end).
+        let records = [
+            session_start(),
+            Record::Mark {
+                t: 1_766_570_400_900.0,
+                text: "late note".into(),
+            },
+            end("stopped"),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let html = ReportPage::new(&rec, &|_| None)
+            .with_replay(&rec, replay_of(REPLAY_LINES))
+            .render()
+            .unwrap();
+        assert!(
+            html.contains(r#"data-start="1766570400000" data-end="1766570401000""#),
+            "{html}"
+        );
+        assert!(html.contains(r#"data-at="900""#), "the note on the same clock");
+    }
+
+    #[test]
+    fn a_replay_that_stopped_early_or_has_gaps_keeps_the_screenshots_beside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("shots")).unwrap();
+        std::fs::write(tmp.path().join("shots/0001.webp"), b"RIFF\x04\0\0\0WEBP").unwrap();
+        let records = [
+            session_start(),
+            Record::Shot {
+                t: 1_766_570_400_100.0,
+                label: "start".into(),
+                file: "shots/0001.webp".into(),
+                unchanged: false,
+                wait: None,
+            },
+            end("stopped"),
+        ];
+        for (stopped_at, broken_segments) in [(Some(1_766_570_400_500.0), 0), (None, 1)] {
+            let meta = SessionMeta {
+                replay: Some(crate::host::replay::ReplayMeta {
+                    events: 1,
+                    bytes: 10,
+                    stopped_at,
+                    broken_segments,
+                }),
+                ..SessionMeta::default()
+            };
+            let rec = Recording::from_records(&records, Some(&meta));
+            let shots = crate::report::embed::Screenshots::new(tmp.path());
+            let page =
+                ReportPage::new(&rec, &|file| shots.get(file)).with_replay(&rec, replay_of(REPLAY_LINES));
+            assert_eq!(page.shots.len(), 1, "{stopped_at:?} {broken_segments}");
+            let html = page.render().unwrap();
+            assert!(html.contains(r#"aria-controls="shots""#), "a switch to them");
+            assert!(
+                html.contains(r#"<section class="media" id="media" aria-label="Replay and screenshots""#)
+            );
         }
-        unlink_pictureless(&mut rows);
-        assert!(rows.iter().all(|r| r.target.is_none()));
     }
 
     #[test]
@@ -2083,8 +2266,12 @@ mod tests {
             .collect();
         let rec = Recording::from_records(&records, None);
         let shots = crate::report::embed::Screenshots::new(tmp.path());
-        let mut rows = timeline(&rec, &|file| shots.get(file));
-        assert_eq!(limit_screenshots(&mut rows, 100), None, "one picture, shown once");
+        let mut frames = shot_frames(&rec, &|file| shots.get(file));
+        assert_eq!(
+            limit_screenshots(&mut frames, 100),
+            None,
+            "one picture, shown once"
+        );
     }
 
     #[test]
@@ -2120,8 +2307,14 @@ mod tests {
         ];
         let rec = Recording::from_records(&records, None);
         let page = ReportPage::new(&rec, &|_| None);
-        let details: Vec<_> = page.timeline.iter().map(|r| r.detail.as_str()).collect();
-        assert_eq!(details, ["", "https://a.test/b", "", "https://a.test/c", ""]);
+        // One row per click, whatever page it was on; the page change no
+        // step made is not a row, and no row repeats an address.
+        let rows: Vec<_> = page
+            .timeline
+            .iter()
+            .map(|r| (r.class, r.detail.as_str()))
+            .collect();
+        assert_eq!(rows, [("step", ""); 4]);
     }
 
     #[test]
@@ -2199,10 +2392,119 @@ mod tests {
     }
 
     #[test]
+    fn only_http_and_https_addresses_are_links() {
+        for url in [
+            "https://smartui.lambdatest.com/projects",
+            "http://127.0.0.1:50062/",
+            "HTTPS://A.TEST/x?q=1#h",
+            "https://a.test:8443/p",
+            "https://[::1]:8080/",
+            "https://a.test/p/[redacted]?token=[redacted]",
+        ] {
+            assert_eq!(link_href(url).as_deref(), Some(url), "{url}");
+        }
+        for url in [
+            "javascript:alert(1)",
+            "javascript://a.test/%0aalert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "file:///etc/passwd",
+            "ftp://a.test/",
+            "https://",
+            "https:///path",
+            "https://[redacted]/p",
+            "https://user:pw@a.test/p",
+            "https://accounts.google.com@evil.test/",
+            "https://a.test\\@evil.test/",
+            "https://a.test/\u{202e}gnp.exe",
+            "https://a.test/ with space",
+            "https://a.test/\u{7}bell",
+            "about:blank",
+            "",
+        ] {
+            assert_eq!(link_href(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn the_header_address_opens_in_a_new_tab_and_steps_repeat_no_address() {
+        let records = [
+            Record::SessionStart {
+                t: 1_766_570_400_000.0,
+                url: "https://smartui.lambdatest.com/projects".into(),
+                title: "Projects".into(),
+                redacted: true,
+            },
+            navigate_at(
+                1_766_570_400_300.0,
+                "https://smartui.lambdatest.com/builds",
+                Navigation::Open,
+            ),
+            navigate_at(1_766_570_400_600.0, "javascript:alert(1)", Navigation::Open),
+        ];
+        let (_, html) = page(&records, None);
+        assert!(html.contains(
+            r#"<a class="page-url meta address" href="https://smartui.lambdatest.com/projects" target="_blank" rel="noopener noreferrer">https://smartui.lambdatest.com/projects</a>"#
+        ), "{html}");
+        // A page change's title names the page; its row repeats no address.
+        assert!(html.contains("Opened /builds"));
+        assert!(!html.contains(r#"<a class="address""#));
+        assert!(!html.contains(r#"href="javascript:"#));
+        // Links leave the policy as it was: nothing more may load.
+        let policy = html
+            .split_once(r#"<meta http-equiv="Content-Security-Policy" content=""#)
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .unwrap()
+            .0;
+        assert!(policy.starts_with("default-src 'none';"), "{policy}");
+    }
+
+    #[test]
     fn the_title_row_shows_the_address_only_when_the_title_is_not_it() {
         let (_, html) = page(&[session_start()], None);
         assert!(html.contains("<h1>https://a.test/</h1>"), "{html}");
         assert!(!html.contains(r#"class="page-url"#));
+    }
+
+    #[test]
+    fn the_player_takes_the_shape_of_the_first_viewport() {
+        use crate::protocol::{Environment, Size};
+        let size = |width, height| Some(Size { width, height });
+        let at = |viewport| Environment {
+            viewport,
+            ..Default::default()
+        };
+        let env = model::Environments {
+            first: Some((0.0, at(size(1280, 617)))),
+            changes: vec![model::ViewChange {
+                at: 5.0,
+                viewport: size(1280, 700),
+                zoom: None,
+                device_pixel_ratio: None,
+            }],
+            last: Some((9.0, crate::protocol::EnvironmentPhase::End, at(size(1280, 600)))),
+            ..Default::default()
+        };
+        // The first, not the tallest: one narrow moment (a phone-sized
+        // window) must not make the player tower over the page.
+        assert_eq!(stage_ratio(&env).as_deref(), Some("1280 / 617"));
+        let started_late = model::Environments {
+            last: Some((9.0, crate::protocol::EnvironmentPhase::End, at(size(390, 844)))),
+            ..Default::default()
+        };
+        assert_eq!(stage_ratio(&started_late).as_deref(), Some("390 / 844"));
+        // Nothing recorded, or nothing sensible: the stage takes the page's height.
+        assert_eq!(stage_ratio(&model::Environments::default()), None);
+        let zero = model::Environments {
+            first: Some((0.0, at(size(0, 600)))),
+            ..Default::default()
+        };
+        assert_eq!(stage_ratio(&zero), None);
+
+        let rec = Recording::default();
+        let mut page = ReportPage::new(&rec, &|_| None);
+        page.stage_ratio = Some("1280 / 700".into());
+        let html = page.render().unwrap();
+        assert!(!html.contains("aspect-ratio: 1280 / 700"), "no player, no stage");
     }
 
     #[test]
@@ -2285,12 +2587,8 @@ mod tests {
         ];
         let rec = Recording::from_records(&records, None);
         let page = ReportPage::new(&rec, &|_| None);
-        assert_eq!(page.timeline.len(), 1);
-        assert_eq!(page.timeline[0].title, "Opened 3 pages");
-        assert_eq!(
-            page.timeline[0].detail,
-            "From https://a.test/\nto https://a.test/#/b"
-        );
+        // Page changes no step of the person's made are not steps.
+        assert!(page.timeline.is_empty());
     }
 
     #[test]
@@ -2316,7 +2614,7 @@ mod tests {
         let page = ReportPage::new(&rec, &|_| None);
         assert_eq!(data(&page.network)["rows"][0]["state"], "error");
         assert_eq!(data(&page.network)["rows"][0]["bad"], true);
-        assert_eq!(page.timeline[0].title, "Request failed: 404");
+        assert_eq!(page.problems[0].title, "Request failed: 404");
     }
 
     #[test]
@@ -2573,9 +2871,10 @@ mod tests {
     /// Which screenshots a budget leaves in, and what it says.
     fn limited(tmp: &tempfile::TempDir, rec: &Recording, budget: u64) -> (Vec<usize>, Option<String>) {
         let shots = crate::report::embed::Screenshots::new(tmp.path());
-        let mut rows = timeline(rec, &|file| shots.get(file));
-        let notice = limit_screenshots(&mut rows, budget);
-        let kept = (0..rows.len()).filter(|&i| rows[i].image.is_some()).collect();
+        let mut frames = shot_frames(rec, &|file| shots.get(file));
+        let notice = limit_screenshots(&mut frames, budget);
+        // Each was taken at its index's millisecond.
+        let kept = frames.iter().map(|frame| frame.times.parse().unwrap()).collect();
         (kept, notice)
     }
 
@@ -2590,11 +2889,6 @@ mod tests {
         assert!(notice.contains(": 4 of 10 are shown"), "{notice}");
         assert!(notice.starts_with("The screenshots take 0.1 MB"), "{notice}");
 
-        let shots = crate::report::embed::Screenshots::new(tmp.path());
-        let mut rows = timeline(&rec, &|file| shots.get(file));
-        limit_screenshots(&mut rows, 450);
-        assert_eq!(rows[1].title, "Screenshot not included");
-        assert_eq!(rows[1].detail, "Shot 1");
         assert_eq!(
             limited(&tmp, &rec, 50).0,
             [0, 9],
@@ -2696,22 +2990,23 @@ mod tests {
         );
         assert!(!notice.contains("--no-video"), "{notice}");
 
-        // With a video inside, a copy without it would not be small enough.
-        let mut records = vec![Record::Video {
-            t: 0.0,
-            file: VIDEO_FILE.into(),
-            source: crate::protocol::VideoSource::Tab,
-            mime: "video/webm".into(),
-        }];
-        for i in 0..2 {
-            records.push(Record::Shot {
-                t: f64::from(i),
+        // With a video inside, the screenshots are left out: the video
+        // shows each moment, and the report stays small.
+        let records = [
+            Record::Video {
+                t: 0.0,
+                file: VIDEO_FILE.into(),
+                source: crate::protocol::VideoSource::Tab,
+                mime: "video/webm".into(),
+            },
+            Record::Shot {
+                t: 1.0,
                 label: "click".into(),
-                file: format!("shots/{i:04}.jpg"),
+                file: "shots/0000.jpg".into(),
                 unchanged: false,
                 wait: None,
-            });
-        }
+            },
+        ];
         let rec = Recording::from_records(&records, None);
         std::fs::write(tmp.path().join(VIDEO_FILE), [0x1a]).unwrap();
         let page = ReportPage::new(&rec, &|file| shots.get(file))
@@ -2721,12 +3016,12 @@ mod tests {
                 VideoMode::Auto,
             )
             .with_size_notice("s1");
-        let notice = page.notices.last().unwrap();
+        assert!(page.shots.is_empty());
         assert!(
-            notice.contains("Without the video it would still be about 2"),
-            "{notice}"
+            !page.notices.iter().any(|n| n.contains("attachment")),
+            "{:?}",
+            page.notices
         );
-        assert!(!notice.contains("--no-video"), "{notice}");
     }
 
     #[test]
@@ -2819,13 +3114,7 @@ mod tests {
             .iter()
             .map(|r| (r.title.as_str(), r.detail.as_str()))
             .collect();
-        assert_eq!(
-            rows,
-            [(
-                "Opened /app/dashboard",
-                "https://a.test/app/dashboard\nvia /callback"
-            )]
-        );
+        assert_eq!(rows, [("Opened /app/dashboard", "via /callback")]);
     }
 
     #[test]
@@ -2852,9 +3141,9 @@ mod tests {
             rows,
             [
                 ("1", "step", "Clicked button “Save”", ""),
-                ("2", "step", "Opened /projects/7", "https://a.test/projects/7"),
+                ("2", "step", "Opened /projects/7", ""),
                 ("3", "step", "Reloaded /projects/7", ""),
-                ("4", "step", "Went back to /", "https://a.test/"),
+                ("4", "step", "Went back to /", ""),
             ]
         );
         assert_eq!(rec.action_steps(), 4);

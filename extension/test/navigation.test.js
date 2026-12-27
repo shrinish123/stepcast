@@ -4,7 +4,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { NAVIGATIONS } from '../src/messages.js';
-import { CAUSE_MS, HASH_QUIET_MS, MAX_HISTORY, NAVIGATIONS as TRACKER_NAVIGATIONS, Navigations, RECENT_MS, REDIRECT_MS } from '../src/navigation.js';
+import { CAUSE_MS, HASH_QUIET_MS, MAX_HISTORY, NAVIGATIONS as TRACKER_NAVIGATIONS, Navigations, RECENT_MS,
+  FOLD_MS, SUBMIT_LOAD_MS, REDIRECT_MS } from '../src/navigation.js';
 
 const START = 1_000_000;
 
@@ -51,12 +52,43 @@ test('a page change a click caused is that click’s, while its screenshot waits
   nav.userStep(click);
   // An app that fetched the next page's data first.
   assert.equal(nav.page(changed(START + 1000 + CAUSE_MS - 1, 'https://app.test/a', 'push'), click), null);
-  // A link: the new document's navigation began at once.
-  assert.equal(nav.page(arrived(START + 1010, 'https://app.test/b'), null), null);
-  // Long after the click, with its screenshot taken.
-  assert.ok(nav.page(changed(START + 1000 + RECENT_MS + 1, 'https://app.test/c', 'push'), null));
-  // Still waiting, but too long after it.
-  assert.ok(nav.page(changed(START + 1000 + CAUSE_MS + 1, 'https://app.test/d', 'push'), click));
+  // A slow single-page app: a while after the click, still the click's.
+  assert.equal(nav.page(changed(START + 1000 + RECENT_MS + 1, 'https://app.test/c', 'push'), null), null);
+  assert.equal(nav.page(changed(START + 1000 + CAUSE_MS + 1, 'https://app.test/d', 'push'), click), null);
+  assert.equal(nav.page(changed(START + 1000 + FOLD_MS - 1, 'https://app.test/d2', 'push'), null), null);
+  // A new page loaded long after it, with no step (an address typed): a step.
+  assert.ok(nav.page(arrived(START + 30000, 'https://app.test/e'), null));
+});
+
+test('a page change long after a click is a step of its own (a session that expired, a timer)', () => {
+  const nav = tracker();
+  nav.userStep({ t: START + 1000, kind: 'click' });
+  assert.ok(nav.page(changed(START + 1000 + 8000, 'https://app.test/login?session=expired', 'push'), null));
+});
+
+test('a new page ends the last click\'s reach: what that page does by itself later is its own', () => {
+  const nav = tracker();
+  nav.userStep({ t: START + 1000, kind: 'click' });
+  // The link's page loads, its navigation begun at once: the click's.
+  assert.equal(nav.page(arrived(START + 1050, 'https://app.test/next'), null), null);
+  // That page's own push, seconds later and still within the click's reach: its own.
+  assert.ok(nav.page(changed(START + 1050 + RECENT_MS + 500, 'https://app.test/next?auto=1', 'push'), null));
+});
+
+test('a route change from a keyboard shortcut, with no click near it, is a step', () => {
+  const nav = tracker();
+  nav.userStep({ t: START + 1000, kind: 'click' });
+  // Escape pressed well after the last click: no step of the person's caused it.
+  assert.ok(nav.page(changed(START + 1000 + FOLD_MS + 1, 'https://app.test/fold?shortcut=1', 'push'), null));
+});
+
+test('the page a submitted form loads within a few seconds is that submit', () => {
+  const nav = tracker();
+  nav.userStep({ t: START + 1000, kind: 'submit' });
+  assert.equal(nav.page(arrived(START + 1000 + 1200, 'https://app.test/done'), null), null);
+  const late = tracker();
+  late.userStep({ t: START + 1000, kind: 'submit' });
+  assert.ok(late.page(arrived(START + 1000 + SUBMIT_LOAD_MS + 1, 'https://app.test/done'), null));
 });
 
 test('an in-app back button is its click; the browser’s back button is a step', () => {

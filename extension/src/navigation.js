@@ -47,6 +47,14 @@ import { SETTLE_CAP_MS } from './settle.js';
 export const CAUSE_MS = SETTLE_CAP_MS;
 /** How soon after a step a page change is that step's result, whatever its screenshot is doing. */
 export const RECENT_MS = 1000;
+/**
+ * How long after a step a single-page app's own page change is still that
+ * step's result (data fetched first): past it, a change is a step of its
+ * own (a session that expired, a timer).
+ */
+export const FOLD_MS = 5000;
+/** How soon after a submit a new page loaded is that submit's result (a form posting, then a redirect). */
+export const SUBMIT_LOAD_MS = 5000;
 /** How soon after a page-change step a page opened is its redirect. */
 export const REDIRECT_MS = 1000;
 /** How long after the last change of the #hash alone another one is no step. */
@@ -198,9 +206,19 @@ export class Navigations {
     }
     // The address was replaced, with no step to name where it ended up.
     if (navigation === null) return null;
-    const caused = (waiting && waiting.kind !== 'navigate' && within(waiting, t, CAUSE_MS)) || within(this.lastStep, t, RECENT_MS);
+    // A single-page app moving on after a click, slowly, is that click's
+    // result within FOLD_MS; so is the page a submitted form loads, within
+    // SUBMIT_LOAD_MS. A new document ends the last step's reach: what that
+    // page does by itself later is its own.
+    const inDocument = navigation === 'open' && report.document !== true && !hashOnly;
+    const submitted = navigation === 'open' && report.document === true && this.lastStep?.kind === 'submit' && within(this.lastStep, t, SUBMIT_LOAD_MS);
+    const caused = (waiting && waiting.kind !== 'navigate' && within(waiting, t, CAUSE_MS)) || within(this.lastStep, t, RECENT_MS)
+      || (inDocument && within(this.lastStep, t, FOLD_MS)) || submitted;
+    if (report.document === true) this.lastStep = null;
     if (caused || (report.typing === true && navigation === 'open' && report.document !== true)) return null;
     if (hashOnly && !hashQuiet) return null;
+    // A page change of its own: a later one is no longer the last step's result.
+    this.lastStep = null;
     return { t, kind: 'navigate', page: { url, navigation } };
   }
 

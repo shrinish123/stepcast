@@ -612,6 +612,57 @@ fn a_screenshot_of_a_step_past_the_listed_ones_is_not_said_to_be_a_listed_steps_
     assert!(e.contains("no step"), "{e}");
 }
 
+/// A click on a submit button reports a submit too, which is dropped as the
+/// click's act: a screenshot that waited for the submit is the click's.
+#[test]
+fn a_screenshot_that_waited_for_a_dropped_submit_belongs_to_its_click() {
+    let (_tmp, paths, tools) = setup();
+    let submitted = FromExtension::Step {
+        session: NEWER.into(),
+        t: 1101.0,
+        kind: StepKind::Submit,
+        element: Element::default(),
+        url: "https://app.test/".into(),
+        value: None,
+        navigation: None,
+    };
+    let wait = ShotWait {
+        step: 1101.0,
+        ms: 400,
+        outcome: crate::protocol::WaitOutcome::Settled,
+        busy: Vec::new(),
+    };
+    record_newer(
+        &paths,
+        vec![
+            click(1100.0, "Sign in"),
+            submitted,
+            // A note and a page change between the click and its screenshot.
+            FromExtension::Mark {
+                session: NEWER.into(),
+                t: 1200.0,
+                text: "during the load".into(),
+            },
+            FromExtension::Cdp {
+                session: NEWER.into(),
+                t: 1300.0,
+                method: "Page.frameNavigated".into(),
+                params: json!({"frame": {"id": "top", "url": "https://app.test/home"}}),
+            },
+            shot_after_click(1501.0, false, Some(wait)),
+        ],
+    );
+    let steps = ok(&tools, "get_steps", json!({"session": NEWER}));
+    let items = steps["items"].as_array().unwrap();
+    let click_item = items.iter().find(|item| item["step"] == 1).unwrap();
+    assert_eq!(click_item["screenshot"], 0, "{click_item}");
+    assert!(click_item.get("screenshot_wait").is_some(), "{click_item}");
+    let (info, _, _) = screenshot(&tools, json!({"session": NEWER, "step": 1}));
+    assert_eq!(info["index"], 0);
+    assert_eq!(info["wait"]["step_t_ms"], 100, "the click's time: {info}");
+    assert_eq!(info["wait"]["waited_ms"], 401, "{info}");
+}
+
 /// The report numbers steps only, while `index` counts notes and page
 /// changes too: "step 3" must mean the same to both.
 #[test]
@@ -637,11 +688,23 @@ fn steps_and_screenshots_are_found_by_the_number_the_report_shows() {
         value: None,
         navigation: Some(Navigation::Open),
     };
+    // A click on a submit button reports the submit too, at once: one step
+    // in the report and here.
+    let submitted = FromExtension::Step {
+        session: NEWER.into(),
+        t: 1110.0,
+        kind: StepKind::Submit,
+        element: Element::default(),
+        url: "https://app.test/".into(),
+        value: None,
+        navigation: None,
+    };
     record_newer(
         &paths,
         vec![
             note(1050.0),
             click(1100.0, "First"),
+            submitted,
             note(1200.0),
             page_change(1600.0, "https://app.test/redirected"),
             typed,
