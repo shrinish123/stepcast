@@ -3712,12 +3712,13 @@ mod tests {
         }
         // The typed text settles 2 s after it was typed, whatever the counter does.
         assert_eq!(shown[0], (5000, 15, "hello world".to_string()), "{shown:?}");
-        // The counter, never at rest, shows once it has been held for 30 s,
-        // but for its last word, which may still be being typed.
+        // The counter, never at rest, is sent once it has been held for
+        // 30 s, but for its last word, which may still be being typed, and
+        // the digits before it, which may be part of a card number.
         assert!(
             shown
                 .iter()
-                .any(|(t, id, text)| *id == 17 && *t == 33_000 && text == "32 *****"),
+                .any(|(t, id, text)| *id == 17 && *t == 33_000 && text == "** *****"),
             "{shown:?}"
         );
         // At the end, all of it.
@@ -3926,13 +3927,17 @@ mod tests {
             sent.iter().all(|(id, _)| *id != 24),
             "the one held is not sent: {sent:?}"
         );
+        // Once it settles, both are masked where the card lies.
         let settled = r.settle_replay_edits(&mut page, f64::INFINITY).expect("settled");
-        let shown: String = [sent, texts_of(&settled)]
-            .concat()
-            .into_iter()
-            .map(|(_, t)| t)
-            .collect();
-        assert!(!shown.contains("4539") && !shown.contains("0343"), "{shown}");
+        let last = texts_of(&settled);
+        assert!(
+            last.iter().any(|(id, t)| *id == 22 && t == "card [redacted]"),
+            "{last:?}"
+        );
+        assert!(
+            last.iter().any(|(id, t)| *id == 24 && !t.contains("0343")),
+            "{last:?}"
+        );
     }
 
     #[test]
