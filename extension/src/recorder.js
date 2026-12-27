@@ -719,6 +719,8 @@ class Session {
     this.notRecordedSuppressed = 0;
     /** Whether Chrome follows the tab's frames and workers (Target.setAutoAttach answered). */
     this.childrenFollowed = false;
+    /** Whether Chrome refused to follow them (Target.setAutoAttach failed). */
+    this.childrenRefused = false;
     /** The children's console messages waiting to be sent in order, apart from the page's (see postConsole). */
     this.childConsole = { consoleSent: Promise.resolve(), consoleWaiting: 0, expanding: 0 };
     /** Children's events left out by those limits. */
@@ -1155,6 +1157,7 @@ export class Recorder {
       session.childrenFollowed = true;
     } catch (error) {
       if (isDetachError(error)) throw error;
+      session.childrenRefused = true;
       this.notRecorded(session, null, `Chrome refused to follow them (${messages.errorText(error)})`);
     }
   }
@@ -1879,10 +1882,12 @@ export class Recorder {
     }
     if (CONSOLE_EVENTS.has(method)) {
       // Chrome copies a dedicated worker's console into its page's Log, as
-      // text. While Chrome follows the tab's workers, each is recorded from
-      // its own session or said not recorded, so the copy is left out: it
-      // would be the same lines again, and its text masks worse.
-      if (isWorkerCopy(method, params) && (session.stopping || session.childrenFollowed)) return;
+      // text. Where Chrome follows the tab's workers, each is recorded from
+      // its own session or said not recorded, so the copy is left out (from
+      // the start, before they are followed, too): it would be the same
+      // lines again, and its text masks worse. Kept only where Chrome
+      // cannot or will not follow them, as all there is of their console.
+      if (isWorkerCopy(method, params) && (session.stopping || (this.childSessions && !session.childrenRefused))) return;
       this.postConsole(session, Date.now(), method, params);
     } else if (RECORDED_EVENTS.has(method)) {
       const t = Date.now();

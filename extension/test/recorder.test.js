@@ -3804,3 +3804,25 @@ test('a worker logging many times its budget is stopped at the source within its
   assert.deepEqual(childCommands('W1').filter((m) => m.endsWith('.disable')), ['Runtime.disable', 'Log.disable']);
   await recorder.stopAll();
 });
+
+test("Chrome's copies of the workers' console are left out from the start, before they are followed; kept if Chrome refuses to follow them", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  fake.commandGates['Target.setAutoAttach'] = deferred();
+  const started = recorder.start(tab());
+  await called('Target.setAutoAttach');
+  const copy = { entry: { source: 'worker', level: 'info', text: 'password hunter2', workerId: 'T-W' } };
+  emitFrom(null, 'Log.entryAdded', copy);
+  fake.commandGates['Target.setAutoAttach'].resolve();
+  await started;
+  assert.equal(host.all.some((m) => m.params?.entry?.text === 'password hunter2'), false);
+  await recorder.stopAll();
+  delete fake.commandGates['Target.setAutoAttach'];
+  const refused = fakeHost();
+  const other = new Recorder(refused);
+  fake.failCommand = 'Target.setAutoAttach';
+  await other.start(tab());
+  emitFrom(null, 'Log.entryAdded', copy);
+  assert.equal(refused.all.some((m) => m.params?.entry?.text === 'password hunter2'), true, 'all there is of it');
+  await other.stopAll();
+});
