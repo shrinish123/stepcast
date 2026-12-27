@@ -175,7 +175,7 @@
   .page-header { padding: 4px 0 0; }
   .title-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; }
   .title-row h1 { min-width: 0; }
-  .page-url { min-width: 0; }
+  .page-url { min-width: 0; overflow-wrap: anywhere; }
   /* The page's address in the header: a link out (http and https only), in
      the text's own colour so it does not compete with the problems. */
   a.address { color: inherit; text-decoration: underline; text-decoration-color: var(--color-outline); text-underline-offset: 3px; }
@@ -362,7 +362,7 @@
     {% if failed_requests > 0 || console_problems > 0 %}<span class="problem-links">{% if failed_requests > 0 %}<a class="problem-link" href="#network">{{ self.failed_label() }}</a>{% endif %}{% if console_problems > 0 %}<a class="problem-link" href="#console">{{ self.errors_label() }}</a>{% endif %}</span>{% endif %}
   </div>
   {% if let Some(reason) = ended %}<p class="ended">Ended early: {{ reason }}</p>{% endif %}
-  {% if !notices.is_empty() %}<div class="notices">{% for notice in notices %}<p class="notice" role="note">{{ notice }}</p>{% endfor %}</div>{% endif %}
+  {% if self.has_notices() %}<div class="notices">{% for notice in notices %}{% if !notice.trim().is_empty() %}<p class="notice" role="note">{{ notice }}</p>{% endif %}{% endfor %}</div>{% endif %}
 </header>
 
 

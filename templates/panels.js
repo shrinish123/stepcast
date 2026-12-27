@@ -1057,20 +1057,18 @@
     // Toolbar.
     const search = el('input', { type: 'search', class: 'input dt-input', placeholder: 'Filter by URL, header or body', 'aria-label': 'Filter requests by URL, method, status, header or body', value: state.query || null });
     // Only the types and statuses this session has: a filter that would show nothing is left out.
+    // One row of chips, as DevTools has: the types this session has, and
+    // Failed. How many each holds is in its tooltip.
     const typeChips = TYPES.filter(([key]) => key === 'all' || counts[key] > 0).map(([key, label]) => el('button', {
       type: 'button', class: 'dt-chip', 'data-type': key, 'aria-pressed': String(key === state.type),
-    }, label, el('span', { class: 'dt-chip-count num', text: num(counts[key] ?? 0) })));
-    const statusChips = STATUSES.filter(([key]) => statusCounts[key] > 0).map(([key, label]) => el('button', {
-      type: 'button', class: 'dt-chip dt-chip-bad', 'data-status': key, 'aria-pressed': String(state.statuses.has(key)),
-    }, label, el('span', { class: 'dt-chip-count num', text: num(statusCounts[key]) })));
-    // Narrow, the chips give way to two menus that do the same.
-    const typeSelect = el('select', { class: 'dt-select', 'aria-label': 'Request type' },
-      TYPES.filter(([key]) => key === 'all' || counts[key] > 0).map(([key, label]) => el('option', { value: key }, key === 'all' ? `All types (${num(total)})` : `${label} (${num(counts[key])})`)));
+      title: `${num(counts[key] ?? 0)} ${(counts[key] ?? 0) === 1 ? 'request' : 'requests'}`,
+    }, label));
+    const failing = STATUSES.map(([key]) => key).filter((key) => statusCounts[key] > 0);
     const problemTotal = requests.filter((r) => Object.values(statusOf(r)).some(Boolean)).length;
-    const statusSelect = el('select', { class: 'dt-select', 'aria-label': 'Problems', hidden: problemTotal === 0 },
-      el('option', { value: '' }, 'Any status'),
-      el('option', { value: 'all' }, `Problems (${num(problemTotal)})`),
-      STATUSES.filter(([key]) => statusCounts[key] > 0).map(([key, label]) => el('option', { value: key }, `${label} (${num(statusCounts[key])})`)));
+    const failedChip = failing.length ? el('button', {
+      type: 'button', class: 'dt-chip dt-chip-bad', 'data-failed': '', 'aria-pressed': String(state.statuses.size > 0),
+      title: `${num(problemTotal)} failed: ${failing.join(', ')}`,
+    }, 'Failed') : null;
     const own = el('input', { type: 'checkbox' });
     if (pageSite && param('site') === 'same') {
       state.ownSite = true;
@@ -1088,9 +1086,7 @@
     });
     const toolbar = el('div', { class: 'dt-toolbar' },
       search,
-      el('div', { class: 'dt-chips dt-wide-only', role: 'group', 'aria-label': 'Request type' }, typeChips),
-      statusChips.length ? el('div', { class: 'dt-chips dt-wide-only', role: 'group', 'aria-label': 'Problems' }, statusChips) : null,
-      el('span', { class: 'dt-narrow-only dt-selects' }, typeSelect, statusSelect),
+      el('div', { class: 'dt-chips', role: 'group', 'aria-label': 'Request type' }, typeChips, failedChip),
       pageSite ? el('label', { class: 'dt-check', title: `Only requests to ${pageSite} and its subdomains` }, own, 'Same site') : null,
       shown,
       el('span', { class: 'dt-spacer' }),
@@ -1260,13 +1256,10 @@
       }
     };
 
-    /** Shows the filter state on both the chips and the menus. */
+    /** Shows the filter state on the chips. */
     const showFilters = () => {
       for (const c of typeChips) c.setAttribute('aria-pressed', String(c.dataset.type === state.type));
-      for (const c of statusChips) c.setAttribute('aria-pressed', String(state.statuses.has(c.dataset.status)));
-      typeSelect.value = state.type;
-      const keys = [...state.statuses];
-      statusSelect.value = keys.length === 0 ? '' : keys.length === 1 ? keys[0] : 'all';
+      failedChip?.setAttribute('aria-pressed', String(state.statuses.size > 0));
     };
     toolbar.addEventListener('click', (event) => {
       const chip = event.target.closest('.dt-chip');
@@ -1274,21 +1267,8 @@
       if (chip.dataset.type) {
         state.type = chip.dataset.type;
       } else {
-        const key = chip.dataset.status;
-        if (state.statuses.has(key)) state.statuses.delete(key);
-        else state.statuses.add(key);
+        state.statuses = new Set(state.statuses.size > 0 ? [] : failing);
       }
-      showFilters();
-      apply(true);
-    });
-    typeSelect.addEventListener('change', () => {
-      state.type = typeSelect.value;
-      showFilters();
-      apply(true);
-    });
-    statusSelect.addEventListener('change', () => {
-      const value = statusSelect.value;
-      state.statuses = new Set(value === 'all' ? STATUSES.map(([key]) => key).filter((key) => statusCounts[key] > 0) : value ? [value] : []);
       showFilters();
       apply(true);
     });
@@ -1587,6 +1567,14 @@
   const LEVELS = [['error', 'Errors'], ['warning', 'Warnings'], ['info', 'Info'], ['log', 'Logs'], ['debug', 'Debug']];
   const LEVEL_NAMES = { error: 'Error', warning: 'Warning', info: 'Info', log: 'Log', debug: 'Debug' };
 
+  // <tail> (extension/test/long-strings.test.js)
+  /** A long machine name (a hashed chunk) cut from the front, so its end shows: `…AYG3.js:1`. */
+  function tail(text, max = 32) {
+    const chars = Array.from(text);
+    return chars.length > max ? `…${chars.slice(1 - max).join('')}` : text;
+  }
+  // </tail>
+
   function fileOf(url) {
     const parsed = parseUrl(url);
     if (!parsed) return url || '(anonymous)';
@@ -1598,7 +1586,7 @@
     const items = frames.map(([fn, url, line, column, asyncFrom]) => el('li', {},
       asyncFrom ? el('span', { class: 'dt-async', text: `(async) ${asyncFrom}` }) : null,
       el('span', { class: 'dt-fn', text: fn || '(anonymous)' }), ' @ ',
-      el('span', { class: 'dt-loc', title: `${url}:${line + 1}:${column + 1}` }, masked(`${fileOf(url)}:${line + 1}`))));
+      el('span', { class: 'dt-loc', title: `${url}:${line + 1}:${column + 1}` }, masked(tail(`${fileOf(url)}:${line + 1}`)))));
     const node = expandable([el('span', { class: 'dt-summary', text: `Stack trace (${frames.length} ${frames.length === 1 ? 'frame' : 'frames'})` })],
       () => [el('ol', { class: 'dt-stack' }, items)], open);
     node.classList.add('dt-stack-node');
@@ -1668,8 +1656,8 @@
     // Only the levels this session has.
     const chips = LEVELS.filter(([key]) => counts[key] > 0).map(([key, label]) => el('button', {
       type: 'button', class: `dt-chip dt-level-${key}`, 'data-level': key, 'aria-pressed': String(state.levels.has(key)),
-      title: label, 'aria-label': `${label}: ${counts[key]}`,
-    }, glyph(key), el('span', { class: 'dt-chip-label', text: label }), el('span', { class: 'dt-chip-count num', text: num(counts[key]) })));
+      title: `${label}: ${num(counts[key])}`,
+    }, glyph(key), el('span', { class: 'dt-chip-label', text: label })));
     const shown = el('span', { class: 'dt-shown num', 'aria-live': 'polite' });
     const toolbar = el('div', { class: 'dt-toolbar' }, search, el('div', { class: 'dt-chips', role: 'group', 'aria-label': 'Levels' }, chips), shown);
     // Only the messages in sight are in the page; heights are measured, as
@@ -1707,9 +1695,9 @@
       if (row.request) {
         loc = el('a', { class: 'jump dt-loc', href: `#${row.request}`, title: 'Show the request in Network' }, 'Show request');
       } else if (where && stackOnDemand) {
-        loc = el('button', { type: 'button', class: 'dt-loc dt-loc-button', title: `${where[0]}. Show the stack`, 'aria-expanded': 'false' }, masked(where[1]));
+        loc = el('button', { type: 'button', class: 'dt-loc dt-loc-button', title: `${where[0]}. Show the stack`, 'aria-expanded': 'false' }, masked(tail(where[1])));
       } else if (where) {
-        loc = el('span', { class: 'dt-loc', title: where[0] }, masked(where[1]));
+        loc = el('span', { class: 'dt-loc', title: where[0] }, masked(tail(where[1])));
       }
       const entry = el('div', {
         // Chrome's "Failed to load resource" for a failed request is the

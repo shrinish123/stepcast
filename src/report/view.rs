@@ -515,6 +515,11 @@ impl ReportPage<'_> {
     }
 
     /// Whether the steps have a replay or a video beside them to seek.
+    /// Any notice with something to say: an empty one never draws a box.
+    fn has_notices(&self) -> bool {
+        self.notices.iter().any(|notice| !notice.trim().is_empty())
+    }
+
     /// More than one player: a switch shows one at a time.
     fn media_count(&self) -> usize {
         usize::from(self.replay.is_some())
@@ -1859,6 +1864,64 @@ mod tests {
         let html = page.render().unwrap();
         assert!(!html.contains("<img"), "no screenshot is embedded");
         assert!(!html.contains(r#"id="shots""#));
+    }
+
+    #[test]
+    fn real_world_long_strings_render_whole_and_escaped() {
+        let chunk =
+            "https://a.test/_next/static/chunks/179935843cc22102f824f8bbe007cfe17997c36a-chunk-AYG3.js";
+        let token = format!("AmplitudeEngagement{}", "x".repeat(400));
+        let rtl = "שגיאה בטעינת המשתמש 😀🔥 مرحبا";
+        let long_url = format!(
+            "https://a.test/api/search?q={}",
+            "a%20very%20long%20query%20".repeat(80)
+        );
+        let at = |ms: f64| 1_766_570_400_000.0 + ms;
+        let log = |ms: f64, level: &str, text: &str| {
+            cdp(
+                at(ms),
+                "Runtime.consoleAPICalled",
+                json!({"type": level, "args": [{"type": "string", "value": text}],
+                    "stackTrace": {"callFrames": [{"functionName": "f", "url": chunk, "lineNumber": 0, "columnNumber": 1}]}}),
+            )
+        };
+        let records = [
+            session_start(),
+            log(100.0, "warning", &token),
+            log(200.0, "error", rtl),
+            cdp(
+                at(300.0),
+                "Network.requestWillBeSent",
+                json!({"requestId": "1", "request": {"method": "GET", "url": long_url}}),
+            ),
+            Record::Mark {
+                t: at(400.0),
+                text: format!("{rtl} {}", &token[..120]),
+            },
+            end("stopped"),
+        ];
+        let (rec, html) = page(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        // The panes get the strings whole (they cut them for display).
+        let console = data(&page.console).to_string();
+        assert!(console.contains(&token) && console.contains(rtl) && console.contains("chunk-AYG3.js"));
+        assert!(data(&page.network).to_string().contains(&long_url[..1000]));
+        // The step list gets the note, cut to its length, in one piece.
+        assert!(html.contains(rtl), "{html}");
+        assert_eq!(page.timeline[0].class, "note");
+        assert!(page.timeline[0].title.chars().count() <= MAX_TIMELINE_TEXT + 1);
+    }
+
+    #[test]
+    fn an_empty_notice_draws_no_box() {
+        let rec = Recording::from_records(&[session_start(), end("stopped")], None);
+        let mut page = ReportPage::new(&rec, &|_| None);
+        page.notices = vec![String::new(), "  ".into()];
+        let html = page.render().unwrap();
+        assert!(!html.contains(r#"<div class="notices">"#));
+        page.notices.push("Something to say.".into());
+        let html = page.render().unwrap();
+        assert_eq!(html.matches(r#"<p class="notice""#).count(), 1);
     }
 
     #[test]
