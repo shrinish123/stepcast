@@ -29,6 +29,8 @@ pub fn build(loaded: &Loaded) -> Value {
 /// Temporary files an export is written into, `.session-XXXXXX.har.partial`.
 const PARTIAL_PREFIX: &str = ".session-";
 const PARTIAL_SUFFIX: &str = ".har.partial";
+/// The temporary file every export shared before each had its own.
+const OLD_PARTIAL: &str = "session.har.partial";
 
 /// Writes `session.har` into the session folder and returns its path. It is
 /// written to a temporary file of its own first (never through a link left
@@ -36,7 +38,9 @@ const PARTIAL_SUFFIX: &str = ".har.partial";
 /// other's. Temporary files left by exports that were killed are removed.
 pub fn write(loaded: &Loaded) -> Result<PathBuf> {
     let path = loaded.dir.join(HAR_FILE);
-    remove_stale_partials(&loaded.dir, PARTIAL_PREFIX, PARTIAL_SUFFIX, SystemTime::now());
+    let now = SystemTime::now();
+    remove_stale_partials(&loaded.dir, PARTIAL_PREFIX, PARTIAL_SUFFIX, now);
+    remove_stale_partials(&loaded.dir, OLD_PARTIAL, OLD_PARTIAL, now);
     let partial = tempfile::Builder::new()
         .prefix(PARTIAL_PREFIX)
         .suffix(PARTIAL_SUFFIX)
@@ -225,6 +229,22 @@ mod tests {
             }
         });
         assert!(partials(&dir).is_empty());
+    }
+
+    #[test]
+    fn the_partial_file_older_versions_left_is_removed() {
+        let (_tmp, paths) = sample_paths();
+        let dir = paths.session(SESSION);
+        let old = dir.join("session.har.partial");
+        fs::write(&old, "half").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        write(&load(SESSION, &dir).unwrap()).unwrap();
+        assert!(!old.exists());
     }
 
     #[test]

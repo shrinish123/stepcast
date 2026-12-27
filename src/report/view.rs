@@ -335,9 +335,6 @@ impl<'a> ReportPage<'a> {
                 relative(end, start)
             ));
         }
-        if let VideoSrc::Embedded(webm) = &src {
-            self.notices.extend(self.too_large_to_attach(webm.size()));
-        }
         self.video = Some(VideoView {
             src,
             offset: (video.started_at - start).round() as i64,
@@ -346,10 +343,12 @@ impl<'a> ReportPage<'a> {
         self
     }
 
-    /// Says so when a video of `video` bytes, inside the report, makes it
-    /// more than can be attached. The sizes are estimates: the data as it is
-    /// embedded, and what the page takes around it.
-    fn too_large_to_attach(&self, video: u64) -> Option<String> {
+    /// Says so when the report is more than can be attached, and, of the
+    /// session called `session`, how to make a copy that can be when leaving
+    /// the video out does that. Call it once everything is in the report. The
+    /// sizes are estimates: the data as it is embedded, and what the page
+    /// takes around it.
+    pub fn with_size_notice(mut self, session: &str) -> Self {
         // Base64 makes four bytes of every three.
         let base64 = |bytes: u64| bytes.div_ceil(3) * 4;
         let shots: u64 = self
@@ -364,17 +363,42 @@ impl<'a> ReportPage<'a> {
             data += replay.embedded_len() + RRWEB_REPLAY.len() + RRWEB_STYLE.len() + PLAYER_SCRIPT.len();
         }
         let without = PAGE_OVERHEAD + shots + data as u64;
-        let with = without + base64(video);
-        (with > ATTACHMENT_LIMIT).then(|| {
-            format!(
-                "With its video inside, this report is about {} MB, more than the {} MB that email and \
-                 GitHub take as an attachment. To share it, make a copy without the video (about {} MB) \
-                 with `stepcast report --no-video`.",
-                megabytes(with),
-                ATTACHMENT_LIMIT / 1_000_000,
-                megabytes(without)
-            )
-        })
+        let video = match &self.video {
+            Some(VideoView {
+                src: VideoSrc::Embedded(webm),
+                ..
+            }) => Some(base64(webm.size())),
+            _ => None,
+        };
+        let with = without + video.unwrap_or(0);
+        if with <= ATTACHMENT_LIMIT {
+            return self;
+        }
+        let limit = ATTACHMENT_LIMIT / 1_000_000;
+        let inside = if video.is_some() {
+            "With its video inside, this"
+        } else {
+            "This"
+        };
+        let mut notice = format!(
+            "{inside} report is about {} MB, more than the {limit} MB that email and GitHub take as an \
+             attachment.",
+            megabytes(with)
+        );
+        if video.is_some() {
+            let copy = megabytes(without);
+            if without <= ATTACHMENT_LIMIT {
+                // Last, with nothing after it to be copied along.
+                notice.push_str(&format!(
+                    " To share it, make a copy without the video (about {copy} MB): \
+                     stepcast report --no-video {session}"
+                ));
+            } else {
+                notice.push_str(&format!(" Without the video it would still be about {copy} MB."));
+            }
+        }
+        self.notices.push(notice);
+        self
     }
 }
 
@@ -459,6 +483,7 @@ impl ReportPage<'_> {
         match class {
             "nav" => "i-arrow-forward",
             "shot" => "i-camera",
+            "note" => "i-edit-note",
             "problem" => "i-error",
             _ => "i-info",
         }
@@ -742,9 +767,9 @@ fn stats(rec: &Recording) -> Vec<Stat> {
         href,
         problems: false,
     };
-    vec![
+    let mut stats = vec![
         stat("Duration", seconds(rec.duration()), None),
-        stat("Steps", count(rec.steps()), Some("#steps")),
+        stat("Steps", count(rec.action_steps()), Some("#steps")),
         stat("Requests", count(rec.totals.requests), Some("#network")),
         Stat {
             alert: failed > 0,
@@ -761,7 +786,12 @@ fn stats(rec: &Recording) -> Vec<Stat> {
             rec.redactions.map_or_else(|| NONE.to_string(), count),
             None,
         ),
-    ]
+    ];
+    // Counted apart from the steps, as MCP does.
+    if rec.totals.notes > 0 {
+        stats.insert(2, stat("Notes", count(rec.totals.notes), Some("#steps")));
+    }
+    stats
 }
 
 fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<TimelineRow> {
@@ -828,18 +858,8 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<Timel
                     ..plain(&number.to_string(), "step", title, detail)
                 }
             }
-            Entry::Note { text, .. } => {
-                number += 1;
-                TimelineRow {
-                    numbered: true,
-                    ..plain(
-                        &number.to_string(),
-                        "note",
-                        truncate(text, MAX_TIMELINE_TEXT),
-                        "Note".into(),
-                    )
-                }
-            }
+            // Not numbered: a note is not a step.
+            Entry::Note { text, .. } => plain("", "note", truncate(text, MAX_TIMELINE_TEXT), "Note".into()),
             Entry::Navigation {
                 url, count, first, ..
             } => {
@@ -1157,8 +1177,11 @@ fn limit_screenshots(rows: &mut [TimelineRow], budget: u64) -> Option<String> {
 }
 
 /// The most of `group`, pictures as `(key, bytes)` in order, that fit in
-/// `room` bytes when taken evenly from it: their keys.
+/// `room` bytes when taken evenly from it: their keys. One too large to fit
+/// on its own is passed over.
 fn spread(group: &[(usize, u64)], room: u64) -> Vec<usize> {
+    let group: Vec<(usize, u64)> = group.iter().copied().filter(|(_, size)| *size <= room).collect();
+    let group = group.as_slice();
     // `k` of the pictures, each from the middle of its `k`th of the group.
     let pick = |k: usize| (0..k).map(move |i| group[(2 * i + 1) * group.len() / (2 * k)]);
     let fits = |k: usize| pick(k).map(|(_, size)| size).sum::<u64>() <= room;
@@ -2399,6 +2422,7 @@ mod tests {
             let found = crate::report::embed::video(tmp.path(), VIDEO_FILE);
             ReportPage::new(&rec, &|_| None)
                 .with_video(&rec, found, mode)
+                .with_size_notice("2026-12-27T10-00-00-000-t1")
                 .notices
                 .into_iter()
                 .filter(|notice| notice.contains("attachment"))
@@ -2410,11 +2434,71 @@ mod tests {
             large[0].starts_with("With its video inside, this report is about 26.9 MB"),
             "{large:?}"
         );
-        assert!(large[0].contains("stepcast report --no-video"), "{large:?}");
+        assert!(
+            large[0].ends_with(": stepcast report --no-video 2026-12-27T10-00-00-000-t1"),
+            "{large:?}"
+        );
+        assert!(!large[0].contains('`'), "{large:?}");
         assert_eq!(notices(40_000_000, VideoMode::Embed).len(), 1);
         // Beside the report, the video is not part of it.
         assert!(notices(40_000_000, VideoMode::Auto).is_empty());
         assert!(notices(40_000_000, VideoMode::Omit).is_empty());
+    }
+
+    #[test]
+    fn a_report_too_large_without_an_embedded_video_is_said_too() {
+        let (tmp, rec) = shot_session(2, |i| format!("shot {i}"));
+        // The first and last are kept whatever they take.
+        for i in 0..2 {
+            std::fs::File::create(tmp.path().join(format!("shots/{i:04}.jpg")))
+                .unwrap()
+                .set_len(10_000_000)
+                .unwrap();
+        }
+        let shots = crate::report::embed::Screenshots::new(tmp.path());
+        let page = ReportPage::new(&rec, &|file| shots.get(file)).with_size_notice("s1");
+        let notice = page.notices.last().unwrap();
+        assert!(notice.starts_with("This report is about 26."), "{notice}");
+        assert!(!notice.contains("--no-video"), "{notice}");
+
+        // With a video inside, a copy without it would not be small enough.
+        let mut records = vec![Record::Video {
+            t: 0.0,
+            file: VIDEO_FILE.into(),
+            source: crate::protocol::VideoSource::Tab,
+            mime: "video/webm".into(),
+        }];
+        for i in 0..2 {
+            records.push(Record::Shot {
+                t: f64::from(i),
+                label: "click".into(),
+                file: format!("shots/{i:04}.jpg"),
+                unchanged: false,
+                wait: None,
+            });
+        }
+        let rec = Recording::from_records(&records, None);
+        std::fs::write(tmp.path().join(VIDEO_FILE), [0x1a]).unwrap();
+        let page = ReportPage::new(&rec, &|file| shots.get(file))
+            .with_video(
+                &rec,
+                crate::report::embed::video(tmp.path(), VIDEO_FILE),
+                VideoMode::Auto,
+            )
+            .with_size_notice("s1");
+        let notice = page.notices.last().unwrap();
+        assert!(
+            notice.contains("Without the video it would still be about 26."),
+            "{notice}"
+        );
+        assert!(!notice.contains("--no-video"), "{notice}");
+    }
+
+    #[test]
+    fn a_picture_too_large_to_fit_does_not_keep_out_those_that_do() {
+        assert_eq!(spread(&[(1, 100), (2, 10_000)], 500), [1]);
+        assert_eq!(spread(&[(1, 10_000), (2, 100)], 500), [2]);
+        assert!(spread(&[(1, 10_000)], 500).is_empty());
     }
 
     #[test]
@@ -2539,6 +2623,39 @@ mod tests {
             ]
         );
         assert_eq!(page.stats.iter().find(|s| s.label == "Steps").unwrap().value, "4");
+    }
+
+    #[test]
+    fn notes_are_counted_apart_from_steps_and_not_numbered() {
+        let mark = Record::Mark {
+            t: 1_766_570_400_200.0,
+            text: "checked the total".into(),
+        };
+        let records = [
+            session_start(),
+            step_at(1_766_570_400_100.0),
+            mark,
+            step_at(1_766_570_400_300.0),
+        ];
+        let (rec, html) = page(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        let markers: Vec<_> = page
+            .timeline
+            .iter()
+            .map(|r| (r.class, r.marker.as_str(), r.numbered))
+            .collect();
+        assert_eq!(
+            markers,
+            [("step", "1", true), ("note", "", false), ("step", "2", true)]
+        );
+        assert_eq!(page.stat("Steps"), "2");
+        assert_eq!(page.stat("Notes"), "1");
+        assert_eq!(page.step_count(), "2");
+        assert!(html.contains(r#"<span class="marker icon i-edit-note" aria-hidden="true">"#));
+
+        let (rec, _) = self::page(&[session_start()], None);
+        let page = ReportPage::new(&rec, &|_| None);
+        assert!(page.stats.iter().all(|stat| stat.label != "Notes"));
     }
 
     /// A request of `kind` from `from` to `to` ms after the recording started, unfinished without `to`.

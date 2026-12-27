@@ -231,17 +231,41 @@ export class NativeHost {
 /** Messages whose one large part is their base64 `data`. */
 const DATA_MESSAGES = new Set(['shot', 'video-chunk']);
 
+/** The most UTF-16 units JSON writes for one unit of a string (`\u0000`). */
+const ESCAPED_UNITS = 6;
+
+/**
+ * An upper bound on the length of `value` as JSON, found without serialising
+ * it: a string counts by its length alone. Stops adding once past `room`.
+ */
+function jsonBound(value, room) {
+  if (typeof value === 'string') return value.length * ESCAPED_UNITS + 2;
+  // JSON.stringify refuses a BigInt.
+  if (typeof value === 'bigint') return Infinity;
+  // Numbers are the longest of the rest, at 24 units.
+  if (typeof value !== 'object' || value === null) return 25;
+  let total = 2;
+  for (const key in value) {
+    // An array writes no keys, only the commas.
+    total += Array.isArray(value) ? 1 : key.length * ESCAPED_UNITS + 4;
+    total += jsonBound(value[key], room - total);
+    if (total > room) break;
+  }
+  return total;
+}
+
 /**
  * Whether `message` is small enough for the host to read it. A screenshot or
- * a piece of video is measured by its data, the only large part of it, as
- * postMessage serialises the message again anyway; other messages are small,
- * so measuring them in full costs little.
+ * a piece of video is measured by its data, the only large part of it.
+ * postMessage serialises every message itself, so others are serialised here
+ * only when their bound does not already say they fit.
  */
 export function fitsHost(message, limit = MAX_MESSAGE_UNITS) {
   if (DATA_MESSAGES.has(message?.type) && typeof message.data === 'string') {
     return message.data.length + DATA_OVERHEAD_UNITS <= limit;
   }
   try {
+    if (jsonBound(message, limit) <= limit) return true;
     return JSON.stringify(message).length <= limit;
   } catch {
     // A cycle or a BigInt: postMessage could not send it either.

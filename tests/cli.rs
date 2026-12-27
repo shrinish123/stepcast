@@ -719,11 +719,11 @@ fn open_keeps_the_openers_output_off_stdout_and_does_not_wait_for_it() {
     let bin = env.fake_opener();
     env.run(&["report", FINISHED]).success();
     // Talks on stdout, then stays, as some `xdg-open`s do with their browser.
-    // It lets go of stderr so that only stepcast is waited for here.
+    // It keeps the stderr it was given, which is read here to its end.
     for name in ["open", "xdg-open"] {
         fs::write(
             bin.join(name),
-            "#!/bin/sh\necho 'Opening in existing browser session.'\nexec sleep 30 2>/dev/null\n",
+            "#!/bin/sh\necho 'Opening in existing browser session.'\nexec sleep 60\n",
         )
         .unwrap();
     }
@@ -731,7 +731,7 @@ fn open_keeps_the_openers_output_off_stdout_and_does_not_wait_for_it() {
     let run = env.run(&["open", FINISHED]);
     run.success();
     assert_eq!(run.stdout(), format!("{}\n", env.report_path(FINISHED)));
-    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+    assert!(started.elapsed().as_secs() < 45, "{:?}", started.elapsed());
 }
 
 #[test]
@@ -740,7 +740,8 @@ fn open_fails_when_the_opener_does() {
     let bin = env.fake_opener();
     env.run(&["report", FINISHED]).success();
     for name in ["open", "xdg-open"] {
-        fs::write(bin.join(name), "#!/bin/sh\nexit 3\n").unwrap();
+        // Slow to fail, as an opener on a busy machine is.
+        fs::write(bin.join(name), "#!/bin/sh\nsleep 3\nexit 3\n").unwrap();
     }
     let run = env.run(&["open", FINISHED]);
     run.failure(1);

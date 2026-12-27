@@ -4,12 +4,16 @@
 
 use super::NOTHING_RECORDED;
 use crate::protocol::{ControlResponse, FailedSession, RequestId};
+use std::collections::VecDeque;
 use std::sync::mpsc::Sender;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Request IDs stay below this, JavaScript's largest exact integer, so the
 /// extension echoes them unchanged.
 const MAX_ID: WaitId = (1 << 53) - 1;
+/// The most abandoned `start`s remembered; one the extension never answers
+/// stays until newer ones push it out.
+const MAX_ABANDONED: usize = 16;
 
 /// Identifies a CLI request waiting for the extension, so that one which
 /// gives up can be forgotten. A `start`'s ID is also the `request` sent to
@@ -26,6 +30,10 @@ struct StopWaiter {
     reply: Sender<ControlResponse>,
     /// The sessions this `stop` waits to end: those open when it was asked.
     sessions: Vec<String>,
+    /// The sessions that had ended, their reports still being built, when
+    /// it was asked: they are not this `stop`'s, and nothing about them is
+    /// listed for it.
+    earlier: Vec<String>,
     /// Asked while nothing was recorded: until its grace is over (see
     /// [`Waiting::end_adoption`]), the sessions that start are added to
     /// `sessions`, since the extension may have been starting a tab as
@@ -38,6 +46,10 @@ struct StopWaiter {
 }
 
 impl StopWaiter {
+    fn ended_before(&self, session: &str) -> bool {
+        self.earlier.iter().any(|s| s == session)
+    }
+
     /// The reply: the reports saved and the sessions that failed; `None`
     /// when no session ended.
     fn reply(self) -> Option<ControlResponse> {
@@ -65,6 +77,9 @@ pub(super) struct Waiting {
     last_id: WaitId,
     start: Vec<StartWaiter>,
     stop: Vec<StopWaiter>,
+    /// The `start` requests that gave up before the extension answered,
+    /// the latest [`MAX_ABANDONED`] of them.
+    abandoned: VecDeque<WaitId>,
     /// Whether the extension has echoed a `request`: from then on, a
     /// `session-start` or `error` without one answers no `start`.
     echoes_requests: bool,
@@ -94,6 +109,7 @@ impl Waiting {
             last_id,
             start: Vec::new(),
             stop: Vec::new(),
+            abandoned: VecDeque::new(),
             echoes_requests: false,
         }
     }
@@ -117,13 +133,46 @@ impl Waiting {
         self.start.push(StartWaiter { id, reply });
     }
 
-    /// Registers a `stop` that waits for the sessions `open` now.
-    pub fn wait_for_stop(&mut self, id: WaitId, reply: Sender<ControlResponse>, open: Vec<String>) {
+    /// Forgets the `start` request `id`, which gave up, but remembers it, so
+    /// that a session-start which answers it late is known for one (see
+    /// [`Waiting::take_abandoned`]). Nothing when it was answered already.
+    pub fn abandon_start(&mut self, id: WaitId) {
+        let Some(at) = self.start.iter().position(|w| w.id == id) else {
+            return;
+        };
+        self.start.remove(at);
+        if self.abandoned.len() == MAX_ABANDONED {
+            self.abandoned.pop_front();
+        }
+        self.abandoned.push_back(id);
+    }
+
+    /// Whether `request` is a `start` that gave up; only once for each.
+    pub fn take_abandoned(&mut self, request: WaitId) -> bool {
+        let found = self.abandoned.iter().position(|id| *id == request);
+        found.and_then(|at| self.abandoned.remove(at)).is_some()
+    }
+
+    /// Whether a `start` is waiting for the extension.
+    pub fn has_starts(&self) -> bool {
+        !self.start.is_empty()
+    }
+
+    /// Registers a `stop` that waits for the sessions `open` now, while the
+    /// reports of the sessions `earlier` are being built.
+    pub fn wait_for_stop(
+        &mut self,
+        id: WaitId,
+        reply: Sender<ControlResponse>,
+        open: Vec<String>,
+        earlier: Vec<String>,
+    ) {
         self.stop.push(StopWaiter {
             id,
             reply,
             adopts: open.is_empty(),
             sessions: open,
+            earlier,
             saved: Vec::new(),
             failed: Vec::new(),
         });
@@ -166,16 +215,18 @@ impl Waiting {
         }
     }
 
-    /// Tells every waiting `stop` about a report that was saved.
-    pub fn stop_saved(&mut self, path: &str) {
-        for waiter in &mut self.stop {
+    /// Tells the waiting `stop` requests about the report saved for
+    /// `session`, unless it had ended before they were asked.
+    pub fn stop_saved(&mut self, session: &str, path: &str) {
+        for waiter in self.stop.iter_mut().filter(|w| !w.ended_before(session)) {
             waiter.saved.push(path.to_string());
         }
     }
 
-    /// Tells every waiting `stop` about a session that ended without a report.
+    /// Tells the waiting `stop` requests about a session that ended without
+    /// a report, unless it had ended before they were asked.
     pub fn stop_failed(&mut self, failure: &FailedSession) {
-        for waiter in &mut self.stop {
+        for waiter in self.stop.iter_mut().filter(|w| !w.ended_before(&failure.session)) {
             waiter.failed.push(failure.clone());
         }
     }
@@ -190,10 +241,12 @@ impl Waiting {
 
     /// Answers each waiting `stop` for which `done` says its sessions have
     /// all ended; one with nothing to list is told nothing was recorded.
-    pub fn answer_stops(&mut self, done: impl Fn(&[String]) -> bool) {
+    /// `ended` is the session whose end asks: it answers no `stop` that was
+    /// asked after it.
+    pub fn answer_stops(&mut self, ended: &str, done: impl Fn(&[String]) -> bool) {
         let (ready, waiting) = std::mem::take(&mut self.stop)
             .into_iter()
-            .partition(|w| done(&w.sessions));
+            .partition(|w| !w.ended_before(ended) && done(&w.sessions));
         self.stop = waiting;
         let nothing = ControlResponse::Error {
             message: NOTHING_RECORDED.into(),
@@ -208,6 +261,26 @@ impl Waiting {
         for waiter in self.stop.drain(..) {
             waiter.answer(otherwise);
         }
+    }
+
+    /// Ends the wait of the `stop` request `id` with what ended while it
+    /// waited, plus `unfinished` of the sessions it still waits for. `None`,
+    /// leaving nothing to answer it with, when it was answered already or no
+    /// session has ended with a report or a failure.
+    pub fn take_partial(
+        &mut self,
+        id: WaitId,
+        unfinished: impl Fn(&str) -> Option<FailedSession>,
+    ) -> Option<ControlResponse> {
+        let at = self.stop.iter().position(|w| w.id == id)?;
+        let mut waiter = self.stop.remove(at);
+        if waiter.saved.is_empty() && waiter.failed.is_empty() {
+            return None;
+        }
+        waiter
+            .failed
+            .extend(waiter.sessions.iter().filter_map(|s| unfinished(s)));
+        waiter.reply()
     }
 
     /// Forgets a request that stopped waiting.
@@ -277,13 +350,13 @@ mod tests {
         let mut waiting = Waiting::default();
         let (one, first) = mpsc::channel();
         let id = waiting.next_id();
-        waiting.wait_for_stop(id, one, vec!["a".into(), "b".into()]);
-        waiting.stop_saved("/s/a");
+        waiting.wait_for_stop(id, one, vec!["a".into(), "b".into()], Vec::new());
+        waiting.stop_saved("a", "/s/a");
         let (two, second) = mpsc::channel();
         let id = waiting.next_id();
-        waiting.wait_for_stop(id, two, vec!["b".into()]);
+        waiting.wait_for_stop(id, two, vec!["b".into()], vec!["a".into()]);
         waiting.stop_failed(&failed("b"));
-        waiting.answer_stops(|_| true);
+        waiting.answer_stops("b", |_| true);
         assert_eq!(
             first.try_recv().unwrap(),
             ControlResponse::Stopped {
@@ -306,7 +379,7 @@ mod tests {
         let mut waiting = Waiting::default();
         let (reply, _answer) = mpsc::channel();
         let id = waiting.next_id();
-        waiting.wait_for_stop(id, reply, Vec::new());
+        waiting.wait_for_stop(id, reply, Vec::new(), Vec::new());
         waiting.session_started("racing");
         waiting.end_adoption(id);
         waiting.session_started("popup");
