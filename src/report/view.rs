@@ -9,12 +9,12 @@ use super::panels;
 use super::replay::{self, Packed, Replay};
 use super::text::{count, truncate};
 use crate::host::video::{SESSION_ENDED, VIDEO_FILE};
-use crate::protocol::{Busy, Element, Millis, Navigation, ShotWait, StepKind, WaitOutcome};
+use crate::protocol::{Element, Millis, Navigation, StepKind};
 use askama::Template;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 /// Characters of a URL shown on one line; the details show all that was kept.
@@ -1646,7 +1646,7 @@ mod tests {
     }
 
     #[test]
-    fn problems_link_to_their_details() {
+    fn problems_are_marked_on_the_replay_not_listed_as_steps() {
         let records = [
             cdp(
                 1.0,
@@ -1667,8 +1667,20 @@ mod tests {
         ];
         let rec = Recording::from_records(&records, None);
         let page = ReportPage::new(&rec, &|_| None);
-        let targets: Vec<_> = page.timeline.iter().map(|r| r.target.as_deref()).collect();
-        assert_eq!(targets, [Some("request-1"), Some("console-1")]);
+        // The steps list what the person did; problems are the panes'.
+        assert!(page.timeline.is_empty());
+        let marks: Vec<_> = page
+            .problems
+            .iter()
+            .map(|mark| (mark.target.as_str(), mark.title.as_str()))
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                ("request-1", "Request failed: 404"),
+                ("console-1", "Console error: Uncaught boom")
+            ]
+        );
         assert_eq!(data(&page.network)["rows"][0]["id"], "request-1");
         assert_eq!(data(&page.console)["rows"][0]["id"], "console-1");
         assert_eq!(data(&page.network)["rows"][0]["from"], "disk cache");
@@ -1683,9 +1695,9 @@ mod tests {
         assert_eq!(headers[1]["value"], "*/*");
 
         let html = page.render().unwrap();
-        assert!(html.contains(r##"href="#request-1""##));
-        assert!(html.contains(r#"aria-label="Show details of request 1""#));
-        assert!(html.contains(r#"aria-label="Show details of console message 1""#));
+        assert!(!html.contains("Show details"));
+        // Without a replay there is no position bar to mark them on.
+        assert!(!html.contains("replay-problems"));
         assert!(html.contains(r#"id="network-data""#));
         assert!(html.contains(r#"id="console-data""#));
     }
@@ -1732,200 +1744,104 @@ mod tests {
     }
 
     #[test]
-    fn missing_screenshots_say_so() {
-        let records = [
-            Record::Shot {
-                t: 1.0,
-                label: "after save".into(),
-                file: "shots/0001.jpg".into(),
-                unchanged: false,
-                wait: None,
-            },
-            Record::Shot {
-                t: 1500.0,
-                label: String::new(),
-                file: "shots/0002.jpg".into(),
-                unchanged: false,
-                wait: None,
-            },
-        ];
-        let (rec, html) = page(&records, None);
-        let page = ReportPage::new(&rec, &|_| None);
-        assert_eq!(page.timeline[0].title, "Screenshot missing");
-        assert_eq!(page.timeline[0].detail, "After save");
-        assert_eq!(page.timeline[1].detail, "At 1.5s", "never empty");
-        assert!(html.contains("Screenshot missing"));
-        assert!(!html.contains("<img"));
-    }
-
-    #[test]
-    fn step_screenshots_say_how_long_they_waited_for_the_page() {
-        let shot = |t: f64, label: &str, wait: Option<ShotWait>| Record::Shot {
-            t,
-            label: label.into(),
-            file: "shots/0001.webp".into(),
-            unchanged: false,
-            wait,
-        };
-        let wait = |ms: u64, outcome: WaitOutcome, busy: Vec<Busy>| {
-            Some(ShotWait {
-                step: 0.0,
-                ms,
-                outcome,
-                busy,
-            })
-        };
-        let records = [
-            shot(0.0, "start", None),
-            shot(1.0, "after click", wait(1234, WaitOutcome::Settled, vec![])),
-            shot(
-                2.0,
-                "after submit",
-                wait(3000, WaitOutcome::Timeout, vec![Busy::Network, Busy::Dom]),
-            ),
-            shot(
-                3.0,
-                "after click",
-                wait(
-                    10000,
-                    WaitOutcome::Timeout,
-                    vec![Busy::Navigation, Busy::Animation],
-                ),
-            ),
-            shot(
-                4.0,
-                "after input",
-                wait(80, WaitOutcome::NextStep, vec![Busy::Network]),
-            ),
-        ];
-        let (rec, html) = page(&records, None);
-        let page = ReportPage::new(&rec, &|_| None);
-        // The caption is the label in the reader's words; how long the
-        // screenshot waited is the row's tooltip, never joined to it by a dot.
-        let rows: Vec<(&str, &str)> = page
-            .timeline
-            .iter()
-            .map(|row| (row.detail.as_str(), row.hint.as_str()))
-            .collect();
-        assert_eq!(
-            rows,
-            [
-                ("Recording started", ""),
-                ("After click", "Settled after 1.2s"),
-                (
-                    "After submit",
-                    "Page still busy after 3.0s (network, page changing)"
-                ),
-                (
-                    "After click",
-                    "Page still busy after 10.0s (new page loading, animations)"
-                ),
-                ("After typing", "Taken at the next step, after 0.1s (network)"),
-            ]
-        );
-        assert!(html.contains(r#"title="Settled after 1.2s""#));
-        assert!(!html.contains(" · "), "no words joined by a dot");
-    }
-
-    #[test]
-    fn unchanged_screenshots_link_to_the_one_they_repeat() {
+    fn screenshots_stand_in_for_a_player_without_one() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("shots")).unwrap();
         std::fs::write(tmp.path().join("shots/0001.webp"), b"RIFF\x04\0\0\0WEBP").unwrap();
         std::fs::write(tmp.path().join("shots/0002.jpg"), [0xff, 0xd8, 0xff]).unwrap();
         let shot = |t: f64, label: &str, file: &str, unchanged| Record::Shot {
-            t,
+            t: 1_766_570_400_000.0 + t,
             label: label.into(),
             file: file.into(),
             unchanged,
             wait: None,
         };
         let records = [
-            shot(1000.0, "start", "shots/0001.webp", false),
-            shot(2000.0, "after click", "shots/0001.webp", true),
-            shot(3000.0, "after input", "shots/0002.jpg", false),
-            shot(4000.0, "after submit", "shots/0002.jpg", true),
-            // Names a screenshot no row shows (an edited events file).
+            session_start(),
+            shot(0.0, "start", "shots/0001.webp", false),
+            step_at(1_766_570_400_500.0),
+            shot(1000.0, "after click", "shots/0001.webp", true),
+            shot(2000.0, "after input", "shots/0002.jpg", false),
+            shot(3000.0, "", "shots/0002.jpg", true),
+            // Missing from the folder, and named by an unchanged one only (an edited events file).
+            shot(4000.0, "after submit", "shots/0003.webp", false),
             shot(5000.0, "after click", "shots/0009.webp", true),
         ];
         let rec = Recording::from_records(&records, None);
         let shots = crate::report::embed::Screenshots::new(tmp.path());
         let page = ReportPage::new(&rec, &|file| shots.get(file));
-        let rows: Vec<_> = page
-            .timeline
+        // The steps list the step alone.
+        let classes: Vec<_> = page.timeline.iter().map(|r| r.class).collect();
+        assert_eq!(classes, ["step"]);
+        // Each picture once, with every moment it shows.
+        let frames: Vec<_> = page
+            .shots
             .iter()
-            .map(|r| {
-                (
-                    r.id.as_deref(),
-                    r.title.as_str(),
-                    r.target.as_deref(),
-                    r.image.is_some(),
-                )
-            })
+            .map(|f| (f.label.as_str(), f.times.as_str()))
             .collect();
         assert_eq!(
-            rows,
-            [
-                (Some("shot-1"), "Screenshot", None, true),
-                (None, "Screenshot unchanged since 0.0s", Some("shot-1"), false),
-                (Some("shot-2"), "Screenshot", None, true),
-                (None, "Screenshot unchanged since 2.0s", Some("shot-2"), false),
-                (None, "Screenshot unchanged", None, false),
-            ]
+            frames,
+            [("Recording started", "0 1000"), ("After typing", "2000 3000")]
         );
-        assert_eq!(page.timeline[1].detail, "After click");
 
         let html = page.render().unwrap();
+        assert!(
+            html.contains(r#"<section class="panel shots-panel" id="shots""#),
+            "{html}"
+        );
         assert_eq!(html.matches("<img").count(), 2, "each picture is embedded once");
-        assert!(html.contains("data:image/webp;base64,"));
-        assert!(html.contains("data:image/jpeg;base64,"));
-        assert!(html.contains(r#"<li class="shot" id="shot-1">"#));
-        assert!(html.contains(
-            r##"<a class="jump" href="#shot-1" aria-label="Show the screenshot from 0.0s">Show screenshot</a>"##
-        ));
-        assert!(html.contains("Screenshot unchanged since 2.0s"));
+        assert!(html.contains(r#"data-times="0 1000" decoding="async">"#));
+        assert!(html.contains(r#"data-times="2000 3000" decoding="async" hidden>"#));
+        // A step's time shows its moment in them.
+        assert!(html.contains(r#"aria-label="Show the screenshot at 0.5s""#));
+        assert!(html.contains(r#"<section class="media" id="media" aria-label="Screenshots""#));
     }
 
     #[test]
-    fn unchanged_screenshots_do_not_link_to_a_row_without_a_picture() {
+    fn with_a_replay_or_a_video_the_screenshots_stay_in_the_session_folder() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("shots")).unwrap();
-        std::fs::write(tmp.path().join("shots/0002.webp"), vec![0; 100]).unwrap();
-        let shot = |t: f64, file: &str, unchanged| Record::Shot {
+        std::fs::write(tmp.path().join("shots/0001.webp"), b"RIFF\x04\0\0\0WEBP").unwrap();
+        let skipped = |t: Millis| Record::ShotSkipped {
             t,
             label: "after click".into(),
-            file: file.into(),
-            unchanged,
-            wait: None,
+            reason: "the tab was in the background".into(),
         };
         let records = [
-            // Missing from the folder.
-            shot(1000.0, "shots/0001.webp", false),
-            shot(2000.0, "shots/0001.webp", true),
-            shot(3000.0, "shots/0002.webp", false),
-            shot(4000.0, "shots/0002.webp", true),
-            // The same file twice (an edited events file) gets two ids.
-            shot(5000.0, "shots/0002.webp", false),
+            session_start(),
+            Record::Shot {
+                t: 1_766_570_400_100.0,
+                label: "start".into(),
+                file: "shots/0001.webp".into(),
+                unchanged: false,
+                wait: None,
+            },
+            skipped(1_766_570_400_200.0),
+            skipped(1_766_570_400_300.0),
         ];
         let rec = Recording::from_records(&records, None);
         let shots = crate::report::embed::Screenshots::new(tmp.path());
         let page = ReportPage::new(&rec, &|file| shots.get(file));
-        let ids: Vec<_> = page.timeline.iter().map(|r| r.id.as_deref()).collect();
-        assert_eq!(ids, [Some("shot-1"), None, Some("shot-2"), None, Some("shot-3")]);
-        let targets: Vec<_> = page.timeline.iter().map(|r| r.target.as_deref()).collect();
-        assert_eq!(targets, [None, None, None, Some("shot-2"), None]);
-        assert_eq!(page.timeline[1].title, "Screenshot unchanged since 0.0s");
+        assert_eq!(page.shots.len(), 1);
+        assert!(
+            page.notices
+                .iter()
+                .any(|n| n.starts_with("2 screenshots were not taken"))
+        );
 
-        // Left out by the budget: no link either.
-        let mut rows = timeline(&rec, &|file| shots.get(file));
-        limit_screenshots(&mut rows, 0).unwrap();
-        assert!(rows.iter().any(|r| r.image.is_some()), "the first is kept");
-        // The one linked to was the last, which is kept: leave it out too.
-        for row in &mut rows {
-            row.image = None;
-        }
-        unlink_pictureless(&mut rows);
-        assert!(rows.iter().all(|r| r.target.is_none()));
+        let page = page.with_replay(&rec, replay_of(REPLAY_LINES));
+        assert!(page.shots.is_empty());
+        assert!(
+            !page
+                .notices
+                .iter()
+                .any(|n| n.contains("screenshots were not taken")),
+            "nothing to say of pictures the page does not show: {:?}",
+            page.notices
+        );
+        let html = page.render().unwrap();
+        assert!(!html.contains("<img"), "no screenshot is embedded");
+        assert!(!html.contains(r#"id="shots""#));
     }
 
     #[test]
@@ -1944,8 +1860,12 @@ mod tests {
             .collect();
         let rec = Recording::from_records(&records, None);
         let shots = crate::report::embed::Screenshots::new(tmp.path());
-        let mut rows = timeline(&rec, &|file| shots.get(file));
-        assert_eq!(limit_screenshots(&mut rows, 100), None, "one picture, shown once");
+        let mut frames = shot_frames(&rec, &|file| shots.get(file));
+        assert_eq!(
+            limit_screenshots(&mut frames, 100),
+            None,
+            "one picture, shown once"
+        );
     }
 
     #[test]
@@ -2469,9 +2389,10 @@ mod tests {
     /// Which screenshots a budget leaves in, and what it says.
     fn limited(tmp: &tempfile::TempDir, rec: &Recording, budget: u64) -> (Vec<usize>, Option<String>) {
         let shots = crate::report::embed::Screenshots::new(tmp.path());
-        let mut rows = timeline(rec, &|file| shots.get(file));
-        let notice = limit_screenshots(&mut rows, budget);
-        let kept = (0..rows.len()).filter(|&i| rows[i].image.is_some()).collect();
+        let mut frames = shot_frames(rec, &|file| shots.get(file));
+        let notice = limit_screenshots(&mut frames, budget);
+        // Each was taken at its index's millisecond.
+        let kept = frames.iter().map(|frame| frame.times.parse().unwrap()).collect();
         (kept, notice)
     }
 
@@ -2486,11 +2407,6 @@ mod tests {
         assert!(notice.contains(": 4 of 10 are shown"), "{notice}");
         assert!(notice.starts_with("The screenshots take 0.1 MB"), "{notice}");
 
-        let shots = crate::report::embed::Screenshots::new(tmp.path());
-        let mut rows = timeline(&rec, &|file| shots.get(file));
-        limit_screenshots(&mut rows, 450);
-        assert_eq!(rows[1].title, "Screenshot not included");
-        assert_eq!(rows[1].detail, "Shot 1");
         assert_eq!(
             limited(&tmp, &rec, 50).0,
             [0, 9],
