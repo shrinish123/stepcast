@@ -24,8 +24,10 @@ use std::time::SystemTime;
 
 /// The largest screenshot returned as an image.
 const MAX_SCREENSHOT_BYTES: u64 = 1024 * 1024;
-/// The longest note `add_note` accepts, and the longest `match`, in characters.
+/// The longest note `add_note` accepts, in characters.
 const MAX_NOTE: usize = 2_000;
+/// The longest `match` `start_recording` accepts, in characters.
+const MAX_MATCH: usize = 2_000;
 /// The longest string arguments of the reading tools, in characters.
 const MAX_SESSION_NAME: usize = 200;
 const MAX_URL_FILTER: usize = 2_000;
@@ -59,6 +61,8 @@ pub struct ToolDef {
     pub input_schema: Value,
     pub output_schema: Value,
     pub read_only: bool,
+    /// It replaces something that was there, such as a file.
+    pub destructive: bool,
     pub idempotent: bool,
 }
 
@@ -138,7 +142,7 @@ impl Tools {
     }
 
     fn start_recording(&self, args: &Args<'_>) -> ToolResult {
-        let url_match = args.text("match", MAX_NOTE)?;
+        let url_match = args.text("match", MAX_MATCH)?;
         let video = args.flag("video")?.unwrap_or(false);
         let before = self.session_names()?;
         // The host answers once the extension has started recording (or
@@ -194,18 +198,20 @@ impl Tools {
                     "session": name,
                     "report": report.is_file().then(|| report.display().to_string()),
                 });
-                match view::load(name, &dir) {
+                // Through the cache: the reading tools are called next.
+                match self.session(Some(name)) {
                     Ok(loaded) => {
                         let rec = &loaded.recording;
                         item["complete"] = json!(view::is_complete(&loaded));
                         item["end_reason"] = json!(rec.end_reason);
-                        item["steps"] = json!(rec.steps());
+                        item["steps"] = json!(rec.action_steps());
+                        item["notes"] = json!(rec.totals.notes);
                         item["failed_requests"] = json!(rec.failed_requests());
                         item["console_errors"] = json!(rec.console_errors());
                         item["dropped_events"] = json!(rec.dropped);
                         item["video"] = json!(rec.video.is_some());
                     }
-                    Err(err) => item["error"] = json!(format!("{err:#}")),
+                    Err(err) => item["error"] = json!(err),
                 }
                 item
             })
@@ -291,6 +297,12 @@ impl Tools {
             cache.pop_front();
         }
         slot
+    }
+
+    /// The folders of the sessions held in memory, for tests.
+    #[cfg(test)]
+    pub(super) fn cached(&self) -> Vec<PathBuf> {
+        self.lock_cache().iter().map(|c| c.dir.clone()).collect()
     }
 
     fn lock_cache(&self) -> std::sync::MutexGuard<'_, VecDeque<Cached>> {
@@ -523,6 +535,8 @@ const PAGE_EXTRA: usize = 5_000;
 /// A page of `items`, cut short once it would pass [`MAX_RESULT_BYTES`]. The
 /// first item always goes in; no single item comes near the limit.
 fn paged(items: impl Iterator<Item = Value>, total: usize, offset: usize) -> Value {
+    // An offset past the end, however large, reads as the end.
+    let offset = offset.min(total);
     let mut out = Vec::new();
     let mut bytes = 0;
     let mut cut = false;
@@ -710,7 +724,7 @@ pub fn definitions() -> Vec<ToolDef> {
                 .into(),
             input_schema: object(
                 json!({
-                    "match": {"type": "string", "maxLength": MAX_NOTE, "description": "Record the first tab whose URL contains this text, for example \"localhost:3000\". Default: the active tab."},
+                    "match": {"type": "string", "maxLength": MAX_MATCH, "description": "Record the first tab whose URL contains this text, for example \"localhost:3000\". Default: the active tab."},
                     "video": {"type": "boolean", "description": "Also record a video of the tab (default false). Not redacted: it shows everything on screen. For a recording started by an agent it is made from Chrome's screencast frames, about 5 a second and only while the page changes, or, while the tab is not the one showing in its window, from frames captured 2 a second. On a page where Chrome refuses the debugger (a password manager's frame) there is no video; `limits` says so."},
                 }),
                 &[],
@@ -727,6 +741,7 @@ pub fn definitions() -> Vec<ToolDef> {
                 &["recording", "sessions"],
             ),
             read_only: false,
+            destructive: false,
             idempotent: false,
         },
         ToolDef {
@@ -746,6 +761,7 @@ pub fn definitions() -> Vec<ToolDef> {
                 &["added", "text"],
             ),
             read_only: false,
+            destructive: false,
             idempotent: false,
         },
         ToolDef {
@@ -755,7 +771,7 @@ pub fn definitions() -> Vec<ToolDef> {
                 the reports to be built (seconds usually, up to about 3 minutes for a very large \
                 session) and returns the report paths, the sessions saved without a report (`failed`: \
                 the session name, its folder and why; what was recorded is still there and the reading \
-                tools work on it) and, per session, whether it ended normally, the number of steps, \
+                tools work on it) and, per session, whether it ended normally, the number of steps, notes, \
                 failed requests and console errors, and events dropped at the size limit. Fails with \
                 \"nothing is being recorded\" when no tab is. Then read each session by its name with \
                 get_summary, get_network and get_console."
@@ -785,6 +801,7 @@ pub fn definitions() -> Vec<ToolDef> {
                 &["stopped", "report", "reports", "failed", "sessions"],
             ),
             read_only: false,
+            destructive: false,
             idempotent: false,
         },
         ToolDef {
@@ -799,6 +816,7 @@ pub fn definitions() -> Vec<ToolDef> {
             input_schema: object(json!({"limit": limit_arg(20, 100), "offset": offset_arg()}), &[]),
             output_schema: page_output(json!({"type": "object"})),
             read_only: true,
+            destructive: false,
             idempotent: true,
         },
         ToolDef {
@@ -865,6 +883,7 @@ pub fn definitions() -> Vec<ToolDef> {
                 ],
             ),
             read_only: true,
+            destructive: false,
             idempotent: true,
         },
         ToolDef {
@@ -877,7 +896,8 @@ pub fn definitions() -> Vec<ToolDef> {
                  navigations. A page change no click, input or submit caused (an address typed, back \
                  or forward, a reload, a page the app opened by itself) is a step of kind `navigate`, \
                  with `url` (where it went, after any redirect while its screenshot waited) and \
-                 `navigation`: open, back, forward or reload; it has no element. Other page changes of \
+                 `navigation`: open, back, forward or reload; it has no element, and `via` lists \
+                 the addresses it passed on its way, when a redirect took it on. Other page changes of \
                  the tab in a row (redirects, route changes a click made) share one navigation item: \
                  `url` is the last page and, when it stands for more than one, `count` says how many \
                  and `first_url` is the first page. t_ms is the time since the session started. \
@@ -894,6 +914,7 @@ pub fn definitions() -> Vec<ToolDef> {
             ),
             output_schema: page_output(json!({"type": "object"})),
             read_only: true,
+            destructive: false,
             idempotent: true,
         },
         ToolDef {
@@ -924,6 +945,7 @@ pub fn definitions() -> Vec<ToolDef> {
             ),
             output_schema: page_output(json!({"type": "object"})),
             read_only: true,
+            destructive: false,
             idempotent: true,
         },
         ToolDef {
@@ -975,6 +997,7 @@ pub fn definitions() -> Vec<ToolDef> {
                 ],
             ),
             read_only: true,
+            destructive: false,
             idempotent: true,
         },
         ToolDef {
@@ -997,6 +1020,7 @@ pub fn definitions() -> Vec<ToolDef> {
             ),
             output_schema: page_output(json!({"type": "object"})),
             read_only: true,
+            destructive: false,
             idempotent: true,
         },
         ToolDef {
@@ -1018,6 +1042,7 @@ pub fn definitions() -> Vec<ToolDef> {
                 &["session", "path", "entries"],
             ),
             read_only: false,
+            destructive: true,
             idempotent: true,
         },
         ToolDef {
@@ -1077,6 +1102,7 @@ pub fn definitions() -> Vec<ToolDef> {
                 ],
             ),
             read_only: true,
+            destructive: false,
             idempotent: true,
         },
     ]

@@ -4,28 +4,36 @@
 // content/steps.js in the tab's top document reports each change of its
 // page as a `page` message: a document that arrived (a typed address, a
 // link, a reload, back or forward, a page back from the back/forward
-// cache), timed when its navigation began, and each change of the address
-// within the document (history.pushState and replaceState, a new #hash,
-// back and forward within a single-page app), timed when it happened. Both
-// come from the page's Navigation API, the same with Chrome's debugger and
+// cache, a page a script put in place of the last with location.replace),
+// timed when its navigation began, and each change of the address within
+// the document (history.pushState and replaceState, a new #hash, back and
+// forward within a single-page app), timed when it happened. Both come
+// from the page's Navigation API, the same with Chrome's debugger and
 // without it. A page change is a step unless:
 // - it is the page the recording began on (it arrived before the start);
 // - a click, input or submit caused it: the step's screenshot still waits
 //   for the page (src/settle.js) and the change came within CAUSE_MS of the
 //   step, or the step came at most RECENT_MS before the change. The step
 //   already says what was done, and its screenshot shows where it led;
-// - it follows a page-change step whose screenshot still waits, without a
-//   step of the person's in between, and opens a page (a redirect: a script
-//   that sends the page on, a router that replaces `/` with `/dashboard`):
-//   that step takes its address instead, so it names where it ended up;
-// - it only replaces the address (history.replaceState): an app keeping
-//   its filters or scroll position in the address, which no one did.
+// - the page made it as typing not reported yet went on (search as you
+//   type that keeps the query in the address): the typing is the step;
+// - it is a redirect of a page-change step whose screenshot still waits,
+//   with no step of the person's in between: a page put in place of that
+//   one (replaceState, location.replace), or one opened within REDIRECT_MS
+//   of it (a router that sends `/` on to `/dashboard`). That step takes its
+//   address, so it names where it ended up. A page opened later than that
+//   is a step of its own, even while the one before still waits: two
+//   addresses typed one after the other are two steps;
+// - it only replaces the address (history.replaceState) with no step
+//   waiting: an app keeping its filters or scroll position in the address;
+// - it only changes the #hash, within HASH_QUIET_MS of the last change of
+//   the #hash: a page that keeps its scroll position in the address.
 //
 // Back or forward: within a document the page says which, by the indexes
 // of the history entries it leaves and arrives at. A document that arrives
 // by back or forward is placed by the key of its history entry among the
-// keys seen so far this session; one not seen (from before the recording)
-// was most likely behind the page.
+// keys seen so far this session (the last MAX_HISTORY of them); one not
+// seen (from before the recording) was most likely behind the page.
 //
 // No Chrome API of its own and no clock: the recorder feeds it reports and
 // steps, with the step the screenshot waits for, so the same reports always
@@ -37,6 +45,12 @@ import { SETTLE_CAP_MS } from './settle.js';
 export const CAUSE_MS = SETTLE_CAP_MS;
 /** How soon after a step a page change is that step's result, whatever its screenshot is doing. */
 export const RECENT_MS = 1000;
+/** How soon after a page-change step a page opened is its redirect. */
+export const REDIRECT_MS = 1000;
+/** How long after the last change of the #hash alone another one is no step. */
+export const HASH_QUIET_MS = 2000;
+/** History entries kept to tell back from forward: plenty for back and forward a few pages. */
+export const MAX_HISTORY = 50;
 /**
  * Slack for a page change timed just before the step that caused it: the
  * two clocks are the page's (Date.now() at the click) and, for a new
@@ -50,7 +64,10 @@ export const PAGE_CHANGES = Object.freeze(['navigate', 'reload', 'back_forward',
 /** What a page-change step did: `navigation` of a step in src/protocol.rs. */
 export const NAVIGATIONS = Object.freeze(['open', 'back', 'forward', 'reload']);
 
-/** The session's history entries as far as the reports tell: their keys, and where the tab is among them. */
+/**
+ * The session's history entries as far as the reports tell: their keys,
+ * and where the tab is among them. At most MAX_HISTORY, around the tab's.
+ */
 class History {
   constructor() {
     this.keys = [];
@@ -66,8 +83,19 @@ class History {
   /** A new entry after the current one; the entries ahead of it are gone. */
   push(key) {
     if (!key) return;
-    this.keys = [...this.keys.slice(0, this.at + 1), key];
+    this.keys.length = this.at + 1;
+    this.keys.push(key);
     this.at = this.keys.length - 1;
+    // The oldest go: the tab is at the newest.
+    if (this.keys.length > MAX_HISTORY) {
+      this.keys.splice(0, this.keys.length - MAX_HISTORY);
+      this.at = this.keys.length - 1;
+    }
+  }
+
+  /** The current entry is `key` now (a page that replaced it). */
+  replace(key) {
+    if (key && this.at >= 0) this.keys[this.at] = key;
   }
 
   /**
@@ -82,13 +110,13 @@ class History {
       return direction;
     }
     if (index === -1 && key) {
-      // An entry not seen: before the first one, or after the last.
+      // An entry not seen: after the last one, or before the first.
       if (guess === 'forward') {
-        this.keys = [...this.keys.slice(0, this.at + 1), key];
-        this.at = this.keys.length - 1;
+        this.push(key);
       } else {
-        this.keys = [key, ...this.keys.slice(this.at)];
+        this.keys.unshift(key);
         this.at = 0;
+        this.keys.length = Math.min(this.keys.length, MAX_HISTORY);
       }
     }
     return guess;
@@ -96,7 +124,10 @@ class History {
 }
 
 /** Whether `t`, the time of a page change, is within `ms` after `step`'s. */
-const within = (step, t, ms) => step !== null && Number.isFinite(step.t) && t >= step.t - CLOCK_SLACK_MS && t - step.t <= ms;
+const within = (step, t, ms) => step !== null && Number.isFinite(step?.t) && t >= step.t - CLOCK_SLACK_MS && t - step.t <= ms;
+
+/** `url` without its #hash. */
+const withoutHash = (url) => url.split('#')[0];
 
 /**
  * One recorded tab's page changes.
@@ -108,13 +139,17 @@ export class Navigations {
     this.history = new History();
     /** When the last document reported arrived: its copy of the step listener reports it at every arming. */
     this.arrived = null;
-    /** The last click, input or submit, `{t, kind}`. */
+    /** The latest click, input or submit, `{t, kind}`. */
     this.lastStep = null;
+    /** The page's address as last reported. */
+    this.url = null;
+    /** When the #hash alone last changed. */
+    this.hashChanged = -Infinity;
   }
 
-  /** A click, input or submit was reported. */
+  /** A click, input or submit was reported; typing is reported late, so the latest by time is kept. */
   userStep({ t, kind }) {
-    if (Number.isFinite(t)) this.lastStep = { t, kind };
+    if (Number.isFinite(t) && !(this.lastStep && this.lastStep.t > t)) this.lastStep = { t, kind };
   }
 
   /**
@@ -125,7 +160,7 @@ export class Navigations {
    * Returns a new step, `{t, kind: 'navigate', page: {url, navigation}}`,
    * to wait for a screenshot of and then send, or null when the change is
    * not a step of its own.
-   * @param {{t: number, url: string, how: string, document?: boolean, key?: string, index?: number, from?: number}} report
+   * @param {{t: number, url: string, how: string, document?: boolean, key?: string, index?: number, from?: number, typing?: boolean}} report
    * @param {{t: number, kind: string, page?: {url: string, navigation: string}} | null} waiting
    */
   page(report, waiting) {
@@ -138,29 +173,41 @@ export class Navigations {
       this.arrived = t;
       if (t < this.startedAt) {
         this.history.reset(key);
+        this.url = url;
         return null;
       }
     }
+    const previous = this.url;
+    this.url = url;
     const navigation = this.navigation(report, key);
-    if (navigation === null) {
-      // The address was replaced: the step waiting names where it ended up.
-      if (waiting?.kind === 'navigate' && waiting.page) waiting.page.url = url;
+    const redirect = report.how === 'replace';
+    // A change of the #hash alone, and whether the #hash had been still long enough.
+    const hashOnly = navigation === 'open' && report.document !== true && previous !== null && withoutHash(previous) === withoutHash(url);
+    const hashQuiet = t - this.hashChanged >= HASH_QUIET_MS;
+    if (hashOnly) this.hashChanged = t;
+    const pending = waiting?.kind === 'navigate' && waiting.page ? waiting : null;
+    if (pending && (redirect || (navigation === 'open' && within(pending, t, REDIRECT_MS)))) {
+      pending.page.url = url;
       return null;
     }
-    if (waiting?.kind === 'navigate' && waiting.page && navigation === 'open') {
-      waiting.page.url = url;
-      return null;
-    }
+    // The address was replaced, with no step to name where it ended up.
+    if (navigation === null) return null;
     const caused = (waiting && waiting.kind !== 'navigate' && within(waiting, t, CAUSE_MS)) || within(this.lastStep, t, RECENT_MS);
-    if (caused) return null;
+    if (caused || (report.typing === true && navigation === 'open' && report.document !== true)) return null;
+    if (hashOnly && !hashQuiet) return null;
     return { t, kind: 'navigate', page: { url, navigation } };
   }
 
-  /** What the change did, keeping the history up to date; null for a replaced address. */
+  /**
+   * What the change did, keeping the history up to date; null for an
+   * address replaced within the document.
+   */
   navigation(report, key) {
     switch (report.how) {
       case 'replace':
-        return null;
+        this.history.replace(key);
+        // A new document in place of the last is a page opened.
+        return report.document === true ? 'open' : null;
       case 'reload':
         return 'reload';
       case 'navigate':

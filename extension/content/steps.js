@@ -30,7 +30,13 @@
 // cache), and each change of the address within it (history.pushState and
 // replaceState, a new #hash, back and forward in a single-page app), from
 // the Navigation API's currententrychange, with the keys and indexes of the
-// history entries, which tell back from forward.
+// history entries, which tell back from forward. A document that replaced
+// the one before it (location.replace(): a script sending the page on) says
+// so, as its `how` is then 'replace'. A change within the document made
+// while typing is not reported yet (search as you type) says so with
+// `typing`: the typing is the step, reported once it is done. Only the
+// browser's own events count: a page script cannot make up a page change,
+// nor stop the listener with a made-up pagehide and pageshow.
 //
 // Fields inside open shadow roots (web components) are recorded too: change
 // and submit do not leave a shadow root, so the root gets its own listeners
@@ -52,7 +58,7 @@
   // PROTOCOL in src/messages.js, which this classic script cannot import:
   // sent with each message, so a service worker older than this file is
   // found out. test/protocol.test.js keeps the copies equal.
-  const PROTOCOL = 5;
+  const PROTOCOL = 6;
 
   // What an element is called and whether its value is secret, shared with
   // content/replay.js so the steps and the replay mask the same fields.
@@ -164,7 +170,11 @@
     const timing = globalThis.performance;
     const entry = timing?.getEntriesByType?.('navigation')?.[0];
     const activated = Number.isFinite(entry?.activationStart) ? entry.activationStart : 0;
-    return { t: (timing?.timeOrigin ?? NaN) + activated, how: NAVIGATION_TYPES[entry?.type] ?? 'navigate' };
+    let how = NAVIGATION_TYPES[entry?.type] ?? 'navigate';
+    // Chrome 123 and later say how the document was activated: a new one
+    // that took the place of the last (location.replace) is a redirect.
+    if (how === 'navigate' && globalThis.navigation?.activation?.navigationType === 'replace') how = 'replace';
+    return { t: (timing?.timeOrigin ?? NaN) + activated, how };
   })();
 
   /** The history entry the tab is at, as the Navigation API names it. */
@@ -185,9 +195,11 @@
   /** A change of the address within this document. */
   function onEntryChange(event) {
     const how = event.navigationType;
-    if (typeof how !== 'string') return;
+    if (!event.isTrusted || typeof how !== 'string') return;
     const from = event.from?.index;
-    post({ stepcast: 'page', document: false, t: Date.now(), how, url: location.href, ...entry(), from: Number.isInteger(from) ? from : undefined });
+    const report = { stepcast: 'page', document: false, t: Date.now(), how, url: location.href, ...entry(), from: Number.isInteger(from) ? from : undefined };
+    if (typingPending()) report.typing = true;
+    post(report);
   }
 
   /** Sends a message to the service worker; one that says the tab is not recorded disarms. */
@@ -338,6 +350,11 @@
     report('input', focused.el, focused.masked ? REDACTED : changedValue(focused.el), typingStart(focused.el));
   }
 
+  /** Whether there is typing not yet reported, in an editor or a field. */
+  function typingPending() {
+    return edit !== null || (focused !== null && focused.el.value !== focused.value);
+  }
+
   /** Typing not yet reported, in an editor or a field. */
   function flushTyping() {
     flushEdit();
@@ -478,6 +495,7 @@
   let armsAtHide = -1;
 
   function onPageHide(event) {
+    if (!event.isTrusted) return;
     // Only the top document leaving takes the page away from the step's
     // screenshot; a frame inside it that navigates does not.
     leaving = window === window.top;
@@ -492,7 +510,7 @@
   // A page back from the back/forward cache missed any disarm sent while it
   // was away; the recorder injects the listener again if it still records.
   function onPageShow(event) {
-    if (!event.persisted) return;
+    if (!event.isTrusted || !event.persisted) return;
     arrival = { t: Date.now(), how: 'back_forward' };
     if (arms === armsAtHide) stop();
     // Armed again while away: the page is reported now, not at its next arming.

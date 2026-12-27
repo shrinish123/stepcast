@@ -1,6 +1,6 @@
 {
   "fromExtension": [
-    { "type": "hello", "version": "0.1.4", "protocol": 5, "requests": true },
+    { "type": "hello", "version": "0.1.5", "protocol": 6, "requests": true },
     { "type": "error", "error": "there is no tab to record" },
     { "type": "error", "error": "no open tab's address contains \"nowhere.test\"", "request": 7 },
     { "type": "session-start", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568600123.5, "url": "https://app.test/login", "title": "Log in" },
@@ -55,7 +55,7 @@
     { "type": "session-end", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568604000.5, "reason": "stopped" }
   ],
   "toExtension": [
-    { "type": "hello", "protocol": 5, "version": "0.1.4" },
+    { "type": "hello", "protocol": 6, "version": "0.1.5" },
     { "type": "start" },
     { "type": "start", "match": "app.test" },
     { "type": "start", "match": "app.test", "request": 8 },

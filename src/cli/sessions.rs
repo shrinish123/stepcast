@@ -7,7 +7,7 @@
 //! `meta.json` is still being recorded, or the host was killed or crashed
 //! before it could save it; only then is `stepcast report --force` needed.
 
-use crate::host::store::META_FILE;
+use crate::host::store::{META_FILE, is_session_name};
 use crate::paths::Paths;
 use crate::report::REPORT_FILE;
 use anyhow::{Context, Result, bail};
@@ -157,17 +157,6 @@ pub fn list(paths: &Paths) -> Result<Vec<Session>> {
     }
     sessions.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(sessions)
-}
-
-/// The host's rule for session IDs, which become folder names: 1 to 64 ASCII
-/// letters, digits, `.`, `_` or `-`, not starting with `.`. Keep it the same
-/// as `SessionStore::session_dir` in `src/host/store.rs`.
-fn is_session_name(name: &str) -> bool {
-    (1..=64).contains(&name.len())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        && !name.starts_with('.')
 }
 
 #[cfg(test)]

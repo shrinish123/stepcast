@@ -15,7 +15,13 @@ use clap::{Parser, Subcommand};
 use sessions::Session;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command as Process;
+use std::process::{Command as Process, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// How long `open` watches the desktop's opener for a failure before leaving
+/// it running: some `xdg-open`s stay for as long as the browser they started.
+const OPENER_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Parser)]
 #[command(
@@ -95,8 +101,9 @@ enum Command {
         /// "report" is the report's path, or null when it has not been built
         /// (`stepcast report NAME` builds it); "complete" is false while the
         /// session is being recorded, or when its host was killed or crashed
-        /// before saving it (`stepcast report --force NAME` builds it). A
-        /// session cut short by the browser closing is complete, with no report.
+        /// before saving it (`stepcast report --force NAME` builds it; the
+        /// report is then listed, and "complete" stays false). A session cut
+        /// short by the browser closing is complete, with no report.
         #[arg(long)]
         json: bool,
     },
@@ -158,7 +165,8 @@ pub fn run() -> Result<()> {
             if stopped.failed.is_empty() {
                 Ok(())
             } else {
-                bail!("{}", stopped.failure_lines().join("\n"))
+                // `main` prefixes the first line; this prefixes the others.
+                bail!("{}", stopped.failure_lines().join("\nstepcast: "))
             }
         }
         Command::Open { session, print } => open(&Paths::from_env()?, session.as_deref(), print),
@@ -251,7 +259,10 @@ fn write_list(out: &mut impl Write, sessions: &[Session], json: bool) -> Result<
     }
     for session in sessions {
         let name = &session.name;
-        if !session.complete {
+        if !session.complete && session.report.is_some() {
+            // Only `report --force` builds one for a session that never ended.
+            writeln!(out, "{name}  (interrupted, report built)")?;
+        } else if !session.complete {
             writeln!(out, "{name}  (recording or interrupted)")?;
         } else if session.report.is_none() {
             writeln!(out, "{name}  (no report: run `stepcast report {name}`)")?;
@@ -264,7 +275,9 @@ fn write_list(out: &mut impl Write, sessions: &[Session], json: bool) -> Result<
 
 fn install(user_data_dir: Option<&Path>) -> Result<()> {
     let current_exe = std::env::current_exe().context("finding the stepcast executable")?;
-    let cwd = std::env::current_dir().context("finding the current folder")?;
+    // Needed only for a relative argv[0] or PATH entry: in a deleted folder
+    // those lead nowhere, and the executable's own path is registered.
+    let cwd = std::env::current_dir().unwrap_or_default();
     let argv0 = std::env::args_os().next();
     let path_var = std::env::var_os("PATH");
     let executable = install::host_path(&install::Invocation {
@@ -273,12 +286,12 @@ fn install(user_data_dir: Option<&Path>) -> Result<()> {
         cwd: &cwd,
         path_var: path_var.as_deref(),
     })?;
-    match user_data_dir {
+    let user_data_dir = user_data_dir.map(absolute).transpose()?;
+    match &user_data_dir {
         Some(dir) => {
-            let dir = absolute(dir)?;
-            let manifest = install::install_in(&dir, &executable)?;
+            let manifest = install::install_in(dir, &executable)?;
             println!("Registered: {}", manifest.display());
-            if !install::looks_like_user_data_dir(&dir) {
+            if !install::looks_like_user_data_dir(dir) {
                 eprintln!(
                     "warning: {} has no \"Local State\" file, so it may not be the folder the browser \
                      is started with --user-data-dir (it writes that file there when it starts). If it \
@@ -299,9 +312,12 @@ fn install(user_data_dir: Option<&Path>) -> Result<()> {
     }
     println!("The browser will start {}", executable.display());
     if install::is_build_output(&executable.canonicalize().unwrap_or_else(|_| executable.clone())) {
+        let flag = user_data_dir.as_ref().map_or_else(String::new, |dir| {
+            format!(" --user-data-dir \"{}\"", dir.display())
+        });
         eprintln!(
             "warning: this binary is in a Cargo build folder, which `cargo clean` or the next build replaces. \
-             Run `cargo install --path .` and then `stepcast install` from the installed binary."
+             Run `cargo install --path .` and then `stepcast install{flag}` from the installed binary."
         );
     }
     println!(
@@ -313,7 +329,8 @@ fn install(user_data_dir: Option<&Path>) -> Result<()> {
 
 fn uninstall(user_data_dir: Option<&Path>) -> Result<()> {
     if let Some(dir) = user_data_dir {
-        match install::uninstall_from(&absolute(dir)?)? {
+        let dir = absolute(dir)?;
+        match install::uninstall_from(&dir)? {
             Some(manifest) => println!("Removed: {}", manifest.display()),
             None => println!("stepcast was not registered in {}.", dir.display()),
         }
@@ -348,14 +365,29 @@ fn open_in_browser(file: &Path) -> Result<()> {
     } else {
         "xdg-open"
     };
+    // Its stdout goes nowhere: ours carries only the report's path.
     let status = Process::new(opener)
         .arg(file)
-        .status()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .and_then(|mut child| exit_within(&mut child, OPENER_GRACE))
         .with_context(|| format!("running {opener} to open {}", file.display()))?;
-    if !status.success() {
+    if let Some(status) = status.filter(|status| !status.success()) {
         bail!("{opener} could not open {} ({status})", file.display());
     }
     Ok(())
+}
+
+/// The exit status of `child`, or `None` when it is still running after `grace`.
+fn exit_within(child: &mut std::process::Child, grace: Duration) -> io::Result<Option<ExitStatus>> {
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait()? {
+            None if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            status => return Ok(status),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -535,6 +567,16 @@ mod tests {
              2026-12-24T10-00-00-000-t2  (recording or interrupted)\n"
         );
         assert_eq!(listed(&[], false), "");
+    }
+
+    #[test]
+    fn list_says_when_an_interrupted_session_has_a_report() {
+        let forced = Session {
+            name: "s1".into(),
+            report: Some("/data/sessions/s1/report.html".into()),
+            complete: false,
+        };
+        assert_eq!(listed(&[forced], false), "s1  (interrupted, report built)\n");
     }
 
     #[test]
