@@ -133,8 +133,9 @@ pub struct SecretMemory {
     /// ordinary rules remembered, so those are kept exactly as long as
     /// without them.
     added: Tier,
-    /// The values of `added`, for exact lookups.
-    added_known: HashSet<String>,
+    /// The values of `known` that only `added` holds: the ordinary rules
+    /// remember one of them as they would a new value.
+    added_only: HashSet<String>,
     /// Where in a text a value of either tier could end.
     filter: EndFilter,
     /// The stretches of the last text the automatons read, kept for reuse.
@@ -153,7 +154,7 @@ impl Default for SecretMemory {
             // and the automaton is built only for long ones.
             recent: Tier::new(DIRECT_SEARCH_WORK),
             added: Tier::new(DIRECT_SEARCH_WORK),
-            added_known: HashSet::new(),
+            added_only: HashSet::new(),
             filter: EndFilter::default(),
             stretches: Vec::new(),
         }
@@ -409,10 +410,13 @@ impl SecretMemory {
     /// Remembers `value` if `recall` allows it. Returns whether it was added.
     pub fn remember(&mut self, value: &str, recall: Recall) -> bool {
         let value = value.trim();
-        if self.frozen || !worth_remembering(value, recall) || self.known.contains(value) {
+        if self.frozen || !worth_remembering(value, recall) {
             return false;
         }
-        self.known.insert(value.to_string());
+        // Known only from the added values: remembered as new, as without them.
+        if !self.added_only.remove(value) && !self.known.insert(value.to_string()) {
+            return false;
+        }
         self.generation += 1;
         self.recent.push(value.to_string());
         if self.recent.values.len() >= RECENT_BATCH {
@@ -467,8 +471,7 @@ impl SecretMemory {
     }
 
     pub fn contains(&self, value: &str) -> bool {
-        let value = value.trim();
-        self.known.contains(value) || self.added_known.contains(value)
+        self.known.contains(value.trim())
     }
 
     /// Remembers `value` as [`SecretMemory::remember`] does, for a pass
@@ -477,18 +480,19 @@ impl SecretMemory {
     /// remember are kept, and forgotten, exactly as without it.
     pub fn remember_added(&mut self, value: &str, recall: Recall) -> bool {
         let value = value.trim();
-        if self.frozen || self.known.contains(value) || self.added_known.contains(value) {
+        if self.frozen || self.known.contains(value) || !worth_remembering(value, recall) {
             return false;
         }
-        if !worth_remembering(value, recall) {
-            return false;
-        }
-        self.added_known.insert(value.to_string());
+        self.known.insert(value.to_string());
+        self.added_only.insert(value.to_string());
         self.generation += 1;
         self.added.push(value.to_string());
         while self.added.values.len() > MAX_ADDED {
-            if let Some(oldest) = self.added.values.pop_front() {
-                self.added_known.remove(&oldest);
+            // Forgotten unless the ordinary rules have remembered it since.
+            if let Some(oldest) = self.added.values.pop_front()
+                && self.added_only.remove(&oldest)
+            {
+                self.known.remove(&oldest);
             }
         }
         true
@@ -521,7 +525,7 @@ impl SecretMemory {
     }
 
     fn spans(&mut self, text: &str, merge: bool) -> Vec<Range<usize>> {
-        if self.known.is_empty() && self.added_known.is_empty() {
+        if self.known.is_empty() {
             return Vec::new();
         }
         let mut budget = text
