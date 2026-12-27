@@ -4,7 +4,9 @@
 
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
-import { FieldMask, FieldsUncovered, MASK_CSS } from '../src/field-mask.js';
+import { FieldMask, FieldsUncovered, UNCOVER_PREFIX, maskCss, uncoverAttribute, uncoverTab } from '../src/field-mask.js';
+
+const MASK_CSS = maskCss(`${UNCOVER_PREFIX}test`);
 import { NOT_SHOWN, ShotSkipped, VisibleTabCapture } from '../src/visible-tab.js';
 
 /** A promise to resolve by hand. */
@@ -61,8 +63,8 @@ test('the stylesheet covers text fields and pickers, but not hidden fields, butt
   const [textRule, placeholderRule, pickedRule] = MASK_CSS.split('\n');
   assert.match(textRule, /-webkit-text-security: disc !important/);
   // On the same fields, so content/fields.js tells the covering from a page's own dots.
-  assert.match(textRule, /--stepcast-covered: 1 !important/);
-  assert.match(textRule, /, textarea\):not\(\[data-stepcast-uncover\]\) \{/);
+  assert.match(textRule, /--stepcast-covered: data-stepcast-uncover-test !important/);
+  assert.match(textRule, /, textarea\):not\(\[data-stepcast-uncover-test\]\) \{/);
   for (const type of ['hidden', 'button', 'submit', 'checkbox', 'radio', 'range', 'color', 'file', 'image', 'reset']) {
     assert.ok(textRule.includes(`:not([type=${type}])`), type);
   }
@@ -263,4 +265,52 @@ test('the covering turns off the page’s own colour transitions, and leaves its
   assert.match(picked, /transition: none !important;/);
   assert.doesNotMatch(MASK_CSS, /animation/);
   assert.doesNotMatch(text, /transition/);
+});
+
+test('each covering names an uncover attribute of its own, and takes off the very sheet it put in', async () => {
+  const names = new Set(Array.from({ length: 20 }, uncoverAttribute));
+  assert.equal(names.size, 20);
+  for (const name of names) assert.match(name, /^data-stepcast-uncover-[a-z0-9]+$/);
+  const sheets = [];
+  chrome.scripting.insertCSS = async (injection) => sheets.push(['insert', injection.css]);
+  chrome.scripting.removeCSS = async (injection) => sheets.push(['remove', injection.css]);
+  const mask = new FieldMask();
+  await mask.around(3, async () => {});
+  await mask.around(3, async () => {});
+  await tick();
+  const inserted = sheets.filter(([what]) => what === 'insert').map(([, css]) => css);
+  assert.equal(inserted.length, 2);
+  for (const css of inserted) assert.ok(sheets.some(([what, removed]) => what === 'remove' && removed === css), 'each sheet comes off');
+  assert.notEqual(inserted[0], inserted[1], 'the next covering has another name');
+});
+
+test('a covering left by a worker that stopped mid-capture is taken off from its note', async () => {
+  const stored = {};
+  chrome.storage = {
+    session: {
+      async get(key) {
+        return key in stored ? { [key]: stored[key] } : {};
+      },
+      async set(items) {
+        Object.assign(stored, items);
+      },
+      async remove(key) {
+        delete stored[key];
+      },
+    },
+  };
+  const removed = [];
+  chrome.scripting.removeCSS = async (injection) => removed.push(injection.css);
+  const gate = deferred();
+  const mask = new FieldMask();
+  const capture = mask.around(3, () => gate.promise);
+  await tick();
+  const css = stored['cover-tab-3'];
+  assert.match(css, /data-stepcast-uncover-[a-z0-9]+/);
+  // A new worker, which knows only the note.
+  await uncoverTab(3);
+  assert.ok(removed.includes(css));
+  assert.equal(stored['cover-tab-3'], undefined);
+  gate.resolve();
+  await capture;
 });
