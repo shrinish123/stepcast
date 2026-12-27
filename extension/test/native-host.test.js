@@ -258,3 +258,12 @@ test('a hello from an old port is not taken for the new connection', (t) => {
   ports[0].deliver({ type: 'hello', protocol: PROTOCOL, version: '0.1.0' });
   assert.equal(host.hostHello, null);
 });
+
+test('a message that is surely small enough is not serialised to measure it', (t) => {
+  const stringify = t.mock.method(JSON, 'stringify');
+  assert.equal(fitsHost({ type: 'cdp', params: { body: 'x'.repeat(1000), list: [1, null, true] } }), true);
+  assert.equal(stringify.mock.callCount(), 0);
+  // Near the limit the bound cannot tell, and the message is measured.
+  assert.equal(fitsHost({ type: 'cdp', params: { body: 'x'.repeat(100) } }, 200), true);
+  assert.equal(stringify.mock.callCount(), 1);
+});

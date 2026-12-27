@@ -435,6 +435,22 @@ test('a shadow root attached to an element already there is found before the pag
   assert.deepEqual(states(page), ['1:quiet']);
 });
 
+test('a shadow root attached later inside another shadow root is found: nested components upgraded lazily', async () => {
+  const page = loadPage();
+  // The inner component is in the outer's shadow root, not defined yet.
+  const inner = element(IN_VIEW);
+  const outer = shadowHost({ elements: [inner] });
+  page.elements = [outer];
+  page.settle.watch(1, 300, 10000);
+  // The outer one has its root already; the inner one is upgraded now.
+  inner.shadowRoot = shadowHost().shadowRoot;
+  await quietDown(page);
+  assert.deepEqual(page.sent, [], 'what it holds is new');
+  assert.ok(page.observers[0].targets.includes(inner.shadowRoot));
+  await quietDown(page);
+  assert.deepEqual(states(page), ['1:quiet']);
+});
+
 test('a finite animation inside a shadow root is waited for', async () => {
   const page = loadPage();
   const fade = animation();

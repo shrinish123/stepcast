@@ -290,6 +290,7 @@ pub fn summary(loaded: &Loaded, report: Option<&Path>, first: usize) -> Value {
         "omitted": omitted(rec),
         "redactions": rec.redactions,
         "dropped_events": rec.dropped,
+        "skipped_lines": rec.skipped_lines.as_ref().map_or(0, |skipped| skipped.count),
         "meta_problem": rec.meta_problem.as_ref().map(|problem| format!("meta.json {problem}")),
         "report": report.map(|p| p.display().to_string()),
         "replay": rec.replay.as_ref().map(|replay| json!({
@@ -1293,17 +1294,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_bad_line_in_the_middle_is_an_error() {
+    fn a_bad_line_in_the_middle_is_skipped_and_said() {
         let (_tmp, paths) = sample_paths();
         let events = paths.session(SESSION).join(EVENTS_FILE);
         let text = fs::read_to_string(&events).unwrap();
-        fs::write(
-            &events,
-            format!("{}not json\n{}", &text[..text.find('\n').unwrap() + 1], ""),
-        )
-        .unwrap();
-        let err = load(SESSION, &paths.session(SESSION)).unwrap_err();
-        assert!(format!("{err:#}").contains("line 2"), "{err:#}");
+        let first = &text[..text.find('\n').unwrap() + 1];
+        fs::write(&events, format!("{first}not json\n{first}")).unwrap();
+        let loaded = load(SESSION, &paths.session(SESSION)).unwrap();
+        assert_eq!(summary(&loaded, None, 5)["skipped_lines"], 1);
     }
 
     #[test]

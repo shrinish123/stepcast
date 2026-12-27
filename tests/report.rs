@@ -191,30 +191,65 @@ fn a_failed_build_leaves_no_report() {
 }
 
 #[test]
-fn a_build_that_fails_while_writing_leaves_no_partial_file() {
+fn a_build_that_cannot_finish_leaves_no_partial_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    write_events(
+        dir,
+        &[json!({"type": "session-start", "t": 1000.0, "url": "https://app.test/", "title": ""})],
+    );
+    // The page is written, and cannot be moved into place.
+    std::fs::create_dir_all(dir.join("report.html/taken")).unwrap();
+    assert!(report::build(dir).is_err());
+    assert!(leftovers(dir).is_empty(), "{:?}", leftovers(dir));
+}
+
+#[test]
+fn an_unreadable_screenshot_is_missing_and_the_rest_are_shown() {
     use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     std::fs::create_dir_all(dir.join("shots")).unwrap();
     let shot = dir.join("shots/0001.jpg");
     std::fs::write(&shot, [0xff, 0xd8, 0xff]).unwrap();
+    std::fs::write(dir.join("shots/0002.jpg"), [0xff, 0xd8, 0xff]).unwrap();
     write_events(
         dir,
         &[
             json!({"type": "session-start", "t": 1000.0, "url": "https://app.test/", "title": ""}),
             json!({"type": "shot", "t": 1300.0, "label": "unreadable", "file": "shots/0001.jpg"}),
+            json!({"type": "shot", "t": 1400.0, "label": "fine", "file": "shots/0002.jpg"}),
         ],
     );
-    // The screenshot is there but cannot be read: rendering fails halfway.
     std::fs::set_permissions(&shot, std::fs::Permissions::from_mode(0o000)).unwrap();
     if std::fs::read(&shot).is_ok() {
         return; // Running as root: permissions do not stop reads.
     }
-    let result = report::build(dir);
-    std::fs::set_permissions(&shot, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(result.is_err());
-    assert!(!dir.join("report.html").exists());
-    assert!(leftovers(dir).is_empty(), "{:?}", leftovers(dir));
+    let html = std::fs::read_to_string(report::build(dir).unwrap()).unwrap();
+    assert!(html.contains("Screenshot missing"), "{html}");
+    assert_eq!(html.matches("data:image/jpeg;base64,").count(), 1);
+}
+
+#[test]
+fn a_bad_line_in_the_middle_is_left_out_with_a_notice() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    write_events(
+        dir,
+        &[
+            json!({"type": "session-start", "t": 1000.0, "url": "https://app.test/", "title": ""}),
+            json!({"type": "from-a-newer-stepcast", "t": 1100.0, "secret": "token-abc123"}),
+            json!({"type": "mark", "t": 1200.0, "text": "after the bad line"}),
+        ],
+    );
+    let html = std::fs::read_to_string(report::build(dir).unwrap()).unwrap();
+    assert!(
+        html.contains("1 line of events.jsonl could not be read and is left out"),
+        "{html}"
+    );
+    assert!(html.contains("(line 2 is not a stepcast record"));
+    assert!(html.contains("after the bad line"));
+    assert!(!html.contains("token-abc123"));
 }
 
 #[test]

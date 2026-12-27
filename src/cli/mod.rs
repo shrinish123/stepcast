@@ -94,6 +94,10 @@ enum Command {
     /// built, the browser closed first, or the session could not be saved) is
     /// named on stderr instead, one line each with its folder and the
     /// `stepcast report` command that builds it, and the exit status is 1.
+    /// So is a tab that did not finish in time, when others did.
+    ///
+    /// With nothing recorded, it still waits 3 s before it says so: the
+    /// extension may be starting a tab, which it then stops too.
     Stop,
     /// Open a report in the default app for .html files, and print its path.
     Open {
@@ -139,7 +143,8 @@ enum Command {
         embed_video: bool,
         /// Write a copy of the report without the session's video, for
         /// sharing (the video is not redacted): report-no-video.html, beside
-        /// report.html, which keeps its video.
+        /// report.html, which keeps its video. A session with no report.html
+        /// yet gets that too.
         #[arg(long)]
         no_video: bool,
     },
@@ -188,8 +193,17 @@ pub fn run() -> Result<()> {
         } => {
             let dir = sessions::dir_to_build(&Paths::from_env()?, &session, force)?;
             // The builder's errors say what failed, not where.
-            let report = report::build_with(&dir, video_mode(embed_video, no_video))
-                .with_context(|| format!("building the report of {}", dir.display()))?;
+            let build = |video| {
+                report::build_with(&dir, video)
+                    .with_context(|| format!("building the report of {}", dir.display()))
+            };
+            // A copy to share is beside the session's report, not instead of
+            // it: `open` and `list` look for that one.
+            if no_video && !dir.join(report::REPORT_FILE).is_file() {
+                let full = build(report::VideoMode::Auto)?;
+                eprintln!("Built {} too: the session had no report yet.", full.display());
+            }
+            let report = build(video_mode(embed_video, no_video))?;
             println!("{}", report.display());
             Ok(())
         }
@@ -629,5 +643,16 @@ mod tests {
             ])
         );
         assert_eq!(listed(&[], true).trim(), "[]");
+    }
+
+    #[test]
+    fn stop_help_says_it_waits_with_nothing_recorded() {
+        let mut command = <Cli as clap::CommandFactory>::command();
+        let help = command
+            .find_subcommand_mut("stop")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("waits 3 s"), "{help}");
     }
 }

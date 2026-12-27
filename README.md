@@ -144,6 +144,9 @@ stepcast report --embed-video <session> # rebuilds it as one file, video inside,
 `stepcast open` opens the report in your default app for `.html` files, and
 prints its path.
 
+Each `stepcast start` records one more tab. The popup does not: its Start
+button stays off while any tab is being recorded.
+
 `stepcast start` without `--match` records the active tab. It returns once the
 extension has started recording (or failed to, with the reason), within about
 15 seconds. `stepcast stop` stops every tab being recorded and prints one report
@@ -156,7 +159,10 @@ recording has no report (the report could not be built, the browser closed
 before it was, or the session could not be saved), one line per session goes
 to stderr, naming the session, its folder and the reason, and the exit status
 is 1; build the report later with `stepcast report <session>`. The other
-tabs' report paths are still printed on stdout.
+tabs' report paths are still printed on stdout. So is a tab that did not stop
+in time when another did: its line says it is still recording. With nothing
+recorded, `stepcast stop` takes 3 seconds to say so, in case the extension is
+just starting a tab.
 
 A session ends when it is stopped, and its report is built then. It also ends
 when the browser closes or the extension is reloaded mid-recording: the host
@@ -183,6 +189,8 @@ popup, and stop those recordings there too.
 Sessions are saved in `~/.stepcast/sessions/<id>/` (`report.html`,
 `events.jsonl`, `replay.jsonl`, `shots/`, and `video.webm` when a video was
 recorded), and the host logs to `~/.stepcast/host.log`.
+The report is created readable by you alone (mode 0600): to serve it, or to
+let another account on the machine read it, copy it or `chmod` it.
 `STEPCAST_HOME` moves this folder, but the host only sees it if the browser
 itself was started with it set; otherwise the CLI and the host look in
 different folders, and `stepcast start` says the host is not running. On macOS,
@@ -232,7 +240,10 @@ recorded by an older stepcast have JPEGs). A screenshot taken after a step
 that looks exactly like the one before it, such as after a click that changed
 nothing on the page, is not saved again: the report says "Screenshot
 unchanged" and links to the earlier one. The first and last screenshots and
-those taken for a note are always saved.
+those taken for a note are always saved. A report holds 12 MiB of
+screenshots: a longer session's report shows the first, the last and the notes'
+ones before the others, which are spread evenly over the session, and says how
+many it left out. All of them stay in `shots/`.
 
 The report's **Network** and **Console** panes beside the player work like
 the browser's devtools: requests with their headers, payload, response body
@@ -371,7 +382,8 @@ printed on the page is in the video). So:
 - `stepcast report --no-video <session>` writes `report-no-video.html`, a copy
   of the report without the video, for sharing; it keeps the page replay, which
   shows the page's text (see [Replay](#replay)). `report.html` keeps its video,
-  and `video.webm` stays in the session folder. (Before this, `--no-video`
+  and `video.webm` stays in the session folder. A session with no
+  `report.html` yet gets that too. (Before this, `--no-video`
   rebuilt `report.html` itself; `stepcast report <session>` puts the video
   back.)
 
@@ -404,16 +416,21 @@ A video has its own size limit of 256 MiB (at least half an hour even at the
 1 Mbit/s cap, usually far more): past it the video stops, the rest of the
 session is still recorded, and the report says where the video stops.
 
-Measured with headless Chrome on a busy page (typing, scrolling and resting in
-turn, 1,280 × 600 pixels), a video takes about 1.5 to 2.5 MB a minute:
+Measured with headless Chrome for Testing recording an article page (1,440 ×
+753 pixels at a device scale of 2) with one click, typing or scroll a second, so
+a step and its screenshot every few seconds. A video takes about 1.3 to 2.2 MB
+a minute:
 
-| Session | `video.webm` | `report.html` |
-|---|---|---|
-| 1 minute | 1.6 MB | 2.4 MB, video inside |
-| 5 minutes | 11.3 MB | 15.4 MB, video inside |
-| 15 minutes | 35.9 MB | 0.35 MB, video beside it; 48.3 MB with `--embed-video` |
+| Session | `video.webm` | Screenshots (WebP) | `report.html` |
+|---|---|---|---|
+| 1 min 45 s | 2.2 MB | 32, 1.9 MB | 6.2 MB, video inside |
+| 5 min 20 s | 10.4 MB | 146, 8.8 MB | 26.4 MB, video inside |
+| 15 min 20 s | 34.2 MB | 425, 25.9 MB | 17.7 MB, video beside it, 207 screenshots shown; 63.4 MB with `--embed-video` |
 
-A quieter page takes less, as only what changes on screen costs bytes.
+A quieter page takes less, as only what changes on screen costs bytes. A report
+that its embedded video takes past 25 MB, the attachment limit of email and
+GitHub, says so: share a copy made with `--no-video` (12.5 MB for the 5-minute
+session above).
 
 The report plays a video of up to 32 MiB from inside itself, so it stays one
 file. A larger video plays from `video.webm` beside `report.html`: keep the two

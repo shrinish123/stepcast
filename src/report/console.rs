@@ -172,9 +172,13 @@ pub fn exception_text(details: &Value) -> String {
     // Chrome often puts the message in `text` as well as in the exception
     // (`Uncaught TypeError: x` and `TypeError: x` with its stack): say it once.
     let first_line = thrown.lines().next().unwrap_or_default();
+    // Only as a whole word of `text`: `throw "t"` ends "Uncaught" as well.
+    let said = prefix
+        .strip_suffix(first_line)
+        .is_some_and(|before| before.is_empty() && prefix != "Uncaught" || before.ends_with(' '));
     let mut text = if thrown.is_empty() {
         prefix.to_string()
-    } else if prefix.ends_with(first_line) {
+    } else if said {
         format!("{prefix}{}", &thrown[first_line.len()..])
     } else {
         format!("{prefix} {thrown}")
@@ -295,6 +299,19 @@ mod tests {
             "Uncaught SyntaxError: Unexpected token"
         );
         assert_eq!(exception_text(&json!({})), "Uncaught");
+    }
+
+    #[test]
+    fn a_thrown_value_that_ends_the_text_is_still_said() {
+        let thrown = |text: &str, value: &str| {
+            exception_text(&json!({"text": text, "exception": {"type": "string", "value": value}}))
+        };
+        assert_eq!(thrown("Uncaught", "t"), "Uncaught t");
+        assert_eq!(thrown("Uncaught", "Uncaught"), "Uncaught Uncaught");
+        assert_eq!(thrown("Uncaught (in promise)", ")"), "Uncaught (in promise) )");
+        // Said in `text` already, whole.
+        assert_eq!(thrown("Uncaught boom", "boom"), "Uncaught boom");
+        assert_eq!(thrown("boom", "boom"), "boom");
     }
 
     #[test]

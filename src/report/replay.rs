@@ -76,6 +76,13 @@ pub struct Packed {
     pub changes: Vec<Change>,
 }
 
+impl Packed {
+    /// Characters the events take in the report, as base64.
+    pub fn embedded_len(&self) -> usize {
+        self.gzip.len().div_ceil(3) * 4
+    }
+}
+
 /// What [`pack`] reads of an event: its kind and time, and for a mutation
 /// how many nodes it adds and removes. Anything else in it is skipped.
 #[derive(Deserialize)]
