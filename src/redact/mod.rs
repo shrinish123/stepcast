@@ -29,6 +29,7 @@ mod body;
 mod cdp;
 mod cookies;
 mod fields;
+mod graphql;
 mod html;
 mod memory;
 mod repair;
@@ -355,8 +356,14 @@ impl Redactor {
         let aws_pair = map
             .values()
             .any(|v| v.as_str().is_some_and(|v| is_aws_key_id(v.trim())));
+        // A GraphQL request: `login(password: $p)` makes `variables.p` a secret.
+        let graphql = graphql::bindings_of(map);
         self.mask_preview_of_pair(map);
         for (key, child) in map.iter_mut() {
+            if key == "variables" && !graphql.is_empty() {
+                // The other variables are read as any field's are.
+                self.mask_graphql_variables(child, &graphql);
+            }
             if let Value::String(text) = child
                 && is_aws_secret_shape(text)
                 && (aws_pair || key.to_ascii_lowercase().contains("aws"))
@@ -804,7 +811,8 @@ impl Redactor {
                 let mut copied = 0;
                 for (start, end) in spans {
                     out.push_str(&text[copied..start]);
-                    out.push_str(&self.mask_key("aws_secret_access_key", &text[start..end]));
+                    let secret = joined_literals(&text[start..end]);
+                    out.push_str(&self.mask_key("aws_secret_access_key", &secret));
                     copied = end;
                 }
                 out.push_str(&text[copied..]);
@@ -931,6 +939,10 @@ fn escape_at(bytes: &[u8], at: usize) -> (usize, bool) {
 /// escaped (a script, a JSON body): an escape ends a word (`\n`, `\t`, `\"`)
 /// but `\/` and `\u002f` are a `/` inside it, as `%2F`, `%2B` and `%3D`
 /// are `/`, `+` and `=` in a URL-encoded one.
+///
+/// A word may also be split across string literals joined in a script
+/// (`"wJalrXUtnFEMI/K7MDENG" + "/bPxRfiCYEXAMPLEKEY"`): the span then runs
+/// over the `" + "` between them.
 fn aws_secret_spans(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     // `=` is only padding, at the end: `b=wJalr…` is a key and a value.
@@ -951,6 +963,8 @@ fn aws_secret_spans(text: &str) -> Vec<(usize, usize)> {
         }
         let start = i;
         let (mut chars, mut lower, mut other) = (0, false, false);
+        // Where the next literal starts, once the word went on into it.
+        let mut next_literal = None;
         while i < bytes.len() {
             let b = bytes[i];
             if in_word(b) {
@@ -979,15 +993,81 @@ fn aws_secret_spans(text: &str) -> Vec<(usize, usize)> {
                 // URL-encoded `/`, `+` or `=` (a form or query value).
                 chars += 1;
                 i += 3;
+            } else if let glue = concatenation_at(bytes, i)
+                && glue > 0
+                && chars < 40
+                && bytes.get(i + glue).is_some_and(|&c| in_word(c))
+            {
+                // `" + "`: the word may go on in the next literal.
+                i += glue;
+                next_literal.get_or_insert(i);
             } else {
                 break;
             }
         }
         if chars == 40 && lower && other {
             spans.push((start, i));
+        } else if let Some(next) = next_literal {
+            // Joined, it is no key: the literals after the first are read
+            // again as words of their own (`"x" + "<the key>"`).
+            i = next;
         }
     }
     spans
+}
+
+/// The length of what joins two string literals at `at` in a script: a
+/// closing quote, `+` and an opening quote, white space around the `+`
+/// (`" + "`, `'+'`, and `\" + \"` in a script written in a string); 0
+/// when there is none at `at`.
+fn concatenation_at(bytes: &[u8], at: usize) -> usize {
+    let quote = |i: usize| match bytes.get(i) {
+        Some(b'"' | b'\'' | b'`') => 1,
+        Some(b'\\') if matches!(bytes.get(i + 1), Some(b'"' | b'\'')) => 2,
+        _ => 0,
+    };
+    let spaces = |mut i: usize| {
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        i
+    };
+    let closing = quote(at);
+    if closing == 0 {
+        return 0;
+    }
+    let plus = spaces(at + closing);
+    if bytes.get(plus) != Some(&b'+') {
+        return 0;
+    }
+    let opening = spaces(plus + 1);
+    match quote(opening) {
+        0 => 0,
+        n => opening + n - at,
+    }
+}
+
+/// A span of [`aws_secret_spans`] without what joins its string literals:
+/// the secret itself, to remember.
+fn joined_literals(span: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = span.as_bytes();
+    if !bytes.iter().any(|b| matches!(b, b'"' | b'\'' | b'`')) {
+        return std::borrow::Cow::Borrowed(span);
+    }
+    let mut out = String::with_capacity(span.len());
+    let (mut i, mut copied) = (0, 0);
+    while i < bytes.len() {
+        match concatenation_at(bytes, i) {
+            0 => i += 1,
+            glue => {
+                out.push_str(&span[copied..i]);
+                i += glue;
+                copied = i;
+            }
+        }
+    }
+    out.push_str(&span[copied..]);
+    std::borrow::Cow::Owned(out)
 }
 
 /// The shape of an AWS secret access key: 40 characters of base64.
@@ -1013,15 +1093,6 @@ pub(super) fn is_masked(value: &str) -> bool {
 /// console property `{"name": "password", "value": "hunter2"}`, or a console
 /// Map entry `{"key": {"description": "password"}, "value": {…}}`.
 fn secret_name_of_field(map: &Map<String, Value>) -> Option<String> {
-    const NAME_FIELDS: [&str; 7] = [
-        "name",
-        "key",
-        "field",
-        "param",
-        "parameter",
-        "fieldName",
-        "paramName",
-    ];
     if !map.contains_key("value") && !map.contains_key("valuePreview") {
         return None;
     }
@@ -1030,6 +1101,23 @@ fn secret_name_of_field(map: &Map<String, Value>) -> Option<String> {
         .find_map(|field| map.get(*field)?.as_str())
         .or_else(|| map.get("key")?.get("description")?.as_str())?;
     rules::is_sensitive_key(name, KeyContext::Data).then(|| name.to_string())
+}
+
+/// The fields that name the `value` beside them ([`secret_name_of_field`]).
+const NAME_FIELDS: [&str; 7] = [
+    "name",
+    "key",
+    "field",
+    "param",
+    "parameter",
+    "fieldName",
+    "paramName",
+];
+
+/// Whether an object has a field that names its `value`
+/// ([`secret_name_of_field`]), sensitive or not.
+fn names_a_field(map: &Map<String, Value>) -> bool {
+    NAME_FIELDS.iter().any(|field| map.contains_key(*field))
 }
 
 /// The sensitive name of a two-element array `[name, value]`, as FormData,
@@ -1220,6 +1308,56 @@ mod tests {
         let mut params = json!({"type": "log", "args": [{"type": "string", "value": secret}]});
         let _ = r.redact_cdp_event("Runtime.consoleAPICalled", &mut params);
         assert!(params.to_string().contains(secret));
+    }
+
+    #[test]
+    fn aws_secret_keys_split_across_concatenated_strings() {
+        let id = "AKIAIOSFODNN7EXAMPLE";
+        let (left, right) = ("wJalrXUtnFEMI/K7MDENG", "/bPxRfiCYEXAMPLEKEY");
+        for (body, masked) in [
+            (
+                format!(r#"var id="{id}", k="{left}" + "{right}";"#),
+                r#"k="[redacted]";"#,
+            ),
+            (
+                format!("const k = '{left}'+\n  '{right}'; // {id}"),
+                "k = '[redacted]';",
+            ),
+            // Three literals, and a script written in a string.
+            (
+                format!(r#"{{"src":"k=\"wJalr\" + \"XUtnFEMI/K7MDENG\" + \"{right}\"; id=\"{id}\""}}"#),
+                r#"k=\"[redacted]\";"#,
+            ),
+        ] {
+            let mut r = Redactor::new();
+            let mut params = json!({"requestId": "1", "mimeType": "application/javascript", "base64Encoded": false, "body": body});
+            let _ = r.redact_cdp_event("Network.responseBody", &mut params);
+            let out = params["body"].as_str().unwrap();
+            assert!(
+                !out.contains("wJalr") && !out.contains("bPxRfiCYEXAMPLEKEY"),
+                "{out}"
+            );
+            assert!(out.contains(masked), "{out}");
+            // The key is remembered whole, without the quotes and the `+`.
+            assert_eq!(
+                r.redact_text(&format!("later {left}{right}")),
+                "later [redacted]",
+                "{body}"
+            );
+        }
+        // A key in a literal after a short one is still found, and literals
+        // that only join to 40 characters without an ID in the event stay.
+        let secret = format!("{left}{right}");
+        let mut r = Redactor::new();
+        let mut params = json!({"requestId": "1", "mimeType": "application/javascript", "base64Encoded": false,
+            "body": format!(r#"var id="{id}", k="x" + "{secret}" + "y";"#)});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut params);
+        assert!(!params["body"].as_str().unwrap().contains("wJalr"), "{params}");
+        let mut r = Redactor::new();
+        let body = format!(r#"var k="{left}" + "{right}";"#);
+        let mut params = json!({"requestId": "1", "mimeType": "application/javascript", "base64Encoded": false, "body": body});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut params);
+        assert_eq!(params["body"], body);
     }
 
     #[test]

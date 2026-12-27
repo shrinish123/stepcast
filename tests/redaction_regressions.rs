@@ -714,3 +714,50 @@ fn one_time_codes_next_to_a_phone_session() {
         assert_eq!(json(input.clone()), input, "{input}");
     }
 }
+
+#[test]
+fn issue_64_remembered_secret_percent_encoded_in_a_path_segment() {
+    let mut r = Redactor::new();
+    let _ = r.redact_body(
+        r#"{"password":"correct horse battery"}"#,
+        Some("application/json"),
+    );
+    assert_eq!(
+        r.redact_url("https://cdn.test/u/correct%20horse%20battery/a.png"),
+        "https://cdn.test/u/[redacted]/a.png"
+    );
+}
+
+#[test]
+fn issue_50_graphql_variables_bound_to_sensitive_arguments() {
+    let mut r = Redactor::new();
+    let out = r.redact_body(
+        r#"{"query":"mutation { login(password: $p) }","variables":{"p":"hunter2"}}"#,
+        Some("application/json"),
+    );
+    assert!(!out.contains("hunter2"), "{out}");
+    let out = Redactor::new().redact_url(
+        "https://api.test/graphql?query=mutation%20%7B%20login(password%3A%20%24p)%20%7D&variables=%7B%22p%22%3A%22hunter2%22%7D",
+    );
+    assert!(!out.contains("hunter2"), "{out}");
+}
+
+#[test]
+fn issue_50_cut_body_before_a_pairs_name() {
+    let mut params = json!({"requestId": "1", "mimeType": "application/json", "base64Encoded": false,
+        "truncated": true, "body": r#"[{"value":"Zz9Yy8Xx7Ww6","na"#});
+    let _ = Redactor::new().redact_cdp_event("Network.responseBody", &mut params);
+    assert!(!params.to_string().contains("Zz9Yy8Xx7Ww6"), "{params}");
+}
+
+#[test]
+fn issue_50_aws_secret_key_split_across_concatenated_strings() {
+    let mut params = json!({"requestId": "1", "mimeType": "application/javascript", "base64Encoded": false,
+        "body": r#"var id = "AKIAIOSFODNN7EXAMPLE"; var k = "wJalrXUtnFEMI/K7MDENG" + "/bPxRfiCYEXAMPLEKEY";"#});
+    let _ = Redactor::new().redact_cdp_event("Network.responseBody", &mut params);
+    let out = params.to_string();
+    assert!(
+        !out.contains("wJalrXUtnFEMI") && !out.contains("bPxRfiCYEXAMPLEKEY"),
+        "{out}"
+    );
+}

@@ -235,6 +235,9 @@ impl Redactor {
     /// `password=hunter2;user=sam` (HTML 4 forms); a `;` inside a value
     /// (`password=ab;cd`) does not.
     pub fn redact_query(&mut self, query: &str) -> String {
+        // A GraphQL request: `query=…(password: $p)…&variables={"p": …}`.
+        let graphql = self.graphql_query_changed(query);
+        let query = graphql.as_deref().unwrap_or(query);
         let mut out = String::with_capacity(query.len());
         let mut start = 0;
         for (i, c) in query.char_indices() {
@@ -372,8 +375,52 @@ impl Redactor {
     /// [`Redactor::redact_path`], or `None` when nothing was masked.
     pub(super) fn path_changed(&mut self, path: &str) -> Option<String> {
         let params = self.path_params_changed(path);
-        self.path_tokens_changed(params.as_deref().unwrap_or(path))
-            .or(params)
+        let tokens = self
+            .path_tokens_changed(params.as_deref().unwrap_or(path))
+            .or(params);
+        self.encoded_segments_changed(tokens.as_deref().unwrap_or(path))
+            .or(tokens)
+    }
+
+    /// Masks a percent-encoded path segment whose decoded form holds a
+    /// remembered secret or a token shape (`/u/correct%20horse%20battery/`
+    /// once that password was seen), decoded as query values are. The whole
+    /// segment is masked, so no escape of the secret is left and the URL
+    /// stays a URL. Segments without a `%` are left to the other passes,
+    /// which read them as they are.
+    fn encoded_segments_changed(&mut self, path: &str) -> Option<String> {
+        if !path.contains('%') {
+            return None;
+        }
+        // Written only from the first masked segment on.
+        let mut out: Option<String> = None;
+        let mut offset = 0;
+        for segment in path.split('/') {
+            let segment_start = offset;
+            offset += segment.len() + 1;
+            let masked = if segment.contains('%') && !segment.contains(MASK) {
+                let decoded = decode_path_segment(segment);
+                (decoded != segment && self.holds_known_or_token_shaped(&decoded))
+                    .then(|| self.mask(&decoded))
+            } else {
+                None
+            };
+            match (&mut out, masked) {
+                (None, None) => {}
+                (None, Some(masked)) => out = Some(format!("{}{masked}", &path[..segment_start])),
+                (Some(out), masked) => {
+                    out.push('/');
+                    out.push_str(masked.as_deref().unwrap_or(segment));
+                }
+            }
+        }
+        out
+    }
+
+    /// [`Redactor::is_known_or_token_shaped`], or a remembered secret
+    /// anywhere in `value` (`correct horse battery.png`).
+    fn holds_known_or_token_shaped(&mut self, value: &str) -> bool {
+        self.is_known_or_token_shaped(value) || !self.memory.spans_in(value).is_empty()
     }
 
     /// Masks random-looking segments that follow a reset, verification or
@@ -477,6 +524,19 @@ pub(super) fn decode_repeatedly(value: &str) -> Cow<'_, str> {
         decoded = rules::percent_decode(&decoded);
     }
     Cow::Owned(decoded)
+}
+
+/// A path segment percent-decoded up to [`MAX_DECODES`] times while escapes
+/// remain. Unlike a query value, a `+` in a path is a `+`, not a space.
+fn decode_path_segment(segment: &str) -> String {
+    let mut decoded = segment.to_string();
+    for _ in 0..MAX_DECODES {
+        if !rules::has_percent_escape(&decoded) {
+            break;
+        }
+        decoded = rules::percent_decode(&decoded.replace('+', "%2B"));
+    }
+    decoded
 }
 
 /// Whether text after a `;` starts another `name=` pair.
@@ -832,6 +892,61 @@ mod tests {
         assert_eq!(
             r.redact_query(r#"payload={"password":"SECRET_RAW"}&theme={"dark":true}"#),
             r#"payload=[redacted]&theme={"dark":true}"#
+        );
+    }
+
+    #[test]
+    fn remembered_secrets_percent_encoded_in_path_segments() {
+        let mut r = Redactor::new();
+        let _ = r.redact_body(
+            r#"{"password":"correct horse battery"}"#,
+            Some("application/json"),
+        );
+        for (url, masked) in [
+            (
+                "https://cdn.test/u/correct%20horse%20battery/a.png",
+                "https://cdn.test/u/[redacted]/a.png",
+            ),
+            // Encoded twice, in a file name, relative, and in a hash route.
+            (
+                "https://cdn.test/u/correct%2520horse%2520battery/a.png?w=2",
+                "https://cdn.test/u/[redacted]/a.png?w=2",
+            ),
+            (
+                "https://cdn.test/u/correct%20horse%20battery.png",
+                "https://cdn.test/u/[redacted]",
+            ),
+            ("/u/correct%20horse%20battery/a.png", "/u/[redacted]/a.png"),
+            (
+                "https://app.test/#/u/correct%20horse%20battery",
+                "https://app.test/#/u/[redacted]",
+            ),
+        ] {
+            assert_eq!(r.redact_url(url), masked, "{url}");
+            assert!(r.url_pass_changes(url), "{url}");
+        }
+        assert_eq!(
+            r.redact_text("see /u/correct%20horse%20battery/a.png"),
+            "see /u/[redacted]/a.png"
+        );
+        // A token shape written encoded is masked too.
+        assert_eq!(
+            redact("https://a.test/k/ghp_abcdefghijklmnopqrstuvwxyz0123%2F/x"),
+            "https://a.test/k/[redacted]/x"
+        );
+        // Ordinary encoded segments, and a `+` that a path keeps, stay.
+        for url in [
+            "https://cdn.test/u/correct%20horse/a%20b.png",
+            "https://cdn.test/files/100%25/a+b.png",
+            "https://cdn.test/files/100%/x",
+        ] {
+            assert_eq!(r.redact_url(url), url);
+        }
+        let mut r = Redactor::new();
+        let _ = r.redact_body(r#"{"password":"a+b c9d"}"#, Some("application/json"));
+        assert_eq!(
+            r.redact_url("https://a.test/a+b%20c9d"),
+            "https://a.test/[redacted]"
         );
     }
 
