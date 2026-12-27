@@ -422,6 +422,7 @@ fn click(t: f64, name: &str) -> FromExtension {
         url: "https://app.test/".into(),
         value: None,
         navigation: None,
+        source: None,
     }
 }
 
@@ -625,6 +626,7 @@ fn a_screenshot_that_waited_for_a_dropped_submit_belongs_to_its_click() {
         url: "https://app.test/".into(),
         value: None,
         navigation: None,
+        source: None,
     };
     let wait = ShotWait {
         step: 1101.0,
@@ -687,6 +689,7 @@ fn steps_and_screenshots_are_found_by_the_number_the_report_shows() {
         url: "https://app.test/typed".into(),
         value: None,
         navigation: Some(Navigation::Open),
+        source: None,
     };
     // A click on a submit button reports the submit too, at once: one step
     // in the report and here.
@@ -698,6 +701,7 @@ fn steps_and_screenshots_are_found_by_the_number_the_report_shows() {
         url: "https://app.test/".into(),
         value: None,
         navigation: None,
+        source: None,
     };
     record_newer(
         &paths,
@@ -1044,6 +1048,34 @@ fn add_note_sends_a_mark() {
 }
 
 #[test]
+fn stop_recording_sends_its_title_and_description_to_the_host() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    let tools = Tools::new(paths.clone());
+    let stopped = || ControlResponse::Stopped {
+        reports: Vec::new(),
+        failed: Vec::new(),
+    };
+    let host = fake_host(&paths, stopped(), || {});
+    ok(
+        &tools,
+        "stop_recording",
+        json!({"title": " Board is empty ", "description": "No runs.\nNone at all."}),
+    );
+    assert_eq!(
+        host.join().unwrap(),
+        ControlRequest::Stop {
+            title: "Board is empty".into(),
+            description: "No runs.\nNone at all.".into(),
+        }
+    );
+    // Refused before reaching the host.
+    fs::remove_file(paths.control_socket()).unwrap();
+    assert!(err(&tools, "stop_recording", json!({"title": "x".repeat(201)})).contains("too long"));
+    assert!(err(&tools, "stop_recording", json!({"description": 3})).contains("must be a string"));
+}
+
+#[test]
 fn stop_recording_returns_every_stopped_session_with_counts() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = Paths::new(tmp.path());
@@ -1074,7 +1106,7 @@ fn stop_recording_returns_every_stopped_session_with_counts() {
         },
     );
     let out = ok(&tools, "stop_recording", json!({}));
-    assert_eq!(host.join().unwrap(), ControlRequest::Stop);
+    assert_eq!(host.join().unwrap(), ControlRequest::stop());
     assert_eq!(out["report"], report.display().to_string());
     assert_eq!(out["reports"].as_array().unwrap().len(), 2);
     assert_eq!(out["reports"][1], report.display().to_string());
@@ -1367,6 +1399,7 @@ fn record_huge_values(paths: &Paths, name: &str) {
             url: format!("https://app.test/{}", "\"".repeat(3_000)),
             value: Some(quoted.clone()),
             navigation: None,
+            source: None,
         });
     }
     records.push(Record::SessionEnd {

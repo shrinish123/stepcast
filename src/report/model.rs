@@ -15,8 +15,8 @@ use super::text::{clip, cut, truncate};
 use crate::host::replay::ReplayMeta;
 use crate::host::store::SessionMeta;
 use crate::protocol::{
-    CaptureMode, Element, Environment, EnvironmentPhase, Millis, Navigation, Record, ShotWait, Size,
-    StepKind, VideoSource,
+    CaptureMode, Element, Environment, EnvironmentPhase, Millis, Navigation, NavigationSource, Record,
+    ShotWait, Size, StepKind, VideoSource,
 };
 use serde_json::Value;
 use std::borrow::Cow;
@@ -87,6 +87,12 @@ pub const MAX_NOT_RECORDED: usize = 50;
 #[derive(Debug, Default)]
 pub struct Recording {
     pub title: String,
+    /// The title given at the stop (the popup's, or `stepcast stop
+    /// --title`), which the report shows in place of the page's; empty
+    /// when none was.
+    pub given_title: String,
+    /// The description given at the stop; empty when none was.
+    pub description: String,
     pub url: String,
     pub started_at: Millis,
     pub ended_at: Millis,
@@ -381,6 +387,8 @@ pub enum Entry {
         url: String,
         /// What a page-change step did; `None` for the other kinds.
         navigation: Option<Navigation>,
+        /// How a page-change step got to its page, when Chrome said.
+        source: Option<NavigationSource>,
         /// The addresses a page-change step passed on its way to `url`
         /// (redirects while its screenshot waited), oldest first.
         via: Vec<String>,
@@ -808,6 +816,7 @@ impl RecordingBuilder {
                 url,
                 value,
                 navigation,
+                source,
             } => {
                 // A click on a form's submit button reports the click and the
                 // submit at once: one act, one step, in the report and in MCP.
@@ -837,8 +846,16 @@ impl RecordingBuilder {
                         StepKind::Navigate => Some(navigation.unwrap_or(Navigation::Open)),
                         _ => None,
                     },
+                    source: source.filter(|_| *kind == StepKind::Navigate),
                     via: Vec::new(),
                 });
+            }
+            Record::Details {
+                title, description, ..
+            } => {
+                // A later one (there is only ever one) says the last word.
+                self.recording.given_title = truncate(title, MAX_NAME);
+                self.recording.description = truncate(description, MAX_TEXT);
             }
             Record::Mark { t, text } => {
                 self.recording.totals.steps += 1;
@@ -1826,6 +1843,7 @@ fn record_time(record: &Record) -> Millis {
         | Record::Cdp { t, .. }
         | Record::Step { t, .. }
         | Record::Mark { t, .. }
+        | Record::Details { t, .. }
         | Record::Shot { t, .. }
         | Record::SessionEnd { t, .. }
         | Record::Video { t, .. }
@@ -2139,6 +2157,7 @@ pub(crate) mod tests {
                 url: "https://app.test/".into(),
                 value: None,
                 navigation: None,
+                source: None,
             },
             cdp(
                 1250.0,
@@ -2205,6 +2224,7 @@ pub(crate) mod tests {
                 url: String::new(),
                 value: None,
                 navigation: None,
+                source: None,
             },
             cdp(
                 9.0,
@@ -2454,6 +2474,7 @@ pub(crate) mod tests {
                 url: "https://docs.test/guide".into(),
                 value: None,
                 navigation: None,
+                source: None,
             });
         }
         records.push(note(20_000.0));
@@ -2952,6 +2973,7 @@ pub(crate) mod tests {
             url: String::new(),
             value: None,
             navigation: None,
+            source: None,
         };
         let shot = |t: Millis, label: &str, wait: Option<(Millis, WaitOutcome)>| Record::Shot {
             t,
@@ -3171,6 +3193,7 @@ pub(crate) mod tests {
             url: url.into(),
             value: None,
             navigation: Some(navigation),
+            source: None,
         }
     }
 
@@ -3236,6 +3259,7 @@ pub(crate) mod tests {
             url: "https://app.test/".into(),
             value: None,
             navigation: None,
+            source: None,
         };
         let rec = build(&[
             start("https://app.test/"),
@@ -3387,6 +3411,7 @@ pub(crate) mod tests {
             url: "https://app.test/".into(),
             value: None,
             navigation: None,
+            source: None,
         };
         let rec = build(&[
             start("https://app.test/"),
@@ -3426,6 +3451,7 @@ pub(crate) mod tests {
             url: "https://app.test/".into(),
             value: None,
             navigation: None,
+            source: None,
         }]);
         assert!(matches!(
             &rec.timeline[0],

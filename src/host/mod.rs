@@ -151,6 +151,7 @@ impl About {
             FromExtension::Cdp { session, .. } => ("cdp", Some(session), None),
             FromExtension::Step { session, .. } => ("step", Some(session), None),
             FromExtension::Mark { session, .. } => ("mark", Some(session), None),
+            FromExtension::Details { session, .. } => ("details", Some(session), None),
             FromExtension::Shot { session, .. } => ("shot", Some(session), None),
             FromExtension::Replay { session, .. } => ("replay", Some(session), None),
             FromExtension::SessionEnd { session, .. } => ("session-end", Some(session), None),
@@ -536,7 +537,7 @@ impl Host {
         ));
         if alone {
             self.note(session, t, LATE_START_STOPPED_NOTE);
-            self.outgoing.push(ToExtension::Stop);
+            self.outgoing.push(ToExtension::stop());
         } else {
             self.note(session, t, LATE_START_NOTE);
         }
@@ -2597,7 +2598,7 @@ mod tests {
         host.wait_for_start(reply);
         host.receive(started("late", Some(late))).unwrap();
         // `stop` would end the tab the second `start` asked for.
-        assert!(!host.take_outgoing().contains(&ToExtension::Stop));
+        assert!(!host.take_outgoing().contains(&ToExtension::stop()));
     }
 
     fn started(id: &str, request: Option<WaitId>) -> FromExtension {

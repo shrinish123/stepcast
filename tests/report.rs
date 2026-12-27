@@ -64,6 +64,7 @@ fn builds_a_self_contained_report() {
             url: "https://app.test/projects".into(),
             value: None,
             navigation: None,
+            source: None,
         },
     );
     session(

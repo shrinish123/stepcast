@@ -58,6 +58,7 @@ fn from_extension_type(msg: &FromExtension) -> &'static str {
         FromExtension::Cdp { .. } => "cdp",
         FromExtension::Step { .. } => "step",
         FromExtension::Mark { .. } => "mark",
+        FromExtension::Details { .. } => "details",
         FromExtension::Shot { .. } => "shot",
         FromExtension::Replay { .. } => "replay",
         FromExtension::SessionEnd { .. } => "session-end",
@@ -69,13 +70,14 @@ fn from_extension_type(msg: &FromExtension) -> &'static str {
         FromExtension::Environment { .. } => "environment",
     }
 }
-const FROM_EXTENSION_TYPES: [&str; 15] = [
+const FROM_EXTENSION_TYPES: [&str; 16] = [
     "hello",
     "error",
     "session-start",
     "cdp",
     "step",
     "mark",
+    "details",
     "shot",
     "replay",
     "session-end",
@@ -91,7 +93,7 @@ fn to_extension_type(msg: &ToExtension) -> &'static str {
     match msg {
         ToExtension::Hello { .. } => "hello",
         ToExtension::Start { .. } => "start",
-        ToExtension::Stop => "stop",
+        ToExtension::Stop { .. } => "stop",
         ToExtension::Mark { .. } => "mark",
         ToExtension::Report { .. } => "report",
         ToExtension::ReportFailed { .. } => "report-failed",
@@ -242,6 +244,35 @@ fn the_fixture_carries_the_start_request_both_ways() {
             .iter()
             .any(|m| m["type"] == "hello" && m["requests"] == true),
         "no hello saying the extension echoes requests"
+    );
+}
+
+/// A page-change step's `source`, and a stop's and its details' `title` and
+/// `description`, are left out when there are none, so the round trips
+/// above would pass without them; the fixture must carry them.
+#[test]
+fn the_fixture_carries_the_navigation_source_and_the_stop_details() {
+    let from = fixture("fromExtension");
+    assert!(
+        from.iter()
+            .any(|m| m["type"] == "step" && m["kind"] == "navigate" && m["source"].is_string()),
+        "no page-change step with a source"
+    );
+    assert!(
+        from.iter()
+            .any(|m| m["type"] == "step" && m["kind"] == "navigate" && m.get("source").is_none()),
+        "no page-change step without a source"
+    );
+    assert!(
+        from.iter()
+            .any(|m| m["type"] == "details" && m["title"].is_string() && m["description"].is_string()),
+        "no details with a title and a description"
+    );
+    assert!(
+        fixture("toExtension")
+            .iter()
+            .any(|m| m["type"] == "stop" && m["title"].is_string() && m["description"].is_string()),
+        "no stop with a title and a description"
     );
 }
 

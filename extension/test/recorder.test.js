@@ -78,6 +78,8 @@ function fakeChrome() {
     removed: [],
     updated: [],
     activated: [],
+    /** chrome.webNavigation.onCommitted listeners. */
+    committed: [],
     /** Stylesheets in each tab, from insertCSS, and every insert and removal. */
     css: new Map(),
     cssCalls: [],
@@ -118,6 +120,7 @@ function fakeChrome() {
       onUpdated: event(state.updated),
       onActivated: event(state.activated),
     },
+    webNavigation: { onCommitted: event(state.committed) },
     webRequest: Object.fromEntries(
       ['onBeforeRequest', 'onSendHeaders', 'onBeforeRedirect', 'onResponseStarted', 'onCompleted', 'onErrorOccurred'].map(
         (name) => [name, webRequestEvent(name)],
@@ -2988,6 +2991,44 @@ test('a stop sends the page-change step still waiting, and the end screenshot sh
   assert.deepEqual(sentSteps(host), [['navigate', 'https://app.test/next', 'back']]);
   assert.deepEqual(shots(host), ['start', 'end']);
   assert.ok(host.types().indexOf('step') < host.types().indexOf('session-end'));
+});
+
+/** A top-frame commit in tab 7 (or `tabId`), as chrome.webNavigation reports it. */
+const commitIn = (details) => {
+  for (const listener of fake.committed) listener({ tabId: 7, frameId: 0, transitionQualifiers: [], ...details });
+};
+
+test('a page-change step says how the tab got to the page, from its commit, sent before or after the report', async () => {
+  const { host, recorder } = await settlingRecorder();
+  const t = Date.now() + 5;
+  // Another tab's, and a frame's, say nothing of this page.
+  commitIn({ tabId: 8, timeStamp: t + 20, url: 'https://app.test/typed', transitionType: 'link' });
+  commitIn({ frameId: 3, timeStamp: t + 20, url: 'https://app.test/typed', transitionType: 'link' });
+  commitIn({ timeStamp: t + 20, url: 'https://app.test/typed', transitionType: 'typed', transitionQualifiers: ['from_address_bar'] });
+  pageChange(recorder, { t, url: 'https://app.test/typed', key: 'k1' });
+  // A commit after the report, while the step waits.
+  pageChange(recorder, { t: t + 5000, url: 'https://app.test/linked', key: 'k2' });
+  commitIn({ timeStamp: t + 5030, url: 'https://app.test/linked', transitionType: 'link' });
+  await recorder.stopAll();
+  const steps = host.sent.filter((m) => m.type === 'step').map((m) => [m.url, m.source]);
+  assert.deepEqual(steps, [['https://app.test/typed', 'typed'], ['https://app.test/linked', 'link']]);
+});
+
+test('a stop\'s title and description go to the host just before each session\'s end, and not without them', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  await recorder.stopAll(undefined, { title: '  Board\nis empty ', description: 'No runs.\nNone at all.' });
+  assert.deepEqual(host.types(), ['session-start', 'shot', 'shot', 'details', 'session-end']);
+  const details = host.sent[3];
+  assert.equal(details.session, host.sent[0].session);
+  assert.equal(details.title, 'Board is empty');
+  assert.equal(details.description, 'No runs.\nNone at all.');
+  // The next recording's stop gives none: nothing is sent, and nothing kept from the last.
+  host.sent = [];
+  await recorder.start(tab());
+  await recorder.stopAll(undefined, { title: '', description: '' });
+  assert.deepEqual(host.types(), ['session-start', 'shot', 'shot', 'session-end']);
 });
 
 test('without the debugger page changes are steps too, with screenshots of the tab on screen', async () => {

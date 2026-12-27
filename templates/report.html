@@ -184,6 +184,8 @@
   .problem-link { color: var(--color-error); text-decoration: none; }
   .problem-link:hover { text-decoration: underline; }
   .ended { margin: 4px 0 0; color: var(--color-tertiary); font-size: 13px; line-height: 18px; }
+  /* The description given at the stop: plain text, its line breaks kept. */
+  .description { margin: 4px 0 0; max-width: 80ch; font-size: 14px; line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; }
   /* Notices: what the report may not show, on a soft amber fill, no frame. */
   .notices { display: grid; gap: 2px; margin: 12px 0 0; border-radius: var(--radius-lg); overflow: hidden; }
   .notice { position: relative; margin: 0; padding: 8px 16px 8px 44px; color: var(--color-on-tertiary-container); background: var(--color-tertiary-container); font-size: 13px; line-height: 19px; }
@@ -363,6 +365,7 @@
     {% if self.shows_url() %}{% if let Some(href) = url_href %}<a class="page-url meta address" href="{{ href }}" target="_blank" rel="noopener noreferrer">{{ url }}</a>{% else %}<span class="page-url meta">{{ url }}</span>{% endif %}{% endif %}
     {% if failed_requests > 0 || console_problems > 0 %}<span class="problem-links">{% if failed_requests > 0 %}<a class="problem-link" href="#network">{{ self.failed_label() }}</a>{% endif %}{% if console_problems > 0 %}<a class="problem-link" href="#console">{{ self.errors_label() }}</a>{% endif %}</span>{% endif %}
   </div>
+  {% if !description.is_empty() %}<p class="description">{{ description }}</p>{% endif %}
   {% if let Some(reason) = ended %}<p class="ended">Ended early: {{ reason }}</p>{% endif %}
   {% if self.has_notices() %}<div class="notices">{% for notice in notices %}{% if !notice.trim().is_empty() %}<p class="notice" role="note">{{ notice }}</p>{% endif %}{% endfor %}</div>{% endif %}
 </header>
