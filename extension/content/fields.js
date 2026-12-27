@@ -77,7 +77,14 @@
    */
   const secretPlaces = Array.isArray(previous?.secretPlaces) ? previous.secretPlaces : [];
   const REPLACE_WINDOW_MS = 1000;
-  const MAX_KEPT = 64;
+  /**
+   * Secret fields watched at once: every one a page has, in practice (a page
+   * with more than this many is a loop). The fields the page dropped are let
+   * go of as they are found.
+   */
+  const MAX_FIELDS = 4096;
+  /** Places noted at once: each counts for REPLACE_WINDOW_MS only. */
+  const MAX_PLACES = 64;
 
   const clip = (text, max = MAX_NAME) => (typeof text === 'string' ? text : '').replace(/\s+/g, ' ').trim().slice(0, max);
   // Attributes, not properties: a form's `id` or `type` property can be one of
@@ -243,7 +250,7 @@
       for (const node of removed) {
         if (node === field || node.contains?.(field)) {
           secretPlaces.push({ place: new WeakRef(target), at: now });
-          if (secretPlaces.length > MAX_KEPT) secretPlaces.shift();
+          if (secretPlaces.length > MAX_PLACES) secretPlaces.shift();
           break;
         }
       }
@@ -317,7 +324,11 @@
   function markSecret(el) {
     if (!secretOnce.has(el)) {
       secretFields.push(new WeakRef(el));
-      if (secretFields.length > MAX_KEPT) secretFields.shift();
+      if (secretFields.length > MAX_FIELDS) {
+        // The fields the page dropped go first; past that, the oldest.
+        const live = secretFields.filter((ref) => ref.deref());
+        secretFields.splice(0, secretFields.length, ...live.slice(-MAX_FIELDS));
+      }
     }
     secretOnce.add(el);
     for (const key of nameKeys(el)) secretNames.set(key, new WeakRef(el));

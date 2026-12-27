@@ -11,7 +11,9 @@
 //!
 //! What each part goes through:
 //! - text nodes: the text pass ([`Redactor::redact_text`]), the text of rich
-//!   text editors (`contenteditable`) included, as the page shows it. The
+//!   text editors (`contenteditable`) included, as the page shows it. Text a
+//!   mutation puts in an editor goes out as stars until it settles, then
+//!   redacted, read whole across the editor's text nodes ([`editor`]). The
 //!   text of a `<script>` is never kept, the text of a `<textarea>` (what was
 //!   typed) is treated as typed text (below), and any page text (a
 //!   stylesheet's aside) inside an element marked `data-stepcast-mask`, at
@@ -39,7 +41,8 @@
 //!   ([`super::fields`], the rules the extension uses for the steps), it is
 //!   in a marked element, a `<select>` holds a marked option, it took the
 //!   place of a secret field removed in the same mutation (a show-password
-//!   button that swaps the field), it is hidden or a file picker, or it is
+//!   button that swaps the field), it is a secret field the page moved (put
+//!   back with its id, whenever), it is hidden or a file picker, or it is
 //!   no field this module knows. Other typed text gets the text pass, as the
 //!   value its step shows does, so the replay shows what the step list
 //!   prints and masks what it says `[redacted]`;
@@ -59,6 +62,7 @@
 //! until the next full snapshot.
 
 mod asset;
+mod editor;
 mod image;
 mod svg;
 
@@ -188,13 +192,14 @@ static CSS_STRING: LazyLock<Regex> = LazyLock::new(|| {
         .expect("CSS string pattern is valid")
 });
 
-/// The start of a word that is a known token being typed: Stripe, OpenAI and
-/// Anthropic (`sk-`), Hugging Face, npm, GitHub, GitLab
-/// and Slack prefixes from their first letters on, and AWS key ids, JWTs and
-/// Google API keys (whose prefixes are also words) once a letter follows.
+/// The start of a word that is a known token: Stripe, OpenAI and
+/// Anthropic (`sk-`), Hugging Face, npm, GitHub, GitLab, Slack, Stripe
+/// webhook, Shopify and Google OAuth client secret prefixes from their first
+/// letters on, and AWS key ids, JWTs, Google API keys and OAuth tokens and
+/// SendGrid keys (whose prefixes are also words) once a letter follows.
 static TOKEN_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?-u:\b)(?:(?:sk_live_|sk_test_|sk-|hf_|npm_|rk_live_|rk_test_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-|xox[abposr]-)[A-Za-z0-9_\-]*|(?:AKIA|ASIA|AIza|eyJ)[A-Za-z0-9_\-./+=]+)",
+        r"(?-u:\b)(?:(?:sk_live_|sk_test_|sk-|hf_|npm_|rk_live_|rk_test_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-|xox[abposr]-|whsec_|shpat_|shpss_|shpca_|shppa_|GOCSPX-)[A-Za-z0-9_\-]*|(?:AKIA|ASIA|AIza|eyJ|ya29\.|SG\.)[A-Za-z0-9_\-./+=]+)",
     )
     .expect("token prefix pattern is valid")
 });
@@ -429,6 +434,14 @@ pub struct ReplayPage {
     adding_in_place: bool,
     /// The editors (`contenteditable`, not `false`), whose text is typed.
     editors: HashSet<u64>,
+    /// The text in editors, held until it settles ([`editor`]).
+    edits: editor::Edits,
+    /// The secret fields the page removed, by node id: rrweb keeps a node's
+    /// id when the page moves it (a removal and an add of the same id), and
+    /// a field moved is the same field, whatever it looks like when it comes
+    /// back. Oldest first in `secret_removed_order`, to bound them.
+    secret_removed: HashSet<u64>,
+    secret_removed_order: std::collections::VecDeque<u64>,
     has_snapshot: bool,
     max_nodes: usize,
     /// The URLs the page shows something from outside masked elements,
@@ -453,6 +466,9 @@ impl Default for ReplayPage {
 const REPLACE_WINDOW_MS: f64 = 1000.0;
 /// Removed secret fields remembered at once.
 const MAX_REPLACED: usize = 64;
+/// Removed secret fields remembered by node id, for when the page puts one
+/// back: a page removes this many secret fields only in a loop.
+const MAX_SECRET_REMOVED: usize = 1 << 16;
 
 /// A secret field the page removed.
 #[derive(Debug, Clone)]
@@ -489,6 +505,9 @@ impl ReplayPage {
             now: 0.0,
             adding_in_place: false,
             editors: HashSet::new(),
+            edits: editor::Edits::default(),
+            secret_removed: HashSet::new(),
+            secret_removed_order: std::collections::VecDeque::new(),
             has_snapshot: false,
             max_nodes,
             urls: HashSet::new(),
@@ -562,6 +581,9 @@ impl ReplayPage {
         let nodes = &self.nodes;
         self.fields.retain(|id, _| nodes.contains_key(id));
         self.secret_ids.retain(|id| nodes.contains_key(id));
+        // The text held in editors goes too: a node swept is masked anyway.
+        // The secret fields removed stay, as marks do.
+        self.edits.retain(|id| nodes.contains_key(&id));
         if self.too_large() {
             self.lose_track();
         }
@@ -581,6 +603,9 @@ impl ReplayPage {
         self.secret_ids = HashSet::new();
         self.replaced = Vec::new();
         self.editors = HashSet::new();
+        self.edits = editor::Edits::default();
+        self.secret_removed = HashSet::new();
+        self.secret_removed_order = std::collections::VecDeque::new();
         self.has_snapshot = false;
         self.urls = HashSet::new();
         self.style_owners = HashMap::new();
@@ -722,6 +747,14 @@ impl ReplayPage {
         for id in gone {
             self.secret_ids.remove(&id);
             self.fields.remove(&id);
+            if self.secret_removed.insert(id) {
+                self.secret_removed_order.push_back(id);
+                if self.secret_removed_order.len() > MAX_SECRET_REMOVED
+                    && let Some(oldest) = self.secret_removed_order.pop_front()
+                {
+                    self.secret_removed.remove(&oldest);
+                }
+            }
         }
         for id in removed.keys() {
             self.fields.remove(id);
@@ -851,7 +884,9 @@ impl Redactor {
             .remove("node")
             .and_then(|node| self.replay_node(page, node, None));
         page.snapshotting = false;
-        let node = node?;
+        let mut node = node?;
+        // A token a highlighter split across text nodes of an editor.
+        self.mask_snapshot_editors(page, &mut node);
         let mut offset = Map::new();
         if let Some(Value::Object(initial)) = data.get("initialOffset") {
             copy_optional_numbers(&mut offset, initial, &["top", "left"]);
@@ -873,6 +908,13 @@ impl Redactor {
         };
         let id = node.get("id")?.as_u64()?;
         let kind = node.get("type")?.as_u64()?;
+        // The order of the nodes in editors, to read their text whole.
+        let in_editor = parent.is_some_and(|parent| page.in_editor(parent));
+        if let Some(parent) = parent
+            && in_editor
+        {
+            page.edits.note_child(parent, id, page.snapshotting);
+        }
         let mut out = Map::new();
         out.insert("type".into(), kind.into());
         match kind {
@@ -902,9 +944,13 @@ impl Redactor {
             ELEMENT_NODE => {
                 let in_marked = parent.is_some_and(|parent| page.masked(parent));
                 let (tag, marked, field, editor) =
-                    self.replay_element(&mut out, &mut node, in_marked, page)?;
+                    self.replay_element(&mut out, &mut node, id, in_marked, page)?;
                 if editor {
                     page.editors.insert(id);
+                }
+                if editor || in_editor {
+                    let name = out.get("tagName").and_then(Value::as_str).unwrap_or_default();
+                    page.edits.note_element(id, name);
                 }
                 page.place(id, Node::Element(tag), parent, marked);
                 if let Some((hints, holds_mark)) = field {
@@ -924,8 +970,20 @@ impl Redactor {
                 let tag = page.tag(parent);
                 page.place(id, Node::Text(tag), parent, false);
                 let typed_secret = parent.is_none_or(|parent| page.typed_secret(parent));
-                let editor = page.in_editor(id);
-                let text = self.text_in(tag, page.masked(id), typed_secret, editor, text);
+                let masked = page.masked(id);
+                let text = match page.editor_of(id) {
+                    Some(editor) if editor::is_held(tag, masked) => {
+                        page.edits.note_text(id, &text);
+                        if page.snapshotting {
+                            self.text_in(tag, masked, typed_secret, true, text)
+                        } else {
+                            // Added as the page is typed into: held until it settles.
+                            page.edits.touch(editor, id, page.now + editor::SETTLE_MS);
+                            editor::held(&text)
+                        }
+                    }
+                    editor => self.text_in(tag, masked, typed_secret, editor.is_some(), text),
+                };
                 out.insert("textContent".into(), text.into());
                 if node.get("isStyle") == Some(&Value::Bool(true)) {
                     out.insert("isStyle".into(), true.into());
@@ -968,6 +1026,7 @@ impl Redactor {
         &mut self,
         out: &mut Map<String, Value>,
         node: &mut Map<String, Value>,
+        node_id: u64,
         in_marked: bool,
         page: &ReplayPage,
     ) -> Option<(Tag, bool, Option<(FieldHints, bool)>, bool)> {
@@ -988,8 +1047,11 @@ impl Redactor {
         let field = tag.control().map(|control| {
             let hints = FieldHints::new(control, &attributes);
             let (name, id) = hints.identity();
-            let secret_by_place =
-                page.takes_place(name, id) || holds_marked_element(node.get("childNodes"), 0);
+            // A secret field the page moved (removed and added again, with
+            // its id) is still secret.
+            let secret_by_place = page.takes_place(name, id)
+                || page.secret_removed.contains(&node_id)
+                || holds_marked_element(node.get("childNodes"), 0);
             (hints, secret_by_place)
         });
         let typed_secret = in_marked
@@ -1383,6 +1445,15 @@ impl Redactor {
             MOUSE_INTERACTION => {
                 copy_numbers(&mut out, &data, &["type", "id"])?;
                 copy_optional_numbers(&mut out, &data, &["x", "y", "pointerType"]);
+                // An editor that loses focus is done with: its text settles.
+                if data.get("type").and_then(Value::as_u64) == Some(editor::BLUR)
+                    && let Some(editor) = data
+                        .get("id")
+                        .and_then(Value::as_u64)
+                        .and_then(|id| page.editor_of(id))
+                {
+                    page.edits.blur(editor, page.now);
+                }
             }
             SCROLL => copy_numbers(&mut out, &data, &["id", "x", "y"])?,
             VIEWPORT_RESIZE => copy_numbers(&mut out, &data, &["width", "height"])?,
@@ -1512,6 +1583,8 @@ impl Redactor {
             copy_numbers(&mut kept, remove, &["parentId", "id"])?;
             copy_flags(&mut kept, remove, &["isShadow"]);
             if let Some(id) = remove.get("id").and_then(Value::as_u64) {
+                page.edits
+                    .forget(remove.get("parentId").and_then(Value::as_u64), id);
                 page.nodes.remove(&id);
             }
             Some(kept)
@@ -1531,18 +1604,31 @@ impl Redactor {
             };
             let mut kept = Map::new();
             copy_numbers(&mut kept, change, &["id"])?;
+            let masked = page.masked(id);
+            let editor = page.editor_of(id).filter(|_| editor::is_held(parent, masked));
             // A textarea's text changed by a script follows what is typed,
             // keystroke by keystroke: masked always; the input event at the
-            // change carries the value, as its step does.
-            let value = match change.get("value")? {
-                Value::String(text) => Value::String(self.text_in(
+            // change carries the value, as its step does. An editor's is
+            // held until it settles.
+            let value = match (change.get("value")?, editor) {
+                (Value::String(text), Some(editor)) => {
+                    page.edits.note_text(id, text);
+                    page.edits.touch(editor, id, page.now + editor::SETTLE_MS);
+                    Value::String(editor::held(text))
+                }
+                (Value::String(text), None) => Value::String(self.text_in(
                     parent,
-                    page.masked(id),
+                    masked,
                     true,
-                    page.in_editor(id),
+                    page.editor_of(id).is_some(),
                     text.clone(),
                 )),
-                Value::Null => Value::Null,
+                (Value::Null, editor) => {
+                    if editor.is_some() {
+                        page.edits.note_text(id, "");
+                    }
+                    Value::Null
+                }
                 _ => return None,
             };
             kept.insert("value".into(), value);
@@ -1575,6 +1661,8 @@ impl Redactor {
         // lists an added subtree flat, one add per node, so a node added under
         // one of them is in that place too.
         let mut in_place: HashSet<u64> = HashSet::new();
+        // The nodes added in editors, to put in order once all are placed.
+        let mut in_editors = Vec::new();
         loop {
             let before = waiting.len();
             let mut still_waiting = Vec::new();
@@ -1617,6 +1705,12 @@ impl Redactor {
                 let Some(node) = node else {
                     continue;
                 };
+                if let Some(id) = id
+                    && page.in_editor(parent)
+                {
+                    let sibling = |name: &str| add.get(name).and_then(Value::as_u64);
+                    in_editors.push((parent, id, sibling("previousId"), sibling("nextId")));
+                }
                 let mut out = Map::new();
                 out.insert("parentId".into(), add["parentId"].clone());
                 for sibling in ["nextId", "previousId"] {
@@ -1634,6 +1728,9 @@ impl Redactor {
             if still_waiting.is_empty() || still_waiting.len() == before {
                 for add in &still_waiting {
                     page.note_left_out(add);
+                }
+                if !in_editors.is_empty() {
+                    page.edits.order(in_editors);
                 }
                 return kept;
             }
@@ -3138,11 +3235,18 @@ mod tests {
                     mutation(json!({"texts": [{"id": 15, "value": typed_so_far}]})),
                 );
                 let value = out["data"]["texts"][0]["value"].as_str().unwrap();
+                // Held, as stars, until it settles.
                 assert!(
-                    !value.contains(&token[..secret_from.min(end)]) && value.starts_with("note "),
+                    !value.contains(&token[..secret_from.min(end)]) && value.starts_with("**** "),
                     "{typed_so_far} -> {value}"
                 );
             }
+            let settled = r.settle_replay_edits(&mut page, f64::INFINITY).expect("settled");
+            let value = settled["data"]["texts"][0]["value"].as_str().unwrap();
+            assert!(
+                value.starts_with("note ") && !value.contains(&token[..secret_from]),
+                "{token} settled as {value}"
+            );
         }
         // Outside editors, and words that only look like a prefix, are left.
         let mut r = Redactor::new();
@@ -3163,6 +3267,440 @@ mod tests {
         let raw = out.to_string();
         assert!(raw.contains("Sales in ASIA grew; eyJ is"), "{raw}");
         assert!(raw.contains("docs: ghp_ tokens"), "{raw}");
+    }
+
+    /// A mutation at `t`.
+    fn mutation_at(t: u64, data: Value) -> Value {
+        let mut event = mutation(data);
+        event["timestamp"] = json!(t);
+        event
+    }
+
+    /// The texts of a mutation, by id.
+    fn texts_of(event: &Value) -> Vec<(u64, String)> {
+        event["data"]["texts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                (
+                    t["id"].as_u64().unwrap(),
+                    t["value"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// The text an event shows: of the texts it changes and the nodes it adds.
+    fn shown_text(event: &Value) -> String {
+        let data = &event["data"];
+        let mut shown: Vec<String> = data["texts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["value"].as_str().map(str::to_string))
+            .collect();
+        let mut stack: Vec<&Value> = data["adds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|a| &a["node"])
+            .collect();
+        while let Some(node) = stack.pop() {
+            if let Some(text) = node["textContent"].as_str() {
+                shown.push(text.to_string());
+            }
+            stack.extend(node["childNodes"].as_array().into_iter().flatten());
+        }
+        shown.join("")
+    }
+
+    /// Whether `out` shows any run of `min` characters or more of `secret`.
+    fn shows_part(out: &str, secret: &str, min: usize) -> Option<String> {
+        let chars: Vec<char> = secret.chars().collect();
+        for start in 0..chars.len() {
+            for end in start + min..=chars.len() {
+                let part: String = chars[start..end].iter().collect();
+                if out.contains(&part) {
+                    return Some(part);
+                }
+            }
+        }
+        None
+    }
+
+    /// Tokens of shapes the editor's prefixes did not know, and a secret of
+    /// no known shape, each with the part of it that is the secret.
+    const TYPED_SECRETS: [(&str, &str); 7] = [
+        (
+            "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw",
+            "MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw",
+        ),
+        (
+            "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",
+            "ngeVfQFYQlKU0ufo8x5d1A",
+        ),
+        (
+            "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",
+            "4b2e8f6a1c9d3e7f0a5b8c2d6e9f1a3b",
+        ),
+        (
+            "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",
+            "1a2B3c4D5e6F7g8H9i0J1k2L3m4N",
+        ),
+        (
+            "ya29.a0AfH6SMBx7Qw9zKp2LmN4vR8tY1uI3oE5",
+            "a0AfH6SMBx7Qw9zKp2LmN4vR8tY1uI3oE5",
+        ),
+        (
+            "sk-proj-Qw7Zx9Lm3Np5Rt8Vb2Hj6Kd4Fg1Sa0",
+            "Qw7Zx9Lm3Np5Rt8Vb2Hj6Kd4Fg1Sa0",
+        ),
+        ("correct-horse-battery-staple", "correct-horse-battery-staple"),
+    ];
+
+    #[test]
+    fn adv4_editor_keystrokes_show_nothing_until_the_text_settles() {
+        for (token, secret) in TYPED_SECRETS {
+            for highlighter in [false, true] {
+                let mut r = Redactor::new();
+                let mut page = ReplayPage::new();
+                redact(
+                    &mut r,
+                    &mut page,
+                    snapshot(vec![element(
+                        14,
+                        "div",
+                        json!({"contenteditable": "true"}),
+                        vec![element(16, "span", json!({}), vec![text(15, "")])],
+                    )]),
+                );
+                let mut last = 0;
+                for (k, (end, _)) in token
+                    .char_indices()
+                    .skip(1)
+                    .chain([(token.len(), ' ')])
+                    .enumerate()
+                {
+                    let typed = format!("note {}", &token[..end]);
+                    let t = 2000 + 150 * k as u64;
+                    last = t;
+                    // Typed into the node, or rendered again as a new one
+                    // (a highlighter), which takes the old one's place.
+                    let change = if highlighter {
+                        let id = 100 + k as u64;
+                        let old = if k == 0 { 15 } else { id - 1 };
+                        json!({"removes": [{"parentId": 16, "id": old}], "adds": [
+                            {"parentId": 16, "nextId": null, "node": text(id, &typed)}
+                        ]})
+                    } else {
+                        json!({"texts": [{"id": 15, "value": typed}]})
+                    };
+                    assert!(
+                        r.settle_replay_edits(&mut page, t as f64).is_none(),
+                        "not settled yet"
+                    );
+                    let out = redact(&mut r, &mut page, mutation_at(t, change));
+                    let shown = shown_text(&out);
+                    assert!(
+                        shown.chars().all(|c| c == '*' || c == ' ') && !shown.is_empty(),
+                        "{token} at {end}: {out}"
+                    );
+                }
+                assert!(r.settle_replay_edits(&mut page, (last + 1000) as f64).is_none());
+                let settled = r
+                    .settle_replay_edits(&mut page, (last + 2000) as f64)
+                    .expect("settled");
+                assert_eq!(settled["timestamp"], json!(last + 2000));
+                let texts = texts_of(&settled);
+                assert_eq!(texts.len(), 1, "{settled}");
+                assert!(texts[0].1.starts_with("note "), "{settled}");
+                if secret != "correct-horse-battery-staple" {
+                    // A token's shape is masked as the text pass masks it.
+                    assert!(shows_part(&texts[0].1, secret, 4).is_none(), "{token}: {settled}");
+                }
+                assert!(r.settle_replay_edits(&mut page, f64::INFINITY).is_none(), "once");
+            }
+        }
+    }
+
+    #[test]
+    fn adv4_an_editor_settles_when_it_loses_focus_or_the_page_ends() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                14,
+                "div",
+                json!({"contenteditable": "true"}),
+                vec![text(15, "")],
+            )]),
+        );
+        redact(
+            &mut r,
+            &mut page,
+            mutation_at(3000, json!({"texts": [{"id": 15, "value": "draft one"}]})),
+        );
+        let blur = json!({"type": 3, "timestamp": 3100, "data": {"source": 2, "type": 6, "id": 14}});
+        redact(&mut r, &mut page, blur);
+        let settled = r
+            .settle_replay_edits(&mut page, 3100.0)
+            .expect("settled at the blur");
+        assert_eq!(texts_of(&settled), [(15, "draft one".to_string())]);
+        assert_eq!(settled["timestamp"], json!(3100));
+        // Typed again, then the page ends before it settles: kept as it is,
+        // at the time of the page's last event.
+        redact(
+            &mut r,
+            &mut page,
+            mutation_at(4000, json!({"texts": [{"id": 15, "value": "draft two"}]})),
+        );
+        let settled = r
+            .settle_replay_edits(&mut page, f64::INFINITY)
+            .expect("settled at the end");
+        assert_eq!(texts_of(&settled), [(15, "draft two".to_string())]);
+        assert_eq!(settled["timestamp"], json!(4000));
+        // A node removed before it settles is not set.
+        redact(
+            &mut r,
+            &mut page,
+            mutation_at(5000, json!({"texts": [{"id": 15, "value": "gone"}]})),
+        );
+        redact(
+            &mut r,
+            &mut page,
+            mutation_at(5100, json!({"removes": [{"parentId": 14, "id": 15}]})),
+        );
+        assert!(r.settle_replay_edits(&mut page, f64::INFINITY).is_none());
+        // A new snapshot forgets what was held.
+        redact(
+            &mut r,
+            &mut page,
+            mutation_at(
+                6000,
+                json!({"adds": [
+                    {"parentId": 14, "nextId": null, "node": text(16, "held")}
+                ]}),
+            ),
+        );
+        redact(&mut r, &mut page, snapshot(vec![]));
+        assert!(r.settle_replay_edits(&mut page, f64::INFINITY).is_none());
+    }
+
+    #[test]
+    fn adv4_a_token_split_across_text_nodes_is_masked_in_each() {
+        let split = ["sk", "-proj", "Qw7Zx9Lm3Np5Rt8Vb2Hj6Kd4Fg1Sa0"];
+        // No piece is a secret on its own: only the editor's text read whole is.
+        for piece in split {
+            assert_eq!(Redactor::new().redact_text(piece), piece);
+        }
+        let span =
+            |id: u64, t: u64, piece: &str| element(id, "span", json!({"class": "tok"}), vec![text(t, piece)]);
+        // In a snapshot.
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let out = redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                14,
+                "div",
+                json!({"contenteditable": "true"}),
+                vec![
+                    element(
+                        20,
+                        "div",
+                        json!({"class": "line"}),
+                        vec![
+                            span(21, 22, "key = "),
+                            span(23, 24, split[0]),
+                            span(25, 26, split[1]),
+                            span(27, 28, split[2]),
+                        ],
+                    ),
+                    element(30, "div", json!({"class": "line"}), vec![span(31, 32, "done")]),
+                ],
+            )]),
+        );
+        let raw = out.to_string();
+        assert!(shows_part(&raw, split[2], 4).is_none(), "{raw}");
+        assert!(
+            raw.contains("key = ") && raw.contains("done"),
+            "the rest is kept: {raw}"
+        );
+
+        // Rendered again by a highlighter as it is typed: rrweb lists a line's
+        // new nodes last first, each before the one after it.
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                14,
+                "div",
+                json!({"contenteditable": "true"}),
+                vec![element(
+                    20,
+                    "div",
+                    json!({"class": "line"}),
+                    vec![span(21, 22, "key = ")],
+                )],
+            )]),
+        );
+        let adds = json!([
+            {"parentId": 20, "nextId": null, "node": element(47, "span", json!({}), vec![])},
+            {"parentId": 47, "nextId": null, "node": text(48, split[2])},
+            {"parentId": 20, "nextId": 47, "node": element(45, "span", json!({}), vec![])},
+            {"parentId": 45, "nextId": null, "node": text(46, split[1])},
+            {"parentId": 20, "nextId": 45, "node": element(43, "span", json!({}), vec![])},
+            {"parentId": 43, "nextId": null, "node": text(44, split[0])},
+        ]);
+        let out = redact(&mut r, &mut page, mutation_at(3000, json!({"adds": adds})));
+        assert!(shows_part(&out.to_string(), split[2], 2).is_none(), "{out}");
+        let settled = r.settle_replay_edits(&mut page, 5000.0).expect("settled");
+        let texts = texts_of(&settled);
+        let shown: String = texts.iter().map(|(_, t)| t.as_str()).collect();
+        assert!(shows_part(&shown, split[2], 4).is_none(), "{settled}");
+        assert!(texts.iter().all(|(id, _)| [44, 46, 48].contains(id)), "{settled}");
+
+        // A piece shown already is masked again once the rest comes.
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                14,
+                "div",
+                json!({"contenteditable": "true"}),
+                vec![span(21, 22, "token whsec")],
+            )]),
+        );
+        redact(
+            &mut r,
+            &mut page,
+            mutation_at(
+                3000,
+                json!({"adds": [
+                    {"parentId": 14, "nextId": null, "previousId": 21, "node": element(23, "span", json!({}), vec![])},
+                    {"parentId": 23, "nextId": null, "node": text(24, "_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw")},
+                ]}),
+            ),
+        );
+        let settled = r.settle_replay_edits(&mut page, 5000.0).expect("settled");
+        let texts = texts_of(&settled);
+        assert!(
+            texts.iter().any(|(id, t)| *id == 22 && t.starts_with("token ")),
+            "{settled}"
+        );
+        assert!(
+            shows_part(&settled.to_string(), "MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw", 4).is_none(),
+            "{settled}"
+        );
+
+        // Words that only meet across nodes in some other order are kept.
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let out = redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                14,
+                "div",
+                json!({"contenteditable": "true"}),
+                vec![
+                    span(21, 22, "fn"),
+                    span(23, 24, "("),
+                    span(25, 26, "ask"),
+                    span(27, 28, ")"),
+                ],
+            )]),
+        );
+        let raw = out.to_string();
+        assert!(
+            ["\"fn\"", "\"(\"", "\"ask\"", "\")\""]
+                .iter()
+                .all(|t| raw.contains(t)),
+            "{raw}"
+        );
+    }
+
+    #[test]
+    fn adv4_a_shown_password_moved_by_the_page_stays_masked() {
+        for gap in [0, 5000] {
+            let mut r = Redactor::new();
+            let mut page = ReplayPage::new();
+            redact(
+                &mut r,
+                &mut page,
+                snapshot(vec![
+                    element(
+                        20,
+                        "div",
+                        json!({}),
+                        vec![element(10, "input", json!({"type": "password"}), vec![])],
+                    ),
+                    element(30, "div", json!({}), vec![]),
+                ]),
+            );
+            // Shown, then moved under another parent: no name, no id.
+            redact(
+                &mut r,
+                &mut page,
+                mutation_at(
+                    2000,
+                    json!({"attributes": [{"id": 10, "attributes": {"type": "text"}}]}),
+                ),
+            );
+            redact(
+                &mut r,
+                &mut page,
+                mutation_at(2100, json!({"removes": [{"parentId": 20, "id": 10}]})),
+            );
+            let out = redact(
+                &mut r,
+                &mut page,
+                mutation_at(
+                    2100 + gap,
+                    json!({"adds": [{"parentId": 30, "nextId": null, "node": element(10, "input", json!({"type": "text", "value": "hunter2pw"}), vec![])}]}),
+                ),
+            );
+            assert!(!out.to_string().contains("hunter2pw"), "{out}");
+            let typed = json!({"type": 3, "timestamp": 2200 + gap, "data": {"source": 5, "id": 10, "text": "hunter2pw", "isChecked": false}});
+            let out = redact(&mut r, &mut page, typed);
+            assert_eq!(out["data"]["text"], "*********", "gap {gap}: {out}");
+        }
+        // A text field moved the same way was never secret, and is shown.
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![
+                element(
+                    20,
+                    "div",
+                    json!({}),
+                    vec![element(10, "input", json!({"type": "text"}), vec![])],
+                ),
+                element(30, "div", json!({}), vec![]),
+            ]),
+        );
+        redact(
+            &mut r,
+            &mut page,
+            mutation_at(
+                2100,
+                json!({"removes": [{"parentId": 20, "id": 10}], "adds": [
+                    {"parentId": 30, "nextId": null, "node": element(10, "input", json!({"type": "text"}), vec![])}
+                ]}),
+            ),
+        );
+        let typed = json!({"type": 3, "timestamp": 2200, "data": {"source": 5, "id": 10, "text": "hello", "isChecked": false}});
+        assert_eq!(redact(&mut r, &mut page, typed)["data"]["text"], "hello");
     }
 
     #[test]
@@ -3436,10 +3974,17 @@ mod tests {
                 "texts": [{"id": 12, "value": "Signed in with tok-1234567890abcdef, key sk_live_51HxyzABCDEF0123456789abcd"}]
             })),
         );
+        // Held as stars while it is typed, then shown redacted once it settles.
         let added = out["data"]["adds"][0]["node"]["textContent"].as_str().unwrap();
+        assert_eq!(added, " *** *** ********* *******", "{added}");
+        let changed = out["data"]["texts"][0]["value"].as_str().unwrap();
+        assert!(changed.chars().all(|c| c == '*' || c == ' '), "{changed}");
+        let settled = r.settle_replay_edits(&mut page, f64::INFINITY).expect("settled");
+        let texts = texts_of(&settled);
+        let added = &texts.iter().find(|(id, _)| *id == 13).unwrap().1;
         assert!(added.starts_with(" and the password"), "{added}");
         assert!(!added.contains("hunter2"), "{added}");
-        let changed = out["data"]["texts"][0]["value"].as_str().unwrap();
+        let changed = &texts.iter().find(|(id, _)| *id == 12).unwrap().1;
         assert!(changed.starts_with("Signed in with "), "{changed}");
         assert!(!changed.contains("tok-1234567890abcdef"), "{changed}");
         assert!(!changed.contains("sk_live_"), "{changed}");

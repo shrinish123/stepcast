@@ -1040,6 +1040,24 @@ test('a field with no name or id put where a secret field was removed is secret,
   assert.equal(page.sent[0].value, '[redacted]');
 });
 
+test('a secret field swapped out is found among more than a few dozen others', () => {
+  const page = loadPage();
+  const wrap = new FakeElement('div');
+  wrap.contains = (node) => node.parentElement === wrap;
+  const old = new FakeElement('input', { parent: wrap, attrs: { type: 'password' }, props: { value: '' } });
+  page.fire('focusin', old);
+  // A page with many secret fields noted after it (a long form, a list of keys).
+  for (let k = 0; k < 200; k += 1) {
+    page.fire('focusin', new FakeElement('input', { attrs: { type: 'password', name: `pin${k}` }, props: { value: '' } }));
+  }
+  old.isConnected = false;
+  page.now = 1_000;
+  page.context.__stepcastFields.noteRemoved(wrap, [old]);
+  const swapped = new FakeElement('input', { parent: wrap, attrs: { type: 'text' }, props: { value: 'PWSWAP_many' } });
+  page.fire('change', swapped);
+  assert.equal(page.sent.at(-1).value, '[redacted]');
+});
+
 test('a password field in a shadow root, shown as text before anything is typed, stays secret', () => {
   const page = loadPage();
   const root = new FakeShadowRoot(new FakeElement('pw-field'));

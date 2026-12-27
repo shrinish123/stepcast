@@ -183,45 +183,108 @@ impl Writer {
                 continue;
             }
             let timestamp = event.get("timestamp").and_then(Value::as_f64);
+            // Text typed into editors that settled before this event.
+            if let Some(timestamp) = timestamp
+                && !self.settle(redactor, page, timestamp, room, &mut written, unsaved)?
+            {
+                break;
+            }
             let before = redactor.count();
             let Some(event) = redactor.redact_replay_event(page, event) else {
                 *unsaved += redactor.count() - before;
                 continue;
             };
-            super::store::encode_into(&mut self.line, &event)?;
-            let len = self.line.len() as u64;
-            let fits = self.meta.bytes + len <= self.max_bytes && written + len <= room;
-            if let Some(url) = asset_url(&event) {
-                // Saved once; one that does not fit is left out, and the
-                // replay goes on without it.
-                if !fits || self.assets.contains(url) || self.asset_bytes + len > MAX_ASSET_BYTES {
-                    *unsaved += redactor.count() - before;
-                    continue;
-                }
-                self.assets.insert(url.to_string());
-                self.asset_bytes += len;
-            } else if !fits {
-                *unsaved += redactor.count() - before;
-                self.meta.stopped_at = Some(timestamp.unwrap_or_default());
-                log::info(&format!(
-                    "the replay in {} reached its size limit; later page changes are not saved",
-                    self.path.display()
-                ));
+            if !self.put(
+                &event,
+                timestamp,
+                redactor.count() - before,
+                room,
+                &mut written,
+                unsaved,
+            )? {
                 break;
             }
-            let file = match &mut self.file {
-                Some(file) => file,
-                None => self.file.insert(BufWriter::with_capacity(
-                    super::store::WRITE_BUFFER,
-                    File::create_new(&self.path).context("creating replay.jsonl")?,
-                )),
-            };
-            file.write_all(&self.line).context("writing replay.jsonl")?;
-            self.meta.bytes += len;
-            self.meta.events += 1;
-            written += len;
         }
         Ok(written)
+    }
+
+    /// Appends the text of `page`'s editors that settled by `until`
+    /// ([`Redactor::settle_replay_edits`]) while there is room, as
+    /// [`Writer::put`] does. Returns whether the replay goes on.
+    fn settle(
+        &mut self,
+        redactor: &mut Redactor,
+        page: &mut ReplayPage,
+        until: f64,
+        room: u64,
+        written: &mut u64,
+        unsaved: &mut usize,
+    ) -> Result<bool> {
+        if self.meta.stopped_at.is_some() {
+            return Ok(false);
+        }
+        let before = redactor.count();
+        let Some(event) = redactor.settle_replay_edits(page, until) else {
+            return Ok(true);
+        };
+        let timestamp = event.get("timestamp").and_then(Value::as_f64);
+        self.put(
+            &event,
+            timestamp,
+            redactor.count() - before,
+            room,
+            written,
+            unsaved,
+        )
+    }
+
+    /// Appends a redacted `event` (of time `timestamp`, whose redaction made
+    /// `masks` masks) while the replay and the session (`room` more bytes
+    /// than `written`) have room; the first that does not fit stops the
+    /// replay, and an asset that does not fit is left out. Returns whether
+    /// the replay goes on.
+    fn put(
+        &mut self,
+        event: &Value,
+        timestamp: Option<f64>,
+        masks: usize,
+        room: u64,
+        written: &mut u64,
+        unsaved: &mut usize,
+    ) -> Result<bool> {
+        super::store::encode_into(&mut self.line, event)?;
+        let len = self.line.len() as u64;
+        let fits = self.meta.bytes + len <= self.max_bytes && *written + len <= room;
+        if let Some(url) = asset_url(event) {
+            // Saved once; one that does not fit is left out, and the
+            // replay goes on without it.
+            if !fits || self.assets.contains(url) || self.asset_bytes + len > MAX_ASSET_BYTES {
+                *unsaved += masks;
+                return Ok(true);
+            }
+            self.assets.insert(url.to_string());
+            self.asset_bytes += len;
+        } else if !fits {
+            *unsaved += masks;
+            self.meta.stopped_at = Some(timestamp.unwrap_or_default());
+            log::info(&format!(
+                "the replay in {} reached its size limit; later page changes are not saved",
+                self.path.display()
+            ));
+            return Ok(false);
+        }
+        let file = match &mut self.file {
+            Some(file) => file,
+            None => self.file.insert(BufWriter::with_capacity(
+                super::store::WRITE_BUFFER,
+                File::create_new(&self.path).context("creating replay.jsonl")?,
+            )),
+        };
+        file.write_all(&self.line).context("writing replay.jsonl")?;
+        self.meta.bytes += len;
+        self.meta.events += 1;
+        *written += len;
+        Ok(true)
     }
 }
 
@@ -274,9 +337,8 @@ impl ReplayLog {
         if self.writer.meta.stopped_at.is_some() || !valid {
             return Ok(0);
         }
-        let index = self.segment(segment);
+        let (index, mut written) = self.segment(redactor, segment, session_room, unsaved)?;
         let current = &mut self.segments[index];
-        let mut written = 0u64;
         for ready in current.arrive(seq, events) {
             if self.writer.meta.stopped_at.is_some() {
                 break;
@@ -295,18 +357,35 @@ impl ReplayLog {
         Ok(written)
     }
 
-    /// The index of the segment called `id`, a new one if it is not among the latest.
-    fn segment(&mut self, id: &str) -> usize {
+    /// The index of the segment called `id`, a new one if it is not among
+    /// the latest, and the bytes written for the oldest one, which a new one
+    /// pushes out: the text of its editors, which settles as it goes.
+    fn segment(
+        &mut self,
+        redactor: &mut Redactor,
+        id: &str,
+        room: u64,
+        unsaved: &mut usize,
+    ) -> Result<(usize, u64)> {
         if let Some(index) = self.segments.iter().position(|segment| segment.id == id) {
-            return index;
+            return Ok((index, 0));
         }
+        let mut written = 0;
         if self.segments.len() == KEPT_SEGMENTS
-            && let Some(oldest) = self.segments.pop_front()
+            && let Some(mut oldest) = self.segments.pop_front()
         {
             self.writer.meta.broken_segments += usize::from(oldest.lost_any());
+            self.writer.settle(
+                redactor,
+                &mut oldest.page,
+                f64::INFINITY,
+                room,
+                &mut written,
+                unsaved,
+            )?;
         }
         self.segments.push_back(Segment::new(id));
-        self.segments.len() - 1
+        Ok((self.segments.len() - 1, written))
     }
 
     /// Writes what is buffered to disk.
@@ -327,10 +406,27 @@ impl ReplayLog {
         Ok(())
     }
 
-    /// Flushes and syncs the file, for a session that ends, and says what it
-    /// holds: `None` when no replay was recorded at all. A segment still
-    /// waiting for a batch lost it.
-    pub(super) fn finish(&mut self) -> Result<Option<ReplayMeta>> {
+    /// Saves the text of the editors still being typed into, as it is,
+    /// then flushes and syncs the file, for a session that ends, and says
+    /// what it holds: `None` when no replay was recorded at all. A segment
+    /// still waiting for a batch lost it. The session has `room` more bytes.
+    pub(super) fn finish(
+        &mut self,
+        redactor: &mut Redactor,
+        room: u64,
+        unsaved: &mut usize,
+    ) -> Result<Option<ReplayMeta>> {
+        let mut written = 0;
+        for segment in &mut self.segments {
+            self.writer.settle(
+                redactor,
+                &mut segment.page,
+                f64::INFINITY,
+                room,
+                &mut written,
+                unsaved,
+            )?;
+        }
         if let Some(file) = &mut self.writer.file {
             file.flush().context("writing replay.jsonl")?;
             file.get_ref().sync_all().context("writing replay.jsonl")?;
@@ -367,6 +463,11 @@ mod tests {
             .collect()
     }
 
+    fn finish(log: &mut ReplayLog, r: &mut Redactor) -> Option<ReplayMeta> {
+        let mut unsaved = 0;
+        log.finish(r, u64::MAX, &mut unsaved).unwrap()
+    }
+
     fn save(log: &mut ReplayLog, r: &mut Redactor, segment: &str, seq: u64, events: Vec<Value>) -> u64 {
         let mut unsaved = 0;
         log.save(r, segment, seq, events, u64::MAX, &mut unsaved).unwrap()
@@ -390,7 +491,7 @@ mod tests {
         log.flush(Instant::now()).unwrap();
         assert_eq!(times(tmp.path()), [1, 1]);
         save(&mut log, &mut r, "a", 1, vec![scroll(2)]);
-        let meta = log.finish().unwrap().unwrap();
+        let meta = finish(&mut log, &mut r).unwrap();
         assert_eq!(times(tmp.path()), [1, 1, 2, 3]);
         assert_eq!((meta.events, meta.broken_segments), (4, 0));
         assert_eq!(
@@ -409,7 +510,7 @@ mod tests {
             save(&mut log, &mut r, "a", seq, vec![scroll(seq + 1)]);
         }
         save(&mut log, &mut r, "a", 1, vec![scroll(2)]);
-        let meta = log.finish().unwrap().unwrap();
+        let meta = finish(&mut log, &mut r).unwrap();
         let expected: Vec<u64> = [1, 1].into_iter().chain(2..=HELD_BATCHES as u64 + 2).collect();
         assert_eq!(times(tmp.path()), expected);
         assert_eq!(meta.broken_segments, 0);
@@ -430,7 +531,7 @@ mod tests {
         ] {
             save(&mut log, &mut r, "a", seq, snapshot(1));
         }
-        assert!(log.finish().unwrap().unwrap().broken_segments <= 1);
+        assert!(finish(&mut log, &mut r).unwrap().broken_segments <= 1);
     }
 
     #[test]
@@ -444,7 +545,7 @@ mod tests {
         save(&mut log, &mut r, "a", 1, vec![scroll(15)]);
         save(&mut log, &mut r, "b", 1, vec![scroll(21)]);
         save(&mut log, &mut r, "b", 2, vec![scroll(22)]);
-        let meta = log.finish().unwrap().unwrap();
+        let meta = finish(&mut log, &mut r).unwrap();
         assert_eq!(times(tmp.path()), [10, 10, 20, 20, 15, 21, 22]);
         assert_eq!(meta.broken_segments, 0);
     }
@@ -472,7 +573,7 @@ mod tests {
         // A late batch 1 is dropped, as is a segment that never got its first.
         save(&mut log, &mut r, "a", 1, vec![scroll(60)]);
         save(&mut log, &mut r, "c", 1, vec![scroll(70)]);
-        let meta = log.finish().unwrap().unwrap();
+        let meta = finish(&mut log, &mut r).unwrap();
         assert_eq!(
             times(tmp.path()),
             [1, 1, 50, 50, 51],
@@ -490,7 +591,7 @@ mod tests {
         let events: Vec<Value> = (10..30).map(scroll).collect();
         save(&mut log, &mut r, "a", 1, events);
         save(&mut log, &mut r, "b", 0, snapshot(40));
-        let meta = log.finish().unwrap().unwrap();
+        let meta = finish(&mut log, &mut r).unwrap();
         let saved = lines(tmp.path());
         assert!(saved.len() > 2 && saved.len() < 22, "{}", saved.len());
         let next = saved.last().unwrap()["timestamp"].as_u64().unwrap() + 1;
@@ -510,19 +611,83 @@ mod tests {
         let mut unsaved = 0;
         let written = log.save(&mut r, "a", 0, snapshot(1), 10, &mut unsaved).unwrap();
         assert_eq!(written, 0);
-        assert_eq!(log.finish().unwrap().unwrap().stopped_at, Some(1.0));
+        assert_eq!(finish(&mut log, &mut r).unwrap().stopped_at, Some(1.0));
+    }
+
+    #[test]
+    fn editor_text_is_saved_once_it_settles_and_at_the_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut log = ReplayLog::new(tmp.path(), MAX_REPLAY_BYTES);
+        let mut r = Redactor::new();
+        let editor = |t: u64| {
+            json!({"type": 2, "timestamp": t, "data": {"node": {"type": 0, "id": 1, "childNodes": [
+                {"type": 2, "tagName": "div", "attributes": {"contenteditable": "true"}, "id": 2, "childNodes": [
+                    {"type": 3, "textContent": "", "id": 3}
+                ]}
+            ]}, "initialOffset": {"top": 0, "left": 0}}})
+        };
+        let typed = |t: u64, text: &str| {
+            json!({"type": 3, "timestamp": t, "data": {"source": 0, "texts": [{"id": 3, "value": text}],
+                "attributes": [], "removes": [], "adds": []}})
+        };
+        let secret = "MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+        let token = format!("whsec_{secret}");
+        save(&mut log, &mut r, "a", 0, vec![editor(10)]);
+        // Typed one key at a time, over two batches.
+        let keys: Vec<Value> = (1..=token.len())
+            .map(|n| typed(100 + n as u64, &token[..n]))
+            .collect();
+        let (first, second) = keys.split_at(10);
+        save(&mut log, &mut r, "a", 1, first.to_vec());
+        save(&mut log, &mut r, "a", 2, second.to_vec());
+        let last = 100 + token.len() as u64;
+        save(
+            &mut log,
+            &mut r,
+            "a",
+            3,
+            vec![scroll(last + 500), scroll(last + 2500)],
+        );
+        // Typed again, and the session ends before it settles.
+        save(&mut log, &mut r, "a", 4, vec![typed(last + 3000, "all done")]);
+        let meta = finish(&mut log, &mut r).unwrap();
+        let saved = lines(tmp.path());
+        assert_eq!(meta.events, saved.len());
+        let file = fs::read_to_string(tmp.path().join(REPLAY_FILE)).unwrap();
+        for start in 0..secret.len() - 3 {
+            assert!(
+                !file.contains(&secret[start..start + 4]),
+                "{}",
+                &secret[start..start + 4]
+            );
+        }
+        assert!(!file.contains("whsec_M"), "{file}");
+        let shown: Vec<(u64, String)> = saved
+            .iter()
+            .filter_map(|e| {
+                let value = e["data"]["texts"].get(0)?["value"].as_str()?;
+                (!value.chars().all(|c| c == '*' || c == ' '))
+                    .then(|| (e["timestamp"].as_u64().unwrap(), value.to_string()))
+            })
+            .collect();
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        // Settled two seconds after the last key, before the scroll after it.
+        assert_eq!(shown[0].0, last + 2000);
+        assert_eq!(shown[1], (last + 3000, "all done".to_string()));
+        let times = times(tmp.path());
+        assert!(times.windows(2).all(|w| w[0] <= w[1]), "in order: {times:?}");
     }
 
     #[test]
     fn no_replay_means_no_file_and_no_meta() {
         let tmp = tempfile::tempdir().unwrap();
         let mut log = ReplayLog::new(tmp.path(), MAX_REPLAY_BYTES);
-        assert_eq!(log.finish().unwrap(), None);
-        assert!(!tmp.path().join(REPLAY_FILE).exists());
         let mut r = Redactor::new();
+        assert_eq!(finish(&mut log, &mut r), None);
+        assert!(!tmp.path().join(REPLAY_FILE).exists());
         // Received, but nothing to save: a change before any snapshot.
         save(&mut log, &mut r, "a", 0, vec![scroll(1)]);
-        assert_eq!(log.finish().unwrap().map(|m| m.events), Some(0));
+        assert_eq!(finish(&mut log, &mut r).map(|m| m.events), Some(0));
         assert!(!tmp.path().join(REPLAY_FILE).exists());
     }
 
@@ -581,7 +746,7 @@ mod tests {
             0,
             page_with_assets(2, &["https://a.test/x.png", "https://a.test/y.png"], 100),
         );
-        log.finish().unwrap();
+        finish(&mut log, &mut r).unwrap();
         assert_eq!(
             asset_urls(tmp.path()),
             ["https://a.test/x.png", "https://a.test/y.png"]
@@ -604,7 +769,7 @@ mod tests {
             page_with_assets(1, &urls, crate::redact::MAX_ASSET_BYTES),
         );
         save(&mut log, &mut r, "a", 1, vec![scroll(5)]);
-        let meta = log.finish().unwrap().unwrap();
+        let meta = finish(&mut log, &mut r).unwrap();
         let kept = asset_urls(tmp.path()).len();
         assert!((1..9).contains(&kept), "{kept}");
         let asset_bytes: usize = fs::read_to_string(tmp.path().join(REPLAY_FILE))
@@ -635,7 +800,7 @@ mod tests {
             page_with_assets(1, &["https://a.test/big.png"], 50_000),
         );
         save(&mut log, &mut r, "a", 1, vec![scroll(5)]);
-        let meta = log.finish().unwrap().unwrap();
+        let meta = finish(&mut log, &mut r).unwrap();
         assert!(asset_urls(tmp.path()).is_empty());
         assert_eq!(meta.stopped_at, None);
         assert_eq!(times(tmp.path()), [1, 5]);
@@ -649,6 +814,6 @@ mod tests {
         for bad in ["", "../x", &"a".repeat(65), "a b"] {
             save(&mut log, &mut r, bad, 0, snapshot(1));
         }
-        assert_eq!(log.finish().unwrap().unwrap().events, 0);
+        assert_eq!(finish(&mut log, &mut r).unwrap().events, 0);
     }
 }

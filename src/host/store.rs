@@ -356,7 +356,10 @@ impl OpenSession {
         self.events.flush().context("writing events.jsonl")?;
         // Synced before meta.json is written: a session with a meta.json is complete.
         self.events.get_ref().sync_all().context("writing events.jsonl")?;
-        let replay = self.replay.finish()?;
+        let room = self.max_bytes.saturating_sub(self.bytes_written);
+        let replay = self
+            .replay
+            .finish(&mut self.redactor, room, &mut self.unsaved_redactions)?;
         // And the names of the pictures in their folder; meta.json's own
         // write syncs the session folder, with events.jsonl and shots/ in it.
         sync_dir(&self.dir.join(SHOTS_DIR));

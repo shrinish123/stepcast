@@ -104,13 +104,25 @@ fn no_planted_secret_survives_in_the_replay() {
     let mut page = ReplayPage::new();
     let mut output = String::new();
     let mut kept_types = Vec::new();
+    // As the host writes them: the text typed into editors once it settled,
+    // before the event after it and at the end.
+    let mut settled = |redactor: &mut Redactor, page: &mut ReplayPage, until: f64, output: &mut String| {
+        if let Some(event) = redactor.settle_replay_edits(page, until) {
+            output.push_str(&event.to_string());
+            output.push('\n');
+        }
+    };
     for event in events {
+        if let Some(t) = event["timestamp"].as_f64() {
+            settled(&mut redactor, &mut page, t, &mut output);
+        }
         if let Some(event) = redactor.redact_replay_event(&mut page, event) {
             kept_types.push((event["type"].as_u64().unwrap(), event["data"]["source"].as_u64()));
             output.push_str(&event.to_string());
             output.push('\n');
         }
     }
+    settled(&mut redactor, &mut page, f64::INFINITY, &mut output);
 
     let leaked = leaked(&output);
     assert!(
