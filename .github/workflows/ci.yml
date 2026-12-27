@@ -13,10 +13,9 @@ jobs:
     name: Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        # macOS runners cost 10x the Actions minutes of Linux on a private
-        # repo; add macos-latest back when the repo is public (free minutes).
-        os: [ubuntu-latest]
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -28,8 +27,14 @@ jobs:
       - run: cargo test
 
   extension:
-    name: Extension
-    runs-on: ubuntu-latest
+    name: Extension (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The Copy as cURL tests run commands in the system's shells, and
+        # macOS has its own: bash 3.2.
+        os: [ubuntu-latest, macos-latest]
     defaults:
       run:
         working-directory: extension
@@ -40,6 +45,10 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: extension/package-lock.json
+      # The cURL tests need zsh, which the Linux image does not have.
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y zsh
       - run: npm ci
-      - run: npm run lint
+      - if: runner.os == 'Linux'
+        run: npm run lint
       - run: npm test

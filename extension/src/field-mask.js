@@ -33,8 +33,22 @@ const PICKED_FIELDS = 'select, input[type=date], input[type=datetime-local], inp
  */
 const NO_FADE = 'transition: none !important;';
 
+/**
+ * Set on the covered text fields with their discs, so content/fields.js can
+ * tell this covering from a page that shows its own field as dots (a secret
+ * field), and does not take a field read during a capture for one.
+ */
+export const COVERED_MARKER = '--stepcast-covered';
+
+/**
+ * A field with this attribute is not covered: content/fields.js sets it for
+ * the moment it reads how the page itself styles a field during a capture,
+ * and content/replay.js leaves the change out of the replay.
+ */
+export const UNCOVER_ATTRIBUTE = 'data-stepcast-uncover';
+
 export const MASK_CSS =
-  `${TEXT_FIELDS}, textarea { -webkit-text-security: disc !important; }\n` +
+  `:is(${TEXT_FIELDS}, textarea):not([${UNCOVER_ATTRIBUTE}]) { -webkit-text-security: disc !important; ${COVERED_MARKER}: 1 !important; }\n` +
   // A placeholder is the page's text, not the person's.
   `${TEXT_FIELDS}::placeholder, textarea::placeholder { -webkit-text-security: none !important; }\n` +
   `${PICKED_FIELDS} { color: transparent !important; text-shadow: none !important; ${NO_FADE} }`;
