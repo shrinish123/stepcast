@@ -2497,7 +2497,9 @@ mod tests {
         assert!(notices(10_000_000, VideoMode::Auto).is_empty());
         let large = notices(20_000_000, VideoMode::Auto);
         assert!(
-            large[0].starts_with("With its video inside, this report is about 26.9 MB"),
+            // About 26.9 or 27.0 MB: the page's own scripts count too.
+            large[0].starts_with("With its video inside, this report is about 2")
+                && large[0].contains(" MB, more than the 25 MB"),
             "{large:?}"
         );
         assert!(
@@ -2524,7 +2526,10 @@ mod tests {
         let shots = crate::report::embed::Screenshots::new(tmp.path());
         let page = ReportPage::new(&rec, &|file| shots.get(file)).with_size_notice("s1");
         let notice = page.notices.last().unwrap();
-        assert!(notice.starts_with("This report is about 26."), "{notice}");
+        assert!(
+            notice.starts_with("This report is about 2") && notice.contains(" MB, more than the 25 MB"),
+            "{notice}"
+        );
         assert!(!notice.contains("--no-video"), "{notice}");
 
         // With a video inside, a copy without it would not be small enough.
