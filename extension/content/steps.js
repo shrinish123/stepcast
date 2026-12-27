@@ -318,16 +318,25 @@
   function onKeyDown(event) {
     if (!event.isTrusted) return;
     const isField = focused !== null && eventElement(event) === focused.el;
-    // Keys pressed in the field (an input mask writes the value itself).
-    const keyedBefore = isField && focused.keyed;
-    if (isField) focused.keyed = true;
+    if (isField) {
+      focused.keyed = true;
+      // The value a key itself wrote (an input mask that cancels the key
+      // and writes the value), known once its handlers have run.
+      if (writingKey(event)) {
+        const field = focused;
+        const before = field.el.value;
+        setTimeout(() => {
+          if (focused === field && field.el.value !== before) field.keyWritten = field.el.value;
+        }, 0);
+      }
+    }
     if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
     // Enter in a one-line field may make the page act (a search outside a
     // form, a login a password manager filled): what the field holds is
     // reported first, so the page's change is its. Enter in a text area
     // makes a new line.
     if (isField) {
-      if (focused.el.tagName !== 'TEXTAREA') flushField({ entered: true, keyedBefore });
+      if (focused.el.tagName !== 'TEXTAREA') flushField({ entered: true });
       return;
     }
     if (!edit) return;
@@ -344,11 +353,34 @@
    * has no change event yet. `typed` once the person typed in it (a trusted
    * beforeinput, then its input: a value a script wrote, even with
    * execCommand, is no typing), and `url` the page's address then; `keyed`
-   * once a key was pressed in it, `filled` once something said it changed
-   * (any input or change event: a password manager's fill), and `reported`
-   * once its value was reported, until typing in it begins again.
+   * once a key was pressed in it, `keyWritten` the value a key press itself
+   * left in it (an input mask's) until a value is reported, `filled` once
+   * something said it changed (any input or change event: a password
+   * manager's fill), and `reported` once its value was reported, until
+   * typing in it begins again.
    */
   let focused = null;
+
+  /** Whether a key press writes into a field: a character, or a deletion. */
+  function writingKey(event) {
+    return typeof event.key === 'string' && (event.key.length === 1 || event.key === 'Backspace' || event.key === 'Delete');
+  }
+
+  /**
+   * The field a trusted mouse press, release or click is being dispatched
+   * to, until that dispatch is over: the cancel button of a search field
+   * empties it, with no beforeinput.
+   */
+  let pointerInto = null;
+
+  function onPointer(event) {
+    if (!event.isTrusted) return;
+    const el = eventElement(event);
+    pointerInto = el;
+    setTimeout(() => {
+      if (pointerInto === el) pointerInto = null;
+    }, 0);
+  }
 
   /** The field or editor the last trusted beforeinput was for: the input that follows it is typing. */
   let typingInto = null;
@@ -362,7 +394,8 @@
   let gestureInto = null;
 
   function onGesture(event) {
-    if (!event.isTrusted) return;
+    // A key that writes nothing (Shift, Tab, an arrow) gives nothing to insert.
+    if (!event.isTrusted || (event.type === 'keydown' && !writingKey(event))) return;
     const el = eventElement(event);
     const into = editingHost(el) ?? el;
     gestureInto = into;
@@ -406,17 +439,32 @@
 
   /**
    * Reports the focused field's typing, which its change event would report
-   * later. Only typing, unless the person pressed Enter in it (`entered`):
-   * then also a value filled in (a password manager's) or written as keys
-   * were pressed before (an input mask), as that is what they sent. A value
-   * a script wrote, nothing said so and no key pressed, stays unreported.
-   * As the page goes away (`leaving`), a value written as keys were pressed
-   * counts too: an input mask whose page sends it on once it is complete.
+   * later. Only typing, unless:
+   * - the person pressed Enter in it (`entered`): then also a value filled
+   *   in (a password manager's) or the one their key presses wrote (an
+   *   input mask's), as that is what they sent;
+   * - the page goes away (`leaving`): then also the value their key presses
+   *   wrote, as a page may send a complete masked field on by itself;
+   * - its form is submitted (`submitting`): then also the value their key
+   *   presses wrote, or one a key being pressed in it writes now (a code
+   *   box that submits itself at its last digit), or a fill with the
+   *   person's activation and no key pressed elsewhere (a password manager
+   *   that fills and clicks the submit button).
+   * A value a script wrote otherwise stays unreported, whatever key was
+   * pressed before (Shift, Tab) and whenever the page writes it.
    */
-  function flushField({ entered = false, keyedBefore = false, leaving: away = false } = {}) {
+  function flushField({ entered = false, leaving: away = false, submitting = false } = {}) {
     if (!focused || focused.el.value === focused.value) return;
-    if (!focused.typed && !(entered && (focused.filled || keyedBefore)) && !(away && focused.keyed)) return;
+    const keyWrote = focused.keyWritten !== undefined && focused.el.value === focused.keyWritten;
+    const activated = globalThis.navigator?.userActivation?.isActive === true;
+    const allowed =
+      focused.typed ||
+      (entered && (focused.filled || keyWrote)) ||
+      (away && keyWrote) ||
+      (submitting && (keyWrote || gestureInto === focused.el || (focused.filled && activated && gestureInto === null)));
+    if (!allowed) return;
     const { url } = focused;
+    focused.keyWritten = undefined;
     focused.value = focused.el.value;
     focused.flushed = focused.value;
     focused.reported = true;
@@ -537,7 +585,7 @@
     if (focused?.el === el && !focused.typed && !focused.keyed && !autofilled(el)) return;
     // Reported now; typing after this is new.
     const url = focused?.el === el ? focused.url : null;
-    if (focused?.el === el) Object.assign(focused, { value: el.value, typed: false, url: null, reported: true });
+    if (focused?.el === el) Object.assign(focused, { value: el.value, typed: false, url: null, reported: true, keyWritten: undefined });
     // A checkbox or radio change is already its click.
     if (['checkbox', 'radio'].includes(inputType(el))) return;
     report('input', el, masked ? REDACTED : changedValue(el), typingStart(el), url ?? location.href);
@@ -558,7 +606,7 @@
     const typing =
       (typingInto !== null && typingInto === into) ||
       (gestureInto !== null && gestureInto === into) ||
-      (!host && inputType(el) === 'search' && el.value === '');
+      (!host && inputType(el) === 'search' && el.value === '' && pointerInto === el);
     typingInto = null;
     if (!typing) return;
     if (host) {
@@ -592,10 +640,10 @@
     if (!event.isTrusted || !firstSight(event)) return;
     const el = eventElement(event);
     if (!el) return;
-    // What was typed in the form's focused field is sent with it first. Only
-    // typing: a submit can come with no act of the person's
-    // (form.requestSubmit()), and Enter reported a fill already.
-    if (focused && el.contains?.(focused.el)) flushField();
+    // What the person put in the form's focused field is sent with it
+    // first; a submit can come with no act of theirs (form.requestSubmit()
+    // after a script filled the field), which sends no value.
+    if (focused && el.contains?.(focused.el)) flushField({ submitting: true });
     report('submit', el);
   }
 
@@ -668,6 +716,9 @@
     listen(document, 'beforeinput', onBeforeInput);
     listen(document, 'input', onInput);
     listen(document, 'keydown', onGesture);
+    listen(document, 'mousedown', onPointer);
+    listen(document, 'mouseup', onPointer);
+    listen(document, 'click', onPointer);
     listen(document, 'paste', onGesture);
     listen(document, 'drop', onGesture);
     listen(document, 'keydown', onKeyDown);
