@@ -1695,7 +1695,7 @@ mod tests {
         assert_eq!(headers[1]["value"], "*/*");
 
         let html = page.render().unwrap();
-        assert!(!html.contains("Show details"));
+        assert!(!html.contains(r##"<a class="jump" href="#request-1""##));
         // Without a replay there is no position bar to mark them on.
         assert!(!html.contains("replay-problems"));
         assert!(html.contains(r#"id="network-data""#));
@@ -1901,8 +1901,8 @@ mod tests {
         ];
         let rec = Recording::from_records(&records, None);
         let page = ReportPage::new(&rec, &|_| None);
-        let details: Vec<_> = page.timeline.iter().map(|r| r.detail.as_str()).collect();
-        assert_eq!(details, ["", "https://a.test/b", "", "https://a.test/c", ""]);
+        let addresses: Vec<_> = page.timeline.iter().map(|r| r.address.as_str()).collect();
+        assert_eq!(addresses, ["", "https://a.test/b", "", "https://a.test/c", ""]);
     }
 
     #[test]
@@ -2195,7 +2195,7 @@ mod tests {
         let page = ReportPage::new(&rec, &|_| None);
         assert_eq!(data(&page.network)["rows"][0]["state"], "error");
         assert_eq!(data(&page.network)["rows"][0]["bad"], true);
-        assert_eq!(page.timeline[0].title, "Request failed: 404");
+        assert_eq!(page.problems[0].title, "Request failed: 404");
     }
 
     #[test]
@@ -2570,22 +2570,23 @@ mod tests {
         );
         assert!(!notice.contains("--no-video"), "{notice}");
 
-        // With a video inside, a copy without it would not be small enough.
-        let mut records = vec![Record::Video {
-            t: 0.0,
-            file: VIDEO_FILE.into(),
-            source: crate::protocol::VideoSource::Tab,
-            mime: "video/webm".into(),
-        }];
-        for i in 0..2 {
-            records.push(Record::Shot {
-                t: f64::from(i),
+        // With a video inside, the screenshots are left out: the video
+        // shows each moment, and the report stays small.
+        let records = [
+            Record::Video {
+                t: 0.0,
+                file: VIDEO_FILE.into(),
+                source: crate::protocol::VideoSource::Tab,
+                mime: "video/webm".into(),
+            },
+            Record::Shot {
+                t: 1.0,
                 label: "click".into(),
-                file: format!("shots/{i:04}.jpg"),
+                file: "shots/0000.jpg".into(),
                 unchanged: false,
                 wait: None,
-            });
-        }
+            },
+        ];
         let rec = Recording::from_records(&records, None);
         std::fs::write(tmp.path().join(VIDEO_FILE), [0x1a]).unwrap();
         let page = ReportPage::new(&rec, &|file| shots.get(file))
@@ -2595,12 +2596,12 @@ mod tests {
                 VideoMode::Auto,
             )
             .with_size_notice("s1");
-        let notice = page.notices.last().unwrap();
+        assert!(page.shots.is_empty());
         assert!(
-            notice.contains("Without the video it would still be about 2"),
-            "{notice}"
+            !page.notices.iter().any(|n| n.contains("attachment")),
+            "{:?}",
+            page.notices
         );
-        assert!(!notice.contains("--no-video"), "{notice}");
     }
 
     #[test]
@@ -2691,13 +2692,14 @@ mod tests {
         let rows: Vec<_> = page
             .timeline
             .iter()
-            .map(|r| (r.title.as_str(), r.detail.as_str()))
+            .map(|r| (r.title.as_str(), r.address.as_str(), r.detail.as_str()))
             .collect();
         assert_eq!(
             rows,
             [(
                 "Opened /app/dashboard",
-                "https://a.test/app/dashboard\nvia /callback"
+                "https://a.test/app/dashboard",
+                "via /callback"
             )]
         );
     }
@@ -2720,7 +2722,7 @@ mod tests {
         let rows: Vec<_> = page
             .timeline
             .iter()
-            .map(|r| (r.marker.as_str(), r.class, r.title.as_str(), r.detail.as_str()))
+            .map(|r| (r.marker.as_str(), r.class, r.title.as_str(), r.address.as_str()))
             .collect();
         assert_eq!(
             rows,
