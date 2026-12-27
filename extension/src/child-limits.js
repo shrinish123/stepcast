@@ -37,14 +37,14 @@ const KEPT_SIGNATURES = 64;
 /** Seconds running a child stays over a budget before it is told to stop at the source. */
 export const HOT_SECONDS = 3;
 /** A second counts towards that when the child was refused at least this many times in it, by budget. */
-const HOT_REFUSALS = Object.freeze({ console: 20, request: 8 });
+const HOT_REFUSALS = Object.freeze({ console: 20, request: 8, copies: 60 });
 /**
  * Refusals within one second that make a child hot at once, without
  * waiting HOT_SECONDS: one sending many times its budget (a worker logging
  * a hundred lines a second) would otherwise pile up thousands of events in
  * the extension, under a loaded CPU, before it is stopped.
  */
-const HOT_BURST = Object.freeze({ console: 60, request: 24 });
+const HOT_BURST = Object.freeze({ console: 60, request: 24, copies: 120 });
 
 /** A token bucket: `rate` tokens a second, `burst` at most, full to begin with. */
 export class TokenBucket {
@@ -84,7 +84,12 @@ export class ChildLimits {
     this.request = new TokenBucket(CHILD_REQUESTS, CHILD_REQUESTS * BURST_SECONDS, now);
     this.bytes = new TokenBucket(CHILD_CONSOLE_BYTES, CHILD_CONSOLE_BYTES * BURST_SECONDS, now);
     /** Refusals in the current second of each stream, and the seconds running it was over its budget. */
-    this.hot = { console: { start: now, refused: 0, seconds: 0 }, request: { start: now, refused: 0, seconds: 0 } };
+    this.hot = {
+      console: { start: now, refused: 0, seconds: 0 },
+      request: { start: now, refused: 0, seconds: 0 },
+      // Chrome's copies of its workers' console in its Log, all left out (see src/recorder.js).
+      copies: { start: now, refused: 0, seconds: 0 },
+    };
     /** Console lines it sent last, by what they say, to fold their repeats. */
     this.seen = new Map();
   }

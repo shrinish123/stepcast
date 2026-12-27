@@ -181,6 +181,9 @@ export const SHARED_NOT_RECORDED = 'every tab of its site can use it, so recordi
 export const THROTTLED = `it sent more than its share of what stepcast records of frames and workers (${ALL_CONSOLE} console messages and ${ALL_REQUESTS} requests a second for all of them), so some of its requests and console messages were left out; its failed requests are kept`;
 /** Why a child's console is no longer recorded: it stayed over its budget (see src/child-limits.js). */
 export const QUIETED = 'it logged far more than stepcast records for several seconds, so its console was no longer recorded';
+/** Why a child's Log is no longer recorded: Chrome copied its workers' console into it far too fast. */
+export const LOG_OFF =
+  "Chrome copied its workers' console into its Log far too fast, so its Log (messages of the browser, such as failed loads) was no longer recorded";
 /** Why a child is no longer followed: its requests stayed over their budget. */
 export const LET_GO_HOT = 'it made far more requests than stepcast records for several seconds, so it was no longer followed';
 /** Why a child that did not start in time was let go of. */
@@ -1406,7 +1409,18 @@ export class Recorder {
       // text. Its workers are followed (each recorded from its own session,
       // or said not recorded), so the copy is left out: the same lines
       // again, which mask worse as text.
-      if (isWorkerCopy(method, params)) return;
+      if (isWorkerCopy(method, params)) {
+        // Copies of busy workers can come by the hundred a second: past
+        // that, the child's Log is turned off at the source, as its
+        // console's is when it stays over its budget (see childOverLimit).
+        child.limits.refuse('copies', now);
+        if (child.limits.isHot('copies') && child.log !== 'off') {
+          child.log = 'off';
+          chrome.debugger.sendCommand(child.debuggee, 'Log.disable').catch(() => {});
+          this.childLeftOut(session, child, LOG_OFF);
+        }
+        return;
+      }
       if (child.limits.isRepeat(consoleSignature(method, params), now)) {
         child.limits.refuse('console', now);
         this.childLeftOut(session, child, FOLDED);

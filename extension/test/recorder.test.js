@@ -13,6 +13,7 @@ import {
   REPLAY_RECORDER,
   Recorder,
   LET_GO_HOT,
+  LOG_OFF,
   NOT_STARTED,
   QUIETED,
   SHARED_NOT_RECORDED,
@@ -3825,4 +3826,19 @@ test("Chrome's copies of the workers' console are left out from the start, befor
   emitFrom(null, 'Log.entryAdded', copy);
   assert.equal(refused.all.some((m) => m.params?.entry?.text === 'password hunter2'), true, 'all there is of it');
   await other.stopAll();
+});
+
+test("a frame's Log flooded with copies of its workers' console is turned off at the source, its console still recorded", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  attachChild('F1', 'iframe', 'https://widget.test/');
+  await released('F1');
+  for (let n = 0; n < 200; n += 1) emitFrom('F1', 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: `copy ${n}`, workerId: 'T-W' } });
+  assert.deepEqual(childCommands('F1').filter((m) => m.endsWith('.disable')), ['Log.disable']);
+  assert.ok(host.sent.some((m) => m.method === 'Target.notRecorded' && m.params.reason === LOG_OFF));
+  host.sent = [];
+  emitFrom('F1', 'Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value: 'own' }] });
+  assert.deepEqual(host.sent.map((m) => m.params.args[0].value), ['own']);
+  await recorder.stopAll();
 });
