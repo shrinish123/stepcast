@@ -1980,6 +1980,69 @@ mod tests {
     }
 
     #[test]
+    fn only_http_and_https_addresses_are_links() {
+        for url in [
+            "https://smartui.lambdatest.com/projects",
+            "http://127.0.0.1:50062/",
+            "HTTPS://A.TEST/x?q=1#h",
+            "https://user:pw@a.test:8443/p",
+            "https://[::1]:8080/",
+            "https://a.test/p/[redacted]?token=[redacted]",
+        ] {
+            assert_eq!(link_href(url).as_deref(), Some(url), "{url}");
+        }
+        for url in [
+            "javascript:alert(1)",
+            "javascript://a.test/%0aalert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "file:///etc/passwd",
+            "ftp://a.test/",
+            "https://",
+            "https:///path",
+            "https://[redacted]/p",
+            "https://a.test/ with space",
+            "https://a.test/\u{7}bell",
+            "about:blank",
+            "",
+        ] {
+            assert_eq!(link_href(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn addresses_in_the_header_and_on_page_changes_open_in_a_new_tab() {
+        let records = [
+            Record::SessionStart {
+                t: 1_766_570_400_000.0,
+                url: "https://smartui.lambdatest.com/projects".into(),
+                title: "Projects".into(),
+            },
+            navigate_at(
+                1_766_570_400_300.0,
+                "https://smartui.lambdatest.com/builds",
+                Navigation::Open,
+            ),
+            navigate_at(1_766_570_400_600.0, "javascript:alert(1)", Navigation::Open),
+        ];
+        let (_, html) = page(&records, None);
+        assert!(html.contains(
+            r#"<a class="page-url meta address" href="https://smartui.lambdatest.com/projects" target="_blank" rel="noopener noreferrer">https://smartui.lambdatest.com/projects</a>"#
+        ), "{html}");
+        assert!(html.contains(
+            r#"<a class="address" href="https://smartui.lambdatest.com/builds" target="_blank" rel="noopener noreferrer">https://smartui.lambdatest.com/builds</a>"#
+        ));
+        assert!(!html.contains(r#"href="javascript:"#));
+        assert!(html.contains(r#"<div class="detail">javascript:alert(1)</div>"#));
+        // Links leave the policy as it was: nothing more may load.
+        let policy = html
+            .split_once(r#"<meta http-equiv="Content-Security-Policy" content=""#)
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .unwrap()
+            .0;
+        assert!(policy.starts_with("default-src 'none';"), "{policy}");
+    }
+
+    #[test]
     fn the_title_row_shows_the_address_only_when_the_title_is_not_it() {
         let (_, html) = page(&[session_start()], None);
         assert!(html.contains("<h1>https://a.test/</h1>"), "{html}");
