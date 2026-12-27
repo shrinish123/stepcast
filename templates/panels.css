@@ -51,29 +51,43 @@
      the list above the details otherwise, so either way up and down step
      through the requests. */
   .dt-split { display: grid; grid-template-columns: minmax(0, 1fr); }
-  .dt-list { overflow-x: clip; }
+  /* The details slide over the table (its right part when wide), which
+     keeps its columns; the pane stays in sight, as tall as the space under
+     the filters (--dt-view-h: the height of the box that scrolls). */
+  .dt-split.open { align-items: start; }
+  .dt-split.open > .dt-list, .dt-split.open > .dt-pane { grid-row: 1; grid-column: 1; }
+  .dt-split.open .dt-pane { position: sticky; z-index: 3; justify-self: end; width: 100%; top: calc(var(--dt-top) + var(--dt-toolbar-h, 0px)); height: calc(var(--dt-view-h, calc(100vh - 16px)) - var(--dt-top) - var(--dt-toolbar-h, 0px)); border-left: 1px solid var(--color-outline-variant); box-shadow: -8px 0 24px -12px light-dark(rgba(0, 0, 0, 0.18), rgba(0, 0, 0, 0.6)); }
+  .dt-list { min-width: 0; }
   .dt-pane { min-width: 0; display: flex; flex-direction: column; background: var(--color-surface-container); }
   .dt-pane[hidden] { display: none; }
-  .dt-table { --dt-cols: 60px 52px 52px minmax(0, 1fr) 72px minmax(0, 150px) 64px 64px minmax(120px, 18%); }
+  /* Number, kind, Name, Method, Status, Domain, Type, Size, Time,
+     Waterfall: every column at every width; a narrow pane scrolls the
+     table sideways. */
+  .dt-table { --dt-cols: 44px 28px minmax(180px, 1fr) 76px 64px minmax(120px, 180px) 80px 72px 64px minmax(140px, 16%); --dt-min-w: 868px; }
+  .dt-head-box { position: sticky; top: calc(var(--dt-top) + var(--dt-toolbar-h, 0px)); z-index: 2; overflow: hidden; background: var(--color-surface-container-low); }
+  .dt-body-box { overflow-x: auto; overflow-y: hidden; }
+  .dt-table .dt-row, .dt-table .dt-vspace { min-width: var(--dt-min-w); }
   @container (max-width: 879px) {
-    .dt-table { --dt-cols: 54px 52px 40px minmax(0, 1fr) 56px 64px; }
-    .dt-col-initiator, .dt-col-waterfall, .dt-col-type { display: none; }
-    .dt-split.open .dt-list { max-height: 38vh; overflow-y: auto; border-bottom: 1px solid var(--color-outline-variant); }
-    .dt-split.open .dt-head { top: 0; }
-  }
-  @container (max-width: 420px) {
-    .dt-table { --dt-cols: 54px 40px minmax(0, 1fr) 64px; }
-    .dt-col-method, .dt-col-size { display: none; }
+    .dt-split.open .dt-pane { width: 100%; }
   }
   @container (min-width: 880px) {
-    .dt-split.open { grid-template-columns: minmax(0, 1fr) minmax(380px, 46%); align-items: start; }
-    .dt-split.open .dt-pane { position: sticky; top: calc(var(--dt-top) + var(--dt-toolbar-h, 0px)); max-height: calc(100vh - var(--dt-top) - var(--dt-toolbar-h, 0px) - 16px); border-left: 1px solid var(--color-outline-variant); }
-    .dt-split.open .dt-table { --dt-cols: 60px 52px 52px minmax(0, 1fr) 64px 64px; }
-    .dt-split.open .dt-col-initiator, .dt-split.open .dt-col-waterfall, .dt-split.open .dt-col-type { display: none; }
+    .dt-split.open .dt-pane { width: min(560px, 72%); }
   }
   .dt-row { display: grid; grid-template-columns: var(--dt-cols); border-bottom: 1px solid var(--color-outline-variant); }
   .dt-row[hidden] { display: none; }
-  .dt-row > * { min-width: 0; padding: 6px 8px; font-size: 13px; line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dt-row > * { min-width: 0; padding: 4px 8px; font-size: 13px; line-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+  /* The request table: thin lines between the columns, every other row on a faint fill. */
+  .dt-table .dt-row > * + * { border-left: 1px solid var(--color-outline-variant); }
+  .dt-table .dt-row { border-bottom: 0; }
+  .dt-table .dt-head { border-bottom: 1px solid var(--color-outline-variant); border-top: 1px solid var(--color-outline-variant); }
+  .dt-table .dt-row.odd > * { background: light-dark(#f9fafb, color-mix(in srgb, var(--color-on-surface) 3%, transparent)); }
+  .dt-col-at { text-align: right; color: var(--color-on-surface-muted); }
+  .dt-col-at .seek { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-decoration: none; }
+  .dt-col-at .seek:hover { color: var(--color-on-surface); text-decoration: underline; }
+  .dt-col-kind { display: flex; align-items: center; justify-content: center; padding-inline: 0 !important; }
+  .dt-kind { font-size: 16px; color: var(--color-on-surface-muted); }
+  .dt-kind-fetch, .dt-kind-ws { color: var(--color-primary); }
+  .dt-col-domain, .dt-col-type, .dt-col-method { color: var(--color-on-surface); }
   /* Virtual lists (panels.js virtualList): rows sit at their place in a box as
      high as all of them, and only those in sight are in the page. */
   .dt-vspace { position: relative; contain: layout style; }
@@ -81,21 +95,20 @@
   .dt-vspace > .sync-current, .dt-vspace > .sync-veil { right: 0; }
   .dt-vspace > .dt-row { cursor: pointer; }
   .dt-vspace > .dt-row:focus-visible, .dt-vspace > .dt-entry:focus-visible { outline: 2px solid var(--color-primary); outline-offset: -2px; }
-  .dt-head { position: sticky; top: calc(var(--dt-top) + var(--dt-toolbar-h, 0px)); z-index: 2; font-size: 12px; font-weight: 500; letter-spacing: 0.02em; color: var(--color-on-surface-muted); background: var(--color-surface-container-low); }
-  .dt-head > * { padding: 0; }
-  .dt-head > .dt-col-waterfall { padding: 8px; }
+  .dt-head { font-size: 12px; font-weight: 500; letter-spacing: 0.02em; color: var(--color-on-surface-muted); background: var(--color-surface-container-low); }
+  .dt-head > * { padding: 0; font-variant-numeric: normal; }
   .dt-head-count { color: var(--color-on-surface-muted); font-weight: 400; }
   /* Wide, the toolbar says "Showing 3 of 15": the header does not say it again. */
   @container (min-width: 880px) { .dt-head-count { display: none; } }
-  .dt-sort { display: block; width: 100%; padding: 8px; overflow: hidden; text-overflow: ellipsis; font: inherit; color: inherit; text-align: left; background: none; border: 0; cursor: pointer; }
+  .dt-sort { display: block; width: 100%; padding: 6px 8px; overflow: hidden; text-overflow: ellipsis; font: inherit; color: inherit; text-align: left; background: none; border: 0; cursor: pointer; }
   .dt-sort:hover { color: var(--color-on-surface); }
   [aria-sort="ascending"] .dt-sort::after { content: " ▲"; font-size: 9px; }
   [aria-sort="descending"] .dt-sort::after { content: " ▼"; font-size: 9px; }
-  .dt-vspace > .dt-row:hover > * { background: var(--color-surface-container-low); }
-  .dt-row.selected > * { background: var(--color-primary-container, var(--color-surface-container-high)); }
-  .dt-row.bad > * { background: var(--problem-fill, var(--color-error-container)); }
-  .dt-row.bad .dt-col-status, .dt-row.bad .dt-name { color: var(--color-error); }
-  .dt-row.bad.selected > *, .dt-row.bad:target > * { background: var(--problem-fill-strong, var(--color-error-container)); }
+  .dt-vspace > .dt-row:not(.bad):not(.selected):hover > * { background: var(--color-surface-container-high); }
+  .dt-row.selected > *, .dt-table .dt-row.odd.selected > * { background: var(--color-primary-container, var(--color-surface-container-high)); }
+  .dt-row.bad > *, .dt-table .dt-row.bad.odd > * { color: var(--color-error); background: var(--problem-fill, var(--color-error-container)); }
+  .dt-row.bad .dt-kind { color: var(--color-error); }
+  .dt-row.bad.selected > *, .dt-row.bad:target > *, .dt-table .dt-row.bad.odd.selected > * { background: var(--problem-fill-strong, var(--color-error-container)); }
   .dt-row.canceled > *, .dt-row.pending > * { color: var(--color-on-surface-muted); }
   .dt-row:target:not(.selected):not(.bad) > * { background: var(--color-surface-container-high); }
   .dt-name { font-weight: 500; }
@@ -103,7 +116,6 @@
   .dt-pane-title .dt-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .dt-col-size, .dt-col-duration { text-align: right; }
   .dt-col-size .dt-sub { text-align: right; }
-  .dt-col-initiator { color: var(--color-on-surface-variant); }
   .dt-wf { position: relative; height: 18px; }
   .dt-wf-bar { position: absolute; top: 5px; height: 8px; border-radius: 2px; background: linear-gradient(to right, color-mix(in srgb, var(--color-primary) 35%, transparent) 0 var(--wait, 100%), var(--color-primary) var(--wait, 100%) 100%); }
   .dt-wf-bar.open { background: repeating-linear-gradient(45deg, color-mix(in srgb, var(--color-outline) 50%, transparent) 0 4px, transparent 4px 8px); }
@@ -228,3 +240,39 @@
   .dt-toast { position: fixed; left: 50%; bottom: 24px; transform: translate(-50%, 8px); max-width: min(560px, 90vw); padding: 10px 16px; border-radius: var(--radius-md); background: var(--color-inverse-surface, #121212); color: var(--color-inverse-on-surface, #f4f3ef); box-shadow: var(--shadow-2, 0 4px 12px rgba(0, 0, 0, 0.2)); opacity: 0; pointer-events: none; transition: opacity 150ms, transform 150ms; z-index: 10; }
   .dt-toast.shown { opacity: 1; transform: translate(-50%, 0); }
   @media (prefers-reduced-motion: reduce) { .dt-toast, .dt-twisty::before, .dt-group-toggle::before { transition: none; } }
+
+  /* The network pane's filters: a grey band with a search, a borderless
+     input and checkboxes, then a row of type chips. */
+  .dt-toolbar-stack { display: block; padding: 0; border-bottom: 0; }
+  .dt-band { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 0 12px 0 16px; background: light-dark(#f3f4f6, var(--color-surface-container-high)); }
+  .dt-band-icon { font-size: 20px; color: var(--color-on-surface-muted); }
+  .dt-band .dt-input-bare { flex: 1 1 auto; width: auto; max-width: none; height: 32px; padding: 0; font-size: 14px; background: transparent; border: 0; border-radius: 0; box-shadow: none; }
+  .dt-band .dt-input-bare:focus { box-shadow: none; }
+  .dt-band .dt-input-bare::-webkit-search-cancel-button { cursor: pointer; }
+  .dt-band .dt-check { flex: none; font-size: 14px; color: var(--color-on-surface-variant); }
+  .dt-band .dt-check input { width: 16px; height: 16px; accent-color: var(--color-on-surface); }
+  .dt-band .dt-check:has(input:disabled) { opacity: 0.5; cursor: default; }
+  .dt-band .dt-shown { flex: none; font-size: 13px; }
+  .dt-band .dt-har { flex: none; }
+  .dt-toolbar-stack > .dt-chips { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 16px; background: var(--color-surface-container); }
+  .dt-toolbar-stack .dt-chip { height: 30px; padding: 0 14px; font-size: 14px; color: var(--color-on-surface); background: light-dark(#f3f4f6, var(--color-surface-container-high)); border: 0; border-radius: var(--radius-md); }
+  .dt-toolbar-stack .dt-chip:hover { background: light-dark(#e5e7eb, var(--color-surface-container-highest)); }
+  .dt-toolbar-stack .dt-chip[aria-pressed="true"] { color: var(--color-surface); background: var(--color-on-surface); border: 0; }
+  /* A thin line after All, between it and the kinds. */
+  .dt-toolbar-stack .dt-chip[data-type="all"] { margin-right: 9px; position: relative; }
+  .dt-toolbar-stack .dt-chip[data-type="all"]::after { content: ""; position: absolute; right: -9px; top: 4px; bottom: 4px; width: 1px; background: var(--color-outline-variant); }
+  @container (max-width: 879px) {
+    .dt-band { gap: 8px; padding: 0 8px 0 12px; }
+    .dt-band .dt-shown, .dt-band .dt-har-label { display: none; }
+    .dt-toolbar-stack > .dt-chips { gap: 6px; padding: 8px 12px; }
+    .dt-toolbar-stack .dt-chip { height: 28px; padding: 0 10px; font-size: 13px; }
+  }
+  .dt-curl { margin-right: 4px; }
+  /* The status in General, after a dot in its colour. */
+  .dt-general .dt-status::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; vertical-align: 1px; background: var(--color-primary); }
+  .dt-general .dt-status.bad::before, .dt-general .dt-status.failed::before { background: var(--color-error); }
+  .dt-general .dt-status.pending::before, .dt-general .dt-status.canceled::before { background: var(--color-outline); }
+  /* Headers as two-column rows with a line between them. */
+  .dt-general, .dt-headers { gap: 0 16px; }
+  .dt-general > dt, .dt-general > dd, .dt-headers > dt, .dt-headers > dd { padding: 5px 0; border-top: 1px solid var(--color-outline-variant); }
+  .dt-general > dt:first-of-type, .dt-general > dd:first-of-type, .dt-headers > dt:first-of-type, .dt-headers > dd:first-of-type { border-top: 0; }
