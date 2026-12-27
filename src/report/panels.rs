@@ -6,8 +6,9 @@
 //! missing when one is.
 
 use super::har;
-use super::model::{ConsoleMessage, ConsoleSource, Recording, Request, ResponseBody, Target};
-use crate::protocol::Millis;
+use super::model::{ConsoleMessage, ConsoleSource, Entry, Recording, Request, ResponseBody, Target};
+use super::view::{describe_step, status_label};
+use crate::protocol::{Millis, Navigation};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use flate2::Compression;
@@ -26,8 +27,8 @@ pub fn network_packed(rec: &Recording) -> String {
     packed(&Network(rec))
 }
 
-/// The console panel's data, `{rows, total, fromExtensions}`, packed the
-/// same way.
+/// The console panel's data, `{rows, total, fromExtensions, events}`,
+/// packed the same way.
 pub fn console_packed(rec: &Recording) -> String {
     packed(&Console(rec))
 }
@@ -109,10 +110,11 @@ struct Console<'a>(&'a Recording);
 impl Serialize for Console<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let rec = self.0;
-        let mut map = serializer.serialize_map(Some(3))?;
+        let mut map = serializer.serialize_map(Some(4))?;
         map.serialize_entry("rows", &ConsoleRows(rec))?;
         map.serialize_entry("total", &rec.totals.console)?;
         map.serialize_entry("fromExtensions", &rec.totals.console_from_extensions)?;
+        map.serialize_entry("events", &console_events(rec))?;
         map.end()
     }
 }
@@ -135,6 +137,68 @@ impl Serialize for ConsoleRows<'_> {
         }
         seq.end()
     }
+}
+
+/// What else happened, for the console to mix in among its messages when
+/// the reader asks (as Jam's console does), so an error shows with what led
+/// to it: page changes (`page`), failed requests (`failed`), the person's
+/// clicks, typing and submits (`activity`), and the moment the video
+/// started (`video`). Each is `{kind, at, text}`, in time order; a failed
+/// request also names its row in the Network pane (`request`). The Steps
+/// pane already lists the steps; these are only their echo.
+fn console_events(rec: &Recording) -> Vec<Value> {
+    let start = rec.started_at;
+    let mut events: Vec<(Millis, Value)> = Vec::new();
+    let page = |at: Millis, how: Option<Navigation>, url: &str| {
+        let text = match how {
+            None | Some(Navigation::Open) => format!("Navigated to {url}"),
+            Some(Navigation::Back) => format!("Went back to {url}"),
+            Some(Navigation::Forward) => format!("Went forward to {url}"),
+            Some(Navigation::Reload) => format!("Reloaded {url}"),
+        };
+        json!({"kind": "page", "at": ms(at, start), "how": how, "text": text})
+    };
+    for entry in &rec.timeline {
+        let at = entry.at();
+        let event = match entry {
+            Entry::Step {
+                navigation: Some(how),
+                url,
+                ..
+            } => page(at, Some(*how), url),
+            Entry::Step {
+                kind, element, value, ..
+            } => json!({
+                "kind": "activity",
+                "at": ms(at, start),
+                "act": kind,
+                "text": describe_step(*kind, element, value.as_deref(), rec.unredacted),
+            }),
+            Entry::Navigation { url, .. } => page(at, None, url),
+            Entry::FailedRequest { index, .. } => {
+                let Some(r) = rec.requests.get(*index) else {
+                    continue;
+                };
+                json!({
+                    "kind": "failed",
+                    "at": ms(at, start),
+                    "request": format!("request-{}", index + 1),
+                    "text": format!("{} {} {}", r.method, status_label(r), r.url),
+                })
+            }
+            Entry::Note { .. } | Entry::Screenshot { .. } | Entry::ConsoleError { .. } => continue,
+        };
+        events.push((at, event));
+    }
+    if let Some(video) = &rec.video {
+        events.push((
+            video.started_at,
+            json!({"kind": "video", "at": ms(video.started_at, start), "text": "Video started"}),
+        ));
+    }
+    // The timeline is in time order; the video's start goes in its place.
+    events.sort_by(|a, b| a.0.total_cmp(&b.0));
+    events.into_iter().map(|(_, event)| event).collect()
 }
 
 fn ms(at: Millis, start: Millis) -> i64 {
@@ -305,6 +369,7 @@ fn target(target: Option<&Target>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::Record;
     use crate::report::model::tests::cdp;
 
     #[test]
@@ -446,5 +511,105 @@ mod tests {
             "{\"ok\":true}"
         );
         assert_eq!(rows[1]["cat"], "fetch");
+    }
+
+    #[test]
+    fn the_console_can_mix_in_page_changes_failed_requests_and_steps() {
+        let t0 = 1_000_000.0;
+        let line = |value: Value| serde_json::from_value::<Record>(value).unwrap();
+        let step = |t: Millis, kind: &str, name: &str, value: Option<&str>, navigation: Option<&str>| {
+            line(json!({"type": "step", "t": t0 + t, "kind": kind,
+                "element": {"tag": "button", "role": "button", "name": name},
+                "url": "https://a.test/cart", "value": value, "navigation": navigation}))
+        };
+        let records = vec![
+            line(json!({"type": "session-start", "t": t0, "url": "https://a.test/", "title": "Shop"})),
+            line(
+                json!({"type": "video", "t": t0 + 50.0, "file": "video.webm", "source": "tab", "mime": "video/webm"}),
+            ),
+            step(100.0, "navigate", "", None, Some("back")),
+            step(2000.0, "click", "Pay", None, None),
+            line(json!({"type": "step", "t": t0 + 2500.0, "kind": "input",
+                "element": {"tag": "input", "name": "Password", "inputType": "password"},
+                "url": "https://a.test/cart", "value": "hunter2", "navigation": null})),
+            cdp(
+                t0 + 3000.0,
+                "Network.requestWillBeSent",
+                json!({"requestId": "1", "type": "Fetch",
+                "request": {"method": "POST", "url": "https://a.test/api/pay", "headers": {}}}),
+            ),
+            cdp(
+                t0 + 3200.0,
+                "Network.responseReceived",
+                json!({"requestId": "1", "response": {"status": 500, "headers": {}, "mimeType": "text/plain"}}),
+            ),
+            cdp(t0 + 3300.0, "Network.loadingFinished", json!({"requestId": "1"})),
+            cdp(
+                t0 + 3400.0,
+                "Runtime.consoleAPICalled",
+                json!({"type": "error", "args": [{"type": "string", "value": "payment failed"}]}),
+            ),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let data = unpack(&console_packed(&rec));
+        let events = data["events"].as_array().unwrap();
+        let brief: Vec<(&str, i64, &str)> = events
+            .iter()
+            .map(|e| {
+                (
+                    e["kind"].as_str().unwrap(),
+                    e["at"].as_i64().unwrap(),
+                    e["text"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            brief,
+            [
+                ("video", 50, "Video started"),
+                ("page", 100, "Went back to https://a.test/cart"),
+                ("activity", 2000, "Clicked button “Pay”"),
+                ("activity", 2500, "Entered a password in input “Password”"),
+                ("failed", 3200, "POST 500 https://a.test/api/pay"),
+            ]
+        );
+        assert_eq!(events[1]["how"], "back");
+        assert_eq!(events[2]["act"], "click");
+        assert_eq!(events[4]["request"], "request-1");
+        // The console's own rows are as they were, and the steps stay steps.
+        assert_eq!(data["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(rec.steps(), 3);
+    }
+
+    #[test]
+    fn a_page_change_no_step_made_is_mixed_in_too() {
+        let records = vec![
+            cdp(
+                1.0,
+                "Page.frameNavigated",
+                json!({"frame": {"id": "top", "url": "https://a.test/login"}}),
+            ),
+            cdp(
+                5000.0,
+                "Page.frameNavigated",
+                json!({"frame": {"id": "top", "url": "https://a.test/home"}}),
+            ),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let events = unpack(&console_packed(&rec))["events"].clone();
+        let texts: Vec<&str> = events
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "Navigated to https://a.test/login",
+                "Navigated to https://a.test/home"
+            ]
+        );
+        assert_eq!(events[0]["how"], Value::Null);
     }
 }

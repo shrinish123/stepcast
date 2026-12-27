@@ -184,6 +184,12 @@
   .dt-entry.level-debug { color: var(--color-on-surface-variant); }
   /* A failed request's console line: plain, the Network pane counts it. */
   .dt-glyph-icon.request-failed { color: var(--color-on-surface-muted); }
+  .dt-entry.dt-event { color: var(--color-on-surface-variant); }
+  .dt-entry.dt-event .dt-msg { font-family: var(--font-body); }
+  .dt-entry.dt-event.opens { cursor: pointer; }
+  .dt-entry.dt-event.opens:hover { background: var(--color-surface-container-low); }
+  .dt-glyph-icon.event-failed { color: var(--color-error); }
+  .dt-glyph-icon[class*="event-"]:not(.event-failed) { color: var(--color-on-surface-muted); }
   .dt-entry[hidden] { display: none; }
   .dt-entry.selected, .dt-entry:target { background: var(--color-surface-container-high); }
   .dt-entry.level-error.selected, .dt-entry.level-error:target { background: var(--problem-fill-strong, var(--color-error-container)); }
@@ -252,9 +258,12 @@
   .dt-band .dt-shown { flex: none; font-size: 13px; }
   .dt-band .dt-har { flex: none; }
   .dt-toolbar-stack > .dt-chips { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 16px; background: var(--color-surface-container); }
-  .dt-toolbar-stack .dt-chip { height: 30px; padding: 0 14px; font-size: 14px; color: var(--color-on-surface); background: light-dark(#f3f4f6, var(--color-surface-container-high)); border: 0; border-radius: var(--radius-md); }
-  .dt-toolbar-stack .dt-chip:hover { background: light-dark(#e5e7eb, var(--color-surface-container-highest)); }
-  .dt-toolbar-stack .dt-chip[aria-pressed="true"] { color: var(--color-surface); background: var(--color-on-surface); border: 0; }
+  .dt-toolbar .dt-chip { height: 30px; padding: 0 14px; font-size: 14px; color: var(--color-on-surface); background: light-dark(#f3f4f6, var(--color-surface-container-high)); border: 0; border-radius: var(--radius-md); }
+  .dt-toolbar .dt-chip:hover { background: light-dark(#e5e7eb, var(--color-surface-container-highest)); }
+  .dt-toolbar .dt-chip[aria-pressed="true"] { color: var(--color-surface); background: var(--color-on-surface); border: 0; }
+  /* The console's chips are the same: grey, filled dark when on; Errors red. */
+  .dt-toolbar .dt-chip.dt-level-error[aria-pressed="true"] { color: var(--color-on-error-container); background: var(--color-error-container); }
+  .dt-toolbar .dt-chip[aria-pressed="true"] .dt-glyph-icon { color: inherit; }
   /* A thin line after All, between it and the kinds. */
   .dt-toolbar-stack .dt-chip[data-type="all"] { margin-right: 9px; position: relative; }
   .dt-toolbar-stack .dt-chip[data-type="all"]::after { content: ""; position: absolute; right: -9px; top: 4px; bottom: 4px; width: 1px; background: var(--color-outline-variant); }
@@ -262,7 +271,7 @@
     .dt-band { gap: 8px; padding: 0 8px 0 12px; }
     .dt-band .dt-shown, .dt-band .dt-har-label { display: none; }
     .dt-toolbar-stack > .dt-chips { gap: 6px; padding: 8px 12px; }
-    .dt-toolbar-stack .dt-chip { height: 28px; padding: 0 10px; font-size: 13px; }
+    .dt-toolbar .dt-chip { height: 28px; padding: 0 10px; font-size: 13px; }
   }
   .dt-curl { margin-right: 4px; }
   /* The status in General, after a dot in its colour. */
