@@ -186,9 +186,6 @@
      the text's own colour so it does not compete with the problems. */
   a.address { color: inherit; text-decoration: underline; text-decoration-color: var(--color-outline); text-underline-offset: 3px; }
   a.address:hover { text-decoration-color: currentColor; }
-  .problem-links { display: inline-flex; flex-wrap: wrap; gap: 4px 16px; margin-left: auto; font-size: 14px; font-weight: 500; }
-  .problem-link { color: var(--color-error); text-decoration: none; }
-  .problem-link:hover { text-decoration: underline; }
   .ended { margin: 4px 0 0; color: var(--color-tertiary); font-size: 13px; line-height: 18px; }
   /* Notices: what the report may not show, on a soft amber fill, no frame. */
   .notices { display: grid; margin: 16px 0 0; border: 1px solid light-dark(#fde68a, transparent); border-radius: var(--radius-lg); overflow: hidden; }
@@ -226,7 +223,10 @@
   @media (min-width: 1100px) {
     /* Side by side only once the panes are under tabs: without scripts the
        tables need the whole width. */
-    :root.scripted .with-media:not(.wide) { grid-template-columns: minmax(0, 2fr) minmax(400px, 1fr); align-items: start; }
+    /* Half each by default; the divider on the panel's edge sets the
+       panel's width (--devtools-w, kept for the next report by theme.js). */
+    :root.scripted .with-media:not(.wide) { grid-template-columns: minmax(320px, 1fr) minmax(400px, var(--devtools-w, 1fr)); align-items: start; }
+    :root.scripted .with-media:not(.wide) > .devtools > .devtools-resizer { display: block; }
     :root.scripted .with-media:not(.wide) > .media { position: sticky; top: 16px; }
     /* Beside the player, the panel is as tall as it (within the window), so
        their bottoms line up: it stretches to the row, and its own content,
@@ -274,6 +274,11 @@
   .devtools-tabs .chip[hidden] { display: none; }
   .devtools-tabs .chip + .chip { margin-left: -2px; }
   .devtools-widen { margin-left: auto; }
+  /* The divider between the player and the panel: its left edge, dragged
+     or moved with the arrow keys. */
+  .devtools-resizer { display: none; position: absolute; left: 0; top: 0; bottom: 0; z-index: 5; width: 8px; cursor: col-resize; touch-action: none; }
+  .devtools-resizer:hover, .devtools-resizer:focus-visible, .devtools-resizer.dragging { background: linear-gradient(to right, var(--color-outline) 0 2px, transparent 2px); outline: none; }
+  :root.resizing, :root.resizing * { cursor: col-resize !important; user-select: none; }
   /* The row the playhead is at, and the rows still to come, dimmed: two
      elements the script moves over each list (rows get .past and .current
      too, unstyled), so playback never restyles a long table. */
@@ -347,7 +352,6 @@
     main { padding: 0 16px 32px; }
     .topbar { margin-bottom: 16px; }
     :root { --space-panel-x: 16px; }
-    .problem-links { margin-left: 0; }
     .timeline li { grid-template-columns: 44px 24px minmax(0, 1fr); gap: 4px 8px; padding: 12px 16px; }
     .devtools-tabs > button { padding: 0 10px; }
   }
@@ -372,7 +376,6 @@
   <div class="title-row">
     <h1>{{ title }}</h1>
     {% if self.shows_url() %}{% if let Some(href) = url_href %}<a class="page-url meta address" href="{{ href }}" target="_blank" rel="noopener noreferrer">{{ url }}</a>{% else %}<span class="page-url meta">{{ url }}</span>{% endif %}{% endif %}
-    {% if failed_requests > 0 || console_problems > 0 %}<span class="problem-links">{% if failed_requests > 0 %}<a class="problem-link" href="#network">{{ self.failed_label() }}</a>{% endif %}{% if console_problems > 0 %}<a class="problem-link" href="#console">{{ self.errors_label() }}</a>{% endif %}</span>{% endif %}
   </div>
   {% if let Some(reason) = ended %}<p class="ended">Ended early: {{ reason }}</p>{% endif %}
   {% if self.has_notices() %}<div class="notices">{% for notice in notices %}{% if !notice.trim().is_empty() %}<p class="notice" role="note">{{ notice }}</p>{% endif %}{% endfor %}</div>{% endif %}
@@ -412,6 +415,7 @@
 </section>
 {% endif %}
 <section class="devtools" id="devtools" aria-label="Session details">
+  {% if self.has_media() %}<div class="devtools-resizer" role="separator" aria-orientation="vertical" aria-label="Width of the panel" title="Drag to resize" tabindex="0"></div>{% endif %}
   <div class="devtools-bar" hidden>
     <div class="devtools-tabs" role="tablist" aria-label="Panes">
       <button type="button" role="tab" id="devtools-tab-steps" aria-controls="steps" aria-selected="true" data-label="Steps">Steps</button>

@@ -6,8 +6,13 @@
     if (theme === 'light' || theme === 'dark') {
       root.dataset.theme = theme;
     }
+    // The panel's width beside the player, as the reader left it.
+    const width = Number(localStorage.getItem('stepcast-devtools-width'));
+    if (width >= 400) {
+      root.style.setProperty('--devtools-w', `${width}px`);
+    }
   } catch {
-    // No storage for this page: the system's theme.
+    // No storage for this page: the system's theme, and the panel at half.
   }
   // Scripts run: the page is drawn as report.js will leave it from the first
   // paint (the tabs, the theme switch, one pane and one player), so nothing

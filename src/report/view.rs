@@ -493,16 +493,6 @@ impl ReportPage<'_> {
         !self.url.is_empty() && self.url != self.title
     }
 
-    /// The header's link to the failed requests: "4 failed requests".
-    fn failed_label(&self) -> String {
-        plural(self.failed_requests, "failed request", "failed requests")
-    }
-
-    /// The header's link to the console errors: "1 console error".
-    fn errors_label(&self) -> String {
-        plural(self.console_problems, "console error", "console errors")
-    }
-
     /// Where the footer's "About redaction" goes: the Info pane's Redaction group.
     fn redaction_id(&self) -> &'static str {
         super::info::REDACTION_ID
@@ -2348,7 +2338,7 @@ mod tests {
     }
 
     #[test]
-    fn the_header_links_to_the_problems_it_counts() {
+    fn the_tabs_count_the_problems_and_the_header_does_not() {
         let records = [
             session_start(),
             cdp(
@@ -2373,22 +2363,17 @@ mod tests {
             ),
         ];
         let (_, html) = page(&records, None);
-        assert!(
-            html.contains(r##"<a class="problem-link" href="#network">1 failed request</a>"##),
-            "{html}"
-        );
-        assert!(html.contains(r##"<a class="problem-link" href="#console">2 console errors</a>"##));
-        // The tabs show the same numbers.
+        // The tabs count them; the header does not repeat it.
+        assert!(!html.contains("problem-link"), "{html}");
         assert!(html.contains(r#"data-problems title="Failed">1</span>"#));
         assert!(html.contains(r#"data-problems title="Errors">2</span>"#));
         // No summary tiles, and no date: Info has it.
         assert!(!html.contains("class=\"stats\""));
         assert!(!html.contains("Recorded <time"));
 
-        // Nothing failed: no links at all.
+        // Nothing failed: no counts on the tabs.
         let (_, html) = page(&[session_start()], None);
-        assert!(!html.contains("problem-link\""));
-        assert!(!html.contains("class=\"problem-links\""));
+        assert!(!html.contains("problem-link"));
     }
 
     #[test]

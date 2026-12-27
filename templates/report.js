@@ -729,6 +729,55 @@
       });
     }
 
+    // The divider: the panel's width beside the player, between 400px and
+    // what leaves the player 320px, kept for the next report.
+    const resizer = devtools.querySelector('.devtools-resizer');
+    if (resizer) {
+      const root = document.documentElement;
+      const setWidth = (px) => {
+        const box = devtools.parentElement.getBoundingClientRect();
+        const gap = parseFloat(getComputedStyle(devtools.parentElement).columnGap) || 0;
+        const width = Math.round(Math.min(Math.max(px, 400), box.width - gap - 320));
+        root.style.setProperty('--devtools-w', `${width}px`);
+        resizer.setAttribute('aria-valuenow', String(width));
+        try {
+          localStorage.setItem('stepcast-devtools-width', String(width));
+        } catch {
+          // No storage: the width holds for this visit only.
+        }
+      };
+      resizer.addEventListener('pointerdown', (event) => {
+        event.preventDefault();
+        resizer.setPointerCapture(event.pointerId);
+        resizer.classList.add('dragging');
+        root.classList.add('resizing');
+        const right = devtools.getBoundingClientRect().right;
+        const move = (e) => setWidth(right - e.clientX);
+        const up = () => {
+          resizer.removeEventListener('pointermove', move);
+          resizer.classList.remove('dragging');
+          root.classList.remove('resizing');
+        };
+        resizer.addEventListener('pointermove', move);
+        resizer.addEventListener('pointerup', up, { once: true });
+        resizer.addEventListener('pointercancel', up, { once: true });
+      });
+      resizer.addEventListener('keydown', (event) => {
+        const step = { ArrowLeft: 32, ArrowRight: -32 }[event.key];
+        if (!step) return;
+        event.preventDefault();
+        setWidth(devtools.getBoundingClientRect().width + step);
+      });
+      resizer.addEventListener('dblclick', () => {
+        root.style.removeProperty('--devtools-w');
+        try {
+          localStorage.removeItem('stepcast-devtools-width');
+        } catch {
+          // Nothing kept.
+        }
+      });
+    }
+
     devtools.addEventListener('click', (event) => {
       const row = event.target.closest('[data-at]');
       if (!row || !devtools.contains(row)) {
@@ -820,9 +869,8 @@
       }
       return;
     }
-    // The header's problem links (panels.js sets the pane's filter) and
-    // the footer's link work every time too.
-    const link = event.target.closest('a.problem-link, footer a');
+    // The footer's link works every time too.
+    const link = event.target.closest('footer a');
     if (link && location.hash === link.hash) {
       reveal();
     }

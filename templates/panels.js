@@ -1589,17 +1589,6 @@
         rows.render();
         return true;
       },
-      /** Only the failed requests: the header's link. Every other filter and the search are cleared. */
-      showProblems() {
-        state.statuses = new Set(STATUSES.map(([key]) => key).filter((key) => statusCounts[key] > 0));
-        state.type = 'all';
-        state.query = '';
-        state.ownSite = false;
-        search.value = '';
-        own.checked = false;
-        showFilters();
-        apply();
-      },
       registerRows,
       saveParams,
     };
@@ -1913,14 +1902,6 @@
         choose(group, 'center');
         return true;
       },
-      /** Only the errors: the header's link. The search is cleared. */
-      showProblems() {
-        state.levels = new Set(['error']);
-        state.query = '';
-        search.value = '';
-        for (const c of chips) c.setAttribute('aria-pressed', String(state.levels.has(c.dataset.level)));
-        apply();
-      },
       registerRows,
       saveParams,
     };
@@ -2031,18 +2012,5 @@
     window.addEventListener('hashchange', followHistory);
     window.addEventListener('popstate', followHistory);
     reveal();
-  });
-
-  // The header's links to the failed requests and the console errors show
-  // only those rows.
-  document.addEventListener('click', async (event) => {
-    const link = event.target.closest('a.problem-link');
-    if (!link) return;
-    const target = document.getElementById(link.hash.slice(1));
-    for (const root of roots) {
-      if (!target || !(target.contains(root) || root.contains(target))) continue;
-      const mounted = await mount(root);
-      mounted?.panel.showProblems();
-    }
   });
 })();
