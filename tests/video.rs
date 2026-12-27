@@ -244,13 +244,19 @@ fn a_small_video_is_embedded_and_synced_with_the_steps() {
     assert!(html.contains("data-at=\"1500\""));
     assert!(html.contains("data-at=\"3000\""));
     assert!(html.contains("aria-label=\"Show the video at 1.5s\""));
-    assert!(html.contains("The video isn't redacted"));
-    assert!(html.contains("3.7s, by tab capture"));
-    assert!(html.contains("Screenshots and the video show the page"));
+    // The footer says the video isn't redacted; the player needs no caption
+    // (its length is on its own controls) and no note of its own.
+    assert!(html.contains("Screenshots, the video and images were not."));
+    assert!(
+        html.contains("Screenshots and the video show the page"),
+        "the footer's tooltip"
+    );
+    assert!(!html.contains("by tab capture"));
+    assert!(!html.contains("video-note"));
     assert!(policy(&html).contains("media-src data:;"), "{}", policy(&html));
     assert!(!policy(&html).contains("'self'"));
     // Played from inside the page, so there is nothing to miss beside it.
-    assert!(!html.contains("class=\"video-note video-missing\""));
+    assert!(!html.contains("class=\"video-missing\""));
 }
 
 #[test]
@@ -270,7 +276,7 @@ fn a_large_video_plays_from_beside_the_report_unless_embedding_is_asked_for() {
     assert!(html.contains("src=\"video.webm\""), "{html}");
     assert!(!html.contains("data:video/webm"));
     assert!(policy(&html).contains("media-src 'self' file:;"));
-    assert!(html.contains("class=\"video-note video-missing\" role=\"alert\" hidden"));
+    assert!(html.contains("class=\"video-missing\" role=\"alert\" hidden"));
 
     // `stepcast report --embed-video`: one file, whatever the size.
     let html = build(&dir, VideoMode::Embed);

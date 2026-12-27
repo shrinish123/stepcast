@@ -28,6 +28,7 @@
   /** The query's value for `key`, or '' when it has none. */
   const param = (key) => new URLSearchParams(location.search).get(key) ?? '';
 
+  // <url-state> (the same as in templates/report.js; extension/test/url-state.test.js)
   /** Sets each key of `values` in the query, taking out the empty ones. */
   function setParams(values) {
     const query = new URLSearchParams(location.search);
@@ -43,6 +44,7 @@
       // A page that may not change its address: the filters last until it is closed.
     }
   }
+  // </url-state>
 
   // ── Small DOM helpers ──
 

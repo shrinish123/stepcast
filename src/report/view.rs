@@ -1794,8 +1794,8 @@ mod tests {
         let (rec, html) = page(&records, None);
         let page = ReportPage::new(&rec, &|_| None);
         assert_eq!(page.timeline[0].title, "Screenshot missing");
-        assert_eq!(page.timeline[0].detail, "after save");
-        assert_eq!(page.timeline[1].detail, "at 1.5s", "never empty");
+        assert_eq!(page.timeline[0].detail, "After save");
+        assert_eq!(page.timeline[1].detail, "At 1.5s", "never empty");
         assert!(html.contains("Screenshot missing"));
         assert!(!html.contains("<img"));
     }
@@ -1842,18 +1842,31 @@ mod tests {
         ];
         let (rec, html) = page(&records, None);
         let page = ReportPage::new(&rec, &|_| None);
-        let details: Vec<&str> = page.timeline.iter().map(|row| row.detail.as_str()).collect();
+        // The caption is the label in the reader's words; how long the
+        // screenshot waited is the row's tooltip, never joined to it by a dot.
+        let rows: Vec<(&str, &str)> = page
+            .timeline
+            .iter()
+            .map(|row| (row.detail.as_str(), row.hint.as_str()))
+            .collect();
         assert_eq!(
-            details,
+            rows,
             [
-                "start",
-                "after click · settled after 1.2s",
-                "after submit · page still busy after 3.0s (network, page changing)",
-                "after click · page still busy after 10.0s (new page loading, animations)",
-                "after input · taken at the next step, after 0.1s (network)",
+                ("Recording started", ""),
+                ("After click", "Settled after 1.2s"),
+                (
+                    "After submit",
+                    "Page still busy after 3.0s (network, page changing)"
+                ),
+                (
+                    "After click",
+                    "Page still busy after 10.0s (new page loading, animations)"
+                ),
+                ("After typing", "Taken at the next step, after 0.1s (network)"),
             ]
         );
-        assert!(html.contains("after click · settled after 1.2s"));
+        assert!(html.contains(r#"title="Settled after 1.2s""#));
+        assert!(!html.contains(" · "), "no words joined by a dot");
     }
 
     #[test]
@@ -1902,7 +1915,7 @@ mod tests {
                 (None, "Screenshot unchanged", None, false),
             ]
         );
-        assert_eq!(page.timeline[1].detail, "after click");
+        assert_eq!(page.timeline[1].detail, "After click");
 
         let html = page.render().unwrap();
         assert_eq!(html.matches("<img").count(), 2, "each picture is embedded once");
@@ -2049,7 +2062,20 @@ mod tests {
 
     #[test]
     fn summary_tiles_link_to_what_they_count() {
-        let (_, html) = page(&[session_start()], None);
+        let records = [
+            session_start(),
+            cdp(
+                1_766_570_400_100.0,
+                "Network.requestWillBeSent",
+                json!({"requestId": "1", "request": {"method": "GET", "url": "https://a.test/"}}),
+            ),
+            cdp(
+                1_766_570_400_200.0,
+                "Runtime.consoleAPICalled",
+                json!({"type": "log", "args": [{"type": "string", "value": "hi"}]}),
+            ),
+        ];
+        let (_, html) = page(&records, None);
         assert!(
             html.contains(r##"<a class="stat" href="#network" data-problems>"##),
             "{html}"
@@ -2060,6 +2086,45 @@ mod tests {
             html.contains(r#"<div class="stat">"#),
             "duration has nowhere to go"
         );
+    }
+
+    #[test]
+    fn panes_with_no_rows_are_left_out() {
+        let (_, html) = page(&[session_start()], None);
+        for absent in [
+            r#"id="console""#,
+            r#"id="network""#,
+            r#"id="devtools-tab-console""#,
+            r#"id="devtools-tab-network""#,
+            "No console messages",
+            "No requests",
+            r##"href="#network""##,
+            r##"href="#console""##,
+        ] {
+            assert!(!html.contains(absent), "{absent}");
+        }
+        assert!(html.contains(r#"id="devtools-tab-steps""#));
+        assert!(html.contains(r#"id="devtools-tab-info""#));
+    }
+
+    #[test]
+    fn tabs_count_only_problems() {
+        let records = [
+            session_start(),
+            cdp(
+                1_766_570_400_100.0,
+                "Network.requestWillBeSent",
+                json!({"requestId": "1", "request": {"method": "GET", "url": "https://a.test/"}}),
+            ),
+            cdp(
+                1_766_570_400_200.0,
+                "Network.loadingFailed",
+                json!({"requestId": "1", "errorText": "net::ERR_FAILED"}),
+            ),
+        ];
+        let (_, html) = page(&records, None);
+        assert!(!html.contains("data-count"), "no totals on the tabs");
+        assert!(html.contains(r#"<span class="chip count bad" data-problems title="Failed">1</span>"#));
     }
 
     #[test]
@@ -2309,14 +2374,27 @@ mod tests {
         assert_eq!(
             page.notices,
             [
-                "The replay shows the images, fonts and stylesheets the page loaded while it was recorded \
-                 with Chrome's debugger. What the page had loaded before recording started shows as empty \
-                 boxes, and its text in another font.",
                 "The replay stops at 1:05.3: it reached its size limit. The steps, screenshots, requests and \
                  console messages go on to the end.",
                 "Some changes to the page did not reach stepcast, so the replay of 2 pages has gaps.",
                 "1 line of replay.jsonl could not be read and is left out, so the replay may look wrong after it.",
             ]
+        );
+        // What every replay leaves out is no notice (the reader can do nothing
+        // about it): the Info pane says it.
+        let replay_row = page
+            .info
+            .iter()
+            .flat_map(|group| &group.rows)
+            .find(|row| row.label == "Replay")
+            .unwrap();
+        assert!(
+            replay_row
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.ends_with("show as empty boxes")),
+            "{:?}",
+            replay_row.detail
         );
         let page =
             ReportPage::new(&rec, &|_| None).with_replay(&rec, Replay::TooLarge { compressed: 40 << 20 });
@@ -2691,7 +2769,9 @@ mod tests {
         );
         assert_eq!(page.stat("Steps"), "2");
         assert_eq!(page.stat("Notes"), "1");
-        assert_eq!(page.step_count(), "2");
+        // The dashed marker says it is a note: no "Note" under it on screen.
+        assert_eq!(page.timeline[1].detail, "");
+        assert!(html.contains(r#"<span class="visually-hidden">Note: </span>"#));
         assert!(html.contains(r#"<span class="marker icon i-edit-note" aria-hidden="true">"#));
 
         let (rec, _) = self::page(&[session_start()], None);

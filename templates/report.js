@@ -56,21 +56,28 @@
   // (?pane=network&media=video), as the panes keep their filters, so a view
   // survives a reload and can be shared. A file:// page keeps its query too.
   const params = new URLSearchParams(location.search);
-  /** Sets `key` in the address's query, or takes it out for null. */
-  const setParam = (key, value) => {
+  // <url-state> (the same as in templates/panels.js; extension/test/url-state.test.js)
+  /** Sets each key of `values` in the query, taking out the empty ones. */
+  function setParams(values) {
     const query = new URLSearchParams(location.search);
-    if (value === null) {
-      query.delete(key);
-    } else {
-      query.set(key, value);
+    for (const [key, value] of Object.entries(values)) {
+      if (value) {
+        query.set(key, value);
+      } else {
+        query.delete(key);
+      }
     }
     const search = query.toString();
+    if (search === location.search.slice(1)) {
+      return;
+    }
     try {
       history.replaceState(history.state, '', `${location.pathname}${search ? `?${search}` : ''}${location.hash}`);
     } catch {
       // A page that may not change its address: the view lasts until it is closed.
     }
-  };
+  }
+  // </url-state>
 
   // The devtools panel beside the player: Steps, Console, Network and Info,
   // one pane at a time under tabs. Without scripts every pane shows, one
@@ -94,7 +101,7 @@
     for (const [id, pane] of panes) {
       pane.element.hidden = id !== name;
     }
-    setParam('pane', name === devtoolsTabs[0]?.getAttribute('aria-controls') ? null : name);
+    setParams({ pane: name === devtoolsTabs[0]?.getAttribute('aria-controls') ? '' : name });
     // The row the playhead is at, in sight in the pane just shown.
     place(panes.get(name));
     follow(panes.get(name), true);
@@ -625,7 +632,7 @@
     for (const panel of mediaPanels) {
       panel.hidden = panel.id !== id;
     }
-    setParam('media', id === mediaPanels[0]?.id ? null : id);
+    setParams({ media: id === mediaPanels[0]?.id ? '' : id });
     if (at !== null) {
       // Also for a player still on its way.
       wanted = at;
