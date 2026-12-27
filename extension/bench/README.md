@@ -73,6 +73,15 @@ Pages in `bench/pages/`, served from 127.0.0.1 with their API by
 - `console`: 200 console calls a second of every kind, errors with stacks,
   uncaught errors and rejections.
 - `json`: a 2 MB JSON answer every 2 s and a 200 KB one every 500 ms.
+- `frames` (not in the default list; name it in `--scenarios`): a page
+  whose requests and console messages come from a frame on another site
+  (served by a second server, as `localhost`, so it runs in a process of
+  its own) with a worker of its own, a dedicated worker, a shared worker and
+  a service worker (the last two are said not recorded). Each
+  makes three requests and three console calls every 500 ms, with secrets
+  in their URLs, headers, bodies, responses, console messages and errors
+  (`SECRET_<context>_<where>_7f3a9c21`), so a kept session (`--keep`) can
+  be searched for any that got through.
 
 ## What is measured
 
@@ -226,3 +235,43 @@ same dump):
 - A video more than doubles the cost again: about 60–80 ms/s more in the
   extension's process (decoding each screencast frame, encoding VP9) and
   30–55 ms/s more in the browser (a JPEG per screencast frame).
+
+### Frames on other sites and workers
+
+What recording a page's frames on other sites and its dedicated workers
+costs (issue #7: the recorder follows them as child sessions of the tab's,
+within the budgets of `src/child-limits.js`), against `main`, which
+recorded none of them. 27 Dec 2026, an Embody Linux machine (4 cores,
+Chrome for Testing 159), 3 runs of 15 s each, medians [min–max], machine
+otherwise idle. The extension process's own CPU (OS) column is not
+measured on Linux, so the worker's (from the trace) stands in. On `frames`
+main records Chrome's text copy of the dedicated worker's console in the
+page's Log (in these runs, before #94 masked such copies, with 38
+`console.log('password', pw)` values in it) and nothing else of the frame
+or the workers. The service and shared workers are said not recorded.
+
+| scenario | variant | worker CPU ms/s | browser CPU (OS) ms/s | all CPU (OS) ms/s | host msgs/s | host KB/s | worker heap MB |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| frames | main | 1.93 [1.89–1.94] | 36.7 [35.3–37.3] | 70.0 [66.7–70.7] | 7.8 | 4.3 | 0.79 |
+| frames | children | 15.7 [15.6–16.1] | 60.0 [59.3–60.7] | 90.0 [88.7–91.3] | 98.5 | 79.8 | 1.02 |
+| static | main | 4.51 [4.45–4.60] | 36.0 [35.3–36.7] | 91.3 [91.3–92.0] | 2.2 | 43.5 | 1.29 |
+| static | children | 4.67 [4.58–4.70] | 36.7 [36.0–37.3] | 92.0 [90.7–94.7] | 2.2 | 43.5 | 1.32 |
+
+- On `frames` the extension records about 90 more events a second (the
+  frame's, its worker's and the page's worker's requests, bodies and
+  console calls, within their budgets): about 14 ms/s more in the worker
+  and 23 ms/s more in the browser, which sends the debugger events.
+- On `static`, which has no frame on another site and no worker, nothing
+  differs.
+- Each child has budgets of its own for console messages (10 a second,
+  64 KiB), requests (4 a second) and their bodies (one read at a time,
+  8 MiB in all), and its fair share of the children active in the last
+  5 s (30 messages, 12 requests, 256 KiB a second). Errors, failed
+  assertions, exceptions and failed requests are kept beyond those, 10 a
+  second each. A worker's lines its budget left out keep their copies in
+  the page's Log, all of them for the page's own worker. One far
+  over its console budget has its console turned off at the source; one
+  over its request budget for 3 s running is let go of, but never the
+  page's own worker.
+  The recorder follows 48 frames and 16 workers at most, and the host saves
+  128 MiB of their events at most.

@@ -193,6 +193,9 @@
   .dt-entry:hover .dt-entry-side .dt-copy, .dt-entry-side .dt-copy:focus-visible { opacity: 1; }
   .dt-loc { color: var(--color-on-surface-variant); text-decoration: underline dotted; text-underline-offset: 3px; white-space: nowrap; }
   .dt-badge { height: 18px; padding: 0 6px; border-radius: var(--radius-chip, 4px); background: var(--color-surface-container-high); color: var(--color-on-surface-variant); line-height: 18px; }
+  /* The frame on another site or the worker a request or message came from. */
+  .dt-target { flex: none; display: inline-block; height: 16px; padding: 0 5px; margin-right: 6px; font-size: 11px; line-height: 16px; vertical-align: 1px; white-space: nowrap; color: var(--color-primary); background: color-mix(in srgb, var(--color-primary) 12%, transparent); }
+  .dt-entry-side .dt-target { margin-right: 0; }
   .dt-repeat { flex: none; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; font-family: var(--font-body); font-size: 11px; line-height: 18px; text-align: center; color: var(--color-on-primary); background: var(--color-on-surface-variant); }
   .dt-entry.level-error .dt-repeat { background: var(--color-error); }
   .dt-group-toggle { flex: none; width: 14px; height: 18px; font: inherit; color: var(--color-on-surface-muted); background: none; border: 0; padding: 0; cursor: pointer; }
