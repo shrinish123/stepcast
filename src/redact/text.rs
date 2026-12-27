@@ -501,7 +501,7 @@ impl Redactor {
             ranges.extend(
                 key_value_spans(&decoded)
                     .into_iter()
-                    .map(|(span, _)| offsets.source(span.start)..offsets.source(span.end)),
+                    .map(|(span, _, _)| offsets.source(span.start)..offsets.source(span.end)),
             );
         }
         ranges
@@ -842,9 +842,9 @@ impl Redactor {
             let (decoded, offsets) = decode_entities(text, &ENTITIES[..QUOTE_ENTITIES]);
             key_value_spans(&decoded)
                 .into_iter()
-                .map(|(span, key)| {
+                .map(|(span, key, remembered)| {
                     (
-                        (key, decoded[span.clone()].to_string()),
+                        (key, decoded[span.start..remembered].to_string()),
                         offsets.source(span.start)..offsets.source(span.end),
                     )
                 })
@@ -852,7 +852,7 @@ impl Redactor {
         } else {
             key_value_spans(text)
                 .into_iter()
-                .map(|(span, key)| ((key, text[span.clone()].to_string()), span))
+                .map(|(span, key, remembered)| ((key, text[span.start..remembered].to_string()), span))
                 .unzip()
         };
         if spans.is_empty() {
@@ -862,20 +862,7 @@ impl Redactor {
         let mut last = 0;
         for ((key, secret), span) in secrets.iter().zip(spans) {
             out.push_str(&text[last..span.start]);
-            // A passphrase read over several words (`swordfish sent to
-            // server`, bare, under a key that is not a phrase's) is
-            // remembered by its first word, the value a one-word reading
-            // has: the memory learns what it always did.
-            let quoted = text[..span.start].ends_with(['"', '\'']);
-            let remembered = match secret.split_once(' ') {
-                Some((first, _))
-                    if !quoted && rules::may_hold_passphrase(key) && !rules::is_phrase_key(key) =>
-                {
-                    first
-                }
-                _ => secret,
-            };
-            out.push_str(&self.mask_key(key, remembered));
+            out.push_str(&self.mask_key(key, secret));
             last = span.end;
         }
         out.push_str(&text[last..]);
@@ -979,15 +966,20 @@ impl CdataEnds {
 /// pair is searched too (in `Error: token: abc` the value of `Error` holds
 /// `token`), and work stays linear: a bare value inside one already measured
 /// shares its end ([`ValueEnds`]).
-fn key_value_spans(text: &str) -> Vec<(Range<usize>, String)> {
+///
+/// Each secret comes with where the part of it that is remembered ends: all
+/// of it, but a passphrase read over several words (`swordfish sent to
+/// server`) is remembered by its first word, the value a one-word reading
+/// has, so the memory learns what it always did.
+fn key_value_spans(text: &str) -> Vec<(Range<usize>, String, usize)> {
     let mut locations = rules::VALUE_AFTER_KEY.capture_locations();
     let mut bare_ends = ValueEnds::new(rules::ends_bare_value);
     let mut phrase_ends = ValueEnds::new(ends_phrase);
     let mut code_checks = 0;
-    let mut spans: Vec<(Range<usize>, String)> = Vec::new();
+    let mut spans: Vec<(Range<usize>, String, usize)> = Vec::new();
     for found in rules::KEY_IN_TEXT.find_iter(text) {
         let key_start = found.start();
-        if spans.last().is_some_and(|(last, _)| key_start < last.end) {
+        if spans.last().is_some_and(|(last, _, _)| key_start < last.end) {
             // Inside a secret already found.
             continue;
         }
@@ -1007,7 +999,8 @@ fn key_value_spans(text: &str) -> Vec<(Range<usize>, String)> {
             if key == "code" && context == KeyContext::Data && code_checks < MAX_CODE_CHECKS {
                 code_checks += 1;
                 if let Some(span) = secret_code_in_json(text, key_start) {
-                    spans.push((span, key));
+                    let end = span.end;
+                    spans.push((span, key, end));
                 }
             }
             continue;
@@ -1053,17 +1046,18 @@ fn key_value_spans(text: &str) -> Vec<(Range<usize>, String)> {
             && rules::is_sensitive_key(&key, context)
         {
             for item in yaml_list_items(text, value.start) {
-                spans.push((item, key.clone()));
+                let end = item.end;
+                spans.push((item, key.clone(), end));
             }
             continue;
         }
-        let Some(span) = secret_span(text, &key, context, value, bare) else {
+        let Some((span, remembered)) = secret_span(text, &key, context, value, bare) else {
             continue;
         };
-        if spans.last().is_some_and(|(last, _)| span.start < last.end) {
+        if spans.last().is_some_and(|(last, _, _)| span.start < last.end) {
             continue;
         }
-        spans.push((span, key));
+        spans.push((span, key, remembered));
     }
     spans
 }
@@ -1245,15 +1239,16 @@ impl ValueEnds {
     }
 }
 
-/// Where the secret of a `key: value` match in free text is, if it has one.
-/// `bare` values are unquoted, so they can be prose or a scheme word.
+/// Where the secret of a `key: value` match in free text is, if it has one,
+/// and where the part of it to remember ends ([`key_value_spans`]). `bare`
+/// values are unquoted, so they can be prose or a scheme word.
 fn secret_span(
     text: &str,
     key: &str,
     context: KeyContext,
     value: Range<usize>,
     bare: bool,
-) -> Option<Range<usize>> {
+) -> Option<(Range<usize>, usize)> {
     let shaped = rules::may_hold_shaped_secret(key) && rules::is_shaped_secret(key, &text[value.clone()]);
     if !shaped && !rules::is_sensitive_key(key, context) {
         return None;
@@ -1290,11 +1285,13 @@ fn secret_span(
         return None;
     }
     // Spaced from its separator (`password: correct horse`, not
-    // `password=hunter2 next`), a passphrase may go on over several words.
+    // `password=hunter2 next`), a passphrase may go on over several words;
+    // its first word is the part remembered.
+    let one_word = span.end;
     if bare && text[..span.start].ends_with([' ', '\t']) && rules::may_hold_passphrase(key) {
         span.end = passphrase_end(text, span.clone());
     }
-    Some(span)
+    Some((span, one_word))
 }
 
 /// Most words a passphrase after a password-like key runs to in text.
