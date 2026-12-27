@@ -61,9 +61,10 @@ const BUCKET_MS: f64 = 500.0;
 /// bytes: a token split across a highlighter's nodes is read whole.
 const CONTEXT: usize = 2 << 10;
 
-/// The most text nodes read past the last one settling, each way, whatever
-/// their length: a line streamed in a character a node costs no more.
-const CONTEXT_NODES: usize = 64;
+/// The most text nodes with text read past the last one settling, each
+/// way, whatever their length: a line streamed in a character a node costs
+/// no more. Empty ones do not count, nor do they use the context up.
+const CONTEXT_NODES: usize = 256;
 
 /// How far up or down the tree a step of reading the text in order goes: a
 /// line's text is not this deep, and a malformed event that makes the nodes
@@ -72,7 +73,11 @@ const MAX_STEP: usize = 256;
 
 /// The most nodes passed over each way to find that text: elements with no
 /// text in them (and a malformed loop) end the reading.
-const MAX_VISITS: usize = 1 << 14;
+const MAX_VISITS: usize = 1 << 12;
+
+/// The most nodes passed over by all the reading one settle does: past it,
+/// what is left settles read on its own, as text outside editors is.
+const MAX_SETTLE_VISITS: usize = 1 << 16;
 
 /// The most text of one editor read whole, in a snapshot. Past it, its
 /// nodes are redacted on their own, as nodes outside editors are.
@@ -172,6 +177,9 @@ pub(super) struct Settling {
     /// Of those held too long, where the word still being typed starts: it
     /// stays held.
     partial: HashMap<u64, usize>,
+    /// Nodes read with them that are still held: what they show stays stars
+    /// until they settle themselves, and read these again then.
+    held: HashSet<u64>,
 }
 
 /// Text of an editor read in a piece: its text nodes joined in order, and
@@ -291,11 +299,12 @@ impl Edits {
             }
             let after = previous.filter(|&p| p != id && self.is_in(p, parent));
             let before = next.filter(|&n| n != id && self.is_in(n, parent));
+            // As rrweb's replayer: an add waits for the next sibling it
+            // names, not for the one before.
             let at = match (after, before) {
                 (Some(p), _) => Some(Place::After(p)),
                 (None, Some(n)) => Some(Place::Before(n)),
-                // Neither named: the end.
-                _ if previous.is_none() && next.is_none() => Some(Place::End),
+                _ if next.is_none() => Some(Place::End),
                 _ => None,
             };
             match at {
@@ -307,8 +316,8 @@ impl Edits {
                     }
                 }
                 None => {
-                    for anchor in previous.into_iter().chain(next) {
-                        waiting.entry(anchor).or_default().push(k);
+                    if let Some(next) = next {
+                        waiting.entry(next).or_default().push(k);
                     }
                 }
             }
@@ -524,6 +533,23 @@ impl Joining {
     }
 }
 
+/// What one settle has found out while reading, and how much more it may read.
+struct Reader {
+    /// Whether each node passed is masked ([`ReplayPage::masked`]).
+    masked: ById<bool>,
+    /// Nodes it may still pass over.
+    visits: usize,
+}
+
+impl Default for Reader {
+    fn default() -> Self {
+        Self {
+            masked: ById::default(),
+            visits: MAX_SETTLE_VISITS,
+        }
+    }
+}
+
 /// Whether an element called `tag_name` starts a line of its own, as
 /// `innerText` reads it.
 fn is_block(tag_name: &str) -> bool {
@@ -558,6 +584,30 @@ fn is_block(tag_name: &str) -> bool {
         "ul",
     ];
     BLOCKS.iter().any(|block| tag_name.eq_ignore_ascii_case(block))
+}
+
+/// Where the text a node held too long keeps holding starts: its last word,
+/// and the runs of digits and dashes before it, which may be the groups of
+/// a card number still being typed.
+fn held_from(text: &str) -> usize {
+    let word_start = |end: usize| {
+        text[..end]
+            .rfind(char::is_whitespace)
+            .map_or(0, |k| k + text[k..].chars().next().map_or(1, char::len_utf8))
+    };
+    let mut at = word_start(text.len());
+    loop {
+        let before = text[..at].trim_end();
+        if before.is_empty() {
+            return 0;
+        }
+        let start = word_start(before.len());
+        let word = &before[start..];
+        if word.is_empty() || !word.chars().all(|c| c.is_ascii_digit() || c == '-') {
+            return at;
+        }
+        at = start;
+    }
 }
 
 /// What a mutation shows of text it puts in an editor until the text
@@ -650,10 +700,7 @@ impl ReplayPage {
             if !hold.capped || !until.is_finite() {
                 continue;
             }
-            let at = self.edits.texts.get(&id).map_or(0, |text| {
-                text.rfind(char::is_whitespace)
-                    .map_or(0, |k| k + text[k..].chars().next().map_or(1, char::len_utf8))
-            });
+            let at = self.edits.texts.get(&id).map_or(0, |text| held_from(text));
             let text_len = self.edits.texts.get(&id).map_or(0, String::len);
             if at < text_len {
                 let rest = on_grid(hold.last + SETTLE_MS);
@@ -688,6 +735,7 @@ impl ReplayPage {
             ..Settling::default()
         };
         let mut read: HashSet<u64> = HashSet::new();
+        let mut reader = Reader::default();
         for (id, hold) in due {
             if read.contains(&id) {
                 continue;
@@ -695,46 +743,108 @@ impl ReplayPage {
             let Some(text) = self.edits.texts.get(&id) else {
                 continue;
             };
-            if self.held_text(id).is_none() {
+            if self.held_memo(id, &mut reader).is_none() {
                 settling.masked.push((id, text.clone()));
                 continue;
             }
-            let chunk = self.read_around(id, hold.editor, &settling.changed, &read);
+            let chunk = self.read_around(id, hold.editor, &settling.changed, &read, &mut reader);
             read.extend(chunk.spans.iter().map(|(id, ..)| *id));
             settling.chunks.push(chunk);
         }
+        settling.held = read
+            .into_iter()
+            .filter(|id| !settling.changed.contains(id) && self.edits.pending.contains_key(id))
+            .collect();
         Some(settling)
+    }
+
+    /// [`ReplayPage::held_text`], with what is found of the nodes above
+    /// noted in `reader`, so a settle walks each chain of parents once,
+    /// whatever loops a malformed event made of them.
+    fn held_memo(&self, id: u64, reader: &mut Reader) -> Option<Tag> {
+        match self.nodes.get(&id)?.node {
+            Node::Text(tag) if is_held(tag, self.masked_memo(id, reader)) => Some(tag),
+            _ => None,
+        }
+    }
+
+    /// [`ReplayPage::masked`], noting the answer for each node on the way up.
+    fn masked_memo(&self, id: u64, reader: &mut Reader) -> bool {
+        let mut chain = Vec::new();
+        let mut at = id;
+        let masked = loop {
+            if let Some(&known) = reader.masked.get(&at) {
+                break known;
+            }
+            if chain.len() >= super::MAX_DEPTH || self.marked.contains(&at) {
+                break true;
+            }
+            let Some(placed) = self.nodes.get(&at) else {
+                break true;
+            };
+            chain.push(at);
+            match placed.parent {
+                Some(parent) => at = parent,
+                None => break false,
+            }
+        };
+        for node in chain {
+            reader.masked.insert(node, masked);
+        }
+        masked
     }
 
     /// The text of the editor `root` around its text node `id`, on its line
     /// (in the element that breaks it, see [`is_block`]): [`CONTEXT`] bytes
-    /// or [`CONTEXT_NODES`] nodes, whichever comes first, each way past the
-    /// last node of `changed` met that is not `read` already. Words on two lines are not one word, and the line is all
-    /// that is read, so a change costs the same in a long document.
-    fn read_around(&self, id: u64, root: u64, changed: &HashSet<u64>, read: &HashSet<u64>) -> Chunk {
+    /// or [`CONTEXT_NODES`] nodes with text, whichever comes first, each way
+    /// past the last node of `changed` met that is not `read` already. Words
+    /// on two lines are not one word, and the line is all that is read, so
+    /// a change costs the same in a long document. Every node passed over
+    /// uses up `reader`'s budget.
+    fn read_around(
+        &self,
+        id: u64,
+        root: u64,
+        changed: &HashSet<u64>,
+        read: &HashSet<u64>,
+        reader: &mut Reader,
+    ) -> Chunk {
         let extends = |node: u64| changed.contains(&node) && !read.contains(&node);
         let edits = &self.edits;
         // A malformed event can make the nodes a loop: each is read once.
         let mut seen = IdSet::default();
         seen.insert(id);
-        // Back from the node, then on from it.
         let line = edits.line_of(id, root);
+        let tag = self.held_memo(id, reader).unwrap_or(Tag::Other);
         let mut back = Vec::new();
-        let (mut left, mut nodes_left, mut at) = (CONTEXT, CONTEXT_NODES, id);
-        for _ in 0..MAX_VISITS {
-            let Some(node) = edits.before(at, root) else { break };
-            if !seen.insert(node) {
-                break;
-            }
-            at = node;
-            let Some(text) = edits.texts.get(&node) else {
-                continue;
-            };
-            if let Some(tag) = self.held_text(node) {
+        let mut on = Vec::new();
+        // Back from the node, then on from it.
+        for forward in [false, true] {
+            let (mut left, mut nodes_left, mut at) = (CONTEXT, CONTEXT_NODES, id);
+            for _ in 0..MAX_VISITS {
+                if reader.visits == 0 {
+                    break;
+                }
+                reader.visits -= 1;
+                let next = if forward {
+                    edits.after(at, root)
+                } else {
+                    edits.before(at, root)
+                };
+                let Some(node) = next else { break };
+                if !seen.insert(node) {
+                    break;
+                }
+                at = node;
+                let Some(text) = edits.texts.get(&node).filter(|text| !text.is_empty()) else {
+                    continue;
+                };
                 if edits.line_of(node, root) != line {
                     break;
                 }
-                back.push((node, tag, text));
+                if let Some(tag) = self.held_memo(node, reader) {
+                    if forward { &mut on } else { &mut back }.push((node, tag, text));
+                }
                 (left, nodes_left) = if extends(node) {
                     (CONTEXT, CONTEXT_NODES)
                 } else {
@@ -749,32 +859,9 @@ impl ReplayPage {
         for (node, tag, text) in back.into_iter().rev() {
             joining.push(node, tag, text, line);
         }
-        let tag = self.held_text(id).unwrap_or(Tag::Other);
         joining.push(id, tag, &edits.texts[&id], line);
-        let (mut left, mut nodes_left, mut at) = (CONTEXT, CONTEXT_NODES, id);
-        for _ in 0..MAX_VISITS {
-            let Some(node) = edits.after(at, root) else { break };
-            if !seen.insert(node) {
-                break;
-            }
-            at = node;
-            let Some(text) = edits.texts.get(&node) else {
-                continue;
-            };
-            if let Some(tag) = self.held_text(node) {
-                if edits.line_of(node, root) != line {
-                    break;
-                }
-                joining.push(node, tag, text, line);
-                (left, nodes_left) = if extends(node) {
-                    (CONTEXT, CONTEXT_NODES)
-                } else {
-                    (left.saturating_sub(text.len()), nodes_left - 1)
-                };
-                if left == 0 || nodes_left == 0 {
-                    break;
-                }
-            }
+        for (node, tag, text) in on {
+            joining.push(node, tag, text, line);
         }
         joining.chunk()
     }
@@ -785,6 +872,7 @@ impl ReplayPage {
         let mut joining = Joining::default();
         let mut at = root;
         let mut seen = IdSet::default();
+        let mut reader = Reader::default();
         for _ in 0..edits.links.len() + 1 {
             let Some(node) = edits.after(at, root) else { break };
             if !seen.insert(node) {
@@ -794,7 +882,7 @@ impl ReplayPage {
             let Some(text) = edits.texts.get(&node) else {
                 continue;
             };
-            if let Some(tag) = self.held_text(node) {
+            if let Some(tag) = self.held_memo(node, &mut reader) {
                 if joining.joined.len() + text.len() > MAX_JOINED {
                     return None;
                 }
@@ -899,10 +987,11 @@ impl Redactor {
                 let base = self.text_in(tag, false, true, true, shown.to_string());
                 let text = self.masked_more(shown, base, extra);
                 out.push((id, text + &held(&raw[held_from..])));
-            } else if !extra.is_empty() {
+            } else if !extra.is_empty() && !settling.held.contains(&id) {
                 // Shown already: sent again only if a secret read across
                 // nodes masks more of it, with the masks it was sent with
-                // kept, whatever the text read around it now.
+                // kept, whatever the text read around it now. One still held
+                // shows stars, and is read with these when it settles.
                 let before = self.count;
                 let base = self.text_in(tag, false, true, true, raw.to_string());
                 let old = sent_cuts.get(&id).cloned().unwrap_or_default();
@@ -953,9 +1042,13 @@ impl Redactor {
         // placed back in the nodes. A pass that does more than put masks in
         // (JSON read and written again) cannot be placed: the token
         // prefixes still can.
-        let before = self.count;
+        // Only finding out, not remembering: a value it remembered would mask
+        // the node's own text pass from then on, so a node sent before with
+        // the value in clear would look sent masked, and never be sent again.
+        let (before, dry_run) = (self.count, self.dry_run);
+        self.dry_run = true;
         let out = self.editor_text_pass(joined);
-        self.count = before;
+        (self.count, self.dry_run) = (before, dry_run);
         let ranges = masked_ranges(joined, &out)
             .unwrap_or_else(|| TOKEN_PREFIX.find_iter(joined).map(|m| m.range()).collect());
         for range in ranges.into_iter().filter(|range| !range.is_empty()) {

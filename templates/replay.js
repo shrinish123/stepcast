@@ -496,10 +496,11 @@
     seek.max = String(totalTime);
     let resume = false;
     // The slider moves in steps, so its right end can fall short of the
-    // end by up to a step: there, it is the end.
+    // end by up to a step: there, it is the end. Its left end is the start,
+    // even in a replay shorter than a step.
     const seeked = () => {
       const at = Number(seek.value);
-      return at + (Number(seek.step) || 0) > totalTime ? totalTime : at;
+      return at > 0 && at + (Number(seek.step) || 0) > totalTime ? totalTime : at;
     };
     seek.addEventListener('input', () => {
       if (!scrubbing) {

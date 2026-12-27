@@ -3870,6 +3870,157 @@ mod tests {
         }
     }
 
+    /// A snapshot of an editor holding one line of `pieces`, a span each:
+    /// span ids from 21, text ids from 22, the line 20.
+    fn editor_line(pieces: &[&str]) -> Value {
+        let spans = pieces
+            .iter()
+            .enumerate()
+            .map(|(k, piece)| {
+                element(
+                    21 + 2 * k as u64,
+                    "span",
+                    json!({}),
+                    vec![text(22 + 2 * k as u64, piece)],
+                )
+            })
+            .collect();
+        snapshot(vec![element(
+            14,
+            "div",
+            json!({"contenteditable": "true"}),
+            vec![element(20, "div", json!({}), spans)],
+        )])
+    }
+
+    #[test]
+    fn adv7_a_node_still_held_is_not_sent_when_a_neighbour_settles() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(&mut r, &mut page, editor_line(&["", ""]));
+        // The first half of a card typed in one span, the rest still being
+        // typed in the next when the first settles.
+        redact(
+            &mut r,
+            &mut page,
+            mutation_at(3000, json!({"texts": [{"id": 22, "value": "card 4539 1488 "}]})),
+        );
+        let rest = "0343 6467";
+        let mut sent = Vec::new();
+        for (k, end) in (1..=rest.len()).enumerate() {
+            let t = 4500 + 400 * k as u64;
+            if let Some(settled) = r.settle_replay_edits(&mut page, t as f64) {
+                sent.extend(texts_of(&settled));
+            }
+            redact(
+                &mut r,
+                &mut page,
+                mutation_at(t, json!({"texts": [{"id": 24, "value": &rest[..end]}]})),
+            );
+        }
+        assert!(
+            sent.iter().any(|(id, _)| *id == 22),
+            "the first settled: {sent:?}"
+        );
+        assert!(
+            sent.iter().all(|(id, _)| *id != 24),
+            "the one held is not sent: {sent:?}"
+        );
+        let settled = r.settle_replay_edits(&mut page, f64::INFINITY).expect("settled");
+        let shown: String = [sent, texts_of(&settled)]
+            .concat()
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect();
+        assert!(!shown.contains("4539") && !shown.contains("0343"), "{shown}");
+    }
+
+    #[test]
+    fn adv7_a_value_split_from_its_key_is_masked_in_the_snapshot_and_after() {
+        for (pieces, value) in [
+            (vec!["password=", "LXGzbUxmwqH"], "LXGzbUxmwqH"),
+            (vec!["api_key", " = ", "\"AbCdEf123456XyZ\""], "AbCdEf123456XyZ"),
+            (
+                vec!["Authorization: Bearer ", "abcdef0123456789abcdef0123"],
+                "abcdef0123456789",
+            ),
+        ] {
+            let mut r = Redactor::new();
+            let mut page = ReplayPage::new();
+            let out = redact(&mut r, &mut page, editor_line(&pieces));
+            assert!(!out.to_string().contains(value), "{pieces:?}: {out}");
+        }
+        // The value in the snapshot, its key typed before it later.
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let out = redact(&mut r, &mut page, editor_line(&["", "hunter2xyzQ"]));
+        assert!(out.to_string().contains("hunter2xyzQ"), "no key yet: {out}");
+        redact(
+            &mut r,
+            &mut page,
+            mutation_at(3000, json!({"texts": [{"id": 22, "value": "password: "}]})),
+        );
+        let settled = r.settle_replay_edits(&mut page, f64::INFINITY).expect("settled");
+        let texts = texts_of(&settled);
+        assert!(
+            texts
+                .iter()
+                .any(|(id, t)| *id == 24 && !t.contains("hunter2xyzQ")),
+            "the value is sent again, masked: {settled}"
+        );
+    }
+
+    #[test]
+    fn adv7_a_card_being_typed_is_held_at_the_cap() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(&mut r, &mut page, editor_line(&[""]));
+        let typed = "card 4539 1488 0343 6467 done";
+        let mut sent = Vec::new();
+        for (k, end) in (1..=typed.len()).enumerate() {
+            let t = 3000 + 1500 * k as u64;
+            if let Some(settled) = r.settle_replay_edits(&mut page, t as f64) {
+                sent.extend(texts_of(&settled).into_iter().map(|(_, text)| (t, text)));
+            }
+            redact(
+                &mut r,
+                &mut page,
+                mutation_at(t, json!({"texts": [{"id": 22, "value": &typed[..end]}]})),
+            );
+        }
+        // Held 30 s while still typed: shown up to the card, never a group of it.
+        assert!(sent.iter().any(|(_, text)| text.starts_with("card ")), "{sent:?}");
+        assert!(
+            sent.iter()
+                .all(|(_, text)| !text.contains("4539") && !text.contains("1488")),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn adv7_empty_nodes_do_not_use_up_the_text_read_around() {
+        // A card typed a character a span, with empty nodes after each.
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(&mut r, &mut page, editor_line(&[]));
+        let card = "pay 4539 1488 0343 6467";
+        let mut adds = Vec::new();
+        let mut id = 100;
+        for c in card.chars() {
+            for piece in std::iter::once(c.to_string()).chain(std::iter::repeat_n(String::new(), 6)) {
+                adds.push(
+                    json!({"parentId": 20, "nextId": null, "node": element(id, "span", json!({}), vec![])}),
+                );
+                adds.push(json!({"parentId": id, "nextId": null, "node": text(id + 1, &piece)}));
+                id += 2;
+            }
+        }
+        redact(&mut r, &mut page, mutation_at(3000, json!({"adds": adds})));
+        let settled = r.settle_replay_edits(&mut page, f64::INFINITY).expect("settled");
+        let shown: String = texts_of(&settled).into_iter().map(|(_, t)| t).collect();
+        assert!(shown.starts_with("pay ") && !shown.contains("4539"), "{shown}");
+    }
+
     #[test]
     fn adv6_a_malformed_stream_settles_quickly() {
         // Nodes added under themselves and their own children, and twice in

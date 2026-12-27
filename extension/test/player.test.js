@@ -284,4 +284,18 @@ test('scrubbing to the end shows the events at the very end, as the text an edit
   // The end snaps to 5000; rrweb applies the events before the time paused
   // at, so the end is paused past the last.
   assert.deepEqual(pauses.slice(-4), [2500, 5051, 5051, 5051]);
+  // The start is the start.
+  seek.value = '0';
+  seek.listeners.input();
+  assert.equal(pauses.at(-1), 0);
+});
+
+test('in a replay shorter than a step, the start of the slider is still the start', async () => {
+  const pauses = [];
+  await play([{ type: 4, timestamp: 0, data: { href: 'https://app.test/', width: 800, height: 600 } }], { totalTime: 60, pauses });
+  const seek = lastParts.get('.replay-seek');
+  seek.step = '100';
+  seek.value = '0';
+  seek.listeners.input();
+  assert.equal(pauses.at(-1), 0);
 });
