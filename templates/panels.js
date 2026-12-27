@@ -85,6 +85,18 @@
     return node;
   }
 
+  /** The frame on another site or the worker a row came from (`{type, label, origin}`), said in full: `service worker on https://a.test`. */
+  function targetText(target) {
+    if (!target) return '';
+    return target.origin ? `${target.label} on ${target.origin}` : target.label;
+  }
+
+  /** A small tag naming the frame or worker a row came from; nothing for the tab's own document. */
+  function targetTag(target) {
+    if (!target) return null;
+    return el('span', { class: 'dt-badge dt-target', 'data-target': target.type, title: `From a ${targetText(target)}`, text: target.label });
+  }
+
   /** `12.4s` under a minute, then `1:05.3`, as the steps show it. */
   function clock(ms) {
     const tenths = Math.round(Math.max(0, ms) / 100);
@@ -1136,7 +1148,7 @@
       el('div', { role: 'gridcell', class: 'dt-col-method', text: entry.request.method }),
       el('div', { role: 'gridcell', class: 'dt-col-status', title: [r.status ? `${r.status} ${entry.response.statusText ?? ''}`.trim() : '', row.failure ?? ''].filter(Boolean).join(', ') }, statusText),
       el('div', { role: 'gridcell', class: 'dt-col-name', title: entry.request.url },
-        masked(r.name, 'dt-name'), r.where ? masked(r.where, 'dt-host') : null),
+        targetTag(row.target), masked(r.name, 'dt-name'), r.where ? masked(r.where, 'dt-host') : null),
       el('div', { role: 'gridcell', class: 'dt-col-type', text: entry._resourceType || '' }),
       el('div', { role: 'gridcell', class: 'dt-col-initiator', title: entry._initiator?.url ?? '' }, initiatorText(entry._initiator)),
       el('div', { role: 'gridcell', class: 'dt-col-size num', title: sizeTitle || null, text: sizeText }),
@@ -1154,7 +1166,7 @@
     const haystack = (r) => {
       if (r.haystack === null) {
         const e = r.entry;
-        const parts = [e.request.url, e.request.method, String(r.status), e.response.statusText, e._resourceType, r.row.failure ?? ''];
+        const parts = [e.request.url, e.request.method, String(r.status), e.response.statusText, e._resourceType, r.row.failure ?? '', targetText(r.row.target)];
         for (const h of [...e.request.headers, ...e.response.headers]) parts.push(`${h.name}: ${h.value}`);
         r.haystack = parts.join('\n').toLowerCase();
       }
@@ -1433,6 +1445,7 @@
           ['Remote address', entry.serverIPAddress ?? ''],
           ['Protocol', entry.request.httpVersion],
           ['Served from', row.from ?? ''],
+          ['Made by', row.target ? targetText(row.target) : ''],
           ['Type', [entry._resourceType, entry.response.content?.mimeType].filter(Boolean).join(', ')],
           ['Priority', entry._priority ?? ''],
           ['Initiator', initiator],
@@ -1635,7 +1648,7 @@
     for (const row of rows) {
       const last = groups[groups.length - 1];
       const same = last && last.row.level === row.level && last.row.text === row.text && last.row.kind === row.kind
-        && JSON.stringify(last.row.loc) === JSON.stringify(row.loc) && last.row.depth === row.depth && !row.kind.startsWith('startGroup');
+        && JSON.stringify(last.row.loc) === JSON.stringify(row.loc) && targetText(last.row.target) === targetText(row.target) && last.row.depth === row.depth && !row.kind.startsWith('startGroup');
       if (same) last.repeats.push(row);
       // A console.group starts open, groupCollapsed closed.
       else groups.push({ row, repeats: [row], open: row.kind === 'startGroup' ? true : row.kind === 'startGroupCollapsed' ? false : undefined });
@@ -1718,6 +1731,7 @@
         row.stack.length && stackShown ? stackView(row.stack, row.kind === 'exception' || row.kind === 'trace') : null),
       el('div', { class: 'dt-entry-side', role: 'gridcell' },
         row.source !== 'page' ? el('span', { class: 'dt-badge', text: row.kind === 'exception' ? 'uncaught' : row.kind }) : null,
+        targetTag(row.target),
         loc,
         copyButton('', () => [row.text, stackText(row.stack)].filter(Boolean).join('\n'), 'Message copied', 'button ghost sm icon-only dt-copy')));
       if (isGroup) {
@@ -1755,7 +1769,7 @@
     const haystack = (group) => {
       if (group.haystack === undefined) {
         const row = group.row;
-        group.haystack = [row.text, row.loc?.[0] ?? '', ...row.stack.map((f) => `${f[0]} ${f[1]}`)].join('\n').toLowerCase();
+        group.haystack = [row.text, row.loc?.[0] ?? '', targetText(row.target), ...row.stack.map((f) => `${f[0]} ${f[1]}`)].join('\n').toLowerCase();
       }
       return group.haystack;
     };

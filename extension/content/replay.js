@@ -206,13 +206,15 @@
 
   /**
    * Takes out of a mutation the attribute content/fields.js sets on a field
-   * for a moment during a screenshot (data-stepcast-uncover). Returns
+   * for a moment during a screenshot (data-stepcast-uncover-…). Returns
    * whether anything is left of it.
    */
   function withoutUncover(data) {
     if (!Array.isArray(data.attributes)) return true;
     data.attributes = data.attributes.filter((change) => {
-      if (change?.attributes && typeof change.attributes === 'object') delete change.attributes['data-stepcast-uncover'];
+      if (change?.attributes && typeof change.attributes === 'object') {
+        for (const name of Object.keys(change.attributes)) if (name.startsWith('data-stepcast-uncover')) delete change.attributes[name];
+      }
       return !change?.attributes || Object.keys(change.attributes).length > 0;
     });
     return ['adds', 'removes', 'texts', 'attributes'].some((field) => (data[field]?.length ?? 0) > 0);

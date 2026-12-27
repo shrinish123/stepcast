@@ -168,25 +168,32 @@
   /**
    * A field styled to show dots for what is typed, like a password field.
    * The recorder's own covering for a screenshot (src/field-mask.js) shows
-   * every text field so, and says so with --stepcast-covered. While it is
-   * on, the field is read through it: the covering leaves out a field with
-   * data-stepcast-uncover, which is set for the read only (styles are
-   * computed again at once, and the replay leaves the change out). What the
-   * page does to the field meanwhile (a class, a style set during the
-   * capture) is so read as it is now, never from an earlier read.
+   * every text field so, and says so with --stepcast-covered, whose value
+   * names the attribute that covering leaves a field out by: a random name
+   * for each covering, so a page cannot keep its fields out of it. While it
+   * is on, the field is read through it, the attribute set for the read
+   * only (styles are computed again at once; the replay and the settle
+   * watcher leave the change out). What the page does to the field
+   * meanwhile (a class, a style set during the capture) is so read as it is
+   * now, never from an earlier read. Known limits: the page can see the
+   * attribute come and go (a MutationObserver), as it sees its own input
+   * handlers run, and a page that styles the uncovered field differently
+   * during the capture chooses its own answer, as a dot font of its own does.
    */
   function masksText(el) {
     try {
       let style = getComputedStyle(el);
-      if (style.getPropertyValue('--stepcast-covered').trim() !== '1') return dotted(style);
-      el.setAttribute('data-stepcast-uncover', '');
+      const covering = style.getPropertyValue('--stepcast-covered').trim();
+      if (covering === '') return dotted(style);
+      // Any other value (a covering of an older version of this extension) cannot be read through.
+      if (!/^data-stepcast-uncover-[a-z0-9]+$/.test(covering)) return UNSURE;
+      el.setAttribute(covering, '');
       try {
         style = getComputedStyle(el);
-        // Still covered (a covering of an older version of this extension): unsure.
-        if (style.getPropertyValue('--stepcast-covered').trim() === '1') return UNSURE;
+        if (style.getPropertyValue('--stepcast-covered').trim() !== '') return UNSURE;
         return dotted(style);
       } finally {
-        el.removeAttribute('data-stepcast-uncover');
+        el.removeAttribute(covering);
       }
     } catch {
       return false;

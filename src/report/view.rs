@@ -674,6 +674,13 @@ fn notices(rec: &Recording) -> Vec<String> {
             count(rec.dropped)
         ));
     }
+    if rec.child_events_dropped > 0 {
+        notices.push(format!(
+            "The events of the page's frames on other sites and workers reached their share of the session: {} later \
+             ones were not saved.",
+            count(rec.child_events_dropped)
+        ));
+    }
     if let Some(skipped) = &rec.skipped_lines {
         let one = skipped.count == 1;
         notices.push(format!(
@@ -700,6 +707,7 @@ fn notices(rec: &Recording) -> Vec<String> {
             .iter()
             .map(|stretch| debugger_free_notice(rec, stretch)),
     );
+    notices.extend(not_recorded_notice(rec));
     if rec.totals.console_from_extensions > 0 {
         notices.push(format!(
             "{} from other browser extensions' scripts {} left out of the console.",
@@ -776,6 +784,40 @@ fn notices(rec: &Recording) -> Vec<String> {
     notices
 }
 
+/// Which frames on other sites and workers the recording could not
+/// follow, whose requests and console messages are so missing.
+fn not_recorded_notice(rec: &Recording) -> Option<String> {
+    if rec.not_recorded.is_empty() {
+        return None;
+    }
+    let mut said: Vec<String> = rec
+        .not_recorded
+        .iter()
+        .map(|missing| {
+            let what = match &missing.target {
+                Some(target) => format!("a {}", target.describe()),
+                None => "frames on other sites and workers".to_string(),
+            };
+            let times = if missing.count > 1 {
+                format!(" ({} times)", count(missing.count))
+            } else {
+                String::new()
+            };
+            match missing.reason.trim_end_matches('.') {
+                "" => format!("{what}{times}"),
+                reason => format!("{what}{times}: {reason}"),
+            }
+        })
+        .collect();
+    if rec.not_recorded_omitted > 0 {
+        said.push(format!("{} more", count(rec.not_recorded_omitted)));
+    }
+    Some(format!(
+        "The requests and console messages of some frames and workers were not recorded: {}.",
+        said.join("; ")
+    ))
+}
+
 /// Within this much of the start, a stretch without the debugger is taken
 /// to cover the session from its start.
 const FROM_THE_START_MS: Millis = 1000.0;
@@ -800,6 +842,7 @@ fn debugger_free_notice(rec: &Recording, stretch: &model::DebuggerFree) -> Strin
         "{when} without Chrome's debugger: {}. Meanwhile network requests show no response bodies, cookies, sizes \
          or timing breakdown; \
          console messages come from a script in the page (the browser's own messages are missing), \
+         service and shared workers' requests and every worker's console messages were not recorded, \
          screenshots were taken only while the tab was the one showing in its window, \
          and the replay saved none of the page's images and web fonts.",
         stretch.reason
@@ -1584,6 +1627,22 @@ mod tests {
     }
 
     #[test]
+    fn events_of_frames_and_workers_past_their_share_are_noted() {
+        let meta = SessionMeta {
+            child_events_dropped: 1200,
+            ..SessionMeta::default()
+        };
+        let rec = Recording::from_records(&[session_start(), end("stopped")], Some(&meta));
+        assert_eq!(
+            ReportPage::new(&rec, &|_| None).notices,
+            [
+                "The events of the page's frames on other sites and workers reached their share of the session: 1,200 \
+              later ones were not saved."
+            ]
+        );
+    }
+
+    #[test]
     fn incomplete_sessions_say_so() {
         let meta = SessionMeta {
             dropped: 3,
@@ -1654,6 +1713,12 @@ mod tests {
             "{notices:?}"
         );
         assert!(
+            notices.iter().any(|n| n.contains(
+                "service and shared workers' requests and every worker's console messages were not recorded"
+            )),
+            "{notices:?}"
+        );
+        assert!(
             notices.iter().any(|n| n
                 .starts_with("From 7.0s on, this session was recorded without Chrome's debugger: DevTools")),
             "{notices:?}"
@@ -1680,6 +1745,41 @@ mod tests {
         );
         // Not the tab closing: the session still ends as it did.
         assert_eq!(ReportPage::new(&rec, &|_| None).ended, None);
+    }
+
+    #[test]
+    fn frames_and_workers_not_recorded_are_noted() {
+        let missing = |params: serde_json::Value| Record::Cdp {
+            t: 1_766_570_400_500.0,
+            method: "Target.notRecorded".into(),
+            params,
+        };
+        let records = [
+            session_start(),
+            missing(serde_json::json!({"reason": "Chrome 124 cannot debug them."})),
+            missing(
+                serde_json::json!({"reason": "it closed before it could be followed",
+                "stepcastTarget": {"type": "service_worker", "origin": "https://a.test"}}),
+            ),
+            missing(
+                serde_json::json!({"reason": "it closed before it could be followed",
+                "stepcastTarget": {"type": "service_worker", "origin": "https://a.test"}}),
+            ),
+            end("stopped"),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let notices = ReportPage::new(&rec, &|_| None).notices;
+        assert!(
+            notices.contains(
+                &"The requests and console messages of some frames and workers were not recorded: frames on \
+                  other sites and workers: Chrome 124 cannot debug them; a service worker on https://a.test \
+                  (2 times): it closed before it could be followed."
+                    .to_string()
+            ),
+            "{notices:?}"
+        );
+        let rec = Recording::from_records(&[session_start(), end("stopped")], None);
+        assert!(ReportPage::new(&rec, &|_| None).notices.is_empty());
     }
 
     #[test]

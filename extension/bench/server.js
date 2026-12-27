@@ -1,7 +1,12 @@
 // The benchmark's pages and their API, served on 127.0.0.1 so nothing comes
 // from the network: bench/pages/*.html, /api/items (a small JSON answer),
-// /api/big?kb=N (a JSON answer of about N KB), and the extension's own
-// modules under /ext/ for the screenshot benchmark.
+// /api/big?kb=N (a JSON answer of about N KB), /api/token (a JSON answer
+// with a secret in it, for the frames page), and the extension's own
+// modules under /ext/ for the screenshot benchmark. A second server, the
+// peer, serves the same on another port as `localhost`, which Chrome takes
+// for another site than 127.0.0.1, so a frame from it runs in a process of
+// its own, as a payment form or an embedded login does; /api/peer says
+// where it is.
 
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
@@ -47,8 +52,8 @@ async function file(res, path) {
 /** What /ext/ serves of the extension: its modules, not node_modules, tests or the benchmark. */
 const EXTENSION_FOLDERS = ['src/', 'vendor/'];
 
-/** Starts the server on a free port; resolves to {url, close}. */
-export function serve() {
+/** Starts a server for `name` (127.0.0.1 or localhost) on a free port; resolves to {url, close}. */
+function listen(name, peer) {
   let host = '';
   const server = createServer((req, res) => {
     // Only for pages of this server: a page elsewhere cannot reach it through a name that points here.
@@ -57,6 +62,17 @@ export function serve() {
       return;
     }
     const url = new URL(req.url, 'http://localhost');
+    if (url.pathname === '/api/peer') {
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(JSON.stringify({ origin: peer?.url ?? null }));
+      return;
+    }
+    if (url.pathname === '/api/token') {
+      const who = (url.searchParams.get('who') ?? 'PAGE').replace(/[^A-Z]/g, '');
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(JSON.stringify({ access_token: `SECRET_${who}_RESPBODY_7f3a9c21`, expires_in: 3600 }));
+      return;
+    }
     if (url.pathname === '/api/items') {
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       res.end(items(Number(url.searchParams.get('n')) || 20, url.searchParams.get('i') ?? '0'));
@@ -84,8 +100,22 @@ export function serve() {
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {
       const { port } = server.address();
-      host = `127.0.0.1:${port}`;
-      resolve({ url: `http://127.0.0.1:${port}`, close: () => server.close() });
+      host = `${name}:${port}`;
+      resolve({ url: `http://${name}:${port}`, close: () => server.close() });
     });
   });
+}
+
+/** Starts the server and its peer (see above) on free ports; resolves to {url, peer, close}. */
+export async function serve() {
+  const peer = await listen('localhost', null);
+  const main = await listen('127.0.0.1', peer);
+  return {
+    url: main.url,
+    peer: peer.url,
+    close: () => {
+      main.close();
+      peer.close();
+    },
+  };
 }

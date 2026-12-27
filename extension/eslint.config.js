@@ -25,6 +25,11 @@ export default [
     languageOptions: { globals: { ...globals.node } },
   },
   {
+    // The frames benchmark page's worker scripts, classic scripts in a worker.
+    files: ['bench/pages/frames/*.js'],
+    languageOptions: { sourceType: 'script', globals: { ...globals.worker, ...globals.serviceworker } },
+  },
+  {
     // rrweb's own build, copied as it is (see scripts/vendor-rrweb.js).
     ignores: ['vendor/**'],
   },
