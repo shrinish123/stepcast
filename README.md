@@ -734,11 +734,11 @@ change both pins, run `npm install` and `npm run vendor:rrweb` in
 `extension/`, and review the diff; the extension's tests fail while the
 copies differ from the pinned packages.
 
-The report embeds two fonts as small subsets, so it looks the same offline and
-loads nothing: Manrope (SIL Open Font License 1.1) and Material Symbols
-Outlined (Apache License 2.0). They are kept in `templates/vendor/fonts` with
-their licences; `templates/vendor/fonts/build.sh` rebuilds them from pinned
-sources and lists the icons by codepoint.
+The report embeds one font, a small subset of Material Symbols Outlined
+(Apache License 2.0), so it looks the same offline and loads nothing; its text
+is in the system's sans-serif. The font is kept in `templates/vendor/fonts`
+with its licence; `templates/vendor/fonts/build.sh` rebuilds it from a pinned
+source and lists the icons by codepoint.
 
 ## License
 

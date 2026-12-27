@@ -59,12 +59,12 @@ const SCRIPT: &str = include_str!("../../templates/report.js");
 /// Run in the page's head, before it is drawn: puts back the theme the
 /// reader chose in an earlier report, so the page does not flash the other.
 const THEME_SCRIPT: &str = include_str!("../../templates/theme.js");
-/// Manrope and the icons, subset (see `templates/vendor/fonts/README.md`),
-/// embedded so the report looks the same offline and loads nothing.
-const MANROPE: &[u8] = include_bytes!("../../templates/vendor/fonts/manrope.woff2");
+/// The icons, subset (see `templates/vendor/fonts/README.md`), embedded so
+/// the report looks the same offline and loads nothing. Text is in the
+/// system's own sans-serif.
 const ICONS: &[u8] = include_bytes!("../../templates/vendor/fonts/icons.woff2");
 
-/// The `@font-face` rules for the two fonts, as `data:` URLs.
+/// The `@font-face` rule for the icon font, as a `data:` URL.
 static FONT_FACES: LazyLock<String> = LazyLock::new(|| {
     let face = |family: &str, weight: &str, font: &[u8]| {
         format!(
@@ -74,9 +74,7 @@ static FONT_FACES: LazyLock<String> = LazyLock::new(|| {
         )
     };
     [
-        "/* Manrope: SIL Open Font License 1.1. Material Symbols Outlined: Apache License 2.0. */"
-            .to_string(),
-        face("Manrope", "400 600", MANROPE),
+        "/* Material Symbols Outlined: Apache License 2.0. */".to_string(),
         face("Material Symbols Outlined", "200", ICONS),
     ]
     .join("\n")
@@ -2641,8 +2639,8 @@ mod tests {
     #[test]
     fn the_fonts_are_inside_the_page() {
         let html = page(&[session_start()], None).1;
-        assert_eq!(html.matches("src:url(data:font/woff2;base64,").count(), 2);
-        assert!(html.contains(r#"font-family:"Manrope""#));
+        assert_eq!(html.matches("src:url(data:font/woff2;base64,").count(), 1);
+        assert!(!html.contains("Manrope"), "text is in the system's font");
         assert!(html.contains(r#"font-family:"Material Symbols Outlined""#));
         assert!(!html.contains("fonts.googleapis.com") && !html.contains("fonts.gstatic.com"));
     }
