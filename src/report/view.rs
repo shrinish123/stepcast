@@ -2086,9 +2086,9 @@ mod tests {
         };
         assert_eq!(stage_ratio(&zero), None);
 
-        let mut page = ReportPage::new(&Recording::default(), &|_| None);
+        let rec = Recording::default();
+        let mut page = ReportPage::new(&rec, &|_| None);
         page.stage_ratio = Some("1280 / 700".into());
-        page.replay = None;
         let html = page.render().unwrap();
         assert!(!html.contains("aspect-ratio: 1280 / 700"), "no player, no stage");
     }
