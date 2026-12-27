@@ -247,13 +247,11 @@ fn a_small_video_is_embedded_and_synced_with_the_steps() {
     assert!(html.contains("data-at=\"1500\""));
     assert!(html.contains("data-at=\"3000\""));
     assert!(html.contains("aria-label=\"Show the video at 1.5s\""));
-    // The footer says the video isn't redacted; the player needs no caption
-    // (its length is on its own controls) and no note of its own.
-    assert!(html.contains("Screenshots, the video and images were not."));
-    assert!(
-        html.contains("Screenshots and the video show the page"),
-        "the footer's tooltip"
-    );
+    // Info's Redaction group says the video isn't redacted (the footer
+    // links to it); the player needs no caption (its length is on its own
+    // controls) and no note of its own.
+    assert!(html.contains("Screenshots, the video and images the page loaded show the page as it looked"));
+    assert!(html.contains(r##"<a href="#info-redaction">About redaction</a>"##));
     assert!(!html.contains("3.7s, by tab capture"), "no caption on the player");
     assert!(!html.contains("video-note"));
     assert!(policy(&html).contains("media-src data:;"), "{}", policy(&html));
@@ -477,8 +475,12 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
     assert!(html.contains("data-offset=\"250\""));
     assert!(html.contains(r#"data-at="1500""#));
     assert!(html.contains(r#"aria-label="Show the replay and the video at 1.5s""#));
-    assert!(html.contains("The replay masks what was typed"));
-    assert!(html.contains("Screenshots and the video show the page"));
+    assert!(
+        html.contains(
+            "What was typed into secret fields (passwords, card numbers, one-time codes) is masked"
+        )
+    );
+    assert!(html.contains("Screenshots, the video and images the page loaded show the page as it looked"));
     assert!(!html.contains("abcdefghij0123456789"));
 
     // The policy: every script that runs, by its hash, and the video's source.

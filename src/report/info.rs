@@ -15,6 +15,8 @@ const UNKNOWN: &str = "not recorded";
 /// A group of rows under a heading.
 pub struct InfoGroup {
     pub title: &'static str,
+    /// The heading's element id, for a group the page links to.
+    pub id: Option<&'static str>,
     pub rows: Vec<InfoRow>,
 }
 
@@ -47,17 +49,56 @@ pub fn groups(rec: &Recording) -> Vec<InfoGroup> {
     vec![
         InfoGroup {
             title: "Environment",
+            id: None,
             rows: browser_rows(rec, env, any),
         },
         InfoGroup {
             title: "Page",
+            id: None,
             rows: page_rows(rec, env),
         },
         InfoGroup {
             title: "Recording",
+            id: None,
             rows: recording_rows(rec, env, any),
         },
+        InfoGroup {
+            title: "Redaction",
+            id: Some(REDACTION_ID),
+            rows: redaction_rows(rec),
+        },
     ]
+}
+
+/// The id of the Info pane's Redaction heading, which the footer links to.
+pub const REDACTION_ID: &str = "info-redaction";
+
+/// What was redacted before anything was saved, and what could not be.
+fn redaction_rows(rec: &Recording) -> Vec<InfoRow> {
+    let mut rows = vec![
+        InfoRow::new(
+            "Values redacted",
+            rec.redactions.map_or_else(|| UNKNOWN.into(), super::text::count),
+        ),
+        InfoRow::new(
+            "Redacted",
+            "Secrets in headers, URLs, request and response bodies and console text, before anything was saved",
+        ),
+    ];
+    if rec.replay.is_some() {
+        rows.push(InfoRow::new(
+            "Replay",
+            "What was typed into secret fields (passwords, card numbers, one-time codes) is masked, as in the \
+             steps, and the rest is redacted the same way, as best it can. It shows the page's text.",
+        ));
+    }
+    let pictures = if rec.video.is_some() {
+        "Screenshots, the video and images the page loaded show the page as it looked"
+    } else {
+        "Screenshots and images the page loaded show the page as it looked"
+    };
+    rows.push(InfoRow::new("Not redacted", pictures));
+    rows
 }
 
 fn browser_rows(rec: &Recording, env: &Environments, any: Option<&Environment>) -> Vec<InfoRow> {
@@ -174,7 +215,7 @@ fn recording_rows(rec: &Recording, env: &Environments, any: Option<&Environment>
     let offset = any.and_then(|e| e.utc_offset_minutes);
     let mut rows = vec![
         InfoRow::new("Started", local_time(rec.started_at, offset)),
-        InfoRow::new("Ended", local_time(rec.ended_at, offset)),
+        InfoRow::new("Ended", ended_time(rec.started_at, rec.ended_at, offset)),
         InfoRow::new("Duration", relative(rec.ended_at, rec.started_at)),
     ];
     rows.push(InfoRow::new("Captured", capture(rec)).detail(capture_detail(rec)));
@@ -378,6 +419,17 @@ fn connection(c: &Connection) -> Option<String> {
 
 /// `2026-12-25 14:03:21 (UTC+05:30)`: the time where it was recorded, or in
 /// UTC when the offset is not known.
+/// When the recording ended, without the date when it is the day it
+/// started: `10:01:40 (UTC+05:30)`. The Started row has the date.
+fn ended_time(start: Millis, end: Millis, offset_minutes: Option<i32>) -> String {
+    let started = local_time(start, offset_minutes);
+    let ended = local_time(end, offset_minutes);
+    match (started.split_once(' '), ended.split_once(' ')) {
+        (Some((day, _)), Some((same, time))) if day == same && started != UNKNOWN => time.to_string(),
+        _ => ended,
+    }
+}
+
 pub fn local_time(ms: Millis, offset_minutes: Option<i32>) -> String {
     if !ms.is_finite() || ms <= 0.0 {
         return UNKNOWN.into();

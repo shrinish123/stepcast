@@ -35,7 +35,6 @@ const ATTACHMENT_LIMIT: u64 = 25_000_000;
 const PAGE_OVERHEAD: u64 = 50_000;
 
 /// Shown for values that are unknown or not there.
-const NONE: &str = "—";
 
 /// Screenshot bytes embedded in one report. Past this, screenshots spread
 /// evenly over the session are left out until the rest fit, so a long
@@ -161,20 +160,17 @@ pub struct ReportPage<'a> {
     /// The page's title, or its address, or [`UNTITLED`]: never empty.
     pub title: String,
     pub url: String,
-    /// When recording started, as an RFC 3339 UTC time for `<time datetime>`
-    /// and as the text shown until the page script shows local time.
-    pub recorded: Option<(String, String)>,
     /// Why the session ended, when it was not stopped the normal way.
     pub ended: Option<String>,
     /// Reasons the report may not show everything that happened.
     pub notices: Vec<String>,
-    pub stats: Vec<Stat>,
     pub timeline: Vec<TimelineRow>,
     /// The network panel's data, packed; see [`panels::network_packed`].
     pub network: String,
     /// The console panel's data, packed; see [`panels::console_packed`].
     pub console: String,
-    /// Failed requests and console problems, for the dots on the tabs.
+    /// Failed requests and console errors listed, for the header's links,
+    /// the tabs and the panes' filters alike: one number on every surface.
     pub failed_requests: usize,
     pub console_problems: usize,
     /// Requests and console messages listed.
@@ -193,16 +189,6 @@ pub struct ReportPage<'a> {
     pub video: Option<VideoView>,
     /// The Info pane: where and how the session was recorded.
     pub info: Vec<super::info::InfoGroup>,
-}
-
-pub struct Stat {
-    pub label: &'static str,
-    pub value: String,
-    pub alert: bool,
-    /// The section that lists what the tile counts.
-    pub href: Option<&'static str>,
-    /// Following the link turns on the section's problems-only filter.
-    pub problems: bool,
 }
 
 pub struct TimelineRow {
@@ -250,14 +236,12 @@ impl<'a> ReportPage<'a> {
         Self {
             title: truncate(title, MAX_TITLE),
             url: truncate(&rec.url, MAX_HEADER_URL),
-            recorded: utc_time(rec.started_at),
             ended: rec
                 .end_reason
                 .as_deref()
                 .filter(|reason| !reason.is_empty() && *reason != NORMAL_END)
                 .map(end_reason),
             notices,
-            stats: stats(rec),
             timeline,
             network: panels::network_packed(rec),
             console: panels::console_packed(rec),
@@ -450,13 +434,24 @@ impl ReportPage<'_> {
         PANELS_STYLE
     }
 
-    /// A summary tile's value, by its label: "1:40.5" for "Duration".
-    #[cfg(test)]
-    fn stat(&self, label: &str) -> &str {
-        self.stats
-            .iter()
-            .find(|stat| stat.label == label)
-            .map_or(NONE, |stat| stat.value.as_str())
+    /// The page's address beside its title, unless the title is the address.
+    fn shows_url(&self) -> bool {
+        !self.url.is_empty() && self.url != self.title
+    }
+
+    /// The header's link to the failed requests: "4 failed requests".
+    fn failed_label(&self) -> String {
+        plural(self.failed_requests, "failed request", "failed requests")
+    }
+
+    /// The header's link to the console errors: "1 console error".
+    fn errors_label(&self) -> String {
+        plural(self.console_problems, "console error", "console errors")
+    }
+
+    /// Where the footer's "About redaction" goes: the Info pane's Redaction group.
+    fn redaction_id(&self) -> &'static str {
+        super::info::REDACTION_ID
     }
 
     /// Console rows marked as problems, for the dot on the Console tab.
@@ -746,46 +741,6 @@ fn console_id(index: usize) -> String {
 /// The id of the `number`th screenshot shown, from 1.
 fn shot_id(number: usize) -> String {
     format!("shot-{number}")
-}
-
-fn stats(rec: &Recording) -> Vec<Stat> {
-    let failed = rec.failed_requests();
-    let errors = rec.console_errors();
-    let stat = |label, value, href| Stat {
-        label,
-        value,
-        alert: false,
-        href,
-        problems: false,
-    };
-    // A pane with no rows is left out of the page: its tiles link nowhere.
-    let network = (!rec.requests.is_empty()).then_some("#network");
-    let console = (!rec.console.is_empty()).then_some("#console");
-    let mut stats = vec![
-        stat("Duration", seconds(rec.duration()), None),
-        stat("Steps", count(rec.action_steps()), Some("#steps")),
-        stat("Requests", count(rec.totals.requests), network),
-        Stat {
-            alert: failed > 0,
-            problems: true,
-            ..stat("Failed requests", count(failed), network)
-        },
-        Stat {
-            alert: errors > 0,
-            problems: true,
-            ..stat("Console errors", count(errors), console)
-        },
-        stat(
-            "Values redacted",
-            rec.redactions.map_or_else(|| NONE.to_string(), count),
-            None,
-        ),
-    ];
-    // Counted apart from the steps, as MCP does.
-    if rec.totals.notes > 0 {
-        stats.insert(2, stat("Notes", count(rec.totals.notes), Some("#steps")));
-    }
-    stats
 }
 
 fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<TimelineRow> {
@@ -1350,21 +1305,6 @@ fn seconds(ms: Millis) -> String {
     }
 }
 
-/// `("2026-12-24T10:00:00Z", "2026-12-24 10:00 UTC")` for a time after 1970.
-fn utc_time(ms: Millis) -> Option<(String, String)> {
-    if !ms.is_finite() || ms <= 0.0 {
-        return None;
-    }
-    let secs = (ms / 1000.0) as i64;
-    let (days, of_day) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    let (year, month, day) = civil_from_days(days);
-    let (hour, minute, second) = (of_day / 3600, of_day % 3600 / 60, of_day % 60);
-    Some((
-        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"),
-        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC"),
-    ))
-}
-
 /// The Gregorian date `days` after 1970-01-01, by Howard Hinnant's
 /// `civil_from_days` (<https://howardhinnant.github.io/date_algorithms.html>).
 pub(super) fn civil_from_days(days: i64) -> (i64, i64, i64) {
@@ -1441,18 +1381,6 @@ mod tests {
         assert_eq!(seconds(59_960.0), "1:00.0", "rounding carries into minutes");
         assert_eq!(seconds(65_300.0), "1:05.3");
         assert_eq!(seconds(3_725_300.0), "1:02:05.3");
-    }
-
-    #[test]
-    fn recording_time_is_utc() {
-        assert_eq!(
-            utc_time(1_798_106_400_000.0),
-            Some(("2026-12-24T10:00:00Z".into(), "2026-12-24 10:00 UTC".into()))
-        );
-        assert_eq!(utc_time(1_000_000_000_000.0).unwrap().1, "2001-09-09 01:46 UTC");
-        // The last second of a leap day.
-        assert_eq!(utc_time(951_868_799_000.0).unwrap().0, "2000-02-29T23:59:59Z");
-        assert_eq!(utc_time(0.0), None);
     }
 
     #[test]
@@ -1541,6 +1469,9 @@ mod tests {
         assert!(info.contains("not recorded"), "{info}");
         assert!(info.contains("2025-12-24 10:00:00 (UTC)"), "{info}");
         assert!(info.contains("With the debugger throughout"), "{info}");
+        // The day is said once, on Started; Ended the same day says only the time.
+        assert!(info.contains("<dt>Ended</dt><dd>10:00:01 (UTC)</dd>"), "{info}");
+        assert_eq!(html.matches("2025-12-24").count(), 1, "{html}");
     }
 
     fn session_start() -> Record {
@@ -1746,8 +1677,13 @@ mod tests {
         )];
         let rec = Recording::from_records(&records, None);
         let page = ReportPage::new(&rec, &|_| None);
-        let redacted = page.stats.iter().find(|s| s.label == "Values redacted").unwrap();
-        assert_eq!(redacted.value, NONE);
+        let redacted = page
+            .info
+            .iter()
+            .flat_map(|group| &group.rows)
+            .find(|row| row.label == "Values redacted")
+            .unwrap();
+        assert_eq!(redacted.value, "not recorded");
         assert_eq!(data(&page.network)["rows"][0]["state"], "pending");
         assert!(data(&page.network)["rows"][0]["end"].is_null());
     }
@@ -2062,31 +1998,54 @@ mod tests {
     }
 
     #[test]
-    fn summary_tiles_link_to_what_they_count() {
+    fn the_header_links_to_the_problems_it_counts() {
         let records = [
             session_start(),
             cdp(
                 1_766_570_400_100.0,
                 "Network.requestWillBeSent",
-                json!({"requestId": "1", "request": {"method": "GET", "url": "https://a.test/"}}),
+                json!({"requestId": "1", "request": {"method": "GET", "url": "https://a.test/api"}}),
             ),
             cdp(
                 1_766_570_400_200.0,
+                "Network.loadingFailed",
+                json!({"requestId": "1", "errorText": "net::ERR_FAILED"}),
+            ),
+            cdp(
+                1_766_570_400_300.0,
                 "Runtime.consoleAPICalled",
-                json!({"type": "log", "args": [{"type": "string", "value": "hi"}]}),
+                json!({"type": "error", "args": [{"type": "string", "value": "boom"}]}),
+            ),
+            cdp(
+                1_766_570_400_400.0,
+                "Runtime.consoleAPICalled",
+                json!({"type": "error", "args": [{"type": "string", "value": "bang"}]}),
             ),
         ];
         let (_, html) = page(&records, None);
         assert!(
-            html.contains(r##"<a class="stat" href="#network" data-problems>"##),
+            html.contains(r##"<a class="problem-link" href="#network">1 failed request</a>"##),
             "{html}"
         );
-        assert!(html.contains(r##"<a class="stat" href="#console" data-problems>"##));
-        assert!(html.contains(r##"<a class="stat" href="#steps">"##));
-        assert!(
-            html.contains(r#"<div class="stat">"#),
-            "duration has nowhere to go"
-        );
+        assert!(html.contains(r##"<a class="problem-link" href="#console">2 console errors</a>"##));
+        // The tabs show the same numbers.
+        assert!(html.contains(r#"data-problems title="Failed">1</span>"#));
+        assert!(html.contains(r#"data-problems title="Errors">2</span>"#));
+        // No summary tiles, and no date: Info has it.
+        assert!(!html.contains("class=\"stats\""));
+        assert!(!html.contains("Recorded <time"));
+
+        // Nothing failed: no links at all.
+        let (_, html) = page(&[session_start()], None);
+        assert!(!html.contains("problem-link\""));
+        assert!(!html.contains("class=\"problem-links\""));
+    }
+
+    #[test]
+    fn the_title_row_shows_the_address_only_when_the_title_is_not_it() {
+        let (_, html) = page(&[session_start()], None);
+        assert!(html.contains("<h1>https://a.test/</h1>"), "{html}");
+        assert!(!html.contains("page-url"));
     }
 
     #[test]
@@ -2735,18 +2694,7 @@ mod tests {
                 ("4", "step", "Went back to /", "https://a.test/"),
             ]
         );
-        assert_eq!(page.stats.iter().find(|s| s.label == "Steps").unwrap().value, "4");
-    }
-
-    /// In the narrow layout's two columns, seven tiles (with Notes) would
-    /// leave a grey cell beside the last.
-    #[test]
-    fn an_odd_last_summary_tile_fills_its_row_when_narrow() {
-        let rec = Recording::default();
-        let html = ReportPage::new(&rec, &|_| None).render().unwrap();
-        let narrow = html.split_once("@media (max-width: 640px)").unwrap().1;
-        let narrow = narrow.split_once("@media").unwrap().0;
-        assert!(narrow.contains(".stats > li:last-child:nth-child(odd) { grid-column: 1 / -1; }"));
+        assert_eq!(rec.action_steps(), 4);
     }
 
     #[test]
@@ -2772,16 +2720,12 @@ mod tests {
             markers,
             [("step", "1", true), ("note", "", false), ("step", "2", true)]
         );
-        assert_eq!(page.stat("Steps"), "2");
-        assert_eq!(page.stat("Notes"), "1");
+        assert_eq!(rec.action_steps(), 2);
+        assert_eq!(rec.totals.notes, 1);
         // The dashed marker says it is a note: no "Note" under it on screen.
         assert_eq!(page.timeline[1].detail, "");
         assert!(html.contains(r#"<span class="visually-hidden">Note: </span>"#));
         assert!(html.contains(r#"<span class="marker icon i-edit-note" aria-hidden="true">"#));
-
-        let (rec, _) = self::page(&[session_start()], None);
-        let page = ReportPage::new(&rec, &|_| None);
-        assert!(page.stats.iter().all(|stat| stat.label != "Notes"));
     }
 
     /// A request of `kind` from `from` to `to` ms after the recording started, unfinished without `to`.

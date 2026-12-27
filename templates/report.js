@@ -44,14 +44,6 @@
     }
   });
 
-  // Show the recording time in the reader's own time zone; UTC stays in the tooltip.
-  for (const time of document.querySelectorAll('time[datetime]')) {
-    const local = new Date(time.dateTime);
-    if (!Number.isNaN(local.getTime())) {
-      time.textContent = local.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
-    }
-  }
-
   // The pane and the player in sight are kept in the address's query
   // (?pane=network&media=video), as the panes keep their filters, so a view
   // survives a reload and can be shared. A file:// page keeps its query too.
@@ -763,7 +755,8 @@
   // Opens the row the address points to, even if a filter hid it, showing
   // its pane first. A timeline row (a screenshot an unchanged one links to)
   // is only shown. A link to a pane shows it; to a media panel the switch
-  // hides, that one.
+  // hides, that one; to a heading in a pane (the footer's "About
+  // redaction"), that pane, scrolled to the heading.
   const reveal = () => {
     const target = location.hash ? document.getElementById(location.hash.slice(1)) : null;
     if (!target) {
@@ -785,6 +778,11 @@
         if (box.top < 0 || box.top > window.innerHeight - 120) {
           devtools.scrollIntoView({ block: 'start' });
         }
+      }
+      if (pane && target !== pane.element) {
+        pane.scrolledAt = performance.now();
+        target.scrollIntoView({ block: 'start' });
+        target.focus({ preventScroll: true });
       }
       return;
     }
@@ -811,10 +809,10 @@
       }
       return;
     }
-    // A tile shows its pane every time, also when the address already
-    // points at it (panels.js sets the pane's filter).
-    const tile = event.target.closest('a.stat');
-    if (tile && location.hash === tile.hash) {
+    // The header's problem links (panels.js sets the pane's filter) and
+    // the footer's link work every time too.
+    const link = event.target.closest('a.problem-link, footer a');
+    if (link && location.hash === link.hash) {
       reveal();
     }
   });

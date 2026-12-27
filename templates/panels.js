@@ -1634,8 +1634,15 @@
       // A console.group starts open, groupCollapsed closed.
       else groups.push({ row, repeats: [row], open: row.kind === 'startGroup' ? true : row.kind === 'startGroupCollapsed' ? false : undefined });
     }
+    // Errors are the page's own (row.problem), as the header and the tab
+    // count them: Chrome's "Failed to load resource" for a request that
+    // failed is the Network pane's to count, under no level here.
+    const levelOf = (row) => (row.level === 'error' && !row.problem ? null : row.level);
     const counts = Object.fromEntries(LEVELS.map(([key]) => [key, 0]));
-    for (const row of rows) counts[row.level] = (counts[row.level] ?? 0) + 1;
+    for (const row of rows) {
+      const level = levelOf(row);
+      if (level) counts[level] = (counts[level] ?? 0) + 1;
+    }
     // The filters the address asks for, of those that apply.
     const state = { levels: new Set(param('level').split(',').filter((key) => counts[key] > 0)), query: param('messages') };
 
@@ -1756,7 +1763,7 @@
         const { row } = group;
         if (row.depth <= hiddenBelow) hiddenBelow = Infinity;
         const inClosed = row.depth > hiddenBelow;
-        const show = !inClosed && (state.levels.size === 0 || state.levels.has(row.level)) && (q === '' || haystack(group).includes(q));
+        const show = !inClosed && (state.levels.size === 0 || state.levels.has(levelOf(row))) && (q === '' || haystack(group).includes(q));
         if (show) {
           list.push(group);
           count += group.repeats.length;
@@ -1951,16 +1958,16 @@
     reveal();
   });
 
-  // The failed requests and console errors tiles show only those; the
-  // requests tile shows every request again.
+  // The header's links to the failed requests and the console errors show
+  // only those rows.
   document.addEventListener('click', async (event) => {
-    const tile = event.target.closest('a.stat');
-    if (!tile) return;
-    const target = document.getElementById(tile.hash.slice(1));
+    const link = event.target.closest('a.problem-link');
+    if (!link) return;
+    const target = document.getElementById(link.hash.slice(1));
     for (const root of roots) {
       if (!target || !(target.contains(root) || root.contains(target))) continue;
       const mounted = await mount(root);
-      mounted?.panel.problems(tile.hasAttribute('data-problems'));
+      mounted?.panel.problems(true);
     }
   });
 })();
