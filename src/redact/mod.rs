@@ -317,10 +317,17 @@ impl Redactor {
         if !self.aws_event || self.dry_run || (self.memory.frozen && !self.additions_now) {
             return;
         }
-        for (start, end) in aws_secret_spans(text) {
-            let word = joined_literals(&text[start..end]).into_owned();
-            self.deferred
-                .push((word, rules::recall_for("aws_secret_access_key")));
+        // The AWS pass reads a body's JSON as text too, where a string's
+        // escapes are escaped again (`\\Zx81…` is a `\\` and a word there):
+        // the text as it reads one and two levels deep as well.
+        let once = serde_json::to_string(text).unwrap_or_default();
+        let twice = serde_json::to_string(&once).unwrap_or_default();
+        for variant in [text, once.as_str(), twice.as_str()] {
+            for (start, end) in aws_secret_spans(variant) {
+                let word = joined_literals(&variant[start..end]).into_owned();
+                self.deferred
+                    .push((word, rules::recall_for("aws_secret_access_key")));
+            }
         }
     }
 
