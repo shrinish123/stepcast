@@ -67,11 +67,8 @@
   .dt-head-box { position: sticky; top: calc(var(--dt-top) + var(--dt-toolbar-h, 0px)); z-index: 2; overflow: hidden; background: var(--color-surface-container-low); }
   .dt-body-box { overflow-x: auto; overflow-y: hidden; }
   .dt-table .dt-row, .dt-table .dt-vspace { min-width: var(--dt-min-w); }
-  @container (max-width: 879px) {
-    .dt-split.open .dt-pane { width: 100%; }
-  }
-  @container (min-width: 880px) {
-    .dt-split.open .dt-pane { width: min(560px, 72%); }
+  @container (min-width: 560px) {
+    .dt-split.open .dt-pane { width: min(560px, 80%); }
   }
   .dt-row { display: grid; grid-template-columns: var(--dt-cols); border-bottom: 1px solid var(--color-outline-variant); }
   .dt-row[hidden] { display: none; }
