@@ -23,9 +23,6 @@ pub(super) fn redact(r: &mut Redactor, method: &str, params: &mut Value) -> Verd
         return Verdict::Drop;
     };
     general_pass(r, params, handled);
-    if method == "Log.entryAdded" {
-        worker_console_entry(r, params);
-    }
     Verdict::Keep
 }
 
@@ -210,12 +207,15 @@ fn console_args(r: &mut Redactor, args: &mut [Value]) {
     }
 }
 
-/// Masks, in a worker's `Log.entryAdded` text as the general pass left it,
+/// Masks, in a worker's `Log.entryAdded` text as every other pass left it,
 /// the console arguments that are the values of secrets named before them
-/// ([`worker_console_text`]). Running after the text pass, it only adds
-/// masks to what that pass made of the text. Only a worker's entries hold
-/// console arguments as text; the others are Chrome's own sentences.
-fn worker_console_entry(r: &mut Redactor, params: &mut Value) {
+/// ([`worker_console_text`]). [`Redactor::redact_cdp_event`] runs it last,
+/// after the general pass and the AWS pass, so it only adds masks to what
+/// they made of the text and never hides from them a secret they would
+/// remember (the secret access key beside an `AKIA…` ID). Only a worker's
+/// entries hold console arguments as text; the others are Chrome's own
+/// sentences.
+pub(super) fn worker_console_entry(r: &mut Redactor, params: &mut Value) {
     let Some(entry) = params.get_mut("entry").and_then(Value::as_object_mut) else {
         return;
     };
@@ -258,13 +258,14 @@ fn worker_console_entry(r: &mut Redactor, params: &mut Value) {
 /// literal (`undefined`, `null`, `true`) is never a value, and a mask
 /// already in the text is never read again.
 ///
-/// What it masks is not remembered for the by-value pass, so the events
-/// after are redacted as they would be without it. A value remembered here
-/// could hide a name in a later event from the `key: value` pass (`token:`
-/// masked as a remembered value leaves `token: tiger` unread), or a
-/// shorter form of a secret could be masked where the text pass would have
-/// learned and masked the whole of it (`hunter2` of `hunter2.`). Returns
-/// the masked text, or `None` if nothing was masked.
+/// What it masks is not remembered for the by-value pass, and as it runs
+/// after every pass that remembers ([`worker_console_entry`]), the memory is
+/// what it would be without it, and so are the events after. A value
+/// remembered here could hide a name in a later event from the `key: value`
+/// pass (`token:` masked as a remembered value leaves `token: tiger`
+/// unread), or a shorter form of a secret could be masked where the text
+/// pass would have learned and masked the whole of it (`hunter2` of
+/// `hunter2.`). Returns the masked text, or `None` if nothing was masked.
 fn worker_console_text(r: &mut Redactor, text: &str) -> Option<String> {
     let mut pieces = Vec::new();
     let mut start = None;
@@ -410,8 +411,16 @@ fn worker_console_text(r: &mut Redactor, text: &str) -> Option<String> {
             at < last && value.closed && word(at + 1).starts_with(|c: char| c.is_ascii_lowercase());
         // `Password changed`, `otp verified`: what happened, not the value.
         let happened = value.core.len() > 3 && value.core.to_ascii_lowercase().ends_with("ed");
+        // `wrong password 3 times`: a count of one or two digits a sentence
+        // goes on after, where no PIN, code or card security code is that short.
+        let count = !separated
+            && continues
+            && value.core.len() <= 2
+            && value.core.bytes().all(|b| b.is_ascii_digit());
         let prose = match rule {
-            ProseRule::ProseWordsOnly => value.plain && !separated && (!alone(first, at) || happened),
+            ProseRule::ProseWordsOnly => {
+                (value.plain && !separated && (!alone(first, at) || happened)) || count
+            }
             _ if (value.plain || value.small_count) && continues => true,
             _ => value.plain && !separated,
         };
@@ -493,7 +502,7 @@ impl<'a> ArgWord<'a> {
     /// masked already, an ordinary word, a JavaScript literal, a GraphQL
     /// variable (`$password`) or a format placeholder (`%s`).
     fn readable(&self) -> bool {
-        const LITERALS: [&str; 8] = [
+        const LITERALS: [&str; 14] = [
             "undefined",
             "null",
             "true",
@@ -502,6 +511,12 @@ impl<'a> ArgWord<'a> {
             "Infinity",
             "-Infinity",
             "0",
+            "<none>",
+            "<empty>",
+            "<null>",
+            "<unset>",
+            "<missing>",
+            "<hidden>",
         ];
         let placeholder = self
             .inner
@@ -1379,6 +1394,9 @@ mod tests {
             "token 0",
             "token [object Object]",
             "token %o [object Object]",
+            "User entered wrong password 3 times",
+            "token <none>",
+            "password <empty>",
             "password [object Map] [object Object]",
         ] {
             let mut r = Redactor::new();
@@ -1427,6 +1445,33 @@ mod tests {
             let _ = r.redact_cdp_event("Log.entryAdded", &mut p);
             let out = p["entry"]["text"].as_str().unwrap();
             assert!(!out.contains(secret), "{events:?} then {later} => {out}");
+        }
+    }
+
+    /// An AWS secret access key beside its ID in a worker's console is
+    /// remembered by the AWS pass, which runs before the worker pass, so it
+    /// is masked where it shows again later in the session.
+    #[test]
+    fn an_aws_secret_in_worker_text_is_remembered_by_the_aws_pass() {
+        let key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        for worker in [
+            format!("secretAccessKey {key} accessKeyId AKIAIOSFODNN7EXAMPLE"),
+            format!("secret: %s {key} AKIAIOSFODNN7EXAMPLE"),
+            format!("AWS creds AKIAIOSFODNN7EXAMPLE secret {key}"),
+        ] {
+            let mut r = Redactor::new();
+            let mut p = worker_entry(&worker);
+            let _ = r.redact_cdp_event("Log.entryAdded", &mut p);
+            assert!(!p.to_string().contains(key), "{p}");
+            let mut log = json!({"entry": {"source": "javascript", "level": "error",
+                "text": format!("S3 SignatureDoesNotMatch for {key}")}});
+            let _ = r.redact_cdp_event("Log.entryAdded", &mut log);
+            let mut request = json!({"requestId": "1", "request": {"url": "https://x.test/", "method": "POST",
+                "headers": {}, "postData": format!("{{\"note\": \"{key}\"}}")}});
+            let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut request);
+            for later in [&log, &request] {
+                assert!(!later.to_string().contains(key), "{worker} then {later}");
+            }
         }
     }
 
