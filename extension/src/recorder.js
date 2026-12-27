@@ -1465,6 +1465,10 @@ export class Recorder {
     // enabled): not recorded, as the page's own past is not.
     if (Number.isFinite(entry?.timestamp) && entry.timestamp < session.startedAt) return false;
     const key = typeof id === 'string' ? id : '';
+    // The page's own worker is part of the page: its copies are kept as main
+    // keeps them, all of them; those of its lines its budget left out, and
+    // all once its console was turned off.
+    if (session.topOrigin !== null && origin(entry?.url) === session.topOrigin) return true;
     if (entry?.level === 'error') {
       // Errors pass the lines' budget, within one of their own.
       let errors = session.copyErrorBuckets.get(key);
@@ -1484,6 +1488,13 @@ export class Recorder {
     bucket.rate = quieted ? QUIETED_COPIES_RATE : COPIES_RATE;
     bucket.burst = quieted ? QUIETED_COPIES_BURST : COPIES_BURST;
     return bucket.take(1, now);
+  }
+
+  /** Notes a worker's console line left out, whose copy in its page's Log is then kept instead (see keepsCopy). */
+  noteRefusedLine(child, method, params) {
+    if (child.type !== 'worker' || method !== 'Runtime.consoleAPICalled') return;
+    child.refusedLines.add(copyText(params));
+    if (child.refusedLines.size > 200) child.refusedLines.delete(child.refusedLines.values().next().value);
   }
 
   /** The children that sent anything in the last ACTIVE_MS, at least 1, among which their budgets are shared. */
@@ -1550,24 +1561,19 @@ export class Recorder {
         }
         return;
       }
-      // The page's own worker is part of the page: its console is not limited.
-      const own = child.type === 'worker' && child.tag.origin !== undefined && child.tag.origin === session.topOrigin;
-      if (!own && child.limits.isRepeat(consoleSignature(method, params), now)) {
+      if (child.limits.isRepeat(consoleSignature(method, params), now)) {
+        this.noteRefusedLine(child, method, params);
         child.limits.refuse('console', now);
         this.childLeftOut(session, child, FOLDED);
         this.stopIfHot(session, child, 'console');
         return;
       }
       child.lastActive = now;
-      if (!own && !child.limits.admit('console', consoleBytes(method, params), this.activeChildren(session, now), now)) {
+      if (!child.limits.admit('console', consoleBytes(method, params), this.activeChildren(session, now), now)) {
         // An error, a failed assertion or an exception is kept beyond the
         // budget, as a failed request is (see admitChildRequest).
         if (!(isConsoleError(method, params) && session.childErrors.take(1, now))) {
-          // A worker's line has a copy in its page's Log, kept instead (see keepsCopy).
-          if (child.type === 'worker' && method === 'Runtime.consoleAPICalled') {
-            child.refusedLines.add(copyText(params));
-            if (child.refusedLines.size > 200) child.refusedLines.delete(child.refusedLines.values().next().value);
-          }
+          this.noteRefusedLine(child, method, params);
           this.childOverLimit(session, child, 'console');
           return;
         }

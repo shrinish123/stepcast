@@ -3886,24 +3886,27 @@ test("a quieted console stays off: turning it on again would make Chrome send it
   await recorder.stopAll();
 });
 
-test("the page's own worker's console is not limited; another worker's line left out by its budget keeps its copy", async () => {
+test("a worker's line left out by its budget keeps its copy; the page's own worker keeps all of its copies", async () => {
   const host = fakeHost();
   const recorder = new Recorder(host);
   await recorder.start(tab());
   const session = recorder.sessions.get(7);
   session.topOrigin = 'https://app.test';
-  attachChild('OWN', 'worker', 'https://app.test/w.js');
   attachChild('CDN', 'worker', 'https://cdn.test/w.js');
-  await Promise.all([released('OWN'), released('CDN')]);
-  host.sent = [];
-  for (let n = 0; n < 100; n += 1) emitFrom('OWN', 'Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value: `own ${n}` }] });
-  await until(() => host.sent.filter((m) => m.params.args?.[0]?.value?.startsWith('own')).length === 100);
-  assert.notEqual(session.children.get('OWN').console, 'off');
+  attachChild('OWN', 'worker', 'https://app.test/w.js');
+  await Promise.all([released('CDN'), released('OWN')]);
   for (let n = 0; n < 40; n += 1) emitFrom('CDN', 'Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value: `cdn ${n}` }] });
   host.sent = [];
-  emitFrom(null, 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: 'cdn 39', timestamp: Date.now(), workerId: 'T-CDN' } });
-  emitFrom(null, 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: 'cdn 0', timestamp: Date.now(), workerId: 'T-CDN' } });
+  const copy = (text, workerId, url) => ({ entry: { source: 'worker', level: 'info', text, url, timestamp: Date.now(), workerId } });
+  emitFrom(null, 'Log.entryAdded', copy('cdn 39', 'T-CDN', 'https://cdn.test/w.js'));
+  emitFrom(null, 'Log.entryAdded', copy('cdn 0', 'T-CDN', 'https://cdn.test/w.js'));
   assert.deepEqual(host.sent.map((m) => m.params.entry.text), ['cdn 39'], 'only the copy of the line left out');
+  // The page's own worker, flooding: quieted, and every copy of its lines kept, as main keeps them.
+  for (let n = 0; n < 150; n += 1) emitFrom('OWN', 'Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value: `own ${n}` }] });
+  assert.equal(session.children.get('OWN').console, 'off');
+  host.sent = [];
+  for (let n = 0; n < 100; n += 1) emitFrom(null, 'Log.entryAdded', copy(`own copy ${n}`, 'T-OWN', 'https://app.test/w.js'));
+  assert.equal(host.sent.length, 100);
   await recorder.stopAll();
 });
 

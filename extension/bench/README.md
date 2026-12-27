@@ -268,7 +268,8 @@ or the workers. The service and shared workers are said not recorded.
   8 MiB in all), and its fair share of the children active in the last
   5 s (30 messages, 12 requests, 256 KiB a second). Errors, failed
   assertions, exceptions and failed requests are kept beyond those, 10 a
-  second each. The page's own worker's console is not limited. One far
+  second each. A worker's lines its budget left out keep their copies in
+  the page's Log, all of them for the page's own worker. One far
   over its console budget has its console turned off at the source; one
   over its request budget for 3 s running is let go of, but never the
   page's own worker.
