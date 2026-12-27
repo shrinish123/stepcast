@@ -6,7 +6,7 @@
 //! missing when one is.
 
 use super::har;
-use super::model::{ConsoleMessage, ConsoleSource, Recording, Request, ResponseBody};
+use super::model::{ConsoleMessage, ConsoleSource, Recording, Request, ResponseBody, Target};
 use crate::protocol::Millis;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -178,6 +178,7 @@ fn network_row(rec: &Recording, index: usize, r: &Request, start: Millis) -> Val
         "from": r.served_from,
         "urlCut": r.url_cut,
         "df": r.debugger_free,
+        "target": target(r.target.as_ref()),
         "detail": r.detail.is_some(),
         "wire": r.detail.as_ref().is_some_and(|d| d.wire_request_headers.is_some()),
         "bodyCut": r.detail.as_ref().is_some_and(|d| d.body_cut),
@@ -288,7 +289,17 @@ fn console_row(index: usize, m: &ConsoleMessage, start: Millis, requests: &HashM
         "depth": m.depth,
         "request": m.request.as_deref().and_then(|id| requests.get(id)).map(|i| format!("request-{}", i + 1)),
         "problem": m.is_problem(),
+        "target": target(m.target.as_ref()),
     })
+}
+
+/// The frame on another site or the worker a row came from, for its tag:
+/// `{type, label, origin}`, or null for the tab's own document.
+fn target(target: Option<&Target>) -> Value {
+    target.map_or(
+        Value::Null,
+        |t| json!({"type": t.kind, "label": t.label(), "origin": t.origin}),
+    )
 }
 
 #[cfg(test)]
@@ -338,6 +349,48 @@ mod tests {
                 .iter()
                 .all(|e| e["response"]["content"].get("text").is_none())
         );
+    }
+
+    #[test]
+    fn rows_say_which_frame_or_worker_they_came_from() {
+        let worker = json!({"type": "service_worker", "origin": "http://127.0.0.1:4100"});
+        let records = vec![
+            cdp(
+                1.0,
+                "Network.requestWillBeSent",
+                json!({"requestId": "1", "type": "Fetch",
+                "request": {"method": "GET", "url": "https://a.test/api", "headers": {}}}),
+            ),
+            cdp(
+                2.0,
+                "Network.requestWillBeSent",
+                json!({"requestId": "2", "type": "Fetch",
+                "request": {"method": "GET", "url": "http://127.0.0.1:4100/sw", "headers": {}},
+                "stepcastTarget": worker}),
+            ),
+            cdp(
+                3.0,
+                "Runtime.consoleAPICalled",
+                json!({"type": "log",
+                "args": [{"type": "string", "value": "hi"}], "stepcastTarget": worker}),
+            ),
+            cdp(
+                4.0,
+                "Runtime.consoleAPICalled",
+                json!({"type": "log",
+                "args": [{"type": "string", "value": "hi"}]}),
+            ),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let rows = network(&rec)["rows"].clone();
+        assert_eq!(rows[0]["target"], Value::Null);
+        assert_eq!(
+            rows[1]["target"],
+            json!({"type": "service_worker", "label": "service worker", "origin": "http://127.0.0.1:4100"})
+        );
+        let console = unpack(&console_packed(&rec))["rows"].clone();
+        assert_eq!(console[0]["target"]["label"], "service worker");
+        assert_eq!(console[1]["target"], Value::Null);
     }
 
     #[test]

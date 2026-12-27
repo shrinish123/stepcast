@@ -14,6 +14,7 @@ use crate::redact::MASK;
 use crate::report;
 use crate::report::model::{
     ConsoleLevel, ConsoleMessage, ConsoleSource, DETAILED_REQUESTS, Entry, Headers, Recording, Request,
+    Target,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -299,6 +300,8 @@ pub fn summary(loaded: &Loaded, report: Option<&Path>, first: usize) -> Value {
         })),
         "video": video(loaded),
         "debugger_free": debugger_free(rec),
+        "not_recorded": not_recorded(rec),
+        "not_recorded_omitted": rec.not_recorded_omitted,
         "environment": environment(rec),
         "screenshots_skipped": rec
             .skipped_shots
@@ -605,7 +608,32 @@ pub fn request_row(loaded: &Loaded, index: usize, request: &Request) -> Value {
         "served_from": request.served_from,
         "type": request.resource_type,
         "duration_ms": request.duration().map(round),
+        "target": target_json(request.target.as_ref()),
     })
+}
+
+/// The frame on another site or the worker a request or console message
+/// came from, `{type, origin}` (type as Chrome names it: iframe, worker,
+/// service_worker, shared_worker), or null for the tab's own document.
+pub fn target_json(target: Option<&Target>) -> Value {
+    target.map_or(Value::Null, |t| json!({"type": t.kind, "origin": t.origin}))
+}
+
+/// The frames on other sites and workers whose requests and console
+/// messages were not recorded, and why; `target` is null when the
+/// extension said so of them all.
+fn not_recorded(rec: &Recording) -> Vec<Value> {
+    rec.not_recorded
+        .iter()
+        .map(|missing| {
+            json!({
+                "t_ms": round((missing.at - rec.started_at).max(0.0)),
+                "target": target_json(missing.target.as_ref()),
+                "reason": missing.reason,
+                "count": missing.count,
+            })
+        })
+        .collect()
 }
 
 /// Results are cut to about this many bytes as sent: a tool's JSON goes out
@@ -674,6 +702,7 @@ pub fn request_detail(loaded: &Loaded, index: usize, request: &Request) -> Value
         "failed": request.failed(),
         "canceled": request.canceled,
         "served_from": request.served_from,
+        "target": target_json(request.target.as_ref()),
         "mime_type": request.mime_type,
         "wait_ms": request.responded_at.map(|at| round((at - request.started_at).max(0.0))),
         "duration_ms": request.duration().map(round),
@@ -819,6 +848,7 @@ pub fn console_row(loaded: &Loaded, index: usize, message: &ConsoleMessage) -> V
             ConsoleSource::Network => "network",
         },
         "text": clip(&message.text, MAX_TEXT),
+        "target": target_json(message.target.as_ref()),
     })
 }
 
@@ -999,6 +1029,111 @@ pub(crate) mod tests {
 
     fn loaded(paths: &Paths) -> Loaded {
         load(SESSION, &paths.session(SESSION)).unwrap()
+    }
+
+    /// Requests and console messages of a frame on another site and of
+    /// workers say where they came from, redacted as the page's own, and
+    /// the summary lists those that could not be recorded.
+    #[test]
+    fn frames_and_workers_are_named_and_redacted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path());
+        let id = "2026-12-27T10-00-00-000-t7";
+        let mut store = SessionStore::new(paths.sessions());
+        let frame = json!({"type": "iframe", "origin": "http://127.0.0.1:4200"});
+        let worker = json!({"type": "service_worker", "origin": "http://127.0.0.1:4100"});
+        let cdp = |t: f64, method: &str, params: Value| FromExtension::Cdp {
+            session: id.into(),
+            t: 1_766_570_400_000.0 + t,
+            method: method.into(),
+            params,
+        };
+        let msgs = [
+            FromExtension::SessionStart {
+                limits: Vec::new(),
+                session: id.into(),
+                t: 1_766_570_400_000.0,
+                url: "http://127.0.0.1:4100/".into(),
+                title: "Shop".into(),
+                request: None,
+            },
+            cdp(
+                10.0,
+                "Network.requestWillBeSent",
+                json!({"requestId": "9.1", "type": "Fetch",
+                "request": {"method": "POST", "url": "http://127.0.0.1:4200/pay?token=SECRET_FRAME_Q",
+                    "headers": {"Authorization": "Bearer SECRET_FRAME_AUTH"},
+                    "postData": "{\"password\":\"SECRET_FRAME_BODY\"}"},
+                "stepcastTarget": frame}),
+            ),
+            cdp(
+                20.0,
+                "Network.loadingFinished",
+                json!({"requestId": "9.1", "stepcastTarget": frame}),
+            ),
+            cdp(
+                30.0,
+                "Network.requestWillBeSent",
+                json!({"requestId": "8.1", "type": "Fetch",
+                "request": {"method": "GET", "url": "http://127.0.0.1:4100/sw?api_key=SECRET_SW_Q"},
+                "stepcastTarget": worker}),
+            ),
+            cdp(
+                40.0,
+                "Runtime.consoleAPICalled",
+                json!({"type": "log", "args": [
+                {"type": "string", "value": "password"}, {"type": "string", "value": "SECRET_SW_PW"}],
+                "stepcastTarget": worker}),
+            ),
+            cdp(
+                50.0,
+                "Target.notRecorded",
+                json!({"reason": "it closed before it could be followed",
+                "stepcastTarget": {"type": "shared_worker", "origin": "http://127.0.0.1:4100"}}),
+            ),
+            FromExtension::SessionEnd {
+                session: id.into(),
+                t: 1_766_570_401_000.0,
+                reason: "stopped".into(),
+            },
+        ];
+        for msg in msgs {
+            store.handle(msg).unwrap();
+        }
+        let events = fs::read_to_string(paths.session(id).join(EVENTS_FILE)).unwrap();
+        assert!(!events.contains("SECRET"), "{events}");
+        assert!(
+            events.contains("\"origin\":\"http://127.0.0.1:4200\""),
+            "{events}"
+        );
+        let loaded = load(id, &paths.session(id)).unwrap();
+        let rec = &loaded.recording;
+        let rows: Vec<Value> = rec
+            .requests
+            .iter()
+            .enumerate()
+            .map(|(i, r)| request_row(&loaded, i, r))
+            .collect();
+        assert_eq!(rows[0]["target"], frame);
+        assert_eq!(rows[0]["url"], "http://127.0.0.1:4200/pay?token=[redacted]");
+        assert_eq!(rows[1]["target"], worker);
+        assert_eq!(request_detail(&loaded, 0, &rec.requests[0])["target"], frame);
+        let console = console_row(&loaded, 0, &rec.console[0]);
+        assert_eq!(console["target"], worker);
+        assert_eq!(console["text"], "password [redacted]");
+        let value = summary(&loaded, None, 5);
+        assert_eq!(
+            value["not_recorded"],
+            json!([{"t_ms": 50, "target": {"type": "shared_worker", "origin": "http://127.0.0.1:4100"},
+                "reason": "it closed before it could be followed", "count": 1}])
+        );
+        assert_eq!(value["not_recorded_omitted"], 0);
+        // The page's own are of no frame or worker.
+        let (_tmp, paths) = sample_paths();
+        let sample = super::tests::loaded(&paths);
+        let row = request_row(&sample, 0, &sample.recording.requests[0]);
+        assert_eq!(row["target"], Value::Null);
+        assert_eq!(summary(&sample, None, 5)["not_recorded"], json!([]));
     }
 
     #[test]
