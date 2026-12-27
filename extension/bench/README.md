@@ -73,6 +73,14 @@ Pages in `bench/pages/`, served from 127.0.0.1 with their API by
 - `console`: 200 console calls a second of every kind, errors with stacks,
   uncaught errors and rejections.
 - `json`: a 2 MB JSON answer every 2 s and a 200 KB one every 500 ms.
+- `frames` (not in the default list; name it in `--scenarios`): a page
+  whose requests and console messages come from a frame on another site
+  (served by a second server, as `localhost`, so it runs in a process of
+  its own), a dedicated worker, a shared worker and a service worker. Each
+  makes three requests and three console calls every 500 ms, with secrets
+  in their URLs, headers, bodies, responses, console messages and errors
+  (`SECRET_<context>_<where>_7f3a9c21`), so a kept session (`--keep`) can
+  be searched for any that got through.
 
 ## What is measured
 
@@ -226,3 +234,33 @@ same dump):
 - A video more than doubles the cost again: about 60–80 ms/s more in the
   extension's process (decoding each screencast frame, encoding VP9) and
   30–55 ms/s more in the browser (a JPEG per screencast frame).
+
+### Frames on other sites and workers
+
+What recording a page's frames on other sites and its workers costs (issue
+#7: the recorder follows them as child sessions of the tab's), against
+`main` before it (b98836b), which recorded none of them. 27 Dec 2026, Chrome
+for Testing 160, 3 runs of 15 s each, medians [min–max], load average
+74–300. On `frames` main records 104–114 console messages in all (Chrome's
+copy of the dedicated worker's console in the page's Log) and nothing else
+of the frame or the workers.
+
+| scenario | variant | ext process CPU (OS) ms/s | worker CPU ms/s | browser CPU (OS) ms/s | all CPU (OS) ms/s | host CPU ms/s | host msgs/s | host KB/s | worker heap MB | ext RSS MB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| frames | main | 17.6 [14.7–23.1] | 1.72 | 37.8 [32.8–37.8] | 121 [111–125] | 0.66 | 7.7 | 4.3 | 0.79 | 82 |
+| frames | children | 37.5 [17.8–45.1] | 13.9 | 63.5 [50.4–71.7] | 174 [115–184] | 10.4 | 128 | 103 | 1.16 | 87 |
+| static | main | 58.4 [54.6–75.5] | 2.39 | 31.9 [28.0–36.0] | 141 [137–176] | 0.66 | 2.2 | 42 | 1.25 | 83 |
+| static | children | 75.7 [59.7–80.4] | 2.82 | 34.5 [31.4–38.3] | 174 [142–180] | 0.66 | 2.2 | 43 | 1.27 | 97 |
+
+- On `frames` the extension now records about 120 more events a second
+  (the frame's and the two workers' requests, bodies and console calls,
+  which main did not record), for about 20 ms/s more in the extension's
+  process and 25 ms/s more in the browser, which sends the debugger events:
+  about 0.17 ms of the extension's process per message, against 0.12 ms on
+  `console` (41.5 ms/s for 334 messages a second in the baseline).
+- On `static`, which has no frame on another site and no worker, the only
+  new work is one command at the start and a look at the browser's
+  targets at the start, after each load and at the stop: what reaches the
+  host is the same, and the CPU ranges of the two overlap at this load.
+- Each child session has its own buffer of response bodies, capped as the
+  tab's (64 MiB in all, 1 MiB a body); the recorder follows 64 at most.

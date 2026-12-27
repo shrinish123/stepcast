@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Embedded widget</title>
+<script src="/frames/context.js"></script>
+</head>
+<body>
+<p>A widget on another site.</p>
+<input id="card" placeholder="Card number">
+<script>
+  const poke = self.stepcastBench('IFRAME');
+  addEventListener('message', poke);
+</script>
+</body>
+</html>
