@@ -327,7 +327,7 @@ fn get_screenshot_returns_an_image() {
     let home = tempfile::tempdir().unwrap();
     record(home.path());
     let mut server = Server::start(home.path());
-    server.send(&call(1, "get_screenshot", json!({"step": 0})));
+    server.send(&call(1, "get_screenshot", json!({"step": 1})));
     let reply = server.next();
     let content = reply["result"]["content"].as_array().unwrap();
     assert_eq!(content.len(), 2, "{reply}");

@@ -794,6 +794,18 @@ impl ControlResponse {
     }
 }
 
+/// How the reason of a [`FailedSession`] that has not ended begins, after the
+/// session's name (see [`FailedSession::is_still_recording`]).
+pub const STILL_RECORDING: &str = "is still recording";
+
+impl FailedSession {
+    /// Whether the tab is still being recorded: a `stop` gave up waiting for it.
+    pub fn is_still_recording(&self) -> bool {
+        self.reason
+            .starts_with(&format!("session {} {STILL_RECORDING}", self.session))
+    }
+}
+
 /// A session that ended without a report, in a [`ControlResponse::Stopped`].
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct FailedSession {
@@ -809,6 +821,8 @@ pub struct FailedSession {
     ///   its report (...); build it with `stepcast report X`", when the
     ///   browser closed the connection or the host was stopped;
     /// - "saving session X: ...", when the session could not be saved;
+    /// - "session X is still recording: ..." or "session X was saved in DIR,
+    ///   but its report was not ready in time; ...", when a `stop` gave up;
     /// - "session X: the host hit an internal error while saving it ...".
     pub reason: String,
 }

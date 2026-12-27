@@ -1540,9 +1540,9 @@ pub const MAX_VIA: usize = 10;
 /// the addresses they passed on the step (`via`): the rows reported from
 /// the step until its screenshot was taken (redirects while it waited,
 /// which the step names the end of), or, without a screenshot, until the
-/// next step or note; and a row of the step's own address reported just
-/// before it (a page back from the back/forward cache is reported by
-/// Chrome a moment before the page says so). A step or note in between
+/// next step or note; and a row that ended at the step's own address
+/// reported just before it (a page back from the back/forward cache, or a
+/// redirect chain, is reported by Chrome a moment before the page says so). A step or note in between
 /// ends its reach either way. `timeline` is in time order.
 fn fold_page_changes(timeline: &mut Vec<Entry>) {
     let is_step = |entry: &Entry| matches!(entry, Entry::Step { .. } | Entry::Note { .. });
@@ -1558,16 +1558,22 @@ fn fold_page_changes(timeline: &mut Vec<Entry>) {
         else {
             continue;
         };
+        // Chrome names a new document without its #hash; the page with it.
+        let own = |url: &str| url == step_url || url == without_hash(step_url);
+        let mut via: Vec<String> = Vec::new();
         for j in (0..i).rev() {
             let before = &timeline[j];
             if is_step(before) || before.at() < at - PAGE_CHANGE_SLACK_MS {
                 break;
             }
-            if matches!(before, Entry::Navigation { url, count: 1, .. } if url == step_url) {
+            if let Entry::Navigation { url, first, .. } = before
+                && own(url)
+            {
                 folded[j] = true;
+                // A redirect chain that ended here: the pages it passed come first.
+                via.splice(0..0, first.iter().cloned());
             }
         }
-        let mut via: Vec<String> = Vec::new();
         for (j, after) in timeline.iter().enumerate().skip(i + 1) {
             match after {
                 _ if is_step(after) => break,
@@ -1581,7 +1587,7 @@ fn fold_page_changes(timeline: &mut Vec<Entry>) {
             }
         }
         via.dedup();
-        via.retain(|url| url != step_url);
+        via.retain(|url| !own(url));
         via.truncate(MAX_VIA);
         if !via.is_empty() {
             passed.push((i, via));
@@ -1597,6 +1603,11 @@ fn fold_page_changes(timeline: &mut Vec<Entry>) {
         index += 1;
         !folded[index - 1]
     });
+}
+
+/// `url` without its #hash.
+fn without_hash(url: &str) -> &str {
+    url.split_once('#').map_or(url, |(before, _)| before)
 }
 
 /// Moves each step's screenshot that was taken after a later step back to
@@ -3005,6 +3016,25 @@ pub(crate) mod tests {
             })
             .collect();
         assert_eq!(urls, [("https://app.test/poll", 0), ("https://app.test/next", 0)]);
+    }
+
+    #[test]
+    fn a_redirect_chain_that_ended_at_the_step_is_its_via() {
+        let rec = build(&[
+            start("https://app.test/"),
+            // An OAuth bounce Chrome reported as one row, before the page said so.
+            top_frame(1000.0, "https://app.test/login-auto"),
+            top_frame(1400.0, "https://partner.test/authorize"),
+            top_frame(1800.0, "https://app.test/callback?code=[redacted]"),
+            top_frame(2200.0, "https://app.test/app/home"),
+            navigate(1500.0, "https://app.test/app/home#welcome", Navigation::Open),
+            step_shot(2700.0, 1500.0),
+        ]);
+        assert_eq!(kinds(&rec), ["step", "shot"], "no row left beside the step");
+        assert!(matches!(
+            &rec.timeline[0],
+            Entry::Step { via, .. } if via == &["https://app.test/login-auto".to_string()]
+        ));
     }
 
     #[test]
