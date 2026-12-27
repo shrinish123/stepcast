@@ -62,7 +62,7 @@ test('the stylesheet covers text fields and pickers, but not hidden fields, butt
   assert.match(textRule, /-webkit-text-security: disc !important/);
   // On the same fields, so content/fields.js tells the covering from a page's own dots.
   assert.match(textRule, /--stepcast-covered: 1 !important/);
-  assert.match(textRule, /textarea \{/);
+  assert.match(textRule, /, textarea\):not\(\[data-stepcast-uncover\]\) \{/);
   for (const type of ['hidden', 'button', 'submit', 'checkbox', 'radio', 'range', 'color', 'file', 'image', 'reset']) {
     assert.ok(textRule.includes(`:not([type=${type}])`), type);
   }

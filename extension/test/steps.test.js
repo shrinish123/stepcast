@@ -1614,15 +1614,45 @@ test('a fill a page submits in the activation window of an act elsewhere is not 
   }
 });
 
-test('a field read while the screenshot covering is on is not made secret for good', () => {
+/**
+ * The screenshot covering (MASK_CSS in src/field-mask.js) over the page's
+ * own styles: a field shows discs and the marker unless it has the uncover
+ * attribute, read the moment styles are asked for. `covered()` turns it on
+ * and off; the elements get attribute setters that log what was set.
+ */
+function withCovering(page, ...elements) {
+  let on = false;
+  const log = [];
+  for (const el of elements) {
+    el.setAttribute = (name, value) => {
+      el.attrs[name] = String(value);
+      log.push(`set ${name}`);
+    };
+    el.removeAttribute = (name) => {
+      delete el.attrs[name];
+      log.push(`removed ${name}`);
+    };
+  }
+  page.context.getComputedStyle = (el) => ({
+    getPropertyValue: (name) => {
+      const covering = on && !el.hasAttribute('data-stepcast-uncover');
+      if (covering && name === '-webkit-text-security') return 'disc';
+      if (covering && name === '--stepcast-covered') return '1';
+      return el.style[name] ?? '';
+    },
+  });
+  return { covered: (value) => (on = value), log };
+}
+
+test('a field read while the screenshot covering is on is read through it, and not made secret for good', () => {
   const page = loadPage();
   const dest = new FakeElement('input', { attrs: { 'aria-label': 'Dest' }, props: { value: '' } });
-  // The covering shows every text field as discs, and says it is the recorder's.
-  dest.style['-webkit-text-security'] = 'disc';
-  dest.style['--stepcast-covered'] = '1';
-  assert.equal(page.context.__stepcastFields.isSecretField(dest), true, 'unsure for now: secret this once');
-  delete dest.style['-webkit-text-security'];
-  delete dest.style['--stepcast-covered'];
+  const covering = withCovering(page, dest);
+  covering.covered(true);
+  assert.equal(page.context.__stepcastFields.isSecretField(dest), false, 'plain under the discs');
+  assert.deepEqual(covering.log, ['set data-stepcast-uncover', 'removed data-stepcast-uncover']);
+  assert.equal(dest.hasAttribute('data-stepcast-uncover'), false);
+  covering.covered(false);
   page.fire('focusin', dest);
   page.fire('beforeinput', dest);
   dest.value = 'PASTEDTEXT';
@@ -1631,18 +1661,59 @@ test('a field read while the screenshot covering is on is not made secret for go
   assert.deepEqual(stepsSent(page), [['input', 'PASTEDTEXT']]);
 });
 
-test('under the covering a field keeps what it was read as without it: plain stays plain, dots stay secret', () => {
+test('a field the page masks while the covering is on is secret: what it looked like before does not stand', () => {
   const page = loadPage();
   const { isSecretField } = page.context.__stepcastFields;
+  const pin = new FakeElement('input', { attrs: { 'aria-label': 'Entry' }, props: { value: '' } });
   const plain = new FakeElement('input', { attrs: { 'aria-label': 'Dest' }, props: { value: '' } });
-  const dotted = new FakeElement('input', { attrs: { 'aria-label': 'Note' }, props: { value: '' } });
-  dotted.style['-webkit-text-security'] = 'disc';
-  assert.equal(isSecretField(plain), false);
-  assert.equal(isSecretField(dotted), true);
-  for (const el of [plain, dotted]) {
-    el.style['-webkit-text-security'] = 'disc';
-    el.style['--stepcast-covered'] = '1';
+  const covering = withCovering(page, pin, plain);
+  assert.equal(isSecretField(pin), false, 'plain before the capture');
+  covering.covered(true);
+  // The page shows it as dots during the capture (a class, a style, a PIN at its sixth digit).
+  pin.style['-webkit-text-security'] = 'disc';
+  assert.equal(isSecretField(pin), true);
+  assert.equal(isSecretField(plain), false, 'plain stays plain under the covering');
+});
+
+test('a covering that cannot be read through leaves the field unsure: secret this once, not for good', () => {
+  const page = loadPage();
+  const { isSecretField } = page.context.__stepcastFields;
+  const dest = new FakeElement('input', { attrs: { 'aria-label': 'Dest' }, props: { value: '' } });
+  withCovering(page, dest);
+  // A covering of an older extension, which has no uncover attribute.
+  dest.style['-webkit-text-security'] = 'disc';
+  dest.style['--stepcast-covered'] = '1';
+  assert.equal(isSecretField(dest), true);
+  delete dest.style['-webkit-text-security'];
+  delete dest.style['--stepcast-covered'];
+  assert.equal(isSecretField(dest), false);
+});
+
+test('a fill submitted after the person typed elsewhere, then clicked into the field, is sent', async () => {
+  const page = loadPage();
+  page.context.navigator = { userActivation: { isActive: true } };
+  const { form, field } = formWith(page, 'Username');
+  const search = new FakeElement('input', { attrs: { 'aria-label': 'Search' } });
+  page.fire('keydown', search, { key: 'a' });
+  await keyHandled();
+  page.fire('pointerdown', field);
+  page.fire('focusin', field);
+  page.fire('click', field);
+  fill(page, field, 'PMAFTERTYPING');
+  page.fire('submit', form);
+  assert.deepEqual(stepsSent(page).filter(([kind]) => kind === 'input'), [['input', 'PMAFTERTYPING']]);
+});
+
+test('a fill submitted after the person reached the field with Tab is sent; one after Tab and a click elsewhere is not', () => {
+  for (const clickElsewhere of [false, true]) {
+    const page = loadPage();
+    page.context.navigator = { userActivation: { isActive: true } };
+    const { form, field } = formWith(page, 'Username');
+    page.fire('keydown', new FakeElement('input', { attrs: { 'aria-label': 'Search' } }), { key: 'Tab' });
+    page.fire('focusin', field);
+    if (clickElsewhere) page.fire('click', new FakeElement('button', { text: 'Plain button' }));
+    fill(page, field, 'PMAFTERTAB');
+    page.fire('submit', form);
+    assert.deepEqual(stepsSent(page).filter(([kind]) => kind === 'input'), clickElsewhere ? [] : [['input', 'PMAFTERTAB']], String(clickElsewhere));
   }
-  assert.equal(isSecretField(plain), false);
-  assert.equal(isSecretField(dotted), true);
 });

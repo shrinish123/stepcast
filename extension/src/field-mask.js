@@ -40,8 +40,15 @@ const NO_FADE = 'transition: none !important;';
  */
 export const COVERED_MARKER = '--stepcast-covered';
 
+/**
+ * A field with this attribute is not covered: content/fields.js sets it for
+ * the moment it reads how the page itself styles a field during a capture,
+ * and content/replay.js leaves the change out of the replay.
+ */
+export const UNCOVER_ATTRIBUTE = 'data-stepcast-uncover';
+
 export const MASK_CSS =
-  `${TEXT_FIELDS}, textarea { -webkit-text-security: disc !important; ${COVERED_MARKER}: 1 !important; }\n` +
+  `:is(${TEXT_FIELDS}, textarea):not([${UNCOVER_ATTRIBUTE}]) { -webkit-text-security: disc !important; ${COVERED_MARKER}: 1 !important; }\n` +
   // A placeholder is the page's text, not the person's.
   `${TEXT_FIELDS}::placeholder, textarea::placeholder { -webkit-text-security: none !important; }\n` +
   `${PICKED_FIELDS} { color: transparent !important; text-shadow: none !important; ${NO_FADE} }`;

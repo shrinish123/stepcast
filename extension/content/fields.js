@@ -152,32 +152,44 @@
 
   /**
    * Whether what is typed into `el` is unsure: it was read while the
-   * recorder covered the fields for a screenshot, before any read without
-   * the covering. It is then taken as secret for that one question, and not
-   * remembered as secret.
+   * recorder covered the fields for a screenshot, and could not be read
+   * through the covering. It is then taken as secret for that one question,
+   * and not remembered as secret.
    */
   const UNSURE = 'unsure';
-
-  /** What masksText last read of each field without the screenshot covering. */
-  const uncoveredReads = new WeakMap();
 
   /**
    * A field styled to show dots for what is typed, like a password field.
    * The recorder's own covering for a screenshot (src/field-mask.js) shows
-   * every text field so, and says so with --stepcast-covered: while it is
-   * on, the last read without it stands, or UNSURE when there was none.
+   * every text field so, and says so with --stepcast-covered. While it is
+   * on, the field is read through it: the covering leaves out a field with
+   * data-stepcast-uncover, which is set for the read only (styles are
+   * computed again at once, and the replay leaves the change out). What the
+   * page does to the field meanwhile (a class, a style set during the
+   * capture) is so read as it is now, never from an earlier read.
    */
   function masksText(el) {
     try {
-      const style = getComputedStyle(el);
-      if (style.getPropertyValue('--stepcast-covered').trim() === '1') return uncoveredReads.get(el) ?? UNSURE;
-      const security = style.getPropertyValue('-webkit-text-security').trim();
-      const masks = security !== '' && security !== 'none';
-      uncoveredReads.set(el, masks);
-      return masks;
+      let style = getComputedStyle(el);
+      if (style.getPropertyValue('--stepcast-covered').trim() !== '1') return dotted(style);
+      el.setAttribute('data-stepcast-uncover', '');
+      try {
+        style = getComputedStyle(el);
+        // Still covered (a covering of an older version of this extension): unsure.
+        if (style.getPropertyValue('--stepcast-covered').trim() === '1') return UNSURE;
+        return dotted(style);
+      } finally {
+        el.removeAttribute('data-stepcast-uncover');
+      }
     } catch {
       return false;
     }
+  }
+
+  /** Whether `style` shows a field's text as dots. */
+  function dotted(style) {
+    const security = style.getPropertyValue('-webkit-text-security').trim();
+    return security !== '' && security !== 'none';
   }
 
   /**

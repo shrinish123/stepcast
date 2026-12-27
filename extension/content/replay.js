@@ -204,7 +204,22 @@
     for (const rule of rules) if (typeof rule?.rule === 'string') rule.rule = absoluteCss(rule.rule);
   }
 
+  /**
+   * Takes out of a mutation the attribute content/fields.js sets on a field
+   * for a moment during a screenshot (data-stepcast-uncover). Returns
+   * whether anything is left of it.
+   */
+  function withoutUncover(data) {
+    if (!Array.isArray(data.attributes)) return true;
+    data.attributes = data.attributes.filter((change) => {
+      if (change?.attributes && typeof change.attributes === 'object') delete change.attributes['data-stepcast-uncover'];
+      return !change?.attributes || Object.keys(change.attributes).length > 0;
+    });
+    return ['adds', 'removes', 'texts', 'attributes'].some((field) => (data[field]?.length ?? 0) > 0);
+  }
+
   function onEvent(event) {
+    if (event?.type === INCREMENTAL_SNAPSHOT && event.data?.source === MUTATION && !withoutUncover(event.data)) return;
     if (event?.type === INCREMENTAL_SNAPSHOT) {
       const data = event.data;
       if (data?.source === STYLE_SHEET_RULE) {
