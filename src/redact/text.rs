@@ -111,8 +111,9 @@ const LENIENT: GeneralPurposeConfig = GeneralPurposeConfig::new()
 
 /// HTML character references and JavaScript escapes for quotes and
 /// ampersands, decoded before the `key: value` pass so JSON inside an HTML
-/// attribute or a JavaScript string is read as JSON, and separators written
-/// as entities or in full width ([`WRITTEN_SEPARATORS`]).
+/// attribute or a JavaScript string is read as JSON. The first
+/// [`QUOTE_ENTITIES`] are those; the rest are separators written as entities
+/// or in full width, read by a pass of their own ([`Redactor::added_masks`]).
 const ENTITIES: [(&str, char); 21] = [
     ("&quot;", '"'),
     ("&#34;", '"'),
@@ -137,10 +138,14 @@ const ENTITIES: [(&str, char); 21] = [
     ("\u{FF1D}", '='),
 ];
 
-/// [`ENTITIES`] in one automaton: a text full of `&` (a long query string)
-/// is read once for all of them, not once for each.
+/// How many of [`ENTITIES`] stand for quotes and ampersands.
+const QUOTE_ENTITIES: usize = 11;
+
+/// The quote and ampersand [`ENTITIES`] in one automaton: a text full of `&`
+/// (a long query string) is read once for all of them, not once for each.
 static ENTITY_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
-    AhoCorasick::new(ENTITIES.iter().map(|(entity, _)| entity)).expect("entities form a valid automaton")
+    AhoCorasick::new(ENTITIES[..QUOTE_ENTITIES].iter().map(|(entity, _)| entity))
+        .expect("entities form a valid automaton")
 });
 
 /// The shortest text [`rules::PASSWORD_IN_PROSE`] can match: `passwd is 123456`.
@@ -153,13 +158,13 @@ const WRITTEN_SEPARATORS: [&str; 10] = [
 ];
 
 /// Whether `text` holds a separator written as an entity or in full width:
-/// each kind is looked for only where the text can hold it, entities only
-/// if it `may_hold_entities` (holds a `&`, as the caller may know already).
-fn has_written_separator(text: &str, may_hold_entities: bool) -> bool {
+/// each kind is looked for only where the text can hold it.
+fn has_written_separator(text: &str) -> bool {
     let (entities, full_width) = WRITTEN_SEPARATORS.split_at(8);
+    let bytes = text.as_bytes();
     // The first byte of both full-width separators in UTF-8.
-    (text.as_bytes().contains(&0xEF) && full_width.iter().any(|separator| text.contains(separator)))
-        || (may_hold_entities && entities.iter().any(|separator| text.contains(separator)))
+    (bytes.contains(&0xEF) && full_width.iter().any(|separator| text.contains(separator)))
+        || (bytes.contains(&b'&') && entities.iter().any(|separator| text.contains(separator)))
 }
 
 /// What a text is, where that changes how it is read.
@@ -357,6 +362,32 @@ impl Redactor {
 
     /// The passes of the text pipeline after the remembered values.
     fn text_passes(&mut self, text: &str, kind: TextKind) -> Option<String> {
+        let out = self.first_passes(text, kind);
+        // What the passes added later find is masked on top of what the
+        // others leave, never fed to them: a pass that masks a run glued to
+        // the next key (`…%257Dsession=…`, `#/reset/<token>pin=…`) or cuts a
+        // private key in two must not keep the others from finding them.
+        let count = self.count;
+        let added = self.added_masks(text);
+        self.count = count;
+        if added.is_empty() {
+            return out;
+        }
+        let base = out.clone().unwrap_or_else(|| text.to_string());
+        match with_masks(text, &base, added) {
+            Some(joined) if joined != base => {
+                self.count += joined
+                    .matches(MASK)
+                    .count()
+                    .saturating_sub(base.matches(MASK).count());
+                Some(joined)
+            }
+            _ => out,
+        }
+    }
+
+    /// The passes of the text pipeline, each on what the ones before it left.
+    fn first_passes(&mut self, text: &str, kind: TextKind) -> Option<String> {
         let mut out = None;
         // Which bytes the text holds, to skip the passes it cannot concern:
         // each pass below is skipped only when a byte it must find is absent.
@@ -372,14 +403,6 @@ impl Redactor {
             let next = self.redact_cookie_text(out.as_deref().unwrap_or(text), kind);
             then(&mut out, &mut bytes, next);
         }
-        // A private key in a text that may hold a hash route
-        // (`#/?key=-----BEGIN PRIVATE KEY-----…`): the URL pass would cut
-        // its BEGIN line from its body, which the key's shape then misses.
-        let current = out.as_deref().unwrap_or(text);
-        if bytes.any(b"#") && current.contains("PRIVATE KEY") {
-            let next = self.private_keys_masked(current);
-            then(&mut out, &mut bytes, next);
-        }
         // `://`, or a relative URL's `/`.
         if bytes.any(b"/") {
             let next = self.redact_urls_in_text(out.as_deref().unwrap_or(text));
@@ -387,13 +410,6 @@ impl Redactor {
         }
         let next = self.token_shapes_masked(out.as_deref().unwrap_or(text));
         then(&mut out, &mut bytes, next);
-        // "Your password is …": a `p` and white space at least, and as long
-        // as `passwd is 123456`.
-        let current = out.as_deref().unwrap_or(text);
-        if current.len() >= MIN_PASSWORD_IN_PROSE && bytes.any(b"pP") && bytes.any(b" \t\r\n") {
-            let next = self.passwords_in_prose_masked(current);
-            then(&mut out, &mut bytes, next);
-        }
         // Card numbers on their own: digits, thirteen at least (the pass
         // counts them first).
         if bytes.any(b"0123456789") {
@@ -415,13 +431,80 @@ impl Redactor {
             let next = self.mask_xml_elements(out.as_deref().unwrap_or(text));
             then(&mut out, &mut bytes, next);
         }
-        // A separator, also written as an entity (`&#58;`) or full width (`：`).
-        let current = out.as_deref().unwrap_or(text);
-        if bytes.any(b":=") || has_written_separator(current, bytes.has(b'&')) {
-            let next = self.mask_key_values(current);
+        // A separator.
+        if bytes.any(b":=") {
+            let next = self.mask_key_values(out.as_deref().unwrap_or(text));
             then(&mut out, &mut bytes, next);
         }
         out
+    }
+
+    /// The ranges of `text` the later passes mask, found in `text` as it
+    /// is: hash-router routes (`#/reset/<token>`), passwords told in a
+    /// sentence ("Your password is hunter22"), runs percent-encoded twice
+    /// (`token%253D…`), and `key: value` pairs with a separator written as an
+    /// entity or in full width (`password&#58; …`). What they find is
+    /// remembered; the caller counts the masks they add.
+    fn added_masks(&mut self, text: &str) -> Vec<Range<usize>> {
+        let mut ranges = Vec::new();
+        let bytes = text.as_bytes();
+        if bytes.contains(&b'#') && bytes.contains(&b'/') {
+            for caps in rules::HASH_ROUTE_IN_TEXT.captures_iter(text) {
+                let route = caps.get(1).expect("group 1");
+                if let Some(redacted) = self.url_changed(route.as_str())
+                    && let Some(masked) = masked_ranges(route.as_str(), &redacted)
+                {
+                    ranges.extend(
+                        masked
+                            .into_iter()
+                            .map(|r| route.start() + r.start..route.start() + r.end),
+                    );
+                }
+            }
+        }
+        if text.len() >= MIN_PASSWORD_IN_PROSE && rules::PASSWORD_IN_PROSE.is_match(text) {
+            for caps in rules::PASSWORD_IN_PROSE.captures_iter(text) {
+                let found = caps.get(1).expect("group 1");
+                let secret = found.as_str();
+                // `password is api_key: …` names the next key, not a password.
+                let names_a_key = text[found.end()..]
+                    .trim_start_matches([' ', '\t'])
+                    .starts_with([':', '=']);
+                if !names_a_key && !secret.contains(MASK) && rules::is_password_in_prose(secret) {
+                    self.remember_as(secret, rules::recall_for("password"));
+                    ranges.push(found.range());
+                }
+            }
+        }
+        if text.contains("%25") {
+            let twice = ["%257b%2522", "%255b%257b", "%255b%2522", "%253d"];
+            let runs: Vec<Range<usize>> = PERCENT_RUN
+                .captures_iter(text)
+                .filter_map(|caps| caps.get(1).map(|run| run.range()))
+                .collect();
+            for run in runs {
+                let encoded = &text[run.clone()];
+                let lower = encoded.to_ascii_lowercase();
+                if twice.iter().any(|escape| lower.contains(escape))
+                    && self.holds_encoded_secret(&Run {
+                        text,
+                        start: run.start,
+                        end: run.end,
+                    })
+                {
+                    self.remember_as(encoded, Recall::IfTokenLike);
+                    ranges.push(run);
+                }
+            }
+        }
+        if has_written_separator(text) && super::html::fits(text) {
+            let (decoded, offsets) = decode_entities(text, &ENTITIES);
+            for (span, key) in key_value_spans(&decoded) {
+                self.remember_key_value(&key, &decoded[span.clone()]);
+                ranges.push(offsets.source(span.start)..offsets.source(span.end));
+            }
+        }
+        ranges
     }
 
     /// Text that is JSON as a whole (a stringified object in a console message,
@@ -468,7 +551,6 @@ impl Redactor {
         let current = out.as_deref().unwrap_or(text);
         if current.contains('/') {
             let mut changes = Vec::new();
-            let mut route_changed = false;
             for caps in rules::RELATIVE_URL_IN_TEXT.captures_iter(current) {
                 let found = caps.get(1).expect("group 1");
                 // A path that ends inside a mask put in by the pass above
@@ -482,19 +564,10 @@ impl Redactor {
                     self.path_changed(path)
                 };
                 if let Some(redacted) = redacted {
-                    route_changed |= path.starts_with('#');
                     changes.push((range, redacted));
                 }
             }
-            // A hash route glued to the next key (`#/reset/<token>pin=…`)
-            // must not take the key with it.
-            out = match splice(current, changes) {
-                Some(masked) if route_changed => {
-                    let before = current.to_string();
-                    Some(self.keeping_key_values(&before, masked))
-                }
-                masked => masked.or(out),
-            };
+            out = splice(current, changes).or(out);
         }
         out
     }
@@ -538,49 +611,6 @@ impl Redactor {
         out
     }
 
-    /// Private keys ([`rules::TOKEN_SHAPES`]' PEM shape) masked on their own;
-    /// `None` when there is none.
-    fn private_keys_masked(&mut self, text: &str) -> Option<String> {
-        static PEM: LazyLock<Option<&'static rules::TokenShape>> = LazyLock::new(|| {
-            rules::TOKEN_SHAPES
-                .iter()
-                .find(|shape| shape.pattern.as_str().contains("PRIVATE KEY"))
-        });
-        let shape = (*PEM)?;
-        let changes: Vec<(Range<usize>, String)> = shape
-            .secrets(text)
-            .into_iter()
-            .filter(|span| text[span.clone()] != *MASK)
-            .map(|span| {
-                let masked = self.mask(&text[span.clone()]);
-                (span, masked)
-            })
-            .collect();
-        splice(text, changes)
-    }
-
-    /// Passwords told in a sentence ([`rules::PASSWORD_IN_PROSE`]), or
-    /// `None` when there is none. They are remembered as passwords are.
-    fn passwords_in_prose_masked(&mut self, text: &str) -> Option<String> {
-        // Most texts name no password: one search that allocates nothing.
-        if !rules::PASSWORD_IN_PROSE.is_match(text) {
-            return None;
-        }
-        let mut changes = Vec::new();
-        for caps in rules::PASSWORD_IN_PROSE.captures_iter(text) {
-            let found = caps.get(1).expect("group 1");
-            let secret = found.as_str();
-            // `password is api_key: …` names the next key, not a password.
-            let names_a_key = text[found.end()..]
-                .trim_start_matches([' ', '\t'])
-                .starts_with([':', '=']);
-            if !names_a_key && !secret.contains(MASK) && rules::is_password_in_prose(secret) {
-                changes.push((found.range(), self.mask_key("password", secret)));
-            }
-        }
-        splice(text, changes)
-    }
-
     /// Card numbers on their own in the text, or `None` when there is none
     /// (the text is not copied then). See [`card_spans`].
     pub(super) fn card_numbers_masked(&mut self, text: &str) -> Option<String> {
@@ -610,7 +640,7 @@ impl Redactor {
             .iter()
             .any(|prefix| text.contains(prefix))
         {
-            out = self.mask_runs(text, &BASE64_JSON, Recall::Never, |r, run| {
+            out = self.mask_runs(text, &BASE64_JSON, |r, run| {
                 let after = run.end;
                 let encoded = &run.text[run.start..run.end];
                 if run.text[after..].starts_with('.') {
@@ -626,27 +656,12 @@ impl Redactor {
         if current.contains('%') {
             // `{"`, `[{`, `["` or `=`, encoded once.
             let once = ["%7b%22", "%5b%7b", "%5b%22", "%3d"];
-            let masked = self.mask_runs(current, &PERCENT_RUN, Recall::Never, |r, run| {
+            let masked = self.mask_runs(current, &PERCENT_RUN, |r, run| {
                 let lower = run.text[run.start..run.end].to_ascii_lowercase();
                 once.iter().any(|escape| lower.contains(escape)) && r.holds_encoded_secret(&run)
             });
             if masked.is_some() {
                 out = masked;
-            }
-        }
-        // The same encoded twice (`token%253D…`, where each `%` is `%25`).
-        // Such a run is masked whole as before, but a run glued to the next
-        // key (`…%257Dsession=…`) would take the key with it, so the
-        // `key: value` pairs of the text it was found in are masked too.
-        let current = out.as_deref().unwrap_or(text);
-        if current.contains("%25") {
-            let twice = ["%257b%2522", "%255b%257b", "%255b%2522", "%253d"];
-            if let Some(masked) = self.mask_runs(current, &PERCENT_RUN, Recall::IfTokenLike, |r, run| {
-                let lower = run.text[run.start..run.end].to_ascii_lowercase();
-                twice.iter().any(|escape| lower.contains(escape)) && r.holds_encoded_secret(&run)
-            }) {
-                let before = current.to_string();
-                out = Some(self.keeping_key_values(&before, masked));
             }
         }
         out
@@ -660,27 +675,12 @@ impl Redactor {
         })
     }
 
-    /// `masked`, made from `before` by masking ranges of it, with the secrets
-    /// of the `key: value` pairs in `before` masked too. A pass that masks a
-    /// run glued to the next key (`…%257Dsession=…`, `#/reset/<token>pin=…`)
-    /// keeps the `key: value` pass from finding that key in what it leaves.
-    fn keeping_key_values(&mut self, before: &str, masked: String) -> String {
-        let Some(pairs) = self.mask_key_values(before) else {
-            return masked;
-        };
-        let Some(ranges) = masked_ranges(before, &pairs) else {
-            return masked;
-        };
-        with_masks(before, &masked, ranges).unwrap_or(masked)
-    }
-
     /// Masks the group-1 runs of `pattern` in `text` for which `holds_secret`
-    /// says so, remembering them as `recall` allows; `None` when it masks none.
+    /// says so; `None` when it masks none.
     fn mask_runs(
         &mut self,
         text: &str,
         pattern: &Regex,
-        recall: Recall,
         mut holds_secret: impl FnMut(&mut Self, Run) -> bool,
     ) -> Option<String> {
         let spans: Vec<Range<usize>> = pattern
@@ -697,7 +697,7 @@ impl Redactor {
             };
             if holds_secret(self, run) {
                 out.push_str(&text[last..span.start]);
-                out.push_str(&self.mask_as(&text[span.clone()], recall));
+                out.push_str(&self.mask_only(&text[span.clone()]));
                 last = span.end;
             }
         }
@@ -831,16 +831,15 @@ impl Redactor {
     /// `\u0022`-escaped quotes (`{&quot;password&quot;:&quot;…&quot;}`) are read
     /// as quotes.
     fn mask_key_values(&mut self, text: &str) -> Option<String> {
-        if !text.contains([':', '=']) && !has_written_separator(text, true) {
+        if !text.contains([':', '=']) {
             return None;
         }
         let bytes = text.as_bytes();
-        // `&`, `\`, or the first byte of a full-width separator.
-        let has_entities = (bytes.contains(&b'&') || bytes.contains(&b'\\') || bytes.contains(&0xEF))
+        let has_entities = (bytes.contains(&b'&') || bytes.contains(&b'\\'))
             && super::html::fits(text)
             && ENTITY_MATCHER.is_match(text);
         let (secrets, spans): (Vec<(String, String)>, Vec<Range<usize>>) = if has_entities {
-            let (decoded, offsets) = decode_entities(text);
+            let (decoded, offsets) = decode_entities(text, &ENTITIES[..QUOTE_ENTITIES]);
             key_value_spans(&decoded)
                 .into_iter()
                 .map(|(span, key)| {
@@ -863,19 +862,26 @@ impl Redactor {
         let mut last = 0;
         for ((key, secret), span) in secrets.iter().zip(spans) {
             out.push_str(&text[last..span.start]);
-            out.push_str(&self.mask_key(key, secret));
-            // A passphrase read over several words (`swordfish sent to
-            // server`): its first word, the value as a one-word reading
-            // would have it, is remembered too.
-            if let Some((first, _)) = secret.split_once(' ')
-                && rules::may_hold_passphrase(key)
-            {
-                self.remember_as(first, rules::recall_for(key));
-            }
+            self.remember_key_value(key, secret);
+            self.count += 1;
+            out.push_str(MASK);
             last = span.end;
         }
         out.push_str(&text[last..]);
         Some(out)
+    }
+
+    /// Remembers the secret of a `key: value` pair as its key allows. A
+    /// passphrase read over several words (`swordfish sent to server`) has
+    /// its first word, the value as a one-word reading would have it,
+    /// remembered too.
+    fn remember_key_value(&mut self, key: &str, secret: &str) {
+        self.remember_as(secret, rules::recall_for(key));
+        if let Some((first, _)) = secret.split_once(' ')
+            && rules::may_hold_passphrase(key)
+        {
+            self.remember_as(first, rules::recall_for(key));
+        }
     }
 }
 
@@ -1272,8 +1278,9 @@ fn secret_span(
     let secret = &text[span.clone()];
     let ordinary = secret.is_empty()
         || is_masked(secret)
-        // A label in UI strings: `auth.login.password: Password`.
-        || rules::is_label_of(key, secret)
+        // A label in UI strings, under a dotted path or quoted:
+        // `auth.login.password: Password`, `"password": "Password"`.
+        || ((!bare || key.contains('.')) && rules::is_label_of(key, secret))
         // Already masked by the URL pass, and followed by punctuation: `token=[redacted]>`.
         || (secret.starts_with(MASK) && !secret[MASK.len()..].contains(char::is_alphanumeric))
         // A GraphQL variable, a template or a format placeholder:
@@ -1324,6 +1331,10 @@ fn passphrase_end(text: &str, value: Range<usize>) -> usize {
         // Punctuation ends one only before white space or the end of the
         // text: in `session.token=…` the dot joins a key.
         let after = &rest[len..];
+        // A word before `:` or `=` is the next key (`password: foo token = x`).
+        if after.trim_start_matches([' ', '\t']).starts_with([':', '=']) {
+            break;
+        }
         let ends_word = after.is_empty()
             || after.starts_with(char::is_whitespace)
             || (after.starts_with(['.', ',', ';', '!', '?', ')', '"', '\''])
@@ -1418,14 +1429,17 @@ fn credential_after_scheme(text: &str, value: Range<usize>, bare: bool) -> Optio
 
 /// `text` with [`ENTITIES`] decoded, and where its bytes came from in
 /// `text`, so spans found in the decoded text can be masked in the original.
-fn decode_entities(text: &str) -> (String, EscapeMap) {
+fn decode_entities(text: &str, entities: &[(&str, char)]) -> (String, EscapeMap) {
     let mut decoded = String::with_capacity(text.len());
     let mut map = EscapeMap::default();
     let mut at = 0;
-    while let Some(found) = text[at..].find(['&', '\\', '\u{FF1A}', '\u{FF1D}']) {
+    let full_width = entities.len() > QUOTE_ENTITIES;
+    while let Some(found) = text[at..]
+        .find(|c: char| c == '&' || c == '\\' || (full_width && matches!(c, '\u{FF1A}' | '\u{FF1D}')))
+    {
         let i = at + found;
         decoded.push_str(&text[at..i]);
-        match ENTITIES.iter().find(|(entity, _)| text[i..].starts_with(entity)) {
+        match entities.iter().find(|(entity, _)| text[i..].starts_with(entity)) {
             Some((entity, c)) => {
                 map.push(decoded.len(), i, c.len_utf8(), entity.len());
                 decoded.push(*c);
@@ -2214,7 +2228,7 @@ pub(super) mod tests {
 
     #[test]
     fn entities_map_back_to_the_original() {
-        let (decoded, offsets) = decode_entities("a&quot;é&amp;b");
+        let (decoded, offsets) = decode_entities("a&quot;é&amp;b", &ENTITIES);
         assert_eq!(decoded, "a\"é&b");
         // Each character of the decoded text, and its end.
         let starts: Vec<usize> = [0, 1, 2, 4, 5, 6].iter().map(|&at| offsets.source(at)).collect();

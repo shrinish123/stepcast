@@ -1170,7 +1170,7 @@ fn backup_codes_and_random_strings_under_tokens() {
         let out = json(input.clone());
         assert_eq!(out["tokens"], json!([MASK, MASK]), "{input}");
     }
-    let kept = json!({"tokens": ["Hello", "world", "2024", "##ing"]});
+    let kept = json!({"tokens": ["Hello", "world", "42", "##ing"]});
     assert_eq!(json(kept.clone()), kept);
 }
 

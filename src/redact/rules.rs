@@ -1341,15 +1341,22 @@ pub static URL_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Relative URLs inside free text: a path with a query or fragment
-/// (`/login?next=…`, `/cb#access_token=…`), a path under a reset,
-/// verification or invitation segment (`/reset-password/<token>`), or a
-/// hash-router route (`#/reset/<token>`, `#!/cb?token=…`). Group 1 is
+/// (`/login?next=…`, `/cb#access_token=…`), or a path under a reset,
+/// verification or invitation segment (`/reset-password/<token>`). Group 1 is
 /// the URL. It starts at the start of the text or after whitespace, a quote, a
 /// bracket or `=`, so the paths inside an absolute URL are not found again,
 /// and ends before a backslash, so an escaped quote after it is kept whole.
 pub static RELATIVE_URL_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?:^|[\s"'(\[=,])((?:#!?)?/[A-Za-z0-9._~!$*+,;:@%/-]*(?:[?#][^\s"'<>`)\]\\]*)?)"#)
+    Regex::new(r#"(?:^|[\s"'(\[=,])(/[A-Za-z0-9._~!$*+,;:@%/-]*(?:[?#][^\s"'<>`)\]\\]*)?)"#)
         .expect("relative url pattern is valid")
+});
+
+/// Hash-router routes inside free text (`navigate #/reset/<token>`,
+/// `#!/cb?token=…`), found as [`RELATIVE_URL_IN_TEXT`] finds paths. Group 1
+/// is the route, with its `#`.
+pub static HASH_ROUTE_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:^|[\s"'(\[=,])(#!?/[A-Za-z0-9._~!$*+,;:@%/-]*(?:[?#][^\s"'<>`)\]\\]*)?)"#)
+        .expect("hash route pattern is valid")
 });
 
 /// Decodes `%XX` escapes and `+`; invalid escapes are kept as they are.
