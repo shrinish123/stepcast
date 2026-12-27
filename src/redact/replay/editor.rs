@@ -731,6 +731,7 @@ impl ReplayPage {
             .filter(|(_, parked)| parked.due <= until)
             .map(|(&line, _)| line)
             .collect();
+        let mut released = HashSet::new();
         for line in lines {
             let busy = self.edits.busy.get(&line).copied().unwrap_or(f64::NEG_INFINITY);
             let parked = self.edits.parked.get_mut(&line).expect("a line found just now");
@@ -750,6 +751,7 @@ impl ReplayPage {
                 }
                 // Whole nodes, done with: what is still being typed on the
                 // line is in a node held on its own.
+                released.insert(id);
                 due.push((
                     id,
                     Hold {
@@ -769,7 +771,7 @@ impl ReplayPage {
             due.retain(|&(id, hold)| {
                 let busy = edits.busy.get(&hold.line).copied().unwrap_or(f64::NEG_INFINITY);
                 let cap = hold.first + MAX_HOLD_MS;
-                if hold.capped || busy <= until || cap <= until {
+                if hold.capped || busy <= until || cap <= until || released.contains(&id) {
                     return true;
                 }
                 let parked = edits.parked.entry(hold.line).or_insert(Parked {
