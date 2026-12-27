@@ -902,6 +902,12 @@ fn response_body(r: &mut Redactor, params: &mut Map<String, Value>) {
     if !base64 {
         // How many containers a cut JSON body left open ([`super::repair::close_json`]).
         let mut cut_open = 0;
+        // The start of a member's name the cut came in (`…, "la`).
+        let cut_name = if truncated {
+            cut_member_name(body)
+        } else {
+            String::new()
+        };
         // A body sent only in part may end inside a secret, and a piece of
         // a token is not shaped like one: what follows the last delimiter
         // goes, so no half-token is left to read.
@@ -939,7 +945,7 @@ fn response_body(r: &mut Redactor, params: &mut Map<String, Value>) {
                 mask_html_in_strings(r, &mut value);
             }
             r.redact_value(&mut value);
-            r.adding(|r| mask_values_of_cut_pairs(r, &mut value, cut_open));
+            r.adding(|r| mask_values_of_cut_pairs(r, &mut value, cut_open, &cut_name));
             // Read parsed, so an escape (`\n`) does not join the word after it.
             if r.aws_event {
                 r.mask_aws_secrets(&mut value);
@@ -972,7 +978,14 @@ fn response_body(r: &mut Redactor, params: &mut Map<String, Value>) {
 /// when it is a token shape or remembered (and is remembered, as such a
 /// value is anywhere), or random-looking ([`looks_random`]: masked only,
 /// since nothing says it is a secret).
-fn mask_values_of_cut_pairs(r: &mut Redactor, value: &mut Value, open: usize) {
+///
+/// When the cut came inside the next member's name, a name that cannot
+/// become one of the fields that name a value (`"la`, the start of
+/// `label`) says the pair was not cut: nothing is masked then.
+fn mask_values_of_cut_pairs(r: &mut Redactor, value: &mut Value, open: usize, cut_name: &str) {
+    if !cut_name.is_empty() && !super::NAME_FIELDS.iter().any(|field| field.starts_with(cut_name)) {
+        return;
+    }
     let mut container = value;
     for _ in 0..open {
         let next = match container {
@@ -1000,6 +1013,21 @@ fn mask_values_of_cut_pairs(r: &mut Redactor, value: &mut Value, open: usize) {
         };
         let Some(next) = next else { return };
         container = next;
+    }
+}
+
+/// The start of a member's name a JSON body was cut in (`{"value": "…",
+/// "na` gives `na`), or nothing.
+fn cut_member_name(body: &str) -> String {
+    let Some(quote) = body.rfind('"') else {
+        return String::new();
+    };
+    let name = &body[quote + 1..];
+    let before = body[..quote].trim_end();
+    if before.ends_with(',') && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        name.to_string()
+    } else {
+        String::new()
     }
 }
 
@@ -1834,6 +1862,8 @@ mod tests {
                 "Zz9Yy8Xx7Ww6",
             ),
             (r#"[{"value":"Zz9Yy8Xx7Ww6"}]"#, false, "Zz9Yy8Xx7Ww6"),
+            // Cut inside a name that is not one of a pair's (`label`).
+            (r#"[{"value":"Zz9Yy8Xx7Ww6","la"#, true, "Zz9Yy8Xx7Ww6"),
             // A value with other fields after it is no name and value pair.
             (
                 r#"[{"value":"vSUayJwFS2vocolE","label":"résumé","no"#,
