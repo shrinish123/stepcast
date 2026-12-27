@@ -106,7 +106,7 @@ class FakeElement {
 }
 
 /** Events that leave shadow roots; the others stay in the tree they start in. */
-const COMPOSED = new Set(['click', 'input', 'keydown', 'focusin', 'focusout']);
+const COMPOSED = new Set(['click', 'beforeinput', 'input', 'keydown', 'focusin', 'focusout']);
 
 function fakeRuntime(id = 'extension-id') {
   const runtime = {
@@ -152,7 +152,9 @@ function loadPage({ fields = true, frame = false, performance, navigation } = {}
      * seen by the document, or, if it does not leave shadow roots and
      * `target` is in one, by that root only.
      */
-    fire(type, target, { trusted = true, ...fields } = {}) {
+    fire(type, target, { trusted = true, beforeinput = true, ...fields } = {}) {
+      // Typing comes with a beforeinput first; execCommand('insertText') does not (`beforeinput: false`).
+      if (type === 'input' && trusted && beforeinput) page.fire('beforeinput', target, fields);
       const path = [];
       for (let node = target; node; node = node instanceof FakeShadowRoot ? node.host : node.parentNode) {
         path.push(node);
@@ -364,8 +366,12 @@ test('typing sent as the page goes away says so; other steps do not', () => {
   const field = new FakeElement('input', { attrs: { name: 'query' }, props: { value: '' } });
   page.fire('focusin', field);
   field.value = 'shoes';
+  page.fire('input', field);
   page.fire('change', field);
+  // The browser says it is about to change, then changes it.
+  page.fire('beforeinput', field);
   field.value = 'red shoes';
+  page.fire('input', field, { beforeinput: false });
   page.window.dispatch('pagehide', { isTrusted: true });
   assert.deepEqual(
     page.sent.map((m) => [m.kind, m.value ?? null, m.leaving ?? false]),
@@ -382,6 +388,7 @@ test('typing sent as the page goes away says so; other steps do not', () => {
   const box = new FakeElement('input', { attrs: { name: 'query' }, props: { value: '' } });
   inner.fire('focusin', box);
   box.value = 'socks';
+  inner.fire('input', box);
   inner.window.dispatch('pagehide', { isTrusted: true });
   assert.equal(inner.sent.length, 1);
   assert.equal(inner.sent[0].leaving, undefined);
@@ -448,6 +455,7 @@ test('fields and forms inside an open shadow root are recorded once focus goes i
   const form = new FakeElement('form', { parent: root, attrs: { 'aria-label': 'Sign in' } });
   const email = new FakeElement('input', { parent: form, attrs: { name: 'email' }, props: { value: 'sam@app.test' } });
   page.fire('focusin', email);
+  page.fire('input', email);
   page.fire('change', email);
   page.fire('submit', form);
   assert.deepEqual(page.sent.map((m) => [m.kind, m.value]), [['input', 'sam@app.test'], ['submit', undefined]]);
@@ -606,6 +614,7 @@ test('whether an editor or field is marked is noted when typed in, not when sent
   const field = new FakeElement('input', { attrs: { name: 'title' }, parent: panel, props: { value: '' } });
   form.fire('focusin', field);
   field.value = 'private title';
+  form.fire('input', field);
   field.parentElement = null;
   field.parentNode = null;
   form.window.dispatch('pagehide', { isTrusted: true });
@@ -618,6 +627,7 @@ test('a field marked when it got focus is redacted at its change, after the mark
   const field = new FakeElement('input', { attrs: { name: 'title' }, parent: panel, props: { value: '' } });
   page.fire('focusin', field);
   field.value = 'private title';
+  page.fire('input', field);
   delete panel.attrs['data-stepcast-mask'];
   page.fire('change', field);
   assert.deepEqual(page.sent.map((m) => m.value), ['[redacted]']);
@@ -699,6 +709,7 @@ test('a field in a shadow root under a marked element is redacted', () => {
   const root = new FakeShadowRoot(new FakeElement('my-field', { parent: panel }));
   const input = new FakeElement('input', { attrs: { name: 'title' }, parent: root, props: { value: 'shadow text' } });
   page.fire('focusin', input);
+  page.fire('input', input);
   page.fire('change', input);
   assert.equal(page.sent.at(-1).value, '[redacted]');
 });
@@ -745,10 +756,12 @@ test('typing in a focused field with no change event yet is sent when disarmed o
     const pin = new FakeElement('input', { attrs: { name: 'pin' }, props: { value: '' } });
     page.fire('focusin', pin);
     pin.value = '1234';
+    page.fire('input', pin);
     page.fire('change', pin);
     page.fire('focusout', pin);
     page.fire('focusin', field);
     field.value = 'Quarterly plan';
+    page.fire('input', field);
     leave(page);
     assert.deepEqual(page.sent.map((m) => m.value), ['[redacted]', 'Quarterly plan']);
   }
@@ -759,6 +772,7 @@ test('a field whose change was reported is not reported again', () => {
   const field = new FakeElement('input', { attrs: { name: 'title' }, props: { value: '' } });
   page.fire('focusin', field);
   field.value = 'Plan';
+  page.fire('input', field);
   page.fire('change', field);
   page.context.__stepcastDisarm();
   assert.deepEqual(page.sent.map((m) => m.value), ['Plan']);
@@ -973,6 +987,7 @@ test('a field focused as a password stays secret once shown as text', () => {
   field.type = 'text';
   field.attrs.type = 'text';
   field.value = 'PWTOGGLE_secret1';
+  page.fire('input', field);
   page.fire('change', field);
   assert.equal(page.sent[0].value, '[redacted]');
 });
@@ -1216,4 +1231,360 @@ test('a document that took the place of the last one arrives as a replace', asyn
   const page = loadPage({ performance: timing(1000), navigation });
   await injected();
   assert.equal(pageReports(page)[0].how, 'replace');
+});
+
+test('a value a script wrote into a focused field is no typing: not a step, and it hides no page change', async () => {
+  const navigation = fakeNavigation();
+  const page = loadPage({ performance: timing(1000), navigation });
+  await injected();
+  // A made-up focusin is ignored; a focus() the script made is not, but nothing was typed.
+  const forged = new FakeElement('input', { props: { value: '' } });
+  page.fire('focusin', forged, { trusted: false });
+  forged.value = 'zzz';
+  const field = new FakeElement('input', { attrs: { 'aria-label': 'Amount' }, props: { value: '' } });
+  page.fire('focusin', field);
+  field.value = 'FORGEDVALUE';
+  navigation.dispatch('currententrychange', { isTrusted: true, navigationType: 'push', from: { index: 0 } });
+  page.window.dispatch('pagehide', { isTrusted: true });
+  assert.deepEqual(page.sent.filter((m) => m.stepcast === 'step'), []);
+  assert.equal(pageReports(page).at(-1).typing, undefined);
+});
+
+test('Enter in a field outside a form reports what was typed before the page acts on it', async () => {
+  const navigation = fakeNavigation();
+  const page = loadPage({ performance: timing(1000), navigation });
+  await injected();
+  const field = new FakeElement('input', { attrs: { type: 'search' }, props: { value: '' } });
+  page.fire('focusin', field);
+  field.value = 'enter';
+  page.fire('input', field);
+  page.fire('keydown', field, { key: 'Enter' });
+  // Chrome fires change at Enter too: what was typed is one step.
+  page.fire('change', field);
+  navigation.dispatch('currententrychange', { isTrusted: true, navigationType: 'push', from: { index: 0 } });
+  const sent = page.sent.filter((m) => m.stepcast === 'step' || m.stepcast === 'page').slice(1);
+  assert.deepEqual(sent.map((m) => [m.stepcast, m.value ?? null, m.typing ?? false]), [
+    ['step', 'enter', false],
+    ['page', null, false],
+  ]);
+});
+
+test('typing is reported on the page it was typed on, though a click changed the address first', () => {
+  const page = loadPage();
+  const field = new FakeElement('input', { attrs: { type: 'search' }, props: { value: '' } });
+  page.fire('focusin', field);
+  field.value = 'cast';
+  page.fire('input', field);
+  // A suggestion that keeps the focus in the field, and opens its page.
+  page.location.href = 'https://app.test/item/2';
+  page.window.dispatch('pagehide', { isTrusted: true });
+  assert.equal(page.sent.at(-1).url, 'https://app.test/page');
+});
+
+/** The steps sent so far, as [kind, value]. */
+const stepsSent = (page) => page.sent.filter((m) => m.stepcast === 'step').map((m) => [m.kind, m.value ?? null]);
+
+test('text a script inserted with execCommand is no typing: no step, and no page change hidden', async () => {
+  const navigation = fakeNavigation();
+  const page = loadPage({ performance: timing(1000), navigation });
+  await injected();
+  const field = new FakeElement('input', { attrs: { 'aria-label': 'Amount' }, props: { value: '' } });
+  page.fire('focusin', field);
+  // execCommand('insertText') makes a trusted input with no beforeinput.
+  field.value = 'FORGEDEXEC';
+  page.fire('input', field, { beforeinput: false });
+  navigation.dispatch('currententrychange', { isTrusted: true, navigationType: 'push', from: { index: 0 } });
+  page.fire('change', field);
+  page.window.dispatch('pagehide', { isTrusted: true });
+  const box = editor('', { 'aria-label': 'Note' });
+  box.textContent = 'FORGEDEDIT';
+  page.fire('input', box, { beforeinput: false });
+  page.fire('focusout', box);
+  assert.deepEqual(stepsSent(page), []);
+  assert.equal(pageReports(page).at(-1).typing, undefined);
+});
+
+test('Enter sends what a password manager filled in; a value a script wrote is not sent by Enter alone', () => {
+  const page = loadPage();
+  const user = new FakeElement('input', { attrs: { 'aria-label': 'Username' }, props: { value: '' } });
+  page.fire('focusin', user);
+  // The manager fills it, saying so with events of its own.
+  user.value = 'ana.pm';
+  page.fire('input', user, { trusted: false });
+  page.fire('change', user, { trusted: false });
+  page.fire('keydown', user, { key: 'Enter' });
+  // A page that writes a value by itself, then the person presses Enter.
+  const amount = new FakeElement('input', { attrs: { 'aria-label': 'Amount' }, props: { value: '' } });
+  page.fire('focusin', amount);
+  amount.value = 'FORGEDENTER';
+  page.fire('keydown', amount, { key: 'Enter' });
+  assert.deepEqual(stepsSent(page), [['input', 'ana.pm']]);
+});
+
+test('a fill is no typing until Enter: it is not sent as the page goes away', () => {
+  const page = loadPage();
+  const user = new FakeElement('input', { attrs: { 'aria-label': 'Username' }, props: { value: '' } });
+  page.fire('focusin', user);
+  user.value = 'bo.pm';
+  page.fire('input', user, { trusted: false });
+  page.window.dispatch('pagehide', { isTrusted: true });
+  assert.deepEqual(stepsSent(page), []);
+});
+
+test('a submit sends what was typed in the focused field of its form, and nothing a script filled in', () => {
+  const page = loadPage();
+  const form = new FakeElement('form');
+  const amount = new FakeElement('input', { attrs: { 'aria-label': 'Amount' }, parent: form, props: { value: '' } });
+  form.contains = (el) => el === amount;
+  // form.requestSubmit() with no act of the person's: a filled value is not sent.
+  page.fire('focusin', amount);
+  amount.value = 'FORGEDRS';
+  page.fire('input', amount, { trusted: false });
+  page.fire('submit', form);
+  // Typed, then submitted.
+  page.fire('beforeinput', amount);
+  amount.value = 'FORGEDRS 12';
+  page.fire('input', amount, { beforeinput: false });
+  page.fire('submit', form);
+  assert.deepEqual(stepsSent(page), [['submit', null], ['input', 'FORGEDRS 12'], ['submit', null]]);
+});
+
+/** Lets what a key press's handlers did be read, as the listener reads it once they have run. */
+const keyHandled = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+test('Enter sends a value an input mask wrote as keys were pressed', async () => {
+  const page = loadPage();
+  const phone = new FakeElement('input', { attrs: { 'aria-label': 'Phone' }, props: { value: '' } });
+  page.fire('focusin', phone);
+  for (const digit of '555') {
+    page.fire('keydown', phone, { key: digit });
+    phone.value += digit;
+    await keyHandled();
+  }
+  page.fire('keydown', phone, { key: 'Enter' });
+  assert.deepEqual(stepsSent(page), [['input', '555']]);
+});
+
+test('Enter in a text area makes a line, not a step; the text is one step when the person leaves', () => {
+  const page = loadPage();
+  const notes = new FakeElement('textarea', { attrs: { 'aria-label': 'Notes' }, props: { value: '' } });
+  page.fire('focusin', notes);
+  for (const [i, line] of ['line one', 'line two'].entries()) {
+    page.fire('beforeinput', notes);
+    notes.value += (i ? '\n' : '') + line;
+    page.fire('input', notes, { beforeinput: false });
+    page.fire('keydown', notes, { key: 'Enter' });
+  }
+  page.fire('change', notes);
+  assert.deepEqual(stepsSent(page), [['input', 'line one line two']]);
+});
+
+test('the same chat message sent twice is two steps', () => {
+  const page = loadPage();
+  const box = new FakeElement('input', { attrs: { 'aria-label': 'Message' }, props: { value: '' } });
+  page.fire('focusin', box);
+  for (const text of ['yes', 'yes']) {
+    page.fire('beforeinput', box);
+    box.value = text;
+    page.fire('input', box, { beforeinput: false });
+    page.fire('keydown', box, { key: 'Enter' });
+    // The page sends it and clears the box.
+    box.value = '';
+  }
+  assert.deepEqual(stepsSent(page), [['input', 'yes'], ['input', 'yes']]);
+});
+
+test('a field the browser autofilled is a step at its change, typed or not', () => {
+  const page = loadPage();
+  const card = new FakeElement('input', { attrs: { 'aria-label': 'City' }, props: { value: '' } });
+  card.matches = (selector) => selector === ':autofill' || FakeElement.prototype.matches.call(card, selector);
+  page.fire('focusin', card);
+  card.value = 'Pune';
+  page.fire('change', card);
+  assert.deepEqual(stepsSent(page), [['input', 'Pune']]);
+});
+
+test('an element of the page named __stepcast does not stop the listener', () => {
+  const page = loadPage();
+  // Named access: <div id="__stepcast"> shows up as a global.
+  page.context.__stepcast = new FakeElement('div', { attrs: { id: '__stepcast' } });
+  page.inject();
+  page.fire('click', new FakeElement('button', { text: 'Go on' }));
+  assert.equal(page.sent.at(-1).kind, 'click');
+});
+
+test('text a page inserts itself as the person pastes or drops into an editor is typing', () => {
+  const page = loadPage();
+  const box = editor('', { 'aria-label': 'Chat2' });
+  // Its paste handler inserts plain text with execCommand: an input with no beforeinput.
+  page.fire('paste', box);
+  box.textContent = 'PASTEDTEXT';
+  page.fire('input', box, { beforeinput: false });
+  page.fire('focusout', box);
+  // The same outside a paste is a script's, and is not sent.
+  const other = editor('', { 'aria-label': 'Note' });
+  page.fire('drop', box);
+  other.textContent = 'FORGEDEDIT';
+  page.fire('input', other, { beforeinput: false });
+  page.fire('focusout', other);
+  assert.deepEqual(stepsSent(page), [['input', 'PASTEDTEXT']]);
+});
+
+test('a paste is over once its handlers have run: a later execCommand is no typing', async () => {
+  const page = loadPage();
+  const box = editor('', { 'aria-label': 'Chat2' });
+  page.fire('paste', box);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  box.textContent = 'FORGEDLATER';
+  page.fire('input', box, { beforeinput: false });
+  page.fire('focusout', box);
+  assert.deepEqual(stepsSent(page), []);
+});
+
+test('a value an input mask wrote as keys were pressed is sent as its page goes away', async () => {
+  const page = loadPage();
+  const phone = new FakeElement('input', { attrs: { 'aria-label': 'Phone' }, props: { value: '' } });
+  page.fire('focusin', phone);
+  for (const digit of '5551234567') {
+    page.fire('keydown', phone, { key: digit });
+    phone.value = digit === '7' ? '555-123-4567' : phone.value + digit;
+    await keyHandled();
+  }
+  page.window.dispatch('pagehide', { isTrusted: true });
+  // A value a script wrote with no key pressed is not.
+  const other = loadPage();
+  const amount = new FakeElement('input', { attrs: { 'aria-label': 'Amount' }, props: { value: '' } });
+  other.fire('focusin', amount);
+  amount.value = 'FORGEDLEAVE';
+  other.fire('input', amount, { trusted: false });
+  other.window.dispatch('pagehide', { isTrusted: true });
+  assert.deepEqual(stepsSent(page), [['input', '555-123-4567']]);
+  assert.deepEqual(stepsSent(other), []);
+});
+
+test('the same message typed again is sent again when the person clicks away', () => {
+  const page = loadPage();
+  const box = new FakeElement('input', { attrs: { 'aria-label': 'Message' }, props: { value: '' } });
+  page.fire('focusin', box);
+  page.fire('beforeinput', box);
+  box.value = 'yes';
+  page.fire('input', box, { beforeinput: false });
+  page.fire('keydown', box, { key: 'Enter' });
+  box.value = '';
+  // Typed again a key at a time, then left by a click elsewhere.
+  for (const typedSoFar of ['y', 'ye', 'yes']) {
+    page.fire('beforeinput', box);
+    box.value = typedSoFar;
+    page.fire('input', box, { beforeinput: false });
+  }
+  page.fire('change', box);
+  assert.deepEqual(stepsSent(page), [['input', 'yes'], ['input', 'yes']]);
+});
+
+test('clearing a search field with its cancel button is a step', () => {
+  const page = loadPage();
+  const find = new FakeElement('input', { attrs: { type: 'search', 'aria-label': 'Find' }, props: { value: 'findme' } });
+  page.fire('focusin', find);
+  // The cancel button empties it as the mouse is released, with an input and no beforeinput.
+  page.fire('mouseup', find);
+  find.value = '';
+  page.fire('input', find, { beforeinput: false });
+  page.fire('change', find);
+  assert.deepEqual(stepsSent(page), [['input', '']]);
+});
+
+test('a value reported at Enter is not reported again by events the browser sends after it', () => {
+  const page = loadPage();
+  const name = new FakeElement('input', { attrs: { 'aria-label': 'Name' }, props: { value: '' } });
+  page.fire('focusin', name);
+  page.fire('beforeinput', name);
+  name.value = '日本';
+  page.fire('input', name, { beforeinput: false });
+  page.fire('keydown', name, { key: 'Enter' });
+  // An IME may say it is about to change the field once more, and change nothing.
+  page.fire('beforeinput', name);
+  page.fire('change', name);
+  assert.deepEqual(stepsSent(page), [['input', '日本']]);
+});
+
+test('a value a script writes after a key that writes nothing is not sent as the page goes away', async () => {
+  const page = loadPage();
+  const amount = new FakeElement('input', { attrs: { 'aria-label': 'Amount' }, props: { value: '' } });
+  page.fire('focusin', amount);
+  page.fire('keydown', amount, { key: 'Shift' });
+  await keyHandled();
+  amount.value = 'KEYEDFORGE';
+  page.window.dispatch('pagehide', { isTrusted: true });
+  assert.deepEqual(stepsSent(page), []);
+});
+
+test('what the page does to a field after Enter reported it is not a second step', async () => {
+  for (const after of ['WORLD-REWRITTEN', '']) {
+    const page = loadPage();
+    const field = new FakeElement('input', { attrs: { 'aria-label': 'Amount' }, props: { value: '' } });
+    page.fire('focusin', field);
+    for (const typedSoFar of ['w', 'wo', 'wor', 'worl', 'world']) {
+      page.fire('keydown', field, { key: typedSoFar.at(-1) });
+      page.fire('beforeinput', field);
+      field.value = typedSoFar;
+      page.fire('input', field, { beforeinput: false });
+      await keyHandled();
+    }
+    page.fire('keydown', field, { key: 'Enter' });
+    field.value = after;
+    page.window.dispatch('pagehide', { isTrusted: true });
+    assert.deepEqual(stepsSent(page), [['input', 'world']], after);
+  }
+});
+
+test('a code box that submits itself at its last digit sends its code with the submit', async () => {
+  const page = loadPage();
+  const form = new FakeElement('form');
+  const code = new FakeElement('input', { attrs: { 'aria-label': 'Code box' }, parent: form, props: { value: '' } });
+  form.contains = (el) => el === code;
+  page.fire('focusin', code);
+  for (const digit of '4829') {
+    page.fire('keydown', code, { key: digit });
+    code.value += digit;
+    // At the last digit the page submits the form while the key is pressed.
+    if (code.value.length === 4) page.fire('submit', form);
+    await keyHandled();
+  }
+  assert.deepEqual(stepsSent(page), [['input', '4829'], ['submit', null]]);
+});
+
+test('a script that empties a search field makes no step; the cancel button does', () => {
+  const page = loadPage();
+  const find = new FakeElement('input', { attrs: { type: 'search', 'aria-label': 'Find' }, props: { value: 'preset' } });
+  page.fire('focusin', find);
+  // focus(), execCommand('selectAll'), execCommand('delete'): no pointer on it.
+  find.value = '';
+  page.fire('input', find, { beforeinput: false });
+  page.fire('change', find);
+  assert.deepEqual(stepsSent(page), []);
+});
+
+test('a key that writes nothing makes no insertion a script makes into the field typing', () => {
+  const page = loadPage();
+  const box = editor('', { 'aria-label': 'Note' });
+  page.fire('keydown', box, { key: 'Shift' });
+  box.textContent = 'TIMERKEYFORGE';
+  page.fire('input', box, { beforeinput: false });
+  page.fire('focusout', box);
+  assert.deepEqual(stepsSent(page), []);
+});
+
+test('a fill submitted by a click the person made happen is sent with the submit; one with no act of theirs is not', () => {
+  for (const isActive of [true, false]) {
+    const page = loadPage();
+    page.context.navigator = { userActivation: { isActive } };
+    const form = new FakeElement('form');
+    const email = new FakeElement('input', { attrs: { 'aria-label': 'Email' }, parent: form, props: { value: '' } });
+    form.contains = (el) => el === email;
+    page.fire('focusin', email);
+    email.value = 'pm@example.test';
+    page.fire('input', email, { trusted: false });
+    page.fire('submit', form);
+    assert.deepEqual(stepsSent(page), isActive ? [['input', 'pm@example.test'], ['submit', null]] : [['submit', null]]);
+  }
 });

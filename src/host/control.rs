@@ -49,6 +49,10 @@ const START_TIMEOUT: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(15)
 };
+/// What a `start` that waited that long fails with. The extension may still
+/// begin, and the host cannot always stop it then (see `Host::late_start`).
+const START_TOO_LATE: &str = "the extension did not start recording in time; \
+     if it starts late it may keep recording: run `stepcast stop`";
 /// How long `stop` waits for the extension to end the recorded sessions.
 const STOP_TIMEOUT: Duration = if cfg!(test) {
     Duration::from_secs(3)
@@ -383,6 +387,18 @@ pub(crate) fn serve_when_free(
     outbox: Outbox,
     retry: Duration,
 ) -> ControlSlot {
+    serve_when_free_pausing(path, host, outbox, retry, || thread::sleep(LOCK_RETRY))
+}
+
+/// [`serve_when_free`], with what it does between two tries for a socket
+/// being probed, so that a test can end the probe there.
+fn serve_when_free_pausing(
+    path: PathBuf,
+    host: Arc<Mutex<Host>>,
+    outbox: Outbox,
+    retry: Duration,
+    pause: impl FnMut(),
+) -> ControlSlot {
     let state = Arc::new(Mutex::new(SlotState::default()));
     let connections = Arc::new(Connections::default());
     let slot = ControlSlot {
@@ -419,7 +435,7 @@ pub(crate) fn serve_when_free(
     };
     // A failure to open or lock the file is left to the thread below to report.
     if let Ok(file) = open_ownership_file(&path)
-        && let Ok(true) = lock_past_probes(&file, || thread::sleep(LOCK_RETRY))
+        && let Ok(true) = lock_past_probes(&file, pause)
     {
         match serve_slot(&path, file) {
             Ok(()) => return slot,
@@ -536,9 +552,7 @@ fn start(
         // failed to: the host remembers the request (see `Host::late_start`).
         None => {
             lock(host, "host").abandon_start(id);
-            answer
-                .try_recv()
-                .map_err(|_| anyhow::anyhow!("the extension did not start recording in time"))
+            answer.try_recv().map_err(|_| anyhow::anyhow!("{START_TOO_LATE}"))
         }
     }
 }
@@ -1390,6 +1404,21 @@ mod tests {
         // A host that keeps the socket is given up on.
         let second = open_ownership_file(&path).unwrap();
         assert!(!lock_past_probes(&second, || {}).unwrap());
+
+        // A starting host serves through such a probe before it goes on.
+        drop(file);
+        let probe = File::open(ownership_file(&path)).unwrap();
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_SH) }, 0);
+        let mut probe = Some(probe);
+        let slot = serve_when_free_pausing(
+            path,
+            f.host.clone(),
+            f.outbox.clone(),
+            Duration::from_millis(10),
+            || drop(probe.take()),
+        );
+        assert!(slot.is_serving());
     }
 
     #[test]
@@ -1790,7 +1819,8 @@ mod tests {
         let (_, id) = f.captured.wait_for_start();
         let reply = client.join().unwrap();
         assert!(
-            matches!(&reply, ControlResponse::Error { message } if message.contains("in time")),
+            matches!(&reply, ControlResponse::Error { message }
+                if message.contains("in time") && message.ends_with("run `stepcast stop`")),
             "{reply:?}"
         );
         id
@@ -1810,6 +1840,14 @@ mod tests {
         let id = start_that_times_out(&f);
         f.extension_sends(answering(id, "late"));
         assert!(f.captured.messages().contains(&ToExtension::Stop));
+        // It becomes the latest session: its report says why it is there.
+        f.host.lock().unwrap().flush();
+        let paths = f.host.lock().unwrap().paths.clone();
+        let events = fs::read_to_string(paths.session("late").join("events.jsonl")).unwrap();
+        assert!(
+            events.contains("had given up") && events.contains("stopped it"),
+            "{events}"
+        );
     }
 
     #[test]
