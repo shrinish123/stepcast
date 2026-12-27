@@ -1418,6 +1418,7 @@ mod tests {
         // A start that asked for redaction off gets what the extension says.
         host.note_start_redaction(6, false);
         host.receive(started("s2", 6, false)).unwrap();
+        host.flush();
         let first = read_records(&paths.sessions().join("s1")).unwrap();
         assert!(
             matches!(&first[0], Record::SessionStart { redacted: true, url, .. } if !url.contains("abc123secret"))
