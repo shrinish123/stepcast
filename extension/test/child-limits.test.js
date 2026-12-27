@@ -46,6 +46,15 @@ test('console messages are limited by their size too', () => {
   assert.ok(big > 512 * 1024);
 });
 
+test('a child far over its budget within one second is hot at once', () => {
+  const limits = new ChildLimits(0);
+  for (let i = 0; i < 100; i += 1) limits.admit('console', 100, 1, i * 5);
+  assert.equal(limits.isHot('console'), true, '100 in half a second, 30 let in');
+  const steady = new ChildLimits(0);
+  for (let i = 0; i < 60; i += 1) steady.admit('console', 100, 1, i * 15);
+  assert.equal(steady.isHot('console'), false, 'twice its budget for under a second is not');
+});
+
 test('a child refused enough, HOT_SECONDS seconds running, is hot; a quiet second ends the streak', () => {
   const limits = new ChildLimits(0);
   let t = 0;
@@ -53,9 +62,11 @@ test('a child refused enough, HOT_SECONDS seconds running, is hot; a quiet secon
     for (let i = 0; i < sent; i += 1) limits.admit('console', 100, 1, t + (i * 900) / sent);
     t += 1000;
   };
-  for (let s = 0; s < HOT_SECONDS; s += 1) second(200);
+  // Over its budget by 40 a second: below HOT_BURST, so only a streak makes it hot.
+  // The first second's burst lets most in, so the streak starts with the second.
+  for (let s = 0; s <= HOT_SECONDS; s += 1) second(CHILD_CONSOLE + 40);
   assert.equal(limits.isHot('console'), false, 'the last second is counted once the next begins');
-  second(200);
+  second(CHILD_CONSOLE + 40);
   assert.equal(limits.isHot('console'), true);
   assert.equal(limits.isHot('request'), false);
   t += 3000;

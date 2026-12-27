@@ -13,10 +13,11 @@
 //   when it starts; console messages are also limited by their size;
 // - a console message it repeats (the same text and kinds of values) is
 //   sent once each FOLD_MS;
-// - one that stays over a budget for HOT_SECONDS seconds running is told to
-//   stop at the source (see src/recorder.js): Chrome delivers every event to
-//   the extension before it can be left out, which under a loaded CPU held
-//   up the page's own events by many seconds.
+// - one that stays over a budget for HOT_SECONDS seconds running, or goes
+//   far over it within one second (HOT_BURST), is told to stop at the
+//   source (see src/recorder.js): Chrome delivers every event to the
+//   extension before it can be left out, which under a loaded CPU held up
+//   the page's own events by many seconds.
 
 /** Console messages a second all children may send together, and one child at most. */
 export const ALL_CONSOLE = 30;
@@ -37,6 +38,13 @@ const KEPT_SIGNATURES = 64;
 export const HOT_SECONDS = 3;
 /** A second counts towards that when the child was refused at least this many times in it, by budget. */
 const HOT_REFUSALS = Object.freeze({ console: 20, request: 8 });
+/**
+ * Refusals within one second that make a child hot at once, without
+ * waiting HOT_SECONDS: one sending many times its budget (a worker logging
+ * a hundred lines a second) would otherwise pile up thousands of events in
+ * the extension, under a loaded CPU, before it is stopped.
+ */
+const HOT_BURST = Object.freeze({ console: 60, request: 24 });
 
 /** A token bucket: `rate` tokens a second, `burst` at most, full to begin with. */
 export class TokenBucket {
@@ -123,9 +131,10 @@ export class ChildLimits {
     hot.start = now;
   }
 
-  /** Whether the child has been over its `stream` budget for HOT_SECONDS seconds running. */
+  /** Whether the child has been over its `stream` budget for HOT_SECONDS seconds running, or far over it in this one. */
   isHot(stream) {
-    return this.hot[stream].seconds >= HOT_SECONDS;
+    const hot = this.hot[stream];
+    return hot.seconds >= HOT_SECONDS || hot.refused >= HOT_BURST[stream];
   }
 
   /** Whether a console message `signature` at `now` repeats one sent within FOLD_MS, to fold. */

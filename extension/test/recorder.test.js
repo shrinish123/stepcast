@@ -3506,17 +3506,19 @@ test("a child's requests past its rate are left out whole, and said once", async
   attachChild('F1', 'iframe', 'https://ads.test/');
   await released('F1');
   host.sent = [];
-  for (let n = 0; n < 100; n += 1) {
+  // Over its budget, but not so far that it is let go of (see the test of that).
+  for (let n = 0; n < 30; n += 1) {
     emitFrom('F1', 'Network.requestWillBeSent', { requestId: `p${n}`, type: 'Image', request: { method: 'GET', url: `https://ads.test/p?${n}` } });
   }
-  for (let n = 0; n < 100; n += 1) emitFrom('F1', 'Network.loadingFinished', { requestId: `p${n}` });
+  for (let n = 0; n < 30; n += 1) emitFrom('F1', 'Network.loadingFinished', { requestId: `p${n}` });
   const sent = (method) => host.sent.filter((m) => m.method === method).map((m) => m.params.requestId);
   const admitted = sent('Network.requestWillBeSent');
-  assert.ok(admitted.length > 0 && admitted.length < 30, `${admitted.length} of 100`);
+  assert.ok(admitted.length > 0 && admitted.length < 20, `${admitted.length} of 30`);
   assert.deepEqual(sent('Network.loadingFinished'), admitted, 'a request left out has none of its events sent');
   const notes = host.sent.filter((m) => m.method === 'Target.notRecorded');
   assert.deepEqual(notes.map((m) => m.params.reason), [THROTTLED]);
-  assert.equal(recorder.sessions.get(7).childDropped, 100 - admitted.length);
+  assert.equal(recorder.sessions.get(7).childDropped, 30 - admitted.length);
+  assert.equal(recorder.sessions.get(7).children.has('F1'), true);
   // The page's own requests are never limited.
   for (let n = 0; n < 50; n += 1) emitFrom(null, 'Network.requestWillBeSent', { requestId: `top${n}`, type: 'Fetch', request: { url: 'https://app.test/' } });
   assert.equal(host.sent.filter((m) => m.params.requestId?.startsWith('top')).length, 50);
@@ -3787,6 +3789,18 @@ test('a child repeating one console line without end is stopped at the source to
   child.limits.hot.console.start = Date.now();
   for (let n = 0; n < 50; n += 1) emitFrom('W1', 'Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value: 'same' }] });
   assert.equal(child.console, 'off');
+  assert.deepEqual(childCommands('W1').filter((m) => m.endsWith('.disable')), ['Runtime.disable', 'Log.disable']);
+  await recorder.stopAll();
+});
+
+test('a worker logging many times its budget is stopped at the source within its first second', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  attachChild('W1', 'worker', 'https://app.test/hot.js');
+  await released('W1');
+  for (let n = 0; n < 150; n += 1) emitFrom('W1', 'Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value: `hot ${n}` }] });
+  assert.equal(recorder.sessions.get(7).children.get('W1').console, 'off');
   assert.deepEqual(childCommands('W1').filter((m) => m.endsWith('.disable')), ['Runtime.disable', 'Log.disable']);
   await recorder.stopAll();
 });
