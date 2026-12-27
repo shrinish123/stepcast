@@ -345,7 +345,8 @@ test('a frame that loads in a recorded tab gets the step listener', async () => 
   listener({ stepcast: 'frame', protocol: PROTOCOL }, { tab: { id: 1 } }, (reply) => replies.push(reply));
   assert.deepEqual(replies, [{ recording: true }, { recording: false }]);
   await new Promise((resolve) => setTimeout(resolve, 600));
-  assert.deepEqual(browser.scripts.map((script) => [script.target.tabId, Boolean(script.files)]), [[2, true]]);
+  // The settle watcher into its top document, the step listener into all its frames.
+  assert.deepEqual(browser.scripts.map((script) => [script.target.tabId, Boolean(script.target.allFrames)]), [[2, false], [2, true]]);
   await worker.recorder.stopAll();
 });
 

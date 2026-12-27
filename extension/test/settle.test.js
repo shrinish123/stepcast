@@ -32,7 +32,7 @@ function settler() {
         calls.unwatched.push(watch);
       },
     },
-    { clock },
+    { clock, watches: 0 },
   );
   const lastWatch = () => calls.watches.at(-1).watch;
   /** content/settle.js saying the page is quiet for the latest watch. */
@@ -406,6 +406,70 @@ test('a new page asked for longer ago than the navigation cap no longer holds a 
   clock.advance(NETWORK_QUIET_MS);
   assert.deepEqual(calls.shots.map((shot) => shot.outcome), [SETTLED]);
   assert.equal(s.requests.size, 0, 'and it is forgotten');
+});
+
+test('a step just before a page load reaches the navigation cap stops waiting for it there', () => {
+  const { s, clock, calls, quiet, step } = settler();
+  step('click');
+  s.requestStarted('hung', { type: 'Document', document: true });
+  clock.advance(NAVIGATION_CAP_MS - 100);
+  step('click');
+  quiet();
+  clock.advance(100);
+  assert.equal(calls.shots.length, 1, 'only the first one: the network has not been quiet long enough');
+  clock.advance(NETWORK_QUIET_MS - 100);
+  assert.deepEqual(calls.shots.slice(1).map((shot) => [shot.outcome, shot.ms]), [[SETTLED, NETWORK_QUIET_MS]]);
+  assert.equal(clock.pending, 0);
+});
+
+test('a page load from before the lookback is dropped at the cap while the step still waits', () => {
+  const { s, clock, calls, quiet, step } = settler();
+  s.requestStarted('hung', { type: 'Document', document: true });
+  clock.advance(NAVIGATION_CAP_MS / 2);
+  assert.ok(NAVIGATION_CAP_MS / 2 > REQUEST_LOOKBACK_MS);
+  step('click');
+  quiet();
+  clock.advance(NAVIGATION_CAP_MS / 2 - 1);
+  assert.deepEqual(calls.shots, [], 'held past the settle cap by the page on its way');
+  clock.advance(1);
+  assert.deepEqual(calls.shots.map((shot) => [shot.outcome, shot.ms, shot.busy]), [[SETTLED, NAVIGATION_CAP_MS / 2, []]]);
+  assert.equal(clock.pending, 0);
+});
+
+test('a page load dropped at the cap leaves what else keeps the page busy', () => {
+  const { s, clock, calls, step } = settler();
+  s.requestStarted('hung', { type: 'Document', document: true });
+  clock.advance(NAVIGATION_CAP_MS / 2);
+  step('click');
+  clock.advance(NAVIGATION_CAP_MS / 2);
+  assert.deepEqual(calls.shots.map((shot) => [shot.outcome, shot.ms, shot.busy]), [[TIMED_OUT, NAVIGATION_CAP_MS / 2, ['dom']]]);
+});
+
+test('the network is quiet from the last request that ended, not from a page load dropped later', () => {
+  const { s, clock, calls, quiet, step } = settler();
+  s.requestStarted('hung', { type: 'Document', document: true });
+  clock.advance(NAVIGATION_CAP_MS - 1000);
+  step('click');
+  quiet();
+  s.requestStarted('data', { type: 'Fetch' });
+  clock.advance(900);
+  s.requestEnded('data');
+  clock.advance(100);
+  assert.deepEqual(calls.shots, [], 'dropped, but the request ended 100 ms ago');
+  clock.advance(NETWORK_QUIET_MS - 100);
+  assert.deepEqual(calls.shots.map((shot) => [shot.outcome, shot.ms]), [[SETTLED, 900 + NETWORK_QUIET_MS]]);
+});
+
+test('each recording counts its watches from a random number of its own', (t) => {
+  const numbers = [0.25, 0.5];
+  t.mock.method(Math, 'random', () => numbers.shift());
+  const watched = () => {
+    const watches = [];
+    const s = new Settler({ shoot() {}, watchPage: (watch) => watches.push(watch), unwatchPage() {} }, { clock: new FakeClock() });
+    s.step({ t: 1, kind: 'click' });
+    return watches;
+  };
+  assert.deepEqual([watched(), watched()], [[2 ** 30 + 1], [2 ** 31 + 1]]);
 });
 
 test('a document already shown before the step is not a navigation on its way', () => {

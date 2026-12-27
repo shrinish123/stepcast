@@ -156,7 +156,7 @@ const MAX_ASSET_URL = 4096;
 const ASSET_BUDGET_SLACK = 32 * 1024;
 /** The kinds of response that can be the page's assets. */
 const ASSET_RESPONSE_TYPES = new Set(['Image', 'Font', 'Stylesheet', 'Media', 'Other']);
-/** Injected with the step listener; tells when the page settled after a step (see src/settle.js). */
+/** Injected into the top frame with the step listener; tells when the page settled after a step (see src/settle.js). */
 const SETTLE_WATCHER = 'content/settle.js';
 
 // Attaching and enabling the domains wait for the page, which can be stuck in
@@ -512,6 +512,8 @@ class Session {
      */
     this.topFrame = null;
     this.topOrigin = null;
+    /** The read of the top frame's ID going on, or null. */
+    this.topFrameLookup = null;
     /** Counts the top-level documents the tab loaded while recorded. */
     this.document = 0;
     /**
@@ -713,7 +715,9 @@ export class Recorder {
     }
     // The host has its answer; nothing from here on throws.
     await Promise.all([this.noteEnvironment(session, 'start'), this.injectStepListener(session)]);
-    await this.findTopFrame(session);
+    // Waited for only at the end: a busy page can take up to the script
+    // timeout to answer, and neither the screenshot nor the video needs it.
+    const topFrame = this.findTopFrame(session);
     // Waited for, as before the merge: the recorder's start resolves with
     // the page recorded for the replay. (`stepcast start` is answered at the
     // session-start, before this.) On a page slow to snapshot, this holds
@@ -725,6 +729,7 @@ export class Recorder {
         noScreencast: session.debuggerFree ? NO_SCREENCAST : null,
       });
     }
+    await topFrame;
   }
 
   /** Times the screenshots of `session`'s steps. */
@@ -763,9 +768,17 @@ export class Recorder {
   /**
    * Learns the ID of the tab's top frame, so a request for a new top-level
    * document is told from one for a frame inside it. Without it, a click on
-   * a link is waited for like any other request, without the longer cap.
+   * a link is waited for like any other request, without the longer cap. One
+   * lookup runs at a time; a step taken while the ID is unknown asks again.
    */
-  async findTopFrame(session) {
+  findTopFrame(session) {
+    session.topFrameLookup ??= this.readTopFrame(session).finally(() => {
+      session.topFrameLookup = null;
+    });
+    return session.topFrameLookup;
+  }
+
+  async readTopFrame(session) {
     try {
       const { frameTree } = await withTimeout(
         chrome.debugger.sendCommand(session.target, 'Page.getFrameTree'),
@@ -778,7 +791,7 @@ export class Recorder {
         session.topOrigin = origin(frameTree.frame.url);
       }
     } catch {
-      // Learnt from the next top-level navigation instead.
+      // Asked again at the next step, or learnt from the next top-level navigation.
     }
   }
 
@@ -1031,6 +1044,8 @@ export class Recorder {
       this.post(session, messages.shotSkipped(session.id, Date.now(), `after ${message.kind}`, PAGE_LEFT));
       return;
     }
+    // Before the request the step may make, so a new page is told from a frame's.
+    if (session.topFrame === null && !session.debuggerFree) this.findTopFrame(session);
     session.settler.step({ t: message.t, kind: message.kind });
   }
 
@@ -1916,18 +1931,18 @@ export class Recorder {
   }
 
   /**
-   * Injects the step listener into every frame of the tab, which arms it; a
-   * frame that has it already only re-arms it.
+   * Injects the step listener into every frame of the tab, which arms it (a
+   * frame that has it already only re-arms it), and the settle watcher into
+   * the top frame.
    */
   async injectStepListener(session) {
     if (!this.isCurrent(session) || !session.announced || session.stopping) return;
     const { tabId } = session.target;
-    const inject = (target) =>
-      withTimeout(
-        chrome.scripting.executeScript({ target, files: [FIELDS, STEP_LISTENER, SETTLE_WATCHER] }),
-        this.timeouts.script,
-        'injecting the step listener timed out',
-      );
+    const run = (target, files) =>
+      withTimeout(chrome.scripting.executeScript({ target, files }), this.timeouts.script, 'injecting the step listener timed out');
+    // The settle watcher watches the top document only. It is asked for
+    // first, so it is there before the step listener can report anything.
+    const inject = (target) => Promise.all([run({ tabId }, [SETTLE_WATCHER]), run(target, [FIELDS, STEP_LISTENER])]);
     // Without the debugger, the page's console is reported by a script in it too.
     if (session.debuggerFree) this.armPageConsole(session);
     try {

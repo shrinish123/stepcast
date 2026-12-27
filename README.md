@@ -202,20 +202,21 @@ address only replaced (`history.replaceState`, an app keeping its filters in the
 address) is no step. Its address goes through the same redaction as any other.
 Page changes that are no step still show in the report as "Opened page" rows.
 
-After each step, stepcast waits for the page to settle
-before it takes the step's screenshot: no request in flight for half a second
-(connections that stay open, such as WebSockets, server-sent events, media
-streams and beacons, are not waited for, nor are requests of frames from
-another origin, such as ads, or requests other than a new page on its way that
-started more than a second before the step), no change in view for 300 ms,
-finite animations finished, and a frame painted. A page still busy after 3
-seconds is taken anyway; a click that opens a new page waits for that page
-rather than show the old one, and gives it 3 seconds of its own, within 10
-seconds of the click. A step that comes before the last one's page settled
-takes that screenshot at once, so every step has its own (a click and the
-submit it causes share one). The report says how long each screenshot waited
-("settled after 1.2s", or "page still busy after 3.0s (network)"), and so do
-`get_screenshot` and `get_steps`.
+After each step, stepcast waits for the page to settle before it takes the
+step's screenshot: no request in flight for half a second (connections that
+stay open, such as WebSockets, server-sent events, media streams and beacons,
+are not waited for, nor are requests of frames from another origin, such as
+ads, or requests other than a new page on its way that started more than a
+second before the step), no change in view for 300 ms, finite animations
+finished, and a frame painted. A page still busy after 3 seconds is taken
+anyway; a click that opens a new page waits for that page rather than show the
+old one, and gives it 3 seconds of its own, within 10 seconds of the click. A
+new page that has been on its way for 10 seconds stops counting, so a server
+that never answers does not hold up later steps. A step that comes before the
+last one's page settled takes that screenshot at once, so every step has its
+own (a click and the submit it causes share one). The report says how long each
+screenshot waited ("settled after 1.2s", or "page still busy after 3.0s
+(network)"), and so do `get_screenshot` and `get_steps`.
 
 Screenshots are WebP (JPEG where the browser cannot encode WebP; sessions
 recorded by an older stepcast have JPEGs). A screenshot taken after a step
