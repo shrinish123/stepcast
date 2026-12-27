@@ -2907,6 +2907,19 @@ test('a page change is a step of its own, sent with its screenshot once the page
   await recorder.stopAll();
 });
 
+test('a top frame not learnt at the start is asked for again at a page-change step', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { settle: QUICK_SETTLE });
+  fake.commandResults['Page.getFrameTree'] = {};
+  await recorder.start(tab());
+  const session = recorder.sessions.get(7);
+  assert.equal(session.topFrame, null);
+  fake.commandResults['Page.getFrameTree'] = { frameTree: { frame: { id: 'top', url: 'https://app.test/' } } };
+  pageChange(recorder, { t: Date.now() + 5 });
+  await until(() => session.topFrame === 'top');
+  await recorder.stopAll();
+});
+
 test('a page change a click caused is no step, nor is the page recording began on', async () => {
   const { host, recorder } = await settlingRecorder();
   pageChange(recorder, { t: Date.now() - 60000, url: 'https://app.test/' });

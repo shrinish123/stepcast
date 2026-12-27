@@ -7,12 +7,12 @@
 //   NETWORK_QUIET_MS. A request counts if it started after the step, or up to
 //   REQUEST_LOOKBACK_MS before it (the step's own request can reach the
 //   recorder before the step does), and so does a new top-level document
-//   still on its way, asked for within NAVIGATION_CAP_MS; once one that has
-//   not replaced the page gets that old, it stops counting. Older requests
-//   (long polls), kinds that may stay open for the whole session
-//   (IGNORED_REQUEST_TYPES), and requests of frames from another origin than
-//   the page (ads, embedded sandboxes and players, which load on their own
-//   schedule) never count.
+//   still on its way, asked for within NAVIGATION_CAP_MS; once one from
+//   before the lookback that has not replaced the page gets that old, it
+//   stops counting. Older requests (long polls), kinds that may stay open for
+//   the whole session (IGNORED_REQUEST_TYPES), and requests of frames from
+//   another origin than the page (ads, embedded sandboxes and players, which
+//   load on their own schedule) never count.
 // - the page is quiet: content/settle.js, watching the top document only
 //   while a step waits, saw no DOM change in the viewport for DOM_QUIET_MS,
 //   no finite animation running, and a frame painted since.
@@ -319,9 +319,10 @@ export class Settler {
   }
 
   /**
-   * Stops `wait` counting the new pages that have been on their way for the
-   * navigation cap, and wakes it when the next one gets that old: a server
-   * that never answers holds a step no longer than the step before it.
+   * Stops `wait` counting the new pages from before its step that have been
+   * on their way for the navigation cap, and wakes it when the next one gets
+   * that old: a server that never answers holds a step no longer than the
+   * step before it.
    */
   dropOverdueLoads(wait, now) {
     this.clock.clearTimeout(wait.timers.load);
@@ -331,6 +332,9 @@ export class Settler {
       const request = this.requests.get(id);
       if (!request.document) continue;
       const left = request.started + this.limits.navigationCapMs - now;
+      // The step's own load is left to the step's cap: one asked for just
+      // before the step would age out first and call the old page settled.
+      if (request.started >= wait.started - this.limits.lookbackMs) continue;
       if (left > 0) {
         next = Math.min(next, left);
         continue;

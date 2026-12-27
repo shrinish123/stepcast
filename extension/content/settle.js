@@ -128,7 +128,9 @@
     if (stale()) return;
     // Changes not looked at yet, made in the frame just painted, and shadow
     // roots attached since to elements already there, which no record tells of.
-    const attached = observeShadows(watch, document);
+    // Looked for in the roots observed too: the document's walk stops at them.
+    const attached = [];
+    for (const scope of [document, ...watch.roots]) observeShadows(watch, scope, attached);
     for (const host of attached) watch.changed.add(host);
     if (changedInView(watch)) {
       changedSeen(watch);
