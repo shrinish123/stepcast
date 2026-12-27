@@ -1969,10 +1969,12 @@
   whenReady(() => {
     // Back may bring an older query with its hash: write the filters shown
     // into it again.
-    window.addEventListener('hashchange', async () => {
+    const followHistory = async () => {
       await reveal();
       for (const { panel } of panels.values()) panel.saveParams();
-    });
+    };
+    window.addEventListener('hashchange', followHistory);
+    window.addEventListener('popstate', followHistory);
     reveal();
   });
 

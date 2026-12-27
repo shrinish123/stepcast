@@ -98,6 +98,9 @@
     for (const [id, pane] of panes) {
       pane.element.hidden = id !== name;
     }
+    // Also when a link or the panels' own code showed it: the address says
+    // what is in sight.
+    setParams(viewParams());
     // The row the playhead is at, in sight in the pane just shown.
     place(panes.get(name));
     follow(panes.get(name), true);
@@ -837,10 +840,13 @@
   });
   // A link or Back went to another hash: show it, then write the view
   // into the address, as Back may have brought an older query with it.
-  window.addEventListener('hashchange', () => {
+  // Back between two entries with the same hash fires popstate only.
+  const followHistory = () => {
     reveal();
     setParams(viewParams());
-  });
+  };
+  window.addEventListener('hashchange', followHistory);
+  window.addEventListener('popstate', followHistory);
   reveal();
   setParams(viewParams());
 
