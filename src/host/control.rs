@@ -44,9 +44,17 @@ const HELLO_POLL: Duration = Duration::from_millis(20);
 pub(crate) const NO_HELLO: &str = "the stepcast extension has not introduced itself to the stepcast app; \
      if this goes on, open chrome://extensions and click Reload on stepcast";
 /// How long `start` waits for the extension to begin recording.
-const START_TIMEOUT: Duration = Duration::from_secs(15);
+const START_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_secs(15)
+};
 /// How long `stop` waits for the extension to end the recorded sessions.
-const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+const STOP_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(3)
+} else {
+    Duration::from_secs(30)
+};
 /// How long `stop` then waits for their reports to be built.
 const REPORT_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long `stop` waits, when the host records nothing, for the extension to
@@ -131,9 +139,15 @@ fn take_ownership(socket: &Path) -> Result<File> {
     }
 }
 
-/// Takes ownership of `socket`, waiting for as long as another host has it.
-fn wait_for_ownership(socket: &Path) -> Result<File> {
+/// Takes ownership of `socket`, waiting for as long as another host has it;
+/// `waiting` is called first when it has to wait.
+fn wait_for_ownership(socket: &Path, waiting: impl FnOnce()) -> Result<File> {
     let file = open_ownership_file(socket)?;
+    // An error here shows again below, where it is reported.
+    if matches!(try_lock_exclusive(&file), Ok(true)) {
+        return Ok(file);
+    }
+    waiting();
     loop {
         // SAFETY: flock only takes a descriptor, which `file` keeps open for the call.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
@@ -415,7 +429,8 @@ pub(crate) fn serve_when_free(
     thread::spawn(move || {
         loop {
             // Blocks while another host owns the socket, without the slot's lock.
-            match wait_for_ownership(&path).and_then(|ownership| serve_slot(&path, ownership)) {
+            let waiting = || log::info("another host owns the socket; waiting");
+            match wait_for_ownership(&path, waiting).and_then(|ownership| serve_slot(&path, ownership)) {
                 Ok(()) => return,
                 Err(err) => tell(err),
             }
@@ -452,9 +467,15 @@ fn handle(conn: UnixStream, host: &Mutex<Host>, outbox: &Outbox) -> Result<()> {
             },
         }
     };
-    let mut conn = conn;
-    serde_json::to_writer(&mut conn, &response)?;
-    conn.write_all(b"\n")?;
+    write_reply(&mut &conn, &response)
+}
+
+/// Writes `response` as one line, in one write: serialising straight to the
+/// socket would take a system call for every token.
+fn write_reply(conn: &mut impl Write, response: &ControlResponse) -> Result<()> {
+    let mut line = serde_json::to_vec(response)?;
+    line.push(b'\n');
+    conn.write_all(&line)?;
     Ok(())
 }
 
@@ -511,7 +532,14 @@ fn start(
     }
     match wait(&answer, START_TIMEOUT) {
         Some(reply) => Ok(reply),
-        None => give_up(host, id, &answer, "the extension did not start recording in time"),
+        // The extension may answer yet, and record a tab the CLI was told
+        // failed to: the host remembers the request (see `Host::late_start`).
+        None => {
+            lock(host, "host").abandon_start(id);
+            answer
+                .try_recv()
+                .map_err(|_| anyhow::anyhow!("the extension did not start recording in time"))
+        }
     }
 }
 
@@ -565,13 +593,13 @@ fn stop(host: &Mutex<Host>, outbox: &Outbox) -> Result<ControlResponse> {
                 "the recording is saved, but its report was not ready within {} s",
                 REPORT_TIMEOUT.as_secs()
             );
-            return give_up(host, id, &answer, &too_late);
+            return give_up_stop(host, id, &answer, &too_late);
         }
         StopStatus::Recording => "the extension did not finish the recording in time",
         StopStatus::Idle if recording => "the extension did not finish the recording in time",
         StopStatus::Idle => NOTHING_RECORDED,
     };
-    give_up(host, id, &answer, too_late)
+    give_up_stop(host, id, &answer, too_late)
 }
 
 /// Sends a command for the request `id` to the extension. When it cannot be
@@ -606,18 +634,24 @@ fn wait(answer: &Receiver<ControlResponse>, timeout: Duration) -> Option<Control
     answer.recv_timeout(timeout).ok()
 }
 
-/// Stops waiting for the request `id` and fails with `too_late`, unless its
-/// answer came at the last moment.
-fn give_up(
+/// Stops waiting for the `stop` request `id`. What ended meanwhile is its
+/// reply, with the unfinished sessions listed as failed; with nothing ended
+/// it fails with `too_late`, unless its answer came at the last moment.
+fn give_up_stop(
     host: &Mutex<Host>,
     id: WaitId,
     answer: &Receiver<ControlResponse>,
     too_late: &str,
 ) -> Result<ControlResponse> {
-    lock(host, "host").forget(id);
-    match answer.try_recv() {
-        Ok(reply) => Ok(reply),
-        Err(_) => bail!("{too_late}"),
+    let partial = {
+        let mut host = lock(host, "host");
+        let partial = host.give_up_stop(id);
+        host.forget(id);
+        partial
+    };
+    match partial.or_else(|| answer.try_recv().ok()) {
+        Some(reply) => Ok(reply),
+        None => bail!("{too_late}"),
     }
 }
 
@@ -1707,5 +1741,123 @@ mod tests {
         });
         assert!(request(&path, &ControlRequest::Stop).is_err());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_stop_that_times_out_still_lists_what_ended() {
+        let f = Fixture::new();
+        f.extension_sends(session_start("a"));
+        f.extension_sends(session_start("stuck"));
+        let client = f.request_in_background(ControlRequest::Stop);
+        f.captured.wait_for(&ToExtension::Stop);
+        // Only one tab ends; the other never does.
+        f.extension_sends(FromExtension::SessionEnd {
+            session: "a".into(),
+            t: 2.0,
+            reason: "stopped".into(),
+        });
+        let (reports, failed) = stopped(client.join().unwrap());
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(reports[0].ends_with("a/report.html"), "{reports:?}");
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0].session, "stuck");
+        assert!(
+            failed[0].reason.contains("still recording"),
+            "{}",
+            failed[0].reason
+        );
+        assert!(f.host.lock().unwrap().waiting.is_empty());
+    }
+
+    #[test]
+    fn a_stop_that_times_out_with_nothing_ended_is_an_error() {
+        let f = Fixture::new();
+        f.extension_sends(session_start("stuck"));
+        let reply = request(&f.socket, &ControlRequest::Stop).unwrap();
+        assert!(
+            matches!(&reply, ControlResponse::Error { message }
+                if message == "the extension did not finish the recording in time"),
+            "{reply:?}"
+        );
+    }
+
+    /// A `start` whose answer the extension sends only after the host gave up.
+    fn start_that_times_out(f: &Fixture) -> RequestId {
+        let client = f.request_in_background(ControlRequest::Start {
+            url_match: None,
+            video: false,
+        });
+        let (_, id) = f.captured.wait_for_start();
+        let reply = client.join().unwrap();
+        assert!(
+            matches!(&reply, ControlResponse::Error { message } if message.contains("in time")),
+            "{reply:?}"
+        );
+        id
+    }
+
+    fn answering(id: RequestId, session: &str) -> FromExtension {
+        let mut msg = session_start(session);
+        if let FromExtension::SessionStart { request, .. } = &mut msg {
+            *request = Some(id);
+        }
+        msg
+    }
+
+    #[test]
+    fn a_start_answered_too_late_is_stopped() {
+        let f = Fixture::new();
+        let id = start_that_times_out(&f);
+        f.extension_sends(answering(id, "late"));
+        assert!(f.captured.messages().contains(&ToExtension::Stop));
+    }
+
+    #[test]
+    fn a_late_start_beside_another_recording_is_noted_instead() {
+        let f = Fixture::new();
+        f.extension_sends(session_start("mine"));
+        let id = start_that_times_out(&f);
+        f.extension_sends(answering(id, "late"));
+        // `stop` would end the other recording too.
+        assert!(!f.captured.messages().contains(&ToExtension::Stop));
+        f.host.lock().unwrap().flush();
+        let paths = f.host.lock().unwrap().paths.clone();
+        let events = fs::read_to_string(paths.session("late").join("events.jsonl")).unwrap();
+        assert!(events.contains("had given up"), "{events}");
+    }
+
+    #[test]
+    fn a_reply_is_one_write() {
+        struct Writes(usize);
+        impl Write for Writes {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writes = Writes(0);
+        let reply = ControlResponse::Stopped {
+            reports: vec!["/s/a/report.html".into()],
+            failed: Vec::new(),
+        };
+        write_reply(&mut writes, &reply).unwrap();
+        assert_eq!(writes.0, 1);
+    }
+
+    #[test]
+    fn a_host_that_has_to_wait_for_the_socket_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("host.sock");
+        let free = wait_for_ownership(&socket, || panic!("nobody owns it")).unwrap();
+        let (told, waiting) = mpsc::channel();
+        let second = thread::spawn(move || wait_for_ownership(&socket, || told.send(()).unwrap()).unwrap());
+        // Told while the first still holds the lock, not after.
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!second.is_finished());
+        drop(free);
+        second.join().unwrap();
     }
 }

@@ -1374,7 +1374,9 @@ function cutOff(tabId = 7) {
 
 /** Waits until `predicate` holds, a few ticks at a time. */
 async function until(predicate) {
-  for (let i = 0; i < 500 && !predicate(); i += 1) await tick();
+  // By the clock, not by ticks: a stop waits 200 ms for the step listener.
+  const deadline = Date.now() + 5000;
+  while (!predicate() && Date.now() < deadline) await tick();
   assert.ok(predicate(), 'timed out waiting');
 }
 
@@ -2938,4 +2940,59 @@ test('without the debugger page changes are steps too, with screenshots of the t
   assert.deepEqual(sentSteps(host), [['navigate', 'https://app.test/', 'reload']]);
   assert.ok(fake.calls.some(([call]) => call === 'captureVisibleTab'));
   await recorder.stopAll();
+});
+
+test('typing reported after the disarm is answered still reaches the host when the end screenshot fails at once', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  fake.failCommand = 'Page.captureScreenshot';
+  fake.chrome.scripting.executeScript = async (injection) => {
+    // The listener's step is a message of its own, which comes after the disarm's answer.
+    if (injection.func) {
+      setTimeout(() => recorder.onStep(7, { kind: 'input', element: { tag: 'div' }, url: 'https://app.test/', value: 'draft' }), 20);
+    }
+    return [];
+  };
+  await recorder.stopAll();
+  assert.deepEqual(host.types(), ['session-start', 'shot', 'step', 'session-end']);
+});
+
+test('a start gives up in time when releasing a restarted worker\'s tabs never finishes', async () => {
+  fake.storageGate = deferred();
+  const host = fakeHost();
+  const recorder = new Recorder(host, { startTimeoutMs: 20 });
+  await assert.rejects(recorder.start(tab()), /still releasing the tabs/);
+  assert.deepEqual(host.sent, []);
+  assert.equal(fake.calls.some(([call]) => call === 'attach'), false);
+  fake.storageGate.resolve();
+});
+
+test('the time spent waiting for the worker to be ready counts towards the start limit', async () => {
+  fake.storageGate = deferred();
+  fake.attachGate = deferred();
+  const host = fakeHost();
+  const recorder = new Recorder(host, { startTimeoutMs: 300 });
+  const began = Date.now();
+  setTimeout(() => fake.storageGate.resolve(), 200);
+  await assert.rejects(recorder.start(tab()), /did not answer/);
+  // 500 ms if the limit started again after the wait.
+  assert.ok(Date.now() - began < 450, `${Date.now() - began} ms`);
+  fake.attachGate.resolve();
+});
+
+test('an orphaned tab whose detach never answers does not hold up the next start', async () => {
+  fake.stored = { 'attached-tab-3': true };
+  fake.chrome.debugger.detach = () => new Promise(() => {});
+  const host = fakeHost();
+  const recorder = new Recorder(host, { scriptTimeoutMs: 20 });
+  await recorder.start(tab());
+  assert.equal(host.types()[0], 'session-start');
+});
+
+test('the session-start of a tab still loading its first page has its pending address', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start({ id: 7, url: '', pendingUrl: 'https://app.test/loading', title: '' });
+  assert.equal(host.sent[0].url, 'https://app.test/loading');
 });

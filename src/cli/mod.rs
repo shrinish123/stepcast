@@ -87,6 +87,10 @@ enum Command {
     /// built, the browser closed first, or the session could not be saved) is
     /// named on stderr instead, one line each with its folder and the
     /// `stepcast report` command that builds it, and the exit status is 1.
+    /// So is a tab that did not finish in time, when others did.
+    ///
+    /// With nothing recorded, it still waits 3 s before it says so: the
+    /// extension may be starting a tab, which it then stops too.
     Stop,
     /// Open a report in the default app for .html files, and print its path.
     Open {
@@ -600,5 +604,16 @@ mod tests {
             ])
         );
         assert_eq!(listed(&[], true).trim(), "[]");
+    }
+
+    #[test]
+    fn stop_help_says_it_waits_with_nothing_recorded() {
+        let mut command = <Cli as clap::CommandFactory>::command();
+        let help = command
+            .find_subcommand_mut("stop")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("waits 3 s"), "{help}");
     }
 }

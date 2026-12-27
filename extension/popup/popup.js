@@ -3,6 +3,9 @@
 // asks for it on open and every second while open, because it changes
 // without the popup: Chrome reports a missing app only after the port opens,
 // the app can exit mid-recording, and the CLI can start or stop a recording.
+//
+// The popup records one tab at a time: Start stays disabled while anything
+// records. `stepcast start` can record further tabs.
 
 const REFRESH_MS = 1000;
 /** How long the result of a button stays in the status line. */

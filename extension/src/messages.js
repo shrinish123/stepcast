@@ -159,7 +159,8 @@ export const MAX_LIMIT_LENGTH = 600;
  *   (see limitsOf in src/recorder.js); left out when there is nothing
  */
 export function sessionStart(session, t, tab, request, limits = []) {
-  const message = { type: 'session-start', session, t: time(t), url: text(tab.url), title: text(tab.title) };
+  // A tab still loading its first page has no `url` yet, only `pendingUrl`.
+  const message = { type: 'session-start', session, t: time(t), url: text(tab.url || tab.pendingUrl), title: text(tab.title) };
   const said = (Array.isArray(limits) ? limits : [])
     .filter((limit) => typeof limit === 'string' && limit !== '')
     .slice(0, MAX_LIMITS)

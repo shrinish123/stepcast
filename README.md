@@ -144,6 +144,9 @@ stepcast report --embed-video <session> # rebuilds it as one file, video inside,
 `stepcast open` opens the report in your default app for `.html` files, and
 prints its path.
 
+Each `stepcast start` records one more tab. The popup does not: its Start
+button stays off while any tab is being recorded.
+
 `stepcast start` without `--match` records the active tab. It returns once the
 extension has started recording (or failed to, with the reason), within about
 15 seconds. `stepcast stop` stops every tab being recorded and prints one report
@@ -156,7 +159,10 @@ recording has no report (the report could not be built, the browser closed
 before it was, or the session could not be saved), one line per session goes
 to stderr, naming the session, its folder and the reason, and the exit status
 is 1; build the report later with `stepcast report <session>`. The other
-tabs' report paths are still printed on stdout.
+tabs' report paths are still printed on stdout. So is a tab that did not stop
+in time when another did: its line says it is still recording. With nothing
+recorded, `stepcast stop` takes 3 seconds to say so, in case the extension is
+just starting a tab.
 
 A session ends when it is stopped, and its report is built then. It also ends
 when the browser closes or the extension is reloaded mid-recording: the host

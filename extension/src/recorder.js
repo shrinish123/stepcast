@@ -69,8 +69,8 @@
 // or an error thrown to the caller. background.js sends that error to the
 // host when the start came from the host (`stepcast start` waits for one of
 // the two) and shows it in the popup when the start came from there. A start
-// gives up after START_TIMEOUT_MS, so the answer comes before the host stops
-// waiting.
+// gives up after START_TIMEOUT_MS, counting the wait for `ready`, so the
+// answer comes before the host stops waiting.
 
 import { EXPAND_TIMEOUT_MS, EXPAND_TOTAL_MS, MAX_CALLS, MAX_EXPANDING, expandable, expandInto } from './console-objects.js';
 import { readEnvironment } from './environment.js';
@@ -174,6 +174,10 @@ const SUBFRAME_INJECT_DELAY_MS = 500;
 // (When a step's screenshot is taken is up to src/settle.js.)
 const SCREENSHOT_TIMEOUT_MS = 3000;
 
+// How long after the step listener was disarmed a stop still takes what it
+// reported then: its messages can come after the disarm's own answer.
+const FLUSH_GRACE_MS = 200;
+
 // How long the end of a recording waits to read where the tab ended up.
 const ENVIRONMENT_END_TIMEOUT_MS = 500;
 
@@ -243,12 +247,17 @@ function noteAttached(tabId, attached) {
   }
 }
 
-async function detachQuietly(target) {
+/** chrome.debugger.detach, waited for no longer than `ms`. */
+function detach(target, ms = SCRIPT_TIMEOUT_MS) {
+  return withTimeout(chrome.debugger.detach(target), ms, 'detaching the debugger timed out');
+}
+
+async function detachQuietly(target, ms) {
   // Forgotten first, so a new recording of the tab, noted after its attach,
   // is not forgotten by this detach.
   noteAttached(target.tabId, false);
   try {
-    await chrome.debugger.detach(target);
+    await detach(target, ms);
   } catch {
     // Already detached, for example because the tab closed.
   }
@@ -596,6 +605,7 @@ export class Recorder {
       body: timeouts.bodyTimeoutMs ?? BODY_TIMEOUT_MS,
       bodyDrain: timeouts.bodyDrainMs ?? BODY_DRAIN_MS,
       expand: timeouts.expandTimeoutMs ?? EXPAND_TIMEOUT_MS,
+      flush: timeouts.flushGraceMs ?? FLUSH_GRACE_MS,
     };
     this.settleOptions = timeouts.settle ?? {};
     /** @type {Map<number, Session>} */
@@ -633,7 +643,7 @@ export class Recorder {
     chrome.tabs.onActivated?.addListener(() => {
       for (const session of this.sessions.values()) this.video.activity(session.id);
     });
-    this.ready = Promise.all([Recorder.releaseOrphanedTabs(), video.closeOrphans()]);
+    this.ready = Promise.all([Recorder.releaseOrphanedTabs(this.timeouts.script), video.closeOrphans()]);
   }
 
   /**
@@ -646,14 +656,14 @@ export class Recorder {
    * fails harmlessly, and chrome.storage.session is cleared with the browser
    * and with the extension, as the attachments are.
    */
-  static async releaseOrphanedTabs() {
+  static async releaseOrphanedTabs(detachMs) {
     try {
       const noted = Object.keys(await chrome.storage.session.get(null)).filter((key) => key.startsWith(ATTACHED_PREFIX));
       const tabIds = noted.map((key) => Number(key.slice(ATTACHED_PREFIX.length))).filter(Number.isInteger);
       await Promise.allSettled(
         tabIds.map((tabId) =>
           Promise.allSettled([
-            chrome.debugger.detach({ tabId }),
+            detachQuietly({ tabId }, detachMs),
             disarmTab(tabId),
             disarmConsole(tabId, SCRIPT_TIMEOUT_MS),
             uncoverTab(tabId),
@@ -693,7 +703,12 @@ export class Recorder {
   async start(tab, request = null, { video = false } = {}) {
     // A stop that comes while this start waits below ends it too.
     const stops = this.stops;
-    await this.ready;
+    const deadline = Date.now() + this.timeouts.start;
+    await withTimeout(
+      this.ready,
+      this.timeouts.start,
+      'the extension is still releasing the tabs it recorded before it was restarted; try again in a moment',
+    );
     // A second start for a tab that is starting waits for the first, so the
     // host hears the first one's session-start before this one's error.
     while (this.starting.has(tab.id)) await this.starting.get(tab.id).promise.catch(() => {});
@@ -706,7 +721,7 @@ export class Recorder {
     const session = new Session(tab.id, this.host.generation);
     session.settler = this.newSettler(session);
     session.bodies = this.newBodies(session);
-    const promise = this.begin(session, tab, request, video);
+    const promise = this.begin(session, tab, request, video, deadline);
     this.starting.set(tab.id, { session, promise });
     try {
       await promise;
@@ -799,11 +814,12 @@ export class Recorder {
    * Attaches and enables the domains, within the start timeout, then sends
    * the session-start, with what the recording will lack (see limitsOf).
    */
-  async begin(session, tab, request, video = false) {
+  async begin(session, tab, request, video, deadline) {
     try {
       await withTimeout(
         this.connect(session),
-        this.timeouts.start,
+        // What the waits before this one left of the start's time.
+        Math.max(0, deadline - Date.now()),
         `the tab did not answer within ${Math.round(this.timeouts.start / 1000)} s; a script may be keeping the page busy`,
       );
     } catch (error) {
@@ -969,14 +985,19 @@ export class Recorder {
     if (session.announced) {
       // Typing, replay events, console calls and response bodies not
       // reported yet are reported now, while the session takes them.
+      const disarmed = this.disarmPage(session);
+      // The listener's last steps are messages of their own, which the end
+      // screenshot usually outlasts; one that fails at once does not.
+      const reported = disarmed.then(() => new Promise((resolve) => setTimeout(resolve, this.timeouts.flush)));
       await Promise.all([
-        this.disarmPage(session),
+        disarmed,
         this.disarmPageConsole(session),
         session.bodies.drain(this.timeouts.bodyDrain),
         // Console calls whose objects are being read wait for them, as long as a read may take.
         capped(session.consoleSent, Math.max(this.timeouts.bodyDrain, EXPAND_TOTAL_MS + 250)),
       ]);
       await this.screenshot(session, 'end');
+      await reported;
     }
     // The tab may have closed meanwhile, which ended the session already;
     // the tab may even be recorded again by now, so leave its debugger be.
@@ -1602,7 +1623,7 @@ export class Recorder {
         // every attach as if another debugger held the tab, until the next
         // page. Letting that client go (a detach touches only this
         // extension's) and asking once more gets the debugger back.
-        await chrome.debugger.detach(session.target).catch(() => {});
+        await detach(session.target).catch(() => {});
         await chrome.debugger.attach(session.target, DEBUGGER_VERSION);
       }
       session.reattaches += 1;
