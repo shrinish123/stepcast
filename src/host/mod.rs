@@ -12,6 +12,11 @@
 //! released; control requests release it before they write to the extension
 //! or wait for its answer. A session's report, which can take a while for a
 //! large session, is built without the host lock too (see [`Ended`]).
+//! Saving a session still touches the disk under the lock, and a file call
+//! can block for minutes (macOS holds it while it asks the person whether
+//! stepcast may use a protected folder, such as one on the Desktop): `stop`
+//! waits for the lock only until its own deadline, and then answers from
+//! what is on disk (see `control::stuck_reply`).
 //!
 //! Losing little: events are written to disk each time the host has handled
 //! all the input it has read, and while it is kept busy, whenever 8 KiB wait
@@ -374,6 +379,17 @@ impl Host {
             answered: true,
         };
         host
+    }
+
+    /// The sessions being recorded, each with its folder.
+    pub fn open_sessions(&self) -> Vec<(String, PathBuf)> {
+        let ids = self.store.open_ids();
+        ids.into_iter()
+            .map(|id| {
+                let dir = self.paths.session(&id);
+                (id, dir)
+            })
+            .collect()
     }
 
     pub fn is_recording(&self) -> bool {
@@ -1104,7 +1120,7 @@ pub(crate) fn lock<'a, T: ?Sized>(mutex: &'a Mutex<T>, what: &str) -> MutexGuard
 }
 
 /// Locks `mutex` if it comes free within `wait`; a poisoned lock is taken as it is.
-fn lock_within<T: ?Sized>(mutex: &Mutex<T>, wait: Duration) -> Option<MutexGuard<'_, T>> {
+pub(crate) fn lock_within<T: ?Sized>(mutex: &Mutex<T>, wait: Duration) -> Option<MutexGuard<'_, T>> {
     let deadline = Instant::now() + wait;
     loop {
         match mutex.try_lock() {
