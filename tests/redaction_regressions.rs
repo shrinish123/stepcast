@@ -772,3 +772,30 @@ fn a_memory_cache_event_is_redacted_like_any_other() {
     assert_eq!(params["requestId"], "1000.2");
     assert!(!params.to_string().contains("hunter22"), "{params}");
 }
+
+#[test]
+fn pr_83_review_an_encoded_secret_does_not_hide_the_key_after_it() {
+    for input in [
+        "/a/ghp_abcdefghijklmnopqrstuvwxyz0123%2Fpassword=hunter22xyz",
+        "see /u/%67hp_abcdefghijklmnopqrstuvwxyz0123%2Fpassword=hunter22xyz ok",
+        "https://a.test/u/%67hp_abcdefghijklmnopqrstuvwxyz0123;jsessionid=Ab12Cd34Ef56Gh78",
+    ] {
+        let out = text(input);
+        assert!(
+            !out.contains("hunter22xyz") && !out.contains("Ab12Cd34Ef56Gh78") && !out.contains("hp_abc"),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn pr_83_review_graphql_query_strings_mask_at_least_what_main_does() {
+    // A token shape in `variables` masks it whole, as on main, and the bound
+    // password is remembered.
+    let mut r = Redactor::new();
+    let out = r.redact_url(
+        "https://api.test/g?query=mutation%20%7B%20login(password%3A%20%24p)%20%7D&variables=%7B%22p%22%3A%22hunter2%22%2C%22t%22%3A%22ghp_abcdefghijklmnopqrstuvwxyz0123%22%7D",
+    );
+    assert!(out.ends_with("&variables=[redacted]"), "{out}");
+    assert_eq!(r.redact_text("pw hunter2"), "pw [redacted]");
+}

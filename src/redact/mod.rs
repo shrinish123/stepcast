@@ -113,6 +113,16 @@ pub struct Redactor {
     panic_in: Option<Reading>,
     /// Panics caught in second readings ([`Redactor::entry`]).
     caught_panics: usize,
+    /// Set while a pass that masks more than the ordinary rules runs
+    /// ([`Redactor::adding`]): what it masks is remembered once the entry
+    /// point the host called is done ([`Redactor::guarded`]), not at once,
+    /// so the rest of the event is read with what the ordinary rules
+    /// remember alone, as it always was.
+    adding: bool,
+    /// What those passes masked, to remember, and as what.
+    deferred: Vec<(String, Recall)>,
+    /// How many entry points are under way ([`Redactor::guarded`]).
+    guard_depth: u32,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -200,6 +210,14 @@ impl Redactor {
         };
         if self.dry_run {
             // Only finding out: counted (and the count put back), not remembered.
+        } else if self.adding {
+            if !self.memory.frozen {
+                self.defer_aws_words(secret);
+                for piece in secret.split(MASK) {
+                    let piece = piece.trim_matches(|c: char| !c.is_alphanumeric());
+                    self.deferred.push((piece.to_string(), recall));
+                }
+            }
         } else if secret.contains(MASK) {
             // Part of the value was masked by an earlier rule (`AKIA…:[redacted]`);
             // remember the rest on its own.
@@ -212,6 +230,29 @@ impl Redactor {
         }
         self.count += 1;
         MASK.to_string()
+    }
+
+    /// Runs `pass`, one that masks more than the ordinary rules do and
+    /// runs after them, with what it masks remembered later ([`Self::adding`]).
+    fn adding<T>(&mut self, pass: impl FnOnce(&mut Self) -> T) -> T {
+        let was = std::mem::replace(&mut self.adding, true);
+        let out = pass(self);
+        self.adding = was;
+        out
+    }
+
+    /// In an event with an AWS access key ID, the secret-key-shaped words of
+    /// a text a pass of [`Self::adding`] is about to hide, which the AWS
+    /// pass at the end of the event would have masked and remembered.
+    fn defer_aws_words(&mut self, text: &str) {
+        if !self.aws_event || self.dry_run || self.memory.frozen {
+            return;
+        }
+        for (start, end) in aws_secret_spans(text) {
+            let word = joined_literals(&text[start..end]).into_owned();
+            self.deferred
+                .push((word, rules::recall_for("aws_secret_access_key")));
+        }
     }
 
     /// Whether a value is a remembered secret or has a token shape, whatever
@@ -236,6 +277,10 @@ impl Redactor {
     /// (`Keep-Alive: timeout=5; max=100`) are not read as cookies. A header
     /// whose value is an array of strings has each one redacted.
     pub fn redact_headers(&mut self, headers: &mut Value) {
+        self.guarded(|r| r.headers_redacted(headers));
+    }
+
+    fn headers_redacted(&mut self, headers: &mut Value) {
         let Value::Object(map) = headers else { return };
         for (name, value) in map.iter_mut() {
             match value {
@@ -322,10 +367,26 @@ impl Redactor {
     /// nesting, a dry run, a churning cookie), also when `run` panics: the
     /// host catches a panic in one event and goes on with the same redactor,
     /// and a pass that panicked did not get to clear its flag.
+    ///
+    /// The outermost one then remembers what the passes of
+    /// [`Self::adding`] masked.
     pub(super) fn guarded<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
-        let flags = (self.aws_event, self.nesting, self.dry_run, self.churning_inside);
+        let flags = (
+            self.aws_event,
+            self.nesting,
+            self.dry_run,
+            self.churning_inside,
+            self.adding,
+        );
+        self.guard_depth += 1;
         self.restoring(run, |r| {
-            (r.aws_event, r.nesting, r.dry_run, r.churning_inside) = flags;
+            (r.aws_event, r.nesting, r.dry_run, r.churning_inside, r.adding) = flags;
+            r.guard_depth -= 1;
+            if r.guard_depth == 0 {
+                for (value, recall) in std::mem::take(&mut r.deferred) {
+                    r.memory.remember(&value, recall);
+                }
+            }
         })
     }
 
@@ -356,14 +417,17 @@ impl Redactor {
         let aws_pair = map
             .values()
             .any(|v| v.as_str().is_some_and(|v| is_aws_key_id(v.trim())));
-        // A GraphQL request: `login(password: $p)` makes `variables.p` a secret.
+        // A GraphQL request: `login(password: $p)` makes `variables.p` a
+        // secret. Its bound values are kept as they came, to be remembered
+        // as the argument's name allows after the ordinary rules read them.
         let graphql = graphql::bindings_of(map);
+        let bound = if graphql.is_empty() {
+            Vec::new()
+        } else {
+            graphql::bound_values(map.get("variables"), &graphql)
+        };
         self.mask_preview_of_pair(map);
         for (key, child) in map.iter_mut() {
-            if key == "variables" && !graphql.is_empty() {
-                // The other variables are read as any field's are.
-                self.mask_graphql_variables(child, &graphql);
-            }
             if let Value::String(text) = child
                 && is_aws_secret_shape(text)
                 && (aws_pair || key.to_ascii_lowercase().contains("aws"))
@@ -386,6 +450,9 @@ impl Redactor {
             self.redact_field(key, child);
         }
         self.redact_keys(map);
+        if !graphql.is_empty() {
+            self.adding(|r| r.mask_graphql_request(map, &graphql, bound));
+        }
     }
 
     /// What the rules say about `key`, kept for the keys met again.
@@ -945,75 +1012,124 @@ fn escape_at(bytes: &[u8], at: usize) -> (usize, bool) {
 /// over the `" + "` between them.
 fn aws_secret_spans(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
-    // `=` is only padding, at the end: `b=wJalr…` is a key and a value.
-    let in_word = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+');
     let mut spans = Vec::new();
     if bytes.len() < 40 {
         return spans;
     }
+    // The words of string literals joined by `" + "`, in order.
+    let mut chain: Vec<Word> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
             i += escape_at(bytes, i).0;
             continue;
         }
-        if !in_word(bytes[i]) {
+        if !is_base64_byte(bytes[i]) {
             i += 1;
             continue;
         }
-        let start = i;
-        let (mut chars, mut lower, mut other) = (0, false, false);
-        // Where the next literal starts, once the word went on into it.
-        let mut next_literal = None;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if in_word(b) {
-                lower |= b.is_ascii_lowercase();
-                other |= b.is_ascii_uppercase() || b.is_ascii_digit();
-                chars += 1;
-                i += 1;
-            } else if b == b'=' {
-                // Padding ends the word; an `=` the word goes on after
-                // splits it (`key=value`).
-                let run = bytes[i..].iter().take_while(|&&c| c == b'=').count();
-                if bytes.get(i + run).is_some_and(|&c| in_word(c)) {
-                    break;
-                }
-                chars += run;
-                i += run;
-                break;
-            } else if b == b'\\' && escape_at(bytes, i).1 {
-                chars += 1;
-                i += escape_at(bytes, i).0;
-            } else if b == b'%'
-                && bytes
-                    .get(i + 1..i + 3)
-                    .is_some_and(|h| matches!(h, b"2F" | b"2f" | b"2B" | b"2b" | b"3D" | b"3d"))
-            {
-                // URL-encoded `/`, `+` or `=` (a form or query value).
-                chars += 1;
-                i += 3;
-            } else if let glue = concatenation_at(bytes, i)
-                && glue > 0
-                && chars < 40
-                && bytes.get(i + glue).is_some_and(|&c| in_word(c))
-            {
-                // `" + "`: the word may go on in the next literal.
-                i += glue;
-                next_literal.get_or_insert(i);
-            } else {
-                break;
-            }
-        }
-        if chars == 40 && lower && other {
-            spans.push((start, i));
-        } else if let Some(next) = next_literal {
-            // Joined, it is no key: the literals after the first are read
-            // again as words of their own (`"x" + "<the key>"`).
-            i = next;
+        let (word, padded) = base64_word(bytes, i);
+        i = word.end;
+        chain.push(word);
+        let glue = if padded { 0 } else { concatenation_at(bytes, i) };
+        if glue > 0 && bytes.get(i + glue).is_some_and(|&b| is_base64_byte(b)) {
+            // `" + "`: the word may go on in the next literal.
+            i += glue;
+        } else {
+            push_aws_spans(&chain, &mut spans);
+            chain.clear();
         }
     }
+    push_aws_spans(&chain, &mut spans);
     spans
+}
+
+/// A byte of a base64 word. `=` is only padding, at the end: `b=wJalr…` is
+/// a key and a value.
+fn is_base64_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+')
+}
+
+/// One word of [`aws_secret_spans`]: where it is, how many characters of
+/// base64 it holds, and whether it has a lower-case letter and a digit or
+/// capital.
+struct Word {
+    start: usize,
+    end: usize,
+    chars: usize,
+    lower: bool,
+    other: bool,
+}
+
+/// The base64 word that starts at `start`, and whether it ended in padding.
+fn base64_word(bytes: &[u8], start: usize) -> (Word, bool) {
+    let mut word = Word {
+        start,
+        end: start,
+        chars: 0,
+        lower: false,
+        other: false,
+    };
+    let mut i = start;
+    let mut padded = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if is_base64_byte(b) {
+            word.lower |= b.is_ascii_lowercase();
+            word.other |= b.is_ascii_uppercase() || b.is_ascii_digit();
+            word.chars += 1;
+            i += 1;
+        } else if b == b'=' {
+            // Padding ends the word; an `=` the word goes on after
+            // splits it (`key=value`).
+            let run = bytes[i..].iter().take_while(|&&c| c == b'=').count();
+            if bytes.get(i + run).is_some_and(|&c| is_base64_byte(c)) {
+                break;
+            }
+            word.chars += run;
+            i += run;
+            padded = true;
+            break;
+        } else if b == b'\\' && escape_at(bytes, i).1 {
+            word.chars += 1;
+            i += escape_at(bytes, i).0;
+        } else if b == b'%'
+            && bytes
+                .get(i + 1..i + 3)
+                .is_some_and(|h| matches!(h, b"2F" | b"2f" | b"2B" | b"2b" | b"3D" | b"3d"))
+        {
+            // URL-encoded `/`, `+` or `=` (a form or query value).
+            word.chars += 1;
+            i += 3;
+        } else {
+            break;
+        }
+    }
+    word.end = i;
+    (word, padded)
+}
+
+/// The runs of whole words of `chain` (one word, or literals joined) that
+/// hold exactly 40 characters with a lower-case letter and a digit or
+/// capital in them, read in one pass: a run that comes to more starts one
+/// word later (`"x" + "<the key>"`).
+fn push_aws_spans(chain: &[Word], spans: &mut Vec<(usize, usize)>) {
+    let (mut first, mut chars, mut lower, mut other) = (0, 0, 0, 0);
+    for (last, word) in chain.iter().enumerate() {
+        chars += word.chars;
+        lower += usize::from(word.lower);
+        other += usize::from(word.other);
+        while chars > 40 {
+            chars -= chain[first].chars;
+            lower -= usize::from(chain[first].lower);
+            other -= usize::from(chain[first].other);
+            first += 1;
+        }
+        if chars == 40 && lower > 0 && other > 0 {
+            spans.push((chain[first].start, word.end));
+            (first, chars, lower, other) = (last + 1, 0, 0, 0);
+        }
+    }
 }
 
 /// The length of what joins two string literals at `at` in a script: a
@@ -1353,6 +1469,15 @@ mod tests {
             "body": format!(r#"var id="{id}", k="x" + "{secret}" + "y";"#)});
         let _ = r.redact_cdp_event("Network.responseBody", &mut params);
         assert!(!params["body"].as_str().unwrap().contains("wJalr"), "{params}");
+        // A long chain of short literals is read in one pass.
+        let chain = format!(r#"var id="{id}"; k="{}{secret}";"#, "a\" + \"".repeat(200_000));
+        let start = std::time::Instant::now();
+        let mut r = Redactor::new();
+        let mut params = json!({"requestId": "1", "mimeType": "application/javascript", "base64Encoded": false, "body": chain});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut params);
+        assert!(!params["body"].as_str().unwrap().contains("wJalr"));
+        let limit = if cfg!(debug_assertions) { 10.0 } else { 1.0 };
+        assert!(start.elapsed().as_secs_f64() < limit, "{:?}", start.elapsed());
         let mut r = Redactor::new();
         let body = format!(r#"var k="{left}" + "{right}";"#);
         let mut params = json!({"requestId": "1", "mimeType": "application/javascript", "base64Encoded": false, "body": body});

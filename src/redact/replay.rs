@@ -1226,7 +1226,14 @@ impl Redactor {
         if css.trim().is_empty() {
             return None;
         }
-        self.entry(css, |r, css| r.css_stages(css))
+        let entry = self.mode == super::Reading::Entry;
+        let out = self.entry(css, |r, css| r.css_stages(css));
+        if !entry {
+            return out;
+        }
+        // Encoded secrets in the paths of its URLs, last.
+        self.encoded_paths_in_text_changed(out.as_deref().unwrap_or(css))
+            .or(out)
     }
 
     fn css_stages(&mut self, css: &str) -> Option<String> {

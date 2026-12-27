@@ -23,6 +23,10 @@ impl Redactor {
     /// is treated as JSON. A JSON body with nothing to mask is returned exactly
     /// as recorded, so its number formatting and precision are kept.
     pub fn redact_body(&mut self, body: &str, content_type: Option<&str>) -> String {
+        self.guarded(|r| r.body_redacted(body, content_type))
+    }
+
+    fn body_redacted(&mut self, body: &str, content_type: Option<&str>) -> String {
         let content_type = content_type.unwrap_or("");
         let lower_type = content_type.to_ascii_lowercase();
         let trimmed = body.trim();
@@ -52,12 +56,18 @@ impl Redactor {
             // the text passes read it first, then the form rules. Both read
             // it as one entry ([`Redactor::entry`]), so the form rules read
             // what the text passes made of it as they always did.
-            return self
+            let entry = self.mode == super::Reading::Entry;
+            let out = self
                 .entry(trimmed, |r, text| {
                     let text = r.redact_text(text);
                     Some(r.redact_query(&text))
                 })
                 .unwrap_or_else(|| trimmed.to_string());
+            // Encoded secrets in the paths of its URLs, last.
+            return match entry {
+                true => self.encoded_paths_in_text_changed(&out).unwrap_or(out),
+                false => out,
+            };
         }
         self.redact_text(body)
     }

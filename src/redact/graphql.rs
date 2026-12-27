@@ -1,79 +1,224 @@
 //! GraphQL variables passed to sensitive arguments: in `login(password: $p)`
 //! the secret is `variables.p`, under a name that says nothing. The
-//! operation is read with a light scanner (names, `:`, `$variables`, strings
-//! and comments skipped), not parsed: an argument is any name followed by
-//! `:` and a variable, or a list of them, at any depth, so the arguments of
-//! input objects (`login(input: {otp: $code})`) count too.
+//! operation is read with a light scanner (names, `:`, brackets and
+//! `$variables`; strings and comments skipped), not parsed. A variable is
+//! bound to a sensitive argument when it is the argument's value or
+//! anywhere inside it (`credentials: {user: $u}`, `tokens: [$a, $b]`), at
+//! any depth, so the arguments of input objects (`input: {otp: $code}`)
+//! count too; and when it is the `value` beside a `name` that names a
+//! secret (`setSetting(name: "api_key", value: $v)`).
 //!
 //! Requests come as a JSON body (`{"query": …, "variables": {…}}`, batched
 //! in an array or not) or as a query string (`?query=…&variables=…`, a GET
-//! or a form).
+//! or a form). The ordinary rules run first; what this module masks is
+//! masked after them, so they mask and remember what they always did.
 
 use super::rules::{self, KeyContext};
 use super::url::decode_repeatedly;
-use super::{MASK, Redactor};
+use super::{MASK, NAME_FIELDS, Redactor};
 use serde_json::{Map, Value};
+use std::collections::HashSet;
+use std::ops::Range;
 
-/// The variables `document` passes to sensitive arguments, each with the
-/// argument's name: `login(password: $p)` gives `("p", "password")`.
-pub(super) fn sensitive_variables(document: &str) -> Vec<(String, String)> {
+/// Bindings read from one document, at most: a document that binds more
+/// is not an operation anyone sends, and each costs a lookup.
+const MAX_BINDINGS: usize = 1024;
+
+/// The variables a GraphQL document passes to sensitive arguments.
+#[derive(Debug, Default)]
+pub(super) struct Bindings {
+    /// Each variable, with the name of the argument (or the secret a
+    /// `name` names) it is bound to: `login(password: $p)` gives
+    /// `("p", "password")`.
+    pub(super) variables: Vec<(String, String)>,
+}
+
+impl Bindings {
+    pub(super) fn is_empty(&self) -> bool {
+        self.variables.is_empty()
+    }
+}
+
+/// One open bracket of the document.
+#[derive(Default)]
+struct Frame<'a> {
+    /// The sensitive argument this bracket is the value of, or is inside.
+    sensitive: Option<&'a str>,
+    /// The secret a `name: "api_key"` inside this bracket names.
+    named: Option<String>,
+    /// Variables given as `value: $v` inside this bracket, before any `name`.
+    values: Vec<&'a str>,
+}
+
+/// The variables `document` passes to sensitive arguments.
+pub(super) fn bindings(document: &str) -> Bindings {
     let bytes = document.as_bytes();
-    let mut found: Vec<(String, String)> = Vec::new();
+    let mut found = Bindings::default();
+    let mut seen: HashSet<&str> = HashSet::new();
+    fn bind<'a>(found: &mut Bindings, seen: &mut HashSet<&'a str>, variable: &'a str, argument: &str) {
+        if found.variables.len() < MAX_BINDINGS && seen.insert(variable) {
+            found.variables.push((variable.to_string(), argument.to_string()));
+        }
+    }
+    let mut frames = vec![Frame::default()];
+    // The name of the argument whose value comes next (`name:` was read).
+    let mut pending: Option<&str> = None;
     let mut i = 0;
-    while i < bytes.len() {
+    while i < bytes.len() && found.variables.len() < MAX_BINDINGS {
+        let frame = frames.last_mut().expect("the outermost frame stays");
         match bytes[i] {
             b'#' => i = line_end(bytes, i),
-            b'"' => i = string_end(bytes, i),
-            b'$' => i = name_end(bytes, i + 1),
-            b if is_name_start(b) => {
-                let end = name_end(bytes, i);
-                let name = &document[i..end];
-                i = end;
-                let after = skip_ignored(bytes, end);
-                if bytes.get(after) != Some(&b':') || !rules::is_sensitive_key(name, KeyContext::Data) {
-                    continue;
-                }
-                for variable in bound_variables(document, skip_ignored(bytes, after + 1)) {
-                    if !found.iter().any(|(known, _)| known == variable) {
-                        found.push((variable.to_string(), name.to_string()));
+            b' ' | b'\t' | b'\r' | b'\n' | b',' => i += 1,
+            b'"' => {
+                let end = string_end(bytes, i);
+                if pending.is_some_and(|name| NAME_FIELDS.contains(&name)) {
+                    let named = string_content(document, i, end);
+                    if rules::is_sensitive_key(named, KeyContext::Data) {
+                        for variable in std::mem::take(&mut frame.values) {
+                            bind(&mut found, &mut seen, variable, named);
+                        }
+                        frame.named = Some(named.to_string());
                     }
                 }
+                pending = None;
+                i = end;
             }
-            _ => i += 1,
+            b'{' | b'[' | b'(' => {
+                let sensitive = pending
+                    .filter(|name| rules::is_sensitive_key(name, KeyContext::Data))
+                    .or(frame.sensitive);
+                frames.push(Frame {
+                    sensitive,
+                    ..Frame::default()
+                });
+                pending = None;
+                i += 1;
+            }
+            b'}' | b']' | b')' => {
+                if frames.len() > 1 {
+                    frames.pop();
+                }
+                pending = None;
+                i += 1;
+            }
+            b'$' => {
+                let end = name_end(bytes, i + 1);
+                let variable = &document[i + 1..end];
+                let argument = pending
+                    .filter(|name| rules::is_sensitive_key(name, KeyContext::Data))
+                    .or(frame.sensitive);
+                if variable.is_empty() {
+                    // Not a variable.
+                } else if let Some(argument) = argument {
+                    bind(&mut found, &mut seen, variable, argument);
+                } else if pending == Some("value") {
+                    match &frame.named {
+                        Some(named) => {
+                            let named = named.clone();
+                            bind(&mut found, &mut seen, variable, &named);
+                        }
+                        None => frame.values.push(variable),
+                    }
+                }
+                pending = None;
+                i = end.max(i + 1);
+            }
+            b if is_name_start(b) => {
+                let end = name_end(bytes, i);
+                let after = skip_ignored(bytes, end);
+                if bytes.get(after) == Some(&b':') {
+                    pending = Some(&document[i..end]);
+                    i = after + 1;
+                } else {
+                    pending = None;
+                    i = end;
+                }
+            }
+            _ => {
+                pending = None;
+                i += 1;
+            }
         }
     }
     found
 }
 
-/// The variables a value starting at `at` is made of: `$p`, or the
-/// variables of a list, `[$a, $b]`. Anything else (a literal, an input
-/// object, whose own arguments the scan reads) has none.
-fn bound_variables(document: &str, at: usize) -> Vec<&str> {
+/// Where the defaults of bound variables are in `document`
+/// (`($p: String = "default-pass")`), the text of a string's or the whole
+/// of another literal, each with its argument's name. Object and list
+/// defaults are left out.
+pub(super) fn bound_defaults(document: &str, bound: &Bindings) -> Vec<(Range<usize>, String)> {
     let bytes = document.as_bytes();
-    match bytes.get(at) {
-        Some(b'$') => {
-            let end = name_end(bytes, at + 1);
-            if end > at + 1 {
-                vec![&document[at + 1..end]]
-            } else {
-                Vec::new()
-            }
-        }
-        Some(b'[') => {
-            let mut variables = Vec::new();
-            let mut i = skip_ignored(bytes, at + 1);
-            while bytes.get(i) == Some(&b'$') {
+    let arguments: std::collections::HashMap<&str, &str> = bound
+        .variables
+        .iter()
+        .map(|(variable, argument)| (variable.as_str(), argument.as_str()))
+        .collect();
+    let mut defaults = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'#' => i = line_end(bytes, i),
+            b'"' => i = string_end(bytes, i),
+            b'$' => {
                 let end = name_end(bytes, i + 1);
-                if end == i + 1 {
-                    break;
+                let variable = &document[i + 1..end];
+                i = end.max(i + 1);
+                let Some(&argument) = arguments.get(variable) else {
+                    continue;
+                };
+                // `: Type!` or `: [Type]`, then `=`.
+                let mut j = skip_ignored(bytes, end);
+                if bytes.get(j) != Some(&b':') {
+                    continue;
                 }
-                variables.push(&document[i + 1..end]);
-                i = skip_ignored(bytes, end);
+                j += 1;
+                while bytes.get(j).is_some_and(|&b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'_' | b'!' | b'[' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+                }) {
+                    j += 1;
+                }
+                if bytes.get(j) != Some(&b'=') {
+                    continue;
+                }
+                let start = skip_ignored(bytes, j + 1);
+                let (literal, next) = match bytes.get(start) {
+                    Some(b'"') => {
+                        let end = string_end(bytes, start);
+                        let quote = if bytes[start..].starts_with(b"\"\"\"") {
+                            "\"\"\""
+                        } else {
+                            "\""
+                        };
+                        let text = &document[start..end];
+                        let closed = text.len() >= 2 * quote.len() && text.ends_with(quote);
+                        (
+                            start + quote.len()..if closed { end - quote.len() } else { end },
+                            end,
+                        )
+                    }
+                    Some(b'{' | b'[' | b'$') | None => continue,
+                    Some(_) => {
+                        let end = start
+                            + bytes[start..]
+                                .iter()
+                                .take_while(|&&b| {
+                                    !matches!(b, b',' | b')' | b' ' | b'\t' | b'\r' | b'\n' | b'@')
+                                })
+                                .count();
+                        (start..end, end)
+                    }
+                };
+                i = next.max(i);
+                if !literal.is_empty() {
+                    defaults.push((literal, argument.to_string()));
+                }
             }
-            variables
+            _ => i += 1,
         }
-        _ => Vec::new(),
     }
+    defaults
 }
 
 fn is_name_start(b: u8) -> bool {
@@ -136,110 +281,189 @@ fn string_end(bytes: &[u8], from: usize) -> usize {
     bytes.len()
 }
 
+/// The text of the string `document[start..end]`, without its quotes.
+fn string_content(document: &str, start: usize, end: usize) -> &str {
+    let inner = &document[start + 1..end];
+    inner.strip_suffix('"').unwrap_or(inner)
+}
+
 /// The variables of a GraphQL request object (`{"query": …, "variables":
-/// …}`) passed to sensitive arguments, each with the argument's name; none
-/// when the object is not one.
-pub(super) fn bindings_of(map: &Map<String, Value>) -> Vec<(String, String)> {
-    match (map.get("query"), map.get("variables")) {
-        (Some(Value::String(query)), Some(Value::Object(_) | Value::String(_))) if query.contains('$') => {
-            sensitive_variables(query)
-        }
-        _ => Vec::new(),
+/// …}`) passed to sensitive arguments; none when the object is not one.
+pub(super) fn bindings_of(map: &Map<String, Value>) -> Bindings {
+    let request = map.contains_key("variables") || map.contains_key("operationName");
+    match map.get("query") {
+        Some(Value::String(query)) if request && query.contains('$') => bindings(query),
+        _ => Bindings::default(),
     }
+}
+
+/// A `variables` value as it came, before the ordinary rules read it: the
+/// bound values, kept to be remembered as their argument's name allows.
+pub(super) fn bound_values(variables: Option<&Value>, bound: &Bindings) -> Vec<(Value, String)> {
+    let parsed;
+    let object = match variables {
+        Some(Value::Object(object)) => object,
+        Some(Value::String(text)) => match serde_json::from_str::<Value>(text) {
+            Ok(Value::Object(object)) => {
+                parsed = object;
+                &parsed
+            }
+            _ => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+    bound
+        .variables
+        .iter()
+        .filter_map(|(variable, argument)| Some((object.get(variable)?.clone(), argument.clone())))
+        .filter(|(value, _)| !matches!(value, Value::Null | Value::Bool(_)))
+        .collect()
 }
 
 impl Redactor {
-    /// Masks the variables in `variables` (an object, or JSON text of one)
-    /// that `bindings` names, as their argument's name allows. Whether any
-    /// was masked.
-    pub(super) fn mask_graphql_variables(
+    /// Remembers bound values as they came, as their argument's name allows,
+    /// without masking or counting anything.
+    pub(super) fn remember_bound(&mut self, values: Vec<(Value, String)>) {
+        let count = self.count;
+        for (mut value, argument) in values {
+            self.mask_all(&mut value, rules::recall_for(&argument));
+        }
+        self.count = count;
+    }
+
+    /// After the ordinary rules: masks the bound variables of a GraphQL
+    /// request object, and the defaults its document gives them. `values`
+    /// are the bound values as they came ([`bound_values`]).
+    pub(super) fn mask_graphql_request(
         &mut self,
-        variables: &mut Value,
-        bindings: &[(String, String)],
-    ) -> bool {
-        match variables {
-            Value::Object(map) => {
-                let mut masked = false;
-                for (variable, argument) in bindings {
-                    if let Some(value) = map.get_mut(variable) {
-                        let before = self.count;
+        map: &mut Map<String, Value>,
+        bound: &Bindings,
+        values: Vec<(Value, String)>,
+    ) {
+        let any_value = !values.is_empty();
+        self.remember_bound(values);
+        match map.get_mut("variables") {
+            Some(Value::Object(variables)) => {
+                for (variable, argument) in &bound.variables {
+                    if let Some(value) = variables.get_mut(variable) {
                         self.mask_all(value, rules::recall_for(argument));
-                        masked |= self.count != before;
                     }
                 }
-                masked
             }
-            Value::String(text) => {
-                let Ok(mut parsed @ Value::Object(_)) = serde_json::from_str::<Value>(text) else {
-                    return false;
-                };
-                let masked = self.mask_graphql_variables(&mut parsed, bindings);
-                if masked {
-                    *text = parsed.to_string();
-                }
-                masked
+            // JSON text is masked whole, not written back changed.
+            Some(Value::String(text)) if any_value && !super::is_masked(text) => {
+                *text = self.mask_only(text);
             }
-            _ => false,
+            _ => {}
+        }
+        if let Some(Value::String(document)) = map.get_mut("query")
+            && let Some(masked) = self.defaults_masked(document, bound)
+        {
+            *document = masked;
         }
     }
 
-    /// A query string or form that is a GraphQL request
-    /// (`query=…&variables=…`) with the variables passed to sensitive
-    /// arguments masked inside its `variables`; `None` when it is not one,
-    /// or nothing was masked. The rest of `variables` is written back
-    /// percent-encoded, so the pass over the pairs reads it as before.
-    pub(super) fn graphql_query_changed(&mut self, query: &str) -> Option<String> {
-        if !query.contains("variables=") || (!query.contains('$') && !query.contains("%24")) {
+    /// `document` with the defaults of its bound variables masked, as their
+    /// argument's name allows; `None` when it gives none.
+    fn defaults_masked(&mut self, document: &str, bound: &Bindings) -> Option<String> {
+        let defaults = bound_defaults(document, bound);
+        if defaults.is_empty() {
             return None;
         }
-        let pairs: Vec<&str> = query.split('&').collect();
-        let value_of = |name: &str| {
-            pairs.iter().enumerate().find_map(|(index, pair)| {
-                let (key, value) = pair.split_once('=')?;
-                (decode_repeatedly(key) == name).then_some((index, value))
-            })
+        let mut out = String::with_capacity(document.len());
+        let mut copied = 0;
+        for (range, argument) in defaults {
+            let literal = &document[range.clone()];
+            if literal.is_empty() || super::is_masked(literal) {
+                continue;
+            }
+            out.push_str(&document[copied..range.start]);
+            out.push_str(&self.mask_as(literal, rules::recall_for(&argument)));
+            copied = range.end;
+        }
+        out.push_str(&document[copied..]);
+        (copied > 0).then_some(out)
+    }
+
+    /// A query string or form that is a GraphQL request: the bindings of
+    /// its `query`, when it has a `variables` too. `pairs` are its pairs.
+    pub(super) fn query_string_bindings(pairs: &[&str]) -> Option<Bindings> {
+        let key_is = |pair: &str, name: &str| {
+            let key = pair.split_once('=').map_or(pair, |(key, _)| key);
+            decode_repeatedly(key).eq_ignore_ascii_case(name)
         };
-        let (_, document) = value_of("query")?;
-        let bindings = sensitive_variables(&decode_repeatedly(document));
-        if bindings.is_empty() {
+        if !pairs.iter().any(|pair| key_is(pair, "variables")) {
             return None;
         }
-        let (index, variables) = value_of("variables")?;
-        let mut variables = Value::String(decode_repeatedly(variables).into_owned());
-        if !self.mask_graphql_variables(&mut variables, &bindings) {
-            return None;
-        }
-        let key = pairs[index].split_once('=')?.0;
-        let encoded = format!("{key}={}", encode_query_value(variables.as_str()?));
-        let mut out: Vec<&str> = pairs;
-        out[index] = &encoded;
-        Some(out.join("&"))
-    }
-}
-
-/// Percent-encodes a query value: everything but unreserved characters,
-/// and the brackets of [`MASK`], which other masked values show as they are.
-fn encode_query_value(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() * 2);
-    let mut rest = value;
-    while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix(MASK) {
-            out.push_str(MASK);
-            rest = after;
-            continue;
-        }
-        let c = rest.chars().next().expect("not empty");
-        if c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~') {
-            out.push(c);
-        } else {
-            let mut buf = [0; 4];
-            for byte in c.encode_utf8(&mut buf).bytes() {
-                out.push_str(&format!("%{byte:02X}"));
+        let mut found = Bindings::default();
+        let mut seen = HashSet::new();
+        for pair in pairs.iter().filter(|pair| key_is(pair, "query")) {
+            let document = decode_repeatedly(pair.split_once('=').map_or("", |(_, v)| v));
+            if document.contains('$') {
+                for binding in bindings(&document).variables {
+                    if found.variables.len() < MAX_BINDINGS && seen.insert(binding.0.clone()) {
+                        found.variables.push(binding);
+                    }
+                }
             }
         }
-        rest = &rest[c.len_utf8()..];
+        (!found.is_empty()).then_some(found)
     }
-    out
+
+    /// One pair of a GraphQL query string, after the ordinary rules made
+    /// `redacted` of it (`None`: kept): a `variables` that holds a bound
+    /// value, or a `query` that gives one a default, is masked whole, and
+    /// the bound values are remembered, also when the rules masked it whole. Never written back changed, so it
+    /// is masked as the ordinary rules would, or more.
+    pub(super) fn graphql_pair_changed(
+        &mut self,
+        pair: &str,
+        redacted: Option<String>,
+        bound: &Bindings,
+    ) -> Option<String> {
+        self.adding(|r| r.graphql_pair_masked(pair, redacted, bound))
+    }
+
+    fn graphql_pair_masked(
+        &mut self,
+        pair: &str,
+        redacted: Option<String>,
+        bound: &Bindings,
+    ) -> Option<String> {
+        let Some((key, value)) = pair.split_once('=') else {
+            return redacted;
+        };
+        if value.is_empty() {
+            return redacted;
+        }
+        let decoded_key = decode_repeatedly(key);
+        let decoded = decode_repeatedly(value);
+        let holds_secret = if decoded_key.eq_ignore_ascii_case("variables") {
+            let parsed = serde_json::from_str::<Value>(&decoded).ok();
+            let values = bound_values(parsed.as_ref(), bound);
+            let any = !values.is_empty();
+            self.remember_bound(values);
+            any
+        } else if decoded_key.eq_ignore_ascii_case("query") {
+            let defaults = bound_defaults(&decoded, bound);
+            let count = self.count;
+            for (range, argument) in &defaults {
+                let _ = self.mask_as(&decoded[range.clone()], rules::recall_for(argument));
+            }
+            self.count = count;
+            !defaults.is_empty()
+        } else {
+            false
+        };
+        let whole = format!("{key}={MASK}");
+        if !holds_secret || redacted.as_deref() == Some(whole.as_str()) {
+            return redacted;
+        }
+        // The AWS pass at the end of the event reads the pair as it was.
+        self.defer_aws_words(value);
+        let _ = self.mask_only(&decoded);
+        Some(whole)
+    }
 }
 
 #[cfg(test)]
@@ -248,12 +472,15 @@ mod tests {
     use serde_json::json;
 
     fn variables(document: &str) -> Vec<(String, String)> {
-        sensitive_variables(document)
+        bindings(document).variables
+    }
+
+    fn pair(v: &str, a: &str) -> (String, String) {
+        (v.to_string(), a.to_string())
     }
 
     #[test]
     fn arguments_bound_to_variables_are_found() {
-        let pair = |v: &str, a: &str| (v.to_string(), a.to_string());
         assert_eq!(
             variables("mutation { login(password: $p) }"),
             [pair("p", "password")]
@@ -264,16 +491,27 @@ mod tests {
             ),
             [pair("p", "password"), pair("c", "otp")]
         );
-        // Nested input objects, lists, comments and odd spacing.
+        // Nested input objects, lists, objects and lists under a sensitive
+        // argument, comments and odd spacing.
         assert_eq!(
             variables(
-                "mutation{a(input:{credentials:{newPassword :$np}}) b(apiKeys: [$k1, $k2]) # token: $no\n}"
+                "mutation{a(input:{credentials:{newPassword :$np}}) b(apiKeys: [$k1, $k2]) # token: $no\n c(credentials: {user: $u, extra: [{v: $w}]}) d(passwords: [{v: $a}]) e(first: $n)}"
             ),
             [
                 pair("np", "newPassword"),
                 pair("k1", "apiKeys"),
-                pair("k2", "apiKeys")
+                pair("k2", "apiKeys"),
+                pair("u", "credentials"),
+                pair("w", "credentials"),
+                pair("a", "passwords"),
             ]
+        );
+        // A `value` beside a `name` that names a secret, in either order.
+        assert_eq!(
+            variables(
+                r#"mutation { a: setSetting(name: "api_key", value: $v) b: set(value: $w, key: "smtp_password") c: set(name: "theme", value: $x) }"#
+            ),
+            [pair("v", "api_key"), pair("w", "smtp_password")]
         );
         // Variable definitions, aliases, ordinary arguments, and strings
         // that only look like arguments.
@@ -284,6 +522,45 @@ mod tests {
             .is_empty()
         );
         assert!(variables("").is_empty() && variables("{ a(password: $) }").is_empty());
+    }
+
+    #[test]
+    fn defaults_of_bound_variables_are_found() {
+        let document = r#"mutation($p: String! = "default-pass", $pin: Int = 1234, $n: Int = 5, $t: [String] = ["x"]) { login(password: $p, pin: $pin, n: $n, tokens: $t) }"#;
+        let bound = bindings(document);
+        let found: Vec<(&str, String)> = bound_defaults(document, &bound)
+            .into_iter()
+            .map(|(range, argument)| (&document[range], argument))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("default-pass", "password".to_string()),
+                ("1234", "pin".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn many_bindings_cost_a_lookup_each() {
+        // Distinct variables in one list and as separate arguments.
+        for document in [
+            format!(
+                "mutation {{ a(password: [{}]) }}",
+                (0..200_000)
+                    .map(|i| format!("$v{i}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+            (0..100_000).map(|i| format!("password: $v{i} ")).collect(),
+        ] {
+            let start = std::time::Instant::now();
+            let bound = bindings(&document);
+            assert_eq!(bound.variables.len(), MAX_BINDINGS);
+            let _ = bound_defaults(&document, &bound);
+            let limit = if cfg!(debug_assertions) { 5.0 } else { 0.5 };
+            assert!(start.elapsed().as_secs_f64() < limit, "{:?}", start.elapsed());
+        }
     }
 
     #[test]
@@ -300,24 +577,66 @@ mod tests {
         // The password is remembered, as a password.
         assert_eq!(r.redact_text("then hunter2 again"), "then [redacted] again");
 
-        // An input object, a batch, and variables sent as JSON text.
+        // An input object, a batch, variables sent as JSON text (masked
+        // whole, not written back changed), and a default in the document.
         let mut body = json!([
             {"operationName": "Verify", "query": "mutation Verify($in: String!, $u: ID) { verify(user: $u, input: {code: $in, otp: $in}) { ok } }",
              "variables": {"in": "482913", "u": "user-42"}},
-            {"query": "mutation($t: String) { refresh(refreshToken: $t) }", "variables": "{\"t\":\"r-9f8e7d6c\"}"},
+            {"query": "mutation($t: String) { refresh(refreshToken: $t) }", "variables": "{\"t\":\"r-9f8e7d6c5b4a\"}"},
             {"query": "query($id: ID!, $first: Int) { node(id: $id) { items(first: $first) } }", "variables": {"id": "user-42", "first": 10}},
+            {"query": "mutation($p: String = \"default-pass9\") { login(password: $p) }", "variables": {}},
+            {"query": "mutation($c: Creds) { x(credentials: $c) }", "variables": {"c": {"user": "sam", "secretAnswer": "blue"}}},
         ]);
         let mut r = Redactor::new();
         r.redact_json(&mut body);
         assert_eq!(body[0]["variables"], json!({"in": MASK, "u": "user-42"}));
-        assert_eq!(body[1]["variables"], json!({"t": MASK}).to_string());
+        assert_eq!(body[1]["variables"], MASK);
         assert_eq!(body[2]["variables"], json!({"id": "user-42", "first": 10}));
+        assert_eq!(
+            body[3]["query"],
+            "mutation($p: String = \"[redacted]\") { login(password: $p) }"
+        );
+        assert_eq!(
+            body[4]["variables"],
+            json!({"c": {"user": MASK, "secretAnswer": MASK}})
+        );
+        // Each is remembered as its argument allows, the JSON text's too
+        // (a short code is not).
+        assert_eq!(
+            r.redact_text("r-9f8e7d6c5b4a default-pass9 482913"),
+            "[redacted] [redacted] 482913"
+        );
+    }
+
+    #[test]
+    fn the_ordinary_rules_read_bound_values_first() {
+        // A token inside a bound value is remembered as the rules remember
+        // it, and a value masked by its own name keeps the argument's recall.
+        let mut r = Redactor::new();
+        let mut body = json!({"query": "mutation($n: String, $password: String) { a(note: $n) b(secret: $n) c(password: $password) }",
+            "variables": {"n": "see ghp_abcdefghijklmnopqrstuvwxyz0123 here", "password": "hunter2"}});
+        r.redact_json(&mut body);
+        assert_eq!(body["variables"], json!({"n": MASK, "password": MASK}));
+        assert_eq!(
+            r.redact_text("ghp_abcdefghijklmnopqrstuvwxyz0123 and hunter2"),
+            "[redacted] and [redacted]"
+        );
     }
 
     #[test]
     fn variables_bound_to_sensitive_arguments_are_masked_in_query_strings() {
+        let encode = |s: &str| {
+            s.bytes()
+                .map(|b| {
+                    if b.is_ascii_alphanumeric() {
+                        (b as char).to_string()
+                    } else {
+                        format!("%{b:02X}")
+                    }
+                })
+                .collect::<String>()
+        };
         let query = "mutation($p: String!, $u: String) { login(user: $u, password: $p) { id } }";
-        let encode = |s: &str| encode_query_value(s);
         let url = format!(
             "https://api.test/graphql?query={}&variables={}&op=Login",
             encode(query),
@@ -325,20 +644,29 @@ mod tests {
         );
         let mut r = Redactor::new();
         let out = r.redact_url(&url);
-        assert!(!out.contains("hunter2"), "{out}");
-        assert!(
-            out.contains(&format!(
-                "&variables={}&op=Login",
-                encode(r#"{"p":"[redacted]","u":"sam"}"#)
-            )),
-            "{out}"
+        assert_eq!(
+            out,
+            format!(
+                "https://api.test/graphql?query={}&variables=[redacted]&op=Login",
+                encode(query)
+            )
         );
-        assert!(out.contains(&encode(query)), "the query is kept: {out}");
-        // A form body, with `+` for spaces, and nothing to mask.
+        assert_eq!(r.redact_text("pw hunter2"), "pw [redacted]");
+        // A form, with `+` for spaces, any case of the keys, `;` between
+        // pairs, a second `variables`, and a default in the document.
         let mut r = Redactor::new();
-        let form = "query=mutation+%7B+login(password%3A+%24p)+%7D&variables=%7B%22p%22%3A%22hunter2%22%7D";
-        let out = r.redact_body(form, Some("application/x-www-form-urlencoded"));
-        assert!(!out.contains("hunter2"), "{out}");
+        let form = "Query=mutation+%7B+login(password%3A+%24p)+%7D;x=1&Variables=%7B%7D&variables=%7B%22p%22%3A%22hunter2%22%7D";
+        assert_eq!(
+            r.redact_body(form, Some("application/x-www-form-urlencoded")),
+            "Query=mutation+%7B+login(password%3A+%24p)+%7D;x=1&Variables=%7B%7D&variables=[redacted]"
+        );
+        let defaults = format!(
+            "query={}&variables=%7B%7D",
+            encode(r#"mutation($p: String = "dflt-pass9") { login(password: $p) }"#)
+        );
+        assert_eq!(r.redact_query(&defaults), "query=[redacted]&variables=%7B%7D");
+        assert_eq!(r.redact_text("dflt-pass9"), "[redacted]");
+        // Nothing bound: kept.
         let plain = "query=query+%7B+node(id%3A+%24id)+%7D&variables=%7B%22id%22%3A%22u42%22%7D";
         assert_eq!(
             r.redact_body(plain, Some("application/x-www-form-urlencoded")),
