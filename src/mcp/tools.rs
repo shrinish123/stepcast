@@ -753,7 +753,7 @@ pub fn definitions() -> Vec<ToolDef> {
             title: "Stop recording and build the report",
             description: "Stops recording every recorded tab (each tab is its own session), waits for \
                 the reports to be built (seconds usually, up to about 3 minutes for a very large \
-                session) and returns the report paths, the sessions saved without a report (`failed`: \
+                session) and returns the report paths, the sessions without a report (`failed`: \
                 the session name, its folder and why; what was recorded is still there and the reading \
                 tools work on it) and, per session, whether it ended normally, the number of steps, \
                 failed requests and console errors, and events dropped at the size limit. Fails with \
@@ -768,7 +768,7 @@ pub fn definitions() -> Vec<ToolDef> {
                     "reports": {"type": "array", "items": {"type": "string"}, "description": "Every report built, oldest first."},
                     "failed": {
                         "type": "array",
-                        "description": "Sessions saved without a report, in the order they ended.",
+                        "description": "Sessions without a report: saved without one, or (after a timeout) still being recorded or built.",
                         "items": {
                             "type": "object",
                             "properties": {

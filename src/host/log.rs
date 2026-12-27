@@ -8,6 +8,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -41,7 +42,13 @@ fn append(path: &Path, message: &str, max_bytes: u64) {
     // One write per line: `writeln!` on a file writes each piece on its own,
     // and the threads of a host (and the hosts of other profiles) log at once.
     let line = format!("{secs} [{}] {message}\n", std::process::id());
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+    // Private: the data folder may be one others can read (`STEPCAST_HOME`).
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+    {
         let _ = file.write_all(line.as_bytes());
     }
 }
@@ -93,6 +100,16 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    #[test]
+    fn the_log_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("host.log");
+        append(&path, "line", MAX_LOG_BYTES);
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]
