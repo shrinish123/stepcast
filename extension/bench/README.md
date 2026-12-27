@@ -240,36 +240,33 @@ same dump):
 
 What recording a page's frames on other sites and its dedicated workers
 costs (issue #7: the recorder follows them as child sessions of the tab's,
-within the limits of `src/child-limits.js`), against `main` (1e956f6),
-which recorded none of them. 27 Dec 2026, Chrome for Testing 160, 3 runs
-of 15 s each, medians [min–max], load average 58–100. On `frames` main
-records about 110 console messages in all (Chrome's copy of the dedicated
-worker's console in the page's Log, with 40–48 `console.log('password',
-pw)` values unmasked in it, issue #86) and nothing else of the frame or
-the workers. The service and shared workers are said not recorded.
+within the budgets of `src/child-limits.js`), against `main`, which
+recorded none of them. 27 Dec 2026, an Embody Linux machine (4 cores,
+Chrome for Testing 159), 3 runs of 15 s each, medians [min–max], machine
+otherwise idle. The extension process's own CPU (OS) column is not
+measured on Linux, so the worker's (from the trace) stands in. On `frames`
+main records Chrome's copy of the dedicated worker's console in the page's
+Log, with 38 `console.log('password', pw)` values unmasked in it (issue
+#86), and nothing else of the frame or the workers. The service and shared
+workers are said not recorded.
 
-| scenario | variant | ext process CPU (OS) ms/s | worker CPU ms/s | browser CPU (OS) ms/s | all CPU (OS) ms/s | host CPU ms/s | host msgs/s | host KB/s | worker heap MB | ext RSS MB |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| frames | main | 16.1 [15.7–16.8] | 1.13 | 30.9 [30.6–33.7] | 110 [101–111] | 0.66 | 7.8 | 4.3 | 0.81 | 120 |
-| frames | children | 33.2 [26.8–33.4] | 8.21 | 54.6 [51.6–57.3] | 151 [149–154] | 5.98 | 65.9 | 54.9 | 1.05 | 109 |
-| static | main | 52.8 [50.7–69.8] | 2.20 | 33.2 [32.0–37.1] | 151 [138–189] | 0 | 2.2 | 43 | 1.26 | 114 |
-| static | children | 55.4 [51.0–61.6] | 2.22 | 32.0 [24.8–34.5] | 144 [134–178] | 0.66 | 2.2 | 43 | 1.30 | 108 |
+| scenario | variant | worker CPU ms/s | browser CPU (OS) ms/s | all CPU (OS) ms/s | host msgs/s | host KB/s | worker heap MB |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| frames | main | 1.93 [1.89–1.94] | 36.7 [35.3–37.3] | 70.0 [66.7–70.7] | 7.8 | 4.3 | 0.79 |
+| frames | children | 15.7 [15.6–16.1] | 60.0 [59.3–60.7] | 90.0 [88.7–91.3] | 98.5 | 79.8 | 1.02 |
+| static | main | 4.51 [4.45–4.60] | 36.0 [35.3–36.7] | 91.3 [91.3–92.0] | 2.2 | 43.5 | 1.29 |
+| static | children | 4.67 [4.58–4.70] | 36.7 [36.0–37.3] | 92.0 [90.7–94.7] | 2.2 | 43.5 | 1.32 |
 
-- On `frames` the extension records about 58 more events a second (the
+- On `frames` the extension records about 90 more events a second (the
   frame's, its worker's and the page's worker's requests, bodies and
-  console calls, within their limits), for about 17 ms/s more in the
-  extension's process and 24 ms/s more in the browser.
-- On `static`, which has no frame on another site and no worker, what
-  reaches the host is the same, and the CPU ranges overlap.
-- An ad-heavy page (six ad frames each with an ad frame inside, a chatty
-  service worker controlling the page, a worker; 3 minutes) went from
-  29.6 host messages a second and 1.27 MB of events a minute on main to
-  234 and 15 MB with children recorded in full, which held up the stop
-  past the CLI's 30 s and left out all but one of the page's own bodies.
-  With the limits it is about 73 messages a second and 3.6 MB a minute,
-  the stop takes 0.9–2.5 s, and the page's bodies (1141 of 1141) and
-  screenshots are as on main.
-- Each child session has its own buffer of response bodies in Chrome,
-  capped as the tab's (64 MiB in all, 1 MiB a body); the recorder follows
-  48 frames and 16 workers at most, and the host saves 128 MiB of their
-  events at most.
+  console calls, within their budgets): about 14 ms/s more in the worker
+  and 23 ms/s more in the browser, which sends the debugger events.
+- On `static`, which has no frame on another site and no worker, nothing
+  differs.
+- Each child has budgets of its own for console messages (10 a second,
+  64 KiB), requests (4 a second) and their bodies (one read at a time,
+  8 MiB in all), and its fair share of all children's (30 messages,
+  12 requests, 256 KiB a second). One far over a budget is stopped at the
+  source: its console (Runtime and Log turned off), or itself (let go of).
+  The recorder follows 48 frames and 16 workers at most, and the host saves
+  128 MiB of their events at most.
