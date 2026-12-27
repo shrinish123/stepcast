@@ -175,6 +175,12 @@
   .dt-entry.level-debug { color: var(--color-on-surface-variant); }
   /* A failed request's console line: plain, the Network pane counts it. */
   .dt-glyph-icon.request-failed { color: var(--color-on-surface-muted); }
+  .dt-entry.dt-event { color: var(--color-on-surface-variant); }
+  .dt-entry.dt-event .dt-msg { font-family: var(--font-body); }
+  .dt-entry.dt-event.opens { cursor: pointer; }
+  .dt-entry.dt-event.opens:hover { background: var(--color-surface-container-low); }
+  .dt-glyph-icon.event-failed { color: var(--color-error); }
+  .dt-glyph-icon[class*="event-"]:not(.event-failed) { color: var(--color-on-surface-muted); }
   .dt-entry[hidden] { display: none; }
   .dt-entry.selected, .dt-entry:target { background: var(--color-surface-container-high); }
   .dt-entry.level-error.selected, .dt-entry.level-error:target { background: var(--problem-fill-strong, var(--color-error-container)); }
