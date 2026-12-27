@@ -42,7 +42,7 @@ function popup() {
     }
     return node;
   };
-  const nodes = Object.fromEntries(['status', 'report', 'start', 'stop', 'video'].map((id) => [id, element(id)]));
+  const nodes = Object.fromEntries(['status', 'report', 'start', 'stop', 'video', 'redact'].map((id) => [id, element(id)]));
   document.getElementById = (id) => nodes[id];
   const state = { connected: true, recording: false, tabs: [] };
   const sendMessage = async (request) => {
