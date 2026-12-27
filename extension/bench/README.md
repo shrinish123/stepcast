@@ -268,8 +268,9 @@ or the workers. The service and shared workers are said not recorded.
   8 MiB in all), and its fair share of the children active in the last
   5 s (30 messages, 12 requests, 256 KiB a second). Errors, failed
   assertions, exceptions and failed requests are kept beyond those, 10 a
-  second each. One far over its console budget has its console turned off
-  at the source for 10 s at a time; one over its request budget for 3 s
-  running is let go of, but never the page's own worker.
+  second each. The page's own worker's console is not limited. One far
+  over its console budget has its console turned off at the source; one
+  over its request budget for 3 s running is let go of, but never the
+  page's own worker.
   The recorder follows 48 frames and 16 workers at most, and the host saves
   128 MiB of their events at most.

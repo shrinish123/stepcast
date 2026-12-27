@@ -3813,6 +3813,7 @@ test("a copy of a worker's line from before its own console was recorded is kept
   attachChild('W1', 'worker', 'https://app.test/w.js');
   await released('W1');
   const since = recorder.sessions.get(7).children.get('W1').since;
+  recorder.sessions.get(7).startedAt = since - 1000;
   host.sent = [];
   const copy = (text, timestamp) => ({ entry: { source: 'worker', level: 'info', text, timestamp, workerId: 'T-W1' } });
   emitFrom(null, 'Log.entryAdded', copy('before it was followed', since - 500));
@@ -3873,16 +3874,59 @@ test("a burst of requests within one second never lets a child go; the page's ow
   await recorder.stopAll();
 });
 
-test('a quieted console is turned on again after a while', async () => {
-  const recorder = new Recorder(fakeHost(), { consoleCoolDownMs: 20 });
+test("a quieted console stays off: turning it on again would make Chrome send its whole past again", async () => {
+  const recorder = new Recorder(fakeHost());
   await recorder.start(tab());
   attachChild('W1', 'worker', 'https://app.test/hot.js');
   await released('W1');
   for (let n = 0; n < 150; n += 1) emitFrom('W1', 'Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value: `hot ${n}` }] });
-  const child = recorder.sessions.get(7).children.get('W1');
-  assert.equal(child.console, 'off');
-  await until(() => child.console === true);
-  assert.deepEqual(childCommands('W1').filter((m) => /\.(enable|disable)$/.test(m)).slice(-4), ['Runtime.disable', 'Log.disable', 'Runtime.enable', 'Log.enable']);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(recorder.sessions.get(7).children.get('W1').console, 'off');
+  assert.equal(childCommands('W1').filter((m) => m === 'Runtime.enable').length, 1);
+  await recorder.stopAll();
+});
+
+test("the page's own worker's console is not limited; another worker's line left out by its budget keeps its copy", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  const session = recorder.sessions.get(7);
+  session.topOrigin = 'https://app.test';
+  attachChild('OWN', 'worker', 'https://app.test/w.js');
+  attachChild('CDN', 'worker', 'https://cdn.test/w.js');
+  await Promise.all([released('OWN'), released('CDN')]);
+  host.sent = [];
+  for (let n = 0; n < 100; n += 1) emitFrom('OWN', 'Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value: `own ${n}` }] });
+  await until(() => host.sent.filter((m) => m.params.args?.[0]?.value?.startsWith('own')).length === 100);
+  assert.notEqual(session.children.get('OWN').console, 'off');
+  for (let n = 0; n < 40; n += 1) emitFrom('CDN', 'Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value: `cdn ${n}` }] });
+  host.sent = [];
+  emitFrom(null, 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: 'cdn 39', timestamp: Date.now(), workerId: 'T-CDN' } });
+  emitFrom(null, 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: 'cdn 0', timestamp: Date.now(), workerId: 'T-CDN' } });
+  assert.deepEqual(host.sent.map((m) => m.params.entry.text), ['cdn 39'], 'only the copy of the line left out');
+  await recorder.stopAll();
+});
+
+test("copies from before the recording began are not kept, and use none of the copies' budget", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  const session = recorder.sessions.get(7);
+  host.sent = [];
+  for (let n = 0; n < 100; n += 1) emitFrom(null, 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: `old ${n}`, timestamp: session.startedAt - 1000, workerId: 'T-X' } });
+  emitFrom(null, 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: 'new', timestamp: Date.now(), workerId: 'T-X' } });
+  assert.deepEqual(host.sent.map((m) => m.params.entry.text), ['new']);
+  await recorder.stopAll();
+});
+
+test("a quieted worker's error copies are kept within a budget of their own", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  host.sent = [];
+  for (let n = 0; n < 100; n += 1) emitFrom(null, 'Log.entryAdded', { entry: { source: 'worker', level: 'error', text: `boom ${n}`, timestamp: Date.now(), workerId: 'T-X' } });
+  const kept = host.sent.length;
+  assert.ok(kept >= 40 && kept < 50, String(kept));
   await recorder.stopAll();
 });
 
