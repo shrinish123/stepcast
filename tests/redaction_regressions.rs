@@ -725,3 +725,335 @@ fn a_memory_cache_event_is_redacted_like_any_other() {
     assert_eq!(params["requestId"], "1000.2");
     assert!(!params.to_string().contains("hunter22"), "{params}");
 }
+
+fn headers(mut value: Value) -> Value {
+    Redactor::new().redact_headers(&mut value);
+    value
+}
+
+// Issue #13: leaks outside the common flows.
+
+#[test]
+fn passphrases_of_several_words_after_a_password_key() {
+    assert_eq!(
+        text("password: correct horse battery staple"),
+        "password: [redacted]"
+    );
+    assert_eq!(
+        text("password: correct horse battery staple\nuser: sam"),
+        "password: [redacted]\nuser: sam"
+    );
+    // The phrase ends at a word that is not one of letters, the next key or
+    // a word of a sentence.
+    assert_eq!(
+        text("password: correct horse user: sam"),
+        "password: [redacted] user: sam"
+    );
+    assert_eq!(
+        text("password: hunter2 sent to server"),
+        "password: [redacted] sent to server"
+    );
+    assert_eq!(text("secret: swordfish is wrong"), "secret: [redacted] is wrong");
+    // Other keys keep their one-word values.
+    assert_eq!(
+        text("token: abc123def456 issued today"),
+        "token: [redacted] issued today"
+    );
+}
+
+#[test]
+fn a_password_told_in_a_sentence() {
+    for (input, expected) in [
+        ("Your password is hunter22", "Your password is [redacted]"),
+        (
+            "Your new password is: p@ssw0rd!",
+            "Your new password is: [redacted]!",
+        ),
+        ("Your passcode was 482913.", "Your passcode was [redacted]."),
+    ] {
+        assert_eq!(text(input), expected, "{input}");
+    }
+    for prose in [
+        "Your password is incorrect",
+        "Your password was changed successfully.",
+        "The password is case-sensitive",
+        "Password is 10-128 characters long",
+        "password is required",
+    ] {
+        assert_eq!(text(prose), prose);
+    }
+}
+
+#[test]
+fn separators_written_as_entities_or_in_full_width() {
+    for input in [
+        "password&#58; hunter22",
+        "password&#x3a; hunter22",
+        "password&colon; hunter22",
+        "password&#61;hunter22",
+        "password\u{FF1A}hunter22",
+        "password\u{FF1D}hunter22",
+    ] {
+        let out = text(input);
+        assert!(!out.contains("hunter22"), "{input}: {out}");
+        assert!(out.starts_with("password"), "{input}: {out}");
+    }
+    assert_eq!(text("password&#58; hunter22"), "password&#58; [redacted]");
+    // Ordinary text with them stays.
+    for kept in ["time&#58; 12", "ratio\u{FF1A}1"] {
+        assert_eq!(text(kept), kept);
+    }
+}
+
+#[test]
+fn key_value_pairs_encoded_twice_in_text() {
+    let out = text("next token%253Dabc123def456 sent");
+    assert!(!out.contains("abc123def456"), "{out}");
+    let out = text("redirect?next=%2Fcb%3Ftoken%253Dabc123def456");
+    assert!(!out.contains("abc123def456"), "{out}");
+}
+
+#[test]
+fn hash_routes_in_text() {
+    assert_eq!(
+        text("navigate #/reset/AbC123xYz789qwe"),
+        "navigate #/reset/[redacted]"
+    );
+    assert_eq!(
+        text("go to #!/cb?token=abc123def456"),
+        "go to #!/cb?token=[redacted]"
+    );
+    for kept in ["see #/settings/profile", "issue #42", "#/users/42"] {
+        assert_eq!(text(kept), kept);
+    }
+}
+
+#[test]
+fn okta_state_handle() {
+    let out = json(json!({"stateHandle": "02aBcDeFgHiJkLmNoPqRsTuVwXyZ", "identifier": "sam"}));
+    assert_eq!(out, json!({"stateHandle": MASK, "identifier": "sam"}));
+    assert_eq!(
+        url("https://x.okta.com/idp?stateHandle=02aBcDeFgHiJkLmNoPq&lang=en"),
+        "https://x.okta.com/idp?stateHandle=[redacted]&lang=en"
+    );
+}
+
+#[test]
+fn aadhaar_misspelt_and_under_uid() {
+    for key in ["adhaar", "adhar", "adharNumber", "adhar_no", "adhaarNo"] {
+        let out = json(json!({key: "234567890123"}));
+        assert_eq!(out[key], MASK, "{key}");
+        assert_eq!(
+            text(&format!("{key}: 2345 6789 0123")),
+            format!("{key}: [redacted]")
+        );
+    }
+    assert_eq!(text("Adhaar 2345 6789 0123 linked"), "Adhaar [redacted] linked");
+    // A bare `uid` is an Aadhaar number only when it passes the Verhoeff check.
+    assert_eq!(json(json!({"uid": "234567890124"})), json!({"uid": MASK}));
+    assert_eq!(json(json!({"uid": 234567890124_u64})), json!({"uid": MASK}));
+    assert_eq!(text("uid: 2345 6789 0124"), "uid: [redacted]");
+    for kept in [
+        json!({"uid": "234567890123"}),
+        json!({"uid": "134567890124"}),
+        json!({"uid": "abc123"}),
+        json!({"uid": 12345}),
+        json!({"uid": "u_8f3a9c2e"}),
+    ] {
+        assert_eq!(json(kept.clone()), kept);
+    }
+}
+
+#[test]
+fn bank_account_numbers_by_other_names() {
+    for key in [
+        "accountNum",
+        "acctNum",
+        "ac_no",
+        "bank_ac_no",
+        "acNo",
+        "beneficiaryAcNumber",
+    ] {
+        let out = json(json!({key: "50100123456789"}));
+        assert_eq!(out[key], MASK, "{key}");
+        assert_eq!(
+            text(&format!("{key}=50100123456789")),
+            format!("{key}=[redacted]")
+        );
+    }
+    // A plain `account` is an account number beside an IFSC.
+    assert_eq!(
+        json(json!({"account": "50100123456789", "ifsc": "HDFC0001234"})),
+        json!({"account": MASK, "ifsc": "HDFC0001234"})
+    );
+    assert_eq!(
+        json(json!({"acc": 50100123456789_u64, "ifscCode": "HDFC0001234"})),
+        json!({"acc": MASK, "ifscCode": "HDFC0001234"})
+    );
+    for kept in [
+        json!({"account": "Savings", "ifsc": "HDFC0001234"}),
+        json!({"account": "50100123456789"}),
+        json!({"macNo": "001122334455"}),
+    ] {
+        assert_eq!(json(kept.clone()), kept);
+    }
+}
+
+#[test]
+fn driving_licence_numbers() {
+    for key in ["dl_number", "dlNo", "dl_no", "dlNumber"] {
+        let out = json(json!({key: "MH1420110062821"}));
+        assert_eq!(out[key], MASK, "{key}");
+        assert_eq!(
+            text(&format!("{key}: MH1420110062821")),
+            format!("{key}: [redacted]")
+        );
+    }
+    let kept = json!({"modelNo": "X200", "downloadCount": 3});
+    assert_eq!(json(kept.clone()), kept);
+}
+
+#[test]
+fn phonepe_x_verify_header() {
+    let out = headers(json!({
+        "X-VERIFY": "d2a4e1b3c5f60718293a4b5c6d7e8f9012345678abcdef0123456789abcdef01###1",
+        "X-MERCHANT-ID": "M1"
+    }));
+    assert_eq!(out, json!({"X-VERIFY": MASK, "X-MERCHANT-ID": "M1"}));
+}
+
+#[test]
+fn shaped_secrets_in_console_object_previews() {
+    let out = console(
+        json!([{"type": "object", "preview": {"type": "object", "properties": [
+            {"name": "pan", "type": "string", "value": "ABCDE1234F"},
+            {"name": "vid", "type": "string", "value": "9123456789012345"},
+            {"name": "card", "type": "string", "value": "4111 1111 1111 1111"},
+            {"name": "panel", "type": "string", "value": "left"},
+            {"name": "vid", "type": "string", "value": "dQw4w9WgXcQ"}
+        ]}}]),
+    );
+    let properties = &out["args"][0]["preview"]["properties"];
+    assert_eq!(properties[0]["value"], MASK);
+    assert_eq!(properties[1]["value"], MASK);
+    assert_eq!(properties[2]["value"], MASK);
+    assert_eq!(properties[3]["value"], "left");
+    assert_eq!(properties[4]["value"], "dQw4w9WgXcQ");
+    assert_eq!(properties[0]["name"], "pan");
+}
+
+#[test]
+fn one_time_codes_in_json_inside_console_text() {
+    let out = console(json!([string_arg(
+        r#"verify {"phone":"+919876543210","code":"482913"}"#
+    )]));
+    assert!(!out.to_string().contains("482913"), "{out}");
+    assert_eq!(
+        text(r#"verify {"phone":"+919876543210","code":"482913"} sent"#),
+        r#"verify {"phone":"+919876543210","code":"[redacted]"} sent"#
+    );
+    assert_eq!(
+        text(r#"POST {"email": "sam@x.in", "code": 482913}"#),
+        r#"POST {"email": "sam@x.in", "code": [redacted]}"#
+    );
+    // Codes that are not one-time codes stay, as in parsed JSON.
+    for kept in [
+        r#"failed {"code":404,"message":"Not found"}"#,
+        r#"got {"phone":"+919876543210","code":"IN"}"#,
+        r#"verify {"code":"482913"}"#,
+    ] {
+        assert_eq!(text(kept), kept);
+    }
+}
+
+// Issue #14: over-redaction.
+
+#[test]
+fn a_sentence_after_a_password_key() {
+    for prose in [
+        "password: This field is required.",
+        "password: Please enter at least 8 characters",
+        "Invalid password: Your password must have a digit",
+    ] {
+        assert_eq!(text(prose), prose);
+    }
+    // A sentence word alone is still the value.
+    assert_eq!(text("password: this"), "password: [redacted]");
+}
+
+#[test]
+fn tokenizer_output_labels_and_form_errors() {
+    for kept in [
+        json!({"tokens": ["Hello", "world", ",", "▁the", "##ing"]}),
+        json!({"login": {"password": "Password", "confirmPassword": "Confirm password"}}),
+        json!({"fields": {"password": {"error": "Too short"}}}),
+        json!({"errors": {"password": {"type": "minLength", "message": "Too short"}}}),
+    ] {
+        assert_eq!(json(kept.clone()), kept);
+    }
+    assert_eq!(
+        text("auth.login.password: Password"),
+        "auth.login.password: Password"
+    );
+    // Secrets stay masked.
+    for (input, expected) in [
+        (
+            json!({"tokens": ["fcm:APA91bHun4MxP5egoKMwt2KZFBaFUH"]}),
+            json!({"tokens": [MASK]}),
+        ),
+        (
+            json!({"tokens": ["hunter22", "abc"]}),
+            json!({"tokens": [MASK, MASK]}),
+        ),
+        (json!({"password": "password"}), json!({"password": MASK})),
+        (json!({"password": "Hunter22"}), json!({"password": MASK})),
+        (
+            json!({"password": {"value": "Too short"}}),
+            json!({"password": {"value": MASK}}),
+        ),
+        (
+            json!({"password": {"message": "hunter22"}}),
+            json!({"password": {"message": MASK}}),
+        ),
+    ] {
+        assert_eq!(json(input.clone()), expected, "{input}");
+    }
+    assert_eq!(text("password: Password1"), "password: [redacted]");
+}
+
+#[test]
+fn bank_codes_in_forms_and_urls() {
+    assert_eq!(
+        form("ifsc_code=HDFC0001234&name=x"),
+        "ifsc_code=HDFC0001234&name=x"
+    );
+    let input = "https://bank.test/x?ifsc_code=HDFC0001234&swift_code=HDFCINBB&bic_code=HDFCINBB&routing_code=021000021&sort_code=401276";
+    assert_eq!(url(input), input);
+    assert_eq!(
+        url("https://x.test/cb?auth_code=abc123def456&ifsc_code=HDFC0001234"),
+        "https://x.test/cb?auth_code=[redacted]&ifsc_code=HDFC0001234"
+    );
+}
+
+#[test]
+fn session_and_auth_states() {
+    for kept in ["auth: ok", "session: expired", "auth=true"] {
+        assert_eq!(text(kept), kept);
+    }
+    assert_eq!(
+        url("https://x.test/a?session=new&tab=1"),
+        "https://x.test/a?session=new&tab=1"
+    );
+    assert_eq!(text("/a?session=new&tab=1"), "/a?session=new&tab=1");
+    assert_eq!(
+        json(json!({"auth": "ok", "session": "new"})),
+        json!({"auth": "ok", "session": "new"})
+    );
+    // Session ids and credentials are still masked.
+    assert_eq!(text("auth: abc123def456"), "auth: [redacted]");
+    assert_eq!(
+        url("https://x.test/a?session=8f3a9c2e1b&tab=1"),
+        "https://x.test/a?session=[redacted]&tab=1"
+    );
+    assert_eq!(json(json!({"session": "okay123"})), json!({"session": MASK}));
+}

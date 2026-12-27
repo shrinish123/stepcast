@@ -213,20 +213,24 @@ fn string_arg(arg: &Value) -> Option<&str> {
 /// The `console.log` placeholders in a format string, with their offsets,
 /// read left to right as `console.log` does: a match (`%%` or a placeholder)
 /// takes both of its bytes, so `%%s` is an escaped `%` and then `s`.
-fn placeholders(format: &str) -> Vec<(usize, &str)> {
-    let mut found = Vec::new();
+fn placeholders(format: &str) -> impl Iterator<Item = (usize, &str)> {
     let mut at = 0;
-    while let Some(offset) = format[at..].find('%') {
-        at += offset;
-        match format.get(at..at + 2) {
-            Some(placeholder) if placeholder == "%%" || super::text::is_format_placeholder(placeholder) => {
-                found.push((at, placeholder));
-                at += 2;
+    std::iter::from_fn(move || {
+        while let Some(offset) = format[at..].find('%') {
+            at += offset;
+            match format.get(at..at + 2) {
+                Some(placeholder)
+                    if placeholder == "%%" || super::text::is_format_placeholder(placeholder) =>
+                {
+                    let found = (at, placeholder);
+                    at += 2;
+                    return Some(found);
+                }
+                _ => at += 1,
             }
-            _ => at += 1,
         }
-    }
-    found
+        None
+    })
 }
 
 /// The sensitive name a piece of console text ends with, if it reads as a

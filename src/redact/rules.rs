@@ -10,9 +10,11 @@
 //!   driving licence, bank account and IBAN numbers, and wallet seed phrases.
 //! - Some keys hold a secret only when the value has its shape: card numbers
 //!   (Luhn) under `card` or `number`, PANs under `pan…`, Aadhaar virtual ids
-//!   under `vid` ([`may_hold_shaped_secret`]).
+//!   under `vid` and Aadhaar numbers under `uid` (Verhoeff) ([`may_hold_shaped_secret`]).
 //! - Facts about a secret are kept: its type, length, strength, policy, mode,
-//!   name, URL or expiry (`passwordStrength`, `secretName`, `token_expires_at`).
+//!   name, URL or expiry (`passwordStrength`, `secretName`, `token_expires_at`),
+//!   and so are labels that name it (`"password": "Password"`) and states of a
+//!   session or sign-in (`auth: ok`, `?session=new`).
 //! - Names are matched after normalizing (`api-Key`, `api_key`, `apiKey` are
 //!   one name), as whole words, prefixes or suffixes chosen per word, so that
 //!   ordinary words that contain a secret word (`footprint`, `bypass`,
@@ -169,15 +171,11 @@ pub fn may_hold_secret(name: &str, context: KeyContext) -> bool {
         return false;
     }
     let key = normalize(name);
-    is_card_key(&key)
-        || key.starts_with("pan")
-        || key == "vid"
-        || is_sensitive_normalized(&key, context)
-        || has_sensitive_bracket(name, context)
+    is_shaped_key(&key) || is_sensitive_normalized(&key, context) || has_sensitive_bracket(name, context)
 }
 
 /// Substrings that mark a secret wherever they appear in a normalized key.
-const SECRET_PARTS: [&str; 63] = [
+const SECRET_PARTS: [&str; 66] = [
     "password",
     "passwd",
     "passphrase",
@@ -232,16 +230,22 @@ const SECRET_PARTS: [&str; 63] = [
     "xsrf",
     // Clerk sign-in tickets (`__clerk_ticket`).
     "clerkticket",
+    // Okta Identity Engine's sign-in state (`stateHandle`, as `stateToken` is).
+    "statehandle",
     // Wallet recovery phrases.
     "seedphrase",
     "recoveryphrase",
     "mnemonic",
     // Personal identifiers.
+    // Aadhaar, also as it is often misspelt: `adhaar`, `adhar`, `adharNumber`.
     "aadhaar",
     "aadhar",
+    "adhaar",
+    "adhar",
     "pannumber",
-    "accountnumber",
-    "acctnumber",
+    // `accountNumber`, `accountNum`, `acctNum`.
+    "accountnum",
+    "acctnum",
     "bankaccount",
     "beneficiaryaccount",
     "passportnumber",
@@ -274,19 +278,26 @@ fn is_sensitive_normalized(key: &str, context: KeyContext) -> bool {
         "passport",
     ];
     // Words that are secrets at the end of a key: `_myapp_session`, `connect.sid`,
-    // `card_no`, `account_no`, `acc_no`, `iban`, `passport_no`, `panNo`, `panCard`.
-    const SUFFIXES: [&str; 11] = [
+    // `card_no`, `account_no`, `acc_no`, `bank_ac_no`, `iban`, `passport_no`,
+    // `panNo`, `panCard`, and driving licence numbers (`dl_number`, `dlNo`).
+    const SUFFIXES: [&str; 17] = [
         "session",
         "sid",
         "cardno",
         "accountno",
         "acctno",
         "accno",
+        "acno",
+        "acnum",
+        "acnumber",
         "iban",
         "passportno",
         "panno",
         "pancard",
         "pancardno",
+        "dlno",
+        "dlnum",
+        "dlnumber",
     ];
     // Words that are secrets as the whole key in a URL (`?ticket=ST-…` is a CAS
     // login ticket), but ordinary words in data (`{"ticket": {"subject": …}}`).
@@ -299,13 +310,21 @@ fn is_sensitive_normalized(key: &str, context: KeyContext) -> bool {
     let base = key.trim_end_matches(|c: char| c.is_ascii_digit());
     let named_secret = SECRET_PARTS_MATCHER.is_match(key)
         || EXACT.contains(&base)
-        || SUFFIXES.iter().any(|suffix| base.ends_with(suffix))
+        || SUFFIXES
+            .iter()
+            .any(|suffix| base.ends_with(suffix) && !is_other_word_ending_in(base, suffix))
         || is_password_suffix(base)
         || is_pin_suffix(base)
         || is_one_time_code(base)
         || (context == KeyContext::Url && (URL_ONLY.contains(&base) || is_url_code(base)));
     // The exceptions last: most keys are not secret names at all.
     named_secret && !is_harmless(key)
+}
+
+/// Keys that end in a secret suffix but name something else: a MAC address
+/// number (`macNo`) is not an account number (`ac_no`).
+fn is_other_word_ending_in(key: &str, suffix: &str) -> bool {
+    suffix.starts_with("ac") && key.strip_suffix(suffix).is_some_and(|rest| rest.ends_with('m'))
 }
 
 /// `pass` at the end of a key is a password (`pass1`, `userPass`, `user_pass`),
@@ -395,9 +414,11 @@ fn is_one_time_code(key: &str) -> bool {
 /// In a URL any `…code` parameter is treated as secret (`oobCode`,
 /// `device_code`, `user_code`, `auth_code`), except codes that are public by
 /// nature: places, languages, currencies, statuses and errors, and marketing
-/// codes such as promo and referral codes, which are shared on purpose.
+/// codes such as promo and referral codes, which are shared on purpose, and
+/// the codes of banks and their branches (`ifsc_code`, `swift_code`,
+/// `sort_code`), which are printed on every cheque.
 fn is_url_code(key: &str) -> bool {
-    const PUBLIC: [&str; 52] = [
+    const PUBLIC: [&str; 57] = [
         "country",
         "status",
         "post",
@@ -450,6 +471,11 @@ fn is_url_code(key: &str) -> bool {
         "op",
         "bank",
         "branch",
+        "ifsc",
+        "swift",
+        "bic",
+        "routing",
+        "sort",
     ];
     key.strip_suffix("code")
         .is_some_and(|prefix| !PUBLIC.contains(&prefix))
@@ -464,11 +490,17 @@ fn is_card_key(key: &str) -> bool {
 
 /// Keys whose values are secrets only when they have the right shape: card
 /// numbers under card keys (`card`, `number`, `cc…`; Luhn), Indian PANs under
-/// `pan…` keys (`pan`, `PAN`, `pan_id`), and Aadhaar virtual ids under `vid`
-/// (16 digits; a `vid` is more often a video id). See [`is_shaped_secret`].
+/// `pan…` keys (`pan`, `PAN`, `pan_id`), Aadhaar virtual ids under `vid`
+/// (16 digits; a `vid` is more often a video id), and Aadhaar numbers under
+/// `uid` (12 digits that pass the Verhoeff check UIDAI uses; a `uid` is more
+/// often a user id). See [`is_shaped_secret`].
 pub fn may_hold_shaped_secret(name: &str) -> bool {
-    let key = normalize(name);
-    is_card_key(&key) || key.starts_with("pan") || key == "vid"
+    is_shaped_key(&normalize(name))
+}
+
+/// [`may_hold_shaped_secret`] for a normalized key.
+fn is_shaped_key(key: &str) -> bool {
+    is_card_key(key) || key.starts_with("pan") || key == "vid" || key == "uid"
 }
 
 /// Whether `value` is a secret of the shape its key may hold ([`may_hold_shaped_secret`]).
@@ -479,6 +511,7 @@ pub fn is_shaped_secret(name: &str, value: &str) -> bool {
     (is_card_key(&key) && (is_card_number(value) || is_piped_card(value)))
         || (key.starts_with("pan") && (is_pan(value) || is_card_number(value)))
         || (key == "vid" && digits_in_groups(value).is_some_and(|digits| digits == 16))
+        || (key == "uid" && is_aadhaar_number(value))
 }
 
 /// Longest value searched for a card number between `|` separators. Paytm's
@@ -509,7 +542,8 @@ pub fn may_hold_grouped_number(name: &str) -> bool {
     let key = normalize(name);
     is_card_key(&key)
         || key == "vid"
-        || ["cardnum", "ccnum", "aadhaar", "aadhar"]
+        || key == "uid"
+        || ["cardnum", "ccnum", "aadhaar", "aadhar", "adhaar", "adhar"]
             .iter()
             .any(|part| key.contains(part))
 }
@@ -548,6 +582,49 @@ fn digits_in_groups(value: &str) -> Option<usize> {
         }
     }
     (digits > 0).then_some(digits)
+}
+
+/// An Aadhaar number: 12 digits, optionally in groups (`2345 6789 0124`),
+/// that do not start with 0 or 1 and pass the Verhoeff check, as UIDAI
+/// issues them. One in ten 12-digit numbers passes the check by chance.
+pub fn is_aadhaar_number(value: &str) -> bool {
+    // The Verhoeff tables: multiplication in the dihedral group D5, and the
+    // permutation applied to a digit by its place from the right.
+    const D: [[u8; 10]; 10] = [
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+        [1, 2, 3, 4, 0, 6, 7, 8, 9, 5],
+        [2, 3, 4, 0, 1, 7, 8, 9, 5, 6],
+        [3, 4, 0, 1, 2, 8, 9, 5, 6, 7],
+        [4, 0, 1, 2, 3, 9, 5, 6, 7, 8],
+        [5, 9, 8, 7, 6, 0, 4, 3, 2, 1],
+        [6, 5, 9, 8, 7, 1, 0, 4, 3, 2],
+        [7, 6, 5, 9, 8, 2, 1, 0, 4, 3],
+        [8, 7, 6, 5, 9, 3, 2, 1, 0, 4],
+        [9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+    ];
+    const P: [[u8; 10]; 8] = [
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+        [1, 5, 7, 6, 2, 8, 3, 0, 9, 4],
+        [5, 8, 0, 3, 7, 9, 6, 1, 4, 2],
+        [8, 9, 1, 6, 0, 4, 3, 5, 2, 7],
+        [9, 4, 5, 3, 1, 2, 6, 8, 7, 0],
+        [4, 2, 8, 6, 5, 7, 3, 9, 0, 1],
+        [2, 7, 9, 3, 8, 0, 6, 4, 1, 5],
+        [7, 0, 4, 6, 9, 1, 3, 2, 5, 8],
+    ];
+    let value = value.trim();
+    if digits_in_groups(value) != Some(12) || value.starts_with(['0', '1']) {
+        return false;
+    }
+    let check = value
+        .bytes()
+        .filter(u8::is_ascii_digit)
+        .rev()
+        .enumerate()
+        .fold(0u8, |c, (i, b)| {
+            D[usize::from(c)][usize::from(P[i % 8][usize::from(b - b'0')])]
+        });
+    check == 0
 }
 
 /// An Indian Permanent Account Number: five letters, four digits, a letter
@@ -592,7 +669,7 @@ pub enum ProseRule {
 }
 
 pub fn prose_rule(name: &str) -> ProseRule {
-    const SHORT_SECRETS: [&str; 16] = [
+    const SHORT_SECRETS: [&str; 18] = [
         "cvv",
         "cvc",
         "cccsc",
@@ -601,10 +678,12 @@ pub fn prose_rule(name: &str) -> ProseRule {
         "ccnum",
         "aadhaar",
         "aadhar",
+        "adhaar",
+        "adhar",
         "pannumber",
         "panno",
-        "accountnumber",
-        "acctnumber",
+        "accountnum",
+        "acctnum",
         "bankaccount",
         "passport",
         "voterid",
@@ -628,17 +707,64 @@ pub fn prose_rule(name: &str) -> ProseRule {
 }
 
 /// Values that are ordinary whatever their key says: the working directory
-/// under `pwd` (`pwd: /home/sam`), and a Unix time under `sid` (Google
-/// Analytics sends its session start as `sid=1735000000`).
+/// under `pwd` (`pwd: /home/sam`), a Unix time under `sid` (Google
+/// Analytics sends its session start as `sid=1735000000`), and a state
+/// under `session` or `auth` (`auth: ok`, `?session=new`), which hold a
+/// session or a credential otherwise.
 pub fn is_ordinary_value_for(name: &str, value: &str) -> bool {
     is_ordinary_value_for_normalized(&normalize(name), value)
 }
+
+/// The keys [`is_ordinary_value_for`] may keep a value of.
+const KEYS_WITH_ORDINARY_VALUES: [&str; 4] = ["pwd", "sid", "session", "auth"];
 
 fn is_ordinary_value_for_normalized(key: &str, value: &str) -> bool {
     let unix_seconds = value.len() == 10
         && value.bytes().all(|b| b.is_ascii_digit())
         && ("1000000000".."2100000000").contains(&value);
-    (key == "pwd" && (value.starts_with('/') || value.starts_with("~/"))) || (key == "sid" && unix_seconds)
+    (key == "pwd" && (value.starts_with('/') || value.starts_with("~/")))
+        || (key == "sid" && unix_seconds)
+        || (matches!(key, "session" | "auth") && is_state_word(value))
+}
+
+/// Words that say what state a session or a sign-in is in, rather than
+/// hold one: `ok`, `new`, `expired`, `true`, `1`.
+fn is_state_word(value: &str) -> bool {
+    const WORDS: [&str; 32] = [
+        "ok",
+        "okay",
+        "new",
+        "none",
+        "null",
+        "undefined",
+        "true",
+        "false",
+        "yes",
+        "no",
+        "on",
+        "off",
+        "0",
+        "1",
+        "valid",
+        "invalid",
+        "expired",
+        "active",
+        "inactive",
+        "pending",
+        "success",
+        "succeeded",
+        "failed",
+        "failure",
+        "error",
+        "start",
+        "started",
+        "end",
+        "ended",
+        "required",
+        "optional",
+        "timeout",
+    ];
+    value.len() <= 9 && WORDS.iter().any(|word| value.eq_ignore_ascii_case(word))
 }
 
 /// What the rules say about a key of JSON data, from one normalization of
@@ -654,8 +780,8 @@ pub struct KeyFacts {
     pub sensitive: bool,
     /// [`may_hold_shaped_secret`].
     pub shaped: bool,
-    /// Whether the key normalizes to `pwd` or `sid`, the only keys whose
-    /// values [`is_ordinary_value_for`] may keep.
+    /// Whether the key normalizes to one of the only keys whose values
+    /// [`is_ordinary_value_for`] may keep ([`KEYS_WITH_ORDINARY_VALUES`]).
     ordinary: Option<&'static str>,
 }
 
@@ -667,8 +793,10 @@ impl KeyFacts {
             counter: key.ends_with("tokens"),
             authorization: key.ends_with("authorization") || key == "auth",
             sensitive: has_sensitive_bracket(name, context) || is_sensitive_normalized(&key, context),
-            shaped: is_card_key(&key) || key.starts_with("pan") || key == "vid",
-            ordinary: ["pwd", "sid"].into_iter().find(|ordinary| key == *ordinary),
+            shaped: is_shaped_key(&key),
+            ordinary: KEYS_WITH_ORDINARY_VALUES
+                .into_iter()
+                .find(|ordinary| key == *ordinary),
         }
     }
 
@@ -696,7 +824,8 @@ pub fn recall_for(name: &str) -> Recall {
 fn recall_for_normalized(key: &str) -> Recall {
     const PASSWORD_LIKE: [&str; 6] = ["password", "passwd", "passphrase", "secret", "pwd", "mnemonic"];
     let base = key.trim_end_matches(|c: char| c.is_ascii_digit());
-    if key.contains("signature") || key == "sig" {
+    // PhonePe's `X-VERIFY` checksum is a signature too.
+    if key.contains("signature") || key == "sig" || key == "xverify" {
         Recall::Never
     } else if PASSWORD_LIKE.iter().any(|part| key.contains(part)) || is_password_suffix(base) {
         Recall::IfPasswordLike
@@ -780,6 +909,50 @@ pub fn is_prose_word(value: &str) -> bool {
     WORDS.iter().any(|word| value.eq_ignore_ascii_case(word))
 }
 
+/// Words that start a sentence rather than hold a value, such as `This` in
+/// "password: This field is required.": a value is one of them only when
+/// another word follows it, so a lone `password: this` is still masked.
+pub fn is_sentence_start(value: &str) -> bool {
+    const WORDS: [&str; 18] = [
+        "this", "that", "these", "those", "your", "you", "please", "enter", "choose", "use", "field",
+        "value", "at", "only", "minimum", "maximum", "min", "max",
+    ];
+    WORDS.iter().any(|word| value.eq_ignore_ascii_case(word))
+}
+
+/// Whether `value` is the name of its key written as a label, as UI
+/// strings and translation files hold them: `Password` under `password`,
+/// `Confirm password` under `confirmPassword` or `auth.login.confirm_password`,
+/// `PIN:` under `pin`. A label starts with a capital letter, and each of its
+/// words is capitalized, in lowercase or in capitals; `password` and
+/// `PaSsWoRd` may be the password itself and stay secrets.
+pub fn is_label_of(name: &str, value: &str) -> bool {
+    let label = value.trim().trim_end_matches([':', '*']).trim_end();
+    let is_label_word = |word: &str| {
+        let rest = word.get(1..).unwrap_or_default();
+        !word.is_empty()
+            && word.bytes().all(|b| b.is_ascii_alphabetic())
+            && (rest.bytes().all(|b| b.is_ascii_lowercase()) || word.bytes().all(|b| b.is_ascii_uppercase()))
+    };
+    if label.len() > 64
+        || !label.starts_with(|c: char| c.is_ascii_uppercase())
+        || !label.split(' ').all(is_label_word)
+    {
+        return false;
+    }
+    let label = normalize(label);
+    // The last part of a dotted or slashed path (`auth.login.password`).
+    let last = name.rsplit(['.', '/', ':']).next().unwrap_or(name);
+    label == normalize(name) || label == normalize(last)
+}
+
+/// Keys whose bare values in text may be passphrases of several words
+/// (`password: correct horse battery staple`): the password-like keys,
+/// whose values are remembered as passwords.
+pub fn may_hold_passphrase(name: &str) -> bool {
+    recall_for(name) == Recall::IfPasswordLike
+}
+
 /// Whether the word after an auth scheme is a credential rather than prose:
 /// `Bearer abc123…` or `Basic dXNlcjpwYXNz`, but not `Basic authentication` or
 /// a challenge parameter such as `Bearer realm=example.com`.
@@ -795,14 +968,29 @@ pub fn is_credential_after_scheme(value: &str) -> bool {
     !parameter && (digits || symbols || padded || (inner_upper && lower))
 }
 
+/// Whether the word after "password is" is a password rather than a word of
+/// the sentence: six characters at least (the pattern asks for them), not an
+/// ordinary word, and letters with digits or symbols, or digits alone
+/// (`hunter22`, `p@ssword`, `482913`), but not a hyphenated word
+/// (`case-sensitive`) or a range (`10-128`).
+fn is_password_in_prose(value: &str) -> bool {
+    let digits = value.bytes().any(|b| b.is_ascii_digit());
+    let letters = value.bytes().any(|b| b.is_ascii_alphabetic());
+    let symbols = value.bytes().any(|b| !b.is_ascii_alphanumeric() && b != b'-');
+    let only_digits = value.bytes().all(|b| b.is_ascii_digit());
+    !is_prose_word(value) && (only_digits || (letters && (digits || symbols)))
+}
+
 /// HTTP headers that carry credentials or session state.
 pub fn is_sensitive_header(name: &str) -> bool {
-    const EXACT: [&str; 5] = [
+    const EXACT: [&str; 6] = [
         "authorization",
         "proxy-authorization",
         "cookie",
         "set-cookie",
         "x-auth",
+        // PhonePe's request checksum: a signature of the payload with the merchant's salt key.
+        "x-verify",
     ];
     // Header names that only look like keys.
     const HARMLESS: [&str; 3] = ["secwebsocketkey", "idempotencykey", "xidempotencykey"];
@@ -864,12 +1052,18 @@ pub struct TokenShape {
     /// (`eyJ`, `Bearer`) lets the regex engine skip ordinary text quickly, so
     /// it is the first, cheap check.
     prefilter: Option<Regex>,
-    /// Also require the captured value to look like a token, so prose such as
+    /// Also require the captured value to pass this check, so prose such as
     /// "Basic authentication required" is left alone.
-    pub needs_token_like_value: bool,
+    pub value_check: Option<fn(&str) -> bool>,
 }
 
 impl TokenShape {
+    /// Whether a captured value is a secret of this shape: not a mask, and
+    /// passing the shape's value check if it has one.
+    pub fn accepts(&self, secret: &str) -> bool {
+        secret != super::MASK && self.value_check.is_none_or(|check| check(secret))
+    }
+
     /// The secrets (first capture groups) of the matches in `text`, in order.
     ///
     /// Where a token may start is part of each pattern ([`TOKEN_START`]), not
@@ -954,56 +1148,54 @@ pub const TOKEN_START: &str = r"(?:^|[^A-Za-z0-9]|%[0-9A-Fa-f]{2}|\\u00[0-9A-Fa-
 
 pub static TOKEN_SHAPES: LazyLock<Vec<TokenShape>> = LazyLock::new(|| {
     let regex = |pattern: &str| Regex::new(pattern).expect("token pattern is valid");
-    let shape = |pattern: &str, needs_token_like_value| TokenShape {
+    let token_like: Option<fn(&str) -> bool> = Some(is_credential_after_scheme);
+    let shape = |pattern: &str, value_check| TokenShape {
         pattern: regex(pattern),
         prefilter: None,
-        needs_token_like_value,
+        value_check,
     };
     // A shape that only matches where a token can start.
-    let at_start = |pattern: &str, needs_token_like_value| TokenShape {
+    let at_start = |pattern: &str, value_check| TokenShape {
         pattern: regex(&format!("{TOKEN_START}{pattern}")),
         prefilter: Some(regex(pattern)),
-        needs_token_like_value,
+        value_check,
     };
     vec![
         // Authorization schemes: Bearer <token>, Basic <base64>, Token <token>,
         // Discord's Bot <token>, also URL-encoded (`Bearer%20…`, `Bearer+…`).
         at_start(
             r"(?:Bearer|bearer|BEARER|Basic|Token|Bot)(?:\s|%20|\+)+([A-Za-z0-9._~+/=-]{8,})",
-            true,
+            token_like,
         ),
         // JSON Web Tokens, and JWEs: an empty encrypted key (`eyJ….. …`) and five parts.
         at_start(
             r"(eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{5,}(?:\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)?)",
-            false,
+            None,
         ),
         // Prefixed API keys: OpenAI, Anthropic, Stripe (keys and webhook secrets),
         // GitHub, Slack, GitLab, npm, SendGrid, Hugging Face, Shopify, Google OAuth
         // access tokens and client secrets, Supabase, Mapbox secret and temporary tokens
         at_start(
             r"(sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|ya29\.[A-Za-z0-9_-]{20,}|(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|whsec_[A-Za-z0-9+/=]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abpers]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{30,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{30,}|shp(?:at|ss|ca|pa)_[A-Fa-f0-9]{32}|GOCSPX-[A-Za-z0-9_-]{20,}|sbp_[A-Za-z0-9]{30,}|(?:sk|tk)\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})",
-            false,
+            None,
         ),
         // Discord bot and user tokens: a base64 user id, a timestamp and an HMAC.
         at_start(
             r"([MNO][A-Za-z0-9_-]{23,27}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,40})(?-u:\b)",
-            false,
+            None,
         ),
         // Facebook access tokens: mixed case or digits, so a run of `EAAAA…` in
         // base64 data is not one.
-        at_start(r"(EAA[A-Za-z0-9]{20,})", true),
+        at_start(r"(EAA[A-Za-z0-9]{20,})", token_like),
         // AWS access key IDs (long-term and STS) and Google API keys. The ASCII
         // word boundary keeps the search fast on non-ASCII text.
-        at_start(
-            r"((?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})(?-u:\b)",
-            false,
-        ),
+        at_start(r"((?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})(?-u:\b)", None),
         // Telegram bot tokens, also inside `api.telegram.org/bot<token>/`.
-        shape(r"(?:^|[^0-9])([0-9]{8,10}:AA[A-Za-z0-9_-]{30,})", false),
+        shape(r"(?:^|[^0-9])([0-9]{8,10}:AA[A-Za-z0-9_-]{30,})", None),
         // Kubernetes bearer tokens sent as a WebSocket subprotocol.
         shape(
             r"base64url\.bearer\.authorization\.k8s\.io\.([A-Za-z0-9_-]+)",
-            false,
+            None,
         ),
         // PEM and PGP private keys: the BEGIN line, then base64 lines (raw, escaped
         // `\n` or joined with spaces) and `Proc-Type:` or `Version:` headers, up to
@@ -1011,36 +1203,44 @@ pub static TOKEN_SHAPES: LazyLock<Vec<TokenShape>> = LazyLock::new(|| {
         // base64 goes, not to the end of the text.
         shape(
             r"(-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----(?:[A-Za-z0-9+/=:, \t]|-[A-Za-z0-9]|\r?\n|\\+[nr])*(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----)?)",
-            false,
+            None,
         ),
         // Twilio auth tokens, which are plain hex: only right after their name.
         shape(
             r#"(?-u:\b)(?i:auth[ _-]?token)["']?\s*[:=]?\s*["']?([0-9a-f]{32})(?-u:\b)"#,
-            false,
+            None,
         ),
         // Command lines: `curl -u user:password`, `mysql -pPASSWORD`.
         shape(
             r#"(?-u:\b)curl(?:\s[^\n]*?)?\s(?:-u|--user)(?:\s+|=)['"]?[^\s:'"]*:([^\s'"]+)"#,
-            false,
+            None,
         ),
         shape(
             r#"(?-u:\b)mysql(?:dump|admin|sh)?\s(?:[^\n]*?\s)?-p([^\s'"-][^\s'"]*)"#,
-            false,
+            None,
         ),
         // One-time codes and PINs in messages: "Your OTP is 482913", "UPI PIN 1234".
         // A bare `PIN 560001` is an Indian postal code and is left alone.
         shape(
             r"(?-u:\b)(?i:otp|one[- ]time (?:password|passcode|code|pin)|verification code|security code|login code|auth(?:entication)? code|upi pin|m-?pin)(?:\s+(?:is|was))?\s*[:=#-]?\s*(\d{4,8})(?-u:\b)",
-            false,
+            None,
         ),
-        // Aadhaar and PAN numbers right after their name, without a `key:`.
+        // Aadhaar (also misspelt `adhaar`, `adhar`) and PAN numbers right
+        // after their name, without a `key:`.
         shape(
-            r"(?-u:\b)(?i:aadhaa?r)(?:\s+(?i:no|number|num|card|uid))?\.?\s*[:#-]?\s*(\d{4}[ -]?\d{4}[ -]?\d{4})(?-u:\b)",
-            false,
+            r"(?-u:\b)(?i:a?adhaa?r)(?:\s+(?i:no|number|num|card|uid))?\.?\s*[:#-]?\s*(\d{4}[ -]?\d{4}[ -]?\d{4})(?-u:\b)",
+            None,
+        ),
+        // A password told in a message, without a `key:`: "Your password is
+        // hunter22". Only a value with digits or symbols, so "password is
+        // incorrect" and "password was changed" are left alone.
+        shape(
+            r#"(?-u:\b)(?i:pass(?:word|wd|code))\s+(?i:is|was)\s*:?\s*([^\s"'<>]{5,}[^\s"'<>.,;:!?)])"#,
+            Some(is_password_in_prose),
         ),
         shape(
             r"(?-u:\b)(?:PAN|Pan|pan)(?:\s+(?i:no|number|card))?\.?\s*[:#-]?\s*([A-Z]{5}[0-9]{4}[A-Z])(?-u:\b)",
-            false,
+            None,
         ),
     ]
 });
@@ -1092,13 +1292,14 @@ pub static URL_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Relative URLs inside free text: a path with a query or fragment
-/// (`/login?next=…`, `/cb#access_token=…`), or a path under a reset,
-/// verification or invitation segment (`/reset-password/<token>`). Group 1 is
+/// (`/login?next=…`, `/cb#access_token=…`), a path under a reset,
+/// verification or invitation segment (`/reset-password/<token>`), or a
+/// hash-router route (`#/reset/<token>`, `#!/cb?token=…`). Group 1 is
 /// the URL. It starts at the start of the text or after whitespace, a quote, a
 /// bracket or `=`, so the paths inside an absolute URL are not found again,
 /// and ends before a backslash, so an escaped quote after it is kept whole.
 pub static RELATIVE_URL_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?:^|[\s"'(\[=,])(/[A-Za-z0-9._~!$*+,;:@%/-]*(?:[?#][^\s"'<>`)\]\\]*)?)"#)
+    Regex::new(r#"(?:^|[\s"'(\[=,])((?:#!?)?/[A-Za-z0-9._~!$*+,;:@%/-]*(?:[?#][^\s"'<>`)\]\\]*)?)"#)
         .expect("relative url pattern is valid")
 });
 
