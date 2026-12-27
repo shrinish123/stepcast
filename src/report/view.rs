@@ -1812,8 +1812,11 @@ mod tests {
             "{html}"
         );
         assert_eq!(html.matches("<img").count(), 2, "each picture is embedded once");
+        // None hidden in the markup: without scripts every one shows, and
+        // report.js shows one at a time.
         assert!(html.contains(r#"data-times="0 1000" decoding="async">"#));
-        assert!(html.contains(r#"data-times="2000 3000" decoding="async" hidden>"#));
+        assert!(html.contains(r#"data-times="2000 3000" decoding="async">"#));
+        assert!(!html.contains(" hidden><img"));
         // A step's time shows its moment in them.
         assert!(html.contains(r#"aria-label="Show the screenshot at 0.5s""#));
         assert!(html.contains(r#"<section class="media" id="media" aria-label="Screenshots""#));

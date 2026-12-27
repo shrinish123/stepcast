@@ -179,7 +179,7 @@
   .dt-error-text { white-space: pre-wrap; }
   /* The source never takes the message's room: at most a third of the row,
      its end (file:line) kept, the whole in its tooltip. */
-  .dt-entry-side { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 40cqi; font-family: var(--font-body); font-size: 12px; }
+  .dt-entry-side { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 30cqi; font-family: var(--font-body); font-size: 12px; }
   .dt-entry-side > * { flex: none; }
   /* Cut from the front (rtl box, ltr text inside), so the end shows. */
   .dt-entry-side > .dt-loc { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; }
