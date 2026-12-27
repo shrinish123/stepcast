@@ -318,16 +318,21 @@
   function onKeyDown(event) {
     if (!event.isTrusted) return;
     const isField = focused !== null && eventElement(event) === focused.el;
+    if (writingKey(event)) lastWritingKey = eventElement(event);
     if (isField) {
       focused.keyed = true;
       // The value a key itself wrote (an input mask that cancels the key
-      // and writes the value), known once its handlers have run.
+      // and writes the value), known once its handlers have run, or by the
+      // next frame or the key's release for a mask that writes then.
       if (writingKey(event)) {
         const field = focused;
         const before = field.el.value;
-        setTimeout(() => {
+        field.keyBefore = before;
+        const read = () => {
           if (focused === field && field.el.value !== before) field.keyWritten = field.el.value;
-        }, 0);
+        };
+        setTimeout(read, 0);
+        globalThis.requestAnimationFrame?.(read);
       }
     }
     if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
@@ -373,9 +378,20 @@
    */
   let pointerInto = null;
 
+  /**
+   * Counts the person's acts this listener orders: focus going into a
+   * field, and presses and clicks of the mouse.
+   */
+  let acts = 0;
+  /** Where the person last pressed or clicked the mouse in this document, and when (in acts). */
+  let lastPointer = null;
+  /** The element the person's last key that writes went to (any element), or null. */
+  let lastWritingKey = null;
+
   function onPointer(event) {
     if (!event.isTrusted) return;
     const el = eventElement(event);
+    if (event.type !== 'mouseup') lastPointer = { el, act: ++acts };
     pointerInto = el;
     setTimeout(() => {
       if (pointerInto === el) pointerInto = null;
@@ -425,7 +441,7 @@
     // marked element before its typing is reported.
     focused =
       el && el.matches(TEXT_INPUT) && typeof el.value === 'string'
-        ? { el, value: el.value, masked: isMasked(el), typed: false, url: null, keyed: false, filled: false, reported: false }
+        ? { el, value: el.value, masked: isMasked(el), typed: false, url: null, keyed: false, filled: false, reported: false, act: ++acts }
         : null;
     // So the replay masks it as its step will, wherever the page moves it.
     if (focused?.masked) fields.markSecret(el);
@@ -445,26 +461,29 @@
    *   input mask's), as that is what they sent;
    * - the page goes away (`leaving`): then also the value their key presses
    *   wrote, as a page may send a complete masked field on by itself;
-   * - its form is submitted (`submitting`): then also the value their key
-   *   presses wrote, or one a key being pressed in it writes now (a code
-   *   box that submits itself at its last digit), or a fill with the
-   *   person's activation and no key pressed elsewhere (a password manager
-   *   that fills and clicks the submit button).
+   * - its form `form` is submitted (`submitting`): then also the value
+   *   their key presses wrote, or one a key being pressed in it writes now
+   *   (a code box that submits itself at its last digit), or a fill they
+   *   made happen: their activation is live, their last press or click of
+   *   the mouse in this document was in the form after focus went into the
+   *   field, and their last key that writes, if any, went to the field (a
+   *   password manager that fills and clicks the submit button; not a page
+   *   that fills the field on a timer after a click or key elsewhere).
    * A value a script wrote otherwise stays unreported, whatever key was
    * pressed before (Shift, Tab) and whenever the page writes it.
    */
-  function flushField({ entered = false, leaving: away = false, submitting = false } = {}) {
+  function flushField({ entered = false, leaving: away = false, submitting = false, form = null } = {}) {
     if (!focused || focused.el.value === focused.value) return;
     const keyWrote = focused.keyWritten !== undefined && focused.el.value === focused.keyWritten;
-    const activated = globalThis.navigator?.userActivation?.isActive === true;
     const allowed =
       focused.typed ||
       (entered && (focused.filled || keyWrote)) ||
       (away && keyWrote) ||
-      (submitting && (keyWrote || gestureInto === focused.el || (focused.filled && activated && gestureInto === null)));
+      (submitting && (keyWrote || gestureInto === focused.el || (focused.filled && fillMadeByPerson(form))));
     if (!allowed) return;
     const { url } = focused;
     focused.keyWritten = undefined;
+    focused.keyBefore = undefined;
     focused.value = focused.el.value;
     focused.flushed = focused.value;
     focused.reported = true;
@@ -472,6 +491,19 @@
     focused.url = null;
     // On the page it was typed on, which a click on a suggestion may have changed since.
     report('input', focused.el, focused.masked ? REDACTED : changedValue(focused.el), typingStart(focused.el), url ?? location.href);
+  }
+
+  /** A key released in the focused field: a mask that writes as the key comes up. */
+  function onKeyUp(event) {
+    if (!event.isTrusted || !writingKey(event) || focused === null || eventElement(event) !== focused.el) return;
+    if (focused.keyBefore !== undefined && focused.el.value !== focused.keyBefore) focused.keyWritten = focused.el.value;
+  }
+
+  /** Whether the person made the focused field's fill happen, for a submit of `form` (see flushField). */
+  function fillMadeByPerson(form) {
+    if (globalThis.navigator?.userActivation?.isActive !== true || gestureInto !== null) return false;
+    const pointed = lastPointer !== null && lastPointer.act > focused.act && form?.contains?.(lastPointer.el) === true;
+    return pointed && (lastWritingKey === null || lastWritingKey === focused.el);
   }
 
   /** Whether the browser's autofill filled `el` in. */
@@ -585,7 +617,7 @@
     if (focused?.el === el && !focused.typed && !focused.keyed && !autofilled(el)) return;
     // Reported now; typing after this is new.
     const url = focused?.el === el ? focused.url : null;
-    if (focused?.el === el) Object.assign(focused, { value: el.value, typed: false, url: null, reported: true, keyWritten: undefined });
+    if (focused?.el === el) Object.assign(focused, { value: el.value, typed: false, url: null, reported: true, keyWritten: undefined, keyBefore: undefined });
     // A checkbox or radio change is already its click.
     if (['checkbox', 'radio'].includes(inputType(el))) return;
     report('input', el, masked ? REDACTED : changedValue(el), typingStart(el), url ?? location.href);
@@ -643,7 +675,7 @@
     // What the person put in the form's focused field is sent with it
     // first; a submit can come with no act of theirs (form.requestSubmit()
     // after a script filled the field), which sends no value.
-    if (focused && el.contains?.(focused.el)) flushField({ submitting: true });
+    if (focused && el.contains?.(focused.el)) flushField({ submitting: true, form: el });
     report('submit', el);
   }
 
@@ -716,12 +748,14 @@
     listen(document, 'beforeinput', onBeforeInput);
     listen(document, 'input', onInput);
     listen(document, 'keydown', onGesture);
+    listen(document, 'pointerdown', onPointer);
     listen(document, 'mousedown', onPointer);
     listen(document, 'mouseup', onPointer);
     listen(document, 'click', onPointer);
     listen(document, 'paste', onGesture);
     listen(document, 'drop', onGesture);
     listen(document, 'keydown', onKeyDown);
+    listen(document, 'keyup', onKeyUp);
     listen(document, 'focusin', onFocusIn);
     listen(document, 'focusout', onFocusOut);
     listen(document, 'submit', onSubmit);

@@ -150,11 +150,31 @@
     return /^(numeric|decimal)$/i.test(attr(el, 'inputmode').trim()) || ['number', 'tel'].includes(inputType(el));
   }
 
-  /** A field styled to show dots for what is typed, like a password field. */
+  /**
+   * Whether what is typed into `el` is unsure: it was read while the
+   * recorder covered the fields for a screenshot, before any read without
+   * the covering. It is then taken as secret for that one question, and not
+   * remembered as secret.
+   */
+  const UNSURE = 'unsure';
+
+  /** What masksText last read of each field without the screenshot covering. */
+  const uncoveredReads = new WeakMap();
+
+  /**
+   * A field styled to show dots for what is typed, like a password field.
+   * The recorder's own covering for a screenshot (src/field-mask.js) shows
+   * every text field so, and says so with --stepcast-covered: while it is
+   * on, the last read without it stands, or UNSURE when there was none.
+   */
   function masksText(el) {
     try {
-      const security = getComputedStyle(el).getPropertyValue('-webkit-text-security').trim();
-      return security !== '' && security !== 'none';
+      const style = getComputedStyle(el);
+      if (style.getPropertyValue('--stepcast-covered').trim() === '1') return uncoveredReads.get(el) ?? UNSURE;
+      const security = style.getPropertyValue('-webkit-text-security').trim();
+      const masks = security !== '' && security !== 'none';
+      uncoveredReads.set(el, masks);
+      return masks;
     } catch {
       return false;
     }
@@ -205,6 +225,8 @@
   function isSecretField(el) {
     if (secretOnce.has(el)) return true;
     const secret = looksSecret(el);
+    // Unsure for now (read under the screenshot covering): secret this once, not for good.
+    if (secret === UNSURE) return true;
     if (secret) markSecret(el);
     return secret;
   }
@@ -255,14 +277,16 @@
     // rrweb marks a field it saw turned from a password into text.
     if (el.hasAttribute?.('data-rr-is-password')) return true;
     if (SECRET_AUTOCOMPLETE.test(attr(el, 'autocomplete'))) return true;
-    if (isCodeBox(el) || masksText(el) || replacesSecret(el)) return true;
+    if (isCodeBox(el) || replacesSecret(el)) return true;
+    const masks = masksText(el);
+    if (masks === true) return true;
     const hints = [attr(el, 'name'), attr(el, 'id'), attr(el, 'placeholder'), attr(el, 'aria-label'), accessibleName(el)].join(' ');
     const split = words(hints);
     // A short numeric "code" is a one-time code.
     const numeric = /^(numeric|decimal)$/i.test(attr(el, 'inputmode').trim()) || ['number', 'tel'].includes(inputType(el));
     const max = Number.parseInt(attr(el, 'maxlength').trim(), 10);
     if (numeric && max >= 1 && max <= 8 && split.includes('code')) return true;
-    return (
+    const named =
       SECRET_PHRASES.test(hints) ||
       SECRET_WORD_PAIRS.test(split.join(' ')) ||
       split.some(
@@ -270,8 +294,9 @@
           SECRET_WORDS.has(word) ||
           SECRET_PARTS.some((part) => word.includes(part)) ||
           SECRET_EDGES.some((edge) => word.startsWith(edge) || word.endsWith(edge)),
-      )
-    );
+      );
+    if (named) return true;
+    return masks === UNSURE ? UNSURE : false;
   }
 
   /** Whether an editor's text is secret: the editor, or the custom field it is part of, looks secret. */

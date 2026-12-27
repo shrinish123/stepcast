@@ -1556,17 +1556,93 @@ test('a key that writes nothing makes no insertion a script makes into the field
   assert.deepEqual(stepsSent(page), []);
 });
 
-test('a fill submitted by a click the person made happen is sent with the submit; one with no act of theirs is not', () => {
-  for (const isActive of [true, false]) {
+/** A form holding one field, as the page would: its `contains` knows only that field. */
+function formWith(page, label) {
+  const form = new FakeElement('form');
+  const field = new FakeElement('input', { attrs: { 'aria-label': label }, parent: form, props: { value: '' } });
+  const button = new FakeElement('button', { parent: form, text: 'Go' });
+  form.contains = (el) => el === field || el === button || el === form;
+  return { form, field, button };
+}
+
+/** A password manager's fill: the value, with events of its own. */
+function fill(page, field, value) {
+  field.value = value;
+  page.fire('input', field, { trusted: false });
+}
+
+test('a fill submitted after the person clicked in its form is sent with the submit', () => {
+  const page = loadPage();
+  page.context.navigator = { userActivation: { isActive: true } };
+  const { form, field } = formWith(page, 'Email');
+  page.fire('pointerdown', field);
+  page.fire('focusin', field);
+  page.fire('click', field);
+  fill(page, field, 'pm@example.test');
+  page.fire('submit', form);
+  assert.deepEqual(stepsSent(page).filter(([kind]) => kind !== 'click'), [['input', 'pm@example.test'], ['submit', null]]);
+});
+
+test('a fill a page submits in the activation window of an act elsewhere is not sent', () => {
+  const cases = {
+    'no act of the person at all': (page) => {
+      page.context.navigator = { userActivation: { isActive: false } };
+    },
+    'a click outside the form': (page) => {
+      page.fire('click', new FakeElement('button', { text: 'Plain button' }));
+    },
+    'a click in the form before focus went in by script': (page, { button }) => {
+      page.fire('click', button);
+    },
+    'a key that writes into another field': (page, { field }) => {
+      page.fire('click', field);
+      page.fire('keydown', new FakeElement('input', { attrs: { 'aria-label': 'Beta' } }), { key: 'k' });
+    },
+    'a click inside a frame from another site (seen by no listener here)': () => {},
+  };
+  for (const [name, act] of Object.entries(cases)) {
     const page = loadPage();
-    page.context.navigator = { userActivation: { isActive } };
-    const form = new FakeElement('form');
-    const email = new FakeElement('input', { attrs: { 'aria-label': 'Email' }, parent: form, props: { value: '' } });
-    form.contains = (el) => el === email;
-    page.fire('focusin', email);
-    email.value = 'pm@example.test';
-    page.fire('input', email, { trusted: false });
-    page.fire('submit', form);
-    assert.deepEqual(stepsSent(page), isActive ? [['input', 'pm@example.test'], ['submit', null]] : [['submit', null]]);
+    page.context.navigator = { userActivation: { isActive: true } };
+    const parts = formWith(page, 'Amount');
+    act(page, parts);
+    // The page's timer: focus(), a value, an input event, requestSubmit().
+    page.fire('focusin', parts.field);
+    if (name === 'a key that writes into another field') page.fire('click', parts.field);
+    fill(page, parts.field, 'ACTFORGE');
+    page.fire('submit', parts.form);
+    assert.deepEqual(stepsSent(page).filter(([kind]) => kind === 'input'), [], name);
   }
+});
+
+test('a field read while the screenshot covering is on is not made secret for good', () => {
+  const page = loadPage();
+  const dest = new FakeElement('input', { attrs: { 'aria-label': 'Dest' }, props: { value: '' } });
+  // The covering shows every text field as discs, and says it is the recorder's.
+  dest.style['-webkit-text-security'] = 'disc';
+  dest.style['--stepcast-covered'] = '1';
+  assert.equal(page.context.__stepcastFields.isSecretField(dest), true, 'unsure for now: secret this once');
+  delete dest.style['-webkit-text-security'];
+  delete dest.style['--stepcast-covered'];
+  page.fire('focusin', dest);
+  page.fire('beforeinput', dest);
+  dest.value = 'PASTEDTEXT';
+  page.fire('input', dest, { beforeinput: false });
+  page.fire('change', dest);
+  assert.deepEqual(stepsSent(page), [['input', 'PASTEDTEXT']]);
+});
+
+test('under the covering a field keeps what it was read as without it: plain stays plain, dots stay secret', () => {
+  const page = loadPage();
+  const { isSecretField } = page.context.__stepcastFields;
+  const plain = new FakeElement('input', { attrs: { 'aria-label': 'Dest' }, props: { value: '' } });
+  const dotted = new FakeElement('input', { attrs: { 'aria-label': 'Note' }, props: { value: '' } });
+  dotted.style['-webkit-text-security'] = 'disc';
+  assert.equal(isSecretField(plain), false);
+  assert.equal(isSecretField(dotted), true);
+  for (const el of [plain, dotted]) {
+    el.style['-webkit-text-security'] = 'disc';
+    el.style['--stepcast-covered'] = '1';
+  }
+  assert.equal(isSecretField(plain), false);
+  assert.equal(isSecretField(dotted), true);
 });
