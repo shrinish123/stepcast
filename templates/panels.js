@@ -53,6 +53,9 @@
 
   // ── Small DOM helpers ──
 
+  /** A count as the report's Rust side writes it: `2,000`. */
+  const num = (n) => Number(n).toLocaleString('en-US');
+
   /** An element with a class, attributes and children (strings become text). */
   function el(tag, props, ...children) {
     const node = document.createElement(tag);
@@ -1056,18 +1059,18 @@
     // Only the types and statuses this session has: a filter that would show nothing is left out.
     const typeChips = TYPES.filter(([key]) => key === 'all' || counts[key] > 0).map(([key, label]) => el('button', {
       type: 'button', class: 'dt-chip', 'data-type': key, 'aria-pressed': String(key === state.type),
-    }, label, el('span', { class: 'dt-chip-count num', text: String(counts[key] ?? 0) })));
+    }, label, el('span', { class: 'dt-chip-count num', text: num(counts[key] ?? 0) })));
     const statusChips = STATUSES.filter(([key]) => statusCounts[key] > 0).map(([key, label]) => el('button', {
       type: 'button', class: 'dt-chip dt-chip-bad', 'data-status': key, 'aria-pressed': String(state.statuses.has(key)),
-    }, label, el('span', { class: 'dt-chip-count num', text: String(statusCounts[key]) })));
+    }, label, el('span', { class: 'dt-chip-count num', text: num(statusCounts[key]) })));
     // Narrow, the chips give way to two menus that do the same.
     const typeSelect = el('select', { class: 'dt-select', 'aria-label': 'Request type' },
-      TYPES.filter(([key]) => key === 'all' || counts[key] > 0).map(([key, label]) => el('option', { value: key }, key === 'all' ? `All types (${total})` : `${label} (${counts[key]})`)));
+      TYPES.filter(([key]) => key === 'all' || counts[key] > 0).map(([key, label]) => el('option', { value: key }, key === 'all' ? `All types (${num(total)})` : `${label} (${num(counts[key])})`)));
     const problemTotal = requests.filter((r) => Object.values(statusOf(r)).some(Boolean)).length;
     const statusSelect = el('select', { class: 'dt-select', 'aria-label': 'Problems', hidden: problemTotal === 0 },
       el('option', { value: '' }, 'Any status'),
-      el('option', { value: 'all' }, `Problems (${problemTotal})`),
-      STATUSES.filter(([key]) => statusCounts[key] > 0).map(([key, label]) => el('option', { value: key }, `${label} (${statusCounts[key]})`)));
+      el('option', { value: 'all' }, `Problems (${num(problemTotal)})`),
+      STATUSES.filter(([key]) => statusCounts[key] > 0).map(([key, label]) => el('option', { value: key }, `${label} (${num(statusCounts[key])})`)));
     const own = el('input', { type: 'checkbox' });
     if (pageSite && param('site') === 'same') {
       state.ownSite = true;
@@ -1203,7 +1206,7 @@
       view = filtered;
       const count = view.length;
       // A count only when it says something: a filter is on, or the list is cut short.
-      shown.textContent = count !== total ? `Showing ${count} of ${total}` : data.total > total ? `Listing ${total} of ${data.total}` : '';
+      shown.textContent = count !== total ? `Showing ${num(count)} of ${num(total)}` : data.total > total ? `Listing ${num(total)} of ${num(data.total)}` : '';
       saveParams(byUser);
       nameCount.textContent = count === total ? '' : ` ${count} of ${total}`;
       placeBars();
@@ -1563,8 +1566,14 @@
         rows.render();
         return true;
       },
-      problems(on) {
-        state.statuses = new Set(on ? STATUSES.map(([key]) => key).filter((key) => statusCounts[key] > 0) : []);
+      /** Only the failed requests: the header's link. Every other filter and the search are cleared. */
+      showProblems() {
+        state.statuses = new Set(STATUSES.map(([key]) => key).filter((key) => statusCounts[key] > 0));
+        state.type = 'all';
+        state.query = '';
+        state.ownSite = false;
+        search.value = '';
+        own.checked = false;
         showFilters();
         apply();
       },
@@ -1660,7 +1669,7 @@
     const chips = LEVELS.filter(([key]) => counts[key] > 0).map(([key, label]) => el('button', {
       type: 'button', class: `dt-chip dt-level-${key}`, 'data-level': key, 'aria-pressed': String(state.levels.has(key)),
       title: label, 'aria-label': `${label}: ${counts[key]}`,
-    }, glyph(key), el('span', { class: 'dt-chip-label', text: label }), el('span', { class: 'dt-chip-count num', text: String(counts[key]) })));
+    }, glyph(key), el('span', { class: 'dt-chip-label', text: label }), el('span', { class: 'dt-chip-count num', text: num(counts[key]) })));
     const shown = el('span', { class: 'dt-shown num', 'aria-live': 'polite' });
     const toolbar = el('div', { class: 'dt-toolbar' }, search, el('div', { class: 'dt-chips', role: 'group', 'aria-label': 'Levels' }, chips), shown);
     // Only the messages in sight are in the page; heights are measured, as
@@ -1703,14 +1712,16 @@
         loc = el('span', { class: 'dt-loc', title: where[0] }, masked(where[1]));
       }
       const entry = el('div', {
-        class: `dt-entry level-${row.level}${row.problem ? ' problem' : ''}${isGroup ? ' group' : ''}`,
+        // Chrome's "Failed to load resource" for a failed request is the
+        // Network pane's problem: shown plainly, with a mark of its own.
+        class: `dt-entry level-${levelOf(row) ?? 'request-failed'}${row.problem ? ' problem' : ''}${isGroup ? ' group' : ''}`,
         id: row.id,
         'data-at': row.at,
         role: 'listitem',
         'data-depth': row.depth,
         style: row.depth ? `--depth:${row.depth}` : null,
       },
-      el('span', { role: 'gridcell', class: 'dt-cell' }, glyph(row.level, LEVEL_NAMES[row.level] ?? row.level)),
+      el('span', { role: 'gridcell', class: 'dt-cell' }, levelOf(row) ? glyph(row.level, LEVEL_NAMES[row.level] ?? row.level) : el('span', { role: 'img', 'aria-label': 'Failed request', class: 'icon i-cloud-off dt-glyph-icon request-failed' })),
       el('span', { role: 'gridcell', class: 'dt-cell' }, timeButton(row.at)),
       el('div', { class: 'dt-entry-main', role: 'gridcell' },
         el('div', { class: 'dt-entry-line' },
@@ -1786,7 +1797,7 @@
       const total = rows.length;
       // A count only when it says something: a filter is on, or the list is cut short.
       const filtered = state.levels.size > 0 || q !== '';
-      shown.textContent = filtered ? `Showing ${count} of ${total}` : data.total > total ? `Listing ${total} of ${data.total}` : '';
+      shown.textContent = filtered ? `Showing ${num(count)} of ${num(total)}` : data.total > total ? `Listing ${num(total)} of ${num(data.total)}` : '';
       saveParams(byUser);
       messages.setItems(view);
       playback?.refresh();
@@ -1861,8 +1872,11 @@
         choose(group, 'center');
         return true;
       },
-      problems(on) {
-        state.levels = new Set(on ? ['error'] : []);
+      /** Only the errors: the header's link. The search is cleared. */
+      showProblems() {
+        state.levels = new Set(['error']);
+        state.query = '';
+        search.value = '';
         for (const c of chips) c.setAttribute('aria-pressed', String(state.levels.has(c.dataset.level)));
         apply();
       },
@@ -1987,7 +2001,7 @@
     for (const root of roots) {
       if (!target || !(target.contains(root) || root.contains(target))) continue;
       const mounted = await mount(root);
-      mounted?.panel.problems(true);
+      mounted?.panel.showProblems();
     }
   });
 })();

@@ -414,8 +414,6 @@ fn connection(c: &Connection) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
-/// `2026-12-25 14:03:21 (UTC+05:30)`: the time where it was recorded, or in
-/// UTC when the offset is not known.
 /// When the recording ended, without the date when it is the day it
 /// started: `10:01:40 (UTC+05:30)`. The Started row has the date.
 fn ended_time(start: Millis, end: Millis, offset_minutes: Option<i32>) -> String {
@@ -427,6 +425,8 @@ fn ended_time(start: Millis, end: Millis, offset_minutes: Option<i32>) -> String
     }
 }
 
+/// `2026-12-25 14:03:21 (UTC+05:30)`: the time where it was recorded, or in
+/// UTC when the offset is not known.
 pub fn local_time(ms: Millis, offset_minutes: Option<i32>) -> String {
     if !ms.is_finite() || ms <= 0.0 {
         return UNKNOWN.into();

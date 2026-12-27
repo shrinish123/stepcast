@@ -132,6 +132,9 @@ async function refresh() {
 
 /** Sends a button's request, then shows `describe(reply)`, if anything, with the new state. */
 async function press(request, describe) {
+  // A disabled button loses focus to the page: note it now, give it back
+  // (to whichever button then shows) once the new state is drawn.
+  const hadFocus = document.activeElement === startButton || document.activeElement === stopButton;
   pending = true;
   startButton.disabled = true;
   stopButton.disabled = true;
@@ -140,6 +143,7 @@ async function press(request, describe) {
   const text = describe(reply);
   result = { text: text ?? '', until: text ? Date.now() + RESULT_MS : 0 };
   await refresh();
+  if (hadFocus) (startButton.hidden ? stopButton : startButton).focus();
 }
 
 startButton.addEventListener('click', () =>

@@ -347,13 +347,21 @@
     let viewport = { width: 0, height: 0 };
 
     // The recorded page keeps its own size, scaled down to fit the panel.
+    // A stage the report gave a shape (an aspect-ratio, from the tallest
+    // viewport recorded) keeps it, from before the replay loaded and when
+    // the page changed size, so nothing around it moves: the page fits
+    // inside it. Without one, the stage takes the page's height.
+    const shaped = Boolean(stage.style.aspectRatio);
     const fit = () => {
       if (!viewport.width) {
         return;
       }
-      const scale = Math.min(1, stage.clientWidth / viewport.width);
+      const tall = shaped ? stage.clientHeight / viewport.height : Infinity;
+      const scale = Math.min(1, stage.clientWidth / viewport.width, tall);
       replayer.wrapper.style.transform = `scale(${scale})`;
-      stage.style.height = `${Math.ceil(viewport.height * scale)}px`;
+      if (!shaped) {
+        stage.style.height = `${Math.ceil(viewport.height * scale)}px`;
+      }
     };
     replayer.on('resize', (size) => {
       viewport = size;

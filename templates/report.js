@@ -712,15 +712,7 @@
     for (const tab of devtoolsTabs) {
       labelTab(tab);
     }
-    devtools.classList.add('tabbed');
     devtools.querySelector('.devtools-bar').hidden = false;
-    // Beside the player, the panel is as tall as it (within the window), so
-    // their bottoms line up.
-    if (media) {
-      new ResizeObserver(([entry]) => {
-        devtools.style.setProperty('--media-h', `${Math.round(entry.borderBoxSize?.[0]?.blockSize ?? media.offsetHeight)}px`);
-      }).observe(media);
-    }
     shownPane = null;
     selectPane(panes.has(params.get('pane')) ? params.get('pane') : devtoolsTabs[0]?.getAttribute('aria-controls'));
     const tabList = devtools.querySelector('.devtools-tabs');
@@ -805,6 +797,12 @@
         pane.scrolledAt = performance.now();
         target.scrollIntoView({ block: 'start' });
         target.focus({ preventScroll: true });
+        // On a reload the browser puts back where the page was scrolled
+        // once it has loaded, and that can carry the heading out of the
+        // pane's sight: scroll to it again then.
+        if (document.readyState !== 'complete') {
+          window.addEventListener('load', () => requestAnimationFrame(() => target.scrollIntoView({ block: 'start' })), { once: true });
+        }
       }
       return;
     }
@@ -849,6 +847,10 @@
   window.addEventListener('popstate', followHistory);
   reveal();
   setParams(viewParams());
+  // The panes and the player are shown by this script now: theme.js's
+  // first-paint stand-ins go (see templates/report.html).
+  delete document.documentElement.dataset.pane;
+  delete document.documentElement.dataset.media;
 
   /**
    * window.stepcast, for the panes' own code (a pane is a section in

@@ -187,6 +187,9 @@ pub struct ReportPage<'a> {
     pub video: Option<VideoView>,
     /// The Info pane: where and how the session was recorded.
     pub info: Vec<super::info::InfoGroup>,
+    /// The player's shape before it loads and while the page changes size:
+    /// `1280 / 720`, the tallest viewport recorded. `None` when none was.
+    pub stage_ratio: Option<String>,
 }
 
 pub struct TimelineRow {
@@ -253,6 +256,7 @@ impl<'a> ReportPage<'a> {
             replay: None,
             video: None,
             info: super::info::groups(rec),
+            stage_ratio: stage_ratio(&rec.environment),
         }
     }
 
@@ -452,14 +456,9 @@ impl ReportPage<'_> {
         super::info::REDACTION_ID
     }
 
-    /// Console rows marked as problems, for the dot on the Console tab.
-    fn console_problems(&self) -> usize {
-        self.console_problems
-    }
-
-    /// Failed requests, for the dot on the Network tab.
-    fn network_problems(&self) -> usize {
-        self.failed_requests
+    /// A count on a tab, as the header writes it: `2,000`.
+    fn number(&self, n: usize) -> String {
+        count(n)
     }
 
     /// The icon class of a timeline row that has no step number.
@@ -726,6 +725,23 @@ fn debugger_free_notice(rec: &Recording, stretch: &model::DebuggerFree) -> Strin
          and the replay saved none of the page's images and web fonts.",
         stretch.reason
     )
+}
+
+/// The tallest viewport recorded, as a CSS aspect-ratio: `1280 / 720`.
+fn stage_ratio(env: &model::Environments) -> Option<String> {
+    let viewports = env
+        .first
+        .iter()
+        .filter_map(|(_, e)| e.viewport)
+        .chain(env.changes.iter().filter_map(|c| c.viewport))
+        .chain(env.last.iter().filter_map(|(_, _, e)| e.viewport))
+        .filter(|size| size.width > 0 && size.height > 0);
+    viewports
+        .max_by(|a, b| {
+            let tall = |s: &crate::protocol::Size| f64::from(s.height) / f64::from(s.width);
+            tall(a).total_cmp(&tall(b))
+        })
+        .map(|size| format!("{} / {}", size.width, size.height))
 }
 
 fn request_id(index: usize) -> String {
