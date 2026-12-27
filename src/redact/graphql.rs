@@ -23,6 +23,9 @@ use std::ops::Range;
 /// Bindings read from one document, at most: a document that binds more
 /// is not an operation anyone sends, and each costs a lookup.
 const MAX_BINDINGS: usize = 1024;
+/// Brackets the scanner keeps apart, at most: deeper ones are read as part
+/// of the innermost it keeps, so a document of brackets costs no memory.
+const MAX_DEPTH: usize = 256;
 
 /// The variables a GraphQL document passes to sensitive arguments.
 #[derive(Debug, Default)]
@@ -55,12 +58,9 @@ pub(super) fn bindings(document: &str) -> Bindings {
     let bytes = document.as_bytes();
     let mut found = Bindings::default();
     let mut seen: HashSet<&str> = HashSet::new();
-    fn bind<'a>(found: &mut Bindings, seen: &mut HashSet<&'a str>, variable: &'a str, argument: &str) {
-        if found.variables.len() < MAX_BINDINGS && seen.insert(variable) {
-            found.variables.push((variable.to_string(), argument.to_string()));
-        }
-    }
     let mut frames = vec![Frame::default()];
+    // Brackets opened past [`MAX_DEPTH`], read as part of the innermost frame.
+    let mut deeper = 0usize;
     // The name of the argument whose value comes next (`name:` was read).
     let mut pending: Option<&str> = None;
     let mut i = 0;
@@ -87,15 +87,21 @@ pub(super) fn bindings(document: &str) -> Bindings {
                 let sensitive = pending
                     .filter(|name| rules::is_sensitive_key(name, KeyContext::Data))
                     .or(frame.sensitive);
-                frames.push(Frame {
-                    sensitive,
-                    ..Frame::default()
-                });
+                if frames.len() < MAX_DEPTH {
+                    frames.push(Frame {
+                        sensitive,
+                        ..Frame::default()
+                    });
+                } else {
+                    deeper += 1;
+                }
                 pending = None;
                 i += 1;
             }
             b'}' | b']' | b')' => {
-                if frames.len() > 1 {
+                if deeper > 0 {
+                    deeper -= 1;
+                } else if frames.len() > 1 {
                     frames.pop();
                 }
                 pending = None;
@@ -141,6 +147,14 @@ pub(super) fn bindings(document: &str) -> Bindings {
         }
     }
     found
+}
+
+/// Binds `variable` to `argument`, unless it is bound already or the
+/// document bound [`MAX_BINDINGS`].
+fn bind<'a>(found: &mut Bindings, seen: &mut HashSet<&'a str>, variable: &'a str, argument: &str) {
+    if found.variables.len() < MAX_BINDINGS && seen.insert(variable) {
+        found.variables.push((variable.to_string(), argument.to_string()));
+    }
 }
 
 /// Where the defaults of bound variables are in `document`
