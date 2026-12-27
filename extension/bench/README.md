@@ -301,10 +301,11 @@ range over the runs):
 | page renderer, peak footprint | 50–61 | 106–109 | 108–109 | 105–109 |
 
 - The video encoder is most of it: Chrome's VP9 encoder holds about
-  100 MB in the extension's process for a 1280 × 800 video, VP8's about
+  100 MB in the extension's process for a 1280 × 600 video, VP8's about
   47 MB. It does not depend on what the page does: encoding the same frame
-  over and over held as much. A 960-pixel-wide video held 84 MB with VP9,
-  so it grows with the size; the size is left as it is.
+  over and over held as much. With a 960-pixel-wide video the whole
+  extension process held 84 MB with VP9 (about 114 MB at 1280), so it grows
+  with the size; the size is left as it is.
 - The GPU process holds 25–40 MB more while the screencast runs, the same
   whatever the document does with the frames (decoded with `ImageDecoder`
   instead of `createImageBitmap`, or not encoded at all).
@@ -317,7 +318,7 @@ range over the runs):
   changed nothing. Whether it levels off in a longer recording is not
   measured here.
 
-Before and after, three runs each, interleaved, medians [runs]:
+Before and after, three runs each (main and VP8 interleaved), medians [runs]:
 
 | | no extension | main (VP9) | VP8 |
 | --- | --- | --- | --- |
