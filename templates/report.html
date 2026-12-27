@@ -222,17 +222,20 @@
   .media { display: grid; gap: 12px; align-content: start; min-width: 0; }
   @media (min-width: 1100px) {
     /* Side by side only once the panes are under tabs: without scripts the
-       tables need the whole width. */
-    /* Half each by default; the divider on the panel's edge sets the
-       panel's width (--devtools-w, kept for the next report by theme.js). */
-    :root.scripted .with-media:not(.wide) { grid-template-columns: minmax(320px, 1fr) minmax(400px, var(--devtools-w, 1fr)); align-items: start; }
+       tables need the whole width. Two columns under the top bar, the page's
+       own: the player at full size on the left, with the title, notices and
+       footer under it; the panel on the right, flush to the window's edge
+       and as tall as the window below the bar, its pane scrolling inside.
+       The divider on the panel's edge sets its width (--devtools-w, 40% by
+       default, kept for the next report by theme.js). */
+    :root.scripted main.has-media:has(> .with-media:not(.wide)) { display: grid; grid-template-columns: minmax(320px, 1fr) minmax(400px, var(--devtools-w, 40%)); grid-template-rows: auto auto auto 1fr; max-width: none; padding: 0; }
+    :root.scripted main.has-media:has(> .with-media:not(.wide)) > .with-media { display: contents; }
+    :root.scripted main.has-media:has(> .with-media:not(.wide)) > .topbar { position: sticky; top: 0; grid-column: 1 / -1; grid-row: 1; margin: 0; padding-inline: 24px; min-height: 56px; }
+    :root.scripted main.has-media:has(> .with-media:not(.wide)) .media { grid-column: 1; grid-row: 2; padding: 24px 24px 0; }
+    :root.scripted main.has-media:has(> .with-media:not(.wide)) > .page-header { grid-column: 1; grid-row: 3; padding: 16px 24px 0; }
+    :root.scripted main.has-media:has(> .with-media:not(.wide)) > footer { grid-column: 1; grid-row: 4; align-self: start; padding: 16px 24px 24px; }
+    :root.scripted .with-media:not(.wide) > .devtools { grid-column: 2; grid-row: 2 / 5; position: sticky; top: 56px; height: calc(100vh - 56px); border-width: 0 0 0 1px; border-radius: 0; box-shadow: none; }
     :root.scripted .with-media:not(.wide) > .devtools > .devtools-resizer { display: block; }
-    :root.scripted .with-media:not(.wide) > .media { position: sticky; top: 16px; }
-    /* Beside the player, the panel is as tall as it (within the window), so
-       their bottoms line up: it stretches to the row, and its own content,
-       size-contained, never makes the row taller. CSS alone, so it holds
-       from the first paint. */
-    :root.scripted .with-media:not(.wide) > .devtools { position: sticky; top: 16px; align-self: stretch; contain: size; min-height: min(480px, calc(100vh - 32px)); max-height: calc(100vh - 32px); }
     :root.scripted .with-media.wide > .devtools { height: calc(100vh - 32px); }
   }
 

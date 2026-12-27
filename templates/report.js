@@ -735,9 +735,9 @@
     if (resizer) {
       const root = document.documentElement;
       const setWidth = (px) => {
-        const box = devtools.parentElement.getBoundingClientRect();
-        const gap = parseFloat(getComputedStyle(devtools.parentElement).columnGap) || 0;
-        const width = Math.round(Math.min(Math.max(px, 400), box.width - gap - 320));
+        // The two columns are the page's own (templates/report.html).
+        const box = devtools.closest('main').getBoundingClientRect();
+        const width = Math.round(Math.min(Math.max(px, 400), box.width - 320));
         root.style.setProperty('--devtools-w', `${width}px`);
         resizer.setAttribute('aria-valuenow', String(width));
         try {
