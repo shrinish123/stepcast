@@ -2850,11 +2850,11 @@ mod tests {
         let html = page.render().unwrap();
         assert!(
             html.contains(
-                r#"Entered <span class="typed">blue mug</span> in textbox “Search products”<code class="selector">input#q</code>"#
+                r#"Entered <span class="typed">blue mug</span> in textbox “Search products” <code class="selector">input#q</code>"#
             ),
             "{html}"
         );
-        assert!(html.contains(r#"Clicked button “Pay”<code class="selector">[data-testid=pay]</code>"#));
+        assert!(html.contains(r#"Clicked button “Pay” <code class="selector">[data-testid=pay]</code>"#));
         assert!(!html.contains("hunter2"));
     }
 

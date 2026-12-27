@@ -202,7 +202,7 @@
   .row-title { font-weight: 500; overflow-wrap: anywhere; }
   /* What was typed, in a chip inside the sentence; the element's selector after it, muted. */
   .typed { padding: 1px 6px; font-weight: 500; background: var(--color-surface-container-high); border-radius: var(--radius-chip); box-decoration-break: clone; -webkit-box-decoration-break: clone; }
-  .selector { margin-left: 6px; font-size: 12px; font-weight: 400; color: var(--color-on-surface-muted); }
+  .selector { margin-left: 2px; font-size: 12px; font-weight: 400; color: var(--color-on-surface-muted); }
   .detail { color: var(--color-on-surface-variant); font-size: 13px; line-height: 18px; overflow-wrap: anywhere; white-space: pre-wrap; }
   /* The console's "Show request" link. */
   .jump { display: inline-flex; align-items: center; gap: 2px; margin-top: 4px; font-size: 13px; font-weight: 500; text-decoration: none; }
@@ -288,6 +288,7 @@
   .kv dd { margin: 0; overflow-wrap: anywhere; }
   .info-group { margin: 0; padding: 14px var(--space-panel-x) 4px; font-size: 13px; font-weight: 600; color: var(--color-on-surface); border-top: 1px solid var(--color-outline-variant); }
   .info-group:first-of-type { border-top: 0; }
+  .kv dd code { font-size: 12.5px; }
   .kv dd .detail { margin-top: 2px; font-size: 13px; color: var(--color-on-surface-variant); }
   .media-switch { justify-self: start; }
   .media > .panel[hidden] { display: none; }
@@ -425,7 +426,7 @@
       {% if self.has_media() %}<button type="button" class="seek" aria-label="Show {{ self.media_name() }} at {{ row.time }}">{{ row.time }}</button>{% else %}<span class="time">{{ row.time }}</span>{% endif %}
       {% if row.numbered %}<span class="marker"><span class="visually-hidden">Step </span>{{ row.marker }}</span>{% else %}<span class="marker icon {{ self.marker_icon(row.class) }}" aria-hidden="true"></span>{% endif %}
       <div>
-        <div class="row-title"{% if let Some(full) = row.full_title %} title="{{ full }}"{% endif %}>{% if row.class == "note" %}<span class="visually-hidden">Note: </span>{% endif %}{{ row.title }}{% if let Some(typed) = row.typed %} <span class="typed">{{ typed }}</span> {{ row.title_after }}{% endif %}{% if !row.selector.is_empty() %}<code class="selector">{{ row.selector }}</code>{% endif %}</div>
+        <div class="row-title"{% if let Some(full) = row.full_title %} title="{{ full }}"{% endif %}>{% if row.class == "note" %}<span class="visually-hidden">Note: </span>{% endif %}{{ row.title }}{% if let Some(typed) = row.typed %} <span class="typed">{{ typed }}</span> {{ row.title_after }}{% endif %}{% if !row.selector.is_empty() %} <code class="selector">{{ row.selector }}</code>{% endif %}</div>
         {% if !row.detail.is_empty() %}<div class="detail">{{ row.detail }}</div>{% endif %}
       </div>
     </li>
