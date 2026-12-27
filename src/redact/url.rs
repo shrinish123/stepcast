@@ -116,9 +116,8 @@ impl Redactor {
         if !current.contains('%') {
             return out;
         }
-        let premasked = self.aws_words_first(current);
-        let current = premasked.as_deref().unwrap_or(current);
-        self.encoded_url_paths_changed(current).or(premasked).or(out)
+        let masked = self.encoded_url_paths_changed(current);
+        self.with_aws_words(current, masked).or(out)
     }
 
     /// The remembered secrets and token shapes written percent-encoded in

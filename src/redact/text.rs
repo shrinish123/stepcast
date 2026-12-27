@@ -330,9 +330,8 @@ impl Redactor {
         if !text.contains('%') || !text.contains('/') {
             return None;
         }
-        let premasked = self.aws_words_first(text);
-        let text = premasked.as_deref().unwrap_or(text);
-        let mut out = premasked.clone();
+        let original = text;
+        let mut out = None;
         if text.contains("://") {
             let mut changes = Vec::new();
             for caps in rules::URL_IN_TEXT.captures_iter(text) {
@@ -352,7 +351,8 @@ impl Redactor {
                 changes.push((range, masked));
             }
         }
-        splice(current, changes).or(out)
+        let masked = splice(current, changes).or(out);
+        self.with_aws_words(original, masked)
     }
 
     /// The passes of the text pipeline after the remembered values.

@@ -250,20 +250,28 @@ impl Redactor {
         out
     }
 
-    /// In an event with an AWS access key ID, `text` (a whole entry or URL)
-    /// with its secret-key-shaped words masked, as the AWS pass at the end
-    /// of the event masks them, before a pass of [`Self::adding`] masks in
-    /// it: a mask in the middle of one would leave it too short to be
-    /// found. `None` when there is none.
-    fn aws_words_first(&mut self, text: &str) -> Option<String> {
+    /// `masked`, what a pass of [`Self::adding`] made of `text` (a whole
+    /// entry or URL), with the secret-key-shaped words of `text` masked too
+    /// in an event with an AWS access key ID, as the AWS pass at the end of
+    /// the event masks them: a mask put in the middle of one would leave it
+    /// too short to be found there. Remembered as that pass's are.
+    fn with_aws_words(&mut self, text: &str, masked: Option<String>) -> Option<String> {
+        let masked = masked?;
         if !self.aws_event {
-            return None;
+            return Some(masked);
         }
         let mut value = Value::String(text.to_string());
-        self.mask_aws_secrets(&mut value);
-        match value {
-            Value::String(masked) if masked != text => Some(masked),
-            _ => None,
+        self.adding(|r| r.mask_aws_secrets(&mut value));
+        let Value::String(words) = value else {
+            return Some(masked);
+        };
+        if words == text {
+            return Some(masked);
+        }
+        match text::masked_ranges(text, &masked).and_then(|extra| text::with_masks(text, &words, extra)) {
+            Some(both) => Some(both),
+            // Not aligned: the words first, then the pass's masks on what is left.
+            None => Some(words),
         }
     }
 
