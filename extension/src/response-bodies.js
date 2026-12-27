@@ -32,6 +32,12 @@
 // their end are remembered (their type, method, status, MIME type and the
 // bytes received so far), MAX_TRACKED of them at most.
 //
+// The bodies of the tab's frames on other sites and its workers are read by
+// a ResponseBodies of their own, with smaller limits (CHILD_LIMITS: one read
+// at a time, a short queue, a budget of their own, and no pictures or
+// beacons), so a page full of ad frames never takes the reads or the budget
+// of the page's own bodies (see src/recorder.js).
+//
 // The bytes received are also what the request's Network.loadingFinished is
 // sent with, as `decodedBodyLength` (the sum of the dataLength of its
 // Network.dataReceived events: the size of the body after it was
@@ -63,6 +69,27 @@ export const MAX_QUEUED = 200;
 export const MAX_TRACKED = 20000;
 /** How long one read of a body may take. */
 export const READ_TIMEOUT_MS = 3000;
+
+/** The limits of the page's own bodies. */
+export const PAGE_LIMITS = Object.freeze({
+  maxInFlight: MAX_IN_FLIGHT,
+  maxQueued: MAX_QUEUED,
+  budgetUnits: SESSION_BUDGET_UNITS,
+  budgetOmitted: "the session's body budget (32 MiB) was used up",
+  skipTypes: new Set(),
+});
+/**
+ * The limits of the bodies of the tab's frames on other sites and its
+ * workers, apart from the page's: an ad frame's pixels and beacons have
+ * nothing to read.
+ */
+export const CHILD_LIMITS = Object.freeze({
+  maxInFlight: 1,
+  maxQueued: 50,
+  budgetUnits: 8 * 1024 * 1024,
+  budgetOmitted: "the body budget of the session's frames on other sites and workers (8 MiB) was used up",
+  skipTypes: new Set(['Image', 'Ping', 'Media', 'Font']),
+});
 
 export const OMITTED = Object.freeze({
   image: 'image larger than 64 KiB',
@@ -248,9 +275,11 @@ export class ResponseBodies {
    *   post: (params: object, t: number) => void, canRead: () => boolean, timeoutMs?: number,
    *   withTimeout: (promise: Promise<any>, ms: number, what: string) => Promise<any>,
    *   isTimeout: (error: unknown) => boolean, errorText: (error: unknown) => string}} options
+   * @param {typeof PAGE_LIMITS} [limits] PAGE_LIMITS, or CHILD_LIMITS for frames on other sites and workers
    */
-  constructor(options) {
+  constructor(options, limits = PAGE_LIMITS) {
     this.options = options;
+    this.limits = limits;
     /** @type {Map<string, Followed>} by request ID */
     this.requests = new Map();
     /** Bodies to read: [requestId, mimeType, kind, t]. */
@@ -258,7 +287,7 @@ export class ResponseBodies {
     /** Reads under way. */
     this.inFlight = new Set();
     /** Units of bodies the recording may still send. */
-    this.budget = SESSION_BUDGET_UNITS;
+    this.budget = limits.budgetUnits;
   }
 
   /** A Network.requestWillBeSent: a request, or the next hop of a redirect. */
@@ -303,6 +332,11 @@ export class ResponseBodies {
     request.decoded = (request.decoded ?? 0) + length;
   }
 
+  /** Whether request `id` is followed until its end. */
+  follows(id) {
+    return this.requests.has(id);
+  }
+
   /** A Network.loadingFailed: the request is forgotten. */
   loadingFailed(params) {
     this.requests.delete(params?.requestId);
@@ -326,6 +360,7 @@ export class ResponseBodies {
     const request = this.requests.get(id);
     if (!request) return;
     this.requests.delete(id);
+    if (this.limits.skipTypes.has(request.type)) return;
     const kind = bodyKind(request);
     if (kind === null) return;
     const { mimeType } = request;
@@ -337,19 +372,19 @@ export class ResponseBodies {
     else if (decoded !== null && kind === 'text' && decoded > MAX_TEXT_BYTES) say({ size: decoded, omitted: tooLarge(decoded) });
     else if (decoded !== null && kind === 'image' && decoded > MAX_IMAGE_BYTES) say({ base64Encoded: true, size: decoded, omitted: OMITTED.image });
     // A binary body is read only for its size, which takes none of the budget.
-    else if (this.budget <= 0 && kind !== 'binary') say({ omitted: OMITTED.budget });
+    else if (this.budget <= 0 && kind !== 'binary') say({ omitted: this.limits.budgetOmitted });
     else if (!this.options.canRead()) {
       // Stopping, or the debugger is gone: the body cannot be read.
-    } else if (this.queue.length >= MAX_QUEUED) say({ omitted: OMITTED.busy });
+    } else if (this.queue.length >= this.limits.maxQueued) say({ omitted: OMITTED.busy });
     else {
       this.queue.push([id, mimeType, kind, t]);
       this.next();
     }
   }
 
-  /** Starts the reads waiting, up to MAX_IN_FLIGHT at once. */
+  /** Starts the reads waiting, up to the limits' maxInFlight at once. */
   next() {
-    while (this.inFlight.size < MAX_IN_FLIGHT && this.queue.length > 0) {
+    while (this.inFlight.size < this.limits.maxInFlight && this.queue.length > 0) {
       if (!this.options.canRead()) {
         this.queue.length = 0;
         return;
@@ -369,6 +404,7 @@ export class ResponseBodies {
     try {
       const result = await withTimeout(read(id), timeoutMs, OMITTED.timeout);
       params = bodyParams(id, mimeType, kind, result, this.budget);
+      if (params.omitted === OMITTED.budget) params.omitted = this.limits.budgetOmitted;
     } catch (error) {
       let omitted = isTimeout(error) ? OMITTED.timeout : shortError(errorText(error));
       if (!isTimeout(error) && !this.options.canRead() && /detached|not attached|target closed/i.test(omitted)) omitted = OMITTED.detached;

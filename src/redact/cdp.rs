@@ -1,6 +1,13 @@
 //! Redaction for Chrome DevTools Protocol events. This is the single list of
 //! event types stepcast may store: each one names the fields where it keeps
 //! secrets, and any event not listed here is dropped.
+//!
+//! Events from a frame on another site or a worker (a child session of the
+//! tab's debugger) are the same events, with one field more in their params,
+//! `stepcastTarget` (`{type, origin}`), which the extension adds to say
+//! where they came from. No rule names it: the general pass scans it as it
+//! scans every field the rules leave, and the rules redact the rest of the
+//! event as they do the top frame's.
 
 // Written before the bump to Rust 1.88 (which rmcp needs), from which clippy
 // suggests let-chains. Remove once the stacked PRs have landed and this
@@ -168,6 +175,11 @@ fn apply_rules(
             response_body(r, params);
             &["/body"]
         }
+        // Not a DevTools event either: the extension says a frame or worker
+        // (`stepcastTarget`, its kind and origin) or, without one, frames and
+        // workers in general, could not be recorded, and why. Its own text;
+        // the general pass covers it all the same.
+        "Target.notRecorded" => &[],
         _ => return None,
     };
     Some(handled)
@@ -1266,6 +1278,115 @@ mod tests {
             assert!(!v.to_string().contains("SECRET"), "{v}");
         }
         assert_eq!(console["args"][0]["value"], format!("auth Bearer {MASK}"));
+    }
+
+    /// The events of a frame on another site or a worker, which carry
+    /// `stepcastTarget`, are redacted field for field as the same events of
+    /// the top frame, and keep the origin they came from readable.
+    #[test]
+    fn child_session_events_are_redacted_as_the_top_frames() {
+        let events = [
+            (
+                "Network.requestWillBeSent",
+                json!({"requestId": "7.1", "type": "Fetch",
+                "documentURL": "https://widget.test:8443/frame?session=SECRET_DOC",
+                "request": {"method": "POST", "url": "https://api.test/pay?token=SECRET_Q&n=1",
+                    "headers": {"Authorization": "Bearer SECRET_AUTH12345", "Content-Type": "application/json"},
+                    "postData": "{\"password\":\"SECRET_BODY\",\"card\":\"4242424242424242\"}"}}),
+            ),
+            (
+                "Network.requestWillBeSentExtraInfo",
+                json!({"requestId": "7.1",
+                "headers": {"Cookie": "sid=SECRET_COOKIE", "authorization": "Bearer SECRET_AUTH12345"}}),
+            ),
+            (
+                "Network.responseReceived",
+                json!({"requestId": "7.1", "type": "Fetch",
+                "response": {"url": "https://api.test/pay?token=SECRET_Q&n=1", "status": 200,
+                    "headers": {"set-cookie": "sid=SECRET_SET; Path=/", "content-type": "application/json"}}}),
+            ),
+            (
+                "Network.responseReceivedExtraInfo",
+                json!({"requestId": "7.1",
+                "headers": {"set-cookie": "sid=SECRET_SET; Path=/"}, "headersText": "set-cookie: sid=SECRET_SET"}),
+            ),
+            (
+                "Network.responseBody",
+                json!({"requestId": "7.1", "mimeType": "application/json",
+                "base64Encoded": false, "body": "{\"access_token\":\"SECRET_BODYTOKEN9fK2mQ7x\"}"}),
+            ),
+            (
+                "Network.loadingFinished",
+                json!({"requestId": "7.1", "encodedDataLength": 120}),
+            ),
+            (
+                "Network.loadingFailed",
+                json!({"requestId": "7.2", "errorText": "net::ERR_FAILED"}),
+            ),
+            (
+                "Runtime.consoleAPICalled",
+                json!({"type": "log", "args": [
+                {"type": "string", "value": "password"}, {"type": "string", "value": "SECRET_PW"},
+                {"type": "string", "value": "auth Bearer SECRET_TOKEN_CONSOLE1"}]}),
+            ),
+            (
+                "Runtime.exceptionThrown",
+                json!({"exceptionDetails": {"text": "Uncaught",
+                "url": "https://widget.test:8443/w.js?key=SECRET_E",
+                "exception": {"description": "Error: Bearer SECRET_THROWN1234 failed"}}}),
+            ),
+            (
+                "Log.entryAdded",
+                json!({"entry": {"source": "javascript", "level": "error",
+                "text": "token=SECRET_LOG", "url": "https://api.test/me?access_token=SECRET_LOGURL",
+                "args": [{"type": "string", "value": "otp"}, {"type": "string", "value": "482913"}]}}),
+            ),
+        ];
+        for (kind, origin) in [
+            ("iframe", "https://widget.test:8443"),
+            ("worker", "http://127.0.0.1:4100"),
+            ("service_worker", "http://127.0.0.1:4100"),
+            ("shared_worker", ""),
+        ] {
+            let target = json!({"type": kind, "origin": origin});
+            let (mut top, mut child) = (Redactor::new(), Redactor::new());
+            for (method, params) in &events {
+                let mut from_top = params.clone();
+                let mut from_child = params.clone();
+                from_child["stepcastTarget"] = target.clone();
+                assert_eq!(
+                    top.redact_cdp_event(method, &mut from_top),
+                    Verdict::Keep,
+                    "{method}"
+                );
+                assert_eq!(
+                    child.redact_cdp_event(method, &mut from_child),
+                    Verdict::Keep,
+                    "{method}"
+                );
+                assert!(!from_top.to_string().contains("SECRET"), "{method}: {from_top}");
+                assert_eq!(from_child["stepcastTarget"], target, "{method}: {from_child}");
+                from_child.as_object_mut().unwrap().remove("stepcastTarget");
+                assert_eq!(from_child, from_top, "{method} from a {kind}");
+            }
+            assert_eq!(child.count(), top.count(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn frames_and_workers_not_recorded_are_kept_redacted() {
+        let mut r = Redactor::new();
+        let mut one = json!({"stepcastTarget": {"type": "iframe", "origin": "https://pay.test"},
+            "reason": "Chrome did not let the debugger in (token=SECRET_R)"});
+        assert_eq!(r.redact_cdp_event("Target.notRecorded", &mut one), Verdict::Keep);
+        assert!(!one.to_string().contains("SECRET"), "{one}");
+        assert_eq!(one["stepcastTarget"]["origin"], "https://pay.test");
+        let mut all = json!({"reason": "this Chrome cannot debug frames on other origins or workers"});
+        assert_eq!(r.redact_cdp_event("Target.notRecorded", &mut all), Verdict::Keep);
+        assert_eq!(
+            all["reason"],
+            "this Chrome cannot debug frames on other origins or workers"
+        );
     }
 
     /// A worker's `Log.entryAdded` entry as Chrome 160 sends it for a

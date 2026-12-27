@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Embedded widget</title>
+<script src="/frames/context.js"></script>
+</head>
+<body>
+<p>A widget on another site.</p>
+<input id="card" placeholder="Card number">
+<script>
+  const poke = self.stepcastBench('IFRAME');
+  // A worker of the frame's own: Chrome copies its console into the frame's
+  // Log as text, which must not be saved beside the worker's own.
+  const worker = new Worker('/frames/worker.js?who=FRAMEWORKER');
+  addEventListener('message', () => {
+    poke();
+    worker.postMessage('poke');
+  });
+</script>
+</body>
+</html>
