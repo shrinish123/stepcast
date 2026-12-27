@@ -642,15 +642,6 @@ impl ReplayPage {
         found
     }
 
-    /// The editor text of the text node `id`: what its element is, if its
-    /// text is held (see [`is_held`]).
-    fn held_text(&self, id: u64) -> Option<Tag> {
-        match self.nodes.get(&id)?.node {
-            Node::Text(tag) if is_held(tag, self.masked(id)) => Some(tag),
-            _ => None,
-        }
-    }
-
     /// The outermost editors, for reading each whole once.
     fn outer_editors(&self) -> Vec<u64> {
         let mut editors: Vec<u64> = self
@@ -806,7 +797,8 @@ impl ReplayPage {
         Some(settling)
     }
 
-    /// [`ReplayPage::held_text`], with what is found of the nodes above
+    /// The editor text of the text node `id`: what its element is, if its
+    /// text is held (see [`is_held`]). What is found of the nodes above is
     /// noted in `reader`, so a settle walks each chain of parents once,
     /// whatever loops a malformed event made of them.
     fn held_memo(&self, id: u64, reader: &mut Reader) -> Option<Tag> {
