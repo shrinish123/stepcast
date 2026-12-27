@@ -636,11 +636,23 @@ fn steps_and_screenshots_are_found_by_the_number_the_report_shows() {
         value: None,
         navigation: Some(Navigation::Open),
     };
+    // A click on a submit button reports the submit too, at once: one step
+    // in the report and here.
+    let submitted = FromExtension::Step {
+        session: NEWER.into(),
+        t: 1110.0,
+        kind: StepKind::Submit,
+        element: Element::default(),
+        url: "https://app.test/".into(),
+        value: None,
+        navigation: None,
+    };
     record_newer(
         &paths,
         vec![
             note(1050.0),
             click(1100.0, "First"),
+            submitted,
             note(1200.0),
             page_change(1600.0, "https://app.test/redirected"),
             typed,

@@ -691,9 +691,15 @@ impl Recording {
 
 /// Joins stored records into a [`Recording`] one at a time, so a large
 /// session never has to be held in memory as records.
+/// How soon after a click a submit is that click's (its form's submit
+/// button), not a second act.
+pub const SUBMIT_AFTER_CLICK_MS: Millis = 50.0;
+
 #[derive(Default)]
 pub struct RecordingBuilder {
     recording: Recording,
+    /// When the last step was a click: the submit it sets off is the same act.
+    last_click: Option<Millis>,
     /// Requests in flight, by Chrome request ID, with the order they started
     /// in. One moves to the list, or is only counted, once it finishes, fails
     /// or is redirected, or once [`MAX_OPEN`] newer ones are in flight.
@@ -785,6 +791,16 @@ impl RecordingBuilder {
                 value,
                 navigation,
             } => {
+                // A click on a form's submit button reports the click and the
+                // submit at once: one act, one step, in the report and in MCP.
+                let same_act = *kind == StepKind::Submit
+                    && self
+                        .last_click
+                        .is_some_and(|clicked| *t - clicked <= SUBMIT_AFTER_CLICK_MS);
+                self.last_click = (*kind == StepKind::Click).then_some(*t);
+                if same_act {
+                    return;
+                }
                 self.recording.totals.steps += 1;
                 self.list_step(Entry::Step {
                     at: *t,

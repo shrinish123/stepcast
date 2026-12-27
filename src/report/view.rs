@@ -870,10 +870,6 @@ fn console_id(index: usize) -> String {
     format!("console-{}", index + 1)
 }
 
-/// How soon after a click a submit is that click's (its form's submit
-/// button), not a second act.
-const SUBMIT_AFTER_CLICK_MS: Millis = 50.0;
-
 /// What the person did, in order: their steps (page changes they made
 /// among them) and notes, one row each. Problems
 /// are the Console and Network panes' (the header links to them, the
@@ -883,18 +879,8 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
     let mut number = 0;
     // A step shows its page only when it is not the one already shown.
     let mut page = rec.url.as_str();
-    // When the last step was a click: the submit it set off is that click.
-    let mut clicked: Option<Millis> = None;
     let mut rows = Vec::with_capacity(rec.timeline.len());
     for entry in &rec.timeline {
-        if let Entry::Step { kind, .. } = entry {
-            let same_act =
-                *kind == StepKind::Submit && clicked.is_some_and(|t| entry.at() - t <= SUBMIT_AFTER_CLICK_MS);
-            clicked = (*kind == StepKind::Click).then(|| entry.at());
-            if same_act {
-                continue;
-            }
-        }
         let plain = |marker: &str, class, title: String| TimelineRow {
             at: (entry.at() - start).round() as i64,
             time: relative(entry.at(), start),
