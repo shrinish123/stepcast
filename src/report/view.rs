@@ -17,7 +17,6 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-/// Characters of a URL shown on one line; the details show all that was kept.
 /// Characters of the page title and address shown at the top.
 const MAX_TITLE: usize = 120;
 const MAX_HEADER_URL: usize = 300;
