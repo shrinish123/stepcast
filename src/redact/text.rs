@@ -363,9 +363,9 @@ impl Redactor {
     fn text_passes(&mut self, text: &str, kind: TextKind) -> Option<String> {
         let out = self.first_passes(text, kind);
         // What the passes added later find is masked on top of what the
-        // others leave, never fed to them: a pass that masks a run glued to
-        // the next key (`…%257Dsession=…`, `#/reset/<token>pin=…`) or cuts a
-        // private key in two must not keep the others from finding them.
+        // others leave, never fed to them: a pass that masks a route glued
+        // to the next key (`#/reset/<token>pin=…`) or cuts a private key in
+        // two must not keep the others from finding them.
         // They mask this text only: what they find is not remembered, so the
         // memory learns what it always did, from the passes above.
         let (count, dry_run) = (self.count, self.dry_run);
@@ -443,8 +443,8 @@ impl Redactor {
 
     /// The ranges of `text` the later passes mask, found in `text` as it
     /// is: hash-router routes (`#/reset/<token>`), passwords told in a
-    /// sentence ("Your password is hunter22"), runs percent-encoded twice
-    /// (`token%253D…`), and `key: value` pairs with a separator written as an
+    /// sentence ("Your password is hunter22"), and `key: value` pairs with a
+    /// separator written as an
     /// entity or in full width (`password&#58; …`). The caller counts the
     /// masks they add.
     fn added_masks(&mut self, text: &str) -> Vec<Range<usize>> {
@@ -474,30 +474,6 @@ impl Redactor {
                     .starts_with([':', '=']);
                 if !names_a_key && !secret.contains(MASK) && rules::is_password_in_prose(secret) {
                     ranges.push(found.range());
-                }
-            }
-        }
-        // Only in a text read on its own: inside another value (a query
-        // value, a cookie, a stylesheet) the reading of the outer one goes by
-        // what this text's passes leave, as it always did; and not in an
-        // event with an AWS access key ID, whose 40-character words are
-        // masked after its texts, as the passes above leave them.
-        if self.nesting == 0 && !self.aws_event && text.contains("%25") {
-            let twice = ["%257b%2522", "%255b%257b", "%255b%2522", "%253d"];
-            let runs: Vec<Range<usize>> = PERCENT_RUN
-                .captures_iter(text)
-                .filter_map(|caps| caps.get(1).map(|run| run.range()))
-                .collect();
-            for run in runs {
-                let lower = text[run.clone()].to_ascii_lowercase();
-                if twice.iter().any(|escape| lower.contains(escape))
-                    && self.holds_encoded_secret(&Run {
-                        text,
-                        start: run.start,
-                        end: run.end,
-                    })
-                {
-                    ranges.push(run);
                 }
             }
         }
@@ -659,25 +635,25 @@ impl Redactor {
         }
         let current = out.as_deref().unwrap_or(text);
         if current.contains('%') {
-            // `{"`, `[{`, `["` or `=`, encoded once.
-            let once = ["%7b%22", "%5b%7b", "%5b%22", "%3d"];
             let masked = self.mask_runs(current, &PERCENT_RUN, |r, run| {
-                let lower = run.text[run.start..run.end].to_ascii_lowercase();
-                once.iter().any(|escape| lower.contains(escape)) && r.holds_encoded_secret(&run)
+                let encoded = &run.text[run.start..run.end];
+                let lower = encoded.to_ascii_lowercase();
+                if !["%7b%22", "%5b%7b", "%5b%22", "%3d"]
+                    .iter()
+                    .any(|escape| lower.contains(escape))
+                {
+                    return false;
+                }
+                let decoded = url::decode_repeatedly(encoded);
+                r.holds_secret_inside(|r| {
+                    let _ = r.redact_text_changed(&decoded, TextKind::Free);
+                })
             });
             if masked.is_some() {
                 out = masked;
             }
         }
         out
-    }
-
-    /// Whether a percent-encoded run holds a secret once decoded.
-    fn holds_encoded_secret(&mut self, run: &Run) -> bool {
-        let decoded = url::decode_repeatedly(&run.text[run.start..run.end]);
-        self.holds_secret_inside(|r| {
-            let _ = r.redact_text_changed(&decoded, TextKind::Free);
-        })
     }
 
     /// Masks the group-1 runs of `pattern` in `text` for which `holds_secret`

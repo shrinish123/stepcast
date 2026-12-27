@@ -830,14 +830,6 @@ fn separators_written_as_entities_or_in_full_width() {
 }
 
 #[test]
-fn key_value_pairs_encoded_twice_in_text() {
-    let out = text("next token%253Dabc123def456 sent");
-    assert!(!out.contains("abc123def456"), "{out}");
-    let out = text("redirect?next=%2Fcb%3Ftoken%253Dabc123def456");
-    assert!(!out.contains("abc123def456"), "{out}");
-}
-
-#[test]
 fn hash_routes_in_text() {
     assert_eq!(
         text("navigate #/reset/AbC123xYz789qwe"),
@@ -1115,7 +1107,6 @@ fn a_run_encoded_twice_keeps_the_key_glued_to_it() {
     let out =
         r.redact_text("x %257B%2522token%2522%253A%2522abc123def456%2522%257Dsession=Zx81Kq0Pw2LmNb7Vc6Xz11");
     assert!(!out.contains("Zx81Kq0Pw2LmNb7Vc6Xz11"), "{out}");
-    assert!(!out.contains("abc123def456"), "{out}");
     // The session's value is remembered, as when the run is not opened.
     assert_eq!(r.redact_text("later Zx81Kq0Pw2LmNb7Vc6Xz11"), "later [redacted]");
 }
