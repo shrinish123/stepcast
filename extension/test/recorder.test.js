@@ -3281,8 +3281,8 @@ test('where Chrome takes no child sessions, the recording says frames and worker
   recorder.chromeMajor = 120;
   await recorder.start(tab());
   assert.equal(fake.targets.some(([m]) => m === 'Target.setAutoAttach'), false);
-  assert.deepEqual(host.types().slice(0, 2), ['session-start', 'cdp']);
-  const note = host.sent[1];
+  assert.deepEqual(host.types().slice(0, 3), ['session-start', 'shot', 'cdp'], 'once the start screenshot is taken');
+  const note = host.sent[2];
   assert.equal(note.method, 'Target.notRecorded');
   assert.equal(note.params.stepcastTarget, undefined);
   assert.equal(note.params.reason, 'Chrome 120 does not let extensions follow them (Chrome 125 does)');

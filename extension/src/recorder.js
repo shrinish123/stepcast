@@ -898,6 +898,10 @@ export class Recorder {
     // the start screenshot and the video back by up to the script timeout.
     await this.injectReplayRecorder(session);
     await this.screenshot(session, 'start');
+    // The page's frames on other sites and its workers are followed once the
+    // start screenshot is taken: a page full of busy ones would otherwise
+    // hold it up, on a loaded CPU, past its timeout.
+    if (this.isCurrent(session) && !session.stopping && session.debugger === 'attached') await this.autoAttach(session).catch(() => {});
     if (video && this.isCurrent(session) && !session.stopping) {
       await this.video.start(session, (message) => this.post(session, message), {
         noScreencast: session.debuggerFree ? NO_SCREENCAST : null,
@@ -1116,7 +1120,6 @@ export class Recorder {
         await chrome.debugger.sendCommand(session.target, `${domain}.enable`, params);
         if (!this.isCurrent(session) || session.debuggerFree) break;
       }
-      if (this.isCurrent(session) && !session.debuggerFree) await this.autoAttach(session);
     } catch (error) {
       if (!this.isCurrent(session)) throw new Error(this.endedEarly(session));
       // Chrome cut the debugger off meanwhile: recorded without it instead.
