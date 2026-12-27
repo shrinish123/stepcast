@@ -44,7 +44,9 @@
 // reached from outside; steps inside them are recorded as a click on their
 // host element at best.
 (() => {
-  const previous = globalThis.__stepcast;
+  // A page's element with that id is no copy of this script (named access
+  // on window reaches into the isolated world's globals too).
+  const previous = typeof globalThis.__stepcast?.live === 'function' ? globalThis.__stepcast : null;
   if (previous?.live()) {
     previous.arm();
     return;
@@ -314,11 +316,18 @@
   // Enter may send what was typed (a chat box), and the page clears the
   // editor before the next event: keep its text from before the page acts.
   function onKeyDown(event) {
-    if (!event.isTrusted || event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
-    // Enter in a plain field may make the page act (a search outside a
-    // form): what was typed is reported first, so the page's change is its.
-    if (focused && eventElement(event) === focused.el) {
-      flushField();
+    if (!event.isTrusted) return;
+    const isField = focused !== null && eventElement(event) === focused.el;
+    // Keys pressed in the field (an input mask writes the value itself).
+    const keyedBefore = isField && focused.keyed;
+    if (isField) focused.keyed = true;
+    if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
+    // Enter in a one-line field may make the page act (a search outside a
+    // form, a login a password manager filled): what the field holds is
+    // reported first, so the page's change is its. Enter in a text area
+    // makes a new line.
+    if (isField) {
+      if (focused.el.tagName !== 'TEXTAREA') flushField({ entered: true, keyedBefore });
       return;
     }
     if (!edit) return;
@@ -332,10 +341,29 @@
 
   /**
    * The plain text field that has focus and its value then, for typing that
-   * has no change event yet. `typed` once a trusted input event came (a
-   * value a script wrote is no typing), and `url` the page's address then.
+   * has no change event yet. `typed` once the person typed in it (a trusted
+   * beforeinput, then its input: a value a script wrote, even with
+   * execCommand, is no typing), and `url` the page's address then; `keyed`
+   * once a key was pressed in it, `filled` once something said it changed
+   * (any input or change event: a password manager's fill), and `reported`
+   * once its value was reported, until typing in it begins again.
    */
   let focused = null;
+
+  /** The field or editor the last trusted beforeinput was for: the input that follows it is typing. */
+  let typingInto = null;
+
+  function onBeforeInput(event) {
+    if (!event.isTrusted) return;
+    const el = eventElement(event);
+    typingInto = editingHost(el) ?? el;
+    if (focused?.el === el && focused.reported) {
+      // Typing again after a report (a chat box the page cleared): the same
+      // text sent twice is two steps.
+      focused.value = el.value;
+      focused.reported = false;
+    }
+  }
 
   function onFocusIn(event) {
     if (!event.isTrusted) return;
@@ -345,7 +373,7 @@
     // marked element before its typing is reported.
     focused =
       el && el.matches(TEXT_INPUT) && typeof el.value === 'string'
-        ? { el, value: el.value, masked: isMasked(el), typed: false, url: null }
+        ? { el, value: el.value, masked: isMasked(el), typed: false, url: null, keyed: false, filled: false, reported: false }
         : null;
     // So the replay masks it as its step will, wherever the page moves it.
     if (focused?.masked) fields.markSecret(el);
@@ -357,16 +385,34 @@
     }
   }
 
-  /** Reports the focused field's typing, which its change event would report later. */
-  function flushField() {
-    if (!focused?.typed || focused.el.value === focused.value) return;
+  /**
+   * Reports the focused field's typing, which its change event would report
+   * later. Only typing, unless the person pressed Enter in it (`entered`):
+   * then also a value filled in (a password manager's) or written as keys
+   * were pressed before (an input mask), as that is what they sent. A value
+   * a script wrote, nothing said so and no key pressed, stays unreported.
+   */
+  function flushField({ entered = false, keyedBefore = false } = {}) {
+    if (!focused || focused.el.value === focused.value) return;
+    if (!focused.typed && !(entered && (focused.filled || keyedBefore))) return;
     const { url } = focused;
     focused.value = focused.el.value;
     focused.flushed = focused.value;
+    focused.reported = true;
     focused.typed = false;
     focused.url = null;
     // On the page it was typed on, which a click on a suggestion may have changed since.
     report('input', focused.el, focused.masked ? REDACTED : changedValue(focused.el), typingStart(focused.el), url ?? location.href);
+  }
+
+  /** Whether the browser's autofill filled `el` in. */
+  function autofilled(el) {
+    try {
+      return el.matches(':autofill');
+    } catch {
+      // A browser without the selector.
+      return false;
+    }
   }
 
   /** Whether there is typing not yet reported, in an editor or a field. */
@@ -463,18 +509,30 @@
     // Already reported, at Enter (which fires change in Chrome) or as the
     // page acted: not a second time.
     if (focused?.el === el && focused.flushed === el.value) return;
+    // The focused field's change is a step when the person typed or pressed
+    // keys in it, or the browser filled it in (autofill presses keys too);
+    // not when a script wrote the value (even with execCommand) and the
+    // field merely lost focus.
+    if (focused?.el === el && !focused.typed && !focused.keyed && !autofilled(el)) return;
     // Reported now; typing after this is new.
     const url = focused?.el === el ? focused.url : null;
-    if (focused?.el === el) Object.assign(focused, { value: el.value, typed: false, url: null });
+    if (focused?.el === el) Object.assign(focused, { value: el.value, typed: false, url: null, reported: true });
     // A checkbox or radio change is already its click.
     if (['checkbox', 'radio'].includes(inputType(el))) return;
     report('input', el, masked ? REDACTED : changedValue(el), typingStart(el), url ?? location.href);
   }
 
   function onInput(event) {
-    if (!event.isTrusted) return;
     const el = eventElement(event);
+    // Anything that says the field changed, trusted or not: a password manager's fill.
+    if (focused && el === focused.el) focused.filled = true;
+    if (!event.isTrusted) return;
     const host = editingHost(el);
+    // Typing comes with a beforeinput; document.execCommand('insertText'),
+    // which a script can call, makes a trusted input without one.
+    const typing = typingInto !== null && typingInto === (host ?? el);
+    typingInto = null;
+    if (!typing) return;
     if (host) {
       onEdit(host);
       return;
@@ -502,7 +560,10 @@
   function onSubmit(event) {
     if (!event.isTrusted || !firstSight(event)) return;
     const el = eventElement(event);
-    if (el) report('submit', el);
+    if (!el) return;
+    // What the focused field of the form holds is what was sent with it.
+    if (focused && el.contains?.(focused.el)) flushField({ entered: true, keyedBefore: focused.keyed });
+    report('submit', el);
   }
 
   // A frame added after the recording began, maybe from another site, has
@@ -571,6 +632,7 @@
     watchFields(document);
     listen(document, 'click', onClick);
     listen(document, 'change', onChange);
+    listen(document, 'beforeinput', onBeforeInput);
     listen(document, 'input', onInput);
     listen(document, 'keydown', onKeyDown);
     listen(document, 'focusin', onFocusIn);

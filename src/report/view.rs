@@ -963,18 +963,29 @@ fn bursts(changes: &[replay::Change], start: Millis, until: Millis) -> Vec<(Mill
 /// [`QUIET_MS`] after the first burst of changes to the page's elements
 /// that began after `start`, within [`OPENING_CAP_MS`] and before `step`,
 /// changed [`MIN_CHANGED_NODES`] at least, and was followed by
-/// [`RESTED_MS`] without a change, or by `step` or the cap sooner.
+/// [`RESTED_MS`] without a change, or by `step` sooner, or ran into the cap
+/// still changing.
 fn first_rested_burst(changes: &[replay::Change], start: Millis, step: Option<Millis>) -> Option<Millis> {
     // Only what came before the cap and the first step: a page still
     // changing then opens at the end of what was seen, never later.
     let cap = (start + OPENING_CAP_MS).min(step.unwrap_or(Millis::INFINITY));
     let bursts = bursts(changes, start, cap);
-    for (i, &(_, to, nodes)) in bursts.iter().enumerate() {
+    // Every change's time, in order, for the change after a burst, before
+    // the cap or past it.
+    let mut times: Vec<Millis> = changes.iter().map(|c| c.at).collect();
+    times.sort_by(Millis::total_cmp);
+    for &(_, to, nodes) in &bursts {
         if nodes < MIN_CHANGED_NODES {
             continue;
         }
-        let next = bursts.get(i + 1).map_or(Millis::INFINITY, |next| next.0);
-        let rested = next - to >= RESTED_MS || step.is_some_and(|step| step <= next);
+        let next = times
+            .get(times.partition_point(|at| *at <= to))
+            .copied()
+            .unwrap_or(Millis::INFINITY);
+        // A burst still going on at the cap is taken as it was by then; one
+        // the page changed again soon after, cap or not, did not rest.
+        let runs_into_cap = next >= cap && next - to < QUIET_MS;
+        let rested = runs_into_cap || next - to >= RESTED_MS || step.is_some_and(|step| step <= next);
         if rested {
             return Some(to + QUIET_MS);
         }
@@ -2469,6 +2480,13 @@ mod tests {
         let storm: Vec<_> = (0..100).map(|i| change(f64::from(i) * 200.0, 6)).collect();
         assert!(opening_with(&storm, Some(14_000.0)).is_some_and(|at| at <= 10_500));
         assert_eq!(opening_with(&storm, Some(6_000.0)), Some(6_000));
+        // A ticker that changes every second never rests: it opens at 0,
+        // though its last change before the cap has none after it within it.
+        let ticker: Vec<_> = (0..20)
+            .map(|i| change(f64::from(i) * 1000.0 + 100.0, 12))
+            .collect();
+        assert_eq!(opening_with(&ticker, Some(16_000.0)), None);
+        assert_eq!(opening_with(&ticker, None), None);
         // A page that keeps changing until the first step opens there.
         let busy: Vec<_> = (0..40).map(|i| change(f64::from(i) * 200.0, 6)).collect();
         assert_eq!(opening_with(&busy, Some(3000.0)), Some(3000));
