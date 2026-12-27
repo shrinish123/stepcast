@@ -214,7 +214,7 @@ then names where it ended up and lists the addresses it passed ("via
 before still waits. An address only replaced (`history.replaceState`, an app
 keeping its filters in the address) is no step, and neither is a `#hash` that
 changes again within 2 seconds of the last change (a page keeping its scroll
-position in the address). Only the browser's own events count: a page script
+position in the address), unless it names a route of a hash router (`#/…`). Only the browser's own events count: a page script
 cannot make up a page change. Its address goes through the same redaction as
 any other. Page changes that are no step still show in the report as "Opened
 page" rows.
@@ -447,7 +447,8 @@ replay and the video open at the first meaningful moment rather than at 0,
 which often shows a page still loading: once the page first came in and
 rested (the first burst of elements added or removed, such as a spinner
 turning into the app, within the first 10 seconds, that the page then left
-alone for 1.5 seconds), or at the first step if the person acted first. A page
+alone for 1.5 seconds, or by the 10 seconds when it never rests), and never
+after the first step. A page
 that keeps changing, such as a carousel, opens after its first change that
 rested. Without a replay, the network decides: once the requests in
 flight at the start were quiet for half a second. A page that showed nothing
