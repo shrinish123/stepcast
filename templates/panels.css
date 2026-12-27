@@ -15,9 +15,10 @@
   .dt-toolbar .dt-check, .dt-toolbar .dt-har, .dt-toolbar .dt-shown { flex: none; white-space: nowrap; }
   @container (max-width: 879px) {
     .dt-toolbar { flex-wrap: wrap; row-gap: 6px; }
-    .dt-toolbar > .dt-input { order: 1; max-width: none; }
+    /* The search takes the first line's width, so what follows the download button starts a line. */
+    .dt-toolbar > .dt-input { order: 1; flex: 1 1 calc(100% - 64px); max-width: none; }
     .dt-toolbar > .dt-har { order: 2; }
-    .dt-toolbar > .dt-chips { order: 3; flex: 1 1 100%; flex-wrap: wrap; overflow: visible; }
+    .dt-toolbar > .dt-chips { order: 3; flex: 0 1 auto; flex-wrap: wrap; overflow: visible; }
     .dt-toolbar > .dt-check { order: 4; }
     .dt-toolbar > .dt-spacer, .dt-toolbar > .dt-shown { order: 5; }
     .dt-har-label, .dt-toolbar .dt-chip-label { display: none; }
