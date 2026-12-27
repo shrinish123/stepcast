@@ -2004,7 +2004,7 @@ mod tests {
             [
                 ("1", "Clicked button “Pay 12.00”"),
                 ("2", "Submitted element"),
-                ("3", "Clicked button “Submit your application for the…”"),
+                ("3", "Clicked button “Submit your application for the summer…”"),
             ]
         );
         assert_eq!(
