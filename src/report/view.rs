@@ -605,6 +605,13 @@ fn notices(rec: &Recording) -> Vec<String> {
             count(rec.dropped)
         ));
     }
+    if rec.child_events_dropped > 0 {
+        notices.push(format!(
+            "The events of the page's frames on other sites and workers reached their share of the session: {} later \
+             ones were not saved.",
+            count(rec.child_events_dropped)
+        ));
+    }
     if let Some(skipped) = &rec.skipped_lines {
         let one = skipped.count == 1;
         notices.push(format!(
@@ -1562,6 +1569,22 @@ mod tests {
             t: 1_766_570_401_000.0,
             reason: reason.into(),
         }
+    }
+
+    #[test]
+    fn events_of_frames_and_workers_past_their_share_are_noted() {
+        let meta = SessionMeta {
+            child_events_dropped: 1200,
+            ..SessionMeta::default()
+        };
+        let rec = Recording::from_records(&[session_start(), end("stopped")], Some(&meta));
+        assert_eq!(
+            ReportPage::new(&rec, &|_| None).notices,
+            [
+                "The events of the page's frames on other sites and workers reached their share of the session: 1,200 \
+              later ones were not saved."
+            ]
+        );
     }
 
     #[test]

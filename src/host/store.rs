@@ -42,6 +42,13 @@ pub const SHOTS_DIR: &str = "shots";
 /// replay; the video has a limit of its own, [`MAX_VIDEO_BYTES`]).
 pub const MAX_SESSION_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// The most of a session's events file the events of the tab's frames on
+/// other sites and its workers may take (those whose params carry the
+/// extension's `stepcastTarget`), so a page of ad frames cannot fill the
+/// session with them and leave no room for its own events; past it they are
+/// counted, not saved. The extension limits how fast it sends them too.
+pub const MAX_CHILD_EVENT_BYTES: u64 = 128 * 1024 * 1024;
+
 /// Written when a session ends.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionMeta {
@@ -52,9 +59,18 @@ pub struct SessionMeta {
     /// Events and screenshots not saved because the session reached its size limit.
     #[serde(default)]
     pub dropped: usize,
+    /// Events of the tab's frames on other sites and its workers not saved
+    /// because they reached their share of the session
+    /// ([`MAX_CHILD_EVENT_BYTES`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub child_events_dropped: usize,
     /// The page replay, when one was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay: Option<ReplayMeta>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 struct OpenSession {
@@ -70,6 +86,11 @@ struct OpenSession {
     bytes_written: u64,
     max_bytes: u64,
     dropped: usize,
+    /// Bytes of the events of frames on other sites and workers written, of
+    /// `max_child_bytes` at most; those past it are counted in `child_dropped`.
+    child_bytes: u64,
+    max_child_bytes: u64,
+    child_dropped: usize,
     replay: ReplayLog,
     last_shot: LastShot,
     video: VideoState,
@@ -177,14 +198,29 @@ impl OpenSession {
     /// it or the session has reached its size limit. Masks made in a record
     /// that is not saved are not counted in the session's redactions.
     fn append_redacted(&mut self, redact: impl FnOnce(&mut Redactor) -> Option<Record>) -> Result<()> {
+        self.append_redacted_from(false, redact)
+    }
+
+    /// [`Self::append_redacted`], for an event of a frame on another site or
+    /// a worker when `child` is set, which must also fit in their share of
+    /// the session ([`MAX_CHILD_EVENT_BYTES`]).
+    fn append_redacted_from(
+        &mut self,
+        child: bool,
+        redact: impl FnOnce(&mut Redactor) -> Option<Record>,
+    ) -> Result<()> {
         let before = self.redactor.count();
         let saved = match redact(&mut self.redactor) {
             Some(record) => {
                 let mut line = std::mem::take(&mut self.line);
                 encode_into(&mut line, &record)?;
-                let fits = self.reserve(line.len() as u64);
+                let len = line.len() as u64;
+                let fits = (!child || self.reserve_child(len)) && self.reserve(len);
                 if fits {
                     self.write_line(&line)?;
+                    if child {
+                        self.child_bytes += len;
+                    }
                 }
                 self.line = line;
                 fits
@@ -215,6 +251,22 @@ impl OpenSession {
             ));
         }
         self.dropped += 1;
+        false
+    }
+
+    /// Whether an event of a frame on another site or a worker of `bytes`
+    /// still fits in their share of the session; counts what does not.
+    fn reserve_child(&mut self, bytes: u64) -> bool {
+        if self.child_bytes.saturating_add(bytes) <= self.max_child_bytes {
+            return true;
+        }
+        if self.child_dropped == 0 {
+            log::info(&format!(
+                "session {}: the events of its frames and workers reached {} bytes; later ones are not saved",
+                self.id, self.max_child_bytes
+            ));
+        }
+        self.child_dropped += 1;
         false
     }
 
@@ -382,6 +434,7 @@ impl OpenSession {
             redactions: self.redactor.count() - self.unsaved_redactions,
             screenshots: self.screenshots,
             dropped: self.dropped,
+            child_events_dropped: self.child_dropped,
             replay,
         };
         write_atomic(&self.dir.join(META_FILE), &serde_json::to_vec_pretty(&meta)?)
@@ -394,6 +447,7 @@ impl OpenSession {
 pub struct SessionStore {
     sessions_dir: PathBuf,
     max_session_bytes: u64,
+    max_child_event_bytes: u64,
     max_replay_bytes: u64,
     max_video_bytes: u64,
     open: HashMap<String, OpenSession>,
@@ -411,6 +465,7 @@ impl SessionStore {
         Self {
             sessions_dir: sessions_dir.into(),
             max_session_bytes: MAX_SESSION_BYTES,
+            max_child_event_bytes: MAX_CHILD_EVENT_BYTES,
             max_replay_bytes: MAX_REPLAY_BYTES,
             max_video_bytes: MAX_VIDEO_BYTES,
             open: HashMap::new(),
@@ -423,6 +478,13 @@ impl SessionStore {
     /// Sets the most each session may take on disk (default [`MAX_SESSION_BYTES`]).
     pub fn with_size_limit(mut self, bytes: u64) -> Self {
         self.max_session_bytes = bytes;
+        self
+    }
+
+    /// Sets the most the events of each session's frames on other sites and
+    /// workers may take (default [`MAX_CHILD_EVENT_BYTES`]).
+    pub fn with_child_event_limit(mut self, bytes: u64) -> Self {
+        self.max_child_event_bytes = bytes;
         self
     }
 
@@ -462,7 +524,8 @@ impl SessionStore {
                 if let Some(s) = self.open.get_mut(&session)
                     && s.noise.keep(&method, &params)
                 {
-                    s.append_redacted(|redactor| {
+                    let child = params.get("stepcastTarget").is_some();
+                    s.append_redacted_from(child, |redactor| {
                         // Event types without a redaction rule are never stored.
                         let keep = redactor.redact_cdp_event(&method, &mut params) == Verdict::Keep;
                         keep.then_some(Record::Cdp { t, method, params })
@@ -751,6 +814,9 @@ impl SessionStore {
             bytes_written: 0,
             max_bytes: self.max_session_bytes,
             dropped: 0,
+            child_bytes: 0,
+            max_child_bytes: self.max_child_event_bytes,
+            child_dropped: 0,
             replay: ReplayLog::new(dir, self.max_replay_bytes),
             last_shot: LastShot::None,
             video: VideoState::None,
@@ -1575,6 +1641,52 @@ mod tests {
         assert!(marks > 0 && marks < 20, "{marks} marks kept");
         let meta: SessionMeta = serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
         assert_eq!(meta.dropped, 20 - marks);
+    }
+
+    #[test]
+    fn events_of_frames_and_workers_past_their_share_are_dropped_and_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path()).with_child_event_limit(1000);
+        store.handle(start("s1")).unwrap();
+        let event = |i: u32, child: bool| {
+            let mut params =
+                json!({"type": "log", "args": [{"type": "string", "value": format!("message {i}")}]});
+            if child {
+                params["stepcastTarget"] = json!({"type": "iframe", "origin": "https://ads.test"});
+            }
+            FromExtension::Cdp {
+                session: "s1".into(),
+                t: f64::from(i),
+                method: "Runtime.consoleAPICalled".into(),
+                params,
+            }
+        };
+        for i in 0..40 {
+            store.handle(event(i, true)).unwrap();
+        }
+        for i in 0..40 {
+            store.handle(event(i, false)).unwrap();
+        }
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        let records = read_records(&dir).unwrap();
+        let (children, page): (Vec<_>, Vec<_>) = records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Cdp { params, .. } => Some(params.get("stepcastTarget").is_some()),
+                _ => None,
+            })
+            .partition(|child| *child);
+        assert!(
+            !children.is_empty() && children.len() < 40,
+            "{} kept",
+            children.len()
+        );
+        assert_eq!(page.len(), 40, "the page's own events are not limited by it");
+        let meta: SessionMeta = serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
+        assert_eq!(
+            (meta.child_events_dropped, meta.dropped),
+            (40 - children.len(), 0)
+        );
     }
 
     #[test]

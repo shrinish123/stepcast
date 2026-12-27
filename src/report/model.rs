@@ -102,6 +102,10 @@ pub struct Recording {
     /// Events and screenshots not saved because the session reached its size
     /// limit: the recording stops short of what happened.
     pub dropped: usize,
+    /// Events of the tab's frames on other sites and workers not saved,
+    /// past their share of the session (see
+    /// [`crate::host::store::MAX_CHILD_EVENT_BYTES`]).
+    pub child_events_dropped: usize,
     /// Why `meta.json` is there but could not be used (`is not valid JSON
     /// (column 17)`), without quoting it.
     pub meta_problem: Option<String>,
@@ -1555,6 +1559,7 @@ impl RecordingBuilder {
         rec.requests.sort_by(|a, b| a.started_at.total_cmp(&b.started_at));
         rec.redactions = meta.map(|m| m.redactions);
         rec.dropped = meta.map_or(0, |m| m.dropped);
+        rec.child_events_dropped = meta.map_or(0, |m| m.child_events_dropped);
         rec.replay = meta.and_then(|m| m.replay.clone());
         for (index, request) in rec.requests.iter().enumerate() {
             if request.failed() {

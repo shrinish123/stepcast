@@ -291,6 +291,7 @@ pub fn summary(loaded: &Loaded, report: Option<&Path>, first: usize) -> Value {
         "omitted": omitted(rec),
         "redactions": rec.redactions,
         "dropped_events": rec.dropped,
+        "dropped_child_events": rec.child_events_dropped,
         "skipped_lines": rec.skipped_lines.as_ref().map_or(0, |skipped| skipped.count),
         "meta_problem": rec.meta_problem.as_ref().map(|problem| format!("meta.json {problem}")),
         "report": report.map(|p| p.display().to_string()),

@@ -864,6 +864,7 @@ pub fn definitions() -> Vec<ToolDef> {
                     "omitted": {"type": "object"},
                     "redactions": {"type": ["integer", "null"]},
                     "dropped_events": {"type": "integer"},
+                    "dropped_child_events": {"type": "integer", "description": "Events of frames on other sites and workers not saved past their share of the session."},
                     "meta_problem": {"type": ["string", "null"]},
                     "skipped_lines": {"type": "integer", "description": "Lines of events.jsonl that could not be read and are left out."},
                     "report": {"type": ["string", "null"]},
