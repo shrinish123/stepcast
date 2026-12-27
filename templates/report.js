@@ -36,14 +36,6 @@
     themeSwitch.hidden = false;
   }
 
-  // Click a screenshot to see it at full width; click again to shrink it.
-  document.addEventListener('click', (event) => {
-    const button = event.target.closest('.shot-button');
-    if (button) {
-      button.setAttribute('aria-pressed', String(button.getAttribute('aria-pressed') !== 'true'));
-    }
-  });
-
   // The pane and the player in sight are kept in the address's query
   // (?pane=network&media=video), as the panes keep their filters, so a view
   // survives a reload and can be shared. A file:// page keeps its query too.
@@ -890,6 +882,44 @@
     pane: () => shownPane,
   };
   document.dispatchEvent(new Event('stepcast:ready'));
+
+  // Without a replay or a video, the screenshots stand in for a player: a
+  // moment shows the first screenshot taken at or after it (a step's is
+  // taken once the page settled after it), else the last one.
+  const shotsPanel = document.getElementById('shots');
+  if (shotsPanel) {
+    const frames = Array.from(shotsPanel.querySelectorAll('img[data-times]'), (img) => ({
+      img,
+      times: img.dataset.times.split(' ').map(Number).filter(Number.isFinite),
+    }));
+    let at = null;
+    const player = {
+      moved: () => {},
+      show(moment) {
+        let pick = null;
+        let best = Infinity;
+        for (const frame of frames) {
+          for (const time of frame.times) {
+            if (time >= moment - 0.5 && time < best) {
+              best = time;
+              pick = frame;
+            }
+          }
+        }
+        pick ??= frames[frames.length - 1];
+        for (const frame of frames) {
+          frame.img.hidden = frame !== pick;
+        }
+        at = moment;
+        player.moved(at, false);
+      },
+      now: () => at,
+      pause: () => {},
+    };
+    if (frames.length > 0) {
+      register(shotsPanel.id, player);
+    }
+  }
 
   if (media) {
     const video = document.getElementById('session-video');

@@ -89,7 +89,7 @@
   .i-warning::before { content: "\f083"; } .i-info::before { content: "\e88e"; } .i-schedule::before { content: "\efd6"; }
   .i-ads-click::before { content: "\e762"; } .i-swap-vert::before { content: "\e8d5"; } .i-error::before { content: "\f8b6"; }
   .i-terminal::before { content: "\eb8e"; } .i-shield::before { content: "\e9e0"; } .i-arrow-forward::before { content: "\e5c8"; }
-  .i-camera::before { content: "\e412"; } .i-edit-note::before { content: "\e745"; } .i-steps::before { content: "\e242"; }
+.i-edit-note::before { content: "\e745"; } .i-steps::before { content: "\e242"; }
   .i-play::before { content: "\e037"; } .i-pause::before { content: "\e034"; }
   .i-contrast::before { content: "\eb37"; } .i-light::before { content: "\e518"; } .i-dark::before { content: "\e51c"; }
   .i-search::before { content: "\ef7a"; }
@@ -176,6 +176,10 @@
   .title-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; }
   .title-row h1 { min-width: 0; }
   .page-url { min-width: 0; }
+  /* An address the page went to: a link out (http and https only), in the
+     text's own colour so it does not compete with the problems. */
+  a.address { color: inherit; text-decoration: underline; text-decoration-color: var(--color-outline); text-underline-offset: 3px; }
+  a.address:hover { text-decoration-color: currentColor; }
   .problem-links { display: inline-flex; flex-wrap: wrap; gap: 4px 16px; margin-left: auto; font-size: 13.5px; font-weight: 500; }
   .problem-link { color: var(--color-error); text-decoration: none; }
   .problem-link:hover { text-decoration: underline; }
@@ -196,29 +200,16 @@
   .row-title { font-weight: 500; overflow-wrap: anywhere; }
   .detail { color: var(--color-on-surface-variant); font-size: 13px; line-height: 18px; overflow-wrap: anywhere; white-space: pre-wrap; }
   .timeline li.nav .row-title { color: var(--color-on-surface-variant); }
-  .timeline li.problem { background: var(--problem-fill); }
-  .timeline li.problem .marker { color: var(--color-error); }
-  .timeline li.problem .row-title { color: var(--color-error); }
-  .timeline li.shot .marker { color: var(--color-on-surface-muted); }
+  /* The console's "Show request" link. */
   .jump { display: inline-flex; align-items: center; gap: 2px; margin-top: 4px; font-size: 13px; font-weight: 500; text-decoration: none; }
   .jump:hover { text-decoration: underline; }
   .jump::after { content: "\e5cc" / ""; font-family: "Material Symbols Outlined"; font-weight: 200; font-size: 16px; line-height: 1; }
-  /* A step's screenshot is a small thumbnail, so many steps fit; a click shows it at full width. */
-  .shot-button { display: block; padding: 0; margin: 0 0 6px; border: 0; border-radius: var(--radius-md); background: var(--color-surface-container-high); cursor: zoom-in; max-width: 100%; overflow: hidden; transition: opacity 150ms; }
-  .shot-button:hover { opacity: 0.85; }
-  .shot-button img { display: block; width: 128px; height: 80px; max-width: 100%; object-fit: cover; object-position: top left; }
-  .shot-button[aria-pressed="true"] { cursor: zoom-out; }
-  .shot-button[aria-pressed="true"] img { width: 100%; height: auto; object-fit: contain; }
-  /* A row reached by a link is filled, not barred; with a player the current
-     row's fill is the stronger, so two rows never look current. */
-  .timeline li:target:not(.problem) { background: var(--color-surface-container-high); }
-  .timeline li.problem:target { background: var(--problem-fill-strong); }
   /* The time is the row's cue that a click shows that moment: underlined
      before any hover, as the network and console times are. */
   .seek { font: inherit; font-size: 13px; color: var(--color-on-surface-muted); font-variant-numeric: tabular-nums; background: none; border: 0; padding: 1px 0 0; text-align: left; cursor: pointer; border-radius: var(--radius-chip); text-decoration: underline dotted; text-underline-offset: 3px; transition: color 150ms; }
   .seek:hover { color: var(--color-on-surface); }
   .timeline li[data-at] { cursor: pointer; }
-  .timeline li[data-at]:not(.problem):hover { background: var(--color-surface-container-low); }
+  .timeline li[data-at]:hover { background: var(--color-surface-container-low); }
 
   /* ── The player (replay and video), the page's one large element, with the
      devtools panel beside it; on a narrow screen, or widened, the panel is
@@ -322,6 +313,11 @@
   .replay-time { color: var(--color-on-surface-variant); font-size: 13px; }
   .replay-speed { height: var(--control-h); padding: 0 6px; }
   .video-panel video { display: block; width: 100%; height: auto; max-height: 70vh; background: #000; }
+  /* Without a replay or a video, the screenshots in the player's place:
+     one at a time, the one at or after the moment a step asks for. */
+  .shots-stage { position: relative; overflow: hidden; background: var(--color-surface-container-high); }
+  .shots-stage img { display: block; width: 100%; height: 100%; object-fit: contain; object-position: top left; }
+  .shots-stage img[hidden] { display: none; }
   .video-missing { margin: 0; padding: 10px var(--space-panel-x); font-size: 13px; line-height: 18px; color: var(--color-on-error-container); background: var(--color-error-container); }
   .video-missing[hidden] { display: none; }
 
@@ -356,7 +352,7 @@
 <header class="page-header">
   <div class="title-row">
     <h1>{{ title }}</h1>
-    {% if self.shows_url() %}<span class="page-url meta">{{ url }}</span>{% endif %}
+    {% if self.shows_url() %}{% if let Some(href) = url_href %}<a class="page-url meta address" href="{{ href }}" target="_blank" rel="noopener noreferrer">{{ url }}</a>{% else %}<span class="page-url meta">{{ url }}</span>{% endif %}{% endif %}
     {% if failed_requests > 0 || console_problems > 0 %}<span class="problem-links">{% if failed_requests > 0 %}<a class="problem-link" href="#network">{{ self.failed_label() }}</a>{% endif %}{% if console_problems > 0 %}<a class="problem-link" href="#console">{{ self.errors_label() }}</a>{% endif %}</span>{% endif %}
   </div>
   {% if let Some(reason) = ended %}<p class="ended">Ended early: {{ reason }}</p>{% endif %}
@@ -372,12 +368,19 @@
   <section class="panel replay" id="replay" aria-labelledby="replay-title" data-start="{{ start_ms }}">
     <h2 id="replay-title" class="visually-hidden">Replay</h2>
     <div class="replay-stage"{% if let Some(ratio) = stage_ratio %} style="aspect-ratio: {{ ratio }}"{% endif %}><p class="replay-status meta" role="status">Loading the replay…</p><noscript><p class="empty">Turn on JavaScript to play the replay.</p></noscript></div>
+    {% if !problems.is_empty() %}<ul class="replay-problems" hidden>{% for mark in problems %}<li data-at="{{ mark.at }}" data-target="{{ mark.target }}">{{ mark.title }}</li>{% endfor %}</ul>{% endif %}
     <div class="replay-controls" hidden>
       <button type="button" class="button primary replay-play"><span class="icon i-play" aria-hidden="true"></span><span class="replay-play-label">Play</span></button>
       <div class="replay-track"><input type="range" class="replay-seek" min="0" max="0" step="100" value="0" aria-label="Replay position"><div class="replay-marks"></div></div>
       <span class="replay-time num">0:00 / 0:00</span>
       <select class="replay-speed" aria-label="Playback speed"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select>
     </div>
+  </section>
+  {% endif %}
+  {% if replay.is_none() && video.is_none() && !shots.is_empty() %}
+  <section class="panel shots-panel" id="shots" aria-labelledby="shots-title">
+    <h2 id="shots-title" class="visually-hidden">Screenshots</h2>
+    <div class="shots-stage"{% if let Some(ratio) = stage_ratio %} style="aspect-ratio: {{ ratio }}"{% endif %}>{% for frame in shots %}<img src="{{ frame.image }}" alt="Screenshot: {{ frame.label }}" data-times="{{ frame.times }}" decoding="async"{% if !loop.first %} hidden{% endif %}>{% endfor %}</div>
   </section>
   {% endif %}
   {% if let Some(video) = video %}
@@ -404,18 +407,13 @@
   {% if timeline.is_empty() %}<p class="empty">Nothing was recorded.</p>{% else %}
   <div class="timeline-box"><ol class="timeline">
   {% for row in timeline %}
-    <li class="{{ row.class }}"{% if let Some(id) = row.id %} id="{{ id }}"{% endif %}{% if self.has_media() %} data-at="{{ row.at }}"{% endif %}{% if !row.hint.is_empty() %} title="{{ row.hint }}"{% endif %}>
+    <li class="{{ row.class }}"{% if self.has_media() %} data-at="{{ row.at }}"{% endif %}>
       {% if self.has_media() %}<button type="button" class="seek" aria-label="Show {{ self.media_name() }} at {{ row.time }}">{{ row.time }}</button>{% else %}<span class="time">{{ row.time }}</span>{% endif %}
       {% if row.numbered %}<span class="marker"><span class="visually-hidden">Step </span>{{ row.marker }}</span>{% else %}<span class="marker icon {{ self.marker_icon(row.class) }}" aria-hidden="true"></span>{% endif %}
       <div>
-        {% if let Some(image) = row.image %}
-        <button type="button" class="shot-button" aria-pressed="false" aria-label="Enlarge screenshot: {{ row.detail }}{% if !row.hint.is_empty() %}. {{ row.hint }}{% endif %}"><img src="{{ image }}" alt="Screenshot: {{ row.detail }}" loading="lazy" decoding="async"></button>
-        <div class="detail">{{ row.detail }}</div>
-        {% else %}
         <div class="row-title">{% if row.class == "note" %}<span class="visually-hidden">Note: </span>{% endif %}{{ row.title }}</div>
+        {% if !row.address.is_empty() %}<div class="detail">{% if let Some(href) = row.href %}<a class="address" href="{{ href }}" target="_blank" rel="noopener noreferrer">{{ row.address }}</a>{% else %}{{ row.address }}{% endif %}</div>{% endif %}
         {% if !row.detail.is_empty() %}<div class="detail">{{ row.detail }}</div>{% endif %}
-        {% endif %}
-        {% if let Some(target) = row.target %}{% if row.class == "shot" %}<a class="jump" href="#{{ target }}" aria-label="Show the screenshot from {{ row.target_label }}">Show screenshot</a>{% else %}<a class="jump" href="#{{ target }}" aria-label="Show details of {{ row.target_label }}">Show details</a>{% endif %}{% endif %}
       </div>
     </li>
   {% endfor %}

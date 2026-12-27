@@ -378,7 +378,9 @@
     // Where the replay is, and where a step is in it, in ms from its start.
     const toReplay = (at) => at + recordingStart - startTime;
     const fromReplay = (offset) => offset + startTime - recordingStart;
-    const rows = Array.from(document.querySelectorAll('.timeline li[data-at]'), (row) => ({
+    // The steps' rows, and the problems the report lists in the panel for
+    // their marks (failed requests and console errors are not steps).
+    const rows = Array.from(document.querySelectorAll('.timeline li[data-at], .replay-problems > li[data-at]'), (row) => ({
       row,
       offset: toReplay(Number(row.dataset.at)),
     })).filter(({ offset }) => Number.isFinite(offset));
@@ -386,64 +388,46 @@
     const player = { moved: () => {} };
 
     // A mark under the position bar for each step, note and problem.
-    const problems = [];
-    /** The row with the details of a problem step (a request, an error), if any. */
-    const linkedRow = (row) => {
-      const hash = row.querySelector('a.jump')?.hash;
-      return hash ? document.getElementById(hash.slice(1)) : null;
-    };
     /**
-     * A click on a mark shows its row and plays it: in the pane in sight
-     * when a problem's details are there (the failed request in Network,
-     * the error in Console), else in the steps. Problems at the same spot
-     * share one mark to click, so any of them whose details are in the pane
-     * in sight is taken.
+     * A click on a mark shows its moment: a step's row in the steps, or a
+     * problem's details in its pane (the failed request in Network, the
+     * error in Console), by the address, as a link to it would.
      */
-    const choose = (row, offset) => {
+    const choose = (row) => {
       const api = window.stepcast;
       if (!api) {
         return;
       }
-      const pane = api.pane();
-      const box = pane && pane !== 'steps' ? document.getElementById(pane) : null;
-      if (box && row.classList.contains('problem')) {
-        const near = Math.max(totalTime, 1) / 200;
-        // The clicked mark's own problem first, then the others at its spot.
-        const candidates = [{ row, offset }, ...problems.filter((other) => other.row !== row)];
-        for (const other of candidates) {
-          const linked = Math.abs(other.offset - offset) <= near ? linkedRow(other.row) : null;
-          if (linked && box.contains(linked)) {
-            api.selectRow(linked);
-            if (linked.dataset.at === undefined) {
-              api.seek(Number(other.row.dataset.at), { row: other.row });
-            }
-            return;
-          }
-        }
+      const target = row.dataset.target;
+      if (!target) {
+        api.selectRow(row);
+        return;
       }
-      api.selectRow(row);
+      api.seek(Number(row.dataset.at), { play: false });
+      if (location.hash === `#${target}`) {
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
+      } else {
+        location.hash = target;
+      }
     };
     for (const { row, offset } of rows) {
-      if (!row.matches('.step, .note, .problem') || offset < 0 || offset > totalTime) {
+      const problem = row.dataset.target !== undefined;
+      if (!(problem || row.matches('.step, .note')) || offset < 0 || offset > totalTime) {
         continue;
       }
       // A problem's mark is a button, so it can be reached from the
       // keyboard; a step's is only drawn (the step's row does the same).
-      const problem = row.classList.contains('problem');
       const mark = document.createElement(problem ? 'button' : 'span');
       mark.className = problem ? 'replay-mark problem' : 'replay-mark';
       mark.style.left = `${(offset / Math.max(totalTime, 1)) * 100}%`;
-      mark.title = row.querySelector('.row-title')?.textContent ?? '';
+      mark.title = (problem ? row.textContent : row.querySelector('.row-title')?.textContent) ?? '';
       if (problem) {
         mark.type = 'button';
         mark.setAttribute('aria-label', `Show ${mark.title || 'the problem'} at ${format(offset)}`);
       } else {
         mark.setAttribute('aria-hidden', 'true');
       }
-      mark.addEventListener('click', () => choose(row, offset));
-      if (problem) {
-        problems.push({ row, offset });
-      }
+      mark.addEventListener('click', () => choose(row));
       marks.append(mark);
     }
 
