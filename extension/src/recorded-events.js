@@ -12,6 +12,7 @@ export const RECORDED_EVENTS = new Set([
   'Network.responseReceived',
   'Network.loadingFinished',
   'Network.loadingFailed',
+  'Network.requestServedFromCache',
   'Network.responseBody',
   'Network.requestWillBeSentExtraInfo',
   'Network.responseReceivedExtraInfo',

@@ -91,7 +91,7 @@ function fakeBrowser(tabs) {
     },
     storage: {
       local: {
-        get: async (key) => ({ [key]: state.storage[key] }),
+        get: async (keys) => Object.fromEntries([keys].flat().map((key) => [key, state.storage[key]])),
         set: async (items) => Object.assign(state.storage, items),
         remove: async (key) => {
           delete state.storage[key];
@@ -345,7 +345,8 @@ test('a frame that loads in a recorded tab gets the step listener', async () => 
   listener({ stepcast: 'frame', protocol: PROTOCOL }, { tab: { id: 1 } }, (reply) => replies.push(reply));
   assert.deepEqual(replies, [{ recording: true }, { recording: false }]);
   await new Promise((resolve) => setTimeout(resolve, 600));
-  assert.deepEqual(browser.scripts.map((script) => [script.target.tabId, Boolean(script.files)]), [[2, true]]);
+  // The settle watcher into its top document, the step listener into all its frames.
+  assert.deepEqual(browser.scripts.map((script) => [script.target.tabId, Boolean(script.target.allFrames)]), [[2, false], [2, true]]);
   await worker.recorder.stopAll();
 });
 
@@ -561,6 +562,9 @@ test('the offscreen document of another protocol is not listened to', async (t) 
   const mismatch = worker.workerMismatch(PROTOCOL + 1);
   assert.equal(port().posted.find((message) => message.type === 'error').error, mismatch);
   listener({ ...piece, type: 'ended', reason: 'stopped' }, { url: 'chrome-extension://stepcast/offscreen/video.html' }, () => {});
+  // The stop gives the step listener its grace (200 ms) before it ends the video.
+  while (port().posted.at(-1).label !== 'end') await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(200);
   while (!browser.documentMessages.some((message) => message.type === 'stop')) await new Promise((resolve) => setImmediate(resolve));
   t.mock.timers.tick(3000);
   while (worker.recorder.recording || port().posted.at(-1).type !== 'session-end') await new Promise((resolve) => setImmediate(resolve));
@@ -622,4 +626,12 @@ test('files that cannot be read do not keep a start from recording', async () =>
   await worker.onHostMessage({ type: 'start' });
   assert.deepEqual(port().types(), ['hello', 'session-start', 'shot']);
   await worker.recorder.stopAll();
+});
+
+test('with a DevTools window focused last, a start records the active tab of the current window', async () => {
+  const worker = await startWorker();
+  const query = browser.chrome.tabs.query;
+  browser.chrome.tabs.query = async (info) => (info.lastFocusedWindow ? [] : query(info));
+  await worker.onHostMessage({ type: 'start' });
+  assert.equal(port().posted[1].url, 'https://app.test/board');
 });

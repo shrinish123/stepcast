@@ -25,16 +25,24 @@ const MAX_HEADER_URL: usize = 300;
 const MAX_TIMELINE_TEXT: usize = 300;
 /// Characters of an element name or typed value in a step description.
 const MAX_STEP_NAME: usize = 80;
+/// The heading of a session that has neither a page title nor an address.
+const UNTITLED: &str = "Untitled session";
+
+/// What email and GitHub take as an attachment.
+const ATTACHMENT_LIMIT: u64 = 25_000_000;
+/// About what a report takes besides its data: its styles and markup, on top
+/// of the fonts and scripts counted as they are.
+const PAGE_OVERHEAD: u64 = 50_000;
 
 /// Shown for values that are unknown or not there.
 const NONE: &str = "—";
 
 /// Screenshot bytes embedded in one report. Past this, screenshots spread
 /// evenly over the session are left out until the rest fit, so a long
-/// session's report still opens. 12 MiB keeps every screenshot of a
-/// 15-minute session (about 9 MB of WebP); embedded as base64 it is about
-/// 16 MB of the page, so a report without an embedded video stays under the
-/// 25 MB attachment limit of email and GitHub.
+/// session's report still opens. 12 MiB keeps every screenshot of some 200
+/// (a busy screen's WebP is about 60 KB); embedded as base64 it is about
+/// 17 MB of the page, so a report without an embedded video or a large
+/// replay stays under the 25 MB attachment limit of email and GitHub.
 pub const MAX_SCREENSHOT_BYTES: u64 = 12 << 20;
 
 /// The largest video embedded in a report by default. A busy tab costs
@@ -152,6 +160,7 @@ impl askama::filters::HtmlSafe for VideoSrc {}
 #[derive(Template)]
 #[template(path = "report.html", whitespace = "minimize")]
 pub struct ReportPage<'a> {
+    /// The page's title, or its address, or [`UNTITLED`]: never empty.
     pub title: String,
     pub url: String,
     /// When recording started, as an RFC 3339 UTC time for `<time datetime>`
@@ -222,16 +231,17 @@ pub struct TimelineRow {
     pub detail: String,
     /// Written out as a `data:` URL while the page renders.
     pub image: Option<Image>,
+    /// A note's screenshot, which the budget does not thin out.
+    pub pinned: bool,
 }
 
 impl<'a> ReportPage<'a> {
     /// `image` finds the screenshot a record names; `None` when it is missing.
     pub fn new(rec: &'a Recording, image: &dyn Fn(&str) -> Option<Image>) -> Self {
-        let title = if rec.title.is_empty() {
-            &rec.url
-        } else {
-            &rec.title
-        };
+        let title = [rec.title.as_str(), rec.url.as_str(), UNTITLED]
+            .into_iter()
+            .find(|text| !text.is_empty())
+            .unwrap_or(UNTITLED);
         let mut timeline = timeline(rec, image);
         let mut notices = notices(rec);
         notices.extend(limit_screenshots(&mut timeline, MAX_SCREENSHOT_BYTES));
@@ -298,14 +308,13 @@ impl<'a> ReportPage<'a> {
         };
         let src = match (found, mode) {
             (_, VideoMode::Omit) => {
-                self.notices.push(format!(
-                    "This report was built without the session's video. It is in the session folder as {VIDEO_FILE}."
-                ));
+                self.notices
+                    .push("This copy was made without the video of the recording.".into());
                 return self;
             }
             (None, _) => {
                 self.notices.push(format!(
-                    "A video was recorded, but {VIDEO_FILE} is missing from the session folder or empty."
+                    "A video was recorded, but {VIDEO_FILE} in the session folder is missing, empty or unreadable."
                 ));
                 return self;
             }
@@ -331,6 +340,64 @@ impl<'a> ReportPage<'a> {
             offset: (video.started_at - start).round() as i64,
             caption: format!("{}, by {}", seconds(end - video.started_at), video.source.label()),
         });
+        self
+    }
+
+    /// Says so when the report is more than can be attached, and, of the
+    /// session called `session`, how to make a copy that can be when leaving
+    /// the video out does that. Call it once everything is in the report. The
+    /// sizes are estimates: the data as it is embedded, and what the page
+    /// takes around it.
+    pub fn with_size_notice(mut self, session: &str) -> Self {
+        // Base64 makes four bytes of every three.
+        let base64 = |bytes: u64| bytes.div_ceil(3) * 4;
+        let shots: u64 = self
+            .timeline
+            .iter()
+            .filter_map(|row| row.image.as_ref())
+            .map(|image| base64(image.size()))
+            .sum();
+        let mut data = self.network.len() + self.console.len() + FONT_FACES.len();
+        data += SCRIPT.len() + THEME_SCRIPT.len() + PANELS_SCRIPT.len() + PANELS_STYLE.len();
+        if let Some(replay) = &self.replay {
+            data += replay.embedded_len() + RRWEB_REPLAY.len() + RRWEB_STYLE.len() + PLAYER_SCRIPT.len();
+        }
+        let without = PAGE_OVERHEAD + shots + data as u64;
+        let video = match &self.video {
+            Some(VideoView {
+                src: VideoSrc::Embedded(webm),
+                ..
+            }) => Some(base64(webm.size())),
+            _ => None,
+        };
+        let with = without + video.unwrap_or(0);
+        if with <= ATTACHMENT_LIMIT {
+            return self;
+        }
+        let limit = ATTACHMENT_LIMIT / 1_000_000;
+        let inside = if video.is_some() {
+            "With its video inside, this"
+        } else {
+            "This"
+        };
+        let mut notice = format!(
+            "{inside} report is about {} MB, more than the {limit} MB that email and GitHub take as an \
+             attachment.",
+            megabytes(with)
+        );
+        if video.is_some() {
+            let copy = megabytes(without);
+            if without <= ATTACHMENT_LIMIT {
+                // Last, with nothing after it to be copied along.
+                notice.push_str(&format!(
+                    " To share it, make a copy without the video (about {copy} MB): \
+                     stepcast report --no-video {session}"
+                ));
+            } else {
+                notice.push_str(&format!(" Without the video it would still be about {copy} MB."));
+            }
+        }
+        self.notices.push(notice);
         self
     }
 }
@@ -416,6 +483,7 @@ impl ReportPage<'_> {
         match class {
             "nav" => "i-arrow-forward",
             "shot" => "i-camera",
+            "note" => "i-edit-note",
             "problem" => "i-error",
             _ => "i-info",
         }
@@ -535,6 +603,18 @@ fn notices(rec: &Recording) -> Vec<String> {
         notices.push(format!(
             "The session reached its size limit: {} later {events} not saved, so the report ends early.",
             count(rec.dropped)
+        ));
+    }
+    if let Some(skipped) = &rec.skipped_lines {
+        let one = skipped.count == 1;
+        notices.push(format!(
+            "{} of events.jsonl could not be read and {} left out, so something that happened may be missing \
+             (line {} {}). A newer stepcast may have written {}.",
+            plural(skipped.count, "line", "lines"),
+            if one { "is" } else { "are" },
+            count(skipped.first_line),
+            skipped.first_problem,
+            if one { "it" } else { "them" },
         ));
     }
     if rec.end_reason.is_none() && rec.started_at > 0.0 {
@@ -687,9 +767,9 @@ fn stats(rec: &Recording) -> Vec<Stat> {
         href,
         problems: false,
     };
-    vec![
+    let mut stats = vec![
         stat("Duration", seconds(rec.duration()), None),
-        stat("Steps", count(rec.steps()), Some("#steps")),
+        stat("Steps", count(rec.action_steps()), Some("#steps")),
         stat("Requests", count(rec.totals.requests), Some("#network")),
         Stat {
             alert: failed > 0,
@@ -706,7 +786,12 @@ fn stats(rec: &Recording) -> Vec<Stat> {
             rec.redactions.map_or_else(|| NONE.to_string(), count),
             None,
         ),
-    ]
+    ];
+    // Counted apart from the steps, as MCP does.
+    if rec.totals.notes > 0 {
+        stats.insert(2, stat("Notes", count(rec.totals.notes), Some("#steps")));
+    }
+    stats
 }
 
 fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<TimelineRow> {
@@ -733,6 +818,7 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<Timel
             title,
             detail,
             image: None,
+            pinned: false,
         };
         let row = match entry {
             Entry::Step {
@@ -772,18 +858,8 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<Timel
                     ..plain(&number.to_string(), "step", title, detail)
                 }
             }
-            Entry::Note { text, .. } => {
-                number += 1;
-                TimelineRow {
-                    numbered: true,
-                    ..plain(
-                        &number.to_string(),
-                        "note",
-                        truncate(text, MAX_TIMELINE_TEXT),
-                        "Note".into(),
-                    )
-                }
-            }
+            // Not numbered: a note is not a step.
+            Entry::Note { text, .. } => plain("", "note", truncate(text, MAX_TIMELINE_TEXT), "Note".into()),
             Entry::Navigation {
                 url, count, first, ..
             } => {
@@ -836,6 +912,7 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<Timel
                     TimelineRow {
                         id: Some(id),
                         image,
+                        pinned: label == NOTE_LABEL,
                         ..plain("", "shot", title.into(), detail)
                     }
                 }
@@ -1041,31 +1118,47 @@ fn describe_wait(wait: &ShotWait) -> String {
     }
 }
 
-/// Leaves screenshots out, spread evenly over the session, until those left
-/// take at most `budget` bytes, and says so. Every one stays in the session
-/// folder.
+/// The label of the screenshot taken for a note (see `Recorder.mark` in
+/// extension/src/recorder.js).
+const NOTE_LABEL: &str = "note";
+
+/// Leaves screenshots out until those left take at most `budget` bytes, and
+/// says so. The first, the last and the notes' screenshots are kept, and the
+/// others that fit are spread evenly over the session. Notes too many for the
+/// budget are thinned in the same way; the first and last never are. Every
+/// screenshot stays in the session folder.
 fn limit_screenshots(rows: &mut [TimelineRow], budget: u64) -> Option<String> {
-    let sizes: Vec<(usize, u64)> = rows
+    let shots: Vec<(usize, u64, bool)> = rows
         .iter()
         .enumerate()
-        .filter_map(|(i, row)| row.image.as_ref().map(|image| (i, image.size())))
+        .filter_map(|(i, row)| row.image.as_ref().map(|image| (i, image.size(), row.pinned)))
         .collect();
-    let total: u64 = sizes.iter().map(|(_, size)| size).sum();
+    let total: u64 = shots.iter().map(|(_, size, _)| size).sum();
     if total <= budget {
         return None;
     }
-    // Keep every `step`-th screenshot, the smallest step that fits.
-    let kept_with = |step: usize| -> u64 { sizes.iter().step_by(step).map(|(_, size)| size).sum() };
-    let mut step = usize::try_from(total.div_ceil(budget.max(1)))
-        .unwrap_or(usize::MAX)
-        .max(2);
-    while step < sizes.len() && kept_with(step) > budget {
-        step += 1;
+    let mut keep = vec![false; shots.len()];
+    let ends = [Some(0), shots.len().checked_sub(1).filter(|last| *last > 0)];
+    let mut room = budget;
+    for n in ends.into_iter().flatten() {
+        keep[n] = true;
+        room = room.saturating_sub(shots[n].1);
     }
-    let keep_any = kept_with(step) <= budget;
+    for pinned in [true, false] {
+        let group: Vec<(usize, u64)> = shots
+            .iter()
+            .enumerate()
+            .filter(|(n, shot)| !keep[*n] && shot.2 == pinned)
+            .map(|(n, shot)| (n, shot.1))
+            .collect();
+        for n in spread(&group, room) {
+            keep[n] = true;
+            room -= shots[n].1;
+        }
+    }
     let mut kept = 0;
-    for (n, (i, _)) in sizes.iter().enumerate() {
-        if keep_any && n % step == 0 {
+    for ((i, ..), keep) in shots.iter().zip(keep) {
+        if keep {
             kept += 1;
             continue;
         }
@@ -1074,12 +1167,42 @@ fn limit_screenshots(rows: &mut [TimelineRow], budget: u64) -> Option<String> {
         row.title = "Screenshot not included".into();
     }
     Some(format!(
-        "The screenshots take {} MB, more than a report holds: {} of {} are shown, spread evenly over the session. \
+        "The screenshots take {} MB, more than a report holds: {} of {} are shown, the first, the last and \
+         those of notes before others, which are spread evenly over the session. \
          All of them are in the session folder's shots folder.",
-        count(usize::try_from(total >> 20).unwrap_or(usize::MAX)),
+        megabytes(total),
         count(kept),
-        count(sizes.len())
+        count(shots.len())
     ))
+}
+
+/// The most of `group`, pictures as `(key, bytes)` in order, that fit in
+/// `room` bytes when taken evenly from it: their keys. One too large to fit
+/// on its own is passed over.
+fn spread(group: &[(usize, u64)], room: u64) -> Vec<usize> {
+    let group: Vec<(usize, u64)> = group.iter().copied().filter(|(_, size)| *size <= room).collect();
+    let group = group.as_slice();
+    // `k` of the pictures, each from the middle of its `k`th of the group.
+    let pick = |k: usize| (0..k).map(move |i| group[(2 * i + 1) * group.len() / (2 * k)]);
+    let fits = |k: usize| pick(k).map(|(_, size)| size).sum::<u64>() <= room;
+    let (mut most, mut limit) = (0, group.len());
+    while most < limit {
+        let k = (most + limit).div_ceil(2);
+        if fits(k) {
+            most = k;
+        } else {
+            limit = k - 1;
+        }
+    }
+    pick(most).map(|(key, _)| key).collect()
+}
+
+/// `12.4`: bytes as megabytes (10⁶ bytes, as attachment limits count them)
+/// to one decimal, rounded up so a size over a limit never reads as under it.
+fn megabytes(bytes: u64) -> String {
+    let tenths = bytes.div_ceil(100_000);
+    let whole = usize::try_from(tenths / 10).unwrap_or(usize::MAX);
+    format!("{}.{}", count(whole), tenths % 10)
 }
 
 /// Takes the link off unchanged screenshots whose earlier screenshot has no
@@ -1795,6 +1918,11 @@ mod tests {
         // Left out by the budget: no link either.
         let mut rows = timeline(&rec, &|file| shots.get(file));
         limit_screenshots(&mut rows, 0).unwrap();
+        assert!(rows.iter().any(|r| r.image.is_some()), "the first is kept");
+        // The one linked to was the last, which is kept: leave it out too.
+        for row in &mut rows {
+            row.image = None;
+        }
         unlink_pictureless(&mut rows);
         assert!(rows.iter().all(|r| r.target.is_none()));
     }
@@ -2194,39 +2322,194 @@ mod tests {
         }
     }
 
-    #[test]
-    fn too_many_screenshot_bytes_are_spread_out() {
+    /// A session of `shots` screenshots of 100 bytes each, labelled by `label`.
+    fn shot_session(shots: usize, label: impl Fn(usize) -> String) -> (tempfile::TempDir, Recording) {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("shots")).unwrap();
         let mut records = Vec::new();
-        for i in 0..10 {
+        for i in 0..shots {
             let file = format!("shots/{i:04}.jpg");
             std::fs::write(tmp.path().join(&file), vec![0xff; 100]).unwrap();
             records.push(Record::Shot {
-                t: f64::from(i),
-                label: format!("shot {i}"),
+                t: i as f64,
+                label: label(i),
                 file,
                 unchanged: false,
                 wait: None,
             });
         }
-        let rec = Recording::from_records(&records, None);
+        (tmp, Recording::from_records(&records, None))
+    }
+
+    /// Which screenshots a budget leaves in, and what it says.
+    fn limited(tmp: &tempfile::TempDir, rec: &Recording, budget: u64) -> (Vec<usize>, Option<String>) {
+        let shots = crate::report::embed::Screenshots::new(tmp.path());
+        let mut rows = timeline(rec, &|file| shots.get(file));
+        let notice = limit_screenshots(&mut rows, budget);
+        let kept = (0..rows.len()).filter(|&i| rows[i].image.is_some()).collect();
+        (kept, notice)
+    }
+
+    #[test]
+    fn too_many_screenshot_bytes_are_spread_out() {
+        let (tmp, rec) = shot_session(10, |i| format!("shot {i}"));
+        let (kept, notice) = limited(&tmp, &rec, 1000);
+        assert_eq!((kept.len(), notice), (10, None), "all fit");
+        let (kept, notice) = limited(&tmp, &rec, 450);
+        assert_eq!(kept, [0, 3, 7, 9], "the ends, and two evenly between them");
+        let notice = notice.expect("too many bytes");
+        assert!(notice.contains(": 4 of 10 are shown"), "{notice}");
+        assert!(notice.starts_with("The screenshots take 0.1 MB"), "{notice}");
+
         let shots = crate::report::embed::Screenshots::new(tmp.path());
         let mut rows = timeline(&rec, &|file| shots.get(file));
-        assert_eq!(limit_screenshots(&mut rows, 1000), None, "all fit");
-        let notice = limit_screenshots(&mut rows, 350).expect("too many bytes");
-        let kept: Vec<_> = rows.iter().map(|r| r.image.is_some()).collect();
-        assert_eq!(
-            kept,
-            [true, false, false, false, true, false, false, false, true, false],
-            "every fourth: every third would take 400 bytes"
-        );
+        limit_screenshots(&mut rows, 450);
         assert_eq!(rows[1].title, "Screenshot not included");
         assert_eq!(rows[1].detail, "shot 1");
-        assert!(notice.contains(": 3 of 10 are shown"), "{notice}");
-        let mut one = timeline(&rec, &|file| shots.get(file));
-        limit_screenshots(&mut one, 50).unwrap();
-        assert!(one.iter().all(|r| r.image.is_none()), "not even one fits");
+        assert_eq!(
+            limited(&tmp, &rec, 50).0,
+            [0, 9],
+            "the first and last stay whatever they take"
+        );
+    }
+
+    #[test]
+    fn notes_screenshots_are_kept_when_others_are_thinned() {
+        let notes = [1, 2, 8];
+        let (tmp, rec) = shot_session(12, |i| {
+            if notes.contains(&i) {
+                "note".into()
+            } else {
+                "click".into()
+            }
+        });
+        assert_eq!(limited(&tmp, &rec, 700).0, [0, 1, 2, 4, 8, 9, 11]);
+        assert_eq!(limited(&tmp, &rec, 500).0, [0, 1, 2, 8, 11], "no room for others");
+        // More notes than the budget holds: the notes are thinned.
+        assert_eq!(limited(&tmp, &rec, 300).0, [0, 2, 11]);
+    }
+
+    #[test]
+    fn sizes_are_megabytes_rounded_up_to_a_tenth() {
+        assert_eq!(megabytes(12 << 20), "12.6");
+        assert_eq!(megabytes(25_000_000), "25.0");
+        assert_eq!(megabytes(25_000_001), "25.1");
+        assert_eq!(megabytes(1_234_500_000), "1,234.5");
+    }
+
+    #[test]
+    fn a_video_that_makes_the_report_too_large_to_attach_is_said() {
+        let tmp = tempfile::tempdir().unwrap();
+        let records = [
+            Record::SessionStart {
+                t: 0.0,
+                url: "https://app.test/".into(),
+                title: "App".into(),
+            },
+            Record::Video {
+                t: 0.0,
+                file: VIDEO_FILE.into(),
+                source: crate::protocol::VideoSource::Tab,
+                mime: "video/webm".into(),
+            },
+        ];
+        let rec = Recording::from_records(&records, None);
+        let notices = |bytes: u64, mode| {
+            std::fs::File::create(tmp.path().join(VIDEO_FILE))
+                .unwrap()
+                .set_len(bytes)
+                .unwrap();
+            let found = crate::report::embed::video(tmp.path(), VIDEO_FILE);
+            ReportPage::new(&rec, &|_| None)
+                .with_video(&rec, found, mode)
+                .with_size_notice("2026-12-27T10-00-00-000-t1")
+                .notices
+                .into_iter()
+                .filter(|notice| notice.contains("attachment"))
+                .collect::<Vec<_>>()
+        };
+        assert!(notices(10_000_000, VideoMode::Auto).is_empty());
+        let large = notices(20_000_000, VideoMode::Auto);
+        assert!(
+            large[0].starts_with("With its video inside, this report is about 26.9 MB"),
+            "{large:?}"
+        );
+        assert!(
+            large[0].ends_with(": stepcast report --no-video 2026-12-27T10-00-00-000-t1"),
+            "{large:?}"
+        );
+        assert!(!large[0].contains('`'), "{large:?}");
+        assert_eq!(notices(40_000_000, VideoMode::Embed).len(), 1);
+        // Beside the report, the video is not part of it.
+        assert!(notices(40_000_000, VideoMode::Auto).is_empty());
+        assert!(notices(40_000_000, VideoMode::Omit).is_empty());
+    }
+
+    #[test]
+    fn a_report_too_large_without_an_embedded_video_is_said_too() {
+        let (tmp, rec) = shot_session(2, |i| format!("shot {i}"));
+        // The first and last are kept whatever they take.
+        for i in 0..2 {
+            std::fs::File::create(tmp.path().join(format!("shots/{i:04}.jpg")))
+                .unwrap()
+                .set_len(10_000_000)
+                .unwrap();
+        }
+        let shots = crate::report::embed::Screenshots::new(tmp.path());
+        let page = ReportPage::new(&rec, &|file| shots.get(file)).with_size_notice("s1");
+        let notice = page.notices.last().unwrap();
+        assert!(notice.starts_with("This report is about 26."), "{notice}");
+        assert!(!notice.contains("--no-video"), "{notice}");
+
+        // With a video inside, a copy without it would not be small enough.
+        let mut records = vec![Record::Video {
+            t: 0.0,
+            file: VIDEO_FILE.into(),
+            source: crate::protocol::VideoSource::Tab,
+            mime: "video/webm".into(),
+        }];
+        for i in 0..2 {
+            records.push(Record::Shot {
+                t: f64::from(i),
+                label: "click".into(),
+                file: format!("shots/{i:04}.jpg"),
+                unchanged: false,
+                wait: None,
+            });
+        }
+        let rec = Recording::from_records(&records, None);
+        std::fs::write(tmp.path().join(VIDEO_FILE), [0x1a]).unwrap();
+        let page = ReportPage::new(&rec, &|file| shots.get(file))
+            .with_video(
+                &rec,
+                crate::report::embed::video(tmp.path(), VIDEO_FILE),
+                VideoMode::Auto,
+            )
+            .with_size_notice("s1");
+        let notice = page.notices.last().unwrap();
+        assert!(
+            notice.contains("Without the video it would still be about 26."),
+            "{notice}"
+        );
+        assert!(!notice.contains("--no-video"), "{notice}");
+    }
+
+    #[test]
+    fn a_picture_too_large_to_fit_does_not_keep_out_those_that_do() {
+        assert_eq!(spread(&[(1, 100), (2, 10_000)], 500), [1]);
+        assert_eq!(spread(&[(1, 10_000), (2, 100)], 500), [2]);
+        assert!(spread(&[(1, 10_000)], 500).is_empty());
+    }
+
+    #[test]
+    fn a_session_with_no_title_or_address_has_a_heading() {
+        let (_, html) = page(&[], None);
+        assert!(
+            html.contains("<title>stepcast: Untitled session</title>"),
+            "{html}"
+        );
+        assert!(html.contains("<h1>Untitled session</h1>"));
+        assert!(!html.contains("i-link\" aria-hidden"), "no empty address");
     }
 
     fn navigate_at(t: Millis, url: &str, navigation: Navigation) -> Record {
@@ -2340,6 +2623,39 @@ mod tests {
             ]
         );
         assert_eq!(page.stats.iter().find(|s| s.label == "Steps").unwrap().value, "4");
+    }
+
+    #[test]
+    fn notes_are_counted_apart_from_steps_and_not_numbered() {
+        let mark = Record::Mark {
+            t: 1_766_570_400_200.0,
+            text: "checked the total".into(),
+        };
+        let records = [
+            session_start(),
+            step_at(1_766_570_400_100.0),
+            mark,
+            step_at(1_766_570_400_300.0),
+        ];
+        let (rec, html) = page(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        let markers: Vec<_> = page
+            .timeline
+            .iter()
+            .map(|r| (r.class, r.marker.as_str(), r.numbered))
+            .collect();
+        assert_eq!(
+            markers,
+            [("step", "1", true), ("note", "", false), ("step", "2", true)]
+        );
+        assert_eq!(page.stat("Steps"), "2");
+        assert_eq!(page.stat("Notes"), "1");
+        assert_eq!(page.step_count(), "2");
+        assert!(html.contains(r#"<span class="marker icon i-edit-note" aria-hidden="true">"#));
+
+        let (rec, _) = self::page(&[session_start()], None);
+        let page = ReportPage::new(&rec, &|_| None);
+        assert!(page.stats.iter().all(|stat| stat.label != "Notes"));
     }
 
     /// A request of `kind` from `from` to `to` ms after the recording started, unfinished without `to`.

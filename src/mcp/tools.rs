@@ -18,6 +18,7 @@ use crate::report::model::{DETAILED_REQUESTS, MAX_TEXT as MAX_BODY_CHARS};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
@@ -484,9 +485,10 @@ impl Tools {
         let image = shots
             .get(file)
             .ok_or_else(|| format!("screenshot {index} ({file}) is missing from the session folder"))?;
-        let size = fs::metadata(image.path())
-            .map_err(|e| format!("reading {file}: {e}"))?
-            .len();
+        // Sized and read through one handle, which is never a link's.
+        let failed = |e: std::io::Error| format!("reading {file}: {e}");
+        let mut shot_file = image.open().map_err(failed)?;
+        let size = shot_file.metadata().map_err(failed)?.len();
         if size > MAX_SCREENSHOT_BYTES {
             let path = std::path::absolute(image.path()).unwrap_or_else(|_| image.path().to_path_buf());
             return Err(format!(
@@ -496,7 +498,8 @@ impl Tools {
                 path.display()
             ));
         }
-        let bytes = fs::read(image.path()).map_err(|e| format!("reading {file}: {e}"))?;
+        let mut bytes = Vec::new();
+        shot_file.read_to_end(&mut bytes).map_err(failed)?;
         // By its bytes: they are what the agent's client decodes.
         let format =
             ImageFormat::sniff(&bytes).ok_or_else(|| format!("{file} is neither a WebP nor a JPEG"))?;
@@ -769,7 +772,7 @@ pub fn definitions() -> Vec<ToolDef> {
             title: "Stop recording and build the report",
             description: "Stops recording every recorded tab (each tab is its own session), waits for \
                 the reports to be built (seconds usually, up to about 3 minutes for a very large \
-                session) and returns the report paths, the sessions saved without a report (`failed`: \
+                session) and returns the report paths, the sessions without a report (`failed`: \
                 the session name, its folder and why; what was recorded is still there and the reading \
                 tools work on it) and, per session, whether it ended normally, the number of steps, notes, \
                 failed requests and console errors, and events dropped at the size limit. Fails with \
@@ -784,7 +787,7 @@ pub fn definitions() -> Vec<ToolDef> {
                     "reports": {"type": "array", "items": {"type": "string"}, "description": "Every report built, oldest first."},
                     "failed": {
                         "type": "array",
-                        "description": "Sessions saved without a report, in the order they ended.",
+                        "description": "Sessions without a report: saved without one, or (after a timeout) still being recorded or built.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -859,6 +862,7 @@ pub fn definitions() -> Vec<ToolDef> {
                     "redactions": {"type": ["integer", "null"]},
                     "dropped_events": {"type": "integer"},
                     "meta_problem": {"type": ["string", "null"]},
+                    "skipped_lines": {"type": "integer", "description": "Lines of events.jsonl that could not be read and are left out."},
                     "report": {"type": ["string", "null"]},
                     "replay": {"type": ["object", "null"], "properties": {
                         "events": {"type": "integer"},
@@ -924,7 +928,7 @@ pub fn definitions() -> Vec<ToolDef> {
                 "Lists the session's network requests in the order they started: index (for \
                  get_request), method, URL, status, failure (Chrome's error, such as \
                  net::ERR_FAILED with the CORS reason), whether it failed (an error or a status of 400 \
-                 or more, not counting cancelled requests), served_from (service worker, disk cache, \
+                 or more, not counting cancelled requests), served_from (service worker, memory cache, disk cache, \
                  prefetch cache or early hints, when not the network), resource type, start time and \
                  duration. A very large session lists its first requests and counts the rest \
                  (requests_omitted). \

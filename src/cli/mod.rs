@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Parser, Subcommand};
 use sessions::Session;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitStatus, Stdio};
 use std::thread;
@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 
 /// How long `open` watches the desktop's opener for a failure before leaving
 /// it running: some `xdg-open`s stay for as long as the browser they started.
-const OPENER_GRACE: Duration = Duration::from_secs(2);
+/// Long, so that an opener slow to fail on a busy machine is still heard.
+const OPENER_GRACE: Duration = Duration::from_secs(8);
 
 #[derive(Parser)]
 #[command(
@@ -86,6 +87,10 @@ enum Command {
     /// built, the browser closed first, or the session could not be saved) is
     /// named on stderr instead, one line each with its folder and the
     /// `stepcast report` command that builds it, and the exit status is 1.
+    /// So is a tab that did not finish in time, when others did.
+    ///
+    /// With nothing recorded, it still waits 3 s before it says so: the
+    /// extension may be starting a tab, which it then stops too.
     Stop,
     /// Open a report in the default app for .html files, and print its path.
     Open {
@@ -131,7 +136,8 @@ enum Command {
         embed_video: bool,
         /// Write a copy of the report without the session's video, for
         /// sharing (the video is not redacted): report-no-video.html, beside
-        /// report.html, which keeps its video.
+        /// report.html, which keeps its video. A session with no report.html
+        /// yet gets that too.
         #[arg(long)]
         no_video: bool,
     },
@@ -180,8 +186,17 @@ pub fn run() -> Result<()> {
         } => {
             let dir = sessions::dir_to_build(&Paths::from_env()?, &session, force)?;
             // The builder's errors say what failed, not where.
-            let report = report::build_with(&dir, video_mode(embed_video, no_video))
-                .with_context(|| format!("building the report of {}", dir.display()))?;
+            let build = |video| {
+                report::build_with(&dir, video)
+                    .with_context(|| format!("building the report of {}", dir.display()))
+            };
+            // A copy to share is beside the session's report, not instead of
+            // it: `open` and `list` look for that one.
+            if no_video && !dir.join(report::REPORT_FILE).is_file() {
+                let full = build(report::VideoMode::Auto)?;
+                eprintln!("Built {} too: the session had no report yet.", full.display());
+            }
+            let report = build(video_mode(embed_video, no_video))?;
             println!("{}", report.display());
             Ok(())
         }
@@ -365,11 +380,15 @@ fn open_in_browser(file: &Path) -> Result<()> {
     } else {
         "xdg-open"
     };
+    let mut command = Process::new(opener);
     // Its stdout goes nowhere: ours carries only the report's path.
-    let status = Process::new(opener)
-        .arg(file)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
+    command.arg(file).stdin(Stdio::null()).stdout(Stdio::null());
+    // Nor may it hold a piped stderr, when left running: whoever reads ours
+    // would see no end of it until the browser closed.
+    if !io::stderr().is_terminal() {
+        command.stderr(Stdio::null());
+    }
+    let status = command
         .spawn()
         .and_then(|mut child| exit_within(&mut child, OPENER_GRACE))
         .with_context(|| format!("running {opener} to open {}", file.display()))?;
@@ -595,5 +614,16 @@ mod tests {
             ])
         );
         assert_eq!(listed(&[], true).trim(), "[]");
+    }
+
+    #[test]
+    fn stop_help_says_it_waits_with_nothing_recorded() {
+        let mut command = <Cli as clap::CommandFactory>::command();
+        let help = command
+            .find_subcommand_mut("stop")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("waits 3 s"), "{help}");
     }
 }

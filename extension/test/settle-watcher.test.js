@@ -38,6 +38,7 @@ function loadPage({ id = 'extension-id' } = {}) {
     sent: [],
     observers: [],
     animations: [],
+    elements: [],
     frames: [],
     runtime: {
       id,
@@ -75,21 +76,27 @@ function loadPage({ id = 'extension-id' } = {}) {
     constructor(callback) {
       this.callback = callback;
       this.observing = false;
+      this.targets = [];
       page.observers.push(this);
     }
 
-    observe(_target, options) {
+    observe(target, options) {
       assert.ok(options.subtree && options.childList && options.attributes && options.characterData);
+      this.targets.push(target);
       this.observing = true;
     }
 
     disconnect() {
+      this.targets = [];
       this.observing = false;
     }
   }
   page.context = vm.createContext({
     chrome: { runtime: page.runtime },
-    document: { getAnimations: () => page.animations },
+    document: {
+      getAnimations: () => page.animations,
+      querySelectorAll: () => page.elements,
+    },
     MutationObserver: FakeMutationObserver,
     requestAnimationFrame: (callback) => page.frames.push(callback),
     setTimeout: clock.setTimeout,
@@ -371,4 +378,91 @@ test('a copy that can no longer send stops watching when it tries', async () => 
   page.paint();
   await settled();
   assert.equal(page.observing, 0);
+});
+
+/** An element in view with an open shadow root holding `elements`, running `animations`. */
+function shadowHost({ elements = [], animations = [] } = {}) {
+  const host = element(IN_VIEW);
+  host.shadowRoot = { nodeType: 11, host, querySelectorAll: () => elements, getAnimations: () => animations };
+  return host;
+}
+
+/** Waits out the quiet time and the painted frame after it. */
+async function quietDown(page) {
+  page.clock.advance(300);
+  await settled();
+  page.paint();
+  page.paint();
+  await settled();
+}
+
+test('open shadow roots are watched: those there, those nested in them, and those added', async () => {
+  const page = loadPage();
+  const inner = shadowHost();
+  const outer = shadowHost({ elements: [inner] });
+  page.elements = [outer];
+  page.settle.watch(1, 300, 10000);
+  const [observer] = page.observers;
+  assert.ok(observer.targets.includes(outer.shadowRoot) && observer.targets.includes(inner.shadowRoot));
+  await quietDown(page);
+  assert.deepEqual(states(page), ['1:quiet']);
+  // A text at the top level of a shadow root has no parent element: its host is measured.
+  page.change([{ type: 'characterData', target: { nodeType: 3, parentElement: null, parentNode: inner.shadowRoot } }]);
+  page.paint();
+  assert.deepEqual(states(page), ['1:quiet', '1:dom']);
+  // And what is removed from a root shows through its host.
+  await quietDown(page);
+  page.change([{ type: 'childList', target: outer.shadowRoot, addedNodes: [], removedNodes: [{}] }]);
+  page.paint();
+  assert.deepEqual(states(page).slice(2), ['1:quiet', '1:dom']);
+  const added = shadowHost();
+  page.change([{ type: 'childList', target: outer.shadowRoot, addedNodes: [added], removedNodes: [] }]);
+  assert.ok(observer.targets.includes(added.shadowRoot));
+  page.settle.unwatch(1);
+  assert.equal(observer.targets.length, 0);
+});
+
+test('a shadow root attached to an element already there is found before the page is called quiet', async () => {
+  const page = loadPage();
+  const host = element(IN_VIEW);
+  page.elements = [host];
+  page.settle.watch(1, 300, 10000);
+  host.shadowRoot = shadowHost().shadowRoot;
+  await quietDown(page);
+  assert.deepEqual(page.sent, [], 'what it holds is new');
+  assert.ok(page.observers[0].targets.includes(host.shadowRoot));
+  await quietDown(page);
+  assert.deepEqual(states(page), ['1:quiet']);
+});
+
+test('a shadow root attached later inside another shadow root is found: nested components upgraded lazily', async () => {
+  const page = loadPage();
+  // The inner component is in the outer's shadow root, not defined yet.
+  const inner = element(IN_VIEW);
+  const outer = shadowHost({ elements: [inner] });
+  page.elements = [outer];
+  page.settle.watch(1, 300, 10000);
+  // The outer one has its root already; the inner one is upgraded now.
+  inner.shadowRoot = shadowHost().shadowRoot;
+  await quietDown(page);
+  assert.deepEqual(page.sent, [], 'what it holds is new');
+  assert.ok(page.observers[0].targets.includes(inner.shadowRoot));
+  await quietDown(page);
+  assert.deepEqual(states(page), ['1:quiet']);
+});
+
+test('a finite animation inside a shadow root is waited for', async () => {
+  const page = loadPage();
+  const fade = animation();
+  page.elements = [shadowHost({ animations: [fade] })];
+  page.settle.watch(1, 300, 10000);
+  page.clock.advance(300);
+  await settled();
+  assert.deepEqual(states(page), ['1:animation']);
+  fade.finish();
+  await settled();
+  page.paint();
+  page.paint();
+  await settled();
+  assert.deepEqual(states(page), ['1:animation', '1:quiet']);
 });
