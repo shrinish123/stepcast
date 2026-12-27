@@ -18,7 +18,6 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 /// Characters of a URL shown on one line; the details show all that was kept.
-const MAX_URL: usize = 160;
 /// Characters of the page title and address shown at the top.
 const MAX_TITLE: usize = 120;
 const MAX_HEADER_URL: usize = 300;
@@ -213,10 +212,6 @@ pub struct TimelineRow {
     /// CSS class: step, note or nav.
     pub class: &'static str,
     pub title: String,
-    /// The address the row reached, shortened; empty for none.
-    pub address: String,
-    /// Where the address links to: the whole address, when it is http or https.
-    pub href: Option<String>,
     /// Empty when there is nothing more to say: "via /callback".
     pub detail: String,
 }
@@ -811,7 +806,8 @@ fn console_id(index: usize) -> String {
     format!("console-{}", index + 1)
 }
 
-/// What the person did, in order: steps, page changes and notes. Problems
+/// What the person did, in order: their steps (page changes they made
+/// among them) and notes, one row each. Problems
 /// are the Console and Network panes' (the header links to them, the
 /// replay marks them), and screenshots the player's (see [`shot_frames`]).
 fn timeline(rec: &Recording) -> Vec<TimelineRow> {
@@ -828,8 +824,6 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
             numbered: false,
             class,
             title,
-            address: String::new(),
-            href: None,
             detail: String::new(),
         };
         let row = match entry {
@@ -847,12 +841,11 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
                     Some(navigation) => describe_navigation(*navigation, url, page),
                     None => describe_step(*kind, element, value.as_deref()),
                 };
-                let (address, href) = if url.is_empty() || url == page {
-                    (String::new(), None)
-                } else {
+                // The title names the page a page change went to; the
+                // address itself is the Network pane's and the header's.
+                if !url.is_empty() {
                     page = url;
-                    (truncate(url, MAX_URL), link_href(url))
-                };
+                }
                 let detail = if via.is_empty() {
                     String::new()
                 } else {
@@ -864,8 +857,6 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
                 };
                 TimelineRow {
                     numbered: true,
-                    address,
-                    href,
                     detail,
                     ..plain(&number.to_string(), "step", title)
                 }
@@ -873,21 +864,11 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
             // Not numbered: a note is not a step.
             // The dashed marker says it is a note; screen readers hear "Note".
             Entry::Note { text, .. } => plain("", "note", truncate(text, MAX_TIMELINE_TEXT)),
-            Entry::Navigation {
-                url, count, first, ..
-            } => {
+            // A page change no step of the person's made (a redirect, an app
+            // moving on) is not a step; one a click made is that click's.
+            Entry::Navigation { url, .. } => {
                 page = url;
-                match first {
-                    Some(first) if *count > 1 => TimelineRow {
-                        detail: format!("From {}\nto {}", truncate(first, MAX_URL), truncate(url, MAX_URL)),
-                        ..plain("→", "nav", format!("Opened {} pages", self::count(*count)))
-                    },
-                    _ => TimelineRow {
-                        address: truncate(url, MAX_URL),
-                        href: link_href(url),
-                        ..plain("→", "nav", "Opened page".into())
-                    },
-                }
+                continue;
             }
             Entry::Screenshot { .. } | Entry::ConsoleError { .. } | Entry::FailedRequest { .. } => continue,
         };
@@ -1973,8 +1954,14 @@ mod tests {
         ];
         let rec = Recording::from_records(&records, None);
         let page = ReportPage::new(&rec, &|_| None);
-        let addresses: Vec<_> = page.timeline.iter().map(|r| r.address.as_str()).collect();
-        assert_eq!(addresses, ["", "https://a.test/b", "", "https://a.test/c", ""]);
+        // One row per click, whatever page it was on; the page change no
+        // step made is not a row, and no row repeats an address.
+        let rows: Vec<_> = page
+            .timeline
+            .iter()
+            .map(|r| (r.class, r.detail.as_str()))
+            .collect();
+        assert_eq!(rows, [("step", ""); 4]);
     }
 
     #[test]
@@ -2086,7 +2073,7 @@ mod tests {
     }
 
     #[test]
-    fn addresses_in_the_header_and_on_page_changes_open_in_a_new_tab() {
+    fn the_header_address_opens_in_a_new_tab_and_steps_repeat_no_address() {
         let records = [
             Record::SessionStart {
                 t: 1_766_570_400_000.0,
@@ -2104,11 +2091,10 @@ mod tests {
         assert!(html.contains(
             r#"<a class="page-url meta address" href="https://smartui.lambdatest.com/projects" target="_blank" rel="noopener noreferrer">https://smartui.lambdatest.com/projects</a>"#
         ), "{html}");
-        assert!(html.contains(
-            r#"<a class="address" href="https://smartui.lambdatest.com/builds" target="_blank" rel="noopener noreferrer">https://smartui.lambdatest.com/builds</a>"#
-        ));
+        // A page change's title names the page; its row repeats no address.
+        assert!(html.contains("Opened /builds"));
+        assert!(!html.contains(r#"<a class="address""#));
         assert!(!html.contains(r#"href="javascript:"#));
-        assert!(html.contains(r#"<div class="detail">javascript:alert(1)</div>"#));
         // Links leave the policy as it was: nothing more may load.
         let policy = html
             .split_once(r#"<meta http-equiv="Content-Security-Policy" content=""#)
@@ -2247,12 +2233,8 @@ mod tests {
         ];
         let rec = Recording::from_records(&records, None);
         let page = ReportPage::new(&rec, &|_| None);
-        assert_eq!(page.timeline.len(), 1);
-        assert_eq!(page.timeline[0].title, "Opened 3 pages");
-        assert_eq!(
-            page.timeline[0].detail,
-            "From https://a.test/\nto https://a.test/#/b"
-        );
+        // Page changes no step of the person's made are not steps.
+        assert!(page.timeline.is_empty());
     }
 
     #[test]
@@ -2775,16 +2757,9 @@ mod tests {
         let rows: Vec<_> = page
             .timeline
             .iter()
-            .map(|r| (r.title.as_str(), r.address.as_str(), r.detail.as_str()))
+            .map(|r| (r.title.as_str(), r.detail.as_str()))
             .collect();
-        assert_eq!(
-            rows,
-            [(
-                "Opened /app/dashboard",
-                "https://a.test/app/dashboard",
-                "via /callback"
-            )]
-        );
+        assert_eq!(rows, [("Opened /app/dashboard", "via /callback")]);
     }
 
     #[test]
@@ -2805,15 +2780,15 @@ mod tests {
         let rows: Vec<_> = page
             .timeline
             .iter()
-            .map(|r| (r.marker.as_str(), r.class, r.title.as_str(), r.address.as_str()))
+            .map(|r| (r.marker.as_str(), r.class, r.title.as_str(), r.detail.as_str()))
             .collect();
         assert_eq!(
             rows,
             [
                 ("1", "step", "Clicked button “Save”", ""),
-                ("2", "step", "Opened /projects/7", "https://a.test/projects/7"),
+                ("2", "step", "Opened /projects/7", ""),
                 ("3", "step", "Reloaded /projects/7", ""),
-                ("4", "step", "Went back to /", "https://a.test/"),
+                ("4", "step", "Went back to /", ""),
             ]
         );
         assert_eq!(rec.action_steps(), 4);
