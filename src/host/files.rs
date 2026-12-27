@@ -58,6 +58,26 @@ pub(crate) fn sync_dir(dir: &Path) {
     }
 }
 
+/// Opens a file of a session for reading, only if it is a regular file. The
+/// host writes nothing else there, so a link was put there by something else
+/// and could point anywhere.
+pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
+    let refused = || io::Error::new(io::ErrorKind::InvalidInput, "not a regular file (a link?)");
+    // O_NONBLOCK: opening a FIFO would otherwise wait for a writer.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|err| match err.raw_os_error() {
+            Some(libc::ELOOP) => refused(),
+            _ => err,
+        })?;
+    if !file.metadata()?.is_file() {
+        return Err(refused());
+    }
+    Ok(file)
+}
+
 /// Creates the data folder and its `sessions` folder, readable only by the
 /// user: sessions hold page data, and the control socket lives there.
 ///
@@ -119,6 +139,23 @@ mod tests {
         let text = fs::read_to_string(&*path).unwrap();
         assert!(text.starts_with("writer "), "{text}");
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn only_regular_files_are_opened_for_reading() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        fs::write(&file, "x").unwrap();
+        assert!(open_regular(&file).is_ok());
+
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        for refused in [link.as_path(), tmp.path()] {
+            let err = open_regular(refused).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        }
+        let err = open_regular(&tmp.path().join("missing")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]

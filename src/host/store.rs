@@ -784,17 +784,22 @@ impl SessionStore {
 
     /// Session IDs come from the extension; keep them to a safe file name.
     fn session_dir(&self, id: &str) -> Result<PathBuf> {
-        let safe = !id.is_empty()
-            && id.len() <= 64
-            && id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            && !id.starts_with('.');
-        if !safe {
+        if !is_session_name(id) {
             bail!("invalid session id {}", log::quote(id));
         }
         Ok(self.sessions_dir.join(id))
     }
+}
+
+/// The rule for session IDs, which become folder names: 1 to 64 ASCII
+/// letters, digits, `.`, `_` or `-`, not starting with `.`. The CLI accepts
+/// only such names too.
+pub(crate) fn is_session_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && !name.starts_with('.')
 }
 
 /// Removes the folder of a session that did not start, logging what happens.

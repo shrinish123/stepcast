@@ -31,7 +31,7 @@
 //! SIGINT ends the host at once.
 
 pub mod control;
-mod files;
+pub(crate) mod files;
 pub mod framing;
 mod log;
 mod noise;
