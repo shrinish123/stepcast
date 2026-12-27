@@ -457,8 +457,8 @@ impl ReportPage<'_> {
     }
 
     /// A count on a tab, as the header writes it: `2,000`.
-    fn number(&self, n: usize) -> String {
-        count(n)
+    fn number(&self, n: &usize) -> String {
+        count(*n)
     }
 
     /// The icon class of a timeline row that has no step number.
