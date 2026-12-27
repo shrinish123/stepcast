@@ -1461,6 +1461,18 @@ fn links_inside_a_session_folder_are_not_followed() {
 }
 
 #[test]
+fn a_linked_replay_is_not_followed() {
+    let (tmp, paths, _tools) = setup();
+    let outside = tmp.path().join("replay.jsonl");
+    fs::write(&outside, "{\"type\":4,\"data\":{},\"timestamp\":0}\n").unwrap();
+    std::os::unix::fs::symlink(&outside, paths.session(SESSION).join("replay.jsonl")).unwrap();
+    let report = crate::report::build(&paths.session(SESSION)).unwrap();
+    let html = fs::read_to_string(report).unwrap();
+    assert!(html.contains("replay.jsonl could not be opened"));
+    assert!(!html.contains(r#"id="replay-events">"#));
+}
+
+#[test]
 fn a_linked_screenshot_folder_is_not_followed() {
     let (tmp, paths, tools) = setup();
     let inside = paths.session(SESSION).join("shots");

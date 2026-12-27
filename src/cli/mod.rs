@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Parser, Subcommand};
 use sessions::Session;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitStatus, Stdio};
 use std::thread;
@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 
 /// How long `open` watches the desktop's opener for a failure before leaving
 /// it running: some `xdg-open`s stay for as long as the browser they started.
-const OPENER_GRACE: Duration = Duration::from_secs(2);
+/// Long, so that an opener slow to fail on a busy machine is still heard.
+const OPENER_GRACE: Duration = Duration::from_secs(8);
 
 #[derive(Parser)]
 #[command(
@@ -365,11 +366,15 @@ fn open_in_browser(file: &Path) -> Result<()> {
     } else {
         "xdg-open"
     };
+    let mut command = Process::new(opener);
     // Its stdout goes nowhere: ours carries only the report's path.
-    let status = Process::new(opener)
-        .arg(file)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
+    command.arg(file).stdin(Stdio::null()).stdout(Stdio::null());
+    // Nor may it hold a piped stderr, when left running: whoever reads ours
+    // would see no end of it until the browser closed.
+    if !io::stderr().is_terminal() {
+        command.stderr(Stdio::null());
+    }
+    let status = command
         .spawn()
         .and_then(|mut child| exit_within(&mut child, OPENER_GRACE))
         .with_context(|| format!("running {opener} to open {}", file.display()))?;

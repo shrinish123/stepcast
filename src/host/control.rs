@@ -184,6 +184,24 @@ fn try_lock_exclusive(file: &File) -> io::Result<bool> {
     }
 }
 
+/// How often [`lock_past_probes`] asks for the lock, and how long it waits
+/// in between.
+const LOCK_TRIES: u32 = 10;
+const LOCK_RETRY: Duration = Duration::from_millis(5);
+
+/// [`try_lock_exclusive`], tried a few times with a `pause` in between: a
+/// client asking whether a host is there ([`is_owned`]) holds a shared lock
+/// for a moment, which is not another host.
+fn lock_past_probes(file: &File, mut pause: impl FnMut()) -> io::Result<bool> {
+    for _ in 1..LOCK_TRIES {
+        if try_lock_exclusive(file)? {
+            return Ok(true);
+        }
+        pause();
+    }
+    try_lock_exclusive(file)
+}
+
 /// Starts listening on `path` in a background thread. Fails when another
 /// host owns the socket; a socket file left behind by a host that exited is replaced.
 #[cfg(test)]
@@ -387,7 +405,7 @@ pub(crate) fn serve_when_free(
     };
     // A failure to open or lock the file is left to the thread below to report.
     if let Ok(file) = open_ownership_file(&path)
-        && let Ok(true) = try_lock_exclusive(&file)
+        && let Ok(true) = lock_past_probes(&file, || thread::sleep(LOCK_RETRY))
     {
         match serve_slot(&path, file) {
             Ok(()) => return slot,
@@ -1321,6 +1339,23 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         (slot, path)
+    }
+
+    #[test]
+    fn a_probe_of_the_socket_is_not_taken_for_another_host() {
+        let f = Fixture::new();
+        let path = f.socket.with_file_name("probed.sock");
+        let file = open_ownership_file(&path).unwrap();
+        let probe = File::open(ownership_file(&path)).unwrap();
+        // SAFETY: flock only takes a descriptor, which `probe` keeps open for the call.
+        assert_eq!(unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_SH) }, 0);
+        // The probe ends while the host pauses.
+        let mut probe = Some(probe);
+        assert!(lock_past_probes(&file, || drop(probe.take())).unwrap());
+
+        // A host that keeps the socket is given up on.
+        let second = open_ownership_file(&path).unwrap();
+        assert!(!lock_past_probes(&second, || {}).unwrap());
     }
 
     #[test]
