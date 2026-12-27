@@ -127,22 +127,20 @@ pub(super) fn flush_if_due(
     }
     Ok(())
 }
-/// Hands every file in `dir` to the drive, and returns how many. This is
+/// Hands every file in `dir` to the drive. This is
 /// `fsync`, not `File::sync_all`, which on macOS also waits for the drive to
 /// empty its cache (`F_FULLFSYNC`, several milliseconds each time): the
 /// caller's next `sync_all` does that once for all of them. On Linux `fsync`
 /// is durable by itself.
-fn sync_files(dir: &Path) -> std::io::Result<usize> {
-    let mut synced = 0;
+fn sync_files(dir: &Path) -> std::io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let file = File::open(entry?.path())?;
         // SAFETY: fsync only takes a descriptor, which `file` keeps open for the call.
         if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        synced += 1;
     }
-    Ok(synced)
+    Ok(())
 }
 /// A line buffer kept from one record to the next is let go once a record
 /// larger than this has passed, so one large body does not hold its size.
@@ -1971,11 +1969,28 @@ mod tests {
     }
 
     #[test]
-    fn finishing_syncs_every_screenshot() {
+    fn a_session_whose_screenshots_cannot_be_synced_is_not_complete() {
         let tmp = tempfile::tempdir().unwrap();
-        for name in ["0001.webp", "0002.jpg"] {
-            fs::write(tmp.path().join(name), b"picture").unwrap();
-        }
-        assert_eq!(sync_files(tmp.path()).unwrap(), 2);
+        let mut store = SessionStore::new(tmp.path().to_path_buf());
+        store.handle(start("s1")).unwrap();
+        // A picture that cannot be opened to sync it, even by root.
+        let lost = tmp.path().join("s1").join(SHOTS_DIR).join("0001.webp");
+        std::os::unix::fs::symlink(tmp.path().join("missing"), lost).unwrap();
+        let err = format!("{:#}", store.handle(end("s1")).unwrap_err());
+        assert!(err.contains("writing the screenshots"), "{err}");
+        // meta.json is what says a session is complete.
+        assert!(!tmp.path().join("s1").join(META_FILE).exists());
+    }
+
+    #[test]
+    fn a_session_folder_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        // The sessions folder is one others may read.
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let mut store = SessionStore::new(tmp.path().to_path_buf());
+        store.handle(start("s1")).unwrap();
+        let mode = fs::metadata(tmp.path().join("s1")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 }
