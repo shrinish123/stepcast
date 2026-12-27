@@ -30,7 +30,7 @@
   // PROTOCOL in src/messages.js, which this classic script cannot import:
   // sent with each message, so a service worker older than this file is
   // found out. test/protocol.test.js keeps the copies equal.
-  const PROTOCOL = 6;
+  const PROTOCOL = 7;
 
   /** The watch in progress, or null. */
   let current = null;
@@ -157,8 +157,8 @@
   function onMutation(watch, records) {
     if (current !== watch) return;
     for (const record of records) {
-      // A field content/fields.js reads through the screenshot covering, for a moment: nothing shows.
-      if (record.attributeName?.startsWith('data-stepcast-uncover')) continue;
+      // A field the screenshot covering leaves out, for the capture: nothing shows.
+      if (record.attributeName?.startsWith('data-stepcast-uncover-')) continue;
       if (record.type !== 'childList') {
         watch.changed.add(record.target);
         continue;

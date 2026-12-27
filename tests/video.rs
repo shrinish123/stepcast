@@ -43,6 +43,7 @@ fn record(store: &mut SessionStore, pieces: &[&[u8]], video_end: Option<&str>) -
             url: "https://app.test/board".into(),
             title: "Board".into(),
             request: None,
+            redact: true,
         },
     );
     handle(
@@ -164,6 +165,7 @@ fn the_video_stops_at_its_size_limit_and_the_session_goes_on() {
             url: "https://app.test/".into(),
             title: String::new(),
             request: None,
+            redact: true,
         },
     );
     handle(
@@ -397,6 +399,7 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
             url: "https://app.test/board".into(),
             title: "Board".into(),
             request: None,
+            redact: true,
         },
     );
     handle(

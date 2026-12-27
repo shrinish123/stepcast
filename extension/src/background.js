@@ -114,7 +114,7 @@ export async function onHostMessage(raw) {
     switch (message.type) {
       case 'start':
         // Off unless the agent asked: a video is not redacted.
-        await startRecording(await findTab(message.match), request, { video: message.video });
+        await startRecording(await findTab(message.match), request, { video: message.video, redact: message.redact });
         break;
       case 'stop':
         await stop();
@@ -199,7 +199,8 @@ export async function onPopupMessage(message) {
     }
     case 'start':
       try {
-        await startRecording(await chrome.tabs.get(message.tabId), null, { video: message.video === true });
+        // Off only when the popup says so in as many words.
+        await startRecording(await chrome.tabs.get(message.tabId), null, { video: message.video === true, redact: message.redact !== false });
         return { ok: true };
       } catch (error) {
         return { ok: false, error: messages.errorText(error) };
@@ -223,6 +224,7 @@ async function recordedTabs() {
           url: tab.url ?? '',
           video: recorder.hasVideo(tab.id),
           debugger: !recorder.isDebuggerFree(tab.id),
+          redact: recorder.isRedacted(tab.id),
         }),
         () => null,
       ),

@@ -5,6 +5,14 @@
 // replay may show, and a field the replay masks is one whose step says
 // [redacted]. The host decides again on its own (src/redact/replay.rs keeps
 // a copy of the word lists below, which its tests compare with this file).
+// src/field-mask.js asks it too, for the fields a screenshot covers.
+//
+// For a recording made with redaction off, src/recorder.js injects
+// content/show-secrets.js just before this: nothing is secret then, and
+// nothing marked is masked. Each run of this file says which for every copy
+// of it in the document (the copies share `mode`), so a recording with
+// redaction on that follows one with it off, in the same document, is
+// masked again from its first injection.
 //
 // A classic script, run with chrome.scripting.executeScript in the
 // extension's isolated world. It defines globalThis.__stepcastFields each
@@ -61,6 +69,18 @@
    * type, after what was typed into it was masked somewhere.
    */
   const previous = globalThis.__stepcastFields;
+  /**
+   * Whether this recording shows secrets (redaction off), shared with the
+   * copies of this file that ran before in this document, whose functions
+   * the step listener and the replay recorder may still hold.
+   */
+  const shared = previous?.mode;
+  const mode =
+    shared && Object.getPrototypeOf(shared) === Object.prototype && typeof shared.showSecrets === 'boolean' ? shared : { showSecrets: false };
+  // Only the script injected with this run says so (a page element with
+  // that id is no `true`), and only for this run.
+  mode.showSecrets = globalThis.__stepcastShowSecrets === true;
+  delete globalThis.__stepcastShowSecrets;
   const secretOnce = previous?.secretOnce instanceof WeakSet ? previous.secretOnce : new WeakSet();
   /**
    * The secret fields by their name and their id (`n:name`, `i:id`): a field
@@ -151,43 +171,14 @@
   }
 
   /**
-   * Whether what is typed into `el` is unsure: it was read while the
-   * recorder covered the fields for a screenshot, and could not be read
-   * through the covering. It is then taken as secret for that one question,
-   * and not remembered as secret.
-   */
-  const UNSURE = 'unsure';
-
-  /**
    * A field styled to show dots for what is typed, like a password field.
-   * The recorder's own covering for a screenshot (src/field-mask.js) shows
-   * every text field so, and says so with --stepcast-covered, whose value
-   * names the attribute that covering leaves a field out by: a random name
-   * for each covering, so a page cannot keep its fields out of it. While it
-   * is on, the field is read through it, the attribute set for the read
-   * only (styles are computed again at once; the replay and the settle
-   * watcher leave the change out). What the page does to the field
-   * meanwhile (a class, a style set during the capture) is so read as it is
-   * now, never from an earlier read. Known limits: the page can see the
-   * attribute come and go (a MutationObserver), as it sees its own input
-   * handlers run, and a page that styles the uncovered field differently
-   * during the capture chooses its own answer, as a dot font of its own does.
+   * The recorder's covering for a screenshot (src/field-mask.js) leaves
+   * this as the page has it: it hides text with a transparent fill, not
+   * with dots, so a field is read the same during a capture as outside one.
    */
   function masksText(el) {
     try {
-      let style = getComputedStyle(el);
-      const covering = style.getPropertyValue('--stepcast-covered').trim();
-      if (covering === '') return dotted(style);
-      // Any other value (a covering of an older version of this extension) cannot be read through.
-      if (!/^data-stepcast-uncover-[a-z0-9]+$/.test(covering)) return UNSURE;
-      el.setAttribute(covering, '');
-      try {
-        style = getComputedStyle(el);
-        if (style.getPropertyValue('--stepcast-covered').trim() !== '') return UNSURE;
-        return dotted(style);
-      } finally {
-        el.removeAttribute(covering);
-      }
+      return dotted(getComputedStyle(el));
     } catch {
       return false;
     }
@@ -205,6 +196,7 @@
    * parent this frame can read.
    */
   function isMasked(el) {
+    if (mode.showSecrets) return false;
     let node = el;
     for (let hops = 0; node; hops += 1) {
       // A chain this long is no page's: count it as marked.
@@ -232,6 +224,7 @@
 
   /** Whether a marked element is inside `el` (not looking into shadow roots). */
   function holdsMask(el) {
+    if (mode.showSecrets) return false;
     return Boolean(el.querySelector?.(MASK));
   }
 
@@ -242,10 +235,9 @@
 
   /** Whether what is typed into the field `el` is secret; once it is, it stays so. */
   function isSecretField(el) {
+    if (mode.showSecrets) return false;
     if (secretOnce.has(el)) return true;
     const secret = looksSecret(el);
-    // Unsure for now (read under the screenshot covering): secret this once, not for good.
-    if (secret === UNSURE) return true;
     if (secret) markSecret(el);
     return secret;
   }
@@ -297,8 +289,7 @@
     if (el.hasAttribute?.('data-rr-is-password')) return true;
     if (SECRET_AUTOCOMPLETE.test(attr(el, 'autocomplete'))) return true;
     if (isCodeBox(el) || replacesSecret(el)) return true;
-    const masks = masksText(el);
-    if (masks === true) return true;
+    if (masksText(el)) return true;
     const hints = [attr(el, 'name'), attr(el, 'id'), attr(el, 'placeholder'), attr(el, 'aria-label'), accessibleName(el)].join(' ');
     const split = words(hints);
     // A short numeric "code" is a one-time code.
@@ -314,8 +305,7 @@
           SECRET_PARTS.some((part) => word.includes(part)) ||
           SECRET_EDGES.some((edge) => word.startsWith(edge) || word.endsWith(edge)),
       );
-    if (named) return true;
-    return masks === UNSURE ? UNSURE : false;
+    return named;
   }
 
   /** Whether an editor's text is secret: the editor, or the custom field it is part of, looks secret. */
@@ -332,6 +322,7 @@
    * select holding an option the app marked (its step says [redacted]).
    */
   function isSecretValue(el) {
+    if (mode.showSecrets) return false;
     // A file picker's value is a path that names the file.
     return isSecretField(el) || inputType(el) === 'file' || (el.tagName === 'SELECT' && holdsMask(el));
   }
@@ -381,6 +372,7 @@
   }
 
   globalThis.__stepcastFields = Object.freeze({
+    mode,
     MASK,
     ACTIONABLE,
     FORM_CONTROL,

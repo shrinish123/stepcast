@@ -11,6 +11,7 @@ cargo bench --bench engine -- --scales 1,10,100 --repeat 5   # 100x writes ~2.7 
 cargo bench --bench engine -- --phases ingest,report --json results.jsonl
 cargo bench --bench engine -- compare a.jsonl b.jsonl        # medians of b against a
 benches/ab.sh origin/main 5 --scales 1,10                    # A/B against another commit
+STEPCAST_BENCH_NO_REDACT=1 cargo bench --bench engine         # the session recorded with redaction off
 ```
 
 `--work DIR` sets where the generated frames and sessions go (by default the

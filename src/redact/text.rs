@@ -301,6 +301,9 @@ impl Redactor {
     /// went in. Each pass hands on the text it was given unless it changed
     /// something, so text without secrets, most of it, is not copied.
     pub(super) fn redact_text_changed(&mut self, text: &str, kind: TextKind) -> Option<String> {
+        if self.off {
+            return None;
+        }
         if let Some(out) = self.redact_text_as_json(text) {
             return out;
         }
@@ -431,6 +434,9 @@ impl Redactor {
     /// a short text is first checked against all of them at once, and checked
     /// again only after a shape changed it.
     pub(super) fn token_shapes_masked(&mut self, text: &str) -> Option<String> {
+        if self.off {
+            return None;
+        }
         let mut out: Option<String> = None;
         let mut candidates = rules::token_shape_candidates(text);
         for (index, shape) in rules::TOKEN_SHAPES.iter().enumerate() {

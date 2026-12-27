@@ -9,6 +9,7 @@ import vm from 'node:vm';
 const SOURCE = readFileSync(new URL('../content/replay.js', import.meta.url), 'utf8');
 /** Injected before rrweb and replay.js, as the recorder does. */
 const FIELDS = readFileSync(new URL('../content/fields.js', import.meta.url), 'utf8');
+const SHOW_SECRETS = readFileSync(new URL('../content/show-secrets.js', import.meta.url), 'utf8');
 
 /** rrweb's record(), recording the options it was given; `first` are emitted after its first snapshot. */
 function fakeRecord(first = []) {
@@ -52,7 +53,7 @@ function fakeSheet(ownerNode, rules) {
 }
 
 /** Runs replay.js in a fresh top document. */
-function loadPage({ top = true, first = [], fields = false, passwords = [], collectAssets } = {}) {
+function loadPage({ top = true, first = [], fields = false, passwords = [], collectAssets, showSecrets = false } = {}) {
   const listeners = [];
   const window = {
     addEventListener(type, fn, options) {
@@ -123,6 +124,7 @@ function loadPage({ top = true, first = [], fields = false, passwords = [], coll
     getComputedStyle: (el) => ({ getPropertyValue: (name) => el.style?.[name] ?? '' }),
     WeakRef,
   });
+  if (fields && showSecrets) vm.runInContext(SHOW_SECRETS, page.context);
   if (fields) vm.runInContext(FIELDS, page.context);
   page.inject();
   return page;
@@ -264,6 +266,17 @@ test('the replay masks the fields whose steps are redacted, and keeps the others
   const marked = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
   assert.equal(maskInputFn('Sam', new FakeElement('input', { attrs: { name: 'name' }, parent: marked })), '***');
   assert.equal(maskInputFn('x', null), '*', 'no element is masked');
+});
+
+test('with redaction off, the replay masks no field, editor or marked text', () => {
+  const { maskInputFn, maskTextFn } = loadPage({ fields: true, showSecrets: true }).record.calls[0];
+  for (const attrs of [{ type: 'password' }, { autocomplete: 'cc-number' }, { name: 'otp' }]) {
+    assert.equal(maskInputFn('4242', new FakeElement('input', { attrs })), '4242', JSON.stringify(attrs));
+  }
+  const marked = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
+  assert.equal(maskInputFn('Sam', new FakeElement('input', { attrs: { name: 'name' }, parent: marked })), 'Sam');
+  assert.equal(maskTextFn('my note', new FakeElement('p', { parent: marked })), 'my note');
+  assert.equal(maskTextFn('code', new FakeElement('p', { editable: true, attrs: { 'aria-label': 'Recovery code' } })), 'code');
 });
 
 test('a file picker, a former password field and a classifier that throws are masked', () => {
@@ -505,15 +518,28 @@ test('CSS that page scripts insert has its URLs made absolute before it is sent'
   assert.equal(events.at(-1).data.set.value, 'url("https://app.test/y.png")');
 });
 
-test('the uncover attribute set on a field for a moment during a screenshot is left out of the replay', () => {
+test('the uncover attribute set on the fields a screenshot leaves uncovered is left out of the replay', () => {
   const page = loadPage();
-  page.record.emit({ type: 3, data: { source: 0, adds: [], removes: [], texts: [], attributes: [{ id: 7, attributes: { 'data-stepcast-uncover': null } }] }, timestamp: 2 });
+  const uncover = 'data-stepcast-uncover-k3x9';
+  page.record.emit({ type: 3, data: { source: 0, adds: [], removes: [], texts: [], attributes: [{ id: 7, attributes: { [uncover]: null } }] }, timestamp: 2 });
   page.record.emit({
     type: 3,
-    data: { source: 0, adds: [], removes: [], texts: [], attributes: [{ id: 7, attributes: { 'data-stepcast-uncover': null, class: 'dots' } }, { id: 8, attributes: { 'data-stepcast-uncover': '' } }] },
+    data: {
+      source: 0,
+      adds: [],
+      removes: [],
+      texts: [],
+      // The prefix alone is a page's own attribute.
+      attributes: [{ id: 7, attributes: { [uncover]: null, class: 'dots' } }, { id: 8, attributes: { [uncover]: '' } }, { id: 9, attributes: { 'data-stepcast-uncover': '' } }],
+    },
     timestamp: 3,
   });
   page.tickFlush();
   const events = page.batches.flatMap((batch) => batch.events).filter((event) => event.type === 3);
-  assert.deepEqual(events.map((event) => event.data.attributes), [[{ id: 7, attributes: { class: 'dots' } }]]);
+  assert.deepEqual(events.map((event) => event.data.attributes), [
+    [
+      { id: 7, attributes: { class: 'dots' } },
+      { id: 9, attributes: { 'data-stepcast-uncover': '' } },
+    ],
+  ]);
 });

@@ -128,6 +128,7 @@ From a terminal or an AI agent, with the browser open:
 ```sh
 stepcast start --match localhost:3000   # record the first tab whose URL contains this
 stepcast start --video                  # the active tab, with a video of it
+stepcast start --no-redact              # redaction off: every value as the page had it
 stepcast mark "Submitted the signup form"
 stepcast stop                           # prints the report path(s)
 stepcast open                           # opens the latest report
@@ -260,15 +261,40 @@ one-time codes, auth headers and cookies, API keys and tokens, card numbers)
 and Indian identifiers (Aadhaar, PAN, UPI PINs, bank account numbers), but it
 works by names and patterns and cannot know every format. Review a report
 before you share it. Screenshots and the video are pictures of the page and are
-not redacted. What was typed into form fields is hidden in screenshots: just
-for the moment of each capture, a stylesheet that only the extension can add
-(not part of the page, and gone right after) shows text fields as dots and
-hides the value of selects and date fields. A screenshot is skipped (the
-report says so) when the page does not take that stylesheet in time, and
+not redacted. In screenshots a form field shows its text only when it is
+neither secret (a password, a card number, a one-time code: the fields whose
+steps say `[redacted]`) nor holds a value that could be one. Just for the
+moment of each capture, a stylesheet that only the extension can add (not
+part of the page, and gone right after) draws the text of every other field
+transparent, selected text included, and hides the value of such selects and
+date fields. Could be one is a deliberately broad check, not the host's
+redaction: a run of 6 or more digits (spaces, dots, dashes and slashes
+between them do not count), a long mix of letters and digits, `name=` or
+`name:` with a secret-looking name, an address with a query string or a
+password, a known token prefix or a credential after `Bearer`, or more than
+20,000 characters. So a search
+box with "blue mug" or "TE-40514" shows what was searched, while a phone
+number or an order ID in a plain field stays covered, and so does a field
+the extension could not check in time. A screenshot is skipped
+(the report says so) when the page does not take that stylesheet in time, and
 without the debugger also when the tab does not paint with it (a hidden
 window). It cannot reach fields inside web components (shadow roots) or rich
 editors, and the video is not covered (its frames from the moment of a
-screenshot show the dots).
+screenshot show the secret fields blank).
+
+### Redaction off
+
+For a test account, when whoever reads the report may see everything, a
+recording can be made with redaction off: turn off "Hide secrets" in the
+popup (for that recording only: the popup never stores it, so it is on again
+for the next one), run `stepcast start
+--no-redact`, or pass `redact: false` to the MCP `start_recording` tool.
+Nothing is masked then: steps, the replay, screenshots, requests (headers,
+cookies, bodies), URLs and titles are saved as the page had them, without any
+redaction work. The report says "Secrets are not hidden in this report", the
+session's `meta.json` has `"redacted": false`, and the MCP `get_summary` says
+so too. The replay is still rebuilt from the parts it knows, which keeps the
+page's scripts and event handlers out of the report.
 
 Requests for `data:` and `blob:` URLs, whose address is the content itself, and
 requests to or from other extensions' pages are not recorded.
@@ -630,7 +656,7 @@ Tools:
 
 | Tool | What it does |
 |---|---|
-| `start_recording` | Starts recording the tab whose URL contains `match`, or the active tab; `video: true` adds a video of it (not redacted, off by default) |
+| `start_recording` | Starts recording the tab whose URL contains `match`, or the active tab; `video: true` adds a video of it (not redacted, off by default); `redact: false` records with redaction off (on by default) |
 | `add_note` | Adds a note to the step list (`stepcast mark`) |
 | `stop_recording` | Stops, builds the reports, returns their paths, the sessions saved without one (name, folder and reason), and each session's counts |
 | `list_sessions` | Saved sessions, newest first, with start time, URL, title, report and whether each is complete |

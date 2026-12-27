@@ -1,9 +1,10 @@
 {
   "fromExtension": [
-    { "type": "hello", "version": "0.1.5", "protocol": 6, "requests": true },
+    { "type": "hello", "version": "0.1.6", "protocol": 7, "requests": true },
     { "type": "error", "error": "there is no tab to record" },
     { "type": "error", "error": "no open tab's address contains \"nowhere.test\"", "request": 7 },
     { "type": "session-start", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568600123.5, "url": "https://app.test/login", "title": "Log in" },
+    { "type": "session-start", "session": "2026-12-24T09-30-30-123-t44", "t": 1766568630123.5, "url": "https://app.test/login", "title": "Log in", "redact": false },
     { "type": "session-start", "session": "2026-12-24T09-31-00-456-t43", "t": 1766568660456.5, "url": "https://app.test/board", "title": "Board", "request": 8,
       "limits": ["Chrome refused the debugger: a frame of another extension (a password manager, say) is in the page. Without it, screenshots are skipped while another tab is in front."] },
     { "type": "cdp", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568600200.5, "method": "Page.loadEventFired", "params": { "timestamp": 1234.5 } },
@@ -55,12 +56,13 @@
     { "type": "session-end", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568604000.5, "reason": "stopped" }
   ],
   "toExtension": [
-    { "type": "hello", "protocol": 6, "version": "0.1.5" },
+    { "type": "hello", "protocol": 7, "version": "0.1.6" },
     { "type": "start" },
     { "type": "start", "match": "app.test" },
     { "type": "start", "match": "app.test", "request": 8 },
     { "type": "start", "request": 9 },
     { "type": "start", "match": "app.test", "request": 10, "video": true },
+    { "type": "start", "request": 11, "redact": false },
     { "type": "stop" },
     { "type": "mark", "text": "logged in" },
     { "type": "video-stop", "session": "2026-12-24T09-30-00-123-t42", "reason": "the video reached its size limit" },

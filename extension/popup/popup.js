@@ -16,25 +16,29 @@ const reportEl = document.getElementById('report');
 const startButton = document.getElementById('start');
 const stopButton = document.getElementById('stop');
 const videoToggle = document.getElementById('video');
+const redactToggle = document.getElementById('redact');
 
 /** chrome.storage.local key of the video toggle, kept between popups. */
 const VIDEO_SETTING = 'recordVideo';
 
 /**
- * Whether the toggle shows the saved setting yet. Until then it is off and
- * the start button waits, so a quick click never films a person who turned
- * video off.
+ * Whether the video toggle shows the saved setting yet. Until then it is
+ * off and the start button waits, so a quick click never films a person who
+ * turned video off.
  */
-let videoSettingLoaded = false;
+let settingsLoaded = false;
 
-// On unless turned off: a person recording from here usually wants to see
-// what happened. The toggle's tooltip says the video isn't redacted.
+// Video is on unless turned off: a person recording from here usually wants
+// to see what happened. The toggle's tooltip says the video isn't redacted.
+// Secrets are hidden unless turned off, for a test account, in this popup:
+// that choice is never stored, so every recording hides them unless the
+// person turns it off for that one.
 chrome.storage.local
   .get(VIDEO_SETTING)
   .catch(() => ({}))
   .then((stored) => {
     videoToggle.checked = stored[VIDEO_SETTING] !== false;
-    videoSettingLoaded = true;
+    settingsLoaded = true;
     refresh();
   });
 videoToggle.addEventListener('change', () => {
@@ -81,7 +85,8 @@ function recordingText(tabs = []) {
     const [tab] = tabs;
     // Chrome refused the debugger (another extension's frame is on the page): the report says what that leaves out.
     const without = tab.debugger === false ? ', without the debugger (no request bodies)' : '';
-    return `Recording ${tabName(tab)}${tab.video ? ' with video' : ''}${without}`;
+    const shown = tab.redact === false ? ', secrets not hidden' : '';
+    return `Recording ${tabName(tab)}${tab.video ? ' with video' : ''}${shown}${without}`;
   }
   return `Recording ${tabs.length} tabs: ${tabs.map(tabName).join(', ')}`;
 }
@@ -114,12 +119,15 @@ function render(state) {
   startButton.hidden = state.recording;
   stopButton.hidden = !state.recording;
   if (focused) (state.recording ? stopButton : startButton).focus();
-  startButton.disabled = pending || !state.connected || Boolean(state.mismatch) || state.recording || !videoSettingLoaded;
-  // It applies to the next recording, which cannot start until this one
+  startButton.disabled = pending || !state.connected || Boolean(state.mismatch) || state.recording || !settingsLoaded;
+  // They apply to the next recording, which cannot start until this one
   // stops: out of sight meanwhile, as the status says whether this one has
-  // video, but keeping its place so the button below does not move.
-  videoToggle.closest('label').classList.toggle('kept-out', state.recording);
-  videoToggle.disabled = state.recording || !videoSettingLoaded;
+  // video or shows secrets, but keeping their place so the button below
+  // does not move.
+  for (const toggle of [videoToggle, redactToggle]) {
+    toggle.closest('label').classList.toggle('kept-out', state.recording);
+    toggle.disabled = state.recording || !settingsLoaded;
+  }
   stopButton.disabled = pending || !state.recording;
   if (state.lastReport) setText(reportEl, `Last report: ${state.lastReport}`);
   else if (state.reportFailed) setText(reportEl, `No report: ${state.reportFailed}`);
@@ -146,7 +154,11 @@ startButton.addEventListener('click', () =>
   press(
     async () => {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      return tab ? ask({ popup: 'start', tabId: tab.id, video: videoToggle.checked }) : { ok: false, error: 'no active tab' };
+      if (!tab) return { ok: false, error: 'no active tab' };
+      const reply = await ask({ popup: 'start', tabId: tab.id, video: videoToggle.checked, redact: redactToggle.checked });
+      // Off was for this recording: the next one hides secrets unless turned off again.
+      if (reply.ok) redactToggle.checked = true;
+      return reply;
     },
     (reply) => (reply.ok ? null : `Could not start: ${reply.error}`),
   ),
