@@ -352,7 +352,7 @@ impl Redactor {
             }
         }
         let masked = splice(current, changes).or(out);
-        self.with_aws_words(original, masked)
+        self.with_aws_words(original, original, masked)
     }
 
     /// The passes of the text pipeline after the remembered values.

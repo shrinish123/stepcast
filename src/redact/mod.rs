@@ -271,23 +271,24 @@ impl Redactor {
     }
 
     /// `masked`, what a pass of [`Self::adding`] made of `text` (a whole
-    /// entry or URL), with the secret-key-shaped words of `text` masked too
-    /// in an event with an AWS access key ID, as the AWS pass at the end of
-    /// the event masks them: a mask put in the middle of one would leave it
-    /// too short to be found there. Remembered as that pass's are.
-    fn with_aws_words(&mut self, text: &str, masked: Option<String>) -> Option<String> {
+    /// entry or URL) on top of `base`, what the ordinary rules made of it,
+    /// with the secret-key-shaped words of `base` masked too in an event
+    /// with an AWS access key ID, as the AWS pass at the end of the event
+    /// masks them there: a mask put in the middle of one would leave it too
+    /// short to be found. Remembered as that pass's are.
+    fn with_aws_words(&mut self, text: &str, base: &str, masked: Option<String>) -> Option<String> {
         let masked = masked?;
         if !self.aws_event {
             return Some(masked);
         }
-        let mut value = Value::String(text.to_string());
+        let mut value = Value::String(base.to_string());
         let was = std::mem::replace(&mut self.aws_words, true);
         self.adding(|r| r.mask_aws_secrets(&mut value));
         self.aws_words = was;
         let Value::String(words) = value else {
             return Some(masked);
         };
-        if words == text {
+        if words == base {
             return Some(masked);
         }
         match text::masked_ranges(text, &masked).and_then(|extra| text::with_masks(text, &words, extra)) {
@@ -355,7 +356,7 @@ impl Redactor {
             .filter(|merged| *merged != base);
         // In an event with an AWS key ID, its key words are masked over the
         // text as it came, so the masks added do not cut one short.
-        match self.with_aws_words(text, merged) {
+        match self.with_aws_words(text, &base, merged) {
             Some(merged) if merged != base => {
                 self.count += merged
                     .matches(MASK)

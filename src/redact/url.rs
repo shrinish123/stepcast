@@ -117,7 +117,7 @@ impl Redactor {
             return out;
         }
         let masked = self.encoded_url_paths_changed(current);
-        self.with_aws_words(current, masked).or(out)
+        self.with_aws_words(current, current, masked).or(out)
     }
 
     /// The remembered secrets and token shapes written percent-encoded in
