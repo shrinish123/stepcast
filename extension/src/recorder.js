@@ -1181,6 +1181,8 @@ export class Recorder {
       refused: new Set(),
       dropped: 0,
       folded: 0,
+      // What it logged before this is its past, which Chrome sends again as its domains are enabled.
+      since: Date.now(),
     };
     const live = this.isCurrent(session) && !session.stopping;
     if (live && SHARED_TYPES.has(type)) {
@@ -1206,9 +1208,11 @@ export class Recorder {
     session.children.set(sessionId, child);
     const send = (method, commandParams, ms = this.timeouts.start) =>
       withTimeout(chrome.debugger.sendCommand(debuggee, method, commandParams), ms, 'it did not answer');
-    const enables = CHILD_DOMAINS.map(([domain, enable]) => send(`${domain}.enable`, enable));
-    // A worker a frame on another site starts is that frame's child.
+    // A worker a frame on another site starts is that frame's child. Asked
+    // for first, so a worker it runs already is a child before the frame's
+    // Log sends its past, with Chrome's copies of that worker's console.
     const nested = send('Target.setAutoAttach', AUTO_ATTACH).catch(() => {});
+    const enables = CHILD_DOMAINS.map(([domain, enable]) => send(`${domain}.enable`, enable));
     const resumed = waiting
       ? send('Runtime.runIfWaitingForDebugger', undefined, this.timeouts.childResume).catch(() =>
           // Let go of instead, which lets it run too.
@@ -1351,6 +1355,10 @@ export class Recorder {
       return;
     }
     if (CONSOLE_EVENTS.has(method)) {
+      // What it logged before it was followed, which enabling its domains
+      // sends again, is left out, as the tab's is before its recording.
+      const at = params?.timestamp ?? params?.entry?.timestamp;
+      if (Number.isFinite(at) && at < child.since) return;
       // Chrome copies a dedicated worker's console into its frame's Log too,
       // as text: recorded from the worker's own session instead, once.
       if (isWorkerCopy(method, params) && this.leavesOutCopyOf(session, params.entry.workerId)) return;
@@ -1693,7 +1701,8 @@ export class Recorder {
     if (CONSOLE_EVENTS.has(method)) {
       // Chrome copies a dedicated worker's console into its page's Log, as
       // text: recorded from the worker's own session instead, once.
-      if (isWorkerCopy(method, params) && this.leavesOutCopyOf(session, params.entry.workerId)) return;
+      // So is a copy once the stop let go of the workers.
+      if (isWorkerCopy(method, params) && (session.stopping || this.leavesOutCopyOf(session, params.entry.workerId))) return;
       this.postConsole(session, Date.now(), method, params);
     } else if (RECORDED_EVENTS.has(method)) {
       const t = Date.now();

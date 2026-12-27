@@ -3073,7 +3073,7 @@ test("a child's domains are enabled as the tab's, with the same network limits, 
   await recorder.start(tab());
   attachChild('S1', 'iframe', 'https://pay.test/elements?key=pk_live_x#frag');
   await released('S1');
-  assert.deepEqual(childCommands('S1'), ['Network.enable', 'Runtime.enable', 'Log.enable', 'Target.setAutoAttach', 'Runtime.runIfWaitingForDebugger']);
+  assert.deepEqual(childCommands('S1'), ['Target.setAutoAttach', 'Network.enable', 'Runtime.enable', 'Log.enable', 'Runtime.runIfWaitingForDebugger']);
   const network = (id) => fake.targets.find(([method, at]) => method === 'Network.enable' && at === id)[2];
   assert.deepEqual(network('S1'), network(null), 'the same buffer limits');
   assert.deepEqual(fake.targets.find(([m, id]) => m === 'Target.setAutoAttach' && id === 'S1')[2], {
@@ -3447,7 +3447,7 @@ test("a child's commands are sent together, and one whose resume does not come i
   fake.commandGates['Runtime.runIfWaitingForDebugger'] = deferred();
   attachChild('F1', 'iframe', 'https://widget.test/');
   await tick();
-  assert.deepEqual(childCommands('F1'), ['Network.enable', 'Runtime.enable', 'Log.enable', 'Target.setAutoAttach', 'Runtime.runIfWaitingForDebugger'], 'not one after the other');
+  assert.deepEqual(childCommands('F1'), ['Target.setAutoAttach', 'Network.enable', 'Runtime.enable', 'Log.enable', 'Runtime.runIfWaitingForDebugger'], 'not one after the other');
   await until(() => fake.targets.some(([m, id, p]) => m === 'Target.detachFromTarget' && id === null && p.sessionId === 'F1'));
   fake.commandGates['Network.enable'].resolve();
   fake.commandGates['Runtime.runIfWaitingForDebugger'].resolve();
@@ -3549,4 +3549,23 @@ test("Chrome's copies of the console of workers past their cap are left out with
   emitFrom(null, 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: 'password hunter2', workerId: `T-W${cap}` } });
   assert.deepEqual(host.sent, []);
   await recorder.stopAll();
+});
+
+test("what a child logged before it was followed, which Chrome sends again, is left out, and so are worker copies once the stop began", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  attachChild('F1', 'iframe', 'https://widget.test/');
+  await released('F1');
+  host.sent = [];
+  const since = recorder.sessions.get(7).children.get('F1').since;
+  emitFrom('F1', 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: 'password hunter2', timestamp: since - 5000, workerId: 'T-OLD' } });
+  emitFrom('F1', 'Runtime.consoleAPICalled', { type: 'log', timestamp: since - 10, args: [{ type: 'string', value: 'before' }] });
+  emitFrom('F1', 'Runtime.consoleAPICalled', { type: 'log', timestamp: since + 10, args: [{ type: 'string', value: 'after' }] });
+  await until(() => host.sent.length === 1);
+  assert.deepEqual(host.sent.map((m) => m.params.args?.[0]?.value), ['after']);
+  const stopping = recorder.stopAll();
+  emitFrom(null, 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: 'password hunter2', workerId: 'T-W' } });
+  await stopping;
+  assert.equal(host.all.some((m) => m.params?.entry?.text === 'password hunter2'), false);
 });
