@@ -18,6 +18,7 @@ use crate::report::model::{DETAILED_REQUESTS, MAX_TEXT as MAX_BODY_CHARS};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
@@ -484,9 +485,10 @@ impl Tools {
         let image = shots
             .get(file)
             .ok_or_else(|| format!("screenshot {index} ({file}) is missing from the session folder"))?;
-        let size = fs::metadata(image.path())
-            .map_err(|e| format!("reading {file}: {e}"))?
-            .len();
+        // Sized and read through one handle, which is never a link's.
+        let failed = |e: std::io::Error| format!("reading {file}: {e}");
+        let mut shot_file = image.open().map_err(failed)?;
+        let size = shot_file.metadata().map_err(failed)?.len();
         if size > MAX_SCREENSHOT_BYTES {
             let path = std::path::absolute(image.path()).unwrap_or_else(|_| image.path().to_path_buf());
             return Err(format!(
@@ -496,7 +498,8 @@ impl Tools {
                 path.display()
             ));
         }
-        let bytes = fs::read(image.path()).map_err(|e| format!("reading {file}: {e}"))?;
+        let mut bytes = Vec::new();
+        shot_file.read_to_end(&mut bytes).map_err(failed)?;
         // By its bytes: they are what the agent's client decodes.
         let format =
             ImageFormat::sniff(&bytes).ok_or_else(|| format!("{file} is neither a WebP nor a JPEG"))?;

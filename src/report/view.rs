@@ -416,6 +416,7 @@ impl ReportPage<'_> {
         match class {
             "nav" => "i-arrow-forward",
             "shot" => "i-camera",
+            "note" => "i-edit-note",
             "problem" => "i-error",
             _ => "i-info",
         }
@@ -687,9 +688,9 @@ fn stats(rec: &Recording) -> Vec<Stat> {
         href,
         problems: false,
     };
-    vec![
+    let mut stats = vec![
         stat("Duration", seconds(rec.duration()), None),
-        stat("Steps", count(rec.steps()), Some("#steps")),
+        stat("Steps", count(rec.action_steps()), Some("#steps")),
         stat("Requests", count(rec.totals.requests), Some("#network")),
         Stat {
             alert: failed > 0,
@@ -706,7 +707,12 @@ fn stats(rec: &Recording) -> Vec<Stat> {
             rec.redactions.map_or_else(|| NONE.to_string(), count),
             None,
         ),
-    ]
+    ];
+    // Counted apart from the steps, as MCP does.
+    if rec.totals.notes > 0 {
+        stats.insert(2, stat("Notes", count(rec.totals.notes), Some("#steps")));
+    }
+    stats
 }
 
 fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<TimelineRow> {
@@ -772,18 +778,8 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<Timel
                     ..plain(&number.to_string(), "step", title, detail)
                 }
             }
-            Entry::Note { text, .. } => {
-                number += 1;
-                TimelineRow {
-                    numbered: true,
-                    ..plain(
-                        &number.to_string(),
-                        "note",
-                        truncate(text, MAX_TIMELINE_TEXT),
-                        "Note".into(),
-                    )
-                }
-            }
+            // Not numbered: a note is not a step.
+            Entry::Note { text, .. } => plain("", "note", truncate(text, MAX_TIMELINE_TEXT), "Note".into()),
             Entry::Navigation {
                 url, count, first, ..
             } => {
@@ -2340,6 +2336,39 @@ mod tests {
             ]
         );
         assert_eq!(page.stats.iter().find(|s| s.label == "Steps").unwrap().value, "4");
+    }
+
+    #[test]
+    fn notes_are_counted_apart_from_steps_and_not_numbered() {
+        let mark = Record::Mark {
+            t: 1_766_570_400_200.0,
+            text: "checked the total".into(),
+        };
+        let records = [
+            session_start(),
+            step_at(1_766_570_400_100.0),
+            mark,
+            step_at(1_766_570_400_300.0),
+        ];
+        let (rec, html) = page(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        let markers: Vec<_> = page
+            .timeline
+            .iter()
+            .map(|r| (r.class, r.marker.as_str(), r.numbered))
+            .collect();
+        assert_eq!(
+            markers,
+            [("step", "1", true), ("note", "", false), ("step", "2", true)]
+        );
+        assert_eq!(page.stat("Steps"), "2");
+        assert_eq!(page.stat("Notes"), "1");
+        assert_eq!(page.step_count(), "2");
+        assert!(html.contains(r#"<span class="marker icon i-edit-note" aria-hidden="true">"#));
+
+        let (rec, _) = self::page(&[session_start()], None);
+        let page = ReportPage::new(&rec, &|_| None);
+        assert!(page.stats.iter().all(|stat| stat.label != "Notes"));
     }
 
     /// A request of `kind` from `from` to `to` ms after the recording started, unfinished without `to`.
