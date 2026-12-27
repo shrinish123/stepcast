@@ -239,8 +239,7 @@ impl DigitRun {
             let mut plain = [0u32; 2];
             let mut doubled = [0u32; 2];
             let mut count = 0usize;
-            for last in first..self.groups.len() {
-                let group = &self.groups[last];
+            for group in &self.groups[first..] {
                 if count + group.len() > 19 {
                     break;
                 }
@@ -331,7 +330,9 @@ impl Redactor {
         if !text.contains('%') || !text.contains('/') {
             return None;
         }
-        let mut out = None;
+        let premasked = self.aws_words_first(text);
+        let text = premasked.as_deref().unwrap_or(text);
+        let mut out = premasked.clone();
         if text.contains("://") {
             let mut changes = Vec::new();
             for caps in rules::URL_IN_TEXT.captures_iter(text) {

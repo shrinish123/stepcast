@@ -250,6 +250,23 @@ impl Redactor {
         out
     }
 
+    /// In an event with an AWS access key ID, `text` (a whole entry or URL)
+    /// with its secret-key-shaped words masked, as the AWS pass at the end
+    /// of the event masks them, before a pass of [`Self::adding`] masks in
+    /// it: a mask in the middle of one would leave it too short to be
+    /// found. `None` when there is none.
+    fn aws_words_first(&mut self, text: &str) -> Option<String> {
+        if !self.aws_event {
+            return None;
+        }
+        let mut value = Value::String(text.to_string());
+        self.mask_aws_secrets(&mut value);
+        match value {
+            Value::String(masked) if masked != text => Some(masked),
+            _ => None,
+        }
+    }
+
     /// Whether a pass of [`Self::adding`] that changes what later passes of
     /// the same entry read may mask now; when not, it notes that it would.
     fn may_add(&mut self) -> bool {

@@ -802,19 +802,31 @@ fn pr_83_review_graphql_query_strings_mask_at_least_what_main_does() {
 
 #[test]
 fn pr_83_review_an_encoded_secret_does_not_cut_an_aws_key_short() {
-    // The remembered value starts right after an AWS secret-key-shaped word,
-    // inside its last character's run: masking it first would leave the
-    // word one short of 40 characters.
-    let mut r = Redactor::new();
-    let _ = r.redact_body(r#"{"password":"Zx81Kq0Pw2LmNb7Vc6Xz"}"#, Some("application/json"));
-    let mut params = json!({"requestId": "1", "request": {"method": "GET", "headers": {"X-Id": "AKIAIOSFODNN7EXAMPLE"},
-        "url": "https://x.test/k/abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL/Z%78%38%31Kq0Pw2LmNb7Vc6Xz"}});
-    let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut params);
-    let out = params.to_string();
-    assert!(
-        !out.contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL") && !out.contains("Kq0Pw2"),
-        "{out}"
-    );
+    // The remembered value starts at the last character of an AWS
+    // secret-key-shaped word: masking it first would leave the word one
+    // short of 40 characters. Also with the word starting in the host.
+    for (url, remembered, word) in [
+        (
+            "https://x.test/k/a,abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL/Z%78%38%31Kq0Pw2LmNb7Vc6Xz",
+            "Zx81Kq0Pw2LmNb7Vc6Xz",
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL",
+        ),
+        (
+            "http://x.test/482913/Zx81Kq0Pw2LmNb7Vc6Xz482913/r%252D9f8e7d6c5b4a",
+            "r-9f8e7d6c5b4a",
+            "Zx81Kq0Pw2LmNb7Vc6Xz482913",
+        ),
+    ] {
+        let mut r = Redactor::new();
+        let _ = r.redact_body(
+            &format!(r#"{{"password":"{remembered}"}}"#),
+            Some("application/json"),
+        );
+        let mut params = json!({"requestId": "1", "request": {"method": "GET", "headers": {"X-Id": "AKIAIOSFODNN7EXAMPLE"}, "url": url}});
+        let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut params);
+        let out = params.to_string();
+        assert!(!out.contains(word) && !out.contains(&remembered[6..]), "{out}");
+    }
 }
 
 #[test]

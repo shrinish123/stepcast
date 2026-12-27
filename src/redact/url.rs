@@ -110,12 +110,15 @@ impl Redactor {
             return out;
         }
         let current = out.as_deref().unwrap_or(url);
-        let encoded = if has_opaque_scheme(current) {
-            self.encoded_paths_in_text_changed(current)
-        } else {
-            self.encoded_url_paths_changed(current)
-        };
-        encoded.or(out)
+        if has_opaque_scheme(current) {
+            return self.encoded_paths_in_text_changed(current).or(out);
+        }
+        if !current.contains('%') {
+            return out;
+        }
+        let premasked = self.aws_words_first(current);
+        let current = premasked.as_deref().unwrap_or(current);
+        self.encoded_url_paths_changed(current).or(premasked).or(out)
     }
 
     /// The remembered secrets and token shapes written percent-encoded in
@@ -467,23 +470,6 @@ impl Redactor {
     }
 
     fn encoded_secrets_masked(&mut self, path: &str) -> Option<String> {
-        // In an event with an AWS access key ID, its secret-key-shaped words
-        // first, as the AWS pass at the end of the event masks them: a mask
-        // put in the middle of one would leave it too short to be found.
-        if self.aws_event {
-            let mut value = serde_json::Value::String(path.to_string());
-            self.mask_aws_secrets(&mut value);
-            if let serde_json::Value::String(masked) = value
-                && masked != path
-            {
-                let more = self.encoded_secrets_in(&masked);
-                return Some(more.unwrap_or(masked));
-            }
-        }
-        self.encoded_secrets_in(path)
-    }
-
-    fn encoded_secrets_in(&mut self, path: &str) -> Option<String> {
         let (decoded, offsets) = decode_with_offsets(path)?;
         // Each span, and whether it is a remembered value.
         let mut spans: Vec<(Range<usize>, bool)> = self
