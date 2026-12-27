@@ -479,8 +479,10 @@ impl Redactor {
         }
         // Only in a text read on its own: inside another value (a query
         // value, a cookie, a stylesheet) the reading of the outer one goes by
-        // what this text's passes leave, as it always did.
-        if self.nesting == 0 && text.contains("%25") {
+        // what this text's passes leave, as it always did; and not in an
+        // event with an AWS access key ID, whose 40-character words are
+        // masked after its texts, as the passes above leave them.
+        if self.nesting == 0 && !self.aws_event && text.contains("%25") {
             let twice = ["%257b%2522", "%255b%257b", "%255b%2522", "%253d"];
             let runs: Vec<Range<usize>> = PERCENT_RUN
                 .captures_iter(text)
