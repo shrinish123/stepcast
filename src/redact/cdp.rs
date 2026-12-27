@@ -288,6 +288,18 @@ fn worker_console_text(r: &mut Redactor, text: &str) -> Option<String> {
     // What to mask.
     let mut spans: Vec<Range<usize>> = Vec::new();
     let mut values = vec![false; pieces.len()];
+    // An object as JavaScript prints it, `[object Object]`, is two words and
+    // no value: taken as values already, and never masked.
+    let mut objects = vec![false; pieces.len()];
+    for i in 1..pieces.len() {
+        let kind = word(i).strip_suffix(']').unwrap_or_default();
+        if word(i - 1) == "[object" && !kind.is_empty() && kind.bytes().all(|b| b.is_ascii_alphabetic()) {
+            objects[i - 1] = true;
+            objects[i] = true;
+            values[i - 1] = true;
+            values[i] = true;
+        }
+    }
 
     // A format string's labelled placeholders take the words after it.
     let mut text_start = 0;
@@ -309,7 +321,7 @@ fn worker_console_text(r: &mut Redactor, text: &str) -> Option<String> {
             .filter(|pair| pair == b"  ")
             .count();
         let after = (0..pieces.len()).filter(|&i| pieces[i].start > text_start);
-        for i in after.skip(nth.saturating_sub(empty)) {
+        for i in after.skip(nth.saturating_sub(empty)).filter(|&i| !objects[i]) {
             values[i] = true;
             spans.push(pieces[i].clone());
         }
@@ -1366,6 +1378,8 @@ mod tests {
             "token NaN",
             "token 0",
             "token [object Object]",
+            "token %o [object Object]",
+            "password [object Map] [object Object]",
         ] {
             let mut r = Redactor::new();
             assert_eq!(worker_text(&mut r, text), text);
