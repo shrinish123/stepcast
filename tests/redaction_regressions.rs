@@ -872,3 +872,70 @@ fn worker_console_copied_into_log_entries() {
     }
     assert_eq!(log("password reset email sent"), "password reset email sent");
 }
+
+/// The PR #83 round-2 review's repros: in an event with an AWS key ID, the
+/// added masks must not hide part of a key word main masks and remembers.
+#[test]
+fn pr_83_round_2_aws_words_beside_added_masks_are_masked_and_remembered() {
+    // A log text with an apiKey, a GraphQL Variables pair and an AKIA ID,
+    // then a later event that shows the 40-character word on its own.
+    let mut r = Redactor::new();
+    let mut log = json!({"entry": {"text": "s://apiKey=/reset/FXHl6doH.png/646?u180.png&query=secret%3A%24A&Variables=1a16be17543249e5c0ef19695e60b6496166b640\nAKIACWO5HYU7CHB3Y6AX"}});
+    let _ = r.redact_cdp_event("Log.entryAdded", &mut log);
+    let mut later = json!({"url": "https://x.test/p/1a16be17543249e5c0ef19695e60b6496166b640"});
+    let _ = r.redact_cdp_event("Page.navigatedWithinDocument", &mut later);
+    assert_eq!(later["url"], "https://x.test/p/[redacted]");
+
+    let mut r = Redactor::new();
+    let mut log = json!({"entry": {"text": "s://a.test/?apiKey=/r/x.png&query=secret%3A%24A&Variables=1&k=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY AKIAIOSFODNN7EXAMPLE"}});
+    let _ = r.redact_cdp_event("Log.entryAdded", &mut log);
+    assert!(!log.to_string().contains("wJalrXUtnFEMI"), "{log}");
+    assert_eq!(
+        r.redact_text("later wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+        "later [redacted]"
+    );
+
+    // A remembered password, an AKIA URL and an encoded form body.
+    let mut r = Redactor::new();
+    let _ = r.redact_body(r#"{"password": "Tr0ub4dor&913x"}"#, Some("application/json"));
+    let mut sent = json!({"request": {"url": "AKIAPZTHR3JW5GQI7WX2", "headers": {"Content-Type": "x-www-form-urlencoded"},
+        "postData": "%2Fe%2FD26u0pPLyiatxi1bYY1XEntFNejugLkbnuPj%25Tr0ub4dor%25252526913x"}});
+    let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut sent);
+    assert!(
+        !sent.to_string().contains("D26u0pPLyiatxi1bYY1XEntFNejugLkbnuPj"),
+        "{sent}"
+    );
+}
+
+#[test]
+fn pr_83_round_2_added_passes_do_not_change_an_ordinary_rules_decision() {
+    // A URL inside a query value is opened only to see whether it holds a
+    // secret: the passes that mask more do not run there, so the value is
+    // kept, as on main (the secret is encoded twice inside it, past what the
+    // ordinary rules decode).
+    let mut r = Redactor::new();
+    let _ = r.redact_body(
+        r#"{"password": "correct horse battery"}"#,
+        Some("application/json"),
+    );
+    let url =
+        "https://a.test/r?next=https%3A%2F%2Fb.test%2Fu%2Fcorrect%2520horse%2520battery%2Fa.png&lang=en";
+    assert_eq!(r.redact_url(url), url);
+}
+
+#[test]
+fn pr_83_round_2_added_values_do_not_push_out_ordinary_ones() {
+    // A password the ordinary rules remembered, then more values than the
+    // memory keeps that only the GraphQL pass remembers: the password is
+    // still masked, as it is on main.
+    let mut r = Redactor::new();
+    let _ = r.redact_body(r#"{"password": "hunter2-ordinary-9"}"#, Some("application/json"));
+    for i in 0..1500 {
+        let body = format!(
+            r#"{{"query": "mutation($v: String) {{ login(token: $v) }}", "variables": {{"v": "tok-{i:05}-a1b2c3d4e5"}}}}"#
+        );
+        let _ = r.redact_body(&body, Some("application/json"));
+    }
+    assert_eq!(r.redact_text("pw hunter2-ordinary-9"), "pw [redacted]");
+    assert_eq!(r.redact_text("tok-01499-a1b2c3d4e5"), "[redacted]");
+}
