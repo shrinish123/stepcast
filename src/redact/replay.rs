@@ -3919,14 +3919,8 @@ mod tests {
                 mutation_at(t, json!({"texts": [{"id": 24, "value": &rest[..end]}]})),
             );
         }
-        assert!(
-            sent.iter().any(|(id, _)| *id == 22),
-            "the first settled: {sent:?}"
-        );
-        assert!(
-            sent.iter().all(|(id, _)| *id != 24),
-            "the one held is not sent: {sent:?}"
-        );
+        // The line settles as a whole: nothing of it while it is typed.
+        assert!(sent.is_empty(), "{sent:?}");
         // Once it settles, both are masked where the card lies.
         let settled = r.settle_replay_edits(&mut page, f64::INFINITY).expect("settled");
         let last = texts_of(&settled);
@@ -3938,6 +3932,36 @@ mod tests {
             last.iter().any(|(id, t)| *id == 24 && !t.contains("0343")),
             "{last:?}"
         );
+    }
+
+    #[test]
+    fn adv7_a_card_typed_a_character_a_node_shows_nothing_until_the_line_settles() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(&mut r, &mut page, editor_line(&["card "]));
+        let mut sent = Vec::new();
+        for (k, c) in "4539 1488 0343 6467".chars().enumerate() {
+            let t = 3000 + 700 * k as u64;
+            if let Some(settled) = r.settle_replay_edits(&mut page, t as f64) {
+                sent.extend(texts_of(&settled));
+            }
+            let id = 100 + 2 * k as u64;
+            redact(
+                &mut r,
+                &mut page,
+                mutation_at(
+                    t,
+                    json!({"adds": [
+                        {"parentId": 20, "nextId": null, "node": element(id, "span", json!({}), vec![])},
+                        {"parentId": id, "nextId": null, "node": text(id + 1, &c.to_string())},
+                    ]}),
+                ),
+            );
+        }
+        assert!(sent.is_empty(), "{sent:?}");
+        let settled = r.settle_replay_edits(&mut page, f64::INFINITY).expect("settled");
+        let shown: String = texts_of(&settled).into_iter().map(|(_, t)| t).collect();
+        assert!(!shown.contains("4539") && !shown.contains('8'), "{shown}");
     }
 
     #[test]
