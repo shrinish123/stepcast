@@ -129,6 +129,9 @@ pub(super) struct Edits {
     pending: ById<Hold>,
     /// No node of `pending` settles before this.
     next_due: f64,
+    /// For each line with nodes held, when the last of them settles (or
+    /// later, for one that went since): the others on it wait for that.
+    busy: ById<f64>,
     /// For a node whose text was sent with masks a secret read across nodes
     /// put in (its cuts), those cuts, while its text stays the same: a node
     /// sent again keeps them, whatever the text read around it then.
@@ -161,6 +164,8 @@ struct Hold {
     last: f64,
     /// It settles at [`MAX_HOLD_MS`], still changing: its last word stays held.
     capped: bool,
+    /// Its line: the element around it that breaks a line, or the editor.
+    line: u64,
 }
 
 /// Text nodes settling, read out of the page: their text in context, and
@@ -356,13 +361,19 @@ impl Edits {
     /// it changes again, and [`MAX_HOLD_MS`] after its first change at most.
     pub(super) fn touch(&mut self, editor: u64, node: u64, now: f64) {
         let was_empty = self.pending.is_empty();
+        if was_empty {
+            self.busy.clear();
+        }
+        let line = self.line_of(node, editor);
         let hold = self.pending.entry(node).or_insert(Hold {
             editor,
             due: f64::NEG_INFINITY,
             first: now,
             last: now,
             capped: false,
+            line,
         });
+        hold.line = line;
         let old = hold.due;
         let rest = on_grid(now + SETTLE_MS);
         hold.editor = editor;
@@ -374,6 +385,8 @@ impl Edits {
             rest
         };
         let due = hold.due;
+        let busy = self.busy.entry(line).or_insert(due);
+        *busy = busy.max(due);
         if was_empty {
             self.next_due = due;
         } else if old == self.next_due && due > old {
@@ -725,10 +738,37 @@ impl ReplayPage {
             partial,
             ..Settling::default()
         };
+        // A line settles as a whole: while a node on it is still being typed
+        // into (a character a node, as some editors write), the others wait
+        // for it, up to their own cap, as one node's text waits for its next
+        // keystroke. A line elsewhere (a word counter) holds nothing back.
+        let mut put_off = false;
+        if until.is_finite() {
+            let busy = &self.edits.busy;
+            let (waiting, now): (Vec<_>, Vec<_>) = due.into_iter().partition(|(_, hold)| {
+                !hold.capped && busy.get(&hold.line).is_some_and(|&last| last > until)
+            });
+            for (id, hold) in waiting {
+                let last = self.edits.busy[&hold.line];
+                let cap = hold.first + MAX_HOLD_MS;
+                settling.changed.remove(&id);
+                self.edits.pending.insert(
+                    id,
+                    Hold {
+                        due: last.min(cap),
+                        capped: cap < last,
+                        ..hold
+                    },
+                );
+                put_off = true;
+            }
+            due = now;
+        }
+        if put_off {
+            self.edits.next_due = self.edits.first_due();
+        }
         let mut read: HashSet<u64> = HashSet::new();
         let mut reader = Reader::default();
-        let holds: HashMap<u64, Hold> = due.iter().copied().collect();
-        let mut put_off = false;
         for (id, hold) in due {
             if read.contains(&id) {
                 continue;
@@ -742,53 +782,7 @@ impl ReplayPage {
             }
             let chunk = self.read_around(id, hold.editor, &settling.changed, &read, &mut reader);
             read.extend(chunk.spans.iter().map(|(id, ..)| *id));
-            // A line settles as a whole: while a node read with these is
-            // still being typed into (a character a node, as some editors
-            // write), they wait for it, up to their own cap, as one node's
-            // text waits for its next keystroke. A line elsewhere does not
-            // hold them back.
-            let still = chunk
-                .spans
-                .iter()
-                .filter(|(id, ..)| !settling.changed.contains(id))
-                .filter_map(|(id, ..)| self.edits.pending.get(id))
-                .map(|hold| hold.due)
-                .fold(f64::NEG_INFINITY, f64::max);
-            if until.is_finite() && still > until {
-                let waiting: Vec<u64> = chunk
-                    .spans
-                    .iter()
-                    .map(|(id, ..)| *id)
-                    .filter(|id| holds.get(id).is_some_and(|hold| !hold.capped))
-                    .collect();
-                if waiting.len()
-                    == chunk
-                        .spans
-                        .iter()
-                        .filter(|(id, ..)| holds.contains_key(id))
-                        .count()
-                {
-                    for id in waiting {
-                        let hold = holds[&id];
-                        let cap = hold.first + MAX_HOLD_MS;
-                        settling.changed.remove(&id);
-                        self.edits.pending.insert(
-                            id,
-                            Hold {
-                                due: still.min(cap),
-                                capped: cap < still,
-                                ..hold
-                            },
-                        );
-                    }
-                    put_off = true;
-                    continue;
-                }
-            }
             settling.chunks.push(chunk);
-        }
-        if put_off {
-            self.edits.next_due = self.edits.first_due();
         }
         settling.held = read
             .into_iter()
