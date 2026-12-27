@@ -991,7 +991,11 @@ pub fn write(path: &Path, scale: usize, session: &str) -> Stats {
     s.rotate_credentials();
     s.frame(&json!({"type": "hello", "version": "bench", "protocol": stepcast::protocol::PROTOCOL, "requests": true}));
     let t = s.tick(0);
-    s.frame(&json!({"type": "session-start", "session": session, "t": t, "url": "https://app.example.test/projects/42/builds?tab=changes", "title": "Builds"}));
+    let mut start = json!({"type": "session-start", "session": session, "t": t, "url": "https://app.example.test/projects/42/builds?tab=changes", "title": "Builds"});
+    if redaction_off() {
+        start["redact"] = json!(false);
+    }
+    s.frame(&start);
     let t = s.tick(5);
     s.frame(&json!({"type": "video-start", "session": session, "t": t, "source": "tab", "mime": "video/webm;codecs=vp9"}));
 
@@ -1063,12 +1067,19 @@ pub fn write(path: &Path, scale: usize, session: &str) -> Stats {
 
 /// The frames file of `scale` in `dir`, written first unless a file of this
 /// [`VERSION`] is there already.
+/// Whether the session is recorded with redaction off
+/// (`STEPCAST_BENCH_NO_REDACT=1`), to time a recording that skips it.
+fn redaction_off() -> bool {
+    std::env::var_os("STEPCAST_BENCH_NO_REDACT").is_some_and(|v| v == "1")
+}
+
 pub fn cached(dir: &Path, scale: usize, session: &str) -> (PathBuf, Stats) {
     fs::create_dir_all(dir).unwrap();
     // The protocol is in the name too: the `hello` says it, and a host of
     // another protocol notes the mismatch in the session it writes.
     let protocol = stepcast::protocol::PROTOCOL;
-    let path = dir.join(format!("frames-{scale}x-v{VERSION}-p{protocol}.bin"));
+    let off = if redaction_off() { "-off" } else { "" };
+    let path = dir.join(format!("frames-{scale}x-v{VERSION}-p{protocol}{off}.bin"));
     let stats_path = path.with_extension("json");
     if let (true, Ok(text)) = (path.is_file(), fs::read_to_string(&stats_path))
         && let Ok(stats) = serde_json::from_str(&text)

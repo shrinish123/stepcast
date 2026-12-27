@@ -433,7 +433,7 @@
 
 
 
-<footer><p class="footer-text">Known secrets in text were redacted. Screenshots{% if video.is_some() %}, the video{% endif %} and page images are not redacted. <a href="#{{ self.redaction_id() }}">About redaction</a></p></footer>
+<footer><p class="footer-text">{% if unredacted %}Nothing in this report was redacted.{% else %}Known secrets in text were redacted. Screenshots{% if video.is_some() %}, the video{% endif %} and page images are not redacted.{% endif %} <a href="#{{ self.redaction_id() }}">About redaction</a></p></footer>
 </main>
 <script type="application/octet-stream" id="network-data">{{ network|safe }}</script>
 <script type="application/octet-stream" id="console-data">{{ console|safe }}</script>

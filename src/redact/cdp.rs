@@ -1033,7 +1033,7 @@ fn joined_entries(entries: Option<&Value>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{KNOWN, Map, Redactor, Value, Verdict, apply_rules, is_known};
+    use super::{KNOWN, Map, Value, apply_rules, is_known};
     use base64::Engine as _;
 
     /// Decoding a chunk at a time says what decoding the whole text does,

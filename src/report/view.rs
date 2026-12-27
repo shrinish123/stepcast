@@ -187,6 +187,8 @@ pub struct ReportPage<'a> {
     pub video: Option<VideoView>,
     /// The Info pane: where and how the session was recorded.
     pub info: Vec<super::info::InfoGroup>,
+    /// Recorded with redaction off: the footer says nothing was redacted.
+    pub unredacted: bool,
 }
 
 pub struct TimelineRow {
@@ -248,6 +250,7 @@ impl<'a> ReportPage<'a> {
             request_count: rec.requests.len(),
             console_count: rec.console.len(),
             rec: std::marker::PhantomData,
+            unredacted: rec.unredacted,
             start_ms: rec.started_at.round() as i64,
             open_at: opening_at(rec, None),
             replay: None,
@@ -1508,6 +1511,16 @@ mod tests {
         let page = ReportPage::new(&rec, &|_| None);
         assert_eq!(page.notices.len(), 2);
         assert_eq!(page.notices[0], SECRETS_SHOWN);
+        let html = page.render().unwrap();
+        assert!(html.contains("Nothing in this report was redacted."));
+        assert!(!html.contains("Known secrets in text were redacted."));
+        let redaction = page
+            .info
+            .iter()
+            .flat_map(|group| &group.rows)
+            .find(|row| row.label == "Redaction")
+            .expect("redaction row");
+        assert!(redaction.value.starts_with("Off for this recording"));
     }
 
     #[test]

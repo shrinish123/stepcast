@@ -127,7 +127,12 @@ fn kept_body(request: &Request) -> Option<&str> {
 
 /// The log's fields but its entries, which go before its comment.
 fn head(rec: &Recording) -> Value {
-    let mut comment = "Recorded and redacted by stepcast.".to_owned();
+    let mut comment = if rec.unredacted {
+        "Recorded by stepcast with redaction off: nothing in it is masked."
+    } else {
+        "Recorded and redacted by stepcast."
+    }
+    .to_owned();
     if !rec.bodies_recorded {
         comment.push_str(" Response bodies were not recorded in this session.");
     }

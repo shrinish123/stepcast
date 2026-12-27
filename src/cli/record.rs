@@ -259,9 +259,9 @@ mod tests {
         let (_tmp, socket, _host) = fake_host(ControlResponse::Ok {
             limits: limits.clone(),
         });
-        assert_eq!(start(&socket, None, true).unwrap(), limits);
+        assert_eq!(start(&socket, None, true, true).unwrap(), limits);
         let (_tmp, socket, _host) = fake_host(ControlResponse::ok());
-        assert!(start(&socket, None, false).unwrap().is_empty());
+        assert!(start(&socket, None, false, true).unwrap().is_empty());
     }
 
     /// A CLI or MCP server from before `limits` (a long-lived MCP server
@@ -289,7 +289,7 @@ mod tests {
     #[test]
     fn start_asks_for_video_when_told_to() {
         let (_tmp, socket, host) = fake_host(ControlResponse::ok());
-        start(&socket, None, true).unwrap();
+        start(&socket, None, true, true).unwrap();
         assert_eq!(
             sent(host),
             ControlRequest::Start {
