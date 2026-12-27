@@ -55,7 +55,6 @@
 #![allow(clippy::collapsible_if)]
 
 use super::html::EscapeMap;
-use super::memory::Recall;
 use super::rules::{self, KeyContext, ProseRule};
 use super::{MASK, MAX_NESTING, Redactor, is_masked, url};
 use aho_corasick::AhoCorasick;
@@ -367,9 +366,12 @@ impl Redactor {
         // others leave, never fed to them: a pass that masks a run glued to
         // the next key (`…%257Dsession=…`, `#/reset/<token>pin=…`) or cuts a
         // private key in two must not keep the others from finding them.
-        let count = self.count;
+        // They mask this text only: what they find is not remembered, so the
+        // memory learns what it always did, from the passes above.
+        let (count, dry_run) = (self.count, self.dry_run);
+        self.dry_run = true;
         let added = self.added_masks(text);
-        self.count = count;
+        (self.count, self.dry_run) = (count, dry_run);
         if added.is_empty() {
             return out;
         }
@@ -443,8 +445,8 @@ impl Redactor {
     /// is: hash-router routes (`#/reset/<token>`), passwords told in a
     /// sentence ("Your password is hunter22"), runs percent-encoded twice
     /// (`token%253D…`), and `key: value` pairs with a separator written as an
-    /// entity or in full width (`password&#58; …`). What they find is
-    /// remembered; the caller counts the masks they add.
+    /// entity or in full width (`password&#58; …`). The caller counts the
+    /// masks they add.
     fn added_masks(&mut self, text: &str) -> Vec<Range<usize>> {
         let mut ranges = Vec::new();
         let bytes = text.as_bytes();
@@ -471,7 +473,6 @@ impl Redactor {
                     .trim_start_matches([' ', '\t'])
                     .starts_with([':', '=']);
                 if !names_a_key && !secret.contains(MASK) && rules::is_password_in_prose(secret) {
-                    self.remember_as(secret, rules::recall_for("password"));
                     ranges.push(found.range());
                 }
             }
@@ -483,8 +484,7 @@ impl Redactor {
                 .filter_map(|caps| caps.get(1).map(|run| run.range()))
                 .collect();
             for run in runs {
-                let encoded = &text[run.clone()];
-                let lower = encoded.to_ascii_lowercase();
+                let lower = text[run.clone()].to_ascii_lowercase();
                 if twice.iter().any(|escape| lower.contains(escape))
                     && self.holds_encoded_secret(&Run {
                         text,
@@ -492,17 +492,17 @@ impl Redactor {
                         end: run.end,
                     })
                 {
-                    self.remember_as(encoded, Recall::IfTokenLike);
                     ranges.push(run);
                 }
             }
         }
         if has_written_separator(text) && super::html::fits(text) {
             let (decoded, offsets) = decode_entities(text, &ENTITIES);
-            for (span, key) in key_value_spans(&decoded) {
-                self.remember_key_value(&key, &decoded[span.clone()]);
-                ranges.push(offsets.source(span.start)..offsets.source(span.end));
-            }
+            ranges.extend(
+                key_value_spans(&decoded)
+                    .into_iter()
+                    .map(|(span, _)| offsets.source(span.start)..offsets.source(span.end)),
+            );
         }
         ranges
     }
@@ -862,26 +862,24 @@ impl Redactor {
         let mut last = 0;
         for ((key, secret), span) in secrets.iter().zip(spans) {
             out.push_str(&text[last..span.start]);
-            self.remember_key_value(key, secret);
-            self.count += 1;
-            out.push_str(MASK);
+            // A passphrase read over several words (`swordfish sent to
+            // server`, bare, under a key that is not a phrase's) is
+            // remembered by its first word, the value a one-word reading
+            // has: the memory learns what it always did.
+            let quoted = text[..span.start].ends_with(['"', '\'']);
+            let remembered = match secret.split_once(' ') {
+                Some((first, _))
+                    if !quoted && rules::may_hold_passphrase(key) && !rules::is_phrase_key(key) =>
+                {
+                    first
+                }
+                _ => secret,
+            };
+            out.push_str(&self.mask_key(key, remembered));
             last = span.end;
         }
         out.push_str(&text[last..]);
         Some(out)
-    }
-
-    /// Remembers the secret of a `key: value` pair as its key allows. A
-    /// passphrase read over several words (`swordfish sent to server`) has
-    /// its first word, the value as a one-word reading would have it,
-    /// remembered too.
-    fn remember_key_value(&mut self, key: &str, secret: &str) {
-        self.remember_as(secret, rules::recall_for(key));
-        if let Some((first, _)) = secret.split_once(' ')
-            && rules::may_hold_passphrase(key)
-        {
-            self.remember_as(first, rules::recall_for(key));
-        }
     }
 }
 
