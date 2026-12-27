@@ -748,12 +748,13 @@ impl ReplayPage {
                 if !self.edits.texts.contains_key(&id) || self.edits.pending.contains_key(&id) {
                     continue;
                 }
-                let capped = until.is_finite() && parked.cap <= until;
+                // Whole nodes, done with: what is still being typed on the
+                // line is in a node held on its own.
                 due.push((
                     id,
                     Hold {
                         due: parked.due,
-                        capped,
+                        capped: false,
                         ..hold
                     },
                 ));
