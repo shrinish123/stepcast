@@ -126,8 +126,6 @@ pub struct VideoView {
     /// When the video's first frame was recorded, in milliseconds after the
     /// recording started: a step at `at` is at `at - offset` in the video.
     pub offset: i64,
-    /// "4:05, by tab capture".
-    pub caption: String,
 }
 
 impl VideoView {
@@ -229,6 +227,9 @@ pub struct TimelineRow {
     pub title: String,
     /// Empty when there is nothing more to say.
     pub detail: String,
+    /// More about the row, for its tooltip: how long a screenshot waited
+    /// for the page to settle. Empty for none.
+    pub hint: String,
     /// Written out as a `data:` URL while the page renders.
     pub image: Option<Image>,
     /// A note's screenshot, which the budget does not thin out.
@@ -338,7 +339,6 @@ impl<'a> ReportPage<'a> {
         self.video = Some(VideoView {
             src,
             offset: (video.started_at - start).round() as i64,
-            caption: format!("{}, by {}", seconds(end - video.started_at), video.source.label()),
         });
         self
     }
@@ -404,14 +404,9 @@ impl<'a> ReportPage<'a> {
 
 /// What a replay in the report leaves out.
 fn replay_notices(rec: &Recording, packed: &Packed) -> Vec<String> {
-    // stepcast makes no request the page did not, so it has a copy only of
-    // what the page received while the debugger was attached.
-    let mut notices = vec![
-        "The replay shows the images, fonts and stylesheets the page loaded while it was recorded \
-         with Chrome's debugger. What the page had loaded before recording started shows as empty \
-         boxes, and its text in another font."
-            .to_string(),
-    ];
+    // What every replay leaves out (what the page loaded before recording
+    // started) is said in the Info pane: a reader can do nothing about it.
+    let mut notices = Vec::new();
     let meta = rec.replay.as_ref();
     if let Some(stopped) = meta.and_then(|meta| meta.stopped_at) {
         notices.push(format!(
@@ -456,16 +451,12 @@ impl ReportPage<'_> {
     }
 
     /// A summary tile's value, by its label: "1:40.5" for "Duration".
+    #[cfg(test)]
     fn stat(&self, label: &str) -> &str {
         self.stats
             .iter()
             .find(|stat| stat.label == label)
             .map_or(NONE, |stat| stat.value.as_str())
-    }
-
-    /// The count on the Steps tab of the panel beside the player.
-    fn step_count(&self) -> &str {
-        self.stat("Steps")
     }
 
     /// Console rows marked as problems, for the dot on the Console tab.
@@ -767,19 +758,22 @@ fn stats(rec: &Recording) -> Vec<Stat> {
         href,
         problems: false,
     };
+    // A pane with no rows is left out of the page: its tiles link nowhere.
+    let network = (!rec.requests.is_empty()).then_some("#network");
+    let console = (!rec.console.is_empty()).then_some("#console");
     let mut stats = vec![
         stat("Duration", seconds(rec.duration()), None),
         stat("Steps", count(rec.action_steps()), Some("#steps")),
-        stat("Requests", count(rec.totals.requests), Some("#network")),
+        stat("Requests", count(rec.totals.requests), network),
         Stat {
             alert: failed > 0,
             problems: true,
-            ..stat("Failed requests", count(failed), Some("#network"))
+            ..stat("Failed requests", count(failed), network)
         },
         Stat {
             alert: errors > 0,
             problems: true,
-            ..stat("Console errors", count(errors), Some("#console"))
+            ..stat("Console errors", count(errors), console)
         },
         stat(
             "Values redacted",
@@ -817,6 +811,7 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<Timel
             class,
             title,
             detail,
+            hint: String::new(),
             image: None,
             pinned: false,
         };
@@ -859,7 +854,8 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<Timel
                 }
             }
             // Not numbered: a note is not a step.
-            Entry::Note { text, .. } => plain("", "note", truncate(text, MAX_TIMELINE_TEXT), "Note".into()),
+            // The dashed marker says it is a note; screen readers hear "Note".
+            Entry::Note { text, .. } => plain("", "note", truncate(text, MAX_TIMELINE_TEXT), String::new()),
             Entry::Navigation {
                 url, count, first, ..
             } => {
@@ -881,23 +877,25 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<Timel
                 wait,
                 ..
             } => {
-                let mut detail = if label.is_empty() {
-                    format!("at {time}")
+                let detail = if label.is_empty() {
+                    format!("At {time}")
                 } else {
-                    label.clone()
+                    shot_label(label)
                 };
-                if let Some(wait) = wait {
-                    detail = format!("{detail} · {}", describe_wait(wait));
-                }
+                let hint = wait.as_ref().map(describe_wait).unwrap_or_default();
                 // Not embedded again: the row links to the one it repeats.
                 if *unchanged {
                     match shown.get(file.as_str()) {
                         Some((id, at)) => TimelineRow {
                             target: Some(id.clone()),
                             target_label: at.clone(),
+                            hint,
                             ..plain("", "shot", format!("Screenshot unchanged since {at}"), detail)
                         },
-                        None => plain("", "shot", "Screenshot unchanged".into(), detail),
+                        None => TimelineRow {
+                            hint,
+                            ..plain("", "shot", "Screenshot unchanged".into(), detail)
+                        },
                     }
                 } else {
                     let image = image(file);
@@ -913,6 +911,7 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<Timel
                         id: Some(id),
                         image,
                         pinned: label == NOTE_LABEL,
+                        hint,
                         ..plain("", "shot", title.into(), detail)
                     }
                 }
@@ -1102,8 +1101,27 @@ fn network_quiet(rec: &Recording, start: Millis) -> Option<Millis> {
     }
 }
 
-/// How a step's screenshot waited for the page, as its row says it:
-/// `settled after 1.2s`, `page still busy after 3.0s (network)`.
+/// A screenshot's label as the recorder wrote it ("start", "after click"),
+/// said in the reader's words: "Recording started", "After click".
+fn shot_label(label: &str) -> String {
+    match label {
+        "start" => "Recording started".into(),
+        "end" => "Recording stopped".into(),
+        NOTE_LABEL => "For the note".into(),
+        "after navigate" => "After page load".into(),
+        "after input" => "After typing".into(),
+        _ => {
+            let mut chars = label.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+/// How a step's screenshot waited for the page, for its row's tooltip:
+/// `Settled after 1.2s`, `Page still busy after 3.0s (network)`.
 fn describe_wait(wait: &ShotWait) -> String {
     let after = seconds(wait.ms as Millis);
     let busy = || {
@@ -1124,9 +1142,9 @@ fn describe_wait(wait: &ShotWait) -> String {
         }
     };
     match wait.outcome {
-        WaitOutcome::Settled => format!("settled after {after}"),
-        WaitOutcome::Timeout => format!("page still busy after {after}{}", busy()),
-        WaitOutcome::NextStep => format!("taken at the next step, after {after}{}", busy()),
+        WaitOutcome::Settled => format!("Settled after {after}"),
+        WaitOutcome::Timeout => format!("Page still busy after {after}{}", busy()),
+        WaitOutcome::NextStep => format!("Taken at the next step, after {after}{}", busy()),
     }
 }
 

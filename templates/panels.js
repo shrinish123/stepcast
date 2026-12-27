@@ -19,6 +19,31 @@
   const MASK = '[redacted]';
   const hasMedia = () => document.getElementById('media') !== null;
 
+  // ── Filters in the address ──
+  // Each panel keeps its filters in the address's query, as the report keeps
+  // the pane in sight (templates/report.js), so a filtered view survives a
+  // reload and can be shared: ?type=fetch&status=5xx&requests=cart,
+  // ?level=error&messages=timeout.
+
+  /** The query's value for `key`, or '' when it has none. */
+  const param = (key) => new URLSearchParams(location.search).get(key) ?? '';
+
+  /** Sets each key of `values` in the query, taking out the empty ones. */
+  function setParams(values) {
+    const query = new URLSearchParams(location.search);
+    for (const [key, value] of Object.entries(values)) {
+      if (value) query.set(key, value);
+      else query.delete(key);
+    }
+    const search = query.toString();
+    if (search === location.search.slice(1)) return;
+    try {
+      history.replaceState(history.state, '', `${location.pathname}${search ? `?${search}` : ''}${location.hash}`);
+    } catch {
+      // A page that may not change its address: the filters last until it is closed.
+    }
+  }
+
   // ── Small DOM helpers ──
 
   /** An element with a class, attributes and children (strings become text). */
@@ -1014,26 +1039,35 @@
     for (const r of requests) for (const [key, on] of Object.entries(statusOf(r))) statusCounts[key] += on ? 1 : 0;
 
     const state = { type: 'all', statuses: new Set(), query: '', ownSite: false, sort: 'at', desc: false, selected: null, tab: 'headers' };
+    // The filters the address asks for, of those that apply.
+    if (counts[param('type')] > 0 && param('type') !== 'all') state.type = param('type');
+    for (const key of param('status').split(',')) if (statusCounts[key] > 0) state.statuses.add(key);
+    state.query = param('requests');
 
     // Toolbar.
-    const search = el('input', { type: 'search', class: 'input dt-input', placeholder: 'Filter by URL, header or body', 'aria-label': 'Filter requests by URL, method, status, header or body' });
-    const typeChips = TYPES.map(([key, label]) => el('button', {
-      type: 'button', class: 'dt-chip', 'data-type': key, 'aria-pressed': String(key === 'all'), disabled: key !== 'all' && counts[key] === 0,
+    const search = el('input', { type: 'search', class: 'input dt-input', placeholder: 'Filter by URL, header or body', 'aria-label': 'Filter requests by URL, method, status, header or body', value: state.query || null });
+    // Only the types and statuses this session has: a filter that would show nothing is left out.
+    const typeChips = TYPES.filter(([key]) => key === 'all' || counts[key] > 0).map(([key, label]) => el('button', {
+      type: 'button', class: 'dt-chip', 'data-type': key, 'aria-pressed': String(key === state.type),
     }, label, el('span', { class: 'dt-chip-count num', text: String(counts[key] ?? 0) })));
-    const statusChips = STATUSES.map(([key, label]) => el('button', {
-      type: 'button', class: 'dt-chip dt-chip-bad', 'data-status': key, 'aria-pressed': 'false', disabled: statusCounts[key] === 0,
+    const statusChips = STATUSES.filter(([key]) => statusCounts[key] > 0).map(([key, label]) => el('button', {
+      type: 'button', class: 'dt-chip dt-chip-bad', 'data-status': key, 'aria-pressed': String(state.statuses.has(key)),
     }, label, el('span', { class: 'dt-chip-count num', text: String(statusCounts[key]) })));
     // Narrow, the chips give way to two menus that do the same.
     const typeSelect = el('select', { class: 'dt-select', 'aria-label': 'Request type' },
-      TYPES.map(([key, label]) => el('option', { value: key, disabled: key !== 'all' && counts[key] === 0 }, key === 'all' ? `All types · ${total}` : `${label} · ${counts[key] ?? 0}`)));
+      TYPES.filter(([key]) => key === 'all' || counts[key] > 0).map(([key, label]) => el('option', { value: key }, key === 'all' ? `All types (${total})` : `${label} (${counts[key]})`)));
     const problemTotal = requests.filter((r) => Object.values(statusOf(r)).some(Boolean)).length;
-    const statusSelect = el('select', { class: 'dt-select', 'aria-label': 'Problems' },
+    const statusSelect = el('select', { class: 'dt-select', 'aria-label': 'Problems', hidden: problemTotal === 0 },
       el('option', { value: '' }, 'Any status'),
-      el('option', { value: 'all', disabled: problemTotal === 0 }, `Problems · ${problemTotal}`),
-      STATUSES.map(([key, label]) => el('option', { value: key, disabled: statusCounts[key] === 0 }, `${label} · ${statusCounts[key]}`)));
+      el('option', { value: 'all' }, `Problems (${problemTotal})`),
+      STATUSES.filter(([key]) => statusCounts[key] > 0).map(([key, label]) => el('option', { value: key }, `${label} (${statusCounts[key]})`)));
     const own = el('input', { type: 'checkbox' });
+    if (pageSite && param('site') === 'same') {
+      state.ownSite = true;
+      own.checked = true;
+    }
     const shown = el('span', { class: 'dt-shown num', 'aria-live': 'polite' });
-    const har = el('button', { type: 'button', class: 'button sm dt-har', title: 'Download HAR: HAR 1.2 with the recorded headers and bodies, redacted as they are here', 'aria-label': 'Download HAR' }, icon('download'), el('span', { class: 'dt-har-label', text: 'HAR' }));
+    const har = el('button', { type: 'button', class: 'button sm dt-har', title: 'HAR 1.2 with the recorded headers and bodies, redacted as they are here', 'aria-label': 'Download HAR' }, icon('download'), el('span', { class: 'dt-har-label', text: 'Download HAR' }));
     har.addEventListener('click', () => {
       const blob = new Blob([JSON.stringify(data.har, null, 2)], { type: 'application/json' });
       const link = el('a', { href: URL.createObjectURL(blob), download: 'session.har' });
@@ -1045,9 +1079,9 @@
     const toolbar = el('div', { class: 'dt-toolbar' },
       search,
       el('div', { class: 'dt-chips dt-wide-only', role: 'group', 'aria-label': 'Request type' }, typeChips),
-      el('div', { class: 'dt-chips dt-wide-only', role: 'group', 'aria-label': 'Problems' }, statusChips),
+      statusChips.length ? el('div', { class: 'dt-chips dt-wide-only', role: 'group', 'aria-label': 'Problems' }, statusChips) : null,
       el('span', { class: 'dt-narrow-only dt-selects' }, typeSelect, statusSelect),
-      pageSite ? el('label', { class: 'dt-check', title: `Only requests to ${pageSite} and its subdomains` }, own, el('span', { class: 'dt-wide-only', text: `Page's domains only` }), el('span', { class: 'dt-narrow-only', text: 'Own site' })) : null,
+      pageSite ? el('label', { class: 'dt-check', title: `Only requests to ${pageSite} and its subdomains` }, own, 'Same site') : null,
       shown,
       el('span', { class: 'dt-spacer' }),
       har);
@@ -1094,7 +1128,7 @@
       },
       el('div', { role: 'gridcell', class: 'dt-col-at' }, timeButton(row.at)),
       el('div', { role: 'gridcell', class: 'dt-col-method', text: entry.request.method }),
-      el('div', { role: 'gridcell', class: 'dt-col-status', title: [r.status ? `${r.status} ${entry.response.statusText ?? ''}`.trim() : '', row.failure ?? ''].filter(Boolean).join(' · ') }, statusText),
+      el('div', { role: 'gridcell', class: 'dt-col-status', title: [r.status ? `${r.status} ${entry.response.statusText ?? ''}`.trim() : '', row.failure ?? ''].filter(Boolean).join(', ') }, statusText),
       el('div', { role: 'gridcell', class: 'dt-col-name', title: entry.request.url },
         masked(r.name, 'dt-name'), r.where ? masked(r.where, 'dt-host') : null),
       el('div', { role: 'gridcell', class: 'dt-col-type', text: entry._resourceType || '' }),
@@ -1153,8 +1187,14 @@
       }
       view = filtered;
       const count = view.length;
-      shown.textContent = count === total ? `${total} ${total === 1 ? 'request' : 'requests'}` : `Showing ${count} of ${total}`;
-      if (data.total > total) shown.textContent += ` (${data.total} recorded)`;
+      // A count only when it says something: a filter is on, or the list is cut short.
+      shown.textContent = count !== total ? `Showing ${count} of ${total}` : data.total > total ? `Listing ${total} of ${data.total}` : '';
+      setParams({
+        type: state.type === 'all' ? '' : state.type,
+        status: [...state.statuses].join(','),
+        requests: state.query.trim(),
+        site: state.ownSite ? 'same' : '',
+      });
       nameCount.textContent = count === total ? '' : ` ${count} of ${total}`;
       placeBars();
       rows.setItems(view);
@@ -1349,7 +1389,7 @@
       const status = row.state === 'ok' || row.state === 'error' ? `${r.status} ${entry.response.statusText ?? ''}`.trim() : row.state;
       pane.replaceChildren(
         el('div', { class: 'dt-pane-head' },
-          el('div', { class: 'dt-pane-title', title: entry.request.url }, masked(r.name, 'dt-name'), el('span', { class: `dt-pane-status${row.bad ? ' bad' : ''}`, text: `${entry.request.method} · ${status}` })),
+          el('div', { class: 'dt-pane-title', title: entry.request.url }, masked(r.name, 'dt-name'), el('span', { class: `dt-pane-status${row.bad ? ' bad' : ''}` }, el('span', { text: entry.request.method }), el('span', { text: status }))),
           actions),
         tabs, body);
       show(state.tab);
@@ -1400,7 +1440,7 @@
           ['Remote address', entry.serverIPAddress ?? ''],
           ['Protocol', entry.request.httpVersion],
           ['Served from', row.from ?? ''],
-          ['Type', [entry._resourceType, entry.response.content?.mimeType].filter(Boolean).join(' · ')],
+          ['Type', [entry._resourceType, entry.response.content?.mimeType].filter(Boolean).join(', ')],
           ['Priority', entry._priority ?? ''],
           ['Initiator', initiator],
           ['Started', timeButton(row.at, false)],
@@ -1441,7 +1481,7 @@
           const image = el('img', { class: 'dt-image', alt: `Image response: ${r.name}`, src: `data:${type};base64,${content.text}` });
           const size = el('p', { class: 'dt-note num' });
           image.addEventListener('load', () => {
-            size.textContent = `${image.naturalWidth} × ${image.naturalHeight} px · ${bytes(content.size)} · ${type}`;
+            size.textContent = `${image.naturalWidth} × ${image.naturalHeight} px, ${bytes(content.size)}, ${type}`;
           });
           out.push(el('div', { class: 'dt-image-box' }, image), size);
         } else {
@@ -1491,6 +1531,7 @@
       return box;
     }
 
+    showFilters();
     apply();
     playback = followPlayback(paneBox, rows, (r) => r.row.at, () => state.sort === 'at' && !state.desc);
     return {
@@ -1593,11 +1634,13 @@
     }
     const counts = Object.fromEntries(LEVELS.map(([key]) => [key, 0]));
     for (const row of rows) counts[row.level] = (counts[row.level] ?? 0) + 1;
-    const state = { levels: new Set(), query: '' };
+    // The filters the address asks for, of those that apply.
+    const state = { levels: new Set(param('level').split(',').filter((key) => counts[key] > 0)), query: param('messages') };
 
-    const search = el('input', { type: 'search', class: 'input dt-input', placeholder: 'Filter messages', 'aria-label': 'Filter console messages' });
-    const chips = LEVELS.map(([key, label]) => el('button', {
-      type: 'button', class: `dt-chip dt-level-${key}`, 'data-level': key, 'aria-pressed': 'false', disabled: counts[key] === 0,
+    const search = el('input', { type: 'search', class: 'input dt-input', placeholder: 'Filter messages', 'aria-label': 'Filter console messages', value: state.query || null });
+    // Only the levels this session has.
+    const chips = LEVELS.filter(([key]) => counts[key] > 0).map(([key, label]) => el('button', {
+      type: 'button', class: `dt-chip dt-level-${key}`, 'data-level': key, 'aria-pressed': String(state.levels.has(key)),
       title: label, 'aria-label': `${label}: ${counts[key]}`,
     }, glyph(key), el('span', { class: 'dt-chip-label', text: label }), el('span', { class: 'dt-chip-count num', text: String(counts[key]) })));
     const shown = el('span', { class: 'dt-shown num', 'aria-live': 'polite' });
@@ -1720,8 +1763,10 @@
       }
       view = list;
       const total = rows.length;
-      shown.textContent = count === total ? `${total} ${total === 1 ? 'message' : 'messages'}` : `Showing ${count} of ${total}`;
-      if (data.total > total) shown.textContent += ` (${data.total} recorded)`;
+      // A count only when it says something: a filter is on, or the list is cut short.
+      const filtered = state.levels.size > 0 || q !== '';
+      shown.textContent = filtered ? `Showing ${count} of ${total}` : data.total > total ? `Listing ${total} of ${data.total}` : '';
+      setParams({ level: [...state.levels].join(','), messages: state.query.trim() });
       messages.setItems(view);
       playback?.refresh();
     };

@@ -300,6 +300,13 @@ fn replay_row(rec: &Recording) -> InfoRow {
             }
         ));
     }
+    // stepcast makes no request the page did not, so the replay has a copy
+    // only of what the page loaded while it was recorded with the debugger.
+    notes.push(
+        "images, fonts and stylesheets the page loaded before recording started, or without \
+         Chrome's debugger, show as empty boxes"
+            .to_string(),
+    );
     let value = format!("Recorded, {} events", super::text::count(replay.events));
     let mut row = InfoRow::new("Replay", value);
     if !notes.is_empty() {

@@ -52,49 +52,25 @@
     }
   }
 
-  // Filters above the network and console tables. Without scripts they stay hidden
-  // and every row shows.
-  const filters = [];
-  for (const box of document.querySelectorAll('.filters')) {
-    const rows = Array.from(document.getElementById(box.dataset.rows).rows);
-    const text = box.querySelector('.filter-text');
-    const problems = box.querySelector('.filter-problems');
-    const count = box.querySelector('.filter-count');
-    const searchable = new Map();
-    const textOf = (row) => {
-      if (!searchable.has(row)) {
-        const cells = Array.from(row.querySelectorAll('.s'), (cell) => cell.textContent);
-        // A long URL is shortened on screen; search all of it.
-        if (row.dataset.url) {
-          cells.push(row.dataset.url);
-        }
-        searchable.set(row, cells.join(' ').toLowerCase());
-      }
-      return searchable.get(row);
-    };
-    const apply = () => {
-      const query = text.value.trim().toLowerCase();
-      let shown = 0;
-      for (const row of rows) {
-        const show = (!problems.checked || row.classList.contains('bad'))
-          && (query === '' || textOf(row).includes(query));
-        row.hidden = !show;
-        shown += show ? 1 : 0;
-      }
-      count.textContent = shown === rows.length ? '' : `Showing ${shown} of ${rows.length}`;
-    };
-    const set = (onlyProblems) => {
-      text.value = '';
-      problems.checked = onlyProblems;
-      apply();
-    };
-    text.addEventListener('input', apply);
-    problems.addEventListener('change', apply);
-    box.hidden = false;
-    filters.push({ section: box.closest('section'), set });
-  }
-  const filterOf = (element) => filters.find(({ section }) => section.contains(element));
-
+  // The pane and the player in sight are kept in the address's query
+  // (?pane=network&media=video), as the panes keep their filters, so a view
+  // survives a reload and can be shared. A file:// page keeps its query too.
+  const params = new URLSearchParams(location.search);
+  /** Sets `key` in the address's query, or takes it out for null. */
+  const setParam = (key, value) => {
+    const query = new URLSearchParams(location.search);
+    if (value === null) {
+      query.delete(key);
+    } else {
+      query.set(key, value);
+    }
+    const search = query.toString();
+    try {
+      history.replaceState(history.state, '', `${location.pathname}${search ? `?${search}` : ''}${location.hash}`);
+    } catch {
+      // A page that may not change its address: the view lasts until it is closed.
+    }
+  };
 
   // The devtools panel beside the player: Steps, Console, Network and Info,
   // one pane at a time under tabs. Without scripts every pane shows, one
@@ -118,6 +94,7 @@
     for (const [id, pane] of panes) {
       pane.element.hidden = id !== name;
     }
+    setParam('pane', name === devtoolsTabs[0]?.getAttribute('aria-controls') ? null : name);
     // The row the playhead is at, in sight in the pane just shown.
     place(panes.get(name));
     follow(panes.get(name), true);
@@ -648,6 +625,7 @@
     for (const panel of mediaPanels) {
       panel.hidden = panel.id !== id;
     }
+    setParam('media', id === mediaPanels[0]?.id ? null : id);
     if (at !== null) {
       // Also for a player still on its way.
       wanted = at;
@@ -676,6 +654,9 @@
       }
     });
     tabKeys(switcher, mediaTabs, () => shown, selectMedia);
+    if (mediaPanels.some((panel) => panel.id === params.get('media'))) {
+      selectMedia(params.get('media'));
+    }
   }
 
   if (media) {
@@ -684,21 +665,14 @@
     });
   }
 
-  /** A tab's name for screen readers: "Console, 5 messages, 2 errors". */
+  /** A tab's name for screen readers: "Console, 2 errors". */
   const labelTab = (tab) => {
-    const words = (text) => (text ?? '').split(' ');
-    const said = (chip, [one, many]) => {
-      const n = Number(chip.textContent.replace(/,/g, ''));
-      return `${chip.textContent} ${n === 1 ? one : many}`;
-    };
     const parts = [tab.dataset.label];
-    const total = tab.querySelector('[data-count]');
-    if (total && tab.dataset.nouns) {
-      parts.push(said(total, words(tab.dataset.nouns)));
-    }
     const bad = tab.querySelector('[data-problems]');
     if (bad && !bad.hidden && tab.dataset.problemNouns) {
-      parts.push(said(bad, words(tab.dataset.problemNouns)));
+      const [one, many] = tab.dataset.problemNouns.split(' ');
+      const n = Number(bad.textContent.replace(/,/g, ''));
+      parts.push(`${bad.textContent} ${n === 1 ? one : many}`);
     }
     tab.setAttribute('aria-label', parts.join(', '));
   };
@@ -727,7 +701,7 @@
       }).observe(media);
     }
     shownPane = null;
-    selectPane(devtoolsTabs[0]?.getAttribute('aria-controls'));
+    selectPane(panes.has(params.get('pane')) ? params.get('pane') : devtoolsTabs[0]?.getAttribute('aria-controls'));
     const tabList = devtools.querySelector('.devtools-tabs');
     tabList.addEventListener('click', (event) => {
       const tab = event.target.closest('[role="tab"]');
@@ -772,9 +746,6 @@
       return;
     }
     selectPane(pane.element.id);
-    if (row.hidden) {
-      filterOf(row)?.set(false);
-    }
     pane.scrolledAt = performance.now();
     row.scrollIntoView({ block: 'center' });
     if (row.dataset.at !== undefined) {
@@ -810,9 +781,6 @@
       }
       return;
     }
-    if (target.hidden) {
-      filterOf(target)?.set(false);
-    }
     const details = target.querySelector('details');
     if (details) {
       details.open = true;
@@ -836,14 +804,11 @@
       }
       return;
     }
-    // The failed requests and console errors tiles show only those; the
-    // requests tile shows every request again.
+    // A tile shows its pane every time, also when the address already
+    // points at it (panels.js sets the pane's filter).
     const tile = event.target.closest('a.stat');
-    if (tile) {
-      filterOf(document.getElementById(tile.hash.slice(1)))?.set(tile.hasAttribute('data-problems'));
-      if (location.hash === tile.hash) {
-        reveal();
-      }
+    if (tile && location.hash === tile.hash) {
+      reveal();
     }
   });
   window.addEventListener('hashchange', reveal);
@@ -866,7 +831,6 @@
    *   stays marked as current until the player gets there.
    * - selectPane(name), selectRow(row): show a pane; show a row in its
    *   pane, scroll to it and seek to it.
-   * - setCount(name, count, problems): the numbers on a pane's tab.
    * - now(): where the player in sight is, or null before it says.
    * - pane(): the name of the pane in sight.
    *
@@ -884,21 +848,6 @@
     seek,
     selectPane,
     selectRow,
-    setCount(name, count, problems = 0) {
-      const tab = devtoolsTabs.find((t) => t.getAttribute('aria-controls') === name);
-      const total = tab?.querySelector('[data-count]');
-      if (total) {
-        total.textContent = Number(count).toLocaleString('en-US');
-      }
-      const bad = tab?.querySelector('[data-problems]');
-      if (bad) {
-        bad.textContent = Number(problems).toLocaleString('en-US');
-        bad.hidden = !problems;
-      }
-      if (tab) {
-        labelTab(tab);
-      }
-    },
     now: () => lastAt,
     pane: () => shownPane,
   };
