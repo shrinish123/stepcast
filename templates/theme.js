@@ -16,8 +16,10 @@
   // once it has shown them itself.
   root.classList.add('scripted');
   const query = new URLSearchParams(location.search);
-  const panes = { request: 'network', console: 'console', info: 'info', shot: 'steps' };
-  const linked = /^#(request|console|info|shot)-/.exec(location.hash);
+  const panes = { request: 'network', console: 'console', info: 'info' };
+  const linked = /^#(request|console|info)-/.exec(location.hash);
   root.dataset.pane = linked ? panes[linked[1]] : query.get('pane') || 'steps';
-  root.dataset.media = location.hash === '#video' ? 'video' : query.get('media') || 'replay';
+  // Only a player the page can have; report.js falls back to the first.
+  const media = location.hash === '#video' ? 'video' : query.get('media');
+  root.dataset.media = ['replay', 'video', 'shots'].includes(media) ? media : 'replay';
 })();

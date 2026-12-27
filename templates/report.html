@@ -246,8 +246,9 @@
   :root[data-pane="console"] .devtools > .panel:not(#console),
   :root[data-pane="network"] .devtools > .panel:not(#network),
   :root[data-pane="info"] .devtools > .panel:not(#info) { display: none; }
-  :root[data-media="replay"] .media:has(> .media-switch) > #video,
-  :root[data-media="video"] .media:has(> .media-switch) > #replay { display: none; }
+  :root[data-media="replay"] .media:has(> .media-switch) > .panel:not(#replay),
+  :root[data-media="video"] .media:has(> .media-switch) > .panel:not(#video),
+  :root[data-media="shots"] .media:has(> .media-switch) > .panel:not(#shots) { display: none; }
   /* A link to a pane focuses it, for keyboards; its tab already shows which. */
   :root.scripted .devtools > .panel:focus, .info-group:focus { outline: none; }
   :root.scripted .devtools > .panel > .panel-header { position: sticky; top: 0; z-index: 2; background: var(--color-surface-container); }
@@ -293,7 +294,9 @@
   .replay-status:empty { display: none; }
   /* The stage keeps the recorded page's shape (an aspect-ratio from the
      report, its tallest viewport) before and after the replay loads. */
-  .replay-stage { position: relative; overflow: hidden; min-height: 160px; background: var(--color-surface-container-high); }
+  /* Never taller than most of the window: a tall page (a phone's) is
+     scaled down and centred inside, and the controls stay in sight. */
+  .replay-stage { position: relative; overflow: hidden; min-height: 160px; max-height: 70vh; background: var(--color-surface-container-high); }
   .replay-stage .replayer-wrapper { transform-origin: 0 0; }
   .replay-stage iframe { display: block; border: 0; background: #ffffff; }
   .replay-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 10px var(--space-panel-x); border-top: 1px solid var(--color-outline-variant); }
@@ -315,9 +318,12 @@
   .video-panel video { display: block; width: 100%; height: auto; max-height: 70vh; background: #000; }
   /* Without a replay or a video, the screenshots in the player's place:
      one at a time, the one at or after the moment a step asks for. */
-  .shots-stage { position: relative; overflow: hidden; background: var(--color-surface-container-high); }
-  .shots-stage img { display: block; width: 100%; height: 100%; object-fit: contain; object-position: top left; }
-  .shots-stage img[hidden] { display: none; }
+  .shots-stage { position: relative; overflow: hidden; max-height: 70vh; background: var(--color-surface-container-high); }
+  .shots-stage img { display: block; width: 100%; height: 100%; max-height: 70vh; object-fit: contain; object-position: center; }
+  /* Without scripts every screenshot shows, one below the other; with them,
+     one at a time (report.js), the first until it has taken over. */
+  :root.scripted .shots-stage { aspect-ratio: var(--stage-ratio, auto); }
+  :root.scripted .shots-stage:not(.ready) > img:not(:first-child), :root.scripted .shots-stage > img[hidden] { display: none; }
   .video-missing { margin: 0; padding: 10px var(--space-panel-x); font-size: 13px; line-height: 18px; color: var(--color-on-error-container); background: var(--color-error-container); }
   .video-missing[hidden] { display: none; }
 
@@ -363,7 +369,7 @@
 {% if self.has_media() %}<div class="with-media">{% else %}<div class="workspace">{% endif %}
 {% if self.has_media() %}
 <section class="media" id="media" aria-label="{{ self.media_title() }}"{% if let Some(at) = open_at %} data-open-at="{{ at }}"{% endif %}>
-  {% if replay.is_some() && video.is_some() %}<div class="media-switch" role="tablist" aria-label="Show" hidden><button type="button" role="tab" class="media-tab" id="media-tab-replay" aria-controls="replay" aria-selected="true">Replay</button><button type="button" role="tab" class="media-tab" id="media-tab-video" aria-controls="video" aria-selected="false" tabindex="-1">Video</button></div>{% endif %}
+  {% if self.media_count() > 1 %}<div class="media-switch" role="tablist" aria-label="Show" hidden>{% if replay.is_some() %}<button type="button" role="tab" class="media-tab" id="media-tab-replay" aria-controls="replay" aria-selected="true">Replay</button>{% endif %}{% if video.is_some() %}<button type="button" role="tab" class="media-tab" id="media-tab-video" aria-controls="video" aria-selected="false" tabindex="-1">Video</button>{% endif %}{% if !shots.is_empty() %}<button type="button" role="tab" class="media-tab" id="media-tab-shots" aria-controls="shots" aria-selected="false" tabindex="-1">Screenshots</button>{% endif %}</div>{% endif %}
   {% if replay.is_some() %}
   <section class="panel replay" id="replay" aria-labelledby="replay-title" data-start="{{ start_ms }}">
     <h2 id="replay-title" class="visually-hidden">Replay</h2>
@@ -377,10 +383,10 @@
     </div>
   </section>
   {% endif %}
-  {% if replay.is_none() && video.is_none() && !shots.is_empty() %}
+  {% if !shots.is_empty() %}
   <section class="panel shots-panel" id="shots" aria-labelledby="shots-title">
     <h2 id="shots-title" class="visually-hidden">Screenshots</h2>
-    <div class="shots-stage"{% if let Some(ratio) = stage_ratio %} style="aspect-ratio: {{ ratio }}"{% endif %}>{% for frame in shots %}<img src="{{ frame.image }}" alt="Screenshot: {{ frame.label }}" data-times="{{ frame.times }}" decoding="async"{% if !loop.first %} hidden{% endif %}>{% endfor %}</div>
+    <div class="shots-stage"{% if let Some(ratio) = stage_ratio %} style="--stage-ratio: {{ ratio }}"{% endif %}>{% for frame in shots %}<img src="{{ frame.image }}" alt="Screenshot: {{ frame.label }}" data-times="{{ frame.times }}" decoding="async">{% endfor %}</div>
   </section>
   {% endif %}
   {% if let Some(video) = video %}

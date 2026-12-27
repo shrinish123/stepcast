@@ -358,7 +358,10 @@
       }
       const tall = shaped ? stage.clientHeight / viewport.height : Infinity;
       const scale = Math.min(1, stage.clientWidth / viewport.width, tall);
-      replayer.wrapper.style.transform = `scale(${scale})`;
+      // Centred in the stage, which its height cap may make wider or taller than the page.
+      const x = Math.max(0, (stage.clientWidth - viewport.width * scale) / 2);
+      const y = shaped ? Math.max(0, (stage.clientHeight - viewport.height * scale) / 2) : 0;
+      replayer.wrapper.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px) scale(${scale})`;
       if (!shaped) {
         stage.style.height = `${Math.ceil(viewport.height * scale)}px`;
       }
@@ -393,16 +396,24 @@
      * problem's details in its pane (the failed request in Network, the
      * error in Console), by the address, as a link to it would.
      */
-    const choose = (row) => {
+    const problems = [];
+    const choose = (row, offset) => {
       const api = window.stepcast;
       if (!api) {
         return;
       }
-      const target = row.dataset.target;
-      if (!target) {
+      if (row.dataset.target === undefined) {
         api.selectRow(row);
         return;
       }
+      // Problems at one spot share it (a failed request and the console
+      // error it caused): the one whose details are in the pane in sight.
+      const near = Math.max(totalTime, 1) / 200;
+      const kind = { network: 'request-', console: 'console-' }[api.pane()];
+      const close = problems.filter((other) => Math.abs(other.offset - offset) <= near);
+      const picked = (kind && close.find((other) => other.row.dataset.target.startsWith(kind))) ?? { row };
+      row = picked.row;
+      const target = row.dataset.target;
       api.seek(Number(row.dataset.at), { play: false });
       if (location.hash === `#${target}`) {
         window.dispatchEvent(new HashChangeEvent('hashchange'));
@@ -427,7 +438,10 @@
       } else {
         mark.setAttribute('aria-hidden', 'true');
       }
-      mark.addEventListener('click', () => choose(row));
+      mark.addEventListener('click', () => choose(row, offset));
+      if (problem) {
+        problems.push({ row, offset });
+      }
       marks.append(mark);
     }
 

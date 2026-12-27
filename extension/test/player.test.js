@@ -267,11 +267,11 @@ test('a stage the report shaped keeps its height: the page is scaled to fit insi
   await play([meta], hooks);
   await new Promise((r) => setTimeout(r, 0));
   hooks.replayer.handlers.resize({ width: 1280, height: 600 });
-  assert.equal(hooks.replayer.wrapper.style.transform, 'scale(0.5)');
+  assert.equal(hooks.replayer.wrapper.style.transform, 'translate(0px, 25px) scale(0.5)', 'centred');
   assert.equal(shaped.style.height, undefined, 'the stage is not resized');
   // Taller than the shape: fitted by its height.
   hooks.replayer.handlers.resize({ width: 1280, height: 1400 });
-  assert.equal(hooks.replayer.wrapper.style.transform, 'scale(0.25)');
+  assert.equal(hooks.replayer.wrapper.style.transform, 'translate(160px, 0px) scale(0.25)');
   assert.equal(shaped.style.height, undefined);
 
   const plain = { style: {}, clientWidth: 640, clientHeight: 0, querySelector: () => null, append() {} };

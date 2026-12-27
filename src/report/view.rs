@@ -196,8 +196,8 @@ pub struct ReportPage<'a> {
     pub video: Option<VideoView>,
     /// The Info pane: where and how the session was recorded.
     pub info: Vec<super::info::InfoGroup>,
-    /// The player's shape before it loads and while the page changes size:
-    /// `1280 / 720`, the tallest viewport recorded. `None` when none was.
+    /// The player's shape before it loads: `1280 / 720`, the first viewport
+    /// recorded. `None` when none was.
     pub stage_ratio: Option<String>,
 }
 
@@ -300,7 +300,14 @@ impl<'a> ReportPage<'a> {
         match replay {
             Replay::None => {}
             Replay::Packed(packed) => {
-                self.drop_shots();
+                // A replay that stopped early or has gaps does not show every
+                // moment: the screenshots stay, beside it.
+                let meta = rec.replay.as_ref();
+                let whole = packed.skipped == 0
+                    && meta.is_none_or(|meta| meta.stopped_at.is_none() && meta.broken_segments == 0);
+                if whole {
+                    self.drop_shots();
+                }
                 self.notices.extend(replay_notices(rec, &packed));
                 self.open_at = opening_at(rec, Some(&packed.changes));
                 self.replay = Some(packed);
@@ -510,27 +517,44 @@ impl ReportPage<'_> {
     }
 
     /// Whether the steps have a replay or a video beside them to seek.
+    /// More than one player: a switch shows one at a time.
+    fn media_count(&self) -> usize {
+        usize::from(self.replay.is_some())
+            + usize::from(self.video.is_some())
+            + usize::from(!self.shots.is_empty())
+    }
+
     fn has_media(&self) -> bool {
         self.replay.is_some() || self.video.is_some() || !self.shots.is_empty()
     }
 
     /// What is beside the steps, for its heading and the section link.
     fn media_title(&self) -> &'static str {
-        match (self.replay.is_some(), self.video.is_some()) {
-            (true, true) => "Replay and video",
-            (true, false) => "Replay",
-            (false, true) => "Video",
-            (false, false) => "Screenshots",
+        match (
+            self.replay.is_some(),
+            self.video.is_some(),
+            !self.shots.is_empty(),
+        ) {
+            (true, true, _) => "Replay and video",
+            (true, false, true) => "Replay and screenshots",
+            (true, false, false) => "Replay",
+            (false, true, _) => "Video",
+            (false, false, _) => "Screenshots",
         }
     }
 
     /// What a step's time shows: "Show the replay at 1.5s".
     fn media_name(&self) -> &'static str {
-        match (self.replay.is_some(), self.video.is_some()) {
-            (true, true) => "the replay and the video",
-            (true, false) => "the replay",
-            (false, true) => "the video",
-            (false, false) => "the screenshot",
+        match (
+            self.replay.is_some(),
+            self.video.is_some(),
+            !self.shots.is_empty(),
+        ) {
+            (true, true, _) => "the replay and the video",
+            (true, false, true) => "the replay and the screenshot",
+            (true, false, false) => "the replay",
+            (false, true, _) => "the video",
+            (false, false, _) => "the screenshot",
         }
     }
 
@@ -766,20 +790,16 @@ fn debugger_free_notice(rec: &Recording, stretch: &model::DebuggerFree) -> Strin
     )
 }
 
-/// The tallest viewport recorded, as a CSS aspect-ratio: `1280 / 720`.
+/// The viewport the session started with (else the last one read), as a
+/// CSS aspect-ratio: `1280 / 720`. The page keeps its shape at first paint;
+/// the stage's height is capped by CSS, and a page that changed size later
+/// is scaled to fit inside it.
 fn stage_ratio(env: &model::Environments) -> Option<String> {
-    let viewports = env
-        .first
+    env.first
         .iter()
         .filter_map(|(_, e)| e.viewport)
-        .chain(env.changes.iter().filter_map(|c| c.viewport))
         .chain(env.last.iter().filter_map(|(_, _, e)| e.viewport))
-        .filter(|size| size.width > 0 && size.height > 0);
-    viewports
-        .max_by(|a, b| {
-            let tall = |s: &crate::protocol::Size| f64::from(s.height) / f64::from(s.width);
-            tall(a).total_cmp(&tall(b))
-        })
+        .find(|size| size.width > 0 && size.height > 0)
         .map(|size| format!("{} / {}", size.width, size.height))
 }
 
@@ -952,9 +972,22 @@ fn shot_frames(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<Sh
 pub fn link_href(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
     let allowed = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
-    let clean = !url.chars().any(|c| c.is_whitespace() || c.is_control());
+    // Nothing that reads one way and goes another: spaces, control
+    // characters, bidi overrides, or a backslash (which browsers take as a /).
+    let tricky = |c: char| {
+        c.is_whitespace()
+            || c.is_control()
+            || c == '\\'
+            || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    };
+    let clean = !url.chars().any(tricky);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    // A user name or password in it (`accounts.google.com@evil.test`) can
+    // pass one site off as another: shown, never followed.
+    if authority.contains('@') {
+        return None;
+    }
+    let host_port = authority;
     let host = match host_port.strip_prefix('[') {
         // An IPv6 address: hex digits, colons and dots.
         Some(v6) => v6.split_once(']').map(|(addr, _)| addr).filter(|addr| {
@@ -1845,6 +1878,45 @@ mod tests {
     }
 
     #[test]
+    fn a_replay_that_stopped_early_or_has_gaps_keeps_the_screenshots_beside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("shots")).unwrap();
+        std::fs::write(tmp.path().join("shots/0001.webp"), b"RIFF\x04\0\0\0WEBP").unwrap();
+        let records = [
+            session_start(),
+            Record::Shot {
+                t: 1_766_570_400_100.0,
+                label: "start".into(),
+                file: "shots/0001.webp".into(),
+                unchanged: false,
+                wait: None,
+            },
+            end("stopped"),
+        ];
+        for (stopped_at, broken_segments) in [(Some(1_766_570_400_500.0), 0), (None, 1)] {
+            let meta = SessionMeta {
+                replay: Some(crate::host::replay::ReplayMeta {
+                    events: 1,
+                    bytes: 10,
+                    stopped_at,
+                    broken_segments,
+                }),
+                ..SessionMeta::default()
+            };
+            let rec = Recording::from_records(&records, Some(&meta));
+            let shots = crate::report::embed::Screenshots::new(tmp.path());
+            let page =
+                ReportPage::new(&rec, &|file| shots.get(file)).with_replay(&rec, replay_of(REPLAY_LINES));
+            assert_eq!(page.shots.len(), 1, "{stopped_at:?} {broken_segments}");
+            let html = page.render().unwrap();
+            assert!(html.contains(r#"aria-controls="shots""#), "a switch to them");
+            assert!(
+                html.contains(r#"<section class="media" id="media" aria-label="Replay and screenshots""#)
+            );
+        }
+    }
+
+    #[test]
     fn unchanged_screenshots_take_nothing_from_the_budget() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("shots")).unwrap();
@@ -1985,7 +2057,7 @@ mod tests {
             "https://smartui.lambdatest.com/projects",
             "http://127.0.0.1:50062/",
             "HTTPS://A.TEST/x?q=1#h",
-            "https://user:pw@a.test:8443/p",
+            "https://a.test:8443/p",
             "https://[::1]:8080/",
             "https://a.test/p/[redacted]?token=[redacted]",
         ] {
@@ -2000,6 +2072,10 @@ mod tests {
             "https://",
             "https:///path",
             "https://[redacted]/p",
+            "https://user:pw@a.test/p",
+            "https://accounts.google.com@evil.test/",
+            "https://a.test\\@evil.test/",
+            "https://a.test/\u{202e}gnp.exe",
             "https://a.test/ with space",
             "https://a.test/\u{7}bell",
             "about:blank",
@@ -2050,7 +2126,7 @@ mod tests {
     }
 
     #[test]
-    fn the_player_keeps_the_shape_of_the_tallest_viewport() {
+    fn the_player_takes_the_shape_of_the_first_viewport() {
         use crate::protocol::{Environment, Size};
         let size = |width, height| Some(Size { width, height });
         let at = |viewport| Environment {
@@ -2068,7 +2144,14 @@ mod tests {
             last: Some((9.0, crate::protocol::EnvironmentPhase::End, at(size(1280, 600)))),
             ..Default::default()
         };
-        assert_eq!(stage_ratio(&env).as_deref(), Some("1280 / 700"));
+        // The first, not the tallest: one narrow moment (a phone-sized
+        // window) must not make the player tower over the page.
+        assert_eq!(stage_ratio(&env).as_deref(), Some("1280 / 617"));
+        let started_late = model::Environments {
+            last: Some((9.0, crate::protocol::EnvironmentPhase::End, at(size(390, 844)))),
+            ..Default::default()
+        };
+        assert_eq!(stage_ratio(&started_late).as_deref(), Some("390 / 844"));
         // Nothing recorded, or nothing sensible: the stage takes the page's height.
         assert_eq!(stage_ratio(&model::Environments::default()), None);
         let zero = model::Environments {

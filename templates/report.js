@@ -735,7 +735,7 @@
         return;
       }
       // A row's time seeks; so does a click anywhere on a step's row, apart
-      // from its links and the screenshot buttons.
+      // from its links.
       const onSeek = event.target.closest('.seek');
       const onStep = row.matches('.timeline li') && !event.target.closest('a, button, summary, input, label');
       if (onSeek || onStep) {
@@ -759,8 +759,7 @@
   };
 
   // Opens the row the address points to, even if a filter hid it, showing
-  // its pane first. A timeline row (a screenshot an unchanged one links to)
-  // is only shown. A link to a pane shows it; to a media panel the switch
+  // its pane first. A link to a pane shows it; to a media panel the switch
   // hides, that one; to a heading in a pane (the footer's "About
   // redaction"), that pane, scrolled to the heading.
   const reveal = () => {
@@ -917,7 +916,10 @@
       pause: () => {},
     };
     if (frames.length > 0) {
+      player.show(frames[0].times[0] ?? 0);
       register(shotsPanel.id, player);
+      // From now on this shows one at a time (until now, CSS showed the first).
+      shotsPanel.querySelector('.shots-stage')?.classList.add('ready');
     }
   }
 
