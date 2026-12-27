@@ -93,7 +93,7 @@
 // gives up after START_TIMEOUT_MS, counting the wait for `ready`, so the
 // answer comes before the host stops waiting.
 
-import { ALL_CHILDREN_BURST, ALL_CHILDREN_RATE, CHILD_BURST, CHILD_RATE, REQUEST_COST, TokenBucket, consoleSignature, isRepeat, takeFrom } from './child-limits.js';
+import { ALL_CONSOLE, ALL_REQUESTS, ChildLimits, TokenBucket, consoleBytes, consoleSignature } from './child-limits.js';
 import { EXPAND_TIMEOUT_MS, EXPAND_TOTAL_MS, MAX_CALLS, MAX_EXPANDING, expandable, expandInto } from './console-objects.js';
 import { readEnvironment } from './environment.js';
 import { FieldMask, FieldsUncovered, uncoverTab } from './field-mask.js';
@@ -178,7 +178,24 @@ const MAX_NOT_RECORDED = 50;
 /** Why a service or shared worker is not recorded (see SHARED_TYPES). */
 export const SHARED_NOT_RECORDED = 'every tab of its site can use it, so recording it would record those tabs too';
 /** Why some of a child's requests and console messages were left out (see src/child-limits.js). */
-export const THROTTLED = `it sent more than stepcast records of a frame or worker (${CHILD_RATE} events a second, ${ALL_CHILDREN_RATE} for all of them together), so some of its requests and console messages were left out`;
+export const THROTTLED = `it sent more than its share of what stepcast records of frames and workers (${ALL_CONSOLE} console messages and ${ALL_REQUESTS} requests a second for all of them), so some of its requests and console messages were left out; its failed requests are kept`;
+/** Why a child's console is no longer recorded: it stayed over its budget (see src/child-limits.js). */
+export const QUIETED = 'it logged far more than stepcast records for several seconds, so its console was no longer recorded';
+/** Why a child is no longer followed: its requests stayed over their budget. */
+export const LET_GO_HOT = 'it made far more requests than stepcast records for several seconds, so it was no longer followed';
+/** Why a child that did not start in time was let go of. */
+export const NOT_STARTED = 'it did not start in time once followed, so it was let go of';
+/** Failed requests (400 or above, or not answered) of children kept beyond their budgets, a second and in a burst. */
+const ERROR_STUBS_RATE = 10;
+const ERROR_STUBS_BURST = 40;
+/** How long an ExtraInfo event of a request not seen start is held, to learn whose request it is. */
+const EXTRA_HOLD_MS = 2000;
+/** ExtraInfo events held at most. */
+const MAX_HELD_EXTRA = 500;
+/** The ExtraInfo events, which Chrome can send on the tab's session for a worker's request. */
+const EXTRA_INFO = new Set(['Network.requestWillBeSentExtraInfo', 'Network.responseReceivedExtraInfo']);
+/** Console objects of children asked for in full at once (the page's have MAX_EXPANDING of their own). */
+const MAX_CHILD_EXPANDING = 2;
 /** Why some of a child's console lines were left out. */
 export const FOLDED = 'it repeated console lines within a second, and the repeats were left out';
 /** How long the end of a recording waits to look for shared workers. */
@@ -309,6 +326,15 @@ function origin(url) {
  */
 function tagged(params, child) {
   return { ...params, stepcastTarget: child.tag };
+}
+
+/** Requests of a child left out kept until their answer, at most (see admitChildRequest). */
+const MAX_REFUSED_PENDING = 100;
+
+/** Adds `id` to `set`, which keeps the latest KEPT_CHILD_REQUESTS. */
+function remember(set, id) {
+  set.add(id);
+  if (set.size > KEPT_CHILD_REQUESTS) set.delete(set.values().next().value);
 }
 
 /** Whether a console event is Chrome's copy, in a page's or frame's Log, of what one of its dedicated workers logged. */
@@ -682,18 +708,23 @@ class Session {
     this.notRecordedWaiting = [];
     /** The response bodies of the children's requests, apart from the page's; set by the recorder. */
     this.childBodies = null;
-    /** The events all children together may still send (see src/child-limits.js). */
-    this.childBucket = new TokenBucket(ALL_CHILDREN_RATE, ALL_CHILDREN_BURST);
+    /** The failed requests of children kept beyond their budgets (see admitChildRequest). */
+    this.errorStubs = new TokenBucket(ERROR_STUBS_RATE, ERROR_STUBS_BURST);
+    /** The children's requests left out, by request id: their ExtraInfo events on the tab's session are left out too. */
+    this.childRefused = new Map();
+    /** ExtraInfo events on the tab's session of requests not seen start yet, by request id (see holdExtra). */
+    this.heldExtra = new Map();
+    this.heldExtraTimer = null;
+    /** Notices left out past MAX_NOT_RECORDED, said in a count at the end. */
+    this.notRecordedSuppressed = 0;
+    /** Whether Chrome follows the tab's frames and workers (Target.setAutoAttach answered). */
+    this.childrenFollowed = false;
+    /** The children's console messages waiting to be sent in order, apart from the page's (see postConsole). */
+    this.childConsole = { consoleSent: Promise.resolve(), consoleWaiting: 0, expanding: 0 };
     /** Children's events left out by those limits. */
     this.childDropped = 0;
     /** The service and shared workers said not recorded, by target id (see noteSharedTargets). */
     this.sharedTargets = new Set();
-    /**
-     * The workers let go of past their cap, by target id: Chrome's copies of
-     * their console in the page's Log are left out too, as they are said not
-     * recorded (a page of 500 workers would otherwise send them all).
-     */
-    this.declinedWorkers = new Set();
   }
 
   /** Whether the tab is recorded without the debugger. */
@@ -1118,6 +1149,7 @@ export class Recorder {
     }
     try {
       await chrome.debugger.sendCommand(session.target, 'Target.setAutoAttach', AUTO_ATTACH);
+      session.childrenFollowed = true;
     } catch (error) {
       if (isDetachError(error)) throw error;
       this.notRecorded(session, null, `Chrome refused to follow them (${messages.errorText(error)})`);
@@ -1129,12 +1161,16 @@ export class Recorder {
    * worker of `child` (or, for null, of the tab's frames on other sites and
    * workers) are not recorded, and why (a clause the report puts after what
    * it is about), in a Target.notRecorded event: once for each,
-   * MAX_NOT_RECORDED at most. Kept until the session-start when it comes
-   * before.
+   * MAX_NOT_RECORDED at most, the rest counted and said at the end (see
+   * finish). Kept until the session-start when it comes before.
    */
   notRecorded(session, child, reason) {
     const key = JSON.stringify([child?.tag ?? null, reason]);
-    if (session.notRecordedSaid.has(key) || session.notRecordedSaid.size >= MAX_NOT_RECORDED) return;
+    if (session.notRecordedSaid.has(key)) return;
+    if (session.notRecordedSaid.size >= MAX_NOT_RECORDED) {
+      session.notRecordedSuppressed += 1;
+      return;
+    }
     session.notRecordedSaid.add(key);
     const message = messages.cdp(session.id, Date.now(), 'Target.notRecorded', child ? { stepcastTarget: child.tag, reason } : { reason });
     if (session.announced) this.post(session, message);
@@ -1175,12 +1211,13 @@ export class Recorder {
       open: new Set(),
       // Whether its console is recorded: until Runtime.enable answers, it is taken to be.
       console: 'pending',
-      bucket: new TokenBucket(CHILD_RATE, CHILD_BURST),
-      seen: new Map(),
+      limits: new ChildLimits(),
       admitted: new Set(),
       refused: new Set(),
-      dropped: 0,
-      folded: 0,
+      // Requests left out, kept until their answer, so a failed one is kept as a stub.
+      refusedPending: new Map(),
+      // What was said of it (see childOverLimit), once each.
+      said: new Set(),
       // What it logged before this is its past, which Chrome sends again as its domains are enabled.
       since: Date.now(),
     };
@@ -1197,10 +1234,6 @@ export class Recorder {
       if (wanted) {
         const kinds = type === 'iframe' ? 'frames on other sites' : 'workers';
         this.notRecorded(session, child, `the page had ${cap} ${kinds} recorded already`);
-        if (type === 'worker' && typeof info.targetId === 'string') {
-          session.declinedWorkers.add(info.targetId);
-          if (session.declinedWorkers.size > KEPT_CHILD_REQUESTS) session.declinedWorkers.delete(session.declinedWorkers.values().next().value);
-        }
       }
       await this.letGo(through, debuggee, waiting);
       return;
@@ -1211,13 +1244,24 @@ export class Recorder {
     // A worker a frame on another site starts is that frame's child. Asked
     // for first, so a worker it runs already is a child before the frame's
     // Log sends its past, with Chrome's copies of that worker's console.
-    const nested = send('Target.setAutoAttach', AUTO_ATTACH).catch(() => {});
+    // If Chrome refuses, the workers it starts are not followed, and said so.
+    const nested = send('Target.setAutoAttach', AUTO_ATTACH).catch((error) => {
+      if (this.isCurrent(session)) {
+        this.notRecorded(
+          session,
+          { tag: targetTag('worker', info.url) },
+          `Chrome refused to follow the workers of the ${type === 'iframe' ? 'frame' : 'worker'} that started it (${messages.errorText(error)})`,
+        );
+      }
+    });
     const enables = CHILD_DOMAINS.map(([domain, enable]) => send(`${domain}.enable`, enable));
     const resumed = waiting
-      ? send('Runtime.runIfWaitingForDebugger', undefined, this.timeouts.childResume).catch(() =>
-          // Let go of instead, which lets it run too.
-          chrome.debugger.sendCommand(through, 'Target.detachFromTarget', { sessionId }).catch(() => {}),
-        )
+      ? send('Runtime.runIfWaitingForDebugger', undefined, this.timeouts.childResume).catch(async () => {
+          // Let go of instead, which lets it run too; and said.
+          this.onChildDetached(session, sessionId);
+          if (this.isCurrent(session)) this.notRecorded(session, child, NOT_STARTED);
+          await chrome.debugger.sendCommand(through, 'Target.detachFromTarget', { sessionId }).catch(() => {});
+        })
       : null;
     const results = await Promise.allSettled(enables);
     await Promise.all([nested, resumed]);
@@ -1238,9 +1282,11 @@ export class Recorder {
     return n;
   }
 
-  /** Lets a child session go on from its start, and detaches from it. */
+  /** Lets a child session go on from its start, and detaches from it, which lets it run too: a resume that does not come in time is not waited for. */
   async letGo(through, debuggee, waiting) {
-    if (waiting) await chrome.debugger.sendCommand(debuggee, 'Runtime.runIfWaitingForDebugger').catch(() => {});
+    if (waiting) {
+      await withTimeout(chrome.debugger.sendCommand(debuggee, 'Runtime.runIfWaitingForDebugger'), this.timeouts.childResume, '').catch(() => {});
+    }
     await chrome.debugger.sendCommand(through, 'Target.detachFromTarget', { sessionId: debuggee.sessionId }).catch(() => {});
   }
 
@@ -1269,30 +1315,20 @@ export class Recorder {
   forgetChildren(session) {
     session.children.clear();
     session.childRequests.clear();
+    session.childRefused.clear();
+    session.childrenFollowed = false;
   }
 
   /** A child's target changed (a frame loaded another site's page): its events say the new origin. */
   onChildChanged(session, info) {
     if (typeof info?.targetId !== 'string') return;
     for (const child of session.children.values()) {
-      if (child.targetId === info.targetId) child.tag = targetTag(child.type, info.url);
+      if (child.targetId !== info.targetId) continue;
+      const tag = targetTag(child.type, info.url);
+      // A frame that loaded another origin's page is said of again, by its new origin.
+      if (tag.origin !== child.tag.origin) child.said.clear();
+      child.tag = tag;
     }
-  }
-
-  /**
-   * Whether Chrome's copy in a Log of what the worker `targetId` logged is
-   * left out: when its console is recorded from a child session of its own
-   * (one of the session's children whose Runtime domain is on, or is being
-   * turned on), or it was let go of past the workers' cap, and so said not
-   * recorded. The copy of one whose Runtime domain failed is all there is.
-   */
-  leavesOutCopyOf(session, targetId) {
-    if (typeof targetId !== 'string') return false;
-    if (session.declinedWorkers.has(targetId)) return true;
-    for (const child of session.children.values()) {
-      if (child.targetId === targetId) return child.console !== false;
-    }
-    return false;
   }
 
   /**
@@ -1355,72 +1391,192 @@ export class Recorder {
       return;
     }
     if (CONSOLE_EVENTS.has(method)) {
+      if (child.console === 'off') return;
       // What it logged before it was followed, which enabling its domains
       // sends again, is left out, as the tab's is before its recording.
       const at = params?.timestamp ?? params?.entry?.timestamp;
       if (Number.isFinite(at) && at < child.since) return;
-      // Chrome copies a dedicated worker's console into its frame's Log too,
-      // as text: recorded from the worker's own session instead, once.
-      if (isWorkerCopy(method, params) && this.leavesOutCopyOf(session, params.entry.workerId)) return;
-      if (isRepeat(child.seen, consoleSignature(method, params), now)) {
-        child.folded += 1;
-        session.childDropped += 1;
-        if (child.folded === 1) this.notRecorded(session, child, FOLDED);
+      // Chrome copies the console of a worker it starts into its Log too, as
+      // text. Its workers are followed (each recorded from its own session,
+      // or said not recorded), so the copy is left out: the same lines
+      // again, which mask worse as text.
+      if (isWorkerCopy(method, params)) return;
+      if (child.limits.isRepeat(consoleSignature(method, params), now)) {
+        this.childLeftOut(session, child, FOLDED);
         return;
       }
-      if (!takeFrom([child.bucket, session.childBucket], 1, now)) {
-        this.childOverLimit(session, child);
+      if (!child.limits.admit('console', consoleBytes(method, params), session.children.size, now)) {
+        this.childOverLimit(session, child, 'console');
         return;
       }
       this.postConsole(session, now, method, params, child);
     } else if (method.startsWith('Network.') && RECORDED_EVENTS.has(method)) {
-      const bodies = this.bodiesFor(session, params?.requestId);
-      this.post(session, messages.cdp(session.id, now, method, tagged(this.withBodySize(session, method, params, bodies), child)));
-      this.followBody(session, method, params, now, bodies);
+      this.postChildNetwork(session, child, method, params, now);
+      // Its ExtraInfo events on the tab's session that came first, held until it started.
+      if (method === 'Network.requestWillBeSent') this.releaseExtra(session, params?.requestId, child);
     }
+  }
+
+  /** Sends a network event of `child`, tagged, and follows its body. */
+  postChildNetwork(session, child, method, params, now) {
+    const bodies = this.bodiesFor(session, params?.requestId);
+    this.post(session, messages.cdp(session.id, now, method, tagged(this.withBodySize(session, method, params, bodies), child)));
+    this.followBody(session, method, params, now, bodies);
   }
 
   /**
    * Whether a network event of a child is let in: a request is let in or
-   * left out whole when it starts, for REQUEST_COST events, and its later
-   * events go with it. An event of a request not seen start (an ExtraInfo
-   * can come first, and a frame's document starts in its parent) is let in
-   * while there is room.
+   * left out whole when it starts, by the child's request budget, and its
+   * later events go with it. One left out is kept until its answer: a
+   * failed one (400 or above, or not answered) is sent after all, as a stub
+   * of its start and its end, within ERROR_STUBS_RATE. An event of a request
+   * not seen start (an ExtraInfo can come first, and a frame's document
+   * starts in its parent) is let in.
    */
   admitChildRequest(session, child, method, params, now) {
     const id = params?.requestId;
     if (typeof id !== 'string') return true;
     const ended = method === 'Network.loadingFinished' || method === 'Network.loadingFailed';
-    for (const [set, verdict] of [
-      [child.admitted, true],
-      [child.refused, false],
-    ]) {
-      if (set.has(id)) {
-        if (ended) set.delete(id);
-        return verdict;
-      }
+    if (child.admitted.has(id)) {
+      if (ended) child.admitted.delete(id);
+      return true;
     }
-    const remember = (set) => {
-      set.add(id);
-      if (set.size > KEPT_CHILD_REQUESTS) set.delete(set.values().next().value);
-    };
-    if (method === 'Network.requestWillBeSent') {
-      if (takeFrom([child.bucket, session.childBucket], REQUEST_COST, now)) {
-        remember(child.admitted);
+    if (child.refused.has(id)) {
+      const pending = child.refusedPending.get(id);
+      const status = method === 'Network.responseReceived' ? params?.response?.status : null;
+      const failed = method === 'Network.loadingFailed' || (Number.isFinite(status) && status >= 400);
+      if (pending && failed && session.errorStubs.take(1, now)) {
+        // Kept after all: its start, then this, and its end when it comes.
+        child.refused.delete(id);
+        child.refusedPending.delete(id);
+        session.childRefused.delete(id);
+        if (!ended) remember(child.admitted, id);
+        this.noteChildRequest(session, child, 'Network.requestWillBeSent', pending.params);
+        this.postChildNetwork(session, child, 'Network.requestWillBeSent', pending.params, pending.t);
         return true;
       }
-      remember(child.refused);
-      this.childOverLimit(session, child);
+      if (ended || failed || method === 'Network.responseReceived') child.refusedPending.delete(id);
+      if (ended) {
+        child.refused.delete(id);
+        session.childRefused.delete(id);
+      }
       return false;
     }
-    return child.bucket.level(now) >= 1 && session.childBucket.level(now) >= 1;
+    if (method !== 'Network.requestWillBeSent') return true;
+    if (child.limits.admit('request', 0, session.children.size, now)) {
+      remember(child.admitted, id);
+      return true;
+    }
+    remember(child.refused, id);
+    // Its ExtraInfo events held on the tab's session go with it.
+    session.heldExtra.delete(id);
+    session.childRefused.set(id, child);
+    if (session.childRefused.size > KEPT_CHILD_REQUESTS) session.childRefused.delete(session.childRefused.keys().next().value);
+    child.refusedPending.set(id, { params, t: now });
+    if (child.refusedPending.size > MAX_REFUSED_PENDING) child.refusedPending.delete(child.refusedPending.keys().next().value);
+    this.childOverLimit(session, child, 'request');
+    return false;
   }
 
-  /** A child's event left out past the limits: counted, and said once for the child. */
-  childOverLimit(session, child) {
-    child.dropped += 1;
+  /** A child's event left out for `reason`: counted, and said once for the child. */
+  childLeftOut(session, child, reason) {
     session.childDropped += 1;
-    if (child.dropped === 1) this.notRecorded(session, child, THROTTLED);
+    if (child.said.has(reason)) return;
+    child.said.add(reason);
+    this.notRecorded(session, child, reason);
+  }
+
+  /**
+   * A child's event of `stream` left out past its budget. One that stays
+   * over it HOT_SECONDS running is stopped at the source: Chrome hands the
+   * extension every event before it can be left out, which under a busy
+   * CPU held up the page's own by many seconds. A console that stays over
+   * has its Runtime and Log domains turned off; requests that stay over
+   * have the child let go of whole.
+   * @param {'console' | 'request'} stream
+   */
+  childOverLimit(session, child, stream) {
+    this.childLeftOut(session, child, THROTTLED);
+    if (!child.limits.isHot(stream)) return;
+    if (stream === 'console' && child.console !== 'off') {
+      child.console = 'off';
+      for (const domain of ['Runtime', 'Log']) chrome.debugger.sendCommand(child.debuggee, `${domain}.disable`).catch(() => {});
+      this.childLeftOut(session, child, QUIETED);
+    } else if (stream === 'request' && session.children.get(child.sessionId) === child) {
+      const through = child.parent === null ? session.target : { tabId: session.target.tabId, sessionId: child.parent };
+      this.onChildDetached(session, child.sessionId);
+      this.childLeftOut(session, child, LET_GO_HOT);
+      chrome.debugger.sendCommand(through, 'Target.detachFromTarget', { sessionId: child.sessionId }).catch(() => {});
+    }
+  }
+
+  /**
+   * An ExtraInfo event on the tab's session: Chrome sends a worker's there.
+   * Returns whether it was taken care of here: one of a child's request is
+   * sent tagged, or left out with its request; one of a request not seen
+   * start yet is held until it starts (see holdExtra); one of the page's own
+   * is left to the caller.
+   */
+  routeExtraInfo(session, method, params) {
+    const id = params?.requestId;
+    if (typeof id !== 'string' || !session.childrenFollowed || (session.children.size === 0 && session.heldExtra.size === 0)) return false;
+    if (session.childRefused.has(id)) return true;
+    const owner = session.childRequests.get(id);
+    if (owner) {
+      this.post(session, messages.cdp(session.id, Date.now(), method, tagged(params, owner)));
+      return true;
+    }
+    if (session.bodies.follows(id)) return false;
+    this.holdExtra(session, method, params);
+    return true;
+  }
+
+  /**
+   * Holds an ExtraInfo event of a request not seen start, EXTRA_HOLD_MS at
+   * most: once the request starts, it goes with it (see releaseExtra); one
+   * whose request never shows is sent as the page's, as before.
+   */
+  holdExtra(session, method, params) {
+    const id = params.requestId;
+    const held = session.heldExtra.get(id) ?? [];
+    held.push({ method, params, t: Date.now() });
+    session.heldExtra.set(id, held);
+    if (session.heldExtra.size > MAX_HELD_EXTRA) this.releaseExtra(session, session.heldExtra.keys().next().value, null);
+    this.sweepHeldExtra(session);
+  }
+
+  /** Sends, as the page's, the ExtraInfo events held EXTRA_HOLD_MS, once that long has passed. */
+  sweepHeldExtra(session) {
+    if (session.heldExtraTimer !== null || session.heldExtra.size === 0) return;
+    session.heldExtraTimer = setTimeout(() => {
+      session.heldExtraTimer = null;
+      if (!this.isCurrent(session)) return;
+      const old = Date.now() - EXTRA_HOLD_MS;
+      for (const [id, events] of [...session.heldExtra]) {
+        if (events[0].t <= old) this.releaseExtra(session, id, null);
+      }
+      this.sweepHeldExtra(session);
+    }, EXTRA_HOLD_MS);
+  }
+
+  /**
+   * Sends the ExtraInfo events held for request `id` (every request when
+   * null): as `child`'s, as the page's when null, or not at all when the
+   * child left the request out.
+   */
+  releaseExtra(session, id, child) {
+    if (session.heldExtra.size === 0) return;
+    const ids = id === null ? [...session.heldExtra.keys()] : [id];
+    for (const each of ids) {
+      const events = session.heldExtra.get(each);
+      if (!events) continue;
+      session.heldExtra.delete(each);
+      const owner = child ?? null;
+      if (owner?.refused.has(each)) continue;
+      for (const event of events) {
+        this.post(session, messages.cdp(session.id, event.t, event.method, owner ? tagged(event.params, owner) : event.params));
+      }
+    }
   }
 
   /** Stops following the tab's frames and workers as its recording stops: no new ones, and those attached are let go. */
@@ -1476,6 +1632,17 @@ export class Recorder {
     if (session.stopping || !this.isCurrent(session)) return;
     session.stopping = true;
     this.stopFollowingChildren(session);
+    this.releaseExtra(session, null, null);
+    if (session.notRecordedSuppressed > 0) {
+      const n = session.notRecordedSuppressed;
+      session.notRecordedSuppressed = 0;
+      this.post(
+        session,
+        messages.cdp(session.id, Date.now(), 'Target.notRecorded', {
+          reason: `${n} more ${n === 1 ? 'notice' : 'notices'} of frames and workers not recorded in full were left out, past ${MAX_NOT_RECORDED}`,
+        }),
+      );
+    }
     this.flushNavigation(session);
     this.cancelTimers(session);
     if (session.announced) {
@@ -1491,7 +1658,7 @@ export class Recorder {
         session.bodies.drain(this.timeouts.bodyDrain),
         session.childBodies.drain(this.timeouts.bodyDrain),
         // Console calls whose objects are being read wait for them, as long as a read may take.
-        capped(session.consoleSent, Math.max(this.timeouts.bodyDrain, EXPAND_TOTAL_MS + 250)),
+        capped(Promise.all([session.consoleSent, session.childConsole.consoleSent]), Math.max(this.timeouts.bodyDrain, EXPAND_TOTAL_MS + 250)),
         capped(this.noteSharedTargets(session), SHARED_WORKERS_END_MS),
       ]);
       await this.screenshot(session, 'end');
@@ -1654,6 +1821,8 @@ export class Recorder {
       session.bodies.dataReceived(params);
       return;
     }
+    // Chrome sends a worker's ExtraInfo events on the tab's session.
+    if (EXTRA_INFO.has(method) && this.routeExtraInfo(session, method, params)) return;
     if (
       method === 'Network.requestWillBeSent' ||
       method === 'Network.responseReceived' ||
@@ -1700,14 +1869,17 @@ export class Recorder {
     }
     if (CONSOLE_EVENTS.has(method)) {
       // Chrome copies a dedicated worker's console into its page's Log, as
-      // text: recorded from the worker's own session instead, once.
-      // So is a copy once the stop let go of the workers.
-      if (isWorkerCopy(method, params) && (session.stopping || this.leavesOutCopyOf(session, params.entry.workerId))) return;
+      // text. While Chrome follows the tab's workers, each is recorded from
+      // its own session or said not recorded, so the copy is left out: it
+      // would be the same lines again, and its text masks worse.
+      if (isWorkerCopy(method, params) && (session.stopping || session.childrenFollowed)) return;
       this.postConsole(session, Date.now(), method, params);
     } else if (RECORDED_EVENTS.has(method)) {
       const t = Date.now();
       this.post(session, messages.cdp(session.id, t, method, this.withBodySize(session, method, params)));
       this.followBody(session, method, params, t);
+      // Its ExtraInfo events that came first, held until it started.
+      if (method === 'Network.requestWillBeSent') this.releaseExtra(session, params?.requestId, null);
     }
   }
 
@@ -1722,20 +1894,23 @@ export class Recorder {
     const send = (sent) => {
       if (this.isCurrent(session)) this.post(session, messages.cdp(session.id, t, method, child ? tagged(sent, child) : sent));
     };
+    // The children's messages wait in an order of their own, with a smaller
+    // budget of objects asked for, so they never hold up the page's.
+    const lane = child ? session.childConsole : session;
     const canAsk = method === 'Runtime.consoleAPICalled' && !session.stopping && session.debugger === 'attached';
-    const indices = canAsk && session.expanding < MAX_EXPANDING ? expandable(params) : [];
-    if (indices.length === 0 && session.consoleWaiting === 0) {
+    const indices = canAsk && lane.expanding < (child ? MAX_CHILD_EXPANDING : MAX_EXPANDING) ? expandable(params) : [];
+    if (indices.length === 0 && lane.consoleWaiting === 0) {
       send(params);
       return;
     }
     const ready =
-      indices.length === 0 ? Promise.resolve(params) : this.expandConsole(session, params, indices, child?.debuggee ?? session.target);
-    session.consoleWaiting += 1;
-    session.consoleSent = session.consoleSent
+      indices.length === 0 ? Promise.resolve(params) : this.expandConsole(session, params, indices, child?.debuggee ?? session.target, lane);
+    lane.consoleWaiting += 1;
+    lane.consoleSent = lane.consoleSent
       .then(() => ready)
       .then(send, () => send(params))
       .finally(() => {
-        session.consoleWaiting -= 1;
+        lane.consoleWaiting -= 1;
       });
   }
 
@@ -1744,8 +1919,8 @@ export class Recorder {
    * from the debugger session `debuggee` they were logged in; as they are
    * where it does not answer.
    */
-  async expandConsole(session, params, indices, debuggee = session.target) {
-    session.expanding += indices.length;
+  async expandConsole(session, params, indices, debuggee = session.target, lane = session) {
+    lane.expanding += indices.length;
     const ask = (objectId) =>
       withTimeout(
         chrome.debugger.sendCommand(debuggee, 'Runtime.getProperties', { objectId, ownProperties: true, generatePreview: true }),
@@ -1769,7 +1944,7 @@ export class Recorder {
     } finally {
       clearTimeout(timer);
       budget.stopped = true;
-      session.expanding -= indices.length;
+      lane.expanding -= indices.length;
     }
     return { ...params, args };
   }
@@ -2470,6 +2645,8 @@ export class Recorder {
   }
 
   cancelTimers(session) {
+    clearTimeout(session.heldExtraTimer);
+    session.heldExtraTimer = null;
     session.settler.cancel();
     clearTimeout(session.pendingInject);
     session.pendingInject = null;

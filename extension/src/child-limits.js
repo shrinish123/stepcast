@@ -3,29 +3,40 @@
 // a frame of its own inside, sends hundreds of events a second: tracking
 // pixels, beacons, refreshes and an SDK's chatter. Recorded in full, they
 // held up the stop, the page's own response bodies and the screenshots, and
-// wrote 15 MB of events a minute. So:
+// wrote 15 MB of events a minute. So, for each child session:
 //
-// - each child session may send CHILD_RATE events a second (a burst of
-//   CHILD_BURST), and all of them together ALL_CHILDREN_RATE (a burst of
-//   ALL_CHILDREN_BURST). A request is let in or left out whole, when it
-//   starts, for REQUEST_COST events; past the rate, the rest of a child's
-//   requests and console messages are left out, counted, and said once;
-// - a console message a child repeats (the same text and kinds of values)
-//   is sent once each FOLD_MS, and the repeats in between are counted with
-//   those left out.
+// - its console messages and its requests have budgets of their own, so a
+//   chatty console never takes a frame's requests. Each budget is the
+//   child's fair share of what all children together may send (ALL_CONSOLE,
+//   ALL_REQUESTS, ALL_CONSOLE_BYTES), up to a cap of its own, so one frame
+//   never takes the others' share. A request is let in or left out whole,
+//   when it starts; console messages are also limited by their size;
+// - a console message it repeats (the same text and kinds of values) is
+//   sent once each FOLD_MS;
+// - one that stays over a budget for HOT_SECONDS seconds running is told to
+//   stop at the source (see src/recorder.js): Chrome delivers every event to
+//   the extension before it can be left out, which under a loaded CPU held
+//   up the page's own events by many seconds.
 
-/** Events a second one child session may send, and in a burst. */
-export const CHILD_RATE = 20;
-export const CHILD_BURST = 60;
-/** Events a second the child sessions of a tab may send together, and in a burst. */
-export const ALL_CHILDREN_RATE = 50;
-export const ALL_CHILDREN_BURST = 150;
-/** What a request costs when it starts: about the events one sends (sent, two ExtraInfo, response, end, body). */
-export const REQUEST_COST = 6;
+/** Console messages a second all children may send together, and one child at most. */
+export const ALL_CONSOLE = 30;
+export const CHILD_CONSOLE = 10;
+/** Requests a second all children may make together, and one child at most. */
+export const ALL_REQUESTS = 12;
+export const CHILD_REQUESTS = 4;
+/** Bytes of console text a second all children may send together, and one child at most. */
+export const ALL_CONSOLE_BYTES = 256 * 1024;
+export const CHILD_CONSOLE_BYTES = 64 * 1024;
+/** A budget holds this many seconds of its rate, for a burst. */
+const BURST_SECONDS = 3;
 /** A console message repeated within this many milliseconds is folded into the first. */
 export const FOLD_MS = 1000;
 /** Console messages each child remembers, to fold their repeats. */
 const KEPT_SIGNATURES = 64;
+/** Seconds running a child stays over a budget before it is told to stop at the source. */
+export const HOT_SECONDS = 3;
+/** A second counts towards that when the child was refused at least this many times in it, by budget. */
+const HOT_REFUSALS = Object.freeze({ console: 20, request: 8 });
 
 /** A token bucket: `rate` tokens a second, `burst` at most, full to begin with. */
 export class TokenBucket {
@@ -42,16 +53,79 @@ export class TokenBucket {
     this.at = now;
     return this.tokens;
   }
+
+  /** Takes `cost` tokens if there are, and returns whether it did. */
+  take(cost, now = Date.now()) {
+    if (this.level(now) < cost) return false;
+    this.tokens -= cost;
+    return true;
+  }
 }
 
-/**
- * Takes `cost` tokens from every bucket of `buckets` if each has them, and
- * returns whether it did; takes none otherwise.
- */
-export function takeFrom(buckets, cost, now = Date.now()) {
-  if (buckets.some((bucket) => bucket.level(now) < cost)) return false;
-  for (const bucket of buckets) bucket.tokens -= cost;
-  return true;
+/** Sets `bucket` to the fair share, among `children`, of `all` a second, `own` at most. */
+function share(bucket, all, own, children) {
+  bucket.rate = Math.min(own, all / Math.max(1, children));
+  bucket.burst = Math.max(1, bucket.rate * BURST_SECONDS);
+  bucket.tokens = Math.min(bucket.tokens, bucket.burst);
+}
+
+/** The budgets of one child session (see above). */
+export class ChildLimits {
+  constructor(now = Date.now()) {
+    this.console = new TokenBucket(CHILD_CONSOLE, CHILD_CONSOLE * BURST_SECONDS, now);
+    this.request = new TokenBucket(CHILD_REQUESTS, CHILD_REQUESTS * BURST_SECONDS, now);
+    this.bytes = new TokenBucket(CHILD_CONSOLE_BYTES, CHILD_CONSOLE_BYTES * BURST_SECONDS, now);
+    /** Refusals in the current second of each stream, and the seconds running it was over its budget. */
+    this.hot = { console: { start: now, refused: 0, seconds: 0 }, request: { start: now, refused: 0, seconds: 0 } };
+    /** Console lines it sent last, by what they say, to fold their repeats. */
+    this.seen = new Map();
+  }
+
+  /**
+   * Whether one more console message of about `bytes` (or, for `request`, one
+   * more request) is let in at `now`, with `children` child sessions
+   * followed, whose fair share each budget is.
+   * @param {'console' | 'request'} stream
+   */
+  admit(stream, bytes, children, now = Date.now()) {
+    this.roll(stream, now);
+    let ok;
+    if (stream === 'request') {
+      share(this.request, ALL_REQUESTS, CHILD_REQUESTS, children);
+      ok = this.request.take(1, now);
+    } else {
+      share(this.console, ALL_CONSOLE, CHILD_CONSOLE, children);
+      share(this.bytes, ALL_CONSOLE_BYTES, CHILD_CONSOLE_BYTES, children);
+      // A message larger than a whole burst can never fit: left out.
+      ok = this.console.level(now) >= 1 && this.bytes.level(now) >= bytes;
+      if (ok) {
+        this.console.tokens -= 1;
+        this.bytes.tokens -= bytes;
+      }
+    }
+    if (!ok) this.hot[stream].refused += 1;
+    return ok;
+  }
+
+  /** Starts a new second of `stream` once one has passed; a second with no traffic at all ends a streak. */
+  roll(stream, now) {
+    const hot = this.hot[stream];
+    if (now - hot.start < 1000) return;
+    const quiet = now - hot.start >= 2000;
+    hot.seconds = !quiet && hot.refused >= HOT_REFUSALS[stream] ? hot.seconds + 1 : 0;
+    hot.refused = 0;
+    hot.start = now;
+  }
+
+  /** Whether the child has been over its `stream` budget for HOT_SECONDS seconds running. */
+  isHot(stream) {
+    return this.hot[stream].seconds >= HOT_SECONDS;
+  }
+
+  /** Whether a console message `signature` at `now` repeats one sent within FOLD_MS, to fold. */
+  isRepeat(signature, now = Date.now()) {
+    return isRepeat(this.seen, signature, now);
+  }
 }
 
 /** What a console message says, without its objects' values: equal for the repeats of one line. */
@@ -66,6 +140,18 @@ export function consoleSignature(method, params) {
   if (method === 'Log.entryAdded') return `log|${params?.entry?.level}|${params?.entry?.source}|${params?.entry?.text}`;
   const details = params?.exceptionDetails;
   return `exception|${details?.text}|${details?.exception?.description ?? ''}`;
+}
+
+/** About the bytes a console message takes, from the text it carries; without serialising it. */
+export function consoleBytes(method, params) {
+  const text = (value) => (typeof value === 'string' ? value.length : 0);
+  if (method === 'Runtime.consoleAPICalled') {
+    const args = Array.isArray(params?.args) ? params.args : [];
+    return 200 + args.reduce((sum, arg) => sum + text(arg?.value) + text(arg?.description) + text(arg?.unserializableValue), 0);
+  }
+  if (method === 'Log.entryAdded') return 200 + text(params?.entry?.text) + text(params?.entry?.url);
+  const details = params?.exceptionDetails;
+  return 400 + text(details?.text) + text(details?.exception?.description);
 }
 
 /**

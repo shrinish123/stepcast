@@ -12,6 +12,9 @@ import {
   REPLAY_BUDGET_UNITS,
   REPLAY_RECORDER,
   Recorder,
+  LET_GO_HOT,
+  NOT_STARTED,
+  QUIETED,
   SHARED_NOT_RECORDED,
   THROTTLED,
   chromeMajor,
@@ -3331,7 +3334,7 @@ test("Chrome's major version is read from its user agent", () => {
   assert.equal(chromeMajor(undefined), null);
 });
 
-test("a recorded worker's console, which Chrome copies into the page's Log, is recorded once, from the worker", async () => {
+test("while Chrome follows the tab's workers, its copies of their console in the page's Log are left out; without, they stay", async () => {
   const host = fakeHost();
   const recorder = new Recorder(host);
   await recorder.start(tab());
@@ -3340,15 +3343,19 @@ test("a recorded worker's console, which Chrome copies into the page's Log, is r
   host.sent = [];
   const copy = (workerId) => ({ entry: { source: 'worker', level: 'info', text: 'password hunter2', workerId } });
   emitFrom(null, 'Log.entryAdded', copy('T-W1'));
-  assert.deepEqual(host.sent, [], 'the copy of a recorded worker is left out');
-  // One of a worker not recorded is all there is of it, and stays.
+  // One of a worker that is in no list (a failed or slow attach) is left out too: it is said not recorded.
   emitFrom(null, 'Log.entryAdded', copy('T-OTHER'));
   emitFrom(null, 'Log.entryAdded', { entry: { source: 'javascript', level: 'error', text: 'boom' } });
-  assert.deepEqual(
-    host.sent.map((m) => m.params.entry.text),
-    ['password hunter2', 'boom'],
-  );
+  assert.deepEqual(host.sent.map((m) => m.params.entry.text), ['boom']);
   await recorder.stopAll();
+  // Where Chrome follows no child, the copy is all there is of a worker's console, as before.
+  const old = fakeHost();
+  const without = new Recorder(old, { childSessions: false });
+  await without.start(tab());
+  old.sent = [];
+  emitFrom(null, 'Log.entryAdded', copy('T-W1'));
+  assert.deepEqual(old.sent.map((m) => m.params.entry.text), ['password hunter2']);
+  await without.stopAll();
 });
 
 test("shared workers of the page's origin and its frames' are said not recorded, at the start, after a load and at the end", async () => {
@@ -3404,29 +3411,25 @@ test('a service worker, which other tabs share, is let go on, let go of and said
   assert.deepEqual(notes, [{ stepcastTarget: { type: 'service_worker', origin: 'https://app.test' }, reason: SHARED_NOT_RECORDED }]);
 });
 
-test("a worker's console that Chrome copies into its frame's Log is recorded once, from the worker", async () => {
+test("Chrome's copies of the console of a frame's workers in the frame's Log are left out, whatever became of the worker", async () => {
   const host = fakeHost();
   const recorder = new Recorder(host);
   await recorder.start(tab());
   attachChild('F1', 'iframe', 'https://widget.test/');
   await released('F1');
   attachChild('W1', 'worker', 'https://widget.test/w.js', { parent: 'F1' });
-  // Before the worker's Runtime.enable answers too: its console will be recorded.
   host.sent = [];
-  const copy = { entry: { source: 'worker', level: 'info', text: 'password hunter2', workerId: 'T-W1' } };
-  emitFrom('F1', 'Log.entryAdded', copy);
+  const copy = (workerId) => ({ entry: { source: 'worker', level: 'info', text: 'password hunter2', workerId } });
+  emitFrom('F1', 'Log.entryAdded', copy('T-W1'));
   await released('W1');
-  emitFrom('F1', 'Log.entryAdded', copy);
-  assert.deepEqual(host.sent, [], "the frame's copies of its recorded worker are left out");
-  emitFrom('F1', 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: 'from a worker not followed', workerId: 'T-X' } });
-  assert.deepEqual(
-    host.sent.map((m) => m.params.entry.text),
-    ['from a worker not followed'],
-  );
+  emitFrom('F1', 'Log.entryAdded', copy('T-W1'));
+  emitFrom('F1', 'Log.entryAdded', copy('T-NEVER-ATTACHED'));
+  emitFrom('F1', 'Log.entryAdded', { entry: { source: 'network', level: 'error', text: 'net::ERR_FAILED' } });
+  assert.deepEqual(host.sent.map((m) => m.params.entry.text), ['net::ERR_FAILED']);
   await recorder.stopAll();
 });
 
-test("the copy of a worker whose Runtime domain could not be enabled is kept: it is all there is of its console", async () => {
+test("a worker whose Runtime domain could not be enabled is said not recorded, and its copies are left out", async () => {
   const host = fakeHost();
   const recorder = new Recorder(host);
   await recorder.start(tab());
@@ -3435,8 +3438,50 @@ test("the copy of a worker whose Runtime domain could not be enabled is kept: it
   await released('W1');
   await until(() => recorder.sessions.get(7).children.get('W1').console === false);
   host.sent = [];
-  emitFrom(null, 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: 'kept', workerId: 'T-W1' } });
-  assert.deepEqual(host.sent.map((m) => m.params.entry?.text), ['kept']);
+  emitFrom(null, 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: 'password hunter2', workerId: 'T-W1' } });
+  assert.deepEqual(host.sent, []);
+  const notes = host.all.filter((m) => m.method === 'Target.notRecorded').map((m) => m.params);
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].reason, /Runtime: Runtime.enable failed in the child/);
+  await recorder.stopAll();
+});
+
+test("a frame whose workers Chrome refuses to follow says so, and their copies are left out", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  const sendCommand = fake.chrome.debugger.sendCommand;
+  fake.chrome.debugger.sendCommand = async (target, method, params) => {
+    if (target.sessionId === 'F1' && method === 'Target.setAutoAttach') throw new Error('Not allowed');
+    return sendCommand(target, method, params);
+  };
+  attachChild('F1', 'iframe', 'https://widget.test/frame');
+  await released('F1');
+  await until(() => host.sent.some((m) => m.method === 'Target.notRecorded'));
+  const note = host.sent.find((m) => m.method === 'Target.notRecorded').params;
+  assert.deepEqual(note.stepcastTarget, { type: 'worker', origin: 'https://widget.test' });
+  assert.equal(note.reason, 'Chrome refused to follow the workers of the frame that started it (Not allowed)');
+  host.sent = [];
+  emitFrom('F1', 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: 'password hunter2', workerId: 'T-W9' } });
+  assert.deepEqual(host.sent, []);
+  await recorder.stopAll();
+});
+
+test("a child whose resume does not come in time is let go of, forgotten and said not recorded", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { childResumeTimeoutMs: 20 });
+  await recorder.start(tab());
+  fake.commandGates['Runtime.runIfWaitingForDebugger'] = deferred();
+  attachChild('W1', 'worker', 'https://app.test/w.js');
+  await until(() => fake.targets.some(([m, id, p]) => m === 'Target.detachFromTarget' && id === null && p.sessionId === 'W1'));
+  assert.equal(recorder.sessions.get(7).children.has('W1'), false);
+  assert.deepEqual(host.sent.filter((m) => m.method === 'Target.notRecorded').map((m) => [m.params.stepcastTarget, m.params.reason]), [
+    [{ type: 'worker', origin: 'https://app.test' }, NOT_STARTED],
+  ]);
+  host.sent = [];
+  emitFrom(null, 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: 'password hunter2', workerId: 'T-W1' } });
+  assert.deepEqual(host.sent, []);
+  fake.commandGates['Runtime.runIfWaitingForDebugger'].resolve();
   await recorder.stopAll();
 });
 
@@ -3538,19 +3583,6 @@ test('a stop lets go of the children and takes none of their events, and one att
   assert.deepEqual(childCommands('F2'), ['Runtime.runIfWaitingForDebugger']);
 });
 
-test("Chrome's copies of the console of workers past their cap are left out with them", async () => {
-  const host = fakeHost();
-  const recorder = new Recorder(host);
-  await recorder.start(tab());
-  const cap = CHILD_CAPS.worker;
-  for (let n = 0; n <= cap; n += 1) attachChild(`W${n}`, 'worker', 'https://app.test/pool.js');
-  await released(`W${cap}`);
-  host.sent = [];
-  emitFrom(null, 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: 'password hunter2', workerId: `T-W${cap}` } });
-  assert.deepEqual(host.sent, []);
-  await recorder.stopAll();
-});
-
 test("what a child logged before it was followed, which Chrome sends again, is left out, and so are worker copies once the stop began", async () => {
   const host = fakeHost();
   const recorder = new Recorder(host);
@@ -3568,4 +3600,178 @@ test("what a child logged before it was followed, which Chrome sends again, is l
   emitFrom(null, 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: 'password hunter2', workerId: 'T-W' } });
   await stopping;
   assert.equal(host.all.some((m) => m.params?.entry?.text === 'password hunter2'), false);
+});
+
+test("a failed request a child's budget left out is kept as a stub of its start and its end", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  attachChild('PAY', 'iframe', 'https://pay.test/');
+  await released('PAY');
+  host.sent = [];
+  for (let n = 0; n < 32; n += 1) {
+    const id = `card${n}`;
+    emitFrom('PAY', 'Network.requestWillBeSent', { requestId: id, type: 'Fetch', request: { method: 'POST', url: 'https://pay.test/charge' } });
+    emitFrom('PAY', 'Network.responseReceived', { requestId: id, type: 'Fetch', response: { status: 402, mimeType: 'application/json' } });
+    emitFrom('PAY', 'Network.loadingFinished', { requestId: id });
+  }
+  // And one that never got an answer, and one that succeeded.
+  emitFrom('PAY', 'Network.requestWillBeSent', { requestId: 'cut', type: 'Fetch', request: { method: 'GET', url: 'https://pay.test/x' } });
+  emitFrom('PAY', 'Network.loadingFailed', { requestId: 'cut', errorText: 'net::ERR_FAILED' });
+  emitFrom('PAY', 'Network.requestWillBeSent', { requestId: 'ok', type: 'Fetch', request: { method: 'GET', url: 'https://pay.test/y' } });
+  emitFrom('PAY', 'Network.responseReceived', { requestId: 'ok', type: 'Fetch', response: { status: 200 } });
+  emitFrom('PAY', 'Network.loadingFinished', { requestId: 'ok' });
+  const ended = (id) => host.sent.some((m) => m.params.requestId === id && (m.method === 'Network.loadingFinished' || m.method === 'Network.loadingFailed'));
+  const started = (id) => host.sent.some((m) => m.params.requestId === id && m.method === 'Network.requestWillBeSent');
+  assert.equal(Array.from({ length: 32 }, (_, n) => `card${n}`).filter((id) => started(id) && ended(id)).length, 32, 'every declined card');
+  assert.ok(started('cut') && ended('cut'));
+  assert.equal(started('ok'), false, 'a successful one past the budget is left out');
+  await recorder.stopAll();
+});
+
+test("one chatty frame takes neither another frame's share nor its own requests' budget", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  attachChild('LOUD', 'iframe', 'https://ads.test/');
+  attachChild('QUIET', 'iframe', 'https://widget.test/');
+  await Promise.all([released('LOUD'), released('QUIET')]);
+  host.sent = [];
+  for (let n = 0; n < 500; n += 1) emitFrom('LOUD', 'Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value: `line ${n}` }] });
+  emitFrom('LOUD', 'Network.requestWillBeSent', { requestId: 'loud-req', type: 'Fetch', request: { url: 'https://ads.test/bid' } });
+  for (let n = 0; n < 5; n += 1) emitFrom('QUIET', 'Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value: `quiet ${n}` }] });
+  await until(() => host.sent.filter((m) => m.params.args?.[0]?.value?.startsWith('quiet')).length === 5);
+  assert.ok(host.sent.some((m) => m.params.requestId === 'loud-req'), 'its console took nothing of its requests');
+  assert.ok(host.sent.filter((m) => m.params.args?.[0]?.value?.startsWith('line')).length < 50);
+  await recorder.stopAll();
+});
+
+test('a child whose console stays over its budget has its Runtime and Log turned off, and is said so', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  attachChild('W1', 'worker', 'https://app.test/hot.js');
+  await released('W1');
+  const child = recorder.sessions.get(7).children.get('W1');
+  child.limits.hot.console.seconds = 3;
+  child.limits.hot.console.start = Date.now();
+  for (let n = 0; n < 200; n += 1) emitFrom('W1', 'Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value: `hot ${n}` }] });
+  assert.deepEqual(childCommands('W1').filter((m) => m.endsWith('.disable')), ['Runtime.disable', 'Log.disable']);
+  assert.equal(child.console, 'off');
+  const reasons = host.sent.filter((m) => m.method === 'Target.notRecorded').map((m) => m.params.reason);
+  assert.deepEqual(reasons, [THROTTLED, QUIETED]);
+  host.sent = [];
+  emitFrom('W1', 'Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value: 'late' }] });
+  emitFrom('W1', 'Network.requestWillBeSent', { requestId: 'still', type: 'Fetch', request: { url: 'https://app.test/' } });
+  assert.deepEqual(host.sent.map((m) => m.method), ['Network.requestWillBeSent'], 'its requests are still recorded');
+  await recorder.stopAll();
+});
+
+test('a child whose requests stay over their budget is let go of, and said so', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  attachChild('F1', 'iframe', 'https://ads.test/');
+  await released('F1');
+  const child = recorder.sessions.get(7).children.get('F1');
+  child.limits.hot.request.seconds = 3;
+  child.limits.hot.request.start = Date.now();
+  for (let n = 0; n < 50; n += 1) emitFrom('F1', 'Network.requestWillBeSent', { requestId: `px${n}`, type: 'Image', request: { url: 'https://ads.test/px' } });
+  assert.equal(recorder.sessions.get(7).children.has('F1'), false);
+  assert.ok(fake.targets.some(([m, id, p]) => m === 'Target.detachFromTarget' && id === null && p.sessionId === 'F1'));
+  assert.ok(host.sent.some((m) => m.method === 'Target.notRecorded' && m.params.reason === LET_GO_HOT));
+  await recorder.stopAll();
+});
+
+test("a worker's ExtraInfo events on the tab's session go with its request: tagged, left out, or held until it starts", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  attachChild('W1', 'worker', 'https://app.test/w.js');
+  await released('W1');
+  host.sent = [];
+  // Seen start first: tagged.
+  emitFrom('W1', 'Network.requestWillBeSent', { requestId: 'w.1', type: 'Fetch', request: { url: 'https://app.test/a' } });
+  emitFrom(null, 'Network.responseReceivedExtraInfo', { requestId: 'w.1', headers: {} });
+  // Came first: held until it starts, then tagged.
+  emitFrom(null, 'Network.requestWillBeSentExtraInfo', { requestId: 'w.2', headers: {} });
+  assert.equal(host.sent.some((m) => m.params.requestId === 'w.2'), false, 'held');
+  emitFrom('W1', 'Network.requestWillBeSent', { requestId: 'w.2', type: 'Fetch', request: { url: 'https://app.test/b' } });
+  // The page's own: as before.
+  emitFrom(null, 'Network.requestWillBeSent', { requestId: 'top.1', type: 'Fetch', request: { url: 'https://app.test/c' } });
+  emitFrom(null, 'Network.responseReceivedExtraInfo', { requestId: 'top.1', headers: {} });
+  const extra = host.sent.filter((m) => m.method.endsWith('ExtraInfo')).map((m) => [m.params.requestId, m.params.stepcastTarget?.type ?? 'top']);
+  assert.deepEqual(extra, [
+    ['w.1', 'worker'],
+    ['w.2', 'worker'],
+    ['top.1', 'top'],
+  ]);
+  // One of a request the worker's budget left out is left out too.
+  const child = recorder.sessions.get(7).children.get('W1');
+  child.limits.request.tokens = 0;
+  child.limits.request.rate = 0;
+  emitFrom(null, 'Network.requestWillBeSentExtraInfo', { requestId: 'w.3', headers: {} });
+  emitFrom('W1', 'Network.requestWillBeSent', { requestId: 'w.3', type: 'Fetch', request: { url: 'https://app.test/d' } });
+  emitFrom(null, 'Network.responseReceivedExtraInfo', { requestId: 'w.3', headers: {} });
+  await recorder.stopAll();
+  assert.equal(host.all.some((m) => m.params?.requestId === 'w.3'), false);
+});
+
+test('notices past the cap are counted, and the count said at the end', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  const session = recorder.sessions.get(7);
+  for (let n = 0; n < 60; n += 1) recorder.notRecorded(session, { tag: { type: 'iframe', origin: `https://ad${n}.test` } }, 'a reason');
+  await recorder.stopAll();
+  const notes = host.all.filter((m) => m.method === 'Target.notRecorded').map((m) => m.params);
+  assert.equal(notes.length, 51);
+  assert.equal(notes.at(-1).reason, '10 more notices of frames and workers not recorded in full were left out, past 50');
+});
+
+test("a frame that loads another origin's page is said of again", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  attachChild('F1', 'iframe', 'https://a.test/');
+  await released('F1');
+  const line = (n) => ({ type: 'log', args: [{ type: 'string', value: 'same' }], n });
+  emitFrom('F1', 'Runtime.consoleAPICalled', line(1));
+  emitFrom('F1', 'Runtime.consoleAPICalled', line(2));
+  emitFrom(null, 'Target.targetInfoChanged', { targetInfo: { targetId: 'T-F1', type: 'iframe', url: 'https://b.test/' } });
+  emitFrom('F1', 'Runtime.consoleAPICalled', line(3));
+  await until(() => host.sent.filter((m) => m.method === 'Target.notRecorded').length === 2);
+  assert.deepEqual(
+    host.sent.filter((m) => m.method === 'Target.notRecorded').map((m) => m.params.stepcastTarget.origin),
+    ['https://a.test', 'https://b.test'],
+  );
+  await recorder.stopAll();
+});
+
+test("a child let go of is not waited on for a resume that does not come", async () => {
+  const recorder = new Recorder(fakeHost(), { childResumeTimeoutMs: 20 });
+  await recorder.start(tab());
+  fake.commandGates['Runtime.runIfWaitingForDebugger'] = deferred();
+  attachChild('P1', 'page', 'https://app.test/prerender');
+  await until(() => fake.targets.some(([m, , p]) => m === 'Target.detachFromTarget' && p.sessionId === 'P1'));
+  fake.commandGates['Runtime.runIfWaitingForDebugger'].resolve();
+  await recorder.stopAll();
+});
+
+test("a child's console objects wait in an order of their own, never holding up the page's", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  attachChild('F1', 'iframe', 'https://widget.test/');
+  await released('F1');
+  fake.commandGates['Runtime.getProperties'] = deferred();
+  host.sent = [];
+  emitFrom('F1', 'Runtime.consoleAPICalled', {
+    type: 'log',
+    args: [{ type: 'object', objectId: 'o1', preview: { type: 'object', overflow: true, properties: [] } }],
+  });
+  emitFrom(null, 'Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value: 'page' }] });
+  assert.deepEqual(host.sent.map((m) => m.params.args[0].value), ['page'], "the page's is sent at once");
+  fake.commandGates['Runtime.getProperties'].resolve();
+  await recorder.stopAll();
 });
