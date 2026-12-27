@@ -106,6 +106,13 @@ impl Redactor {
     }
 
     fn url_changed_inner(&mut self, url: &str) -> Option<String> {
+        let in_url = std::mem::replace(&mut self.in_url, true);
+        let out = self.url_changed_in(url);
+        self.in_url = in_url;
+        out
+    }
+
+    fn url_changed_in(&mut self, url: &str) -> Option<String> {
         if has_opaque_scheme(url) {
             return self.opaque_url_changed(url);
         }

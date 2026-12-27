@@ -95,6 +95,10 @@ pub struct Redactor {
     /// `"secret": "…"`) are remembered. Tokens there, by name or by shape,
     /// are as likely to change on every request as the cookie itself.
     churning_inside: bool,
+    /// Set while a URL is redacted ([`Redactor::url_changed`]): the text
+    /// passes read inside it make no masks of their own on top of the others
+    /// ([`Redactor::text_passes`]), as the URL's own reading goes by theirs.
+    in_url: bool,
     /// Set while the URL pass only finds out whether it would change a URL
     /// ([`Redactor::url_pass_changes`]): nothing masked is remembered.
     dry_run: bool,
@@ -327,9 +331,15 @@ impl Redactor {
     /// host catches a panic in one event and goes on with the same redactor,
     /// and a pass that panicked did not get to clear its flag.
     pub(super) fn guarded<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
-        let flags = (self.aws_event, self.nesting, self.dry_run, self.churning_inside);
+        let flags = (
+            self.aws_event,
+            self.nesting,
+            self.dry_run,
+            self.churning_inside,
+            self.in_url,
+        );
         self.restoring(run, |r| {
-            (r.aws_event, r.nesting, r.dry_run, r.churning_inside) = flags;
+            (r.aws_event, r.nesting, r.dry_run, r.churning_inside, r.in_url) = flags;
         })
     }
 

@@ -362,6 +362,13 @@ impl Redactor {
     /// The passes of the text pipeline after the remembered values.
     fn text_passes(&mut self, text: &str, kind: TextKind) -> Option<String> {
         let out = self.first_passes(text, kind);
+        // Only in a text read on its own: inside a URL, another value (a
+        // query value, a cookie) or an event with an AWS access key ID (whose
+        // 40-character words are masked after its texts), the outer reading
+        // goes by what the passes above leave, as it always did.
+        if self.in_url || self.nesting > 0 || self.aws_event {
+            return out;
+        }
         // What the passes added later find is masked on top of what the
         // others leave, never fed to them: a pass that masks a route glued
         // to the next key (`#/reset/<token>pin=…`) or cuts a private key in
