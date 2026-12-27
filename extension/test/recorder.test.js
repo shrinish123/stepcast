@@ -206,10 +206,12 @@ const SCRIPT_FUNCTIONS = { disarmPage: 'disarm', watchSettle: 'watch', unwatchSe
 
 /**
  * What `script` does: 'inject' for the step listener, 'replay' for the replay
- * recorder, 'disarm' for their stop, 'watch' and 'unwatch' for settling.
+ * recorder, 'disarm' for their stop, 'settle-watcher', 'watch' and 'unwatch'
+ * for settling.
  */
 const scriptKind = (script) => {
   if (!script.files) return SCRIPT_FUNCTIONS[script.func.name];
+  if (script.files.includes('content/settle.js')) return 'settle-watcher';
   return script.files.includes('content/replay.js') ? 'replay' : 'inject';
 };
 
@@ -496,13 +498,14 @@ test('the step listener is armed when recording begins and disarmed in every fra
   const recorder = new Recorder(host);
   await recorder.start(tab());
   assert.deepEqual(scriptKinds(), ['inject', 'replay']);
-  assert.deepEqual(fake.scripts[0].target, { tabId: 7, allFrames: true });
+  assert.deepEqual(fake.scripts.find((script) => scriptKind(script) === 'inject').target, { tabId: 7, allFrames: true });
   await recorder.stopAll();
   assert.deepEqual(scriptKinds(), ['inject', 'replay', 'disarm']);
-  assert.deepEqual(fake.scripts[2].target, { tabId: 7, allFrames: true });
+  const disarm = fake.scripts.find((script) => scriptKind(script) === 'disarm');
+  assert.deepEqual(disarm.target, { tabId: 7, allFrames: true });
   // The function runs in the page, so it must stand alone.
-  assert.match(String(fake.scripts[2].func), /__stepcastDisarm/);
-  assert.match(String(fake.scripts[2].func), /__stepcastReplayDisarm/);
+  assert.match(String(disarm.func), /__stepcastDisarm/);
+  assert.match(String(disarm.func), /__stepcastReplayDisarm/);
 });
 
 test('typing the listener reports as it is disarmed still reaches the host', async () => {
@@ -2016,8 +2019,7 @@ test('without the debugger, page changes come from the tab: a requested document
   // Once it has loaded, the step listener and the console script go into it.
   fake.scripts = [];
   update({ status: 'complete' });
-  await until(() => fake.scripts.length >= 3);
-  assert.ok(fake.scripts.some((script) => script.files?.[0] === 'content/fields.js' && script.files?.[1] === 'content/steps.js'));
+  await until(() => fake.scripts.some((script) => script.files?.[0] === 'content/fields.js' && script.files?.[1] === 'content/steps.js') && pageScripts().includes('MAIN:content/page-console.js'));
   assert.ok(pageScripts().includes('MAIN:content/page-console.js'));
   await recorder.stopAll();
 });
@@ -2148,6 +2150,47 @@ test("a step's screenshot waits for its request and the page, and says how long 
   await recorder.stopAll();
   assert.deepEqual(shots(host), ['start', 'after click', 'end']);
   assert.ok(host.sent.filter((m) => m.type === 'shot' && !m.label.startsWith('after ')).every((m) => !('wait' in m)));
+});
+
+test('a frame tree slow to answer holds back neither the start screenshot nor the video', async () => {
+  const host = fakeHost();
+  const video = fakeVideo();
+  const recorder = new Recorder(host, { settle: QUICK_SETTLE }, video);
+  let answer;
+  fake.commandResults['Page.getFrameTree'] = new Promise((resolve) => {
+    answer = resolve;
+  });
+  let started = false;
+  const starting = recorder.start(tab(), null, { video: true }).then(() => {
+    started = true;
+  });
+  await until(() => video.calls.length > 0);
+  assert.deepEqual(shots(host), ['start']);
+  assert.equal(started, false, 'the start still ends with the top frame known');
+  answer({ frameTree: { frame: { id: 'top', url: 'https://app.test/' } } });
+  await starting;
+  assert.equal(recorder.sessions.get(7).topFrame, 'top');
+  await recorder.stopAll();
+});
+
+test('a top frame not learnt at the start is asked for again at the next step', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { settle: QUICK_SETTLE });
+  fake.commandResults['Page.getFrameTree'] = {};
+  await recorder.start(tab());
+  const session = recorder.sessions.get(7);
+  assert.equal(session.topFrame, null);
+  const asked = () => fake.calls.filter(([method]) => method === 'Page.getFrameTree').length;
+  const before = asked();
+  fake.commandResults['Page.getFrameTree'] = { frameTree: { frame: { id: 'top', url: 'https://app.test/' } } };
+  const step = () => recorder.onStep(7, { kind: 'click', element: { tag: 'a' }, url: 'https://app.test/', t: 1 });
+  step();
+  step();
+  await until(() => session.topFrame === 'top');
+  assert.equal(asked(), before + 1, 'one lookup at a time');
+  step();
+  assert.equal(asked(), before + 1, 'and none once it is known');
+  await recorder.stopAll();
 });
 
 test('a page that never settles is taken at the cap, saying it was still busy', async () => {
@@ -2614,7 +2657,14 @@ test('a new top document gets the step listener, the settle watcher and the repl
   emit('Page.frameNavigated', { frame: { id: 'top', url: 'https://app.test/next' } });
   await until(() => scriptKinds().length === 2);
   assert.deepEqual(scriptKinds(), ['inject', 'replay']);
-  assert.ok(fake.scripts[0].files.includes('content/settle.js'));
+  // The settle watcher goes into the top document only, and ahead of the step listener.
+  assert.deepEqual(
+    fake.scripts.slice(0, 2).map((script) => [script.files, script.target]),
+    [
+      [['content/settle.js'], { tabId: 7 }],
+      [['content/fields.js', 'content/steps.js'], { tabId: 7, allFrames: true }],
+    ],
+  );
   await recorder.stopAll();
 });
 

@@ -7,7 +7,8 @@
 //   NETWORK_QUIET_MS. A request counts if it started after the step, or up to
 //   REQUEST_LOOKBACK_MS before it (the step's own request can reach the
 //   recorder before the step does), and so does a new top-level document
-//   still on its way, asked for within NAVIGATION_CAP_MS. Older requests
+//   still on its way, asked for within NAVIGATION_CAP_MS; once one that has
+//   not replaced the page gets that old, it stops counting. Older requests
 //   (long polls), kinds that may stay open for the whole session
 //   (IGNORED_REQUEST_TYPES), and requests of frames from another origin than
 //   the page (ads, embedded sandboxes and players, which load on their own
@@ -87,10 +88,11 @@ export const realClock = Object.freeze({
 export class Settler {
   /**
    * @param {{shoot: Function, watchPage: Function, unwatchPage: Function}} hooks
-   * @param {{clock?: typeof realClock, limits?: object}} [options] limits
-   *   override the constants above, by their camelCase names (`networkQuietMs`, ...)
+   * @param {{clock?: typeof realClock, limits?: object, watches?: number}} [options] limits
+   *   override the constants above, by their camelCase names (`networkQuietMs`, ...);
+   *   `watches` is the number the watches are counted from, for tests
    */
-  constructor(hooks, { clock = realClock, limits = {} } = {}) {
+  constructor(hooks, { clock = realClock, limits = {}, watches = Math.floor(Math.random() * 2 ** 32) } = {}) {
     this.hooks = hooks;
     this.clock = clock;
     this.limits = {
@@ -111,8 +113,12 @@ export class Settler {
     this.requests = new Map();
     /** The step waiting for its screenshot, or null. */
     this.wait = null;
-    /** Numbers each watch of the page, so a report from an earlier one is ignored. */
-    this.watches = 0;
+    /**
+     * Numbers each watch of the page, so a report from an earlier one is
+     * ignored. Each recording starts at a random number: the page may still
+     * hold, or hear from, a watch of the one before.
+     */
+    this.watches = watches;
   }
 
   /** Whether a step is waiting for its screenshot. */
@@ -154,7 +160,7 @@ export class Settler {
       watch: 0,
       /** Past the cap: taken as soon as no new document is on its way. */
       capped: false,
-      timers: { cap: null, navigationCap: null, quiet: null },
+      timers: { cap: null, navigationCap: null, load: null, quiet: null },
     };
     for (const [id, request] of this.requests) {
       if (!this.mayCount(request, now)) continue;
@@ -206,7 +212,8 @@ export class Settler {
     if (!wait?.counted.delete(id)) return;
     // A document that never replaced the page: a download, a 204, a failure.
     if (wait.navigation === id) wait.navigation = null;
-    if (wait.counted.size === 0) wait.quietSince = this.clock.now();
+    // Read only once nothing is counted, when this was the last end.
+    wait.quietSince = this.clock.now();
     this.update();
   }
 
@@ -311,6 +318,29 @@ export class Settler {
     return busy;
   }
 
+  /**
+   * Stops `wait` counting the new pages that have been on their way for the
+   * navigation cap, and wakes it when the next one gets that old: a server
+   * that never answers holds a step no longer than the step before it.
+   */
+  dropOverdueLoads(wait, now) {
+    this.clock.clearTimeout(wait.timers.load);
+    wait.timers.load = null;
+    let next = Infinity;
+    for (const id of wait.counted) {
+      const request = this.requests.get(id);
+      if (!request.document) continue;
+      const left = request.started + this.limits.navigationCapMs - now;
+      if (left > 0) {
+        next = Math.min(next, left);
+        continue;
+      }
+      wait.counted.delete(id);
+      if (wait.navigation === id) wait.navigation = null;
+    }
+    if (next !== Infinity) wait.timers.load = this.clock.setTimeout(() => this.update(), next);
+  }
+
   /** Takes the screenshot if the page settled, or past the cap; else waits for the network to be quiet long enough. */
   update() {
     const { wait } = this;
@@ -318,6 +348,7 @@ export class Settler {
     const now = this.clock.now();
     this.clock.clearTimeout(wait.timers.quiet);
     wait.timers.quiet = null;
+    this.dropOverdueLoads(wait, now);
     const busy = this.busy(wait, now);
     if (busy.length === 0) {
       this.finish(SETTLED);

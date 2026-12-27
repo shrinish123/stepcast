@@ -11,6 +11,7 @@ use crate::protocol::{
     Busy, ControlRequest, ControlResponse, Element, FailedSession, FromExtension, ShotWait, StepKind,
     WaitOutcome,
 };
+use crate::report::model::LISTED_STEPS;
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -570,6 +571,43 @@ fn screenshots_say_how_they_waited_for_the_page_and_belong_to_their_own_step() {
         info["wait"],
         json!({"step_t_ms": 300, "waited_ms": 600, "outcome": "settled"})
     );
+}
+
+#[test]
+fn a_screenshot_of_a_step_past_the_listed_ones_is_not_said_to_be_a_listed_steps_wait() {
+    let (_tmp, paths, tools) = setup();
+    // One click more than is listed, then its screenshot.
+    let at = |i: usize| 1000.0 + i as f64 * 0.1;
+    let unlisted = at(LISTED_STEPS);
+    let mut msgs: Vec<_> = (0..=LISTED_STEPS).map(|i| click(at(i), "Next")).collect();
+    msgs.push(shot_after_click(
+        unlisted + 600.0,
+        false,
+        Some(ShotWait {
+            step: unlisted,
+            ms: 600,
+            outcome: WaitOutcome::Settled,
+            busy: vec![],
+        }),
+    ));
+    record_newer(&paths, msgs);
+    let last = LISTED_STEPS - 1;
+    let page = ok(&tools, "get_steps", json!({"session": NEWER, "offset": last}));
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    // Listed with the step before it, whose wait it was not.
+    assert_eq!(items[0]["screenshot"], 0);
+    assert!(items[0].get("screenshot_wait").is_none(), "{}", items[0]);
+    let (info, _, _) = screenshot(&tools, json!({"session": NEWER, "step": last}));
+    assert_eq!(info["index"], 0);
+    // The screenshot itself still says which step it waited for.
+    assert_eq!(info["wait"]["step_t_ms"], unlisted.round() as i64 - 1000);
+    let e = err(
+        &tools,
+        "get_screenshot",
+        json!({"session": NEWER, "step": LISTED_STEPS}),
+    );
+    assert!(e.contains("no step"), "{e}");
 }
 
 #[test]
