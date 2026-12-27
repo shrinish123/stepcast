@@ -25,7 +25,7 @@ use std::ops::Range;
 /// The event types stepcast stores: [`apply_rules`] has the rules of each,
 /// and drops every other type, as a redactor that masks nothing does too
 /// ([`is_known`]).
-const KNOWN: [&str; 15] = [
+const KNOWN: [&str; 16] = [
     "Network.requestWillBeSent",
     "Network.requestWillBeSentExtraInfo",
     "Network.responseReceived",
@@ -41,6 +41,7 @@ const KNOWN: [&str; 15] = [
     "Log.entryAdded",
     "Runtime.exceptionThrown",
     "Network.responseBody",
+    "Target.notRecorded",
 ];
 
 /// Whether stepcast stores events of type `method`.
