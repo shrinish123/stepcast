@@ -966,7 +966,9 @@ fn response_body(r: &mut Redactor, params: &mut Map<String, Value>) {
 /// The objects a cut left open (`open` of them, the chain of last values
 /// from the top) may have had their `name` cut off: `{"value": "Zz9…",
 /// "na` is `{"name": "api_key", "value": "Zz9…"}` sent in part. After the
-/// JSON rules, a `value` they kept in one that names nothing is masked
+/// JSON rules, a `value` they kept as the last member of one that names
+/// nothing (the cut came right after it: a `value` followed by other
+/// fields, `{"value": …, "label": …`, is no name and value pair) is masked
 /// when it is a token shape or remembered (and is remembered, as such a
 /// value is anywhere), or random-looking ([`looks_random`]: masked only,
 /// since nothing says it is a secret).
@@ -975,17 +977,20 @@ fn mask_values_of_cut_pairs(r: &mut Redactor, value: &mut Value, open: usize) {
     for _ in 0..open {
         let next = match container {
             Value::Object(map) => {
-                if !super::names_a_field(map) {
-                    for field in ["value", "valuePreview"] {
-                        if let Some(Value::String(text)) = map.get_mut(field)
-                            && !text.contains(super::MASK)
-                        {
-                            if r.is_known_or_token_shaped(text) {
-                                *text = r.mask(text);
-                            } else if looks_random(text) {
-                                *text = r.mask_only(text);
-                            }
-                        }
+                let field = match map.keys().next_back().map(String::as_str) {
+                    Some("value") => Some("value"),
+                    Some("valuePreview") => Some("valuePreview"),
+                    _ => None,
+                };
+                if !super::names_a_field(map)
+                    && let Some(field) = field
+                    && let Some(Value::String(text)) = map.get_mut(field)
+                    && !text.contains(super::MASK)
+                {
+                    if r.is_known_or_token_shaped(text) {
+                        *text = r.mask(text);
+                    } else if looks_random(text) {
+                        *text = r.mask_only(text);
                     }
                 }
                 map.values_mut().next_back()
@@ -1795,11 +1800,6 @@ mod tests {
             (format!(r#"[{pair},{{"value":"Zz9Yy8Xx7Ww6","na"#), "Zz9Yy8Xx7Ww6"),
             (format!(r#"[{pair},{{"value":"Zz9Yy8Xx7Ww6","#), "Zz9Yy8Xx7Ww6"),
             (format!(r#"[{pair},{{"value":"Zz9Yy8Xx7Ww6""#), "Zz9Yy8Xx7Ww6"),
-            // The name may come after a nested object, cut too.
-            (
-                r#"{"settings":[{"value":"Zz9Yy8Xx7Ww6","meta":{"updated":"2026"#.to_string(),
-                "Zz9Yy8Xx7Ww6",
-            ),
             (
                 r#"[{"valuePreview":"ghp_abcdefghijklmnopqrstuvwxyz0123","ty"#.to_string(),
                 "ghp_abcdefghijklmnopqrstuvwxyz0123",
@@ -1834,6 +1834,17 @@ mod tests {
                 "Zz9Yy8Xx7Ww6",
             ),
             (r#"[{"value":"Zz9Yy8Xx7Ww6"}]"#, false, "Zz9Yy8Xx7Ww6"),
+            // A value with other fields after it is no name and value pair.
+            (
+                r#"[{"value":"vSUayJwFS2vocolE","label":"résumé","no"#,
+                true,
+                "vSUayJwFS2vocolE",
+            ),
+            (
+                r#"[{"value":"Zz9Yy8Xx7Ww6","meta":{"updated":"2026"#,
+                true,
+                "Zz9Yy8Xx7Ww6",
+            ),
             // Identifiers that are not secrets: product codes, versions,
             // i18n keys, file names, hashes and UUIDs.
             (

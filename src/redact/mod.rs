@@ -117,10 +117,15 @@ pub struct Redactor {
     /// ([`Redactor::adding`]): what it masks is remembered once the entry
     /// point the host called is done ([`Redactor::guarded`]), not at once,
     /// so the rest of the event is read with what the ordinary rules
-    /// remember alone, as it always was.
+    /// remember alone, as it always was. A value only such a pass finds is
+    /// masked where that pass finds it; elsewhere in the same event it is
+    /// shown, and from the next event on it is masked wherever it appears.
     adding: bool,
-    /// What those passes masked, to remember, and as what.
-    deferred: Vec<(String, Recall)>,
+    /// What those passes masked, to remember, as what, and whether it is a
+    /// word the AWS pass at the end of the event masks.
+    deferred: Vec<(String, Recall, Kept)>,
+    /// Set while [`Redactor::with_aws_words`] masks the AWS words of a text.
+    aws_words: bool,
     /// How many entry points are under way ([`Redactor::guarded`]).
     guard_depth: u32,
     /// Set while an entry text is read whose passes read on after a URL or
@@ -132,6 +137,16 @@ pub struct Redactor {
     additions_wanted: bool,
     /// Set during the reading that masks it ([`Redactor::with_additions`]).
     additions_now: bool,
+}
+
+/// Where a value a pass of [`Redactor::adding`] masked is remembered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    /// Apart, with a budget of its own ([`SecretMemory::remember_added`]).
+    Apart,
+    /// With the ordinary rules' values: a word the AWS pass at the end of
+    /// the event remembers there.
+    AwsWord,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -222,9 +237,14 @@ impl Redactor {
         } else if self.adding {
             if !self.memory.frozen || self.additions_now {
                 self.defer_aws_words(secret);
+                let kept = if self.aws_words {
+                    Kept::AwsWord
+                } else {
+                    Kept::Apart
+                };
                 for piece in secret.split(MASK) {
                     let piece = piece.trim_matches(|c: char| !c.is_alphanumeric());
-                    self.deferred.push((piece.to_string(), recall));
+                    self.deferred.push((piece.to_string(), recall, kept));
                 }
             }
         } else if secret.contains(MASK) {
@@ -261,7 +281,9 @@ impl Redactor {
             return Some(masked);
         }
         let mut value = Value::String(text.to_string());
+        let was = std::mem::replace(&mut self.aws_words, true);
         self.adding(|r| r.mask_aws_secrets(&mut value));
+        self.aws_words = was;
         let Value::String(words) = value else {
             return Some(masked);
         };
@@ -281,6 +303,11 @@ impl Redactor {
         // The second reading of an entry is the ordinary one: its masks are
         // aligned to the first's ([`Self::entry`]).
         if self.mode == Reading::New {
+            return false;
+        }
+        // Inside what an ordinary rule reads to decide (a value opened to
+        // see whether a secret is inside), a mask would change its decision.
+        if self.nesting > 0 {
             return false;
         }
         if self.in_text_entry && !self.additions_now {
@@ -323,7 +350,12 @@ impl Redactor {
             return out;
         };
         let base = out.clone().unwrap_or_else(|| text.to_string());
-        match text::masked_ranges(text, &added).and_then(|extra| text::with_masks(text, &base, extra)) {
+        let merged = text::masked_ranges(text, &added)
+            .and_then(|extra| text::with_masks(text, &base, extra))
+            .filter(|merged| *merged != base);
+        // In an event with an AWS key ID, its key words are masked over the
+        // text as it came, so the masks added do not cut one short.
+        match self.with_aws_words(text, merged) {
             Some(merged) if merged != base => {
                 self.count += merged
                     .matches(MASK)
@@ -351,8 +383,39 @@ impl Redactor {
             for (start, end) in aws_secret_spans(variant) {
                 let word = joined_literals(&variant[start..end]).into_owned();
                 self.deferred
-                    .push((word, rules::recall_for("aws_secret_access_key")));
+                    .push((word, rules::recall_for("aws_secret_access_key"), Kept::AwsWord));
             }
+        }
+    }
+
+    /// In an event with an AWS key ID, the secret-key-shaped words of every
+    /// string of `value` as it came, and of a JSON body in one as it is
+    /// written back, remembered once the event is done: what the AWS pass
+    /// at its end remembers is so remembered too, whatever the passes of
+    /// [`Self::adding`] masked before it.
+    fn defer_event_aws_words(&mut self, value: &Value, depth: u8) {
+        match value {
+            Value::String(text) => {
+                self.defer_aws_words(text);
+                let trimmed = text.trim_start();
+                if depth < MAX_NESTING
+                    && trimmed.starts_with(['{', '['])
+                    && let Some(parsed) = serde_json::from_str::<Value>(trimmed).ok().or_else(|| {
+                        let (closed, _) = repair::close_json(trimmed)?;
+                        serde_json::from_str(&closed).ok()
+                    })
+                {
+                    self.defer_aws_words(&parsed.to_string());
+                    self.defer_event_aws_words(&parsed, depth + 1);
+                }
+            }
+            Value::Array(items) => items
+                .iter()
+                .for_each(|item| self.defer_event_aws_words(item, depth)),
+            Value::Object(map) => map
+                .values()
+                .for_each(|item| self.defer_event_aws_words(item, depth)),
+            _ => {}
         }
     }
 
@@ -448,6 +511,9 @@ impl Redactor {
             // Read as an event with an AWS key ID is ([`Redactor::entry`]).
             let was = r.aws_event;
             r.aws_event = was || aws;
+            if aws {
+                r.defer_event_aws_words(value, 0);
+            }
             r.redact_value(value);
             r.aws_event = was;
             if aws {
@@ -494,8 +560,11 @@ impl Redactor {
             ) = flags;
             r.guard_depth -= 1;
             if r.guard_depth == 0 {
-                for (value, recall) in std::mem::take(&mut r.deferred) {
-                    r.memory.remember(&value, recall);
+                for (value, recall, kept) in std::mem::take(&mut r.deferred) {
+                    match kept {
+                        Kept::AwsWord => r.memory.remember(&value, recall),
+                        Kept::Apart => r.memory.remember_added(&value, recall),
+                    };
                 }
             }
         })
@@ -968,6 +1037,9 @@ impl Redactor {
             let aws = holds_aws_key_id(params) || cut_in_aws_key_id(method, params);
             let was = r.aws_event;
             r.aws_event = was || aws;
+            if aws {
+                r.defer_event_aws_words(params, 0);
+            }
             let verdict = cdp::redact(r, method, params);
             r.aws_event = was;
             if aws && verdict == Verdict::Keep {

@@ -55,6 +55,9 @@ const MIN_PASSWORD_LEN: usize = 6;
 const MAX_PLAIN_WORD_LEN: usize = 8;
 /// At most this many values are remembered per session.
 const MAX_ENTRIES: usize = 1024;
+/// At most this many values are kept apart for the passes that mask more
+/// than the ordinary rules ([`SecretMemory::remember_added`]).
+const MAX_ADDED: usize = 1024;
 /// Longer values are not remembered. Large JSON Web Tokens are still found by shape.
 const MAX_VALUE_LEN: usize = 4096;
 /// How many new values wait in the small tier before a batch moves to the large one.
@@ -124,6 +127,14 @@ pub struct SecretMemory {
     settled: Tier,
     /// The newest values, in the small tier.
     recent: Tier,
+    /// Values only the passes that mask more than the ordinary rules
+    /// remembered, oldest first, with a budget of their own
+    /// ([`SecretMemory::remember_added`]): they never push out a value the
+    /// ordinary rules remembered, so those are kept exactly as long as
+    /// without them.
+    added: Tier,
+    /// The values of `added`, for exact lookups.
+    added_known: HashSet<String>,
     /// Where in a text a value of either tier could end.
     filter: EndFilter,
     /// The stretches of the last text the automatons read, kept for reuse.
@@ -141,6 +152,8 @@ impl Default for SecretMemory {
             // Changed on every insert: short texts are searched value by value,
             // and the automaton is built only for long ones.
             recent: Tier::new(DIRECT_SEARCH_WORK),
+            added: Tier::new(DIRECT_SEARCH_WORK),
+            added_known: HashSet::new(),
             filter: EndFilter::default(),
             stretches: Vec::new(),
         }
@@ -159,7 +172,7 @@ struct EndFilter {
     /// A value shorter than [`GRAM`] bytes is remembered: it could end anywhere.
     everywhere: bool,
     /// The tiers' versions the bits were set from.
-    versions: (u64, u64),
+    versions: (u64, u64, u64),
     /// Read every text whole, as before the filter, to compare with.
     #[cfg(test)]
     off: bool,
@@ -167,18 +180,18 @@ struct EndFilter {
 
 impl EndFilter {
     /// Sets the bits from the values of both tiers, if they changed since.
-    fn update(&mut self, settled: &Tier, recent: &Tier) {
-        if self.versions == (settled.version, recent.version) {
+    fn update(&mut self, settled: &Tier, recent: &Tier, added: &Tier) {
+        if self.versions == (settled.version, recent.version, added.version) {
             return;
         }
-        self.versions = (settled.version, recent.version);
+        self.versions = (settled.version, recent.version, added.version);
         self.everywhere = false;
         if self.bits.is_empty() {
             self.bits = vec![0; 1 << (FILTER_BITS - 6)];
         } else {
             self.bits.fill(0);
         }
-        for value in settled.values.iter().chain(&recent.values) {
+        for value in settled.values.iter().chain(&recent.values).chain(&added.values) {
             let bytes = value.as_bytes();
             if bytes.len() < GRAM {
                 self.everywhere = true;
@@ -369,6 +382,20 @@ impl Tier {
     }
 }
 
+/// Whether `value` (trimmed) is worth remembering as `recall` allows: not
+/// too long, not an ordinary value, and shaped as `recall` asks.
+fn worth_remembering(value: &str, recall: Recall) -> bool {
+    if value.len() > MAX_VALUE_LEN || is_ordinary_value(value) {
+        return false;
+    }
+    match recall {
+        Recall::Never => false,
+        Recall::IfOpaque => is_opaque_token(value),
+        Recall::IfTokenLike => is_token_like(value),
+        Recall::IfPasswordLike => is_token_like(value) || is_password_like(value),
+    }
+}
+
 /// The last [`INDEXED_SUFFIX`] bytes of `value`, cut at a character boundary.
 fn indexed_suffix(value: &str) -> &str {
     let mut start = value.len().saturating_sub(INDEXED_SUFFIX);
@@ -382,16 +409,7 @@ impl SecretMemory {
     /// Remembers `value` if `recall` allows it. Returns whether it was added.
     pub fn remember(&mut self, value: &str, recall: Recall) -> bool {
         let value = value.trim();
-        if self.frozen || value.len() > MAX_VALUE_LEN || is_ordinary_value(value) {
-            return false;
-        }
-        let worth_remembering = match recall {
-            Recall::Never => false,
-            Recall::IfOpaque => is_opaque_token(value),
-            Recall::IfTokenLike => is_token_like(value),
-            Recall::IfPasswordLike => is_token_like(value) || is_password_like(value),
-        };
-        if !worth_remembering || self.known.contains(value) {
+        if self.frozen || !worth_remembering(value, recall) || self.known.contains(value) {
             return false;
         }
         self.known.insert(value.to_string());
@@ -427,17 +445,19 @@ impl SecretMemory {
     /// The tiers' choice between a direct search and the automaton, which
     /// every search moves on: a second reading puts it back, so the first
     /// readings after it choose as they always did.
-    pub(super) fn search_state(&self) -> [(bool, usize); 2] {
+    pub(super) fn search_state(&self) -> [(bool, usize); 3] {
         [
             (self.settled.built, self.settled.direct_search_left),
             (self.recent.built, self.recent.direct_search_left),
+            (self.added.built, self.added.direct_search_left),
         ]
     }
 
-    pub(super) fn restore_search_state(&mut self, state: [(bool, usize); 2]) {
+    pub(super) fn restore_search_state(&mut self, state: [(bool, usize); 3]) {
         [
             (self.settled.built, self.settled.direct_search_left),
             (self.recent.built, self.recent.direct_search_left),
+            (self.added.built, self.added.direct_search_left),
         ] = state;
     }
 
@@ -447,7 +467,31 @@ impl SecretMemory {
     }
 
     pub fn contains(&self, value: &str) -> bool {
-        self.known.contains(value.trim())
+        let value = value.trim();
+        self.known.contains(value) || self.added_known.contains(value)
+    }
+
+    /// Remembers `value` as [`SecretMemory::remember`] does, for a pass
+    /// that masks more than the ordinary rules: kept apart, with its own
+    /// budget of [`MAX_ADDED`] values, so the values the ordinary rules
+    /// remember are kept, and forgotten, exactly as without it.
+    pub fn remember_added(&mut self, value: &str, recall: Recall) -> bool {
+        let value = value.trim();
+        if self.frozen || self.known.contains(value) || self.added_known.contains(value) {
+            return false;
+        }
+        if !worth_remembering(value, recall) {
+            return false;
+        }
+        self.added_known.insert(value.to_string());
+        self.generation += 1;
+        self.added.push(value.to_string());
+        while self.added.values.len() > MAX_ADDED {
+            if let Some(oldest) = self.added.values.pop_front() {
+                self.added_known.remove(&oldest);
+            }
+        }
+        true
     }
 
     /// Replaces every remembered value in `text` with `mask`
@@ -477,7 +521,7 @@ impl SecretMemory {
     }
 
     fn spans(&mut self, text: &str, merge: bool) -> Vec<Range<usize>> {
-        if self.known.is_empty() {
+        if self.known.is_empty() && self.added_known.is_empty() {
             return Vec::new();
         }
         let mut budget = text
@@ -485,11 +529,12 @@ impl SecretMemory {
             .saturating_mul(BUDGET_PER_BYTE)
             .saturating_add(BUDGET_BASE);
         let mut found = Found::default();
-        self.filter.update(&self.settled, &self.recent);
+        self.filter.update(&self.settled, &self.recent, &self.added);
         let mut stretches = std::mem::take(&mut self.stretches);
         self.filter.stretches(text.as_bytes(), &mut stretches);
         self.settled.search(text, &stretches, &mut budget, &mut found);
         self.recent.search(text, &stretches, &mut budget, &mut found);
+        self.added.search(text, &stretches, &mut budget, &mut found);
         self.stretches = stretches;
         if found.exhausted {
             self.find_whole_runs(text, &mut found.spans);
@@ -531,10 +576,10 @@ impl SecretMemory {
             }
             let Some(start) = run_start.take() else { continue };
             let run = text[start..i].trim_end_matches(['.', ':', '!', '?']);
-            if self.known.contains(run) {
+            if self.contains(run) {
                 found.push(start..start + run.len());
             } else if let Some((key, value)) = run.split_once('=') {
-                if self.known.contains(value) {
+                if self.contains(value) {
                     let value_start = start + key.len() + 1;
                     found.push(value_start..value_start + value.len());
                 }

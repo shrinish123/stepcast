@@ -103,7 +103,7 @@ impl Redactor {
     /// [`Redactor::redact_url`], or `None` when the URL comes out as it went
     /// in (most do), so it need not be copied.
     pub(super) fn url_changed(&mut self, url: &str) -> Option<String> {
-        let entry = self.mode == Reading::Entry;
+        let entry = self.mode == Reading::Entry && self.nesting == 0;
         let out = self.entry(url, |r, url| r.url_changed_inner(url));
         if !entry {
             // The entry this URL is part of masks encoded secrets last.
@@ -462,14 +462,16 @@ impl Redactor {
     /// It runs after the other passes over the path, on what they left, so
     /// what they mask and remember is as it always was.
     pub(super) fn encoded_path_secrets_changed(&mut self, path: &str) -> Option<String> {
-        if !path.contains('%') {
+        // Inside what an ordinary rule reads to decide, a mask would change
+        // its decision.
+        if !path.contains('%') || self.nesting > 0 {
             return None;
         }
         self.adding(|r| r.encoded_secrets_masked(path))
     }
 
     fn encoded_secrets_masked(&mut self, path: &str) -> Option<String> {
-        let (decoded, offsets) = decode_with_offsets(path)?;
+        let (decoded, _) = decode_path(path, false)?;
         // Each span, and whether it is a remembered value.
         let mut spans: Vec<(Range<usize>, bool)> = self
             .memory
@@ -498,10 +500,11 @@ impl Redactor {
                 _ => merged.push((span, remembered)),
             }
         }
+        let (_, offsets) = decode_path(path, true)?;
         let mut out = String::with_capacity(path.len());
         let mut copied = 0;
         for (span, remembered) in merged {
-            let raw = offsets[span.start]..offsets[span.end];
+            let raw = offsets[span.start] as usize..offsets[span.end] as usize;
             // Written as it is: the passes before read it there, and left it.
             if path[raw.clone()] == decoded[span.clone()] {
                 continue;
@@ -646,25 +649,29 @@ pub(super) fn decode_repeatedly(value: &str) -> Cow<'_, str> {
 }
 
 /// A path percent-decoded up to [`MAX_DECODES`] times while escapes
-/// remain, with where in the path each byte of it was written:
-/// `offsets[i]` is where byte `i` starts and `offsets[len]` is the path's
-/// end, so a span of the decoded text covers whole escapes of the path.
-/// Unlike a query value, a `+` in a path is a `+`. `None` when nothing
-/// decodes, or it does not decode to text.
-fn decode_with_offsets(path: &str) -> Option<(String, Vec<usize>)> {
+/// remain, and, when `offsets` is asked for, where in the path each byte of
+/// it was written: `offsets[i]` is where byte `i` starts and `offsets[len]`
+/// is the path's end, so a span of the decoded text covers whole escapes of
+/// the path. Unlike a query value, a `+` in a path is a `+`. `None` when
+/// nothing decodes, or it does not decode to text. The offsets are only
+/// worked out for a path that holds a secret, and take 4 bytes per byte.
+fn decode_path(path: &str, offsets: bool) -> Option<(String, Vec<u32>)> {
     let hex = |b: Option<&u8>| b.and_then(|&b| (b as char).to_digit(16)).map(|d| d as u8);
+    let len = u32::try_from(path.len()).ok()?;
     let mut bytes = path.as_bytes().to_vec();
-    let mut offsets: Vec<usize> = (0..=bytes.len()).collect();
+    let mut map: Vec<u32> = if offsets { (0..=len).collect() } else { Vec::new() };
     let mut changed = false;
     for _ in 0..MAX_DECODES {
         if !bytes.contains(&b'%') {
             break;
         }
         let mut next = Vec::with_capacity(bytes.len());
-        let mut next_offsets = Vec::with_capacity(bytes.len() + 1);
+        let mut next_map = Vec::with_capacity(if offsets { bytes.len() + 1 } else { 0 });
         let mut i = 0;
         while i < bytes.len() {
-            next_offsets.push(offsets[i]);
+            if offsets {
+                next_map.push(map[i]);
+            }
             let escape = if bytes[i] == b'%' {
                 hex(bytes.get(i + 1)).zip(hex(bytes.get(i + 2)))
             } else {
@@ -681,13 +688,15 @@ fn decode_with_offsets(path: &str) -> Option<(String, Vec<usize>)> {
                 }
             }
         }
-        next_offsets.push(offsets[bytes.len()]);
+        if offsets {
+            next_map.push(map[bytes.len()]);
+        }
         if next.len() == bytes.len() || std::str::from_utf8(&next).is_err() {
             break;
         }
-        (bytes, offsets, changed) = (next, next_offsets, true);
+        (bytes, map, changed) = (next, next_map, true);
     }
-    changed.then(|| (String::from_utf8(bytes).expect("checked to be text"), offsets))
+    changed.then(|| (String::from_utf8(bytes).expect("checked to be text"), map))
 }
 
 /// Whether the character `c` at `i` of a query separates two pairs
