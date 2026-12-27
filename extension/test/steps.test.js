@@ -162,7 +162,8 @@ function loadPage({ fields = true, frame = false, performance, navigation } = {}
       }
       const root = path.at(-1) instanceof FakeShadowRoot ? path.at(-1) : document;
       if (root === document) path.push(document, window);
-      root.dispatch(type, { type, isTrusted: trusted, target, composedPath: () => path, ...fields });
+      // Dispatched and over (eventPhase 0), not cancelled, unless a test says otherwise.
+      root.dispatch(type, { type, isTrusted: trusted, target, composedPath: () => path, eventPhase: 0, defaultPrevented: false, ...fields });
     },
     get sent() {
       return page.runtime.sent;
@@ -1633,15 +1634,16 @@ function withCovering(page, ...elements) {
       log.push(`removed ${name}`);
     };
   }
+  const uncover = 'data-stepcast-uncover-k3x9';
   page.context.getComputedStyle = (el) => ({
     getPropertyValue: (name) => {
-      const covering = on && !el.hasAttribute('data-stepcast-uncover');
+      const covering = on && !el.hasAttribute(uncover);
       if (covering && name === '-webkit-text-security') return 'disc';
-      if (covering && name === '--stepcast-covered') return '1';
+      if (covering && name === '--stepcast-covered') return uncover;
       return el.style[name] ?? '';
     },
   });
-  return { covered: (value) => (on = value), log };
+  return { covered: (value) => (on = value), log, uncover };
 }
 
 test('a field read while the screenshot covering is on is read through it, and not made secret for good', () => {
@@ -1650,8 +1652,11 @@ test('a field read while the screenshot covering is on is read through it, and n
   const covering = withCovering(page, dest);
   covering.covered(true);
   assert.equal(page.context.__stepcastFields.isSecretField(dest), false, 'plain under the discs');
-  assert.deepEqual(covering.log, ['set data-stepcast-uncover', 'removed data-stepcast-uncover']);
-  assert.equal(dest.hasAttribute('data-stepcast-uncover'), false);
+  assert.deepEqual(covering.log, [`set ${covering.uncover}`, `removed ${covering.uncover}`]);
+  assert.equal(dest.hasAttribute(covering.uncover), false);
+  // The page cannot keep a field out of a covering with the attribute of an earlier one, or the plain prefix.
+  dest.attrs['data-stepcast-uncover'] = '';
+  assert.equal(page.context.__stepcastFields.isSecretField(dest), false);
   covering.covered(false);
   page.fire('focusin', dest);
   page.fire('beforeinput', dest);
@@ -1680,9 +1685,12 @@ test('a covering that cannot be read through leaves the field unsure: secret thi
   const { isSecretField } = page.context.__stepcastFields;
   const dest = new FakeElement('input', { attrs: { 'aria-label': 'Dest' }, props: { value: '' } });
   withCovering(page, dest);
-  // A covering of an older extension, which has no uncover attribute.
+  // A covering of an older extension, which names no uncover attribute.
   dest.style['-webkit-text-security'] = 'disc';
   dest.style['--stepcast-covered'] = '1';
+  assert.equal(isSecretField(dest), true);
+  // A covering that names an attribute that does not uncover it.
+  dest.style['--stepcast-covered'] = 'data-stepcast-uncover-zz1';
   assert.equal(isSecretField(dest), true);
   delete dest.style['-webkit-text-security'];
   delete dest.style['--stepcast-covered'];
@@ -1716,4 +1724,39 @@ test('a fill submitted after the person reached the field with Tab is sent; one 
     page.fire('submit', form);
     assert.deepEqual(stepsSent(page).filter(([kind]) => kind === 'input'), clickElsewhere ? [] : [['input', 'PMAFTERTAB']], String(clickElsewhere));
   }
+});
+
+test('focus a page moves while the person\'s Tab is still dispatched, after it was cancelled, or later, is not reached by Tab', async () => {
+  const cases = {
+    'the plain Tab': {},
+    'a page Tab handler that calls focus()': { tab: { eventPhase: 2 } },
+    'a page Tab handler that cancels the key and calls focus()': { tab: { defaultPrevented: true } },
+    'a page timer that calls focus() after the Tab': { later: true },
+  };
+  for (const [name, { tab = {}, later = false }] of Object.entries(cases)) {
+    const page = loadPage();
+    page.context.navigator = { userActivation: { isActive: true } };
+    const { form, field } = formWith(page, 'Username');
+    page.fire('keydown', new FakeElement('input', { attrs: { 'aria-label': 'Search' } }), { key: 'Tab', ...tab });
+    if (later) await keyHandled();
+    page.fire('focusin', field);
+    fill(page, field, 'PMAFTERTAB');
+    page.fire('submit', form);
+    const recorded = stepsSent(page).some(([kind]) => kind === 'input');
+    assert.equal(recorded, name === 'the plain Tab', name);
+  }
+});
+
+test('a fill is not sent when a key of the person\'s wrote somewhere else after focus came into the field', async () => {
+  const page = loadPage();
+  page.context.navigator = { userActivation: { isActive: true } };
+  const { form, field } = formWith(page, 'Username');
+  page.fire('keydown', new FakeElement('input', { attrs: { 'aria-label': 'Search' } }), { key: 'Tab' });
+  page.fire('focusin', field);
+  // The page blurs the field (no focus event comes), the person types on the page, the page fills and submits.
+  page.fire('keydown', new FakeElement('body'), { key: 'k' });
+  await keyHandled();
+  fill(page, field, 'PMAFTERKEY');
+  page.fire('submit', form);
+  assert.deepEqual(stepsSent(page).filter(([kind]) => kind === 'input'), []);
 });
