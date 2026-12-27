@@ -2831,3 +2831,61 @@ test('a closed tab ends its session at once, without reading where it was', asyn
   assert.equal(host.sent.at(-1).type, 'session-end');
   assert.deepEqual(host.environments.map((m) => m.phase), ['start']);
 });
+
+/** The step messages sent, as [kind, url, navigation]. */
+const sentSteps = (host) => host.sent.filter((m) => m.type === 'step').map((m) => [m.kind, m.url, m.navigation]);
+
+/** A page change content/steps.js reports in the top document of tab 7. */
+const pageChange = (recorder, report) => recorder.onPage(7, { url: 'https://app.test/next', how: 'navigate', document: true, ...report });
+
+test('a page change is a step of its own, sent with its screenshot once the page settled', async () => {
+  const { clock, host, recorder } = await settlingRecorder();
+  const t = Date.now() + 5;
+  pageChange(recorder, { t, url: 'https://app.test/projects/123', key: 'k1' });
+  assert.deepEqual(sentSteps(host), [], 'sent when its wait is over, with where a redirect took it');
+  await until(() => watches().length === 1);
+  pageChange(recorder, { t: t + 200, url: 'https://app.test/projects/123?tab=runs', how: 'replace', document: false, key: 'k1' });
+  recorder.onPageSettle(7, watches()[0][0], 'quiet');
+  clock.advance(NETWORK_QUIET_MS);
+  await until(() => stepShots(host).length === 1);
+  assert.deepEqual(sentSteps(host), [['navigate', 'https://app.test/projects/123?tab=runs', 'open']]);
+  const step = host.sent.find((m) => m.type === 'step');
+  assert.equal(step.t, t);
+  assert.deepEqual(step.element, { tag: '', role: '', name: '', testid: '', id: '', inputType: '', placeholder: '' });
+  assert.deepEqual(stepShots(host)[0].wait, { step: t, ms: NETWORK_QUIET_MS, outcome: 'settled' });
+  assert.equal(stepShots(host)[0].label, 'after navigate');
+  await recorder.stopAll();
+});
+
+test('a page change a click caused is no step, nor is the page recording began on', async () => {
+  const { host, recorder } = await settlingRecorder();
+  pageChange(recorder, { t: Date.now() - 60000, url: 'https://app.test/' });
+  const t = Date.now();
+  recorder.onStep(7, { kind: 'click', element: { tag: 'a' }, url: 'https://app.test/', t });
+  pageChange(recorder, { t: t + 30, url: 'https://app.test/next', how: 'push', document: false });
+  // A page script cannot send a page-change step of its own.
+  recorder.onStep(7, { kind: 'navigate', url: 'https://app.test/made-up', t: t + 40 });
+  await recorder.stopAll();
+  assert.deepEqual(sentSteps(host), [['click', 'https://app.test/', undefined]]);
+});
+
+test('a stop sends the page-change step still waiting, and the end screenshot shows where it led', async () => {
+  const { host, recorder } = await settlingRecorder();
+  pageChange(recorder, { t: Date.now() + 5, how: 'back_forward', key: 'k-old' });
+  await recorder.stopAll();
+  assert.deepEqual(sentSteps(host), [['navigate', 'https://app.test/next', 'back']]);
+  assert.deepEqual(shots(host), ['start', 'end']);
+  assert.ok(host.types().indexOf('step') < host.types().indexOf('session-end'));
+});
+
+test('without the debugger page changes are steps too, with screenshots of the tab on screen', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { settle: QUICK_SETTLE, reattachDelayMs: 60_000, visibleTabIntervalMs: 0 });
+  fake.attachError = new Error(REFUSED);
+  await recorder.start(tab());
+  pageChange(recorder, { t: Date.now() + 5, how: 'reload', url: 'https://app.test/' });
+  await until(() => stepShots(host).length === 1);
+  assert.deepEqual(sentSteps(host), [['navigate', 'https://app.test/', 'reload']]);
+  assert.ok(fake.calls.some(([call]) => call === 'captureVisibleTab'));
+  await recorder.stopAll();
+});

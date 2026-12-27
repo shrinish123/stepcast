@@ -15,8 +15,8 @@ use super::replay::{MAX_REPLAY_BYTES, ReplayLog, ReplayMeta};
 use super::video::{self, Appended, MAX_VIDEO_BYTES, VIDEO_FILE, Video};
 use crate::image::ImageFormat;
 use crate::protocol::{
-    Connection, Element, Environment, FromExtension, Millis, Record, ShotWait, Software, StepKind,
-    VideoSource,
+    Connection, Element, Environment, FromExtension, Millis, Navigation, Record, ShotWait, Software,
+    StepKind, VideoSource,
 };
 use crate::redact::{MASK, Redactor, Verdict};
 use anyhow::{Context, Result, bail};
@@ -458,9 +458,12 @@ impl SessionStore {
                 element,
                 url,
                 value,
+                navigation,
             } => {
                 if let Some(s) = self.open.get_mut(&session) {
-                    s.append_redacted(|redactor| Some(redact_step(redactor, t, kind, element, &url, value)))?;
+                    s.append_redacted(|redactor| {
+                        Some(redact_step(redactor, t, kind, element, &url, value, navigation))
+                    })?;
                 }
             }
             FromExtension::Mark { session, t, text } => {
@@ -787,7 +790,8 @@ fn remove_unstarted(dir: &Path) {
 
 /// Redacts a step: its URL, its value and every text field the page gave for
 /// the element, its tag, role and type included. Values typed into password
-/// fields are never kept, whatever the extension sent.
+/// fields are never kept, whatever the extension sent. Only a page-change
+/// step says what it did, an `open` when the extension did not say.
 fn redact_step(
     redactor: &mut Redactor,
     t: Millis,
@@ -795,7 +799,12 @@ fn redact_step(
     element: Element,
     url: &str,
     value: Option<String>,
+    navigation: Option<Navigation>,
 ) -> Record {
+    let navigation = match kind {
+        StepKind::Navigate => Some(navigation.unwrap_or(Navigation::Open)),
+        _ => None,
+    };
     let is_password = element.input_type.eq_ignore_ascii_case("password");
     let value = value.map(|v| {
         if is_password {
@@ -820,6 +829,7 @@ fn redact_step(
         element,
         url: redactor.redact_url(url),
         value,
+        navigation,
     }
 }
 
@@ -948,6 +958,7 @@ mod tests {
                 element: Element::default(),
                 url: "https://app.test/login".into(),
                 value: Some("Bearer abc123def456ghi".into()),
+                navigation: None,
             })
             .unwrap();
         store
@@ -982,6 +993,66 @@ mod tests {
         let meta: SessionMeta = serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
         assert_eq!(meta.screenshots, 1);
         assert_eq!(meta.redactions, 3);
+    }
+
+    #[test]
+    fn page_change_steps_are_redacted_as_steps_are_and_only_they_say_what_they_did() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        let step = |t, kind, url: &str, navigation| FromExtension::Step {
+            session: "s1".into(),
+            t,
+            kind,
+            element: Element::default(),
+            url: url.into(),
+            value: None,
+            navigation,
+        };
+        for message in [
+            step(
+                1100.0,
+                StepKind::Navigate,
+                "https://app.test/cb?code=4%2F0AX4XfWhabc123&state=x",
+                Some(Navigation::Back),
+            ),
+            step(1200.0, StepKind::Navigate, "https://app.test/next", None),
+            step(
+                1300.0,
+                StepKind::Click,
+                "https://app.test/next",
+                Some(Navigation::Reload),
+            ),
+        ] {
+            store.handle(message).unwrap();
+        }
+        let dir = store
+            .handle(FromExtension::SessionEnd {
+                session: "s1".into(),
+                t: 2000.0,
+                reason: "stopped".into(),
+            })
+            .unwrap()
+            .expect("session folder");
+        let steps: Vec<_> = read_records(&dir)
+            .unwrap()
+            .into_iter()
+            .filter_map(|record| match record {
+                Record::Step { url, navigation, .. } => Some((url, navigation)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                (
+                    "https://app.test/cb?code=[redacted]&state=x".to_string(),
+                    Some(Navigation::Back)
+                ),
+                ("https://app.test/next".to_string(), Some(Navigation::Open)),
+                ("https://app.test/next".to_string(), None),
+            ]
+        );
     }
 
     #[test]
@@ -1061,6 +1132,7 @@ mod tests {
             },
             url: "https://app.test/".into(),
             value: Some(value.into()),
+            navigation: None,
         };
         store.handle(step("hunter2", "password")).unwrap();
         store.handle(step("plain text", "text")).unwrap();
@@ -1600,6 +1672,7 @@ mod tests {
                 },
                 url: "https://app.test/".into(),
                 value: None,
+                navigation: None,
             })
             .unwrap();
         let dir = store.handle(end("s1")).unwrap().unwrap();

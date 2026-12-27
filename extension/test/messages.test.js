@@ -15,7 +15,8 @@ const builders = {
   'session-start': (m) => messages.sessionStart(m.session, m.t, { url: m.url, title: m.title, id: 42 }, m.request, m.limits),
   cdp: (m) => messages.cdp(m.session, m.t, m.method, m.params),
   // content/steps.js sends no value for a click.
-  step: (m) => messages.step(m.session, { kind: m.kind, element: m.element, url: m.url, t: m.t, value: m.value ?? undefined }),
+  step: (m) =>
+    messages.step(m.session, { kind: m.kind, element: m.element, url: m.url, t: m.t, value: m.value ?? undefined, navigation: m.navigation }),
   mark: (m) => messages.mark(m.session, m.t, m.text),
   shot: (m) =>
     m.unchanged ? messages.unchangedShot(m.session, m.t, m.label, m.wait) : messages.shot(m.session, m.t, m.label, m.data, m.wait),

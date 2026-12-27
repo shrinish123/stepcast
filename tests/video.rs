@@ -70,6 +70,7 @@ fn record(store: &mut SessionStore, pieces: &[&[u8]], video_end: Option<&str>) -
             },
             url: "https://app.test/board".into(),
             value: None,
+            navigation: None,
         },
     );
     handle(
@@ -424,6 +425,7 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
             },
             url: "https://app.test/board".into(),
             value: None,
+            navigation: None,
         },
     );
     handle(

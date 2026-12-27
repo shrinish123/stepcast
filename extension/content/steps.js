@@ -23,6 +23,15 @@
 // `recording: false` (a disarm that never reached it), or one in a page
 // restored from the back/forward cache that is not armed again.
 //
+// In the top document it also reports each change of the tab's page as a
+// `page` message, which src/navigation.js makes a step of, or not: the
+// document itself once it arrives (when its navigation began, and how: a
+// new page, a reload, back or forward, or back from the back/forward
+// cache), and each change of the address within it (history.pushState and
+// replaceState, a new #hash, back and forward in a single-page app), from
+// the Navigation API's currententrychange, with the keys and indexes of the
+// history entries, which tell back from forward.
+//
 // Fields inside open shadow roots (web components) are recorded too: change
 // and submit do not leave a shadow root, so the root gets its own listeners
 // the first time focus or a click goes into it. Closed shadow roots cannot be
@@ -43,7 +52,7 @@
   // PROTOCOL in src/messages.js, which this classic script cannot import:
   // sent with each message, so a service worker older than this file is
   // found out. test/protocol.test.js keeps the copies equal.
-  const PROTOCOL = 4;
+  const PROTOCOL = 5;
 
   // What an element is called and whether its value is secret, shared with
   // content/replay.js so the steps and the replay mask the same fields.
@@ -140,6 +149,46 @@
 
   /** Counts arm() calls: an answer or a page restore that comes after one does not disarm. */
   let arms = 0;
+
+  // Only the tab's own page changes are steps; a frame's are not.
+  const isTop = window === window.top;
+
+  /**
+   * How this document arrived and when its navigation began, from its
+   * navigation timing; a page restored from the back/forward cache arrived
+   * again when it was shown. One that was prerendered arrived when it was
+   * shown too.
+   */
+  const NAVIGATION_TYPES = { navigate: 'navigate', reload: 'reload', back_forward: 'back_forward', prerender: 'navigate' };
+  let arrival = (() => {
+    const timing = globalThis.performance;
+    const entry = timing?.getEntriesByType?.('navigation')?.[0];
+    const activated = Number.isFinite(entry?.activationStart) ? entry.activationStart : 0;
+    return { t: (timing?.timeOrigin ?? NaN) + activated, how: NAVIGATION_TYPES[entry?.type] ?? 'navigate' };
+  })();
+
+  /** The history entry the tab is at, as the Navigation API names it. */
+  function entry() {
+    const current = globalThis.navigation?.currentEntry;
+    return { key: typeof current?.key === 'string' ? current.key : undefined, index: Number.isInteger(current?.index) ? current.index : undefined };
+  }
+
+  /** Reports this document's arrival; the service worker tells the page the recording began on. */
+  function reportArrival() {
+    const { t, how } = arrival;
+    if (!isTop || !Number.isFinite(t)) return;
+    // After the injection that armed this copy, so the settle watcher
+    // injected with it is in the page before a step can watch it.
+    setTimeout(() => post({ stepcast: 'page', document: true, t, how, url: location.href, ...entry() }), 0);
+  }
+
+  /** A change of the address within this document. */
+  function onEntryChange(event) {
+    const how = event.navigationType;
+    if (typeof how !== 'string') return;
+    const from = event.from?.index;
+    post({ stepcast: 'page', document: false, t: Date.now(), how, url: location.href, ...entry(), from: Number.isInteger(from) ? from : undefined });
+  }
 
   /** Sends a message to the service worker; one that says the tab is not recorded disarms. */
   function post(message) {
@@ -443,7 +492,11 @@
   // A page back from the back/forward cache missed any disarm sent while it
   // was away; the recorder injects the listener again if it still records.
   function onPageShow(event) {
-    if (event.persisted && arms === armsAtHide) stop();
+    if (!event.persisted) return;
+    arrival = { t: Date.now(), how: 'back_forward' };
+    if (arms === armsAtHide) stop();
+    // Armed again while away: the page is reported now, not at its next arming.
+    else reportArrival();
   }
 
   /** Aborts the listeners while armed. */
@@ -482,6 +535,8 @@
     listen(document, 'visibilitychange', onVisibilityChange);
     listen(window, 'pagehide', onPageHide);
     listen(window, 'pageshow', onPageShow);
+    if (isTop && globalThis.navigation) listen(globalThis.navigation, 'currententrychange', onEntryChange);
+    reportArrival();
   }
 
   /** Stops listening, dropping typing not yet reported. */

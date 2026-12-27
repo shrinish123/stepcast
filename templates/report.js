@@ -534,6 +534,15 @@
   // A row chosen from a list stays marked until the player gets to it, as
   // the replay plays from a moment before it.
   let pinnedUntil = null;
+  // Where the players open, in ms after the recording started: the first
+  // moment the page had settled (opening_moment in src/report/view.rs), not
+  // its first frame, which shows what was on screen as recording began, often
+  // a page still loading. Without it they open at 0. The position bar still
+  // goes back to 0.
+  const openAt = Number.parseFloat(media?.dataset.openAt ?? '');
+  // Players shown the opening moment that have not said so yet: that says
+  // where they are, and moves no list.
+  const opening = new Set();
   const listeners = new Set();
 
   /**
@@ -543,6 +552,9 @@
    * or stands at its moment (another row may share it).
    */
   const moved = (id, at, playing, first = false) => {
+    if (opening.delete(id) && !playing) {
+      first = true;
+    }
     if (id !== shown || !Number.isFinite(at)) {
       return;
     }
@@ -575,9 +587,12 @@
     }
     players.set(id, player);
     player.moved = (at, playing) => moved(id, at, playing);
-    // A row chosen before this player came is shown, paused.
+    // A row chosen before this player came is shown, paused; else the opening moment.
     if (wanted !== null) {
       player.show(wanted, false);
+    } else if (Number.isFinite(openAt)) {
+      opening.add(id);
+      player.show(openAt, false);
     } else {
       moved(id, player.now() ?? NaN, false, true);
     }
@@ -594,6 +609,7 @@
     }
     wanted = at;
     pinnedUntil = at;
+    opening.clear();
     if (players.size > 0) {
       engage();
     }
@@ -623,6 +639,7 @@
     const at = from?.now() ?? null;
     from?.pause();
     shown = id;
+    opening.clear();
     for (const tab of mediaTabs) {
       const selected = tab.getAttribute('aria-controls') === id;
       tab.setAttribute('aria-selected', String(selected));
@@ -895,12 +912,14 @@
 
       // The recorder writes no length into the file, so the browser learns it
       // only once it has read to the end. A seek far past the end makes it
-      // look; a seek asked for meanwhile waits for that.
+      // look; a seek asked for meanwhile, or made before (the opening
+      // moment, set as the page loads), waits for that.
       let measuring = false;
       let seekTo = null;
       const measure = () => {
         if (video.duration === Infinity && !measuring) {
           measuring = true;
+          seekTo ??= video.currentTime;
           video.currentTime = 1e101;
         }
       };

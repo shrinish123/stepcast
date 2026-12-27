@@ -381,7 +381,7 @@
 
 {% if self.has_media() %}<div class="with-media">{% else %}<div class="workspace">{% endif %}
 {% if self.has_media() %}
-<section class="media" id="media" aria-label="{{ self.media_title() }}">
+<section class="media" id="media" aria-label="{{ self.media_title() }}"{% if let Some(at) = open_at %} data-open-at="{{ at }}"{% endif %}>
   {% if replay.is_some() && video.is_some() %}<div class="media-switch" role="tablist" aria-label="Show" hidden><button type="button" role="tab" class="media-tab" id="media-tab-replay" aria-controls="replay" aria-selected="true"><span class="icon i-play-circle" aria-hidden="true"></span>Replay</button><button type="button" role="tab" class="media-tab" id="media-tab-video" aria-controls="video" aria-selected="false" tabindex="-1"><span class="icon i-videocam" aria-hidden="true"></span>Video</button></div>{% endif %}
   {% if replay.is_some() %}
   <section class="panel replay" id="replay" aria-labelledby="replay-title" data-start="{{ start_ms }}">

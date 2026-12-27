@@ -873,10 +873,14 @@ pub fn definitions() -> Vec<ToolDef> {
             description: format!(
                 "Returns what happened, in order: clicks, inputs and submits (with the element's role, \
                  accessible name, test id, id, tag and placeholder, and the value typed, already \
-                 redacted), notes and page navigations. Page changes of the tab in a row (redirects, \
-                 route changes) share one navigation item: `url` is the last page and, when it stands \
-                 for more than one, `count` says how many and `first_url` is the first page. t_ms is \
-                 the time since the session started. \
+                 redacted), page changes that were steps of their own, notes and other page \
+                 navigations. A page change no click, input or submit caused (an address typed, back \
+                 or forward, a reload, a page the app opened by itself) is a step of kind `navigate`, \
+                 with `url` (where it went, after any redirect while its screenshot waited) and \
+                 `navigation`: open, back, forward or reload; it has no element. Other page changes of \
+                 the tab in a row (redirects, route changes a click made) share one navigation item: \
+                 `url` is the last page and, when it stands for more than one, `count` says how many \
+                 and `first_url` is the first page. t_ms is the time since the session started. \
                  A step may carry `screenshot` (an index for get_screenshot) with `screenshot_wait` (how \
                  long it waited for the page to settle; see get_screenshot), `problems_after` (indexes \
                  of failed requests and console errors that came before the next item; see get_request \

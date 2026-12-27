@@ -274,6 +274,14 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     if (sender.tab?.id !== undefined && sender.frameId === 0) recorder.onPageSettle(sender.tab.id, message.watch, message.state);
     return false;
   }
+  // Page changes of the tab: content/steps.js reports them from the top document only.
+  if (message?.stepcast === 'page') {
+    const tabId = sender.tab?.id;
+    if (tabId === undefined) return false;
+    if (sender.frameId === 0) recorder.onPage(tabId, message);
+    reply({ recording: recorder.sessions.has(tabId) });
+    return false;
+  }
   if (message?.stepcast === 'step' || message?.stepcast === 'frame') {
     const tabId = sender.tab?.id;
     if (tabId === undefined) return false;
