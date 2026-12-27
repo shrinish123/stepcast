@@ -353,15 +353,35 @@
   /** The field or editor the last trusted beforeinput was for: the input that follows it is typing. */
   let typingInto = null;
 
+  /**
+   * The field or editor a trusted paste, drop or key press is being
+   * dispatched to, until that dispatch is over: a page that inserts the
+   * pasted text itself (execCommand('insertText') in its paste handler)
+   * makes an input with no beforeinput, but the person did paste it.
+   */
+  let gestureInto = null;
+
+  function onGesture(event) {
+    if (!event.isTrusted) return;
+    const el = eventElement(event);
+    const into = editingHost(el) ?? el;
+    gestureInto = into;
+    // Over once the event's handlers have run.
+    setTimeout(() => {
+      if (gestureInto === into) gestureInto = null;
+    }, 0);
+  }
+
   function onBeforeInput(event) {
     if (!event.isTrusted) return;
     const el = eventElement(event);
     typingInto = editingHost(el) ?? el;
     if (focused?.el === el && focused.reported) {
       // Typing again after a report (a chat box the page cleared): the same
-      // text sent twice is two steps.
+      // text sent twice is two steps, however it is reported.
       focused.value = el.value;
       focused.reported = false;
+      focused.flushed = undefined;
     }
   }
 
@@ -391,10 +411,12 @@
    * then also a value filled in (a password manager's) or written as keys
    * were pressed before (an input mask), as that is what they sent. A value
    * a script wrote, nothing said so and no key pressed, stays unreported.
+   * As the page goes away (`leaving`), a value written as keys were pressed
+   * counts too: an input mask whose page sends it on once it is complete.
    */
-  function flushField({ entered = false, keyedBefore = false } = {}) {
+  function flushField({ entered = false, keyedBefore = false, leaving: away = false } = {}) {
     if (!focused || focused.el.value === focused.value) return;
-    if (!focused.typed && !(entered && (focused.filled || keyedBefore))) return;
+    if (!focused.typed && !(entered && (focused.filled || keyedBefore)) && !(away && focused.keyed)) return;
     const { url } = focused;
     focused.value = focused.el.value;
     focused.flushed = focused.value;
@@ -421,9 +443,9 @@
   }
 
   /** Typing not yet reported, in an editor or a field. */
-  function flushTyping() {
+  function flushTyping({ leaving: away = false } = {}) {
     flushEdit();
-    flushField();
+    flushField({ leaving: away });
   }
 
   /** The shadow roots that have their own listeners while armed. */
@@ -529,8 +551,15 @@
     if (!event.isTrusted) return;
     const host = editingHost(el);
     // Typing comes with a beforeinput; document.execCommand('insertText'),
-    // which a script can call, makes a trusted input without one.
-    const typing = typingInto !== null && typingInto === (host ?? el);
+    // which a script can call, makes a trusted input without one, which is
+    // typing only while the person's paste, drop or key press is dispatched
+    // to the same field. The cancel button of a search field empties it
+    // with neither.
+    const into = host ?? el;
+    const typing =
+      (typingInto !== null && typingInto === into) ||
+      (gestureInto !== null && gestureInto === into) ||
+      (!host && inputType(el) === 'search' && el.value === '');
     typingInto = null;
     if (!typing) return;
     if (host) {
@@ -561,8 +590,10 @@
     if (!event.isTrusted || !firstSight(event)) return;
     const el = eventElement(event);
     if (!el) return;
-    // What the focused field of the form holds is what was sent with it.
-    if (focused && el.contains?.(focused.el)) flushField({ entered: true, keyedBefore: focused.keyed });
+    // What was typed in the form's focused field is sent with it first. Only
+    // typing: a submit can come with no act of the person's
+    // (form.requestSubmit()), and Enter reported a fill already.
+    if (focused && el.contains?.(focused.el)) flushField();
     report('submit', el);
   }
 
@@ -588,7 +619,7 @@
     // screenshot; a frame inside it that navigates does not.
     leaving = window === window.top;
     try {
-      flushTyping();
+      flushTyping({ leaving: true });
     } finally {
       leaving = false;
     }
@@ -634,6 +665,9 @@
     listen(document, 'change', onChange);
     listen(document, 'beforeinput', onBeforeInput);
     listen(document, 'input', onInput);
+    listen(document, 'keydown', onGesture);
+    listen(document, 'paste', onGesture);
+    listen(document, 'drop', onGesture);
     listen(document, 'keydown', onKeyDown);
     listen(document, 'focusin', onFocusIn);
     listen(document, 'focusout', onFocusOut);
