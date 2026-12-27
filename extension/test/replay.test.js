@@ -504,3 +504,16 @@ test('CSS that page scripts insert has its URLs made absolute before it is sent'
   assert.equal(events.at(-2).data.adds[0].rule, '.a { background: url("https://app.test/dir/img/x.png") }');
   assert.equal(events.at(-1).data.set.value, 'url("https://app.test/y.png")');
 });
+
+test('the uncover attribute set on a field for a moment during a screenshot is left out of the replay', () => {
+  const page = loadPage();
+  page.record.emit({ type: 3, data: { source: 0, adds: [], removes: [], texts: [], attributes: [{ id: 7, attributes: { 'data-stepcast-uncover': null } }] }, timestamp: 2 });
+  page.record.emit({
+    type: 3,
+    data: { source: 0, adds: [], removes: [], texts: [], attributes: [{ id: 7, attributes: { 'data-stepcast-uncover': null, class: 'dots' } }, { id: 8, attributes: { 'data-stepcast-uncover': '' } }] },
+    timestamp: 3,
+  });
+  page.tickFlush();
+  const events = page.batches.flatMap((batch) => batch.events).filter((event) => event.type === 3);
+  assert.deepEqual(events.map((event) => event.data.attributes), [[{ id: 7, attributes: { class: 'dots' } }]]);
+});
