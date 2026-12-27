@@ -7,6 +7,7 @@
 <meta name="color-scheme" content="light dark">
 <title>stepcast: {{ title }}</title>
 <script>{{ self.theme_script()|safe }}</script>
+<noscript><style>.replay-status { display: none; }</style></noscript>
 <style>
   /* Design tokens (the Fivo design system's names and values). Each colour
      holds its light and dark value; the page follows the system's theme
@@ -59,6 +60,9 @@
     --space-page-gap: 24px;
     /* A soft red behind a problem row, readable in both themes. */
     --problem-fill: color-mix(in srgb, var(--color-error) 8%, var(--color-surface-container));
+    /* The problem row chosen or linked to: a clearly stronger fill, no bar. */
+    --problem-fill-strong: color-mix(in srgb, var(--color-error) 20%, var(--color-surface-container));
+    --warning-fill-strong: color-mix(in srgb, var(--color-tertiary) 22%, var(--color-surface-container));
   }
   :root[data-theme="light"] { color-scheme: light; }
   :root[data-theme="dark"] { color-scheme: dark; }
@@ -208,6 +212,7 @@
   /* A row reached by a link is filled, not barred; with a player the current
      row's fill is the stronger, so two rows never look current. */
   .timeline li:target:not(.problem) { background: var(--color-surface-container-high); }
+  .timeline li.problem:target { background: var(--problem-fill-strong); }
   /* The time is the row's cue that a click shows that moment: underlined
      before any hover, as the network and console times are. */
   .seek { font: inherit; font-size: 13px; color: var(--color-on-surface-muted); font-variant-numeric: tabular-nums; background: none; border: 0; padding: 1px 0 0; text-align: left; cursor: pointer; border-radius: var(--radius-chip); text-decoration: underline dotted; text-underline-offset: 3px; transition: color 150ms; }
@@ -392,7 +397,7 @@
       {% if row.numbered %}<span class="marker"><span class="visually-hidden">Step </span>{{ row.marker }}</span>{% else %}<span class="marker icon {{ self.marker_icon(row.class) }}" aria-hidden="true"></span>{% endif %}
       <div>
         {% if let Some(image) = row.image %}
-        <button type="button" class="shot-button" aria-pressed="false" aria-label="Enlarge screenshot: {{ row.detail }}"><img src="{{ image }}" alt="Screenshot: {{ row.detail }}" loading="lazy" decoding="async"></button>
+        <button type="button" class="shot-button" aria-pressed="false" aria-label="Enlarge screenshot: {{ row.detail }}{% if !row.hint.is_empty() %}. {{ row.hint }}{% endif %}"><img src="{{ image }}" alt="Screenshot: {{ row.detail }}" loading="lazy" decoding="async"></button>
         <div class="detail">{{ row.detail }}</div>
         {% else %}
         <div class="row-title">{% if row.class == "note" %}<span class="visually-hidden">Note: </span>{% endif %}{{ row.title }}</div>
@@ -435,7 +440,7 @@
 
 
 
-<footer><p class="footer-text" title="Recorded locally by stepcast. Secrets in headers, URLs, request and response bodies and console text were redacted before anything was saved.{% if replay.is_some() %} The replay masks what was typed into secret fields (passwords, card numbers, one-time codes), as the steps do, and is redacted the same way, as best it can; it shows the page's text.{% endif %} Screenshots{% if video.is_some() %} and the video{% endif %} show the page as it looked and are not redacted, nor are images the page loaded.">Secrets were redacted before saving. Screenshots{% if video.is_some() %}, the video{% endif %} and images were not.</p></footer>
+<footer><p class="footer-text">Known secrets in text were redacted. Screenshots{% if video.is_some() %}, the video{% endif %} and page images are not redacted.</p></footer>
 </main>
 <script type="application/octet-stream" id="network-data">{{ network|safe }}</script>
 <script type="application/octet-stream" id="console-data">{{ console|safe }}</script>

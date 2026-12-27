@@ -86,6 +86,8 @@
   .dt-head > * { padding: 0; }
   .dt-head > .dt-col-waterfall { padding: 4px 8px; }
   .dt-head-count { color: var(--color-on-surface-muted); font-weight: 400; }
+  /* Wide, the toolbar says "Showing 3 of 15": the header does not say it again. */
+  @container (min-width: 880px) { .dt-head-count { display: none; } }
   .dt-sort { display: block; width: 100%; padding: 4px 6px; overflow: hidden; text-overflow: ellipsis; font: inherit; color: inherit; text-align: left; background: none; border: 0; cursor: pointer; }
   .dt-sort:hover { color: var(--color-on-surface); }
   [aria-sort="ascending"] .dt-sort::after { content: " ▲"; font-size: 9px; }
@@ -94,7 +96,7 @@
   .dt-row.selected > * { background: var(--color-primary-container, var(--color-surface-container-high)); }
   .dt-row.bad > * { background: var(--problem-fill, var(--color-error-container)); }
   .dt-row.bad .dt-col-status, .dt-row.bad .dt-name { color: var(--color-error); }
-  .dt-row.bad.selected > * { background: var(--color-error-container); }
+  .dt-row.bad.selected > *, .dt-row.bad:target > * { background: var(--problem-fill-strong, var(--color-error-container)); }
   .dt-row.canceled > *, .dt-row.pending > * { color: var(--color-on-surface-muted); }
   .dt-row:target:not(.selected):not(.bad) > * { background: var(--color-surface-container-high); }
   .dt-name { font-weight: 500; }
@@ -174,8 +176,8 @@
   .dt-entry.level-debug { color: var(--color-on-surface-variant); }
   .dt-entry[hidden] { display: none; }
   .dt-entry.selected, .dt-entry:target { background: var(--color-surface-container-high); }
-  .dt-entry.level-error.selected, .dt-entry.level-error:target { background: var(--color-error-container); }
-  .dt-entry.level-warning.selected, .dt-entry.level-warning:target { background: var(--color-tertiary-container); }
+  .dt-entry.level-error.selected, .dt-entry.level-error:target { background: var(--problem-fill-strong, var(--color-error-container)); }
+  .dt-entry.level-warning.selected, .dt-entry.level-warning:target { background: var(--warning-fill-strong, var(--color-tertiary-container)); }
   .dt-entry.group .dt-msg { font-weight: 600; }
   .dt-entry-main { min-width: 0; }
   .dt-entry-line { display: flex; gap: 6px; align-items: flex-start; min-width: 0; }
