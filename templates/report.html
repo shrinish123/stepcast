@@ -11,46 +11,49 @@
 <style>
   /* Design tokens. Each colour holds its light and dark value; the page
      follows the system's theme unless the reader picks one, which sets
-     data-theme on <html>. A cool grey scale on a near-white page: white
-     panels framed by a 1px hairline, a faint shadow, 8px corners, an
-     indigo accent for links, focus and the selected tab. */
+     data-theme on <html>. Light: a cool grey scale on a near-white page,
+     white panels framed by a 1px hairline with a faint shadow and 8px
+     corners. */
   {{ self.font_faces()|safe }}
   :root {
     color-scheme: light dark;
-    --color-background: light-dark(#f9fafb, #030712);
-    --color-surface: light-dark(#f9fafb, #030712);
-    --color-surface-container-lowest: light-dark(#f9fafb, #030712);
-    --color-surface-container-low: light-dark(#f9fafb, #0b1220);
-    --color-surface-container: light-dark(#ffffff, #111827);
-    --color-surface-container-high: light-dark(#f3f4f6, #1f2937);
-    --color-surface-container-highest: light-dark(#e5e7eb, #374151);
-    --color-surface-variant: light-dark(#f3f4f6, #1f2937);
-    --color-on-surface: light-dark(#111827, #f9fafb);
-    --color-on-surface-variant: light-dark(#4b5563, #d1d5db);
-    --color-on-surface-muted: light-dark(#6b7280, #9ca3af);
-    --color-outline: light-dark(#d1d5db, #4b5563);
-    --color-outline-variant: light-dark(#e5e7eb, #1f2937);
-    --color-primary: light-dark(#4f46e5, #818cf8);
-    --color-on-primary: light-dark(#ffffff, #111827);
-    --color-primary-container: light-dark(#eef2ff, #1e1b4b);
-    --color-on-primary-container: light-dark(#3730a3, #c7d2fe);
-    --color-tertiary: light-dark(#d97706, #fbbf24);
-    --color-tertiary-container: light-dark(#fef3c7, #451a03);
+    --color-background: light-dark(#f9fafb, #0f0f0e);
+    --color-surface: light-dark(#f9fafb, #0f0f0e);
+    --color-surface-container-lowest: light-dark(#f9fafb, #0a0a09);
+    --color-surface-container-low: light-dark(#f9fafb, #151514);
+    --color-surface-container: light-dark(#ffffff, #191918);
+    --color-surface-container-high: light-dark(#f3f4f6, #222220);
+    --color-surface-container-highest: light-dark(#e5e7eb, #2b2b29);
+    --color-surface-variant: light-dark(#f3f4f6, #2b2b29);
+    --color-on-surface: light-dark(#111827, #edebe6);
+    --color-on-surface-variant: light-dark(#4b5563, #a8a6a0);
+    --color-on-surface-muted: light-dark(#6b7280, #8e8c86);
+    --color-outline: light-dark(#9ca3af, #7a7873);
+    --color-outline-variant: light-dark(#e5e7eb, #2e2d2a);
+    /* The frame of a button, an input or a filter chip: a step darker than
+       a panel's hairline in light. */
+    --color-control-border: light-dark(#d1d5db, #2e2d2a);
+    --color-primary: light-dark(#047857, #34d399);
+    --color-on-primary: light-dark(#ffffff, #052e1f);
+    --color-primary-container: light-dark(#e4f4ec, #064e3b);
+    --color-on-primary-container: light-dark(#064e3b, #a7f3d0);
+    --color-tertiary: light-dark(#b45309, #fbbf24);
+    --color-tertiary-container: light-dark(#fef3c7, #4a3410);
     --color-on-tertiary-container: light-dark(#92400e, #fde68a);
-    --color-error: light-dark(#dc2626, #f87171);
-    --color-error-container: light-dark(#fee2e2, #450a0a);
-    --color-on-error-container: light-dark(#991b1b, #fecaca);
-    --color-inverse-surface: light-dark(#111827, #f9fafb);
-    --color-inverse-on-surface: light-dark(#f9fafb, #111827);
-    --brand-tile: light-dark(#111827, #1f2937);
-    --brand-bar: #eef2ff;
-    --brand-bar-accent: #818cf8;
+    --color-error: light-dark(#dc2626, #f28b82);
+    --color-error-container: light-dark(#fee2e2, #5c1a16);
+    --color-on-error-container: light-dark(#991b1b, #fad4d0);
+    --color-inverse-surface: light-dark(#111827, #edebe6);
+    --color-inverse-on-surface: light-dark(#f9fafb, #1a1a19);
+    --brand-tile: light-dark(#121212, #262624);
+    --brand-bar: #e4f4ec;
+    --brand-bar-accent: #0e9f6e;
     --radius-chip: 9999px;
     --radius-md: 0.375rem;
     --radius-lg: 0.5rem;
     --radius-full: 9999px;
-    --shadow-1: 0 1px 2px 0 light-dark(rgba(0, 0, 0, 0.05), rgba(0, 0, 0, 0.4));
-    --shadow-2: 0 4px 6px -1px light-dark(rgba(0, 0, 0, 0.1), rgba(0, 0, 0, 0.5)), 0 2px 4px -2px light-dark(rgba(0, 0, 0, 0.1), rgba(0, 0, 0, 0.5));
+    --shadow-1: 0 1px 2px 0 light-dark(rgba(0, 0, 0, 0.05), rgba(0, 0, 0, 0.35));
+    --shadow-2: 0 4px 6px -1px light-dark(rgba(0, 0, 0, 0.1), rgba(0, 0, 0, 0.35)), 0 2px 4px -2px light-dark(rgba(0, 0, 0, 0.1), rgba(0, 0, 0, 0.35));
     --font-body: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
     --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
     --control-h: 36px;
@@ -61,10 +64,10 @@
     --space-panel-x: 24px;
     --space-page-gap: 24px;
     /* A soft red behind a problem row, readable in both themes. */
-    --problem-fill: color-mix(in srgb, var(--color-error) 7%, var(--color-surface-container));
+    --problem-fill: color-mix(in srgb, var(--color-error) 8%, var(--color-surface-container));
     /* The problem row chosen or linked to: a clearly stronger fill, no bar. */
-    --problem-fill-strong: color-mix(in srgb, var(--color-error) 18%, var(--color-surface-container));
-    --warning-fill-strong: color-mix(in srgb, var(--color-tertiary) 20%, var(--color-surface-container));
+    --problem-fill-strong: color-mix(in srgb, var(--color-error) 20%, var(--color-surface-container));
+    --warning-fill-strong: color-mix(in srgb, var(--color-tertiary) 22%, var(--color-surface-container));
   }
   :root[data-theme="light"] { color-scheme: light; }
   :root[data-theme="dark"] { color-scheme: dark; }
@@ -112,28 +115,28 @@
 
   /* ── Shared components, for every panel ── */
   /* Buttons: one control height; the one main action per view is ink. */
-  .button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: var(--control-h); padding: 0 16px; font: inherit; font-size: 14px; font-weight: 500; line-height: 1; white-space: nowrap; color: var(--color-on-surface-variant); background: var(--color-surface-container); border: 1px solid var(--color-outline); border-radius: var(--radius-md); box-shadow: var(--shadow-1); cursor: pointer; transition: background-color 150ms, border-color 150ms, opacity 150ms, color 150ms; }
+  .button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: var(--control-h); padding: 0 16px; font: inherit; font-size: 14px; font-weight: 500; line-height: 1; white-space: nowrap; color: var(--color-on-surface-variant); background: var(--color-surface-container); border: 1px solid var(--color-control-border); border-radius: var(--radius-md); box-shadow: var(--shadow-1); cursor: pointer; transition: background-color 150ms, border-color 150ms, opacity 150ms, color 150ms; }
   .button:hover { color: var(--color-on-surface); background: var(--color-surface-container-low); }
   .button:disabled { opacity: 0.5; cursor: not-allowed; }
   .button .icon { font-size: 17px; }
-  .button.primary { color: #ffffff; background: light-dark(#4f46e5, #6366f1); border-color: transparent; }
-  .button.primary:hover { color: #ffffff; background: light-dark(#4338ca, #4f46e5); }
+  .button.primary { color: var(--color-surface); background: var(--color-on-surface); border-color: transparent; }
+  .button.primary:hover { color: var(--color-surface); opacity: 0.88; }
   .button.ghost { color: var(--color-on-surface-muted); background: transparent; border-color: transparent; box-shadow: none; }
   .button.ghost:hover { color: var(--color-on-surface); background: var(--color-surface-container-high); }
   .button.sm { height: var(--control-h-sm); padding: 0 12px; font-size: 13px; }
   .button.icon-only { width: var(--control-h); padding: 0; }
   .button.sm.icon-only { width: var(--control-h-sm); }
   /* Text inputs and selects. */
-  .input, select { font: inherit; font-size: 13px; height: var(--control-h); padding: 0 12px; color: var(--color-on-surface); background: var(--color-surface-container); border: 1px solid var(--color-outline); border-radius: var(--radius-md); box-shadow: var(--shadow-1); outline: none; transition: border-color 150ms, box-shadow 150ms; }
+  .input, select { font: inherit; font-size: 13px; height: var(--control-h); padding: 0 12px; color: var(--color-on-surface); background: var(--color-surface-container); border: 1px solid var(--color-control-border); border-radius: var(--radius-md); box-shadow: var(--shadow-1); outline: none; transition: border-color 150ms, box-shadow 150ms; }
   .input::placeholder { color: var(--color-on-surface-muted); }
-  .input:focus, select:focus-visible { border-color: light-dark(#a5b4fc, #6366f1); box-shadow: 0 0 0 3px light-dark(rgba(199, 210, 254, 0.5), rgba(99, 102, 241, 0.35)); outline: none; }
+  .input:focus, select:focus-visible { border-color: var(--color-outline); box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-primary) 18%, transparent); outline: none; }
   input[type="checkbox"] { accent-color: var(--color-primary); }
   /* Chips: a status, a method, a level. Add good, warn or bad for state, always with a word. */
   .chip { display: inline-flex; align-items: center; gap: 4px; height: var(--chip-h); padding: 0 10px; font-size: 12px; font-weight: 500; line-height: 16px; color: var(--color-on-surface-variant); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-chip); white-space: nowrap; font-variant-numeric: tabular-nums; }
   .chip .icon { font-size: 12px; }
-  .chip.good { color: light-dark(#166534, #bbf7d0); background: light-dark(#dcfce7, #052e16); border-color: light-dark(#bbf7d0, #14532d); }
-  .chip.warn { color: var(--color-on-tertiary-container); background: var(--color-tertiary-container); border-color: light-dark(#fde68a, #78350f); }
-  .chip.bad { color: var(--color-on-error-container); background: var(--color-error-container); border-color: light-dark(#fecaca, #7f1d1d); }
+  .chip.good { color: var(--color-on-primary-container); background: var(--color-primary-container); border-color: light-dark(#bbf7d0, transparent); }
+  .chip.warn { color: var(--color-on-tertiary-container); background: var(--color-tertiary-container); border-color: light-dark(#fde68a, transparent); }
+  .chip.bad { color: var(--color-on-error-container); background: var(--color-error-container); border-color: light-dark(#fecaca, transparent); }
   .chip.count { min-width: 20px; justify-content: center; border-radius: var(--radius-full); }
   /* Segmented control: a few buttons, one pressed. */
   .segmented, .media-switch { display: inline-flex; padding: 2px; gap: 2px; background: var(--color-surface-container-high); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-md); }
@@ -160,7 +163,7 @@
   summary { cursor: pointer; overflow-wrap: anywhere; }
   summary::marker { color: var(--color-on-surface-muted); }
   /* A block of machine text: a fill, no frame of its own inside its row. */
-  pre { font: 12px/18px var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0 0; padding: 8px 12px; color: light-dark(#1f2937, #e5e7eb); background: var(--color-surface-container-high); border-radius: var(--radius-md); }
+  pre { font: 12px/18px var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0 0; padding: 8px 12px; background: var(--color-surface-container-high); border-radius: var(--radius-md); }
 
   /* ── Top bar: stepcast's name, and the theme ── */
   .topbar { position: relative; z-index: 4; display: flex; align-items: center; gap: 12px; min-height: 64px; padding: 14px 0; margin-bottom: 24px; background: var(--color-surface-container); box-shadow: 0 0 0 100vmax var(--color-surface-container), 0 1px 0 100vmax var(--color-outline-variant), 0 2px 3px 100vmax light-dark(rgba(0, 0, 0, 0.04), rgba(0, 0, 0, 0.3)); clip-path: inset(0 -100vmax -4px); }
@@ -188,9 +191,9 @@
   .problem-link:hover { text-decoration: underline; }
   .ended { margin: 4px 0 0; color: var(--color-tertiary); font-size: 13px; line-height: 18px; }
   /* Notices: what the report may not show, on a soft amber fill, no frame. */
-  .notices { display: grid; margin: 16px 0 0; border: 1px solid light-dark(#fde68a, #78350f); border-radius: var(--radius-lg); overflow: hidden; }
-  .notice { position: relative; margin: 0; padding: 12px 16px 12px 44px; color: var(--color-on-tertiary-container); background: light-dark(#fffbeb, #1c1305); font-size: 14px; line-height: 20px; }
-  .notice + .notice { border-top: 1px solid light-dark(#fde68a, #78350f); }
+  .notices { display: grid; margin: 16px 0 0; border: 1px solid light-dark(#fde68a, transparent); border-radius: var(--radius-lg); overflow: hidden; }
+  .notice { position: relative; margin: 0; padding: 12px 16px 12px 44px; color: var(--color-on-tertiary-container); background: light-dark(#fffbeb, #4a3410); font-size: 14px; line-height: 20px; }
+  .notice + .notice { border-top: 1px solid light-dark(#fde68a, #0f0f0e); }
   .notice::before { content: "\f083" / ""; position: absolute; left: 16px; top: 13px; font-family: "Material Symbols Outlined"; font-weight: 200; font-size: 18px; line-height: 1; color: var(--color-tertiary); }
 
   /* ── Steps ── */
@@ -198,7 +201,7 @@
   .timeline li { position: relative; display: grid; grid-template-columns: 52px 24px minmax(0, 1fr); gap: 4px 12px; padding: 14px var(--space-panel-x); border-top: 1px solid var(--color-outline-variant); align-items: start; transition: background-color 150ms; }
   .timeline li:first-child { border-top: 0; }
   .time { color: var(--color-on-surface-muted); font-size: 13px; font-variant-numeric: tabular-nums; padding-top: 1px; }
-  .marker { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; margin-top: -2px; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; color: light-dark(#1f2937, #e5e7eb); border: 1px solid var(--color-outline); border-radius: var(--radius-full); background: var(--color-surface-container-highest); }
+  .marker { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; margin-top: -2px; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--color-on-surface); border: 1px solid var(--color-control-border); border-radius: var(--radius-full); background: var(--color-surface-container-high); }
   .marker.icon { font-size: 18px; border-color: transparent; background: none; color: var(--color-on-surface-muted); }
   .timeline li.note .marker { border-style: dashed; border-color: var(--color-outline); }
   .row-title { font-weight: 500; color: var(--color-on-surface); overflow-wrap: anywhere; }
@@ -265,7 +268,7 @@
   .devtools-tabs { display: flex; align-self: stretch; gap: 2px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
   .devtools-tabs > button { display: inline-flex; align-items: center; gap: 8px; padding: 0 16px; font: inherit; font-size: 14px; font-weight: 500; color: var(--color-on-surface-muted); background: none; border: 0; cursor: pointer; white-space: nowrap; transition: color 150ms, box-shadow 150ms; }
   .devtools-tabs > button:hover { color: var(--color-on-surface); }
-  .devtools-tabs > button[aria-selected="true"] { color: var(--color-primary); box-shadow: inset 0 -2px 0 var(--color-primary); }
+  .devtools-tabs > button[aria-selected="true"] { color: var(--color-on-surface); box-shadow: inset 0 -2px 0 var(--color-on-surface); }
   .devtools-tabs > button:focus-visible { outline-offset: -2px; }
   .devtools-tabs .chip { height: 20px; padding: 0 7px; font-size: 12px; }
   .devtools-tabs .chip[hidden] { display: none; }
@@ -310,7 +313,7 @@
   :root.scripted .replay-controls[hidden] { display: flex; visibility: hidden; }
   .replay-play { min-width: 88px; }
   .replay-track { position: relative; flex: 1 1 200px; padding-bottom: 8px; }
-  .replay-seek { display: block; width: 100%; margin: 0; accent-color: var(--color-primary); }
+  .replay-seek { display: block; width: 100%; margin: 0; accent-color: var(--color-on-surface); }
   .replay-marks { position: absolute; left: 0; right: 0; bottom: -2px; height: 10px; pointer-events: none; }
   /* Each mark is a 2px line with a wider area to click. */
   .replay-mark { position: absolute; top: 0; width: 10px; height: 10px; margin-left: -5px; padding: 0; border: 0; background: none; pointer-events: auto; cursor: pointer; }
