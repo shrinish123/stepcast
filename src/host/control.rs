@@ -608,9 +608,9 @@ fn stop(host: &Mutex<Host>, outbox: &Outbox) -> Result<ControlResponse> {
     // host stuck under it (a bug, a hung disk) still gets the CLI an answer.
     let stuck = || stuck_reply(&sessions, deadline);
     match command_within(host, outbox, id, &ToExtension::Stop, &answer, left())? {
-        Sent::Answered(reply) => return Ok(reply),
-        Sent::Stuck => return stuck(),
-        Sent::Sent => {}
+        Delivery::Answered(reply) => return Ok(reply),
+        Delivery::Stuck => return stuck(),
+        Delivery::Sent => {}
     }
     let wait_for_extension = if recording { STOP_TIMEOUT } else { STOP_GRACE };
     if let Some(reply) = wait(&answer, wait_for_extension.min(left())) {
@@ -740,7 +740,7 @@ fn finish_within(dir: &Path) -> Receiver<Option<Result<PathBuf>>> {
 }
 
 /// Whether a command reached the extension.
-enum Sent {
+enum Delivery {
     Sent,
     /// It could not be sent, but the request was answered meanwhile.
     Answered(ControlResponse),
@@ -758,20 +758,20 @@ fn command_within(
     msg: &ToExtension,
     answer: &Receiver<ControlResponse>,
     wait: Duration,
-) -> Result<Sent> {
+) -> Result<Delivery> {
     let deadline = Instant::now() + wait;
     let sent = send_within(outbox, msg, wait);
     if matches!(sent, Some(Ok(()))) {
-        return Ok(Sent::Sent);
+        return Ok(Delivery::Sent);
     }
     let left = deadline.saturating_duration_since(Instant::now());
     let Some(mut locked) = lock_within(host, left.max(STUCK_LOCK_GRACE)) else {
-        return Ok(Sent::Stuck);
+        return Ok(Delivery::Stuck);
     };
     locked.forget(id);
     drop(locked);
     if let Ok(reply) = answer.try_recv() {
-        return Ok(Sent::Answered(reply));
+        return Ok(Delivery::Answered(reply));
     }
     match sent {
         Some(Err(err)) => Err(disconnected(&err)),
