@@ -123,6 +123,15 @@ pub struct Redactor {
     deferred: Vec<(String, Recall)>,
     /// How many entry points are under way ([`Redactor::guarded`]).
     guard_depth: u32,
+    /// Set while an entry text is read whose passes read on after a URL or
+    /// value inside it (a text, a CSS text, a form-like body): a pass of
+    /// [`Self::adding`] there would change what they read, so it only
+    /// notes that it would mask something ([`Self::additions_wanted`]).
+    in_text_entry: bool,
+    /// A pass of [`Self::adding`] found something it did not mask.
+    additions_wanted: bool,
+    /// Set during the reading that masks it ([`Redactor::with_additions`]).
+    additions_now: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -211,7 +220,7 @@ impl Redactor {
         if self.dry_run {
             // Only finding out: counted (and the count put back), not remembered.
         } else if self.adding {
-            if !self.memory.frozen {
+            if !self.memory.frozen || self.additions_now {
                 self.defer_aws_words(secret);
                 for piece in secret.split(MASK) {
                     let piece = piece.trim_matches(|c: char| !c.is_alphanumeric());
@@ -241,11 +250,71 @@ impl Redactor {
         out
     }
 
+    /// Whether a pass of [`Self::adding`] that changes what later passes of
+    /// the same entry read may mask now; when not, it notes that it would.
+    fn may_add(&mut self) -> bool {
+        // The second reading of an entry is the ordinary one: its masks are
+        // aligned to the first's ([`Self::entry`]).
+        if self.mode == Reading::New {
+            return false;
+        }
+        if self.in_text_entry && !self.additions_now {
+            self.additions_wanted = true;
+            return false;
+        }
+        true
+    }
+
+    /// Reads an entry text with `stages` as [`Self::entry`] does, as one
+    /// whose later passes read what earlier ones made of it: the passes of
+    /// [`Self::adding`] inside it only note what they would mask, so the
+    /// reading is the ordinary one. If they noted something, the text is
+    /// read once more with them masking, and nothing remembered but what
+    /// they mask; the masks that reading adds are kept too.
+    pub(super) fn with_additions(
+        &mut self,
+        text: &str,
+        mut stages: impl FnMut(&mut Self, &str) -> Option<String>,
+    ) -> Option<String> {
+        let (in_text, wanted) = (self.in_text_entry, self.additions_wanted);
+        self.in_text_entry = true;
+        self.additions_wanted = false;
+        let out = self.entry(text, &mut stages);
+        let found = std::mem::replace(&mut self.additions_wanted, wanted);
+        self.in_text_entry = in_text;
+        if !found {
+            return out;
+        }
+        let (count, hits) = (self.count, self.hits_seen);
+        let search = self.memory.search_state();
+        let frozen = std::mem::replace(&mut self.memory.frozen, true);
+        self.additions_now = true;
+        let added = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.entry(text, &mut stages)));
+        self.additions_now = false;
+        self.memory.frozen = frozen;
+        self.memory.restore_search_state(search);
+        (self.count, self.hits_seen) = (count, hits);
+        let Ok(Some(added)) = added else {
+            return out;
+        };
+        let base = out.clone().unwrap_or_else(|| text.to_string());
+        match text::masked_ranges(text, &added).and_then(|extra| text::with_masks(text, &base, extra)) {
+            Some(merged) if merged != base => {
+                self.count += merged
+                    .matches(MASK)
+                    .count()
+                    .saturating_sub(base.matches(MASK).count());
+                Some(merged)
+            }
+            _ => out,
+        }
+    }
+
     /// In an event with an AWS access key ID, the secret-key-shaped words of
     /// a text a pass of [`Self::adding`] is about to hide, which the AWS
     /// pass at the end of the event would have masked and remembered.
     fn defer_aws_words(&mut self, text: &str) {
-        if !self.aws_event || self.dry_run || self.memory.frozen {
+        if !self.aws_event || self.dry_run || (self.memory.frozen && !self.additions_now) {
             return;
         }
         for (start, end) in aws_secret_spans(text) {
@@ -377,10 +446,20 @@ impl Redactor {
             self.dry_run,
             self.churning_inside,
             self.adding,
+            self.in_text_entry,
+            self.additions_now,
         );
         self.guard_depth += 1;
         self.restoring(run, |r| {
-            (r.aws_event, r.nesting, r.dry_run, r.churning_inside, r.adding) = flags;
+            (
+                r.aws_event,
+                r.nesting,
+                r.dry_run,
+                r.churning_inside,
+                r.adding,
+                r.in_text_entry,
+                r.additions_now,
+            ) = flags;
             r.guard_depth -= 1;
             if r.guard_depth == 0 {
                 for (value, recall) in std::mem::take(&mut r.deferred) {
@@ -450,7 +529,7 @@ impl Redactor {
             self.redact_field(key, child);
         }
         self.redact_keys(map);
-        if !graphql.is_empty() {
+        if !graphql.is_empty() && self.may_add() {
             self.adding(|r| r.mask_graphql_request(map, &graphql, bound));
         }
     }

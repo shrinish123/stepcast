@@ -326,8 +326,8 @@ impl Redactor {
     fn push_pair(&mut self, out: &mut String, pair: &str, graphql: Option<&Bindings>) {
         let redacted = self.pair_changed(pair);
         let redacted = match graphql {
-            Some(bound) => self.graphql_pair_changed(pair, redacted, bound),
-            None => redacted,
+            Some(bound) if self.may_add() => self.graphql_pair_changed(pair, redacted, bound),
+            _ => redacted,
         };
         match redacted {
             Some(redacted) => out.push_str(&redacted),
@@ -467,6 +467,23 @@ impl Redactor {
     }
 
     fn encoded_secrets_masked(&mut self, path: &str) -> Option<String> {
+        // In an event with an AWS access key ID, its secret-key-shaped words
+        // first, as the AWS pass at the end of the event masks them: a mask
+        // put in the middle of one would leave it too short to be found.
+        if self.aws_event {
+            let mut value = serde_json::Value::String(path.to_string());
+            self.mask_aws_secrets(&mut value);
+            if let serde_json::Value::String(masked) = value
+                && masked != path
+            {
+                let more = self.encoded_secrets_in(&masked);
+                return Some(more.unwrap_or(masked));
+            }
+        }
+        self.encoded_secrets_in(path)
+    }
+
+    fn encoded_secrets_in(&mut self, path: &str) -> Option<String> {
         let (decoded, offsets) = decode_with_offsets(path)?;
         // Each span, and whether it is a remembered value.
         let mut spans: Vec<(Range<usize>, bool)> = self

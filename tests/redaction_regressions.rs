@@ -799,3 +799,40 @@ fn pr_83_review_graphql_query_strings_mask_at_least_what_main_does() {
     assert!(out.ends_with("&variables=[redacted]"), "{out}");
     assert_eq!(r.redact_text("pw hunter2"), "pw [redacted]");
 }
+
+#[test]
+fn pr_83_review_an_encoded_secret_does_not_cut_an_aws_key_short() {
+    // The remembered value starts right after an AWS secret-key-shaped word,
+    // inside its last character's run: masking it first would leave the
+    // word one short of 40 characters.
+    let mut r = Redactor::new();
+    let _ = r.redact_body(r#"{"password":"Zx81Kq0Pw2LmNb7Vc6Xz"}"#, Some("application/json"));
+    let mut params = json!({"requestId": "1", "request": {"method": "GET", "headers": {"X-Id": "AKIAIOSFODNN7EXAMPLE"},
+        "url": "https://x.test/k/abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL/Z%78%38%31Kq0Pw2LmNb7Vc6Xz"}});
+    let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut params);
+    let out = params.to_string();
+    assert!(
+        !out.contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL") && !out.contains("Kq0Pw2"),
+        "{out}"
+    );
+}
+
+#[test]
+fn pr_83_review_graphql_in_a_url_inside_text_reads_the_text_as_main_does() {
+    // A GraphQL query string inside text: what the later text passes read
+    // and remember is as on main; the bound value is masked as well.
+    let doc = "mutation%20%7B%20login(password%3A%20%24p)%20%7D";
+    let input = format!(
+        "see https://api.test/g?query={doc}&variables=%7B%22p%22%3A%22hunter2xyz%22%7D then token=Ab12Cd34Ef56Gh78Ij90"
+    );
+    let mut main_like = Redactor::new();
+    let out = main_like.redact_text(&input);
+    assert!(
+        !out.contains("hunter2xyz") && !out.contains("Ab12Cd34Ef56Gh78Ij90"),
+        "{out}"
+    );
+    assert_eq!(
+        main_like.redact_text("again Ab12Cd34Ef56Gh78Ij90 hunter2xyz"),
+        "again [redacted] [redacted]"
+    );
+}

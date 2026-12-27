@@ -1227,7 +1227,11 @@ impl Redactor {
             return None;
         }
         let entry = self.mode == super::Reading::Entry;
-        let out = self.entry(css, |r, css| r.css_stages(css));
+        let out = if entry {
+            self.with_additions(css, |r, css| r.css_stages(css))
+        } else {
+            self.entry(css, |r, css| r.css_stages(css))
+        };
         if !entry {
             return out;
         }

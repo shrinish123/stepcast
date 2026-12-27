@@ -57,12 +57,15 @@ impl Redactor {
             // it as one entry ([`Redactor::entry`]), so the form rules read
             // what the text passes made of it as they always did.
             let entry = self.mode == super::Reading::Entry;
-            let out = self
-                .entry(trimmed, |r, text| {
-                    let text = r.redact_text(text);
-                    Some(r.redact_query(&text))
-                })
-                .unwrap_or_else(|| trimmed.to_string());
+            let stages = |r: &mut Self, text: &str| {
+                let text = r.redact_text(text);
+                Some(r.redact_query(&text))
+            };
+            let out = match entry {
+                true => self.with_additions(trimmed, stages),
+                false => self.entry(trimmed, stages),
+            }
+            .unwrap_or_else(|| trimmed.to_string());
             // Encoded secrets in the paths of its URLs, last.
             return match entry {
                 true => self.encoded_paths_in_text_changed(&out).unwrap_or(out),

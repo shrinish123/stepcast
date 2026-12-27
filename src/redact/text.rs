@@ -306,7 +306,13 @@ impl Redactor {
             return out;
         }
         let entry = self.mode == Reading::Entry;
-        let out = self.around_memory(text, |r, text| r.text_passes(text, kind));
+        let out = if entry {
+            self.with_additions(text, |r, t| {
+                r.memory_reading(t, &mut |r, t| r.text_passes(t, kind))
+            })
+        } else {
+            self.around_memory(text, |r, text| r.text_passes(text, kind))
+        };
         if !entry {
             // The entry this text is part of masks encoded secrets last.
             return out;
