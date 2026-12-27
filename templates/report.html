@@ -242,6 +242,8 @@
   .devtools.tabbed tr, .devtools.tabbed li { scroll-margin-top: 96px; }
   .devtools.tabbed > .panel { flex: 1 1 auto; min-height: 0; margin: 0; border: 0; border-radius: 0; overflow: auto; }
   .devtools.tabbed > .panel[hidden] { display: none; }
+  /* A link to a pane focuses it, for keyboards; its tab already shows which. */
+  .devtools.tabbed > .panel:focus { outline: none; }
   .devtools.tabbed > .panel > .panel-header { position: sticky; top: 0; z-index: 2; background: var(--color-surface-container); }
   /* The tab says what the pane is: its heading stays for screen readers, and
      a header with nothing else in it goes. */
@@ -311,6 +313,7 @@
 
   @media (max-width: 640px) {
     main { padding: 0 16px 32px; }
+    .problem-links { margin-left: 0; }
     .timeline li { grid-template-columns: 44px 24px minmax(0, 1fr); gap: 4px 8px; padding: 10px 12px; }
     .devtools-tabs > button { padding: 0 8px; }
   }
