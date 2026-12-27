@@ -42,7 +42,9 @@ pub mod video;
 mod waiting;
 
 use crate::paths::Paths;
-use crate::protocol::{ControlResponse, FailedSession, FromExtension, Millis, PROTOCOL, ToExtension};
+use crate::protocol::{
+    ControlResponse, FailedSession, FromExtension, Millis, PROTOCOL, STILL_RECORDING, ToExtension,
+};
 use crate::redact::Redactor;
 use anyhow::{Result, anyhow, bail};
 use framing::Framed;
@@ -294,6 +296,13 @@ const OLDER_EXTENSION_NOTE: &str = "Recorded by an out-of-date stepcast extensio
 const NEWER_EXTENSION_NOTE: &str = "Recorded by a stepcast extension newer than the stepcast app, \
      so parts may be missing: update the app from the checkout Chrome loads stepcast from.";
 
+/// The notes in a session whose `start` gave up before it began (see
+/// [`Host::late_start`]): when it was stopped, and when it was left recording.
+const LATE_START_STOPPED_NOTE: &str = "This recording began after `stepcast start` had given up on it and \
+     reported a failure, so stepcast stopped it.";
+const LATE_START_NOTE: &str = "This recording began after `stepcast start` had given up on it and \
+     reported a failure; `stepcast stop` ends it.";
+
 /// Whether `messages` include the host's answer to a hello.
 fn answers_hello(messages: &[ToExtension]) -> bool {
     messages
@@ -404,8 +413,9 @@ impl Host {
     }
 
     /// Registers a `stop`, to be answered once the sessions being recorded
-    /// now have ended and every report is built, with the reports of the
-    /// sessions that ended meanwhile. Sessions that start later (from the
+    /// now have ended and their reports are built, with the reports of the
+    /// sessions that ended meanwhile and have their reports by then (see
+    /// [`Host::give_up_stop`] for those that do not). Sessions that start later (from the
     /// popup, say) do not keep it waiting.
     ///
     /// Registered while nothing is recorded, it waits for the sessions that
@@ -418,7 +428,11 @@ impl Host {
         let id = self.waiting.next_id();
         match &self.gone {
             Some(gone) => drop(reply.send(gone_response(gone))),
-            None => self.waiting.wait_for_stop(id, reply, self.store.open_ids()),
+            None => {
+                let earlier = self.building.iter().map(|dir| session_name(dir)).collect();
+                self.waiting
+                    .wait_for_stop(id, reply, self.store.open_ids(), earlier);
+            }
         }
         id
     }
@@ -431,16 +445,91 @@ impl Host {
 
     /// Where the `stop` request `id` is.
     pub fn stop_status(&self, id: WaitId) -> StopStatus {
-        let recording = self
-            .waiting
-            .stop_sessions(id)
-            .is_some_and(|sessions| sessions.iter().any(|s| self.store.is_open(s)));
-        if recording {
+        let sessions = self.waiting.stop_sessions(id).unwrap_or_default();
+        if sessions.iter().any(|s| self.store.is_open(s)) {
             StopStatus::Recording
-        } else if !self.building.is_empty() {
+        } else if sessions.iter().any(|s| self.is_building(s)) {
             StopStatus::Building
         } else {
             StopStatus::Idle
+        }
+    }
+
+    fn is_building(&self, session: &str) -> bool {
+        self.building.iter().any(|dir| session_name(dir) == session)
+    }
+
+    /// Gives up on the `stop` request `id`, which has waited long enough:
+    /// the reports and failures of the sessions that ended, with the ones it
+    /// still waits for, and any that ended meanwhile whose report is not
+    /// built yet, listed as failed too. `None` when no session ended, or it
+    /// was answered meanwhile.
+    pub fn give_up_stop(&mut self, id: WaitId) -> Option<ControlResponse> {
+        let (store, paths, building) = (&self.store, &self.paths, &self.building);
+        let unbuilt: Vec<_> = building.iter().map(|dir| session_name(dir)).collect();
+        self.waiting.take_partial(id, &unbuilt, |session| {
+            let dir = paths.session(session);
+            let reason = if store.is_open(session) {
+                format!(
+                    "session {session} {STILL_RECORDING}: the extension did not end it in time; \
+                     run `stepcast stop` again, or close the tab"
+                )
+            } else if unbuilt.iter().any(|s| s == session) {
+                format!(
+                    "session {session} was saved in {}, but its report was not ready in time; \
+                     if none appears there, build it with `stepcast report {session}`",
+                    dir.display()
+                )
+            } else {
+                return None;
+            };
+            Some(FailedSession {
+                session: session.to_string(),
+                dir: dir.display().to_string(),
+                reason,
+            })
+        })
+    }
+
+    /// Stops waiting for the `start` request `id`, remembering it in case
+    /// the extension answers it after all.
+    pub fn abandon_start(&mut self, id: WaitId) {
+        self.waiting.abandon_start(id);
+    }
+
+    /// The `start` that asked for `session` gave up before this answer, so
+    /// the CLI was told it failed: the tab must not record unnoticed. The
+    /// extension can only stop everything, so it is told to when nothing
+    /// else is recording or starting; otherwise the next `stop` ends it.
+    /// Either way the session says in its report what happened.
+    fn late_start(&mut self, session: &str, t: Millis) {
+        let alone = !self.waiting.has_starts() && self.store.open_ids() == [session];
+        log::info(&format!(
+            "session {}: started after its `start` had given up; {}",
+            log::quote(session),
+            if alone {
+                "stopping it"
+            } else {
+                "left recording, as others are"
+            }
+        ));
+        if alone {
+            self.note(session, t, LATE_START_STOPPED_NOTE);
+            self.outgoing.push(ToExtension::Stop);
+        } else {
+            self.note(session, t, LATE_START_NOTE);
+        }
+    }
+
+    /// Adds a note of the host's own to `session`.
+    fn note(&mut self, session: &str, t: Millis, text: &str) {
+        let note = FromExtension::Mark {
+            session: session.to_string(),
+            t,
+            text: text.to_string(),
+        };
+        if let Err(err) = self.store.handle(note) {
+            log::info(&format!("error: adding a note: {err:#}"));
         }
     }
 
@@ -561,7 +650,7 @@ impl Host {
                     );
                     self.no_report(name, &dir, failure);
                 }
-                self.answer_stop_if_idle();
+                self.answer_stop_if_idle(session);
             }
             _ => {}
         }
@@ -629,6 +718,9 @@ impl Host {
                     Err(err) => error_response(err),
                 };
                 self.waiting.answer_start(request, &response);
+                if started.is_ok() && request.is_some_and(|id| self.waiting.take_abandoned(id)) {
+                    self.late_start(&session, t);
+                }
                 started.map(|()| None)
             }
             FromExtension::SessionEnd { ref session, .. } => {
@@ -685,14 +777,7 @@ impl Host {
             "session {}: recorded by an extension of another protocol",
             log::quote(session)
         ));
-        let note = FromExtension::Mark {
-            session: session.to_string(),
-            t,
-            text: text.to_string(),
-        };
-        if let Err(err) = self.store.handle(note) {
-            log::info(&format!("error: noting the mismatch: {err:#}"));
-        }
+        self.note(session, t, text);
     }
 
     /// Saves the session that `msg`, a `session-end`, ends.
@@ -704,14 +789,14 @@ impl Host {
                 Ok(Some(Ended { dir }))
             }
             Ok(None) => {
-                self.answer_stop_if_idle();
+                self.answer_stop_if_idle(&session);
                 Ok(None)
             }
             Err(err) => {
                 // Only an open session fails to save, so its name is a folder's.
                 let dir = self.paths.session(&session);
-                self.no_report(session, &dir, format!("{err:#}"));
-                self.answer_stop_if_idle();
+                self.no_report(session.clone(), &dir, format!("{err:#}"));
+                self.answer_stop_if_idle(&session);
                 Err(err)
             }
         }
@@ -757,15 +842,15 @@ impl Host {
                      rebuild it with `stepcast report {session}`",
                     ended.dir.display()
                 );
-                self.no_report(session, &ended.dir, failure);
-                self.answer_stop_if_idle();
+                self.no_report(session.clone(), &ended.dir, failure);
+                self.answer_stop_if_idle(&session);
                 return Err(err);
             }
         };
         let path = report.display().to_string();
         log::info(&format!("session saved: {path}"));
-        self.waiting.stop_saved(&path);
-        self.answer_stop_if_idle();
+        self.waiting.stop_saved(&session, &path);
+        self.answer_stop_if_idle(&session);
         self.outgoing.push(ToExtension::Report { session, path });
         Ok(())
     }
@@ -788,31 +873,39 @@ impl Host {
                          saving its report; rebuild it with `stepcast report {session}`",
                         dir.display()
                     );
-                    self.no_report(session, &dir, failure);
-                    self.answer_stop_if_idle();
+                    self.no_report(session.clone(), &dir, failure);
+                    self.answer_stop_if_idle(&session);
                 }
             }
         }
     }
 
-    /// Answers the waiting `stop` requests whose sessions have all ended,
-    /// once no report is being built: `stop` ends every recorded tab, and is
-    /// answered once the last one is saved.
-    fn answer_stop_if_idle(&mut self) {
-        if !self.building.is_empty() {
-            return;
-        }
-        let store = &self.store;
-        self.waiting
-            .answer_stops(|sessions| !sessions.iter().any(|s| store.is_open(s)));
+    /// After `ended` ended, answers the waiting `stop` requests whose
+    /// sessions have all ended and have their reports built: `stop` ends
+    /// every recorded tab, and is answered once the last one is saved.
+    fn answer_stop_if_idle(&mut self, ended: &str) {
+        let (store, building) = (&self.store, &self.building);
+        self.waiting.answer_stops(ended, |sessions| {
+            !sessions
+                .iter()
+                .any(|s| store.is_open(s) || building.iter().any(|d| session_name(d) == *s))
+        });
     }
 
     /// Logs an error the extension reports and passes it on to the `start`
     /// it answers: the one whose ID it echoes, or with an extension that
     /// echoes none, every `start` waiting.
     fn extension_error(&mut self, error: &str, request: Option<WaitId>) {
-        let (error, cut) = shorten(error, MAX_FORWARDED_ERROR);
-        let mut message = self.log_redactor.redact_text(error);
+        let (short, cut) = shorten(error, MAX_FORWARDED_ERROR);
+        // Cut inside a word, what is left of a token may no longer look like
+        // one to the redactor: the whole error is redacted first, then cut.
+        let within_word = cut && !error[short.len()..].starts_with(char::is_whitespace);
+        let mut message = if within_word {
+            let whole = self.log_redactor.redact_text(error);
+            shorten(&whole, MAX_FORWARDED_ERROR).0.to_string()
+        } else {
+            self.log_redactor.redact_text(short)
+        };
         log::info(&format!("extension error: {}", log::quote(&message)));
         if cut {
             message.push_str("...");
@@ -929,8 +1022,9 @@ fn error_response(err: &anyhow::Error) -> ControlResponse {
 }
 
 /// The start of `text`, at most `max` bytes and cut between words, and
-/// whether it was cut. Between words, because half a token may no longer
-/// look like one to the redactor.
+/// whether it was cut. Text whose first `max` bytes hold no place to cut is
+/// cut between characters: the caller must then redact before cutting, as
+/// half a token may no longer look like one to the redactor.
 fn shorten(text: &str, max: usize) -> (&str, bool) {
     if text.len() <= max {
         return (text, false);
@@ -939,8 +1033,14 @@ fn shorten(text: &str, max: usize) -> (&str, bool) {
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    let end = text[..end].rfind(char::is_whitespace).unwrap_or(0);
-    (text[..end].trim_end(), true)
+    let words = text[..end]
+        .rfind(char::is_whitespace)
+        .map_or("", |space| text[..space].trim_end());
+    if words.is_empty() {
+        (&text[..end], true)
+    } else {
+        (words, true)
+    }
 }
 
 /// Locks `mutex`, taking a poisoned lock as it is: a thread that panicked
@@ -1566,7 +1666,9 @@ mod tests {
         assert_eq!(shorten("short", 10), ("short", false));
         assert_eq!(shorten("one two three", 9), ("one two", true));
         assert_eq!(shorten("ééé ééé", 9), ("ééé", true));
-        assert_eq!(shorten("onelongtoken", 5), ("", true));
+        assert_eq!(shorten("onelongtoken", 5), ("onelo", true));
+        assert_eq!(shorten("éééé", 5), ("éé", true));
+        assert_eq!(shorten(" onelongtoken", 5), (" onel", true));
     }
 
     #[test]
@@ -2323,5 +2425,130 @@ mod tests {
         assert!(host.is_poisoned());
         assert!(!lock(&host, "host").is_recording());
         assert!(!host.is_poisoned(), "taken once, the lock is clean again");
+    }
+
+    #[test]
+    fn a_stop_does_not_list_a_session_that_ended_before_it() {
+        let (_tmp, _paths, mut host, _outbox) = setup();
+        let start = |host: &mut Host, id: &str| {
+            host.receive(FromExtension::SessionStart {
+                limits: Vec::new(),
+                session: id.into(),
+                t: 1.0,
+                url: "https://app.test".into(),
+                title: String::new(),
+                request: None,
+            })
+            .unwrap();
+        };
+        let end = |host: &mut Host, id: &str| {
+            host.receive(FromExtension::SessionEnd {
+                session: id.into(),
+                t: 2.0,
+                reason: "stopped".into(),
+            })
+            .unwrap()
+            .unwrap()
+        };
+        start(&mut host, "earlier");
+        start(&mut host, "mine");
+        let earlier = end(&mut host, "earlier");
+        // Its report is built while the stop waits.
+        let (reply, answer) = mpsc::channel();
+        let id = host.wait_for_stop(reply);
+        // The earlier report neither keeps it waiting nor is listed.
+        assert_eq!(host.stop_status(id), StopStatus::Recording);
+        let built = earlier.complete();
+        host.report_built(earlier, built).unwrap();
+        let mine = end(&mut host, "mine");
+        let built = mine.complete();
+        host.report_built(mine, built).unwrap();
+        let ControlResponse::Stopped { reports, failed } = answer.try_recv().unwrap() else {
+            panic!("not answered")
+        };
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(reports[0].contains("mine"), "{reports:?}");
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    #[test]
+    fn a_stop_given_up_lists_the_reports_still_being_built() {
+        let (_tmp, _paths, mut host, _outbox) = setup();
+        let start = |host: &mut Host, id: &str| {
+            host.receive(started(id, None)).unwrap();
+        };
+        let end = |host: &mut Host, id: &str| host.receive(ended(id)).unwrap().unwrap();
+        start(&mut host, "a");
+        start(&mut host, "stuck");
+        let (reply, _answer) = mpsc::channel();
+        let id = host.wait_for_stop(reply);
+        // Neither has its report: one of the stop's own, and one that
+        // started after it was asked.
+        let _a = end(&mut host, "a");
+        start(&mut host, "later");
+        let _later = end(&mut host, "later");
+        let Some(ControlResponse::Stopped { reports, failed }) = host.give_up_stop(id) else {
+            panic!("what ended goes unmentioned")
+        };
+        assert!(reports.is_empty(), "{reports:?}");
+        let names: Vec<_> = failed.iter().map(|f| f.session.as_str()).collect();
+        assert_eq!(failed.len(), 3, "{names:?}");
+        assert!(names.contains(&"a") && names.contains(&"later"), "{names:?}");
+        let stuck = failed.iter().find(|f| f.session == "stuck").unwrap();
+        assert!(stuck.is_still_recording(), "{}", stuck.reason);
+        assert!(stuck.reason.ends_with("or close the tab"), "{}", stuck.reason);
+        assert!(
+            !failed
+                .iter()
+                .any(|f| f.session != "stuck" && f.is_still_recording())
+        );
+    }
+
+    #[test]
+    fn a_late_start_is_left_recording_while_another_start_waits() {
+        let (_tmp, _paths, mut host, _outbox) = setup();
+        let (reply, _answer) = mpsc::channel();
+        let late = host.wait_for_start(reply);
+        host.abandon_start(late);
+        let (reply, _pending) = mpsc::channel();
+        host.wait_for_start(reply);
+        host.receive(started("late", Some(late))).unwrap();
+        // `stop` would end the tab the second `start` asked for.
+        assert!(!host.take_outgoing().contains(&ToExtension::Stop));
+    }
+
+    fn started(id: &str, request: Option<WaitId>) -> FromExtension {
+        FromExtension::SessionStart {
+            limits: Vec::new(),
+            session: id.into(),
+            t: 1.0,
+            url: "https://app.test".into(),
+            title: String::new(),
+            request,
+        }
+    }
+
+    fn ended(id: &str) -> FromExtension {
+        FromExtension::SessionEnd {
+            session: id.into(),
+            t: 2.0,
+            reason: "stopped".into(),
+        }
+    }
+
+    #[test]
+    fn an_error_cut_inside_a_word_is_redacted_whole() {
+        let (_tmp, _paths, mut host, _outbox) = setup();
+        let (reply, answer) = mpsc::channel();
+        host.wait_for_start(reply);
+        // A token across the cut, in text with nowhere to cut between words.
+        let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let error = format!("{}/{secret}", "x.".repeat((MAX_FORWARDED_ERROR - 12) / 2));
+        host.extension_error(&error, None);
+        let ControlResponse::Error { message } = answer.try_recv().unwrap() else {
+            panic!("not an error")
+        };
+        assert!(message.starts_with("x.x."), "{message}");
+        assert!(!message.contains("ghp_abc"), "{message}");
     }
 }

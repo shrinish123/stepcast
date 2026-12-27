@@ -761,3 +761,14 @@ fn issue_50_aws_secret_key_split_across_concatenated_strings() {
         "{out}"
     );
 }
+
+#[test]
+fn a_memory_cache_event_is_redacted_like_any_other() {
+    // Chrome sends the request's ID only; anything else it came to carry is
+    // still covered before the event is saved.
+    let mut params =
+        json!({"requestId": "1000.2", "url": "https://app.test/a?access_token=hunter22hunter22"});
+    let _ = Redactor::new().redact_cdp_event("Network.requestServedFromCache", &mut params);
+    assert_eq!(params["requestId"], "1000.2");
+    assert!(!params.to_string().contains("hunter22"), "{params}");
+}

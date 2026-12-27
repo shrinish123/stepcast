@@ -235,6 +235,9 @@
   .shot-button[aria-pressed="true"] { cursor: zoom-out; }
   .shot-button[aria-pressed="true"] img { width: 100%; height: auto; object-fit: contain; }
   .timeline li:target { box-shadow: inset 3px 0 0 var(--color-primary); }
+  /* With a player, the accent bar is the current row's: one reached by a
+     link is marked in grey, so two rows never look current. */
+  .timeline:has(li.current) li:target:not(.current) { box-shadow: inset 3px 0 0 var(--color-outline); }
   .seek { font: inherit; font-size: 13px; color: var(--color-on-surface-muted); font-variant-numeric: tabular-nums; background: none; border: 0; padding: 1px 0 0; text-align: left; cursor: pointer; border-radius: var(--radius-chip); transition: color 150ms; }
   .seek:hover { color: var(--color-on-surface); text-decoration: underline; text-underline-offset: 3px; }
   .timeline li[data-at] { cursor: pointer; }
@@ -340,6 +343,8 @@
     main { padding: 0 16px 32px; }
     .timeline li { grid-template-columns: 44px 24px minmax(0, 1fr); gap: 4px 8px; padding: 10px 12px; }
     .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    /* An odd last tile fills its row, not leaving an empty cell. */
+    .stats > li:last-child:nth-child(odd) { grid-column: 1 / -1; }
     .filters { margin-left: 0; width: 100%; }
     .filter-text { width: 100%; }
     .topbar .kind { display: none; }
@@ -366,7 +371,7 @@
 <header class="page-header">
   <h1>{{ title }}</h1>
   <ul class="facts">
-    <li class="meta"><span class="icon i-link" aria-hidden="true"></span><span>{{ url }}</span></li>
+    {% if !url.is_empty() %}<li class="meta"><span class="icon i-link" aria-hidden="true"></span><span>{{ url }}</span></li>{% endif %}
     {% if let Some((iso, text)) = recorded %}<li><span class="icon i-calendar" aria-hidden="true"></span><span>Recorded <time datetime="{{ iso }}" title="{{ text }}">{{ text }}</time></span></li>{% endif %}
     {% if let Some(reason) = ended %}<li class="ended"><span class="icon i-warning" aria-hidden="true"></span><span>Ended early: {{ reason }}</span></li>{% endif %}
   </ul>

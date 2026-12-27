@@ -25,6 +25,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::DirBuilderExt;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -122,6 +124,21 @@ pub(super) fn flush_if_due(
     if waiting >= FLUSH_BYTES || (waiting > 0 && now.duration_since(*flushed_at) >= FLUSH_AGE) {
         file.flush()?;
         *flushed_at = now;
+    }
+    Ok(())
+}
+/// Hands every file in `dir` to the drive. This is
+/// `fsync`, not `File::sync_all`, which on macOS also waits for the drive to
+/// empty its cache (`F_FULLFSYNC`, several milliseconds each time): the
+/// caller's next `sync_all` does that once for all of them. On Linux `fsync`
+/// is durable by itself.
+fn sync_files(dir: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let file = File::open(entry?.path())?;
+        // SAFETY: fsync only takes a descriptor, which `file` keeps open for the call.
+        if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
     }
     Ok(())
 }
@@ -232,15 +249,10 @@ impl OpenSession {
             self.last_shot = LastShot::Dropped;
             return Ok(());
         }
-        // Synced, as events.jsonl is when the session ends: a session with a
-        // meta.json has every picture its events name. `create`, not
-        // `create_new`: a write that failed is tried again by the next shot.
-        File::create(&path)
-            .and_then(|mut file| {
-                file.write_all(&bytes)?;
-                file.sync_all()
-            })
-            .with_context(|| format!("writing {}", path.display()))?;
+        // Not synced here, under the host lock: `finish` syncs every picture
+        // before meta.json (see `sync_files`). `fs::write` creates or
+        // replaces: a write that failed is tried again by the next shot.
+        fs::write(&path, &bytes).with_context(|| format!("writing {}", path.display()))?;
         self.screenshots += 1;
         self.bytes_written += bytes.len() as u64;
         self.write_line(&line)?;
@@ -354,6 +366,10 @@ impl OpenSession {
         let reason = self.redactor.redact_text(reason);
         self.append(&Record::SessionEnd { t, reason })?;
         self.events.flush().context("writing events.jsonl")?;
+        // A session with a meta.json has every picture its events name. The
+        // pictures go first: the sync of events.jsonl that follows empties
+        // the drive's cache, so theirs does not have to.
+        sync_files(&self.dir.join(SHOTS_DIR)).context("writing the screenshots")?;
         // Synced before meta.json is written: a session with a meta.json is complete.
         self.events.get_ref().sync_all().context("writing events.jsonl")?;
         let replay = self.replay.finish()?;
@@ -682,7 +698,12 @@ impl SessionStore {
         fs::create_dir_all(&self.sessions_dir)
             .with_context(|| format!("creating {}", self.sessions_dir.display()))?;
         // `create_dir`, not `create_dir_all`: never write into an earlier session's folder.
-        fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        // Private like the sessions folder, which an older install or the
+        // user may have made readable to others.
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .with_context(|| format!("creating {}", dir.display()))?;
         // The folder is this session's from here on. A start that fails or
         // panics after this removes it: it holds no more than the start, and
         // a folder without meta.json would look like a recording forever.
@@ -1945,5 +1966,31 @@ mod tests {
         store.handle(end("s1")).unwrap();
         assert!(store.handle(start("s1")).is_err());
         assert!(tmp.path().join("s1").join(META_FILE).exists());
+    }
+
+    #[test]
+    fn a_session_whose_screenshots_cannot_be_synced_is_not_complete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path().to_path_buf());
+        store.handle(start("s1")).unwrap();
+        // A picture that cannot be opened to sync it, even by root.
+        let lost = tmp.path().join("s1").join(SHOTS_DIR).join("0001.webp");
+        std::os::unix::fs::symlink(tmp.path().join("missing"), lost).unwrap();
+        let err = format!("{:#}", store.handle(end("s1")).unwrap_err());
+        assert!(err.contains("writing the screenshots"), "{err}");
+        // meta.json is what says a session is complete.
+        assert!(!tmp.path().join("s1").join(META_FILE).exists());
+    }
+
+    #[test]
+    fn a_session_folder_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        // The sessions folder is one others may read.
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let mut store = SessionStore::new(tmp.path().to_path_buf());
+        store.handle(start("s1")).unwrap();
+        let mode = fs::metadata(tmp.path().join("s1")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 }

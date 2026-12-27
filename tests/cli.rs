@@ -294,6 +294,35 @@ fn report_builds_finished_sessions_and_needs_force_for_the_rest() {
 }
 
 #[test]
+fn report_no_video_prints_the_copy_and_leaves_the_report_there_too() {
+    let env = Env::new().with_sessions();
+    for (args, name) in [
+        (&["report", "--no-video", FINISHED][..], FINISHED),
+        (&["report", "--force", "--no-video", RECORDING][..], RECORDING),
+    ] {
+        let run = env.run(args);
+        run.success();
+        let copy = env.session(name).join("report-no-video.html");
+        assert_eq!(run.stdout(), format!("{}\n", copy.display()));
+        assert!(copy.is_file());
+        // `open` and `list` look for this one.
+        assert!(env.session(name).join("report.html").is_file());
+        assert!(run.stderr().contains("had no report yet"), "{}", run.stderr());
+        assert!(
+            env.run(&["open", "--print", name])
+                .success()
+                .stdout()
+                .ends_with("report.html\n")
+        );
+        // Built already, it is left as it is.
+        fs::write(env.session(name).join("report.html"), "as it was").unwrap();
+        env.run(args).success();
+        let kept = fs::read_to_string(env.session(name).join("report.html")).unwrap();
+        assert_eq!(kept, "as it was");
+    }
+}
+
+#[test]
 fn open_opens_reports_with_the_desktop_opener() {
     let env = Env::new().with_sessions();
     env.fake_opener();
@@ -690,11 +719,11 @@ fn open_keeps_the_openers_output_off_stdout_and_does_not_wait_for_it() {
     let bin = env.fake_opener();
     env.run(&["report", FINISHED]).success();
     // Talks on stdout, then stays, as some `xdg-open`s do with their browser.
-    // It lets go of stderr so that only stepcast is waited for here.
+    // It keeps the stderr it was given, which is read here to its end.
     for name in ["open", "xdg-open"] {
         fs::write(
             bin.join(name),
-            "#!/bin/sh\necho 'Opening in existing browser session.'\nexec sleep 30 2>/dev/null\n",
+            "#!/bin/sh\necho 'Opening in existing browser session.'\nexec sleep 60\n",
         )
         .unwrap();
     }
@@ -702,7 +731,9 @@ fn open_keeps_the_openers_output_off_stdout_and_does_not_wait_for_it() {
     let run = env.run(&["open", FINISHED]);
     run.success();
     assert_eq!(run.stdout(), format!("{}\n", env.report_path(FINISHED)));
-    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+    // macOS's `open` always exits; an `xdg-open` still running has opened it.
+    let limit = if cfg!(target_os = "macos") { 45 } else { 6 };
+    assert!(started.elapsed().as_secs() < limit, "{:?}", started.elapsed());
 }
 
 #[test]
@@ -710,12 +741,57 @@ fn open_fails_when_the_opener_does() {
     let env = Env::new().with_sessions();
     let bin = env.fake_opener();
     env.run(&["report", FINISHED]).success();
+    // Slow to fail, as an opener on a busy machine is: longer than a moment
+    // on macOS, within it elsewhere, where one still running has succeeded.
+    let delay = if cfg!(target_os = "macos") { "3" } else { "0.2" };
     for name in ["open", "xdg-open"] {
-        fs::write(bin.join(name), "#!/bin/sh\nexit 3\n").unwrap();
+        fs::write(bin.join(name), format!("#!/bin/sh\nsleep {delay}\nexit 3\n")).unwrap();
     }
     let run = env.run(&["open", FINISHED]);
     run.failure(1);
     assert!(run.stderr().contains("could not open"), "{}", run.stderr());
+}
+
+#[test]
+fn open_passes_on_what_the_opener_said() {
+    let env = Env::new().with_sessions();
+    let bin = env.fake_opener();
+    env.run(&["report", FINISHED]).success();
+    for name in ["open", "xdg-open"] {
+        fs::write(
+            bin.join(name),
+            "#!/bin/sh\nprintf '\\n\\033[31mno handler for .html\\nmore\\n' >&2\nexit 3\n",
+        )
+        .unwrap();
+    }
+    let run = env.run(&["open", FINISHED]);
+    run.failure(1);
+    let stderr = run.stderr();
+    assert!(stderr.contains("): [31mno handler for .html\n"), "{stderr:?}");
+    assert!(!stderr.contains("more"), "{stderr:?}");
+}
+
+#[test]
+fn open_without_a_terminal_keeps_the_browser_out_of_reach_of_ctrl_c() {
+    let env = Env::new().with_sessions();
+    let bin = env.fake_opener();
+    env.run(&["report", FINISHED]).success();
+    let groups = env.root.join("groups");
+    for name in ["open", "xdg-open"] {
+        // The opener's own id, then its process group's.
+        fs::write(
+            bin.join(name),
+            format!(
+                "#!/bin/sh\necho $$ $(ps -o pgid= -p $$) > '{}'\n",
+                groups.display()
+            ),
+        )
+        .unwrap();
+    }
+    env.run(&["open", FINISHED]).success();
+    let written = fs::read_to_string(groups).unwrap();
+    let ids: Vec<&str> = written.split_whitespace().collect();
+    assert_eq!(ids[0], ids[1], "it leads its own process group: {written}");
 }
 
 #[test]

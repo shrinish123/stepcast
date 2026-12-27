@@ -8,8 +8,10 @@
 // fold, tags added to the head), and waiting for those would only delay the
 // screenshot. The changed elements are measured once a frame, not as they
 // change, so the watch never forces a layout in the middle of the page's
-// work. Changes inside shadow roots are not seen; the recorder still waits
-// for the requests that bring them.
+// work. Open shadow roots are watched too: those there when the watch begins,
+// those in what is added, and those attached to elements already there, found
+// when the page next looks quiet. Changes inside closed ones are not seen; the
+// recorder still waits for the requests that bring them.
 //
 // A classic script, run with chrome.scripting.executeScript in the
 // extension's isolated world, like content/steps.js. It does nothing until
@@ -51,17 +53,40 @@
 
   /** Whether `node`, an element or a text, has a box in the viewport. */
   function inView(node) {
-    const el = node?.nodeType === 1 ? node : node?.parentElement;
+    // What a shadow root holds at its top level has no parent element: its host stands for it.
+    const el = node?.nodeType === 1 ? node : (node?.parentElement ?? node?.host ?? node?.parentNode?.host);
     if (!el?.isConnected) return false;
     const box = el.getBoundingClientRect();
     if (box.width === 0 && box.height === 0) return false;
     return box.bottom > 0 && box.right > 0 && box.top < innerHeight && box.left < innerWidth;
   }
 
+  const OBSERVED = { subtree: true, childList: true, attributes: true, characterData: true };
+
+  /**
+   * Has `watch` observe the open shadow roots of `node` and of what is in it,
+   * those not observed yet. Returns the hosts of the ones found.
+   */
+  function observeShadows(watch, node, hosts = []) {
+    const elements = node.querySelectorAll?.('*') ?? [];
+    for (const el of node.shadowRoot ? [node, ...elements] : elements) {
+      const root = el.shadowRoot;
+      if (!root || watch.roots.has(root)) continue;
+      watch.roots.add(root);
+      watch.observer.observe(root, OBSERVED);
+      hosts.push(el);
+      observeShadows(watch, root, hosts);
+    }
+    return hosts;
+  }
+
   /** Animations in view that will finish and have not: running or about to, with an end. */
-  function finiteAnimations() {
+  function finiteAnimations(watch) {
     if (typeof document.getAnimations !== 'function') return [];
-    return document.getAnimations().filter((animation) => {
+    // The document's list leaves out those inside shadow roots.
+    const all = new Set(document.getAnimations());
+    for (const root of watch.roots) for (const animation of root.getAnimations?.() ?? []) all.add(animation);
+    return [...all].filter((animation) => {
       if (animation.playState !== 'running' && !animation.pending) return false;
       const end = animation.effect?.getComputedTiming?.().endTime;
       const target = animation.effect?.target;
@@ -94,14 +119,19 @@
   async function check(watch, round) {
     // The DOM changed meanwhile, or the watch ended.
     const stale = () => current !== watch || watch.round !== round;
-    for (let running = finiteAnimations(); running.length > 0; running = finiteAnimations()) {
+    for (let running = finiteAnimations(watch); running.length > 0; running = finiteAnimations(watch)) {
       report(watch, 'animation');
       await Promise.all(running.map((animation) => animation.finished.catch(() => {})));
       if (stale()) return;
     }
     await painted();
     if (stale()) return;
-    // Changes not looked at yet, made in the frame just painted.
+    // Changes not looked at yet, made in the frame just painted, and shadow
+    // roots attached since to elements already there, which no record tells of.
+    // Looked for in the roots observed too: the document's walk stops at them.
+    const attached = [];
+    for (const scope of [document, ...watch.roots]) observeShadows(watch, scope, attached);
+    for (const host of attached) watch.changed.add(host);
     if (changedInView(watch)) {
       changedSeen(watch);
       return;
@@ -134,7 +164,11 @@
       // What is added shows by its own box: a script added to the body does
       // not, a toast added to a portal root of no height does. What is
       // removed shows through the container it left.
-      for (const node of record.addedNodes ?? []) if (!UNSEEN.has(node.tagName)) watch.changed.add(node);
+      for (const node of record.addedNodes ?? []) {
+        if (UNSEEN.has(node.tagName)) continue;
+        watch.changed.add(node);
+        observeShadows(watch, node);
+      }
       if (record.removedNodes?.length > 0) watch.changed.add(record.target);
     }
     if (watch.looking) return;
@@ -160,10 +194,13 @@
       /** Nodes changed since the last look, and whether a look is due at the next frame. */
       changed: new Set(),
       looking: false,
+      /** The open shadow roots observed. */
+      roots: new Set(),
     };
     current = next;
     next.observer = new MutationObserver((records) => onMutation(next, records));
-    next.observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+    next.observer.observe(document, OBSERVED);
+    observeShadows(next, document);
     next.end = setTimeout(() => {
       if (current === next) unwatch();
     }, forMs);
@@ -178,6 +215,7 @@
     clearTimeout(current.timer);
     clearTimeout(current.end);
     current.changed.clear();
+    current.roots.clear();
     current = null;
   }
 

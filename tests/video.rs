@@ -288,9 +288,11 @@ fn a_report_can_leave_the_video_out() {
     assert!(!html.contains("data-at="));
     assert!(!policy(&html).contains("media-src"));
     assert!(
-        html.contains("This report was built without the session&#39;s video"),
+        html.contains("This copy was made without the video of the recording."),
         "{html}"
     );
+    // Whoever is sent the copy has no session folder to look in.
+    assert!(!html.contains("in the session folder as"));
     assert!(
         dir.join(VIDEO_FILE).exists(),
         "the video stays in the session folder"
@@ -356,7 +358,7 @@ fn a_video_that_could_not_start_or_went_missing_is_explained() {
     ];
     fs::write(dir.join("events.jsonl"), events.join("\n")).unwrap();
     let html = build(dir, VideoMode::Auto);
-    assert!(html.contains("A video was recorded, but video.webm is missing from the session folder"));
+    assert!(html.contains("A video was recorded, but video.webm in the session folder is missing"));
     assert!(!html.contains("<video"));
 
     // A tampered record cannot pull another file into the report.
