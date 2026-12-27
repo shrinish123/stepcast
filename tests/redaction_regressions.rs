@@ -848,3 +848,27 @@ fn pr_83_review_graphql_in_a_url_inside_text_reads_the_text_as_main_does() {
         "again [redacted] [redacted]"
     );
 }
+
+#[test]
+fn worker_console_copied_into_log_entries() {
+    // Chrome copies a dedicated worker's `console.log('password', pw)` into
+    // the page's `Log.entryAdded` as one text, its arguments joined by spaces.
+    let log = |text: &str| {
+        let mut params = json!({"entry": {"source": "worker", "level": "info", "text": text,
+            "url": "http://127.0.0.1:8000/frames/worker.js", "workerId": "FE814BE6C39669ED9B5ABC99EC90106E"}});
+        let _ = Redactor::new().redact_cdp_event("Log.entryAdded", &mut params);
+        params["entry"]["text"].as_str().unwrap().to_string()
+    };
+    for text in [
+        "password SECRET_WORKER_CONSOLE_7f3a9c21",
+        "token: SECRET_WORKER_CONSOLE_7f3a9c21",
+        "api_key= SECRET_WORKER_CONSOLE_7f3a9c21",
+        "user ana password SECRET_WORKER_CONSOLE_7f3a9c21 ok",
+        "password: %s SECRET_WORKER_CONSOLE_7f3a9c21",
+    ] {
+        let out = log(text);
+        assert!(!out.contains("SECRET"), "{text} => {out}");
+        assert!(out.contains(MASK), "{out}");
+    }
+    assert_eq!(log("password reset email sent"), "password reset email sent");
+}
