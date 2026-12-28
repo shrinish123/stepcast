@@ -126,18 +126,22 @@ pub(super) fn text_payload(r: &mut Redactor, payload: &str, cut: bool) -> String
     if cut {
         cut_tail(r, &mut rest);
     }
-    if !prefix.is_empty() {
-        let whole = format!("{prefix}{rest}");
-        let ranges = body_ranges(r, &rest, Some("application/json"))
+    if prefix.is_empty() && !is_stomp(&rest) {
+        return r.redact_body(&rest, None);
+    }
+    let whole = format!("{prefix}{rest}");
+    // Read as a request's body first, before the shape's reading has
+    // remembered anything, so it reads as a request's body would.
+    let base = r.redact_body(&whole, None);
+    let extra = if prefix.is_empty() {
+        stomp(r, &rest)
+    } else {
+        body_ranges(r, &rest, Some("application/json"))
             .into_iter()
             .map(|range| range.start + prefix.len()..range.end + prefix.len())
-            .collect();
-        return no_weaker(r, before, &whole, ranges);
-    }
-    if let Some(ranges) = stomp(r, &rest) {
-        return no_weaker(r, before, &rest, ranges);
-    }
-    r.redact_body(&rest, None)
+            .collect()
+    };
+    no_weaker(r, before, &whole, &base, extra)
 }
 
 /// The value a payload was cut in goes, as a response body's does: dropped
@@ -205,12 +209,9 @@ const STOMP_COMMANDS: [&str; 15] = [
 /// What a STOMP frame's reading masks in it, as ranges of the frame: each
 /// header by its name, as an HTTP header is, and whole when its name is a
 /// secret's (`passcode`); the body as a request body of its `content-type`.
-/// `None` for other text.
-fn stomp(r: &mut Redactor, payload: &str) -> Option<Vec<Range<usize>>> {
-    let (command, _) = payload.split_once('\n')?;
-    if !STOMP_COMMANDS.contains(&command.trim_end_matches('\r')) {
-        return None;
-    }
+/// `payload` is a STOMP frame ([`is_stomp`]).
+fn stomp(r: &mut Redactor, payload: &str) -> Vec<Range<usize>> {
+    let command = payload.split('\n').next().unwrap_or_default();
     let mut ranges = Vec::new();
     let mut at = command.len() + 1;
     let mut content_type = None;
@@ -256,7 +257,14 @@ fn stomp(r: &mut Redactor, payload: &str) -> Option<Vec<Range<usize>>> {
         }
         at = end + 1;
     }
-    Some(ranges)
+    ranges
+}
+
+/// Whether `payload` is a STOMP frame: a command, then a line break.
+fn is_stomp(payload: &str) -> bool {
+    payload
+        .split_once('\n')
+        .is_some_and(|(command, _)| STOMP_COMMANDS.contains(&command.trim_end_matches('\r')))
 }
 
 /// One STOMP header's value: masked whole under a secret's name, else as an
@@ -418,9 +426,14 @@ fn changes(
 /// redacted less than the same text sent as a request's body, nor less
 /// than its shape's reading. When the body's reading cannot be lined up
 /// with `original`, it is the answer.
-fn no_weaker(r: &mut Redactor, before: usize, original: &str, extra: Vec<Range<usize>>) -> String {
-    let base = r.redact_body(original, None);
-    let out = text::with_masks(original, &base, extra).unwrap_or(base);
+fn no_weaker(
+    r: &mut Redactor,
+    before: usize,
+    original: &str,
+    base: &str,
+    extra: Vec<Range<usize>>,
+) -> String {
+    let out = text::with_masks(original, base, extra).unwrap_or_else(|| base.to_string());
     // Each mask once, not once a reading.
     r.count = before
         + out
