@@ -205,7 +205,8 @@ function recordingText(tabs = []) {
     // Chrome refused the debugger (another extension's frame is on the page): the report says what that leaves out.
     const without = tab.debugger === false ? ', without the debugger (no request bodies)' : '';
     const shown = tab.redact === false ? ', secrets not hidden' : '';
-    return `Recording ${tabName(tab)}${tab.video ? ' with video' : ''}${shown}${without}`;
+    const video = tab.video ? ' with video' : tab.videoFailure ? `, no video (it ${tab.videoFailure})` : '';
+    return `Recording ${tabName(tab)}${video}${shown}${without}`;
   }
   return `Recording ${tabs.length} tabs: ${tabs.map(tabName).join(', ')}`;
 }
@@ -217,6 +218,8 @@ function stateText(state) {
   }
   // The extension and the app do not match: recording would lose most of the session.
   if (state.mismatch && !state.recording) return `Can't record: ${state.mismatch}.`;
+  // A host just started may take a few seconds to answer its hello.
+  if (state.waiting && !state.recording) return `${state.waiting[0].toUpperCase()}${state.waiting.slice(1)}.`;
   if (state.recording) return recordingText(state.tabs);
   // Ready says nothing the Record button does not: only a notice shows.
   return state.notice ?? '';
@@ -240,7 +243,7 @@ function render(state) {
   stopButton.hidden = !state.recording;
   detailsBox.hidden = !state.recording;
   if (focused) (state.recording ? stopButton : startButton).focus();
-  startButton.disabled = pending || !state.connected || Boolean(state.mismatch) || state.recording || !settingsLoaded;
+  startButton.disabled = pending || !state.connected || Boolean(state.mismatch) || Boolean(state.waiting) || state.recording || !settingsLoaded;
   // They apply to the next recording, which cannot start until this one
   // stops: out of sight meanwhile, as the status says whether this one has
   // video or shows secrets, but keeping their place so the button below

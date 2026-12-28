@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
-import { Encoder } from '../offscreen/encoder.js';
+import { ENDED_FALLBACK_MS, Encoder, LAST_FRAME_WAIT_MS } from '../offscreen/encoder.js';
 import { CHUNK_BYTES, captureSize, pickMimeType, splitBytes } from '../src/video-format.js';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -247,4 +247,96 @@ test('frames for an unknown session, or that are not text, are ignored', async (
   await tick();
   assert.deepEqual(platform.written, []);
   encoder.onMessage({ type: 'stop', session: 's1' });
+});
+
+test('an encoder error hands over the last piece before the end', async () => {
+  const platform = fakePlatform();
+  const encoder = new Encoder(platform);
+  await startTab(encoder);
+  const [recorder] = platform.recorders;
+  recorder.emit([1]);
+  // As Chrome does: the recorder is inactive when it fires error, and its
+  // last piece and its stop come after.
+  recorder.state = 'inactive';
+  recorder.onerror({ error: new Error('boom') });
+  await tick();
+  recorder.ondataavailable({ data: blob([7]) });
+  recorder.onstop();
+  await tick();
+  await encoder.outbox;
+  assert.deepEqual(
+    platform.sent.map((m) => [m.type, m.seq ?? m.reason]),
+    [
+      ['chunk', 0],
+      ['chunk', 1],
+      ['ended', 'the video encoder failed: boom'],
+    ],
+  );
+});
+
+test('a recorder stopped by an error that never fires its stop still ends the video', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const platform = fakePlatform();
+    const encoder = new Encoder(platform);
+    const starting = startTab(encoder);
+    await tick();
+    await tick();
+    await starting;
+    const [recorder] = platform.recorders;
+    recorder.state = 'inactive';
+    recorder.onerror({ error: new Error('boom') });
+    assert.equal(encoder.videos.size, 1, 'waits for the stop event');
+    mock.timers.tick(ENDED_FALLBACK_MS);
+    await encoder.outbox;
+    assert.equal(encoder.videos.size, 0);
+    assert.equal(platform.sent.at(-1).type, 'ended');
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('a screencast stops its recorder only once the last frame is written again', async () => {
+  const platform = fakePlatform();
+  const encoder = new Encoder(platform);
+  const starting = encoder.onMessage({ type: 'start', session: 's1', source: 'screencast' });
+  encoder.onMessage({ type: 'frame', session: 's1', data: 'AQ==' });
+  await starting;
+  const [recorder] = platform.recorders;
+  const write = encoder.videos.get('s1').frames;
+  let taken;
+  encoder.videos.get('s1').frames = (bitmap, timestamp) => {
+    write(bitmap, timestamp);
+    return new Promise((resolve) => (taken = resolve));
+  };
+  encoder.onMessage({ type: 'stop', session: 's1', reason: 'stopped' });
+  await tick();
+  assert.equal(recorder.state, 'recording', 'the frame is not in the track yet');
+  taken();
+  await tick();
+  assert.equal(recorder.state, 'inactive');
+  await tick();
+  await encoder.outbox;
+  assert.equal(platform.sent.at(-1).type, 'ended');
+});
+
+test('a screencast whose last frame is never taken still stops its recorder', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const platform = fakePlatform();
+    const encoder = new Encoder(platform);
+    const starting = encoder.onMessage({ type: 'start', session: 's1', source: 'screencast' });
+    encoder.onMessage({ type: 'frame', session: 's1', data: 'AQ==' });
+    await starting;
+    const [recorder] = platform.recorders;
+    encoder.videos.get('s1').frames = () => new Promise(() => {});
+    encoder.onMessage({ type: 'stop', session: 's1', reason: 'stopped' });
+    await tick();
+    assert.equal(recorder.state, 'recording');
+    mock.timers.tick(LAST_FRAME_WAIT_MS);
+    await tick();
+    assert.equal(recorder.state, 'inactive');
+  } finally {
+    mock.timers.reset();
+  }
 });

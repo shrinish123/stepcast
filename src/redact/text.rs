@@ -39,11 +39,6 @@
 //!   number is masked under keys that may hold one, and token shapes are
 //!   masked under any key or none.
 
-// Written before the bump to Rust 1.88 (which rmcp needs), from which clippy
-// suggests let-chains. Remove once the stacked PRs have landed and this
-// module is updated.
-#![allow(clippy::collapsible_if)]
-
 use super::html::EscapeMap;
 use super::rules::{self, KeyContext, ProseRule};
 use super::{MASK, MAX_NESTING, Redactor, is_masked, url};
@@ -1004,10 +999,11 @@ impl ValueEnds {
 
     /// Where a value whose rest starts at `from` ends.
     fn end_of(&mut self, text: &str, from: usize) -> usize {
-        if let Some(measured) = &self.measured {
-            if measured.start <= from && from <= measured.end {
-                return measured.end;
-            }
+        if let Some(measured) = &self.measured
+            && measured.start <= from
+            && from <= measured.end
+        {
+            return measured.end;
         }
         let end = text[from..]
             .find(self.ends_value)
@@ -1040,10 +1036,10 @@ fn secret_span(
             span.end -= 1;
         }
     }
-    if rules::is_authorization_key(key) {
-        if let Some(credential) = credential_after_scheme(text, span.clone(), bare) {
-            span = credential;
-        }
+    if rules::is_authorization_key(key)
+        && let Some(credential) = credential_after_scheme(text, span.clone(), bare)
+    {
+        span = credential;
     }
     let secret = &text[span.clone()];
     let ordinary = secret.is_empty()

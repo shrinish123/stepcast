@@ -10,7 +10,7 @@ import vm from 'node:vm';
 const SOURCE = readFileSync(new URL('../popup/popup.js', import.meta.url), 'utf8');
 
 /** Runs the popup; `state` is what the worker says, and a start or a stop flips it. */
-function popup({ draft, recording = false } = {}) {
+function popup({ draft, recording = false, status } = {}) {
   const document = { activeElement: null };
   const element = (id) => {
     const listeners = {};
@@ -50,7 +50,7 @@ function popup({ draft, recording = false } = {}) {
   };
   const nodes = Object.fromEntries(['status', 'report', 'start', 'stop', 'video', 'redact', 'details', 'title', 'description', 'details-cut'].map((id) => [id, element(id)]));
   document.getElementById = (id) => nodes[id];
-  const state = { connected: true, recording, recordings: recording ? ['s1'] : [], tabs: [] };
+  const state = { connected: true, recording, recordings: recording ? ['s1'] : [], tabs: [], ...status };
   /** Each start is a new recording, with a session id of its own. */
   let starts = recording ? 1 : 0;
   const sent = [];
@@ -224,4 +224,17 @@ test('past what the report keeps, the popup says what it will cut', async () => 
   nodes.title.type('short');
   nodes.description.type('');
   assert.equal(nodes['details-cut'].hidden, true);
+});
+
+test('while the app has not answered yet, the popup says so and Record waits', async () => {
+  const { nodes } = popup({ status: { waiting: 'the stepcast app has not answered yet', mismatch: null } });
+  await settle();
+  assert.equal(nodes.status.textContent, 'The stepcast app has not answered yet.');
+  assert.equal(nodes.start.disabled, true);
+});
+
+test('a recording whose video could not start says so', async () => {
+  const { nodes } = popup({ status: { recording: true, tabs: [{ id: 1, title: 'A', video: false, videoFailure: 'could not start: no frame came' }] } });
+  await settle();
+  assert.match(nodes.status.textContent, /^Recording .*, no video \(it could not start: no frame came\)$/);
 });

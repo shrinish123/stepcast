@@ -415,6 +415,34 @@ test('disarming sends pending typing, then nothing more leaves the page', () => 
   assert.equal(page.document.listeners.length + page.window.listeners.length, 0);
 });
 
+test('a disarm resolves once the worker has answered what the listener sent, the last typing too', async () => {
+  const page = loadPage();
+  const answers = [];
+  page.runtime.sendMessage = (message) => {
+    page.runtime.sent.push(message);
+    return new Promise((resolve) => answers.push(resolve));
+  };
+  page.fire('click', new FakeElement('button', { text: 'Save' }));
+  page.fire('input', editor('last words'));
+  let done = false;
+  const disarmed = page.context.__stepcastDisarm().then(() => {
+    done = true;
+  });
+  assert.equal(page.sent.length, 2);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(done, false, 'the worker has not taken them yet');
+  for (const answer of answers) answer({ recording: true });
+  await disarmed;
+  assert.equal(done, true);
+});
+
+test('a disarm with nothing unanswered resolves at once', async () => {
+  const page = loadPage();
+  page.fire('click', new FakeElement('button', { text: 'Save' }));
+  await new Promise((resolve) => setImmediate(resolve));
+  await page.context.__stepcastDisarm();
+});
+
 test('injecting again re-arms the listener, once', () => {
   const page = loadPage();
   const listeners = page.document.listeners.length;
