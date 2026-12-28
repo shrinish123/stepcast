@@ -101,6 +101,16 @@ pub struct Redactor {
     /// of the others ([`Redactor::with_added_masks`]), as the outer reading
     /// goes by theirs.
     in_url: bool,
+    /// Set while the URLs in a text are redacted ([`Redactor::redact_urls_in_text`]):
+    /// a state under `session` or `auth` (`?session=new`) is masked there, as
+    /// the text passes after them read what they leave, and shown on top of
+    /// the text's redaction once it is done ([`Redactor::with_added_masks`]).
+    url_in_text: bool,
+    /// How many readings that only find out whether a value holds a secret
+    /// are under way ([`Redactor::holds_secret_inside`]). Labels and states
+    /// are not shown inside one: the reading around it goes by what it
+    /// finds, as it did before they were shown.
+    inside: u8,
     /// Set while the URL pass only finds out whether it would change a URL
     /// ([`Redactor::url_pass_changes`]): nothing masked is remembered.
     dry_run: bool,
@@ -374,9 +384,17 @@ impl Redactor {
             self.dry_run,
             self.churning_inside,
             self.in_url,
+            (self.url_in_text, self.inside),
         );
         self.restoring(run, |r| {
-            (r.aws_event, r.nesting, r.dry_run, r.churning_inside, r.in_url) = flags;
+            (
+                r.aws_event,
+                r.nesting,
+                r.dry_run,
+                r.churning_inside,
+                r.in_url,
+                (r.url_in_text, r.inside),
+            ) = flags;
         })
     }
 
@@ -417,7 +435,20 @@ impl Redactor {
             .values()
             .any(|v| v.as_str().is_some_and(|v| is_aws_key_id(v.trim())));
         self.mask_preview_of_pair(map);
+        let ui_strings = if self.inside > 0 {
+            UiStrings::No
+        } else {
+            holds_ui_strings(map)
+        };
         for (key, child) in map.iter_mut() {
+            // A label in UI strings: `{"login": {"title": "Sign in", "password": "Password"}}`.
+            if let Value::String(text) = child
+                && ui_strings.shows_label(text)
+                && rules::is_label_of(key, text)
+                && self.field_key(key).facts.sensitive
+            {
+                continue;
+            }
             if let Value::String(text) = child
                 && is_aws_secret_shape(text)
                 && (aws_pair || key.to_ascii_lowercase().contains("aws"))
@@ -518,9 +549,8 @@ impl Redactor {
             Value::String(text) if facts.authorization && starts_with_auth_scheme(text) => {
                 *text = self.redact_credential(key, text)
             }
-            Value::String(text) if facts.is_ordinary_value(text) => {}
-            // A label in UI strings: `{"login": {"password": "Password"}}`.
-            Value::String(text) if facts.sensitive && rules::is_label_of(key, text) => {}
+            Value::String(text)
+                if facts.is_ordinary_value(text) || (self.inside == 0 && facts.is_state_value(text)) => {}
             // Tokenizer output: `{"tokens": ["Hello", "world"]}`.
             Value::Array(items) if key.eq_ignore_ascii_case("tokens") && is_word_pieces(items) => {
                 items.iter_mut().for_each(|item| self.redact_value(item))
@@ -1155,6 +1185,62 @@ fn field_name(map: &Map<String, Value>) -> Option<&str> {
         .or_else(|| map.get("key")?.get("description")?.as_str())
 }
 
+/// Whether an object's strings are the text of a UI ([`UiStrings`]).
+fn holds_ui_strings(map: &Map<String, Value>) -> UiStrings {
+    let mut labels = 0;
+    for value in map.values() {
+        let Value::String(text) = value else { continue };
+        if looks_like_identity(text) {
+            return UiStrings::No;
+        }
+        labels += usize::from(looks_like_label(text));
+    }
+    if map.len() < 2 || labels < 2 {
+        UiStrings::No
+    } else {
+        UiStrings::Labels
+    }
+}
+
+/// Whether the strings of an object are the text of a UI (`{"title": "Sign
+/// in", "email": "Email", "password": "Password"}`), where a sensitive key
+/// may hold its own name as a label. Not when the object has one field, or
+/// one other label at most besides it, or when a string beside it names
+/// someone (`{"username": "admin", "password": "Password"}`): then it is
+/// a request, and `Password` may be the password.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UiStrings {
+    No,
+    Labels,
+}
+
+impl UiStrings {
+    fn shows_label(self, text: &str) -> bool {
+        self == Self::Labels && looks_like_label(text)
+    }
+}
+
+/// Text written for a person to read on a screen: a capital first, then
+/// words of letters (`Sign in`, `Confirm password`, `PIN:`, `Email *`).
+fn looks_like_label(text: &str) -> bool {
+    let text = text.trim().trim_end_matches([':', '*', '.', '?', '!']).trim_end();
+    (1..=64).contains(&text.len())
+        && text.starts_with(|c: char| c.is_ascii_uppercase())
+        && text.bytes().all(|b| b.is_ascii_alphabetic() || b == b' ')
+}
+
+/// A value that names someone: an email address, or a user name in
+/// lowercase (`admin`, `sam.k`, `user_42`).
+fn looks_like_identity(text: &str) -> bool {
+    let text = text.trim();
+    text.contains('@')
+        || ((2..=64).contains(&text.len())
+            && text.starts_with(|c: char| c.is_ascii_lowercase())
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')))
+}
+
 /// Whether an object holds an Indian bank's IFSC (`{"account": …, "ifsc":
 /// …}`): its account number may then sit under a plain `account` or `acc`.
 fn holds_bank_account(map: &Map<String, Value>) -> bool {
@@ -1399,12 +1485,17 @@ fn is_url_key(key: &str) -> bool {
 /// digits there is a pasted private key (an Ethereum one, say) rather than a
 /// hash: a hash comes under `hash`, `sha256`, `digest` or `id`, which keep it.
 fn is_note_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    let name = lower.trim_end_matches('s');
+    let name = key.trim_end_matches(['s', 'S']);
+    let ends_with = |word: &str| {
+        name.len() >= word.len()
+            && name.as_bytes()[name.len() - word.len()..].eq_ignore_ascii_case(word.as_bytes())
+    };
     ["note", "memo", "comment", "remark"]
         .iter()
-        .any(|word| name.ends_with(word))
-        || ["description", "desc"].contains(&name)
+        .any(|word| ends_with(word))
+        || ["description", "desc"]
+            .iter()
+            .any(|word| name.eq_ignore_ascii_case(word))
 }
 
 /// 64 hex digits, alone, with or without `0x`: the shape of a 256-bit private key.

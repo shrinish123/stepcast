@@ -1371,3 +1371,150 @@ fn a_run_encoded_twice_in_a_body_that_looks_like_a_form() {
     // Remembered from the form rules' reading, as on main.
     assert_eq!(r.redact_text("x SK_LIVE_ya29.hF_Password"), "x [redacted]");
 }
+
+// Review round 2 of #97: the label rule showed passwords main masks, and
+// the label and state rules changed what was read and remembered around them.
+
+#[test]
+fn a_label_is_shown_only_among_ui_strings() {
+    for input in [
+        json!({"username": "admin", "password": "Password"}),
+        json!({"email": "sam@x.test", "password": "Password"}),
+        json!({"username": "admin", "password": "PASSWORD"}),
+        json!({"client_id": "abc", "client_secret": "Secret"}),
+        json!({"password": "Pass Word"}),
+        json!({"passphrase": "Passphrase"}),
+        json!({"user": {"username": "admin", "password": "Password"}}),
+        json!({"title": "Sign in", "username": "admin", "password": "Password"}),
+    ] {
+        let out = json(input.clone()).to_string();
+        for secret in [
+            "\"Password\"",
+            "\"PASSWORD\"",
+            "\"Secret\"",
+            "Pass Word",
+            "\"Passphrase\"",
+        ] {
+            assert!(!out.contains(secret), "{input} -> {out}");
+        }
+    }
+    // Masked, a label is remembered as any password.
+    for (value, later) in [
+        (json!({"password": "Pass Word"}), "typed Pass Word then"),
+        (json!({"passphrase": "Passphrase"}), "typed Passphrase then"),
+    ] {
+        let mut r = Redactor::new();
+        let mut v = value.clone();
+        r.redact_json(&mut v);
+        let out = r.redact_text(later);
+        assert_ne!(out, later, "{value}");
+    }
+    let mut r = Redactor::new();
+    assert_eq!(
+        r.redact_body(
+            "{\"username\":\"admin\",\"password\":\"Password\"}",
+            Some("application/json")
+        ),
+        "{\"username\":\"admin\",\"password\":\"[redacted]\"}"
+    );
+    assert_eq!(
+        r.redact_body(
+            "username=admin&password=Password",
+            Some("application/x-www-form-urlencoded")
+        ),
+        "username=admin&password=[redacted]"
+    );
+    let out = json(json!({"data": "{\"username\":\"admin\",\"password\":\"Password\"}"}));
+    assert!(!out.to_string().contains("Password"), "{out}");
+    let out = url("https://x.test/u?state=%7B%22user%22%3A%22sam%22%2C%22password%22%3A%22Password%22%7D");
+    assert!(!out.contains("Password"), "{out}");
+    // In text, only after `: ` under a path (YAML, translation files), never
+    // after `=` (properties, env files) or under a quoted key.
+    for (input, expected) in [
+        (
+            "spring.datasource.password=Password",
+            "spring.datasource.password=[redacted]",
+        ),
+        ("app.secret=Secret", "app.secret=[redacted]"),
+        ("auth.login.password: Password", "auth.login.password: Password"),
+        ("db.password: Password", "db.password: Password"),
+    ] {
+        assert_eq!(text(input), expected, "{input}");
+    }
+    let out = text("login {\"user\":\"admin\",\"password\":\"Password\"}");
+    assert!(!out.contains("\"Password\""), "{out}");
+    let out = text("login {\"user\": \"admin\", \"password\": \"Password\"}");
+    assert!(!out.contains("\"Password\""), "{out}");
+    for input in ["password: \"Password\"", "pass-word: \"Password\":\"pin=1\""] {
+        let out = text(input);
+        assert!(!out.contains("Password\""), "{input} -> {out}");
+    }
+    // UI strings keep their labels.
+    for kept in [
+        json!({"login": {"title": "Sign in", "email": "Email", "password": "Password", "submit": "Sign in"}}),
+        json!({"signup": {"password": "Password", "confirmPassword": "Confirm password", "pin": "PIN"}}),
+    ] {
+        assert_eq!(json(kept.clone()), kept);
+    }
+}
+
+#[test]
+fn labels_and_states_leave_the_rest_as_main_reads_it() {
+    for (before, later) in [
+        // A label shown keeps the pairs after it read, and remembered, as before.
+        (
+            "pass-word: \"Password\":\"pin='password': '日本BEARER api_key=0'\"",
+            "later 日本BEARER api_key=0",
+        ),
+        // So does a state in a URL.
+        (
+            "token=cardNumbeR=//x.TeSt/P?api_kEy=#auth=0>:-#Z",
+            "later cardNumbeR=//x.TeSt/P?api_kEy=#auth",
+        ),
+        (
+            "token=Zx81Kq0Pw2LmNb7Vc6Xz&session=1",
+            "later Zx81Kq0Pw2LmNb7Vc6Xz",
+        ),
+        (
+            "password: Zx81Kq0Pw2LmNb7Vc6Xz,auth=ok",
+            "later Zx81Kq0Pw2LmNb7Vc6Xz",
+        ),
+    ] {
+        let mut r = Redactor::new();
+        let _ = r.redact_text(before);
+        let out = r.redact_text(later);
+        assert!(out.contains(MASK), "{before:?} then {later:?} -> {out:?}");
+    }
+    // The states themselves are still shown.
+    for kept in [
+        "auth: ok",
+        "auth=true",
+        "/a?session=new&tab=1",
+        "see /a?auth=ok&session=1 now",
+    ] {
+        assert_eq!(text(kept), kept);
+    }
+    assert_eq!(text("/a?session=8f3a9c2e1b&tab=1"), "/a?session=[redacted]&tab=1");
+    // A value read for the secrets in it reads labels and states as secrets:
+    // the value around them is masked as before.
+    for (input, secret) in [
+        ("https://x.test/u#t=x.otp: OTP: hunter22 %2FSE", "hunter22"),
+        ("https://x.test/u#t=x.otp: OTP hunter22", "hunter22"),
+        (
+            "https://x.test/u?next=session=0+Zx81Kq0Pw2LmNb7Vc6Xz",
+            "Zx81Kq0Pw2LmNb7Vc6Xz",
+        ),
+        (
+            "https://x.test/u?state=auth%3Dok%20Zx81Kq0Pw2LmNb7Vc6Xz",
+            "Zx81Kq0Pw2LmNb7Vc6Xz",
+        ),
+        (
+            "https://x.test/u?msg=form.password:+Password+hunter22",
+            "hunter22",
+        ),
+        ("https://x.test/u?q=auth.login.password%3A%20Password", "Password"),
+    ] {
+        let out = url(input);
+        assert!(!out.contains(secret), "{input} -> {out}");
+    }
+}

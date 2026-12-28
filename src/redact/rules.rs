@@ -328,14 +328,24 @@ fn is_sensitive_normalized(key: &str, context: KeyContext) -> bool {
 /// `MAC_NO` (a MAC address number) end in the same letters.
 fn ends_in_account_abbreviation(name: &str) -> bool {
     const NUMBERS: [&str; 3] = ["no", "num", "number"];
+    let is_number = |word: &str| NUMBERS.iter().any(|number| word.eq_ignore_ascii_case(number));
+    // Almost every key ends otherwise, which its last bytes tell without
+    // splitting it into words: it is asked of every key in every text.
+    let ends_in = |suffix: &str| {
+        name.len() >= suffix.len()
+            && name.as_bytes()[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+    };
+    if !NUMBERS.iter().any(|number| ends_in(number)) {
+        return false;
+    }
     let words = key_words(name);
-    let last = |n: usize| words.len().checked_sub(n).map(|i| words[i].to_ascii_lowercase());
-    match (last(2), last(1)) {
-        (Some(ac), Some(number)) if ac == "ac" && NUMBERS.contains(&number.as_str()) => true,
-        (_, Some(word)) => word
-            .strip_prefix("ac")
-            .is_some_and(|number| NUMBERS.contains(&number)),
-        _ => false,
+    match words.as_slice() {
+        [.., ac, number] if ac.eq_ignore_ascii_case("ac") && is_number(number) => true,
+        [.., word] => {
+            word.get(..2).is_some_and(|ac| ac.eq_ignore_ascii_case("ac"))
+                && word.get(2..).is_some_and(is_number)
+        }
+        [] => false,
     }
 }
 
@@ -749,12 +759,19 @@ pub fn prose_rule(name: &str) -> ProseRule {
 }
 
 /// Values that are ordinary whatever their key says: the working directory
-/// under `pwd` (`pwd: /home/sam`), a Unix time under `sid` (Google
-/// Analytics sends its session start as `sid=1735000000`), and a state
-/// under `session` or `auth` (`auth: ok`, `?session=new`), which hold a
-/// session or a credential otherwise.
+/// under `pwd` (`pwd: /home/sam`) and a Unix time under `sid` (Google
+/// Analytics sends its session start as `sid=1735000000`).
 pub fn is_ordinary_value_for(name: &str, value: &str) -> bool {
     is_ordinary_value_for_normalized(&normalize(name), value)
+}
+
+/// A state under `session` or `auth` (`auth: ok`, `?session=new`), which
+/// hold a session or a credential otherwise. Unlike an ordinary value, it
+/// is found as a secret is, and shown only once the pass reading it is done
+/// (see `text::key_value_spans`), so what is read around it, and what is
+/// remembered, stays as it was before these were kept.
+pub fn is_state_value_for(name: &str, value: &str) -> bool {
+    matches!(normalize(name).as_str(), "session" | "auth") && is_state_word(value)
 }
 
 /// The keys [`is_ordinary_value_for`] may keep a value of.
@@ -764,9 +781,7 @@ fn is_ordinary_value_for_normalized(key: &str, value: &str) -> bool {
     let unix_seconds = value.len() == 10
         && value.bytes().all(|b| b.is_ascii_digit())
         && ("1000000000".."2100000000").contains(&value);
-    (key == "pwd" && (value.starts_with('/') || value.starts_with("~/")))
-        || (key == "sid" && unix_seconds)
-        || (matches!(key, "session" | "auth") && is_state_word(value))
+    (key == "pwd" && (value.starts_with('/') || value.starts_with("~/"))) || (key == "sid" && unix_seconds)
 }
 
 /// Words that say what state a session or a sign-in is in, rather than
@@ -848,6 +863,12 @@ impl KeyFacts {
     pub fn is_ordinary_value(&self, value: &str) -> bool {
         self.ordinary
             .is_some_and(|key| is_ordinary_value_for_normalized(key, value))
+    }
+
+    /// [`is_state_value_for`] this key.
+    pub fn is_state_value(&self, value: &str) -> bool {
+        self.ordinary
+            .is_some_and(|key| matches!(key, "session" | "auth") && is_state_word(value))
     }
 }
 
@@ -1272,15 +1293,12 @@ pub static TOKEN_SHAPES: LazyLock<Vec<TokenShape>> = LazyLock::new(|| {
             false,
         ),
         // Aadhaar and PAN numbers right after their name, without a `key:`.
+        // Aadhaar as it is often misspelt too (`Adhaar 2345 6789 0123`, `adhar
+        // no 2345…`): one alternation of literals keeps the prefix the regex
+        // engine skips ordinary text by, where a shape of its own cost a
+        // search per text (about 9,000 allocations more over the bench).
         shape(
-            r"(?-u:\b)(?i:aadhaa?r)(?:\s+(?i:no|number|num|card|uid))?\.?\s*[:#-]?\s*(\d{4}[ -]?\d{4}[ -]?\d{4})(?-u:\b)",
-            false,
-        ),
-        // The same, as it is often misspelt (`Adhaar 2345 6789 0123`, `adhar
-        // no 2345…`): a shape of its own, so each keeps its literal prefix
-        // (`aadha`, `adha`) for the regex engine to skip ordinary text by.
-        shape(
-            r"(?-u:\b)(?i:adhaa?r)(?:\s+(?i:no|number|num|card|uid))?\.?\s*[:#-]?\s*(\d{4}[ -]?\d{4}[ -]?\d{4})(?-u:\b)",
+            r"(?-u:\b)(?i:aadhaa?r|adhaa?r)(?:\s+(?i:no|number|num|card|uid))?\.?\s*[:#-]?\s*(\d{4}[ -]?\d{4}[ -]?\d{4})(?-u:\b)",
             false,
         ),
         shape(
@@ -1404,6 +1422,7 @@ mod tests {
     #[test]
     fn key_facts_agree_with_each_rule() {
         use super::*;
+
         let parts = [
             "",
             "a",
@@ -1540,6 +1559,50 @@ mod tests {
     }
 
     use super::*;
+    /// The account abbreviation check, as it was before it looked at a key's
+    /// end first, to compare with.
+    fn ends_in_account_abbreviation_by_words(name: &str) -> bool {
+        const NUMBERS: [&str; 3] = ["no", "num", "number"];
+        let words = key_words(name);
+        let last = |n: usize| words.len().checked_sub(n).map(|i| words[i].to_ascii_lowercase());
+        match (last(2), last(1)) {
+            (Some(ac), Some(number)) if ac == "ac" && NUMBERS.contains(&number.as_str()) => true,
+            (_, Some(word)) => word
+                .strip_prefix("ac")
+                .is_some_and(|number| NUMBERS.contains(&number)),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn the_account_abbreviation_check_reads_keys_as_before() {
+        let parts = [
+            "", "ac", "AC", "Ac", "acc", "from", "bank_", "mac", "é", "日本", "_", ".", "-",
+        ];
+        let ends = [
+            "no", "No", "NO", "num", "Num", "number", "Number", "NUMBER", "n", "o", "acno", "AcNo", "x",
+        ];
+        let mut checked = 0;
+        for a in parts {
+            for b in parts {
+                for end in ends {
+                    for name in [
+                        format!("{a}{b}{end}"),
+                        format!("{a}_{b}_{end}"),
+                        format!("{a}{b}.{end}"),
+                    ] {
+                        assert_eq!(
+                            ends_in_account_abbreviation(&name),
+                            ends_in_account_abbreviation_by_words(&name),
+                            "{name:?}"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 6_000);
+    }
 
     #[test]
     fn sensitive_keys() {

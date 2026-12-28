@@ -304,6 +304,9 @@ struct Tier {
     /// How many searches the values pushed since were searched beside the automaton.
     #[cfg(test)]
     searched_beside: usize,
+    /// How many times the automaton was built.
+    #[cfg(test)]
+    builds: usize,
 }
 
 /// What a search found, and whether it looked at the whole text.
@@ -329,6 +332,8 @@ impl Tier {
             rebuild_always: false,
             #[cfg(test)]
             searched_beside: 0,
+            #[cfg(test)]
+            builds: 0,
         }
     }
 
@@ -440,6 +445,10 @@ impl Tier {
             );
             self.matched = self.values.len();
             self.forgotten = 0;
+            #[cfg(test)]
+            {
+                self.builds += 1;
+            }
         }
         self.search_matcher(text, stretches, budget, found);
     }
@@ -1209,6 +1218,41 @@ mod tests {
         let (out, hits) = masked(&mut memory, &format!("x {newest} y token-value-000000"), "[m]");
         assert_eq!(out, "x [m] y token-value-000000");
         assert_eq!(hits, 1);
+    }
+
+    /// New values on every event once the memory is full, each searched for
+    /// right after (distinct JWT-like values in one body; a token in
+    /// every request): the settled automaton was rebuilt after every batch
+    /// of new values, one build per 64 values. It is now rebuilt only when
+    /// the values beside it are too many for the text read, or most of it
+    /// is forgotten values. Counted, not timed, so a return to a build per
+    /// batch fails here whatever the machine's load.
+    #[test]
+    fn new_values_past_the_cap_rarely_rebuild_the_settled_automaton() {
+        let mut memory = SecretMemory::default();
+        let values = 5_000;
+        for i in 0..values {
+            let value = format!(
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLXtpfSIsIm4iOj{i:08}.c2lnLXtpfS1hYmNkZWZn{i:08}"
+            );
+            let _ = memory.spans_in(&value);
+            memory.remember(&value, Recall::IfTokenLike);
+        }
+        let batches = values / RECENT_BATCH;
+        let builds = memory.settled.builds;
+        eprintln!("settled builds: {builds} for {batches} batches");
+        assert!(builds * 2 <= batches, "{builds} builds for {batches} batches");
+        // And texts too long to search value by value, after every new value:
+        // the recent tier's automaton was rebuilt after every insert.
+        let mut memory = SecretMemory::default();
+        let filler = "rendering the dashboard for user 42, ".repeat(100);
+        for i in 0..2_000 {
+            memory.remember(&format!("tok-{i:08}-abcdefXYZ"), Recall::IfTokenLike);
+            let _ = memory.spans_in(&format!("{filler} retry tok-{:08}-abcdefXYZ", i / 2));
+        }
+        let builds = memory.recent.builds;
+        eprintln!("recent builds: {builds} for 2,000 inserts");
+        assert!(builds * 4 <= 2_000, "{builds} builds of the recent automaton");
     }
 
     /// The settled tier's automaton outlives batches and forgotten values:
