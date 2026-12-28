@@ -49,6 +49,13 @@ Options:
   interleaved: each round rotates the order of the modes, and runs the
   variants of a mode back to back, in turn first and last (A B, then B A).
 - `--runs`, `--seconds`: how many runs of each, and how long each records.
+- `--tabs N --tab-start follow|separate`: N tabs open while recording, the
+  others opened by the page (`window.open`); `follow` records them in one
+  recording (`--follow-tabs`), `separate` with a `stepcast start` each, as an
+  extension without tab following must. The scenario drives the first tab.
+- `node bench/tabs-e2e.js --host <stepcast>`: an end-to-end check of tab
+  following (a sign-in popup, a link opened in a new tab): each tab's steps,
+  requests, console messages and screenshots land on that tab.
 - `--profile` saves a sampled CPU profile of the page and the worker next to
   each run (read it with `node bench/profile-summary.js <file>`);
   `--count-events` counts the debugger events and page messages that reach

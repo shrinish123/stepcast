@@ -129,6 +129,7 @@ From a terminal or an AI agent, with the browser open:
 stepcast start --match localhost:3000   # record the first tab whose URL contains this
 stepcast start --video                  # the active tab, with a video of it
 stepcast start --no-redact              # redaction off: every value as the page had it
+stepcast start --follow-tabs            # also record the tabs it opens (popups, new tabs)
 stepcast mark "Submitted the signup form"
 stepcast stop                           # prints the report path(s)
 stepcast stop --title "Checkout fails" --description "Pay does nothing"   # heads the report
@@ -400,6 +401,24 @@ never blocked or changed, and only for a tab being recorded without it), and
 access to all sites (`<all_urls>`: record any tab, and capture it without the
 debugger).
 
+
+## Tabs
+
+A recording can follow the user across tabs. With **Follow new tabs** on in the
+popup (the default), `stepcast start --follow-tabs`, or `follow_tabs: true` on
+the MCP `start_recording` tool, the tabs the recorded tab opens join the same
+recording: popups such as a sign-in or a payment, `window.open`, and links
+opened in a new tab. While recording, **Add this tab** in the popup adds the tab
+it was opened on. No other tab is ever recorded.
+
+Each tab is recorded as the first one is, with its own debugger (or without it,
+where Chrome refuses), its own screenshots and page replay, and the same
+redaction and field covering. Bringing another of the recording's tabs to the
+front is a step ("Switched to Tab 2: Sign in"). The report's Steps, Console and
+Network panes then have a tab filter, and the replay shows the tab in front at
+each moment. The video films the first tab only; the player says when a moment
+is in another tab. A tab that closes leaves the recording, which goes on; when
+the first tab closes, the recording ends.
 ## Video
 
 A recording can include a video of the tab, which the report plays beside the
