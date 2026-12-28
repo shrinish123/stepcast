@@ -223,6 +223,12 @@ fn a_changed_fixture_is_a_reason_to_raise_the_protocol() {
         fixture: digest(FIXTURE.as_bytes()),
         page_messages: digest(messages.join("\n").as_bytes()),
     };
+    // Rows are only added: the first one this table started with stays.
+    assert_eq!(
+        PROTOCOL_VERSIONS[0],
+        (8, "0.1.7"),
+        "PROTOCOL_VERSIONS is a history: add rows at its end, never change or drop one"
+    );
     let &(protocol, version) = PROTOCOL_VERSIONS.last().unwrap();
     assert_eq!(
         (PROTOCOL, manifest_version()),

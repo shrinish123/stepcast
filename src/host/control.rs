@@ -554,6 +554,10 @@ fn start(
     redact: bool,
 ) -> Result<ControlResponse> {
     let (reply, answer) = mpsc::channel();
+    // Held while this request waits: once it is let go of, an answer is too
+    // late, and the host stops the tab it started (see `Host::late_start`),
+    // even when the host was too stuck to be told the request gave up.
+    let waiting = Arc::new(());
     let begun = Instant::now();
     let deadline = begun + HELLO_WAIT;
     // The host lock and the outbox are waited for only so long: a host stuck
@@ -569,7 +573,7 @@ fn start(
             match host.check_extension() {
                 Some(compatible) => {
                     compatible?;
-                    let id = host.wait_for_start(reply);
+                    let id = host.wait_for_start(reply, Some(Arc::downgrade(&waiting)));
                     host.note_start_redaction(id, redact);
                     break id;
                 }
@@ -590,7 +594,12 @@ fn start(
     // after all (see `Host::late_start`).
     match command_within(host, outbox, id, &msg, &answer, left(), Host::abandon_start)? {
         Delivery::Answered(reply) => return Ok(reply),
-        Delivery::Stuck => bail!("{}", busy(START_TIMEOUT)),
+        Delivery::Stuck { writing: false } => bail!("{}", busy(START_TIMEOUT)),
+        Delivery::Stuck { writing: true } => bail!(
+            "{}; the start was being sent to the extension, so it may still start recording: run \
+             `stepcast stop` if it does",
+            busy(START_TIMEOUT)
+        ),
         Delivery::Unread {
             waited,
             writing: false,
@@ -619,6 +628,9 @@ fn start(
             if let Some(mut host) = lock_within(host, STUCK_LOCK_GRACE) {
                 host.abandon_start(id);
             }
+            // Let go of first: an answer that came before is taken here, and
+            // one that comes after is known to be late.
+            drop(waiting);
             answer.try_recv().map_err(|_| anyhow::anyhow!("{START_TOO_LATE}"))
         }
     }
@@ -689,7 +701,7 @@ fn stop(host: &Mutex<Host>, outbox: &Outbox, msg: ToExtension) -> Result<Control
     };
     match command_within(host, outbox, id, &msg, &answer, left(), Host::forget)? {
         Delivery::Answered(reply) => return Ok(reply),
-        Delivery::Stuck => return stuck(false),
+        Delivery::Stuck { writing } => return stuck(writing),
         Delivery::Unread { waited, .. } => bail!(
             "the extension has not read what the host sent it for {} s, so the recording \
              may still be on; close the tab or restart Chrome to end it",
@@ -883,8 +895,11 @@ enum Delivery {
     Sent,
     /// It could not be sent, but the request was answered meanwhile.
     Answered(ControlResponse),
-    /// The host lock stayed taken past the deadline.
-    Stuck,
+    /// The host lock stayed taken past the deadline; `writing` when the
+    /// command was being written then, so it may still reach the extension.
+    Stuck {
+        writing: bool,
+    },
     /// The extension did not read it within `waited`; `writing` when it
     /// was being written then, so it may still reach the extension.
     Unread {
@@ -923,7 +938,9 @@ fn command_within(
     }
     let left = deadline.saturating_duration_since(Instant::now());
     let Some(mut locked) = lock_within(host, left.max(STUCK_LOCK_GRACE)) else {
-        return Ok(Delivery::Stuck);
+        return Ok(Delivery::Stuck {
+            writing: matches!(sent, Sent::Writing),
+        });
     };
     give_up(&mut locked, id);
     drop(locked);
@@ -2439,6 +2456,77 @@ mod tests {
     }
 
     #[test]
+    fn a_command_gets_a_moment_to_be_sent_however_long_the_lock_took() {
+        let f = Fixture::new();
+        let (reply, answer) = mpsc::channel();
+        let id = f.host.lock().unwrap().wait_for_stop(reply);
+        // The outbox is busy for a moment; the request has no time left.
+        let (outbox, (taken, is_taken)) = (f.outbox.clone(), mpsc::channel());
+        let releaser = thread::spawn(move || {
+            let held = outbox.lock().unwrap();
+            taken.send(()).unwrap();
+            thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        is_taken.recv().unwrap();
+        let delivery = command_within(
+            &f.host,
+            &f.outbox,
+            id,
+            &ToExtension::stop(),
+            &answer,
+            Duration::ZERO,
+            Host::forget,
+        )
+        .unwrap();
+        releaser.join().unwrap();
+        assert!(matches!(delivery, Delivery::Sent));
+        assert_eq!(f.captured.messages(), [ToExtension::stop()]);
+    }
+
+    #[test]
+    fn a_note_being_written_when_mark_gives_up_may_still_be_added() {
+        let (_tmp, host, _server, socket) = blocked_fixture();
+        host.lock().unwrap().receive(session_start("s1")).unwrap();
+        let mark = request(&socket, &ControlRequest::Mark { text: "note".into() }).unwrap();
+        assert!(
+            matches!(&mark, ControlResponse::Error { message } if message.contains("may still be added")),
+            "{mark:?}"
+        );
+    }
+
+    #[test]
+    fn a_start_given_up_on_by_a_request_that_is_gone_does_not_count() {
+        let f = Fixture::new();
+        let req = || ControlRequest::Start {
+            url_match: None,
+            video: false,
+            redact: true,
+        };
+        // Start A cannot be sent, and the host is stuck past its wait: it
+        // returns without the host hearing that it gave up.
+        let held = f.outbox.lock().unwrap();
+        let a = f.request_in_background(req());
+        thread::sleep(Duration::from_millis(300));
+        let (release, holder) = hold_host_lock(&f.host, |_| {});
+        let reply = a.join().unwrap();
+        assert!(
+            matches!(&reply, ControlResponse::Error { message } if message.contains("busy")),
+            "{reply:?}"
+        );
+        drop(held);
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(!f.host.lock().unwrap().waiting.has_starts());
+        // Start B is answered too late, the only recording: it is stopped.
+        let b = f.request_in_background(req());
+        let (_, id) = f.captured.wait_for_start();
+        b.join().unwrap();
+        f.extension_sends(answering(id, "late"));
+        assert!(f.captured.messages().contains(&ToExtension::stop()));
+    }
+
+    #[test]
     fn waits_are_told_in_whole_seconds_rounded_up() {
         assert_eq!(whole_secs(Duration::from_millis(14_200)), 15);
         assert_eq!(whole_secs(Duration::from_secs(15)), 15);
@@ -2485,8 +2573,10 @@ mod tests {
             },
         )
         .unwrap();
+        // Being written when it gave up, the start may still arrive.
         assert!(
-            matches!(&start, ControlResponse::Error { message } if message.contains("has not read")),
+            matches!(&start, ControlResponse::Error { message }
+                if message.contains("has not read") && message.contains("may still start")),
             "{start:?}"
         );
         host.lock().unwrap().receive(session_start("s1")).unwrap();

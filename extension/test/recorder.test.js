@@ -1030,6 +1030,29 @@ test('a recording films the tab only when asked, after its session-start', async
   assert.equal(recorder.hasVideo(1), false);
 });
 
+test('why a video could not start is read however its start went', async () => {
+  for (const how of ['throws', 'ends the session first']) {
+    const host = fakeHost();
+    const video = fakeVideo();
+    const recorder = new Recorder(host, {}, video);
+    const taken = [];
+    video.takeFailure = (id) => {
+      taken.push(id);
+      return 'could not start: no frame came';
+    };
+    video.start = async () => {
+      if (how === 'throws') throw new Error('the document went away');
+      await recorder.stopAll();
+      return null;
+    };
+    await recorder.start(tab(2), null, { video: true }).catch(() => {});
+    assert.equal(taken.length, 1, how);
+    // The popup says why; a session that ended meanwhile is not given it.
+    assert.equal(recorder.videoFailure(2), how === 'throws' ? 'could not start: no frame came' : null, how);
+    await recorder.stopAll();
+  }
+});
+
 test('a step, a new page and a tab switched to tell the video of activity in the tab', async () => {
   const host = fakeHost();
   const video = fakeVideo();

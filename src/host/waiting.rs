@@ -4,6 +4,7 @@
 
 use crate::protocol::{ControlResponse, FailedSession, RequestId};
 use std::collections::VecDeque;
+use std::sync::Weak;
 use std::sync::mpsc::Sender;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -22,6 +23,15 @@ pub(crate) type WaitId = RequestId;
 struct StartWaiter {
     id: WaitId,
     reply: Sender<ControlResponse>,
+    /// Alive while the CLI request still waits for the answer (see
+    /// [`Waiting::wait_for_start`]); `None` for one that waits until answered.
+    alive: Option<Weak<()>>,
+}
+
+impl StartWaiter {
+    fn is_alive(&self) -> bool {
+        self.alive.as_ref().is_none_or(|alive| alive.strong_count() > 0)
+    }
 }
 
 struct StopWaiter {
@@ -128,8 +138,12 @@ impl Waiting {
         self.echoes_requests = true;
     }
 
-    pub fn wait_for_start(&mut self, id: WaitId, reply: Sender<ControlResponse>) {
-        self.start.push(StartWaiter { id, reply });
+    /// Registers a `start` waiting for its answer, while `alive` has a
+    /// strong count: its request thread holds the `Arc` and lets go of it as
+    /// it returns, so an answer that comes later is known to be too late.
+    pub fn wait_for_start(&mut self, id: WaitId, reply: Sender<ControlResponse>, alive: Option<Weak<()>>) {
+        self.start.retain(StartWaiter::is_alive);
+        self.start.push(StartWaiter { id, reply, alive });
     }
 
     /// Forgets the `start` request `id`, which gave up, but remembers it, so
@@ -154,7 +168,7 @@ impl Waiting {
 
     /// Whether a `start` is waiting for the extension.
     pub fn has_starts(&self) -> bool {
-        !self.start.is_empty()
+        self.start.iter().any(StartWaiter::is_alive)
     }
 
     /// Registers a `stop` that waits for the sessions `open` now, while the
@@ -182,23 +196,32 @@ impl Waiting {
     /// Whether the `start` it echoes had given up without being forgotten
     /// (its CLI request returned while the host was stuck under its lock):
     /// such an answer comes too late, as one to an abandoned `start` does.
+    /// Requests that gave up are let go of here, so they count for nothing.
     pub fn answer_start(&mut self, request: Option<WaitId>, response: &ControlResponse) -> bool {
-        match request {
+        let late = match request {
             Some(id) => {
                 self.echoes_requests = true;
-                if let Some(at) = self.start.iter().position(|w| w.id == id) {
-                    return self.start.remove(at).reply.send(response.clone()).is_err();
+                match self.start.iter().position(|w| w.id == id) {
+                    Some(at) => {
+                        let waiter = self.start.remove(at);
+                        !waiter.is_alive() || waiter.reply.send(response.clone()).is_err()
+                    }
+                    None => false,
                 }
             }
             // A recording started from the popup, or an error about something else.
-            None if self.echoes_requests => {}
-            None => self.answer_every_start(response),
-        }
-        false
+            None if self.echoes_requests => false,
+            None => {
+                self.answer_every_start(response);
+                false
+            }
+        };
+        self.start.retain(StartWaiter::is_alive);
+        late
     }
 
     pub fn answer_every_start(&mut self, response: &ControlResponse) {
-        for waiter in self.start.drain(..) {
+        for waiter in self.start.drain(..).filter(StartWaiter::is_alive) {
             let _ = waiter.reply.send(response.clone());
         }
     }
@@ -318,8 +341,8 @@ mod tests {
         let (one, first) = mpsc::channel();
         let (two, second) = mpsc::channel();
         let ids = [waiting.next_id(), waiting.next_id()];
-        waiting.wait_for_start(ids[0], one);
-        waiting.wait_for_start(ids[1], two);
+        waiting.wait_for_start(ids[0], one, None);
+        waiting.wait_for_start(ids[1], two, None);
         waiting.answer_start(Some(ids[1]), &ControlResponse::ok());
         assert_eq!(second.try_recv().unwrap(), ControlResponse::ok());
         assert!(first.try_recv().is_err());
@@ -340,9 +363,9 @@ mod tests {
         let (one, first) = mpsc::channel();
         let (two, second) = mpsc::channel();
         let id = waiting.next_id();
-        waiting.wait_for_start(id, one);
+        waiting.wait_for_start(id, one, None);
         let id = waiting.next_id();
-        waiting.wait_for_start(id, two);
+        waiting.wait_for_start(id, two, None);
         waiting.answer_start(None, &ControlResponse::ok());
         assert_eq!(first.try_recv().unwrap(), ControlResponse::ok());
         assert_eq!(second.try_recv().unwrap(), ControlResponse::ok());
@@ -417,7 +440,7 @@ mod tests {
         waiting.expect_echoes();
         let (reply, answer) = mpsc::channel();
         let id = waiting.next_id();
-        waiting.wait_for_start(id, reply);
+        waiting.wait_for_start(id, reply, None);
         // A recording started from the popup before any echo.
         waiting.answer_start(None, &ControlResponse::ok());
         assert!(answer.try_recv().is_err());
