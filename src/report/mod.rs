@@ -15,6 +15,7 @@
 //! [`view::MAX_SCREENSHOT_BYTES`] some are left out. The page replay is
 //! packed in memory, compressed, up to [`replay::MAX_EMBEDDED_BYTES`].
 
+pub mod brief;
 mod console;
 pub mod detail;
 pub mod embed;
@@ -78,10 +79,12 @@ pub fn build_with(session_dir: &Path, video: VideoMode) -> Result<PathBuf> {
         .video
         .as_ref()
         .and_then(|v| embed::video(session_dir, &v.file));
+    let session = session_dir.file_name().unwrap_or_default().to_string_lossy();
     let page = ReportPage::new(&recording, &|file| shots.get(file))
         .with_replay(&recording, replay::load(session_dir))
         .with_video(&recording, found, video)
-        .with_size_notice(&session_dir.file_name().unwrap_or_default().to_string_lossy());
+        .with_session(&recording, &session)
+        .with_size_notice(&session);
 
     remove_stale_partials(session_dir, PARTIAL_PREFIX, PARTIAL_SUFFIX, SystemTime::now());
     let file = match video {

@@ -6,6 +6,11 @@
 //
 // The popup records one tab at a time: Start stays disabled while anything
 // records. `stepcast start` can record further tabs.
+//
+// While recording, a title and a description of what went wrong can be
+// given for the report, both optional: Stop alone still stops. What is typed
+// is kept for the browser session (chrome.storage.session), as the popup
+// closes when it loses focus, and forgotten once a stop takes it.
 
 const REFRESH_MS = 1000;
 /** How long the result of a button stays in the status line. */
@@ -16,31 +21,67 @@ const reportEl = document.getElementById('report');
 const startButton = document.getElementById('start');
 const stopButton = document.getElementById('stop');
 const videoToggle = document.getElementById('video');
-const videoNote = document.getElementById('video-note');
+const redactToggle = document.getElementById('redact');
+const detailsBox = document.getElementById('details');
+const titleInput = document.getElementById('title');
+const descriptionInput = document.getElementById('description');
+
+/** chrome.storage.session key of the title and description typed, until a stop takes them. */
+const DETAILS_DRAFT = 'stopDetails';
+
+chrome.storage.session
+  ?.get(DETAILS_DRAFT)
+  .then((stored) => {
+    const draft = stored?.[DETAILS_DRAFT];
+    // Not over what was typed meanwhile.
+    if (typeof draft?.title === 'string' && !titleInput.value) titleInput.value = draft.title;
+    if (typeof draft?.description === 'string' && !descriptionInput.value) descriptionInput.value = draft.description;
+  })
+  .catch(() => {});
+
+function saveDraft() {
+  chrome.storage.session?.set({ [DETAILS_DRAFT]: { title: titleInput.value, description: descriptionInput.value } }).catch(() => {});
+}
+titleInput.addEventListener('input', saveDraft);
+descriptionInput.addEventListener('input', saveDraft);
+// Enter in the title stops, as does Ctrl or Cmd+Enter in the description, which takes Enter for its lines.
+titleInput.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && !event.isComposing) {
+    event.preventDefault();
+    if (!stopButton.disabled && !stopButton.hidden) stopButton.click();
+  }
+});
+descriptionInput.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+    event.preventDefault();
+    if (!stopButton.disabled && !stopButton.hidden) stopButton.click();
+  }
+});
 
 /** chrome.storage.local key of the video toggle, kept between popups. */
 const VIDEO_SETTING = 'recordVideo';
 
 /**
- * Whether the toggle shows the saved setting yet. Until then it is off and
- * the start button waits, so a quick click never films a person who turned
- * video off.
+ * Whether the video toggle shows the saved setting yet. Until then it is
+ * off and the start button waits, so a quick click never films a person who
+ * turned video off.
  */
-let videoSettingLoaded = false;
+let settingsLoaded = false;
 
-// On unless turned off: a person recording from here usually wants to see
-// what happened. The note about redaction shows while it is on.
+// Video is on unless turned off: a person recording from here usually wants
+// to see what happened. The toggle's tooltip says the video isn't redacted.
+// Secrets are hidden unless turned off, for a test account, in this popup:
+// that choice is never stored, so every recording hides them unless the
+// person turns it off for that one.
 chrome.storage.local
   .get(VIDEO_SETTING)
   .catch(() => ({}))
   .then((stored) => {
     videoToggle.checked = stored[VIDEO_SETTING] !== false;
-    videoNote.hidden = !videoToggle.checked;
-    videoSettingLoaded = true;
+    settingsLoaded = true;
     refresh();
   });
 videoToggle.addEventListener('change', () => {
-  videoNote.hidden = !videoToggle.checked;
   chrome.storage.local.set({ [VIDEO_SETTING]: videoToggle.checked }).catch(() => {});
 });
 
@@ -84,7 +125,8 @@ function recordingText(tabs = []) {
     const [tab] = tabs;
     // Chrome refused the debugger (another extension's frame is on the page): the report says what that leaves out.
     const without = tab.debugger === false ? ', without the debugger (no request bodies)' : '';
-    return `Recording ${tabName(tab)}${tab.video ? ' with video' : ''}${without}`;
+    const shown = tab.redact === false ? ', secrets not hidden' : '';
+    return `Recording ${tabName(tab)}${tab.video ? ' with video' : ''}${shown}${without}`;
   }
   return `Recording ${tabs.length} tabs: ${tabs.map(tabName).join(', ')}`;
 }
@@ -97,21 +139,40 @@ function stateText(state) {
   // The extension and the app do not match: recording would lose most of the session.
   if (state.mismatch && !state.recording) return `Can't record: ${state.mismatch}.`;
   if (state.recording) return recordingText(state.tabs);
-  return state.notice ? `Ready. ${state.notice}` : 'Ready';
+  // Ready says nothing the Record button does not: only a notice shows.
+  return state.notice ?? '';
+}
+
+/** Sets `el`'s text only when it changes, so a screen reader hears each change once, not every refresh. */
+function setText(el, text) {
+  if (el.textContent !== text) el.textContent = text;
 }
 
 function render(state) {
   // A stop forgets the last report, so one known now is this stop's answer:
   // "Building report…" no longer holds, even if it came before the reply.
   const answered = result.text === BUILDING && Boolean(state.lastReport || state.reportFailed);
-  statusEl.textContent = Date.now() < result.until && !answered ? result.text : stateText(state);
-  startButton.disabled = pending || !state.connected || Boolean(state.mismatch) || state.recording || !videoSettingLoaded;
-  // It applies to the next recording, which cannot start until this one stops.
-  videoToggle.disabled = state.recording || !videoSettingLoaded;
+  setText(statusEl, Date.now() < result.until && !answered ? result.text : stateText(state));
+  // One button, the one that applies, in one place: Stop while recording.
+  // Focus on the button that goes moves to the one that takes its place.
+  const focused = document.activeElement === startButton || document.activeElement === stopButton;
+  startButton.hidden = state.recording;
+  stopButton.hidden = !state.recording;
+  detailsBox.hidden = !state.recording;
+  if (focused) (state.recording ? stopButton : startButton).focus();
+  startButton.disabled = pending || !state.connected || Boolean(state.mismatch) || state.recording || !settingsLoaded;
+  // They apply to the next recording, which cannot start until this one
+  // stops: out of sight meanwhile, as the status says whether this one has
+  // video or shows secrets, but keeping their place so the button below
+  // does not move.
+  for (const toggle of [videoToggle, redactToggle]) {
+    toggle.closest('label').classList.toggle('kept-out', state.recording);
+    toggle.disabled = state.recording || !settingsLoaded;
+  }
   stopButton.disabled = pending || !state.recording;
-  if (state.lastReport) reportEl.textContent = `Last report: ${state.lastReport}`;
-  else if (state.reportFailed) reportEl.textContent = `No report: ${state.reportFailed}`;
-  else reportEl.textContent = '';
+  if (state.lastReport) setText(reportEl, `Last report: ${state.lastReport}`);
+  else if (state.reportFailed) setText(reportEl, `No report: ${state.reportFailed}`);
+  else setText(reportEl, '');
 }
 
 async function refresh() {
@@ -120,6 +181,9 @@ async function refresh() {
 
 /** Sends a button's request, then shows `describe(reply)`, if anything, with the new state. */
 async function press(request, describe) {
+  // A disabled button loses focus to the page: note it now, give it back
+  // (to whichever button then shows) once the new state is drawn.
+  const hadFocus = document.activeElement === startButton || document.activeElement === stopButton;
   pending = true;
   startButton.disabled = true;
   stopButton.disabled = true;
@@ -128,13 +192,18 @@ async function press(request, describe) {
   const text = describe(reply);
   result = { text: text ?? '', until: text ? Date.now() + RESULT_MS : 0 };
   await refresh();
+  if (hadFocus) (startButton.hidden ? stopButton : startButton).focus();
 }
 
 startButton.addEventListener('click', () =>
   press(
     async () => {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      return tab ? ask({ popup: 'start', tabId: tab.id, video: videoToggle.checked }) : { ok: false, error: 'no active tab' };
+      if (!tab) return { ok: false, error: 'no active tab' };
+      const reply = await ask({ popup: 'start', tabId: tab.id, video: videoToggle.checked, redact: redactToggle.checked });
+      // Off was for this recording: the next one hides secrets unless turned off again.
+      if (reply.ok) redactToggle.checked = true;
+      return reply;
     },
     (reply) => (reply.ok ? null : `Could not start: ${reply.error}`),
   ),
@@ -142,7 +211,16 @@ startButton.addEventListener('click', () =>
 
 stopButton.addEventListener('click', () =>
   press(
-    () => ask({ popup: 'stop' }),
+    async () => {
+      const reply = await ask({ popup: 'stop', title: titleInput.value, description: descriptionInput.value });
+      // Taken by this stop: the next recording starts with empty fields.
+      if (reply.ok) {
+        titleInput.value = '';
+        descriptionInput.value = '';
+        chrome.storage.session?.remove(DETAILS_DRAFT).catch(() => {});
+      }
+      return reply;
+    },
     // The report line updates when the host reports the saved file, or
     // why it could not build it.
     (reply) => (reply.ok ? BUILDING : `Could not stop: ${reply.error}`),

@@ -28,9 +28,14 @@ let lastParts = new Map();
 
 /**
  * Plays `events` in the player and resolves to the events rrweb was given.
- * The replay lasts `totalTime`; each time it is paused at is put in `pauses`.
+ * With `hooks`, its `stage` is the player's stage, its `speed` the speed
+ * button, and the replayer and its event handlers are put on it once rrweb
+ * starts. The replay lasts `hooks.totalTime` (1 ms by default); each time it
+ * is paused at is put in `hooks.pauses`.
  */
-function play(events, { totalTime = 1, pauses = [] } = {}) {
+function play(events, hooks = null) {
+  const totalTime = hooks?.totalTime ?? 1;
+  const pauses = hooks?.pauses ?? [];
   return new Promise((resolve, reject) => {
     // Any element the player looks up: every method answers another one.
     const stub = () => {
@@ -54,10 +59,13 @@ function play(events, { totalTime = 1, pauses = [] } = {}) {
       element.querySelector = () => stub();
       return element;
     };
-    const parts = new Map();
+    const parts = new Map([
+      ...(hooks?.stage ? [['.replay-stage', hooks.stage]] : []),
+      ...(hooks?.speed ? [['.replay-speed', hooks.speed]] : []),
+    ]);
     lastParts = parts;
     const panel = {
-      dataset: { start: '0' },
+      dataset: { start: '0', ...(hooks?.end ? { end: String(hooks.end) } : {}) },
       querySelector: (selector) => parts.get(selector) ?? parts.set(selector, stub()).get(selector),
       dispatchEvent() {},
     };
@@ -65,12 +73,16 @@ function play(events, { totalTime = 1, pauses = [] } = {}) {
     class Replayer {
       constructor(given) {
         this.wrapper = { style: {} };
+        this.handlers = {};
+        if (hooks) hooks.replayer = this;
         resolve(JSON.parse(JSON.stringify(given)));
       }
       getMetaData() {
         return { startTime: 0, totalTime };
       }
-      on() {}
+      on(type, handler) {
+        this.handlers[type] = handler;
+      }
       pause(at) {
         pauses.push(at);
       }
@@ -80,6 +92,9 @@ function play(events, { totalTime = 1, pauses = [] } = {}) {
       }
       getCurrentTime() {
         return 0;
+      }
+      setConfig(config) {
+        (this.configs ??= []).push({ ...config });
       }
     }
     const context = vm.createContext({
@@ -298,4 +313,69 @@ test('in a replay shorter than a step, the start of the slider is still the star
   seek.value = '0';
   seek.listeners.input();
   assert.equal(pauses.at(-1), 0);
+});
+
+test('a stage the report shaped keeps its height: the page is scaled to fit inside it', async () => {
+  const meta = { type: 4, data: { href: 'https://app.test/', width: 1280, height: 600 }, timestamp: 1 };
+  const shaped = { style: { aspectRatio: '1280 / 700' }, clientWidth: 640, clientHeight: 350, querySelector: () => null, append() {} };
+  const hooks = { stage: shaped };
+  await play([meta], hooks);
+  await new Promise((r) => setTimeout(r, 0));
+  hooks.replayer.handlers.resize({ width: 1280, height: 600 });
+  assert.equal(hooks.replayer.wrapper.style.transform, 'translate(0px, 25px) scale(0.5)', 'centred');
+  assert.equal(shaped.style.height, undefined, 'the stage is not resized');
+  // Taller than the shape: fitted by its height.
+  hooks.replayer.handlers.resize({ width: 1280, height: 1400 });
+  assert.equal(hooks.replayer.wrapper.style.transform, 'translate(160px, 0px) scale(0.25)');
+  assert.equal(shaped.style.height, undefined);
+
+  const plain = { style: {}, clientWidth: 640, clientHeight: 0, querySelector: () => null, append() {} };
+  const other = { stage: plain };
+  await play([meta], other);
+  await new Promise((r) => setTimeout(r, 0));
+  other.replayer.handlers.resize({ width: 1280, height: 600 });
+  assert.equal(plain.style.height, '300px', 'without a shape the stage takes the page\'s height');
+});
+
+test('the player runs to the end of the recording, past the replay\'s last change', async () => {
+  const meta = { type: 4, data: { href: 'https://app.test/', width: 800, height: 600 }, timestamp: 1000 };
+  const given = await play([meta, { type: 2, data: { node: { type: 0, id: 1, childNodes: [] } }, timestamp: 1000 }], { end: 9000 });
+  const end = given.at(-1);
+  assert.equal(end.type, 5, 'a custom event');
+  assert.equal(end.timestamp, 9000);
+  assert.equal(end.data.tag, 'stepcast-end');
+  // Already reaching the end: nothing added.
+  const same = await play([meta], { end: 500 });
+  assert.equal(same.length, 1);
+});
+
+test('the speed button steps through 1×, 2×, 4× and 8×, then back to 1×', async () => {
+  const listeners = {};
+  const attributes = {};
+  const speed = {
+    value: '1',
+    textContent: '1×',
+    addEventListener: (type, handler) => {
+      listeners[type] = handler;
+    },
+    setAttribute: (name, value) => {
+      attributes[name] = value;
+    },
+  };
+  const hooks = { speed };
+  await play([{ type: 4, timestamp: 0, data: { width: 800, height: 600 } }], hooks);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(typeof listeners.click, 'function', 'a click changes the speed');
+  const seen = [];
+  for (let i = 0; i < 4; i += 1) {
+    listeners.click();
+    seen.push([speed.value, speed.textContent, attributes['aria-label']]);
+  }
+  assert.deepEqual(seen, [
+    ['2', '2×', 'Playback speed 2×, click to change'],
+    ['4', '4×', 'Playback speed 4×, click to change'],
+    ['8', '8×', 'Playback speed 8×, click to change'],
+    ['1', '1×', 'Playback speed 1×, click to change'],
+  ]);
+  assert.deepEqual(hooks.replayer.configs, [{ speed: 2 }, { speed: 4 }, { speed: 8 }, { speed: 1 }]);
 });

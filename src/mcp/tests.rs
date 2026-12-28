@@ -150,7 +150,12 @@ fn unknown_tools_and_arguments_are_refused() {
         "{e}"
     );
     let e = err(&tools, "stop_recording", json!({"now": true}));
-    assert!(e.contains("takes no arguments"), "{e}");
+    assert!(
+        e.contains("unknown argument \"now\"") && e.contains("title, description"),
+        "{e}"
+    );
+    let e = err(&tools, "start_recording", json!({"title": "x"}));
+    assert!(e.contains("unknown argument \"title\""), "{e}");
     assert!(err(&tools, "get_steps", json!({"limit": "ten"})).contains("whole number"));
     assert!(err(&tools, "get_steps", json!({"limit": 0})).contains("at least 1"));
     assert!(err(&tools, "get_steps", json!({"limit": 5000})).contains("at most 200"));
@@ -422,6 +427,7 @@ fn click(t: f64, name: &str) -> FromExtension {
         url: "https://app.test/".into(),
         value: None,
         navigation: None,
+        source: None,
     }
 }
 
@@ -451,6 +457,7 @@ fn record_newer(paths: &Paths, msgs: Vec<FromExtension>) {
         url: "https://app.test/".into(),
         title: "App".into(),
         request: None,
+        redact: true,
     };
     let end = FromExtension::SessionEnd {
         session: NEWER.into(),
@@ -611,6 +618,58 @@ fn a_screenshot_of_a_step_past_the_listed_ones_is_not_said_to_be_a_listed_steps_
     assert!(e.contains("no step"), "{e}");
 }
 
+/// A click on a submit button reports a submit too, which is dropped as the
+/// click's act: a screenshot that waited for the submit is the click's.
+#[test]
+fn a_screenshot_that_waited_for_a_dropped_submit_belongs_to_its_click() {
+    let (_tmp, paths, tools) = setup();
+    let submitted = FromExtension::Step {
+        session: NEWER.into(),
+        t: 1101.0,
+        kind: StepKind::Submit,
+        element: Element::default(),
+        url: "https://app.test/".into(),
+        value: None,
+        navigation: None,
+        source: None,
+    };
+    let wait = ShotWait {
+        step: 1101.0,
+        ms: 400,
+        outcome: crate::protocol::WaitOutcome::Settled,
+        busy: Vec::new(),
+    };
+    record_newer(
+        &paths,
+        vec![
+            click(1100.0, "Sign in"),
+            submitted,
+            // A note and a page change between the click and its screenshot.
+            FromExtension::Mark {
+                session: NEWER.into(),
+                t: 1200.0,
+                text: "during the load".into(),
+            },
+            FromExtension::Cdp {
+                session: NEWER.into(),
+                t: 1300.0,
+                method: "Page.frameNavigated".into(),
+                params: json!({"frame": {"id": "top", "url": "https://app.test/home"}}),
+            },
+            shot_after_click(1501.0, false, Some(wait)),
+        ],
+    );
+    let steps = ok(&tools, "get_steps", json!({"session": NEWER}));
+    let items = steps["items"].as_array().unwrap();
+    let click_item = items.iter().find(|item| item["step"] == 1).unwrap();
+    assert_eq!(click_item["screenshot"], 0, "{click_item}");
+    assert!(click_item.get("screenshot_wait").is_some(), "{click_item}");
+    let (info, _, _) = screenshot(&tools, json!({"session": NEWER, "step": 1}));
+    assert_eq!(info["index"], 0);
+    assert_eq!(info["wait"]["step_t_ms"], 100, "the click's time: {info}");
+    assert_eq!(info["wait"]["waited_ms"], 401, "{info}");
+}
+
 /// The report numbers steps only, while `index` counts notes and page
 /// changes too: "step 3" must mean the same to both.
 #[test]
@@ -635,12 +694,26 @@ fn steps_and_screenshots_are_found_by_the_number_the_report_shows() {
         url: "https://app.test/typed".into(),
         value: None,
         navigation: Some(Navigation::Open),
+        source: None,
+    };
+    // A click on a submit button reports the submit too, at once: one step
+    // in the report and here.
+    let submitted = FromExtension::Step {
+        session: NEWER.into(),
+        t: 1110.0,
+        kind: StepKind::Submit,
+        element: Element::default(),
+        url: "https://app.test/".into(),
+        value: None,
+        navigation: None,
+        source: None,
     };
     record_newer(
         &paths,
         vec![
             note(1050.0),
             click(1100.0, "First"),
+            submitted,
             note(1200.0),
             page_change(1600.0, "https://app.test/redirected"),
             typed,
@@ -861,7 +934,8 @@ fn start_recording_names_the_new_session() {
         host.join().unwrap(),
         ControlRequest::Start {
             url_match: Some("localhost:3000".into()),
-            video: false
+            video: false,
+            redact: true,
         }
     );
     assert_eq!(out["recording"], true);
@@ -877,6 +951,7 @@ fn start_recording_says_what_the_recording_will_lack() {
         &paths,
         ControlResponse::Ok {
             limits: limits.clone(),
+            redacted: true,
         },
         || {},
     );
@@ -894,11 +969,41 @@ fn start_recording_asks_for_video_only_when_told_to() {
         host.join().unwrap(),
         ControlRequest::Start {
             url_match: None,
-            video: true
+            video: true,
+            redact: true,
         }
     );
     assert_eq!(out["video"], true);
     assert!(err(&tools, "start_recording", json!({"video": "yes"})).contains("true or false"));
+}
+
+#[test]
+fn start_recording_turns_redaction_off_only_when_told_to() {
+    let (_tmp, paths, tools) = setup();
+    let host = fake_host(
+        &paths,
+        ControlResponse::Ok {
+            limits: Vec::new(),
+            redacted: false,
+        },
+        || {},
+    );
+    let out = ok(&tools, "start_recording", json!({"redact": false}));
+    assert_eq!(
+        host.join().unwrap(),
+        ControlRequest::Start {
+            url_match: None,
+            video: false,
+            redact: false,
+        }
+    );
+    assert_eq!(out["redact"], false);
+    for bad in [json!("false"), json!(0)] {
+        assert!(
+            err(&tools, "start_recording", json!({"redact": bad})).contains("true or false"),
+            "{bad}"
+        );
+    }
 }
 
 #[test]
@@ -919,7 +1024,8 @@ fn start_recording_relays_the_extension_error() {
         host.join().unwrap(),
         ControlRequest::Start {
             url_match: Some("localhost:9".into()),
-            video: false
+            video: false,
+            redact: true,
         }
     );
 }
@@ -944,6 +1050,34 @@ fn add_note_sends_a_mark() {
     let host = fake_host(&paths, ControlResponse::ok(), || {});
     ok(&tools, "add_note", json!({"text": "é".repeat(2_000)}));
     host.join().unwrap();
+}
+
+#[test]
+fn stop_recording_sends_its_title_and_description_to_the_host() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path());
+    let tools = Tools::new(paths.clone());
+    let stopped = || ControlResponse::Stopped {
+        reports: Vec::new(),
+        failed: Vec::new(),
+    };
+    let host = fake_host(&paths, stopped(), || {});
+    ok(
+        &tools,
+        "stop_recording",
+        json!({"title": " Board is empty ", "description": "No runs.\nNone at all."}),
+    );
+    assert_eq!(
+        host.join().unwrap(),
+        ControlRequest::Stop {
+            title: "Board is empty".into(),
+            description: "No runs.\nNone at all.".into(),
+        }
+    );
+    // Refused before reaching the host.
+    fs::remove_file(paths.control_socket()).unwrap();
+    assert!(err(&tools, "stop_recording", json!({"title": "x".repeat(201)})).contains("too long"));
+    assert!(err(&tools, "stop_recording", json!({"description": 3})).contains("must be a string"));
 }
 
 #[test]
@@ -977,7 +1111,7 @@ fn stop_recording_returns_every_stopped_session_with_counts() {
         },
     );
     let out = ok(&tools, "stop_recording", json!({}));
-    assert_eq!(host.join().unwrap(), ControlRequest::Stop);
+    assert_eq!(host.join().unwrap(), ControlRequest::stop());
     assert_eq!(out["report"], report.display().to_string());
     assert_eq!(out["reports"].as_array().unwrap().len(), 2);
     assert_eq!(out["reports"][1], report.display().to_string());
@@ -1223,6 +1357,7 @@ fn record_huge_values(paths: &Paths, name: &str) {
         t: 0.0,
         url: format!("https://app.test/{}", "u".repeat(3_000)),
         title: quoted.clone(),
+        redacted: true,
     }];
     for i in 0..20 {
         let t = f64::from(i);
@@ -1269,6 +1404,7 @@ fn record_huge_values(paths: &Paths, name: &str) {
             url: format!("https://app.test/{}", "\"".repeat(3_000)),
             value: Some(quoted.clone()),
             navigation: None,
+            source: None,
         });
     }
     records.push(Record::SessionEnd {

@@ -16,10 +16,16 @@
   const seek = panel.querySelector('.replay-seek');
   const clock = panel.querySelector('.replay-time');
   const speed = panel.querySelector('.replay-speed');
+  const SPEEDS = [1, 2, 4, 8];
   const marks = panel.querySelector('.replay-marks');
   // When recording started, in ms since the epoch, as rrweb times its events;
   // the steps are timed from it.
   const recordingStart = Number(panel.dataset.start) || 0;
+  // When recording stopped: the player runs to it, holding the page as it
+  // last changed, so a step after the page went quiet can be shown.
+  const recordingEnd = Number(panel.dataset.end) || 0;
+  // When the replay stopped at its size limit, if it did.
+  const stoppedAt = Number(panel.dataset.stopped) || null;
   // A step plays from a moment before it, so the replay shows it happen.
   const LEAD_MS = 1000;
 
@@ -336,6 +342,10 @@
   };
 
   const start = (events) => {
+    const last = events.reduce((latest, event) => Math.max(latest, Number(event.timestamp) || 0), 0);
+    if (recordingEnd > last && events.length > 0) {
+      events.push({ type: 5, timestamp: recordingEnd, data: { tag: 'stepcast-end', payload: {} } });
+    }
     const replayer = new rrwebReplay.Replayer(events, {
       root: stage,
       showWarning: false,
@@ -347,13 +357,24 @@
     let viewport = { width: 0, height: 0 };
 
     // The recorded page keeps its own size, scaled down to fit the panel.
+    // A stage the report gave a shape (an aspect-ratio, from the tallest
+    // viewport recorded) keeps it, from before the replay loaded and when
+    // the page changed size, so nothing around it moves: the page fits
+    // inside it. Without one, the stage takes the page's height.
+    const shaped = Boolean(stage.style.aspectRatio);
     const fit = () => {
       if (!viewport.width) {
         return;
       }
-      const scale = Math.min(1, stage.clientWidth / viewport.width);
-      replayer.wrapper.style.transform = `scale(${scale})`;
-      stage.style.height = `${Math.ceil(viewport.height * scale)}px`;
+      const tall = shaped ? stage.clientHeight / viewport.height : Infinity;
+      const scale = Math.min(1, stage.clientWidth / viewport.width, tall);
+      // Centred in the stage, which its height cap may make wider or taller than the page.
+      const x = Math.max(0, (stage.clientWidth - viewport.width * scale) / 2);
+      const y = shaped ? Math.max(0, (stage.clientHeight - viewport.height * scale) / 2) : 0;
+      replayer.wrapper.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px) scale(${scale})`;
+      if (!shaped) {
+        stage.style.height = `${Math.ceil(viewport.height * scale)}px`;
+      }
     };
     replayer.on('resize', (size) => {
       viewport = size;
@@ -370,7 +391,13 @@
     // Where the replay is, and where a step is in it, in ms from its start.
     const toReplay = (at) => at + recordingStart - startTime;
     const fromReplay = (offset) => offset + startTime - recordingStart;
-    const rows = Array.from(document.querySelectorAll('.timeline li[data-at]'), (row) => ({
+    // The position bar and the clock run on the steps' clock, from when
+    // recording started (the replay may start a little later) to its end.
+    const lead = Math.max(0, startTime - recordingStart);
+    const span = Math.max(totalTime + lead, 1);
+    // The steps' rows, and the problems the report lists in the panel for
+    // their marks (failed requests and console errors are not steps).
+    const rows = Array.from(document.querySelectorAll('.timeline li[data-at], .replay-problems > li[data-at]'), (row) => ({
       row,
       offset: toReplay(Number(row.dataset.at)),
     })).filter(({ offset }) => Number.isFinite(offset));
@@ -378,57 +405,51 @@
     const player = { moved: () => {} };
 
     // A mark under the position bar for each step, note and problem.
-    const problems = [];
-    /** The row with the details of a problem step (a request, an error), if any. */
-    const linkedRow = (row) => {
-      const hash = row.querySelector('a.jump')?.hash;
-      return hash ? document.getElementById(hash.slice(1)) : null;
-    };
     /**
-     * A click on a mark shows its row and plays it: in the pane in sight
-     * when a problem's details are there (the failed request in Network,
-     * the error in Console), else in the steps. Problems at the same spot
-     * share one mark to click, so any of them whose details are in the pane
-     * in sight is taken.
+     * A click on a mark shows its moment: a step's row in the steps, or a
+     * problem's details in its pane (the failed request in Network, the
+     * error in Console), by the address, as a link to it would.
      */
+    const problems = [];
     const choose = (row, offset) => {
       const api = window.stepcast;
       if (!api) {
         return;
       }
-      const pane = api.pane();
-      const box = pane && pane !== 'steps' ? document.getElementById(pane) : null;
-      if (box && row.classList.contains('problem')) {
-        const near = Math.max(totalTime, 1) / 200;
-        // The clicked mark's own problem first, then the others at its spot.
-        const candidates = [{ row, offset }, ...problems.filter((other) => other.row !== row)];
-        for (const other of candidates) {
-          const linked = Math.abs(other.offset - offset) <= near ? linkedRow(other.row) : null;
-          if (linked && box.contains(linked)) {
-            api.selectRow(linked);
-            if (linked.dataset.at === undefined) {
-              api.seek(Number(other.row.dataset.at), { row: other.row });
-            }
-            return;
-          }
-        }
+      if (row.dataset.target === undefined) {
+        api.selectRow(row);
+        return;
       }
-      api.selectRow(row);
+      // Problems at one spot share it (a failed request and the console
+      // error it caused): the one whose details are in the pane in sight.
+      const near = Math.max(totalTime, 1) / 200;
+      const kind = { network: 'request-', console: 'console-' }[api.pane()];
+      const close = problems.filter((other) => Math.abs(other.offset - offset) <= near);
+      const picked = (kind && close.find((other) => other.row.dataset.target.startsWith(kind))) ?? { row };
+      row = picked.row;
+      const target = row.dataset.target;
+      api.seek(Number(row.dataset.at), { play: false });
+      if (location.hash === `#${target}`) {
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
+      } else {
+        location.hash = target;
+      }
     };
     for (const { row, offset } of rows) {
-      if (!row.matches('.step, .note, .problem') || offset < 0 || offset > totalTime) {
+      const problem = row.dataset.target !== undefined;
+      const at = offset + lead;
+      if (!(problem || row.matches('.step, .note')) || at < 0 || at > span) {
         continue;
       }
       // A problem's mark is a button, so it can be reached from the
       // keyboard; a step's is only drawn (the step's row does the same).
-      const problem = row.classList.contains('problem');
       const mark = document.createElement(problem ? 'button' : 'span');
       mark.className = problem ? 'replay-mark problem' : 'replay-mark';
-      mark.style.left = `${(offset / Math.max(totalTime, 1)) * 100}%`;
-      mark.title = row.querySelector('.row-title')?.textContent ?? '';
+      mark.style.left = `${(at / span) * 100}%`;
+      mark.title = (problem ? row.textContent : row.querySelector('.row-title')?.textContent) ?? '';
       if (problem) {
         mark.type = 'button';
-        mark.setAttribute('aria-label', `Show ${mark.title || 'the problem'} at ${format(offset)}`);
+        mark.setAttribute('aria-label', `Show ${mark.title || 'the problem'} at ${format(at)}`);
       } else {
         mark.setAttribute('aria-hidden', 'true');
       }
@@ -441,12 +462,19 @@
 
     let scrubbing = false;
     const show = (offset) => {
-      const at = Math.min(Math.max(offset, 0), totalTime);
+      const at = Math.min(Math.max(offset, 0), totalTime) + lead;
       if (!scrubbing) {
         seek.value = String(at);
       }
       seek.setAttribute('aria-valuetext', format(at));
-      clock.textContent = `${format(at)} / ${format(totalTime)}`;
+      clock.textContent = `${format(at)} / ${format(span)}`;
+      // Past the replay's end at its size limit, the page shown is stale.
+      const stopped = stoppedAt !== null && at > stoppedAt - recordingStart;
+      if (stopped) {
+        stage.dataset.stoppedLabel = `Replay stopped at ${format(stoppedAt - recordingStart)}`;
+      } else {
+        delete stage.dataset.stoppedLabel;
+      }
     };
 
     const playing = () => replayer.isPlaying();
@@ -493,14 +521,14 @@
       const offset = replayer.getCurrentTime();
       play(offset >= totalTime ? 0 : offset);
     });
-    seek.max = String(totalTime);
+    seek.max = String(span);
     let resume = false;
     // The slider moves in steps, so its right end can fall short of the
     // end by up to a step: there, it is the end. Its left end is the start,
     // even in a replay shorter than a step.
     const seeked = () => {
       const at = Number(seek.value);
-      return at > 0 && at + (Number(seek.step) || 0) > totalTime ? totalTime : at;
+      return at > 0 && at + (Number(seek.step) || 0) > span ? totalTime : at - lead;
     };
     seek.addEventListener('input', () => {
       if (!scrubbing) {
@@ -515,7 +543,14 @@
         play(seeked());
       }
     });
-    speed.addEventListener('change', () => replayer.setConfig({ speed: Number(speed.value) }));
+    // The speed button steps 1×, 2×, 4×, 8× and back to 1×.
+    speed.addEventListener('click', () => {
+      const next = SPEEDS[(SPEEDS.indexOf(Number(speed.value)) + 1) % SPEEDS.length];
+      speed.value = String(next);
+      speed.textContent = `${next}×`;
+      speed.setAttribute('aria-label', `Playback speed ${next}×, click to change`);
+      replayer.setConfig({ speed: next });
+    });
 
     // A step plays the replay from just before it, so it shows the step
     // happen; out of sight, the replay waits at the step's moment.

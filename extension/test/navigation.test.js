@@ -3,8 +3,9 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { NAVIGATIONS } from '../src/messages.js';
-import { CAUSE_MS, HASH_QUIET_MS, MAX_HISTORY, NAVIGATIONS as TRACKER_NAVIGATIONS, Navigations, RECENT_MS, REDIRECT_MS } from '../src/navigation.js';
+import { NAVIGATIONS, NAVIGATION_SOURCES } from '../src/messages.js';
+import { CAUSE_MS, HASH_QUIET_MS, MAX_COMMITS, MAX_HISTORY, NAVIGATIONS as TRACKER_NAVIGATIONS, Navigations, RECENT_MS,
+  FOLD_MS, SUBMIT_LOAD_MS, REDIRECT_MS, SOURCES, navigationSource } from '../src/navigation.js';
 
 const START = 1_000_000;
 
@@ -22,6 +23,100 @@ function tracker() {
 
 test('the host knows every navigation the tracker makes', () => {
   assert.deepEqual(TRACKER_NAVIGATIONS, NAVIGATIONS);
+});
+
+test('the host knows every source the tracker gives', () => {
+  assert.deepEqual(SOURCES, NAVIGATION_SOURCES);
+});
+
+/** A top-frame commit, as chrome.webNavigation.onCommitted reports it. */
+const commit = (timeStamp, url, transitionType, transitionQualifiers = []) => ({ frameId: 0, timeStamp, url, transitionType, transitionQualifiers });
+
+test('a commit\'s transition says how the tab got to the page', () => {
+  assert.equal(navigationSource('typed'), 'typed');
+  assert.equal(navigationSource('generated', ['from_address_bar']), 'typed');
+  assert.equal(navigationSource('link', ['from_address_bar']), 'typed');
+  assert.equal(navigationSource('keyword'), 'typed');
+  assert.equal(navigationSource('link'), 'link');
+  assert.equal(navigationSource('form_submit'), 'form');
+  // A form posted, then sent on by the server, is still the form's.
+  assert.equal(navigationSource('form_submit', ['server_redirect']), 'form');
+  assert.equal(navigationSource('auto_bookmark'), 'bookmark');
+  assert.equal(navigationSource('link', ['client_redirect']), 'redirect');
+  assert.equal(navigationSource('reload'), 'reload');
+  assert.equal(navigationSource('reload', ['client_redirect']), 'reload');
+  assert.equal(navigationSource('link', ['forward_back']), 'back-forward');
+  assert.equal(navigationSource('typed', ['forward_back', 'from_address_bar']), 'back-forward');
+  for (const nothing of ['start_page', 'auto_toplevel', 'auto_subframe', 'manual_subframe', undefined, 3]) {
+    assert.equal(navigationSource(nothing), null, String(nothing));
+  }
+  assert.equal(navigationSource('link', 'client_redirect'), 'link', 'qualifiers that are not a list say nothing');
+});
+
+test('a new page says how it came, from the commit of its address after its navigation began', () => {
+  const nav = tracker();
+  nav.committed(commit(START + 150, 'https://app.test/search?q=1', 'typed', ['from_address_bar']));
+  assert.deepEqual(nav.page(arrived(START + 100, 'https://app.test/search?q=1'), null), {
+    t: START + 100,
+    kind: 'navigate',
+    page: { url: 'https://app.test/search?q=1', navigation: 'open', source: 'typed' },
+  });
+  // An older commit of the same address is another visit's.
+  const again = nav.page(arrived(START + 10000, 'https://app.test/search?q=1'), null);
+  assert.equal(again.page.source, undefined);
+  assert.equal(nav.sourceFor(again), null);
+  // Changes within a document have no commit.
+  nav.committed(commit(START + 20050, 'https://app.test/runs', 'link'));
+  const pushed = nav.page(changed(START + 20000, 'https://app.test/runs', 'push'), null);
+  assert.equal(pushed.page.source, undefined);
+  assert.equal(nav.sourceFor(pushed), null);
+});
+
+test('a commit that comes after its page\'s report is found when the step is sent, by the address it began at', () => {
+  const nav = tracker();
+  const step = nav.page(arrived(START + 100, 'https://app.test/'), null);
+  assert.equal(nav.sourceFor(step), null);
+  nav.committed(commit(START + 140, 'https://app.test/', 'auto_bookmark'));
+  // The app sends `/` on to `/dashboard` while the step waits: the step takes its address, and keeps how it came.
+  assert.equal(nav.page(arrived(START + 400, 'https://app.test/dashboard', 'replace'), step), null);
+  nav.committed(commit(START + 420, 'https://app.test/dashboard', 'link', ['client_redirect']));
+  assert.equal(step.page.url, 'https://app.test/dashboard');
+  assert.equal(nav.sourceFor(step), 'bookmark');
+  // A redirect with no step before it says so.
+  nav.committed(commit(START + 30050, 'https://app.test/login', 'link', ['client_redirect']));
+  const alone = nav.page(arrived(START + 30000, 'https://app.test/login'), null);
+  assert.equal(nav.sourceFor(alone), 'redirect');
+});
+
+test('a page typed, bookmarked, reloaded or gone back to just after a click is no result of it', () => {
+  for (const [type, qualifiers, how] of [['typed', [], 'navigate'], ['auto_bookmark', [], 'navigate'], ['reload', [], 'reload'], ['link', ['forward_back'], 'back_forward']]) {
+    const nav = tracker();
+    const click = { t: START + 1000, kind: 'click' };
+    nav.userStep(click);
+    nav.committed(commit(START + 1210, 'https://app.test/next', type, qualifiers));
+    const step = nav.page(arrived(START + 1200, 'https://app.test/next', how), click);
+    assert.ok(step, type);
+  }
+  // A link the click followed, or a form it posted, stays the click's.
+  for (const type of ['link', 'form_submit']) {
+    const nav = tracker();
+    const click = { t: START + 1000, kind: 'click' };
+    nav.userStep(click);
+    nav.committed(commit(START + 1210, 'https://app.test/next', type));
+    assert.equal(nav.page(arrived(START + 1200, 'https://app.test/next'), click), null, type);
+  }
+});
+
+test('commits kept are the latest few, whatever the session\'s length', () => {
+  const nav = tracker();
+  for (let i = 0; i < MAX_COMMITS * 3; i += 1) nav.committed(commit(START + i, `https://app.test/${i}`, 'link'));
+  assert.equal(nav.commits.length, MAX_COMMITS);
+  assert.equal(nav.commits.at(-1).url, `https://app.test/${MAX_COMMITS * 3 - 1}`);
+  // A commit without a time or an address is not one.
+  nav.committed({ url: 'https://app.test/x' });
+  nav.committed({ timeStamp: START, url: null });
+  nav.committed();
+  assert.equal(nav.commits.length, MAX_COMMITS);
 });
 
 test('a typed address, a reload and a page the app opened by itself are steps', () => {
@@ -51,12 +146,43 @@ test('a page change a click caused is that click’s, while its screenshot waits
   nav.userStep(click);
   // An app that fetched the next page's data first.
   assert.equal(nav.page(changed(START + 1000 + CAUSE_MS - 1, 'https://app.test/a', 'push'), click), null);
-  // A link: the new document's navigation began at once.
-  assert.equal(nav.page(arrived(START + 1010, 'https://app.test/b'), null), null);
-  // Long after the click, with its screenshot taken.
-  assert.ok(nav.page(changed(START + 1000 + RECENT_MS + 1, 'https://app.test/c', 'push'), null));
-  // Still waiting, but too long after it.
-  assert.ok(nav.page(changed(START + 1000 + CAUSE_MS + 1, 'https://app.test/d', 'push'), click));
+  // A slow single-page app: a while after the click, still the click's.
+  assert.equal(nav.page(changed(START + 1000 + RECENT_MS + 1, 'https://app.test/c', 'push'), null), null);
+  assert.equal(nav.page(changed(START + 1000 + CAUSE_MS + 1, 'https://app.test/d', 'push'), click), null);
+  assert.equal(nav.page(changed(START + 1000 + FOLD_MS - 1, 'https://app.test/d2', 'push'), null), null);
+  // A new page loaded long after it, with no step (an address typed): a step.
+  assert.ok(nav.page(arrived(START + 30000, 'https://app.test/e'), null));
+});
+
+test('a page change long after a click is a step of its own (a session that expired, a timer)', () => {
+  const nav = tracker();
+  nav.userStep({ t: START + 1000, kind: 'click' });
+  assert.ok(nav.page(changed(START + 1000 + 8000, 'https://app.test/login?session=expired', 'push'), null));
+});
+
+test('a new page ends the last click\'s reach: what that page does by itself later is its own', () => {
+  const nav = tracker();
+  nav.userStep({ t: START + 1000, kind: 'click' });
+  // The link's page loads, its navigation begun at once: the click's.
+  assert.equal(nav.page(arrived(START + 1050, 'https://app.test/next'), null), null);
+  // That page's own push, seconds later and still within the click's reach: its own.
+  assert.ok(nav.page(changed(START + 1050 + RECENT_MS + 500, 'https://app.test/next?auto=1', 'push'), null));
+});
+
+test('a route change from a keyboard shortcut, with no click near it, is a step', () => {
+  const nav = tracker();
+  nav.userStep({ t: START + 1000, kind: 'click' });
+  // Escape pressed well after the last click: no step of the person's caused it.
+  assert.ok(nav.page(changed(START + 1000 + FOLD_MS + 1, 'https://app.test/fold?shortcut=1', 'push'), null));
+});
+
+test('the page a submitted form loads within a few seconds is that submit', () => {
+  const nav = tracker();
+  nav.userStep({ t: START + 1000, kind: 'submit' });
+  assert.equal(nav.page(arrived(START + 1000 + 1200, 'https://app.test/done'), null), null);
+  const late = tracker();
+  late.userStep({ t: START + 1000, kind: 'submit' });
+  assert.ok(late.page(arrived(START + 1000 + SUBMIT_LOAD_MS + 1, 'https://app.test/done'), null));
 });
 
 test('an in-app back button is its click; the browser’s back button is a step', () => {

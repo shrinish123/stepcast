@@ -128,8 +128,10 @@ From a terminal or an AI agent, with the browser open:
 ```sh
 stepcast start --match localhost:3000   # record the first tab whose URL contains this
 stepcast start --video                  # the active tab, with a video of it
+stepcast start --no-redact              # redaction off: every value as the page had it
 stepcast mark "Submitted the signup form"
 stepcast stop                           # prints the report path(s)
+stepcast stop --title "Checkout fails" --description "Pay does nothing"   # heads the report
 stepcast open                           # opens the latest report
 stepcast open <session>                 # opens one session's report
 stepcast open --print                   # prints the latest report's path, opens nothing
@@ -146,6 +148,12 @@ prints its path.
 
 Each `stepcast start` records one more tab. The popup does not: its Start
 button stays off while any tab is being recorded.
+
+The popup's Stop has an optional title and description beside it, and
+`stepcast stop` takes them as `--title` and `--description` (the MCP tool as
+`title` and `description`). The report shows the title as its heading, in
+place of the page's, and the description under it as plain text; both are
+redacted as the recording is.
 
 `stepcast start` without `--match` records the active tab. It returns once the
 extension has started recording (or failed to, with the reason), within about
@@ -260,15 +268,40 @@ one-time codes, auth headers and cookies, API keys and tokens, card numbers)
 and Indian identifiers (Aadhaar, PAN, UPI PINs, bank account numbers), but it
 works by names and patterns and cannot know every format. Review a report
 before you share it. Screenshots and the video are pictures of the page and are
-not redacted. What was typed into form fields is hidden in screenshots: just
-for the moment of each capture, a stylesheet that only the extension can add
-(not part of the page, and gone right after) shows text fields as dots and
-hides the value of selects and date fields. A screenshot is skipped (the
-report says so) when the page does not take that stylesheet in time, and
+not redacted. In screenshots a form field shows its text only when it is
+neither secret (a password, a card number, a one-time code: the fields whose
+steps say `[redacted]`) nor holds a value that could be one. Just for the
+moment of each capture, a stylesheet that only the extension can add (not
+part of the page, and gone right after) draws the text of every other field
+transparent, selected text included, and hides the value of such selects and
+date fields. Could be one is a deliberately broad check, not the host's
+redaction: a run of 6 or more digits (spaces, dots, dashes and slashes
+between them do not count), a long mix of letters and digits, `name=` or
+`name:` with a secret-looking name, an address with a query string or a
+password, a known token prefix or a credential after `Bearer`, or more than
+20,000 characters. So a search
+box with "blue mug" or "TE-40514" shows what was searched, while a phone
+number or an order ID in a plain field stays covered, and so does a field
+the extension could not check in time. A screenshot is skipped
+(the report says so) when the page does not take that stylesheet in time, and
 without the debugger also when the tab does not paint with it (a hidden
 window). It cannot reach fields inside web components (shadow roots) or rich
 editors, and the video is not covered (its frames from the moment of a
-screenshot show the dots).
+screenshot show the secret fields blank).
+
+### Redaction off
+
+For a test account, when whoever reads the report may see everything, a
+recording can be made with redaction off: turn off "Hide secrets" in the
+popup (for that recording only: the popup never stores it, so it is on again
+for the next one), run `stepcast start
+--no-redact`, or pass `redact: false` to the MCP `start_recording` tool.
+Nothing is masked then: steps, the replay, screenshots, requests (headers,
+cookies, bodies), URLs and titles are saved as the page had them, without any
+redaction work. The report says "Secrets are not hidden in this report", the
+session's `meta.json` has `"redacted": false`, and the MCP `get_summary` says
+so too. The replay is still rebuilt from the parts it knows, which keeps the
+page's scripts and event handlers out of the report.
 
 Requests for `data:` and `blob:` URLs, whose address is the content itself, and
 requests to or from other extensions' pages are not recorded.
@@ -360,7 +393,9 @@ manager for agent work, or turn off its inline menu on the site being tested.
 `debugger` (record the tab), `nativeMessaging` (talk to the stepcast app),
 `scripting` (the step listener, the console script without the debugger, and
 the field covering for screenshots), `offscreen` and `tabCapture` (video),
-`storage`, `webRequest` (network requests without the debugger; only observed,
+`storage`, `webNavigation` (how the recorded tab reached each page: typed in
+the address bar, a link, a form, a bookmark, a redirect, a reload, back or
+forward), `webRequest` (network requests without the debugger; only observed,
 never blocked or changed, and only for a tab being recorded without it), and
 access to all sites (`<all_urls>`: record any tab, and capture it without the
 debugger).
@@ -408,7 +443,7 @@ How the tab is filmed:
   where Chrome refuses it](#pages-where-chrome-refuses-the-debugger), and does
   not come back with the debugger.
 
-Either way the extension encodes WebM (VP9, or VP8 where Chrome has no VP9
+Either way the extension encodes WebM (VP8, or VP9 where Chrome has no VP8
 encoder) at most 1,280 × 800 pixels and 1 Mbit/s, in an offscreen document, and
 streams it to the host a second at a time; the host appends it to `video.webm`
 as it comes, so a recording cut short keeps the video up to its last second.
@@ -418,8 +453,9 @@ session is still recorded, and the report says where the video stops.
 
 Measured with headless Chrome for Testing recording an article page (1,440 ×
 753 pixels at a device scale of 2) with one click, typing or scroll a second, so
-a step and its screenshot every few seconds. A video takes about 1.3 to 2.2 MB
-a minute:
+a step and its screenshot every few seconds. These figures were measured with
+VP9; the VP8 video now used comes out about a fifth to a third larger. A video
+took about 1.3 to 2.2 MB a minute:
 
 | Session | `video.webm` | Screenshots (WebP) | `report.html` |
 |---|---|---|---|
@@ -549,7 +585,7 @@ Limits:
   Google Fonts). What
   the page had loaded before recording started is not there, so the first
   page shows empty boxes for those images and its text in another font; the
-  report says so. Without the debugger the replay gets none of these. An
+  report's Info pane says so. Without the debugger the replay gets none of these. An
   image whose address holds a secret (a signed URL) is left out. An asset
   takes at most 1 MB, and a session's at most 8 MB of the replay's 64 MB.
   Not included either: images loaded by another origin's stylesheet, and SVG
@@ -630,7 +666,7 @@ Tools:
 
 | Tool | What it does |
 |---|---|
-| `start_recording` | Starts recording the tab whose URL contains `match`, or the active tab; `video: true` adds a video of it (not redacted, off by default) |
+| `start_recording` | Starts recording the tab whose URL contains `match`, or the active tab; `video: true` adds a video of it (not redacted, off by default); `redact: false` records with redaction off (on by default) |
 | `add_note` | Adds a note to the step list (`stepcast mark`) |
 | `stop_recording` | Stops, builds the reports, returns their paths, the sessions saved without one (name, folder and reason), and each session's counts |
 | `list_sessions` | Saved sessions, newest first, with start time, URL, title, report and whether each is complete |
@@ -708,11 +744,11 @@ change both pins, run `npm install` and `npm run vendor:rrweb` in
 `extension/`, and review the diff; the extension's tests fail while the
 copies differ from the pinned packages.
 
-The report embeds two fonts as small subsets, so it looks the same offline and
-loads nothing: Manrope (SIL Open Font License 1.1) and Material Symbols
-Outlined (Apache License 2.0). They are kept in `templates/vendor/fonts` with
-their licences; `templates/vendor/fonts/build.sh` rebuilds them from pinned
-sources and lists the icons by codepoint.
+The report embeds one font, a small subset of Material Symbols Outlined
+(Apache License 2.0), so it looks the same offline and loads nothing; its text
+is in the system's sans-serif. The font is kept in `templates/vendor/fonts`
+with its licence; `templates/vendor/fonts/build.sh` rebuilds it from a pinned
+source and lists the icons by codepoint.
 
 ## License
 

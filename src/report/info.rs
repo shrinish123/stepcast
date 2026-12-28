@@ -15,6 +15,8 @@ const UNKNOWN: &str = "not recorded";
 /// A group of rows under a heading.
 pub struct InfoGroup {
     pub title: &'static str,
+    /// The heading's element id, for a group the page links to.
+    pub id: Option<&'static str>,
     pub rows: Vec<InfoRow>,
 }
 
@@ -23,6 +25,8 @@ pub struct InfoRow {
     pub value: String,
     /// A second line, smaller: a change during the session, an address.
     pub detail: Option<String>,
+    /// The value is machine text (an id, a command), shown as code.
+    pub code: bool,
 }
 
 impl InfoRow {
@@ -31,7 +35,13 @@ impl InfoRow {
             label,
             value: value.into(),
             detail: None,
+            code: false,
         }
+    }
+
+    fn code(mut self) -> Self {
+        self.code = true;
+        self
     }
 
     fn detail(mut self, detail: Option<String>) -> Self {
@@ -47,16 +57,70 @@ pub fn groups(rec: &Recording) -> Vec<InfoGroup> {
     vec![
         InfoGroup {
             title: "Environment",
+            id: None,
             rows: browser_rows(rec, env, any),
         },
         InfoGroup {
             title: "Page",
+            id: None,
             rows: page_rows(rec, env),
         },
         InfoGroup {
             title: "Recording",
+            id: None,
             rows: recording_rows(rec, env, any),
         },
+        InfoGroup {
+            title: "Redaction",
+            id: Some(REDACTION_ID),
+            rows: redaction_rows(rec),
+        },
+    ]
+}
+
+/// How an agent reads the session `session`: by its id, with stepcast's
+/// MCP server.
+pub fn agent_group(session: &str) -> InfoGroup {
+    InfoGroup {
+        title: "Agent",
+        id: None,
+        rows: vec![
+            InfoRow::new("Session id", session).code(),
+            InfoRow::new("MCP server", "claude mcp add stepcast -- stepcast mcp")
+                .code()
+                .detail(Some(
+                    "Adds it to Claude Code. Other agents run stepcast mcp as a local MCP server.".into(),
+                )),
+        ],
+    }
+}
+
+/// The id of the Info pane's Redaction heading, which the footer links to.
+pub const REDACTION_ID: &str = "info-redaction";
+
+/// What was redacted before anything was saved, in more detail than the
+/// footer's sentence (which says what is not). The replay's masking is said
+/// on its own row, under Recording.
+fn redaction_rows(rec: &Recording) -> Vec<InfoRow> {
+    if rec.unredacted {
+        return vec![InfoRow::new(
+            "Redaction",
+            "Off for this recording: every value is as the page had it",
+        )];
+    }
+    vec![
+        InfoRow::new(
+            "Values redacted",
+            rec.redactions.map_or_else(|| UNKNOWN.into(), super::text::count),
+        ),
+        InfoRow::new(
+            "Redacted",
+            "Secrets in headers, URLs, request and response bodies and console text, before anything was saved",
+        ),
+        InfoRow::new(
+            "Before sharing",
+            "Look the report over: redaction finds known kinds of secrets, not every one",
+        ),
     ]
 }
 
@@ -174,7 +238,7 @@ fn recording_rows(rec: &Recording, env: &Environments, any: Option<&Environment>
     let offset = any.and_then(|e| e.utc_offset_minutes);
     let mut rows = vec![
         InfoRow::new("Started", local_time(rec.started_at, offset)),
-        InfoRow::new("Ended", local_time(rec.ended_at, offset)),
+        InfoRow::new("Ended", ended_time(rec.started_at, rec.ended_at, offset)),
         InfoRow::new("Duration", relative(rec.ended_at, rec.started_at)),
     ];
     rows.push(InfoRow::new("Captured", capture(rec)).detail(capture_detail(rec)));
@@ -300,6 +364,20 @@ fn replay_row(rec: &Recording) -> InfoRow {
             }
         ));
     }
+    // stepcast makes no request the page did not, so the replay has a copy
+    // only of what the page loaded while it was recorded with the debugger.
+    if !rec.unredacted {
+        notes.push(
+            "what was typed into secret fields (passwords, card numbers, one-time codes) is masked, as in \
+             the steps, and its text is redacted as best it can"
+                .to_string(),
+        );
+    }
+    notes.push(
+        "images, fonts and stylesheets the page loaded before recording started, or without \
+         Chrome's debugger, show as empty boxes"
+            .to_string(),
+    );
     let value = format!("Recorded, {} events", super::text::count(replay.events));
     let mut row = InfoRow::new("Replay", value);
     if !notes.is_empty() {
@@ -312,13 +390,13 @@ fn replay_row(rec: &Recording) -> InfoRow {
     row
 }
 
-fn software(s: &Software) -> String {
+pub(super) fn software(s: &Software) -> String {
     format!("{} {}", s.name, s.version).trim().to_string()
 }
 
 /// The platform as people name it: Chrome reports Windows 11 as Windows 13
 /// and up, and Windows 10 as 1 to 10.
-fn operating_system(os: &Software) -> String {
+pub(super) fn operating_system(os: &Software) -> String {
     let major = os.version.split('.').next().and_then(|m| m.parse::<u32>().ok());
     if os.name.eq_ignore_ascii_case("windows") {
         let name = match major {
@@ -367,6 +445,17 @@ fn connection(c: &Connection) -> Option<String> {
         parts.push(format!("{rtt:.0} ms round trip"));
     }
     (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// When the recording ended, without the date when it is the day it
+/// started: `10:01:40 (UTC+05:30)`. The Started row has the date.
+fn ended_time(start: Millis, end: Millis, offset_minutes: Option<i32>) -> String {
+    let started = local_time(start, offset_minutes);
+    let ended = local_time(end, offset_minutes);
+    match (started.split_once(' '), ended.split_once(' ')) {
+        (Some((day, _)), Some((same, time))) if day == same && started != UNKNOWN => time.to_string(),
+        _ => ended,
+    }
 }
 
 /// `2026-12-25 14:03:21 (UTC+05:30)`: the time where it was recorded, or in

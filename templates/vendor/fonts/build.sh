@@ -1,10 +1,10 @@
 #!/bin/sh
-# Rebuilds the two fonts the report embeds, as small subsets, from Google's
-# sources at the pinned commits below. Needs fonttools 4.69.1 and brotli
+# Rebuilds the icon font the report embeds, as a small subset, from Google's
+# source at the pinned commit below. Needs fonttools 4.69.1 and brotli
 # (`pip install fonttools==4.69.1 brotli`): another version may write other
 # bytes. Run it from anywhere; it writes
-# manrope.woff2 and icons.woff2 beside itself. Review the diff in size: the
-# report carries both, as base64, in every file.
+# icons.woff2 beside itself. Review the diff in size: the report carries it,
+# as base64, in every file.
 #
 # To add an icon, find its codepoint in the .codepoints file next to the font
 # in google/material-design-icons, add it to ICONS below with its name, run
@@ -20,8 +20,6 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
-# google/fonts at b31870aff700ab7a1d74fa0c6887d95beb9e0037 (ofl/manrope).
-MANROPE=https://github.com/google/fonts/raw/b31870aff700ab7a1d74fa0c6887d95beb9e0037/ofl/manrope/Manrope%5Bwght%5D.ttf
 # google/material-design-icons at 10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7 (variablefont).
 SYMBOLS=https://github.com/google/material-design-icons/raw/10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7/variablefont/MaterialSymbolsOutlined%5BFILL,GRAD,opsz,wght%5D.ttf
 
@@ -89,23 +87,12 @@ f729 bottom_panel_open
 "
 UNICODES=$(printf '%s\n' "$ICONS" | awk 'NF { printf "%sU+%s", sep, $1; sep = "," }')
 
-curl -sSfL -o "$WORK/manrope.ttf" "$MANROPE"
 curl -sSfL -o "$WORK/symbols.ttf" "$SYMBOLS"
-# The sources as they were at those commits; anything else stops the build.
+# The source as it was at that commit; anything else stops the build.
 (cd "$WORK" && shasum -a 256 -c - <<'SUMS'
-3ae11c49db0455a3cc33e37d380f20fdb8c7f8b41dc07625c177e3d87a9d6ae6  manrope.ttf
 f7837ba8573d9a7a74931618ced8307bc81f96d49af296bf6c8052c772ed5282  symbols.ttf
 SUMS
 )
-
-# Manrope: weights 400 to 600 (the report uses no others), Latin and the
-# punctuation stepcast writes, with tabular figures. Name records are all
-# kept: they carry the copyright and the licence.
-fonttools varLib.instancer -q "$WORK/manrope.ttf" wght=400:600 -o "$WORK/manrope-400-600.ttf"
-pyftsubset "$WORK/manrope-400-600.ttf" \
-  --unicodes="U+0020-007E,U+00A0-00FF,U+2010-2027,U+2030-203A,U+2190-2193,U+2212,U+20AC,U+2122" \
-  --layout-features+=tnum --name-IDs='*' --no-hinting --desubroutinize \
-  --flavor=woff2 --output-file="$HERE/manrope.woff2"
 
 # Material Symbols Outlined at the design system's settings (FILL 0, wght
 # 200, GRAD 0, opsz 24), made static, with only the icons above.
@@ -126,4 +113,4 @@ names.setName("https://www.apache.org/licenses/LICENSE-2.0", 14, 3, 1, 0x409)
 font.save(path)
 PY
 
-ls -l "$HERE/manrope.woff2" "$HERE/icons.woff2"
+ls -l "$HERE/icons.woff2"

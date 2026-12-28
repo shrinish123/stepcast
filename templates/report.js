@@ -36,65 +36,37 @@
     themeSwitch.hidden = false;
   }
 
-  // Click a screenshot to see it at full width; click again to shrink it.
-  document.addEventListener('click', (event) => {
-    const button = event.target.closest('.shot-button');
-    if (button) {
-      button.setAttribute('aria-pressed', String(button.getAttribute('aria-pressed') !== 'true'));
+  // The pane and the player in sight are kept in the address's query
+  // (?pane=network&media=video), as the panes keep their filters, so a view
+  // survives a reload and can be shared. A file:// page keeps its query too.
+  const params = new URLSearchParams(location.search);
+  // <url-state> (the same as in templates/panels.js; extension/test/url-state.test.js)
+  /**
+   * Sets each key of `values` in the query, taking out the empty ones.
+   * `dropHash` for a choice the reader made: a row the address pointed to
+   * must not pull the view back to its pane on a reload.
+   */
+  function setParams(values, dropHash = false) {
+    const query = new URLSearchParams(location.search);
+    for (const [key, value] of Object.entries(values)) {
+      if (value) {
+        query.set(key, value);
+      } else {
+        query.delete(key);
+      }
     }
-  });
-
-  // Show the recording time in the reader's own time zone; UTC stays in the tooltip.
-  for (const time of document.querySelectorAll('time[datetime]')) {
-    const local = new Date(time.dateTime);
-    if (!Number.isNaN(local.getTime())) {
-      time.textContent = local.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+    const search = query.toString();
+    const hash = dropHash ? '' : location.hash;
+    if (search === location.search.slice(1) && hash === location.hash) {
+      return;
+    }
+    try {
+      history.replaceState(history.state, '', `${location.pathname}${search ? `?${search}` : ''}${hash}`);
+    } catch {
+      // A page that may not change its address: the view lasts until it is closed.
     }
   }
-
-  // Filters above the network and console tables. Without scripts they stay hidden
-  // and every row shows.
-  const filters = [];
-  for (const box of document.querySelectorAll('.filters')) {
-    const rows = Array.from(document.getElementById(box.dataset.rows).rows);
-    const text = box.querySelector('.filter-text');
-    const problems = box.querySelector('.filter-problems');
-    const count = box.querySelector('.filter-count');
-    const searchable = new Map();
-    const textOf = (row) => {
-      if (!searchable.has(row)) {
-        const cells = Array.from(row.querySelectorAll('.s'), (cell) => cell.textContent);
-        // A long URL is shortened on screen; search all of it.
-        if (row.dataset.url) {
-          cells.push(row.dataset.url);
-        }
-        searchable.set(row, cells.join(' ').toLowerCase());
-      }
-      return searchable.get(row);
-    };
-    const apply = () => {
-      const query = text.value.trim().toLowerCase();
-      let shown = 0;
-      for (const row of rows) {
-        const show = (!problems.checked || row.classList.contains('bad'))
-          && (query === '' || textOf(row).includes(query));
-        row.hidden = !show;
-        shown += show ? 1 : 0;
-      }
-      count.textContent = shown === rows.length ? '' : `Showing ${shown} of ${rows.length}`;
-    };
-    const set = (onlyProblems) => {
-      text.value = '';
-      problems.checked = onlyProblems;
-      apply();
-    };
-    text.addEventListener('input', apply);
-    problems.addEventListener('change', apply);
-    box.hidden = false;
-    filters.push({ section: box.closest('section'), set });
-  }
-  const filterOf = (element) => filters.find(({ section }) => section.contains(element));
-
+  // </url-state>
 
   // The devtools panel beside the player: Steps, Console, Network and Info,
   // one pane at a time under tabs. Without scripts every pane shows, one
@@ -118,9 +90,28 @@
     for (const [id, pane] of panes) {
       pane.element.hidden = id !== name;
     }
+    // Also when a link or the panels' own code showed it: the address says
+    // what is in sight.
+    setParams(viewParams());
     // The row the playhead is at, in sight in the pane just shown.
     place(panes.get(name));
     follow(panes.get(name), true);
+  };
+
+  /** The pane and the player in sight, as the query keeps them: empty for the first of each. */
+  const viewParams = () => ({
+    pane: shownPane === devtoolsTabs[0]?.getAttribute('aria-controls') ? '' : shownPane ?? '',
+    media: shown === mediaPanels[0]?.id ? '' : shown ?? '',
+  });
+
+  /** A pane or a player the reader chose: shown, and kept in the address without its hash. */
+  const choosePane = (name) => {
+    selectPane(name);
+    setParams(viewParams(), true);
+  };
+  const chooseMedia = (id) => {
+    selectMedia(id);
+    setParams(viewParams(), true);
   };
 
   /** The pane holding `element`, if any. */
@@ -672,10 +663,13 @@
     switcher.addEventListener('click', (event) => {
       const tab = event.target.closest('.media-tab');
       if (tab) {
-        selectMedia(tab.getAttribute('aria-controls'));
+        chooseMedia(tab.getAttribute('aria-controls'));
       }
     });
-    tabKeys(switcher, mediaTabs, () => shown, selectMedia);
+    tabKeys(switcher, mediaTabs, () => shown, chooseMedia);
+    if (mediaPanels.some((panel) => panel.id === params.get('media'))) {
+      selectMedia(params.get('media'));
+    }
   }
 
   if (media) {
@@ -684,21 +678,14 @@
     });
   }
 
-  /** A tab's name for screen readers: "Console, 5 messages, 2 errors". */
+  /** A tab's name for screen readers: "Console, 2 errors". */
   const labelTab = (tab) => {
-    const words = (text) => (text ?? '').split(' ');
-    const said = (chip, [one, many]) => {
-      const n = Number(chip.textContent.replace(/,/g, ''));
-      return `${chip.textContent} ${n === 1 ? one : many}`;
-    };
     const parts = [tab.dataset.label];
-    const total = tab.querySelector('[data-count]');
-    if (total && tab.dataset.nouns) {
-      parts.push(said(total, words(tab.dataset.nouns)));
-    }
     const bad = tab.querySelector('[data-problems]');
     if (bad && !bad.hidden && tab.dataset.problemNouns) {
-      parts.push(said(bad, words(tab.dataset.problemNouns)));
+      const [one, many] = tab.dataset.problemNouns.split(' ');
+      const n = Number(bad.textContent.replace(/,/g, ''));
+      parts.push(`${bad.textContent} ${n === 1 ? one : many}`);
     }
     tab.setAttribute('aria-label', parts.join(', '));
   };
@@ -717,25 +704,17 @@
     for (const tab of devtoolsTabs) {
       labelTab(tab);
     }
-    devtools.classList.add('tabbed');
     devtools.querySelector('.devtools-bar').hidden = false;
-    // Beside the player, the panel is as tall as it (within the window), so
-    // their bottoms line up.
-    if (media) {
-      new ResizeObserver(([entry]) => {
-        devtools.style.setProperty('--media-h', `${Math.round(entry.borderBoxSize?.[0]?.blockSize ?? media.offsetHeight)}px`);
-      }).observe(media);
-    }
     shownPane = null;
-    selectPane(devtoolsTabs[0]?.getAttribute('aria-controls'));
+    selectPane(panes.has(params.get('pane')) ? params.get('pane') : devtoolsTabs[0]?.getAttribute('aria-controls'));
     const tabList = devtools.querySelector('.devtools-tabs');
     tabList.addEventListener('click', (event) => {
       const tab = event.target.closest('[role="tab"]');
       if (tab) {
-        selectPane(tab.getAttribute('aria-controls'));
+        choosePane(tab.getAttribute('aria-controls'));
       }
     });
-    tabKeys(tabList, devtoolsTabs, () => shownPane, selectPane);
+    tabKeys(tabList, devtoolsTabs, () => shownPane, choosePane);
 
     // Full width below the player, or beside it.
     const widen = devtools.querySelector('.devtools-widen');
@@ -750,13 +729,70 @@
       });
     }
 
+    // The divider: the panel's width beside the player, between 400px and
+    // what leaves the player 320px, kept for the next report.
+    const resizer = devtools.querySelector('.devtools-resizer');
+    if (resizer) {
+      const root = document.documentElement;
+      /** The divider's value for screen readers: the panel's width, and its range. */
+      const showWidth = (width, max) => {
+        resizer.setAttribute('aria-valuemin', '400');
+        resizer.setAttribute('aria-valuemax', String(Math.max(400, max)));
+        resizer.setAttribute('aria-valuenow', String(width));
+      };
+      showWidth(Math.round(devtools.getBoundingClientRect().width), Math.round(devtools.closest('main').getBoundingClientRect().width - 320));
+      const setWidth = (px) => {
+        // The two columns are the page's own (templates/report.html).
+        const max = Math.round(devtools.closest('main').getBoundingClientRect().width - 320);
+        const width = Math.round(Math.min(Math.max(px, 400), max));
+        root.style.setProperty('--devtools-w', `${width}px`);
+        showWidth(width, max);
+        try {
+          localStorage.setItem('stepcast-devtools-width', String(width));
+        } catch {
+          // No storage: the width holds for this visit only.
+        }
+      };
+      resizer.addEventListener('pointerdown', (event) => {
+        event.preventDefault();
+        resizer.setPointerCapture(event.pointerId);
+        resizer.classList.add('dragging');
+        root.classList.add('resizing');
+        const right = devtools.getBoundingClientRect().right;
+        const move = (e) => setWidth(right - e.clientX);
+        const up = () => {
+          resizer.removeEventListener('pointermove', move);
+          resizer.classList.remove('dragging');
+          root.classList.remove('resizing');
+        };
+        resizer.addEventListener('pointermove', move);
+        resizer.addEventListener('pointerup', up, { once: true });
+        resizer.addEventListener('pointercancel', up, { once: true });
+      });
+      resizer.addEventListener('keydown', (event) => {
+        const now = devtools.getBoundingClientRect().width;
+        const to = { ArrowLeft: now + 32, ArrowRight: now - 32, Home: 400, End: Infinity }[event.key];
+        if (to === undefined) return;
+        event.preventDefault();
+        setWidth(to);
+      });
+      resizer.addEventListener('dblclick', () => {
+        root.style.removeProperty('--devtools-w');
+        try {
+          localStorage.removeItem('stepcast-devtools-width');
+        } catch {
+          // Nothing kept.
+        }
+      });
+    }
+
     devtools.addEventListener('click', (event) => {
       const row = event.target.closest('[data-at]');
       if (!row || !devtools.contains(row)) {
         return;
       }
       // A row's time seeks; so does a click anywhere on a step's row, apart
-      // from its links and the screenshot buttons.
+      // from its links.
       const onSeek = event.target.closest('.seek');
       const onStep = row.matches('.timeline li') && !event.target.closest('a, button, summary, input, label');
       if (onSeek || onStep) {
@@ -772,9 +808,6 @@
       return;
     }
     selectPane(pane.element.id);
-    if (row.hidden) {
-      filterOf(row)?.set(false);
-    }
     pane.scrolledAt = performance.now();
     row.scrollIntoView({ block: 'center' });
     if (row.dataset.at !== undefined) {
@@ -783,9 +816,9 @@
   };
 
   // Opens the row the address points to, even if a filter hid it, showing
-  // its pane first. A timeline row (a screenshot an unchanged one links to)
-  // is only shown. A link to a pane shows it; to a media panel the switch
-  // hides, that one.
+  // its pane first. A link to a pane shows it; to a media panel the switch
+  // hides, that one; to a heading in a pane (the footer's "About
+  // redaction"), that pane, scrolled to the heading.
   const reveal = () => {
     const target = location.hash ? document.getElementById(location.hash.slice(1)) : null;
     if (!target) {
@@ -808,10 +841,18 @@
           devtools.scrollIntoView({ block: 'start' });
         }
       }
+      if (pane && target !== pane.element) {
+        pane.scrolledAt = performance.now();
+        target.scrollIntoView({ block: 'start' });
+        target.focus({ preventScroll: true });
+        // On a reload the browser puts back where the page was scrolled
+        // once it has loaded, and that can carry the heading out of the
+        // pane's sight: scroll to it again then.
+        if (document.readyState !== 'complete') {
+          window.addEventListener('load', () => requestAnimationFrame(() => target.scrollIntoView({ block: 'start' })), { once: true });
+        }
+      }
       return;
-    }
-    if (target.hidden) {
-      filterOf(target)?.set(false);
     }
     const details = target.querySelector('details');
     if (details) {
@@ -836,18 +877,27 @@
       }
       return;
     }
-    // The failed requests and console errors tiles show only those; the
-    // requests tile shows every request again.
-    const tile = event.target.closest('a.stat');
-    if (tile) {
-      filterOf(document.getElementById(tile.hash.slice(1)))?.set(tile.hasAttribute('data-problems'));
-      if (location.hash === tile.hash) {
-        reveal();
-      }
+    // The footer's link works every time too.
+    const link = event.target.closest('footer a');
+    if (link && location.hash === link.hash) {
+      reveal();
     }
   });
-  window.addEventListener('hashchange', reveal);
+  // A link or Back went to another hash: show it, then write the view
+  // into the address, as Back may have brought an older query with it.
+  // Back between two entries with the same hash fires popstate only.
+  const followHistory = () => {
+    reveal();
+    setParams(viewParams());
+  };
+  window.addEventListener('hashchange', followHistory);
+  window.addEventListener('popstate', followHistory);
   reveal();
+  setParams(viewParams());
+  // The panes and the player are shown by this script now: theme.js's
+  // first-paint stand-ins go (see templates/report.html).
+  delete document.documentElement.dataset.pane;
+  delete document.documentElement.dataset.media;
 
   /**
    * window.stepcast, for the panes' own code (a pane is a section in
@@ -866,7 +916,6 @@
    *   stays marked as current until the player gets there.
    * - selectPane(name), selectRow(row): show a pane; show a row in its
    *   pane, scroll to it and seek to it.
-   * - setCount(name, count, problems): the numbers on a pane's tab.
    * - now(): where the player in sight is, or null before it says.
    * - pane(): the name of the pane in sight.
    *
@@ -884,25 +933,51 @@
     seek,
     selectPane,
     selectRow,
-    setCount(name, count, problems = 0) {
-      const tab = devtoolsTabs.find((t) => t.getAttribute('aria-controls') === name);
-      const total = tab?.querySelector('[data-count]');
-      if (total) {
-        total.textContent = Number(count).toLocaleString('en-US');
-      }
-      const bad = tab?.querySelector('[data-problems]');
-      if (bad) {
-        bad.textContent = Number(problems).toLocaleString('en-US');
-        bad.hidden = !problems;
-      }
-      if (tab) {
-        labelTab(tab);
-      }
-    },
     now: () => lastAt,
     pane: () => shownPane,
   };
   document.dispatchEvent(new Event('stepcast:ready'));
+
+  // Without a replay or a video, the screenshots stand in for a player: a
+  // moment shows the first screenshot taken at or after it (a step's is
+  // taken once the page settled after it), else the last one.
+  const shotsPanel = document.getElementById('shots');
+  if (shotsPanel) {
+    const frames = Array.from(shotsPanel.querySelectorAll('img[data-times]'), (img) => ({
+      img,
+      times: img.dataset.times.split(' ').map(Number).filter(Number.isFinite),
+    }));
+    let at = null;
+    const player = {
+      moved: () => {},
+      show(moment) {
+        let pick = null;
+        let best = Infinity;
+        for (const frame of frames) {
+          for (const time of frame.times) {
+            if (time >= moment - 0.5 && time < best) {
+              best = time;
+              pick = frame;
+            }
+          }
+        }
+        pick ??= frames[frames.length - 1];
+        for (const frame of frames) {
+          frame.img.hidden = frame !== pick;
+        }
+        at = moment;
+        player.moved(at, false);
+      },
+      now: () => at,
+      pause: () => {},
+    };
+    if (frames.length > 0) {
+      player.show(frames[0].times[0] ?? 0);
+      register(shotsPanel.id, player);
+      // From now on this shows one at a time (until now, CSS showed the first).
+      shotsPanel.querySelector('.shots-stage')?.classList.add('ready');
+    }
+  }
 
   if (media) {
     const video = document.getElementById('session-video');

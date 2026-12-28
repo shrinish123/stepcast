@@ -9,33 +9,31 @@ use super::panels;
 use super::replay::{self, Packed, Replay};
 use super::text::{count, truncate};
 use crate::host::video::{SESSION_ENDED, VIDEO_FILE};
-use crate::protocol::{Busy, Element, Millis, Navigation, ShotWait, StepKind, WaitOutcome};
+use crate::protocol::{Element, Millis, Navigation, NavigationSource, StepKind};
 use askama::Template;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
-/// Characters of a URL shown on one line; the details show all that was kept.
-const MAX_URL: usize = 160;
 /// Characters of the page title and address shown at the top.
 const MAX_TITLE: usize = 120;
 const MAX_HEADER_URL: usize = 300;
 const MAX_TIMELINE_TEXT: usize = 300;
-/// Characters of an element name or typed value in a step description.
-const MAX_STEP_NAME: usize = 80;
+/// Characters of a typed value or a page name in a step description.
+pub(super) const MAX_STEP_NAME: usize = 80;
+/// Characters of an element's name in a step's row, cut at a word; the
+/// row's tooltip has the whole description.
+const MAX_SHOWN_NAME: usize = 40;
 /// The heading of a session that has neither a page title nor an address.
-const UNTITLED: &str = "Untitled session";
+pub(super) const UNTITLED: &str = "Untitled session";
 
 /// What email and GitHub take as an attachment.
 const ATTACHMENT_LIMIT: u64 = 25_000_000;
 /// About what a report takes besides its data: its styles and markup, on top
 /// of the fonts and scripts counted as they are.
 const PAGE_OVERHEAD: u64 = 50_000;
-
-/// Shown for values that are unknown or not there.
-const NONE: &str = "—";
 
 /// Screenshot bytes embedded in one report. Past this, screenshots spread
 /// evenly over the session are left out until the rest fit, so a long
@@ -61,12 +59,12 @@ const SCRIPT: &str = include_str!("../../templates/report.js");
 /// Run in the page's head, before it is drawn: puts back the theme the
 /// reader chose in an earlier report, so the page does not flash the other.
 const THEME_SCRIPT: &str = include_str!("../../templates/theme.js");
-/// Manrope and the icons, subset (see `templates/vendor/fonts/README.md`),
-/// embedded so the report looks the same offline and loads nothing.
-const MANROPE: &[u8] = include_bytes!("../../templates/vendor/fonts/manrope.woff2");
+/// The icons, subset (see `templates/vendor/fonts/README.md`), embedded so
+/// the report looks the same offline and loads nothing. Text is in the
+/// system's own sans-serif.
 const ICONS: &[u8] = include_bytes!("../../templates/vendor/fonts/icons.woff2");
 
-/// The `@font-face` rules for the two fonts, as `data:` URLs.
+/// The `@font-face` rule for the icon font, as a `data:` URL.
 static FONT_FACES: LazyLock<String> = LazyLock::new(|| {
     let face = |family: &str, weight: &str, font: &[u8]| {
         format!(
@@ -76,9 +74,7 @@ static FONT_FACES: LazyLock<String> = LazyLock::new(|| {
         )
     };
     [
-        "/* Manrope: SIL Open Font License 1.1. Material Symbols Outlined: Apache License 2.0. */"
-            .to_string(),
-        face("Manrope", "400 600", MANROPE),
+        "/* Material Symbols Outlined: Apache License 2.0. */".to_string(),
         face("Material Symbols Outlined", "200", ICONS),
     ]
     .join("\n")
@@ -91,6 +87,8 @@ const PLAYER_SCRIPT: &str = include_str!("../../templates/replay.js");
 /// The network and console panels' script and styles.
 const PANELS_SCRIPT: &str = include_str!("../../templates/panels.js");
 const PANELS_STYLE: &str = include_str!("../../templates/panels.css");
+/// "Copy for agent": puts the session's brief on the clipboard.
+const AGENT_SCRIPT: &str = include_str!("../../templates/agent.js");
 
 /// `'sha256-…'` for a script, as a Content-Security-Policy names it.
 fn script_hash(script: &str) -> String {
@@ -99,12 +97,22 @@ fn script_hash(script: &str) -> String {
 
 /// The scripts the report runs: its own, and with a replay, rrweb's
 /// replayer and the player that drives it, by their hashes for the policy.
-static SCRIPT_HASHES: LazyLock<String> =
-    LazyLock::new(|| [THEME_SCRIPT, PANELS_SCRIPT, SCRIPT].map(script_hash).join(" "));
-static SCRIPT_HASHES_WITH_REPLAY: LazyLock<String> = LazyLock::new(|| {
-    [THEME_SCRIPT, PANELS_SCRIPT, SCRIPT, RRWEB_REPLAY, PLAYER_SCRIPT]
+static SCRIPT_HASHES: LazyLock<String> = LazyLock::new(|| {
+    [THEME_SCRIPT, PANELS_SCRIPT, SCRIPT, AGENT_SCRIPT]
         .map(script_hash)
         .join(" ")
+});
+static SCRIPT_HASHES_WITH_REPLAY: LazyLock<String> = LazyLock::new(|| {
+    [
+        THEME_SCRIPT,
+        PANELS_SCRIPT,
+        SCRIPT,
+        AGENT_SCRIPT,
+        RRWEB_REPLAY,
+        PLAYER_SCRIPT,
+    ]
+    .map(script_hash)
+    .join(" ")
 });
 
 /// What a report does with the session's video.
@@ -126,8 +134,6 @@ pub struct VideoView {
     /// When the video's first frame was recorded, in milliseconds after the
     /// recording started: a step at `at` is at `at - offset` in the video.
     pub offset: i64,
-    /// "4:05, by tab capture".
-    pub caption: String,
 }
 
 impl VideoView {
@@ -160,23 +166,32 @@ impl askama::filters::HtmlSafe for VideoSrc {}
 #[derive(Template)]
 #[template(path = "report.html", whitespace = "minimize")]
 pub struct ReportPage<'a> {
-    /// The page's title, or its address, or [`UNTITLED`]: never empty.
+    /// The title given at the stop, else the page's title, or its address,
+    /// or [`UNTITLED`]: never empty.
     pub title: String,
+    /// The description given at the stop, as plain text; empty without one.
+    pub description: String,
     pub url: String,
-    /// When recording started, as an RFC 3339 UTC time for `<time datetime>`
-    /// and as the text shown until the page script shows local time.
-    pub recorded: Option<(String, String)>,
     /// Why the session ended, when it was not stopped the normal way.
     pub ended: Option<String>,
     /// Reasons the report may not show everything that happened.
     pub notices: Vec<String>,
-    pub stats: Vec<Stat>,
     pub timeline: Vec<TimelineRow>,
+    /// Failed requests and console errors, marked under the replay's position bar.
+    pub problems: Vec<ProblemMark>,
+    /// The screenshots, shown in the player's place without a replay or a
+    /// video, and left out of the page with one.
+    pub shots: Vec<ShotFrame>,
+    /// The notices about the screenshots, which go with them.
+    shot_notices: Vec<String>,
+    /// Where the header's address links to, when it is http or https.
+    pub url_href: Option<String>,
     /// The network panel's data, packed; see [`panels::network_packed`].
     pub network: String,
     /// The console panel's data, packed; see [`panels::console_packed`].
     pub console: String,
-    /// Failed requests and console problems, for the dots on the tabs.
+    /// Failed requests and console errors listed, for the header's links,
+    /// the tabs and the panes' filters alike: one number on every surface.
     pub failed_requests: usize,
     pub console_problems: usize,
     /// Requests and console messages listed.
@@ -186,6 +201,12 @@ pub struct ReportPage<'a> {
     /// When recording started, in whole milliseconds since the Unix epoch:
     /// the replay's events are timed that way, the rows from the start.
     pub start_ms: i64,
+    /// When recording stopped, the same way: the player runs to it, past
+    /// the replay's last change, so the last steps can be reached.
+    pub end_ms: i64,
+    /// When the replay stopped at its size limit, the same way; past it the
+    /// player says so instead of showing a page that has since changed.
+    pub replay_stopped_ms: Option<i64>,
     /// Where the replay and the video open, in milliseconds after the
     /// recording started; see [`opening_moment`]. `None` opens them at 0.
     pub open_at: Option<i64>,
@@ -195,69 +216,95 @@ pub struct ReportPage<'a> {
     pub video: Option<VideoView>,
     /// The Info pane: where and how the session was recorded.
     pub info: Vec<super::info::InfoGroup>,
-}
-
-pub struct Stat {
-    pub label: &'static str,
-    pub value: String,
-    pub alert: bool,
-    /// The section that lists what the tile counts.
-    pub href: Option<&'static str>,
-    /// Following the link turns on the section's problems-only filter.
-    pub problems: bool,
+    /// The player's shape before it loads: `1280 / 720`, the first viewport
+    /// recorded. `None` when none was.
+    pub stage_ratio: Option<String>,
+    /// Recorded with redaction off: the footer says nothing was redacted.
+    pub unredacted: bool,
+    /// The markdown "Copy for agent" copies; see [`super::brief`].
+    pub brief: String,
 }
 
 pub struct TimelineRow {
     /// When it happened, in whole milliseconds after the recording started,
     /// for seeking the replay and the video.
     pub at: i64,
-    /// Element `id`, for a screenshot that later unchanged ones link to.
-    pub id: Option<String>,
-    /// The `id` of the network or console row with the details, for a
-    /// problem; of the screenshot it repeats, for an unchanged one.
-    pub target: Option<String>,
-    /// What the details link leads to, for screen readers: "request 3", or
-    /// the time of the screenshot an unchanged one repeats.
-    pub target_label: String,
     pub time: String,
-    /// The step number, or a symbol for navigations and problems.
+    /// The step number; empty for a note.
     pub marker: String,
     /// The marker is a step number, read out as "Step 3".
     pub numbered: bool,
-    /// CSS class: step, note, nav, shot or problem.
+    /// CSS class: step or note.
     pub class: &'static str,
     pub title: String,
-    /// Empty when there is nothing more to say.
+    /// The whole title, for the row's tooltip, when `title` cut a long name.
+    pub full_title: Option<String>,
+    /// Empty when there is nothing more to say: "via /callback".
     pub detail: String,
+    /// What the person typed, shown in a chip after `title` ("Entered"),
+    /// followed by `title_after` ("in textbox “Search”"); `None` for every
+    /// other step, and for a value that is a password or holds a redaction.
+    pub typed: Option<String>,
+    pub title_after: String,
+    /// The element as a short selector, after the title: `button#go`,
+    /// `[data-testid=pay]`; empty when the element has neither.
+    pub selector: String,
+}
+
+/// A problem's mark under the replay's position bar: when, what, and the
+/// network or console row with its details.
+pub struct ProblemMark {
+    pub at: i64,
+    pub title: String,
+    pub target: String,
+}
+
+/// A screenshot shown in the player's place when the report has neither a
+/// replay nor a video: a step shows the first one taken at or after it.
+pub struct ShotFrame {
     /// Written out as a `data:` URL while the page renders.
-    pub image: Option<Image>,
+    pub image: Image,
+    /// When it was taken, and when unchanged ones repeated it, in whole ms
+    /// after the recording started, space-separated for `data-times`.
+    pub times: String,
+    /// "After click", for its alt text.
+    pub label: String,
     /// A note's screenshot, which the budget does not thin out.
-    pub pinned: bool,
+    pinned: bool,
 }
 
 impl<'a> ReportPage<'a> {
     /// `image` finds the screenshot a record names; `None` when it is missing.
     pub fn new(rec: &'a Recording, image: &dyn Fn(&str) -> Option<Image>) -> Self {
-        let title = [rec.title.as_str(), rec.url.as_str(), UNTITLED]
-            .into_iter()
-            .find(|text| !text.is_empty())
-            .unwrap_or(UNTITLED);
-        let mut timeline = timeline(rec, image);
+        let title = [
+            rec.given_title.as_str(),
+            rec.title.as_str(),
+            rec.url.as_str(),
+            UNTITLED,
+        ]
+        .into_iter()
+        .find(|text| !text.is_empty())
+        .unwrap_or(UNTITLED);
+        let mut shots = shot_frames(rec, image);
+        let mut shot_notices = skipped_shot_notices(rec);
+        shot_notices.extend(limit_screenshots(&mut shots, MAX_SCREENSHOT_BYTES));
         let mut notices = notices(rec);
-        notices.extend(limit_screenshots(&mut timeline, MAX_SCREENSHOT_BYTES));
-        unlink_pictureless(&mut timeline);
+        notices.extend(shot_notices.iter().cloned());
         Self {
             title: truncate(title, MAX_TITLE),
+            description: rec.description.clone(),
             url: truncate(&rec.url, MAX_HEADER_URL),
-            recorded: utc_time(rec.started_at),
             ended: rec
                 .end_reason
                 .as_deref()
                 .filter(|reason| !reason.is_empty() && *reason != NORMAL_END)
                 .map(end_reason),
             notices,
-            stats: stats(rec),
-            timeline,
+            timeline: timeline(rec),
+            problems: problem_marks(rec),
+            shots,
+            shot_notices,
+            url_href: link_href(&rec.url),
             network: panels::network_packed(rec),
             console: panels::console_packed(rec),
             failed_requests: rec.requests.iter().filter(|r| r.failed()).count(),
@@ -265,12 +312,43 @@ impl<'a> ReportPage<'a> {
             request_count: rec.requests.len(),
             console_count: rec.console.len(),
             rec: std::marker::PhantomData,
+            unredacted: rec.unredacted,
             start_ms: rec.started_at.round() as i64,
+            end_ms: rec.ended_at.max(rec.started_at).round() as i64,
+            replay_stopped_ms: rec
+                .replay
+                .as_ref()
+                .and_then(|meta| meta.stopped_at)
+                .map(|at| at.round() as i64),
             open_at: opening_at(rec, None),
             replay: None,
             video: None,
             info: super::info::groups(rec),
+            stage_ratio: stage_ratio(&rec.environment),
+            brief: super::brief::brief(rec, None),
         }
+    }
+
+    /// Names the session the report is of, `session` as `stepcast mcp`
+    /// knows it: the brief and the Info pane say how an agent reads it.
+    pub fn with_session(mut self, rec: &Recording, session: &str) -> Self {
+        self.brief = super::brief::brief(rec, Some(session));
+        let at = self
+            .info
+            .iter()
+            .position(|group| group.id == Some(super::info::REDACTION_ID))
+            .unwrap_or(self.info.len());
+        self.info.insert(at, super::info::agent_group(session));
+        self
+    }
+
+    /// A replay or a video shows each step's moment: the screenshots stay in
+    /// the session folder (MCP's get_screenshot reads them there), out of
+    /// the page, and so do the notices about them.
+    fn drop_shots(&mut self) {
+        self.shots.clear();
+        let said = std::mem::take(&mut self.shot_notices);
+        self.notices.retain(|notice| !said.contains(notice));
     }
 
     /// Adds the session's replay, as [`replay::load`] read it, and says what
@@ -279,6 +357,14 @@ impl<'a> ReportPage<'a> {
         match replay {
             Replay::None => {}
             Replay::Packed(packed) => {
+                // A replay that stopped early or has gaps does not show every
+                // moment: the screenshots stay, beside it.
+                let meta = rec.replay.as_ref();
+                let whole = packed.skipped == 0
+                    && meta.is_none_or(|meta| meta.stopped_at.is_none() && meta.broken_segments == 0);
+                if whole {
+                    self.drop_shots();
+                }
                 self.notices.extend(replay_notices(rec, &packed));
                 self.open_at = opening_at(rec, Some(&packed.changes));
                 self.replay = Some(packed);
@@ -335,10 +421,10 @@ impl<'a> ReportPage<'a> {
                 relative(end, start)
             ));
         }
+        self.drop_shots();
         self.video = Some(VideoView {
             src,
             offset: (video.started_at - start).round() as i64,
-            caption: format!("{}, by {}", seconds(end - video.started_at), video.source.label()),
         });
         self
     }
@@ -351,14 +437,10 @@ impl<'a> ReportPage<'a> {
     pub fn with_size_notice(mut self, session: &str) -> Self {
         // Base64 makes four bytes of every three.
         let base64 = |bytes: u64| bytes.div_ceil(3) * 4;
-        let shots: u64 = self
-            .timeline
-            .iter()
-            .filter_map(|row| row.image.as_ref())
-            .map(|image| base64(image.size()))
-            .sum();
+        let shots: u64 = self.shots.iter().map(|frame| base64(frame.image.size())).sum();
         let mut data = self.network.len() + self.console.len() + FONT_FACES.len();
         data += SCRIPT.len() + THEME_SCRIPT.len() + PANELS_SCRIPT.len() + PANELS_STYLE.len();
+        data += AGENT_SCRIPT.len() + self.brief.len();
         if let Some(replay) = &self.replay {
             data += replay.embedded_len() + RRWEB_REPLAY.len() + RRWEB_STYLE.len() + PLAYER_SCRIPT.len();
         }
@@ -404,14 +486,9 @@ impl<'a> ReportPage<'a> {
 
 /// What a replay in the report leaves out.
 fn replay_notices(rec: &Recording, packed: &Packed) -> Vec<String> {
-    // stepcast makes no request the page did not, so it has a copy only of
-    // what the page received while the debugger was attached.
-    let mut notices = vec![
-        "The replay shows the images, fonts and stylesheets the page loaded while it was recorded \
-         with Chrome's debugger. What the page had loaded before recording started shows as empty \
-         boxes, and its text in another font."
-            .to_string(),
-    ];
+    // What every replay leaves out (what the page loaded before recording
+    // started) is said in the Info pane: a reader can do nothing about it.
+    let mut notices = Vec::new();
     let meta = rec.replay.as_ref();
     if let Some(stopped) = meta.and_then(|meta| meta.stopped_at) {
         notices.push(format!(
@@ -455,36 +532,39 @@ impl ReportPage<'_> {
         PANELS_STYLE
     }
 
-    /// A summary tile's value, by its label: "1:40.5" for "Duration".
-    fn stat(&self, label: &str) -> &str {
-        self.stats
-            .iter()
-            .find(|stat| stat.label == label)
-            .map_or(NONE, |stat| stat.value.as_str())
+    fn agent_script(&self) -> &'static str {
+        AGENT_SCRIPT
     }
 
-    /// The count on the Steps tab of the panel beside the player.
-    fn step_count(&self) -> &str {
-        self.stat("Steps")
+    /// The brief as a JSON string, safe inside a `<script>` element: no
+    /// `<`, `>` or `&` in it can end the element or start a comment.
+    fn brief_json(&self) -> String {
+        serde_json::to_string(&self.brief)
+            .unwrap_or_default()
+            .replace('<', "\\u003c")
+            .replace('>', "\\u003e")
+            .replace('&', "\\u0026")
     }
 
-    /// Console rows marked as problems, for the dot on the Console tab.
-    fn console_problems(&self) -> usize {
-        self.console_problems
+    /// The page's address beside its title, unless the title is the address.
+    fn shows_url(&self) -> bool {
+        !self.url.is_empty() && self.url != self.title
     }
 
-    /// Failed requests, for the dot on the Network tab.
-    fn network_problems(&self) -> usize {
-        self.failed_requests
+    /// Where the footer's "About redaction" goes: the Info pane's Redaction group.
+    fn redaction_id(&self) -> &'static str {
+        super::info::REDACTION_ID
+    }
+
+    /// A count on a tab, as the header writes it: `2,000`.
+    fn number(&self, n: &usize) -> String {
+        count(*n)
     }
 
     /// The icon class of a timeline row that has no step number.
     fn marker_icon(&self, class: &str) -> &'static str {
         match class {
-            "nav" => "i-arrow-forward",
-            "shot" => "i-camera",
             "note" => "i-edit-note",
-            "problem" => "i-error",
             _ => "i-info",
         }
     }
@@ -497,26 +577,51 @@ impl ReportPage<'_> {
         &FONT_FACES
     }
 
-    /// Whether the steps have a replay or a video beside them to seek.
+    /// Any notice with something to say: an empty one never draws a box.
+    fn has_notices(&self) -> bool {
+        self.notices.iter().any(|notice| !notice.trim().is_empty())
+    }
+
+    /// More than one player: a switch shows one at a time.
+    fn media_count(&self) -> usize {
+        usize::from(self.replay.is_some())
+            + usize::from(self.video.is_some())
+            + usize::from(!self.shots.is_empty())
+    }
+
+    /// Whether the steps have a player beside them to seek: a replay, a
+    /// video, or the screenshots in its place.
     fn has_media(&self) -> bool {
-        self.replay.is_some() || self.video.is_some()
+        self.replay.is_some() || self.video.is_some() || !self.shots.is_empty()
     }
 
     /// What is beside the steps, for its heading and the section link.
     fn media_title(&self) -> &'static str {
-        match (self.replay.is_some(), self.video.is_some()) {
-            (true, true) => "Replay and video",
-            (true, false) => "Replay",
-            _ => "Video",
+        match (
+            self.replay.is_some(),
+            self.video.is_some(),
+            !self.shots.is_empty(),
+        ) {
+            (true, true, _) => "Replay and video",
+            (true, false, true) => "Replay and screenshots",
+            (true, false, false) => "Replay",
+            (false, true, _) => "Video",
+            (false, false, _) => "Screenshots",
         }
     }
 
     /// What a step's time shows: "Show the replay at 1.5s".
     fn media_name(&self) -> &'static str {
-        match (self.replay.is_some(), self.video.is_some()) {
-            (true, true) => "the replay and the video",
-            (true, false) => "the replay",
-            _ => "the video",
+        match (
+            self.replay.is_some(),
+            self.video.is_some(),
+            !self.shots.is_empty(),
+        ) {
+            (true, true, _) => "the replay and the video",
+            (true, false, true) => "the replay and the screenshot",
+            (true, false, false) => "the replay",
+            (false, true, _) => "the video",
+            (false, false, _) => "the screenshot",
         }
     }
 
@@ -592,8 +697,34 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{} {}", count(n), if n == 1 { one } else { many })
 }
 
+/// Screenshots that were not taken: said only while the report shows
+/// screenshots (see [`ReportPage::drop_shots`]).
+fn skipped_shot_notices(rec: &Recording) -> Vec<String> {
+    rec.skipped_shots
+        .iter()
+        .map(|skipped| {
+            format!(
+                "{} not taken: {}.",
+                plural(skipped.count, "screenshot was", "screenshots were"),
+                skipped.reason
+            )
+        })
+        .collect()
+}
+/// The notice of a report of a session recorded with redaction off.
+pub const SECRETS_SHOWN: &str = "Secrets are not hidden in this report.";
+/// The notice of a report the host redacted although the extension recorded
+/// with redaction off (its version does not match the app's).
+pub const SHOTS_UNCOVERED: &str = "The extension recorded with redaction off, so the screenshots may show what was typed in every field. The rest of the report is redacted.";
+
 fn notices(rec: &Recording) -> Vec<String> {
     let mut notices = Vec::new();
+    // First: whoever the report is passed on to must see it before anything else.
+    if rec.unredacted {
+        notices.push(SECRETS_SHOWN.to_string());
+    } else if rec.shots_uncovered {
+        notices.push(SHOTS_UNCOVERED.to_string());
+    }
     if rec.dropped > 0 {
         let events = if rec.dropped == 1 {
             "event was"
@@ -603,6 +734,13 @@ fn notices(rec: &Recording) -> Vec<String> {
         notices.push(format!(
             "The session reached its size limit: {} later {events} not saved, so the report ends early.",
             count(rec.dropped)
+        ));
+    }
+    if rec.child_events_dropped > 0 {
+        notices.push(format!(
+            "The events of the page's frames on other sites and workers reached their share of the session: {} later \
+             ones were not saved.",
+            count(rec.child_events_dropped)
         ));
     }
     if let Some(skipped) = &rec.skipped_lines {
@@ -631,13 +769,7 @@ fn notices(rec: &Recording) -> Vec<String> {
             .iter()
             .map(|stretch| debugger_free_notice(rec, stretch)),
     );
-    notices.extend(rec.skipped_shots.iter().map(|skipped| {
-        format!(
-            "{} not taken: {}.",
-            plural(skipped.count, "screenshot was", "screenshots were"),
-            skipped.reason
-        )
-    }));
+    notices.extend(not_recorded_notice(rec));
     if rec.totals.console_from_extensions > 0 {
         notices.push(format!(
             "{} from other browser extensions' scripts {} left out of the console.",
@@ -714,6 +846,40 @@ fn notices(rec: &Recording) -> Vec<String> {
     notices
 }
 
+/// Which frames on other sites and workers the recording could not
+/// follow, whose requests and console messages are so missing.
+fn not_recorded_notice(rec: &Recording) -> Option<String> {
+    if rec.not_recorded.is_empty() {
+        return None;
+    }
+    let mut said: Vec<String> = rec
+        .not_recorded
+        .iter()
+        .map(|missing| {
+            let what = match &missing.target {
+                Some(target) => format!("a {}", target.describe()),
+                None => "frames on other sites and workers".to_string(),
+            };
+            let times = if missing.count > 1 {
+                format!(" ({} times)", count(missing.count))
+            } else {
+                String::new()
+            };
+            match missing.reason.trim_end_matches('.') {
+                "" => format!("{what}{times}"),
+                reason => format!("{what}{times}: {reason}"),
+            }
+        })
+        .collect();
+    if rec.not_recorded_omitted > 0 {
+        said.push(format!("{} more", count(rec.not_recorded_omitted)));
+    }
+    Some(format!(
+        "The requests and console messages of some frames and workers were not recorded: {}.",
+        said.join("; ")
+    ))
+}
+
 /// Within this much of the start, a stretch without the debugger is taken
 /// to cover the session from its start.
 const FROM_THE_START_MS: Millis = 1000.0;
@@ -738,10 +904,24 @@ fn debugger_free_notice(rec: &Recording, stretch: &model::DebuggerFree) -> Strin
         "{when} without Chrome's debugger: {}. Meanwhile network requests show no response bodies, cookies, sizes \
          or timing breakdown; \
          console messages come from a script in the page (the browser's own messages are missing), \
+         service and shared workers' requests and every worker's console messages were not recorded, \
          screenshots were taken only while the tab was the one showing in its window, \
          and the replay saved none of the page's images and web fonts.",
         stretch.reason
     )
+}
+
+/// The viewport the session started with (else the last one read), as a
+/// CSS aspect-ratio: `1280 / 720`. The page keeps its shape at first paint;
+/// the stage's height is capped by CSS, and a page that changed size later
+/// is scaled to fit inside it.
+fn stage_ratio(env: &model::Environments) -> Option<String> {
+    env.first
+        .iter()
+        .filter_map(|(_, e)| e.viewport)
+        .chain(env.last.iter().filter_map(|(_, _, e)| e.viewport))
+        .find(|size| size.width > 0 && size.height > 0)
+        .map(|size| format!("{} / {}", size.width, size.height))
 }
 
 fn request_id(index: usize) -> String {
@@ -752,73 +932,29 @@ fn console_id(index: usize) -> String {
     format!("console-{}", index + 1)
 }
 
-/// The id of the `number`th screenshot shown, from 1.
-fn shot_id(number: usize) -> String {
-    format!("shot-{number}")
-}
-
-fn stats(rec: &Recording) -> Vec<Stat> {
-    let failed = rec.failed_requests();
-    let errors = rec.console_errors();
-    let stat = |label, value, href| Stat {
-        label,
-        value,
-        alert: false,
-        href,
-        problems: false,
-    };
-    let mut stats = vec![
-        stat("Duration", seconds(rec.duration()), None),
-        stat("Steps", count(rec.action_steps()), Some("#steps")),
-        stat("Requests", count(rec.totals.requests), Some("#network")),
-        Stat {
-            alert: failed > 0,
-            problems: true,
-            ..stat("Failed requests", count(failed), Some("#network"))
-        },
-        Stat {
-            alert: errors > 0,
-            problems: true,
-            ..stat("Console errors", count(errors), Some("#console"))
-        },
-        stat(
-            "Values redacted",
-            rec.redactions.map_or_else(|| NONE.to_string(), count),
-            None,
-        ),
-    ];
-    // Counted apart from the steps, as MCP does.
-    if rec.totals.notes > 0 {
-        stats.insert(2, stat("Notes", count(rec.totals.notes), Some("#steps")));
-    }
-    stats
-}
-
-fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<TimelineRow> {
+/// What the person did, in order: their steps (page changes they made
+/// among them) and notes, one row each. Problems
+/// are the Console and Network panes' (the header links to them, the
+/// replay marks them), and screenshots the player's (see [`shot_frames`]).
+fn timeline(rec: &Recording) -> Vec<TimelineRow> {
     let start = rec.started_at;
     let mut number = 0;
     // A step shows its page only when it is not the one already shown.
     let mut page = rec.url.as_str();
-    // The row id and time of each screenshot shown, by file, for the
-    // unchanged ones that repeat it.
-    let mut shown: HashMap<&str, (String, String)> = HashMap::new();
-    let mut shots = 0;
     let mut rows = Vec::with_capacity(rec.timeline.len());
     for entry in &rec.timeline {
-        let time = relative(entry.at(), start);
-        let plain = |marker: &str, class, title: String, detail: String| TimelineRow {
+        let plain = |marker: &str, class, title: String| TimelineRow {
             at: (entry.at() - start).round() as i64,
-            id: None,
-            target: None,
-            target_label: String::new(),
-            time: time.clone(),
+            time: relative(entry.at(), start),
             marker: marker.to_string(),
             numbered: false,
             class,
             title,
-            detail,
-            image: None,
-            pinned: false,
+            full_title: None,
+            detail: String::new(),
+            typed: None,
+            title_after: String::new(),
+            selector: String::new(),
         };
         let row = match entry {
             Entry::Step {
@@ -827,123 +963,194 @@ fn timeline(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<Timel
                 value,
                 url,
                 navigation,
+                source,
                 via,
                 ..
             } => {
                 number += 1;
-                let title = match navigation {
-                    Some(navigation) => describe_navigation(*navigation, url, page),
-                    None => describe_step(*kind, element, value.as_deref()),
+                let mut typed = None;
+                let mut title_after = String::new();
+                let (title, full_title) = match navigation {
+                    Some(navigation) => (describe_navigation(*navigation, *source, url, page), None),
+                    None => {
+                        let full = describe_step_named(
+                            *kind,
+                            element,
+                            value.as_deref(),
+                            MAX_STEP_NAME,
+                            rec.unredacted,
+                        );
+                        let (title, shown) =
+                            match shown_value(*kind, element, value.as_deref(), rec.unredacted) {
+                                Some(value) => {
+                                    let chip = truncate(value, MAX_SHOWN_NAME);
+                                    title_after = format!("in {}", step_target(element, MAX_SHOWN_NAME));
+                                    let shown = format!("Entered “{chip}” {title_after}");
+                                    typed = Some(chip);
+                                    ("Entered".to_string(), shown)
+                                }
+                                None => {
+                                    let title =
+                                        describe_step(*kind, element, value.as_deref(), rec.unredacted);
+                                    (title.clone(), title)
+                                }
+                            };
+                        let full_title = (full != shown).then_some(full);
+                        (title, full_title)
+                    }
                 };
-                let mut detail = if url.is_empty() || url == page {
+                // The title names the page a page change went to; the
+                // address itself is the Network pane's and the header's.
+                if !url.is_empty() {
+                    page = url;
+                }
+                let detail = if via.is_empty() {
                     String::new()
                 } else {
-                    page = url;
-                    truncate(url, MAX_URL)
-                };
-                if !via.is_empty() {
                     let passed: Vec<String> = via
                         .iter()
                         .map(|address| truncate(&page_name(address, url), MAX_STEP_NAME))
                         .collect();
-                    let line = format!("via {}", passed.join(", "));
-                    detail = if detail.is_empty() {
-                        line
-                    } else {
-                        format!("{detail}\n{line}")
-                    };
-                }
+                    format!("via {}", passed.join(", "))
+                };
                 TimelineRow {
                     numbered: true,
-                    ..plain(&number.to_string(), "step", title, detail)
+                    full_title,
+                    detail,
+                    typed,
+                    title_after,
+                    selector: if navigation.is_some() {
+                        String::new()
+                    } else {
+                        element_selector(element)
+                    },
+                    ..plain(&number.to_string(), "step", title)
                 }
             }
             // Not numbered: a note is not a step.
-            Entry::Note { text, .. } => plain("", "note", truncate(text, MAX_TIMELINE_TEXT), "Note".into()),
-            Entry::Navigation {
-                url, count, first, ..
-            } => {
+            // The dashed marker says it is a note; screen readers hear "Note".
+            Entry::Note { text, .. } => plain("", "note", truncate(text, MAX_TIMELINE_TEXT)),
+            // A page change no step of the person's made (a redirect, an app
+            // moving on) is not a step; one a click made is that click's.
+            Entry::Navigation { url, .. } => {
                 page = url;
-                match first {
-                    Some(first) if *count > 1 => plain(
-                        "→",
-                        "nav",
-                        format!("Opened {} pages", self::count(*count)),
-                        format!("From {}\nto {}", truncate(first, MAX_URL), truncate(url, MAX_URL)),
-                    ),
-                    _ => plain("→", "nav", "Opened page".into(), truncate(url, MAX_URL)),
-                }
+                continue;
             }
-            Entry::Screenshot {
-                label,
-                file,
-                unchanged,
-                wait,
-                ..
-            } => {
-                let mut detail = if label.is_empty() {
-                    format!("at {time}")
-                } else {
-                    label.clone()
-                };
-                if let Some(wait) = wait {
-                    detail = format!("{detail} · {}", describe_wait(wait));
-                }
-                // Not embedded again: the row links to the one it repeats.
-                if *unchanged {
-                    match shown.get(file.as_str()) {
-                        Some((id, at)) => TimelineRow {
-                            target: Some(id.clone()),
-                            target_label: at.clone(),
-                            ..plain("", "shot", format!("Screenshot unchanged since {at}"), detail)
-                        },
-                        None => plain("", "shot", "Screenshot unchanged".into(), detail),
-                    }
-                } else {
-                    let image = image(file);
-                    let title = if image.is_some() {
-                        "Screenshot"
-                    } else {
-                        "Screenshot missing"
-                    };
-                    shots += 1;
-                    let id = shot_id(shots);
-                    shown.insert(file, (id.clone(), time.clone()));
-                    TimelineRow {
-                        id: Some(id),
-                        image,
-                        pinned: label == NOTE_LABEL,
-                        ..plain("", "shot", title.into(), detail)
-                    }
-                }
-            }
-            Entry::ConsoleError { index, .. } => TimelineRow {
-                target: Some(console_id(*index)),
-                target_label: format!("console message {}", index + 1),
-                ..plain(
-                    "!",
-                    "problem",
-                    "Console error".into(),
-                    truncate(&rec.console[*index].text, MAX_TIMELINE_TEXT),
-                )
-            },
-            Entry::FailedRequest { index, .. } => {
-                let request = &rec.requests[*index];
-                TimelineRow {
-                    target: Some(request_id(*index)),
-                    target_label: format!("request {}", index + 1),
-                    ..plain(
-                        "!",
-                        "problem",
-                        format!("Request failed: {}", status_label(request)),
-                        format!("{} {}", request.method, truncate(&request.url, MAX_URL)),
-                    )
-                }
-            }
+            Entry::Screenshot { .. } | Entry::ConsoleError { .. } | Entry::FailedRequest { .. } => continue,
         };
         rows.push(row);
     }
     rows
+}
+
+/// The failed requests and console errors, for the replay's position bar.
+fn problem_marks(rec: &Recording) -> Vec<ProblemMark> {
+    let start = rec.started_at;
+    rec.timeline
+        .iter()
+        .filter_map(|entry| {
+            let at = (entry.at() - start).round() as i64;
+            match entry {
+                Entry::ConsoleError { index, .. } => Some(ProblemMark {
+                    at,
+                    title: format!(
+                        "Console error: {}",
+                        truncate(&rec.console[*index].text, MAX_TIMELINE_TEXT)
+                    ),
+                    target: console_id(*index),
+                }),
+                Entry::FailedRequest { index, .. } => Some(ProblemMark {
+                    at,
+                    title: format!("Request failed: {}", status_label(&rec.requests[*index])),
+                    target: request_id(*index),
+                }),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The session's screenshots, each once, with every moment it shows: an
+/// unchanged one adds its time to the one it repeats. One missing from the
+/// session folder is left out.
+fn shot_frames(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<ShotFrame> {
+    let start = rec.started_at;
+    let mut frames: Vec<ShotFrame> = Vec::new();
+    let mut by_file: HashMap<&str, usize> = HashMap::new();
+    for entry in &rec.timeline {
+        let Entry::Screenshot {
+            label,
+            file,
+            unchanged,
+            ..
+        } = entry
+        else {
+            continue;
+        };
+        let at = (entry.at() - start).round() as i64;
+        if let Some(&n) = by_file.get(file.as_str()) {
+            frames[n].times.push_str(&format!(" {at}"));
+            continue;
+        }
+        if *unchanged {
+            continue;
+        }
+        let Some(image) = image(file) else {
+            continue;
+        };
+        by_file.insert(file, frames.len());
+        frames.push(ShotFrame {
+            image,
+            times: at.to_string(),
+            label: if label.is_empty() {
+                format!("At {}", relative(entry.at(), start))
+            } else {
+                shot_label(label)
+            },
+            pinned: label == NOTE_LABEL,
+        });
+    }
+    frames
+}
+
+/// Where an address links to: itself, when it is an http or https URL with
+/// a host. Any other scheme (`javascript:`, `data:`, `file:`) stays text.
+/// A redacted host (`[redacted]`) is no host, so its address stays text.
+pub fn link_href(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let allowed = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+    // Nothing that reads one way and goes another: spaces, control
+    // characters, bidi overrides, or a backslash (which browsers take as a /).
+    let tricky = |c: char| {
+        c.is_whitespace()
+            || c.is_control()
+            || c == '\\'
+            || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    };
+    let clean = !url.chars().any(tricky);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // A user name or password in it (`accounts.google.com@evil.test`) can
+    // pass one site off as another: shown, never followed.
+    if authority.contains('@') {
+        return None;
+    }
+    let host_port = authority;
+    let host = match host_port.strip_prefix('[') {
+        // An IPv6 address: hex digits, colons and dots.
+        Some(v6) => v6.split_once(']').map(|(addr, _)| addr).filter(|addr| {
+            !addr.is_empty()
+                && addr
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        }),
+        None => host_port.split(':').next().filter(|name| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        }),
+    };
+    (allowed && clean && host.is_some()).then(|| url.to_string())
 }
 
 /// How long no request must be in flight for the page to have settled, as
@@ -1102,31 +1309,22 @@ fn network_quiet(rec: &Recording, start: Millis) -> Option<Millis> {
     }
 }
 
-/// How a step's screenshot waited for the page, as its row says it:
-/// `settled after 1.2s`, `page still busy after 3.0s (network)`.
-fn describe_wait(wait: &ShotWait) -> String {
-    let after = seconds(wait.ms as Millis);
-    let busy = || {
-        let reasons: Vec<&str> = wait
-            .busy
-            .iter()
-            .map(|busy| match busy {
-                Busy::Navigation => "new page loading",
-                Busy::Network => "network",
-                Busy::Dom => "page changing",
-                Busy::Animation => "animations",
-            })
-            .collect();
-        if reasons.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", reasons.join(", "))
+/// A screenshot's label as the recorder wrote it ("start", "after click"),
+/// said in the reader's words: "Recording started", "After click".
+fn shot_label(label: &str) -> String {
+    match label {
+        "start" => "Recording started".into(),
+        "end" => "Recording stopped".into(),
+        NOTE_LABEL => "For the note".into(),
+        "after navigate" => "After page load".into(),
+        "after input" => "After typing".into(),
+        _ => {
+            let mut chars = label.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => String::new(),
+            }
         }
-    };
-    match wait.outcome {
-        WaitOutcome::Settled => format!("settled after {after}"),
-        WaitOutcome::Timeout => format!("page still busy after {after}{}", busy()),
-        WaitOutcome::NextStep => format!("taken at the next step, after {after}{}", busy()),
     }
 }
 
@@ -1139,11 +1337,11 @@ const NOTE_LABEL: &str = "note";
 /// others that fit are spread evenly over the session. Notes too many for the
 /// budget are thinned in the same way; the first and last never are. Every
 /// screenshot stays in the session folder.
-fn limit_screenshots(rows: &mut [TimelineRow], budget: u64) -> Option<String> {
-    let shots: Vec<(usize, u64, bool)> = rows
+fn limit_screenshots(frames: &mut Vec<ShotFrame>, budget: u64) -> Option<String> {
+    let shots: Vec<(usize, u64, bool)> = frames
         .iter()
         .enumerate()
-        .filter_map(|(i, row)| row.image.as_ref().map(|image| (i, image.size(), row.pinned)))
+        .map(|(i, frame)| (i, frame.image.size(), frame.pinned))
         .collect();
     let total: u64 = shots.iter().map(|(_, size, _)| size).sum();
     if total <= budget {
@@ -1168,16 +1366,9 @@ fn limit_screenshots(rows: &mut [TimelineRow], budget: u64) -> Option<String> {
             room -= shots[n].1;
         }
     }
-    let mut kept = 0;
-    for ((i, ..), keep) in shots.iter().zip(keep) {
-        if keep {
-            kept += 1;
-            continue;
-        }
-        let row = &mut rows[*i];
-        row.image = None;
-        row.title = "Screenshot not included".into();
-    }
+    let kept = keep.iter().filter(|keep| **keep).count();
+    let mut keep = keep.into_iter();
+    frames.retain(|_| keep.next().unwrap_or(false));
     Some(format!(
         "The screenshots take {} MB, more than a report holds: {} of {} are shown, the first, the last and \
          those of notes before others, which are spread evenly over the session. \
@@ -1217,24 +1408,26 @@ fn megabytes(bytes: u64) -> String {
     format!("{}.{}", count(whole), tenths % 10)
 }
 
-/// Takes the link off unchanged screenshots whose earlier screenshot has no
-/// picture in the report (left out, or missing), so none leads to a row
-/// without one; they still say when the page last looked that way.
-fn unlink_pictureless(rows: &mut [TimelineRow]) {
-    let pictureless: HashSet<String> = rows
-        .iter()
-        .filter(|row| row.image.is_none())
-        .filter_map(|row| row.id.clone())
-        .collect();
-    for row in rows {
-        if row.class == "shot" && row.target.as_ref().is_some_and(|id| pictureless.contains(id)) {
-            row.target = None;
-        }
-    }
+/// "Clicked button “Create project”", "Entered “sam” in textbox “Email”",
+/// with the element's name cut at a word past [`MAX_SHOWN_NAME`].
+pub fn describe_step(kind: StepKind, element: &Element, value: Option<&str>, unredacted: bool) -> String {
+    describe_step_named(kind, element, value, MAX_SHOWN_NAME, unredacted)
 }
 
-/// "Clicked button “Create project”", "Entered “sam” in textbox “Email”".
-pub fn describe_step(kind: StepKind, element: &Element, value: Option<&str>) -> String {
+/// A name cut at a word near `max` characters, with an ellipsis: `Submit
+/// your application for the…`.
+fn short_name(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    let at_word = cut.rfind(' ').filter(|&space| space > cut.len() / 2);
+    format!("{}…", cut[..at_word.unwrap_or(cut.len())].trim_end())
+}
+
+/// "button “Create project”", "textbox", "element": what a step acted on,
+/// its name cut at a word near `name_max` characters.
+fn step_target(element: &Element, name_max: usize) -> String {
     let what = if !element.role.is_empty() {
         element.role.as_str()
     } else if !element.tag.is_empty() {
@@ -1242,14 +1435,66 @@ pub fn describe_step(kind: StepKind, element: &Element, value: Option<&str>) -> 
     } else {
         "element"
     };
-    let target = if element.name.is_empty() {
+    if element.name.is_empty() {
         what.to_string()
     } else {
-        format!("{what} “{}”", truncate(&element.name, MAX_STEP_NAME))
+        format!("{what} “{}”", short_name(&element.name, name_max))
+    }
+}
+
+/// The extension never sends password values; if one slips through, it
+/// still does not reach a report people share, unless redaction was off.
+fn is_secret(element: &Element, unredacted: bool) -> bool {
+    !unredacted && element.input_type.eq_ignore_ascii_case("password")
+}
+
+/// The value an input step shows in its chip: none for a password, an empty
+/// value, or one redaction masked (in part or whole), which reads better in
+/// the sentence "Entered “[redacted]” in …" than as a chip.
+fn shown_value<'v>(
+    kind: StepKind,
+    element: &Element,
+    value: Option<&'v str>,
+    unredacted: bool,
+) -> Option<&'v str> {
+    let value = value.filter(|v| kind == StepKind::Input && !v.trim().is_empty())?;
+    (!is_secret(element, unredacted) && !value.contains(crate::redact::MASK)).then_some(value)
+}
+
+/// Characters of an element's id or test id in its selector.
+const MAX_SELECTOR: usize = 60;
+
+/// The element a step acted on as a short selector, the way a developer
+/// finds it in the page's code: `[data-testid=pay]` when the page gave it a
+/// test id, `button#go` when it has an id, and nothing otherwise, since the
+/// title already names its role.
+pub(super) fn element_selector(element: &Element) -> String {
+    let clean = |text: &str| {
+        truncate(
+            &text.split_whitespace().collect::<Vec<_>>().join(" "),
+            MAX_SELECTOR,
+        )
     };
-    // The extension never sends password values; if one slips through, it
-    // still does not reach a report people share.
-    let secret = element.input_type.eq_ignore_ascii_case("password");
+    if !element.testid.trim().is_empty() {
+        format!("[data-testid={}]", clean(&element.testid))
+    } else if !element.id.trim().is_empty() {
+        format!("{}#{}", element.tag.to_ascii_lowercase(), clean(&element.id))
+    } else {
+        String::new()
+    }
+}
+
+/// A password's value shows only in a session recorded with redaction off
+/// (`unredacted`).
+pub(super) fn describe_step_named(
+    kind: StepKind,
+    element: &Element,
+    value: Option<&str>,
+    name_max: usize,
+    unredacted: bool,
+) -> String {
+    let target = step_target(element, name_max);
+    let secret = is_secret(element, unredacted);
     match (kind, value) {
         (StepKind::Click, _) => format!("Clicked {target}"),
         (StepKind::Input, Some(_)) if secret => format!("Entered a password in {target}"),
@@ -1266,10 +1511,29 @@ pub fn describe_step(kind: StepKind, element: &Element, value: Option<&str>) -> 
 /// "Opened /projects/123", "Went back to /projects", "Reloaded /projects":
 /// a page-change step to `url`, from the page `from`. A page on the same
 /// site is named by its path, query and #hash; one elsewhere by its host too.
-pub fn describe_navigation(navigation: Navigation, url: &str, from: &str) -> String {
+/// A page opened says how, when Chrome said: "Navigated to /projects via
+/// typing in the address bar", "... via a link".
+pub fn describe_navigation(
+    navigation: Navigation,
+    source: Option<NavigationSource>,
+    url: &str,
+    from: &str,
+) -> String {
     let page = truncate(&page_name(url, from), MAX_STEP_NAME);
+    let how = match source {
+        Some(NavigationSource::Typed) => Some("typing in the address bar"),
+        Some(NavigationSource::Link) => Some("a link"),
+        Some(NavigationSource::Form) => Some("a form"),
+        Some(NavigationSource::Bookmark) => Some("a bookmark"),
+        Some(NavigationSource::Redirect) => Some("a redirect"),
+        // Back, forward and reload are what the step did already.
+        Some(NavigationSource::Reload | NavigationSource::BackForward) | None => None,
+    };
     match navigation {
-        Navigation::Open => format!("Opened {page}"),
+        Navigation::Open => match how {
+            Some(how) => format!("Navigated to {page} via {how}"),
+            None => format!("Opened {page}"),
+        },
         Navigation::Back => format!("Went back to {page}"),
         Navigation::Forward => format!("Went forward to {page}"),
         Navigation::Reload => format!("Reloaded {page}"),
@@ -1305,7 +1569,7 @@ fn page_name(url: &str, from: &str) -> String {
     }
 }
 
-fn status_label(r: &Request) -> String {
+pub(super) fn status_label(r: &Request) -> String {
     match (&r.failure, r.status) {
         // The server's answer says more than the page giving up on it afterwards.
         (_, Some(status)) if r.error_status() => status.to_string(),
@@ -1330,21 +1594,6 @@ fn seconds(ms: Millis) -> String {
         (0, m) => format!("{m}:{secs:0>4}"),
         (h, m) => format!("{h}:{m:02}:{secs:0>4}"),
     }
-}
-
-/// `("2026-12-24T10:00:00Z", "2026-12-24 10:00 UTC")` for a time after 1970.
-fn utc_time(ms: Millis) -> Option<(String, String)> {
-    if !ms.is_finite() || ms <= 0.0 {
-        return None;
-    }
-    let secs = (ms / 1000.0) as i64;
-    let (days, of_day) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    let (year, month, day) = civil_from_days(days);
-    let (hour, minute, second) = (of_day / 3600, of_day % 3600 / 60, of_day % 60);
-    Some((
-        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"),
-        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC"),
-    ))
 }
 
 /// The Gregorian date `days` after 1970-01-01, by Howard Hinnant's
@@ -1391,15 +1640,20 @@ mod tests {
     #[test]
     fn step_descriptions() {
         assert_eq!(
-            describe_step(StepKind::Click, &element("button", "Create project"), None),
+            describe_step(StepKind::Click, &element("button", "Create project"), None, false),
             "Clicked button “Create project”"
         );
         assert_eq!(
-            describe_step(StepKind::Input, &element("textbox", "Email"), Some("sam@x.test")),
+            describe_step(
+                StepKind::Input,
+                &element("textbox", "Email"),
+                Some("sam@x.test"),
+                false
+            ),
             "Entered “sam@x.test” in textbox “Email”"
         );
         assert_eq!(
-            describe_step(StepKind::Submit, &Element::default(), None),
+            describe_step(StepKind::Submit, &Element::default(), None, false),
             "Submitted element"
         );
     }
@@ -1411,8 +1665,13 @@ mod tests {
             ..element("textbox", "Password")
         };
         assert_eq!(
-            describe_step(StepKind::Input, &field, Some("hunter2")),
+            describe_step(StepKind::Input, &field, Some("hunter2"), false),
             "Entered a password in textbox “Password”"
+        );
+        // Recorded with redaction off: the value is what the person asked to see.
+        assert_eq!(
+            describe_step(StepKind::Input, &field, Some("hunter2"), true),
+            "Entered “hunter2” in textbox “Password”"
         );
     }
 
@@ -1423,18 +1682,6 @@ mod tests {
         assert_eq!(seconds(59_960.0), "1:00.0", "rounding carries into minutes");
         assert_eq!(seconds(65_300.0), "1:05.3");
         assert_eq!(seconds(3_725_300.0), "1:02:05.3");
-    }
-
-    #[test]
-    fn recording_time_is_utc() {
-        assert_eq!(
-            utc_time(1_798_106_400_000.0),
-            Some(("2026-12-24T10:00:00Z".into(), "2026-12-24 10:00 UTC".into()))
-        );
-        assert_eq!(utc_time(1_000_000_000_000.0).unwrap().1, "2001-09-09 01:46 UTC");
-        // The last second of a leap day.
-        assert_eq!(utc_time(951_868_799_000.0).unwrap().0, "2000-02-29T23:59:59Z");
-        assert_eq!(utc_time(0.0), None);
     }
 
     #[test]
@@ -1523,6 +1770,9 @@ mod tests {
         assert!(info.contains("not recorded"), "{info}");
         assert!(info.contains("2025-12-24 10:00:00 (UTC)"), "{info}");
         assert!(info.contains("With the debugger throughout"), "{info}");
+        // The day is said once, on Started; Ended the same day says only the time.
+        assert!(info.contains("<dt>Ended</dt><dd>10:00:01 (UTC)</dd>"), "{info}");
+        assert_eq!(html.matches("2025-12-24").count(), 1, "{html}");
     }
 
     fn session_start() -> Record {
@@ -1530,6 +1780,7 @@ mod tests {
             t: 1_766_570_400_000.0,
             url: "https://a.test/".into(),
             title: String::new(),
+            redacted: true,
         }
     }
 
@@ -1538,6 +1789,57 @@ mod tests {
             t: 1_766_570_401_000.0,
             reason: reason.into(),
         }
+    }
+
+    #[test]
+    fn a_report_recorded_with_redaction_off_says_so_first() {
+        let rec = Recording::from_records(&[session_start(), end("stopped")], Some(&SessionMeta::default()));
+        assert!(ReportPage::new(&rec, &|_| None).notices.is_empty());
+        let meta = SessionMeta {
+            redacted: false,
+            dropped: 1,
+            ..SessionMeta::default()
+        };
+        let rec = Recording::from_records(&[session_start(), end("stopped")], Some(&meta));
+        let page = ReportPage::new(&rec, &|_| None);
+        assert_eq!(page.notices.len(), 2);
+        assert_eq!(page.notices[0], SECRETS_SHOWN);
+        let html = page.render().unwrap();
+        assert!(html.contains("Nothing in this report was redacted."));
+        assert!(!html.contains("Known secrets in text were redacted."));
+        let redaction = page
+            .info
+            .iter()
+            .flat_map(|group| &group.rows)
+            .find(|row| row.label == "Redaction")
+            .expect("redaction row");
+        assert!(redaction.value.starts_with("Off for this recording"));
+    }
+
+    #[test]
+    fn a_report_redacted_against_what_the_extension_said_warns_about_its_screenshots() {
+        let meta = SessionMeta {
+            shots_uncovered: true,
+            ..SessionMeta::default()
+        };
+        let rec = Recording::from_records(&[session_start(), end("stopped")], Some(&meta));
+        assert_eq!(ReportPage::new(&rec, &|_| None).notices, [SHOTS_UNCOVERED]);
+    }
+
+    #[test]
+    fn events_of_frames_and_workers_past_their_share_are_noted() {
+        let meta = SessionMeta {
+            child_events_dropped: 1200,
+            ..SessionMeta::default()
+        };
+        let rec = Recording::from_records(&[session_start(), end("stopped")], Some(&meta));
+        assert_eq!(
+            ReportPage::new(&rec, &|_| None).notices,
+            [
+                "The events of the page's frames on other sites and workers reached their share of the session: 1,200 \
+              later ones were not saved."
+            ]
+        );
     }
 
     #[test]
@@ -1611,6 +1913,12 @@ mod tests {
             "{notices:?}"
         );
         assert!(
+            notices.iter().any(|n| n.contains(
+                "service and shared workers' requests and every worker's console messages were not recorded"
+            )),
+            "{notices:?}"
+        );
+        assert!(
             notices.iter().any(|n| n
                 .starts_with("From 7.0s on, this session was recorded without Chrome's debugger: DevTools")),
             "{notices:?}"
@@ -1637,6 +1945,41 @@ mod tests {
         );
         // Not the tab closing: the session still ends as it did.
         assert_eq!(ReportPage::new(&rec, &|_| None).ended, None);
+    }
+
+    #[test]
+    fn frames_and_workers_not_recorded_are_noted() {
+        let missing = |params: serde_json::Value| Record::Cdp {
+            t: 1_766_570_400_500.0,
+            method: "Target.notRecorded".into(),
+            params,
+        };
+        let records = [
+            session_start(),
+            missing(serde_json::json!({"reason": "Chrome 124 cannot debug them."})),
+            missing(
+                serde_json::json!({"reason": "it closed before it could be followed",
+                "stepcastTarget": {"type": "service_worker", "origin": "https://a.test"}}),
+            ),
+            missing(
+                serde_json::json!({"reason": "it closed before it could be followed",
+                "stepcastTarget": {"type": "service_worker", "origin": "https://a.test"}}),
+            ),
+            end("stopped"),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let notices = ReportPage::new(&rec, &|_| None).notices;
+        assert!(
+            notices.contains(
+                &"The requests and console messages of some frames and workers were not recorded: frames on \
+                  other sites and workers: Chrome 124 cannot debug them; a service worker on https://a.test \
+                  (2 times): it closed before it could be followed."
+                    .to_string()
+            ),
+            "{notices:?}"
+        );
+        let rec = Recording::from_records(&[session_start(), end("stopped")], None);
+        assert!(ReportPage::new(&rec, &|_| None).notices.is_empty());
     }
 
     #[test]
@@ -1675,7 +2018,7 @@ mod tests {
     }
 
     #[test]
-    fn problems_link_to_their_details() {
+    fn problems_are_marked_on_the_replay_not_listed_as_steps() {
         let records = [
             cdp(
                 1.0,
@@ -1696,8 +2039,20 @@ mod tests {
         ];
         let rec = Recording::from_records(&records, None);
         let page = ReportPage::new(&rec, &|_| None);
-        let targets: Vec<_> = page.timeline.iter().map(|r| r.target.as_deref()).collect();
-        assert_eq!(targets, [Some("request-1"), Some("console-1")]);
+        // The steps list what the person did; problems are the panes'.
+        assert!(page.timeline.is_empty());
+        let marks: Vec<_> = page
+            .problems
+            .iter()
+            .map(|mark| (mark.target.as_str(), mark.title.as_str()))
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                ("request-1", "Request failed: 404"),
+                ("console-1", "Console error: Uncaught boom")
+            ]
+        );
         assert_eq!(data(&page.network)["rows"][0]["id"], "request-1");
         assert_eq!(data(&page.console)["rows"][0]["id"], "console-1");
         assert_eq!(data(&page.network)["rows"][0]["from"], "disk cache");
@@ -1712,9 +2067,9 @@ mod tests {
         assert_eq!(headers[1]["value"], "*/*");
 
         let html = page.render().unwrap();
-        assert!(html.contains(r##"href="#request-1""##));
-        assert!(html.contains(r#"aria-label="Show details of request 1""#));
-        assert!(html.contains(r#"aria-label="Show details of console message 1""#));
+        assert!(!html.contains(r##"<a class="jump" href="#request-1""##));
+        // Without a replay there is no position bar to mark them on.
+        assert!(!html.contains("replay-problems"));
         assert!(html.contains(r#"id="network-data""#));
         assert!(html.contains(r#"id="console-data""#));
     }
@@ -1728,8 +2083,13 @@ mod tests {
         )];
         let rec = Recording::from_records(&records, None);
         let page = ReportPage::new(&rec, &|_| None);
-        let redacted = page.stats.iter().find(|s| s.label == "Values redacted").unwrap();
-        assert_eq!(redacted.value, NONE);
+        let redacted = page
+            .info
+            .iter()
+            .flat_map(|group| &group.rows)
+            .find(|row| row.label == "Values redacted")
+            .unwrap();
+        assert_eq!(redacted.value, "not recorded");
         assert_eq!(data(&page.network)["rows"][0]["state"], "pending");
         assert!(data(&page.network)["rows"][0]["end"].is_null());
     }
@@ -1756,187 +2116,280 @@ mod tests {
     }
 
     #[test]
-    fn missing_screenshots_say_so() {
-        let records = [
-            Record::Shot {
-                t: 1.0,
-                label: "after save".into(),
-                file: "shots/0001.jpg".into(),
-                unchanged: false,
-                wait: None,
-            },
-            Record::Shot {
-                t: 1500.0,
-                label: String::new(),
-                file: "shots/0002.jpg".into(),
-                unchanged: false,
-                wait: None,
-            },
-        ];
-        let (rec, html) = page(&records, None);
-        let page = ReportPage::new(&rec, &|_| None);
-        assert_eq!(page.timeline[0].title, "Screenshot missing");
-        assert_eq!(page.timeline[0].detail, "after save");
-        assert_eq!(page.timeline[1].detail, "at 1.5s", "never empty");
-        assert!(html.contains("Screenshot missing"));
-        assert!(!html.contains("<img"));
-    }
-
-    #[test]
-    fn step_screenshots_say_how_long_they_waited_for_the_page() {
-        let shot = |t: f64, label: &str, wait: Option<ShotWait>| Record::Shot {
-            t,
-            label: label.into(),
-            file: "shots/0001.webp".into(),
-            unchanged: false,
-            wait,
-        };
-        let wait = |ms: u64, outcome: WaitOutcome, busy: Vec<Busy>| {
-            Some(ShotWait {
-                step: 0.0,
-                ms,
-                outcome,
-                busy,
-            })
-        };
-        let records = [
-            shot(0.0, "start", None),
-            shot(1.0, "after click", wait(1234, WaitOutcome::Settled, vec![])),
-            shot(
-                2.0,
-                "after submit",
-                wait(3000, WaitOutcome::Timeout, vec![Busy::Network, Busy::Dom]),
-            ),
-            shot(
-                3.0,
-                "after click",
-                wait(
-                    10000,
-                    WaitOutcome::Timeout,
-                    vec![Busy::Navigation, Busy::Animation],
-                ),
-            ),
-            shot(
-                4.0,
-                "after input",
-                wait(80, WaitOutcome::NextStep, vec![Busy::Network]),
-            ),
-        ];
-        let (rec, html) = page(&records, None);
-        let page = ReportPage::new(&rec, &|_| None);
-        let details: Vec<&str> = page.timeline.iter().map(|row| row.detail.as_str()).collect();
-        assert_eq!(
-            details,
-            [
-                "start",
-                "after click · settled after 1.2s",
-                "after submit · page still busy after 3.0s (network, page changing)",
-                "after click · page still busy after 10.0s (new page loading, animations)",
-                "after input · taken at the next step, after 0.1s (network)",
-            ]
-        );
-        assert!(html.contains("after click · settled after 1.2s"));
-    }
-
-    #[test]
-    fn unchanged_screenshots_link_to_the_one_they_repeat() {
+    fn screenshots_stand_in_for_a_player_without_one() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("shots")).unwrap();
         std::fs::write(tmp.path().join("shots/0001.webp"), b"RIFF\x04\0\0\0WEBP").unwrap();
         std::fs::write(tmp.path().join("shots/0002.jpg"), [0xff, 0xd8, 0xff]).unwrap();
         let shot = |t: f64, label: &str, file: &str, unchanged| Record::Shot {
-            t,
+            t: 1_766_570_400_000.0 + t,
             label: label.into(),
             file: file.into(),
             unchanged,
             wait: None,
         };
         let records = [
-            shot(1000.0, "start", "shots/0001.webp", false),
-            shot(2000.0, "after click", "shots/0001.webp", true),
-            shot(3000.0, "after input", "shots/0002.jpg", false),
-            shot(4000.0, "after submit", "shots/0002.jpg", true),
-            // Names a screenshot no row shows (an edited events file).
+            session_start(),
+            shot(0.0, "start", "shots/0001.webp", false),
+            step_at(1_766_570_400_500.0),
+            shot(1000.0, "after click", "shots/0001.webp", true),
+            shot(2000.0, "after input", "shots/0002.jpg", false),
+            shot(3000.0, "", "shots/0002.jpg", true),
+            // Missing from the folder, and named by an unchanged one only (an edited events file).
+            shot(4000.0, "after submit", "shots/0003.webp", false),
             shot(5000.0, "after click", "shots/0009.webp", true),
         ];
         let rec = Recording::from_records(&records, None);
         let shots = crate::report::embed::Screenshots::new(tmp.path());
         let page = ReportPage::new(&rec, &|file| shots.get(file));
-        let rows: Vec<_> = page
-            .timeline
+        // The steps list the step alone.
+        let classes: Vec<_> = page.timeline.iter().map(|r| r.class).collect();
+        assert_eq!(classes, ["step"]);
+        // Each picture once, with every moment it shows.
+        let frames: Vec<_> = page
+            .shots
             .iter()
-            .map(|r| {
-                (
-                    r.id.as_deref(),
-                    r.title.as_str(),
-                    r.target.as_deref(),
-                    r.image.is_some(),
-                )
-            })
+            .map(|f| (f.label.as_str(), f.times.as_str()))
             .collect();
         assert_eq!(
-            rows,
-            [
-                (Some("shot-1"), "Screenshot", None, true),
-                (None, "Screenshot unchanged since 0.0s", Some("shot-1"), false),
-                (Some("shot-2"), "Screenshot", None, true),
-                (None, "Screenshot unchanged since 2.0s", Some("shot-2"), false),
-                (None, "Screenshot unchanged", None, false),
-            ]
+            frames,
+            [("Recording started", "0 1000"), ("After typing", "2000 3000")]
         );
-        assert_eq!(page.timeline[1].detail, "after click");
 
         let html = page.render().unwrap();
+        assert!(
+            html.contains(r#"<section class="panel shots-panel" id="shots""#),
+            "{html}"
+        );
         assert_eq!(html.matches("<img").count(), 2, "each picture is embedded once");
-        assert!(html.contains("data:image/webp;base64,"));
-        assert!(html.contains("data:image/jpeg;base64,"));
-        assert!(html.contains(r#"<li class="shot" id="shot-1">"#));
-        assert!(html.contains(
-            r##"<a class="jump" href="#shot-1" aria-label="Show the screenshot from 0.0s">Show screenshot</a>"##
-        ));
-        assert!(html.contains("Screenshot unchanged since 2.0s"));
+        // None hidden in the markup: without scripts every one shows, and
+        // report.js shows one at a time.
+        assert!(html.contains(r#"data-times="0 1000" decoding="async">"#));
+        assert!(html.contains(r#"data-times="2000 3000" decoding="async">"#));
+        assert!(!html.contains(" hidden><img"));
+        // A step's time shows its moment in them.
+        assert!(html.contains(r#"aria-label="Show the screenshot at 0.5s""#));
+        assert!(html.contains(r#"<section class="media" id="media" aria-label="Screenshots""#));
     }
 
     #[test]
-    fn unchanged_screenshots_do_not_link_to_a_row_without_a_picture() {
+    fn with_a_replay_or_a_video_the_screenshots_stay_in_the_session_folder() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("shots")).unwrap();
-        std::fs::write(tmp.path().join("shots/0002.webp"), vec![0; 100]).unwrap();
-        let shot = |t: f64, file: &str, unchanged| Record::Shot {
+        std::fs::write(tmp.path().join("shots/0001.webp"), b"RIFF\x04\0\0\0WEBP").unwrap();
+        let skipped = |t: Millis| Record::ShotSkipped {
             t,
             label: "after click".into(),
-            file: file.into(),
-            unchanged,
-            wait: None,
+            reason: "the tab was in the background".into(),
         };
         let records = [
-            // Missing from the folder.
-            shot(1000.0, "shots/0001.webp", false),
-            shot(2000.0, "shots/0001.webp", true),
-            shot(3000.0, "shots/0002.webp", false),
-            shot(4000.0, "shots/0002.webp", true),
-            // The same file twice (an edited events file) gets two ids.
-            shot(5000.0, "shots/0002.webp", false),
+            session_start(),
+            Record::Shot {
+                t: 1_766_570_400_100.0,
+                label: "start".into(),
+                file: "shots/0001.webp".into(),
+                unchanged: false,
+                wait: None,
+            },
+            skipped(1_766_570_400_200.0),
+            skipped(1_766_570_400_300.0),
         ];
         let rec = Recording::from_records(&records, None);
         let shots = crate::report::embed::Screenshots::new(tmp.path());
         let page = ReportPage::new(&rec, &|file| shots.get(file));
-        let ids: Vec<_> = page.timeline.iter().map(|r| r.id.as_deref()).collect();
-        assert_eq!(ids, [Some("shot-1"), None, Some("shot-2"), None, Some("shot-3")]);
-        let targets: Vec<_> = page.timeline.iter().map(|r| r.target.as_deref()).collect();
-        assert_eq!(targets, [None, None, None, Some("shot-2"), None]);
-        assert_eq!(page.timeline[1].title, "Screenshot unchanged since 0.0s");
+        assert_eq!(page.shots.len(), 1);
+        assert!(
+            page.notices
+                .iter()
+                .any(|n| n.starts_with("2 screenshots were not taken"))
+        );
 
-        // Left out by the budget: no link either.
-        let mut rows = timeline(&rec, &|file| shots.get(file));
-        limit_screenshots(&mut rows, 0).unwrap();
-        assert!(rows.iter().any(|r| r.image.is_some()), "the first is kept");
-        // The one linked to was the last, which is kept: leave it out too.
-        for row in &mut rows {
-            row.image = None;
+        let page = page.with_replay(&rec, replay_of(REPLAY_LINES));
+        assert!(page.shots.is_empty());
+        assert!(
+            !page
+                .notices
+                .iter()
+                .any(|n| n.contains("screenshots were not taken")),
+            "nothing to say of pictures the page does not show: {:?}",
+            page.notices
+        );
+        let html = page.render().unwrap();
+        assert!(!html.contains("<img"), "no screenshot is embedded");
+        assert!(!html.contains(r#"id="shots""#));
+    }
+
+    #[test]
+    fn real_world_long_strings_render_whole_and_escaped() {
+        let chunk =
+            "https://a.test/_next/static/chunks/179935843cc22102f824f8bbe007cfe17997c36a-chunk-AYG3.js";
+        let token = format!("AmplitudeEngagement{}", "x".repeat(400));
+        let rtl = "שגיאה בטעינת המשתמש 😀🔥 مرحبا";
+        let long_url = format!(
+            "https://a.test/api/search?q={}",
+            "a%20very%20long%20query%20".repeat(80)
+        );
+        let at = |ms: f64| 1_766_570_400_000.0 + ms;
+        let log = |ms: f64, level: &str, text: &str| {
+            cdp(
+                at(ms),
+                "Runtime.consoleAPICalled",
+                json!({"type": level, "args": [{"type": "string", "value": text}],
+                    "stackTrace": {"callFrames": [{"functionName": "f", "url": chunk, "lineNumber": 0, "columnNumber": 1}]}}),
+            )
+        };
+        let records = [
+            session_start(),
+            log(100.0, "warning", &token),
+            log(200.0, "error", rtl),
+            cdp(
+                at(300.0),
+                "Network.requestWillBeSent",
+                json!({"requestId": "1", "request": {"method": "GET", "url": long_url}}),
+            ),
+            Record::Mark {
+                t: at(400.0),
+                text: format!("{rtl} {}", &token[..120]),
+            },
+            end("stopped"),
+        ];
+        let (rec, html) = page(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        // The panes get the strings whole (they cut them for display).
+        let console = data(&page.console).to_string();
+        assert!(console.contains(&token) && console.contains(rtl) && console.contains("chunk-AYG3.js"));
+        assert!(data(&page.network).to_string().contains(&long_url[..1000]));
+        // The step list gets the note, cut to its length, in one piece.
+        assert!(html.contains(rtl), "{html}");
+        assert_eq!(page.timeline[0].class, "note");
+        assert!(page.timeline[0].title.chars().count() <= MAX_TIMELINE_TEXT + 1);
+    }
+
+    #[test]
+    fn a_click_on_a_submit_button_is_one_step_and_long_names_are_cut_at_a_word() {
+        let click = |t: Millis, name: &str| Record::Step {
+            t,
+            kind: StepKind::Click,
+            element: element("button", name),
+            url: "https://a.test/".into(),
+            value: None,
+            navigation: None,
+            source: None,
+        };
+        let submit = |t: Millis| Record::Step {
+            t,
+            kind: StepKind::Submit,
+            element: Element::default(),
+            url: "https://a.test/".into(),
+            value: None,
+            navigation: None,
+            source: None,
+        };
+        let long = "Submit your application for the summer internship programme today";
+        let records = [
+            session_start(),
+            click(1_766_570_400_100.0, "Pay 12.00"),
+            submit(1_766_570_400_101.0),
+            // A submit on its own (Enter in a field) is a step.
+            submit(1_766_570_400_900.0),
+            click(1_766_570_401_000.0, long),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        let rows: Vec<_> = page
+            .timeline
+            .iter()
+            .map(|r| (r.marker.as_str(), r.title.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("1", "Clicked button “Pay 12.00”"),
+                ("2", "Submitted element"),
+                ("3", "Clicked button “Submit your application for the summer…”"),
+            ]
+        );
+        assert_eq!(
+            page.timeline[2].full_title.as_deref(),
+            Some(format!("Clicked button “{long}”").as_str())
+        );
+        let html = page.render().unwrap();
+        assert!(html.contains(&format!(r#"title="Clicked button “{long}”""#)));
+    }
+
+    #[test]
+    fn an_empty_notice_draws_no_box() {
+        let rec = Recording::from_records(&[session_start(), end("stopped")], None);
+        let mut page = ReportPage::new(&rec, &|_| None);
+        page.notices = vec![String::new(), "  ".into()];
+        let html = page.render().unwrap();
+        assert!(!html.contains(r#"<div class="notices">"#));
+        page.notices.push("Something to say.".into());
+        let html = page.render().unwrap();
+        assert_eq!(html.matches(r#"<p class="notice""#).count(), 1);
+    }
+
+    #[test]
+    fn the_player_runs_from_the_start_to_the_end_of_the_recording() {
+        // The page went quiet a long while before the last note: the player
+        // still reaches it (replay.js pads its events to data-end).
+        let records = [
+            session_start(),
+            Record::Mark {
+                t: 1_766_570_400_900.0,
+                text: "late note".into(),
+            },
+            end("stopped"),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let html = ReportPage::new(&rec, &|_| None)
+            .with_replay(&rec, replay_of(REPLAY_LINES))
+            .render()
+            .unwrap();
+        assert!(
+            html.contains(r#"data-start="1766570400000" data-end="1766570401000""#),
+            "{html}"
+        );
+        assert!(html.contains(r#"data-at="900""#), "the note on the same clock");
+    }
+
+    #[test]
+    fn a_replay_that_stopped_early_or_has_gaps_keeps_the_screenshots_beside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("shots")).unwrap();
+        std::fs::write(tmp.path().join("shots/0001.webp"), b"RIFF\x04\0\0\0WEBP").unwrap();
+        let records = [
+            session_start(),
+            Record::Shot {
+                t: 1_766_570_400_100.0,
+                label: "start".into(),
+                file: "shots/0001.webp".into(),
+                unchanged: false,
+                wait: None,
+            },
+            end("stopped"),
+        ];
+        for (stopped_at, broken_segments) in [(Some(1_766_570_400_500.0), 0), (None, 1)] {
+            let meta = SessionMeta {
+                replay: Some(crate::host::replay::ReplayMeta {
+                    events: 1,
+                    bytes: 10,
+                    stopped_at,
+                    broken_segments,
+                }),
+                ..SessionMeta::default()
+            };
+            let rec = Recording::from_records(&records, Some(&meta));
+            let shots = crate::report::embed::Screenshots::new(tmp.path());
+            let page =
+                ReportPage::new(&rec, &|file| shots.get(file)).with_replay(&rec, replay_of(REPLAY_LINES));
+            assert_eq!(page.shots.len(), 1, "{stopped_at:?} {broken_segments}");
+            let html = page.render().unwrap();
+            assert!(html.contains(r#"aria-controls="shots""#), "a switch to them");
+            assert!(
+                html.contains(r#"<section class="media" id="media" aria-label="Replay and screenshots""#)
+            );
         }
-        unlink_pictureless(&mut rows);
-        assert!(rows.iter().all(|r| r.target.is_none()));
     }
 
     #[test]
@@ -1955,16 +2408,21 @@ mod tests {
             .collect();
         let rec = Recording::from_records(&records, None);
         let shots = crate::report::embed::Screenshots::new(tmp.path());
-        let mut rows = timeline(&rec, &|file| shots.get(file));
-        assert_eq!(limit_screenshots(&mut rows, 100), None, "one picture, shown once");
+        let mut frames = shot_frames(&rec, &|file| shots.get(file));
+        assert_eq!(
+            limit_screenshots(&mut frames, 100),
+            None,
+            "one picture, shown once"
+        );
     }
 
     #[test]
     fn empty_sessions_render() {
         let (_, html) = page(&[], None);
         assert!(html.contains("Nothing was recorded."));
-        assert!(html.contains("No requests."));
-        assert!(html.contains("No console messages."));
+        // Panes with nothing in them are left out, not shown empty.
+        assert!(!html.contains("No requests."));
+        assert!(!html.contains("No console messages."));
     }
 
     #[test]
@@ -1976,6 +2434,7 @@ mod tests {
             url: url.into(),
             value: None,
             navigation: None,
+            source: None,
         };
         let records = [
             session_start(),
@@ -1991,8 +2450,14 @@ mod tests {
         ];
         let rec = Recording::from_records(&records, None);
         let page = ReportPage::new(&rec, &|_| None);
-        let details: Vec<_> = page.timeline.iter().map(|r| r.detail.as_str()).collect();
-        assert_eq!(details, ["", "https://a.test/b", "", "https://a.test/c", ""]);
+        // One row per click, whatever page it was on; the page change no
+        // step made is not a row, and no row repeats an address.
+        let rows: Vec<_> = page
+            .timeline
+            .iter()
+            .map(|r| (r.class, r.detail.as_str()))
+            .collect();
+        assert_eq!(rows, [("step", ""); 4]);
     }
 
     #[test]
@@ -2008,17 +2473,13 @@ mod tests {
             records.push(cdp(3.0, "Network.loadingFinished", json!({"requestId": id})));
         }
         records.push(end("stopped"));
-        let (rec, html) = page(&records, Some(&SessionMeta::default()));
+        let (rec, _) = page(&records, Some(&SessionMeta::default()));
         assert_eq!(rec.requests.len(), model::LISTED_REQUESTS);
         let notice = "This session is too large to show in full: the network table lists 5,000 of 5,002 \
             requests: failed ones up to 5,000, unfinished ones up to 1,000, and the first 5,000 others; 3,000 listed requests show \
             their URL and status but not their headers or body. The session folder's events.jsonl has \
             everything.";
         assert_eq!(ReportPage::new(&rec, &|_| None).notices, [notice]);
-        assert!(
-            html.contains("5,002</span><span class=\"stat-label\">Requests"),
-            "the total"
-        );
         let page = ReportPage::new(&rec, &|_| None);
         let detailed = data(&page.network)["rows"]
             .as_array()
@@ -2030,18 +2491,260 @@ mod tests {
     }
 
     #[test]
-    fn summary_tiles_link_to_what_they_count() {
+    fn the_tabs_count_the_problems_and_the_header_does_not() {
+        let records = [
+            session_start(),
+            cdp(
+                1_766_570_400_100.0,
+                "Network.requestWillBeSent",
+                json!({"requestId": "1", "request": {"method": "GET", "url": "https://a.test/api"}}),
+            ),
+            cdp(
+                1_766_570_400_200.0,
+                "Network.loadingFailed",
+                json!({"requestId": "1", "errorText": "net::ERR_FAILED"}),
+            ),
+            cdp(
+                1_766_570_400_300.0,
+                "Runtime.consoleAPICalled",
+                json!({"type": "error", "args": [{"type": "string", "value": "boom"}]}),
+            ),
+            cdp(
+                1_766_570_400_400.0,
+                "Runtime.consoleAPICalled",
+                json!({"type": "error", "args": [{"type": "string", "value": "bang"}]}),
+            ),
+        ];
+        let (_, html) = page(&records, None);
+        // The tabs count them; the header does not repeat it.
+        assert!(!html.contains("problem-link"), "{html}");
+        assert!(html.contains(r#"data-problems title="Failed">1</span>"#));
+        assert!(html.contains(r#"data-problems title="Errors">2</span>"#));
+        // No summary tiles, and no date: Info has it.
+        assert!(!html.contains("class=\"stats\""));
+        assert!(!html.contains("Recorded <time"));
+
+        // Nothing failed: no counts on the tabs.
         let (_, html) = page(&[session_start()], None);
+        assert!(!html.contains("problem-link"));
+    }
+
+    #[test]
+    fn only_http_and_https_addresses_are_links() {
+        for url in [
+            "https://smartui.lambdatest.com/projects",
+            "http://127.0.0.1:50062/",
+            "HTTPS://A.TEST/x?q=1#h",
+            "https://a.test:8443/p",
+            "https://[::1]:8080/",
+            "https://a.test/p/[redacted]?token=[redacted]",
+        ] {
+            assert_eq!(link_href(url).as_deref(), Some(url), "{url}");
+        }
+        for url in [
+            "javascript:alert(1)",
+            "javascript://a.test/%0aalert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "file:///etc/passwd",
+            "ftp://a.test/",
+            "https://",
+            "https:///path",
+            "https://[redacted]/p",
+            "https://user:pw@a.test/p",
+            "https://accounts.google.com@evil.test/",
+            "https://a.test\\@evil.test/",
+            "https://a.test/\u{202e}gnp.exe",
+            "https://a.test/ with space",
+            "https://a.test/\u{7}bell",
+            "about:blank",
+            "",
+        ] {
+            assert_eq!(link_href(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn the_header_address_opens_in_a_new_tab_and_steps_repeat_no_address() {
+        let records = [
+            Record::SessionStart {
+                t: 1_766_570_400_000.0,
+                url: "https://smartui.lambdatest.com/projects".into(),
+                title: "Projects".into(),
+                redacted: true,
+            },
+            navigate_at(
+                1_766_570_400_300.0,
+                "https://smartui.lambdatest.com/builds",
+                Navigation::Open,
+            ),
+            navigate_at(1_766_570_400_600.0, "javascript:alert(1)", Navigation::Open),
+        ];
+        let (_, html) = page(&records, None);
+        assert!(html.contains(
+            r#"<a class="page-url meta address" href="https://smartui.lambdatest.com/projects" target="_blank" rel="noopener noreferrer">https://smartui.lambdatest.com/projects</a>"#
+        ), "{html}");
+        // A page change's title names the page; its row repeats no address.
+        assert!(html.contains("Opened /builds"));
+        assert!(!html.contains(r#"<a class="address""#));
+        assert!(!html.contains(r#"href="javascript:"#));
+        // Links leave the policy as it was: nothing more may load.
+        let policy = html
+            .split_once(r#"<meta http-equiv="Content-Security-Policy" content=""#)
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .unwrap()
+            .0;
+        assert!(policy.starts_with("default-src 'none';"), "{policy}");
+    }
+
+    #[test]
+    fn the_title_row_shows_the_address_only_when_the_title_is_not_it() {
+        let (_, html) = page(&[session_start()], None);
+        assert!(html.contains("<h1>https://a.test/</h1>"), "{html}");
+        assert!(!html.contains(r#"class="page-url"#));
+    }
+
+    #[test]
+    fn a_title_given_at_the_stop_heads_the_report_with_its_description_under_it_escaped() {
+        let started = Record::SessionStart {
+            t: 1_766_570_400_000.0,
+            url: "https://a.test/board".into(),
+            title: "Board".into(),
+            redacted: true,
+        };
+        let details = Record::Details {
+            t: 1_766_570_400_900.0,
+            title: "Runs <list> is empty".into(),
+            description: "Opened the board.\n<script>alert(1)</script> & nothing".into(),
+        };
+        let (_, html) = page(&[started.clone(), details, end("stopped")], None);
         assert!(
-            html.contains(r##"<a class="stat" href="#network" data-problems>"##),
+            html.contains("<h1>Runs &#60;list&#62; is empty</h1>")
+                || html.contains("<h1>Runs &lt;list&gt; is empty</h1>"),
             "{html}"
         );
-        assert!(html.contains(r##"<a class="stat" href="#console" data-problems>"##));
-        assert!(html.contains(r##"<a class="stat" href="#steps">"##));
+        assert!(html.contains("<title>stepcast: Runs"), "the tab's title too");
+        let description = html
+            .split(r#"<p class="description">"#)
+            .nth(1)
+            .and_then(|rest| rest.split("</p>").next())
+            .expect("the description under the title");
+        assert!(description.starts_with("Opened the board.\n"), "{description}");
+        assert!(!description.contains("<script>"), "{description}");
         assert!(
-            html.contains(r#"<div class="stat">"#),
-            "duration has nowhere to go"
+            description.contains("&amp; nothing") || description.contains("&#38; nothing"),
+            "{description}"
         );
+        // The page's title goes; its address stays beside the heading.
+        assert!(!html.contains("<h1>Board</h1>"));
+        assert!(html.contains("https://a.test/board"));
+
+        // Without any, the page's title heads it and there is no description.
+        let (_, html) = page(&[started, end("stopped")], None);
+        assert!(html.contains("<h1>Board</h1>"), "{html}");
+        assert!(!html.contains(r#"class="description""#));
+        // Nor with a title alone.
+        let title_only = Record::Details {
+            t: 1_766_570_400_900.0,
+            title: "Slow".into(),
+            description: String::new(),
+        };
+        let (_, html) = page(&[session_start(), title_only, end("stopped")], None);
+        assert!(html.contains("<h1>Slow</h1>"));
+        assert!(!html.contains(r#"class="description""#));
+    }
+
+    #[test]
+    fn a_page_change_step_row_says_how_the_tab_got_there() {
+        let mut typed = navigate_at(1_766_570_400_500.0, "https://a.test/search", Navigation::Open);
+        if let Record::Step { source, .. } = &mut typed {
+            *source = Some(NavigationSource::Typed);
+        }
+        let (_, html) = page(&[session_start(), typed, end("stopped")], None);
+        assert!(
+            html.contains("Navigated to /search via typing in the address bar"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn the_player_takes_the_shape_of_the_first_viewport() {
+        use crate::protocol::{Environment, Size};
+        let size = |width, height| Some(Size { width, height });
+        let at = |viewport| Environment {
+            viewport,
+            ..Default::default()
+        };
+        let env = model::Environments {
+            first: Some((0.0, at(size(1280, 617)))),
+            changes: vec![model::ViewChange {
+                at: 5.0,
+                viewport: size(1280, 700),
+                zoom: None,
+                device_pixel_ratio: None,
+            }],
+            last: Some((9.0, crate::protocol::EnvironmentPhase::End, at(size(1280, 600)))),
+            ..Default::default()
+        };
+        // The first, not the tallest: one narrow moment (a phone-sized
+        // window) must not make the player tower over the page.
+        assert_eq!(stage_ratio(&env).as_deref(), Some("1280 / 617"));
+        let started_late = model::Environments {
+            last: Some((9.0, crate::protocol::EnvironmentPhase::End, at(size(390, 844)))),
+            ..Default::default()
+        };
+        assert_eq!(stage_ratio(&started_late).as_deref(), Some("390 / 844"));
+        // Nothing recorded, or nothing sensible: the stage takes the page's height.
+        assert_eq!(stage_ratio(&model::Environments::default()), None);
+        let zero = model::Environments {
+            first: Some((0.0, at(size(0, 600)))),
+            ..Default::default()
+        };
+        assert_eq!(stage_ratio(&zero), None);
+
+        let rec = Recording::default();
+        let mut page = ReportPage::new(&rec, &|_| None);
+        page.stage_ratio = Some("1280 / 700".into());
+        let html = page.render().unwrap();
+        assert!(!html.contains("aspect-ratio: 1280 / 700"), "no player, no stage");
+    }
+
+    #[test]
+    fn panes_with_no_rows_are_left_out() {
+        let (_, html) = page(&[session_start()], None);
+        for absent in [
+            r#"id="console""#,
+            r#"id="network""#,
+            r#"id="devtools-tab-console""#,
+            r#"id="devtools-tab-network""#,
+            "No console messages",
+            "No requests",
+            r##"href="#network""##,
+            r##"href="#console""##,
+        ] {
+            assert!(!html.contains(absent), "{absent}");
+        }
+        assert!(html.contains(r#"id="devtools-tab-steps""#));
+        assert!(html.contains(r#"id="devtools-tab-info""#));
+    }
+
+    #[test]
+    fn tabs_count_only_problems() {
+        let records = [
+            session_start(),
+            cdp(
+                1_766_570_400_100.0,
+                "Network.requestWillBeSent",
+                json!({"requestId": "1", "request": {"method": "GET", "url": "https://a.test/"}}),
+            ),
+            cdp(
+                1_766_570_400_200.0,
+                "Network.loadingFailed",
+                json!({"requestId": "1", "errorText": "net::ERR_FAILED"}),
+            ),
+        ];
+        let (_, html) = page(&records, None);
+        assert!(!html.contains("data-count"), "no totals on the tabs");
+        assert!(html.contains(r#"<span class="chip count bad" data-problems title="Failed">1</span>"#));
     }
 
     #[test]
@@ -2085,12 +2788,8 @@ mod tests {
         ];
         let rec = Recording::from_records(&records, None);
         let page = ReportPage::new(&rec, &|_| None);
-        assert_eq!(page.timeline.len(), 1);
-        assert_eq!(page.timeline[0].title, "Opened 3 pages");
-        assert_eq!(
-            page.timeline[0].detail,
-            "From https://a.test/\nto https://a.test/#/b"
-        );
+        // Page changes no step of the person's made are not steps.
+        assert!(page.timeline.is_empty());
     }
 
     #[test]
@@ -2116,7 +2815,7 @@ mod tests {
         let page = ReportPage::new(&rec, &|_| None);
         assert_eq!(data(&page.network)["rows"][0]["state"], "error");
         assert_eq!(data(&page.network)["rows"][0]["bad"], true);
-        assert_eq!(page.timeline[0].title, "Request failed: 404");
+        assert_eq!(page.problems[0].title, "Request failed: 404");
     }
 
     #[test]
@@ -2150,16 +2849,189 @@ mod tests {
                 assert!(!policy.contains(&hash));
             }
         }
-        assert_eq!(scripts, 3, "the theme's, the panels' and the report's");
+        assert_eq!(
+            scripts, 4,
+            "the theme's, the panels', the report's and Copy for agent's"
+        );
         let head = html.split_once("<style>").unwrap().0;
         assert!(head.contains("Content-Security-Policy"), "the policy comes first");
     }
 
     #[test]
+    fn a_step_row_shows_what_was_typed_in_a_chip_and_the_element_s_selector() {
+        let step = |t: Millis, kind, element: Element, value: Option<&str>| Record::Step {
+            t,
+            kind,
+            element,
+            url: "https://a.test/".into(),
+            value: value.map(Into::into),
+            navigation: None,
+            source: None,
+        };
+        let search = Element {
+            tag: "input".into(),
+            id: "q".into(),
+            ..element("textbox", "Search products")
+        };
+        let pay = Element {
+            tag: "button".into(),
+            id: "pay-button".into(),
+            testid: "pay".into(),
+            ..element("button", "Pay")
+        };
+        let password = Element {
+            input_type: "password".into(),
+            ..element("textbox", "Password")
+        };
+        let records = [
+            session_start(),
+            step(1_766_570_400_100.0, StepKind::Input, search, Some("blue mug")),
+            step(1_766_570_400_200.0, StepKind::Click, pay, None),
+            step(1_766_570_400_300.0, StepKind::Input, password, Some("hunter2")),
+            step(
+                1_766_570_400_400.0,
+                StepKind::Input,
+                element("textbox", "Card"),
+                Some("4111 [redacted]"),
+            ),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        let rows: Vec<_> = page
+            .timeline
+            .iter()
+            .map(|r| {
+                (
+                    r.title.as_str(),
+                    r.typed.as_deref(),
+                    r.title_after.as_str(),
+                    r.selector.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "Entered",
+                    Some("blue mug"),
+                    "in textbox “Search products”",
+                    "input#q"
+                ),
+                ("Clicked button “Pay”", None, "", "[data-testid=pay]"),
+                // A password, and a value redaction masked, stay in the sentence.
+                ("Entered a password in textbox “Password”", None, "", ""),
+                ("Entered “4111 [redacted]” in textbox “Card”", None, "", ""),
+            ]
+        );
+        // Nothing was cut, so no tooltip repeats the row.
+        assert!(page.timeline.iter().all(|r| r.full_title.is_none()));
+        let html = page.render().unwrap();
+        assert!(
+            html.contains(
+                r#"Entered <span class="typed">blue mug</span> in textbox “Search products” <code class="selector">input#q</code>"#
+            ),
+            "{html}"
+        );
+        assert!(html.contains(r#"Clicked button “Pay” <code class="selector">[data-testid=pay]</code>"#));
+        assert!(!html.contains("hunter2"));
+    }
+
+    #[test]
+    fn a_long_typed_value_is_cut_in_its_chip_and_whole_in_the_tooltip() {
+        let long = "a very long search phrase that goes on and on past the chip";
+        let records = [
+            session_start(),
+            Record::Step {
+                t: 1_766_570_400_100.0,
+                kind: StepKind::Input,
+                element: element("searchbox", "Search"),
+                url: "https://a.test/".into(),
+                value: Some(long.into()),
+                navigation: None,
+                source: None,
+            },
+        ];
+        let rec = Recording::from_records(&records, None);
+        let row = &ReportPage::new(&rec, &|_| None).timeline[0];
+        assert_eq!(
+            row.typed.as_deref(),
+            Some(truncate(long, MAX_SHOWN_NAME).as_str())
+        );
+        assert_eq!(
+            row.full_title.as_deref(),
+            Some(format!("Entered “{long}” in searchbox “Search”").as_str())
+        );
+    }
+
+    #[test]
+    fn selectors_prefer_the_test_id_then_the_id() {
+        let with = |tag: &str, id: &str, testid: &str| Element {
+            tag: tag.into(),
+            id: id.into(),
+            testid: testid.into(),
+            ..Element::default()
+        };
+        assert_eq!(element_selector(&with("BUTTON", "go", "")), "button#go");
+        assert_eq!(
+            element_selector(&with("button", "go", "pay")),
+            "[data-testid=pay]"
+        );
+        assert_eq!(element_selector(&with("div", "", "")), "");
+        assert_eq!(element_selector(&with("", "a\nb", "")), "#a b");
+        assert_eq!(element_selector(&with("a", "x\n y", "")), "a#x y");
+        let long = "x".repeat(100);
+        assert_eq!(
+            element_selector(&with("a", &long, "")).chars().count(),
+            2 + MAX_SELECTOR + 1
+        );
+    }
+
+    #[test]
+    fn a_report_of_a_session_says_how_an_agent_reads_it() {
+        let rec = Recording::from_records(&[session_start(), end("stopped")], None);
+        let page = ReportPage::new(&rec, &|_| None).with_session(&rec, "2026-12-27T20-41-10-193-t1");
+        let titles: Vec<_> = page.info.iter().map(|g| g.title).collect();
+        assert_eq!(titles, ["Environment", "Page", "Recording", "Agent", "Redaction"]);
+        let agent = &page.info[3];
+        assert_eq!(agent.rows[0].value, "2026-12-27T20-41-10-193-t1");
+        assert_eq!(agent.rows[1].value, "claude mcp add stepcast -- stepcast mcp");
+        assert!(agent.rows.iter().all(|row| row.code));
+        assert!(
+            page.brief.contains("session id `2026-12-27T20-41-10-193-t1`"),
+            "{}",
+            page.brief
+        );
+        let html = page.render().unwrap();
+        assert!(html.contains("<dd><code>claude mcp add stepcast -- stepcast mcp</code>"));
+        assert!(html.contains(r#"class="button sm agent-copy""#));
+    }
+
+    #[test]
+    fn the_brief_in_the_page_cannot_end_its_script_element() {
+        let records = [
+            session_start(),
+            Record::Mark {
+                t: 1_766_570_400_100.0,
+                text: "</script><script>alert(1)</script><!-- & -->".into(),
+            },
+        ];
+        let rec = Recording::from_records(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        let html = page.render().unwrap();
+        let (_, rest) = html.split_once(r#"id="agent-brief">"#).unwrap();
+        let (json, _) = rest.split_once("</script>").unwrap();
+        assert!(!json.contains(['<', '>', '&']), "{json}");
+        let back: String = serde_json::from_str(json).unwrap();
+        assert_eq!(back, page.brief);
+        assert!(back.contains("</script><script>alert(1)</script><!-- & -->"));
+    }
+
+    #[test]
     fn the_fonts_are_inside_the_page() {
         let html = page(&[session_start()], None).1;
-        assert_eq!(html.matches("src:url(data:font/woff2;base64,").count(), 2);
-        assert!(html.contains(r#"font-family:"Manrope""#));
+        assert_eq!(html.matches("src:url(data:font/woff2;base64,").count(), 1);
+        assert!(!html.contains("Manrope"), "text is in the system's font");
         assert!(html.contains(r#"font-family:"Material Symbols Outlined""#));
         assert!(!html.contains("fonts.googleapis.com") && !html.contains("fonts.gstatic.com"));
     }
@@ -2181,6 +3053,7 @@ mod tests {
             url: "https://a.test/".into(),
             value: None,
             navigation: None,
+            source: None,
         }
     }
 
@@ -2213,6 +3086,7 @@ mod tests {
                         r#" type="application/octet-stream" id="replay-events""#,
                         r#" type="application/octet-stream" id="network-data""#,
                         r#" type="application/octet-stream" id="console-data""#,
+                        r#" type="application/octet-stream" id="agent-brief""#,
                     ]
                     .contains(&attributes),
                     "{attributes}"
@@ -2221,13 +3095,17 @@ mod tests {
             }
         }
         assert_eq!(
-            scripts, 5,
-            "the theme's, the panels', the report's, rrweb's replayer and the player"
+            scripts, 6,
+            "the theme's, the panels', the report's, Copy for agent's, rrweb's replayer and the player"
         );
         assert!(html.contains(r#"<section class="media" id="media" aria-label="Replay">"#));
-        // The devtools panel is beside it, with a tab for each pane.
-        for pane in ["steps", "console", "network", "info"] {
+        // The devtools panel is beside it, with a tab for each pane that has
+        // rows: this session has no requests or console messages.
+        for pane in ["steps", "info"] {
             assert!(html.contains(&format!(r#"aria-controls="{pane}""#)), "{pane}");
+        }
+        for pane in ["console", "network"] {
+            assert!(!html.contains(&format!(r#"aria-controls="{pane}""#)), "{pane}");
         }
         // Rows are timed from the recording's start, which the replay is told.
         assert!(html.contains(r#"data-at="500""#));
@@ -2268,8 +3146,8 @@ mod tests {
         ] {
             assert!(!html.contains(absent), "{absent}");
         }
-        // The theme's, the panels' and the page's own.
-        assert_eq!(html.matches("<script>").count(), 3);
+        // The theme's, the panels', the page's own and Copy for agent's.
+        assert_eq!(html.matches("<script>").count(), 4);
     }
 
     #[test]
@@ -2291,14 +3169,27 @@ mod tests {
         assert_eq!(
             page.notices,
             [
-                "The replay shows the images, fonts and stylesheets the page loaded while it was recorded \
-                 with Chrome's debugger. What the page had loaded before recording started shows as empty \
-                 boxes, and its text in another font.",
                 "The replay stops at 1:05.3: it reached its size limit. The steps, screenshots, requests and \
                  console messages go on to the end.",
                 "Some changes to the page did not reach stepcast, so the replay of 2 pages has gaps.",
                 "1 line of replay.jsonl could not be read and is left out, so the replay may look wrong after it.",
             ]
+        );
+        // What every replay leaves out is no notice (the reader can do nothing
+        // about it): the Info pane says it.
+        let replay_row = page
+            .info
+            .iter()
+            .flat_map(|group| &group.rows)
+            .find(|row| row.label == "Replay")
+            .unwrap();
+        assert!(
+            replay_row
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.ends_with("show as empty boxes")),
+            "{:?}",
+            replay_row.detail
         );
         let page =
             ReportPage::new(&rec, &|_| None).with_replay(&rec, Replay::TooLarge { compressed: 40 << 20 });
@@ -2356,9 +3247,10 @@ mod tests {
     /// Which screenshots a budget leaves in, and what it says.
     fn limited(tmp: &tempfile::TempDir, rec: &Recording, budget: u64) -> (Vec<usize>, Option<String>) {
         let shots = crate::report::embed::Screenshots::new(tmp.path());
-        let mut rows = timeline(rec, &|file| shots.get(file));
-        let notice = limit_screenshots(&mut rows, budget);
-        let kept = (0..rows.len()).filter(|&i| rows[i].image.is_some()).collect();
+        let mut frames = shot_frames(rec, &|file| shots.get(file));
+        let notice = limit_screenshots(&mut frames, budget);
+        // Each was taken at its index's millisecond.
+        let kept = frames.iter().map(|frame| frame.times.parse().unwrap()).collect();
         (kept, notice)
     }
 
@@ -2373,11 +3265,6 @@ mod tests {
         assert!(notice.contains(": 4 of 10 are shown"), "{notice}");
         assert!(notice.starts_with("The screenshots take 0.1 MB"), "{notice}");
 
-        let shots = crate::report::embed::Screenshots::new(tmp.path());
-        let mut rows = timeline(&rec, &|file| shots.get(file));
-        limit_screenshots(&mut rows, 450);
-        assert_eq!(rows[1].title, "Screenshot not included");
-        assert_eq!(rows[1].detail, "shot 1");
         assert_eq!(
             limited(&tmp, &rec, 50).0,
             [0, 9],
@@ -2417,6 +3304,7 @@ mod tests {
                 t: 0.0,
                 url: "https://app.test/".into(),
                 title: "App".into(),
+                redacted: true,
             },
             Record::Video {
                 t: 0.0,
@@ -2443,7 +3331,9 @@ mod tests {
         assert!(notices(10_000_000, VideoMode::Auto).is_empty());
         let large = notices(20_000_000, VideoMode::Auto);
         assert!(
-            large[0].starts_with("With its video inside, this report is about 26.9 MB"),
+            // About 26.9 or 27.0 MB: the page's own scripts count too.
+            large[0].starts_with("With its video inside, this report is about 2")
+                && large[0].contains(" MB, more than the 25 MB"),
             "{large:?}"
         );
         assert!(
@@ -2470,25 +3360,29 @@ mod tests {
         let shots = crate::report::embed::Screenshots::new(tmp.path());
         let page = ReportPage::new(&rec, &|file| shots.get(file)).with_size_notice("s1");
         let notice = page.notices.last().unwrap();
-        assert!(notice.starts_with("This report is about 26."), "{notice}");
+        assert!(
+            notice.starts_with("This report is about 2") && notice.contains(" MB, more than the 25 MB"),
+            "{notice}"
+        );
         assert!(!notice.contains("--no-video"), "{notice}");
 
-        // With a video inside, a copy without it would not be small enough.
-        let mut records = vec![Record::Video {
-            t: 0.0,
-            file: VIDEO_FILE.into(),
-            source: crate::protocol::VideoSource::Tab,
-            mime: "video/webm".into(),
-        }];
-        for i in 0..2 {
-            records.push(Record::Shot {
-                t: f64::from(i),
+        // With a video inside, the screenshots are left out: the video
+        // shows each moment, and the report stays small.
+        let records = [
+            Record::Video {
+                t: 0.0,
+                file: VIDEO_FILE.into(),
+                source: crate::protocol::VideoSource::Tab,
+                mime: "video/webm".into(),
+            },
+            Record::Shot {
+                t: 1.0,
                 label: "click".into(),
-                file: format!("shots/{i:04}.jpg"),
+                file: "shots/0000.jpg".into(),
                 unchanged: false,
                 wait: None,
-            });
-        }
+            },
+        ];
         let rec = Recording::from_records(&records, None);
         std::fs::write(tmp.path().join(VIDEO_FILE), [0x1a]).unwrap();
         let page = ReportPage::new(&rec, &|file| shots.get(file))
@@ -2498,12 +3392,12 @@ mod tests {
                 VideoMode::Auto,
             )
             .with_size_notice("s1");
-        let notice = page.notices.last().unwrap();
+        assert!(page.shots.is_empty());
         assert!(
-            notice.contains("Without the video it would still be about 26."),
-            "{notice}"
+            !page.notices.iter().any(|n| n.contains("attachment")),
+            "{:?}",
+            page.notices
         );
-        assert!(!notice.contains("--no-video"), "{notice}");
     }
 
     #[test]
@@ -2532,13 +3426,14 @@ mod tests {
             url: url.into(),
             value: None,
             navigation: Some(navigation),
+            source: None,
         }
     }
 
     #[test]
     fn page_change_steps_name_the_page_they_went_to() {
         let from = "https://app.test/projects";
-        let open = |url| describe_navigation(Navigation::Open, url, from);
+        let open = |url| describe_navigation(Navigation::Open, None, url, from);
         assert_eq!(open("https://app.test/projects/123"), "Opened /projects/123");
         assert_eq!(
             open("https://app.test/projects/123?tab=runs#log"),
@@ -2555,21 +3450,59 @@ mod tests {
         assert_eq!(
             describe_navigation(
                 Navigation::Back,
+                None,
                 "https://app.test/projects",
                 "https://app.test/projects/123"
             ),
             "Went back to /projects"
         );
         assert_eq!(
-            describe_navigation(Navigation::Forward, from, from),
+            describe_navigation(Navigation::Forward, None, from, from),
             "Went forward to /projects"
         );
         assert_eq!(
-            describe_navigation(Navigation::Reload, from, from),
+            describe_navigation(Navigation::Reload, None, from, from),
             "Reloaded /projects"
         );
         let long = format!("https://app.test/{}", "a".repeat(500));
         assert!(open(&long).chars().count() <= "Opened ".len() + MAX_STEP_NAME + 1);
+    }
+
+    #[test]
+    fn a_page_opened_says_how_when_chrome_said() {
+        let from = "https://app.test/";
+        let to = "https://app.test/search?q=1";
+        let open = |source| describe_navigation(Navigation::Open, Some(source), to, from);
+        assert_eq!(
+            open(NavigationSource::Typed),
+            "Navigated to /search?q=1 via typing in the address bar"
+        );
+        assert_eq!(
+            open(NavigationSource::Link),
+            "Navigated to /search?q=1 via a link"
+        );
+        assert_eq!(
+            open(NavigationSource::Form),
+            "Navigated to /search?q=1 via a form"
+        );
+        assert_eq!(
+            open(NavigationSource::Bookmark),
+            "Navigated to /search?q=1 via a bookmark"
+        );
+        assert_eq!(
+            open(NavigationSource::Redirect),
+            "Navigated to /search?q=1 via a redirect"
+        );
+        // Back, forward and reload say what they did already.
+        assert_eq!(
+            describe_navigation(Navigation::Back, Some(NavigationSource::BackForward), from, to),
+            "Went back to /"
+        );
+        assert_eq!(
+            describe_navigation(Navigation::Reload, Some(NavigationSource::Reload), to, to),
+            "Reloaded /search?q=1"
+        );
+        assert_eq!(open(NavigationSource::Reload), "Opened /search?q=1");
     }
 
     #[test]
@@ -2596,13 +3529,7 @@ mod tests {
             .iter()
             .map(|r| (r.title.as_str(), r.detail.as_str()))
             .collect();
-        assert_eq!(
-            rows,
-            [(
-                "Opened /app/dashboard",
-                "https://a.test/app/dashboard\nvia /callback"
-            )]
-        );
+        assert_eq!(rows, [("Opened /app/dashboard", "via /callback")]);
     }
 
     #[test]
@@ -2629,23 +3556,12 @@ mod tests {
             rows,
             [
                 ("1", "step", "Clicked button “Save”", ""),
-                ("2", "step", "Opened /projects/7", "https://a.test/projects/7"),
+                ("2", "step", "Opened /projects/7", ""),
                 ("3", "step", "Reloaded /projects/7", ""),
-                ("4", "step", "Went back to /", "https://a.test/"),
+                ("4", "step", "Went back to /", ""),
             ]
         );
-        assert_eq!(page.stats.iter().find(|s| s.label == "Steps").unwrap().value, "4");
-    }
-
-    /// In the narrow layout's two columns, seven tiles (with Notes) would
-    /// leave a grey cell beside the last.
-    #[test]
-    fn an_odd_last_summary_tile_fills_its_row_when_narrow() {
-        let rec = Recording::default();
-        let html = ReportPage::new(&rec, &|_| None).render().unwrap();
-        let narrow = html.split_once("@media (max-width: 640px)").unwrap().1;
-        let narrow = narrow.split_once("@media").unwrap().0;
-        assert!(narrow.contains(".stats > li:last-child:nth-child(odd) { grid-column: 1 / -1; }"));
+        assert_eq!(rec.action_steps(), 4);
     }
 
     #[test]
@@ -2671,14 +3587,12 @@ mod tests {
             markers,
             [("step", "1", true), ("note", "", false), ("step", "2", true)]
         );
-        assert_eq!(page.stat("Steps"), "2");
-        assert_eq!(page.stat("Notes"), "1");
-        assert_eq!(page.step_count(), "2");
+        assert_eq!(rec.action_steps(), 2);
+        assert_eq!(rec.totals.notes, 1);
+        // The dashed marker says it is a note: no "Note" under it on screen.
+        assert_eq!(page.timeline[1].detail, "");
+        assert!(html.contains(r#"<span class="visually-hidden">Note: </span>"#));
         assert!(html.contains(r#"<span class="marker icon i-edit-note" aria-hidden="true">"#));
-
-        let (rec, _) = self::page(&[session_start()], None);
-        let page = ReportPage::new(&rec, &|_| None);
-        assert!(page.stats.iter().all(|stat| stat.label != "Notes"));
     }
 
     /// A request of `kind` from `from` to `to` ms after the recording started, unfinished without `to`.

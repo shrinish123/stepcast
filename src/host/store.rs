@@ -15,8 +15,8 @@ use super::replay::{MAX_REPLAY_BYTES, ReplayLog, ReplayMeta};
 use super::video::{self, Appended, MAX_VIDEO_BYTES, VIDEO_FILE, Video};
 use crate::image::ImageFormat;
 use crate::protocol::{
-    Connection, Element, Environment, FromExtension, Millis, Navigation, Record, ShotWait, Software,
-    StepKind, VideoSource,
+    Connection, Element, Environment, FromExtension, Millis, Navigation, NavigationSource, Record, ShotWait,
+    Software, StepKind, VideoSource,
 };
 use crate::redact::{MASK, Redactor, Verdict};
 use anyhow::{Context, Result, bail};
@@ -42,8 +42,15 @@ pub const SHOTS_DIR: &str = "shots";
 /// replay; the video has a limit of its own, [`MAX_VIDEO_BYTES`]).
 pub const MAX_SESSION_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// The most of a session's events file the events of the tab's frames on
+/// other sites and its workers may take (those whose params carry the
+/// extension's `stepcastTarget`), so a page of ad frames cannot fill the
+/// session with them and leave no room for its own events; past it they are
+/// counted, not saved. The extension limits how fast it sends them too.
+pub const MAX_CHILD_EVENT_BYTES: u64 = 128 * 1024 * 1024;
+
 /// Written when a session ends.
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionMeta {
     /// Values masked in the records that were saved; masks in records the
     /// size limit dropped are not counted.
@@ -52,9 +59,50 @@ pub struct SessionMeta {
     /// Events and screenshots not saved because the session reached its size limit.
     #[serde(default)]
     pub dropped: usize,
+    /// Events of the tab's frames on other sites and its workers not saved
+    /// because they reached their share of the session
+    /// ([`MAX_CHILD_EVENT_BYTES`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub child_events_dropped: usize,
     /// The page replay, when one was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay: Option<ReplayMeta>,
+    /// Whether the session was redacted: `false` for one recorded with
+    /// redaction off, which saved what the tab sent as it is. Left out when
+    /// true, so meta.json reads as it did before the field.
+    #[serde(default = "redacted_by_default", skip_serializing_if = "is_redacted")]
+    pub redacted: bool,
+    /// The host redacted the session although the extension said redaction
+    /// was off (its `start` asked for it on): the extension may have taken
+    /// the screenshots without covering any field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shots_uncovered: bool,
+}
+
+impl Default for SessionMeta {
+    fn default() -> Self {
+        Self {
+            redactions: 0,
+            screenshots: 0,
+            dropped: 0,
+            child_events_dropped: 0,
+            replay: None,
+            redacted: true,
+            shots_uncovered: false,
+        }
+    }
+}
+
+fn redacted_by_default() -> bool {
+    true
+}
+
+fn is_redacted(redacted: &bool) -> bool {
+    *redacted
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 struct OpenSession {
@@ -70,11 +118,18 @@ struct OpenSession {
     bytes_written: u64,
     max_bytes: u64,
     dropped: usize,
+    /// Bytes of the events of frames on other sites and workers written, of
+    /// `max_child_bytes` at most; those past it are counted in `child_dropped`.
+    child_bytes: u64,
+    max_child_bytes: u64,
+    child_dropped: usize,
     replay: ReplayLog,
     last_shot: LastShot,
     video: VideoState,
     max_video_bytes: u64,
     noise: NoiseFilter,
+    /// See [`SessionMeta::shots_uncovered`].
+    shots_uncovered: bool,
     /// The line being written, reused from one record to the next.
     line: Vec<u8>,
     /// When `events` was last written out ([`flush_if_due`]).
@@ -175,14 +230,29 @@ impl OpenSession {
     /// it or the session has reached its size limit. Masks made in a record
     /// that is not saved are not counted in the session's redactions.
     fn append_redacted(&mut self, redact: impl FnOnce(&mut Redactor) -> Option<Record>) -> Result<()> {
+        self.append_redacted_from(false, redact)
+    }
+
+    /// [`Self::append_redacted`], for an event of a frame on another site or
+    /// a worker when `child` is set, which must also fit in their share of
+    /// the session ([`MAX_CHILD_EVENT_BYTES`]).
+    fn append_redacted_from(
+        &mut self,
+        child: bool,
+        redact: impl FnOnce(&mut Redactor) -> Option<Record>,
+    ) -> Result<()> {
         let before = self.redactor.count();
         let saved = match redact(&mut self.redactor) {
             Some(record) => {
                 let mut line = std::mem::take(&mut self.line);
                 encode_into(&mut line, &record)?;
-                let fits = self.reserve(line.len() as u64);
+                let len = line.len() as u64;
+                let fits = (!child || self.reserve_child(len)) && self.reserve(len);
                 if fits {
                     self.write_line(&line)?;
+                    if child {
+                        self.child_bytes += len;
+                    }
                 }
                 self.line = line;
                 fits
@@ -213,6 +283,22 @@ impl OpenSession {
             ));
         }
         self.dropped += 1;
+        false
+    }
+
+    /// Whether an event of a frame on another site or a worker of `bytes`
+    /// still fits in their share of the session; counts what does not.
+    fn reserve_child(&mut self, bytes: u64) -> bool {
+        if self.child_bytes.saturating_add(bytes) <= self.max_child_bytes {
+            return true;
+        }
+        if self.child_dropped == 0 {
+            log::info(&format!(
+                "session {}: the events of its frames and workers reached {} bytes; later ones are not saved",
+                self.id, self.max_child_bytes
+            ));
+        }
+        self.child_dropped += 1;
         false
     }
 
@@ -384,7 +470,10 @@ impl OpenSession {
             redactions: self.redactor.count() - self.unsaved_redactions,
             screenshots: self.screenshots,
             dropped: self.dropped,
+            child_events_dropped: self.child_dropped,
             replay,
+            redacted: !self.redactor.is_off(),
+            shots_uncovered: self.shots_uncovered,
         };
         write_atomic(&self.dir.join(META_FILE), &serde_json::to_vec_pretty(&meta)?)
             .context("writing meta.json")?;
@@ -396,6 +485,7 @@ impl OpenSession {
 pub struct SessionStore {
     sessions_dir: PathBuf,
     max_session_bytes: u64,
+    max_child_event_bytes: u64,
     max_replay_bytes: u64,
     max_video_bytes: u64,
     open: HashMap<String, OpenSession>,
@@ -413,6 +503,7 @@ impl SessionStore {
         Self {
             sessions_dir: sessions_dir.into(),
             max_session_bytes: MAX_SESSION_BYTES,
+            max_child_event_bytes: MAX_CHILD_EVENT_BYTES,
             max_replay_bytes: MAX_REPLAY_BYTES,
             max_video_bytes: MAX_VIDEO_BYTES,
             open: HashMap::new(),
@@ -425,6 +516,13 @@ impl SessionStore {
     /// Sets the most each session may take on disk (default [`MAX_SESSION_BYTES`]).
     pub fn with_size_limit(mut self, bytes: u64) -> Self {
         self.max_session_bytes = bytes;
+        self
+    }
+
+    /// Sets the most the events of each session's frames on other sites and
+    /// workers may take (default [`MAX_CHILD_EVENT_BYTES`]).
+    pub fn with_child_event_limit(mut self, bytes: u64) -> Self {
+        self.max_child_event_bytes = bytes;
         self
     }
 
@@ -451,9 +549,10 @@ impl SessionStore {
                 t,
                 url,
                 title,
+                redact,
                 ..
             } => {
-                self.start(&session, t, &url, &title)?;
+                self.start(&session, t, &url, &title, redact)?;
             }
             FromExtension::Cdp {
                 session,
@@ -464,7 +563,8 @@ impl SessionStore {
                 if let Some(s) = self.open.get_mut(&session)
                     && s.noise.keep(&method, &params)
                 {
-                    s.append_redacted(|redactor| {
+                    let child = params.get("stepcastTarget").is_some();
+                    s.append_redacted_from(child, |redactor| {
                         // Event types without a redaction rule are never stored.
                         let keep = redactor.redact_cdp_event(&method, &mut params) == Verdict::Keep;
                         keep.then_some(Record::Cdp { t, method, params })
@@ -479,10 +579,19 @@ impl SessionStore {
                 url,
                 value,
                 navigation,
+                source,
             } => {
                 if let Some(s) = self.open.get_mut(&session) {
                     s.append_redacted(|redactor| {
-                        Some(redact_step(redactor, t, kind, element, &url, value, navigation))
+                        Some(redact_step(
+                            redactor,
+                            t,
+                            kind,
+                            element,
+                            &url,
+                            value,
+                            (navigation, source),
+                        ))
                     })?;
                 }
             }
@@ -491,6 +600,23 @@ impl SessionStore {
                     s.append_redacted(|redactor| {
                         let text = redactor.redact_text(&text);
                         Some(Record::Mark { t, text })
+                    })?;
+                }
+            }
+            FromExtension::Details {
+                session,
+                t,
+                title,
+                description,
+            } => {
+                if let Some(s) = self.open.get_mut(&session) {
+                    s.append_redacted(|redactor| {
+                        let (title, description) = redact_details(redactor, &title, &description);
+                        (!title.is_empty() || !description.is_empty()).then_some(Record::Details {
+                            t,
+                            title,
+                            description,
+                        })
                     })?;
                 }
             }
@@ -641,6 +767,14 @@ impl SessionStore {
             .collect()
     }
 
+    /// Notes that session `id` was redacted against what the extension
+    /// said (see [`SessionMeta::shots_uncovered`]).
+    pub fn note_shots_uncovered(&mut self, id: &str) {
+        if let Some(session) = self.open.get_mut(id) {
+            session.shots_uncovered = true;
+        }
+    }
+
     pub fn is_recording(&self) -> bool {
         !self.open.is_empty()
     }
@@ -694,7 +828,9 @@ impl SessionStore {
         Ok(())
     }
 
-    fn start(&mut self, id: &str, t: Millis, url: &str, title: &str) -> Result<()> {
+    /// Opens session `id`; `redact` false records it with redaction off
+    /// ([`Redactor::off`]).
+    fn start(&mut self, id: &str, t: Millis, url: &str, title: &str, redact: bool) -> Result<()> {
         if self.open.contains_key(id) {
             bail!("session {id} is already being recorded");
         }
@@ -711,7 +847,9 @@ impl SessionStore {
         // The folder is this session's from here on. A start that fails or
         // panics after this removes it: it holds no more than the start, and
         // a folder without meta.json would look like a recording forever.
-        let opened = panic::catch_unwind(AssertUnwindSafe(|| self.open_session(id, &dir, t, url, title)));
+        let opened = panic::catch_unwind(AssertUnwindSafe(|| {
+            self.open_session(id, &dir, t, url, title, redact)
+        }));
         match opened {
             Ok(Ok(session)) => {
                 self.open.insert(id.to_string(), session);
@@ -736,6 +874,7 @@ impl SessionStore {
         t: Millis,
         url: &str,
         title: &str,
+        redact: bool,
     ) -> Result<OpenSession> {
         // The new folder's name lasts through a crash of the system, as its files do.
         sync_dir(&self.sessions_dir);
@@ -747,23 +886,32 @@ impl SessionStore {
             started: self.started,
             dir: dir.to_path_buf(),
             events: BufWriter::with_capacity(WRITE_BUFFER, events),
-            redactor: Redactor::new(),
+            redactor: if redact { Redactor::new() } else { Redactor::off() },
             unsaved_redactions: 0,
             screenshots: 0,
             bytes_written: 0,
             max_bytes: self.max_session_bytes,
             dropped: 0,
+            child_bytes: 0,
+            max_child_bytes: self.max_child_event_bytes,
+            child_dropped: 0,
             replay: ReplayLog::new(dir, self.max_replay_bytes),
             last_shot: LastShot::None,
             video: VideoState::None,
             max_video_bytes: self.max_video_bytes,
             noise: NoiseFilter::default(),
+            shots_uncovered: false,
             line: Vec::new(),
             events_flushed: Instant::now(),
         };
         let url = session.redactor.redact_url(url);
         let title = session.redactor.redact_text(title);
-        session.append(&Record::SessionStart { t, url, title })?;
+        session.append(&Record::SessionStart {
+            t,
+            url,
+            title,
+            redacted: redact,
+        })?;
         #[cfg(test)]
         if self.panic_in == Some("session-start") {
             panic!("a bug while starting a session");
@@ -829,13 +977,13 @@ fn redact_step(
     element: Element,
     url: &str,
     value: Option<String>,
-    navigation: Option<Navigation>,
+    (navigation, source): (Option<Navigation>, Option<NavigationSource>),
 ) -> Record {
-    let navigation = match kind {
-        StepKind::Navigate => Some(navigation.unwrap_or(Navigation::Open)),
-        _ => None,
+    let (navigation, source) = match kind {
+        StepKind::Navigate => (Some(navigation.unwrap_or(Navigation::Open)), source),
+        _ => (None, None),
     };
-    let is_password = element.input_type.eq_ignore_ascii_case("password");
+    let is_password = !redactor.is_off() && element.input_type.eq_ignore_ascii_case("password");
     let value = value.map(|v| {
         if is_password {
             MASK.to_string()
@@ -860,7 +1008,26 @@ fn redact_step(
         url: redactor.redact_url(url),
         value,
         navigation,
+        source,
     }
+}
+
+/// The most of a title and of a description kept, in characters: a title
+/// is a line, a description a few paragraphs (the report keeps as much).
+pub const MAX_DETAILS_TITLE: usize = 200;
+pub const MAX_DETAILS_DESCRIPTION: usize = 4000;
+
+/// A stop's title and description, trimmed, cut to their size and
+/// redacted as free text (a token pasted into a description is masked as
+/// one typed in a page would be). The title is one line.
+fn redact_details(redactor: &mut Redactor, title: &str, description: &str) -> (String, String) {
+    let clip = |text: &str, max: usize| -> String { text.trim().chars().take(max).collect() };
+    let title = clip(
+        &title.split_whitespace().collect::<Vec<_>>().join(" "),
+        MAX_DETAILS_TITLE,
+    );
+    let description = clip(description, MAX_DETAILS_DESCRIPTION);
+    (redactor.redact_text(&title), redactor.redact_text(&description))
 }
 
 /// The longest text kept of an environment's names and versions.
@@ -963,6 +1130,7 @@ mod tests {
             url: "https://app.test/login?token=abc".into(),
             title: "Login".into(),
             request: None,
+            redact: true,
         }
     }
 
@@ -989,6 +1157,7 @@ mod tests {
                 url: "https://app.test/login".into(),
                 value: Some("Bearer abc123def456ghi".into()),
                 navigation: None,
+                source: None,
             })
             .unwrap();
         store
@@ -1025,6 +1194,245 @@ mod tests {
         assert_eq!(meta.redactions, 3);
     }
 
+    /// Starts a session `s1`, with redaction on or off, hands it `messages`
+    /// and ends it; returns its records.
+    fn saved(redact: bool, messages: Vec<FromExtension>) -> Vec<Record> {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        let FromExtension::SessionStart {
+            session,
+            t,
+            url,
+            title,
+            request,
+            limits,
+            ..
+        } = start("s1")
+        else {
+            unreachable!()
+        };
+        store
+            .handle(FromExtension::SessionStart {
+                session,
+                t,
+                url,
+                title,
+                request,
+                limits,
+                redact,
+            })
+            .unwrap();
+        for message in messages {
+            store.handle(message).unwrap();
+        }
+        let dir = store
+            .handle(FromExtension::SessionEnd {
+                session: "s1".into(),
+                t: 9000.0,
+                reason: "stopped".into(),
+            })
+            .unwrap()
+            .expect("session folder");
+        read_records(&dir).unwrap()
+    }
+
+    fn details(title: &str, description: &str) -> FromExtension {
+        FromExtension::Details {
+            session: "s1".into(),
+            t: 8000.0,
+            title: title.into(),
+            description: description.into(),
+        }
+    }
+
+    fn saved_details(records: &[Record]) -> Vec<(String, String)> {
+        records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Details {
+                    title, description, ..
+                } => Some((title.clone(), description.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_stops_title_and_description_are_saved_redacted_as_free_text() {
+        let records = saved(
+            true,
+            vec![details(
+                "Login fails with\n token ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+                "  Pasted: Authorization: Bearer abc123def456ghi789\nThen <b>nothing</b>.  ",
+            )],
+        );
+        let kept = saved_details(&records);
+        assert_eq!(kept.len(), 1);
+        let (title, description) = &kept[0];
+        // One line, the token masked.
+        assert!(title.starts_with("Login fails with token "), "{title}");
+        assert!(
+            !title.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
+            "{title}"
+        );
+        assert!(!description.contains("abc123def456ghi789"), "{description}");
+        // Kept as text: the report escapes it.
+        assert!(description.ends_with("\nThen <b>nothing</b>."), "{description}");
+        assert!(description.starts_with("Pasted:"), "{description}");
+        // Saved just before the end.
+        assert!(matches!(records[records.len() - 2], Record::Details { .. }));
+    }
+
+    #[test]
+    fn a_stops_details_are_kept_as_given_with_redaction_off_and_left_out_when_empty() {
+        let secret = "token ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let records = saved(false, vec![details(secret, "")]);
+        assert_eq!(saved_details(&records), [(secret.to_string(), String::new())]);
+        let records = saved(true, vec![details("  ", "\n\t ")]);
+        assert!(saved_details(&records).is_empty());
+        // Cut to their size, by characters.
+        let records = saved(true, vec![details(&"é".repeat(500), &"ü".repeat(9000))]);
+        let (title, description) = &saved_details(&records)[0];
+        assert_eq!(title.chars().count(), MAX_DETAILS_TITLE);
+        assert_eq!(description.chars().count(), MAX_DETAILS_DESCRIPTION);
+    }
+
+    #[test]
+    fn a_page_change_step_keeps_how_it_came_and_other_steps_have_none() {
+        let step = |kind, source| FromExtension::Step {
+            session: "s1".into(),
+            t: 1500.0,
+            kind,
+            element: Element::default(),
+            url: "https://app.test/next".into(),
+            value: None,
+            navigation: (kind == StepKind::Navigate).then_some(Navigation::Open),
+            source,
+        };
+        let records = saved(
+            true,
+            vec![
+                step(StepKind::Navigate, Some(NavigationSource::Typed)),
+                step(StepKind::Navigate, None),
+                step(StepKind::Click, Some(NavigationSource::Link)),
+            ],
+        );
+        let sources: Vec<_> = records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Step { kind, source, .. } => Some((*kind, *source)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sources,
+            [
+                (StepKind::Navigate, Some(NavigationSource::Typed)),
+                (StepKind::Navigate, None),
+                (StepKind::Click, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_session_recorded_with_redaction_off_is_saved_as_it_came_and_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        let FromExtension::SessionStart {
+            session,
+            t,
+            limits,
+            request,
+            ..
+        } = start("s1")
+        else {
+            unreachable!()
+        };
+        store
+            .handle(FromExtension::SessionStart {
+                session,
+                t,
+                url: "https://app.test/cb?access_token=abc123secret".into(),
+                title: "Token abc123secret".into(),
+                request,
+                limits,
+                redact: false,
+            })
+            .unwrap();
+        let params = json!({"requestId": "1", "request": {"url": "https://app.test/api?token=xyz789", "method": "POST",
+            "headers": {"Authorization": "Bearer secret-token-123", "Cookie": "sid=s3cr3t"},
+            "postData": "{\"password\":\"hunter2\"}"}});
+        store
+            .handle(FromExtension::Cdp {
+                session: "s1".into(),
+                t: 1100.0,
+                method: "Network.requestWillBeSent".into(),
+                params: params.clone(),
+            })
+            .unwrap();
+        store
+            .handle(FromExtension::Step {
+                session: "s1".into(),
+                t: 1200.0,
+                kind: StepKind::Input,
+                element: Element {
+                    input_type: "password".into(),
+                    name: "Password".into(),
+                    ..Element::default()
+                },
+                url: "https://app.test/login?otp=123456".into(),
+                value: Some("hunter2".into()),
+                navigation: None,
+                source: None,
+            })
+            .unwrap();
+        let dir = store
+            .handle(FromExtension::SessionEnd {
+                session: "s1".into(),
+                t: 2000.0,
+                reason: "stopped".into(),
+            })
+            .unwrap()
+            .expect("session folder");
+        let records = read_records(&dir).unwrap();
+        assert_eq!(
+            records[0],
+            Record::SessionStart {
+                t: 1000.0,
+                url: "https://app.test/cb?access_token=abc123secret".into(),
+                title: "Token abc123secret".into(),
+                redacted: false,
+            }
+        );
+        assert!(matches!(&records[1], Record::Cdp { params: p, .. } if *p == params));
+        assert!(matches!(&records[2], Record::Step { value: Some(v), url, .. }
+            if v == "hunter2" && url == "https://app.test/login?otp=123456"));
+        let raw = fs::read_to_string(dir.join(META_FILE)).unwrap();
+        let meta: SessionMeta = serde_json::from_str(&raw).unwrap();
+        assert!(!meta.redacted);
+        assert_eq!(meta.redactions, 0);
+        assert!(raw.contains("\"redacted\": false"), "{raw}");
+    }
+
+    #[test]
+    fn a_session_recorded_as_usual_writes_meta_and_its_start_as_before() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        store.handle(start("s1")).unwrap();
+        let dir = store
+            .handle(FromExtension::SessionEnd {
+                session: "s1".into(),
+                t: 2000.0,
+                reason: "stopped".into(),
+            })
+            .unwrap()
+            .expect("session folder");
+        let meta = fs::read_to_string(dir.join(META_FILE)).unwrap();
+        assert!(!meta.contains("\"redacted\""), "{meta}");
+        let events = fs::read_to_string(dir.join(EVENTS_FILE)).unwrap();
+        assert!(!events.contains("\"redacted\""), "{events}");
+    }
+
     #[test]
     fn page_change_steps_are_redacted_as_steps_are_and_only_they_say_what_they_did() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1038,6 +1446,7 @@ mod tests {
             url: url.into(),
             value: None,
             navigation,
+            source: None,
         };
         for message in [
             step(
@@ -1163,6 +1572,7 @@ mod tests {
             url: "https://app.test/".into(),
             value: Some(value.into()),
             navigation: None,
+            source: None,
         };
         store.handle(step("hunter2", "password")).unwrap();
         store.handle(step("plain text", "text")).unwrap();
@@ -1580,6 +1990,52 @@ mod tests {
     }
 
     #[test]
+    fn events_of_frames_and_workers_past_their_share_are_dropped_and_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path()).with_child_event_limit(1000);
+        store.handle(start("s1")).unwrap();
+        let event = |i: u32, child: bool| {
+            let mut params =
+                json!({"type": "log", "args": [{"type": "string", "value": format!("message {i}")}]});
+            if child {
+                params["stepcastTarget"] = json!({"type": "iframe", "origin": "https://ads.test"});
+            }
+            FromExtension::Cdp {
+                session: "s1".into(),
+                t: f64::from(i),
+                method: "Runtime.consoleAPICalled".into(),
+                params,
+            }
+        };
+        for i in 0..40 {
+            store.handle(event(i, true)).unwrap();
+        }
+        for i in 0..40 {
+            store.handle(event(i, false)).unwrap();
+        }
+        let dir = store.handle(end("s1")).unwrap().unwrap();
+        let records = read_records(&dir).unwrap();
+        let (children, page): (Vec<_>, Vec<_>) = records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Cdp { params, .. } => Some(params.get("stepcastTarget").is_some()),
+                _ => None,
+            })
+            .partition(|child| *child);
+        assert!(
+            !children.is_empty() && children.len() < 40,
+            "{} kept",
+            children.len()
+        );
+        assert_eq!(page.len(), 40, "the page's own events are not limited by it");
+        let meta: SessionMeta = serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
+        assert_eq!(
+            (meta.child_events_dropped, meta.dropped),
+            (40 - children.len(), 0)
+        );
+    }
+
+    #[test]
     fn finish_all_ends_every_open_session() {
         let tmp = tempfile::tempdir().unwrap();
         let mut store = SessionStore::new(tmp.path());
@@ -1703,6 +2159,7 @@ mod tests {
                 url: "https://app.test/".into(),
                 value: None,
                 navigation: None,
+                source: None,
             })
             .unwrap();
         let dir = store.handle(end("s1")).unwrap().unwrap();

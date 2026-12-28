@@ -10,6 +10,7 @@ import { PROTOCOL } from '../src/messages.js';
 const SOURCE = readFileSync(new URL('../content/steps.js', import.meta.url), 'utf8');
 /** Injected before steps.js, as the recorder does. */
 const FIELDS = readFileSync(new URL('../content/fields.js', import.meta.url), 'utf8');
+const SHOW_SECRETS = readFileSync(new URL('../content/show-secrets.js', import.meta.url), 'utf8');
 
 /** Matches one compound selector such as `input:not([type])` or `[role=button]`. */
 function matchesCompound(el, selector) {
@@ -129,7 +130,7 @@ function fakeRuntime(id = 'extension-id') {
  * `performance` and `navigation` stand for the page's navigation timing and
  * Navigation API; without them the page reports no page change.
  */
-function loadPage({ fields = true, frame = false, performance, navigation } = {}) {
+function loadPage({ fields = true, frame = false, performance, navigation, showSecrets = false } = {}) {
   const document = { ...eventTarget(), visibilityState: 'visible' };
   const window = eventTarget();
   window.top = frame ? eventTarget() : window;
@@ -142,8 +143,13 @@ function loadPage({ fields = true, frame = false, performance, navigation } = {}
     location: { href: 'https://app.test/page' },
     /** What Date.now() says in the page, when set. */
     now: undefined,
-    /** Runs steps.js again in the same document, as an injection would. */
-    inject() {
+    /**
+     * Runs steps.js again in the same document, as an injection would; one
+     * for a recording with redaction off (`showSecrets`) runs
+     * content/show-secrets.js first.
+     */
+    inject({ showSecrets: show = false } = {}) {
+      if (fields && show) vm.runInContext(SHOW_SECRETS, page.context);
       if (fields) vm.runInContext(FIELDS, page.context);
       vm.runInContext(SOURCE, page.context);
     },
@@ -162,7 +168,8 @@ function loadPage({ fields = true, frame = false, performance, navigation } = {}
       }
       const root = path.at(-1) instanceof FakeShadowRoot ? path.at(-1) : document;
       if (root === document) path.push(document, window);
-      root.dispatch(type, { type, isTrusted: trusted, target, composedPath: () => path, ...fields });
+      // Dispatched and over (eventPhase 0), not cancelled, unless a test says otherwise.
+      root.dispatch(type, { type, isTrusted: trusted, target, composedPath: () => path, eventPhase: 0, defaultPrevented: false, ...fields });
     },
     get sent() {
       return page.runtime.sent;
@@ -186,7 +193,7 @@ function loadPage({ fields = true, frame = false, performance, navigation } = {}
     ...(performance ? { performance } : {}),
     ...(navigation ? { navigation } : {}),
   });
-  page.inject();
+  page.inject({ showSecrets });
   return page;
 }
 
@@ -1632,79 +1639,56 @@ test('a fill a page submits in the activation window of an act elsewhere is not 
   }
 });
 
-/**
- * The screenshot covering (MASK_CSS in src/field-mask.js) over the page's
- * own styles: a field shows discs and the marker unless it has the uncover
- * attribute, read the moment styles are asked for. `covered()` turns it on
- * and off; the elements get attribute setters that log what was set.
- */
-function withCovering(page, ...elements) {
-  let on = false;
-  const log = [];
-  for (const el of elements) {
-    el.setAttribute = (name, value) => {
-      el.attrs[name] = String(value);
-      log.push(`set ${name}`);
-    };
-    el.removeAttribute = (name) => {
-      delete el.attrs[name];
-      log.push(`removed ${name}`);
-    };
-  }
-  page.context.getComputedStyle = (el) => ({
-    getPropertyValue: (name) => {
-      const covering = on && !el.hasAttribute('data-stepcast-uncover');
-      if (covering && name === '-webkit-text-security') return 'disc';
-      if (covering && name === '--stepcast-covered') return '1';
-      return el.style[name] ?? '';
-    },
-  });
-  return { covered: (value) => (on = value), log };
-}
-
-test('a field read while the screenshot covering is on is read through it, and not made secret for good', () => {
-  const page = loadPage();
-  const dest = new FakeElement('input', { attrs: { 'aria-label': 'Dest' }, props: { value: '' } });
-  const covering = withCovering(page, dest);
-  covering.covered(true);
-  assert.equal(page.context.__stepcastFields.isSecretField(dest), false, 'plain under the discs');
-  assert.deepEqual(covering.log, ['set data-stepcast-uncover', 'removed data-stepcast-uncover']);
-  assert.equal(dest.hasAttribute('data-stepcast-uncover'), false);
-  covering.covered(false);
-  page.fire('focusin', dest);
-  page.fire('beforeinput', dest);
-  dest.value = 'PASTEDTEXT';
-  page.fire('input', dest, { beforeinput: false });
-  page.fire('change', dest);
-  assert.deepEqual(stepsSent(page), [['input', 'PASTEDTEXT']]);
-});
-
-test('a field the page masks while the covering is on is secret: what it looked like before does not stand', () => {
+test('a field read during a screenshot is read as the page styles it: the covering changes only its fill', () => {
   const page = loadPage();
   const { isSecretField } = page.context.__stepcastFields;
   const pin = new FakeElement('input', { attrs: { 'aria-label': 'Entry' }, props: { value: '' } });
   const plain = new FakeElement('input', { attrs: { 'aria-label': 'Dest' }, props: { value: '' } });
-  const covering = withCovering(page, pin, plain);
-  assert.equal(isSecretField(pin), false, 'plain before the capture');
-  covering.covered(true);
+  const set = [];
+  for (const el of [pin, plain]) el.setAttribute = (name) => set.push(name);
+  // The covering (maskCss in src/field-mask.js) over the page's own styles.
+  page.context.getComputedStyle = (el) => ({
+    getPropertyValue: (name) => (name === '-webkit-text-fill-color' ? 'transparent' : (el.style[name] ?? '')),
+  });
+  assert.equal(isSecretField(plain), false, 'plain under the covering');
   // The page shows it as dots during the capture (a class, a style, a PIN at its sixth digit).
   pin.style['-webkit-text-security'] = 'disc';
   assert.equal(isSecretField(pin), true);
-  assert.equal(isSecretField(plain), false, 'plain stays plain under the covering');
+  assert.deepEqual(set, [], 'nothing is set on a field to read it');
 });
 
-test('a covering that cannot be read through leaves the field unsure: secret this once, not for good', () => {
-  const page = loadPage();
-  const { isSecretField } = page.context.__stepcastFields;
-  const dest = new FakeElement('input', { attrs: { 'aria-label': 'Dest' }, props: { value: '' } });
-  withCovering(page, dest);
-  // A covering of an older extension, which has no uncover attribute.
-  dest.style['-webkit-text-security'] = 'disc';
-  dest.style['--stepcast-covered'] = '1';
-  assert.equal(isSecretField(dest), true);
-  delete dest.style['-webkit-text-security'];
-  delete dest.style['--stepcast-covered'];
-  assert.equal(isSecretField(dest), false);
+test('with redaction off, values of fields that look secret are sent as typed, and nothing marked is masked', () => {
+  const page = loadPage({ showSecrets: true });
+  assert.equal(page.context.__stepcastShowSecrets, undefined, 'the flag does not outlive its injection');
+  const password = new FakeElement('input', { attrs: { type: 'password' }, props: { value: 'hunter2' } });
+  page.fire('change', password);
+  const card = new FakeElement('input', { attrs: { autocomplete: 'cc-number' }, props: { value: '4242 4242' } });
+  page.fire('change', card);
+  const marked = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
+  const inside = new FakeElement('input', { attrs: { 'aria-label': 'Note' }, parent: marked, props: { value: 'private note' } });
+  page.fire('change', inside);
+  assert.deepEqual(
+    page.sent.map((m) => m.value),
+    ['hunter2', '4242 4242', 'private note'],
+  );
+  assert.equal(page.sent[2].element.name, 'Note', 'a marked element is named');
+});
+
+test('a recording with redaction on after one with it off, in the same document, masks again from its first injection', () => {
+  const page = loadPage({ showSecrets: true });
+  const fields = page.context.__stepcastFields;
+  const password = new FakeElement('input', { attrs: { type: 'password' }, props: { value: 'hunter2' } });
+  assert.equal(fields.isSecretValue(password), false);
+  // The next recording's injection, without content/show-secrets.js: the
+  // copies of steps.js and fields.js that ran before see it too.
+  page.inject();
+  assert.equal(fields.isSecretValue(password), true, 'the earlier copy of fields.js');
+  page.fire('change', password);
+  assert.equal(page.sent.at(-1).value, '[redacted]');
+  // A page element named like the flag does not turn redaction off.
+  page.context.__stepcastShowSecrets = new FakeElement('div');
+  page.inject();
+  assert.equal(page.context.__stepcastFields.isSecretValue(password), true);
 });
 
 test('a fill submitted after the person typed elsewhere, then clicked into the field, is sent', async () => {
@@ -1733,5 +1717,58 @@ test('a fill submitted after the person reached the field with Tab is sent; one 
     fill(page, field, 'PMAFTERTAB');
     page.fire('submit', form);
     assert.deepEqual(stepsSent(page).filter(([kind]) => kind === 'input'), clickElsewhere ? [] : [['input', 'PMAFTERTAB']], String(clickElsewhere));
+  }
+});
+
+test('focus a page moves while the person\'s Tab is still dispatched, after it was cancelled, or later, is not reached by Tab', async () => {
+  const cases = {
+    'the plain Tab': {},
+    'a page Tab handler that calls focus()': { tab: { eventPhase: 2 } },
+    'a page Tab handler that cancels the key and calls focus()': { tab: { defaultPrevented: true } },
+    'a page timer that calls focus() after the Tab': { later: true },
+  };
+  for (const [name, { tab = {}, later = false }] of Object.entries(cases)) {
+    const page = loadPage();
+    page.context.navigator = { userActivation: { isActive: true } };
+    const { form, field } = formWith(page, 'Username');
+    page.fire('keydown', new FakeElement('input', { attrs: { 'aria-label': 'Search' } }), { key: 'Tab', ...tab });
+    if (later) await keyHandled();
+    page.fire('focusin', field);
+    fill(page, field, 'PMAFTERTAB');
+    page.fire('submit', form);
+    const recorded = stepsSent(page).some(([kind]) => kind === 'input');
+    assert.equal(recorded, name === 'the plain Tab', name);
+  }
+});
+
+test('a fill is not sent when a key of the person\'s wrote somewhere else after focus came into the field', async () => {
+  const page = loadPage();
+  page.context.navigator = { userActivation: { isActive: true } };
+  const { form, field } = formWith(page, 'Username');
+  page.fire('keydown', new FakeElement('input', { attrs: { 'aria-label': 'Search' } }), { key: 'Tab' });
+  page.fire('focusin', field);
+  // The page blurs the field (no focus event comes), the person types on the page, the page fills and submits.
+  page.fire('keydown', new FakeElement('body'), { key: 'k' });
+  await keyHandled();
+  fill(page, field, 'PMAFTERKEY');
+  page.fire('submit', form);
+  assert.deepEqual(stepsSent(page).filter(([kind]) => kind === 'input'), []);
+});
+
+test('a long label is read whole for secrets: a cut for showing never hides "password" or "CVV" at its end', () => {
+  const page = loadPage();
+  const fields = page.context.__stepcastFields;
+  for (const word of ['password', 'token', 'CVV', 'passcode']) {
+    for (let end = 76; end <= 84; end += 1) {
+      const head = 'Enter the value sent to you by the administrator for this account and workspace now'
+        .slice(0, end - word.length - 1);
+      const label = new FakeElement('label', { text: `${head} ${word} then continue to the next page` });
+      const field = new FakeElement('input', { props: { value: '', labels: [label] } });
+      assert.equal(fields.isSecretField(field), true, `${word} ending at ${end}`);
+      // Shown, the name is cut at a word, with an ellipsis.
+      const name = fields.accessibleName(field);
+      assert.ok(Array.from(name).length <= 80, name);
+      assert.ok(name.endsWith('…'), name);
+    }
   }
 });

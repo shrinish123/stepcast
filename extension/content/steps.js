@@ -60,7 +60,7 @@
   // PROTOCOL in src/messages.js, which this classic script cannot import:
   // sent with each message, so a service worker older than this file is
   // found out. test/protocol.test.js keeps the copies equal.
-  const PROTOCOL = 6;
+  const PROTOCOL = 8;
 
   // What an element is called and whether its value is secret, shared with
   // content/replay.js so the steps and the replay mask the same fields.
@@ -320,7 +320,14 @@
     const isField = focused !== null && eventElement(event) === focused.el;
     if (writingKey(event)) lastWritingKey = { el: eventElement(event), act: ++acts };
     // Tab moves focus: the field it goes into was reached by the person.
-    if (event.key === 'Tab') lastFocusKey = ++acts;
+    if (event.key === 'Tab') {
+      lastFocusKey = ++acts;
+      const key = event;
+      tabKey = key;
+      setTimeout(() => {
+        if (tabKey === key) tabKey = null;
+      }, 0);
+    }
     if (isField) {
       focused.keyed = true;
       // The value a key itself wrote (an input mask that cancels the key
@@ -389,6 +396,15 @@
   let lastWritingKey = null;
   /** When (in acts) the person last pressed Tab. */
   let lastFocusKey = -1;
+  /**
+   * The person's Tab key press whose default action (moving focus) may be
+   * running now, or null. Focus moved while it is still dispatched (a page's
+   * Tab handler calling focus()), after it was cancelled, or once it is over
+   * (a timer) is the page's, not the key's. Known limit: a page that sets
+   * its own tab order so that a plain Tab lands in its field is not told
+   * from a keyboard-only person's password-manager fill.
+   */
+  let tabKey = null;
 
   function onPointer(event) {
     if (!event.isTrusted) return;
@@ -453,7 +469,7 @@
             filled: false,
             reported: false,
             // Reached with Tab, the person's act just before focus came in.
-            byKey: lastFocusKey === acts,
+            byKey: lastFocusKey === acts && tabKey !== null && tabKey.eventPhase === 0 && !tabKey.defaultPrevented,
             act: ++acts,
           }
         : null;

@@ -7,13 +7,29 @@ use crate::report::REPORT_FILE;
 use anyhow::{Result, anyhow, bail};
 use std::path::Path;
 
+/// What a `start` began.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Started {
+    /// What the recording will lack, said for people (screenshots or video
+    /// Chrome will not allow), empty when nothing; an older host says
+    /// nothing either way.
+    pub limits: Vec<String>,
+    /// Whether the recording is redacted: true unless the host says it
+    /// started with redaction off (a host older than that setting never does).
+    pub redacted: bool,
+}
+
 /// Asks the extension to record the first tab whose URL contains `url_match`,
-/// or the active tab, and to film it when `video` is set. Returns what the
-/// recording will lack, said for people (screenshots or video Chrome will
-/// not allow), empty when nothing; an older host says nothing either way.
-pub fn start(socket: &Path, url_match: Option<String>, video: bool) -> Result<Vec<String>> {
-    match control::request(socket, &ControlRequest::Start { url_match, video })? {
-        ControlResponse::Ok { limits } => Ok(limits),
+/// or the active tab, to film it when `video` is set, and to record it with
+/// redaction off when `redact` is not.
+pub fn start(socket: &Path, url_match: Option<String>, video: bool, redact: bool) -> Result<Started> {
+    let request = ControlRequest::Start {
+        url_match,
+        video,
+        redact,
+    };
+    match control::request(socket, &request)? {
+        ControlResponse::Ok { limits, redacted } => Ok(Started { limits, redacted }),
         other => Err(unexpected(other)),
     }
 }
@@ -28,8 +44,15 @@ pub fn mark(socket: &Path, words: &[String]) -> Result<()> {
 /// per recorded tab, oldest first, so the newest report is last, and the
 /// sessions that ended without a report. The host's error (nothing is being
 /// recorded, a timeout, the extension gone) is this command's error.
-pub fn stop(socket: &Path) -> Result<Stopped> {
-    expect_stopped(control::request(socket, &ControlRequest::Stop)?)
+///
+/// `title` and `description`, either of which may be empty, are saved in
+/// every session it stops, for its report.
+pub fn stop(socket: &Path, title: &str, description: &str) -> Result<Stopped> {
+    let request = ControlRequest::Stop {
+        title: title.trim().to_string(),
+        description: description.trim().to_string(),
+    };
+    expect_stopped(control::request(socket, &request)?)
 }
 
 /// What `stop` saved: report paths, oldest first, and the sessions that
@@ -173,7 +196,7 @@ mod tests {
             failed: vec![b.clone()],
         };
         let (_tmp, socket, _host) = fake_host(reply);
-        let stopped = stop(&socket).unwrap();
+        let stopped = stop(&socket, "", "").unwrap();
         assert_eq!(stopped.reports, ["/s/a/report.html"]);
         assert_eq!(stopped.failed, std::slice::from_ref(&b));
         assert_eq!(stopped.failure_lines(), [b.reason]);
@@ -222,12 +245,30 @@ mod tests {
     #[test]
     fn start_sends_the_match() {
         let (_tmp, socket, host) = fake_host(ControlResponse::ok());
-        start(&socket, Some("localhost:3000".into()), false).unwrap();
+        start(&socket, Some("localhost:3000".into()), false, true).unwrap();
         assert_eq!(
             sent(host),
             ControlRequest::Start {
                 url_match: Some("localhost:3000".into()),
-                video: false
+                video: false,
+                redact: true,
+            }
+        );
+    }
+
+    #[test]
+    fn start_asks_for_redaction_off() {
+        let (_tmp, socket, host) = fake_host(ControlResponse::Ok {
+            limits: Vec::new(),
+            redacted: false,
+        });
+        assert!(!start(&socket, None, false, false).unwrap().redacted);
+        assert_eq!(
+            sent(host),
+            ControlRequest::Start {
+                url_match: None,
+                video: false,
+                redact: false,
             }
         );
     }
@@ -237,10 +278,11 @@ mod tests {
         let limits = vec!["No video.".to_owned()];
         let (_tmp, socket, _host) = fake_host(ControlResponse::Ok {
             limits: limits.clone(),
+            redacted: true,
         });
-        assert_eq!(start(&socket, None, true).unwrap(), limits);
+        assert_eq!(start(&socket, None, true, true).unwrap().limits, limits);
         let (_tmp, socket, _host) = fake_host(ControlResponse::ok());
-        assert!(start(&socket, None, false).unwrap().is_empty());
+        assert!(start(&socket, None, false, true).unwrap().limits.is_empty());
     }
 
     /// A CLI or MCP server from before `limits` (a long-lived MCP server
@@ -255,6 +297,7 @@ mod tests {
         }
         let with = serde_json::to_string(&ControlResponse::Ok {
             limits: vec!["No video.".into()],
+            redacted: true,
         })
         .unwrap();
         assert_eq!(with, r#"{"type":"ok","limits":["No video."]}"#);
@@ -268,12 +311,13 @@ mod tests {
     #[test]
     fn start_asks_for_video_when_told_to() {
         let (_tmp, socket, host) = fake_host(ControlResponse::ok());
-        start(&socket, None, true).unwrap();
+        start(&socket, None, true, true).unwrap();
         assert_eq!(
             sent(host),
             ControlRequest::Start {
                 url_match: None,
-                video: true
+                video: true,
+                redact: true,
             }
         );
     }
@@ -303,17 +347,30 @@ mod tests {
     fn stop_returns_the_report_path() {
         let (_tmp, socket, host) = fake_host(stopped_reply(&["/home/me/.stepcast/sessions/s1/report.html"]));
         assert_eq!(
-            stop(&socket).unwrap().reports,
+            stop(&socket, "", "").unwrap().reports,
             ["/home/me/.stepcast/sessions/s1/report.html"]
         );
-        assert_eq!(sent(host), ControlRequest::Stop);
+        assert_eq!(sent(host), ControlRequest::stop());
+    }
+
+    #[test]
+    fn stop_sends_its_title_and_description_trimmed() {
+        let (_tmp, socket, host) = fake_host(stopped_reply(&["/s/a/report.html"]));
+        stop(&socket, "  Board is empty ", "No runs.\nNone at all.\n").unwrap();
+        assert_eq!(
+            sent(host),
+            ControlRequest::Stop {
+                title: "Board is empty".into(),
+                description: "No runs.\nNone at all.".into(),
+            }
+        );
     }
 
     #[test]
     fn stop_returns_every_tab_report_newest_last() {
         let (_tmp, socket, _host) = fake_host(stopped_reply(&["/s/a/report.html", "/s/b/report.html"]));
         assert_eq!(
-            stop(&socket).unwrap().reports,
+            stop(&socket, "", "").unwrap().reports,
             ["/s/a/report.html", "/s/b/report.html"]
         );
     }
@@ -324,7 +381,7 @@ mod tests {
             message: "nothing is being recorded".into(),
         });
         assert_eq!(
-            stop(&socket).unwrap_err().to_string(),
+            stop(&socket, "", "").unwrap_err().to_string(),
             "nothing is being recorded"
         );
     }
@@ -342,7 +399,7 @@ mod tests {
             failed: vec![a.clone()],
         };
         let (_tmp, socket, _host) = fake_host(reply);
-        let stopped = stop(&socket).unwrap();
+        let stopped = stop(&socket, "", "").unwrap();
         assert!(stopped.reports.is_empty());
         assert_eq!(stopped.failed, [a]);
     }
@@ -357,7 +414,7 @@ mod tests {
     #[test]
     fn a_missing_host_says_how_to_start_it() {
         let tmp = tempfile::tempdir().unwrap();
-        let err = stop(&tmp.path().join("host.sock")).unwrap_err();
+        let err = stop(&tmp.path().join("host.sock"), "", "").unwrap_err();
         assert!(err.to_string().contains("not running"), "{err}");
     }
 }

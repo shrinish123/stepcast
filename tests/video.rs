@@ -43,6 +43,7 @@ fn record(store: &mut SessionStore, pieces: &[&[u8]], video_end: Option<&str>) -
             url: "https://app.test/board".into(),
             title: "Board".into(),
             request: None,
+            redact: true,
         },
     );
     handle(
@@ -71,6 +72,7 @@ fn record(store: &mut SessionStore, pieces: &[&[u8]], video_end: Option<&str>) -
             url: "https://app.test/board".into(),
             value: None,
             navigation: None,
+            source: None,
         },
     );
     handle(
@@ -164,6 +166,7 @@ fn the_video_stops_at_its_size_limit_and_the_session_goes_on() {
             url: "https://app.test/".into(),
             title: String::new(),
             request: None,
+            redact: true,
         },
     );
     handle(
@@ -228,7 +231,10 @@ fn the_video_stops_at_its_size_limit_and_the_session_goes_on() {
         ),
         "{html}"
     );
-    assert!(html.contains("1.0s, by screencast"), "{html}");
+    assert!(
+        html.contains("Recorded, 1.0s by screencast"),
+        "the Info pane: {html}"
+    );
 }
 
 #[test]
@@ -244,13 +250,19 @@ fn a_small_video_is_embedded_and_synced_with_the_steps() {
     assert!(html.contains("data-at=\"1500\""));
     assert!(html.contains("data-at=\"3000\""));
     assert!(html.contains("aria-label=\"Show the video at 1.5s\""));
-    assert!(html.contains("The video isn't redacted"));
-    assert!(html.contains("3.7s, by tab capture"));
-    assert!(html.contains("Screenshots and the video show the page"));
+    // The footer says the video isn't redacted, and links to the Info
+    // pane's Redaction group; the player needs no caption (its length is on
+    // its own controls) and no note of its own.
+    assert!(html.contains(
+        "Known secrets in text were redacted. Screenshots, the video and page images are not redacted."
+    ));
+    assert!(html.contains(r##"<a href="#info-redaction">About redaction</a>"##));
+    assert!(!html.contains("3.7s, by tab capture"), "no caption on the player");
+    assert!(!html.contains("video-note"));
     assert!(policy(&html).contains("media-src data:;"), "{}", policy(&html));
     assert!(!policy(&html).contains("'self'"));
     // Played from inside the page, so there is nothing to miss beside it.
-    assert!(!html.contains("class=\"video-note video-missing\""));
+    assert!(!html.contains("class=\"video-missing\""));
 }
 
 #[test]
@@ -270,7 +282,7 @@ fn a_large_video_plays_from_beside_the_report_unless_embedding_is_asked_for() {
     assert!(html.contains("src=\"video.webm\""), "{html}");
     assert!(!html.contains("data:video/webm"));
     assert!(policy(&html).contains("media-src 'self' file:;"));
-    assert!(html.contains("class=\"video-note video-missing\" role=\"alert\" hidden"));
+    assert!(html.contains("class=\"video-missing\" role=\"alert\" hidden"));
 
     // `stepcast report --embed-video`: one file, whatever the size.
     let html = build(&dir, VideoMode::Embed);
@@ -332,7 +344,7 @@ fn a_report_without_video_is_as_before() {
     assert!(!html.contains("data-at="));
     assert!(html.contains("<span class=\"time\">0.2s</span>"));
     assert!(!policy(&html).contains("media-src"));
-    assert!(html.contains("Screenshots show the page"));
+    assert!(html.contains("Screenshots and page images are not redacted."));
 }
 
 #[test]
@@ -388,6 +400,7 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
             url: "https://app.test/board".into(),
             title: "Board".into(),
             request: None,
+            redact: true,
         },
     );
     handle(
@@ -428,6 +441,7 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
             url: "https://app.test/board".into(),
             value: None,
             navigation: None,
+            source: None,
         },
     );
     handle(
@@ -468,8 +482,11 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
     assert!(html.contains("data-offset=\"250\""));
     assert!(html.contains(r#"data-at="1500""#));
     assert!(html.contains(r#"aria-label="Show the replay and the video at 1.5s""#));
-    assert!(html.contains("The replay masks what was typed"));
-    assert!(html.contains("Screenshots and the video show the page"));
+    assert!(
+        html.contains("What was typed into secret fields"),
+        "the Info pane's Replay row"
+    );
+    assert!(html.contains("Screenshots, the video and page images are not redacted."));
     assert!(!html.contains("abcdefghij0123456789"));
 
     // The policy: every script that runs, by its hash, and the video's source.
@@ -495,8 +512,8 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
     }
     assert_eq!(
         (scripts, hashes),
-        (5, 5),
-        "the theme's, the panels', the report's, rrweb's replayer and the player"
+        (6, 6),
+        "the theme's, the panels', the report's, Copy for agent's, rrweb's replayer and the player"
     );
 
     // A video too large to embed plays from beside the report, with the replay.
@@ -510,7 +527,7 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
     assert!(html.contains("src=\"video.webm\""));
     let beside = self::policy(&html);
     assert!(beside.contains("media-src 'self' file:;"), "{beside}");
-    assert_eq!(beside.matches("'sha256-").count(), 5);
+    assert_eq!(beside.matches("'sha256-").count(), 6);
 
     // Without the video, the replay stays, alone, and no media may load.
     let html = build(&dir, VideoMode::Omit);
@@ -520,7 +537,7 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
     assert!(html.contains(r#"aria-label="Show the replay at 1.5s""#));
     let without = self::policy(&html);
     assert!(!without.contains("media-src"), "{without}");
-    assert_eq!(without.matches("'sha256-").count(), 5);
+    assert_eq!(without.matches("'sha256-").count(), 6);
 }
 
 /// A video without a replay: one panel, no switch, and only the report's own script.
@@ -535,7 +552,8 @@ fn a_report_with_only_a_video_has_no_replay_scripts() {
     assert!(!html.contains(r#"class="media-switch""#));
     assert!(!html.contains(r#"id="replay""#));
     assert!(!html.contains("data-start="));
-    // The theme's, the panels' and the page's own; the panels' data does not run.
-    assert_eq!(html.matches("<script>").count(), 3);
-    assert_eq!(policy(&html).matches("'sha256-").count(), 3);
+    // The theme's, the panels', the page's own and Copy for agent's; the
+    // panels' data and the agent brief do not run.
+    assert_eq!(html.matches("<script>").count(), 4);
+    assert_eq!(policy(&html).matches("'sha256-").count(), 4);
 }

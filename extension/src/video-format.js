@@ -3,8 +3,8 @@
 // it (offscreen/video.js).
 //
 // The numbers were measured with headless Chrome on a page that types,
-// scrolls and rests in turn: VP9 at these settings takes about 2.5 MB a
-// minute, VP8 about 3.2 MB. Only what changes on screen costs bytes, so a
+// scrolls and rests in turn: VP8 at these settings takes about 3.2 MB a
+// minute, VP9 about 2.5 MB. Only what changes on screen costs bytes, so a
 // quieter page takes less; BITS_PER_SECOND caps a busy one at 7.5 MB a minute.
 
 /** The `target` of messages from the worker to the offscreen document. */
@@ -44,8 +44,14 @@ export const CHUNK_BYTES = 512 * 1024;
  */
 export const REPEAT_FRAME_MS = 1000;
 
-/** The codecs to try, best first. */
-const MIME_TYPES = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
+/**
+ * The codecs to try, best first. VP8 before VP9 for the memory: Chrome's VP9
+ * encoder holds about 100 MB in the extension's process for a video 1280
+ * pixels wide, VP8's about 47 MB, whatever the page does (memory-infra,
+ * Chrome for Testing 160; see extension/bench/README.md), for files a fifth
+ * to a third larger at the same CPU.
+ */
+const MIME_TYPES = ['video/webm;codecs=vp8', 'video/webm;codecs=vp9', 'video/webm'];
 
 /**
  * The first WebM type `isTypeSupported` accepts, or null.
