@@ -130,7 +130,8 @@ test('back goes to the step before the playhead, or the start before the first',
   // Playing: a step passed less than half a second ago (scaled by speed) is passed over.
   assert.equal(prevStep(times, 3400, true, 1), 1);
   assert.equal(prevStep(times, 3700, true, 1), 2);
-  assert.equal(prevStep(times, 6000, true, 8), 0, 'at 8x, 4 s of the replay is half a second');
+  assert.equal(prevStep(times, 6000, true, 8), 2, 'at 8x, passed 1.9 s ago is within half a second: one step back, never more');
+  assert.equal(prevStep(times, 9000, true, 8), 3, 'passed 4.9 s ago at 8x: its own start');
   // Steps at one moment are passed over together.
   assert.equal(prevStep([1000, 2000, 2000, 2000, 3000], 2000, false, 1), 0);
 });
@@ -152,4 +153,16 @@ test('pressed again and again, back walks every step to the start, and next ever
     forward.push(at);
   }
   assert.deepEqual(forward, [1601, 2108, 3115, 4124, 4124, 4124]);
+});
+
+test('back while playing goes one step back however close the steps and fast the speed', () => {
+  const times = [1000, 1100, 1200, 1300, 1400];
+  for (const speed of [4, 8]) {
+    assert.equal(prevStep(times, 1450, true, speed), 3, `${speed}x, just past the last`);
+    assert.equal(prevStep(times, 1250, true, speed), 1, `${speed}x, just past the third`);
+    assert.equal(prevStep(times, 1000, true, speed), -1, `${speed}x, at the first: the start`);
+  }
+  // Steps at one moment, closely spaced, at 8x: still one moment back.
+  assert.equal(prevStep([1000, 1050, 1050, 1100], 1120, true, 8), 2);
+  assert.equal(prevStep([1000, 1050, 1050, 1100], 1060, true, 8), 0);
 });

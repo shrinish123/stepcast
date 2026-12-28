@@ -401,6 +401,9 @@
     // draws the steps and problems on it (`marks`).
     player.range = () => ({ from: fromReplay(-lead), to: fromReplay(-lead) + span });
     player.marks = marks;
+    // The moments it can show: from where its events start (the bar's lead
+    // before that is the recording's, not the replay's) to their end.
+    player.reach = () => ({ from: fromReplay(0), to: fromReplay(totalTime) });
     // Full screen takes the panel: the stage and its controls.
     player.screen = panel;
 
