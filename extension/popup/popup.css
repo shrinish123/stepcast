@@ -21,3 +21,9 @@ button[hidden] { display: none; }
 .toggle input { margin: 0; accent-color: var(--color-primary); }
 .toggle:has(input:disabled) { opacity: 0.5; cursor: default; }
 .toggle.kept-out { visibility: hidden; }
+/* The stop's optional title and description, over the toggles' place while recording. */
+.above { display: grid; }
+.above > * { grid-area: 1 / 1; }
+#details[hidden] { display: none; }
+#details input, #details textarea { box-sizing: border-box; display: block; width: 100%; margin: 0 0 8px; padding: 6px 8px; font: inherit; font-size: 13px; line-height: 18px; color: var(--color-on-surface); background: transparent; border: 1px solid var(--color-on-surface-variant); border-radius: var(--radius-md); resize: vertical; }
+#details input:focus, #details textarea:focus { outline: 2px solid var(--color-primary); outline-offset: -1px; border-color: transparent; }

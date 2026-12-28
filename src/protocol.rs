@@ -46,8 +46,10 @@ pub type RequestId = u64;
 /// the service worker for them; 6 added `typing` to those reports, and
 /// `replace` for a document that replaced the one before it; 7 added
 /// `redact` to `start` and `session-start`, for a recording made with
-/// redaction off.
-pub const PROTOCOL: u32 = 7;
+/// redaction off; 8 added `source` to page-change steps (how the tab got to
+/// the page, from `chrome.webNavigation`), the `details` message and the
+/// `title` and `description` of `stop`.
+pub const PROTOCOL: u32 = 8;
 
 /// For `skip_serializing_if`: a `false` flag is left out, so messages and
 /// records without it look as they did before it existed (`video`,
@@ -185,12 +187,34 @@ pub enum FromExtension {
         value: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         navigation: Option<Navigation>,
+        /// How a `navigate` step got to its page, when Chrome said.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<NavigationSource>,
     },
     /// A note added by a person or an agent with `stepcast mark`.
     Mark {
         session: String,
         t: Millis,
         text: String,
+    },
+    /// What the person (the popup's Stop) or the agent (`stop` with a
+    /// title or a description) said the recording shows, sent just before
+    /// its `session-end`. Either may be empty, and is then left out.
+    Details {
+        session: String,
+        t: Millis,
+        #[serde(
+            default,
+            deserialize_with = "null_as_default",
+            skip_serializing_if = "String::is_empty"
+        )]
+        title: String,
+        #[serde(
+            default,
+            deserialize_with = "null_as_default",
+            skip_serializing_if = "String::is_empty"
+        )]
+        description: String,
     },
     /// A screenshot, base64-encoded: a WebP, or a JPEG where the browser
     /// cannot encode WebP. `unchanged` says it looks the same as the last
@@ -559,7 +583,15 @@ pub enum ToExtension {
         #[serde(default = "yes", skip_serializing_if = "is_true")]
         redact: bool,
     },
-    Stop,
+    /// Stop recording every tab. A `title` or a `description` (from
+    /// `stepcast stop`) goes into each session's [`FromExtension::Details`];
+    /// both are left out when empty.
+    Stop {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        title: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        description: String,
+    },
     Mark {
         text: String,
     },
@@ -595,6 +627,32 @@ pub enum StepKind {
     /// forward, a reload, a page the app moved to by itself (see
     /// extension/src/navigation.js).
     Navigate,
+}
+
+impl ToExtension {
+    /// A `stop` with no title and no description.
+    pub const fn stop() -> Self {
+        Self::Stop {
+            title: String::new(),
+            description: String::new(),
+        }
+    }
+}
+
+/// How a `navigate` step got to its page, from `chrome.webNavigation`'s
+/// transition type and qualifiers (extension/src/navigation.js): an address
+/// typed (or picked) in the address bar, a link, a form, a bookmark, a
+/// redirect the page made, a reload, back or forward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NavigationSource {
+    Typed,
+    Link,
+    Form,
+    Bookmark,
+    Redirect,
+    Reload,
+    BackForward,
 }
 
 /// What a `navigate` step did.
@@ -700,10 +758,22 @@ pub enum Record {
         /// What a `navigate` step did; `None` for other steps.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         navigation: Option<Navigation>,
+        /// How a `navigate` step got to its page, when Chrome said.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<NavigationSource>,
     },
     Mark {
         t: Millis,
         text: String,
+    },
+    /// The title and description given at the stop, redacted; see
+    /// [`FromExtension::Details`]. Each is left out when empty.
+    Details {
+        t: Millis,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        title: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        description: String,
     },
     /// A screenshot saved next to the events file. An `unchanged` one looked
     /// the same as the screenshot before it, and names that one's file. A
@@ -779,8 +849,25 @@ pub enum ControlRequest {
     Mark {
         text: String,
     },
-    /// Stop recording; the reply comes once the reports are built.
-    Stop,
+    /// Stop recording; the reply comes once the reports are built. A
+    /// `title` or a `description` is saved in every session it stops
+    /// (see [`ToExtension::Stop`]); both are left out when empty.
+    Stop {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        title: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        description: String,
+    },
+}
+
+impl ControlRequest {
+    /// A `stop` with no title and no description.
+    pub const fn stop() -> Self {
+        Self::Stop {
+            title: String::new(),
+            description: String::new(),
+        }
+    }
 }
 
 /// The native host's one-line reply to a [`ControlRequest`].
@@ -1042,7 +1129,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(json, json!({"type": "start", "request": 8, "redact": false}));
-        let json = serde_json::to_value(ToExtension::Stop).unwrap();
+        let json = serde_json::to_value(ToExtension::stop()).unwrap();
         assert_eq!(json, json!({"type": "stop"}));
         let json = serde_json::to_value(ToExtension::ReportFailed {
             session: "s1".into(),

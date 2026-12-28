@@ -6,6 +6,11 @@
 //
 // The popup records one tab at a time: Start stays disabled while anything
 // records. `stepcast start` can record further tabs.
+//
+// While recording, a title and a description of what went wrong can be
+// given for the report, both optional: Stop alone still stops. What is typed
+// is kept for the browser session (chrome.storage.session), as the popup
+// closes when it loses focus, and forgotten once a stop takes it.
 
 const REFRESH_MS = 1000;
 /** How long the result of a button stays in the status line. */
@@ -17,6 +22,41 @@ const startButton = document.getElementById('start');
 const stopButton = document.getElementById('stop');
 const videoToggle = document.getElementById('video');
 const redactToggle = document.getElementById('redact');
+const detailsBox = document.getElementById('details');
+const titleInput = document.getElementById('title');
+const descriptionInput = document.getElementById('description');
+
+/** chrome.storage.session key of the title and description typed, until a stop takes them. */
+const DETAILS_DRAFT = 'stopDetails';
+
+chrome.storage.session
+  ?.get(DETAILS_DRAFT)
+  .then((stored) => {
+    const draft = stored?.[DETAILS_DRAFT];
+    // Not over what was typed meanwhile.
+    if (typeof draft?.title === 'string' && !titleInput.value) titleInput.value = draft.title;
+    if (typeof draft?.description === 'string' && !descriptionInput.value) descriptionInput.value = draft.description;
+  })
+  .catch(() => {});
+
+function saveDraft() {
+  chrome.storage.session?.set({ [DETAILS_DRAFT]: { title: titleInput.value, description: descriptionInput.value } }).catch(() => {});
+}
+titleInput.addEventListener('input', saveDraft);
+descriptionInput.addEventListener('input', saveDraft);
+// Enter in the title stops, as does Ctrl or Cmd+Enter in the description, which takes Enter for its lines.
+titleInput.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && !event.isComposing) {
+    event.preventDefault();
+    if (!stopButton.disabled && !stopButton.hidden) stopButton.click();
+  }
+});
+descriptionInput.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+    event.preventDefault();
+    if (!stopButton.disabled && !stopButton.hidden) stopButton.click();
+  }
+});
 
 /** chrome.storage.local key of the video toggle, kept between popups. */
 const VIDEO_SETTING = 'recordVideo';
@@ -118,6 +158,7 @@ function render(state) {
   const focused = document.activeElement === startButton || document.activeElement === stopButton;
   startButton.hidden = state.recording;
   stopButton.hidden = !state.recording;
+  detailsBox.hidden = !state.recording;
   if (focused) (state.recording ? stopButton : startButton).focus();
   startButton.disabled = pending || !state.connected || Boolean(state.mismatch) || state.recording || !settingsLoaded;
   // They apply to the next recording, which cannot start until this one
@@ -170,7 +211,16 @@ startButton.addEventListener('click', () =>
 
 stopButton.addEventListener('click', () =>
   press(
-    () => ask({ popup: 'stop' }),
+    async () => {
+      const reply = await ask({ popup: 'stop', title: titleInput.value, description: descriptionInput.value });
+      // Taken by this stop: the next recording starts with empty fields.
+      if (reply.ok) {
+        titleInput.value = '';
+        descriptionInput.value = '';
+        chrome.storage.session?.remove(DETAILS_DRAFT).catch(() => {});
+      }
+      return reply;
+    },
     // The report line updates when the host reports the saved file, or
     // why it could not build it.
     (reply) => (reply.ok ? BUILDING : `Could not stop: ${reply.error}`),

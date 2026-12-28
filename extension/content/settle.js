@@ -30,7 +30,7 @@
   // PROTOCOL in src/messages.js, which this classic script cannot import:
   // sent with each message, so a service worker older than this file is
   // found out. test/protocol.test.js keeps the copies equal.
-  const PROTOCOL = 7;
+  const PROTOCOL = 8;
 
   /** The watch in progress, or null. */
   let current = null;

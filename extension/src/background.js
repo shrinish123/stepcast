@@ -117,7 +117,8 @@ export async function onHostMessage(raw) {
         await startRecording(await findTab(message.match), request, { video: message.video, redact: message.redact });
         break;
       case 'stop':
-        await stop();
+        // `stepcast stop --title … --description …`: saved in every session it ends.
+        await stop(undefined, { title: message.title, description: message.description });
         break;
       case 'mark':
         recorder.mark(message.text);
@@ -143,13 +144,14 @@ export async function onHostMessage(raw) {
 /**
  * Stops every recording. The last report, or why it failed, is forgotten
  * first, so the popup does not show it as this stop's while the host builds
- * that one.
+ * that one. `details`, a title and a description given at the stop, are
+ * saved in each session it ends (see Recorder.stopAll).
  */
-async function stop(reason) {
+async function stop(reason, details) {
   const forgetting = recorder.recording
     ? Promise.all([chrome.storage.local.remove('lastReport'), chrome.storage.local.remove('reportFailed')]).catch(() => {})
     : null;
-  await recorder.stopAll(reason);
+  await recorder.stopAll(reason, details);
   await forgetting;
 }
 
@@ -206,7 +208,8 @@ export async function onPopupMessage(message) {
         return { ok: false, error: messages.errorText(error) };
       }
     case 'stop':
-      await stop();
+      // The popup's optional title and description.
+      await stop(undefined, { title: message.title, description: message.description });
       return { ok: true };
     default:
       return { ok: false, error: `unknown request ${message.popup}` };

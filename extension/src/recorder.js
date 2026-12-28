@@ -687,6 +687,8 @@ class Session {
     this.settler = null;
     /** Which page changes are steps (src/navigation.js); set once the session starts. */
     this.navigations = null;
+    /** The title and description its stop gave, told the host before its end; null without. */
+    this.details = null;
     /**
      * The ID of the tab's top frame and the origin of its document, once
      * known, to tell its new documents from those of frames inside it, and
@@ -866,6 +868,8 @@ export class Recorder {
     // Without the debugger, nothing else says that the tab closed or loaded a page.
     chrome.tabs.onRemoved.addListener((tabId) => this.onTabRemoved(tabId));
     chrome.tabs.onUpdated.addListener((tabId, change, tab) => this.onTabUpdated(tabId, change, tab));
+    // How each page of a recorded tab came (typed, a link, a form...), for its page-change step.
+    chrome.webNavigation?.onCommitted.addListener((details) => this.onCommitted(details));
     // A tab switched to or away from may show or hide a recorded one, whose video then films it otherwise.
     chrome.tabs.onActivated?.addListener(() => {
       for (const session of this.sessions.values()) this.video.activity(session.id);
@@ -1834,11 +1838,18 @@ export class Recorder {
     detachQuietly(session.target);
   }
 
-  /** Stops every recording, and every start that has not answered yet. */
-  async stopAll(reason = 'stopped') {
+  /**
+   * Stops every recording, and every start that has not answered yet.
+   * `details`, the title and description given at the stop (the popup's, or
+   * the host's `stop`), are told the host for each session before its end.
+   * @param {string} [reason]
+   * @param {{title?: string, description?: string}} [details]
+   */
+  async stopAll(reason = 'stopped', details = undefined) {
     this.stops += 1;
     const starts = [...this.starting.values()];
     for (const { session } of starts) session.abandoned = true;
+    for (const session of this.sessions.values()) if (!session.stopping) session.details = details ?? null;
     await Promise.all([...this.sessions.values()].map((session) => this.finish(session, reason)));
     await Promise.allSettled(starts.map(({ promise }) => promise));
   }
@@ -1968,12 +1979,19 @@ export class Recorder {
     session.settler.step(step);
   }
 
-  /** Sends the page-change step `step` (see onPage), once. */
+  /** A document committed in a tab (chrome.webNavigation): how it came, for the page-change step of a recorded tab's page. */
+  onCommitted(details) {
+    if (details?.frameId !== 0) return;
+    this.sessions.get(details.tabId)?.navigations?.committed(details);
+  }
+
+  /** Sends the page-change step `step` (see onPage), once, with how it came when Chrome said. */
   postNavigation(session, step) {
     if (step.sent) return;
     step.sent = true;
     const { url, navigation } = step.page;
-    const message = messages.step(session.id, { kind: 'navigate', url, t: step.t, navigation });
+    const source = session.navigations?.sourceFor(step) ?? null;
+    const message = messages.step(session.id, { kind: 'navigate', url, t: step.t, navigation, source });
     if (message) this.post(session, message);
   }
 
@@ -2799,6 +2817,8 @@ export class Recorder {
     this.stopWithoutDebugger(session);
     const tellHost = () => {
       if (session.announced && this.hostKnows(session)) {
+        const given = session.details ? messages.details(session.id, t, session.details) : null;
+        if (given) this.host.send(given);
         this.host.send(messages.sessionEnd(session.id, t, reason));
       }
     };

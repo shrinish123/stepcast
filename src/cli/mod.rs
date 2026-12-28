@@ -104,7 +104,16 @@ enum Command {
     ///
     /// With nothing recorded, it still waits 3 s before it says so: the
     /// extension may be starting a tab, which it then stops too.
-    Stop,
+    Stop {
+        /// A title for the report, in place of the page's: what went wrong,
+        /// in a line. Redacted as the recording is.
+        #[arg(long, value_name = "TEXT")]
+        title: Option<String>,
+        /// A description for the report, shown under its title as plain
+        /// text. Redacted as the recording is.
+        #[arg(long, value_name = "TEXT")]
+        description: Option<String>,
+    },
     /// Open a report in the default app for .html files, and print its path.
     Open {
         /// Session name, as shown by `stepcast list`; the latest report when left out.
@@ -186,10 +195,16 @@ pub fn run() -> Result<()> {
             Ok(())
         }
         Command::Mark { words } => to_host(|socket| record::mark(socket, &words)),
-        Command::Stop => {
+        Command::Stop { title, description } => {
             // One report path per line on stdout, newest last; sessions saved
             // without a report go to stderr and make the exit status 1.
-            let stopped = to_host(record::stop)?;
+            let stopped = to_host(|socket| {
+                record::stop(
+                    socket,
+                    title.as_deref().unwrap_or_default(),
+                    description.as_deref().unwrap_or_default(),
+                )
+            })?;
             for path in &stopped.reports {
                 println!("{path}");
             }
@@ -585,10 +600,36 @@ mod tests {
     }
 
     #[test]
+    fn stop_takes_an_optional_title_and_description() {
+        let cli = Cli::try_parse_from(["stepcast", "stop"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Stop {
+                title: None,
+                description: None
+            }
+        ));
+        let cli = Cli::try_parse_from([
+            "stepcast",
+            "stop",
+            "--title",
+            "Board is empty",
+            "--description",
+            "No runs.\nNone at all.",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Stop { title: Some(t), description: Some(d) }
+                if t == "Board is empty" && d == "No runs.\nNone at all."
+        ));
+    }
+
+    #[test]
     fn only_a_missing_host_counts_as_not_running() {
         let missing = control::request(
             Path::new("/nonexistent/host.sock"),
-            &crate::protocol::ControlRequest::Stop,
+            &crate::protocol::ControlRequest::stop(),
         )
         .unwrap_err();
         assert!(is_not_running(&missing), "{missing:#}");

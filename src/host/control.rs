@@ -513,7 +513,9 @@ fn respond(request: ControlRequest, host: &Mutex<Host>, outbox: &Outbox) -> Cont
             redact,
         } => start(host, outbox, url_match, video, redact),
         ControlRequest::Mark { text } => mark(host, outbox, text),
-        ControlRequest::Stop => stop(host, outbox),
+        ControlRequest::Stop { title, description } => {
+            stop(host, outbox, ToExtension::Stop { title, description })
+        }
     };
     result.unwrap_or_else(|err| ControlResponse::Error {
         message: format!("{err:#}"),
@@ -589,7 +591,10 @@ fn mark(host: &Mutex<Host>, outbox: &Outbox, text: String) -> Result<ControlResp
 /// extension may be recording a tab whose start the host refused (a full
 /// disk, say), and only `stop` ends it without the popup. It then waits a
 /// short grace, and longer if a session started during it.
-fn stop(host: &Mutex<Host>, outbox: &Outbox) -> Result<ControlResponse> {
+///
+/// `msg` is the `stop` to send, with the title and description the request
+/// gave, which the extension saves in each session it ends.
+fn stop(host: &Mutex<Host>, outbox: &Outbox, msg: ToExtension) -> Result<ControlResponse> {
     let deadline = Instant::now() + STOP_TIMEOUT + REPORT_TIMEOUT;
     let left = || deadline.saturating_duration_since(Instant::now());
     let (reply, answer) = mpsc::channel();
@@ -607,7 +612,7 @@ fn stop(host: &Mutex<Host>, outbox: &Outbox) -> Result<ControlResponse> {
     // From here on the host lock is only waited for until the deadline: a
     // host stuck under it (a bug, a hung disk) still gets the CLI an answer.
     let stuck = || stuck_reply(&sessions, deadline);
-    match command_within(host, outbox, id, &ToExtension::Stop, &answer, left())? {
+    match command_within(host, outbox, id, &msg, &answer, left())? {
         Delivery::Answered(reply) => return Ok(reply),
         Delivery::Stuck => return stuck(),
         Delivery::Sent => {}
@@ -864,7 +869,7 @@ pub fn request(socket: &Path, request: &ControlRequest) -> Result<ControlRespons
     }
     line.push(b'\n');
     let timeout = match request {
-        ControlRequest::Stop => STOP_CLIENT_TIMEOUT,
+        ControlRequest::Stop { .. } => STOP_CLIENT_TIMEOUT,
         _ => CLIENT_TIMEOUT,
     };
     let mut conn = connect(socket)?;
@@ -1280,10 +1285,32 @@ mod tests {
     #[test]
     fn stop_without_recording_is_an_error() {
         let f = Fixture::new();
-        let reply = request(&f.socket, &ControlRequest::Stop).unwrap();
+        let reply = request(&f.socket, &ControlRequest::stop()).unwrap();
         assert!(matches!(reply, ControlResponse::Error { message } if message == NOTHING_RECORDED));
         // Sent anyway, for a tab the extension may record without the host.
-        assert_eq!(f.captured.messages(), vec![ToExtension::Stop]);
+        assert_eq!(f.captured.messages(), vec![ToExtension::stop()]);
+    }
+
+    #[test]
+    fn stop_hands_its_title_and_description_to_the_extension() {
+        let f = Fixture::new();
+        f.extension_sends(session_start("s1"));
+        let stop = ToExtension::Stop {
+            title: "Board is empty".into(),
+            description: "No runs.".into(),
+        };
+        let client = f.request_in_background(ControlRequest::Stop {
+            title: "Board is empty".into(),
+            description: "No runs.".into(),
+        });
+        f.captured.wait_for(&stop);
+        f.extension_sends(FromExtension::SessionEnd {
+            session: "s1".into(),
+            t: 2.0,
+            reason: "stopped".into(),
+        });
+        client.join().unwrap();
+        assert_eq!(f.captured.messages()[0], stop);
     }
 
     #[test]
@@ -1297,8 +1324,8 @@ mod tests {
                 .on_extension_message(refused(), &f.outbox)
                 .is_err()
         );
-        let client = f.request_in_background(ControlRequest::Stop);
-        f.captured.wait_for(&ToExtension::Stop);
+        let client = f.request_in_background(ControlRequest::stop());
+        f.captured.wait_for(&ToExtension::stop());
         f.extension_sends(FromExtension::SessionEnd {
             session: "../refused".into(),
             t: 2.0,
@@ -1316,7 +1343,7 @@ mod tests {
             .lock()
             .unwrap()
             .shutdown("the browser closed the connection");
-        for req in [ControlRequest::Stop, ControlRequest::Mark { text: "x".into() }] {
+        for req in [ControlRequest::stop(), ControlRequest::Mark { text: "x".into() }] {
             let reply = request(&f.socket, &req).unwrap();
             assert!(
                 matches!(&reply, ControlResponse::Error { message } if message.contains("disconnected")),
@@ -1407,8 +1434,8 @@ mod tests {
         let f = Fixture::new();
         f.extension_sends(session_start("a"));
         f.extension_sends(session_start("b"));
-        let client = f.request_in_background(ControlRequest::Stop);
-        f.captured.wait_for(&ToExtension::Stop);
+        let client = f.request_in_background(ControlRequest::stop());
+        f.captured.wait_for(&ToExtension::stop());
         let ended = {
             let mut host = f.host.lock().unwrap();
             let end = |id: &str| FromExtension::SessionEnd {
@@ -1434,8 +1461,8 @@ mod tests {
     fn stop_replies_once_the_session_ends() {
         let f = Fixture::new();
         f.extension_sends(session_start("s1"));
-        let client = f.request_in_background(ControlRequest::Stop);
-        f.captured.wait_for(&ToExtension::Stop);
+        let client = f.request_in_background(ControlRequest::stop());
+        f.captured.wait_for(&ToExtension::stop());
         f.extension_sends(FromExtension::SessionEnd {
             session: "s1".into(),
             t: 2.0,
@@ -1475,8 +1502,8 @@ mod tests {
         let blocker = Paths::new(f._tmp.path()).session("s1").join("report.html");
         fs::create_dir_all(blocker.join("taken")).unwrap();
 
-        let client = f.request_in_background(ControlRequest::Stop);
-        f.captured.wait_for(&ToExtension::Stop);
+        let client = f.request_in_background(ControlRequest::stop());
+        f.captured.wait_for(&ToExtension::stop());
         let end = FromExtension::SessionEnd {
             session: "s1".into(),
             t: 2.0,
@@ -1534,8 +1561,8 @@ mod tests {
     fn stop_is_answered_when_the_host_stays_busy_after_saving_the_session() {
         let f = Fixture::new();
         f.extension_sends(session_start("s1"));
-        let client = f.request_in_background(ControlRequest::Stop);
-        f.captured.wait_for(&ToExtension::Stop);
+        let client = f.request_in_background(ControlRequest::stop());
+        f.captured.wait_for(&ToExtension::stop());
         // The session is saved, and the host never lets go of its lock after.
         let (release, holder) = hold_host_lock(&f.host, |host| {
             assert!(host.receive(session_end("s1")).unwrap().is_some());
@@ -1559,8 +1586,8 @@ mod tests {
     fn stop_says_what_is_missing_when_the_host_stays_busy_before_saving() {
         let f = Fixture::new();
         f.extension_sends(session_start("s1"));
-        let client = f.request_in_background(ControlRequest::Stop);
-        f.captured.wait_for(&ToExtension::Stop);
+        let client = f.request_in_background(ControlRequest::stop());
+        f.captured.wait_for(&ToExtension::stop());
         let (release, holder) = hold_host_lock(&f.host, |_| {});
 
         let (reports, failed) = stopped(client.join().unwrap());
@@ -1582,7 +1609,7 @@ mod tests {
         let f = Fixture::new();
         f.extension_sends(session_start("s1"));
         let (release, holder) = hold_host_lock(&f.host, |_| {});
-        let reply = f.request_in_background(ControlRequest::Stop).join().unwrap();
+        let reply = f.request_in_background(ControlRequest::stop()).join().unwrap();
         assert!(
             matches!(&reply, ControlResponse::Error { message } if message.contains("busy")),
             "{reply:?}"
@@ -1614,7 +1641,7 @@ mod tests {
         let _server = serve(&paths.control_socket(), host.clone(), outbox.clone()).unwrap();
         host.lock().unwrap().receive(session_start("s1")).unwrap();
         let asked = Instant::now();
-        let reply = request(&paths.control_socket(), &ControlRequest::Stop).unwrap();
+        let reply = request(&paths.control_socket(), &ControlRequest::stop()).unwrap();
         assert!(asked.elapsed() < STOP_CLIENT_TIMEOUT, "{:?}", asked.elapsed());
         assert!(
             matches!(&reply, ControlResponse::Error { message } if message.contains("has not read")),
@@ -1797,8 +1824,8 @@ mod tests {
         let f = Fixture::new();
         let (slot, path) = slot(&f, "exiting.sock");
         f.extension_sends(session_start("s1"));
-        let client = thread::spawn(move || request(&path, &ControlRequest::Stop).unwrap());
-        f.captured.wait_for(&ToExtension::Stop);
+        let client = thread::spawn(move || request(&path, &ControlRequest::stop()).unwrap());
+        f.captured.wait_for(&ToExtension::stop());
         // Give the request a moment to register; the reply must not be lost either way.
         assert!(!slot.wait_for_replies(Duration::from_millis(20)));
 
@@ -1851,7 +1878,7 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
-        let reply = request(&path, &ControlRequest::Stop).unwrap();
+        let reply = request(&path, &ControlRequest::stop()).unwrap();
         assert!(matches!(reply, ControlResponse::Error { .. }));
 
         drop(slot);
@@ -1919,8 +1946,8 @@ mod tests {
     #[test]
     fn a_session_starting_during_the_stop_grace_keeps_stop_waiting() {
         let f = Fixture::new();
-        let client = f.request_in_background(ControlRequest::Stop);
-        f.captured.wait_for(&ToExtension::Stop);
+        let client = f.request_in_background(ControlRequest::stop());
+        f.captured.wait_for(&ToExtension::stop());
         // The extension was starting a tab as stop reached it.
         f.extension_sends(session_start("racing"));
         thread::sleep(STOP_GRACE + Duration::from_millis(200));
@@ -1940,8 +1967,8 @@ mod tests {
     #[test]
     fn a_session_starting_after_the_stop_grace_does_not_keep_stop_waiting() {
         let f = Fixture::new();
-        let client = f.request_in_background(ControlRequest::Stop);
-        f.captured.wait_for(&ToExtension::Stop);
+        let client = f.request_in_background(ControlRequest::stop());
+        f.captured.wait_for(&ToExtension::stop());
         f.extension_sends(session_start("racing"));
         thread::sleep(STOP_GRACE + Duration::from_millis(200));
         // Started from the popup once the extension has ended every tab stop asked for.
@@ -2013,7 +2040,7 @@ mod tests {
         for req in [
             start,
             ControlRequest::Mark { text: "x".into() },
-            ControlRequest::Stop,
+            ControlRequest::stop(),
         ] {
             assert_eq!(
                 request(&paths.control_socket(), &req).unwrap(),
@@ -2050,7 +2077,7 @@ mod tests {
         host.lock().unwrap().receive(session_start("s1")).unwrap();
         let outbox: Outbox = Arc::new(Mutex::new(LeavesWhileWritten(host.clone())));
         let _server = serve(&paths.control_socket(), host.clone(), outbox).unwrap();
-        let (_, failed) = stopped(request(&paths.control_socket(), &ControlRequest::Stop).unwrap());
+        let (_, failed) = stopped(request(&paths.control_socket(), &ControlRequest::stop()).unwrap());
         assert!(
             matches!(failed.as_slice(), [f] if f.reason.contains("stepcast report s1")),
             "{failed:?}"
@@ -2061,7 +2088,7 @@ mod tests {
     fn the_cli_is_told_how_to_fix_a_socket_path_too_long() {
         let tmp = tempfile::tempdir().unwrap();
         let long = tmp.path().join("x".repeat(120)).join("host.sock");
-        let err = format!("{:#}", request(&long, &ControlRequest::Stop).unwrap_err());
+        let err = format!("{:#}", request(&long, &ControlRequest::stop()).unwrap_err());
         assert!(err.contains("set STEPCAST_HOME to a shorter folder"), "{err}");
     }
 
@@ -2072,7 +2099,7 @@ mod tests {
         let stale = tmp.path().join("stale.sock");
         drop(UnixListener::bind(&stale).unwrap());
         for socket in [missing, stale] {
-            let err = format!("{:#}", request(&socket, &ControlRequest::Stop).unwrap_err());
+            let err = format!("{:#}", request(&socket, &ControlRequest::stop()).unwrap_err());
             assert_eq!(
                 err,
                 "not running: open Chrome with the stepcast extension (run `stepcast install` once first)"
@@ -2090,7 +2117,7 @@ mod tests {
             let mut line = String::new();
             BufReader::new(&conn).read_line(&mut line).unwrap();
         });
-        assert!(request(&path, &ControlRequest::Stop).is_err());
+        assert!(request(&path, &ControlRequest::stop()).is_err());
         server.join().unwrap();
     }
 
@@ -2099,8 +2126,8 @@ mod tests {
         let f = Fixture::new();
         f.extension_sends(session_start("a"));
         f.extension_sends(session_start("stuck"));
-        let client = f.request_in_background(ControlRequest::Stop);
-        f.captured.wait_for(&ToExtension::Stop);
+        let client = f.request_in_background(ControlRequest::stop());
+        f.captured.wait_for(&ToExtension::stop());
         // Only one tab ends; the other never does.
         f.extension_sends(FromExtension::SessionEnd {
             session: "a".into(),
@@ -2124,7 +2151,7 @@ mod tests {
     fn a_stop_that_times_out_with_nothing_ended_is_an_error() {
         let f = Fixture::new();
         f.extension_sends(session_start("stuck"));
-        let reply = request(&f.socket, &ControlRequest::Stop).unwrap();
+        let reply = request(&f.socket, &ControlRequest::stop()).unwrap();
         assert!(
             matches!(&reply, ControlResponse::Error { message }
                 if message == "the extension did not finish the recording in time"),
@@ -2162,7 +2189,7 @@ mod tests {
         let f = Fixture::new();
         let id = start_that_times_out(&f);
         f.extension_sends(answering(id, "late"));
-        assert!(f.captured.messages().contains(&ToExtension::Stop));
+        assert!(f.captured.messages().contains(&ToExtension::stop()));
         // It becomes the latest session: its report says why it is there.
         f.host.lock().unwrap().flush();
         let paths = f.host.lock().unwrap().paths.clone();
@@ -2180,7 +2207,7 @@ mod tests {
         let id = start_that_times_out(&f);
         f.extension_sends(answering(id, "late"));
         // `stop` would end the other recording too.
-        assert!(!f.captured.messages().contains(&ToExtension::Stop));
+        assert!(!f.captured.messages().contains(&ToExtension::stop()));
         f.host.lock().unwrap().flush();
         let paths = f.host.lock().unwrap().paths.clone();
         let events = fs::read_to_string(paths.session("late").join("events.jsonl")).unwrap();

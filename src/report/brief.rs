@@ -33,11 +33,24 @@ const MAX_BODY_START: usize = 200;
 /// that need it.
 pub fn brief(rec: &Recording, session: Option<&str>) -> String {
     let mut out = String::new();
-    let title = [rec.title.as_str(), rec.url.as_str(), UNTITLED]
-        .into_iter()
-        .find(|text| !text.trim().is_empty())
-        .unwrap_or(UNTITLED);
+    let title = [
+        rec.given_title.as_str(),
+        rec.title.as_str(),
+        rec.url.as_str(),
+        UNTITLED,
+    ]
+    .into_iter()
+    .find(|text| !text.trim().is_empty())
+    .unwrap_or(UNTITLED);
     let _ = writeln!(out, "# {}\n", one_line(title, MAX_LINE));
+    // The description given at the stop, quoted line by line, so its own
+    // markdown stays inside the quote.
+    if !rec.description.trim().is_empty() {
+        for line in rec.description.lines() {
+            let _ = writeln!(out, "> {}", line.trim_end());
+        }
+        out.push('\n');
+    }
     if !rec.url.is_empty() {
         let _ = writeln!(out, "- Page: {}", one_line(&rec.url, MAX_LINE));
     }
@@ -88,10 +101,11 @@ fn steps(out: &mut String, rec: &Recording) {
                 value,
                 url,
                 navigation,
+                source,
                 ..
             } => {
                 let text = match navigation {
-                    Some(navigation) => describe_navigation(*navigation, url, page),
+                    Some(navigation) => describe_navigation(*navigation, *source, url, page),
                     None => {
                         let text = describe_step_named(
                             *kind,
@@ -329,6 +343,7 @@ mod tests {
             url: "https://shop.test/cart".into(),
             value: value.map(Into::into),
             navigation: None,
+            source: None,
         }
     }
 
@@ -434,6 +449,31 @@ mod tests {
     fn without_a_session_id_the_brief_leaves_out_the_lines_that_need_it() {
         let brief = brief(&rec(&[start()]), None);
         assert_eq!(brief, "# Cart\n\n- Page: https://shop.test/cart\n");
+    }
+
+    #[test]
+    fn a_title_and_description_given_at_the_stop_lead_the_brief() {
+        let details = Record::Details {
+            t: T0 + 500.0,
+            title: "Checkout   fails".into(),
+            description: "Pay does nothing.\n# not a heading".into(),
+        };
+        let mut navigate = step(300.0, StepKind::Navigate, Element::default(), None);
+        if let Record::Step {
+            navigation, source, ..
+        } = &mut navigate
+        {
+            *navigation = Some(crate::protocol::Navigation::Open);
+            *source = Some(crate::protocol::NavigationSource::Typed);
+        }
+        let brief = brief(&rec(&[start(), navigate, details]), None);
+        assert!(
+            brief.starts_with(
+                "# Checkout fails\n\n> Pay does nothing.\n> # not a heading\n\n- Page: https://shop.test/cart\n"
+            ),
+            "{brief}"
+        );
+        assert!(brief.contains("via typing in the address bar"), "{brief}");
     }
 
     #[test]
