@@ -2883,6 +2883,7 @@ mod tests {
             url: "https://a.test/".into(),
             value: value.map(Into::into),
             navigation: None,
+            source: None,
         };
         let search = Element {
             tag: "input".into(),
@@ -2965,6 +2966,7 @@ mod tests {
                 url: "https://a.test/".into(),
                 value: Some(long.into()),
                 navigation: None,
+                source: None,
             },
         ];
         let rec = Recording::from_records(&records, None);
