@@ -518,7 +518,7 @@ fn custom_entries_are_redacted_and_repeated_steps_folded() {
         assert!(!stored.contains(secret), "{stored}");
         assert!(!html.contains(secret));
     }
-    let console = unpacked(&html, "console-data");
+    let console: serde_json::Value = serde_json::from_str(&unpacked(&html, "console-data")).unwrap();
     let rows = console["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["source"], "custom");
