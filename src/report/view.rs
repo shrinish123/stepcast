@@ -9,7 +9,7 @@ use super::panels;
 use super::replay::{self, Packed, Replay};
 use super::text::{count, truncate};
 use crate::host::video::{SESSION_ENDED, VIDEO_FILE};
-use crate::protocol::{Element, Millis, Navigation, StepKind};
+use crate::protocol::{Element, Millis, Navigation, NavigationSource, StepKind};
 use askama::Template;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -166,8 +166,11 @@ impl askama::filters::HtmlSafe for VideoSrc {}
 #[derive(Template)]
 #[template(path = "report.html", whitespace = "minimize")]
 pub struct ReportPage<'a> {
-    /// The page's title, or its address, or [`UNTITLED`]: never empty.
+    /// The title given at the stop, else the page's title, or its address,
+    /// or [`UNTITLED`]: never empty.
     pub title: String,
+    /// The description given at the stop, as plain text; empty without one.
+    pub description: String,
     pub url: String,
     /// Why the session ended, when it was not stopped the normal way.
     pub ended: Option<String>,
@@ -273,10 +276,15 @@ pub struct ShotFrame {
 impl<'a> ReportPage<'a> {
     /// `image` finds the screenshot a record names; `None` when it is missing.
     pub fn new(rec: &'a Recording, image: &dyn Fn(&str) -> Option<Image>) -> Self {
-        let title = [rec.title.as_str(), rec.url.as_str(), UNTITLED]
-            .into_iter()
-            .find(|text| !text.is_empty())
-            .unwrap_or(UNTITLED);
+        let title = [
+            rec.given_title.as_str(),
+            rec.title.as_str(),
+            rec.url.as_str(),
+            UNTITLED,
+        ]
+        .into_iter()
+        .find(|text| !text.is_empty())
+        .unwrap_or(UNTITLED);
         let mut shots = shot_frames(rec, image);
         let mut shot_notices = skipped_shot_notices(rec);
         shot_notices.extend(limit_screenshots(&mut shots, MAX_SCREENSHOT_BYTES));
@@ -284,6 +292,7 @@ impl<'a> ReportPage<'a> {
         notices.extend(shot_notices.iter().cloned());
         Self {
             title: truncate(title, MAX_TITLE),
+            description: rec.description.clone(),
             url: truncate(&rec.url, MAX_HEADER_URL),
             ended: rec
                 .end_reason
@@ -954,6 +963,7 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
                 value,
                 url,
                 navigation,
+                source,
                 via,
                 ..
             } => {
@@ -961,7 +971,7 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
                 let mut typed = None;
                 let mut title_after = String::new();
                 let (title, full_title) = match navigation {
-                    Some(navigation) => (describe_navigation(*navigation, url, page), None),
+                    Some(navigation) => (describe_navigation(*navigation, *source, url, page), None),
                     None => {
                         let full = describe_step_named(
                             *kind,
@@ -1501,10 +1511,29 @@ pub(super) fn describe_step_named(
 /// "Opened /projects/123", "Went back to /projects", "Reloaded /projects":
 /// a page-change step to `url`, from the page `from`. A page on the same
 /// site is named by its path, query and #hash; one elsewhere by its host too.
-pub fn describe_navigation(navigation: Navigation, url: &str, from: &str) -> String {
+/// A page opened says how, when Chrome said: "Navigated to /projects via
+/// typing in the address bar", "... via a link".
+pub fn describe_navigation(
+    navigation: Navigation,
+    source: Option<NavigationSource>,
+    url: &str,
+    from: &str,
+) -> String {
     let page = truncate(&page_name(url, from), MAX_STEP_NAME);
+    let how = match source {
+        Some(NavigationSource::Typed) => Some("typing in the address bar"),
+        Some(NavigationSource::Link) => Some("a link"),
+        Some(NavigationSource::Form) => Some("a form"),
+        Some(NavigationSource::Bookmark) => Some("a bookmark"),
+        Some(NavigationSource::Redirect) => Some("a redirect"),
+        // Back, forward and reload are what the step did already.
+        Some(NavigationSource::Reload | NavigationSource::BackForward) | None => None,
+    };
     match navigation {
-        Navigation::Open => format!("Opened {page}"),
+        Navigation::Open => match how {
+            Some(how) => format!("Navigated to {page} via {how}"),
+            None => format!("Opened {page}"),
+        },
         Navigation::Back => format!("Went back to {page}"),
         Navigation::Forward => format!("Went forward to {page}"),
         Navigation::Reload => format!("Reloaded {page}"),
@@ -2245,6 +2274,7 @@ mod tests {
             url: "https://a.test/".into(),
             value: None,
             navigation: None,
+            source: None,
         };
         let submit = |t: Millis| Record::Step {
             t,
@@ -2253,6 +2283,7 @@ mod tests {
             url: "https://a.test/".into(),
             value: None,
             navigation: None,
+            source: None,
         };
         let long = "Submit your application for the summer internship programme today";
         let records = [
@@ -2403,6 +2434,7 @@ mod tests {
             url: url.into(),
             value: None,
             navigation: None,
+            source: None,
         };
         let records = [
             session_start(),
@@ -2569,6 +2601,69 @@ mod tests {
         let (_, html) = page(&[session_start()], None);
         assert!(html.contains("<h1>https://a.test/</h1>"), "{html}");
         assert!(!html.contains(r#"class="page-url"#));
+    }
+
+    #[test]
+    fn a_title_given_at_the_stop_heads_the_report_with_its_description_under_it_escaped() {
+        let started = Record::SessionStart {
+            t: 1_766_570_400_000.0,
+            url: "https://a.test/board".into(),
+            title: "Board".into(),
+            redacted: true,
+        };
+        let details = Record::Details {
+            t: 1_766_570_400_900.0,
+            title: "Runs <list> is empty".into(),
+            description: "Opened the board.\n<script>alert(1)</script> & nothing".into(),
+        };
+        let (_, html) = page(&[started.clone(), details, end("stopped")], None);
+        assert!(
+            html.contains("<h1>Runs &#60;list&#62; is empty</h1>")
+                || html.contains("<h1>Runs &lt;list&gt; is empty</h1>"),
+            "{html}"
+        );
+        assert!(html.contains("<title>stepcast: Runs"), "the tab's title too");
+        let description = html
+            .split(r#"<p class="description">"#)
+            .nth(1)
+            .and_then(|rest| rest.split("</p>").next())
+            .expect("the description under the title");
+        assert!(description.starts_with("Opened the board.\n"), "{description}");
+        assert!(!description.contains("<script>"), "{description}");
+        assert!(
+            description.contains("&amp; nothing") || description.contains("&#38; nothing"),
+            "{description}"
+        );
+        // The page's title goes; its address stays beside the heading.
+        assert!(!html.contains("<h1>Board</h1>"));
+        assert!(html.contains("https://a.test/board"));
+
+        // Without any, the page's title heads it and there is no description.
+        let (_, html) = page(&[started, end("stopped")], None);
+        assert!(html.contains("<h1>Board</h1>"), "{html}");
+        assert!(!html.contains(r#"class="description""#));
+        // Nor with a title alone.
+        let title_only = Record::Details {
+            t: 1_766_570_400_900.0,
+            title: "Slow".into(),
+            description: String::new(),
+        };
+        let (_, html) = page(&[session_start(), title_only, end("stopped")], None);
+        assert!(html.contains("<h1>Slow</h1>"));
+        assert!(!html.contains(r#"class="description""#));
+    }
+
+    #[test]
+    fn a_page_change_step_row_says_how_the_tab_got_there() {
+        let mut typed = navigate_at(1_766_570_400_500.0, "https://a.test/search", Navigation::Open);
+        if let Record::Step { source, .. } = &mut typed {
+            *source = Some(NavigationSource::Typed);
+        }
+        let (_, html) = page(&[session_start(), typed, end("stopped")], None);
+        assert!(
+            html.contains("Navigated to /search via typing in the address bar"),
+            "{html}"
+        );
     }
 
     #[test]
@@ -2771,6 +2866,7 @@ mod tests {
             url: "https://a.test/".into(),
             value: value.map(Into::into),
             navigation: None,
+            source: None,
         };
         let search = Element {
             tag: "input".into(),
@@ -2853,6 +2949,7 @@ mod tests {
                 url: "https://a.test/".into(),
                 value: Some(long.into()),
                 navigation: None,
+                source: None,
             },
         ];
         let rec = Recording::from_records(&records, None);
@@ -2956,6 +3053,7 @@ mod tests {
             url: "https://a.test/".into(),
             value: None,
             navigation: None,
+            source: None,
         }
     }
 
@@ -3328,13 +3426,14 @@ mod tests {
             url: url.into(),
             value: None,
             navigation: Some(navigation),
+            source: None,
         }
     }
 
     #[test]
     fn page_change_steps_name_the_page_they_went_to() {
         let from = "https://app.test/projects";
-        let open = |url| describe_navigation(Navigation::Open, url, from);
+        let open = |url| describe_navigation(Navigation::Open, None, url, from);
         assert_eq!(open("https://app.test/projects/123"), "Opened /projects/123");
         assert_eq!(
             open("https://app.test/projects/123?tab=runs#log"),
@@ -3351,21 +3450,59 @@ mod tests {
         assert_eq!(
             describe_navigation(
                 Navigation::Back,
+                None,
                 "https://app.test/projects",
                 "https://app.test/projects/123"
             ),
             "Went back to /projects"
         );
         assert_eq!(
-            describe_navigation(Navigation::Forward, from, from),
+            describe_navigation(Navigation::Forward, None, from, from),
             "Went forward to /projects"
         );
         assert_eq!(
-            describe_navigation(Navigation::Reload, from, from),
+            describe_navigation(Navigation::Reload, None, from, from),
             "Reloaded /projects"
         );
         let long = format!("https://app.test/{}", "a".repeat(500));
         assert!(open(&long).chars().count() <= "Opened ".len() + MAX_STEP_NAME + 1);
+    }
+
+    #[test]
+    fn a_page_opened_says_how_when_chrome_said() {
+        let from = "https://app.test/";
+        let to = "https://app.test/search?q=1";
+        let open = |source| describe_navigation(Navigation::Open, Some(source), to, from);
+        assert_eq!(
+            open(NavigationSource::Typed),
+            "Navigated to /search?q=1 via typing in the address bar"
+        );
+        assert_eq!(
+            open(NavigationSource::Link),
+            "Navigated to /search?q=1 via a link"
+        );
+        assert_eq!(
+            open(NavigationSource::Form),
+            "Navigated to /search?q=1 via a form"
+        );
+        assert_eq!(
+            open(NavigationSource::Bookmark),
+            "Navigated to /search?q=1 via a bookmark"
+        );
+        assert_eq!(
+            open(NavigationSource::Redirect),
+            "Navigated to /search?q=1 via a redirect"
+        );
+        // Back, forward and reload say what they did already.
+        assert_eq!(
+            describe_navigation(Navigation::Back, Some(NavigationSource::BackForward), from, to),
+            "Went back to /"
+        );
+        assert_eq!(
+            describe_navigation(Navigation::Reload, Some(NavigationSource::Reload), to, to),
+            "Reloaded /search?q=1"
+        );
+        assert_eq!(open(NavigationSource::Reload), "Opened /search?q=1");
     }
 
     #[test]

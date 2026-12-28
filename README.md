@@ -131,6 +131,7 @@ stepcast start --video                  # the active tab, with a video of it
 stepcast start --no-redact              # redaction off: every value as the page had it
 stepcast mark "Submitted the signup form"
 stepcast stop                           # prints the report path(s)
+stepcast stop --title "Checkout fails" --description "Pay does nothing"   # heads the report
 stepcast open                           # opens the latest report
 stepcast open <session>                 # opens one session's report
 stepcast open --print                   # prints the latest report's path, opens nothing
@@ -147,6 +148,12 @@ prints its path.
 
 Each `stepcast start` records one more tab. The popup does not: its Start
 button stays off while any tab is being recorded.
+
+The popup's Stop has an optional title and description beside it, and
+`stepcast stop` takes them as `--title` and `--description` (the MCP tool as
+`title` and `description`). The report shows the title as its heading, in
+place of the page's, and the description under it as plain text; both are
+redacted as the recording is.
 
 `stepcast start` without `--match` records the active tab. It returns once the
 extension has started recording (or failed to, with the reason), within about
@@ -386,7 +393,9 @@ manager for agent work, or turn off its inline menu on the site being tested.
 `debugger` (record the tab), `nativeMessaging` (talk to the stepcast app),
 `scripting` (the step listener, the console script without the debugger, and
 the field covering for screenshots), `offscreen` and `tabCapture` (video),
-`storage`, `webRequest` (network requests without the debugger; only observed,
+`storage`, `webNavigation` (how the recorded tab reached each page: typed in
+the address bar, a link, a form, a bookmark, a redirect, a reload, back or
+forward), `webRequest` (network requests without the debugger; only observed,
 never blocked or changed, and only for a tab being recorded without it), and
 access to all sites (`<all_urls>`: record any tab, and capture it without the
 debugger).

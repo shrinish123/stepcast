@@ -16,8 +16,9 @@ const builders = {
   cdp: (m) => messages.cdp(m.session, m.t, m.method, m.params),
   // content/steps.js sends no value for a click.
   step: (m) =>
-    messages.step(m.session, { kind: m.kind, element: m.element, url: m.url, t: m.t, value: m.value ?? undefined, navigation: m.navigation }),
+    messages.step(m.session, { kind: m.kind, element: m.element, url: m.url, t: m.t, value: m.value ?? undefined, navigation: m.navigation, source: m.source }),
   mark: (m) => messages.mark(m.session, m.t, m.text),
+  details: (m) => messages.details(m.session, m.t, { title: m.title, description: m.description }),
   shot: (m) =>
     m.unchanged ? messages.unchangedShot(m.session, m.t, m.label, m.wait) : messages.shot(m.session, m.t, m.label, m.data, m.wait),
   // content/replay.js sends its batch with how large it is, which stays here.
@@ -71,6 +72,14 @@ test('every host message in the fixture is understood', () => {
   assert.equal(messages.parseHostMessage({ type: 'start', redact: 0 }), null);
   // Kept, so background.js can refuse it rather than record the active tab.
   assert.deepEqual(messages.parseHostMessage({ type: 'start', match: '' }), { type: 'start', match: '', request: null, video: false, redact: true });
+  assert.deepEqual(messages.parseHostMessage({ type: 'stop' }), { type: 'stop', title: '', description: '' });
+  assert.deepEqual(messages.parseHostMessage({ type: 'stop', title: 'Board is empty', description: 'No runs' }), {
+    type: 'stop',
+    title: 'Board is empty',
+    description: 'No runs',
+  });
+  // A title of another type is none: the stop still stops.
+  assert.deepEqual(messages.parseHostMessage({ type: 'stop', title: 3, description: null }), { type: 'stop', title: '', description: '' });
   assert.deepEqual(messages.parseHostMessage({ type: 'video-stop', session: 's', reason: 'the video reached its size limit' }), {
     type: 'video-stop',
     session: 's',
@@ -81,6 +90,28 @@ test('every host message in the fixture is understood', () => {
     session: 's',
     reason: 'disk full',
   });
+});
+
+test('a page-change step carries a source only when it is one the host knows', () => {
+  const navigate = (source) => messages.step('s', { kind: 'navigate', url: 'https://app.test/', t: 1, navigation: 'open', source });
+  assert.equal(navigate('typed').source, 'typed');
+  assert.equal(navigate('back-forward').source, 'back-forward');
+  for (const source of [undefined, null, '', 'auto_bookmark', 'TYPED', 3]) assert.equal('source' in navigate(source), false, String(source));
+  // A click says what it did itself.
+  assert.equal('source' in messages.step('s', { kind: 'click', url: 'https://app.test/', t: 1, source: 'link' }), false);
+});
+
+test('details at a stop are one line of title and a description, cut to the host\'s size, or nothing', () => {
+  assert.equal(messages.details('s', 1, {}), null);
+  assert.equal(messages.details('s', 1, { title: '  ', description: '\n\t' }), null);
+  assert.equal(messages.details('s', 1, { title: 5, description: {} }), null);
+  assert.deepEqual(messages.details('s', 1, { title: '  Board\n  is empty ', description: '' }), { type: 'details', session: 's', t: 1, title: 'Board is empty' });
+  assert.deepEqual(messages.details('s', 1, { description: ' Line one\nLine two ' }), { type: 'details', session: 's', t: 1, description: 'Line one\nLine two' });
+  const long = messages.details('s', 1, { title: '😀'.repeat(500), description: 'x'.repeat(5000) });
+  // Cut by code points: no half of an emoji, which the host's JSON would refuse.
+  assert.equal(Array.from(long.title).length, messages.MAX_DETAILS_TITLE);
+  assert.equal(long.title, '😀'.repeat(messages.MAX_DETAILS_TITLE));
+  assert.equal(long.description.length, messages.MAX_DETAILS_DESCRIPTION);
 });
 
 test('an answer to a start echoes its request; any other message has none', () => {

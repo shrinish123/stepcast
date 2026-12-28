@@ -44,8 +44,15 @@ pub fn mark(socket: &Path, words: &[String]) -> Result<()> {
 /// per recorded tab, oldest first, so the newest report is last, and the
 /// sessions that ended without a report. The host's error (nothing is being
 /// recorded, a timeout, the extension gone) is this command's error.
-pub fn stop(socket: &Path) -> Result<Stopped> {
-    expect_stopped(control::request(socket, &ControlRequest::Stop)?)
+///
+/// `title` and `description`, either of which may be empty, are saved in
+/// every session it stops, for its report.
+pub fn stop(socket: &Path, title: &str, description: &str) -> Result<Stopped> {
+    let request = ControlRequest::Stop {
+        title: title.trim().to_string(),
+        description: description.trim().to_string(),
+    };
+    expect_stopped(control::request(socket, &request)?)
 }
 
 /// What `stop` saved: report paths, oldest first, and the sessions that
@@ -189,7 +196,7 @@ mod tests {
             failed: vec![b.clone()],
         };
         let (_tmp, socket, _host) = fake_host(reply);
-        let stopped = stop(&socket).unwrap();
+        let stopped = stop(&socket, "", "").unwrap();
         assert_eq!(stopped.reports, ["/s/a/report.html"]);
         assert_eq!(stopped.failed, std::slice::from_ref(&b));
         assert_eq!(stopped.failure_lines(), [b.reason]);
@@ -340,17 +347,30 @@ mod tests {
     fn stop_returns_the_report_path() {
         let (_tmp, socket, host) = fake_host(stopped_reply(&["/home/me/.stepcast/sessions/s1/report.html"]));
         assert_eq!(
-            stop(&socket).unwrap().reports,
+            stop(&socket, "", "").unwrap().reports,
             ["/home/me/.stepcast/sessions/s1/report.html"]
         );
-        assert_eq!(sent(host), ControlRequest::Stop);
+        assert_eq!(sent(host), ControlRequest::stop());
+    }
+
+    #[test]
+    fn stop_sends_its_title_and_description_trimmed() {
+        let (_tmp, socket, host) = fake_host(stopped_reply(&["/s/a/report.html"]));
+        stop(&socket, "  Board is empty ", "No runs.\nNone at all.\n").unwrap();
+        assert_eq!(
+            sent(host),
+            ControlRequest::Stop {
+                title: "Board is empty".into(),
+                description: "No runs.\nNone at all.".into(),
+            }
+        );
     }
 
     #[test]
     fn stop_returns_every_tab_report_newest_last() {
         let (_tmp, socket, _host) = fake_host(stopped_reply(&["/s/a/report.html", "/s/b/report.html"]));
         assert_eq!(
-            stop(&socket).unwrap().reports,
+            stop(&socket, "", "").unwrap().reports,
             ["/s/a/report.html", "/s/b/report.html"]
         );
     }
@@ -361,7 +381,7 @@ mod tests {
             message: "nothing is being recorded".into(),
         });
         assert_eq!(
-            stop(&socket).unwrap_err().to_string(),
+            stop(&socket, "", "").unwrap_err().to_string(),
             "nothing is being recorded"
         );
     }
@@ -379,7 +399,7 @@ mod tests {
             failed: vec![a.clone()],
         };
         let (_tmp, socket, _host) = fake_host(reply);
-        let stopped = stop(&socket).unwrap();
+        let stopped = stop(&socket, "", "").unwrap();
         assert!(stopped.reports.is_empty());
         assert_eq!(stopped.failed, [a]);
     }
@@ -394,7 +414,7 @@ mod tests {
     #[test]
     fn a_missing_host_says_how_to_start_it() {
         let tmp = tempfile::tempdir().unwrap();
-        let err = stop(&tmp.path().join("host.sock")).unwrap_err();
+        let err = stop(&tmp.path().join("host.sock"), "", "").unwrap_err();
         assert!(err.to_string().contains("not running"), "{err}");
     }
 }

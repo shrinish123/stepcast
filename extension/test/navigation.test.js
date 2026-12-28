@@ -3,9 +3,9 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { NAVIGATIONS } from '../src/messages.js';
-import { CAUSE_MS, HASH_QUIET_MS, MAX_HISTORY, NAVIGATIONS as TRACKER_NAVIGATIONS, Navigations, RECENT_MS,
-  FOLD_MS, SUBMIT_LOAD_MS, REDIRECT_MS } from '../src/navigation.js';
+import { NAVIGATIONS, NAVIGATION_SOURCES } from '../src/messages.js';
+import { CAUSE_MS, HASH_QUIET_MS, MAX_COMMITS, MAX_HISTORY, NAVIGATIONS as TRACKER_NAVIGATIONS, Navigations, RECENT_MS,
+  FOLD_MS, SUBMIT_LOAD_MS, REDIRECT_MS, SOURCES, navigationSource } from '../src/navigation.js';
 
 const START = 1_000_000;
 
@@ -23,6 +23,100 @@ function tracker() {
 
 test('the host knows every navigation the tracker makes', () => {
   assert.deepEqual(TRACKER_NAVIGATIONS, NAVIGATIONS);
+});
+
+test('the host knows every source the tracker gives', () => {
+  assert.deepEqual(SOURCES, NAVIGATION_SOURCES);
+});
+
+/** A top-frame commit, as chrome.webNavigation.onCommitted reports it. */
+const commit = (timeStamp, url, transitionType, transitionQualifiers = []) => ({ frameId: 0, timeStamp, url, transitionType, transitionQualifiers });
+
+test('a commit\'s transition says how the tab got to the page', () => {
+  assert.equal(navigationSource('typed'), 'typed');
+  assert.equal(navigationSource('generated', ['from_address_bar']), 'typed');
+  assert.equal(navigationSource('link', ['from_address_bar']), 'typed');
+  assert.equal(navigationSource('keyword'), 'typed');
+  assert.equal(navigationSource('link'), 'link');
+  assert.equal(navigationSource('form_submit'), 'form');
+  // A form posted, then sent on by the server, is still the form's.
+  assert.equal(navigationSource('form_submit', ['server_redirect']), 'form');
+  assert.equal(navigationSource('auto_bookmark'), 'bookmark');
+  assert.equal(navigationSource('link', ['client_redirect']), 'redirect');
+  assert.equal(navigationSource('reload'), 'reload');
+  assert.equal(navigationSource('reload', ['client_redirect']), 'reload');
+  assert.equal(navigationSource('link', ['forward_back']), 'back-forward');
+  assert.equal(navigationSource('typed', ['forward_back', 'from_address_bar']), 'back-forward');
+  for (const nothing of ['start_page', 'auto_toplevel', 'auto_subframe', 'manual_subframe', undefined, 3]) {
+    assert.equal(navigationSource(nothing), null, String(nothing));
+  }
+  assert.equal(navigationSource('link', 'client_redirect'), 'link', 'qualifiers that are not a list say nothing');
+});
+
+test('a new page says how it came, from the commit of its address after its navigation began', () => {
+  const nav = tracker();
+  nav.committed(commit(START + 150, 'https://app.test/search?q=1', 'typed', ['from_address_bar']));
+  assert.deepEqual(nav.page(arrived(START + 100, 'https://app.test/search?q=1'), null), {
+    t: START + 100,
+    kind: 'navigate',
+    page: { url: 'https://app.test/search?q=1', navigation: 'open', source: 'typed' },
+  });
+  // An older commit of the same address is another visit's.
+  const again = nav.page(arrived(START + 10000, 'https://app.test/search?q=1'), null);
+  assert.equal(again.page.source, undefined);
+  assert.equal(nav.sourceFor(again), null);
+  // Changes within a document have no commit.
+  nav.committed(commit(START + 20050, 'https://app.test/runs', 'link'));
+  const pushed = nav.page(changed(START + 20000, 'https://app.test/runs', 'push'), null);
+  assert.equal(pushed.page.source, undefined);
+  assert.equal(nav.sourceFor(pushed), null);
+});
+
+test('a commit that comes after its page\'s report is found when the step is sent, by the address it began at', () => {
+  const nav = tracker();
+  const step = nav.page(arrived(START + 100, 'https://app.test/'), null);
+  assert.equal(nav.sourceFor(step), null);
+  nav.committed(commit(START + 140, 'https://app.test/', 'auto_bookmark'));
+  // The app sends `/` on to `/dashboard` while the step waits: the step takes its address, and keeps how it came.
+  assert.equal(nav.page(arrived(START + 400, 'https://app.test/dashboard', 'replace'), step), null);
+  nav.committed(commit(START + 420, 'https://app.test/dashboard', 'link', ['client_redirect']));
+  assert.equal(step.page.url, 'https://app.test/dashboard');
+  assert.equal(nav.sourceFor(step), 'bookmark');
+  // A redirect with no step before it says so.
+  nav.committed(commit(START + 30050, 'https://app.test/login', 'link', ['client_redirect']));
+  const alone = nav.page(arrived(START + 30000, 'https://app.test/login'), null);
+  assert.equal(nav.sourceFor(alone), 'redirect');
+});
+
+test('a page typed, bookmarked, reloaded or gone back to just after a click is no result of it', () => {
+  for (const [type, qualifiers, how] of [['typed', [], 'navigate'], ['auto_bookmark', [], 'navigate'], ['reload', [], 'reload'], ['link', ['forward_back'], 'back_forward']]) {
+    const nav = tracker();
+    const click = { t: START + 1000, kind: 'click' };
+    nav.userStep(click);
+    nav.committed(commit(START + 1210, 'https://app.test/next', type, qualifiers));
+    const step = nav.page(arrived(START + 1200, 'https://app.test/next', how), click);
+    assert.ok(step, type);
+  }
+  // A link the click followed, or a form it posted, stays the click's.
+  for (const type of ['link', 'form_submit']) {
+    const nav = tracker();
+    const click = { t: START + 1000, kind: 'click' };
+    nav.userStep(click);
+    nav.committed(commit(START + 1210, 'https://app.test/next', type));
+    assert.equal(nav.page(arrived(START + 1200, 'https://app.test/next'), click), null, type);
+  }
+});
+
+test('commits kept are the latest few, whatever the session\'s length', () => {
+  const nav = tracker();
+  for (let i = 0; i < MAX_COMMITS * 3; i += 1) nav.committed(commit(START + i, `https://app.test/${i}`, 'link'));
+  assert.equal(nav.commits.length, MAX_COMMITS);
+  assert.equal(nav.commits.at(-1).url, `https://app.test/${MAX_COMMITS * 3 - 1}`);
+  // A commit without a time or an address is not one.
+  nav.committed({ url: 'https://app.test/x' });
+  nav.committed({ timeStamp: START, url: null });
+  nav.committed();
+  assert.equal(nav.commits.length, MAX_COMMITS);
 });
 
 test('a typed address, a reload and a page the app opened by itself are steps', () => {
