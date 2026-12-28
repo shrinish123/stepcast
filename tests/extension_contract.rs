@@ -387,3 +387,21 @@ fn the_fixture_carries_an_unchanged_screenshot() {
         "no screenshot sent whole"
     );
 }
+
+/// The extension sends as many WebSocket messages of a socket as a report
+/// keeps (MAX_FRAMES in extension/src/websocket-frames.js).
+#[test]
+fn the_extension_sends_as_many_socket_messages_as_a_report_keeps() {
+    let js = include_str!("../extension/src/websocket-frames.js");
+    let line = js
+        .lines()
+        .find(|line| line.starts_with("export const MAX_FRAMES = "))
+        .expect("MAX_FRAMES in websocket-frames.js");
+    let value: usize = line
+        .trim_start_matches("export const MAX_FRAMES = ")
+        .trim_end_matches(';')
+        .replace('_', "")
+        .parse()
+        .expect("MAX_FRAMES is a number");
+    assert_eq!(value, stepcast::report::model::MAX_MESSAGES);
+}
