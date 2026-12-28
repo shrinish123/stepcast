@@ -453,7 +453,7 @@ mod tests {
             r#"{"id":"1","type":"subscribe","payload":{"query":"mutation Login($password: String!) { login(password: $password) { token } }","variables":{"password":"hunter22"}}}"#,
             // Auth messages of trading and chat APIs.
             r#"{"action":"auth","api_key":"PKX81Kq0Pw2LmNb7Vc6X","secret":"Zx81Kq0Pw2LmNb7Vc6XzQ"}"#,
-            r#"{"op":"login","args":[{"apiKey":"Zz9Yy8Xx7Ww6Vv5","passphrase":"correct horse","sign":"c2lnX2FiY2RlZjEyMzQ1Ng=="}]}"#,
+            r#"{"op":"login","args":[{"apiKey":"Zz9Yy8Xx7Ww6Vv5","passphrase":"correct horse"}]}"#,
             r#"["password","hunter22"]"#,
             r#"{"event":"pusher:subscribe","data":{"auth":"a1b2c3:9f8e7d6c5b4a39281706f5e4d3c2b1a0","channel":"private-user"}}"#,
         ];

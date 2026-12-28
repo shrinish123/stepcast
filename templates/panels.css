@@ -286,3 +286,23 @@
   .dt-general, .dt-headers { gap: 0 16px; }
   .dt-general > dt, .dt-general > dd, .dt-headers > dt, .dt-headers > dd { padding: 5px 0; border-top: 1px solid var(--color-outline-variant); }
   .dt-general > dt:first-of-type, .dt-general > dd:first-of-type, .dt-headers > dt:first-of-type, .dt-headers > dd:first-of-type { border-top: 0; }
+  /* A WebSocket's Messages tab: the filters, the list (an arrow up for a
+     message sent, down for one received), and the chosen message below. */
+  .dt-ws-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 4px 0 8px; }
+  .dt-ws-list { max-height: 50%; min-height: 96px; overflow: auto; border: 1px solid var(--color-outline-variant); border-radius: var(--radius-md); outline: none; }
+  .dt-ws-list:focus-visible { outline: 2px solid var(--color-primary); outline-offset: -2px; }
+  .dt-ws-row { display: grid; grid-template-columns: 28px minmax(0, 1fr) 72px 64px; align-items: center; border-bottom: 1px solid var(--color-outline-variant); cursor: pointer; }
+  .dt-ws-row.dt-head { position: sticky; top: 0; z-index: 1; cursor: default; }
+  .dt-ws-row > * { min-width: 0; padding: 3px 8px; font-size: 13px; line-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dt-ws-row.dt-head > * { font-size: 12px; }
+  .dt-ws-row > .num { text-align: right; }
+  .dt-ws-row:not(.dt-head):hover { background: var(--color-surface-container-low); }
+  .dt-ws-row[aria-selected="true"] { background: var(--color-surface-container-high); }
+  .dt-ws-dir { display: flex; align-items: center; justify-content: center; padding-inline: 0 !important; }
+  .dt-ws-dir .icon { font-size: 16px; }
+  .dt-ws-send .dt-ws-dir { color: var(--color-primary); }
+  .dt-ws-receive .dt-ws-dir { color: var(--color-on-surface-muted); }
+  .dt-ws-receive .dt-ws-dir .icon { transform: rotate(180deg); }
+  .dt-ws-error { color: var(--color-error); }
+  .dt-ws-data { font-family: var(--font-mono); font-size: 12px; }
+  .dt-ws-detail:not(:empty) { margin-top: 8px; }

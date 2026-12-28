@@ -30,6 +30,19 @@ pub struct Plan {
     pub steps: usize,
     pub shots: usize,
     pub video_chunks: usize,
+    /// WebSocket messages, over [`SOCKETS`] sockets a round; none unless
+    /// `STEPCAST_BENCH_WS=1` ([`websockets`]).
+    pub ws_frames: usize,
+}
+
+/// Sockets open in each round of a session with WebSocket messages.
+const SOCKETS: usize = 3;
+
+/// Whether the session has WebSocket messages (`STEPCAST_BENCH_WS=1`):
+/// 1,500 a scale, JSON (GraphQL subscriptions, auth messages with
+/// tokens), Socket.IO events, STOMP frames, and binary ones.
+fn websockets() -> bool {
+    std::env::var_os("STEPCAST_BENCH_WS").is_some_and(|v| v == "1")
 }
 
 impl Plan {
@@ -45,6 +58,7 @@ impl Plan {
             steps: 30 * scale,
             shots: 30 * scale,
             video_chunks: 120 * scale,
+            ws_frames: if websockets() { 1500 * scale } else { 0 },
         }
     }
 }
@@ -345,6 +359,100 @@ impl Session {
         let msg = json!({"type": "cdp", "session": self.id, "t": t, "method": method, "params": params});
         self.frame(&msg);
         self.stats.cdp += 1;
+    }
+
+    fn socket_id(round: usize, i: usize) -> String {
+        format!("ws{round}.{i}")
+    }
+
+    fn open_sockets(&mut self, round: usize) {
+        for i in 0..SOCKETS {
+            let id = Self::socket_id(round, i);
+            let url = [
+                "wss://api.example.test/graphql",
+                "wss://rt.example.test/socket.io/?EIO=4&transport=websocket",
+                "wss://mq.example.test/stomp",
+            ][i];
+            let initiator = self.initiator();
+            self.cdp(
+                "Network.webSocketCreated",
+                json!({"requestId": id, "url": url, "initiator": initiator}),
+            );
+            let headers = self.request_headers(url, true);
+            self.cdp(
+                "Network.webSocketWillSendHandshakeRequest",
+                json!({"requestId": id, "timestamp": self.t / 1000.0, "wallTime": self.t / 1000.0, "request": {"headers": headers}}),
+            );
+            let key = self.rng.token(28);
+            self.cdp(
+                "Network.webSocketHandshakeResponseReceived",
+                json!({"requestId": id, "timestamp": self.t / 1000.0, "response": {"status": 101, "statusText": "Switching Protocols",
+                    "headers": {"Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Accept": key, "Set-Cookie": format!("sid={}; Path=/; HttpOnly", self.sid)}}}),
+            );
+        }
+    }
+
+    fn ws_frame(&mut self, round: usize) {
+        let i = self.rng.below(SOCKETS);
+        let id = Self::socket_id(round, i);
+        let sent = self.rng.chance(30);
+        let ts = self.t / 1000.0;
+        let (opcode, payload) = if self.rng.chance(10) {
+            let len = self.rng.range(256, 8192);
+            (
+                2,
+                base64::engine::general_purpose::STANDARD.encode(self.rng.bytes(len)),
+            )
+        } else {
+            let size = self.rng.range(80, 4000);
+            let body = json_body(&mut self.rng, size);
+            let text = match (i, sent, self.rng.chance(5)) {
+                (0, true, true) => format!(
+                    r#"{{"type":"connection_init","payload":{{"Authorization":"Bearer {}"}}}}"#,
+                    self.jwt
+                ),
+                (0, _, _) => format!(
+                    r#"{{"id":"{}","type":"next","payload":{{"data":{body}}}}}"#,
+                    self.rng.below(50)
+                ),
+                (1, true, true) => format!(r#"40{{"token":"{}"}}"#, self.sid),
+                (1, _, _) => format!(r#"42["update",{body}]"#),
+                (_, true, true) => format!(
+                    "CONNECT\naccept-version:1.2\nlogin:sam\npasscode:{}\n\n\0",
+                    self.rng.token(16)
+                ),
+                _ => format!(
+                    "MESSAGE\ndestination:/topic/builds\ncontent-type:application/json\nmessage-id:{}\n\n{body}\0",
+                    self.rng.below(100_000)
+                ),
+            };
+            (1, text)
+        };
+        let method = if sent {
+            "Network.webSocketFrameSent"
+        } else {
+            "Network.webSocketFrameReceived"
+        };
+        let mut frame = json!({"opcode": opcode, "mask": sent, "payloadData": payload});
+        if opcode == 2 {
+            // As the extension sends them: the size, not the bytes.
+            frame["payloadLength"] = json!(frame["payloadData"].as_str().unwrap().len() / 4 * 3);
+            frame["payloadData"] = json!("");
+        }
+        self.cdp(
+            method,
+            json!({"requestId": id, "timestamp": ts, "response": frame}),
+        );
+    }
+
+    fn close_sockets(&mut self, round: usize) {
+        for i in 0..SOCKETS {
+            let id = Self::socket_id(round, i);
+            self.cdp(
+                "Network.webSocketClosed",
+                json!({"requestId": id, "timestamp": self.t / 1000.0}),
+            );
+        }
     }
 
     fn rotate_credentials(&mut self) {
@@ -1013,11 +1121,19 @@ pub fn write(path: &Path, scale: usize, session: &str) -> Stats {
         let chunks = per(plan.video_chunks, round);
         let exceptions = per(plan.exceptions, round);
         let logs = per(plan.log_entries, round);
+        let frames = per(plan.ws_frames, round);
+        if frames > 0 {
+            s.open_sockets(round);
+        }
         // Interleave by a common clock: each kind spread over the round.
-        let total = requests + console + steps + chunks + exceptions + logs;
-        let (mut r, mut c, mut st, mut ch, mut ex, mut lg) = (0, 0, 0, 0, 0, 0);
+        let total = requests + console + steps + chunks + exceptions + logs + frames;
+        let (mut r, mut c, mut st, mut ch, mut ex, mut lg, mut wf) = (0, 0, 0, 0, 0, 0, 0);
         for i in 0..total {
             let due = |done: usize, of: usize| done * total < of * (i + 1);
+            if wf < frames && due(wf, frames) {
+                s.ws_frame(round);
+                wf += 1;
+            }
             if r < requests && due(r, requests) {
                 s.request(request);
                 request += 1;
@@ -1049,6 +1165,9 @@ pub fn write(path: &Path, scale: usize, session: &str) -> Stats {
                 ch += 1;
             }
         }
+        if frames > 0 {
+            s.close_sockets(round);
+        }
         if round == 0 {
             let t = s.tick(10);
             let id = s.id.clone();
@@ -1079,7 +1198,8 @@ pub fn cached(dir: &Path, scale: usize, session: &str) -> (PathBuf, Stats) {
     // another protocol notes the mismatch in the session it writes.
     let protocol = stepcast::protocol::PROTOCOL;
     let off = if redaction_off() { "-off" } else { "" };
-    let path = dir.join(format!("frames-{scale}x-v{VERSION}-p{protocol}{off}.bin"));
+    let ws = if websockets() { "-ws" } else { "" };
+    let path = dir.join(format!("frames-{scale}x-v{VERSION}-p{protocol}{off}{ws}.bin"));
     let stats_path = path.with_extension("json");
     if let (true, Ok(text)) = (path.is_file(), fs::read_to_string(&stats_path))
         && let Ok(stats) = serde_json::from_str(&text)

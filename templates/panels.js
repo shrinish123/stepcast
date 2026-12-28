@@ -1012,6 +1012,45 @@
     ['all', 'All'], ['fetch', 'Fetch/XHR'], ['ws', 'WS'], ['js', 'JS'], ['css', 'CSS'], ['img', 'Img'],
     ['media', 'Media'], ['font', 'Font'], ['doc', 'Doc'], ['other', 'Other'],
   ];
+  // <ws-messages> (extension/test/ws-messages.test.js)
+  const WS_DIRECTIONS = [['all', 'All'], ['send', 'Sent'], ['receive', 'Received']];
+  const WS_KIND_NAMES = { send: 'Sent', receive: 'Received', error: 'Error' };
+
+  /**
+   * A socket's messages from its HAR entry (`_webSocketMessages`, times in
+   * seconds since the epoch) and its frame errors from its row (`ws`), in
+   * time order: {kind, at (ms after the recording started), opcode, size,
+   * data (null when not recorded), cut, preview (one line)}.
+   */
+  function socketMessages(har, ws) {
+    const out = (har ?? []).map((m) => {
+      const binary = m.opcode !== 1;
+      const data = binary || m._omitted ? null : String(m.data ?? '');
+      return {
+        kind: m.type === 'send' ? 'send' : 'receive',
+        at: Math.max(0, Math.round(m.time * 1000 - ws.t0)),
+        opcode: m.opcode,
+        size: typeof m._size === 'number' ? m._size : null,
+        data,
+        cut: m._cut === true,
+        preview: data === null ? (binary ? 'Binary message' : 'Text not kept') : data.length > 300 ? `${data.slice(0, 300)}…` : data,
+      };
+    });
+    for (const e of ws.errors ?? []) {
+      out.push({ kind: 'error', at: e.at, opcode: 0, size: null, data: String(e.text ?? ''), cut: false, preview: String(e.text ?? '') });
+    }
+    // Stable: errors come after the messages of the same moment.
+    return out.sort((a, b) => a.at - b.at);
+  }
+
+  /** The messages of `direction` ('all', 'send', 'receive'; errors show with either) whose data holds `query`, case aside. */
+  function filterMessages(messages, query, direction) {
+    const q = query.trim().toLowerCase();
+    return messages.filter((m) => (direction === 'all' || m.kind === direction || m.kind === 'error')
+      && (!q || (m.data ?? m.preview).toLowerCase().includes(q)));
+  }
+  // </ws-messages>
+
   /** The icon at the start of a request's row, by its kind. */
   const TYPE_ICONS = { fetch: 'sync-alt', ws: 'sync-alt', js: 'code', css: 'code', img: 'image', media: 'image', font: 'description', doc: 'description', other: 'description' };
   const STATUSES = [['4xx', '4xx'], ['5xx', '5xx'], ['failed', 'Failed']];
@@ -1071,7 +1110,7 @@
     const statusCounts = { '4xx': 0, '5xx': 0, failed: 0 };
     for (const r of requests) for (const [key, on] of Object.entries(statusOf(r))) statusCounts[key] += on ? 1 : 0;
 
-    const state = { type: 'all', statuses: new Set(), query: '', ownSite: false, sort: 'at', desc: false, selected: null, tab: 'headers' };
+    const state = { type: 'all', statuses: new Set(), query: '', ownSite: false, sort: 'at', desc: false, selected: null, tab: 'headers', wsQuery: '', wsDirection: 'all' };
     // The filters the address asks for, of those that apply.
     if (counts[param('type')] > 0 && param('type') !== 'all') state.type = param('type');
     for (const key of param('status').split(',')) if (statusCounts[key] > 0) state.statuses.add(key);
@@ -1353,6 +1392,9 @@
 
     // Detail pane.
     const PANE_TABS = [['headers', 'Headers'], ['payload', 'Payload'], ['response', 'Response'], ['timing', 'Timing']];
+    /** A WebSocket's tabs, as DevTools has them: its messages in place of a body. */
+    const SOCKET_TABS = [['headers', 'Headers'], ['messages', 'Messages'], ['timing', 'Timing']];
+    const tabsOf = (r) => (r.row.cat === 'ws' ? SOCKET_TABS : PANE_TABS);
 
     /** Shows on the row of `r`, when it is in the page, whether it is the one selected. */
     const markSelected = (r, on) => {
@@ -1391,13 +1433,14 @@
         body.replaceChildren(...paneTab(r, key));
         body.scrollTop = 0;
       };
-      for (const [key, label] of PANE_TABS) {
+      const paneTabs = tabsOf(r);
+      for (const [key, label] of paneTabs) {
         const tab = el('button', { type: 'button', role: 'tab', class: 'dt-tab', 'data-tab': key }, label);
         tab.addEventListener('click', () => show(key));
         tabs.append(tab);
       }
       tabs.addEventListener('keydown', (event) => {
-        const keys = PANE_TABS.map(([k]) => k);
+        const keys = paneTabs.map(([k]) => k);
         const at = keys.indexOf(state.tab);
         const step = { ArrowRight: 1, ArrowLeft: keys.length - 1 }[event.key];
         if (step === undefined) return;
@@ -1431,6 +1474,8 @@
           el('div', { class: 'dt-pane-title', title: entry.request.url }, masked(r.name, 'dt-name'), el('span', { class: `dt-pane-status${row.bad ? ' bad' : ''}` }, el('span', { text: entry.request.method }), el('span', { text: status }))),
           actions),
         tabs, body);
+      // A tab this request has not (a socket's messages, a request's body): the one in its place.
+      if (!paneTabs.some(([key]) => key === state.tab)) state.tab = state.tab === 'payload' || state.tab === 'response' ? (r.row.cat === 'ws' ? 'messages' : 'headers') : state.tab === 'messages' ? 'response' : 'headers';
       show(state.tab);
     }
 
@@ -1528,10 +1573,98 @@
           out.push(bodyView(content.text, content.mimeType, { searchable: true }));
           if (content.comment) out.push(el('p', { class: 'dt-note', text: content.comment.replace(/^stepcast: /, 'Cut short: ').replace(/the body was cut short/, `the report keeps the first 256 KiB of ${bytes(content.size) || 'the body'}.`) }));
         }
+      } else if (key === 'messages') {
+        out.push(messagesView(r));
       } else if (key === 'timing') {
         out.push(timingView(r));
       }
       return out;
+    }
+
+    /**
+     * A WebSocket's messages, as DevTools' Messages tab lists them: an
+     * arrow for each one sent (up) or received (down), its data, length and
+     * time, frame errors among them; a filter by text and by direction, and
+     * the chosen message's data in full below the list.
+     */
+    function messagesView(r) {
+      const { row } = r;
+      const box = el('div', { class: 'dt-ws' });
+      if (!row.ws) {
+        box.append(el('p', { class: 'dt-note', text: row.df ? 'Not recorded: a socket\'s messages need Chrome\'s debugger, and this one was recorded without it.'
+          : row.detail ? 'No messages were recorded.' : 'The messages of this socket were not kept, because of the size limits.' }));
+        return box;
+      }
+      const all = socketMessages(r.entry._webSocketMessages, row.ws);
+      const search = el('input', { type: 'search', class: 'input dt-input dt-input-sm', placeholder: 'Filter messages', 'aria-label': 'Filter messages', value: state.wsQuery });
+      const chips = el('div', { class: 'dt-chips', role: 'group', 'aria-label': 'Direction' });
+      for (const [key, label] of WS_DIRECTIONS) {
+        const chip = el('button', { type: 'button', class: 'dt-chip', 'aria-pressed': String(state.wsDirection === key), 'data-direction': key, text: label });
+        chip.addEventListener('click', () => {
+          state.wsDirection = key;
+          for (const c of chips.children) c.setAttribute('aria-pressed', String(c.dataset.direction === key));
+          draw();
+        });
+        chips.append(chip);
+      }
+      const shown = el('span', { class: 'dt-muted num' });
+      const list = el('div', { class: 'dt-ws-list', role: 'listbox', 'aria-label': 'Messages', tabIndex: 0 });
+      const detail = el('div', { class: 'dt-ws-detail' });
+      let chosen = null;
+      const choose = (m, node) => {
+        chosen = m;
+        for (const n of list.querySelectorAll('[aria-selected="true"]')) n.setAttribute('aria-selected', 'false');
+        node?.setAttribute('aria-selected', 'true');
+        detail.replaceChildren(...messageDetail(m));
+      };
+      const draw = () => {
+        const view = filterMessages(all, state.wsQuery, state.wsDirection);
+        shown.textContent = view.length === all.length ? `${all.length} ${all.length === 1 ? 'message' : 'messages'}` : `${view.length} of ${all.length}`;
+        list.replaceChildren(el('div', { class: 'dt-ws-row dt-head', role: 'presentation' },
+          el('span', { class: 'visually-hidden', text: 'Direction' }), el('span', { text: 'Data' }), el('span', { class: 'num', text: 'Length' }), el('span', { text: 'Time' })));
+        for (const m of view) {
+          const node = el('div', { class: `dt-ws-row dt-ws-${m.kind}`, role: 'option', 'aria-selected': String(m === chosen) },
+            el('span', { class: 'dt-ws-dir', title: WS_KIND_NAMES[m.kind] }, icon(m.kind === 'error' ? 'error' : 'arrow-upward'), el('span', { class: 'visually-hidden', text: WS_KIND_NAMES[m.kind] })),
+            masked(m.preview, 'dt-ws-data'),
+            el('span', { class: 'num', text: m.size === null ? '' : bytes(m.size) }),
+            timeButton(m.at, false));
+          node.addEventListener('click', (event) => {
+            if (event.target.closest('button')) return;
+            choose(m, node);
+          });
+          list.append(node);
+        }
+        if (view.length === 0) list.append(el('p', { class: 'dt-note', text: all.length ? 'No messages match.' : 'No messages while recording.' }));
+        if (chosen && !view.includes(chosen)) choose(null, null);
+      };
+      list.addEventListener('keydown', (event) => {
+        const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+        if (step === undefined) return;
+        const nodes = [...list.querySelectorAll('[role="option"]')];
+        if (nodes.length === 0) return;
+        const at = nodes.findIndex((n) => n.getAttribute('aria-selected') === 'true');
+        const next = nodes[Math.min(nodes.length - 1, Math.max(0, at + step))];
+        next.click();
+        next.scrollIntoView({ block: 'nearest' });
+        event.preventDefault();
+      });
+      search.addEventListener('input', debounced(() => {
+        state.wsQuery = search.value;
+        draw();
+      }, all.length));
+      box.append(el('div', { class: 'dt-ws-bar' }, search, chips, shown), list, detail);
+      if (row.ws.note) box.append(el('p', { class: 'dt-note', text: row.ws.note }));
+      draw();
+      return box;
+    }
+
+    function messageDetail(m) {
+      if (!m) return [];
+      if (m.kind === 'error') return [el('p', { class: 'dt-note', text: m.data })];
+      if (m.data === null) {
+        return [el('p', { class: 'dt-note', text: m.opcode === 1 ? 'The text of this message was not kept, past the report\'s limit on bodies.' : `Binary message${m.size === null ? '' : ` of ${bytes(m.size)}`}: its bytes are not recorded.` })];
+      }
+      return [bodyView(m.data, '', { searchable: true }), m.cut ? el('p', { class: 'dt-note', text: `Cut short: the recording keeps the first 64 KiB of a message${m.size === null ? '' : ` of ${bytes(m.size)}`}.` }) : null];
     }
 
     function timingView(r) {
