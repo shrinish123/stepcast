@@ -101,6 +101,15 @@ export const SCENARIOS = {
         (p) => moveTo(p, 600, 400),
       ]),
   },
+  frames: {
+    drive: (page, ms) =>
+      loop(page, ms, [
+        (p) => click(p, '#poke'),
+        (p) => type(p, '#note', 'note'),
+        (p) => clear(p, '#note'),
+        (p) => moveTo(p, 500, 300),
+      ]),
+  },
   json: {
     drive: (page, ms) =>
       loop(page, ms, [

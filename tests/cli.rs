@@ -56,6 +56,7 @@ impl Env {
                     url: "https://app.test".into(),
                     title: "App".into(),
                     request: None,
+                    redact: true,
                 })
                 .unwrap();
         }

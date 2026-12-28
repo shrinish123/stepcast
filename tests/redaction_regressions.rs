@@ -1228,3 +1228,57 @@ fn passcode_is_followed_by_a_key_and_nested_error_messages() {
     let out = json(json!({"auth": {"user": {"error": "x", "message": "Zx81Kq0Pw2LmNb7Vc6Xz"}}}));
     assert!(!out.to_string().contains("Zx81Kq0Pw2LmNb7Vc6Xz"), "{out}");
 }
+
+// Main's `off` switch (#109) covers every pass this branch added.
+
+#[test]
+fn a_redactor_that_is_off_keeps_what_the_new_passes_mask() {
+    let texts = [
+        "password: correct horse battery staple",
+        "Your password is hunter22",
+        "password&#58; hunter22",
+        "password\u{FF1A}hunter22",
+        "token%253Dabc123def456ghi789",
+        "navigate #/reset/AbC123xYz789qwe",
+        r#"verify {"phone":"+919876543210","code":"482913"}"#,
+        "adhaar: 2345 6789 0123",
+        "uid: 2345 6789 0124",
+        "bank_ac_no=50100123456789",
+        "dl_no: MH1420110062821",
+    ];
+    for input in texts {
+        let mut on = Redactor::new();
+        assert_ne!(on.redact_text(input), input, "on: {input}");
+        let mut off = Redactor::off();
+        assert_eq!(off.redact_text(input), input);
+        assert_eq!(
+            off.redact_url(&format!("https://x.test/?q={input}")),
+            format!("https://x.test/?q={input}")
+        );
+        assert_eq!(off.count(), 0, "{input}");
+    }
+    for value in [
+        json!({"stateHandle": "02aBcDeFgHiJkLmNoPqRsTuVwXyZ"}),
+        json!({"account": "50100123456789", "ifsc": "HDFC0001234"}),
+        json!({"adharNumber": "234567890123", "uid": "234567890124", "dlNo": "MH1420110062821"}),
+    ] {
+        let mut off = Redactor::off();
+        let mut kept = value.clone();
+        off.redact_json(&mut kept);
+        assert_eq!(kept, value);
+        let mut on = value.clone();
+        Redactor::new().redact_json(&mut on);
+        assert_ne!(on, value);
+    }
+    let mut off = Redactor::off();
+    let mut h = json!({"X-VERIFY": "d2a4e1b3c5f60718293a4b5c6d7e8f9012345678abcdef0123456789abcdef01###1"});
+    let before = h.clone();
+    off.redact_headers(&mut h);
+    assert_eq!(h, before);
+    let mut params = json!({"type": "log", "args": [{"type": "object", "preview": {"type": "object", "properties": [
+        {"name": "pan", "type": "string", "value": "ABCDE1234F"}]}}, string_arg("password: correct horse battery staple")]});
+    let before = params.clone();
+    let _ = off.redact_cdp_event("Runtime.consoleAPICalled", &mut params);
+    assert_eq!(params, before);
+    assert_eq!(off.count(), 0);
+}

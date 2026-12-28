@@ -15,8 +15,8 @@ use super::text::{clip, cut, truncate};
 use crate::host::replay::ReplayMeta;
 use crate::host::store::SessionMeta;
 use crate::protocol::{
-    CaptureMode, Element, Environment, EnvironmentPhase, Millis, Navigation, Record, ShotWait, Size,
-    StepKind, VideoSource,
+    CaptureMode, Element, Environment, EnvironmentPhase, Millis, Navigation, NavigationSource, Record,
+    ShotWait, Size, StepKind, VideoSource,
 };
 use serde_json::Value;
 use std::borrow::Cow;
@@ -79,11 +79,20 @@ pub const MAX_ENVIRONMENT_CHANGES: usize = 50;
 /// Reasons kept for screenshots that were not taken; past this, a skipped
 /// screenshot with a new reason is counted under the last one kept.
 pub const MAX_SKIP_REASONS: usize = 20;
+/// Frames and workers listed as not recorded, each with its reason; past
+/// this, they are counted.
+pub const MAX_NOT_RECORDED: usize = 50;
 
 /// One recorded session, ready to render.
 #[derive(Debug, Default)]
 pub struct Recording {
     pub title: String,
+    /// The title given at the stop (the popup's, or `stepcast stop
+    /// --title`), which the report shows in place of the page's; empty
+    /// when none was.
+    pub given_title: String,
+    /// The description given at the stop; empty when none was.
+    pub description: String,
     pub url: String,
     pub started_at: Millis,
     pub ended_at: Millis,
@@ -96,9 +105,19 @@ pub struct Recording {
     pub totals: Totals,
     /// `None` when the session has no readable `meta.json`, so the count is unknown.
     pub redactions: Option<usize>,
+    /// The session was recorded with redaction off (its start record or
+    /// `meta.json` says so): nothing in it was masked.
+    pub unredacted: bool,
+    /// The host redacted the session against what the extension said, so
+    /// its screenshots may show every field (`meta.json`).
+    pub shots_uncovered: bool,
     /// Events and screenshots not saved because the session reached its size
     /// limit: the recording stops short of what happened.
     pub dropped: usize,
+    /// Events of the tab's frames on other sites and workers not saved,
+    /// past their share of the session (see
+    /// [`crate::host::store::MAX_CHILD_EVENT_BYTES`]).
+    pub child_events_dropped: usize,
     /// Why `meta.json` is there but could not be used (`is not valid JSON
     /// (column 17)`), without quoting it.
     pub meta_problem: Option<String>,
@@ -118,6 +137,12 @@ pub struct Recording {
     pub debugger_free: Vec<DebuggerFree>,
     /// Screenshots that were not taken, by reason, in the order the reasons came.
     pub skipped_shots: Vec<SkippedShots>,
+    /// Frames on other sites and workers whose requests and console
+    /// messages could not be recorded, as the extension said, in the order
+    /// it did; one said again is counted under the first.
+    pub not_recorded: Vec<NotRecorded>,
+    /// Those past [`MAX_NOT_RECORDED`].
+    pub not_recorded_omitted: usize,
     /// The extension sent response bodies: a session recorded before it did
     /// has none, which the report says differently from a body left out.
     pub bodies_recorded: bool,
@@ -227,6 +252,65 @@ pub struct DebuggerFree {
     pub reason: String,
 }
 
+/// Where a request or console message came from when it was not the tab's
+/// own document: a frame on another site or a worker, which Chrome's
+/// debugger reaches through a session of its own. The extension says so in
+/// the event's `stepcastTarget` (see src/redact/cdp.rs); events of the top
+/// frame, and of frames on its origin, which share its session, have none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    /// Chrome's kind of target: `iframe`, `worker`, `service_worker`,
+    /// `shared_worker`, ...
+    pub kind: String,
+    /// The origin of its document or script; empty when it has none (a
+    /// sandboxed frame, a `blob:` worker Chrome did not say the origin of).
+    pub origin: String,
+}
+
+impl Target {
+    /// The target an event's params name, if any.
+    pub fn of(params: &Value) -> Option<Self> {
+        let target = params.get("stepcastTarget")?.as_object()?;
+        let kind = target.get("type").and_then(Value::as_str).unwrap_or_default();
+        let origin = target.get("origin").and_then(Value::as_str).unwrap_or_default();
+        Some(Self {
+            kind: truncate(if kind.is_empty() { "other" } else { kind }, 50),
+            origin: truncate(origin, MAX_NAME),
+        })
+    }
+
+    /// The kind, said for people: `frame`, `service worker`, ...
+    pub fn label(&self) -> String {
+        match self.kind.as_str() {
+            "iframe" => "frame".into(),
+            "worker" => "worker".into(),
+            kind => kind.replace('_', " "),
+        }
+    }
+
+    /// The kind and the origin, for a title or a list: `service worker on
+    /// https://a.test`.
+    pub fn describe(&self) -> String {
+        if self.origin.is_empty() {
+            self.label()
+        } else {
+            format!("{} on {}", self.label(), self.origin)
+        }
+    }
+}
+
+/// A frame or worker whose requests and console messages were not recorded;
+/// `target` is `None` when the extension said so of frames on other sites
+/// and workers as a whole (a Chrome too old to reach them).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NotRecorded {
+    pub at: Millis,
+    pub target: Option<Target>,
+    pub reason: String,
+    /// Times it was said, at least 1.
+    pub count: usize,
+}
+
 /// Lines of the events file that are no record this stepcast knows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SkippedLines {
@@ -303,6 +387,8 @@ pub enum Entry {
         url: String,
         /// What a page-change step did; `None` for the other kinds.
         navigation: Option<Navigation>,
+        /// How a page-change step got to its page, when Chrome said.
+        source: Option<NavigationSource>,
         /// The addresses a page-change step passed on its way to `url`
         /// (redirects while its screenshot waited), oldest first.
         via: Vec<String>,
@@ -399,6 +485,9 @@ pub struct Request {
     /// Recorded from chrome.webRequest, without the debugger: no timing,
     /// sizes or bodies.
     pub debugger_free: bool,
+    /// The frame on another site or the worker that made it; `None` for
+    /// the tab's own document (and frames on its origin).
+    pub target: Option<Target>,
     /// Chrome's ID of the request, which its response body names.
     pub id: String,
 }
@@ -556,6 +645,9 @@ pub struct ConsoleMessage {
     pub depth: usize,
     /// Chrome's ID of the request a failed-load message is about.
     pub request: Option<String>,
+    /// The frame on another site or the worker that logged it; `None`
+    /// for the tab's own document.
+    pub target: Option<Target>,
 }
 
 impl ConsoleMessage {
@@ -611,11 +703,23 @@ impl Recording {
     }
 }
 
+/// How soon after a click a submit is that click's (its form's submit
+/// button), not a second act.
+pub const SUBMIT_AFTER_CLICK_MS: Millis = 50.0;
+
+/// Submits dropped as their click's act that a later screenshot may name.
+const DROPPED_SUBMITS_KEPT: usize = 8;
+
 /// Joins stored records into a [`Recording`] one at a time, so a large
 /// session never has to be held in memory as records.
 #[derive(Default)]
 pub struct RecordingBuilder {
     recording: Recording,
+    /// When the last step was a click: the submit it sets off is the same act.
+    last_click: Option<Millis>,
+    /// Recent submits dropped that way, as (submit t, click t): a screenshot
+    /// that waited for the submit waited for the click's step.
+    dropped_submits: Vec<(Millis, Millis)>,
     /// Requests in flight, by Chrome request ID, with the order they started
     /// in. One moves to the list, or is only counted, once it finishes, fails
     /// or is redirected, or once [`MAX_OPEN`] newer ones are in flight.
@@ -686,9 +790,15 @@ impl RecordingBuilder {
     pub fn add(&mut self, record: &Record) {
         self.seen(record_time(record));
         match record {
-            Record::SessionStart { t, url, title } => {
+            Record::SessionStart {
+                t,
+                url,
+                title,
+                redacted,
+            } => {
                 self.started = Some(*t);
                 let rec = &mut self.recording;
+                rec.unredacted |= !redacted;
                 rec.url = truncate(url, MAX_TEXT);
                 rec.title = truncate(title, MAX_NAME);
                 if !url.is_empty() {
@@ -706,7 +816,25 @@ impl RecordingBuilder {
                 url,
                 value,
                 navigation,
+                source,
             } => {
+                // A click on a form's submit button reports the click and the
+                // submit at once: one act, one step, in the report and in MCP.
+                let same_act = *kind == StepKind::Submit
+                    && self
+                        .last_click
+                        .is_some_and(|clicked| *t - clicked <= SUBMIT_AFTER_CLICK_MS);
+                let clicked = self.last_click;
+                self.last_click = (*kind == StepKind::Click).then_some(*t);
+                if same_act {
+                    if let Some(click) = clicked {
+                        if self.dropped_submits.len() == DROPPED_SUBMITS_KEPT {
+                            self.dropped_submits.remove(0);
+                        }
+                        self.dropped_submits.push((*t, click));
+                    }
+                    return;
+                }
                 self.recording.totals.steps += 1;
                 self.list_step(Entry::Step {
                     at: *t,
@@ -718,8 +846,16 @@ impl RecordingBuilder {
                         StepKind::Navigate => Some(navigation.unwrap_or(Navigation::Open)),
                         _ => None,
                     },
+                    source: source.filter(|_| *kind == StepKind::Navigate),
                     via: Vec::new(),
                 });
+            }
+            Record::Details {
+                title, description, ..
+            } => {
+                // A later one (there is only ever one) says the last word.
+                self.recording.given_title = truncate(title, MAX_NAME);
+                self.recording.description = truncate(description, MAX_TEXT);
             }
             Record::Mark { t, text } => {
                 self.recording.totals.steps += 1;
@@ -740,7 +876,18 @@ impl RecordingBuilder {
                 label: truncate(label, MAX_NAME),
                 file: file.clone(),
                 unchanged: *unchanged,
-                wait: wait.clone(),
+                wait: wait.clone().map(|mut wait| {
+                    // Waited for a submit that is its click's act: the click's step.
+                    if let Some(&(submit, click)) = self
+                        .dropped_submits
+                        .iter()
+                        .find(|(submit, _)| (*submit - wait.step).abs() < 0.5)
+                    {
+                        wait.ms += (submit - click).max(0.0).round() as u64;
+                        wait.step = click;
+                    }
+                    wait
+                }),
             }),
             Record::Cdp { t, method, params } => self.add_cdp(*t, method, params),
             Record::Video {
@@ -801,6 +948,29 @@ impl RecordingBuilder {
         }
     }
 
+    /// A frame or worker, or all of them, the extension could not record.
+    fn not_recorded(&mut self, t: Millis, params: &Value) {
+        let target = Target::of(params);
+        let reason = truncate(params["reason"].as_str().unwrap_or_default(), MAX_NAME);
+        let rec = &mut self.recording;
+        if let Some(known) = rec
+            .not_recorded
+            .iter_mut()
+            .find(|known| known.target == target && known.reason == reason)
+        {
+            known.count += 1;
+        } else if rec.not_recorded.len() < MAX_NOT_RECORDED {
+            rec.not_recorded.push(NotRecorded {
+                at: t,
+                target,
+                reason,
+                count: 1,
+            });
+        } else {
+            rec.not_recorded_omitted += 1;
+        }
+    }
+
     fn shot_skipped(&mut self, reason: &str) {
         let reason = truncate(reason, MAX_NAME);
         let skipped = &mut self.recording.skipped_shots;
@@ -832,7 +1002,18 @@ impl RecordingBuilder {
     }
 
     fn add_cdp(&mut self, t: Millis, method: &str, params: &Value) {
+        // A frame on another site loads its document through the page's
+        // session (requestWillBeSent comes from there) and the rest through
+        // its own: the request is the frame's from the first event that says.
+        if method.starts_with("Network.")
+            && method != "Network.requestWillBeSent"
+            && let Some(target) = Target::of(params)
+            && let Some(request) = self.open_request(params)
+        {
+            request.target.get_or_insert(target);
+        }
         match method {
+            "Target.notRecorded" => self.not_recorded(t, params),
             "Network.requestWillBeSent" => self.request_started(t, params),
             "Network.responseReceived" => {
                 if let Some(request) = self.open_request(params) {
@@ -933,6 +1114,7 @@ impl RecordingBuilder {
                         .collect(),
                     location: detail::page_frame(&stack).map(|f| (f.url.clone(), f.line, f.column)),
                     stack,
+                    target: Target::of(params),
                     ..Extra::default()
                 };
                 self.console(t, ConsoleLevel::parse(kind), ConsoleSource::Page, text, extra);
@@ -963,6 +1145,7 @@ impl RecordingBuilder {
                         .collect(),
                     stack,
                     location,
+                    target: Target::of(params),
                     ..Extra::default()
                 };
                 self.console(t, ConsoleLevel::Error, ConsoleSource::Exception, text, extra);
@@ -1007,6 +1190,7 @@ impl RecordingBuilder {
                     request: entry["networkRequestId"]
                         .as_str()
                         .map(|id| truncate(id, MAX_NAME)),
+                    target: Target::of(params),
                 };
                 self.console(t, level, source, message, extra);
             }
@@ -1156,6 +1340,7 @@ impl RecordingBuilder {
                 None if previous.is_unanswered() => {
                     let mut again = self.new_request(t, params);
                     again.started_at = previous.started_at;
+                    again.target = again.target.or(previous.target);
                     self.insert_open(id, again);
                     return;
                 }
@@ -1234,6 +1419,7 @@ impl RecordingBuilder {
                 ..Timing::default()
             },
             debugger_free: id.starts_with("webrequest-"),
+            target: Target::of(params),
             id: truncate(id, MAX_NAME),
             ..Request::default()
         }
@@ -1425,6 +1611,7 @@ impl RecordingBuilder {
             location: extra.location,
             depth: self.group_depth,
             request: extra.request,
+            target: extra.target,
         });
     }
 
@@ -1440,7 +1627,10 @@ impl RecordingBuilder {
         let rec = &mut self.recording;
         rec.requests.sort_by(|a, b| a.started_at.total_cmp(&b.started_at));
         rec.redactions = meta.map(|m| m.redactions);
+        rec.unredacted |= meta.is_some_and(|m| !m.redacted);
+        rec.shots_uncovered = meta.is_some_and(|m| m.shots_uncovered);
         rec.dropped = meta.map_or(0, |m| m.dropped);
+        rec.child_events_dropped = meta.map_or(0, |m| m.child_events_dropped);
         rec.replay = meta.and_then(|m| m.replay.clone());
         for (index, request) in rec.requests.iter().enumerate() {
             if request.failed() {
@@ -1486,6 +1676,7 @@ struct Extra {
     location: Option<(String, u64, u64)>,
     /// The request a browser message is about (a failed load).
     request: Option<String>,
+    target: Option<Target>,
 }
 
 /// What a response (or a redirect) says of a request.
@@ -1652,6 +1843,7 @@ fn record_time(record: &Record) -> Millis {
         | Record::Cdp { t, .. }
         | Record::Step { t, .. }
         | Record::Mark { t, .. }
+        | Record::Details { t, .. }
         | Record::Shot { t, .. }
         | Record::SessionEnd { t, .. }
         | Record::Video { t, .. }
@@ -1787,11 +1979,156 @@ pub(crate) mod tests {
             t: 0.0,
             url: url.into(),
             title: String::new(),
+            redacted: true,
         }
     }
 
     fn build(records: &[Record]) -> Recording {
         Recording::from_records(records, Some(&SessionMeta::default()))
+    }
+
+    #[test]
+    fn requests_and_console_messages_say_which_frame_or_worker_they_came_from() {
+        let worker = json!({"type": "worker", "origin": "http://127.0.0.1:4100"});
+        let frame = json!({"type": "iframe", "origin": "http://127.0.0.1:4200"});
+        let records = [
+            start("http://127.0.0.1:4100/"),
+            sent(1.0, "top", "http://127.0.0.1:4100/api"),
+            cdp(
+                2.0,
+                "Network.requestWillBeSent",
+                json!({"requestId": "w.1", "type": "Fetch",
+                "request": {"method": "GET", "url": "http://127.0.0.1:4100/from-worker"},
+                "stepcastTarget": worker}),
+            ),
+            // A frame on another site: its document is asked for through
+            // the page's session, and answered through the frame's own.
+            cdp(
+                3.0,
+                "Network.requestWillBeSent",
+                json!({"requestId": "doc", "type": "Document",
+                "request": {"method": "GET", "url": "http://127.0.0.1:4200/frame.html"}}),
+            ),
+            cdp(
+                4.0,
+                "Network.responseReceived",
+                json!({"requestId": "doc", "type": "Document",
+                "response": {"status": 200, "headers": {}}, "stepcastTarget": frame}),
+            ),
+            cdp(
+                5.0,
+                "Network.loadingFinished",
+                json!({"requestId": "doc", "stepcastTarget": frame}),
+            ),
+            cdp(
+                5.0,
+                "Network.loadingFinished",
+                json!({"requestId": "w.1", "stepcastTarget": worker}),
+            ),
+            cdp(5.0, "Network.loadingFinished", json!({"requestId": "top"})),
+            cdp(
+                6.0,
+                "Runtime.consoleAPICalled",
+                json!({"type": "log",
+                "args": [{"type": "string", "value": "from the frame"}], "stepcastTarget": frame}),
+            ),
+            cdp(
+                7.0,
+                "Runtime.exceptionThrown",
+                json!({"exceptionDetails": {"text": "Uncaught boom"},
+                "stepcastTarget": {"type": "service_worker", "origin": "http://127.0.0.1:4100"}}),
+            ),
+            cdp(
+                8.0,
+                "Log.entryAdded",
+                json!({"entry": {"source": "javascript", "level": "warning",
+                "text": "odd"}, "stepcastTarget": {"type": "shared_worker"}}),
+            ),
+            cdp(
+                9.0,
+                "Runtime.consoleAPICalled",
+                json!({"type": "log",
+                "args": [{"type": "string", "value": "from the page"}]}),
+            ),
+        ];
+        let rec = build(&records);
+        let by_url = |url: &str| rec.requests.iter().find(|r| r.url.ends_with(url)).unwrap();
+        assert_eq!(by_url("/api").target, None);
+        let target = |kind: &str, origin: &str| {
+            Some(Target {
+                kind: kind.into(),
+                origin: origin.into(),
+            })
+        };
+        assert_eq!(
+            by_url("/from-worker").target,
+            target("worker", "http://127.0.0.1:4100")
+        );
+        assert_eq!(
+            by_url("/frame.html").target,
+            target("iframe", "http://127.0.0.1:4200")
+        );
+        let targets: Vec<_> = rec.console.iter().map(|m| m.target.clone()).collect();
+        assert_eq!(
+            targets,
+            [
+                target("iframe", "http://127.0.0.1:4200"),
+                target("service_worker", "http://127.0.0.1:4100"),
+                target("shared_worker", ""),
+                None,
+            ]
+        );
+        let described: Vec<_> = targets.iter().flatten().map(Target::describe).collect();
+        assert_eq!(
+            described,
+            [
+                "frame on http://127.0.0.1:4200",
+                "service worker on http://127.0.0.1:4100",
+                "shared worker",
+            ]
+        );
+    }
+
+    #[test]
+    fn frames_and_workers_not_recorded_are_listed_once_each() {
+        let missing = |t: Millis, origin: &str| {
+            cdp(
+                t,
+                "Target.notRecorded",
+                json!({"reason": "Chrome did not let the debugger in",
+                "stepcastTarget": {"type": "iframe", "origin": origin}}),
+            )
+        };
+        let mut records = vec![
+            start("https://a.test/"),
+            cdp(
+                1.0,
+                "Target.notRecorded",
+                json!({"reason": "this Chrome cannot debug them"}),
+            ),
+            missing(2.0, "https://pay.test"),
+            missing(3.0, "https://pay.test"),
+        ];
+        for n in 0..MAX_NOT_RECORDED + 3 {
+            records.push(missing(4.0 + n as f64, &format!("https://ad{n}.test")));
+        }
+        let rec = build(&records);
+        assert_eq!(rec.not_recorded.len(), MAX_NOT_RECORDED);
+        assert_eq!(rec.not_recorded_omitted, 5);
+        assert_eq!(
+            rec.not_recorded[0],
+            NotRecorded {
+                at: 1.0,
+                target: None,
+                reason: "this Chrome cannot debug them".into(),
+                count: 1
+            }
+        );
+        assert_eq!(rec.not_recorded[1].count, 2);
+        assert_eq!(
+            rec.not_recorded[1].target.as_ref().unwrap().describe(),
+            "frame on https://pay.test"
+        );
     }
 
     fn sample() -> Vec<Record> {
@@ -1800,6 +2137,7 @@ pub(crate) mod tests {
                 t: 1000.0,
                 url: "https://app.test/".into(),
                 title: "App".into(),
+                redacted: true,
             },
             cdp(
                 1100.0,
@@ -1819,6 +2157,7 @@ pub(crate) mod tests {
                 url: "https://app.test/".into(),
                 value: None,
                 navigation: None,
+                source: None,
             },
             cdp(
                 1250.0,
@@ -1885,6 +2224,7 @@ pub(crate) mod tests {
                 url: String::new(),
                 value: None,
                 navigation: None,
+                source: None,
             },
             cdp(
                 9.0,
@@ -2134,6 +2474,7 @@ pub(crate) mod tests {
                 url: "https://docs.test/guide".into(),
                 value: None,
                 navigation: None,
+                source: None,
             });
         }
         records.push(note(20_000.0));
@@ -2504,6 +2845,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_session_recorded_with_redaction_off_says_so() {
+        assert!(!build(&sample()).unredacted);
+        let mut records = sample();
+        records[0] = Record::SessionStart {
+            t: 1000.0,
+            url: "https://app.test/".into(),
+            title: "App".into(),
+            redacted: false,
+        };
+        assert!(build(&records).unredacted, "from the start record");
+        let meta = SessionMeta {
+            redacted: false,
+            ..SessionMeta::default()
+        };
+        assert!(
+            Recording::from_records(&sample(), Some(&meta)).unredacted,
+            "from meta.json"
+        );
+    }
+
+    #[test]
     fn redactions_are_unknown_without_meta() {
         assert_eq!(Recording::from_records(&sample(), None).redactions, None);
         let meta = SessionMeta {
@@ -2611,6 +2973,7 @@ pub(crate) mod tests {
             url: String::new(),
             value: None,
             navigation: None,
+            source: None,
         };
         let shot = |t: Millis, label: &str, wait: Option<(Millis, WaitOutcome)>| Record::Shot {
             t,
@@ -2830,6 +3193,7 @@ pub(crate) mod tests {
             url: url.into(),
             value: None,
             navigation: Some(navigation),
+            source: None,
         }
     }
 
@@ -2895,6 +3259,7 @@ pub(crate) mod tests {
             url: "https://app.test/".into(),
             value: None,
             navigation: None,
+            source: None,
         };
         let rec = build(&[
             start("https://app.test/"),
@@ -3046,6 +3411,7 @@ pub(crate) mod tests {
             url: "https://app.test/".into(),
             value: None,
             navigation: None,
+            source: None,
         };
         let rec = build(&[
             start("https://app.test/"),
@@ -3085,6 +3451,7 @@ pub(crate) mod tests {
             url: "https://app.test/".into(),
             value: None,
             navigation: None,
+            source: None,
         }]);
         assert!(matches!(
             &rec.timeline[0],

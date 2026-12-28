@@ -1,9 +1,10 @@
 {
   "fromExtension": [
-    { "type": "hello", "version": "0.1.5", "protocol": 6, "requests": true },
+    { "type": "hello", "version": "0.1.7", "protocol": 8, "requests": true },
     { "type": "error", "error": "there is no tab to record" },
     { "type": "error", "error": "no open tab's address contains \"nowhere.test\"", "request": 7 },
     { "type": "session-start", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568600123.5, "url": "https://app.test/login", "title": "Log in" },
+    { "type": "session-start", "session": "2026-12-24T09-30-30-123-t44", "t": 1766568630123.5, "url": "https://app.test/login", "title": "Log in", "redact": false },
     { "type": "session-start", "session": "2026-12-24T09-31-00-456-t43", "t": 1766568660456.5, "url": "https://app.test/board", "title": "Board", "request": 8,
       "limits": ["Chrome refused the debugger: a frame of another extension (a password manager, say) is in the page. Without it, screenshots are skipped while another tab is in front."] },
     { "type": "cdp", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568600200.5, "method": "Page.loadEventFired", "params": { "timestamp": 1234.5 } },
@@ -20,7 +21,17 @@
     {
       "type": "step", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568602700.5, "kind": "navigate",
       "element": { "tag": "", "role": "", "name": "", "testid": "", "id": "", "inputType": "", "placeholder": "" },
-      "url": "https://app.test/projects/123", "value": null, "navigation": "back"
+      "url": "https://app.test/projects/123", "value": null, "navigation": "back", "source": "back-forward"
+    },
+    {
+      "type": "step", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568602800.5, "kind": "navigate",
+      "element": { "tag": "", "role": "", "name": "", "testid": "", "id": "", "inputType": "", "placeholder": "" },
+      "url": "https://app.test/search?q=runs", "value": null, "navigation": "open", "source": "typed"
+    },
+    {
+      "type": "step", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568602900.5, "kind": "navigate",
+      "element": { "tag": "", "role": "", "name": "", "testid": "", "id": "", "inputType": "", "placeholder": "" },
+      "url": "https://app.test/projects", "value": null, "navigation": "open"
     },
     { "type": "mark", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568603000.5, "text": "logged in" },
     { "type": "shot", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568602500.5, "label": "after click", "data": "UklGRiQAAABXRUJQ",
@@ -52,16 +63,20 @@
       }
     },
     { "type": "environment", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568603900.5, "phase": "end", "info": { "viewport": { "width": 800, "height": 600 }, "url": "https://app.test/board" } },
+    { "type": "details", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568603950.5, "title": "Board shows no runs", "description": "Logged in, opened the board.\nThe runs list stays empty." },
+    { "type": "details", "session": "2026-12-24T09-31-00-456-t43", "t": 1766568663950.5, "title": "Board is slow" },
     { "type": "session-end", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568604000.5, "reason": "stopped" }
   ],
   "toExtension": [
-    { "type": "hello", "protocol": 6, "version": "0.1.5" },
+    { "type": "hello", "protocol": 8, "version": "0.1.7" },
     { "type": "start" },
     { "type": "start", "match": "app.test" },
     { "type": "start", "match": "app.test", "request": 8 },
     { "type": "start", "request": 9 },
     { "type": "start", "match": "app.test", "request": 10, "video": true },
+    { "type": "start", "request": 11, "redact": false },
     { "type": "stop" },
+    { "type": "stop", "title": "Board shows no runs", "description": "The runs list stays empty." },
     { "type": "mark", "text": "logged in" },
     { "type": "video-stop", "session": "2026-12-24T09-30-00-123-t42", "reason": "the video reached its size limit" },
     { "type": "report", "session": "2026-12-24T09-30-00-123-t42", "path": "/home/sam/.stepcast/sessions/2026-12-24T09-30-00-123-t42/report.html" },

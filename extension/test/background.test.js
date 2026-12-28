@@ -396,7 +396,7 @@ test('the popup is told which tabs are recording', async () => {
   const status = await worker.onPopupMessage({ popup: 'status' });
   assert.equal(status.connected, true);
   assert.equal(status.recording, true);
-  assert.deepEqual(status.tabs, [{ id: 2, title: 'Board', url: 'https://app.test/board', video: false, debugger: true }]);
+  assert.deepEqual(status.tabs, [{ id: 2, title: 'Board', url: 'https://app.test/board', video: false, debugger: true, redact: true }]);
   // A recorded tab that just closed is left out.
   browser.tabs = [];
   assert.deepEqual((await worker.onPopupMessage({ popup: 'status' })).tabs, []);
@@ -442,6 +442,27 @@ test('the popup asks for video with its toggle', async () => {
   assert.equal(browser.documentMessages[0].type, 'start');
   assert.equal(browser.documentMessages[0].source, 'tab');
   assert.equal(worker.recorder.hasVideo(2), true);
+});
+
+test('the popup and the host turn redaction off only in as many words, and the session-start says so', async () => {
+  const worker = await startWorker();
+  await worker.onHostMessage({ type: 'start', match: 'mail.test', redact: false });
+  assert.equal(port().posted[1].type, 'session-start');
+  assert.equal(port().posted[1].redact, false);
+  assert.equal(worker.recorder.isRedacted(1), false);
+  assert.deepEqual(await worker.onPopupMessage({ popup: 'start', tabId: 2 }), { ok: true });
+  const started = port().posted.filter((m) => m.type === 'session-start');
+  assert.equal('redact' in started[1], false, 'on, and left out, unless asked');
+  assert.equal(worker.recorder.isRedacted(2), true);
+  const status = await worker.onPopupMessage({ popup: 'status' });
+  assert.deepEqual(
+    status.tabs.map((tab) => [tab.id, tab.redact]),
+    [[1, false], [2, true]],
+  );
+  await worker.recorder.stopAll().catch(() => {});
+  await worker.onPopupMessage({ popup: 'start', tabId: 2, redact: false });
+  assert.equal(worker.recorder.isRedacted(2), false);
+  await worker.recorder.stopAll().catch(() => {});
 });
 
 test('pieces of video reach the host only from the offscreen document', async () => {

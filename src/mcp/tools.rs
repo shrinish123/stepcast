@@ -9,7 +9,7 @@ use super::har;
 use super::session_view::{self as view, Loaded, MAX_RESULT_BYTES, UNTRUSTED_NOTE};
 use crate::cli::record;
 use crate::host::control;
-use crate::host::store::{EVENTS_FILE, META_FILE};
+use crate::host::store::{EVENTS_FILE, MAX_DETAILS_DESCRIPTION, MAX_DETAILS_TITLE, META_FILE};
 use crate::image::ImageFormat;
 use crate::paths::Paths;
 use crate::protocol::FailedSession;
@@ -118,7 +118,7 @@ impl Tools {
         match name {
             "start_recording" => self.start_recording(args),
             "add_note" => self.add_note(args),
-            "stop_recording" => self.stop_recording(),
+            "stop_recording" => self.stop_recording(args),
             "list_sessions" => self.list_sessions(args),
             "get_summary" => self.get_summary(args),
             "get_steps" => self.get_steps(args),
@@ -146,18 +146,20 @@ impl Tools {
     fn start_recording(&self, args: &Args<'_>) -> ToolResult {
         let url_match = args.text("match", MAX_MATCH)?;
         let video = args.flag("video")?.unwrap_or(false);
+        let redact = args.flag("redact")?.unwrap_or(true);
         let before = self.session_names()?;
         // The host answers once the extension has started recording (or
         // failed to), within about 15 seconds.
-        let limits = record::start(&self.socket(), url_match.clone(), video).map_err(host_error)?;
+        let started = record::start(&self.socket(), url_match.clone(), video, redact).map_err(host_error)?;
         // The session folder is created before the host answers.
-        let started: Vec<String> = self.session_names()?.difference(&before).cloned().collect();
+        let sessions: Vec<String> = self.session_names()?.difference(&before).cloned().collect();
         Ok(Output::Json(json!({
             "recording": true,
             "match": url_match,
             "video": video,
-            "sessions": started,
-            "limits": limits,
+            "redact": started.redacted,
+            "sessions": sessions,
+            "limits": started.limits,
             "next": "Do the work in the browser, call add_note at key moments, then stop_recording.",
         })))
     }
@@ -170,12 +172,16 @@ impl Tools {
         Ok(Output::Json(json!({"added": true, "text": text})))
     }
 
-    fn stop_recording(&self) -> ToolResult {
+    fn stop_recording(&self, args: &Args<'_>) -> ToolResult {
+        let title = args.text("title", MAX_DETAILS_TITLE)?.unwrap_or_default();
+        let description = args
+            .text("description", MAX_DETAILS_DESCRIPTION)?
+            .unwrap_or_default();
         // Every recorded tab stops; the host answers once each one is saved
         // and its report built, or after about 165 seconds. Its reply names
         // every session that ended while it waited: each tab is its own
         // session, with a report or in `failed` without one.
-        let stopped = record::stop(&self.socket()).map_err(host_error)?;
+        let stopped = record::stop(&self.socket(), &title, &description).map_err(host_error)?;
         let mut names: BTreeSet<String> = stopped.failed.iter().map(|f| f.session.clone()).collect();
         for path in &stopped.reports {
             if let Some(name) = Path::new(path)
@@ -734,6 +740,7 @@ pub fn definitions() -> Vec<ToolDef> {
             input_schema: object(
                 json!({
                     "match": {"type": "string", "maxLength": MAX_MATCH, "description": "Record the first tab whose URL contains this text, for example \"localhost:3000\". Default: the active tab."},
+                    "redact": {"type": "boolean", "description": "Redact the recording (default true). false records it with redaction off: passwords, tokens, cookies, typed values and screenshots are saved as the page had them, and the report and get_summary say so. Only when the user asks for it, for test accounts."},
                     "video": {"type": "boolean", "description": "Also record a video of the tab (default false). Not redacted: it shows everything on screen. For a recording started by an agent it is made from Chrome's screencast frames, about 5 a second and only while the page changes, or, while the tab is not the one showing in its window, from frames captured 2 a second. On a page where Chrome refuses the debugger (a password manager's frame) there is no video; `limits` says so."},
                 }),
                 &[],
@@ -743,6 +750,7 @@ pub fn definitions() -> Vec<ToolDef> {
                     "recording": {"type": "boolean"},
                     "match": {"type": ["string", "null"]},
                     "video": {"type": "boolean", "description": "Whether a video was asked for; get_summary says whether one was recorded."},
+                    "redact": {"type": "boolean", "description": "false: the recording has redaction off. true after asking for false means the stepcast app or extension is too old to turn it off."},
                     "sessions": {"type": "array", "items": {"type": "string"}, "description": "Names of the sessions this started."},
                     "limits": {"type": "array", "items": {"type": "string"}, "description": "What this recording will lack and why, such as screenshots or a video Chrome does not allow for this tab. Empty when nothing. Tell the user before relying on screenshots."},
                     "next": {"type": "string"},
@@ -783,9 +791,17 @@ pub fn definitions() -> Vec<ToolDef> {
                 tools work on it) and, per session, whether it ended normally, the number of steps, notes, \
                 failed requests and console errors, and events dropped at the size limit. Fails with \
                 \"nothing is being recorded\" when no tab is. Then read each session by its name with \
-                get_summary, get_network and get_console."
+                get_summary, get_network and get_console. Give a `title` (what went wrong, in a line) \
+                and a `description` when the report is for someone else: the report shows them at \
+                its top, redacted as the recording is."
                 .into(),
-            input_schema: object(json!({}), &[]),
+            input_schema: object(
+                json!({
+                    "title": {"type": "string", "description": "The report's title, in place of the page's: what went wrong, in a line.", "maxLength": MAX_DETAILS_TITLE},
+                    "description": {"type": "string", "description": "Shown under the title as plain text: what was expected and what happened.", "maxLength": MAX_DETAILS_DESCRIPTION},
+                }),
+                &[],
+            ),
             output_schema: output(
                 json!({
                     "stopped": {"type": "boolean", "description": "False when a tab listed in `failed` is still being recorded."},
@@ -832,7 +848,7 @@ pub fn definitions() -> Vec<ToolDef> {
             name: "get_summary",
             title: "Summarise a session",
             description: format!(
-                "Summarises a session: page title and URL, start time, duration, counts (steps, notes, \
+                "Summarises a session: page title and URL, the title and description given at the stop (`report_title`, `description`), start time, duration, counts (steps, notes, \
                  navigations, screenshots, requests, failed requests, requests that never finished, \
                  console messages and errors), \
                  whether it is complete (false while it is being recorded, or if it was interrupted) \
@@ -848,7 +864,10 @@ pub fn definitions() -> Vec<ToolDef> {
                  recorded without Chrome's debugger (`debugger_free`: from_ms, to_ms or null, and why; \
                  Chrome refuses the debugger on pages that hold another extension's frame, such as a \
                  password manager's; meanwhile requests have no bodies, console messages come from a \
-                 script in the page and screenshots only of the tab on screen), screenshots that were \
+                 script in the page and screenshots only of the tab on screen), frames on other \
+                 origins and workers whose requests and console messages were not recorded \
+                 (`not_recorded`: t_ms, target {{type, origin}} or null for all of them, reason and \
+                 count; `not_recorded_omitted` counts those past the list), screenshots that were \
                  not taken and why (`screenshots_skipped`), and the first \
                  {FIRST_PROBLEMS} failed requests and console errors (get_console has their whole \
                  text). Start here. {UNTRUSTED_NOTE}"
@@ -858,6 +877,8 @@ pub fn definitions() -> Vec<ToolDef> {
                 json!({
                     "session": {"type": "string"},
                     "title": {"type": "string"},
+                    "report_title": {"type": "string", "description": "The title given at the stop (the popup or stop_recording), which the report shows in place of the page's; left out without one."},
+                    "description": {"type": "string", "description": "The description given at the stop; left out without one."},
                     "url": {"type": "string"},
                     "started": {"type": "string"},
                     "duration_ms": {"type": "integer"},
@@ -866,7 +887,10 @@ pub fn definitions() -> Vec<ToolDef> {
                     "counts": {"type": "object"},
                     "omitted": {"type": "object"},
                     "redactions": {"type": ["integer", "null"]},
+                    "redacted": {"type": "boolean", "description": "false: the session was recorded with redaction off, and nothing in it is masked."},
+                    "redaction_notice": {"type": ["string", "null"]},
                     "dropped_events": {"type": "integer"},
+                    "dropped_child_events": {"type": "integer", "description": "Events of frames on other sites and workers not saved past their share of the session."},
                     "meta_problem": {"type": ["string", "null"]},
                     "skipped_lines": {"type": "integer", "description": "Lines of events.jsonl that could not be read and are left out."},
                     "report": {"type": ["string", "null"]},
@@ -877,6 +901,8 @@ pub fn definitions() -> Vec<ToolDef> {
                     }},
                     "video": {"type": ["object", "null"]},
                     "debugger_free": {"type": "array"},
+                    "not_recorded": {"type": "array", "description": "Frames on other sites and workers whose requests and console messages were not recorded: t_ms, target ({type, origin}, or null for all of them), reason, count."},
+                    "not_recorded_omitted": {"type": "integer"},
                     "screenshots_skipped": {"type": "array"},
                     "first_failed_requests": {"type": "array"},
                     "first_console_errors": {"type": "array"},
@@ -906,7 +932,9 @@ pub fn definitions() -> Vec<ToolDef> {
                  navigations. A page change no click, input or submit caused (an address typed, back \
                  or forward, a reload, a page the app opened by itself) is a step of kind `navigate`, \
                  with `url` (where it went, after any redirect while its screenshot waited) and \
-                 `navigation`: open, back, forward or reload; it has no element, and `via` lists \
+                 `navigation`: open, back, forward or reload, and `source` when Chrome said how the \
+                 tab got to a new page (typed, link, form, bookmark, redirect, reload or \
+                 back-forward); it has no element, and `via` lists \
                  the addresses it passed on its way, when a redirect took it on. Other page changes of \
                  the tab in a row (redirects, route changes a click made) share one navigation item: \
                  `url` is the last page and, when it stands for more than one, `count` says how many \
@@ -944,8 +972,10 @@ pub fn definitions() -> Vec<ToolDef> {
                  get_request), method, URL, status, failure (Chrome's error, such as \
                  net::ERR_FAILED with the CORS reason), whether it failed (an error or a status of 400 \
                  or more, not counting cancelled requests), served_from (service worker, memory cache, disk cache, \
-                 prefetch cache or early hints, when not the network), resource type, start time and \
-                 duration. A very large session lists its first requests and counts the rest \
+                 prefetch cache or early hints, when not the network), resource type, start time, \
+                 duration and target: null for a request of the tab's own page, else the frame on \
+                 another site or the worker that made it, {{type, origin}}, type being iframe, \
+                 worker, service_worker or shared_worker. A very large session lists its first requests and counts the rest \
                  (requests_omitted). \
                  Filter with failed_only, url_contains (any case), resource_type (Document, XHR, \
                  Fetch, Script, Image, ...) and method. {PAGED} {UNTRUSTED_NOTE}"
@@ -973,7 +1003,8 @@ pub fn definitions() -> Vec<ToolDef> {
             description: format!(
                 "Returns everything recorded for one request: full URL, request and response headers \
                  (secrets such as Authorization and cookies are already redacted), the request body \
-                 (its first {} characters), status or failure, timing and served_from. Headers and \
+                 (its first {} characters), status or failure, timing, served_from and target (the \
+                 frame on another site or the worker that made it, as get_network says). Headers and \
                  body are kept for a session's first {DETAILED_REQUESTS} failed and first \
                  {DETAILED_REQUESTS} other requests; details_kept is false for the rest. To keep \
                  the result small, header values are cut at 1,000 bytes, and headers that do not \
@@ -1025,7 +1056,9 @@ pub fn definitions() -> Vec<ToolDef> {
             description: format!(
                 "Lists console messages in time order: index, time, level (debug, log, info, warning, \
                  error), source (page for console.* calls, exception for uncaught errors, browser, or \
-                 network for failed loads already listed by get_network) and text. `level` keeps that \
+                 network for failed loads already listed by get_network), text and target: null for \
+                 the tab's own page, else the frame on another site or the worker that logged it, \
+                 {{type, origin}}, type being iframe, worker, service_worker or shared_worker. `level` keeps that \
                  level and the more severe ones: \"error\" gives only errors. {PAGED} {UNTRUSTED_NOTE}"
             ),
             input_schema: object(

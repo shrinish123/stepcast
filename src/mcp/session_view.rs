@@ -14,12 +14,16 @@ use crate::redact::MASK;
 use crate::report;
 use crate::report::model::{
     ConsoleLevel, ConsoleMessage, ConsoleSource, DETAILED_REQUESTS, Entry, Headers, Recording, Request,
+    Target,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+
+/// What the summary of a session recorded with redaction off says.
+pub const SECRETS_SHOWN: &str = "Secrets are not hidden in this session: it was recorded with redaction off, so passwords, tokens, cookies and typed values are as the page had them.";
 
 /// Added to results that carry page text, and to the tool descriptions.
 pub const UNTRUSTED_NOTE: &str = "Page-derived text (titles, URLs, element names, values, console \
@@ -95,7 +99,7 @@ pub fn head(dir: &Path) -> Option<(Millis, String, String)> {
     let mut line = String::new();
     BufReader::new(file.take(MAX_HEAD)).read_line(&mut line).ok()?;
     match serde_json::from_str(&line).ok()? {
-        Record::SessionStart { t, url, title } => Some((t, url, title)),
+        Record::SessionStart { t, url, title, .. } => Some((t, url, title)),
         _ => None,
     }
 }
@@ -268,7 +272,7 @@ pub fn summary(loaded: &Loaded, report: Option<&Path>, first: usize) -> Value {
             row
         })
         .collect();
-    json!({
+    let mut summary = json!({
         "session": loaded.name,
         "title": clip(&rec.title, MAX_TEXT),
         "url": clip(&rec.url, MAX_URL),
@@ -289,7 +293,10 @@ pub fn summary(loaded: &Loaded, report: Option<&Path>, first: usize) -> Value {
         },
         "omitted": omitted(rec),
         "redactions": rec.redactions,
+        "redacted": !rec.unredacted,
+        "redaction_notice": rec.unredacted.then_some(SECRETS_SHOWN),
         "dropped_events": rec.dropped,
+        "dropped_child_events": rec.child_events_dropped,
         "skipped_lines": rec.skipped_lines.as_ref().map_or(0, |skipped| skipped.count),
         "meta_problem": rec.meta_problem.as_ref().map(|problem| format!("meta.json {problem}")),
         "report": report.map(|p| p.display().to_string()),
@@ -300,6 +307,8 @@ pub fn summary(loaded: &Loaded, report: Option<&Path>, first: usize) -> Value {
         })),
         "video": video(loaded),
         "debugger_free": debugger_free(rec),
+        "not_recorded": not_recorded(rec),
+        "not_recorded_omitted": rec.not_recorded_omitted,
         "environment": environment(rec),
         "screenshots_skipped": rec
             .skipped_shots
@@ -309,7 +318,15 @@ pub fn summary(loaded: &Loaded, report: Option<&Path>, first: usize) -> Value {
         "first_failed_requests": failed,
         "first_console_errors": errors,
         "note": UNTRUSTED_NOTE,
-    })
+    });
+    // What the person or the agent said at the stop, when anything.
+    if !rec.given_title.is_empty() {
+        summary["report_title"] = json!(rec.given_title);
+    }
+    if !rec.description.is_empty() {
+        summary["description"] = json!(rec.description);
+    }
+    summary
 }
 
 /// Where the session was recorded: the browser, the platform and the page,
@@ -427,6 +444,7 @@ pub fn steps(loaded: &Loaded) -> Vec<Value> {
                 value,
                 url,
                 navigation,
+                source,
                 via,
             } => {
                 number += 1;
@@ -442,6 +460,9 @@ pub fn steps(loaded: &Loaded) -> Vec<Value> {
                 match navigation {
                     Some(navigation) => item["navigation"] = json!(navigation),
                     None => item["element"] = element_json(element),
+                }
+                if let Some(source) = source {
+                    item["source"] = json!(source);
                 }
                 if !via.is_empty() {
                     item["via"] = json!(via.iter().map(|url| clip(url, MAX_URL)).collect::<Vec<_>>());
@@ -619,7 +640,32 @@ pub fn request_row(loaded: &Loaded, index: usize, request: &Request) -> Value {
         "served_from": request.served_from,
         "type": request.resource_type,
         "duration_ms": request.duration().map(round),
+        "target": target_json(request.target.as_ref()),
     })
+}
+
+/// The frame on another site or the worker a request or console message
+/// came from, `{type, origin}` (type as Chrome names it: iframe, worker,
+/// service_worker, shared_worker), or null for the tab's own document.
+pub fn target_json(target: Option<&Target>) -> Value {
+    target.map_or(Value::Null, |t| json!({"type": t.kind, "origin": t.origin}))
+}
+
+/// The frames on other sites and workers whose requests and console
+/// messages were not recorded, and why; `target` is null when the
+/// extension said so of them all.
+fn not_recorded(rec: &Recording) -> Vec<Value> {
+    rec.not_recorded
+        .iter()
+        .map(|missing| {
+            json!({
+                "t_ms": round((missing.at - rec.started_at).max(0.0)),
+                "target": target_json(missing.target.as_ref()),
+                "reason": missing.reason,
+                "count": missing.count,
+            })
+        })
+        .collect()
 }
 
 /// Results are cut to about this many bytes as sent: a tool's JSON goes out
@@ -688,6 +734,7 @@ pub fn request_detail(loaded: &Loaded, index: usize, request: &Request) -> Value
         "failed": request.failed(),
         "canceled": request.canceled,
         "served_from": request.served_from,
+        "target": target_json(request.target.as_ref()),
         "mime_type": request.mime_type,
         "wait_ms": request.responded_at.map(|at| round((at - request.started_at).max(0.0))),
         "duration_ms": request.duration().map(round),
@@ -833,6 +880,7 @@ pub fn console_row(loaded: &Loaded, index: usize, message: &ConsoleMessage) -> V
             ConsoleSource::Network => "network",
         },
         "text": clip(&message.text, MAX_TEXT),
+        "target": target_json(message.target.as_ref()),
     })
 }
 
@@ -864,6 +912,7 @@ pub(crate) mod tests {
                 url: "https://app.test/login?token=abc".into(),
                 title: "Login".into(),
                 request: None,
+                redact: true,
             },
             FromExtension::Environment {
                 session: id.into(),
@@ -891,6 +940,7 @@ pub(crate) mod tests {
                 url: "https://app.test/login".into(),
                 value: None,
                 navigation: None,
+                source: None,
             },
             FromExtension::Shot {
                 session: id.into(),
@@ -954,6 +1004,7 @@ pub(crate) mod tests {
                 url: "https://app.test/login".into(),
                 value: Some("ana@example.test".into()),
                 navigation: None,
+                source: None,
             },
             FromExtension::Cdp {
                 session: id.into(),
@@ -1015,6 +1066,112 @@ pub(crate) mod tests {
         load(SESSION, &paths.session(SESSION)).unwrap()
     }
 
+    /// Requests and console messages of a frame on another site and of
+    /// workers say where they came from, redacted as the page's own, and
+    /// the summary lists those that could not be recorded.
+    #[test]
+    fn frames_and_workers_are_named_and_redacted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path());
+        let id = "2026-12-27T10-00-00-000-t7";
+        let mut store = SessionStore::new(paths.sessions());
+        let frame = json!({"type": "iframe", "origin": "http://127.0.0.1:4200"});
+        let worker = json!({"type": "service_worker", "origin": "http://127.0.0.1:4100"});
+        let cdp = |t: f64, method: &str, params: Value| FromExtension::Cdp {
+            session: id.into(),
+            t: 1_766_570_400_000.0 + t,
+            method: method.into(),
+            params,
+        };
+        let msgs = [
+            FromExtension::SessionStart {
+                limits: Vec::new(),
+                session: id.into(),
+                t: 1_766_570_400_000.0,
+                url: "http://127.0.0.1:4100/".into(),
+                title: "Shop".into(),
+                request: None,
+                redact: true,
+            },
+            cdp(
+                10.0,
+                "Network.requestWillBeSent",
+                json!({"requestId": "9.1", "type": "Fetch",
+                "request": {"method": "POST", "url": "http://127.0.0.1:4200/pay?token=SECRET_FRAME_Q",
+                    "headers": {"Authorization": "Bearer SECRET_FRAME_AUTH"},
+                    "postData": "{\"password\":\"SECRET_FRAME_BODY\"}"},
+                "stepcastTarget": frame}),
+            ),
+            cdp(
+                20.0,
+                "Network.loadingFinished",
+                json!({"requestId": "9.1", "stepcastTarget": frame}),
+            ),
+            cdp(
+                30.0,
+                "Network.requestWillBeSent",
+                json!({"requestId": "8.1", "type": "Fetch",
+                "request": {"method": "GET", "url": "http://127.0.0.1:4100/sw?api_key=SECRET_SW_Q"},
+                "stepcastTarget": worker}),
+            ),
+            cdp(
+                40.0,
+                "Runtime.consoleAPICalled",
+                json!({"type": "log", "args": [
+                {"type": "string", "value": "password"}, {"type": "string", "value": "SECRET_SW_PW"}],
+                "stepcastTarget": worker}),
+            ),
+            cdp(
+                50.0,
+                "Target.notRecorded",
+                json!({"reason": "it closed before it could be followed",
+                "stepcastTarget": {"type": "shared_worker", "origin": "http://127.0.0.1:4100"}}),
+            ),
+            FromExtension::SessionEnd {
+                session: id.into(),
+                t: 1_766_570_401_000.0,
+                reason: "stopped".into(),
+            },
+        ];
+        for msg in msgs {
+            store.handle(msg).unwrap();
+        }
+        let events = fs::read_to_string(paths.session(id).join(EVENTS_FILE)).unwrap();
+        assert!(!events.contains("SECRET"), "{events}");
+        assert!(
+            events.contains("\"origin\":\"http://127.0.0.1:4200\""),
+            "{events}"
+        );
+        let loaded = load(id, &paths.session(id)).unwrap();
+        let rec = &loaded.recording;
+        let rows: Vec<Value> = rec
+            .requests
+            .iter()
+            .enumerate()
+            .map(|(i, r)| request_row(&loaded, i, r))
+            .collect();
+        assert_eq!(rows[0]["target"], frame);
+        assert_eq!(rows[0]["url"], "http://127.0.0.1:4200/pay?token=[redacted]");
+        assert_eq!(rows[1]["target"], worker);
+        assert_eq!(request_detail(&loaded, 0, &rec.requests[0])["target"], frame);
+        let console = console_row(&loaded, 0, &rec.console[0]);
+        assert_eq!(console["target"], worker);
+        assert_eq!(console["text"], "password [redacted]");
+        let value = summary(&loaded, None, 5);
+        assert_eq!(
+            value["not_recorded"],
+            json!([{"t_ms": 50, "target": {"type": "shared_worker", "origin": "http://127.0.0.1:4100"},
+                "reason": "it closed before it could be followed", "count": 1}])
+        );
+        assert_eq!(value["not_recorded_omitted"], 0);
+        // The page's own are of no frame or worker.
+        let (_tmp, paths) = sample_paths();
+        let sample = super::tests::loaded(&paths);
+        let row = request_row(&sample, 0, &sample.recording.requests[0]);
+        assert_eq!(row["target"], Value::Null);
+        assert_eq!(summary(&sample, None, 5)["not_recorded"], json!([]));
+    }
+
     #[test]
     fn iso8601_formats_utc_times() {
         assert_eq!(iso8601(0.0), "1970-01-01T00:00:00.000Z");
@@ -1072,6 +1229,7 @@ pub(crate) mod tests {
                 url: "https://app.test/".into(),
                 title: "App".into(),
                 request: None,
+                redact: true,
             },
             FromExtension::Cdp {
                 session: id.into(),
@@ -1106,6 +1264,7 @@ pub(crate) mod tests {
                 url: "https://app.test/projects/1?token=abc".into(),
                 value: None,
                 navigation: Some(crate::protocol::Navigation::Back),
+                source: None,
             },
             FromExtension::SessionEnd {
                 session: id.into(),
@@ -1215,6 +1374,7 @@ pub(crate) mod tests {
                 url: "https://app.test/".into(),
                 title: "App".into(),
                 request: None,
+                redact: true,
             })
             .unwrap();
         let meta = json!({"type": 4, "timestamp": 1_766_570_400_100u64, "data": {"href": "https://app.test/", "width": 800, "height": 600}});

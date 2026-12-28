@@ -47,6 +47,7 @@ fn builds_a_self_contained_report() {
             url: "https://app.test/projects".into(),
             title: "Projects".into(),
             request: None,
+            redact: true,
         },
     );
     session(
@@ -63,6 +64,7 @@ fn builds_a_self_contained_report() {
             url: "https://app.test/projects".into(),
             value: None,
             navigation: None,
+            source: None,
         },
     );
     session(
@@ -132,8 +134,9 @@ fn builds_a_self_contained_report() {
         1,
         "each screenshot is embedded once, whole"
     );
-    assert!(html.contains("Request failed: 403"));
-    assert!(html.contains("Uncaught TypeError: x is undefined"));
+    // Problems are the Network and Console panes', not steps (with no
+    // replay there is no position bar to mark them on).
+    assert!(!html.contains("Request failed: 403"));
     // Requests and console messages are packed: read them as the page does.
     let data = format!(
         "{}{}",
@@ -141,6 +144,7 @@ fn builds_a_self_contained_report() {
         unpacked(&html, "console-data")
     );
     assert!(data.contains("Bearer [redacted]"));
+    assert!(data.contains("TypeError: x is undefined"));
     assert!(!html.contains("abcdefghijk") && !data.contains("abcdefghijk"));
     assert!(
         leftovers(&dir).is_empty(),
@@ -174,8 +178,9 @@ fn rebuilds_a_session_cut_short() {
     let html = std::fs::read_to_string(report::build(dir).unwrap()).unwrap();
     assert!(html.contains("<title>stepcast: https://app.test/</title>"));
     assert!(html.contains("before crash"));
-    assert_eq!(html.matches("Screenshot missing").count(), 2);
+    // Both screenshots are missing: nothing to show in the player's place.
     assert!(!html.contains("<img"));
+    assert!(!html.contains(r#"id="shots""#));
     // Info says how long it ran, and that the count of redacted values is
     // unknown without meta.json.
     assert!(html.contains("<dt>Duration</dt><dd>0.4s</dd>"), "{html}");
@@ -231,8 +236,9 @@ fn an_unreadable_screenshot_is_missing_and_the_rest_are_shown() {
         return; // Running as root: permissions do not stop reads.
     }
     let html = std::fs::read_to_string(report::build(dir).unwrap()).unwrap();
-    assert!(html.contains("Screenshot missing"), "{html}");
-    assert_eq!(html.matches("data:image/jpeg;base64,").count(), 1);
+    // The unreadable one is left out, the other shown in the player's place.
+    assert_eq!(html.matches("data:image/jpeg;base64,").count(), 1, "{html}");
+    assert!(html.contains(r#"alt="Screenshot: Fine""#), "{html}");
 }
 
 #[test]
@@ -291,6 +297,7 @@ fn a_recorded_replay_plays_in_the_report_without_its_secrets() {
             url: "https://app.test/".into(),
             title: "App".into(),
             request: None,
+            redact: true,
         },
     );
     let events = vec![
@@ -359,6 +366,7 @@ fn a_session_with_webp_jpeg_and_unchanged_screenshots_embeds_each_picture_once()
             url: "https://app.test/".into(),
             title: "App".into(),
             request: None,
+            redact: true,
         },
     );
     for msg in [
@@ -390,9 +398,8 @@ fn a_session_with_webp_jpeg_and_unchanged_screenshots_embeds_each_picture_once()
     let jpeg = format!("data:image/jpeg;base64,{PIXEL_JPEG}");
     assert_eq!(html.matches(&webp).count(), 2, "the start and the end");
     assert_eq!(html.matches(&jpeg).count(), 1);
-    assert!(html.contains("Screenshot unchanged since 0.1s"));
-    assert!(html.contains("Screenshot unchanged since 2.0s"));
-    assert!(html.contains(r##"href="#shot-1""##) && html.contains(r##"href="#shot-2""##));
+    // An unchanged one adds its moment to the picture it repeats.
+    assert_eq!(html.matches("data-times=\"").count(), 3, "{html}");
 }
 
 /// A session recorded before WebP: its records have no `unchanged`, and
