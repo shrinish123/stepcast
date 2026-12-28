@@ -66,7 +66,11 @@ fn step(tab: u32, t: f64, kind: StepKind, name: &str, url: &str, value: Option<&
                 "button".into()
             },
             name: name.into(),
-            input_type: if kind == StepKind::Input { "password".into() } else { String::new() },
+            input_type: if kind == StepKind::Input {
+                "password".into()
+            } else {
+                String::new()
+            },
             ..Element::default()
         },
         url: url.into(),

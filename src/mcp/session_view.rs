@@ -1123,6 +1123,114 @@ pub(crate) mod tests {
     /// Requests and console messages of a frame on another site and of
     /// workers say where they came from, redacted as the page's own, and
     /// the summary lists those that could not be recorded.
+    /// A session that followed tabs lists them, and its steps, requests
+    /// and console messages say which tab they are of; one of one tab says
+    /// nothing of tabs.
+    #[test]
+    fn the_tabs_of_a_session_are_listed_and_its_rows_name_their_tab() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path());
+        let id = "2026-12-29T10-00-00-000-t7";
+        let t0 = 1_767_002_400_000.0;
+        let mut store = SessionStore::new(paths.sessions());
+        let cdp = |session: &str, t: f64, method: &str, params: Value| FromExtension::Cdp {
+            session: session.into(),
+            t: t0 + t,
+            method: method.into(),
+            params,
+        };
+        let popup = format!("{id}:2");
+        let msgs = vec![
+            FromExtension::SessionStart {
+                limits: Vec::new(),
+                session: id.into(),
+                t: t0,
+                url: "https://app.test/".into(),
+                title: "App".into(),
+                request: None,
+                redact: true,
+            },
+            FromExtension::TabOpen {
+                session: id.into(),
+                t: t0 + 10.0,
+                tab: 2,
+                url: "https://auth.test/".into(),
+                title: "Sign in".into(),
+                opener: Some(1),
+            },
+            FromExtension::Step {
+                session: popup.clone(),
+                t: t0 + 20.0,
+                kind: StepKind::Switch,
+                element: Element {
+                    name: "Sign in".into(),
+                    ..Element::default()
+                },
+                url: "https://auth.test/".into(),
+                value: None,
+                navigation: None,
+                source: None,
+            },
+            cdp(
+                &popup,
+                30.0,
+                "Network.requestWillBeSent",
+                json!({"requestId": "1.1", "type": "Fetch", "request": {"method": "GET", "url": "https://auth.test/token"}}),
+            ),
+            cdp(
+                &popup,
+                31.0,
+                "Network.loadingFinished",
+                json!({"requestId": "1.1"}),
+            ),
+            cdp(
+                id,
+                40.0,
+                "Runtime.consoleAPICalled",
+                json!({"type": "log", "args": [{"type": "string", "value": "first tab"}], "timestamp": t0 + 40.0}),
+            ),
+            FromExtension::SessionEnd {
+                session: id.into(),
+                t: t0 + 50.0,
+                reason: "stopped".into(),
+            },
+        ];
+        for msg in msgs {
+            store.handle(msg).unwrap();
+        }
+        let loaded = load(id, &paths.session(id)).unwrap();
+        let summary = summary(&loaded, None, 5);
+        assert_eq!(summary["tabs"][1]["tab"], 2);
+        assert_eq!(summary["tabs"][1]["opener"], 1);
+        assert_eq!(summary["tabs"][1]["title"], "Sign in");
+        let items = steps(&loaded);
+        assert_eq!(
+            (items[0]["kind"].as_str(), items[0]["tab"].as_u64()),
+            (Some("switch"), Some(2))
+        );
+        let rec = &loaded.recording;
+        assert_eq!(request_row(&loaded, 0, &rec.requests[0])["tab"], 2);
+        assert_eq!(console_row(&loaded, 0, &rec.console[0])["tab"], 1);
+
+        let (_tmp, paths) = sample_paths();
+        let one = loaded_of(&paths);
+        assert!(summary_of(&one).get("tabs").is_none());
+        assert!(steps(&one).iter().all(|item| item.get("tab").is_none()));
+        assert!(
+            request_row(&one, 0, &one.recording.requests[0])
+                .get("tab")
+                .is_none()
+        );
+    }
+
+    fn loaded_of(paths: &Paths) -> Loaded {
+        load(SESSION, &paths.session(SESSION)).unwrap()
+    }
+
+    fn summary_of(loaded: &Loaded) -> Value {
+        summary(loaded, None, 5)
+    }
+
     #[test]
     fn frames_and_workers_are_named_and_redacted() {
         let tmp = tempfile::tempdir().unwrap();
