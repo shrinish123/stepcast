@@ -18,15 +18,22 @@
 // shows as dots (a password field of its own making): it reads the same
 // during a capture as outside one.
 //
-// Only secret fields stay covered. Meanwhile each frame is asked which of
-// its fields content/fields.js finds secret (a password, a card number, a
-// one-time code: what the steps print [redacted] and the replay masks), and
-// the others are given the covering's uncover attribute, which the
-// stylesheet leaves out: a search box shows what was searched. Fail closed:
-// a frame that does not answer in time, a field added since it answered, or
-// one whose answer failed stays covered; so does every field of a frame
-// without content/fields.js. The attribute is taken off again after the
-// capture.
+// Only fields whose values the steps would hide stay covered. Meanwhile
+// each frame reads its fields: those content/fields.js finds secret (a
+// password, a card number, a one-time code: what the steps print
+// [redacted] and the replay masks) stay covered, and the values of the
+// others are sent to the host in a `classify` request, which runs them
+// through the redaction a step's value goes through and says which it
+// would mask. Those stay covered too; the rest are given the covering's
+// uncover attribute, which the stylesheet leaves out: a search box shows
+// what was searched, and a screenshot hides what the steps hide, by
+// construction (no rules of its own here to drift from the host's). Date,
+// month and time pickers that are not secret show. Fail closed: a frame
+// that does not answer in time, a host that does not (or a value too long
+// or too many to ask about), a field added or changed since it was read,
+// and one whose reading failed stay covered; so does every field of a
+// frame without content/fields.js. The attribute is taken off again after
+// the capture.
 //
 // What it cannot cover: fields inside shadow roots (a document's stylesheet
 // does not reach into them), text typed into rich editors (contenteditable),
@@ -41,6 +48,7 @@
 // within the capture still shows the field in that shot, as a page that
 // writes its password into a <div> does.
 
+import { MAX_CLASSIFY_CHARS, MAX_CLASSIFY_VALUES } from './messages.js';
 import { withTimeout } from './timing.js';
 
 /** Inputs that show what was typed or picked as text. */
@@ -88,229 +96,80 @@ export function maskCss(uncover) {
 }
 
 /**
- * Run in each frame of the tab: gives `uncover` to the fields matching
- * `selector` that content/fields.js finds not secret and whose value is
- * clearly plain text, so the covering leaves them out. Every field is read
- * before any is changed, so the reads share one layout. Nothing is given
- * once the covering came off (this ran late), in a frame without
+ * Run in each frame of the tab: reads the fields matching `selector`, for
+ * the covering named `uncover`. Fields content/fields.js finds secret are
+ * left as they are (covered). Date, month and time pickers that are not
+ * secret get `uncover` at once. The values of the others are returned, in
+ * order, for the host to classify (see uncoverFields), and the fields are
+ * kept in the isolated world, which the page cannot reach. Every field is
+ * read before any is changed, so the reads share one layout. Nothing is
+ * read once the covering came off (this ran late), in a frame without
  * content/fields.js, or in one whose fields.js is not of a recording with
- * redaction on (a frame left from one with it off). A date, month or time
- * picker that is not secret always shows: it holds a date, not a secret.
- *
- * Clearly plain is a conservative check, not a copy of the host's rules: a
- * value stays covered if, with ISO dates taken out and spaces, dots,
- * dashes, slashes, `+`, `%20` and no-break and thin spaces taken out, it
- * has a run of 6 or more digits (cards, codes, phone and account numbers);
- * if it has a run of 16 or more letters and digits that mixes both, or a
- * run with `_` and a digit (tokens, keys); if it has `name=`, `name:`,
- * `"name": ` or `<name>` with a name that looks secret (pass, pwd, secret,
- * token, session, cookie, csrf, cred, auth but not author, and as a whole
- * part of the name key, otp, pin, cvv, cvc, sig, sid, ssn, jwt); if a one-time
- * code or PIN of 3 to 8 digits follows OTP, PIN, MPIN, passcode, CVV or CVC;
- * if it has an http(s), ws(s) or ftp address with a query string (other
- * than a search: q, query, search, page, sort and the like, with plain
- * values), an address with a user and password, or a path part that looks
- * like a token (a reset link); if a word starts with a known token prefix
- * and `_`, `-` or `.`, or a credential follows bearer, basic, token or bot
- * (8 or more characters with a digit, mixed case or punctuation); if it has
- * `curl -u user:password` or `mysql -p…`; if it is percent-encoded and its
- * decoded text is not plain; or if it is longer than 20,000 characters.
- * Each check is one pass over the value. Plain words, slugs, dates and
- * short references ("TE-40514") show.
+ * redaction on (a frame left from one with it off).
+ * @returns {{values: string[], marked: number} | null}
  */
-function uncoverOrdinaryFields(uncover, selector) {
+function readOrdinaryFields(uncover, selector) {
   const done = globalThis.__stepcastUncovered;
-  if (done instanceof Set && done.has(uncover)) return 0;
+  if (done instanceof Set && done.has(uncover)) return null;
   const fields = globalThis.__stepcastFields;
-  if (typeof fields?.isSecretValue !== 'function' || fields.mode?.showSecrets !== false) return 0;
-  // Found anywhere in a name; `auth` but not `author` (`authorization` is).
-  const SECRET_WORDS = /pass|pwd|secret|token|session|cookie|csrf|cred|auth(?!or(?!i[sz]))/;
-  // Only as a whole part of a name (api_key, apiKey, x-otp): `shipping` holds no pin.
-  const SECRET_PARTS = new Set(['key', 'otp', 'pin', 'mpin', 'cvv', 'cvc', 'sig', 'sid', 'ssn', 'jwt']);
-  const PREFIXES = new Set(['sk', 'pk', 'rk', 'ghp', 'gho', 'ghu', 'ghs', 'ghr', 'github', 'glpat', 'xoxa', 'xoxb', 'xoxe', 'xoxp', 'xoxr', 'xoxs', 'xapp', 'npm', 'hf', 'shpat', 'shpss', 'shpca', 'shppa', 'sbp', 'whsec', 'sg', 'SG', 'ya29', 'eyJ', 'AKIA', 'ASIA', 'AIza', 'EAA', 'GOCSPX']);
-  const SCHEMES = new Set(['bearer', 'basic', 'token', 'bot']);
-  // Query keys of a search or a list, whose values show when they are plain.
-  const SEARCH_KEYS = new Set(['q', 'query', 'search', 's', 'term', 'keyword', 'keywords', 'page', 'p', 'sort', 'order', 'filter', 'tab', 'view', 'lang', 'hl', 'locale', 'category', 'type', 'limit', 'offset']);
-  const isDigit = (c) => c >= 48 && c <= 57;
-  const isLetter = (c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
-  const isSpace = (c) => c === 32 || c === 9 || c === 10 || c === 13 || c === 160 || c === 0x202f || c === 0x2009 || c === 0x3000;
-  const isNameChar = (c) => isDigit(c) || isLetter(c) || c === 95 || c === 45;
-  /** Whether a key name looks secret. */
-  const secretName = (raw) => {
-    if (!raw) return false;
-    if (SECRET_WORDS.test(raw.toLowerCase())) return true;
-    const parts = raw.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/);
-    return parts.some((part) => SECRET_PARTS.has(part) || (part.length > 3 && part.endsWith('key')));
-  };
-  const plain = (value, depth = 0) => {
-    if (typeof value !== 'string' || value === '') return true;
-    if (value.length > 20000) return false;
-    // (a) digits, across separators; an ISO date or time is no number of a person's.
-    const numbers = value.replace(/\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?\b/g, 'D');
-    let digits = 0;
-    for (let i = 0; i < numbers.length; i += 1) {
-      const c = numbers.charCodeAt(i);
-      if (isDigit(c)) {
-        digits += 1;
-        if (digits >= 6) return false;
-      } else if (c === 37 && numbers.charCodeAt(i + 1) === 50 && numbers.charCodeAt(i + 2) === 48) {
-        i += 2; // %20
-      } else if (!(isSpace(c) || c === 46 || c === 45 || c === 47 || c === 43)) {
-        digits = 0;
-      }
-    }
-    const n = value.length;
-    // (b) long mixed runs of letters and digits; runs with _ and a digit.
-    let run = 0;
-    let letters = false;
-    let numerals = false;
-    let word = 0;
-    let underscore = false;
-    let wordDigit = false;
-    for (let i = 0; i <= n; i += 1) {
-      const c = i < n ? value.charCodeAt(i) : 32;
-      if (isDigit(c) || isLetter(c)) {
-        run += 1;
-        letters ||= isLetter(c);
-        numerals ||= isDigit(c);
-      } else {
-        if (run >= 16 && letters && numerals) return false;
-        run = 0;
-        letters = false;
-        numerals = false;
-      }
-      if (isNameChar(c)) {
-        word += 1;
-        underscore ||= c === 95;
-        wordDigit ||= isDigit(c);
-      } else {
-        if (word >= 8 && underscore && wordDigit) return false;
-        word = 0;
-        underscore = false;
-        wordDigit = false;
-      }
-    }
-    // (c) name=value, name: value, "name": value and <name> with a secret-looking
-    // name; quotes and spaces before the = or : are passed over.
-    for (let i = 0; i < n; i += 1) {
-      const c = value.charCodeAt(i);
-      if (c !== 61 && c !== 58 && c !== 62) continue;
-      let end = i;
-      let skipped = 0;
-      if (c === 62) {
-        // <name> or </name>: the name runs back to a <.
-        let start = end;
-        while (start > 0 && end - start < 64 && isNameChar(value.charCodeAt(start - 1))) start -= 1;
-        if (start > 0 && value.charCodeAt(start - 1) === 60 && secretName(value.slice(start, end))) return false;
-        continue;
-      }
-      while (end > 0 && skipped < 4 && (value.charCodeAt(end - 1) === 32 || value.charCodeAt(end - 1) === 34 || value.charCodeAt(end - 1) === 39)) {
-        end -= 1;
-        skipped += 1;
-      }
-      let start = end;
-      while (start > 0 && end - start < 64 && isNameChar(value.charCodeAt(start - 1))) start -= 1;
-      if (secretName(value.slice(start, end))) return false;
-    }
-    // (d) a short code or PIN after what names it.
-    if (/\b(?:otp|m?pin|passcode|cvv|cvc)\b\D{0,20}?\b\d{3,8}\b/i.test(value)) return false;
-    // (e) addresses with a query string, a password or a token in their path;
-    // token prefixes, a credential after its scheme ("bearer abc123def456"),
-    // and passwords on a command line.
-    let from = 0;
-    let scheme = false;
-    let previous = '';
-    const mysql = /\bmysql(?:dump|admin)?\b|\bmariadb\b/i.test(value);
-    for (let i = 0; i <= n; i += 1) {
-      const c = i < n ? value.charCodeAt(i) : 32;
-      if (!isSpace(c)) continue;
-      if (i > from) {
-        const w = value.slice(from, i);
-        const at = w.indexOf('://');
-        if (at !== -1) {
-          const rest = w.slice(at + 3);
-          const slash = rest.indexOf('/');
-          const authority = slash === -1 ? rest.split(/[?#]/)[0] : rest.slice(0, slash);
-          if (authority.includes('@')) return false;
-          const query = rest.indexOf('?');
-          if (/^(?:https?|wss?|ftps?)$/i.test(w.slice(0, at)) && query !== -1) {
-            const pairs = rest.slice(query + 1).split('#')[0].split('&');
-            const search = pairs.every((pair) => {
-              const eq = pair.indexOf('=');
-              const key = (eq === -1 ? pair : pair.slice(0, eq)).toLowerCase();
-              let text = eq === -1 ? '' : pair.slice(eq + 1).replace(/\+/g, ' ');
-              try {
-                text = decodeURIComponent(text);
-              } catch {
-                return false;
-              }
-              return SEARCH_KEYS.has(key) && depth === 0 && plain(text, depth + 1);
-            });
-            if (!search) return false;
-          }
-          const path = slash === -1 ? '' : rest.slice(slash).split(/[?#]/)[0];
-          for (const part of path.split('/')) {
-            if (part.length >= 16 && /^[A-Za-z0-9_-]+$/.test(part) && (/\d/.test(part) || (/[a-z]/.test(part) && /[A-Z]/.test(part)))) return false;
-          }
-        }
-        let end = 0;
-        while (end < w.length && end < 12 && (isLetter(w.charCodeAt(end)) || isDigit(w.charCodeAt(end)))) end += 1;
-        const sep = w.charCodeAt(end);
-        if ((sep === 95 || sep === 45 || sep === 46) && end + 1 < w.length && PREFIXES.has(w.slice(0, end))) return false;
-        if (PREFIXES.has(w.slice(0, 3)) && w.length >= 20 && ['EAA', 'eyJ'].includes(w.slice(0, 3))) return false;
-        if (scheme && w.length >= 8 && (/\d/.test(w) || (/[a-z]/.test(w) && /[A-Z]/.test(w)) || /[-_.=+/]/.test(w))) return false;
-        if ((previous === '-u' || previous === '--user') && w.includes(':')) return false;
-        if (w.startsWith('--user=') && w.indexOf(':') > 7) return false;
-        if (mysql && /^-p\S/.test(w)) return false;
-        scheme = SCHEMES.has(w.toLowerCase());
-        previous = w;
-      }
-      from = i + 1;
-    }
-    // (f) percent-encoded text (`%22password%22%3A…`) is checked decoded too.
-    if (depth === 0 && /%[0-9a-f]{2}/i.test(value)) {
-      let decoded;
-      try {
-        decoded = decodeURIComponent(value.replace(/\+/g, ' '));
-      } catch {
-        return false;
-      }
-      if (decoded !== value && !plain(decoded, depth + 1)) return false;
-    }
-    return true;
-  };
+  if (typeof fields?.isSecretValue !== 'function' || fields.mode?.showSecrets !== false) return null;
   const PICKERS = new Set(['date', 'datetime-local', 'month', 'time', 'week']);
+  const pickers = [];
   const ordinary = [];
   for (const el of document.querySelectorAll(selector)) {
     try {
-      if (!fields.isSecretValue(el) && (PICKERS.has(el.type) || plain(el.value))) ordinary.push(el);
+      if (fields.isSecretValue(el)) continue;
+      if (PICKERS.has(el.type)) pickers.push(el);
+      else if (typeof el.value === 'string') ordinary.push([el, el.value]);
     } catch {
       // Not known to be ordinary: it stays covered.
     }
   }
-  for (const el of ordinary) {
+  if (!(globalThis.__stepcastMarked instanceof Map)) globalThis.__stepcastMarked = new Map();
+  const marked = globalThis.__stepcastMarked;
+  if (!marked.has(uncover)) {
+    marked.set(uncover, new WeakSet());
+    if (marked.size > 64) marked.delete(marked.keys().next().value);
+  }
+  for (const el of pickers) {
     el.setAttribute(uncover, '');
-    // Noted where the page cannot reach (this extension's isolated world),
-    // so a check after the capture can tell a field the page gave the
-    // attribute itself (see foreignUncovered).
-    marked(uncover).add(el);
+    // Noted, so the check after the capture can tell a field the page gave
+    // the attribute itself (see foreignUncovered).
+    marked.get(uncover).add(el);
   }
-  return ordinary.length;
+  if (!(globalThis.__stepcastRead instanceof Map)) globalThis.__stepcastRead = new Map();
+  const read = globalThis.__stepcastRead;
+  read.set(uncover, ordinary);
+  if (read.size > 64) read.delete(read.keys().next().value);
+  return { values: ordinary.map(([, value]) => value), marked: pickers.length };
+}
 
-  function marked(name) {
-    if (!(globalThis.__stepcastMarked instanceof Map)) globalThis.__stepcastMarked = new Map();
-    const all = globalThis.__stepcastMarked;
-    if (!all.has(name)) {
-      all.set(name, new WeakSet());
-      if (all.size > 64) all.delete(all.keys().next().value);
-    }
-    return all.get(name);
+/**
+ * Run in one frame of the tab once the host has answered: gives `uncover`
+ * to the fields readOrdinaryFields read at `indexes`, unless the covering
+ * came off meanwhile, or the field's value is no longer the one the host
+ * was asked about (the page changed it). Returns how many it gave it to.
+ */
+function uncoverFields(uncover, indexes) {
+  const done = globalThis.__stepcastUncovered;
+  if (done instanceof Set && done.has(uncover)) return 0;
+  const ordinary = globalThis.__stepcastRead instanceof Map ? globalThis.__stepcastRead.get(uncover) : undefined;
+  const marked = globalThis.__stepcastMarked instanceof Map ? globalThis.__stepcastMarked.get(uncover) : undefined;
+  if (!ordinary || !marked) return 0;
+  let given = 0;
+  for (const i of indexes) {
+    const [el, value] = ordinary[i] ?? [];
+    if (!el || el.value !== value) continue;
+    el.setAttribute(uncover, '');
+    marked.add(el);
+    given += 1;
   }
+  return given;
 }
 
 /**
  * Run in each frame of the tab just after the capture: how many elements
- * carry `uncover` that uncoverOrdinaryFields did not give it, that is, that
+ * carry `uncover` that readOrdinaryFields and uncoverFields did not give it, that is, that
  * the page copied it onto (having seen its name come on another field).
  */
 function foreignUncovered(uncover) {
@@ -320,13 +179,14 @@ function foreignUncovered(uncover) {
   return foreign;
 }
 
-/** Run in each frame of the tab once the covering came off: takes `uncover` off its fields, and keeps a late uncoverOrdinaryFields from setting it. */
+/** Run in each frame of the tab once the covering came off: takes `uncover` off its fields, and keeps a late readOrdinaryFields or uncoverFields from setting it. */
 function recoverFields(uncover) {
   if (!(globalThis.__stepcastUncovered instanceof Set)) globalThis.__stepcastUncovered = new Set();
   const done = globalThis.__stepcastUncovered;
   done.add(uncover);
   if (done.size > 64) done.delete(done.values().next().value);
   for (const el of document.querySelectorAll(`[${uncover}]`)) el.removeAttribute(uncover);
+  globalThis.__stepcastRead?.delete?.(uncover);
 }
 
 /** Runs `func` with `args` in every frame of `tabId`, or in its top document when some frame refuses. */
@@ -350,11 +210,15 @@ export class FieldsUncovered extends Error {}
 /** How long a capture waits for a frame painted with the fields covered. */
 const PAINT_TIMEOUT_MS = 300;
 /**
- * How long a capture waits for the frames to say which fields are not
- * secret, alongside the stylesheet going in; a frame that takes longer
- * keeps every field covered for this capture.
+ * How long a capture waits for the frames to read their fields and the host
+ * to say which values it would mask, alongside the stylesheet going in;
+ * fields not known in time stay covered for this capture.
  */
-const CLASSIFY_TIMEOUT_MS = 500;
+const CLASSIFY_TIMEOUT_MS = 750;
+/** How long the check after a capture waits for the frames (see ownUncoverOnly). */
+const CHECK_TIMEOUT_MS = 1500;
+/** The most characters of field values one classify sends, together. */
+const MAX_CLASSIFY_TOTAL = 256 * 1024;
 
 /** How putting the covering in ended. */
 const COVERED = 'covered';
@@ -450,6 +314,8 @@ class Covering {
     /** The stylesheet put in, and the uncover attribute of its own it leaves fields out by. */
     this.css = null;
     this.uncover = null;
+    /** How many fields were given the uncover attribute. */
+    this.marked = 0;
   }
 
   /** Runs `step` after the steps before it; never rejects (a failed step settles to false). */
@@ -460,13 +326,84 @@ class Covering {
 }
 
 export class FieldMask {
-  /** @param {{timeoutMs?: number, paintTimeoutMs?: number, classifyTimeoutMs?: number}} [options] for tests */
-  constructor({ timeoutMs = COVER_TIMEOUT_MS, paintTimeoutMs = PAINT_TIMEOUT_MS, classifyTimeoutMs = CLASSIFY_TIMEOUT_MS } = {}) {
+  /**
+   * @param {object} [options]
+   * @param {(tabId: number, values: string[]) => Promise<boolean[] | null>} [options.classify]
+   *   asks the host which of `values` it would mask in a step of `tabId`'s
+   *   session (Recorder.classify); null, or no answer, covers them all
+   * @param {number} [options.timeoutMs] for tests, and the other timeouts
+   */
+  constructor({
+    classify = async () => null,
+    timeoutMs = COVER_TIMEOUT_MS,
+    paintTimeoutMs = PAINT_TIMEOUT_MS,
+    classifyTimeoutMs = CLASSIFY_TIMEOUT_MS,
+    checkTimeoutMs = CHECK_TIMEOUT_MS,
+  } = {}) {
+    this.classify = classify;
     this.timeoutMs = timeoutMs;
     this.paintTimeoutMs = paintTimeoutMs;
     this.classifyTimeoutMs = classifyTimeoutMs;
+    this.checkTimeoutMs = checkTimeoutMs;
     /** @type {Map<number, Covering>} by tab ID */
     this.tabs = new Map();
+  }
+
+  /**
+   * Reads the ordinary fields of every frame of `tabId`, asks the host which
+   * of their values it would mask, and gives the others `uncover`, if
+   * `inTime()` still says the capture waits for it.
+   * Resolves to how many fields were given it; never rejects (what failed
+   * stays covered).
+   */
+  async uncoverOrdinary(tabId, uncover, inTime = () => true) {
+    let frames;
+    try {
+      frames = await inFrames(tabId, readOrdinaryFields, [uncover, COVERABLE]);
+    } catch {
+      return 0;
+    }
+    let marked = 0;
+    // What is asked about: [frameId, index] of each value, up to the caps.
+    const asked = [];
+    const values = [];
+    let total = 0;
+    for (const frame of Array.isArray(frames) ? frames : []) {
+      const read = frame?.result;
+      if (!read || !Array.isArray(read.values)) continue;
+      marked += Number.isSafeInteger(read.marked) ? read.marked : 0;
+      read.values.forEach((value, index) => {
+        if (typeof value !== 'string' || value.length > MAX_CLASSIFY_CHARS || values.length >= MAX_CLASSIFY_VALUES) return;
+        if (total + value.length > MAX_CLASSIFY_TOTAL) return;
+        total += value.length;
+        asked.push([frame.frameId ?? 0, index]);
+        values.push(value);
+      });
+    }
+    if (values.length === 0) return marked;
+    let masked = null;
+    try {
+      masked = await this.classify(tabId, values);
+    } catch {
+      // No answer: every field stays covered.
+    }
+    // An answer that came after the capture went ahead uncovers nothing.
+    if (!Array.isArray(masked) || masked.length !== values.length || !inTime()) return marked;
+    const byFrame = new Map();
+    asked.forEach(([frameId, index], i) => {
+      if (masked[i] !== false) return;
+      if (!byFrame.has(frameId)) byFrame.set(frameId, []);
+      byFrame.get(frameId).push(index);
+    });
+    const given = await Promise.allSettled(
+      [...byFrame].map(([frameId, indexes]) =>
+        chrome.scripting.executeScript({ target: { tabId, frameIds: [frameId] }, func: uncoverFields, args: [uncover, indexes], injectImmediately: true }),
+      ),
+    );
+    for (const result of given) {
+      if (result.status === 'fulfilled') marked += Number(result.value?.[0]?.result) || 0;
+    }
+    return marked;
   }
 
   /**
@@ -494,11 +431,19 @@ export class FieldMask {
    * `uncover` that this covering did not give it: the page saw the name
    * come on a field and copied it onto another (a secret one) during the
    * capture, so the shot may show that field. Fail closed: a frame that
-   * does not answer in time drops the shot too.
+   * cannot be checked in time drops the shot too, said as such.
    */
   async ownUncoverOnly(tabId, uncover) {
-    const results = await withTimeout(inFrames(tabId, foreignUncovered, [uncover]), this.classifyTimeoutMs, 'checking the fields timed out').catch(() => null);
-    if (!Array.isArray(results) || results.some((frame) => frame?.result !== 0)) {
+    let results;
+    try {
+      results = await withTimeout(inFrames(tabId, foreignUncovered, [uncover]), this.checkTimeoutMs, 'checking the fields timed out');
+    } catch {
+      results = null;
+    }
+    if (!Array.isArray(results) || results.some((frame) => !Number.isSafeInteger(frame?.result))) {
+      throw new FieldsUncovered('stepcast could not check, after the capture, that only the fields it left uncovered showed, so the shot was dropped');
+    }
+    if (results.some((frame) => frame.result > 0)) {
       throw new FieldsUncovered('the page gave the covering\'s mark to a field of its own during the capture, so the shot was dropped');
     }
   }
@@ -516,9 +461,14 @@ export class FieldMask {
       covering.css = css;
       covering.uncover = uncover;
       covering.covered = covering.enqueue(async () => {
-        // Side by side with the stylesheet: until a frame answers, its fields are all covered.
-        const classified = inFrames(tabId, uncoverOrdinaryFields, [uncover, COVERABLE]);
-        const answered = withTimeout(classified, this.classifyTimeoutMs, 'classifying the fields timed out').catch(() => {});
+        // Side by side with the stylesheet: until the frames and the host answer, every field is covered.
+        let inTime = true;
+        const classified = this.uncoverOrdinary(tabId, uncover, () => inTime).then((marked) => {
+          covering.marked += marked;
+        });
+        const answered = withTimeout(classified, this.classifyTimeoutMs, 'classifying the fields timed out').catch(() => {
+          inTime = false;
+        });
         try {
           await cover(tabId, css);
         } catch {
@@ -546,7 +496,8 @@ export class FieldMask {
         }
       }
       const shot = await capture();
-      if (covered === COVERED) await this.ownUncoverOnly(tabId, covering.uncover);
+      // Only a covering that gave its mark to some field can have had it copied.
+      if (covered === COVERED && covering.marked > 0) await this.ownUncoverOnly(tabId, covering.uncover);
       return shot;
     } finally {
       covering.users -= 1;

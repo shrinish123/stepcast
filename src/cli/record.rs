@@ -2,7 +2,7 @@
 //! control socket.
 
 use crate::host::control;
-use crate::host::store::{MAX_DETAILS_DESCRIPTION_SENT, MAX_DETAILS_TITLE_SENT};
+use crate::host::store::{MAX_DETAILS_DESCRIPTION_SENT, MAX_DETAILS_TITLE_SENT, cut_between_words};
 use crate::protocol::{ControlRequest, ControlResponse, FailedSession};
 use crate::report::REPORT_FILE;
 use anyhow::{Result, anyhow, bail};
@@ -51,10 +51,9 @@ pub fn mark(socket: &Path, words: &[String]) -> Result<()> {
 pub fn stop(socket: &Path, title: &str, description: &str) -> Result<Stopped> {
     // Cut to what the host takes in, which it redacts before it cuts them to
     // what it keeps: a long description still fits the request and stops.
-    let cut = |text: &str, max: usize| text.trim().chars().take(max).collect::<String>();
     let request = ControlRequest::Stop {
-        title: cut(title, MAX_DETAILS_TITLE_SENT),
-        description: cut(description, MAX_DETAILS_DESCRIPTION_SENT),
+        title: cut_between_words(title, MAX_DETAILS_TITLE_SENT),
+        description: cut_between_words(description, MAX_DETAILS_DESCRIPTION_SENT),
     };
     let given = matches!(&request, ControlRequest::Stop { title, description } if !title.is_empty() || !description.is_empty());
     let reply = control::request(socket, &request)?;
@@ -63,6 +62,10 @@ pub fn stop(socket: &Path, title: &str, description: &str) -> Result<Stopped> {
     stopped.details_dropped = given && !passed_on;
     Ok(stopped)
 }
+
+/// What `stepcast stop` and the MCP stop tool say when [`Stopped::details_dropped`].
+pub const DETAILS_DROPPED: &str = "the running host is older than this stepcast and did not save the title or \
+     description; quit and reopen Chrome to start the new host";
 
 /// What `stop` saved: report paths, oldest first, and the sessions that
 /// have no report, each with its folder and the reason. A session folder in
@@ -391,13 +394,15 @@ mod tests {
     fn a_long_description_is_cut_to_fit_the_request_and_still_stops() {
         let (_tmp, socket, host) = fake_host(stopped_reply(&["/s/a/report.html"]));
         // 70 KiB: over the host's request limit as it was given.
-        let long = "é".repeat(36 * 1024);
-        stop(&socket, &"t".repeat(1000), &long).unwrap();
+        let long = "éé ".repeat(12 * 1024);
+        stop(&socket, &"ab ".repeat(400), &long).unwrap();
         let ControlRequest::Stop { title, description } = sent(host) else {
             panic!("not a stop");
         };
-        assert_eq!(title.chars().count(), MAX_DETAILS_TITLE_SENT);
-        assert_eq!(description.chars().count(), MAX_DETAILS_DESCRIPTION_SENT);
+        // Cut between words, at most the size the host takes in.
+        assert_eq!(title, "ab ".repeat(133).trim_end());
+        assert_eq!(description, "éé ".repeat(2667).trim_end());
+        assert!(description.chars().count() <= MAX_DETAILS_DESCRIPTION_SENT);
     }
 
     #[test]

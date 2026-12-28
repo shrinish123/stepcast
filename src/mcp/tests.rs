@@ -1063,10 +1063,16 @@ fn stop_recording_sends_its_title_and_description_to_the_host() {
         failed: Vec::new(),
     };
     let host = fake_host(&paths, stopped(), || {});
-    ok(
+    let out = ok(
         &tools,
         "stop_recording",
         json!({"title": " Board is empty ", "description": "No runs.\nNone at all."}),
+    );
+    // The fake host does not say it passed them on, as a host older than the field would not.
+    assert_eq!(
+        out["warning"],
+        json!(crate::cli::record::DETAILS_DROPPED),
+        "{out}"
     );
     assert_eq!(
         host.join().unwrap(),

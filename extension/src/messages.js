@@ -298,8 +298,16 @@ export const MAX_DETAILS_DESCRIPTION = 8000;
  * title is one line. Null when both are empty, as nothing is then sent.
  */
 export function details(session, t, { title, description } = {}) {
-  // Cut by code points, as the host counts, so no emoji is cut in half.
-  const cut = (value, max) => Array.from(value).slice(0, max).join('');
+  // Cut by code points, as the host counts, so no emoji is cut in half; a
+  // word the cut goes through goes too, so a token cut in half is not
+  // redacted as a shorter one no rule recognises (cut_between_words in
+  // src/host/store.rs).
+  const cut = (value, max) => {
+    const points = Array.from(value);
+    if (points.length <= max) return value;
+    const kept = points.slice(0, max).join('');
+    return (/\s/.test(points[max]) ? kept : kept.replace(/\S+$/, '')).trimEnd();
+  };
   const line = cut(text(title).replace(/\s+/g, ' ').trim(), MAX_DETAILS_TITLE);
   const body = cut(text(description).trim(), MAX_DETAILS_DESCRIPTION);
   if (!line && !body) return null;
@@ -341,6 +349,25 @@ export function videoChunk(session, t, seq, data) {
   return { type: 'video-chunk', session, t: time(t), seq: piece, data: text(data) };
 }
 
+/**
+ * The most field values one classify asks about, and the longest sent:
+ * MAX_CLASSIFY_* in src/protocol.rs. A field past them stays covered.
+ */
+export const MAX_CLASSIFY_VALUES = 200;
+export const MAX_CLASSIFY_CHARS = 20000;
+
+/**
+ * Asks the host which of `values`, what ordinary fields hold just before a
+ * screenshot, it would mask in a step (src/field-mask.js covers those).
+ * Null when there are too many values, or one is too long or not text:
+ * the screenshot then covers every field without asking.
+ */
+export function classify(session, request, values) {
+  if (!isRequestId(request) || !Array.isArray(values) || values.length > MAX_CLASSIFY_VALUES) return null;
+  if (!values.every((value) => typeof value === 'string' && value.length <= MAX_CLASSIFY_CHARS)) return null;
+  return { type: 'classify', session, request, values };
+}
+
 export function videoEnd(session, t, reason) {
   return { type: 'video-end', session, t: time(t), reason: text(reason) };
 }
@@ -353,7 +380,8 @@ export function videoEnd(session, t, reason) {
  *   | {type: 'stop', title: string, description: string}
  *   | {type: 'mark', text: string} | {type: 'report', session: string, path: string}
  *   | {type: 'report-failed', session: string, reason: string}
- *   | {type: 'video-stop', session: string, reason: string}}
+ *   | {type: 'video-stop', session: string, reason: string}
+ *   | {type: 'classified', request: number, masked: boolean[]}}
  */
 export function parseHostMessage(message) {
   if (!message || typeof message !== 'object') return null;
@@ -390,6 +418,9 @@ export function parseHostMessage(message) {
     case 'video-stop':
       if (typeof message.session !== 'string' || typeof message.reason !== 'string') return null;
       return { type: 'video-stop', session: message.session, reason: message.reason };
+    case 'classified':
+      if (!isRequestId(message.request) || !Array.isArray(message.masked) || !message.masked.every((m) => typeof m === 'boolean')) return null;
+      return { type: 'classified', request: message.request, masked: message.masked };
     default:
       return null;
   }

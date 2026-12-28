@@ -12,10 +12,10 @@
       <label class="toggle" title="The video isn't redacted: it shows everything this tab displays."><input type="checkbox" id="video" disabled> Record a video of the tab</label>
       <label class="toggle" title="Masks passwords, card numbers, tokens and cookies in the report. Turn off for one recording of a test account, to see every value."><input type="checkbox" id="redact" checked disabled> Hide secrets</label>
     </div>
-    <!-- Both optional: Stop still takes one click. -->
+    <!-- Both optional: Stop still takes one click. As long as messages.js sends (twice what the host keeps), so a paste is redacted before it is cut. -->
     <div id="details" hidden>
-      <input id="title" type="text" maxlength="200" placeholder="Title (optional)" aria-label="Title (optional)" autocomplete="off">
-      <textarea id="description" rows="2" maxlength="4000" placeholder="What went wrong? (optional)" aria-label="Description (optional)"></textarea>
+      <input id="title" type="text" maxlength="400" placeholder="Title (optional)" aria-label="Title (optional)" autocomplete="off">
+      <textarea id="description" rows="2" maxlength="8000" placeholder="What went wrong? (optional)" aria-label="Description (optional)"></textarea>
     </div>
   </div>
   <button id="start" class="primary">Record this tab</button>

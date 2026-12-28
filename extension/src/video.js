@@ -422,22 +422,28 @@ export class VideoCapture {
     const recording = this.recordings.get(sessionId);
     if (recording?.source !== 'screencast') return Promise.resolve();
     if (!recording.announced || recording.stopping) return this.stop(sessionId, reason);
-    if (recording.paused) return Promise.resolve();
+    if (!recording.paused) this.pause(recording, reason);
+    return Promise.resolve();
+  }
+
+  /** Pauses a screencast until debuggerBack, or stops it with `reason` after RESUME_WINDOW_MS. */
+  pause(recording, reason) {
     recording.paused = true;
     clearTimeout(recording.pollTimer);
     recording.pollTimer = null;
     clearTimeout(recording.ackTimer);
     recording.nextScreencast?.resolve();
     recording.nextScreencast = null;
-    recording.resumeTimer = setTimeout(() => this.stop(sessionId, reason), this.timeouts.resume);
-    return Promise.resolve();
+    clearTimeout(recording.resumeTimer);
+    recording.resumeTimer = setTimeout(() => this.stop(recording.id, reason), this.timeouts.resume);
   }
 
   /**
    * The recorder has the debugger of a session's tab again: a screencast
    * paused by debuggerLost starts again on it, and so does the asking for
-   * frames while the tab is hidden. One that cannot start stops, with
-   * `reason`.
+   * frames while the tab is hidden. One that cannot start (the debugger was
+   * cut off again meanwhile) pauses again, until the debugger is back once
+   * more or RESUME_WINDOW_MS has passed, and then stops with `reason`.
    */
   async debuggerBack(sessionId, reason = 'the screencast could not start again on the debugger') {
     const recording = this.recordings.get(sessionId);
@@ -451,7 +457,10 @@ export class VideoCapture {
     try {
       await chrome.debugger.sendCommand(recording.target, 'Page.startScreencast', SCREENCAST);
     } catch (error) {
-      await this.stop(sessionId, `${reason}: ${messages.errorText(error)}`);
+      // A detach while it started has paused it again already (debuggerLost).
+      if (this.recordings.get(sessionId) === recording && !recording.stopping && !recording.paused) {
+        this.pause(recording, `${reason}: ${messages.errorText(error)}`);
+      }
       return;
     }
     if (this.recordings.get(sessionId) !== recording || recording.stopping || recording.paused) return;

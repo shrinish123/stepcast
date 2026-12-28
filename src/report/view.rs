@@ -3140,7 +3140,7 @@ mod tests {
         assert_eq!(back, page.brief());
         // Shown as typed, not as HTML, wherever the brief is pasted.
         assert!(
-            back.contains(r"\</script\>\<script\>alert(1)\</script\>\<!-- \& --\>"),
+            back.contains(r"\</script>\<script>alert(1)\</script>\<!-- & -->"),
             "{back}"
         );
     }

@@ -525,6 +525,8 @@ const DOCUMENT_ON_ITS_WAY = 'document-before-the-cut-off';
 const CONSOLE_DRAIN_MS = 1000;
 const NO_SCREENCAST =
   'the tab is recorded without the debugger, and without it only tab capture, for a recording started from the popup, can film it';
+/** How long a classify request waits for the host's answer; FieldMask gives up sooner. */
+const CLASSIFY_WAIT_MS = 5000;
 const SCREENCAST_LOST = 'Chrome cut off the debugger, which films the video of a recording an agent starts';
 /** A step's screenshot that would show the next page: see onStep. */
 export const PAGE_LEFT =
@@ -820,7 +822,10 @@ export class Recorder {
     this.host = host;
     this.video = video;
     this.visibleTab = new VisibleTabCapture({ minIntervalMs: timeouts.visibleTabIntervalMs });
-    this.mask = new FieldMask();
+    this.mask = new FieldMask({ classify: (tabId, values) => this.classify(tabId, values) });
+    /** The host's answers awaited to `classify` requests, by request id, and the last id. */
+    this.classifying = new Map();
+    this.classifyRequests = 0;
     this.timeouts = {
       start: timeouts.startTimeoutMs ?? START_TIMEOUT_MS,
       script: timeouts.scriptTimeoutMs ?? SCRIPT_TIMEOUT_MS,
@@ -2911,6 +2916,38 @@ export class Recorder {
    * gone is dropped instead.
    * @returns {boolean} whether the message was sent
    */
+  /**
+   * Asks the host which of `values` (what the ordinary fields of `tabId`
+   * hold, before a screenshot) it would mask in a step of the tab's
+   * session (src/field-mask.js covers those). Resolves to one flag a value,
+   * or null when the tab's session is not known to the host or the host
+   * does not answer within CLASSIFY_WAIT_MS: the screenshot then covers
+   * them all.
+   */
+  classify(tabId, values) {
+    const session = this.sessions.get(tabId);
+    this.classifyRequests += 1;
+    const request = this.classifyRequests;
+    const message = session ? messages.classify(session.id, request, values) : null;
+    if (!message || !this.post(session, message)) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.classifying.delete(request);
+        resolve(null);
+      }, CLASSIFY_WAIT_MS);
+      this.classifying.set(request, { resolve, timer, count: values.length });
+    });
+  }
+
+  /** The host's answer to a classify request. */
+  onClassified({ request, masked }) {
+    const waiting = this.classifying.get(request);
+    if (!waiting) return;
+    this.classifying.delete(request);
+    clearTimeout(waiting.timer);
+    waiting.resolve(masked.length === waiting.count ? masked : null);
+  }
+
   post(session, message) {
     // Events from enabling the domains come before the session-start.
     if (!session.announced) return false;

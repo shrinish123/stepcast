@@ -224,7 +224,7 @@ impl Tools {
                 item
             })
             .collect();
-        Ok(Output::Json(json!({
+        let mut out = json!({
             // False when a tab did not stop in time and records on.
             "stopped": !stopped.failed.iter().any(FailedSession::is_still_recording),
             "report": stopped.reports.last(),
@@ -232,7 +232,12 @@ impl Tools {
             "failed": stopped.failed,
             "sessions": sessions,
             "next": "Call get_summary with each session name, then get_network with failed_only or get_console with level \"error\" to see what went wrong.",
-        })))
+        });
+        // As `stepcast stop` warns: an older host dropped the title and description.
+        if stopped.details_dropped {
+            out["warning"] = json!(record::DETAILS_DROPPED);
+        }
+        Ok(Output::Json(out))
     }
 
     fn list_sessions(&self, args: &Args<'_>) -> ToolResult {
@@ -805,6 +810,7 @@ pub fn definitions() -> Vec<ToolDef> {
             output_schema: output(
                 json!({
                     "stopped": {"type": "boolean", "description": "False when a tab listed in `failed` is still being recorded."},
+                    "warning": {"type": "string", "description": "Present when the title or description was not saved: the running host is older than this stepcast."},
                     "report": {"type": ["string", "null"], "description": "Path of the newest report built, null when none was."},
                     "reports": {"type": "array", "items": {"type": "string"}, "description": "Every report built, oldest first."},
                     "failed": {

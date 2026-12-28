@@ -4061,3 +4061,22 @@ test("a worker running already when followed has its console from its copies: it
   assert.deepEqual(host.sent.filter((m) => m.method === 'Log.entryAdded').map((m) => m.params.entry.text), ['from its copy']);
   await recorder.stopAll();
 });
+
+test('a screenshot\'s classify request goes to the host with the tab\'s session, and its answer comes back by request', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  const asked = recorder.classify(7, ['blue mug', 'password=hunter2sunshine']);
+  const request = host.sent.find((m) => m.type === 'classify');
+  assert.deepEqual(request.values, ['blue mug', 'password=hunter2sunshine']);
+  assert.equal(request.session, host.sent[0].session);
+  recorder.onClassified({ request: request.request, masked: [false, true] });
+  assert.deepEqual(await asked, [false, true]);
+  // An answer of another length, and a tab not recorded, cover everything.
+  const short = recorder.classify(7, ['a', 'b']);
+  recorder.onClassified({ request: host.sent.filter((m) => m.type === 'classify').at(-1).request, masked: [false] });
+  assert.equal(await short, null);
+  assert.equal(await recorder.classify(99, ['a']), null);
+  // An answer for no request is ignored.
+  recorder.onClassified({ request: 12345, masked: [] });
+});

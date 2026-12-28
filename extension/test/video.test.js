@@ -539,8 +539,8 @@ test('a screencast cut off by another extension\'s frame goes on when the debugg
   await video.stop('s1');
 });
 
-test('a screencast that cannot start again on the debugger stops', async () => {
-  const video = new VideoCapture({ stopTimeoutMs: 20, resumeWindowMs: 10_000 });
+test('a screencast that cannot start again on the debugger pauses again, and stops once the wait runs out', async () => {
+  const video = new VideoCapture({ stopTimeoutMs: 20, resumeWindowMs: 40 });
   const host = fakeHost();
   fake.captureRefused = true;
   assert.equal(await video.start(session, host.post), 'screencast');
@@ -551,6 +551,35 @@ test('a screencast that cannot start again on the debugger stops', async () => {
     return send(target, method, params);
   };
   await video.debuggerBack('s1');
-  assert.equal(video.has('s1'), false);
+  // Paused again, not stopped: the debugger may come back once more.
+  assert.equal(video.has('s1'), true);
+  assert.equal(documentTypes().includes('stop'), false);
+  await until(() => !video.has('s1'));
   assert.match(fake.toDocument.find((m) => m.type === 'stop').reason, /could not start again.*not attached/);
+});
+
+test('a detach while the screencast starts again leaves it paused, and the next return starts it', async () => {
+  const video = new VideoCapture({ stopTimeoutMs: 20, resumeWindowMs: 10_000 });
+  const host = fakeHost();
+  fake.captureRefused = true;
+  assert.equal(await video.start(session, host.post), 'screencast');
+  await video.debuggerLost('s1', 'Chrome cut off the debugger');
+  const send = fake.chrome.debugger.sendCommand;
+  let refuse = true;
+  fake.chrome.debugger.sendCommand = async (target, method, params) => {
+    if (method === 'Page.startScreencast' && refuse) {
+      // Cut off again while it starts.
+      await video.debuggerLost('s1', 'Chrome cut off the debugger');
+      throw new Error('Debugger is not attached to the tab');
+    }
+    return send(target, method, params);
+  };
+  await video.debuggerBack('s1');
+  assert.equal(video.has('s1'), true);
+  refuse = false;
+  await video.debuggerBack('s1');
+  video.onScreencastFrame('s1', { data: '/9j/back', sessionId: 3 });
+  assert.equal(fake.toDocument.at(-1).data, '/9j/back');
+  assert.equal(documentTypes().includes('stop'), false);
+  await video.stop('s1');
 });

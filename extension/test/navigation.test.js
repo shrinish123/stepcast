@@ -336,3 +336,17 @@ test('a page back from the back/forward cache with no commit of its own still sa
   const reloaded = nav.page(arrived(START + 9000, 'https://app.test/before', 'reload'), null);
   assert.equal(reloaded.page.source, 'reload');
 });
+
+test('the browser\'s Back from a page a click just opened is a step, though the click\'s screenshot still waits', () => {
+  const nav = new Navigations(0);
+  nav.page({ t: 100, url: 'https://a.test/list', how: 'navigate', document: true, key: 'k0' }, null);
+  nav.startedAt = 50;
+  const click = { t: 1000, kind: 'click' };
+  nav.userStep(click);
+  nav.committed({ timeStamp: 1050, url: 'https://a.test/item', transitionType: 'link' });
+  assert.equal(nav.page({ t: 1040, url: 'https://a.test/item', how: 'navigate', document: true, key: 'k1' }, click), null, 'the link is the click\'s');
+  nav.committed({ timeStamp: 1700, url: 'https://a.test/list', transitionType: 'link', transitionQualifiers: ['forward_back'] });
+  const back = nav.page({ t: 1690, url: 'https://a.test/list', how: 'back_forward', document: true, key: 'k0' }, click);
+  assert.equal(back?.page.source, 'back-forward');
+  assert.equal(back?.page.navigation, 'back');
+});

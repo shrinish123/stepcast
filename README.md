@@ -270,25 +270,20 @@ one-time codes, auth headers and cookies, API keys and tokens, card numbers)
 and Indian identifiers (Aadhaar, PAN, UPI PINs, bank account numbers), but it
 works by names and patterns and cannot know every format. Review a report
 before you share it. Screenshots and the video are pictures of the page and are
-not redacted. In screenshots a form field shows its text only when it is
-neither secret (a password, a card number, a one-time code: the fields whose
-steps say `[redacted]`) nor holds a value that could be one. Just for the
+not redacted. In screenshots a form field shows its text only when its
+step would show it: a secret field (a password, a card number, a one-time
+code: the fields whose steps say `[redacted]`) never does, and for the others
+the extension asks the stepcast app, just before each capture, which of their
+values it would mask in a step, through the same redaction. Just for the
 moment of each capture, a stylesheet that only the extension can add (not
-part of the page, and gone right after) draws the text of every other field
-transparent, selected text included, and hides the value of such selects and
-date fields. Could be one is a deliberately broad check, not the host's
-redaction: a run of 6 or more digits (spaces, dots, dashes, slashes and `+`
-between them do not count; dates do not count), a long mix of letters and
-digits, `name=`, `name:`, `"name": ` or `<name>` with a secret-looking name, a
-short code after "OTP" or "PIN", an address with a query string (other than a
-search) or a password or a token in its path, a known token prefix or a
-credential after `Bearer`, a password on a `curl -u` or `mysql -p` command
-line, the same in percent-encoded text, or more than 20,000 characters. So a
-search box with "blue mug" or "TE-40514" shows what was searched, and a date
-picker its date, while a phone number or an order ID in a plain field stays
-covered, and so does a field the extension could not check in time. A page
-that copies the covering's mark onto a field of its own during a screenshot
-gets that screenshot dropped. A screenshot is skipped
+part of the page, and gone right after) draws the text of those fields
+transparent, selected text included, and hides the value of such selects. So
+a search box with "blue mug" shows what was searched, and a date picker its
+date, while a field holding what a step would print as `[redacted]` stays
+covered. A field the app did not answer about in time, one the page changed
+meanwhile, and one with a very long value stay covered too. A page that
+copies the covering's mark onto a field of its own during a screenshot gets
+that screenshot dropped. A screenshot is skipped
 (the report says so) when the page does not take that stylesheet in time, and
 without the debugger also when the tab does not paint with it (a hidden
 window). It cannot reach fields inside web components (shadow roots) or rich

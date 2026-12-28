@@ -15,8 +15,8 @@ use super::replay::{MAX_REPLAY_BYTES, ReplayLog, ReplayMeta};
 use super::video::{self, Appended, MAX_VIDEO_BYTES, VIDEO_FILE, Video};
 use crate::image::ImageFormat;
 use crate::protocol::{
-    Connection, Element, Environment, FromExtension, Millis, Navigation, NavigationSource, Record, ShotWait,
-    Software, StepKind, VideoSource,
+    Connection, Element, Environment, FromExtension, MAX_CLASSIFY_CHARS, MAX_CLASSIFY_VALUES, Millis,
+    Navigation, NavigationSource, Record, ShotWait, Software, StepKind, VideoSource,
 };
 use crate::redact::{MASK, Redactor, Verdict};
 use anyhow::{Context, Result, bail};
@@ -713,9 +713,38 @@ impl SessionStore {
                 }
                 log::info("ignored the end of a session that is not being recorded");
             }
-            FromExtension::Hello { .. } | FromExtension::Error { .. } => {}
+            FromExtension::Hello { .. } | FromExtension::Error { .. } | FromExtension::Classify { .. } => {}
         }
         Ok(None)
+    }
+
+    /// Which of `values` (what a screenshot of `session` would show in its
+    /// ordinary fields) the session's redactor masks, as it masks a step's
+    /// value: a screenshot covers what the steps hide. Every value is masked
+    /// for a session that is not open, past [`MAX_CLASSIFY_VALUES`], and
+    /// over [`MAX_CLASSIFY_CHARS`]; none with redaction off. What is masked
+    /// here is not counted among the session's redactions (nothing is
+    /// saved), though a token seen here is remembered, as it would be in a
+    /// step.
+    pub fn classify(&mut self, session: &str, values: &[String]) -> Vec<bool> {
+        let Some(s) = self.open.get_mut(session) else {
+            return vec![true; values.len()];
+        };
+        if s.redactor.is_off() {
+            return vec![false; values.len()];
+        }
+        let before = s.redactor.count();
+        let masked = values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| {
+                i >= MAX_CLASSIFY_VALUES
+                    || value.chars().count() > MAX_CLASSIFY_CHARS
+                    || s.redactor.redact_text(value) != *value
+            })
+            .collect();
+        s.unsaved_redactions += s.redactor.count() - before;
+        masked
     }
 
     /// Starts a session's video. Returns why it stopped at once, when its
@@ -1024,14 +1053,32 @@ pub const MAX_DETAILS_DESCRIPTION_SENT: usize = 2 * MAX_DETAILS_DESCRIPTION;
 /// then cut to their size. The title is one line.
 fn redact_details(redactor: &mut Redactor, title: &str, description: &str) -> (String, String) {
     let clip = |text: &str, max: usize| -> String { text.trim().chars().take(max).collect() };
-    let title = clip(
+    let title = cut_between_words(
         &title.split_whitespace().collect::<Vec<_>>().join(" "),
         MAX_DETAILS_TITLE_SENT,
     );
-    let description = clip(description, MAX_DETAILS_DESCRIPTION_SENT);
+    let description = cut_between_words(description, MAX_DETAILS_DESCRIPTION_SENT);
     let title = clip(&redactor.redact_text(&title), MAX_DETAILS_TITLE);
     let description = clip(&redactor.redact_text(&description), MAX_DETAILS_DESCRIPTION);
     (title, description)
+}
+
+/// `text`, trimmed, cut to `max` characters; one that was longer loses the
+/// run of non-space characters the cut went through as well, so a token cut
+/// in half is not redacted as a shorter one that no rule recognises.
+pub fn cut_between_words(text: &str, max: usize) -> String {
+    let text = text.trim();
+    let Some((end, _)) = text.char_indices().nth(max) else {
+        return text.to_string();
+    };
+    let kept = &text[..end];
+    // Cut inside a word: that word goes too.
+    let kept = if text[end..].starts_with(char::is_whitespace) {
+        kept
+    } else {
+        kept.trim_end_matches(|c: char| !c.is_whitespace())
+    };
+    kept.trim_end().to_string()
 }
 
 /// The longest text kept of an environment's names and versions.
@@ -1285,6 +1332,135 @@ mod tests {
         assert!(description.starts_with("Pasted:"), "{description}");
         // Saved just before the end.
         assert!(matches!(records[records.len() - 2], Record::Details { .. }));
+    }
+
+    /// The field values the reviews of the screenshot cover listed, as
+    /// secrets that showed and as plain text that was covered.
+    fn cover_values() -> Vec<String> {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/screenshot-cover-values.json")).unwrap();
+        serde_json::from_value(fixture["values"].clone()).unwrap()
+    }
+
+    fn open_store(redact: bool) -> (tempfile::TempDir, SessionStore) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        let FromExtension::SessionStart {
+            session,
+            t,
+            url,
+            title,
+            request,
+            limits,
+            ..
+        } = start("s1")
+        else {
+            unreachable!()
+        };
+        store
+            .handle(FromExtension::SessionStart {
+                session,
+                t,
+                url,
+                title,
+                request,
+                limits,
+                redact,
+            })
+            .unwrap();
+        (tmp, store)
+    }
+
+    #[test]
+    fn a_screenshot_covers_a_field_value_exactly_when_its_step_would_mask_it() {
+        let values = cover_values();
+        assert!(values.len() > 300);
+        let (_tmp, mut store) = open_store(true);
+        let masked = store.classify("s1", &values);
+        // Each value typed as a step, into a plain text field.
+        let steps = values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| FromExtension::Step {
+                session: "s1".into(),
+                t: 2000.0 + i as f64,
+                kind: StepKind::Input,
+                element: Element {
+                    tag: "input".into(),
+                    input_type: "text".into(),
+                    ..Element::default()
+                },
+                url: "https://app.test/".into(),
+                value: Some(value.clone()),
+                navigation: None,
+                source: None,
+            })
+            .collect();
+        let records = saved(true, steps);
+        let typed: Vec<&str> = records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Step { value: Some(v), .. } => Some(v.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(typed.len(), values.len());
+        for ((value, saved), masked) in values.iter().zip(typed).zip(masked) {
+            assert_eq!(masked, saved != value, "{value:?} is saved as {saved:?}");
+        }
+    }
+
+    #[test]
+    fn classifying_fails_closed_and_saves_nothing() {
+        let values = vec!["blue mug".to_string(), "password=hunter2sunshine".to_string()];
+        // A session the host does not record: everything is covered.
+        let (_tmp, mut store) = open_store(true);
+        assert_eq!(store.classify("other", &values), [true, true]);
+        assert_eq!(store.classify("s1", &values), [false, true]);
+        // Past the caps.
+        let many = vec!["blue mug".to_string(); MAX_CLASSIFY_VALUES + 1];
+        assert_eq!(store.classify("s1", &many).last(), Some(&true));
+        assert_eq!(
+            store.classify("s1", &["x".repeat(MAX_CLASSIFY_CHARS + 1)]),
+            [true]
+        );
+        // Not counted among the session's redactions.
+        let redactions = |store: &mut SessionStore| {
+            let end = FromExtension::SessionEnd {
+                session: "s1".into(),
+                t: 9000.0,
+                reason: "stopped".into(),
+            };
+            let dir = store.handle(end).unwrap().unwrap();
+            let meta: SessionMeta =
+                serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
+            meta.redactions
+        };
+        let (_other, mut untouched) = open_store(true);
+        assert_eq!(redactions(&mut store), redactions(&mut untouched));
+        // Redaction off: nothing is covered.
+        let (_tmp, mut store) = open_store(false);
+        assert_eq!(store.classify("s1", &values), [false, false]);
+    }
+
+    #[test]
+    fn a_cut_through_a_word_drops_that_word() {
+        assert_eq!(cut_between_words("  short  ", 10), "short");
+        assert_eq!(cut_between_words("one two three", 7), "one two");
+        assert_eq!(cut_between_words("one two three", 8), "one two");
+        assert_eq!(cut_between_words("one two three", 6), "one");
+        assert_eq!(cut_between_words("ghp_abcdefghij", 5), "");
+        assert_eq!(cut_between_words("é é é", 3), "é é");
+    }
+
+    #[test]
+    fn a_token_cut_where_the_host_stops_reading_is_not_saved_in_part() {
+        // Past what the host takes in: the cut goes through the token, which goes whole.
+        let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let description = format!("{}{token}", "x ".repeat((MAX_DETAILS_DESCRIPTION_SENT - 10) / 2));
+        let records = saved(true, vec![details("t", &description)]);
+        let (_, description) = &saved_details(&records)[0];
+        assert!(!description.contains("ghp_"), "{description}");
     }
 
     #[test]

@@ -126,6 +126,9 @@ export async function onHostMessage(raw) {
       case 'video-stop':
         await recorder.stopVideo(message.session, message.reason);
         break;
+      case 'classified':
+        recorder.onClassified(message);
+        break;
       case 'report':
         await chrome.storage.local.remove('reportFailed');
         await chrome.storage.local.set({ lastReport: message.path });

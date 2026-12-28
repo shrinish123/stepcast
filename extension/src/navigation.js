@@ -324,7 +324,9 @@ export class Navigations {
     // page does by itself later is its own.
     const inDocument = navigation === 'open' && report.document !== true && !hashOnly;
     const submitted = navigation === 'open' && report.document === true && this.lastStep?.kind === 'submit' && within(this.lastStep, t, SUBMIT_LOAD_MS);
-    const scripted = SCRIPTABLE.has(source) && [waiting, this.lastStep].some((step) => (step?.kind === 'click' || step?.kind === 'submit') && within(step, t, RECENT_MS));
+    // The last step only, which a new document clears: a click that opened
+    // the page being left is no cause of the browser's Back from it.
+    const scripted = SCRIPTABLE.has(source) && (this.lastStep?.kind === 'click' || this.lastStep?.kind === 'submit') && within(this.lastStep, t, RECENT_MS);
     const caused = (!NOT_CAUSED.has(source) || scripted) && ((waiting && waiting.kind !== 'navigate' && within(waiting, t, CAUSE_MS)) || within(this.lastStep, t, RECENT_MS)
       || (inDocument && within(this.lastStep, t, FOLD_MS)) || submitted);
     if (report.document === true) this.lastStep = null;

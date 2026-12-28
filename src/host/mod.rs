@@ -156,6 +156,7 @@ impl About {
             FromExtension::Cdp { session, .. } => ("cdp", Some(session), None),
             FromExtension::Step { session, .. } => ("step", Some(session), None),
             FromExtension::Mark { session, .. } => ("mark", Some(session), None),
+            FromExtension::Classify { session, .. } => ("classify", Some(session), None),
             FromExtension::Details { session, .. } => ("details", Some(session), None),
             FromExtension::Shot { session, .. } => ("shot", Some(session), None),
             FromExtension::Replay { session, .. } => ("replay", Some(session), None),
@@ -815,6 +816,15 @@ impl Host {
                         reason: reason.to_string(),
                     });
                 }
+                Ok(None)
+            }
+            FromExtension::Classify {
+                session,
+                request,
+                values,
+            } => {
+                let masked = self.store.classify(&session, &values);
+                self.outgoing.push(ToExtension::Classified { request, masked });
                 Ok(None)
             }
             _ => self.store.handle(msg).map(|_| None),

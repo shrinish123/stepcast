@@ -61,7 +61,7 @@ pub fn brief(rec: &Recording, session: Option<&str>) -> String {
         out.push('\n');
     }
     if !rec.url.is_empty() {
-        let _ = writeln!(out, "- Page: {}", one_line(&rec.url, MAX_LINE));
+        let _ = writeln!(out, "- Page: {}", plain(&rec.url, MAX_LINE));
     }
     if let Some(browser) = browser(rec) {
         let _ = writeln!(out, "- Browser: {browser}");
@@ -96,7 +96,7 @@ fn browser(rec: &Recording) -> Option<String> {
         (Some(browser), Some(os)) => Some(format!("{browser} on {os}")),
         (one, other) => one.or(other),
     }
-    .map(|text| one_line(&text, MAX_LINE))
+    .map(|text| plain(&text, MAX_LINE))
 }
 
 fn steps(out: &mut String, rec: &Recording) {
@@ -239,9 +239,9 @@ fn requests(out: &mut String, rec: &Recording) {
             out,
             "- {} {} {} {}",
             relative(r.started_at, rec.started_at),
-            one_line(&r.method, 20),
-            one_line(&status_label(r), 80),
-            one_line(&r.url, MAX_LINE)
+            plain(&r.method, 20),
+            plain(&status_label(r), 80),
+            plain(&r.url, MAX_LINE)
         );
         if let Some(body) = body_start(r) {
             let _ = writeln!(out, "  Response: {body}");
@@ -323,21 +323,44 @@ fn one_line(text: &str, max: usize) -> String {
     truncate(&joined, max)
 }
 
-/// Recorded `text` on one line, as [`one_line`], with every character that
-/// markdown or HTML would act on escaped with a backslash: a title such as
+/// Recorded `text` on one line, as [`one_line`], with a backslash before
+/// each character where markdown or HTML would act on it: a title such as
 /// `<img src=x onerror=…>` or `[click](javascript:…)` reads as typed when
 /// the brief is pasted into a renderer, and a backtick in an element's name
-/// cannot close the selector's code span after it.
+/// cannot close the selector's code span after it. Text markdown leaves
+/// alone keeps its look: `get_user`, `[object Object]`, `a & b`.
 fn plain(text: &str, max: usize) -> String {
     escape(&one_line(text, max))
 }
 
-/// `text` with markdown's and HTML's special characters escaped.
+/// `text` with a backslash before each character markdown or HTML would
+/// act on there:
+/// - `` ` `` always (a code span);
+/// - `<` before a letter, `/`, `!` or `?` (a tag, a comment, an autolink);
+/// - `&` that starts an entity (`&amp;`, `&#38;`);
+/// - `]` before `(`, `[` or `:` (a link, an image, a reference);
+/// - `*`, and `_` and `~` not inside a word (emphasis, strikethrough);
+/// - `\` before punctuation (which it would escape itself);
+/// - `#` and `>` at the start (a heading, a quote).
 fn escape(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let word = |c: Option<&char>| c.is_some_and(|c| c.is_alphanumeric());
     let mut out = String::with_capacity(text.len());
-    for (i, c) in text.chars().enumerate() {
-        // A `#` starts a heading only at the start of a line.
-        if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '&' | '~') || (i == 0 && c == '#') {
+    for (i, &c) in chars.iter().enumerate() {
+        let next = chars.get(i + 1);
+        let prev = i.checked_sub(1).and_then(|p| chars.get(p));
+        let acts = match c {
+            '`' => true,
+            '<' => next.is_some_and(|n| n.is_ascii_alphabetic() || matches!(n, '/' | '!' | '?')),
+            '&' => entity_follows(&chars[i + 1..]),
+            ']' => next.is_some_and(|n| matches!(n, '(' | '[' | ':')),
+            '*' => true,
+            '_' | '~' => !(word(prev) && word(next)),
+            '\\' => next.is_some_and(char::is_ascii_punctuation),
+            '#' | '>' => i == 0,
+            _ => false,
+        };
+        if acts {
             out.push('\\');
         }
         out.push(c);
@@ -345,10 +368,23 @@ fn escape(text: &str) -> String {
     out
 }
 
+/// Whether `rest` starts as the rest of an HTML entity: a name or `#` and
+/// digits, then `;`.
+fn entity_follows(rest: &[char]) -> bool {
+    let body = rest
+        .iter()
+        .take(33)
+        .take_while(|c| c.is_ascii_alphanumeric() || **c == '#')
+        .count();
+    body > 0 && rest.get(body) == Some(&';')
+}
+
 /// `text` as inline code, with a fence longer than any run of backticks in
 /// it, so the code span ends where it should.
 fn code(text: &str) -> String {
-    let text = one_line(text, MAX_LINE);
+    // On one line, but with its spaces as they are: a code span keeps
+    // them, and a selector's quoted value needs them.
+    let text = truncate(&text.replace(['\n', '\r', '\t'], " "), MAX_LINE);
     let mut longest = 0;
     let mut run = 0;
     for c in text.chars() {
@@ -524,7 +560,7 @@ mod tests {
         assert!(
             brief.starts_with(&format!(
                 "{FRAMING}\n\n# Checkout fails\n\n> Pay does nothing.\n> \\# not a heading\n\
-                 > \\<b\\>nor\\</b\\> \\[a\\](javascript:x)\n\n- Page: https://shop.test/cart\n"
+                 > \\<b>nor\\</b> [a\\](javascript:x)\n\n- Page: https://shop.test/cart\n"
             )),
             "{brief}"
         );
@@ -562,7 +598,7 @@ mod tests {
             "{brief}"
         );
         assert!(
-            brief.contains("2. Entered “\\[redacted\\]” in textbox “Card”\n"),
+            brief.contains("2. Entered “[redacted]” in textbox “Card”\n"),
             "{brief}"
         );
     }
@@ -642,14 +678,50 @@ mod tests {
                 .unwrap(),
         ];
         let brief = brief(&rec(&records), None);
-        assert!(brief.contains("# \\<img src=x onerror=alert(1)\\>\n"), "{brief}");
+        assert!(brief.contains("# \\<img src=x onerror=alert(1)>\n"), "{brief}");
         // The backtick in the name cannot pair with the selector's fence.
         assert!(
             brief.contains("1. Clicked button “Pay \\`now” (`[data-testid=\"pay\"]`)\n"),
             "{brief}"
         );
         assert!(
-            brief.contains(r"\*\*bold\*\* \_it\_ \[x\](y) \~\~z\~\~ \& \<i\>"),
+            brief.contains(r"\*\*bold\*\* \_it\_ [x\](y) \~\~z\~\~ & \<i>"),
+            "{brief}"
+        );
+    }
+
+    #[test]
+    fn text_markdown_leaves_alone_keeps_its_look() {
+        for (text, shown) in [
+            ("get_user", "get_user"),
+            ("[object Object]", "[object Object]"),
+            ("a & b", "a & b"),
+            ("AT&T", "AT&T"),
+            ("&amp; &#38;", r"\&amp; \&#38;"),
+            ("a < b > c", "a < b > c"),
+            ("C:\\Users", "C:\\Users"),
+            (r"\*", r"\\\*"),
+            ("snake_case_name", "snake_case_name"),
+            ("~5 min", r"\~5 min"),
+            ("# 1", r"\# 1"),
+            ("![x](y)", "![x\\](y)"),
+            ("<https://x.test>", r"\<https://x.test>"),
+        ] {
+            assert_eq!(escape(text), shown, "{text}");
+        }
+        // A selector keeps the spaces of its quoted value.
+        assert_eq!(code(r#"[data-testid="a  b"]"#), r#"`[data-testid="a  b"]`"#);
+    }
+
+    #[test]
+    fn addresses_in_the_brief_are_not_live_links() {
+        let records = [serde_json::from_value(json!({
+            "type": "session-start", "t": T0, "url": "https://shop.test/[x](javascript:alert(1))", "title": "Cart"
+        }))
+        .unwrap()];
+        let brief = brief(&rec(&records), None);
+        assert!(
+            brief.contains(r"- Page: https://shop.test/[x\](javascript:alert(1))"),
             "{brief}"
         );
     }

@@ -84,8 +84,14 @@ function popup({ draft, recording = false } = {}) {
     runtime: { sendMessage },
     tabs: { query: async () => [{ id: 1 }] },
   };
-  vm.runInNewContext(SOURCE, { document, chrome, setInterval: () => 0, Date, Promise, Error, String, Boolean });
-  return { document, nodes, sent, session, state };
+  /** The popup's own refresh, which runs on a timer in Chrome. */
+  let refresh = () => {};
+  const setInterval = (fn) => {
+    refresh = fn;
+    return 0;
+  };
+  vm.runInNewContext(SOURCE, { document, chrome, setInterval, Date, Promise, Error, String, Boolean });
+  return { document, nodes, sent, session, state, refresh: () => refresh() };
 }
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
@@ -131,7 +137,7 @@ test('the title and description show only while recording, and Stop alone still 
 });
 
 test('Stop sends what was typed and forgets it; Enter in the title stops', async () => {
-  const { nodes, sent, session } = popup({ draft: { title: 'Board is empty', description: '', recording: 's1' }, recording: true });
+  const { nodes, sent, session } = popup({ draft: { title: 'Board is empty', description: '', recording: ['s1'] }, recording: true });
   await settle();
   // The draft kept from a popup closed before, for this recording.
   assert.equal(nodes.title.value, 'Board is empty');
@@ -150,7 +156,7 @@ test('Stop sends what was typed and forgets it; Enter in the title stops', async
 
 test('a draft left by a recording stopped elsewhere is not shown for the next one', async () => {
   // Stopped from the CLI with the popup closed; a new recording (s2) started since.
-  const { nodes, session, state } = popup({ draft: { title: 'Old title', description: 'Old', recording: 's1' }, recording: true });
+  const { nodes, session, state } = popup({ draft: { title: 'Old title', description: 'Old', recording: ['s1'] }, recording: true });
   state.recordings = ['s2'];
   await settle();
   assert.equal(nodes.title.value, '');
@@ -167,6 +173,36 @@ test('what was typed is dropped once the recording ends anywhere but the popup',
   state.recording = false;
   state.recordings = [];
   nodes.start.click();
+  await settle();
+  assert.equal(nodes.title.value, '');
+  assert.equal(session.has('stopDetails'), false);
+});
+
+test('the title and description fields take as much as is sent, so a paste is redacted before it is cut', async () => {
+  const { MAX_DETAILS_TITLE, MAX_DETAILS_DESCRIPTION } = await import('../src/messages.js');
+  const html = readFileSync(new URL('../popup/popup.html', import.meta.url), 'utf8');
+  assert.match(html, new RegExp(`<input id="title"[^>]* maxlength="${MAX_DETAILS_TITLE}"`));
+  assert.match(html, new RegExp(`<textarea id="description"[^>]* maxlength="${MAX_DETAILS_DESCRIPTION}"`));
+});
+
+test('the draft stays while the recording gains or loses a tab, and goes with it', async () => {
+  const { nodes, session, state, refresh } = popup({ draft: { title: 'Board is empty', description: '', recording: ['s1'] }, recording: true });
+  await settle();
+  assert.equal(nodes.title.value, 'Board is empty');
+  // `stepcast start` records another tab: s1 and s2.
+  state.recordings = ['s1', 's2'];
+  refresh();
+  await settle();
+  assert.equal(nodes.title.value, 'Board is empty');
+  // The first tab closes: s2 alone, still the same recording.
+  state.recordings = ['s2'];
+  refresh();
+  await settle();
+  assert.equal(nodes.title.value, 'Board is empty');
+  assert.deepEqual([...session.get('stopDetails').recording], ['s2']);
+  // Stopped elsewhere, and a new recording (s3) started: the draft is gone.
+  state.recordings = ['s3'];
+  refresh();
   await settle();
   assert.equal(nodes.title.value, '');
   assert.equal(session.has('stopDetails'), false);
