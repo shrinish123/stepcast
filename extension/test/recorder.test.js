@@ -14,6 +14,7 @@ import {
   Recorder,
   SHOW_SECRETS,
   LET_GO_HOT,
+  COPIES_OFF,
   LOG_OFF,
   NOT_STARTED,
   QUIETED,
@@ -4054,5 +4055,144 @@ test("a worker running already when followed has its console from its copies: it
   host.sent = [];
   emitFrom(null, 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: 'from its copy', timestamp: Date.now(), workerId: 'T-W1' } });
   assert.deepEqual(host.sent.filter((m) => m.method === 'Log.entryAdded').map((m) => m.params.entry.text), ['from its copy']);
+  await recorder.stopAll();
+});
+
+// Chrome's copies of a worker's console in its page's Log, matched with its own lines (#110).
+
+/** A worker's console line, as its own session sends it. */
+const workerLine = (text, timestamp = Date.now()) => ({ type: 'log', timestamp, args: [{ type: 'string', value: text }] });
+/** Chrome's copy of a line of the worker `W1` in the tab's Log. */
+const copyOf = (text, timestamp = Date.now()) => ({ entry: { source: 'worker', level: 'info', text, timestamp, workerId: 'T-W1' } });
+/** The copies the host got. */
+const copiesSent = (host) => host.sent.filter((m) => m.method === 'Log.entryAdded').map((m) => m.params.entry.text);
+
+/** A recorded worker W1 whose console budget is spent: its next line is left out. */
+async function spentWorker(host) {
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  attachChild('W1', 'worker', 'https://cdn.test/w.js');
+  await released('W1');
+  await until(() => recorder.sessions.get(7).children.get('W1').console === true);
+  for (let n = 0; n < 45; n += 1) emitFrom('W1', 'Runtime.consoleAPICalled', workerLine(`fill ${n}`));
+  return recorder;
+}
+
+test("a frame's Log turned off says so of each of its workers recorded only from their copies", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  attachChild('F1', 'iframe', 'https://widget.test/');
+  await released('F1');
+  // One running already when followed (from its copies), and one recorded from its own session.
+  attachChild('WC', 'worker', 'https://widget.test/a.js', { parent: 'F1', waiting: false });
+  attachChild('WR', 'worker', 'https://widget.test/b.js', { parent: 'F1' });
+  await Promise.all([until(() => childCommands('WC').includes('Network.enable')), released('WR')]);
+  await until(() => recorder.sessions.get(7).children.get('WR').console === true);
+  for (let n = 0; n < 200; n += 1) emitFrom('F1', 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: `copy ${n}`, workerId: 'T-OTHER' } });
+  const said = host.sent.filter((m) => m.method === 'Target.notRecorded');
+  assert.ok(said.some((m) => m.params.reason === LOG_OFF));
+  assert.match(LOG_OFF, /only from those copies/);
+  const off = said.filter((m) => m.params.reason === COPIES_OFF);
+  assert.equal(off.length, 1, 'only the worker recorded from its copies');
+  assert.deepEqual(off[0].params.stepcastTarget, { type: 'worker', origin: 'https://widget.test' });
+  await recorder.stopAll();
+});
+
+test("a line recorded just before a worker's console was turned off has its copy left out after", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  attachChild('W1', 'worker', 'https://cdn.test/hot.js');
+  await released('W1');
+  await until(() => recorder.sessions.get(7).children.get('W1').console === true);
+  emitFrom('W1', 'Runtime.consoleAPICalled', workerLine('saved draft'));
+  for (let n = 0; n < 150; n += 1) emitFrom('W1', 'Runtime.consoleAPICalled', workerLine(`hot ${n}`));
+  assert.equal(recorder.sessions.get(7).children.get('W1').console, 'off');
+  host.sent = [];
+  emitFrom(null, 'Log.entryAdded', copyOf('saved draft'));
+  emitFrom(null, 'Log.entryAdded', copyOf('after it was quieted'));
+  assert.deepEqual(copiesSent(host), ['after it was quieted']);
+  await recorder.stopAll();
+});
+
+test("a worker's line of objects left out has its copy, which reads them as Chrome writes them, stand in", async () => {
+  const host = fakeHost();
+  const recorder = await spentWorker(host);
+  host.sent = [];
+  emitFrom('W1', 'Runtime.consoleAPICalled', {
+    type: 'log',
+    timestamp: Date.now(),
+    args: [
+      { type: 'string', value: 'state' },
+      { type: 'object', className: 'Object', description: 'Object' },
+      { type: 'object', subtype: 'null', value: null },
+      { type: 'undefined' },
+    ],
+  });
+  assert.deepEqual(copiesSent(host), []);
+  emitFrom(null, 'Log.entryAdded', copyOf('state [object Object] null undefined'));
+  assert.deepEqual(copiesSent(host), ['state [object Object] null undefined']);
+  await recorder.stopAll();
+});
+
+test("a copy that comes before its worker's line waits for it: kept for a line left out, dropped for one recorded", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  attachChild('W1', 'worker', 'https://cdn.test/w.js');
+  await released('W1');
+  const child = recorder.sessions.get(7).children.get('W1');
+  await until(() => child.console === true);
+  child.since -= 60_000;
+  recorder.sessions.get(7).startedAt -= 60_000;
+  host.sent = [];
+  const t = Date.now();
+  emitFrom(null, 'Log.entryAdded', copyOf('recorded', t + 1));
+  emitFrom('W1', 'Runtime.consoleAPICalled', workerLine('recorded', t));
+  assert.deepEqual(copiesSent(host), []);
+  assert.equal(child.copies.copies.length, 0, 'its line took it');
+  for (let n = 0; n < 45; n += 1) emitFrom('W1', 'Runtime.consoleAPICalled', workerLine(`fill ${n}`));
+  host.sent = [];
+  // A copy made before a line of its text was logged is not its copy.
+  emitFrom(null, 'Log.entryAdded', copyOf('left out', t - 1000));
+  emitFrom(null, 'Log.entryAdded', copyOf('left out', t + 2));
+  assert.deepEqual(copiesSent(host), [], 'held');
+  emitFrom('W1', 'Runtime.consoleAPICalled', workerLine('left out', t));
+  assert.deepEqual(copiesSent(host), ['left out']);
+  assert.equal(child.copies.copies.length, 1, 'the earlier copy still waits');
+  await recorder.stopAll();
+});
+
+test("a left-out line whose copy never came does not make a later line of its text be recorded twice", async () => {
+  const host = fakeHost();
+  const recorder = await spentWorker(host);
+  const child = recorder.sessions.get(7).children.get('W1');
+  child.since -= 60_000;
+  const t = Date.now();
+  // Left out, and its copy never comes.
+  emitFrom('W1', 'Runtime.consoleAPICalled', workerLine('tick', t - 30_000));
+  // Budget back: the next one is recorded.
+  child.limits = new child.limits.constructor();
+  emitFrom('W1', 'Runtime.consoleAPICalled', workerLine('tick', t));
+  host.sent = [];
+  emitFrom(null, 'Log.entryAdded', copyOf('tick', t + 1));
+  assert.deepEqual(copiesSent(host), []);
+  assert.equal(child.copies.lines.filter((line) => line.key === 'tick').length, 0, 'the stale line is forgotten');
+  await recorder.stopAll();
+});
+
+test("copies held for lines that never come are kept once the worker's console is turned off", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  attachChild('W1', 'worker', 'https://cdn.test/hot.js');
+  await released('W1');
+  await until(() => recorder.sessions.get(7).children.get('W1').console === true);
+  host.sent = [];
+  emitFrom(null, 'Log.entryAdded', copyOf('in flight when quieted'));
+  assert.deepEqual(copiesSent(host), []);
+  for (let n = 0; n < 150; n += 1) emitFrom('W1', 'Runtime.consoleAPICalled', workerLine(`hot ${n}`));
+  assert.ok(copiesSent(host).includes('in flight when quieted'));
   await recorder.stopAll();
 });
