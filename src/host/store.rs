@@ -77,6 +77,10 @@ pub struct SessionMeta {
     /// the screenshots without covering any field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shots_uncovered: bool,
+    /// Screenshots that could not be written to the drive as the session
+    /// was saved, and were removed: the report shows them as missing.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub shots_lost: usize,
 }
 
 impl Default for SessionMeta {
@@ -89,6 +93,7 @@ impl Default for SessionMeta {
             replay: None,
             redacted: true,
             shots_uncovered: false,
+            shots_lost: 0,
         }
     }
 }
@@ -187,13 +192,32 @@ pub(super) fn flush_if_due(
 /// empty its cache (`F_FULLFSYNC`, several milliseconds each time): the
 /// caller's next `sync_all` does that once for all of them. On Linux `fsync`
 /// is durable by itself.
-fn sync_files(dir: &Path) -> std::io::Result<()> {
+///
+/// A file that cannot be handed over (a write deferred by the system that
+/// failed) is removed and returned, rather than failing the whole folder:
+/// one lost screenshot must not cost the session. A session never names a
+/// picture that may be partly written; its report shows it as missing.
+fn sync_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut lost = Vec::new();
     for entry in fs::read_dir(dir)? {
-        let file = File::open(entry?.path())?;
-        // SAFETY: fsync only takes a descriptor, which `file` keeps open for the call.
-        if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
-            return Err(std::io::Error::last_os_error());
+        let path = entry?.path();
+        if let Err(err) = fsync(&path) {
+            log::info(&format!(
+                "error: writing {}: {err}; leaving it out",
+                path.display()
+            ));
+            let _ = fs::remove_file(&path);
+            lost.push(path);
         }
+    }
+    Ok(lost)
+}
+
+fn fsync(path: &Path) -> std::io::Result<()> {
+    let file = File::open(path)?;
+    // SAFETY: fsync only takes a descriptor, which `file` keeps open for the call.
+    if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
@@ -455,7 +479,9 @@ impl OpenSession {
         // A session with a meta.json has every picture its events name. The
         // pictures go first: the sync of events.jsonl that follows empties
         // the drive's cache, so theirs does not have to.
-        sync_files(&self.dir.join(SHOTS_DIR)).context("writing the screenshots")?;
+        let lost = sync_files(&self.dir.join(SHOTS_DIR))
+            .context("writing the screenshots")?
+            .len();
         // Synced before meta.json is written: a session with a meta.json is complete.
         self.events.get_ref().sync_all().context("writing events.jsonl")?;
         let replay = self.replay.finish()?;
@@ -464,12 +490,13 @@ impl OpenSession {
         sync_dir(&self.dir.join(SHOTS_DIR));
         let meta = SessionMeta {
             redactions: self.redactor.count() - self.unsaved_redactions,
-            screenshots: self.screenshots,
+            screenshots: self.screenshots - lost.min(self.screenshots),
             dropped: self.dropped,
             child_events_dropped: self.child_dropped,
             replay,
             redacted: !self.redactor.is_off(),
             shots_uncovered: self.shots_uncovered,
+            shots_lost: lost,
         };
         write_atomic(&self.dir.join(META_FILE), &serde_json::to_vec_pretty(&meta)?)
             .context("writing meta.json")?;
@@ -2426,13 +2453,29 @@ mod tests {
     }
 
     #[test]
-    fn a_session_whose_screenshots_cannot_be_synced_is_not_complete() {
+    fn a_screenshot_that_cannot_be_synced_is_left_out_of_a_complete_session() {
         let tmp = tempfile::tempdir().unwrap();
         let mut store = SessionStore::new(tmp.path().to_path_buf());
         store.handle(start("s1")).unwrap();
         // A picture that cannot be opened to sync it, even by root.
         let lost = tmp.path().join("s1").join(SHOTS_DIR).join("0001.webp");
-        std::os::unix::fs::symlink(tmp.path().join("missing"), lost).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("missing"), &lost).unwrap();
+        store.handle(end("s1")).unwrap();
+        // The session is saved without it, and says so.
+        assert!(lost.symlink_metadata().is_err());
+        let meta: SessionMeta =
+            serde_json::from_slice(&fs::read(tmp.path().join("s1").join(META_FILE)).unwrap()).unwrap();
+        assert_eq!(meta.shots_lost, 1);
+    }
+
+    #[test]
+    fn a_session_whose_screenshots_folder_cannot_be_read_is_not_complete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path().to_path_buf());
+        store.handle(start("s1")).unwrap();
+        let shots = tmp.path().join("s1").join(SHOTS_DIR);
+        fs::remove_dir_all(&shots).unwrap();
+        fs::write(&shots, "not a folder").unwrap();
         let err = format!("{:#}", store.handle(end("s1")).unwrap_err());
         assert!(err.contains("writing the screenshots"), "{err}");
         // meta.json is what says a session is complete.

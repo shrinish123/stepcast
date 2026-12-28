@@ -8,10 +8,31 @@ use stepcast::redact::{Redactor, Verdict};
 const RECORDED_EVENTS_JS: &str = include_str!("../extension/src/recorded-events.js");
 const FIXTURE: &str = include_str!("fixtures/extension-protocol.json");
 const MESSAGES_JS: &str = include_str!("../extension/src/messages.js");
+const MANIFEST: &str = include_str!("../extension/manifest.json");
 
-/// The protocol and the fixture as they were when the protocol was last
-/// raised; see [`a_changed_fixture_is_a_reason_to_raise_the_protocol`].
-const PINNED_FIXTURE: (u32, u64) = (8, 18323869178934533696);
+/// What a change to the messages has to be pinned with: the protocol, the
+/// extension's manifest version, the fixture's digest and the digest of the
+/// messages between the page scripts or offscreen document and the worker.
+/// See [`a_changed_fixture_is_a_reason_to_raise_the_protocol`].
+#[derive(Debug, PartialEq)]
+struct Pinned {
+    protocol: u32,
+    manifest_version: &'static str,
+    fixture: u64,
+    page_messages: u64,
+}
+
+/// As they were when the protocol was last raised.
+const PINNED: Pinned = Pinned {
+    protocol: 8,
+    manifest_version: "0.1.7",
+    fixture: 18323869178934533696,
+    page_messages: 1835728449828932790,
+};
+/// The protocol and manifest version [`PINNED`] had before: raising the
+/// protocol without the manifest version fails, as only a new version makes
+/// Chrome replace a stale worker without a click.
+const PINNED_BEFORE: (u32, &str) = (8, "0.1.7");
 
 /// The names in `RECORDED_EVENTS`. Every entry must be a plain quoted string,
 /// so a list this parser cannot read fails the test instead of shrinking it.
@@ -149,19 +170,75 @@ fn digest(bytes: &[u8]) -> u64 {
     })
 }
 
+/// The extension's manifest version.
+fn manifest_version() -> &'static str {
+    let line = MANIFEST
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("\"version\": \""))
+        .expect("a \"version\" in extension/manifest.json");
+    line.split('"').next().unwrap()
+}
+
+/// The object literals the page scripts, the offscreen document and the
+/// worker send each other (`{ stepcast: 'step', ... }`), with their
+/// whitespace taken out, in the order of the files and of the file.
+fn page_messages() -> Vec<String> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("extension");
+    let literal = regex::Regex::new(r"\{\s*stepcast:\s*'[a-z-]+'[^}]*\}").unwrap();
+    let mut found = Vec::new();
+    for folder in ["content", "offscreen", "src"] {
+        let mut files: Vec<_> = std::fs::read_dir(root.join(folder))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "js"))
+            .collect();
+        files.sort();
+        for path in files {
+            let code = std::fs::read_to_string(&path).unwrap();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            for message in literal.find_iter(&code) {
+                let text: String = message.as_str().split_whitespace().collect();
+                found.push(format!("{folder}/{name}: {text}"));
+            }
+        }
+    }
+    found
+}
+
 /// A reminder, as the protocol is raised by hand: the fixture pins every
-/// message, so a change to it is usually a change to a message, which an
-/// extension or a host of the old protocol would not understand.
+/// message between the extension and the host, and [`page_messages`] those
+/// between the page scripts or offscreen document and the worker, so a
+/// change to them is usually a change to a message, which an extension or a
+/// host of the old protocol would not understand. A raised protocol needs a
+/// new manifest version too.
 #[test]
 fn a_changed_fixture_is_a_reason_to_raise_the_protocol() {
-    let now = (PROTOCOL, digest(FIXTURE.as_bytes()));
+    let messages = page_messages();
+    assert!(messages.len() >= 8, "{messages:#?}");
+    let now = Pinned {
+        protocol: PROTOCOL,
+        manifest_version: manifest_version(),
+        fixture: digest(FIXTURE.as_bytes()),
+        page_messages: digest(messages.join("\n").as_bytes()),
+    };
     assert_eq!(
-        now, PINNED_FIXTURE,
-        "tests/fixtures/extension-protocol.json changed. If a message between the extension and \
-         the host changed, raise PROTOCOL in src/protocol.rs, extension/src/messages.js, \
-         extension/content/*.js and the fixture's hellos. Then, or if no message changed, set \
-         PINNED_FIXTURE to the new (protocol, digest)"
+        now,
+        PINNED,
+        "a message changed: tests/fixtures/extension-protocol.json (between the extension and \
+         the host), or one of these, between the page scripts or offscreen document and the \
+         worker:\n{}\nIf a message changed, raise PROTOCOL in src/protocol.rs, \
+         extension/src/messages.js, extension/content/*.js and the fixture's hellos, and the \
+         version in extension/manifest.json. Then, or if no message changed, set PINNED to the \
+         new values (and PINNED_BEFORE to the protocol and version PINNED had)",
+        messages.join("\n")
     );
+    if PINNED.protocol != PINNED_BEFORE.0 {
+        assert_ne!(
+            PINNED.manifest_version, PINNED_BEFORE.1,
+            "PROTOCOL was raised without the version in extension/manifest.json, which is what \
+             makes Chrome replace a stale worker without a click"
+        );
+    }
 }
 
 #[test]

@@ -31,6 +31,21 @@ pub fn info(message: &str) {
     }
 }
 
+/// [`info`], from a thread of its own: for the paths that must answer the
+/// CLI even when the data folder hangs, as `host.log` sits in it too (a
+/// hung disk, a FIFO left in its place). Lines logged this way may land
+/// after ones logged later.
+pub fn info_detached(message: &str) {
+    if let Some(path) = LOG_FILE.get() {
+        append_detached(path, message, MAX_LOG_BYTES);
+    }
+}
+
+fn append_detached(path: &Path, message: &str, max_bytes: u64) {
+    let (path, message) = (path.to_path_buf(), message.to_string());
+    std::thread::spawn(move || append(&path, &message, max_bytes));
+}
+
 fn append(path: &Path, message: &str, max_bytes: u64) {
     if fs::metadata(path).is_ok_and(|meta| meta.len() >= max_bytes) {
         let _ = fs::rename(path, path.with_extension("log.1"));
@@ -110,6 +125,22 @@ mod tests {
         append(&path, "line", MAX_LOG_BYTES);
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_detached_line_does_not_wait_for_a_log_that_blocks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("host.log");
+        // Opening a FIFO to write blocks until someone reads it, as a hung disk would.
+        let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: mkfifo only reads the path, which `fifo` keeps alive for the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let asked = std::time::Instant::now();
+        append_detached(&path, "stuck", MAX_LOG_BYTES);
+        assert!(asked.elapsed() < std::time::Duration::from_millis(500));
+        // The line still arrives once the log can be written.
+        let line = fs::read_to_string(&path).unwrap();
+        assert!(line.ends_with("stuck\n"), "{line}");
     }
 
     #[test]

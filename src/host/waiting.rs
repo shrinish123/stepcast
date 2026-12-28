@@ -2,7 +2,6 @@
 //! waits for the session it asked for to begin, `stop` for the sessions it
 //! ended to be saved.
 
-use super::NOTHING_RECORDED;
 use crate::protocol::{ControlResponse, FailedSession, RequestId};
 use std::collections::VecDeque;
 use std::sync::mpsc::Sender;
@@ -240,16 +239,16 @@ impl Waiting {
     }
 
     /// Answers each waiting `stop` for which `done` says its sessions have
-    /// all ended; one with nothing to list is told nothing was recorded.
+    /// all ended; one with nothing to list is told `nothing`.
     /// `ended` is the session whose end asks: it answers no `stop` that was
     /// asked after it.
-    pub fn answer_stops(&mut self, ended: &str, done: impl Fn(&[String]) -> bool) {
+    pub fn answer_stops(&mut self, ended: &str, nothing: &str, done: impl Fn(&[String]) -> bool) {
         let (ready, waiting) = std::mem::take(&mut self.stop)
             .into_iter()
             .partition(|w| !w.ended_before(ended) && done(&w.sessions));
         self.stop = waiting;
         let nothing = ControlResponse::Error {
-            message: NOTHING_RECORDED.into(),
+            message: nothing.into(),
         };
         for waiter in ready {
             waiter.answer(&nothing);
@@ -265,9 +264,11 @@ impl Waiting {
 
     /// Ends the wait of the `stop` request `id` with what ended while it
     /// waited, plus `unfinished` of the sessions it still waits for and of
-    /// those in `unbuilt`, whose reports are being built. `None`, leaving
-    /// nothing to answer it with, when it was answered already or no session
-    /// has ended since it was asked.
+    /// those in `unbuilt`, whose reports are being built. A session still
+    /// recording is listed even when nothing ended, so the CLI is told what
+    /// to do about it, and an agent sees `stopped: false` rather than an
+    /// error. `None`, leaving nothing to answer it with, when it was
+    /// answered already or there is nothing to list.
     pub fn take_partial(
         &mut self,
         id: WaitId,
@@ -277,9 +278,6 @@ impl Waiting {
         let at = self.stop.iter().position(|w| w.id == id)?;
         let mut waiter = self.stop.remove(at);
         let ended: Vec<&String> = unbuilt.iter().filter(|s| !waiter.ended_before(s)).collect();
-        if waiter.saved.is_empty() && waiter.failed.is_empty() && ended.is_empty() {
-            return None;
-        }
         // Those that started after it was asked are not in its sessions.
         let later = ended.into_iter().filter(|s| !waiter.sessions.contains(s));
         let listed: Vec<_> = waiter
@@ -365,7 +363,7 @@ mod tests {
         let id = waiting.next_id();
         waiting.wait_for_stop(id, two, vec!["b".into()], vec!["a".into()]);
         waiting.stop_failed(&failed("b"));
-        waiting.answer_stops("b", |_| true);
+        waiting.answer_stops("b", "nothing", |_| true);
         assert_eq!(
             first.try_recv().unwrap(),
             ControlResponse::Stopped {

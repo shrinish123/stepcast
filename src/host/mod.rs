@@ -89,6 +89,9 @@ const MAX_COUNTED_SESSIONS: usize = 256;
 /// The answer to a request that needs a recording when there is none.
 pub(crate) const NOTHING_RECORDED: &str = "nothing is being recorded";
 
+/// The reason of a session the extension ended because it was asked to.
+const STOPPED: &str = "stopped";
+
 /// Set by the first thread to [`leave`]: only that one ends the process.
 static LEAVING: AtomicBool = AtomicBool::new(false);
 
@@ -259,8 +262,8 @@ fn describe_extension(version: &str, protocol: u32) -> String {
 
 /// Several Chrome profiles share one control socket: the first host to
 /// start serves it.
-const ANOTHER_PROFILE: &str =
-    "With several Chrome profiles, the extension connected may be another profile's";
+const ANOTHER_PROFILE: &str = "With several Chrome profiles, the extension connected may be another \
+     profile's: click Reload on stepcast in every profile that has it, or close the other profiles.";
 
 /// What is wrong with the extension of manifest `version` and `protocol`,
 /// for people: `None` when it is this host's [`PROTOCOL`]. An extension
@@ -335,7 +338,15 @@ pub(crate) struct Host {
     /// (all but `--no-redact`), until their session-start: one that says
     /// redaction is off anyway is recorded with it on.
     redacted_starts: std::collections::HashSet<WaitId>,
+    /// Why the last recording ended, when the extension ended it by itself
+    /// (an out-of-date worker, a closed tab), or the last error it sent with
+    /// no request to answer: until a session starts, a request that finds
+    /// nothing recorded is told (see [`Host::nothing_recorded`]).
+    last_end: Option<String>,
 }
+
+/// The most of [`Host::last_end`] kept.
+const MAX_LAST_END: usize = 512;
 
 /// `start` requests noted in [`Host::redacted_starts`] at most; past it the
 /// oldest unanswered ones (abandoned) are forgotten, all at once.
@@ -354,7 +365,30 @@ impl Host {
             failures: Failures::default(),
             extension: Extension::Unknown,
             redacted_starts: std::collections::HashSet::new(),
+            last_end: None,
         }
+    }
+
+    /// What a request that needs a recording is told when there is none:
+    /// [`NOTHING_RECORDED`], with why the last one ended when the extension
+    /// ended it by itself, as nothing else would say so.
+    pub fn nothing_recorded(&self) -> String {
+        match &self.last_end {
+            Some(why) => format!("{NOTHING_RECORDED} (last from the extension: {why})"),
+            None => NOTHING_RECORDED.to_string(),
+        }
+    }
+
+    /// Notes why the last recording ended, or what went wrong, for
+    /// [`Host::nothing_recorded`]: redacted and cut short, as it comes from
+    /// the extension.
+    fn note_last_end(&mut self, why: &str) {
+        let (short, cut) = shorten(why, MAX_LAST_END);
+        let mut why = self.log_redactor.redact_text(short);
+        if cut {
+            why.push_str("...");
+        }
+        self.last_end = Some(why);
     }
 
     /// Notes that the `start` `id` asked for redaction on (`redact`), so its
@@ -433,7 +467,7 @@ impl Host {
     pub fn require_recording(&self) -> Result<()> {
         self.check_connected()?;
         if !self.is_recording() {
-            bail!("{NOTHING_RECORDED}");
+            bail!("{}", self.nothing_recorded());
         }
         Ok(())
     }
@@ -771,6 +805,7 @@ impl Host {
                 }
                 let response = match &started {
                     Ok(()) => {
+                        self.last_end = None;
                         self.note_mismatch(&session, t);
                         self.waiting.session_started(&session);
                         ControlResponse::Ok {
@@ -786,7 +821,16 @@ impl Host {
                 }
                 started.map(|()| None)
             }
-            FromExtension::SessionEnd { ref session, .. } => {
+            FromExtension::SessionEnd {
+                ref session,
+                ref reason,
+                ..
+            } => {
+                // A recording `stop` or the popup ended needs no word later.
+                if reason != STOPPED && self.store.is_open(session) {
+                    let why = reason.clone();
+                    self.note_last_end(&why);
+                }
                 let session = session.clone();
                 self.session_end(session, msg)
             }
@@ -947,8 +991,9 @@ impl Host {
     /// sessions have all ended and have their reports built: `stop` ends
     /// every recorded tab, and is answered once the last one is saved.
     fn answer_stop_if_idle(&mut self, ended: &str) {
+        let nothing = self.nothing_recorded();
         let (store, building) = (&self.store, &self.building);
-        self.waiting.answer_stops(ended, |sessions| {
+        self.waiting.answer_stops(ended, &nothing, |sessions| {
             !sessions
                 .iter()
                 .any(|s| store.is_open(s) || building.iter().any(|d| session_name(d) == *s))
@@ -972,6 +1017,9 @@ impl Host {
         log::info(&format!("extension error: {}", log::quote(&message)));
         if cut {
             message.push_str("...");
+        }
+        if request.is_none() {
+            self.note_last_end(&message);
         }
         self.waiting
             .answer_start(request, &ControlResponse::Error { message });
@@ -1138,12 +1186,26 @@ pub(crate) fn lock_within<T: ?Sized>(mutex: &Mutex<T>, wait: Duration) -> Option
 /// caught; it leaves the outbox poisoned, since a frame may be cut short,
 /// and every later message fails as if the extension had gone.
 pub(crate) fn send(outbox: &Outbox, msg: &ToExtension) -> Result<()> {
+    send_unless(outbox, msg, || false).map(drop)
+}
+
+/// [`send`], unless `cancelled` says otherwise once the outbox is free:
+/// a request that gave up waiting for the outbox must not have its command
+/// delivered later. Whether it was sent.
+pub(crate) fn send_unless(
+    outbox: &Outbox,
+    msg: &ToExtension,
+    cancelled: impl FnOnce() -> bool,
+) -> Result<bool> {
     // The guard is taken inside the closure, so that a panic poisons the lock.
     panic::catch_unwind(AssertUnwindSafe(|| {
         let mut out = outbox
             .lock()
             .map_err(|_| anyhow!("an earlier message to the extension was cut short"))?;
-        framing::write(&mut *out, msg)
+        if cancelled() {
+            return Ok(false);
+        }
+        framing::write(&mut *out, msg).map(|()| true)
     }))
     .unwrap_or_else(|_| Err(anyhow!("the host panicked writing to the extension")))
 }
@@ -1869,6 +1931,40 @@ mod tests {
     }
 
     #[test]
+    fn nothing_recorded_says_why_the_extension_ended_the_last_recording() {
+        let (_tmp, _paths, mut host, outbox) = setup();
+        host.on_extension_message(start("s1"), &outbox).unwrap();
+        let reason = "the stepcast app speaks another protocol; click Reload on stepcast";
+        let ended = FromExtension::SessionEnd {
+            session: "s1".into(),
+            t: 2.0,
+            reason: reason.into(),
+        };
+        host.on_extension_message(ended, &outbox).unwrap();
+        let err = format!("{:#}", host.require_recording().unwrap_err());
+        assert_eq!(
+            err,
+            format!("{NOTHING_RECORDED} (last from the extension: {reason})")
+        );
+        // A recording that was stopped, after a new one started, needs no word.
+        host.on_extension_message(start("s2"), &outbox).unwrap();
+        host.on_extension_message(end("s2"), &outbox).unwrap();
+        assert_eq!(host.nothing_recorded(), NOTHING_RECORDED);
+        // Nor does an error that answers a request; one that answers none does.
+        let error = |request| FromExtension::Error {
+            error: "no tab matches".into(),
+            request,
+        };
+        host.on_extension_message(error(Some(7)), &outbox).unwrap();
+        assert_eq!(host.nothing_recorded(), NOTHING_RECORDED);
+        host.on_extension_message(error(None), &outbox).unwrap();
+        assert!(
+            host.nothing_recorded()
+                .ends_with("(last from the extension: no tab matches)")
+        );
+    }
+
+    #[test]
     fn stop_with_nothing_recorded_is_answered_when_a_refused_tab_ends() {
         let (_tmp, _paths, mut host, outbox) = setup();
         assert!(host.on_extension_message(start("../refused"), &outbox).is_err());
@@ -2388,7 +2484,12 @@ mod tests {
             message.contains("update it to the checkout this app was installed from, then click Reload"),
             "{message}"
         );
-        assert!(message.contains("another profile's"), "{message}");
+        assert!(
+            message.contains(
+                "click Reload on stepcast in every profile that has it, or close the other profiles."
+            ),
+            "{message}"
+        );
         assert_eq!(protocol_mismatch("0.1.1", Some(PROTOCOL)), None);
     }
 
@@ -2444,7 +2545,17 @@ mod tests {
             self.written.extend_from_slice(buf);
             let mut input = Cursor::new(&self.written);
             if let Ok(Some(msg)) = framing::read::<ToExtension>(&mut input) {
-                let open = self.host.lock().unwrap().check_extension().is_some();
+                // `try_lock`: written under the host lock, as must never
+                // happen again, the test fails instead of hanging.
+                let host = match self.host.try_lock() {
+                    Ok(host) => host,
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        panic!("the answer to the hello was written under the host lock")
+                    }
+                    Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                };
+                let open = host.check_extension().is_some();
+                drop(host);
                 self.checked.lock().unwrap().push((msg, open));
                 self.written.clear();
             }
