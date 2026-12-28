@@ -33,6 +33,19 @@ import {
 import { base64ToBytes, bytesToBase64 } from '../src/screenshots.js';
 
 /**
+ * How long a stop waits for the stop event of a recorder an error already
+ * stopped, whose last piece comes before it, before ending the video anyway.
+ */
+export const ENDED_FALLBACK_MS = 2000;
+
+/**
+ * How long a stop waits for the last frame to be written again before it
+ * stops the recorder anyway: a track that never takes it must not keep the
+ * video from ending.
+ */
+export const LAST_FRAME_WAIT_MS = 500;
+
+/**
  * @typedef {object} Platform
  * @property {typeof MediaRecorder} MediaRecorder
  * @property {(constraints: object) => Promise<MediaStream>} getUserMedia
@@ -65,6 +78,10 @@ class Video {
     this.framesOut = 0;
     /** Wall-clock time the first screencast frame was written. */
     this.firstFrameAt = null;
+    /** Whether the recorder has started (its start event). */
+    this.started = false;
+    /** Ends the video should a recorder already stopped by an error never fire its stop. */
+    this.endTimer = null;
   }
 }
 
@@ -168,7 +185,10 @@ export class Encoder {
       track.onended = () => this.stop(video.session, 'the tab capture ended');
     }
     return new Promise((resolve, reject) => {
-      recorder.onstart = () => resolve(video.firstFrameAt ?? this.platform.now());
+      recorder.onstart = () => {
+        video.started = true;
+        resolve(video.firstFrameAt ?? this.platform.now());
+      };
       try {
         recorder.start(TIMESLICE_MS);
       } catch (error) {
@@ -214,15 +234,19 @@ export class Encoder {
     );
   }
 
-  /** Writes `bitmap` as the frame at this moment, and again REPEAT_FRAME_MS later if no other comes. */
+  /**
+   * Writes `bitmap` as the frame at this moment, and again REPEAT_FRAME_MS
+   * later if no other comes. Resolves once the track has taken it.
+   */
   writeFrame(video, bitmap) {
     video.firstFrameAt ??= this.platform.now();
     // The recorder counts time from the first frame's timestamp.
-    video.frames(bitmap, Math.round(this.platform.monotonic() * 1000)).catch(() => {});
+    const written = video.frames(bitmap, Math.round(this.platform.monotonic() * 1000)).catch(() => {});
     clearTimeout(video.repeatTimer);
     if (!video.stopReason) {
       video.repeatTimer = setTimeout(() => this.writeFrame(video, bitmap), REPEAT_FRAME_MS);
     }
+    return written;
   }
 
   /** Stops encoding; the last piece and then the end go to the worker. */
@@ -230,16 +254,40 @@ export class Encoder {
     const video = this.videos.get(session);
     if (!video || video.stopReason) return;
     video.stopReason = reason;
-    // The last frame again, so the video lasts until about now; the encoder
-    // may stop before it takes this one, so a still screencast can end up
-    // to REPEAT_FRAME_MS early.
-    if (video.lastFrame) this.writeFrame(video, video.lastFrame);
-    if (video.recorder && video.recorder.state !== 'inactive') {
-      video.recorder.stop();
-    } else if (video.recorder) {
+    const { recorder } = video;
+    if (recorder && recorder.state !== 'inactive') {
+      // The last frame again, so the video lasts until about now. The
+      // recorder stops only once the track has taken it: stopped at once, it
+      // could stop before, and a still screencast end up to REPEAT_FRAME_MS early.
+      const written = video.lastFrame ? this.writeFrame(video, video.lastFrame) : null;
+      if (written) {
+        let timer;
+        const late = new Promise((resolve) => (timer = setTimeout(resolve, LAST_FRAME_WAIT_MS)));
+        Promise.race([written, late]).then(() => {
+          clearTimeout(timer);
+          this.stopRecorder(recorder);
+        });
+      } else this.stopRecorder(recorder);
+    } else if (recorder && !video.started) {
+      // It never started, so no stop event will come.
       this.ended(video);
+    } else if (recorder) {
+      // An encoder error stopped it already: its last piece and then its
+      // stop event are still to come, and the stop ends the video. Ending it
+      // now would put the end ahead of that piece, which the worker drops.
+      video.endTimer = setTimeout(() => this.ended(video), ENDED_FALLBACK_MS);
     }
     // Not recording yet: `start` gives up once it sees the reason.
+  }
+
+  /** Stops `recorder` unless it stopped meanwhile (an error); its stop event ends the video. */
+  stopRecorder(recorder) {
+    if (recorder.state === 'inactive') return;
+    try {
+      recorder.stop();
+    } catch {
+      // Already stopping.
+    }
   }
 
   /** The recorder has handed over its last piece. */
@@ -255,6 +303,7 @@ export class Encoder {
 
   release(video) {
     clearTimeout(video.repeatTimer);
+    clearTimeout(video.endTimer);
     for (const track of video.stream?.getTracks() ?? []) {
       track.onended = null;
       track.stop();

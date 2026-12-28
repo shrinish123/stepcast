@@ -10,7 +10,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Size at which the log is moved aside and a new one started.
@@ -29,6 +30,48 @@ pub fn info(message: &str) {
     if let Some(path) = LOG_FILE.get() {
         append(path, message, MAX_LOG_BYTES);
     }
+}
+
+/// [`info`], from a thread of its own: for the paths that must answer the
+/// CLI even when the data folder hangs, as `host.log` sits in it too (a
+/// hung disk, a FIFO left in its place). Lines logged this way may land
+/// after ones logged later.
+pub fn info_detached(message: &str) {
+    if let Some(path) = LOG_FILE.get() {
+        append_detached(path, message, MAX_LOG_BYTES);
+    }
+}
+
+/// How many lines [`info_detached`] has not written yet.
+static PENDING: Mutex<usize> = Mutex::new(0);
+static WRITTEN: Condvar = Condvar::new();
+
+fn append_detached(path: &Path, message: &str, max_bytes: u64) {
+    let (path, message) = (path.to_path_buf(), message.to_string());
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    std::thread::spawn(move || {
+        append(&path, &message, max_bytes);
+        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        WRITTEN.notify_all();
+    });
+}
+
+/// Waits, up to `wait`, for the lines [`info_detached`] has yet to write,
+/// so that a host on its way out does not lose them. Whether none is left.
+pub fn wait_for_detached(wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    while *pending > 0 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        pending = WRITTEN
+            .wait_timeout(pending, left)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+    true
 }
 
 fn append(path: &Path, message: &str, max_bytes: u64) {
@@ -110,6 +153,24 @@ mod tests {
         append(&path, "line", MAX_LOG_BYTES);
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_detached_line_does_not_wait_for_a_log_that_blocks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("host.log");
+        // Opening a FIFO to write blocks until someone reads it, as a hung disk would.
+        let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: mkfifo only reads the path, which `fifo` keeps alive for the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let asked = std::time::Instant::now();
+        append_detached(&path, "stuck", MAX_LOG_BYTES);
+        assert!(asked.elapsed() < std::time::Duration::from_millis(500));
+        // The line still arrives once the log can be written.
+        let line = fs::read_to_string(&path).unwrap();
+        assert!(line.ends_with("stuck\n"), "{line}");
+        // A host on its way out waits for it.
+        assert!(wait_for_detached(Duration::from_secs(5)));
     }
 
     #[test]
