@@ -11,6 +11,23 @@ export const COPY_WAIT_MS = 10_000;
 const COPY_SLACK_MS = 50;
 /** Lines, and copies, waiting for their other half, of one worker, at most. */
 export const MAX_WAITING = 500;
+/** The characters of a line's text it is matched by, at most: past that, its length stands for the rest. */
+export const KEY_CHARS = 200;
+
+/**
+ * The text Chrome's copy of a worker's own console event has, for those it
+ * copies: a console call (see copyText), or an exception, copied as
+ * "Uncaught Error: message"; null for others.
+ */
+export function lineText(method, params) {
+  if (method === 'Runtime.consoleAPICalled') return copyText(params);
+  if (method === 'Runtime.exceptionThrown') {
+    const details = params?.exceptionDetails;
+    const text = typeof details?.text === 'string' ? details.text : '';
+    return details?.exception ? `${text} ${argText(details.exception)}` : text;
+  }
+  return null;
+}
 
 /**
  * The text Chrome puts in a worker's Log copy of a console call (V8's
@@ -94,12 +111,19 @@ function arrayText(arg) {
 }
 
 /**
- * What a line and its copy are matched by: their text, any "[object …]" in
- * it as one, as a class instance's tag (its own, or "Object") is not in its
- * RemoteObject.
+ * What a line and its copy are matched by: the first line of their text,
+ * without the "Uncaught" Chrome puts before an exception (once, or twice
+ * in a copy), any "[object …]" in it as one, as a class instance's tag
+ * (its own, or "Object") is not in its RemoteObject; at most KEY_CHARS of
+ * it, and its length.
  */
 export function copyKey(text) {
-  return String(text ?? '').replace(/\[object [^\]]*\]/g, '[object]');
+  const key = String(text ?? '')
+    .split('\n')[0]
+    .replace(/^(?:Uncaught\s+)+/, '')
+    .replace(/\[object [^\]]*\]/g, '[object]')
+    .trimEnd();
+  return key.length > KEY_CHARS ? `${key.slice(0, KEY_CHARS)}…${key.length}` : key;
 }
 
 /**
@@ -157,9 +181,15 @@ export class CopyLedger {
     if (this.copies.length > MAX_WAITING) this.copies.shift();
   }
 
-  /** The copies held, given up: their lines will not come. */
-  flush() {
+  /** The copies held, given up: their lines will not come. Those held past COPY_WAIT_MS were dropped already. */
+  flush(now) {
+    this.forgetOld(now);
     return this.copies.splice(0).map((copy) => copy.held);
+  }
+
+  /** Whether nothing waits. */
+  empty() {
+    return this.lines.length === 0 && this.copies.length === 0;
   }
 
   /** The lines waiting are given up: their copies will not come. */

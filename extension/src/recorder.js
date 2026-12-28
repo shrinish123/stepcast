@@ -112,7 +112,7 @@ import { PAGE_STATES, Settler } from './settle.js';
 import { TimeoutError, withTimeout } from './timing.js';
 import { VideoCapture } from './video.js';
 import { ShotSkipped, VisibleTabCapture } from './visible-tab.js';
-import { CopyLedger, copyText } from './worker-copies.js';
+import { COPY_WAIT_MS, CopyLedger, lineText } from './worker-copies.js';
 
 /**
  * The response bodies the page's renderer keeps for the debugger
@@ -774,6 +774,8 @@ class Session {
     /** ExtraInfo events on the tab's session of requests not seen start yet, by request id (see holdExtra). */
     this.heldExtra = new Map();
     this.heldExtraTimer = null;
+    /** Forgets the workers' lines and copies that waited too long for each other (see sweepCopies). */
+    this.copiesTimer = null;
     /** Notices left out past MAX_NOT_RECORDED, said in a count at the end. */
     this.notRecordedSuppressed = 0;
     /** Whether Chrome follows the tab's frames and workers (Target.setAutoAttach answered). */
@@ -1484,8 +1486,12 @@ export class Recorder {
    * was left out by its budget: the copy stands in. The two come through
    * different sessions, in either order: a copy that comes before its line
    * is held, `carrier` with it, until its line comes (see onWorkerLine),
-   * the worker's console is turned off, or COPY_WAIT_MS passed. A line
-   * recorded before the console was turned off still has its copy left out.
+   * also once the worker's console is turned off, as the lines on their
+   * way still come; one whose line never matches (a value its RemoteObject
+   * does not tell) is dropped after COPY_WAIT_MS (see sweepCopies), as its
+   * line was recorded. Only if the worker's Runtime could not be enabled
+   * are the copies held sent: no line of it comes. A line recorded before
+   * the console was turned off still has its copy left out.
    * Otherwise the copy is all there is of the line (a worker past the cap,
    * one not followed yet, one whose console is off or failed), and kept
    * (see admitsCopy). The host masks a copy's text as console arguments
@@ -1505,6 +1511,7 @@ export class Recorder {
       if (line === 'recorded') return false;
       if (line === null && (child.console === true || child.console === 'pending')) {
         child.copies.hold(entry?.text, at, { entry, carrier }, now);
+        this.sweepCopies(session);
         return false;
       }
       break;
@@ -1559,9 +1566,32 @@ export class Recorder {
    * for a refused line kept in its place.
    */
   onWorkerLine(session, child, method, params, refused, now) {
-    if (child.type !== 'worker' || method !== 'Runtime.consoleAPICalled') return;
-    const held = child.copies.line(copyText(params), params?.timestamp, refused, now);
+    if (child.type !== 'worker') return;
+    const text = lineText(method, params);
+    if (text === null) return;
+    const held = child.copies.line(text, params?.timestamp ?? params?.exceptionDetails?.timestamp, refused, now);
     if (held && refused) this.postCopy(session, child, held, now);
+    else if (held === undefined) this.sweepCopies(session);
+  }
+
+  /**
+   * Forgets, every COPY_WAIT_MS while any wait, the lines and copies of
+   * the workers that waited that long for their other half (see
+   * CopyLedger): a held copy is dropped, its line taken as recorded.
+   */
+  sweepCopies(session) {
+    if (session.copiesTimer !== null) return;
+    session.copiesTimer = setTimeout(() => {
+      session.copiesTimer = null;
+      if (!this.isCurrent(session)) return;
+      const now = Date.now();
+      let waiting = false;
+      for (const child of session.children.values()) {
+        child.copies.forgetOld(now);
+        waiting ||= !child.copies.empty();
+      }
+      if (waiting) this.sweepCopies(session);
+    }, COPY_WAIT_MS);
   }
 
   /** Sends a held copy of `owner`'s line, as it is all there is of it, if admitsCopy keeps it. */
@@ -1572,10 +1602,10 @@ export class Recorder {
     this.postConsole(session, now, 'Log.entryAdded', { entry }, carrier);
   }
 
-  /** The copies held for `child`'s lines, which will not come (its console is off or failed), are sent as all there is of them. */
+  /** The copies held for `child`'s lines, which will not come (its Runtime could not be enabled), are sent as all there is of them. */
   releaseCopies(session, child) {
     const now = Date.now();
-    for (const held of child.copies.flush()) this.postCopy(session, child, held, now);
+    for (const held of child.copies.flush(now)) this.postCopy(session, child, held, now);
   }
 
   /** The children that sent anything in the last ACTIVE_MS, at least 1, among which their budgets are shared. */
@@ -1618,11 +1648,16 @@ export class Recorder {
       return;
     }
     if (CONSOLE_EVENTS.has(method)) {
-      if (child.console === 'off') return;
       // What it logged before it was followed, which enabling its domains
       // sends again, is left out, as the tab's is before its recording.
       const at = params?.timestamp ?? params?.entry?.timestamp;
       if (Number.isFinite(at) && at < child.since) return;
+      if (child.console === 'off') {
+        // A worker's lines on their way as it was turned off: left out, but
+        // the copies Chrome made of them, held or to come, stand in.
+        if (!isWorkerCopy(method, params)) this.onWorkerLine(session, child, method, params, true, now);
+        return;
+      }
       // Chrome copies the console of a worker it starts into its Log too, as
       // text: kept only where the worker's own console is not recorded (see
       // keepsCopy).
@@ -1777,8 +1812,6 @@ export class Recorder {
       // It stays off: turning it on again makes Chrome send its whole
       // console again, thousands of old lines, which held up the page's own.
       this.childLeftOut(session, child, child.type === 'iframe' ? QUIETED_FRAME : QUIETED);
-      // Its lines that had not come will not: the copies held for them stand in.
-      this.releaseCopies(session, child);
       // Its Log is off too: copies of its own workers' console no longer come.
       this.copiesOff(session, child);
     } else if (
@@ -2951,6 +2984,8 @@ export class Recorder {
   cancelTimers(session) {
     clearTimeout(session.heldExtraTimer);
     session.heldExtraTimer = null;
+    clearTimeout(session.copiesTimer);
+    session.copiesTimer = null;
     session.settler.cancel();
     clearTimeout(session.pendingInject);
     session.pendingInject = null;

@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { COPY_WAIT_MS, CopyLedger, MAX_WAITING, copyKey, copyText } from '../src/worker-copies.js';
+import { COPY_WAIT_MS, CopyLedger, KEY_CHARS, MAX_WAITING, copyKey, copyText, lineText } from '../src/worker-copies.js';
 
 const text = (...args) => copyText({ args });
 
@@ -68,6 +68,33 @@ test('a ledger keeps MAX_WAITING lines and copies at most', () => {
     ledger.hold(`c${n}`, n, n, 0);
   }
   assert.equal(ledger.lines.length, MAX_WAITING);
-  assert.equal(ledger.flush().length, MAX_WAITING);
-  assert.deepEqual(ledger.flush(), []);
+  assert.equal(ledger.flush(0).length, MAX_WAITING);
+  assert.deepEqual(ledger.flush(0), []);
+  assert.ok(ledger.lines.every((line) => line.key.length <= KEY_CHARS + 8));
+});
+
+test("an exception reads as Chrome's copy of it does: \"Uncaught\" and its message, without the stack", () => {
+  const thrown = (exception, text = 'Uncaught') => ({ exceptionDetails: { text, exception } });
+  const error = { type: 'object', subtype: 'error', className: 'TypeError', description: 'TypeError: x is null\n    at f (w.js:2:3)' };
+  assert.equal(lineText('Runtime.exceptionThrown', thrown(error)), 'Uncaught TypeError: x is null');
+  assert.equal(copyKey(lineText('Runtime.exceptionThrown', thrown(error))), copyKey('Uncaught TypeError: x is null'));
+  assert.equal(copyKey('Uncaught Uncaught TypeError: x is null'), copyKey('TypeError: x is null'));
+  assert.equal(lineText('Runtime.exceptionThrown', thrown({ type: 'string', value: 'plain' })), 'Uncaught plain');
+  assert.equal(lineText('Runtime.exceptionThrown', { exceptionDetails: { text: 'Uncaught Error: late' } }), 'Uncaught Error: late');
+  assert.equal(lineText('Log.entryAdded', { entry: { text: 'x' } }), null);
+});
+
+test('a long line is matched by its start and its length, so an entry stays small', () => {
+  const long = 'x'.repeat(100_000);
+  assert.ok(copyKey(long).length <= KEY_CHARS + 8);
+  assert.equal(copyKey(long), copyKey(`${long}\nsecond line`));
+  assert.notEqual(copyKey(long), copyKey(`${long}y`));
+});
+
+test('flush gives up nothing that waited past COPY_WAIT_MS', () => {
+  const ledger = new CopyLedger();
+  ledger.hold('old', 1, 'old', 0);
+  ledger.hold('new', 1, 'new', COPY_WAIT_MS);
+  assert.deepEqual(ledger.flush(COPY_WAIT_MS + 1), ['new']);
+  assert.equal(ledger.empty(), true);
 });

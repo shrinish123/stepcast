@@ -4182,17 +4182,52 @@ test("a left-out line whose copy never came does not make a later line of its te
   await recorder.stopAll();
 });
 
-test("copies held for lines that never come are kept once the worker's console is turned off", async () => {
+test("a copy held when the worker's console is turned off stands in for its line still on its way; one never matched is dropped", async () => {
   const host = fakeHost();
   const recorder = new Recorder(host);
   await recorder.start(tab());
   attachChild('W1', 'worker', 'https://cdn.test/hot.js');
   await released('W1');
-  await until(() => recorder.sessions.get(7).children.get('W1').console === true);
+  const session = recorder.sessions.get(7);
+  const child = session.children.get('W1');
+  await until(() => child.console === true);
   host.sent = [];
-  emitFrom(null, 'Log.entryAdded', copyOf('in flight when quieted'));
-  assert.deepEqual(copiesSent(host), []);
+  const t = Date.now();
+  emitFrom(null, 'Log.entryAdded', copyOf('in flight when quieted', t + 1));
+  // An array of objects, which its RemoteObject does not tell: its line never matches.
+  emitFrom(null, 'Log.entryAdded', copyOf('[object Object],[object Object]', t + 1));
+  for (let n = 0; n < 150; n += 1) emitFrom('W1', 'Runtime.consoleAPICalled', workerLine(`hot ${n}`, t));
+  assert.equal(child.console, 'off');
+  assert.deepEqual(copiesSent(host), [], 'still held');
+  emitFrom('W1', 'Runtime.consoleAPICalled', workerLine('in flight when quieted', t));
+  assert.deepEqual(copiesSent(host), ['in flight when quieted']);
+  assert.notEqual(session.copiesTimer, null, 'swept');
+  child.copies.forgetOld(Date.now() + 11_000);
+  assert.equal(child.copies.copies.length, 0, 'the unmatched copy is dropped, never sent');
+  assert.deepEqual(copiesSent(host), ['in flight when quieted']);
+  await recorder.stopAll();
+  assert.equal(session.copiesTimer, null);
+});
+
+test("a worker's exception has Chrome's \"Uncaught\" copy of it left out, also once its console is turned off", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  attachChild('W1', 'worker', 'https://cdn.test/hot.js');
+  await released('W1');
+  const child = recorder.sessions.get(7).children.get('W1');
+  await until(() => child.console === true);
+  const exception = (message) => ({
+    timestamp: Date.now(),
+    exceptionDetails: { text: 'Uncaught', exception: { type: 'object', subtype: 'error', className: 'Error', description: `Error: ${message}\n    at w.js:1:1` } },
+  });
+  const errorCopy = (text) => ({ entry: { source: 'worker', level: 'error', text, timestamp: Date.now(), workerId: 'T-W1' } });
+  emitFrom('W1', 'Runtime.exceptionThrown', exception('first'));
   for (let n = 0; n < 150; n += 1) emitFrom('W1', 'Runtime.consoleAPICalled', workerLine(`hot ${n}`));
-  assert.ok(copiesSent(host).includes('in flight when quieted'));
+  assert.equal(child.console, 'off');
+  host.sent = [];
+  emitFrom(null, 'Log.entryAdded', errorCopy('Uncaught Error: first'));
+  emitFrom(null, 'Log.entryAdded', errorCopy('Uncaught Error: after'));
+  assert.deepEqual(copiesSent(host), ['Uncaught Error: after']);
   await recorder.stopAll();
 });
