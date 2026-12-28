@@ -1828,7 +1828,8 @@ test('the debugging banner cancelled still ends the recording', async () => {
   const recorder = new Recorder(host, { reattachDelayMs: 0 });
   await recorder.start(tab());
   for (const listener of fake.detaches) listener({ tabId: 7 }, 'canceled_by_user');
-  assert.equal(host.sent.at(-1).reason, 'canceled_by_user');
+  // Its end waits for the page's disarm, which hands back the replay's last batch.
+  await until(() => host.sent.at(-1)?.reason === 'canceled_by_user');
   for (let i = 0; i < 10; i += 1) await tick();
   assert.equal(fake.calls.filter(([call]) => call === 'attach').length, 1, 'never attached again');
 });
@@ -2758,6 +2759,56 @@ test('a replay recorder that arms after the page disarm is told to stop at its f
   await stopping;
   assert.deepEqual(host.types().slice(-3), ['replay', 'shot', 'session-end']);
   assert.equal(host.sent.at(-2).label, 'end');
+});
+
+test("after the debugging banner is cancelled, the replay's last batch goes to the host before the session's end", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  fake.scriptResult = (injection) => (injection.func?.name === 'disarmPage' ? [{ frameId: 0, result: batch(3) }] : []);
+  for (const listener of fake.detaches) listener({ tabId: 7 }, 'canceled_by_user');
+  await until(() => host.types().at(-1) === 'session-end');
+  fake.scriptResult = null;
+  assert.deepEqual(host.types().slice(-2), ['replay', 'session-end']);
+  assert.equal(host.sent.at(-2).seq, 3);
+  assert.equal(host.sent.at(-1).reason, 'canceled_by_user');
+});
+
+test('a batch that comes while the page is disarmed is taken, and its recorder told to stop', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  const disarming = deferred();
+  fake.scriptGate = (injection) => (injection.func?.name === 'disarmPage' ? disarming.promise : undefined);
+  const stopping = recorder.stopAll();
+  await until(() => fake.scripts.some((script) => script.func?.name === 'disarmPage'));
+  // A recorder that armed late, after the disarm ran in the page: told to
+  // stop at once, not only once the disarm has answered.
+  assert.deepEqual(recorder.onReplay(7, 0, batch(0)), { recording: false, replay: true });
+  disarming.resolve();
+  fake.scriptGate = null;
+  await stopping;
+  assert.deepEqual(host.sent.filter((m) => m.type === 'replay').map((m) => m.seq), [0]);
+  assert.equal(host.types().at(-1), 'session-end');
+});
+
+test('the start screenshot does not wait for the replay recorder to be injected', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  const injecting = deferred();
+  fake.scriptGate = (injection) => (scriptKind(injection) === 'replay' ? injecting.promise : undefined);
+  const started = recorder.start(tab());
+  await until(() => shots(host).includes('start'));
+  let done = false;
+  started.then(() => {
+    done = true;
+  });
+  for (let i = 0; i < 10; i += 1) await tick();
+  assert.equal(done, false, 'the start still resolves with the page recorded for the replay');
+  injecting.resolve();
+  fake.scriptGate = null;
+  await started;
+  await recorder.stopAll();
 });
 
 test('a domain enable that fails because Chrome detached the debugger falls back, even before the detach event', async () => {

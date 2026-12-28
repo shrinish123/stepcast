@@ -68,6 +68,11 @@ const KEPT_SEGMENTS: usize = 4;
 /// Batches of a segment held while one before them is still on its way;
 /// past this, the one awaited is taken as lost.
 const HELD_BATCHES: usize = 4;
+/// Bytes of JSON a segment holds that way at most; past this, too, the one
+/// awaited is taken as lost. A batch can be one large snapshot (up to 8 Mi
+/// UTF-16 units in content/replay.js), so the count alone let the segments
+/// hold over a hundred MiB.
+const HELD_BYTES: usize = 16 << 20;
 /// Longest segment name the extension sends.
 const MAX_SEGMENT_ID: usize = 64;
 
@@ -77,8 +82,10 @@ struct Segment {
     /// The batch expected next.
     next_seq: u64,
     page: ReplayPage,
-    /// Batches that came before the one expected, by number.
-    held: BTreeMap<u64, Vec<Value>>,
+    /// Batches that came before the one expected, by number, and their size in bytes of JSON.
+    held: BTreeMap<u64, (Vec<Value>, usize)>,
+    /// The bytes of JSON of the batches held.
+    held_bytes: usize,
     /// Whether a batch of it was lost.
     broken: bool,
 }
@@ -96,6 +103,7 @@ impl Segment {
             next_seq: 0,
             page: ReplayPage::new(),
             held: BTreeMap::new(),
+            held_bytes: 0,
             broken: false,
         }
     }
@@ -114,9 +122,18 @@ impl Segment {
             self.broken = true;
             return Vec::new();
         }
-        self.held.insert(seq, events);
+        // Only a batch that waits is measured.
+        let bytes = if seq == self.next_seq {
+            0
+        } else {
+            serde_json::to_vec(&events).map_or(0, |json| json.len())
+        };
+        if let Some((_, before)) = self.held.insert(seq, (events, bytes)) {
+            self.held_bytes -= before;
+        }
+        self.held_bytes += bytes;
         let mut ready = self.take_in_turn(false);
-        if self.held.len() > HELD_BATCHES {
+        while self.held.len() > HELD_BATCHES || self.held_bytes > HELD_BYTES {
             // The batch awaited is lost: go on from the first one held.
             self.next_seq = *self.held.keys().next().expect("held is not empty");
             self.broken = true;
@@ -130,13 +147,15 @@ impl Segment {
     /// have ends it: nothing after it can be in turn.
     fn take_in_turn(&mut self, after_gap: bool) -> Vec<Ready> {
         let mut ready = Vec::new();
-        while let Some(events) = self.held.remove(&self.next_seq) {
+        while let Some((events, bytes)) = self.held.remove(&self.next_seq) {
+            self.held_bytes -= bytes;
             ready.push(Ready {
                 after_gap: after_gap && ready.is_empty(),
                 events,
             });
             let Some(next) = self.next_seq.checked_add(1) else {
                 self.held.clear();
+                self.held_bytes = 0;
                 break;
             };
             self.next_seq = next;
@@ -515,6 +534,28 @@ mod tests {
         let expected: Vec<u64> = [1, 1].into_iter().chain(2..=HELD_BATCHES as u64 + 2).collect();
         assert_eq!(times(tmp.path()), expected);
         assert_eq!(meta.broken_segments, 0);
+    }
+
+    #[test]
+    fn the_batch_awaited_is_given_up_once_the_batches_held_pass_their_bytes() {
+        let mut segment = Segment::new("a");
+        assert_eq!(segment.arrive(0, vec![scroll(1)]).len(), 1);
+        let large = |t: u64| {
+            vec![json!({"type": 3, "timestamp": t, "data": {"source": 3, "pad": "x".repeat(HELD_BYTES / 2)}})]
+        };
+        // Batch 1 is late; the first large batch after it is held, the
+        // second passes the bytes held, far below the number of batches.
+        assert!(segment.arrive(2, large(2)).is_empty());
+        let ready = segment.arrive(3, large(3));
+        assert_eq!(ready.len(), 2);
+        assert!(ready[0].after_gap && !ready[1].after_gap);
+        assert_eq!(
+            (segment.held.len(), segment.held_bytes, segment.next_seq),
+            (0, 0, 4)
+        );
+        // A small batch in turn is not held, nor measured.
+        assert_eq!(segment.arrive(4, vec![scroll(5)]).len(), 1);
+        assert_eq!(segment.held_bytes, 0);
     }
 
     #[test]

@@ -381,6 +381,37 @@ test('an answer that the replay is full or the tab not recorded stops the record
   assert.equal(other.record.running, false);
 });
 
+test('an answer that the tab is not recorded sends what was queued since before it stops', async () => {
+  const page = loadPage();
+  page.runtime.reply = { recording: false, replay: true };
+  page.tickFlush();
+  // More happens in the page before the answer comes.
+  page.record.emit({ type: 3, data: { source: 2 }, timestamp: 5 });
+  await tick();
+  assert.equal(page.record.running, false);
+  assert.deepEqual(plain(page.batches.map((b) => b.seq)), [0, 1]);
+  assert.deepEqual(plain(page.batches[1].events.map((e) => e.timestamp)), [5]);
+  // A full replay takes nothing more.
+  const full = loadPage();
+  full.runtime.reply = { recording: true, replay: false };
+  full.tickFlush();
+  full.record.emit({ type: 3, data: { source: 2 }, timestamp: 5 });
+  await tick();
+  assert.equal(full.record.running, false);
+  assert.equal(full.batches.length, 1);
+});
+
+test('two injections that land after the recording ended leave its answer to stop in force', async () => {
+  const page = loadPage();
+  page.runtime.reply = { recording: false };
+  page.tickFlush();
+  // The second of two injections still on their way when the disarm ran.
+  page.inject();
+  await tick();
+  assert.equal(page.record.calls.length, 1);
+  assert.equal(page.record.running, false);
+});
+
 test('a page put in the back/forward cache stops, and a new injection after its restore starts again', () => {
   const page = loadPage();
   page.fire('pagehide', { persisted: true });

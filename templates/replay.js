@@ -4,7 +4,15 @@
   // just before it, and the step the replay is at is marked while it plays.
   const panel = document.getElementById('replay');
   const packed = document.getElementById('replay-events');
-  if (!panel || !packed || typeof rrwebReplay === 'undefined') {
+  if (!panel || !packed) {
+    return;
+  }
+  if (typeof rrwebReplay === 'undefined') {
+    // rrweb did not load: say so, not "Loading the replay…" for ever.
+    const status = panel.querySelector('.replay-status');
+    if (status) {
+      status.textContent = 'The replay could not be played.';
+    }
     return;
   }
   const stage = panel.querySelector('.replay-stage');
@@ -563,6 +571,7 @@
       }
     };
     player.now = () => fromReplay(replayer.getCurrentTime());
+    player.end = () => fromReplay(totalTime);
     player.pause = () => {
       replayer.pause();
       setButton();
