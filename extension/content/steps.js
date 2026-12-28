@@ -60,7 +60,7 @@
   // PROTOCOL in src/messages.js, which this classic script cannot import:
   // sent with each message, so a service worker older than this file is
   // found out. test/protocol.test.js keeps the copies equal.
-  const PROTOCOL = 8;
+  const PROTOCOL = 9;
 
   // What an element is called and whether its value is secret, shared with
   // content/replay.js so the steps and the replay mask the same fields.

@@ -407,6 +407,11 @@ impl ReplayLog {
         Ok((self.segments.len() - 1, written))
     }
 
+    /// Whether the replay reached its size limit and saves no more.
+    pub(super) fn stopped(&self) -> bool {
+        self.writer.meta.stopped_at.is_some()
+    }
+
     /// Writes what is buffered to disk.
     pub(super) fn flush(&mut self, now: Instant) -> Result<()> {
         if let Some(file) = &mut self.writer.file {

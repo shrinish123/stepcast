@@ -429,6 +429,65 @@ struct Placed {
     parent: Option<u64>,
 }
 
+/// The maps and sets of a page's nodes, by rrweb's node id. A large
+/// snapshot looks each node up several times (where it is, whether it is
+/// masked, in an editor), and std's SipHash took a quarter of its
+/// redaction; [`IdHash`] mixes an id in a few instructions.
+type IdMap<V> = HashMap<u64, V, IdHash>;
+type IdSet = HashSet<u64, IdHash>;
+
+/// Hashes node ids: an id with a key drawn once per process, through
+/// splitmix64's finalizer. The page picks the ids, so the key keeps a page
+/// from choosing ids that all fall in one bucket; the finalizer is a
+/// bijection, so two ids never hash alike.
+#[derive(Debug, Clone, Copy)]
+struct IdHash {
+    key: u64,
+}
+
+impl Default for IdHash {
+    fn default() -> Self {
+        static KEY: LazyLock<u64> = LazyLock::new(|| {
+            use std::hash::{BuildHasher, Hasher};
+            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+            hasher.write_u64(0x5354_4550_4341_5354);
+            hasher.finish()
+        });
+        Self { key: *KEY }
+    }
+}
+
+impl std::hash::BuildHasher for IdHash {
+    type Hasher = IdHasher;
+
+    fn build_hasher(&self) -> IdHasher {
+        IdHasher(self.key)
+    }
+}
+
+/// See [`IdHash`]. Only ids are hashed with it; other input is folded in a
+/// byte at a time, still keyed.
+struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+
+    fn write_u64(&mut self, id: u64) {
+        let mut x = self.0 ^ id;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        self.0 = x ^ (x >> 31);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 /// The most nodes a [`ReplayPage`] keeps, about 30 MB: a page's document is
 /// a few thousand, but a long session on one page that keeps adding and
 /// removing parts of it leaves behind the nodes inside each removed part,
@@ -451,16 +510,16 @@ const MAX_NODES: usize = 500_000;
 /// as when events were lost, until the next full snapshot.
 #[derive(Debug)]
 pub struct ReplayPage {
-    nodes: HashMap<u64, Placed>,
+    nodes: IdMap<Placed>,
     /// The elements marked `data-stepcast-mask`, now or before: a mark stays
     /// when the attribute is taken away or the element is moved.
-    marked: HashSet<u64>,
+    marked: IdSet,
     /// The form fields, buttons among them: what their attributes say, and
     /// whether what is typed into them is secret.
-    fields: HashMap<u64, Field>,
+    fields: IdMap<Field>,
     /// The ids of the fields known to be secret, so a removal looks at them
     /// only.
-    secret_ids: HashSet<u64>,
+    secret_ids: IdSet,
     /// The secret fields the page removed in the last [`REPLACE_WINDOW_MS`]:
     /// a field added with one's name or id, or where one was, takes its place
     /// (a show-password button that swaps the field), and is secret too.
@@ -470,7 +529,7 @@ pub struct ReplayPage {
     /// A node being added goes where a secret field was removed.
     adding_in_place: bool,
     /// The editors (`contenteditable`, not `false`), whose text is typed.
-    editors: HashSet<u64>,
+    editors: IdSet,
     /// The text in editors, held until it settles ([`editor`]).
     edits: editor::Edits,
     /// The secret fields the page removed, by node id: rrweb keeps a node's
@@ -542,14 +601,14 @@ impl ReplayPage {
 
     fn with_max_nodes(max_nodes: usize) -> Self {
         Self {
-            nodes: HashMap::new(),
-            marked: HashSet::new(),
-            fields: HashMap::new(),
-            secret_ids: HashSet::new(),
+            nodes: IdMap::default(),
+            marked: IdSet::default(),
+            fields: IdMap::default(),
+            secret_ids: IdSet::default(),
             replaced: Vec::new(),
             now: 0.0,
             adding_in_place: false,
-            editors: HashSet::new(),
+            editors: IdSet::default(),
             edits: editor::Edits::default(),
             secret_removed: HashSet::new(),
             secret_removed_order: std::collections::VecDeque::new(),
@@ -680,12 +739,12 @@ impl ReplayPage {
     /// Forgets the document, keeping only the editor text read before
     /// ([`ReplayPage::keep_held`]), which goes out with the next settled text.
     fn start_over(&mut self) {
-        self.nodes = HashMap::new();
-        self.marked = HashSet::new();
-        self.fields = HashMap::new();
-        self.secret_ids = HashSet::new();
+        self.nodes = IdMap::default();
+        self.marked = IdSet::default();
+        self.fields = IdMap::default();
+        self.secret_ids = IdSet::default();
         self.replaced = Vec::new();
-        self.editors = HashSet::new();
+        self.editors = IdSet::default();
         self.edits.start_over();
         self.secret_removed = HashSet::new();
         self.secret_removed_order = std::collections::VecDeque::new();
@@ -2235,6 +2294,25 @@ mod tests {
     use super::*;
     use crate::redact::MASK;
     use serde_json::json;
+
+    /// Node ids hash apart, the low bits too (where a table picks its
+    /// bucket), also for ids a page picked to differ in their high bits
+    /// only, which a hash that kept the id as it is would put in one bucket.
+    #[test]
+    fn node_ids_spread_over_the_buckets() {
+        use std::hash::BuildHasher;
+        let hash = IdHash::default();
+        for step in [1u64, 1 << 7, 1 << 32, 1 << 57] {
+            let buckets: HashSet<u64> = (0..1024u64).map(|i| hash.hash_one(i * step) & 2047).collect();
+            assert!(
+                buckets.len() > 600,
+                "step {step}: {} buckets of 1024",
+                buckets.len()
+            );
+        }
+        let hashes: HashSet<u64> = (0..100_000u64).map(|i| hash.hash_one(i)).collect();
+        assert_eq!(hashes.len(), 100_000);
+    }
 
     impl Redactor {
         /// [`Redactor::redact_css`] as it was before it stopped rebuilding

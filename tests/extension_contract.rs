@@ -11,7 +11,7 @@ const MESSAGES_JS: &str = include_str!("../extension/src/messages.js");
 
 /// The protocol and the fixture as they were when the protocol was last
 /// raised; see [`a_changed_fixture_is_a_reason_to_raise_the_protocol`].
-const PINNED_FIXTURE: (u32, u64) = (8, 18323869178934533696);
+const PINNED_FIXTURE: (u32, u64) = (9, 8533766448990225317);
 
 /// The names in `RECORDED_EVENTS`. Every entry must be a plain quoted string,
 /// so a list this parser cannot read fails the test instead of shrinking it.
@@ -98,9 +98,10 @@ fn to_extension_type(msg: &ToExtension) -> &'static str {
         ToExtension::Report { .. } => "report",
         ToExtension::ReportFailed { .. } => "report-failed",
         ToExtension::VideoStop { .. } => "video-stop",
+        ToExtension::ReplayStop { .. } => "replay-stop",
     }
 }
-const TO_EXTENSION_TYPES: [&str; 7] = [
+const TO_EXTENSION_TYPES: [&str; 8] = [
     "hello",
     "start",
     "stop",
@@ -108,6 +109,7 @@ const TO_EXTENSION_TYPES: [&str; 7] = [
     "report",
     "report-failed",
     "video-stop",
+    "replay-stop",
 ];
 
 /// The value of `export const PROTOCOL = N;` in messages.js.

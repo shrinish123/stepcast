@@ -126,6 +126,10 @@ export async function onHostMessage(raw) {
       case 'video-stop':
         await recorder.stopVideo(message.session, message.reason);
         break;
+      case 'replay-stop':
+        // The host saves no more of the replay: the page stops recording it.
+        recorder.stopReplay(message.session);
+        break;
       case 'report':
         await chrome.storage.local.remove('reportFailed');
         await chrome.storage.local.set({ lastReport: message.path });
