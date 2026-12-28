@@ -11,10 +11,10 @@ const SOURCE = readFileSync(new URL('../../templates/report.js', import.meta.url
 const part = SOURCE.slice(SOURCE.indexOf('// <player-helpers>'), SOURCE.indexOf('// </player-helpers>'));
 const helpers = {};
 vm.runInNewContext(
-  `${part}; Object.assign(out, { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment });`,
+  `${part}; Object.assign(out, { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment, nextStep, prevStep });`,
   { out: helpers, URL, URLSearchParams, String, Number, Math },
 );
-const { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment } = helpers;
+const { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment, nextStep, prevStep } = helpers;
 
 /** A focused element that matches `selectors` (a list of what closest() finds). */
 const focused = (...selectors) => ({
@@ -57,8 +57,10 @@ test('no shortcut with a modifier, held, or once a control took the key', () => 
     }
   }
   assert.equal(shortcut(key('ArrowRight', focused(), { defaultPrevented: true }), true), null, 'the marks or the tabs used it');
-  assert.equal(shortcut(key(' ', focused(), { repeat: true }), true), null);
-  assert.equal(shortcut(key('f', focused(), { repeat: true }), true), null);
+  // A held Space or F toggles once; its repeats are kept from the page (no scrolling) and do nothing.
+  assert.equal(shortcut(key(' ', focused(), { repeat: true }), true), 'held');
+  assert.equal(shortcut(key('f', focused(), { repeat: true }), true), 'held');
+  assert.equal(shortcut(key(' ', focused('video'), { repeat: true }), true), null, 'the video keeps its own');
   assert.equal(shortcut(key('.', focused(), { repeat: true }), true), 'forward');
   // Space presses a button focused from the keyboard; the video plays itself.
   assert.equal(shortcut(key(' ', focused('button')), true), null);
@@ -97,7 +99,7 @@ test('a linked moment is never before the moment copied: a step at 3115 ms opens
 test('?t= opens at its moment; anything else is ignored', () => {
   assert.equal(linkedMoment('?t=12.5'), 12_500);
   assert.equal(linkedMoment('?pane=info&t=0'), 0);
-  for (const bad of ['', '?t=', '?t=abc', '?t=-3', '?t=Infinity', '?t=%20', '?t=1e300', '?t=2e9']) {
+  for (const bad of ['', '?t=', '?t=abc', '?t=-3', '?t=Infinity', '?t=%20', '?t=1e300', '?t=2e9', '?t=0x10', '?t=1e3', '?t=.5', '?t=5.', '?t=+3']) {
     assert.equal(linkedMoment(bad), null, bad);
   }
   // What the link writes, it reads back.
@@ -106,4 +108,48 @@ test('?t= opens at its moment; anything else is ignored', () => {
 
 test('the clock reads as the replay\'s does', () => {
   assert.deepEqual([0, 12_900, 65_000, 3_725_000, -5].map(clockText), ['0:00', '0:12', '1:05', '1:02:05', '0:00']);
+});
+
+test('next goes to the first step past the playhead, or stays put after the last', () => {
+  const times = [1601, 2108, 3115, 4124];
+  assert.equal(nextStep(times, 0), 0);
+  assert.equal(nextStep(times, 1601), 1, 'at a step: the one after');
+  assert.equal(nextStep(times, 1600.5), 1, 'within a millisecond counts as at it');
+  assert.equal(nextStep(times, 2500), 2);
+  assert.equal(nextStep(times, 4124), -1);
+  assert.equal(nextStep([], 0), -1);
+});
+
+test('back goes to the step before the playhead, or the start before the first', () => {
+  const times = [1601, 2108, 3115, 4124];
+  // Paused: the last step before it, by over a millisecond.
+  assert.equal(prevStep(times, 3115, false, 1), 1, 'at a step: the one before');
+  assert.equal(prevStep(times, 3500, false, 1), 2, 'inside a step: its start');
+  assert.equal(prevStep(times, 1601, false, 1), -1, 'at the first: the start');
+  assert.equal(prevStep(times, 900, false, 1), -1, 'before the first: the start');
+  // Playing: a step passed less than half a second ago (scaled by speed) is passed over.
+  assert.equal(prevStep(times, 3400, true, 1), 1);
+  assert.equal(prevStep(times, 3700, true, 1), 2);
+  assert.equal(prevStep(times, 6000, true, 8), 0, 'at 8x, 4 s of the replay is half a second');
+  // Steps at one moment are passed over together.
+  assert.equal(prevStep([1000, 2000, 2000, 2000, 3000], 2000, false, 1), 0);
+});
+
+test('pressed again and again, back walks every step to the start, and next every step to the end', () => {
+  const times = [1601, 2108, 2108, 3115, 4124];
+  let at = 5000;
+  const back = [];
+  for (let i = 0; i < 6; i += 1) {
+    const index = prevStep(times, at, false, 1);
+    at = index < 0 ? 0 : times[index];
+    back.push(at);
+  }
+  assert.deepEqual(back, [4124, 3115, 2108, 1601, 0, 0]);
+  const forward = [];
+  for (let i = 0; i < 6; i += 1) {
+    const index = nextStep(times, at);
+    if (index >= 0) at = times[index];
+    forward.push(at);
+  }
+  assert.deepEqual(forward, [1601, 2108, 3115, 4124, 4124, 4124]);
 });

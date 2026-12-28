@@ -112,13 +112,9 @@
     }
     const target = event.target;
     const action = { ' ': 'toggle', ArrowLeft: 'prev', ArrowRight: 'next', ',': 'back', '.': 'forward', f: 'fullscreen', F: 'fullscreen' }[event.key] ?? null;
-    // A held Space or F would play and pause, or go in and out, over and over.
-    if (event.repeat && (action === 'toggle' || action === 'fullscreen')) {
-      return null;
-    }
     // On the position bar every key is the player's; its arrows go from step to step.
     if (target?.closest?.('input[type="range"]')) {
-      return action;
+      return held(event, action);
     }
     // The video's own controls take Space and the arrows; a button focused
     // from the keyboard is pressed with Space.
@@ -128,7 +124,16 @@
     if ((action === 'prev' || action === 'next') && target?.closest?.('video')) {
       return null;
     }
-    return action;
+    return held(event, action);
+  }
+
+  /**
+   * A held Space or F would play and pause, or go in and out, over and
+   * over: its repeats do nothing ('held'), but stay the player's, so the
+   * page does not scroll either.
+   */
+  function held(event, action) {
+    return event.repeat && (action === 'toggle' || action === 'fullscreen') ? 'held' : action;
   }
 
   /**
@@ -147,12 +152,33 @@
     return Math.ceil(Math.max(0, ms) / 100) * 100;
   }
 
-  /** The moment `?t=` asks for, in ms, or null. */
+  /** The moment `?t=` asks for, in ms, or null: plain decimal seconds only (not `0x10` or `1e3`). */
   function linkedMoment(search) {
     const t = new URLSearchParams(search).get('t');
-    const seconds = t === null || t.trim() === '' ? NaN : Number(t);
+    const seconds = t !== null && /^\d+(\.\d+)?$/.test(t) ? Number(t) : NaN;
     // Past about 30 years is no recording's moment (and 1e300 s is Infinity in ms).
     return Number.isFinite(seconds) && seconds >= 0 && seconds <= 1e9 ? seconds * 1000 : null;
+  }
+
+  /** The step after the playhead: the index of the first of `times` past `now` (by over 1 ms), or -1 to stay put. */
+  function nextStep(times, now) {
+    return times.findIndex((at) => at > now + 1);
+  }
+
+  /**
+   * The step back from `now`: the index of the last of `times` before it,
+   * or -1 for the start (0 ms). While playing, a step the playhead passed
+   * less than half a second ago (as the reader sees it: `speed` times more
+   * of the replay) is passed over, so back goes to the one before; steps at
+   * one moment are passed over together.
+   */
+  function prevStep(times, now, playing, speed) {
+    const allowance = playing ? 500 * speed : 1;
+    let index = times.length - 1;
+    while (index >= 0 && times[index] >= now - allowance) {
+      index -= 1;
+    }
+    return index;
   }
   // </player-helpers>
 
@@ -641,6 +667,11 @@
    * as it plays. A pinned row stays marked while the player plays up to it,
    * or stands at its moment (another row may share it).
    */
+  // Where the last skip went, when the player could not go there: a video
+  // starts after the recording, so a step before its first frame lands on
+  // that frame. Back from there walks on from the step, not from the frame.
+  let clamped = null;
+
   const moved = (id, at, playing, first = false) => {
     if (opening.delete(id) && !playing) {
       first = true;
@@ -648,8 +679,11 @@
     if (id !== shown || !Number.isFinite(at)) {
       return;
     }
+    // Held at its first frame by a skip to a step before it (see skip()):
+    // the caption and the steps say the step the reader went to.
+    const held = !playing && clamped !== null && Math.abs(at - clamped.landed) <= 1;
     lastAt = at;
-    showMoment(id, at);
+    showMoment(id, held ? clamped.at : at);
     if (playing) {
       engage();
     }
@@ -661,7 +695,7 @@
       }
     }
     if (pinnedUntil !== null) {
-      const before = playing ? at < pinnedUntil : Math.abs(at - pinnedUntil) <= 0.5;
+      const before = playing ? at < pinnedUntil : Math.abs(at - pinnedUntil) <= 0.5 || (held && pinnedUntil === clamped.at);
       if (before) {
         return;
       }
@@ -701,6 +735,8 @@
     }
     wanted = at;
     pinnedUntil = at;
+    // A skip says again if the player clamped it; any other seek starts afresh.
+    clamped = null;
     opening.clear();
     if (players.size > 0) {
       engage();
@@ -840,10 +876,15 @@
     const width = box.clientWidth;
     const place = (at) => (at - range.from) / (range.to - range.from);
     const inside = ({ at }) => place(at) >= 0 && place(at) <= 1;
-    const ticks = stepRows.filter(inside).map(({ at }) => {
+    // A step's tick shows the step, as its row does; the row is how the
+    // keyboard gets there, so the tick is only for the pointer.
+    const ticks = stepRows.filter(inside).map(({ at, row }) => {
       const tick = document.createElement('span');
       tick.className = 'player-tick';
       tick.style.left = `${place(at) * 100}%`;
+      tick.title = `${row.querySelector('.seek')?.textContent ?? clockText(at)} ${stepText(row)}`;
+      tick.setAttribute('aria-hidden', 'true');
+      tick.addEventListener('click', () => seek(at, { row }));
       return tick;
     });
     const visible = problemRows.filter(inside);
@@ -924,7 +965,11 @@
     }
     panel.querySelector('.player-prev')?.addEventListener('click', () => skip(-1));
     panel.querySelector('.player-next')?.addEventListener('click', () => skip(1));
-    panel.querySelector('.player-fullscreen')?.addEventListener('click', () => fullscreen(player));
+    const fullscreenButton = panel.querySelector('.player-fullscreen');
+    if (fullscreenButton && !document.fullscreenEnabled) {
+      fullscreenButton.hidden = true;
+    }
+    fullscreenButton?.addEventListener('click', () => fullscreen(player));
     panel.querySelector('.player-link')?.addEventListener('click', () => copyLink());
     showMoment(id, player.now());
   };
@@ -957,9 +1002,10 @@
    * if it was. Back from just past a step goes to the one before it, as a
    * second press would otherwise land on the same step.
    */
-  // The step the last skip went to, and when, for presses close together.
-  let lastSkip = null;
-  const SKIP_CHAIN_MS = 1200;
+  /**
+   * Goes to the step before (`-1`) or after (`1`) the playhead, playing on
+   * if it was (nextStep and prevStep choose it).
+   */
   const skip = (direction) => {
     const player = players.get(shown);
     const now = player?.now();
@@ -967,30 +1013,24 @@
       return;
     }
     const resume = player.playing?.() ?? false;
-    // Presses close together walk from the step the last one went to, not
-    // from the playhead, which at 8× has already played past it again.
-    const recent = lastSkip !== null && performance.now() - lastSkip.time < SKIP_CHAIN_MS;
-    const from = recent ? lastSkip.at : now;
-    let next = null;
+    const clampedFrom = clamped !== null && Math.abs(now - clamped.landed) <= 1 ? clamped.at : null;
+    const from = clampedFrom ?? now;
+    let at;
+    let row = null;
     if (direction > 0) {
-      next = stepRows.find(({ at }) => at > from + 0.5) ?? null;
-    } else {
-      // Back goes to the start of the step the playhead is in, or to the
-      // one before when it is just past that start: half a second as the
-      // reader sees it while playing (more of the replay at 8×), else none.
-      let index = lastAtOrBefore(stepTimes, from);
-      const allowance = resume && !recent ? 500 * (player.rate?.() ?? 1) : 0.5;
-      if (index >= 0 && from - stepTimes[index] < allowance) {
-        index -= 1;
+      const index = nextStep(stepTimes, from);
+      if (index < 0) {
+        return;
       }
-      next = stepRows[index] ?? null;
+      ({ at, row } = stepRows[index]);
+    } else {
+      const index = prevStep(stepTimes, from, resume && clampedFrom === null, player.rate?.() ?? 1);
+      ({ at, row } = index >= 0 ? stepRows[index] : { at: 0, row: null });
     }
-    const target = next ?? (direction > 0 ? null : stepRows[0]);
-    if (!target) {
-      return;
-    }
-    lastSkip = { at: target.at, time: performance.now() };
-    seek(target.at, { play: false, row: target.row });
+    seek(at, { play: false, row });
+    // Where the player went, when it clamped the moment.
+    const floor = player.range?.()?.from;
+    clamped = Number.isFinite(floor) && at < floor ? { at, landed: floor } : null;
     if (resume) {
       player.play?.();
     }
@@ -1290,6 +1330,11 @@
       const onStep = row.matches('.timeline li') && !event.target.closest('a, button, summary, input, label');
       if (onSeek || onStep) {
         seek(Number(row.dataset.at), { row });
+        // A step chosen to play hands the keys to the player (Space pauses
+        // it); a click anywhere else in a pane keeps them in the pane.
+        if (row.matches('.timeline li') && devtools.contains(document.activeElement)) {
+          document.activeElement.blur();
+        }
       }
     });
   }
@@ -1543,14 +1588,27 @@
       };
       video.addEventListener('durationchange', known);
       video.addEventListener('timeupdate', showProgress);
-      track?.addEventListener('click', (event) => {
+      // Pressed and dragged, it scrubs as it goes.
+      const scrubTo = (event) => {
         const range = player.range();
-        if (!range || event.target.closest('.player-problem')) {
+        if (!range) {
           return;
         }
         const box = track.getBoundingClientRect();
         const share = Math.min(1, Math.max(0, (event.clientX - box.left) / box.width));
         seek(range.from + share * (range.to - range.from), { play: false });
+      };
+      track?.addEventListener('pointerdown', (event) => {
+        if (event.button !== 0 || event.target.closest('.player-problem, .player-tick')) {
+          return;
+        }
+        track.setPointerCapture(event.pointerId);
+        scrubTo(event);
+      });
+      track?.addEventListener('pointermove', (event) => {
+        if (track.hasPointerCapture(event.pointerId)) {
+          scrubTo(event);
+        }
       });
       video.addEventListener('seeked', () => {
         if (measuring) {

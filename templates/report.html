@@ -338,7 +338,10 @@
      and a red dot on it for problems, one dot with a count for those close
      together. */
   .player-marks { position: absolute; left: 0; right: 0; top: 0; bottom: 0; pointer-events: none; }
-  .player-tick { position: absolute; bottom: 0; width: 2px; height: 6px; margin-left: -1px; border-radius: 1px; background: var(--color-outline); }
+  /* A step's tick: a 2px line with a wider area to click. */
+  .player-tick { position: absolute; bottom: 0; width: 8px; height: 8px; margin-left: -4px; pointer-events: auto; cursor: pointer; }
+  .player-tick::before { content: ""; position: absolute; left: 3px; bottom: 0; width: 2px; height: 6px; border-radius: 1px; background: var(--color-outline); }
+  .player-tick:hover::before { height: 8px; background: var(--color-on-surface); }
   .player-problem { position: absolute; top: 50%; z-index: 1; display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 4px; margin: -8px 0 0 -8px; font: inherit; font-size: 10px; font-weight: 600; line-height: 1; font-variant-numeric: tabular-nums; color: var(--color-surface-container); background: var(--color-error); border: 2px solid var(--color-surface-container); border-radius: var(--radius-full); pointer-events: auto; cursor: pointer; }
   .player-problem:hover { background: color-mix(in srgb, var(--color-error) 82%, var(--color-on-surface)); }
   .player-problem:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 1px; }
@@ -352,7 +355,7 @@
   .player-link-time { display: inline-block; min-width: 4.2ch; text-align: left; }
   /* The video's own controls play it; under it, its moment among the steps:
      a thin bar that fills as it plays, with the same marks. */
-  .video-track { position: relative; height: 22px; cursor: pointer; }
+  .video-track { position: relative; height: 22px; cursor: pointer; touch-action: none; }
   .video-track::before { content: ""; position: absolute; left: 0; right: 0; top: 10px; height: 2px; border-radius: 1px; background: var(--color-outline-variant); }
   .video-progress { position: absolute; left: 0; right: 0; top: 10px; height: 2px; border-radius: 1px; background: var(--color-on-surface); transform: scaleX(0); transform-origin: 0 0; }
   /* Full screen: the stage takes the room, the controls stay under it. */
