@@ -23,6 +23,7 @@ use super::super::rules::{self, KeyContext};
 use super::super::{MASK, Redactor, repair, text};
 use super::{MAX_CUT_RUN, cut_value_start, object, response_fields, url_field};
 use serde_json::{Map, Value};
+use std::ops::Range;
 
 /// UTF-16 units of a text frame kept at most, as the extension cuts them
 /// (MAX_PAYLOAD in extension/src/websocket-frames.js); a longer one is cut
@@ -119,17 +120,22 @@ fn frame_payload(r: &mut Redactor, frame: &mut Map<String, Value>) {
 /// A text frame's payload redacted, at least as a request body of the same
 /// text is (see the module's comment).
 pub(super) fn text_payload(r: &mut Redactor, payload: &str, cut: bool) -> String {
+    let before = r.count;
     let (prefix, rest) = socket_io(payload).unwrap_or(("", payload));
     let mut rest = rest.to_string();
     if cut {
         cut_tail(r, &mut rest);
     }
     if !prefix.is_empty() {
-        let shaped = format!("{prefix}{}", r.redact_body(&rest, Some("application/json")));
-        return no_weaker(r, &format!("{prefix}{rest}"), shaped);
+        let whole = format!("{prefix}{rest}");
+        let ranges = body_ranges(r, &rest, Some("application/json"))
+            .into_iter()
+            .map(|range| range.start + prefix.len()..range.end + prefix.len())
+            .collect();
+        return no_weaker(r, before, &whole, ranges);
     }
-    if let Some(shaped) = stomp(r, &rest) {
-        return no_weaker(r, &rest, shaped);
+    if let Some(ranges) = stomp(r, &rest) {
+        return no_weaker(r, before, &rest, ranges);
     }
     r.redact_body(&rest, None)
 }
@@ -196,58 +202,61 @@ const STOMP_COMMANDS: [&str; 15] = [
     "ERROR",
 ];
 
-/// A STOMP frame redacted: each header by its name, as an HTTP header is,
-/// and masked whole when its name is a secret's (`passcode`); the body as a
-/// request body of its `content-type`. `None` for other text.
-fn stomp(r: &mut Redactor, payload: &str) -> Option<String> {
-    let (command, after) = payload.split_once('\n')?;
+/// What a STOMP frame's reading masks in it, as ranges of the frame: each
+/// header by its name, as an HTTP header is, and whole when its name is a
+/// secret's (`passcode`); the body as a request body of its `content-type`.
+/// `None` for other text.
+fn stomp(r: &mut Redactor, payload: &str) -> Option<Vec<Range<usize>>> {
+    let (command, _) = payload.split_once('\n')?;
     if !STOMP_COMMANDS.contains(&command.trim_end_matches('\r')) {
         return None;
     }
-    let mut out = String::with_capacity(payload.len());
-    out.push_str(command);
-    out.push('\n');
-    let mut rest = after;
+    let mut ranges = Vec::new();
+    let mut at = command.len() + 1;
     let mut content_type = None;
-    loop {
-        let (line, next) = match rest.split_once('\n') {
-            Some((line, next)) => (line, Some(next)),
-            None => (rest, None),
-        };
+    while at <= payload.len() {
+        let end = payload[at..].find('\n').map_or(payload.len(), |i| at + i);
+        let line = &payload[at..end];
         let content = line.trim_end_matches('\r');
         if content.is_empty() {
-            out.push_str(line);
-            if let Some(body) = next {
-                out.push('\n');
-                let (body, end) = body.split_at(body.find('\0').unwrap_or(body.len()));
-                if !body.is_empty() {
-                    out.push_str(&r.redact_body(body, content_type.as_deref()));
-                }
-                out.push_str(end);
+            let start = (end + 1).min(payload.len());
+            let body = &payload[start..];
+            let body = &body[..body.find('\0').unwrap_or(body.len())];
+            if !body.is_empty() {
+                ranges.extend(
+                    body_ranges(r, body, content_type.as_deref())
+                        .into_iter()
+                        .map(|range| range.start + start..range.end + start),
+                );
             }
-            return Some(out);
+            break;
         }
         match content.split_once(':') {
             Some((name, value)) => {
                 if name.eq_ignore_ascii_case("content-type") {
                     content_type = Some(value.to_string());
                 }
-                out.push_str(name);
-                out.push(':');
-                out.push_str(&stomp_header(r, name, value));
-                out.push_str(&line[content.len()..]);
+                let from = at + name.len() + 1;
+                let out = stomp_header(r, name, value);
+                ranges.extend(
+                    masks_in(value, &out)
+                        .into_iter()
+                        .map(|range| range.start + from..range.end + from),
+                );
             }
-            // Not a header: the rest is read as text.
-            None => out.push_str(&r.redact_text(line)),
-        }
-        match next {
-            Some(next) => {
-                out.push('\n');
-                rest = next;
+            // Not a header: read as text.
+            None => {
+                let out = r.redact_text(content);
+                ranges.extend(
+                    masks_in(content, &out)
+                        .into_iter()
+                        .map(|range| range.start + at..range.end + at),
+                );
             }
-            None => return Some(out),
         }
+        at = end + 1;
     }
+    Some(ranges)
 }
 
 /// One STOMP header's value: masked whole under a secret's name, else as an
@@ -263,57 +272,162 @@ fn stomp_header(r: &mut Redactor, name: &str, value: &str) -> String {
         .unwrap_or_else(|| value.to_string())
 }
 
-/// `shaped`, a reading of `original` by its shape, with whatever the
-/// request body's reading of the whole of `original` hides hidden too, so a
-/// frame is never redacted less than the same text sent as a request's
-/// body. When that reading cannot be lined up with `original`, it is the
-/// answer.
-fn no_weaker(r: &mut Redactor, original: &str, shaped: String) -> String {
-    let before = r.count;
-    let base = r.redact_body(original, None);
-    if base == original {
-        r.count = before;
-        return shaped;
+/// Where `out` masks `text`, or all of it when `out` is not `text` with
+/// parts masked.
+fn masks_in(text: &str, out: &str) -> Vec<Range<usize>> {
+    if out == text {
+        return Vec::new();
     }
-    let Some(ranges) = text::masked_ranges(original, &base) else {
-        return base;
-    };
-    r.count = before;
-    let mut out = shaped;
-    for range in ranges {
-        let secret = &original[range];
-        if secret.is_empty() {
-            continue;
-        }
-        // As it is, and as JSON writes it inside a string.
-        let escaped = serde_json::to_string(secret).unwrap_or_default();
-        let escaped = &escaped[1..escaped.len().saturating_sub(1).max(1)];
-        for form in [secret, escaped] {
-            if !form.is_empty()
-                && let Some(masked) = masked_outside_masks(&out, form)
-            {
-                out = masked;
-                r.count += 1;
-            }
-        }
+    text::masked_ranges(text, out).unwrap_or_else(|| vec![0..text.len()])
+}
+
+/// What a request body's reading of `body` masks in it, as ranges of it. A
+/// JSON body is read by the JSON rules, and what they change is found in
+/// the text again ([`json_changes`]); another body's reading is lined up
+/// with it, or adds nothing when it cannot be (the whole text's reading
+/// still applies, see [`no_weaker`]).
+fn body_ranges(r: &mut Redactor, body: &str, content_type: Option<&str>) -> Vec<Range<usize>> {
+    let lead = body.len() - body.trim_start().len();
+    let trimmed = body.trim();
+    if trimmed.starts_with(['{', '['])
+        && let Ok(value) = serde_json::from_str::<Value>(trimmed)
+    {
+        let mut redacted = value.clone();
+        r.redact_value(&mut redacted);
+        return json_changes(trimmed, &value, &redacted)
+            .into_iter()
+            .map(|range| range.start + lead..range.end + lead)
+            .collect();
     }
+    let out = r.redact_body(body, content_type);
+    if out == body {
+        return Vec::new();
+    }
+    text::masked_ranges(body, &out).unwrap_or_default()
+}
+
+/// The places in `text`, the JSON `original` was parsed from, of what
+/// `redacted` changed: a string's contents (a key's too), a number, or the
+/// whole of a value the rules replaced. Nothing when `text` holds other
+/// values than `original` (a repeated key, which parsing keeps once).
+fn json_changes(text: &str, original: &Value, redacted: &Value) -> Vec<Range<usize>> {
+    let tokens = json_tokens(text);
+    if tokens.len() != scalars(original) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut next = 0;
+    changes(text, &tokens, &mut next, original, redacted, &mut out);
     out
 }
 
-/// `text` with every `secret` in it that is not inside a mask masked, or
-/// `None` when there is none.
-fn masked_outside_masks(text: &str, secret: &str) -> Option<String> {
-    let pieces: Vec<&str> = text.split(MASK).collect();
-    if !pieces.iter().any(|piece| piece.contains(secret)) {
-        return None;
+/// The spans of the strings, numbers and literals of a JSON text, in order.
+fn json_tokens(text: &str) -> Vec<Range<usize>> {
+    let b = text.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let start = i;
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i = (i + 1).min(b.len());
+            }
+            b'-' | b'0'..=b'9' => {
+                while i < b.len() && matches!(b[i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
+                    i += 1;
+                }
+            }
+            b't' | b'f' | b'n' => {
+                while i < b.len() && b[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        }
+        tokens.push(start..i);
     }
-    Some(
-        pieces
-            .iter()
-            .map(|piece| piece.replace(secret, MASK))
-            .collect::<Vec<_>>()
-            .join(MASK),
-    )
+    tokens
+}
+
+/// Keys, strings, numbers and literals in `value`: its tokens but brackets.
+fn scalars(value: &Value) -> usize {
+    match value {
+        Value::Object(map) => map.values().map(|v| 1 + scalars(v)).sum(),
+        Value::Array(items) => items.iter().map(scalars).sum(),
+        _ => 1,
+    }
+}
+
+fn changes(
+    text: &str,
+    tokens: &[Range<usize>],
+    next: &mut usize,
+    original: &Value,
+    redacted: &Value,
+    out: &mut Vec<Range<usize>>,
+) {
+    // A string's contents, without its quotes.
+    let inside = |range: &Range<usize>| {
+        if text.as_bytes().get(range.start) == Some(&b'"') && range.len() >= 2 {
+            range.start + 1..range.end - 1
+        } else {
+            range.clone()
+        }
+    };
+    match (original, redacted) {
+        (Value::Object(a), Value::Object(b)) if a.len() == b.len() => {
+            for ((ka, va), (kb, vb)) in a.iter().zip(b) {
+                if ka != kb {
+                    out.push(inside(&tokens[*next]));
+                }
+                *next += 1;
+                changes(text, tokens, next, va, vb, out);
+            }
+        }
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+            for (va, vb) in a.iter().zip(b) {
+                changes(text, tokens, next, va, vb, out);
+            }
+        }
+        (Value::Object(_) | Value::Array(_), _) => {
+            // Replaced whole: from its first token to its last.
+            let n = scalars(original);
+            if n > 0 {
+                out.push(tokens[*next].start..tokens[*next + n - 1].end);
+            }
+            *next += n;
+        }
+        (a, b) => {
+            if a != b {
+                out.push(inside(&tokens[*next]));
+            }
+            *next += 1;
+        }
+    }
+}
+
+/// `original` as the request body's reading of the whole of it redacts
+/// it, with `extra` masked too, so a frame read by its shape is never
+/// redacted less than the same text sent as a request's body, nor less
+/// than its shape's reading. When the body's reading cannot be lined up
+/// with `original`, it is the answer.
+fn no_weaker(r: &mut Redactor, before: usize, original: &str, extra: Vec<Range<usize>>) -> String {
+    let base = r.redact_body(original, None);
+    let out = text::with_masks(original, &base, extra).unwrap_or(base);
+    // Each mask once, not once a reading.
+    r.count = before
+        + out
+            .matches(MASK)
+            .count()
+            .saturating_sub(original.matches(MASK).count());
+    out
 }
 
 #[cfg(test)]
