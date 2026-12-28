@@ -323,12 +323,6 @@
      scaled down and centred inside, and the controls stay in sight. */
   .replay-stage { position: relative; overflow: hidden; min-height: 160px; max-height: 70vh; margin-inline: auto; background: var(--color-surface-container-high); }
   .replay-stage .replayer-wrapper { transform-origin: 0 0; }
-  /* A session that followed tabs (templates/tabs.js): another tab's replay over the first's, a line when the tab in front has no media, the panes' tab filter. */
-  .tab-stage { position: absolute; inset: 0; z-index: 1; overflow: hidden; background: var(--color-surface-container-high); }
-  .tab-stage[hidden], .tab-note[hidden] { display: none; }
-  .tab-note { position: absolute; inset: auto 0 0; z-index: 2; margin: 0; padding: 6px 12px; font-size: 13px; color: var(--color-on-surface-variant); background: color-mix(in srgb, var(--color-surface-container-high) 94%, transparent); text-align: center; }
-  .video-panel, .shots-stage { position: relative; }
-  .tab-filter { margin: 0; font: inherit; font-size: 13px; color: var(--color-on-surface); background: var(--color-surface-container-low); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-sm, 4px); padding: 2px 6px; }
   .replay-stage iframe { display: block; border: 0; background: #ffffff; }
   .replay-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 12px var(--space-panel-x); border-top: 1px solid var(--color-outline-variant); }
   .replay-controls[hidden] { display: none; }
@@ -499,7 +493,6 @@
 <script>{{ self.script()|safe }}</script>
 <script type="application/octet-stream" id="agent-brief">{{ self.brief_json()|safe }}</script>
 <script>{{ self.agent_script()|safe }}</script>
-{% if let Some(events) = replay %}<script type="application/octet-stream" id="replay-events">{{ events }}</script>{% for script in self.replay_scripts() %}<script>{{ script|safe }}</script>{% endfor %}{% endif %}
-{% if let Some(tabs) = tabs_data %}{% for other in tab_replays %}<script type="application/octet-stream" id="replay-events-tab{{ other.tab }}" data-tab="{{ other.tab }}">{{ other.events }}</script>{% endfor %}<script type="application/json" id="tabs-data">{{ tabs|safe }}</script><script>{{ self.tabs_script()|safe }}</script>{% endif %}
+{% if let Some(events) = replay %}<script type="application/octet-stream" id="replay-events">{{ events }}</script>{% for script in self.replay_scripts() %}<script>{{ script|safe }}</script>{% endfor %}{% endif %}{% if let Some(tabs) = tabs_data %}{% for other in tab_replays %}<script type="application/octet-stream" id="replay-events-tab{{ other.tab }}" data-tab="{{ other.tab }}">{{ other.events }}</script>{% endfor %}<script type="application/json" id="tabs-data">{{ tabs|safe }}</script><script>{{ self.tabs_script()|safe }}</script>{% endif %}
 </body>
 </html>

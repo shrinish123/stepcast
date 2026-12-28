@@ -444,3 +444,223 @@ fn unpacked(html: &str, id: &str) -> String {
         .expect("gzip");
     text
 }
+
+/// The packed data of the `<script>` with id `id` in `html`, unpacked.
+fn unpack_block(html: &str, id: &str) -> serde_json::Value {
+    use base64::Engine;
+    let (_, rest) = html.split_once(&format!(r#"id="{id}""#)).unwrap();
+    let (_, rest) = rest.split_once('>').unwrap();
+    let (packed, _) = rest.split_once("</script>").unwrap();
+    let gzip = base64::engine::general_purpose::STANDARD.decode(packed.trim()).unwrap();
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(gzip.as_slice()), &mut text).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// A page's first replay batch: its size, then its snapshot with `text`.
+fn page_snapshot(t: u64, text: &str) -> Vec<serde_json::Value> {
+    vec![
+        json!({"type": 4, "timestamp": t, "data": {"href": "https://app.test/", "width": 800, "height": 600}}),
+        json!({"type": 2, "timestamp": t, "data": {"initialOffset": {"top": 0, "left": 0}, "node": {"type": 0, "id": 1, "childNodes": [
+            {"type": 2, "id": 2, "tagName": "html", "attributes": {}, "childNodes": [
+                {"type": 2, "id": 3, "tagName": "body", "attributes": {}, "childNodes": [{"type": 3, "id": 4, "textContent": text}]}
+            ]}
+        ]}}}),
+    ]
+}
+
+/// Records a session in two tabs through the store, as the extension sends
+/// it: the first tab's messages under the session, the second's under
+/// `<session>:2` once it joined. Returns the session folder.
+fn two_tab_session(store: &mut SessionStore, id: &str) -> std::path::PathBuf {
+    let tab2 = format!("{id}:2");
+    let start = FromExtension::SessionStart {
+        limits: Vec::new(),
+        session: id.into(),
+        t: 1000.0,
+        url: "https://app.test/".into(),
+        title: "App".into(),
+        request: None,
+        redact: true,
+    };
+    let step = |session: &str, t: f64, kind: StepKind, name: &str, url: &str| FromExtension::Step {
+        session: session.into(),
+        t,
+        kind,
+        element: Element {
+            role: if kind == StepKind::Click { "button".into() } else { String::new() },
+            name: name.into(),
+            ..Element::default()
+        },
+        url: url.into(),
+        value: None,
+        navigation: None,
+        source: None,
+    };
+    let request = |session: &str, t: f64, url: &str| {
+        vec![
+            FromExtension::Cdp {
+                session: session.into(),
+                t,
+                method: "Network.requestWillBeSent".into(),
+                // The same Chrome request ID in both tabs.
+                params: json!({"requestId": "7.1", "type": "Fetch", "request": {"method": "GET", "url": url, "headers": {}}}),
+            },
+            FromExtension::Cdp {
+                session: session.into(),
+                t: t + 5.0,
+                method: "Network.loadingFailed".into(),
+                params: json!({"requestId": "7.1", "errorText": "net::ERR_FAILED"}),
+            },
+        ]
+    };
+    let shot = |session: &str, t: f64| FromExtension::Shot {
+        session: session.into(),
+        t,
+        label: "after click".into(),
+        data: PIXEL_WEBP.into(),
+        unchanged: false,
+        wait: None,
+    };
+    let mut messages = vec![
+        start,
+        FromExtension::Replay {
+            session: id.into(),
+            segment: "seg-1".into(),
+            seq: 0,
+            events: page_snapshot(1001, "first tab"),
+        },
+        step(id, 1100.0, StepKind::Click, "Sign in", "https://app.test/"),
+        shot(id, 1150.0),
+    ];
+    messages.extend(request(id, 1120.0, "https://app.test/api/one"));
+    messages.push(FromExtension::TabOpen {
+        session: id.into(),
+        t: 1200.0,
+        tab: 2,
+        url: "https://auth.test/authorize".into(),
+        title: "Sign in with Auth".into(),
+        opener: Some(1),
+    });
+    messages.push(step(&tab2, 1210.0, StepKind::Switch, "Sign in with Auth", "https://auth.test/authorize"));
+    messages.push(FromExtension::Replay {
+        session: tab2.clone(),
+        segment: "seg-2".into(),
+        seq: 0,
+        events: page_snapshot(1205, "second tab"),
+    });
+    messages.push(step(&tab2, 1300.0, StepKind::Click, "Allow", "https://auth.test/authorize"));
+    messages.push(shot(&tab2, 1350.0));
+    messages.extend(request(&tab2, 1320.0, "https://auth.test/token"));
+    messages.push(FromExtension::Cdp {
+        session: tab2.clone(),
+        t: 1330.0,
+        method: "Runtime.consoleAPICalled".into(),
+        params: json!({"type": "error", "args": [{"type": "string", "value": "token refused"}], "timestamp": 1330.0}),
+    });
+    messages.push(FromExtension::Cdp {
+        session: tab2.clone(),
+        t: 1331.0,
+        method: "Log.entryAdded".into(),
+        params: json!({"entry": {"source": "network", "level": "error", "text": "Failed to load resource",
+            "url": "https://auth.test/token", "networkRequestId": "7.1", "timestamp": 1331.0}}),
+    });
+    messages.push(FromExtension::TabClose {
+        session: id.into(),
+        t: 1400.0,
+        tab: 2,
+        reason: "target_closed".into(),
+    });
+    messages.push(step(id, 1410.0, StepKind::Switch, "App", "https://app.test/"));
+    for message in messages {
+        session(store, message);
+    }
+    store
+        .handle(FromExtension::SessionEnd {
+            session: id.into(),
+            t: 2000.0,
+            reason: "stopped".into(),
+        })
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn a_session_that_followed_tabs_marks_each_row_with_its_tab_and_plays_each_tab() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = SessionStore::new(tmp.path());
+    let dir = two_tab_session(&mut store, "2026-12-24T10-00-00-000");
+    let html = std::fs::read_to_string(report::build(&dir).unwrap()).unwrap();
+    // The steps: each with its tab, a switch named by the tab.
+    assert!(html.contains("Switched to Tab 2: Sign in with Auth"), "{html}");
+    assert!(html.contains("Switched to Tab 1: App"));
+    assert_eq!(html.matches(r#" data-tab="2""#).count(), 2 + 1, "two steps and a screenshot of tab 2");
+    // The tabs' data, the second tab's replay and the script that uses them.
+    let (_, data) = html.split_once(r#"<script type="application/json" id="tabs-data">"#).unwrap();
+    let (data, _) = data.split_once("</script>").unwrap();
+    let data: serde_json::Value = serde_json::from_str(data).unwrap();
+    assert_eq!(data["tabs"][1], json!({"n": 2, "label": "Tab 2: Sign in with Auth"}));
+    assert_eq!(data["spans"], json!([{"at": 0, "tab": 1}, {"at": 210, "tab": 2}, {"at": 410, "tab": 1}]));
+    let second = unpack_block(&html, "replay-events-tab2");
+    assert!(second.to_string().contains("second tab"));
+    assert!(!unpack_block(&html, "replay-events").to_string().contains("second tab"));
+    assert!(html.contains("window.stepcastTabs"), "the tabs' script runs");
+    // Requests and console messages carry their tab; a console message's
+    // request link keeps to its own tab although both tabs used one ID.
+    let network = unpack_block(&html, "network-data");
+    let tabs: Vec<u64> = network["rows"].as_array().unwrap().iter().map(|r| r["tab"].as_u64().unwrap()).collect();
+    assert_eq!(tabs, [1, 2]);
+    assert_eq!(network["tabs"].as_array().unwrap().len(), 2);
+    let console = unpack_block(&html, "console-data");
+    assert_eq!(console["rows"][0]["tab"], 2);
+    let failed_load = console["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["request"].is_string())
+        .expect("the failed load names its request");
+    assert_eq!(failed_load["request"], "request-2", "the second tab's request, not the first's");
+    // The Info pane lists the tabs, with when the second came and went.
+    assert!(html.contains("Opened at 0.2s by tab 1, closed at 0.4s"), "{html}");
+}
+
+#[test]
+fn a_session_of_one_tab_has_no_tab_filter_or_tab_marks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = SessionStore::new(tmp.path());
+    let id = "2026-12-24T10-00-00-000";
+    session(
+        &mut store,
+        FromExtension::SessionStart {
+            limits: Vec::new(),
+            session: id.into(),
+            t: 1000.0,
+            url: "https://app.test/".into(),
+            title: "App".into(),
+            request: None,
+            redact: true,
+        },
+    );
+    session(
+        &mut store,
+        FromExtension::Replay {
+            session: id.into(),
+            segment: "seg-1".into(),
+            seq: 0,
+            events: page_snapshot(1001, "only tab"),
+        },
+    );
+    let dir = store
+        .handle(FromExtension::SessionEnd {
+            session: id.into(),
+            t: 2000.0,
+            reason: "stopped".into(),
+        })
+        .unwrap()
+        .unwrap();
+    let html = std::fs::read_to_string(report::build(&dir).unwrap()).unwrap();
+    for absent in ["data-tab", "tabs-data", "replay-events-tab", "stepcastTabs", "\"tab\""] {
+        assert!(!html.contains(absent), "{absent}");
+    }
+    assert!(unpack_block(&html, "network-data").get("tabs").is_none());
+}

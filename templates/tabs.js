@@ -23,6 +23,17 @@
     return;
   }
   const FIRST = tabs[0].n;
+  // Its styles, here so a report of one tab is as it was.
+  const style = document.createElement('style');
+  style.textContent = [
+    '.tab-stage { position: absolute; inset: 0; z-index: 1; overflow: hidden; background: var(--color-surface-container-high); }',
+    '.tab-stage[hidden], .tab-note[hidden] { display: none; }',
+    '.tab-note { position: absolute; inset: auto 0 0; z-index: 2; margin: 0; padding: 6px 12px; font-size: 13px; color: var(--color-on-surface-variant); background: color-mix(in srgb, var(--color-surface-container-high) 94%, transparent); text-align: center; }',
+    '.video-panel, .shots-stage { position: relative; }',
+    '.tab-filter { margin: 0; font: inherit; font-size: 13px; color: var(--color-on-surface); background: var(--color-surface-container-low); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-sm, 4px); padding: 2px 6px; }',
+  ].join('\n');
+  document.head.append(style);
+
   const labelOf = (n) => tabs.find((tab) => tab.n === n)?.label ?? `Tab ${n}`;
 
   /** The tab in front at `at`: the last span that began at or before it. */
