@@ -68,6 +68,74 @@
   }
   // </url-state>
 
+  // <player-helpers> (extension/test/player-controls.test.js)
+  /** `ms` as `1:05`, or `1:02:05` past an hour, as the replay's clock shows it. */
+  function clockText(ms) {
+    const total = Math.max(0, Math.floor(ms / 1000));
+    const [h, m, s] = [Math.floor(total / 3600), Math.floor(total / 60) % 60, total % 60];
+    const ss = String(s).padStart(2, '0');
+    return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
+  }
+
+  /**
+   * Problems close together, as one mark: `items` in time order, `x` their
+   * places in px. A group takes the next item while it is less than `gap`
+   * px from the group's first, so a group is never wider than `gap`, and
+   * sits where its first problem is.
+   */
+  function groupMarks(items, x, gap) {
+    const groups = [];
+    let first = -Infinity;
+    items.forEach((item, i) => {
+      if (groups.length > 0 && x[i] - first < gap) {
+        groups[groups.length - 1].push(item);
+      } else {
+        groups.push([item]);
+        first = x[i];
+      }
+    });
+    return groups;
+  }
+
+  /**
+   * What a key press does to the player: 'toggle', 'prev', 'next',
+   * 'back' or 'forward' (a frame or a second), 'fullscreen', or null. Keys
+   * typed into a field, with a modifier, or that a control already used
+   * (tabs, the divider, a focused video or button) do nothing here.
+   */
+  function shortcut(event) {
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) {
+      return null;
+    }
+    const target = event.target;
+    if (target?.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) {
+      return null;
+    }
+    const action = { ' ': 'toggle', ArrowLeft: 'prev', ArrowRight: 'next', ',': 'back', '.': 'forward', f: 'fullscreen', F: 'fullscreen' }[event.key] ?? null;
+    if (action === 'toggle' && target?.closest?.('button, a[href], summary, video, [role="tab"], [role="row"], [tabindex]:not([tabindex="-1"])')) {
+      return null;
+    }
+    if ((action === 'prev' || action === 'next') && target?.closest?.('video, [role="tablist"], [role="separator"], [role="grid"]')) {
+      return null;
+    }
+    return action;
+  }
+
+  /** The report's own address, opening at `ms` on the steps' clock: `?t=` in seconds. */
+  function linkAt(href, ms) {
+    const url = new URL(href);
+    url.searchParams.set('t', String(Math.round(Math.max(0, ms) / 100) / 10));
+    return url.href;
+  }
+
+  /** The moment `?t=` asks for, in ms, or null. */
+  function linkedMoment(search) {
+    const t = new URLSearchParams(search).get('t');
+    const seconds = t === null || t.trim() === '' ? NaN : Number(t);
+    return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : null;
+  }
+  // </player-helpers>
+
   // The devtools panel beside the player: Steps, Console, Network and Info,
   // one pane at a time under tabs. Without scripts every pane shows, one
   // below the other. Each pane is a section the tabs control by its id.
@@ -518,8 +586,9 @@
   const players = new Map();
   // The media panel in sight; without the switch, every panel is.
   let shown = mediaPanels[0]?.id ?? null;
-  // The moment a row asked for, for a player that comes later.
-  let wanted = null;
+  // The moment a row asked for, for a player that comes later; first, the
+  // one the address asks for (`?t=12.5`, a link to a moment).
+  let wanted = linkedMoment(location.search);
   // Where the player in sight is, once it has said.
   let lastAt = null;
   // A row chosen from a list stays marked until the player gets to it, as
@@ -550,6 +619,7 @@
       return;
     }
     lastAt = at;
+    showMoment(id, at);
     if (playing) {
       engage();
     }
@@ -578,6 +648,7 @@
     }
     players.set(id, player);
     player.moved = (at, playing) => moved(id, at, playing);
+    controls(id, player);
     // A row chosen before this player came is shown, paused; else the opening moment.
     if (wanted !== null) {
       player.show(wanted, false);
@@ -648,6 +719,257 @@
       markAll(at, 'jump');
     }
   };
+
+  // ── The players' shared controls: the marks on their position bars, the
+  // step at the playhead, the step buttons, full screen, a link to the
+  // moment and the keyboard. A player may bring range() (the moments its
+  // bar spans), marks (the element they go in), screen (what full screen
+  // shows), play(), playing() and frame (the ms a frame step moves).
+  const stepRows = Array.from(document.querySelectorAll('.timeline li[data-at]'))
+    .map((row) => ({ row, at: Number(row.dataset.at) }))
+    .filter(({ at }) => Number.isFinite(at));
+  const problemRows = Array.from(document.querySelectorAll('.media-problems > li[data-at]'))
+    .map((row) => ({ row, at: Number(row.dataset.at) }))
+    .filter(({ at }) => Number.isFinite(at))
+    .sort((a, b) => a.at - b.at);
+  const stepTimes = stepRows.map(({ at }) => at);
+  // Problems whose dots would touch share one, with their count.
+  const GROUP_PX = 24;
+
+  /** A step's row as one line: "Clicked button “Pay”", without its selector. */
+  const stepText = (row) => {
+    const title = row.querySelector('.row-title')?.cloneNode(true);
+    if (!title) {
+      return '';
+    }
+    title.querySelectorAll('.selector, .visually-hidden').forEach((part) => part.remove());
+    return title.textContent.replace(/\s+/g, ' ').trim();
+  };
+
+  /**
+   * A problem's mark opens its details: the first of its group, or the
+   * first in the pane in sight (a failed request and the console error it
+   * caused share a spot), by the address, as a link to it would.
+   */
+  const openProblem = (group) => {
+    const kind = { network: 'request-', console: 'console-' }[shownPane];
+    const picked = (kind && group.find(({ row }) => row.dataset.target.startsWith(kind))) ?? group[0];
+    const target = picked.row.dataset.target;
+    seek(picked.at, { play: false });
+    if (location.hash === `#${target}`) {
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    } else {
+      location.hash = target;
+    }
+  };
+
+  /** Draws a player's marks for its bar's range: a tick per step and note, a dot per group of problems. */
+  const drawMarks = (player) => {
+    const range = player.range?.();
+    const box = player.marks;
+    if (!box || !range || !(range.to > range.from)) {
+      return;
+    }
+    const width = box.clientWidth;
+    const place = (at) => (at - range.from) / (range.to - range.from);
+    const inside = ({ at }) => place(at) >= 0 && place(at) <= 1;
+    const ticks = stepRows.filter(inside).map(({ at }) => {
+      const tick = document.createElement('span');
+      tick.className = 'player-tick';
+      tick.style.left = `${place(at) * 100}%`;
+      return tick;
+    });
+    const visible = problemRows.filter(inside);
+    const groups = groupMarks(visible, visible.map(({ at }) => place(at) * width), GROUP_PX);
+    const dots = groups.map((group) => {
+      const dot = document.createElement('button');
+      dot.type = 'button';
+      dot.className = 'player-problem';
+      dot.style.left = `${place(group[0].at) * 100}%`;
+      dot.textContent = group.length > 1 ? String(group.length) : '';
+      const lines = group.map(({ row, at }) => `${clockText(at)} ${row.textContent}`);
+      dot.title = lines.join('\n');
+      dot.setAttribute('aria-label', group.length > 1 ? `${group.length} problems: ${lines.join('; ')}` : `Show ${lines[0]}`);
+      dot.addEventListener('click', () => openProblem(group));
+      return dot;
+    });
+    box.replaceChildren(...ticks, ...dots);
+  };
+
+  /** The controls in a player's panel, set up once it has registered. */
+  const controls = (id, player) => {
+    const panel = document.getElementById(id);
+    if (!panel) {
+      return;
+    }
+    if (player.marks) {
+      drawMarks(player);
+      // Problems that touch at one width may not at another.
+      let lastWidth = player.marks.clientWidth;
+      new ResizeObserver(() => {
+        if (player.marks.clientWidth !== lastWidth) {
+          lastWidth = player.marks.clientWidth;
+          drawMarks(player);
+        }
+      }).observe(player.marks);
+    }
+    panel.querySelector('.player-prev')?.addEventListener('click', () => skip(-1));
+    panel.querySelector('.player-next')?.addEventListener('click', () => skip(1));
+    panel.querySelector('.player-fullscreen')?.addEventListener('click', () => fullscreen(player));
+    panel.querySelector('.player-link')?.addEventListener('click', () => copyLink());
+    showMoment(id, player.now());
+  };
+
+  /** The caption and the link's time in a player's panel, for the moment `at`. */
+  const showMoment = (id, at) => {
+    const panel = document.getElementById(id);
+    if (!panel || at === null || !Number.isFinite(at)) {
+      return;
+    }
+    const index = lastAtOrBefore(stepTimes, at);
+    const caption = panel.querySelector('.player-caption');
+    if (caption) {
+      const text = index >= 0 ? stepText(stepRows[index].row) : '';
+      if (caption.textContent !== text) {
+        caption.textContent = text;
+        caption.title = text;
+      }
+    }
+    const time = panel.querySelector('.player-link-time');
+    const clock = clockText(at);
+    if (time && time.textContent !== clock) {
+      time.textContent = clock;
+      panel.querySelector('.player-link').setAttribute('aria-label', `Copy link at ${clock}`);
+    }
+  };
+
+  /**
+   * Goes to the step before (`-1`) or after (`1`) the playhead, playing on
+   * if it was. Back from just past a step goes to the one before it, as a
+   * second press would otherwise land on the same step.
+   */
+  const skip = (direction) => {
+    const player = players.get(shown);
+    const now = player?.now();
+    if (now === null || now === undefined || stepRows.length === 0) {
+      return;
+    }
+    const next = direction > 0
+      ? stepRows.find(({ at }) => at > now + 0.5)
+      : stepRows.findLast(({ at }) => at < now - 500);
+    const target = next ?? (direction > 0 ? null : stepRows[0]);
+    if (!target) {
+      return;
+    }
+    const resume = player.playing?.() ?? false;
+    seek(target.at, { play: false, row: target.row });
+    if (resume) {
+      player.play?.();
+    }
+  };
+
+  /** Moves the player in sight by `direction` frames (a second for the replay), paused. */
+  const nudge = (direction) => {
+    const player = players.get(shown);
+    const now = player?.now();
+    if (now === null || now === undefined || !player.frame) {
+      return;
+    }
+    player.pause();
+    seek(Math.max(0, now + direction * player.frame), { play: false });
+  };
+
+  /** Full screen for the player in sight, or back. */
+  const fullscreen = (player) => {
+    if (document.fullscreenElement) {
+      document.exitFullscreen?.().catch(() => {});
+    } else if (player?.screen?.requestFullscreen) {
+      player.screen.requestFullscreen().catch(() => {});
+    }
+  };
+  document.addEventListener('fullscreenchange', () => {
+    const on = Boolean(document.fullscreenElement);
+    for (const button of document.querySelectorAll('.player-fullscreen')) {
+      const label = on ? 'Exit full screen (F)' : 'Full screen (F)';
+      button.setAttribute('aria-label', label);
+      button.title = label;
+      button.querySelector('.icon').className = `icon ${on ? 'i-close-fullscreen' : 'i-open-in-full'}`;
+    }
+  });
+
+  // <copy-text> (as templates/agent.js copies)
+  /** Puts `text` on the clipboard, or where a file:// page lacks the API, through a selected textarea. */
+  const copyText = async (text) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      const area = document.createElement('textarea');
+      area.className = 'visually-hidden';
+      area.value = text;
+      document.body.append(area);
+      area.select();
+      let ok = false;
+      try {
+        ok = document.execCommand('copy');
+      } catch {
+        ok = false;
+      }
+      area.remove();
+      return ok;
+    }
+  };
+  // </copy-text>
+  // The panels' toast (templates/panels.css), as the report's other copies say so.
+  const toast = document.createElement('div');
+  toast.className = 'dt-toast';
+  toast.setAttribute('role', 'status');
+  toast.setAttribute('aria-live', 'polite');
+  let toastTimer = 0;
+  const say = (text) => {
+    if (!toast.isConnected) {
+      document.body.append(toast);
+    }
+    toast.textContent = text;
+    toast.classList.add('shown');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toast.classList.remove('shown'), 4000);
+  };
+
+  /** Copies the report's address, opening at the moment the player in sight is at. */
+  const copyLink = async () => {
+    const at = players.get(shown)?.now();
+    if (at === null || at === undefined) {
+      return;
+    }
+    const ok = await copyText(linkAt(location.href, at));
+    say(ok ? `Copied a link to ${clockText(at)}.` : 'Could not copy: the browser refused.');
+  };
+
+  document.addEventListener('keydown', (event) => {
+    const player = players.get(shown);
+    const action = player ? shortcut(event) : null;
+    if (!action) {
+      return;
+    }
+    if (action === 'toggle') {
+      if (!player.play) {
+        return;
+      }
+      if (player.playing()) {
+        player.pause();
+      } else {
+        player.play();
+      }
+    } else if (action === 'prev' || action === 'next') {
+      skip(action === 'next' ? 1 : -1);
+    } else if (action === 'back' || action === 'forward') {
+      nudge(action === 'forward' ? 1 : -1);
+    } else if (action === 'fullscreen') {
+      fullscreen(player);
+    }
+    event.preventDefault();
+  });
 
   if (mediaTabs.length > 1) {
     for (const panel of mediaPanels) {
@@ -1016,14 +1338,57 @@
         },
         now: () => (measuring ? null : offset + video.currentTime * 1000),
         pause: () => video.pause(),
+        play: () => {
+          video.play().catch(() => {});
+        },
+        playing: () => !video.paused && !video.ended,
+        // One frame at 30 a second.
+        frame: 1000 / 30,
+        screen: video.closest('.panel'),
+        marks: video.closest('.panel').querySelector('.player-marks'),
+        // Once the browser knows the video's length.
+        range: () => (measuring || !Number.isFinite(video.duration) || !(video.duration > 0)
+          ? null
+          : { from: offset, to: offset + video.duration * 1000 }),
       };
+      // Under the video, a thin bar of its moment among the steps, with the
+      // replay's marks: it fills as the video plays, and a click on it seeks.
+      const bar = video.closest('.panel').querySelector('.video-controls');
+      const track = bar?.querySelector('.video-track');
+      const progress = bar?.querySelector('.video-progress');
+      const showProgress = () => {
+        if (progress && !measuring && video.duration > 0 && Number.isFinite(video.duration)) {
+          progress.style.transform = `scaleX(${Math.min(1, video.currentTime / video.duration)})`;
+        }
+      };
+      let drawn = false;
+      const known = () => {
+        if (!drawn && player.range()) {
+          drawn = true;
+          drawMarks(player);
+        }
+        showProgress();
+      };
+      video.addEventListener('durationchange', known);
+      video.addEventListener('timeupdate', showProgress);
+      track?.addEventListener('click', (event) => {
+        const range = player.range();
+        if (!range || event.target.closest('.player-problem')) {
+          return;
+        }
+        const box = track.getBoundingClientRect();
+        const share = Math.min(1, Math.max(0, (event.clientX - box.left) / box.width));
+        seek(range.from + share * (range.to - range.from), { play: false });
+      });
       video.addEventListener('seeked', () => {
         if (measuring) {
           measuring = false;
           video.currentTime = seekTo ?? 0;
           seekTo = null;
+          known();
           return;
         }
+        showProgress();
         player.moved(player.now(), false);
       });
       video.addEventListener('timeupdate', () => {
@@ -1032,6 +1397,10 @@
         }
       });
       register(video.closest('.panel').id, player);
+      if (bar) {
+        bar.hidden = false;
+      }
+      known();
 
       // A video played from beside the report that is not there. On a large
       // report the error can fire before this script runs, so check it too.

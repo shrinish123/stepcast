@@ -174,7 +174,7 @@ pub struct ReportPage<'a> {
     /// Reasons the report may not show everything that happened.
     pub notices: Vec<String>,
     pub timeline: Vec<TimelineRow>,
-    /// Failed requests and console errors, marked under the replay's position bar.
+    /// Failed requests and console errors, marked on the players' position bars.
     pub problems: Vec<ProblemMark>,
     /// The screenshots, shown in the player's place without a replay or a
     /// video, and left out of the page with one.
@@ -2040,7 +2040,7 @@ mod tests {
         let html = page.render().unwrap();
         assert!(!html.contains(r##"<a class="jump" href="#request-1""##));
         // Without a replay there is no position bar to mark them on.
-        assert!(!html.contains("replay-problems"));
+        assert!(!html.contains(r#"class="media-problems""#));
         assert!(html.contains(r#"id="network-data""#));
         assert!(html.contains(r#"id="console-data""#));
     }

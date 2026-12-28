@@ -17,7 +17,7 @@
   const clock = panel.querySelector('.replay-time');
   const speed = panel.querySelector('.replay-speed');
   const SPEEDS = [1, 2, 4, 8];
-  const marks = panel.querySelector('.replay-marks');
+  const marks = panel.querySelector('.player-marks');
   // When recording started, in ms since the epoch, as rrweb times its events;
   // the steps are timed from it.
   const recordingStart = Number(panel.dataset.start) || 0;
@@ -395,70 +395,14 @@
     // recording started (the replay may start a little later) to its end.
     const lead = Math.max(0, startTime - recordingStart);
     const span = Math.max(totalTime + lead, 1);
-    // The steps' rows, and the problems the report lists in the panel for
-    // their marks (failed requests and console errors are not steps).
-    const rows = Array.from(document.querySelectorAll('.timeline li[data-at], .replay-problems > li[data-at]'), (row) => ({
-      row,
-      offset: toReplay(Number(row.dataset.at)),
-    })).filter(({ offset }) => Number.isFinite(offset));
     // report.js marks the step the replay is at; until it takes the player, nothing does.
     const player = { moved: () => {} };
-
-    // A mark under the position bar for each step, note and problem.
-    /**
-     * A click on a mark shows its moment: a step's row in the steps, or a
-     * problem's details in its pane (the failed request in Network, the
-     * error in Console), by the address, as a link to it would.
-     */
-    const problems = [];
-    const choose = (row, offset) => {
-      const api = window.stepcast;
-      if (!api) {
-        return;
-      }
-      if (row.dataset.target === undefined) {
-        api.selectRow(row);
-        return;
-      }
-      // Problems at one spot share it (a failed request and the console
-      // error it caused): the one whose details are in the pane in sight.
-      const near = Math.max(totalTime, 1) / 200;
-      const kind = { network: 'request-', console: 'console-' }[api.pane()];
-      const close = problems.filter((other) => Math.abs(other.offset - offset) <= near);
-      const picked = (kind && close.find((other) => other.row.dataset.target.startsWith(kind))) ?? { row };
-      row = picked.row;
-      const target = row.dataset.target;
-      api.seek(Number(row.dataset.at), { play: false });
-      if (location.hash === `#${target}`) {
-        window.dispatchEvent(new HashChangeEvent('hashchange'));
-      } else {
-        location.hash = target;
-      }
-    };
-    for (const { row, offset } of rows) {
-      const problem = row.dataset.target !== undefined;
-      const at = offset + lead;
-      if (!(problem || row.matches('.step, .note')) || at < 0 || at > span) {
-        continue;
-      }
-      // A problem's mark is a button, so it can be reached from the
-      // keyboard; a step's is only drawn (the step's row does the same).
-      const mark = document.createElement(problem ? 'button' : 'span');
-      mark.className = problem ? 'replay-mark problem' : 'replay-mark';
-      mark.style.left = `${(at / span) * 100}%`;
-      mark.title = (problem ? row.textContent : row.querySelector('.row-title')?.textContent) ?? '';
-      if (problem) {
-        mark.type = 'button';
-        mark.setAttribute('aria-label', `Show ${mark.title || 'the problem'} at ${format(at)}`);
-      } else {
-        mark.setAttribute('aria-hidden', 'true');
-      }
-      mark.addEventListener('click', () => choose(row, offset));
-      if (problem) {
-        problems.push({ row, offset });
-      }
-      marks.append(mark);
-    }
+    // The moments the position bar spans, on the steps' clock: report.js
+    // draws the steps and problems on it (`marks`).
+    player.range = () => ({ from: fromReplay(-lead), to: fromReplay(-lead) + span });
+    player.marks = marks;
+    // Full screen takes the panel: the stage and its controls.
+    player.screen = panel;
 
     let scrubbing = false;
     const show = (offset) => {
@@ -511,12 +455,10 @@
     });
     playButton.addEventListener('click', () => {
       if (playing()) {
-        replayer.pause();
-        setButton();
-        return;
+        player.pause();
+      } else {
+        player.play();
       }
-      const offset = replayer.getCurrentTime();
-      play(offset >= totalTime ? 0 : offset);
     });
     seek.max = String(span);
     let resume = false;
@@ -557,6 +499,14 @@
       replayer.pause();
       setButton();
     };
+    player.playing = playing;
+    /** Plays from where it is, or from the start once at the end. */
+    player.play = () => {
+      const offset = replayer.getCurrentTime();
+      play(offset >= totalTime ? 0 : offset);
+    };
+    // The keyboard's frame step: the replay has no frames, so a second.
+    player.frame = 1000;
 
     status.textContent = '';
     controls.hidden = false;
