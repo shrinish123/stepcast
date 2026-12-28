@@ -60,6 +60,11 @@ pub const LISTED_STEPS: usize = 5_000;
 /// The page's own named events listed in the timeline; the extension keeps
 /// no more of one recording (MAX_CUSTOM in extension/src/custom-log.js).
 pub const LISTED_EVENTS: usize = 1_000;
+/// Characters shown of the name or message of a page's own entry, cut after
+/// it was redacted.
+const MAX_CUSTOM_NAME: usize = 500;
+/// Identical steps further apart than this are not folded together.
+const REPEAT_GAP_MS: f64 = 10_000.0;
 /// Rows of page changes listed in the timeline, apart from steps, so a page
 /// that changes its address all the time cannot push the steps out. Page
 /// changes in a row, with nothing between them, share one row.
@@ -406,6 +411,8 @@ pub enum Entry {
         at: Millis,
         name: String,
         data: String,
+        /// The frame inside the page that sent it; `None` for the page.
+        target: Option<Target>,
     },
     /// One page change, or several in a row with nothing between them.
     Navigation {
@@ -456,21 +463,26 @@ impl Entry {
 
 /// For each entry of `timeline`, how many identical steps in a row it starts:
 /// 0 for a step that repeats the one before it, 1 for any other entry. Steps
-/// are identical when they did the same to the same element on the same page.
-/// A note or a page's own event ends a run; screenshots, problems and page
-/// change rows, which every act brings, do not.
+/// are identical when they did the same to the same element on the same page,
+/// within [`REPEAT_GAP_MS`] of one another. A note or a page's own event ends
+/// a run; screenshots, problems and page change rows, which every act brings,
+/// do not.
 pub fn repeat_counts(timeline: &[Entry]) -> Vec<usize> {
     let mut counts = vec![1; timeline.len()];
     let mut head: Option<usize> = None;
+    let mut last = 0.0;
     for (i, entry) in timeline.iter().enumerate() {
         match entry {
-            Entry::Step { .. } => match head {
-                Some(first) if repeats(&timeline[first], entry) => {
-                    counts[first] += 1;
-                    counts[i] = 0;
+            Entry::Step { at, .. } => {
+                match head {
+                    Some(first) if *at - last <= REPEAT_GAP_MS && repeats(&timeline[first], entry) => {
+                        counts[first] += 1;
+                        counts[i] = 0;
+                    }
+                    _ => head = Some(i),
                 }
-                _ => head = Some(i),
-            },
+                last = *at;
+            }
             Entry::Note { .. } | Entry::Event { .. } => head = None,
             _ => {}
         }
@@ -478,13 +490,29 @@ pub fn repeat_counts(timeline: &[Entry]) -> Vec<usize> {
     counts
 }
 
-/// Whether two steps are the same act, their times apart.
+/// Whether two steps are the same act, their times apart. Only what is known
+/// to be the same is: the element must be said to be the one, a tick box or a
+/// radio button changes with each click, and a value that was masked or cut,
+/// or only counts the files picked, may stand for different ones.
 fn repeats(first: &Entry, next: &Entry) -> bool {
-    let Entry::Step { kind, value, .. } = next else {
+    let Entry::Step {
+        kind, element, value, ..
+    } = next
+    else {
         return false;
     };
-    // Two masked values may be different ones: those typings are kept apart.
-    if *kind == StepKind::Input && value.as_deref().is_some_and(|v| v.contains("[redacted")) {
+    if *kind != StepKind::Navigate && element.ordinal == 0 {
+        return false;
+    }
+    let toggles = ["checkbox", "radio", "switch", "menuitemcheckbox", "menuitemradio"];
+    if toggles.contains(&element.role.as_str()) || toggles.contains(&element.input_type.as_str()) {
+        return false;
+    }
+    if *kind == StepKind::Input
+        && value
+            .as_deref()
+            .is_some_and(|v| v.contains("[redacted") || v.ends_with('…') || v.ends_with(" file(s)"))
+    {
         return false;
     }
     let mut next = next.clone();
@@ -1614,16 +1642,18 @@ impl RecordingBuilder {
     /// data as JSON, as they were redacted. No format specifiers are read.
     fn custom(&mut self, at: Millis, params: &Value) {
         let text = params["args"][0]["value"].as_str().unwrap_or_default();
+        let text = &truncate(text, MAX_CUSTOM_NAME);
         let data = params["args"][1]["value"].as_str().unwrap_or_default();
         if params["stepcast"]["custom"] == "event" && self.listed.events < LISTED_EVENTS {
             self.listed.events += 1;
             self.recording.timeline.push(Entry::Event {
                 at,
-                name: truncate(text, MAX_NAME),
+                name: text.clone(),
                 data: truncate(data, MAX_TEXT),
+                target: Target::of(params),
             });
         }
-        let message = [text, data]
+        let message = [text.as_str(), data]
             .into_iter()
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
@@ -1948,6 +1978,7 @@ fn clip_element(element: &Element) -> Element {
         id: clip(&element.id),
         input_type: clip(&element.input_type),
         placeholder: clip(&element.placeholder),
+        ordinal: element.ordinal,
     }
 }
 
@@ -2727,18 +2758,21 @@ pub(crate) mod tests {
             [&Entry::Event {
                 at: 2.0,
                 name: "checkout".into(),
-                data: String::new()
+                data: String::new(),
+                target: None
             }]
         );
     }
 
     #[test]
     fn identical_steps_in_a_row_are_counted_on_the_first() {
-        let step = |at: f64, kind: StepKind, value: Option<&str>| Entry::Step {
+        let on = |at: f64, kind: StepKind, ordinal: u64, input_type: &str, value: Option<&str>| Entry::Step {
             at,
             kind,
             element: Element {
                 name: "Add".into(),
+                input_type: input_type.into(),
+                ordinal,
                 ..Element::default()
             },
             value: value.map(Into::into),
@@ -2747,23 +2781,38 @@ pub(crate) mod tests {
             source: None,
             via: Vec::new(),
         };
-        let click = |at| step(at, StepKind::Click, None);
+        let click = |at| on(at, StepKind::Click, 1, "", None);
+        let note = |at| Entry::Note { at, text: "n".into() };
         let timeline = [
             click(1.0),
             Entry::ConsoleError { at: 2.0, index: 0 },
             click(3.0),
             click(4.0),
-            Entry::Note {
-                at: 5.0,
-                text: "n".into(),
-            },
+            note(5.0),
             click(6.0),
-            step(7.0, StepKind::Input, Some("mug")),
-            step(8.0, StepKind::Input, Some("mug")),
-            step(9.0, StepKind::Input, Some("[redacted]")),
-            step(10.0, StepKind::Input, Some("[redacted]")),
+            // Too long after: a run of its own.
+            click(20_000.0),
+            click(29_000.0),
+            click(38_000.0),
         ];
-        assert_eq!(repeat_counts(&timeline), [3, 1, 0, 0, 1, 1, 2, 0, 1, 1]);
+        assert_eq!(repeat_counts(&timeline), [3, 1, 0, 0, 1, 1, 3, 0, 0]);
+        let twice = |kind, ordinal, input_type: &str, value: Option<&str>| {
+            repeat_counts(&[
+                on(1.0, kind, ordinal, input_type, value),
+                on(2.0, kind, ordinal, input_type, value),
+            ])
+        };
+        assert_eq!(twice(StepKind::Input, 1, "text", Some("mug")), [2, 0]);
+        for value in ["[redacted]", "a long note…", "1 file(s)"] {
+            assert_eq!(twice(StepKind::Input, 1, "text", Some(value)), [1, 1], "{value}");
+        }
+        assert_eq!(twice(StepKind::Click, 1, "checkbox", None), [1, 1]);
+        assert_eq!(twice(StepKind::Click, 1, "radio", None), [1, 1]);
+        // Not said which element it was.
+        assert_eq!(twice(StepKind::Click, 0, "", None), [1, 1]);
+        // Two elements that read the same.
+        let rows = [click(1.0), on(2.0, StepKind::Click, 2, "", None)];
+        assert_eq!(repeat_counts(&rows), [1, 1]);
     }
 
     #[test]

@@ -237,26 +237,49 @@
    */
   let leaving = false;
 
+  // A number for each element a step acted on, so the report folds repeats
+  // of one only: three "Delete" buttons read the same. The document's random
+  // part keeps two frames' first elements apart.
+  const documentNumber = (1 + Math.floor(Math.random() * 2 ** 20)) * 2 ** 32;
+  const ordinals = new WeakMap();
+  let lastOrdinal = 0;
+
+  function ordinalOf(el) {
+    if (!ordinals.has(el)) ordinals.set(el, documentNumber + (lastOrdinal += 1));
+    return ordinals.get(el);
+  }
+
   function send(kind, el, value, t, url = location.href) {
-    const step = { stepcast: 'step', kind, element: describe(el), url, t, value };
+    const step = { stepcast: 'step', kind, element: { ...describe(el), ordinal: ordinalOf(el) }, url, t, value };
     if (leaving) step.leaving = true;
     post(step);
   }
 
-  // The page's own logs and events (README, "Custom logs"): CustomEvents it
-  // dispatches, which only an armed copy hears. To the page, dispatching one
-  // is the same whether anything listens or not, so no site can tell from it
-  // that stepcast is there.
-  /** Entries sent from one document: the worker keeps 1,000, and says when there were more. */
+  // The page's own logs and events (README, "Custom logs"): messages it posts
+  // to its own window. postMessage copies what is posted as it posts it,
+  // whether or not anything listens, and the copy is read here in a later
+  // task: the page's code runs the same, and posting takes as long, while the
+  // tab is recorded as while it is not. (A page's CustomEvent will not do:
+  // reading its detail from this world runs the page's getters.)
+  /** Entries sent from one document while armed: the worker keeps 1,000, and says when there were more. */
   const MAX_CUSTOM = 1001;
-  const MAX_CUSTOM_TEXT = 500;
+  /**
+   * A longer message or name, or data, is left out whole: nothing is cut
+   * before the host has redacted it (the report shows 500 characters).
+   */
+  const MAX_CUSTOM_TEXT = 16000;
   const MAX_CUSTOM_DATA = 3000;
   let customSent = 0;
 
-  /** `data` as JSON, whole or not at all: cut short, the host could no longer read its keys to redact them. */
+  /**
+   * Half of a surrogate pair on its own, as JSON.stringify writes it, in a
+   * key or a value: the host cannot read it, and so could not redact by key.
+   */
+  const LONE_SURROGATE = /(?<!\\)((?:\\\\)*)\\ud[89a-f][0-9a-f]{2}/g;
+
   function customData(data) {
     try {
-      const json = JSON.stringify(data);
+      const json = JSON.stringify(data)?.replace(LONE_SURROGATE, '$1\\ufffd');
       if (json === undefined) return null;
       return json.length > MAX_CUSTOM_DATA ? `[data over ${MAX_CUSTOM_DATA} characters left out]` : json;
     } catch {
@@ -264,14 +287,18 @@
     }
   }
 
-  function onCustom(event) {
-    if (customSent >= MAX_CUSTOM) return;
-    const custom = event.type === 'stepcast:event' ? 'event' : 'log';
-    // Null when the page's detail cannot be copied into this world (it holds a function, say).
-    const detail = event.detail;
-    const given = typeof detail === 'string' ? detail : detail?.[custom === 'event' ? 'name' : 'message'];
-    const text = typeof given === 'string' ? given.slice(0, MAX_CUSTOM_TEXT) : '';
-    const data = customData(detail?.data);
+  function onMessage(event) {
+    // Only what the browser delivered from this window's own postMessage: the
+    // data of a MessageEvent the page made up is the page's own object, and
+    // reading it would run its getters.
+    if (!event.isTrusted || event.source !== window || customSent >= MAX_CUSTOM) return;
+    const message = event.data;
+    const custom = message?.stepcast;
+    if (custom !== 'log' && custom !== 'event') return;
+    const given = custom === 'event' ? message.name : message.message;
+    let text = typeof given === 'string' ? given.toWellFormed() : '';
+    if (text.length > MAX_CUSTOM_TEXT) text = `[message over ${MAX_CUSTOM_TEXT} characters left out]`;
+    const data = customData(message.data);
     // An event needs a name; a log needs something to show.
     if (!text && (custom === 'event' || data === null)) return;
     customSent += 1;
@@ -839,8 +866,9 @@
     listen(document, 'visibilitychange', onVisibilityChange);
     listen(window, 'pagehide', onPageHide);
     listen(window, 'pageshow', onPageShow);
-    listen(window, 'stepcast:log', onCustom);
-    listen(window, 'stepcast:event', onCustom);
+    // Not a capture listener, so the page's own, added before, hear it first.
+    customSent = 0;
+    window.addEventListener('message', (event) => (live() ? onMessage(event) : disarm()), { signal: controller.signal });
     if (isTop && globalThis.navigation) listen(globalThis.navigation, 'currententrychange', onEntryChange);
     reportArrival();
   }

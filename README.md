@@ -291,38 +291,41 @@ screenshot show the secret fields blank).
 
 ### Custom logs
 
-A page can add its own lines to a recording, with no library to load. It
-dispatches a `CustomEvent`:
+A page can add its own lines to a recording, with no library to load. It posts
+a message to its own window:
 
 ```js
 // A line in the Console pane, tagged "Custom".
-window.dispatchEvent(new CustomEvent('stepcast:log', {
-  detail: { message: 'Cart loaded', data: { items: 3 } },
-}));
+window.postMessage({ stepcast: 'log', message: 'Cart loaded', data: { items: 3 } }, '*');
 
-// A named event: in the Console pane, and among the steps.
-window.dispatchEvent(new CustomEvent('stepcast:event', {
-  detail: { name: 'checkout started', data: { plan: 'pro' } },
-}));
+// A named event: in the Console pane, and among the steps, tagged "Page event".
+window.postMessage({ stepcast: 'event', name: 'checkout started', data: { plan: 'pro' } }, '*');
 ```
 
-Nothing hears these unless the tab is being recorded, and dispatching one looks
-the same to the page either way, so a site cannot tell from it whether
-stepcast is installed. `detail` may also be a string, the message or name.
+Nothing is sent anywhere unless the tab is being recorded. `postMessage` copies
+what is posted at once, whether or not anything listens, and stepcast reads that
+copy later, so posting runs none of the page's code differently and takes no
+longer while recording. (A very large message still costs time on the page's
+thread when it is read, as other recording work does.) The page's own `message`
+listeners receive these too.
 
-- They are redacted as console messages are.
-- `data` must be plain data that `JSON.stringify` can write. If `detail` holds
-  something the browser cannot copy to the extension, such as a function, the
-  whole entry is ignored.
-- A message or name is cut at 500 characters. `data` over 3,000 characters of
-  JSON is left out whole, not cut.
-- A recording keeps 1,000 entries, and warns in the console past that.
-- Events dispatched before the recording started are not kept, and web workers
+- They are redacted as console messages are, before anything is cut.
+- `data` must be what `JSON.stringify` can write. `postMessage` itself throws
+  for what cannot be copied, such as a function.
+- The report shows 500 characters of a message or name. One over 16,000, or
+  `data` over 3,000 characters of JSON, is left out whole.
+- A frame inside the page can post to its own window; its entries say which
+  origin they came from.
+- A recording keeps 1,000 entries, of which frames inside the page get 100
+  each and 300 in all, and warns in the console past that.
+- Messages posted before the recording started are not kept, and web workers
   cannot send them.
 
 Identical steps in a row, such as the same button clicked five times, show as
-one step with "+4 more", which opens them. The "Copy for agent" brief says
-"(5 times)".
+one step with "+4 more (steps 2–5)", which opens them. Steps are identical
+when they did the same to the same element, no more than 10 seconds apart;
+tick boxes, radio buttons, and typed values that were hidden or cut are never
+folded. The "Copy for agent" brief says "1–5. … (5 times)".
 
 ### Redaction off
 

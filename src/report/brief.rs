@@ -94,7 +94,9 @@ fn browser(rec: &Recording) -> Option<String> {
 
 fn steps(out: &mut String, rec: &Recording) {
     let mut page = rec.url.as_str();
-    // Each line with the identical steps it stands for.
+    // Each line with its step's number, as the report numbers them, and the
+    // identical steps it stands for.
+    let mut number = 0;
     let mut lines = Vec::new();
     for (entry, repeats) in rec.timeline.iter().zip(repeat_counts(&rec.timeline)) {
         match entry {
@@ -126,8 +128,9 @@ fn steps(out: &mut String, rec: &Recording) {
                 if !url.is_empty() {
                     page = url;
                 }
+                number += 1;
                 if repeats > 0 {
-                    lines.push((one_line(&text, MAX_LINE), repeats));
+                    lines.push((number, one_line(&text, MAX_LINE), repeats));
                 }
             }
             Entry::Navigation { url, .. } => page = url,
@@ -138,15 +141,15 @@ fn steps(out: &mut String, rec: &Recording) {
         return;
     }
     let _ = writeln!(out, "\n## Steps\n");
-    for (i, (line, repeats)) in lines.iter().take(MAX_STEPS).enumerate() {
-        let times = if *repeats > 1 {
-            format!(" ({} times)", count(*repeats))
+    for (number, line, repeats) in lines.iter().take(MAX_STEPS) {
+        let _ = if *repeats > 1 {
+            let last = number + repeats - 1;
+            writeln!(out, "{number}–{last}. {line} ({} times)", count(*repeats))
         } else {
-            String::new()
+            writeln!(out, "{number}. {line}")
         };
-        let _ = writeln!(out, "{}. {line}{times}", i + 1);
     }
-    let hidden: usize = lines.iter().skip(MAX_STEPS).map(|(_, repeats)| *repeats).sum();
+    let hidden: usize = lines.iter().skip(MAX_STEPS).map(|(.., repeats)| *repeats).sum();
     more(out, hidden + rec.totals.timeline_omitted, "step", "steps");
 }
 
@@ -154,7 +157,12 @@ fn steps(out: &mut String, rec: &Recording) {
 fn events(out: &mut String, rec: &Recording) {
     let events = || {
         rec.timeline.iter().filter_map(|entry| match entry {
-            Entry::Event { at, name, data } => Some((*at, name, data)),
+            Entry::Event {
+                at,
+                name,
+                data,
+                target,
+            } => Some((*at, name, data, target)),
             _ => None,
         })
     };
@@ -162,8 +170,11 @@ fn events(out: &mut String, rec: &Recording) {
         return;
     }
     let _ = writeln!(out, "\n## Page events\n");
-    for (at, name, data) in events().take(MAX_EVENTS) {
-        let line = format!("{name} {data}");
+    for (at, name, data, target) in events().take(MAX_EVENTS) {
+        let mut line = format!("{name} {data}");
+        if let Some(target) = target {
+            line = format!("(from {} {}) {line}", target.label(), target.origin);
+        }
         let _ = writeln!(
             out,
             "- {} {}",
@@ -601,8 +612,15 @@ mod tests {
 
     #[test]
     fn repeated_steps_are_one_line_and_page_events_are_listed() {
-        let click = |t: f64| step(t, StepKind::Click, Element::default(), None);
-        let mut records: Vec<Record> = (1..=5).map(|i| click(f64::from(i))).collect();
+        let click = |t: f64, ordinal| {
+            let element = Element {
+                ordinal,
+                ..Element::default()
+            };
+            step(t, StepKind::Click, element, None)
+        };
+        let mut records: Vec<Record> = (1..=5).map(|i| click(f64::from(i), 1)).collect();
+        records.push(click(5.5, 2));
         records.push(cdp(
             6.0,
             "Runtime.consoleAPICalled",
@@ -611,11 +629,9 @@ mod tests {
         ));
         records.insert(0, start());
         let text = brief(&rec(&records), None);
-        assert!(
-            text.contains("1. Clicked") && text.contains(" (5 times)\n"),
-            "{text}"
-        );
-        assert!(!text.contains("2. Clicked"), "{text}");
+        // The report's own step numbers.
+        assert!(text.contains("\n1–5. Clicked"), "{text}");
+        assert!(text.contains(" (5 times)\n6. Clicked"), "{text}");
         assert!(
             text.contains("## Page events") && text.contains(" checkout {}"),
             "{text}"

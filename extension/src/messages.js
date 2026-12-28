@@ -198,6 +198,8 @@ export function step(session, { kind, element, url, t, value, navigation, source
     url: stepUrl(url),
     value: typeof value === 'string' ? value.slice(0, MAX_STEP_VALUE) : null,
   };
+  // Which element of which document it was: only compared, to fold repeats.
+  if (Number.isSafeInteger(source.ordinal) && source.ordinal > 0) message.element.ordinal = source.ordinal;
   if (kind === 'navigate') {
     message.navigation = NAVIGATIONS.includes(navigation) ? navigation : 'open';
     if (NAVIGATION_SOURCES.includes(how)) message.source = how;

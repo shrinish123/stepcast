@@ -472,6 +472,7 @@ fn custom_entries_are_redacted_and_repeated_steps_folded() {
         element: Element {
             role: "button".into(),
             name: "Add to cart".into(),
+            ordinal: 4294967297,
             ..Element::default()
         },
         url: "https://app.test/cart".into(),
@@ -503,6 +504,29 @@ fn custom_entries_are_redacted_and_repeated_steps_folded() {
         custom(1700.0, "log", "auth token:", "tok_secret-after-name-93141"),
     );
     session(&mut store, click(1800.0));
+    // Secrets that lie across the 500th character, which the report cuts at:
+    // the whole text is redacted first.
+    let padded = |n: usize, secret: &str| format!("{} {secret}", "x".repeat(n));
+    for (t, text) in [
+        (1900.0, padded(470, "https://bob:PlantedUrlPw99@db.example.com/x")),
+        (1910.0, padded(490, "4111 1111 1111 1111")),
+        (1920.0, padded(480, "AKIAIOSFODNN7EXAMPLE")),
+        (1930.0, padded(485, "password=PlantedAcross55z")),
+        (
+            1940.0,
+            padded(
+                480,
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJQbGFudGVkSnd0In0.c2lnbmF0dXJlLWJ5dGVz",
+            ),
+        ),
+    ] {
+        session(&mut store, custom(t, "event", &text, "{}"));
+    }
+    // A % in the message does not stop its last words labelling the data.
+    session(
+        &mut store,
+        custom(1950.0, "log", "50%s off, password:", "PlantedPercent42w"),
+    );
     let dir = store
         .handle(FromExtension::SessionEnd {
             session: id.into(),
@@ -514,13 +538,24 @@ fn custom_entries_are_redacted_and_repeated_steps_folded() {
 
     let html = std::fs::read_to_string(report::build(&dir).unwrap()).unwrap();
     let stored = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
-    for secret in ["hunter2-in-data", "tok_secret-after-name-93141"] {
+    for secret in [
+        "hunter2-in-data",
+        "tok_secret-after-name-93141",
+        "PlantedUrlPw",
+        "4111 1111",
+        "AKIAIOSF",
+        "PlantedAcross",
+        "eyJhbGciOiJIUzI1NiJ9",
+        "PlantedPercent42w",
+    ] {
         assert!(!stored.contains(secret), "{stored}");
         assert!(!html.contains(secret));
     }
     let console: serde_json::Value = serde_json::from_str(&unpacked(&html, "console-data")).unwrap();
     let rows = console["rows"].as_array().unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 8);
+    let cut = rows[2]["text"].as_str().unwrap();
+    assert!(cut.len() < 520 && cut.starts_with("xxxx"), "{cut}");
     assert_eq!(rows[0]["source"], "custom");
     assert_eq!(rows[0]["kind"], "Custom");
     let text = rows[0]["text"].as_str().unwrap();
@@ -532,5 +567,5 @@ fn custom_entries_are_redacted_and_repeated_steps_folded() {
     // Among the steps: the event, unnumbered, and the clicks folded up to it.
     assert!(html.contains(r#"<li class="event""#));
     assert_eq!(html.matches(r#"<li class="step repeat""#).count(), 4);
-    assert_eq!(html.matches(">+4 more</button>").count(), 1);
+    assert_eq!(html.matches(r#"data-more="4" data-folds="steps 2–5""#).count(), 1);
 }

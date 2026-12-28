@@ -680,15 +680,23 @@ fn get_steps_counts_identical_steps_and_lists_the_pages_events() {
         params: json!({"type": "log", "stepcast": {"custom": "event"}, "args": [
             {"type": "string", "value": "checkout"}, {"type": "string", "value": "{\"items\":2}"}]}),
     };
+    let add = |t: f64| FromExtension::Step {
+        session: NEWER.into(),
+        t,
+        kind: StepKind::Click,
+        element: Element {
+            name: "Add".into(),
+            ordinal: 7,
+            ..Element::default()
+        },
+        url: "https://app.test/".into(),
+        value: None,
+        navigation: None,
+        source: None,
+    };
     record_newer(
         &paths,
-        vec![
-            click(1100.0, "Add"),
-            click(1200.0, "Add"),
-            click(1300.0, "Add"),
-            event,
-            click(1500.0, "Add"),
-        ],
+        vec![add(1100.0), add(1200.0), add(1300.0), event, add(1500.0)],
     );
     let items = ok(&tools, "get_steps", json!({}))["items"].clone();
     let summary: Vec<_> = items

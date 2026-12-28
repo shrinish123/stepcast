@@ -51,8 +51,12 @@ pub type RequestId = u64;
 /// `title` and `description` of `stop`; 9 added the `custom` reports of the
 /// page's own logs and events the step listener sends the service worker,
 /// which the extension sends on as `Runtime.consoleAPICalled` events marked
-/// `stepcast.custom`.
+/// `stepcast.custom`, and `ordinal` to a step's element.
 pub const PROTOCOL: u32 = 9;
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
 
 /// For `skip_serializing_if`: a `false` flag is left out, so messages and
 /// records without it look as they did before it existed (`video`,
@@ -730,6 +734,10 @@ pub struct Element {
     pub input_type: String,
     #[serde(deserialize_with = "null_as_default")]
     pub placeholder: String,
+    /// Which element of which document this was, 0 when not said: only
+    /// compared, so identical steps fold only when they acted on one element.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ordinal: u64,
 }
 
 /// One line of a session's `events.jsonl`, written after redaction.

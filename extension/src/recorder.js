@@ -102,7 +102,7 @@ import { readEnvironment } from './environment.js';
 import { FieldMask, FieldsUncovered, uncoverTab } from './field-mask.js';
 import * as messages from './messages.js';
 import { NetworkLog, isNoiseEvent } from './network-log.js';
-import { MAX_CUSTOM, customEvent, customLimitEvent } from './custom-log.js';
+import { CustomBudget, customEvent } from './custom-log.js';
 import { MAX_ENTRIES, armConsole, consoleEvent, disarmConsole, droppedEvent } from './page-console.js';
 import { RECORDED_EVENTS } from './recorded-events.js';
 import { Navigations } from './navigation.js';
@@ -2128,17 +2128,17 @@ export class Recorder {
 
   /**
    * A log or event of the page's own (see src/custom-log.js), reported by
-   * content/steps.js. MAX_CUSTOM are kept of one recording.
+   * content/steps.js in the top document (`frameId` 0) or a frame inside it.
    */
-  onCustom(tabId, report) {
+  onCustom(tabId, report, { frameId = 0, origin = '' } = {}) {
     const session = this.sessions.get(tabId);
     if (!session) return;
-    const count = (session.customCount ?? 0) + 1;
-    const event = count > MAX_CUSTOM ? customLimitEvent() : customEvent(report);
-    // Past the limit, the first one only says so.
-    if (!event || count > MAX_CUSTOM + 1) return;
-    session.customCount = count;
-    const [method, params, t] = event;
+    const entry = customEvent(report, frameId === 0 ? null : origin);
+    if (!entry) return;
+    session.custom ??= new CustomBudget();
+    const admitted = session.custom.admit(frameId);
+    if (!admitted) return;
+    const [method, params, t] = admitted === true ? entry : admitted;
     this.post(session, messages.cdp(session.id, t ?? Date.now(), method, params));
   }
 

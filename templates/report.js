@@ -815,22 +815,33 @@
     }
   };
 
-  // "+4 more" under a step shows the identical steps that follow it
-  // (extension/test/step-fold.test.js).
+  // The identical steps that follow a step are folded under a button on it,
+  // "+2 more (steps 2–3)" (extension/test/step-fold.test.js).
   // <step-fold>
-  const toggleFold = (event) => {
-    const button = event.target.closest('.fold');
-    if (!button) {
-      return;
+  const addFold = (head, number) => {
+    const rows = [];
+    for (let row = head.nextElementSibling; row?.classList.contains('repeat'); row = row.nextElementSibling) {
+      row.id = `fold-${number}-${rows.length + 1}`;
+      rows.push(row);
     }
-    const open = button.getAttribute('aria-expanded') !== 'true';
-    button.setAttribute('aria-expanded', String(open));
-    button.textContent = open ? 'Show less' : button.dataset.more;
-    for (let row = button.closest('li').nextElementSibling; row?.classList.contains('repeat'); row = row.nextElementSibling) {
-      row.classList.toggle('open', open);
-    }
+    const label = `+${head.dataset.more} more (${head.dataset.folds})`;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'fold';
+    button.textContent = label;
+    button.setAttribute('aria-expanded', 'false');
+    button.setAttribute('aria-controls', rows.map((row) => row.id).join(' '));
+    button.addEventListener('click', () => {
+      const open = button.getAttribute('aria-expanded') !== 'true';
+      button.setAttribute('aria-expanded', String(open));
+      button.textContent = open ? 'Show less' : label;
+      for (const row of rows) {
+        row.classList.toggle('open', open);
+      }
+    });
+    head.lastElementChild.append(button);
   };
-  document.addEventListener('click', toggleFold);
+  document.querySelectorAll('.timeline li[data-more]').forEach(addFold);
   // </step-fold>
 
   // Opens the row the address points to, even if a filter hid it, showing

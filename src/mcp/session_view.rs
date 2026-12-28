@@ -487,7 +487,12 @@ pub fn steps(loaded: &Loaded) -> Vec<Value> {
                 "kind": "note",
                 "text": clip(text, MAX_TEXT),
             }),
-            Entry::Event { at, name, data } => {
+            Entry::Event {
+                at,
+                name,
+                data,
+                target,
+            } => {
                 let mut item = json!({
                     "index": items.len(),
                     "t_ms": offset(loaded, *at),
@@ -496,6 +501,9 @@ pub fn steps(loaded: &Loaded) -> Vec<Value> {
                 });
                 if !data.is_empty() {
                     item["data"] = json!(clip(data, MAX_TEXT));
+                }
+                if let Some(target) = target {
+                    item["target"] = target_json(Some(target));
                 }
                 item
             }

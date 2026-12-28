@@ -1040,6 +1040,7 @@ fn redact_step(
         id: text(element.id),
         input_type: text(element.input_type),
         placeholder: text(element.placeholder),
+        ordinal: element.ordinal,
     };
     Record::Step {
         t,

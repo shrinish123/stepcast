@@ -204,7 +204,9 @@ test('a click on a button is a step named by its text', () => {
   assert.equal(page.sent.length, 1);
   assert.equal(page.sent[0].kind, 'click');
   // Copied out of the page's realm, whose objects have another prototype.
-  assert.deepEqual({ ...page.sent[0].element }, {
+  const { ordinal, ...element } = page.sent[0].element;
+  assert.ok(ordinal > 0);
+  assert.deepEqual(element, {
     tag: 'button', role: 'button', name: 'Create project', testid: 'create', id: '', inputType: 'submit', placeholder: '',
   });
   assert.equal(page.sent[0].url, 'https://app.test/page');
@@ -1783,45 +1785,82 @@ test('a long label is read whole for secrets: a cut for showing never hides "pas
   }
 });
 
-const custom = (page, type, detail) => page.window.dispatch(type, { type, isTrusted: false, detail });
+/** A message the page posted to its own window. */
+const post = (page, data, { source = page.window, trusted = true } = {}) =>
+  page.window.dispatch('message', { type: 'message', isTrusted: trusted, source, data });
 const customSent = (page) => page.sent.filter((m) => m.stepcast === 'custom').map((m) => [m.custom, m.text, m.data]);
 
 test('the page’s own logs and events are sent while recording, and not after', () => {
   const page = loadPage();
-  custom(page, 'stepcast:log', { message: 'cart loaded', data: { items: 2 } });
-  custom(page, 'stepcast:log', 'just text');
-  custom(page, 'stepcast:event', { name: 'checkout' });
+  post(page, { stepcast: 'log', message: 'cart loaded', data: { items: 2 } });
+  post(page, { stepcast: 'event', name: 'checkout' });
   assert.deepEqual(customSent(page), [
     ['log', 'cart loaded', '{"items":2}'],
-    ['log', 'just text', null],
     ['event', 'checkout', null],
   ]);
   page.context.__stepcastDisarm();
-  custom(page, 'stepcast:log', 'after');
-  assert.equal(customSent(page).length, 3);
+  post(page, { stepcast: 'log', message: 'after' });
+  assert.equal(customSent(page).length, 2);
 });
 
-test('an event without a name, or a log with nothing to show, is not sent', () => {
+test('only this window’s own posted messages are read', () => {
   const page = loadPage();
-  for (const detail of [null, undefined, {}, { name: 7 }, { data: 1 }]) custom(page, 'stepcast:event', detail);
-  for (const detail of [null, undefined, {}]) custom(page, 'stepcast:log', detail);
+  let read = 0;
+  const event = (isTrusted, source) => ({
+    type: 'message',
+    isTrusted,
+    source,
+    get data() {
+      read += 1;
+      return { stepcast: 'log', message: 'x' };
+    },
+  });
+  // A made-up event's data is the page's own object, and another window's message is not the page's.
+  page.window.dispatch('message', event(false, page.window));
+  page.window.dispatch('message', event(true, {}));
+  assert.equal(read, 0);
+  assert.deepEqual(customSent(page), []);
+  for (const data of [null, 'text', 7, {}, { stepcast: 'step' }, { stepcast: 'event' }, { stepcast: 'log' }]) post(page, data);
   assert.deepEqual(customSent(page), []);
 });
 
-test('data is sent whole or not at all', () => {
+test('text and data are sent whole or not at all, and well formed', () => {
   const page = loadPage();
   const cycle = {};
   cycle.self = cycle;
-  custom(page, 'stepcast:log', { message: 'big', data: { token: 'x'.repeat(5000) } });
-  custom(page, 'stepcast:log', { message: 'cycle', data: cycle });
-  custom(page, 'stepcast:log', { message: 'm'.repeat(2000) });
-  assert.equal(customSent(page)[0][2], '[data over 3000 characters left out]');
-  assert.equal(customSent(page)[1][2], '[data that could not be read]');
-  assert.equal(customSent(page)[2][1].length, 500);
+  const straddling = `${'m'.repeat(470)} https://bob:pw@db.test/x`;
+  post(page, { stepcast: 'log', message: straddling });
+  post(page, { stepcast: 'log', message: 'n'.repeat(16001) });
+  post(page, { stepcast: 'log', message: 'big', data: { token: 'x'.repeat(5000) } });
+  post(page, { stepcast: 'log', message: 'cycle', data: cycle });
+  post(page, { stepcast: 'log', message: `${'a'.repeat(499)}\u{1f600} \ud800`, data: { 'k\ud800': ['\udc00', '\u{1f600}', '\\ud800'] } });
+  const sent = customSent(page);
+  assert.equal(sent[0][1], straddling);
+  assert.equal(sent[1][1], '[message over 16000 characters left out]');
+  assert.equal(sent[2][2], '[data over 3000 characters left out]');
+  assert.equal(sent[3][2], '[data that could not be read]');
+  assert.equal(sent[4][1], `${'a'.repeat(499)}\u{1f600} \ufffd`);
+  assert.deepEqual(JSON.parse(sent[4][2]), { 'k\ufffd': ['\ufffd', '\u{1f600}', '\\ud800'] });
+  assert.ok(sent[4][2].includes('\\ufffd') && !/(?<!\\)\\ud[89a-f]/.test(sent[4][2]));
 });
 
-test('a flood from one document stops being sent', () => {
+test('a flood from one document stops being sent, until the next recording', () => {
   const page = loadPage();
-  for (let i = 0; i < 5000; i += 1) custom(page, 'stepcast:log', 'again');
+  for (let i = 0; i < 5000; i += 1) post(page, { stepcast: 'log', message: 'again' });
   assert.equal(customSent(page).length, 1001);
+  page.context.__stepcastDisarm();
+  page.inject();
+  post(page, { stepcast: 'log', message: 'fresh' });
+  assert.equal(customSent(page).at(-1)[1], 'fresh');
+});
+
+test('each element keeps its own number, so repeats of one are told from another', () => {
+  const page = loadPage();
+  const first = new FakeElement('button', { text: 'Delete' });
+  const second = new FakeElement('button', { text: 'Delete' });
+  for (const el of [first, first, second]) page.fire('click', el);
+  const [a, b, c] = page.sent.map((m) => m.element.ordinal);
+  assert.ok(Number.isSafeInteger(a) && a > 0);
+  assert.equal(a, b);
+  assert.notEqual(a, c);
 });
