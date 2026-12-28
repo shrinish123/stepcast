@@ -279,10 +279,14 @@ fn filter_slot(gram: u64) -> usize {
 #[derive(Debug)]
 struct Tier {
     values: VecDeque<String>,
-    /// The automaton of the first `matched` values: values pushed since are
-    /// searched beside it ([`Tier::search_beside`]) until it is rebuilt.
+    /// The automaton of `matched` values: values pushed since are searched
+    /// beside it ([`Tier::search_beside`]) until it is rebuilt.
     matcher: Option<AhoCorasick>,
     matched: usize,
+    /// How many of the automaton's first values were forgotten since it was
+    /// built: its pattern `p` is the value at `p - forgotten`, and a match of
+    /// a pattern below `forgotten` is passed over.
+    forgotten: usize,
     /// Whether the automaton counts as built since the last change: it is
     /// built when first needed, but the choice between it and a direct
     /// search goes by when it was first called for, read or not.
@@ -316,6 +320,7 @@ impl Tier {
             values: VecDeque::new(),
             matcher: None,
             matched: 0,
+            forgotten: 0,
             built: false,
             version: 0,
             direct_search_work,
@@ -333,11 +338,36 @@ impl Tier {
         self.changed();
     }
 
+    /// Adds values, as many pushes would.
+    fn append(&mut self, values: &mut VecDeque<String>) {
+        self.values.append(values);
+        self.changed();
+    }
+
+    /// Forgets the oldest value. The automaton is kept while that value is
+    /// in it: its pattern is passed over from then on.
+    fn pop_front(&mut self) -> Option<String> {
+        let oldest = self.values.pop_front()?;
+        if self.matcher.is_some() && self.forgotten < self.matched {
+            self.forgotten += 1;
+            self.changed();
+        } else {
+            self.invalidate();
+        }
+        Some(oldest)
+    }
+
+    /// How many values the automaton holds that are still remembered.
+    fn in_matcher(&self) -> usize {
+        self.matched - self.forgotten
+    }
+
     /// Drops the automaton after the values changed other than by a push;
     /// it is rebuilt when next needed.
     fn invalidate(&mut self) {
         self.matcher = None;
         self.matched = 0;
+        self.forgotten = 0;
         self.changed();
     }
 
@@ -375,8 +405,10 @@ impl Tier {
         if self.rebuild_always {
             self.matcher = None;
         }
-        let pending = self.values.len() - self.matched;
-        if self.matcher.is_some() && pending > 0 {
+        let pending = self.values.len() - self.in_matcher();
+        // Once most of the automaton is forgotten values, it is rebuilt.
+        let mostly_forgotten = self.forgotten * 2 > self.matched;
+        if self.matcher.is_some() && pending > 0 && !mostly_forgotten {
             let read: usize = stretches.iter().map(ExactSizeIterator::len).sum();
             if pending.saturating_mul(read) <= PENDING_SEARCH_WORK {
                 // The automaton and the values pushed since, one by one. If
@@ -398,7 +430,7 @@ impl Tier {
                 found.exhausted = false;
             }
         }
-        if self.matcher.is_none() || pending > 0 {
+        if self.matcher.is_none() || pending > 0 || mostly_forgotten {
             self.matcher = Some(
                 AhoCorasick::builder()
                     // Quick to build and to search; both tiers are rebuilt now and then.
@@ -407,11 +439,15 @@ impl Tier {
                     .expect("remembered values form a valid automaton"),
             );
             self.matched = self.values.len();
+            self.forgotten = 0;
         }
         self.search_matcher(text, stretches, budget, found);
     }
 
-    /// The automaton's part of [`Tier::search`]: the first `matched` values.
+    /// The automaton's part of [`Tier::search`]: the values in it that are
+    /// still remembered. A forgotten one is passed over before it costs any
+    /// budget, so this finds what an automaton of the others would, in the
+    /// same order (which keeps the order of their patterns).
     fn search_matcher(&self, text: &str, stretches: &[Range<usize>], budget: &mut usize, found: &mut Found) {
         let Some(matcher) = &self.matcher else {
             return;
@@ -425,13 +461,10 @@ impl Tier {
         for stretch in stretches {
             let offset = stretch.start;
             for m in matcher.find_overlapping_iter(&text.as_bytes()[stretch.clone()]) {
-                if !take_suffix_match(
-                    &self.values[m.pattern().as_usize()],
-                    text,
-                    offset + m.end(),
-                    budget,
-                    found,
-                ) {
+                let Some(index) = m.pattern().as_usize().checked_sub(self.forgotten) else {
+                    continue;
+                };
+                if !take_suffix_match(&self.values[index], text, offset + m.end(), budget, found) {
                     return;
                 }
             }
@@ -445,7 +478,7 @@ impl Tier {
     /// the two parts find what one automaton of every value finds, and spend
     /// as much.
     fn search_beside(&self, text: &str, stretches: &[Range<usize>], budget: &mut usize, found: &mut Found) {
-        for value in self.values.range(self.matched..) {
+        for value in self.values.range(self.in_matcher()..) {
             let suffix = indexed_suffix(value).as_bytes();
             for stretch in stretches {
                 let read = &text.as_bytes()[stretch.clone()];
@@ -576,20 +609,22 @@ impl SecretMemory {
         true
     }
 
-    /// Moves the newest values into the large automaton, forgetting the oldest
-    /// values beyond the cap. The large automaton is rebuilt on its next use.
+    /// Moves the newest values into the settled tier, forgetting the oldest
+    /// values beyond the cap. Its automaton is kept: the moved values are
+    /// searched beside it and the forgotten ones passed over, until a search
+    /// rebuilds it ([`Tier::search`]). Rebuilding it for every batch cost
+    /// about 50 µs per new value once the memory was full.
     fn settle_recent(&mut self) {
         let before = self.versions();
-        self.settled.values.append(&mut self.recent.values);
+        self.settled.append(&mut self.recent.values);
         self.recent.invalidate();
         let mut forgot = false;
         while self.settled.values.len() > MAX_ENTRIES - RECENT_BATCH {
-            if let Some(oldest) = self.settled.values.pop_front() {
+            if let Some(oldest) = self.settled.pop_front() {
                 self.known.remove(&oldest);
                 forgot = true;
             }
         }
-        self.settled.invalidate();
         if !forgot {
             self.filter.moved(before, self.versions());
         }
@@ -1065,6 +1100,12 @@ mod tests {
         );
         assert!(texts > 800, "texts with a value: {texts}");
         assert_eq!(rebuilt.recent.searched_beside, 0);
+        assert_eq!(rebuilt.settled.searched_beside, 0);
+        assert!(
+            filtered.settled.searched_beside > 5,
+            "settled tier searched beside: {}",
+            filtered.settled.searched_beside
+        );
         assert!(
             filtered.recent.searched_beside > 100,
             "searched beside: {}",
@@ -1168,6 +1209,38 @@ mod tests {
         let (out, hits) = masked(&mut memory, &format!("x {newest} y token-value-000000"), "[m]");
         assert_eq!(out, "x [m] y token-value-000000");
         assert_eq!(hits, 1);
+    }
+
+    /// The settled tier's automaton outlives batches and forgotten values:
+    /// a forgotten value is not found through it, and what was settled
+    /// since is.
+    #[test]
+    fn the_settled_automaton_passes_over_forgotten_values() {
+        let mut memory = SecretMemory::default();
+        let value = |i: usize| format!("token-value-{i:06}");
+        for i in 0..MAX_ENTRIES {
+            memory.remember(&value(i), Recall::IfTokenLike);
+        }
+        // Built once, then kept while one more batch settles and the oldest go.
+        let _ = memory.spans_in(&value(500));
+        assert!(memory.settled.matcher.is_some());
+        let matched = memory.settled.matched;
+        for i in MAX_ENTRIES..MAX_ENTRIES + RECENT_BATCH {
+            memory.remember(&value(i), Recall::IfTokenLike);
+        }
+        assert!(memory.settled.forgotten > 0);
+        let first_kept = MAX_ENTRIES + RECENT_BATCH - memory.len();
+        let text = format!(
+            "{} {} {} {}",
+            value(0),
+            value(first_kept - 1),
+            value(first_kept),
+            value(MAX_ENTRIES + 1)
+        );
+        let (out, hits) = masked(&mut memory, &text, "[m]");
+        assert_eq!(out, format!("{} {} [m] [m]", value(0), value(first_kept - 1)));
+        assert_eq!(hits, 2);
+        assert_eq!(memory.settled.matched, matched, "not rebuilt");
     }
 
     #[test]
