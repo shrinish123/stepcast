@@ -31,11 +31,15 @@ export const MAX_MESSAGE_UNITS = 16 * 1024 * 1024;
 // session ID, the label and the field names.
 const DATA_OVERHEAD_UNITS = 1024;
 /**
- * How long after connecting the extension waits for the host's hello. The
- * host answers at once, so a host that has not answered by then is older
- * than the field.
+ * How long after connecting the popup waits for the host's hello before it
+ * takes the host for one older than the field. The host answers at once,
+ * but a freshly copied binary on a busy machine can take seconds to start,
+ * so this is generous; until then the popup says the app has not answered
+ * yet. A start the host forwards does not wait at all (see whyIncompatible).
  */
-export const HOST_HELLO_WAIT_MS = 2000;
+export const HOST_HELLO_WAIT_MS = 10000;
+/** What the popup says while the host has not answered the hello yet. */
+export const HOST_NOT_ANSWERED = 'the stepcast app has not answered yet';
 const UPDATE_APP = 'update it (`cargo install --path .` in the stepcast checkout), then reload this extension or restart the browser';
 /** What a start is told when the host did not answer the hello. */
 export const NO_HOST_HELLO = `the stepcast app is older than this extension (it did not answer its hello): ${UPDATE_APP}`;
@@ -143,8 +147,8 @@ export class NativeHost {
   /**
    * Why the connected host cannot record for this extension: it speaks
    * another protocol, or has not answered the hello in HOST_HELLO_WAIT_MS.
-   * Null when it can, while it may still answer, and when nothing is
-   * connected (the recorder says so itself).
+   * Null when it can, while it may still answer (see `waiting`), and when
+   * nothing is connected (the recorder says so itself).
    * @returns {string | null}
    */
   get mismatch() {
@@ -153,12 +157,24 @@ export class NativeHost {
     return Date.now() - this.connectedAt >= HOST_HELLO_WAIT_MS ? NO_HOST_HELLO : null;
   }
 
+  /** Whether the connected host may still answer the hello: it has not, and the wait is not over. */
+  get waiting() {
+    return this.port !== null && !this.hostHello && this.mismatch === null;
+  }
+
   /**
-   * `mismatch`, once the host has answered the hello or the wait for it is
-   * over: a start in the first moments of a connection waits for it.
+   * `mismatch`, once it is known.
+   *
+   * A start the host forwarded (`forwarded`) is decided at once: a host of
+   * this protocol answers the hello before it forwards any start, and the
+   * port keeps the order, so a host that forwards one without having
+   * answered is older than the field, however slowly it started. Any other
+   * start, the popup's, waits for the hello while the host may still answer.
+   * @param {{ forwarded?: boolean }} [options]
    * @returns {Promise<string | null>}
    */
-  async whyIncompatible() {
+  async whyIncompatible({ forwarded = false } = {}) {
+    if (forwarded) return this.port && !this.hostHello ? NO_HOST_HELLO : this.mismatch;
     const left = this.connectedAt + HOST_HELLO_WAIT_MS - Date.now();
     if (this.port && !this.hostHello && left > 0) {
       await new Promise((resolve) => {

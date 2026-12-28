@@ -1,11 +1,6 @@
 //! Request body redaction, chosen by the request's `Content-Type` when known
 //! and by the body's shape otherwise.
 
-// Written before the bump to Rust 1.88 (which rmcp needs), from which clippy
-// suggests let-chains. Remove once the stacked PRs have landed and this
-// module is updated.
-#![allow(clippy::collapsible_if)]
-
 use super::rules::{self, KeyContext};
 use super::{MAX_NESTING, Redactor};
 use regex::Regex;
@@ -36,16 +31,16 @@ impl Redactor {
         let lower_type = content_type.to_ascii_lowercase();
         let trimmed = body.trim();
 
-        if trimmed.starts_with(['{', '[']) {
-            if let Ok(mut value) = serde_json::from_str::<Value>(trimmed) {
-                let before = self.count;
-                self.redact_value(&mut value);
-                return if self.count == before {
-                    body.to_string()
-                } else {
-                    value.to_string()
-                };
-            }
+        if trimmed.starts_with(['{', '['])
+            && let Ok(mut value) = serde_json::from_str::<Value>(trimmed)
+        {
+            let before = self.count;
+            self.redact_value(&mut value);
+            return if self.count == before {
+                body.to_string()
+            } else {
+                value.to_string()
+            };
         }
         if lower_type.contains("multipart/form-data") || is_multipart(trimmed) {
             return self.redact_multipart(body, boundary_param(content_type, body).as_deref());
@@ -174,10 +169,10 @@ impl PartHeaders {
     fn read(&mut self, line: &str) {
         if let Some(name) = disposition_name(line) {
             self.name = Some(name);
-        } else if let Some((header, value)) = line.split_once(':') {
-            if header.trim().eq_ignore_ascii_case("content-type") {
-                self.content_type = Some(value.trim().to_string());
-            }
+        } else if let Some((header, value)) = line.split_once(':')
+            && header.trim().eq_ignore_ascii_case("content-type")
+        {
+            self.content_type = Some(value.trim().to_string());
         }
     }
 }

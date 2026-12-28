@@ -9,11 +9,6 @@
 //! scans every field the rules leave, and the rules redact the rest of the
 //! event as they do the top frame's.
 
-// Written before the bump to Rust 1.88 (which rmcp needs), from which clippy
-// suggests let-chains. Remove once the stacked PRs have landed and this
-// module is updated.
-#![allow(clippy::collapsible_if)]
-
 use super::memory::Recall;
 use super::rules::{self, KeyContext, ProseRule};
 use super::{MASK, Redactor, Verdict};
@@ -264,10 +259,10 @@ pub(super) fn worker_console_entry(r: &mut Redactor, params: &mut Value) {
     if entry.get("source").and_then(Value::as_str) != Some("worker") {
         return;
     }
-    if let Some(Value::String(text)) = entry.get_mut("text") {
-        if let Some(masked) = worker_console_text(r, text) {
-            *text = masked;
-        }
+    if let Some(Value::String(text)) = entry.get_mut("text")
+        && let Some(masked) = worker_console_text(r, text)
+    {
+        *text = masked;
     }
 }
 
@@ -759,10 +754,10 @@ fn request_fields(r: &mut Redactor, request: &mut Map<String, Value>) {
     // into postData so there is one redacted copy, then drop the raw chunks.
     // All or nothing: if any chunk has no `bytes` or is not base64, the body
     // is dropped rather than kept partly unread.
-    if !request.contains_key("postData") {
-        if let Some(body) = joined_entries(request.get("postDataEntries")) {
-            request.insert("postData".into(), Value::String(body));
-        }
+    if !request.contains_key("postData")
+        && let Some(body) = joined_entries(request.get("postDataEntries"))
+    {
+        request.insert("postData".into(), Value::String(body));
     }
     request.remove("postDataEntries");
     if let Some(Value::String(body)) = request.get_mut("postData") {
@@ -1118,10 +1113,10 @@ fn cookie_value(r: &mut Redactor, cookie: &mut Map<String, Value>) {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    if let Some(Value::String(value)) = cookie.get_mut("value") {
-        if !value.is_empty() {
-            *value = r.mask_cookie_value(&name, value);
-        }
+    if let Some(Value::String(value)) = cookie.get_mut("value")
+        && !value.is_empty()
+    {
+        *value = r.mask_cookie_value(&name, value);
     }
 }
 
