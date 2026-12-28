@@ -166,6 +166,7 @@
    * player, or the page). `keep(item)` says a row is to be kept built while
    * out of sight, so what was opened in it stays open.
    */
+  // <virtual-list> (extension/test/virtual-list.test.js)
   const OVERSCAN = 12;
 
   function virtualList({ build, estimate, measure = false, keep = () => false, active = () => null }) {
@@ -305,12 +306,15 @@
     const schedule = () => {
       frame ||= requestAnimationFrame(render);
     };
+    // The box the scroll listener is on, apart from `scroller`, which render
+    // may have found first: a list shown from the start still listens.
+    let listened = null;
     const listen = () => {
-      const was = scroller;
       scroller = findScroller();
-      if (was === scroller) return;
-      was?.removeEventListener('scroll', schedule);
+      if (listened === scroller) return;
+      listened?.removeEventListener('scroll', schedule);
       scroller.addEventListener('scroll', schedule, { passive: true });
+      listened = scroller;
     };
     // Showing the pane, a narrower box, a new zoom: the scroller and the row height may have changed.
     new ResizeObserver(() => {
@@ -389,6 +393,7 @@
       },
     };
   }
+  // </virtual-list>
 
   /**
    * Playback for a virtual list: the report's highlight and veil, and the
@@ -1437,7 +1442,8 @@
       show(state.tab);
     }
 
-    pane.addEventListener('keydown', (event) => {
+    // Esc closes the details from them or from the list (a clicked row keeps focus).
+    split.addEventListener('keydown', (event) => {
       if (event.key === 'Escape' && state.selected) {
         pane.querySelector('.dt-actions button[aria-label^="Close"]')?.click();
       }
@@ -1965,8 +1971,11 @@
     new ResizeObserver(() => {
       // Beside the player, or widened under it, the panel has the window's
       // height and its pane scrolls (templates/report.html).
+      // Narrower, the list has a box as high as the window (panels.css).
+      const bound = parseFloat(getComputedStyle(paneBox).maxHeight);
       const scrolls = paneBox.matches('.with-media > .devtools > .panel') && matchMedia('(min-width: 1100px)').matches && paneBox.clientHeight > 0;
       if (scrolls) root.style.setProperty('--dt-view-h', `${paneBox.clientHeight}px`);
+      else if (bound > 0) root.style.setProperty('--dt-view-h', `${bound}px`);
       else root.style.removeProperty('--dt-view-h');
     }).observe(paneBox);
     const registerRows = () => window.stepcast?.registerPanel(paneBox.id, paneBox, []);

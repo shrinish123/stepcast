@@ -76,7 +76,7 @@
   .dt-split.open .dt-table { --dt-cols: 56px 28px minmax(0, 1fr); --dt-min-w: 0px; }
   .dt-split.open :is(.dt-col-method, .dt-col-status, .dt-col-domain, .dt-col-type, .dt-col-size, .dt-col-duration, .dt-col-waterfall) { display: none; }
   /* Wide or narrow, the pane leaves the number and the name in sight. */
-  .dt-split.open .dt-pane { width: clamp(min(100%, 280px), calc(100% - 220px), 560px); }
+  .dt-split.open .dt-pane { width: clamp(min(280px, calc(100% - 184px)), calc(100% - 220px), 560px); }
   .dt-row { display: grid; grid-template-columns: var(--dt-cols); border-bottom: 1px solid var(--color-outline-variant); }
   .dt-row[hidden] { display: none; }
   .dt-row > * { min-width: 0; padding: 4px 8px; font-size: 13px; line-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
@@ -183,7 +183,7 @@
   /* Console. */
   .dt-log { font: 12px/18px var(--font-mono); }
   .dt-cell { display: flex; align-items: flex-start; min-width: 0; }
-  .dt-entry { display: grid; grid-template-columns: 48px 16px minmax(8em, 1fr) auto; gap: 2px 8px; align-items: start; padding: 3px var(--space-panel-x, 16px) 3px calc(var(--space-panel-x, 16px) + var(--depth, 0) * 16px); border-bottom: 1px solid var(--color-outline-variant); }
+  .dt-entry { display: grid; grid-template-columns: 56px 16px minmax(8em, 1fr) auto; gap: 2px 8px; align-items: start; padding: 3px var(--space-panel-x, 16px) 3px calc(var(--space-panel-x, 16px) + var(--depth, 0) * 16px); border-bottom: 1px solid var(--color-outline-variant); }
   .dt-entry .dt-time { font-family: var(--font-body); font-size: 12px; }
   .dt-entry.level-warning { background: color-mix(in srgb, var(--color-tertiary-container) 70%, transparent); color: var(--color-on-tertiary-container); border-bottom-color: color-mix(in srgb, var(--color-tertiary, #b45309) 25%, transparent); }
   .dt-entry.level-error { background: var(--problem-fill, var(--color-error-container)); color: var(--color-error); border-bottom-color: color-mix(in srgb, var(--color-error) 25%, transparent); }
@@ -293,8 +293,8 @@
   /* The console's chip row: what to mix in on the left, the levels on the
      right. Each mix-in chip has its colour when on: page changes blue,
      network errors red, the person's steps grey. */
-  .dt-chip-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 10px 16px; background: var(--color-surface-container); }
-  .dt-chip-row > .dt-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  .dt-chip-row { display: flex; align-items: center; gap: 16px; padding: 10px 16px; overflow-x: auto; scrollbar-width: none; background: var(--color-surface-container); }
+  .dt-chip-row > .dt-chips { display: flex; flex: none; flex-wrap: nowrap; gap: 8px; }
   .dt-chip-row > .dt-levels { margin-left: auto; }
   .dt-toolbar .dt-chip[data-context] .dt-glyph-icon { color: var(--color-on-surface-muted); }
   .dt-toolbar .dt-chip[data-context="page"][aria-pressed="true"] { color: light-dark(#1a5fb4, #9cb6f5); background: light-dark(#dbeafe, color-mix(in srgb, #9cb6f5 18%, transparent)); }
@@ -302,7 +302,7 @@
   .dt-toolbar .dt-chip[data-context="activity"][aria-pressed="true"] { color: var(--color-on-surface); background: light-dark(#d1d5db, var(--color-surface-container-highest)); }
   .dt-toolbar .dt-chip[data-context="failed"][aria-pressed="true"] .dt-glyph-icon { color: var(--color-error); }
   @container (max-width: 879px) {
-    .dt-chip-row { gap: 6px 12px; padding: 8px 12px; }
+    .dt-chip-row { gap: 12px; padding: 8px 12px; }
     .dt-chip-row > .dt-chips { gap: 6px; }
     .dt-toolbar .dt-chip-row .dt-chip-label { display: inline; }
   }
@@ -316,10 +316,11 @@
     .dt-tabs { gap: 12px; overflow-x: auto; scrollbar-width: none; }
     .dt-tab { flex: none; }
   }
-  /* Below 1100 px the page scrolls, not the pane: the request list gets a
-     box as high as the window under the pane tabs, so its sideways
-     scrollbar stays in sight (panels.js sets the details' height from it). */
+  /* Below 1100 px the page scrolls, not the pane: the request and message
+     lists get a box as high as the window under the pane tabs, so their
+     filters and the sideways scrollbar stay in sight (panels.js sets the
+     details' height from it). */
   @media (max-width: 1099px) {
-    :root.scripted .devtools > .panel:has(> .dt-root[data-stepcast-panel="network"]) { max-height: calc(100vh - var(--panel-header-h, 52px)); }
-    :root.scripted .devtools > .panel > .dt-root[data-stepcast-panel="network"] { --dt-top: 0px; }
+    :root.scripted .devtools > .panel:has(> .dt-root[data-stepcast-panel]) { max-height: calc(100vh - var(--panel-header-h, 52px)); }
+    :root.scripted .devtools > .panel > .dt-root[data-stepcast-panel] { --dt-top: 0px; }
   }
