@@ -275,17 +275,18 @@ pub(super) fn console_plan(method: &str, params: &Value) -> Option<ConsolePlan> 
     if args.is_empty() || !may_hold_a_shape(args) {
         return None;
     }
-    let mut plan: Vec<ArgPlan> = args
-        .iter()
-        .map(|arg| ArgPlan {
-            read: string_arg(arg).map(str::to_string),
-            ..ArgPlan::default()
-        })
-        .collect();
+    plan_console_args(args)
+}
+
+/// [`console_plan`] without the filter before it.
+fn plan_console_args(args: &[Value]) -> Option<ConsolePlan> {
+    let mut plan: Vec<ArgPlan> = args.iter().map(|_| ArgPlan::default()).collect();
     let mut any = false;
-    // Without a preview, both readings are the same text.
-    let previews = args.iter().any(|arg| arg.get("preview").is_some());
-    for named in [true, false].into_iter().take(if previews { 2 } else { 1 }) {
+    // Without a preview's properties, both readings are the same text.
+    let properties = args
+        .iter()
+        .any(|arg| arg.pointer("/preview/properties").is_some());
+    for named in [true, false].into_iter().take(if properties { 2 } else { 1 }) {
         let (text, parts) = render_console_call(args, named);
         let spans = worker_console_spans(&text, false);
         // Both are in order: each part is met by the spans from where the
@@ -313,49 +314,178 @@ pub(super) fn console_plan(method: &str, params: &Value) -> Option<ConsolePlan> 
             }
         }
     }
-    any.then_some(ConsolePlan { args: plan })
+    if !any {
+        return None;
+    }
+    // Only a string with spans to mask is kept as it was read.
+    for (arg, plan) in args.iter().zip(&mut plan) {
+        if !plan.spans.is_empty() {
+            plan.read = string_arg(arg).map(str::to_string);
+        }
+    }
+    Some(ConsolePlan { args: plan })
 }
 
-/// Words one of which every shape [`console_plan`] reads has in it, once the
-/// text is written in lowercase without separators: a secret's name
-/// ([`rules::secret_name_stems`]), or a word [`shaped_values`],
-/// [`joined_values`], the arrays or [`placeholder_shape`] read without one.
+/// Words a shape [`console_plan`] reads without a secret's name before
+/// them: [`shaped_values`] (`basic`, `bearer`, `seed`, `phrase`), the user
+/// and password pairs of [`credentials`], [`joined_credentials`] and
+/// [`pairs_a_user_and_password`] (`cred`, `login`, `logon`, `signin`, and
+/// `logging` of `logging in`). `auth` and `code` are secrets' name stems
+/// already ([`rules::secret_name_stems`]).
 const SHAPE_WORDS: [&str; 9] = [
-    "basic", "bearer", "seed", "phrase", "cred", "login", "logon", "signin", "auth",
+    "basic", "bearer", "seed", "phrase", "cred", "login", "logon", "signin", "logging",
 ];
 
+/// The second words of two-word names, read with the word before them
+/// ([`reads_with_word_before`], `API key`, `card number`, `seed phrase`)
+/// and of [`pairs_a_user_and_password`] (`sign in`): the filter joins them
+/// to the word before, as names are compared.
+const JOINED_WORDS: [&str; 7] = ["key", "code", "number", "no", "id", "phrase", "in"];
+
+/// The words [`may_hold_a_shape`] looks for: secrets' name stems and
+/// [`SHAPE_WORDS`], without those that hold another (`password` holds
+/// `pass`), which a match of the shorter one makes unneeded.
 static SHAPE_TRIGGERS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync::LazyLock::new(|| {
-    aho_corasick::AhoCorasick::new(rules::secret_name_stems().chain(SHAPE_WORDS))
-        .expect("the words form a valid automaton")
+    let words: std::collections::BTreeSet<&str> = rules::secret_name_stems().chain(SHAPE_WORDS).collect();
+    let needed: Vec<&str> = words
+        .iter()
+        .copied()
+        .filter(|word| !words.iter().any(|other| other != word && word.contains(other)))
+        .collect();
+    aho_corasick::AhoCorasick::new(needed).expect("the words form a valid automaton")
 });
 
 /// Whether a console call has a word in it that a shape [`console_plan`]
 /// reads needs ([`SHAPE_TRIGGERS`]): most calls have none, and are not read
-/// again. Their strings and their previews' names and values are written
-/// as names are compared, in lowercase without separators.
+/// again. Each piece [`render_console_call`] renders ([`for_each_shown`]) is
+/// written as names are compared: in lowercase, without `-`, `_`, `.`, `[`
+/// and `]`, percent-encoding decoded, and with the space before a
+/// [`JOINED_WORDS`] word left out (`API key` is `apikey`). Other spaces, and
+/// a boundary between pieces, are kept, so no name is made of two words
+/// that no shape reads as one.
 fn may_hold_a_shape(args: &[Value]) -> bool {
-    let mut text = String::new();
-    let mut add = |shown: &str| {
-        for c in shown.chars() {
-            if !(c.is_whitespace() || matches!(c, '-' | '_' | '.' | '[' | ']')) {
-                text.extend(c.to_lowercase());
-            }
+    thread_local! {
+        static TEXT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+    TEXT.with(|text| {
+        let mut text = text.borrow_mut();
+        text.clear();
+        for arg in args {
+            for_each_shown(arg, &mut |piece, _| {
+                write_as_names(piece, &mut text);
+                if piece.contains('%') {
+                    text.push('\n');
+                    write_as_names(&rules::percent_decode(piece), &mut text);
+                }
+                text.push('\n');
+            });
         }
+        SHAPE_TRIGGERS.is_match(text.as_str())
+    })
+}
+
+/// Writes `piece` as [`may_hold_a_shape`] compares it.
+fn write_as_names(piece: &str, text: &mut String) {
+    let joined = |rest: &str| {
+        let word = rest
+            .trim_start()
+            .split(|c: char| !c.is_alphanumeric())
+            .next()
+            .unwrap_or_default();
+        JOINED_WORDS.iter().any(|known| word.eq_ignore_ascii_case(known))
     };
-    for arg in args {
-        if let Some(string) = string_arg(arg) {
-            add(string);
+    if piece.is_ascii() {
+        let bytes = piece.as_bytes();
+        let mut at = 0;
+        while at < bytes.len() {
+            let b = bytes[at];
+            if b.is_ascii_whitespace() {
+                // A run of spaces: one kept, or none before a joined word.
+                let mut end = at;
+                while end < bytes.len() && bytes[end].is_ascii_whitespace() {
+                    end += 1;
+                }
+                if !joined(&piece[end..]) {
+                    text.push(' ');
+                }
+                at = end;
+                continue;
+            }
+            if !matches!(b, b'-' | b'_' | b'.' | b'[' | b']') {
+                text.push(char::from(b.to_ascii_lowercase()));
+            }
+            at += 1;
         }
-        let properties = arg.pointer("/preview/properties").and_then(Value::as_array);
-        for property in properties.into_iter().flatten() {
-            for field in ["name", "value"] {
-                if let Some(shown) = property.get(field).and_then(Value::as_str) {
-                    add(shown);
+        return;
+    }
+    let mut chars = piece.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        if c.is_whitespace() {
+            while chars.next_if(|(_, c)| c.is_whitespace()).is_some() {}
+            let end = chars.peek().map_or(piece.len(), |&(end, _)| end);
+            if !joined(&piece[end..]) {
+                text.push(' ');
+            }
+            let _ = at;
+        } else if !matches!(c, '-' | '_' | '.' | '[' | ']') {
+            text.extend(c.to_lowercase());
+        }
+    }
+}
+
+/// What a console argument shows, piece by piece, as [`render_console_call`]
+/// renders it and [`may_hold_a_shape`] reads it: a string as it is; an
+/// object's preview as each property's name and value (`Some(k)` for the
+/// value of the `k`th), or its description without properties; anything
+/// else as its `unserializableValue`, `description` or `value`.
+fn for_each_shown(arg: &Value, f: &mut dyn FnMut(&str, Shown)) {
+    if let Some(string) = string_arg(arg) {
+        f(string, Shown::String);
+        return;
+    }
+    if let Some(preview) = arg.get("preview") {
+        match preview.get("properties").and_then(Value::as_array) {
+            Some(properties) => {
+                for (k, property) in properties.iter().enumerate() {
+                    f(
+                        property.get("name").and_then(Value::as_str).unwrap_or_default(),
+                        Shown::Name,
+                    );
+                    let value = property.get("value");
+                    let value = value.map_or_else(String::new, |value| {
+                        value.as_str().map_or_else(|| value.to_string(), str::to_string)
+                    });
+                    let string = property.get("type").and_then(Value::as_str) == Some("string");
+                    f(&value, Shown::Value(k, string));
+                }
+            }
+            None => {
+                if let Some(description) = preview.get("description").and_then(Value::as_str) {
+                    f(description, Shown::Whole);
                 }
             }
         }
+        return;
     }
-    SHAPE_TRIGGERS.is_match(&text)
+    let shown = ["unserializableValue", "description", "value"]
+        .iter()
+        .find_map(|field| arg.get(*field));
+    if let Some(shown) = shown {
+        match shown.as_str() {
+            Some(shown) => f(shown, Shown::Whole),
+            None => f(&shown.to_string(), Shown::Whole),
+        }
+    }
+}
+
+/// What a piece [`for_each_shown`] gives is of its argument.
+#[derive(Clone, Copy)]
+enum Shown {
+    String,
+    Name,
+    /// The value of the `k`th property, and whether it is a string.
+    Value(usize, bool),
+    Whole,
 }
 
 /// Masks, in a console call as every other pass left it, what the shapes
@@ -417,39 +547,68 @@ pub(super) fn late_console_entry(r: &mut Redactor, method: &str, params: &mut Va
                 _ => merged.push(span),
             }
         }
-        // Where a pass changed the string since it was read, each secret is
-        // looked for again, after the one before, with the text just before
-        // it as it was read (`pin: 3`, not the `3` of `session: 3`); one a
-        // pass masked already is not there to find.
-        let unchanged = *value == read;
+        // Where a pass changed the string since it was read, it is the read
+        // string with stretches masked: its pieces between masks are found
+        // in the read string in order, and a span is masked where it falls
+        // in them. What falls in a mask is masked already. A string changed
+        // otherwise is masked whole.
+        let Some(pieces) = aligned_pieces(&read, value) else {
+            *value = r.mask_as(value, Recall::Never);
+            continue;
+        };
         let mut masked = String::with_capacity(value.len());
         let mut copied = 0;
+        let mut piece = 0;
         for span in merged {
-            let secret = &read[span.clone()];
-            if secret.is_empty() || super::is_masked(secret) {
-                continue;
+            while piece < pieces.len() && pieces[piece].0.end <= span.start {
+                piece += 1;
             }
-            let at = if unchanged {
-                Some(span.start).filter(|&start| start >= copied)
-            } else {
-                let before = read[..span.start]
-                    .char_indices()
-                    .rev()
-                    .nth(7)
-                    .map_or(0, |(at, _)| at);
-                let context = &read[before..span.end];
-                value[copied..]
-                    .find(context)
-                    .map(|offset| copied + offset + (span.start - before))
-            };
-            let Some(at) = at else { continue };
-            masked.push_str(&value[copied..at]);
-            masked.push_str(&r.mask_as(secret, Recall::Never));
-            copied = at + secret.len();
+            let mut k = piece;
+            while k < pieces.len() && pieces[k].0.start < span.end {
+                let (in_read, in_value) = &pieces[k];
+                let from = span.start.max(in_read.start) - in_read.start + in_value.start;
+                let to = span.end.min(in_read.end) - in_read.start + in_value.start;
+                if from < to && from >= copied {
+                    masked.push_str(&value[copied..from]);
+                    masked.push_str(&r.mask_as(&value[from..to], Recall::Never));
+                    copied = to;
+                }
+                k += 1;
+            }
         }
         masked.push_str(&value[copied..]);
         *value = masked;
     }
+}
+
+/// How `now`, a string a pass may have masked stretches of since it was
+/// `read`, lines up with it: each piece of `now` between masks, where it is
+/// in `read` and in `now`, found in order (the first at the start, the last
+/// at the end). `None` if `now` is not `read` with stretches masked.
+fn aligned_pieces(read: &str, now: &str) -> Option<Vec<(Range<usize>, Range<usize>)>> {
+    if read == now {
+        return Some(vec![(0..read.len(), 0..now.len())]);
+    }
+    let mut pieces = Vec::new();
+    let mut in_read = 0;
+    let mut in_now = 0;
+    let count = now.matches(MASK).count() + 1;
+    for (k, piece) in now.split(MASK).enumerate() {
+        let at = if k == 0 {
+            read.starts_with(piece).then_some(0)?
+        } else if k + 1 == count {
+            let at = read.len().checked_sub(piece.len())?;
+            (at >= in_read && read.is_char_boundary(at) && read[at..] == *piece).then_some(at)?
+        } else {
+            in_read + read[in_read..].find(piece)?
+        };
+        if !piece.is_empty() {
+            pieces.push((at..at + piece.len(), in_now..in_now + piece.len()));
+        }
+        in_read = at + piece.len();
+        in_now += piece.len() + MASK.len();
+    }
+    Some(pieces)
 }
 
 /// Where an argument is in the text a console call is read as.
@@ -473,7 +632,8 @@ enum PartKind {
 /// A console call as one text, its arguments joined by spaces: a string as
 /// it is, a number or other value as Chrome shows it, an object as its
 /// preview, with its properties' names (`{user: 'ana', password:
-/// 'hunter2'}`) or without (`ana hunter2`), an array as its items.
+/// 'hunter2'}`) or without (`ana hunter2`), an array as its items. The
+/// pieces are those of [`for_each_shown`], which the filter before reads.
 fn render_console_call(args: &[Value], named: bool) -> (String, Vec<ArgPart>) {
     let mut text = String::new();
     let mut parts = Vec::with_capacity(args.len());
@@ -481,91 +641,60 @@ fn render_console_call(args: &[Value], named: bool) -> (String, Vec<ArgPart>) {
         if at > 0 {
             text.push(' ');
         }
-        let from = text.len();
-        let string = string_arg(arg);
-        match (string, arg.get("preview")) {
-            (Some(string), _) => text.push_str(string),
-            (None, Some(preview)) => {
-                render_preview(preview, named, &mut text, &mut |k, range| {
-                    parts.push(ArgPart {
-                        arg: at,
-                        range,
-                        kind: PartKind::Property(k),
-                    });
+        let array = arg.pointer("/preview/subtype").and_then(Value::as_str) == Some("array");
+        let named = named && !array;
+        let properties = arg.pointer("/preview/properties").is_some();
+        if named && properties {
+            text.push('{');
+        }
+        let mut first = true;
+        for_each_shown(arg, &mut |piece, shown| match shown {
+            Shown::String | Shown::Whole => {
+                let from = text.len();
+                text.push_str(piece);
+                let kind = if matches!(shown, Shown::String) {
+                    PartKind::String
+                } else {
+                    PartKind::Whole
+                };
+                parts.push(ArgPart {
+                    arg: at,
+                    range: from..text.len(),
+                    kind,
                 });
-                continue;
             }
-            (None, None) => {
-                let shown = ["unserializableValue", "description", "value"]
-                    .iter()
-                    .find_map(|field| arg.get(*field));
-                if let Some(shown) = shown {
-                    match shown.as_str() {
-                        Some(shown) => text.push_str(shown),
-                        None => text.push_str(&shown.to_string()),
-                    }
+            Shown::Name => {
+                if !first {
+                    text.push_str(if named { ", " } else { " " });
+                }
+                first = false;
+                if named {
+                    text.push_str(piece);
+                    text.push_str(": ");
                 }
             }
-        }
-        parts.push(ArgPart {
-            arg: at,
-            range: from..text.len(),
-            kind: if string.is_some() {
-                PartKind::String
-            } else {
-                PartKind::Whole
-            },
+            Shown::Value(k, string) => {
+                let quoted = named && string;
+                if quoted {
+                    text.push('\'');
+                }
+                let from = text.len();
+                text.push_str(piece);
+                parts.push(ArgPart {
+                    arg: at,
+                    range: from..text.len(),
+                    kind: PartKind::Property(k),
+                });
+                if quoted {
+                    text.push('\'');
+                }
+            }
         });
+        if named && properties {
+            text.push('}');
+        }
     }
     (text, parts)
-}
-
-/// An object's preview as text, see [`render_console_call`].
-fn render_preview(
-    preview: &Value,
-    named: bool,
-    text: &mut String,
-    value_at: &mut dyn FnMut(usize, Range<usize>),
-) {
-    let Some(properties) = preview.get("properties").and_then(Value::as_array) else {
-        if let Some(description) = preview.get("description").and_then(Value::as_str) {
-            text.push_str(description);
-        }
-        return;
-    };
-    let array = preview.get("subtype").and_then(Value::as_str) == Some("array");
-    let named = named && !array;
-    if named {
-        text.push('{');
-    }
-    for (at, property) in properties.iter().enumerate() {
-        if at > 0 {
-            text.push_str(if named { ", " } else { " " });
-        }
-        let value = property
-            .get("value")
-            .map(|value| value.as_str().map_or_else(|| value.to_string(), str::to_string));
-        let string = property.get("type").and_then(Value::as_str) == Some("string");
-        if named {
-            text.push_str(property.get("name").and_then(Value::as_str).unwrap_or_default());
-            text.push_str(": ");
-        }
-        let quoted = named && string;
-        if quoted {
-            text.push('\'');
-        }
-        let from = text.len();
-        if let Some(value) = value {
-            text.push_str(&value);
-        }
-        value_at(at, from..text.len());
-        if quoted {
-            text.push('\'');
-        }
-    }
-    if named {
-        text.push('}');
-    }
 }
 
 /// How an argument must read to be the value a label names.
@@ -2985,6 +3114,107 @@ mod tests {
         let read = !super::worker_console_spans(text, false).is_empty();
         let passes = super::may_hold_a_shape(&[json!({"type": "string", "value": text})]);
         assert!(!read || passes, "the console filter would skip {text:?}");
+    }
+
+    /// Every console call a shape masks something in passes the filter,
+    /// whatever its arguments are: strings, numbers, objects with their
+    /// previews, arrays, descriptions and unserializable values.
+    #[test]
+    fn the_console_filter_spares_no_call_a_shape_reads() {
+        let object = |properties: &[(&str, &str)], array: bool| {
+            let properties: Vec<Value> = properties
+                .iter()
+                .map(|(name, value)| json!({"name": name, "type": "string", "value": value}))
+                .collect();
+            let mut preview = json!({"type": "object", "description": "Object", "overflow": false, "properties": properties});
+            if array {
+                preview["subtype"] = json!("array");
+            }
+            json!({"type": "object", "className": "Object", "description": "Object", "preview": preview})
+        };
+        let string = |text: &str| json!({"type": "string", "value": text});
+        let number = |n: u64| json!({"type": "number", "value": n, "description": n.to_string()});
+        let seed = "abandon ability able about above absent absorb abstract absurd abuse access accident";
+        let calls: Vec<Vec<Value>> = vec![
+            vec![
+                string("user %s logged in with password %s"),
+                string("ana"),
+                string("hunter2"),
+            ],
+            vec![string("password for %s is %s"), string("ana"), string("hunter2")],
+            vec![string("login %s / %s"), string("ana"), string("hunter2")],
+            vec![string("logging in %s:%s"), string("ana"), string("hunter2")],
+            vec![string("signing in %s:%s"), string("ana"), string("hunter2")],
+            vec![string("token refreshed %s"), string("abc123def456")],
+            vec![string("otp sent:"), number(482913)],
+            vec![string("your code is %d"), number(482913)],
+            vec![string("code"), number(482913)],
+            vec![string("creds"), string("ana"), string("hunter2")],
+            vec![string("creds"), object(&[("0", "ana"), ("1", "hunter2")], true)],
+            vec![string("seed"), string(seed)],
+            vec![
+                string("seed"),
+                object(&[("0", "abandon"), ("1", "ability")], true),
+            ],
+            vec![string("basic"), string("YW5hOmh1bnRlcjI=")],
+            vec![string("Bearer"), string("abc123def456")],
+            vec![string("API key %s"), string("SECRET_K_3")],
+            vec![
+                string("user %s logged in with password %s"),
+                object(&[("name", "ana")], false),
+                string("hunter2"),
+            ],
+            vec![object(&[("user", "ana"), ("password", "hunter2")], false)],
+            vec![string("logged in with p%61ssword %s"), string("hunter2")],
+            vec![
+                json!({"type": "bigint", "unserializableValue": "482913n"}),
+                string("code"),
+            ],
+            vec![json!({"type": "symbol", "description": "Symbol(token refreshed abc123def456)"})],
+        ];
+        for args in &calls {
+            let read = super::plan_console_args(args).is_some();
+            assert!(
+                !read || super::may_hold_a_shape(args),
+                "the console filter would skip {args:?}"
+            );
+        }
+        // A shape masks in most of these, so the check is not empty; a call
+        // with no such word does not pass.
+        let read = calls
+            .iter()
+            .filter(|args| super::plan_console_args(args).is_some())
+            .count();
+        assert!(read >= 15, "only {read} of {} calls are read", calls.len());
+        assert!(!super::may_hold_a_shape(&[string(
+            "fetch finished, rendering the dashboard for user 42"
+        )]));
+    }
+
+    /// Review of #129, round 3: where a pass changed a console string since it
+    /// was read, the two are lined up once, not looked for again from each
+    /// span (2 MB took 145 s), and no mask is lost.
+    #[test]
+    fn a_console_string_changed_by_a_pass_is_lined_up_in_linear_time() {
+        let unit = "creds ana hunter2x9Q ";
+        let time = |size: usize| {
+            let text = format!("password: hunter2x9Q {}", unit.repeat(size / unit.len()));
+            let mut params = json!({"type": "log", "args": [{"type": "string", "value": text}]});
+            let started = std::time::Instant::now();
+            let _ = Redactor::new().redact_cdp_event("Runtime.consoleAPICalled", &mut params);
+            let elapsed = started.elapsed().as_secs_f64();
+            let out = params["args"][0]["value"].as_str().unwrap().to_string();
+            (elapsed, out)
+        };
+        let (small, out) = time(200_000);
+        assert!(!out.contains("hunter2x9Q"), "a mask was lost");
+        let (large, out) = time(2_000_000);
+        assert!(!out.contains("hunter2x9Q"), "a mask was lost");
+        // Ten times the text, about ten times the time, not a hundred.
+        assert!(
+            large < 0.5 || large / small < 30.0,
+            "200 KB {small:.3} s, 2 MB {large:.3} s"
+        );
     }
 
     /// The shapes of #105: each masked, and the prose beside it that must

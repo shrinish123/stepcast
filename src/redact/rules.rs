@@ -284,15 +284,17 @@ const SECRET_SUFFIXES: [&str; 11] = [
 ];
 
 /// Words of which every name a key may hold a secret under in data has one
-/// inside it, once written in lowercase without separators (`[`, `]`, `-`,
-/// `_`, `.`, spaces): the parts and words [`is_sensitive_normalized`] reads,
+/// inside it, once written as [`normalize`] writes names (percent-encoding
+/// decoded, in lowercase, without `[`, `]`, `-`, `_`, `.` and spaces): the
+/// parts and words [`is_sensitive_normalized`] reads,
 /// the stems of [`is_password_suffix`], [`is_pin_suffix`] and
 /// [`is_one_time_code`], and the keys [`may_hold_shaped_secret`] reads. A
 /// text with none of them names no secret, so a reading that needs a name
 /// can pass it over.
 pub fn secret_name_stems() -> impl Iterator<Item = &'static str> {
-    const STEMS: [&str; 12] = [
-        "pass", "pin", "otp", "totp", "mfa", "2fa", "code", "card", "number", "pan", "cc", "vid",
+    // `pass` of `is_password_suffix` is among the exact words already.
+    const STEMS: [&str; 11] = [
+        "pin", "otp", "totp", "mfa", "2fa", "code", "card", "number", "pan", "cc", "vid",
     ];
     SECRET_PARTS
         .iter()
