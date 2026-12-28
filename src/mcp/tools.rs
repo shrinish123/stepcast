@@ -5,6 +5,7 @@
 //! like `stepcast start`, `mark` and `stop`. Reading tools work on the saved
 //! sessions. No tool runs anything in a page.
 
+use super::dom::{self, DomAt};
 use super::har;
 use super::session_view::{self as view, Loaded, MAX_RESULT_BYTES, UNTRUSTED_NOTE};
 use crate::cli::record;
@@ -35,6 +36,9 @@ const MAX_SESSION_NAME: usize = 200;
 const MAX_URL_FILTER: usize = 2_000;
 const MAX_TYPE_FILTER: usize = 100;
 const MAX_METHOD_FILTER: usize = 20;
+/// The most of the page's HTML one `get_dom_at` result carries, in bytes
+/// of JSON, so the result stays within [`MAX_RESULT_BYTES`].
+const DOM_PAGE_BYTES: usize = 40_000;
 /// Problems listed in `get_summary` and `stop_recording`.
 const FIRST_PROBLEMS: usize = 5;
 
@@ -127,6 +131,7 @@ impl Tools {
             "get_console" => self.get_console(args),
             "export_har" => self.export_har(args),
             "get_screenshot" => self.get_screenshot(args),
+            "get_dom_at" => self.get_dom_at(args),
             _ => Err(format!("tool {name} is not implemented")),
         }
     }
@@ -530,6 +535,113 @@ impl Tools {
         }
         Ok(Output::Image { info, bytes, format })
     }
+
+    fn get_dom_at(&self, args: &Args<'_>) -> ToolResult {
+        let t_ms = args.number("t_ms", usize::MAX)?;
+        let step = args.number("step", usize::MAX)?;
+        let offset = args.number("offset", usize::MAX)?.unwrap_or(0);
+        let styles = args.flag("styles")?.unwrap_or(false);
+        let loaded = self.load(args)?;
+        let start = loaded.recording.started_at;
+        let until = match (t_ms, step) {
+            (Some(_), Some(_)) => return Err("give t_ms or step, not both".into()),
+            (Some(ms), None) => start + ms as f64,
+            // The page as the step's screenshot shows it, once it settled;
+            // as the step found it when none was taken.
+            (None, Some(step)) => {
+                let items = view::steps(&loaded);
+                let item = &items[view::step_item(&items, step)?];
+                let shot = item["screenshot"]
+                    .as_u64()
+                    .and_then(|i| loaded.screenshots.get(i as usize));
+                match shot {
+                    Some(shot) => shot.at,
+                    None => start + item["t_ms"].as_f64().unwrap_or_default(),
+                }
+            }
+            (None, None) => f64::INFINITY,
+        };
+        let found = dom::dom_at(&loaded.dir, until, styles)
+            .map_err(|e| format!("reading the replay of session {:?}: {e}", loaded.name))?;
+        let dom = match found {
+            DomAt::Dom(dom) => dom,
+            DomAt::NoReplay => {
+                return Err(format!(
+                    "session {:?} has no page replay (an older session, or a page that could not be scripted)",
+                    loaded.name
+                ));
+            }
+            DomAt::NotYet { first } => {
+                let first = first.map_or(String::new(), |at| {
+                    format!("; its first page is at t_ms {}", offset_ms(start, at))
+                });
+                return Err(format!("the replay has no page by then{first}"));
+            }
+        };
+        let html = &dom.html;
+        if offset > html.len() || !html.is_char_boundary(offset) {
+            return Err(format!(
+                "offset {offset} is not a place in the page's HTML ({} bytes); pass next_offset",
+                html.len()
+            ));
+        }
+        let end = page_end(html, offset, DOM_PAGE_BYTES);
+        let stopped = loaded
+            .recording
+            .replay
+            .as_ref()
+            .and_then(|r| r.stopped_at)
+            .filter(|&at| at <= until);
+        let mut out = json!({
+            "session": loaded.name,
+            "t_ms": offset_ms(start, dom.last_at),
+            "snapshot_t_ms": offset_ms(start, dom.snapshot_at),
+            "changes_applied": dom.changes,
+            "url": dom.url.as_deref().map(|u| view::clip(u, view::MAX_URL)),
+            "html": &html[offset..end],
+            "offset": offset,
+            "total_bytes": html.len(),
+            "next_offset": (end < html.len()).then_some(end),
+            "note": format!(
+                "Rebuilt from the session's replay, which was redacted when it was saved: masked text \
+                 and typed values show as stars. {}",
+                UNTRUSTED_NOTE
+            ),
+        });
+        if let Some(at) = stopped {
+            out["replay_stopped_at_ms"] = json!(offset_ms(start, at));
+        }
+        if loaded.recording.unredacted {
+            out["redaction_notice"] = json!(view::SECRETS_SHOWN);
+        }
+        Ok(Output::Json(out))
+    }
+}
+
+/// Milliseconds from `start` to `at`, rounded.
+fn offset_ms(start: f64, at: f64) -> i64 {
+    (at - start).round() as i64
+}
+
+/// Where a page of `text` from `offset` ends: as far as fits in `budget`
+/// bytes as sent, at a character's boundary. A tool's JSON goes out as it
+/// is and again as an escaped string (see [`view::wire_size`]): a quote or
+/// a backslash is two bytes, then four more; a newline, a tab or a return
+/// two, then three more; another control character six, then seven more.
+fn page_end(text: &str, offset: usize, budget: usize) -> usize {
+    let mut used = 0;
+    for (i, c) in text[offset..].char_indices() {
+        used += match c {
+            '"' | '\\' => 6,
+            '\n' | '\t' | '\r' | '\u{8}' | '\u{c}' => 5,
+            c if (c as u32) < 0x20 => 13,
+            c => 2 * c.len_utf8(),
+        };
+        if used > budget {
+            return offset + i;
+        }
+    }
+    text.len()
 }
 
 /// A recording request's error, as the agent sees it.
@@ -1153,6 +1265,53 @@ pub fn definitions() -> Vec<ToolDef> {
                     "bytes",
                     "unchanged",
                 ],
+            ),
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+        },
+        ToolDef {
+            name: "get_dom_at",
+            title: "Get the page's DOM at a moment",
+            description: format!(
+                "Returns the recorded page's DOM as HTML at a moment of the session, rebuilt from its \
+                 page replay: the last full snapshot of the page before that moment, with the changes \
+                 made up to it. Choose the moment by `step` (a step's number in the report, as `step` \
+                 in get_steps: the page when the screenshot after it was taken, or at the step when \
+                 none was) or by `t_ms` (milliseconds since the session started, as t_ms elsewhere); \
+                 with neither, the page as the replay ends. Text the replay masks, and typed values, \
+                 show as stars. Stylesheet text is left out unless `styles` is true. Scripts were \
+                 never recorded. The HTML comes in pages of about {} KB: pass next_offset as \
+                 `offset` for the next one. A session recorded before replays existed, or of a page \
+                 that could not be scripted, has none. {UNTRUSTED_NOTE}",
+                DOM_PAGE_BYTES / 2000
+            ),
+            input_schema: object(
+                json!({
+                    "session": session_arg(),
+                    "step": {"type": "integer", "minimum": 1, "description": "A step's number in the report (`step` in get_steps): the page when its screenshot was taken."},
+                    "t_ms": {"type": "integer", "minimum": 0, "description": "Milliseconds since the session started."},
+                    "styles": {"type": "boolean", "default": false, "description": "Keep the text of stylesheets."},
+                    "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "Byte offset in the HTML; pass next_offset from the previous page."},
+                }),
+                &[],
+            ),
+            output_schema: output(
+                json!({
+                    "session": {"type": "string"},
+                    "t_ms": {"type": "integer", "description": "Time of the last change applied, since the session started."},
+                    "snapshot_t_ms": {"type": "integer", "description": "Time of the full snapshot the page was rebuilt from."},
+                    "changes_applied": {"type": "integer"},
+                    "url": {"type": ["string", "null"]},
+                    "html": {"type": "string"},
+                    "offset": {"type": "integer"},
+                    "total_bytes": {"type": "integer"},
+                    "next_offset": {"type": ["integer", "null"]},
+                    "replay_stopped_at_ms": {"type": "integer", "description": "The replay reached its size limit here, before the moment asked for: later changes are not in it."},
+                    "redaction_notice": {"type": "string"},
+                    "note": {"type": "string"},
+                }),
+                &["session", "t_ms", "snapshot_t_ms", "changes_applied", "html", "offset", "total_bytes", "next_offset"],
             ),
             read_only: true,
             destructive: false,

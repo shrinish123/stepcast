@@ -204,7 +204,8 @@ fn legacy_clients_initialize_then_list_and_call_tools() {
             "get_request",
             "get_console",
             "export_har",
-            "get_screenshot"
+            "get_screenshot",
+            "get_dom_at"
         ]
     );
     assert!(tools.iter().all(|t| t["inputSchema"]["type"] == "object"));
@@ -264,7 +265,7 @@ fn modern_clients_discover_then_call_tools_with_meta() {
 
     let list = server.request(2, "tools/list", json!({"_meta": meta()}));
     assert_eq!(list["result"]["resultType"], "complete");
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
     // The list only changes with the binary, so clients may keep it.
     assert_eq!(list["result"]["ttlMs"], 3_600_000);
     assert_eq!(list["result"]["cacheScope"], "private");
@@ -322,6 +323,37 @@ fn silent_host(home: &std::path::Path) -> thread::JoinHandle<()> {
 fn call(id: u64, name: &str, arguments: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
         "params": {"name": name, "arguments": arguments, "_meta": meta()}})
+}
+
+#[test]
+fn get_dom_at_returns_the_page_from_the_replay() {
+    let home = tempfile::tempdir().unwrap();
+    record(home.path());
+    // The replay as the host saved it.
+    let replay = [
+        json!({"type": 4, "timestamp": 1010, "data": {"href": "https://app.test/", "width": 800, "height": 600}}),
+        json!({"type": 2, "timestamp": 1010, "data": {"initialOffset": {"top": 0, "left": 0}, "node":
+            {"type": 0, "id": 1, "childNodes": [{"type": 2, "id": 2, "tagName": "button", "attributes": {"data-testid": "save"},
+                "childNodes": [{"type": 3, "id": 3, "textContent": "Save"}]}]}}}),
+        json!({"type": 3, "timestamp": 1300, "data": {"source": 0, "adds": [], "removes": [], "attributes": [],
+            "texts": [{"id": 3, "value": "Saved"}]}}),
+    ];
+    let lines: String = replay.iter().map(|e| format!("{e}\n")).collect();
+    std::fs::write(
+        home.path().join("sessions").join(SESSION).join("replay.jsonl"),
+        lines,
+    )
+    .unwrap();
+    let mut server = Server::start(home.path());
+    server.send(&call(1, "get_dom_at", json!({"step": 1})));
+    let at_step = tool_json(&server.next());
+    assert_eq!(at_step["html"], "<button data-testid=\"save\">Save</button>");
+    assert_eq!(at_step["snapshot_t_ms"], 10);
+    server.send(&call(2, "get_dom_at", json!({})));
+    let end = tool_json(&server.next());
+    assert_eq!(end["html"], "<button data-testid=\"save\">Saved</button>");
+    assert_eq!(end["t_ms"], 300);
+    server.finish();
 }
 
 #[test]

@@ -677,6 +677,7 @@ Tools:
 | `get_console` | Console messages, from a lowest `level` up |
 | `export_har` | Writes `session.har` (HAR 1.2) into the session folder |
 | `get_screenshot` | A screenshot as an image (WebP; JPEG in older sessions), by `index` or by `step` (the number in the report) |
+| `get_dom_at` | The page's DOM as HTML at a `step` (when its screenshot was taken) or at `t_ms`, rebuilt from the session's page replay, which was redacted when it was saved; long pages come in pages (`offset`), stylesheet text only with `styles: true` |
 
 The reading tools take an optional `session` (a name from `list_sessions`; by
 default the most recently started session) and page long results with `limit`
