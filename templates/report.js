@@ -815,6 +815,24 @@
     }
   };
 
+  // "+4 more" under a step shows the identical steps that follow it
+  // (extension/test/step-fold.test.js).
+  // <step-fold>
+  const toggleFold = (event) => {
+    const button = event.target.closest('.fold');
+    if (!button) {
+      return;
+    }
+    const open = button.getAttribute('aria-expanded') !== 'true';
+    button.setAttribute('aria-expanded', String(open));
+    button.textContent = open ? 'Show less' : button.dataset.more;
+    for (let row = button.closest('li').nextElementSibling; row?.classList.contains('repeat'); row = row.nextElementSibling) {
+      row.classList.toggle('open', open);
+    }
+  };
+  document.addEventListener('click', toggleFold);
+  // </step-fold>
+
   // Opens the row the address points to, even if a filter hid it, showing
   // its pane first. A link to a pane shows it; to a media panel the switch
   // hides, that one; to a heading in a pane (the footer's "About

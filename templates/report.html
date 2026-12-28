@@ -209,6 +209,12 @@
   /* What was typed, in a chip inside the sentence; the element's selector after it, muted. */
   .typed { padding: 1px 6px; font-weight: 500; background: var(--color-surface-container-high); border-radius: var(--radius-md); box-decoration-break: clone; -webkit-box-decoration-break: clone; }
   .selector { margin-left: 2px; font-size: 12px; font-weight: 400; color: var(--color-on-surface-muted); }
+  /* Identical steps in a row, folded under the first (report.js); the one
+     the player is at shows while it is. */
+  .fold { display: none; }
+  :root.scripted .fold { display: block; margin-top: 4px; padding: 0; font: inherit; font-size: 13px; font-weight: 500; color: var(--color-on-surface-muted); background: none; border: 0; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+  .fold:hover { color: var(--color-on-surface); }
+  :root.scripted .timeline li.repeat:not(.open, .current) { display: none; }
   .detail { margin-top: 2px; color: var(--color-on-surface-muted); font-size: 13px; line-height: 18px; overflow-wrap: anywhere; white-space: pre-wrap; }
   /* The console's "Show request" link. */
   .jump { display: inline-flex; align-items: center; gap: 2px; margin-top: 4px; font-size: 13px; font-weight: 500; text-decoration: none; }
@@ -443,12 +449,13 @@
   {% if timeline.is_empty() %}<p class="empty">Nothing was recorded.</p>{% else %}
   <div class="timeline-box"><ol class="timeline">
   {% for row in timeline %}
-    <li class="{{ row.class }}"{% if self.has_media() %} data-at="{{ row.at }}"{% endif %}>
+    <li class="{{ row.class }}{% if row.repeat %} repeat{% endif %}"{% if self.has_media() %} data-at="{{ row.at }}"{% endif %}>
       {% if self.has_media() %}<button type="button" class="seek" aria-label="Show {{ self.media_name() }} at {{ row.time }}">{{ row.time }}</button>{% else %}<span class="time">{{ row.time }}</span>{% endif %}
       {% if row.numbered %}<span class="marker"><span class="visually-hidden">Step </span>{{ row.marker }}</span>{% else %}<span class="marker icon {{ self.marker_icon(row.class) }}" aria-hidden="true"></span>{% endif %}
       <div>
-        <div class="row-title"{% if let Some(full) = row.full_title %} title="{{ full }}"{% endif %}>{% if row.class == "note" %}<span class="visually-hidden">Note: </span>{% endif %}{{ row.title }}{% if let Some(typed) = row.typed %} <span class="typed">{{ typed }}</span> {{ row.title_after }}{% endif %}{% if !row.selector.is_empty() %} <code class="selector">{{ row.selector }}</code>{% endif %}</div>
+        <div class="row-title"{% if let Some(full) = row.full_title %} title="{{ full }}"{% endif %}>{% if row.class == "note" %}<span class="visually-hidden">Note: </span>{% elif row.class == "event" %}<span class="visually-hidden">Page event: </span>{% endif %}{{ row.title }}{% if let Some(typed) = row.typed %} <span class="typed">{{ typed }}</span> {{ row.title_after }}{% endif %}{% if !row.selector.is_empty() %} <code class="selector">{{ row.selector }}</code>{% endif %}</div>
         {% if !row.detail.is_empty() %}<div class="detail">{{ row.detail }}</div>{% endif %}
+        {% if row.more > 0 %}<button type="button" class="fold" aria-expanded="false" data-more="+{{ row.more }} more">+{{ row.more }} more</button>{% endif %}
       </div>
     </li>
   {% endfor %}

@@ -1782,3 +1782,46 @@ test('a long label is read whole for secrets: a cut for showing never hides "pas
     }
   }
 });
+
+const custom = (page, type, detail) => page.window.dispatch(type, { type, isTrusted: false, detail });
+const customSent = (page) => page.sent.filter((m) => m.stepcast === 'custom').map((m) => [m.custom, m.text, m.data]);
+
+test('the page’s own logs and events are sent while recording, and not after', () => {
+  const page = loadPage();
+  custom(page, 'stepcast:log', { message: 'cart loaded', data: { items: 2 } });
+  custom(page, 'stepcast:log', 'just text');
+  custom(page, 'stepcast:event', { name: 'checkout' });
+  assert.deepEqual(customSent(page), [
+    ['log', 'cart loaded', '{"items":2}'],
+    ['log', 'just text', null],
+    ['event', 'checkout', null],
+  ]);
+  page.context.__stepcastDisarm();
+  custom(page, 'stepcast:log', 'after');
+  assert.equal(customSent(page).length, 3);
+});
+
+test('an event without a name, or a log with nothing to show, is not sent', () => {
+  const page = loadPage();
+  for (const detail of [null, undefined, {}, { name: 7 }, { data: 1 }]) custom(page, 'stepcast:event', detail);
+  for (const detail of [null, undefined, {}]) custom(page, 'stepcast:log', detail);
+  assert.deepEqual(customSent(page), []);
+});
+
+test('data is sent whole or not at all', () => {
+  const page = loadPage();
+  const cycle = {};
+  cycle.self = cycle;
+  custom(page, 'stepcast:log', { message: 'big', data: { token: 'x'.repeat(5000) } });
+  custom(page, 'stepcast:log', { message: 'cycle', data: cycle });
+  custom(page, 'stepcast:log', { message: 'm'.repeat(2000) });
+  assert.equal(customSent(page)[0][2], '[data over 3000 characters left out]');
+  assert.equal(customSent(page)[1][2], '[data that could not be read]');
+  assert.equal(customSent(page)[2][1].length, 500);
+});
+
+test('a flood from one document stops being sent', () => {
+  const page = loadPage();
+  for (let i = 0; i < 5000; i += 1) custom(page, 'stepcast:log', 'again');
+  assert.equal(customSent(page).length, 1001);
+});

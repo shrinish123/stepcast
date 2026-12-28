@@ -444,3 +444,93 @@ fn unpacked(html: &str, id: &str) -> String {
         .expect("gzip");
     text
 }
+
+/// The page's own logs and events go through the console's redaction, show in
+/// the console and, when named, among the steps; identical steps in a row are
+/// folded in the report and counted in the brief.
+#[test]
+fn custom_entries_are_redacted_and_repeated_steps_folded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = SessionStore::new(tmp.path());
+    let id = "2026-12-24T10-00-00-000";
+    session(
+        &mut store,
+        FromExtension::SessionStart {
+            limits: Vec::new(),
+            session: id.into(),
+            t: 1000.0,
+            url: "https://app.test/cart".into(),
+            title: "Cart".into(),
+            request: None,
+            redact: true,
+        },
+    );
+    let click = |t: f64| FromExtension::Step {
+        session: id.into(),
+        t,
+        kind: StepKind::Click,
+        element: Element {
+            role: "button".into(),
+            name: "Add to cart".into(),
+            ..Element::default()
+        },
+        url: "https://app.test/cart".into(),
+        value: None,
+        navigation: None,
+        source: None,
+    };
+    for t in [1100.0, 1200.0, 1300.0, 1400.0, 1500.0] {
+        session(&mut store, click(t));
+    }
+    let custom = |t: f64, custom: &str, text: &str, data: &str| FromExtension::Cdp {
+        session: id.into(),
+        t,
+        method: "Runtime.consoleAPICalled".into(),
+        params: json!({"type": "log", "stepcast": {"custom": custom},
+            "args": [{"type": "string", "value": text}, {"type": "string", "value": data}]}),
+    };
+    session(
+        &mut store,
+        custom(
+            1600.0,
+            "event",
+            "checkout 100%s",
+            r#"{"plan":"pro","password":"hunter2-in-data"}"#,
+        ),
+    );
+    session(
+        &mut store,
+        custom(1700.0, "log", "auth token:", "tok_secret-after-name-93141"),
+    );
+    session(&mut store, click(1800.0));
+    let dir = store
+        .handle(FromExtension::SessionEnd {
+            session: id.into(),
+            t: 2500.0,
+            reason: "stopped".into(),
+        })
+        .unwrap()
+        .expect("session ended");
+
+    let html = std::fs::read_to_string(report::build(&dir).unwrap()).unwrap();
+    let stored = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    for secret in ["hunter2-in-data", "tok_secret-after-name-93141"] {
+        assert!(!stored.contains(secret), "{stored}");
+        assert!(!html.contains(secret));
+    }
+    let console = unpacked(&html, "console-data");
+    let rows = console["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["source"], "custom");
+    assert_eq!(rows[0]["kind"], "Custom");
+    let text = rows[0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with(r#"checkout 100%s {"plan":"pro","password":"#),
+        "{text}"
+    );
+
+    // Among the steps: the event, unnumbered, and the clicks folded up to it.
+    assert!(html.contains(r#"<li class="event""#));
+    assert_eq!(html.matches(r#"<li class="step repeat""#).count(), 4);
+    assert_eq!(html.matches(">+4 more</button>").count(), 1);
+}

@@ -57,6 +57,9 @@ pub const DETAILED_PENDING: usize = 500;
 pub const LISTED_CONSOLE: usize = 2_000;
 /// Steps and notes listed in the timeline. Screenshots are always listed.
 pub const LISTED_STEPS: usize = 5_000;
+/// The page's own named events listed in the timeline; the extension keeps
+/// no more of one recording (MAX_CUSTOM in extension/src/custom-log.js).
+pub const LISTED_EVENTS: usize = 1_000;
 /// Rows of page changes listed in the timeline, apart from steps, so a page
 /// that changes its address all the time cannot push the steps out. Page
 /// changes in a row, with nothing between them, share one row.
@@ -397,6 +400,13 @@ pub enum Entry {
         at: Millis,
         text: String,
     },
+    /// A named event the page added itself (`stepcast:event`), also listed
+    /// in the console. `data` is its JSON, empty without one.
+    Event {
+        at: Millis,
+        name: String,
+        data: String,
+    },
     /// One page change, or several in a row with nothing between them.
     Navigation {
         /// When the first of them happened.
@@ -435,12 +445,53 @@ impl Entry {
         match self {
             Entry::Step { at, .. }
             | Entry::Note { at, .. }
+            | Entry::Event { at, .. }
             | Entry::Navigation { at, .. }
             | Entry::Screenshot { at, .. }
             | Entry::ConsoleError { at, .. }
             | Entry::FailedRequest { at, .. } => *at,
         }
     }
+}
+
+/// For each entry of `timeline`, how many identical steps in a row it starts:
+/// 0 for a step that repeats the one before it, 1 for any other entry. Steps
+/// are identical when they did the same to the same element on the same page.
+/// A note or a page's own event ends a run; screenshots, problems and page
+/// change rows, which every act brings, do not.
+pub fn repeat_counts(timeline: &[Entry]) -> Vec<usize> {
+    let mut counts = vec![1; timeline.len()];
+    let mut head: Option<usize> = None;
+    for (i, entry) in timeline.iter().enumerate() {
+        match entry {
+            Entry::Step { .. } => match head {
+                Some(first) if repeats(&timeline[first], entry) => {
+                    counts[first] += 1;
+                    counts[i] = 0;
+                }
+                _ => head = Some(i),
+            },
+            Entry::Note { .. } | Entry::Event { .. } => head = None,
+            _ => {}
+        }
+    }
+    counts
+}
+
+/// Whether two steps are the same act, their times apart.
+fn repeats(first: &Entry, next: &Entry) -> bool {
+    let Entry::Step { kind, value, .. } = next else {
+        return false;
+    };
+    // Two masked values may be different ones: those typings are kept apart.
+    if *kind == StepKind::Input && value.as_deref().is_some_and(|v| v.contains("[redacted")) {
+        return false;
+    }
+    let mut next = next.clone();
+    if let Entry::Step { at, .. } = &mut next {
+        *at = first.at();
+    }
+    next == *first
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -617,6 +668,8 @@ pub enum ConsoleSource {
     Page,
     /// An uncaught exception.
     Exception,
+    /// The page added it for stepcast (`stepcast:log`, `stepcast:event`).
+    Custom,
     /// The browser logged it (`Log.entryAdded`): security, intervention, ...
     Browser,
     /// The browser logged a failed load. The request itself is already in
@@ -767,8 +820,10 @@ struct Listed {
     pending_requests: Kept,
     console_errors: usize,
     other_console: usize,
+    other_console: usize,
     steps: usize,
-    navigations: usize,
+    events: usize,
+    ations: usize,
 }
 
 impl Listed {
@@ -1087,6 +1142,9 @@ impl RecordingBuilder {
                     }
                     self.settle(request);
                 }
+            }
+            "Runtime.consoleAPICalled" if params["stepcast"]["custom"].is_string() => {
+                self.custom(t, params);
             }
             "Runtime.consoleAPICalled" => {
                 let kind = params["type"].as_str().unwrap_or("log");
@@ -1551,6 +1609,35 @@ impl RecordingBuilder {
         if let Some(detail) = &mut request.detail {
             detail.response_body = Some(body);
         }
+    }
+
+    /// A log or event the page added itself: the message or name, then its
+    /// data as JSON, as they were redacted. No format specifiers are read.
+    fn custom(&mut self, at: Millis, params: &Value) {
+        let text = params["args"][0]["value"].as_str().unwrap_or_default();
+        let data = params["args"][1]["value"].as_str().unwrap_or_default();
+        if params["stepcast"]["custom"] == "event" {
+            if self.listed.events < LISTED_EVENTS {
+                self.listed.events += 1;
+                self.recording.timeline.push(Entry::Event {
+                    at,
+                    name: truncate(text, MAX_NAME),
+                    data: truncate(data, MAX_TEXT),
+                });
+            }
+        }
+        let message = [text, data]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let extra = Extra {
+            // Shown as the row's tag in the console.
+            kind: "Custom".into(),
+            target: Target::of(params),
+            ..Extra::default()
+        };
+        self.console(at, ConsoleLevel::Log, ConsoleSource::Custom, message, extra);
     }
 
     fn console(
@@ -2604,6 +2691,82 @@ pub(crate) mod tests {
         assert_eq!(origin("about:blank"), None);
         assert_eq!(origin("file:///tmp/x"), None);
         assert_eq!(origin("://x"), None);
+    }
+
+    #[test]
+    fn the_pages_own_entries_are_custom_and_named_events_are_listed() {
+        let custom = |t: f64, custom: &str, args: Value| {
+            cdp(
+                t,
+                "Runtime.consoleAPICalled",
+                json!({"type": "log", "args": args, "stepcast": {"custom": custom}}),
+            )
+        };
+        let string = |value: &str| json!({"type": "string", "value": value});
+        let rec = build(&[
+            custom(1.0, "log", json!([string("%s loaded"), string("{\"a\":1}")])),
+            custom(2.0, "event", json!([string("checkout")])),
+        ]);
+        let messages: Vec<_> = rec
+            .console
+            .iter()
+            .map(|m| (m.source, m.kind.as_str(), m.text.as_str()))
+            .collect();
+        // No format specifiers are read.
+        assert_eq!(
+            messages,
+            [
+                (ConsoleSource::Custom, "Custom", "%s loaded {\"a\":1}"),
+                (ConsoleSource::Custom, "Custom", "checkout"),
+            ]
+        );
+        let events: Vec<_> = rec
+            .timeline
+            .iter()
+            .filter(|entry| matches!(entry, Entry::Event { .. }))
+            .collect();
+        assert_eq!(
+            events,
+            [&Entry::Event {
+                at: 2.0,
+                name: "checkout".into(),
+                data: String::new()
+            }]
+        );
+    }
+
+    #[test]
+    fn identical_steps_in_a_row_are_counted_on_the_first() {
+        let step = |at: f64, kind: StepKind, value: Option<&str>| Entry::Step {
+            at,
+            kind,
+            element: Element {
+                name: "Add".into(),
+                ..Element::default()
+            },
+            value: value.map(Into::into),
+            url: "https://a.test/".into(),
+            navigation: None,
+            source: None,
+            via: Vec::new(),
+        };
+        let click = |at| step(at, StepKind::Click, None);
+        let timeline = [
+            click(1.0),
+            Entry::ConsoleError { at: 2.0, index: 0 },
+            click(3.0),
+            click(4.0),
+            Entry::Note {
+                at: 5.0,
+                text: "n".into(),
+            },
+            click(6.0),
+            step(7.0, StepKind::Input, Some("mug")),
+            step(8.0, StepKind::Input, Some("mug")),
+            step(9.0, StepKind::Input, Some("[redacted]")),
+            step(10.0, StepKind::Input, Some("[redacted]")),
+        ];
+        assert_eq!(repeat_counts(&timeline), [3, 1, 0, 0, 1, 1, 2, 0, 1, 1]);
     }
 
     #[test]

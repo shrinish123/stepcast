@@ -4470,3 +4470,18 @@ test("a worker attached after its frame's Log is off whose Runtime then fails is
     await recorder.stopAll();
   }
 });
+
+test('the page’s own entries are posted as console calls, up to the limit', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  recorder.onCustom(7, { custom: 'event', text: 'checkout', data: null, t: 12 });
+  recorder.onCustom(8, { custom: 'log', text: 'another tab' });
+  const sent = () => host.sent.filter((m) => m.type === 'cdp' && m.method === 'Runtime.consoleAPICalled');
+  assert.equal(sent().length, 1);
+  assert.equal(sent()[0].t, 12);
+  assert.deepEqual(sent()[0].params.stepcast, { custom: 'event' });
+  for (let i = 0; i < 1100; i += 1) recorder.onCustom(7, { custom: 'log', text: 'x' });
+  assert.equal(sent().length, 1001);
+  assert.match(sent().at(-1).params.args[0].value, /left out/);
+});

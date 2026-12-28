@@ -942,8 +942,10 @@ pub fn definitions() -> Vec<ToolDef> {
             description: format!(
                 "Returns what happened, in order: clicks, inputs and submits (with the element's role, \
                  accessible name, test id, id, tag and placeholder, and the value typed, already \
-                 redacted), page changes that were steps of their own, notes and other page \
-                 navigations. A page change no click, input or submit caused (an address typed, back \
+                 redacted), page changes that were steps of their own, notes, other page \
+                 navigations and the page's own named events (kind `event`, with `name` and, when \
+                 it gave some, `data` as JSON text). The first of identical steps in a row has \
+                 `repeats`, how many there are. A page change no click, input or submit caused (an address typed, back \
                  or forward, a reload, a page the app opened by itself) is a step of kind `navigate`, \
                  with `url` (where it went, after any redirect while its screenshot waited) and \
                  `navigation`: open, back, forward or reload, and `source` when Chrome said how the \
@@ -1070,7 +1072,8 @@ pub fn definitions() -> Vec<ToolDef> {
             description: format!(
                 "Lists console messages in time order: index, time, level (debug, log, info, warning, \
                  error), source (page for console.* calls, exception for uncaught errors, browser, or \
-                 network for failed loads already listed by get_network), text and target: null for \
+                 network for failed loads already listed by get_network, custom for what the page added \
+                 itself for stepcast), text and target: null for \
                  the tab's own page, else the frame on another site or the worker that logged it, \
                  {{type, origin}}, type being iframe, worker, service_worker or shared_worker. `level` keeps that \
                  level and the more severe ones: \"error\" gives only errors. {PAGED} {UNTRUSTED_NOTE}"

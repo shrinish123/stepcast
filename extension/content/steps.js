@@ -60,7 +60,7 @@
   // PROTOCOL in src/messages.js, which this classic script cannot import:
   // sent with each message, so a service worker older than this file is
   // found out. test/protocol.test.js keeps the copies equal.
-  const PROTOCOL = 8;
+  const PROTOCOL = 9;
 
   // What an element is called and whether its value is secret, shared with
   // content/replay.js so the steps and the replay mask the same fields.
@@ -241,6 +241,41 @@
     const step = { stepcast: 'step', kind, element: describe(el), url, t, value };
     if (leaving) step.leaving = true;
     post(step);
+  }
+
+  // The page's own logs and events (README, "Custom logs"): CustomEvents it
+  // dispatches, which only an armed copy hears. To the page, dispatching one
+  // is the same whether anything listens or not, so no site can tell from it
+  // that stepcast is there.
+  /** Entries sent from one document: the worker keeps 1,000, and says when there were more. */
+  const MAX_CUSTOM = 1001;
+  const MAX_CUSTOM_TEXT = 500;
+  const MAX_CUSTOM_DATA = 3000;
+  let customSent = 0;
+
+  /** `data` as JSON, whole or not at all: cut short, the host could no longer read its keys to redact them. */
+  function customData(data) {
+    try {
+      const json = JSON.stringify(data);
+      if (json === undefined) return null;
+      return json.length > MAX_CUSTOM_DATA ? `[data over ${MAX_CUSTOM_DATA} characters left out]` : json;
+    } catch {
+      return '[data that could not be read]';
+    }
+  }
+
+  function onCustom(event) {
+    if (customSent >= MAX_CUSTOM) return;
+    const custom = event.type === 'stepcast:event' ? 'event' : 'log';
+    // Null when the page's detail cannot be copied into this world (it holds a function, say).
+    const detail = event.detail;
+    const given = typeof detail === 'string' ? detail : detail?.[custom === 'event' ? 'name' : 'message'];
+    const text = typeof given === 'string' ? given.slice(0, MAX_CUSTOM_TEXT) : '';
+    const data = customData(detail?.data);
+    // An event needs a name; a log needs something to show.
+    if (!text && (custom === 'event' || data === null)) return;
+    customSent += 1;
+    post({ stepcast: 'custom', custom, text, data, t: Date.now() });
   }
 
   /**
@@ -804,6 +839,8 @@
     listen(document, 'visibilitychange', onVisibilityChange);
     listen(window, 'pagehide', onPageHide);
     listen(window, 'pageshow', onPageShow);
+    listen(window, 'stepcast:log', onCustom);
+    listen(window, 'stepcast:event', onCustom);
     if (isTop && globalThis.navigation) listen(globalThis.navigation, 'currententrychange', onEntryChange);
     reportArrival();
   }

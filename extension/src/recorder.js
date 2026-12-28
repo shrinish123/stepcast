@@ -102,6 +102,7 @@ import { readEnvironment } from './environment.js';
 import { FieldMask, FieldsUncovered, uncoverTab } from './field-mask.js';
 import * as messages from './messages.js';
 import { NetworkLog, isNoiseEvent } from './network-log.js';
+import { MAX_CUSTOM, customEvent, customLimitEvent } from './custom-log.js';
 import { MAX_ENTRIES, armConsole, consoleEvent, disarmConsole, droppedEvent } from './page-console.js';
 import { RECORDED_EVENTS } from './recorded-events.js';
 import { Navigations } from './navigation.js';
@@ -2123,6 +2124,22 @@ export class Recorder {
     // Before the request the step may make, so a new page is told from a frame's.
     if (session.topFrame === null && !session.debuggerFree) this.findTopFrame(session);
     session.settler.step({ t: message.t, kind: message.kind });
+  }
+
+  /**
+   * A log or event of the page's own (see src/custom-log.js), reported by
+   * content/steps.js. MAX_CUSTOM are kept of one recording.
+   */
+  onCustom(tabId, report) {
+    const session = this.sessions.get(tabId);
+    if (!session) return;
+    const count = (session.customCount ?? 0) + 1;
+    const event = count > MAX_CUSTOM ? customLimitEvent() : customEvent(report);
+    // Past the limit, the first one only says so.
+    if (!event || count > MAX_CUSTOM + 1) return;
+    session.customCount = count;
+    const [method, params, t] = event;
+    this.post(session, messages.cdp(session.id, t ?? Date.now(), method, params));
   }
 
   /**

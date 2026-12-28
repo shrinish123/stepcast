@@ -48,8 +48,11 @@ pub type RequestId = u64;
 /// `redact` to `start` and `session-start`, for a recording made with
 /// redaction off; 8 added `source` to page-change steps (how the tab got to
 /// the page, from `chrome.webNavigation`), the `details` message and the
-/// `title` and `description` of `stop`.
-pub const PROTOCOL: u32 = 8;
+/// `title` and `description` of `stop`; 9 added the `custom` reports of the
+/// page's own logs and events the step listener sends the service worker,
+/// which the extension sends on as `Runtime.consoleAPICalled` events marked
+/// `stepcast.custom`.
+pub const PROTOCOL: u32 = 9;
 
 /// For `skip_serializing_if`: a `false` flag is left out, so messages and
 /// records without it look as they did before it existed (`video`,

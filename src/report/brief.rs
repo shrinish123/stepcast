@@ -10,7 +10,7 @@
 //! has everything.
 
 use super::detail;
-use super::model::{ConsoleMessage, Entry, Recording, Request, ResponseBody, StackFrame};
+use super::model::{ConsoleMessage, Entry, Recording, Request, ResponseBody, StackFrame, repeat_counts};
 use super::text::{count, truncate};
 use super::view::{
     MAX_STEP_NAME, UNTITLED, describe_navigation, describe_step_named, element_selector, relative,
@@ -23,6 +23,7 @@ use std::fmt::Write;
 const MAX_STEPS: usize = 50;
 const MAX_ERRORS: usize = 20;
 const MAX_REQUESTS: usize = 20;
+const MAX_EVENTS: usize = 20;
 /// Characters of a message, a note or an address, on one line.
 const MAX_LINE: usize = 300;
 /// Characters of the start of a failed request's response body.
@@ -64,6 +65,7 @@ pub fn brief(rec: &Recording, session: Option<&str>) -> String {
     steps(&mut out, rec);
     errors(&mut out, rec);
     requests(&mut out, rec);
+    events(&mut out, rec);
     notes(&mut out, rec);
 
     if let Some(session) = session {
@@ -92,8 +94,9 @@ fn browser(rec: &Recording) -> Option<String> {
 
 fn steps(out: &mut String, rec: &Recording) {
     let mut page = rec.url.as_str();
+    // Each line with the identical steps it stands for.
     let mut lines = Vec::new();
-    for entry in &rec.timeline {
+    for (entry, repeats) in rec.timeline.iter().zip(repeat_counts(&rec.timeline)) {
         match entry {
             Entry::Step {
                 kind,
@@ -123,7 +126,9 @@ fn steps(out: &mut String, rec: &Recording) {
                 if !url.is_empty() {
                     page = url;
                 }
-                lines.push(one_line(&text, MAX_LINE));
+                if repeats > 0 {
+                    lines.push((one_line(&text, MAX_LINE), repeats));
+                }
             }
             Entry::Navigation { url, .. } => page = url,
             _ => {}
@@ -133,14 +138,44 @@ fn steps(out: &mut String, rec: &Recording) {
         return;
     }
     let _ = writeln!(out, "\n## Steps\n");
-    for (i, line) in lines.iter().take(MAX_STEPS).enumerate() {
-        let _ = writeln!(out, "{}. {line}", i + 1);
+    for (i, (line, repeats)) in lines.iter().take(MAX_STEPS).enumerate() {
+        let times = if *repeats > 1 {
+            format!(" ({} times)", count(*repeats))
+        } else {
+            String::new()
+        };
+        let _ = writeln!(out, "{}. {line}{times}", i + 1);
+    }
+    let hidden: usize = lines.iter().skip(MAX_STEPS).map(|(_, repeats)| *repeats).sum();
+    more(out, hidden + rec.totals.timeline_omitted, "step", "steps");
+}
+
+/// The page's own named events.
+fn events(out: &mut String, rec: &Recording) {
+    let events = || {
+        rec.timeline.iter().filter_map(|entry| match entry {
+            Entry::Event { at, name, data } => Some((*at, name, data)),
+            _ => None,
+        })
+    };
+    if events().next().is_none() {
+        return;
+    }
+    let _ = writeln!(out, "\n## Page events\n");
+    for (at, name, data) in events().take(MAX_EVENTS) {
+        let line = format!("{name} {data}");
+        let _ = writeln!(
+            out,
+            "- {} {}",
+            relative(at, rec.started_at),
+            one_line(line.trim_end(), MAX_LINE)
+        );
     }
     more(
         out,
-        lines.len().saturating_sub(MAX_STEPS) + rec.totals.timeline_omitted,
-        "step",
-        "steps",
+        events().count().saturating_sub(MAX_EVENTS),
+        "event",
+        "events",
     );
 }
 
@@ -561,6 +596,29 @@ mod tests {
         assert!(
             !brief.contains("Response:"),
             "an empty body says nothing: {brief}"
+        );
+    }
+
+    #[test]
+    fn repeated_steps_are_one_line_and_page_events_are_listed() {
+        let click = |t: f64| step(t, StepKind::Click, Element::default(), None);
+        let mut records: Vec<Record> = (1..=5).map(|i| click(f64::from(i))).collect();
+        records.push(cdp(
+            6.0,
+            "Runtime.consoleAPICalled",
+            json!({"type": "log", "stepcast": {"custom": "event"},
+                "args": [{"type": "string", "value": "checkout"}, {"type": "string", "value": "{}"}]}),
+        ));
+        records.insert(0, start());
+        let text = brief(&rec(&records), None);
+        assert!(
+            text.contains("1. Clicked") && text.contains(" (5 times)\n"),
+            "{text}"
+        );
+        assert!(!text.contains("2. Clicked"), "{text}");
+        assert!(
+            text.contains("## Page events") && text.contains(" checkout {}"),
+            "{text}"
         );
     }
 }

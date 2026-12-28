@@ -289,6 +289,41 @@ window). It cannot reach fields inside web components (shadow roots) or rich
 editors, and the video is not covered (its frames from the moment of a
 screenshot show the secret fields blank).
 
+### Custom logs
+
+A page can add its own lines to a recording, with no library to load. It
+dispatches a `CustomEvent`:
+
+```js
+// A line in the Console pane, tagged "Custom".
+window.dispatchEvent(new CustomEvent('stepcast:log', {
+  detail: { message: 'Cart loaded', data: { items: 3 } },
+}));
+
+// A named event: in the Console pane, and among the steps.
+window.dispatchEvent(new CustomEvent('stepcast:event', {
+  detail: { name: 'checkout started', data: { plan: 'pro' } },
+}));
+```
+
+Nothing hears these unless the tab is being recorded, and dispatching one looks
+the same to the page either way, so a site cannot tell from it whether
+stepcast is installed. `detail` may also be a string, the message or name.
+
+- They are redacted as console messages are.
+- `data` must be plain data that `JSON.stringify` can write. If `detail` holds
+  something the browser cannot copy to the extension, such as a function, the
+  whole entry is ignored.
+- A message or name is cut at 500 characters. `data` over 3,000 characters of
+  JSON is left out whole, not cut.
+- A recording keeps 1,000 entries, and warns in the console past that.
+- Events dispatched before the recording started are not kept, and web workers
+  cannot send them.
+
+Identical steps in a row, such as the same button clicked five times, show as
+one step with "+4 more", which opens them. The "Copy for agent" brief says
+"(5 times)".
+
 ### Redaction off
 
 For a test account, when whoever reads the report may see everything, a
@@ -671,7 +706,7 @@ Tools:
 | `stop_recording` | Stops, builds the reports, returns their paths, the sessions saved without one (name, folder and reason), and each session's counts |
 | `list_sessions` | Saved sessions, newest first, with start time, URL, title, report and whether each is complete |
 | `get_summary` | Title, URL, duration, where it was recorded (`environment`: browser and version, OS and version, viewport, screen, pixel ratio, zoom, language, time zone, connection, page at the start and end, local start and end times), counts, end reason, what was dropped or not kept, whether the report has a replay, the video (file, how it was filmed, when it starts, how long), the stretches recorded without the debugger and why (`debugger_free`), screenshots skipped and why, first failed requests and console errors |
-| `get_steps` | Clicks, inputs, submits, page-change steps (`navigate`: open, back, forward, reload), notes and navigations, with a suggested Playwright locator. Steps carry `step`, their number in the report |
+| `get_steps` | Clicks, inputs, submits, page-change steps (`navigate`: open, back, forward, reload), notes, navigations and the page's own named events (`event`), with a suggested Playwright locator. Steps carry `step`, their number in the report, and the first of identical steps in a row says how many there are (`repeats`) |
 | `get_network` | Requests, filtered by `failed_only`, `url_contains`, `resource_type`, `method` |
 | `get_request` | One request: headers, request body, status, timing (headers and body are kept for a session's first 2,000 failed and 2,000 other requests; very long headers are cut to keep the result small, and `export_har` has them in full) |
 | `get_console` | Console messages, from a lowest `level` up |

@@ -341,6 +341,7 @@ fn console_row(index: usize, m: &ConsoleMessage, start: Millis, requests: &HashM
         "source": match m.source {
             ConsoleSource::Page => "page",
             ConsoleSource::Exception => "exception",
+            ConsoleSource::Custom => "custom",
             ConsoleSource::Browser => "browser",
             ConsoleSource::Network => "network",
         },

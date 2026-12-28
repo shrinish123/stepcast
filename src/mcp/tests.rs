@@ -670,6 +670,49 @@ fn a_screenshot_that_waited_for_a_dropped_submit_belongs_to_its_click() {
     assert_eq!(info["wait"]["waited_ms"], 401, "{info}");
 }
 
+#[test]
+fn get_steps_counts_identical_steps_and_lists_the_pages_events() {
+    let (_tmp, paths, tools) = setup();
+    let event = FromExtension::Cdp {
+        session: NEWER.into(),
+        t: 1400.0,
+        method: "Runtime.consoleAPICalled".into(),
+        params: json!({"type": "log", "stepcast": {"custom": "event"}, "args": [
+            {"type": "string", "value": "checkout"}, {"type": "string", "value": "{\"items\":2}"}]}),
+    };
+    record_newer(
+        &paths,
+        vec![
+            click(1100.0, "Add"),
+            click(1200.0, "Add"),
+            click(1300.0, "Add"),
+            event,
+            click(1500.0, "Add"),
+        ],
+    );
+    let items = ok(&tools, "get_steps", json!({}))["items"].clone();
+    let summary: Vec<_> = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| (item["kind"].as_str().unwrap(), item["repeats"].as_u64()))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("click", Some(3)),
+            ("click", None),
+            ("click", None),
+            ("event", None),
+            ("click", None)
+        ]
+    );
+    assert_eq!(items[3]["name"], "checkout");
+    assert_eq!(items[3]["data"], "{\"items\":2}");
+    let messages = ok(&tools, "get_console", json!({}))["items"].clone();
+    assert_eq!(messages[0]["source"], "custom");
+}
+
 /// The report numbers steps only, while `index` counts notes and page
 /// changes too: "step 3" must mean the same to both.
 #[test]
