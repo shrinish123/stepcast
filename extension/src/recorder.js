@@ -102,7 +102,6 @@ import { readEnvironment } from './environment.js';
 import { FieldMask, FieldsUncovered, uncoverTab } from './field-mask.js';
 import * as messages from './messages.js';
 import { NetworkLog, isNoiseEvent } from './network-log.js';
-import { NetworkReset, RESET_QUIET_MS } from './network-reset.js';
 import { MAX_ENTRIES, armConsole, consoleEvent, disarmConsole, droppedEvent } from './page-console.js';
 import { RECORDED_EVENTS } from './recorded-events.js';
 import { Navigations } from './navigation.js';
@@ -146,11 +145,6 @@ const DOMAINS = [
   ['Log', {}],
   ['Page', {}],
 ];
-/** How the Network domain is enabled, again too after its records are dropped (see resetNetwork). */
-const NETWORK_ENABLE = DOMAINS.find(([domain]) => domain === 'Network')[1];
-/** Why a request of the page was recorded without its start (see resetNetwork). */
-export const RESET_MISSED =
-  "a request of the page started at the moment stepcast dropped Chrome's records of the page's finished requests (done at a quiet moment, to keep the page's memory down), so it was recorded without its start";
 const DEBUGGER_VERSION = '1.3';
 /**
  * Attaches to the tab's frames on other sites and its workers as they come,
@@ -780,11 +774,6 @@ class Session {
     /** ExtraInfo events on the tab's session of requests not seen start yet, by request id (see holdExtra). */
     this.heldExtra = new Map();
     this.heldExtraTimer = null;
-    /** When to drop Chrome's records of the page's finished requests (see resetNetwork); set by the recorder. */
-    this.networkReset = null;
-    this.networkResetTimer = null;
-    /** Replay assets being read (see replayAsset): their bodies are in those records. */
-    this.assetsReading = 0;
     /** Notices left out past MAX_NOT_RECORDED, said in a count at the end. */
     this.notRecordedSuppressed = 0;
     /** Whether Chrome follows the tab's frames and workers (Target.setAutoAttach answered). */
@@ -969,7 +958,6 @@ export class Recorder {
     session.redact = redact !== false;
     session.settler = this.newSettler(session);
     session.bodies = this.newBodies(session);
-    session.networkReset = new NetworkReset(Date.now());
     session.childBodies = this.newBodies(session, CHILD_LIMITS);
     const promise = this.begin(session, tab, request, video, deadline);
     this.starting.set(tab.id, { session, promise });
@@ -2124,7 +2112,6 @@ export class Recorder {
     if (session.debugger === 'attaching' && session.announced) return;
     // An event stepcast makes up itself (see src/response-bodies.js), never Chrome's.
     if (method === 'Network.responseBody') return;
-    if (method.startsWith('Network.')) this.onPageNetwork(session, method, params);
     if (method.startsWith('Network.') && this.isNoise(session, method, params)) return;
     // Counted for the decoded size of the request's body, not recorded: one
     // per chunk of every response.
@@ -2354,60 +2341,6 @@ export class Recorder {
           settler.documentChanged();
         }
         break;
-    }
-  }
-
-  /**
-   * An event of the page's own network, for resetNetwork: a request Chrome
-   * tells of without its start, after a reset, is said; once one is due,
-   * the next quiet moment is waited for.
-   */
-  onPageNetwork(session, method, params) {
-    const reset = session.networkReset;
-    if (!reset) return;
-    const now = Date.now();
-    if (reset.event(method, params, now)) this.notRecorded(session, null, RESET_MISSED);
-    if ((method === 'Network.loadingFinished' || method === 'Network.loadingFailed') && reset.soon(now) && session.networkResetTimer === null) {
-      session.networkResetTimer = setTimeout(() => {
-        session.networkResetTimer = null;
-        this.resetNetwork(session);
-      }, RESET_QUIET_MS);
-    }
-  }
-
-  /**
-   * Drops Chrome's records of the page's finished requests, which it keeps
-   * until the page navigates (#57; see src/network-reset.js), by turning
-   * the tab's Network domain off and on again, both sent at once: Chrome
-   * runs them in turn, so the gap is as short as can be. Only at a quiet
-   * moment: none of the page's requests under way (but long-lived ones),
-   * none of its workers' (Chrome sends their ExtraInfo events on the tab's
-   * session), no body or replay asset being read or waiting to be. The
-   * bodies of earlier responses go with the records: the replay can no
-   * longer read them (see replayAsset). If the domain does not come back
-   * on, it is asked again, then said.
-   */
-  async resetNetwork(session) {
-    const now = Date.now();
-    if (!this.isCurrent(session) || session.stopping || !session.announced || session.debugger !== 'attached') return;
-    if (!session.networkReset.due(now)) return;
-    const busy = (bodies) => bodies.queue.length > 0 || bodies.inFlight.size > 0;
-    if (busy(session.bodies) || busy(session.childBodies) || session.assetsReading > 0) return;
-    for (const child of session.children.values()) if (child.type === 'worker' && child.open.size > 0) return;
-    session.networkReset.done(now);
-    session.responses.clear();
-    const { target } = session;
-    const [, enabled] = await Promise.allSettled([
-      chrome.debugger.sendCommand(target, 'Network.disable'),
-      chrome.debugger.sendCommand(target, 'Network.enable', NETWORK_ENABLE),
-    ]);
-    if (enabled.status === 'fulfilled' || !this.isCurrent(session) || session.debugger !== 'attached') return;
-    try {
-      await chrome.debugger.sendCommand(target, 'Network.enable', NETWORK_ENABLE);
-    } catch (error) {
-      if (this.isCurrent(session)) {
-        this.notRecorded(session, null, `Chrome did not turn the page's network recording on again (${messages.errorText(error)}), so its later requests were not recorded`);
-      }
     }
   }
 
@@ -2893,7 +2826,6 @@ export class Recorder {
     const units = Math.ceil(response.size / 3) * 4;
     if (response.size > MAX_ASSET_BYTES || (!again && session.assetUnits + units > ASSET_BUDGET_UNITS)) return null;
     session.assetsRead.add(response.id);
-    session.assetsReading += 1;
     const { target } = session;
     // Checked again in turn: the reads before it may have spent the budget.
     const read = session.assetRead.then(() =>
@@ -2904,9 +2836,7 @@ export class Recorder {
         : null,
     );
     session.assetRead = read.catch(() => null);
-    const asset = await read.finally(() => {
-      session.assetsReading -= 1;
-    });
+    const asset = await read;
     // One that could not be read may be read later (a page that loads it again).
     if (!asset && !again) session.assetsRead.delete(response.id);
     if (!asset || !wanted(session)) return null;
@@ -3021,8 +2951,6 @@ export class Recorder {
   cancelTimers(session) {
     clearTimeout(session.heldExtraTimer);
     session.heldExtraTimer = null;
-    clearTimeout(session.networkResetTimer);
-    session.networkResetTimer = null;
     session.settler.cancel();
     clearTimeout(session.pendingInject);
     session.pendingInject = null;
