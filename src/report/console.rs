@@ -1,11 +1,6 @@
 //! Console text the way DevTools shows it, from the `Runtime.RemoteObject`
 //! arguments and exception details Chrome sends.
 
-// Written before the bump to Rust 1.88 (which rmcp needs), from which clippy
-// suggests let-chains. Remove once the stacked PRs have landed and this
-// module is updated.
-#![allow(clippy::collapsible_if)]
-
 use serde_json::Value;
 
 /// Properties shown in an object preview before it is cut short.
@@ -17,11 +12,11 @@ const MAX_PREVIEW_PROPERTIES: usize = 5;
 pub fn format_args(args: &[Value]) -> String {
     let mut rest = args.iter();
     let mut parts = Vec::new();
-    if let Some(first) = args.first() {
-        if let Some(format) = first.get("value").and_then(Value::as_str) {
-            rest.next();
-            parts.push(substitute(format, &mut rest));
-        }
+    if let Some(first) = args.first()
+        && let Some(format) = first.get("value").and_then(Value::as_str)
+    {
+        rest.next();
+        parts.push(substitute(format, &mut rest));
     }
     parts.extend(rest.map(object_text));
     parts.join(" ")
@@ -72,10 +67,10 @@ fn substitute<'a>(format: &str, args: &mut impl Iterator<Item = &'a Value>) -> S
 /// `%d` and `%f` convert their argument the way DevTools does, so `"42"` is
 /// 42 and a BigInt stays `12n`.
 fn number_text(arg: &Value, integer: bool) -> String {
-    if arg["type"] == "bigint" {
-        if let Some(value) = arg["unserializableValue"].as_str() {
-            return value.to_string();
-        }
+    if arg["type"] == "bigint"
+        && let Some(value) = arg["unserializableValue"].as_str()
+    {
+        return value.to_string();
     }
     let number = match arg.get("value") {
         Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
@@ -116,10 +111,8 @@ pub fn object_text(arg: &Value) -> String {
     // Errors and functions describe themselves; plain objects and arrays read
     // better as their preview.
     let plain = arg["type"] == "object" && (arg["subtype"].is_null() || arg["subtype"] == "array");
-    if plain {
-        if let Some(preview) = preview_text(&arg["preview"]) {
-            return preview;
-        }
+    if plain && let Some(preview) = preview_text(&arg["preview"]) {
+        return preview;
     }
     arg["description"]
         .as_str()
@@ -184,12 +177,12 @@ pub fn exception_text(details: &Value) -> String {
         format!("{prefix} {thrown}")
     };
     // A stack already says where; otherwise point at the script line.
-    if !text.contains('\n') {
-        if let Some(url) = details["url"].as_str().filter(|u| !u.is_empty()) {
-            let line = details["lineNumber"].as_u64().unwrap_or(0) + 1;
-            let column = details["columnNumber"].as_u64().unwrap_or(0) + 1;
-            text.push_str(&format!(" ({url}:{line}:{column})"));
-        }
+    if !text.contains('\n')
+        && let Some(url) = details["url"].as_str().filter(|u| !u.is_empty())
+    {
+        let line = details["lineNumber"].as_u64().unwrap_or(0) + 1;
+        let column = details["columnNumber"].as_u64().unwrap_or(0) + 1;
+        text.push_str(&format!(" ({url}:{line}:{column})"));
     }
     text
 }
