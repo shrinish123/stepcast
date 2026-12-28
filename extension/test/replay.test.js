@@ -53,7 +53,7 @@ function fakeSheet(ownerNode, rules) {
 }
 
 /** Runs replay.js in a fresh top document. */
-function loadPage({ top = true, first = [], fields = false, passwords = [], elements = [], collectAssets, showSecrets = false } = {}) {
+function loadPage({ top = true, first = [], fields = false, passwords = [], elements = [], collectAssets, showSecrets = false, globals = {} } = {}) {
   const listeners = [];
   const window = {
     addEventListener(type, fn, options) {
@@ -123,6 +123,7 @@ function loadPage({ top = true, first = [], fields = false, passwords = [], elem
     Uint32Array,
     getComputedStyle: (el) => ({ getPropertyValue: (name) => el.style?.[name] ?? '' }),
     WeakRef,
+    ...globals,
   });
   if (fields && showSecrets) vm.runInContext(SHOW_SECRETS, page.context);
   if (fields) vm.runInContext(FIELDS, page.context);
@@ -615,7 +616,12 @@ function shadowHost(slots) {
     host,
     listeners,
     addEventListener: (type, fn) => listeners.push({ type, fn }),
-    querySelectorAll: (selector) => (selector === 'slot' ? slots.map(({ slot }) => slot) : []),
+    slotQueries: 0,
+    querySelectorAll(selector) {
+      if (selector !== 'slot') return [];
+      root.slotQueries += 1;
+      return slots.map(({ slot }) => slot);
+    },
     querySelector: (selector) => (selector === 'slot:not([name])' ? (slots.find(({ slot }) => !slot.hasAttribute('name'))?.slot ?? null) : null),
   };
   host.shadowRoot = root;
@@ -680,4 +686,111 @@ test('with redaction off, no slot content is marked', () => {
   loadPage({ fields: true, showSecrets: true, elements: [host] });
   assert.equal(shown.hasAttribute('data-stepcast-mask'), false);
   assert.equal(host.hasAttribute('data-stepcast-slot-host'), false);
+});
+
+/** A MutationObserver the test hands records to. */
+function fakeObservers() {
+  const made = [];
+  class FakeMutationObserver {
+    constructor(callback) {
+      this.callback = callback;
+      this.observed = [];
+      made.push(this);
+    }
+    observe(node) {
+      this.observed.push(node);
+    }
+    disconnect() {
+      this.observed = [];
+    }
+  }
+  const deliver = (...records) => {
+    for (const observer of made) if (observer.observed.length > 0) observer.callback(records);
+  };
+  return { made, deliver, globals: { MutationObserver: FakeMutationObserver } };
+}
+
+/** A host whose marked default slot shows `shown`. */
+function maskedDefaultHost(shown) {
+  return shadowHost([{ slot: new FakeElement('slot', { attrs: { 'data-stepcast-mask': '' } }), shows: shown }]);
+}
+
+test('a shadow root attached after the start is found at the next change of its host, or by the rescan', () => {
+  const added = Object.assign(new FakeElement('b'), { nodeType: 1 });
+  const late = maskedDefaultHost([added]);
+  const root = late.shadowRoot;
+  late.shadowRoot = null;
+  const quiet = new FakeElement('span');
+  const unseen = maskedDefaultHost([quiet]);
+  const unseenRoot = unseen.shadowRoot;
+  unseen.shadowRoot = null;
+  const observers = fakeObservers();
+  const page = loadPage({ fields: true, elements: [late, unseen], globals: observers.globals });
+  // customElements.define() upgrades the hosts: no mutation says so.
+  late.shadowRoot = root;
+  unseen.shadowRoot = unseenRoot;
+  observers.deliver({ type: 'childList', target: late, addedNodes: [added] });
+  assert.equal(added.hasAttribute('data-stepcast-mask'), true, 'the child added to the host');
+  assert.equal(late.hasAttribute('data-stepcast-slot-host'), true);
+  assert.equal(quiet.hasAttribute('data-stepcast-mask'), false);
+  page.tickStyles();
+  assert.equal(quiet.hasAttribute('data-stepcast-mask'), true, 'found by the two-second rescan');
+  page.replay.disarm();
+});
+
+test('masked slots in same-origin frames are marked, in frames added or loaded later too', () => {
+  const inFrame = new FakeElement('i');
+  const frameDoc = (elements) => ({ nodeType: 9, querySelectorAll: (selector) => (selector === '*' ? elements : []) });
+  const frame = (doc) => {
+    const el = Object.assign(new FakeElement('iframe'), { nodeType: 1, contentDocument: doc, listeners: [] });
+    el.addEventListener = (type, fn) => el.listeners.push({ type, fn });
+    return el;
+  };
+  const doc = frameDoc([maskedDefaultHost([inFrame])]);
+  const first = frame(doc);
+  const observers = fakeObservers();
+  const page = loadPage({ fields: true, elements: [first], globals: observers.globals });
+  assert.equal(inFrame.hasAttribute('data-stepcast-mask'), true, 'a frame there at the start');
+  assert.ok(observers.made[0].observed.includes(doc), "the frame's document is watched");
+  const addedShown = new FakeElement('i');
+  const second = frame(frameDoc([maskedDefaultHost([addedShown])]));
+  observers.deliver({ type: 'childList', target: new FakeElement('div'), addedNodes: [second] });
+  assert.equal(addedShown.hasAttribute('data-stepcast-mask'), true, 'a frame added later');
+  const loadedShown = new FakeElement('i');
+  second.contentDocument = frameDoc([maskedDefaultHost([loadedShown])]);
+  for (const { type, fn } of second.listeners) if (type === 'load') fn();
+  assert.equal(loadedShown.hasAttribute('data-stepcast-mask'), true, 'the document a frame loads next');
+  page.replay.disarm();
+  assert.equal(inFrame.hasAttribute('data-stepcast-mask'), false);
+});
+
+test('a change marks again only the roots it touches; a mark that comes marks them all', () => {
+  const one = maskedDefaultHost([]);
+  const two = maskedDefaultHost([]);
+  const observers = fakeObservers();
+  const page = loadPage({ fields: true, elements: [one, two], globals: observers.globals });
+  const counts = () => [one.shadowRoot.slotQueries, two.shadowRoot.slotQueries];
+  const [a, b] = counts();
+  const inside = Object.assign(new FakeElement('div'), { getRootNode: () => one.shadowRoot });
+  observers.deliver({ type: 'childList', target: inside, addedNodes: [] });
+  assert.deepEqual(counts(), [a + 1, b], 'only the root the change is in');
+  observers.deliver({ type: 'childList', target: new FakeElement('div'), addedNodes: [Object.assign(new FakeElement('p'), { nodeType: 1 })] });
+  assert.deepEqual(counts(), [a + 1, b], 'a change outside every root marks none');
+  observers.deliver({ type: 'attributes', attributeName: 'data-stepcast-mask', target: new FakeElement('section', { attrs: { 'data-stepcast-mask': '' } }) });
+  assert.deepEqual(counts(), [a + 2, b + 1], 'a mark the page set marks every root');
+  page.replay.disarm();
+});
+
+test('the roots of hosts that left the page are let go', () => {
+  const gone = maskedDefaultHost([]);
+  const kept = maskedDefaultHost([]);
+  const observers = fakeObservers();
+  const page = loadPage({ fields: true, elements: [gone, kept], globals: observers.globals });
+  gone.isConnected = false;
+  page.document.querySelectorAll = (selector) => (selector === '*' ? [kept] : []);
+  page.tickStyles();
+  const before = [gone.shadowRoot.slotQueries, kept.shadowRoot.slotQueries];
+  observers.deliver({ type: 'attributes', attributeName: 'data-stepcast-mask', target: new FakeElement('section', { attrs: { 'data-stepcast-mask': '' } }) });
+  assert.deepEqual([gone.shadowRoot.slotQueries, kept.shadowRoot.slotQueries], [before[0], before[1] + 1]);
+  page.replay.disarm();
 });

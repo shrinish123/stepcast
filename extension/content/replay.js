@@ -157,22 +157,38 @@
    * marked gets SLOT_HOST, so rrweb hands its own text to maskTextFn, which
    * stars it. The marks this adds are taken away when the recording stops.
    *
-   * Shadow roots are found when the recording starts and as nodes are
-   * added; a root a page attaches to an element already there is found at
-   * the next change around it.
+   * Shadow roots are found when the recording starts, as nodes are added,
+   * when the light content of a host changes (a root attached after the
+   * start, as a late customElements.define() does) and every two seconds.
+   * Same-origin frames, which rrweb records too, are looked through the same
+   * way, frames that load later included. Closed shadow roots cannot be seen.
    */
   const SLOT_HOST = 'data-stepcast-slot-host';
   const MASK_NAME = 'data-stepcast-mask';
   const slots = (() => {
     let roots = new Set();
+    /** Roots and frames given a listener, so one found again gets no second one. */
+    let listened = new WeakSet();
+    /** Documents watched. */
+    let documents = new WeakSet();
     let added = [];
+    /** Elements this marked `data-stepcast-mask`, and those marked in this pass. */
+    let ours = new WeakSet();
+    let fresh = [];
     let observer = null;
     let signal = null;
+
+    const OBSERVE_ROOT = { subtree: true, childList: true, attributes: true, attributeFilter: [MASK_NAME, 'name', 'slot'] };
+    const OBSERVE_DOCUMENT = { subtree: true, childList: true, attributes: true, attributeFilter: [MASK_NAME, 'slot'] };
 
     const mark = (el, name) => {
       if (el.hasAttribute(name)) return;
       el.setAttribute(name, '');
       added.push({ ref: new WeakRef(el), name });
+      if (name === MASK_NAME) {
+        ours.add(el);
+        fresh.push(el);
+      }
     };
 
     /** Whether the default slot of the shadow host `host` is masked. */
@@ -190,12 +206,34 @@
       }
     }
 
+    /**
+     * A mark this just set masks the slots of the roots under it too: they
+     * are marked again now, before rrweb writes their content down.
+     */
+    function settle() {
+      for (let el = fresh.pop(); el; el = fresh.pop()) {
+        const under = new Set();
+        find(el, under);
+        // Roots inside those roots are under the mark as well.
+        for (const root of under) {
+          markRoot(root);
+          find(root, under);
+        }
+      }
+    }
+
     function watch(root) {
       if (roots.has(root)) return;
       roots.add(root);
-      root.addEventListener('slotchange', () => markRoot(root), { signal });
+      if (!listened.has(root)) {
+        listened.add(root);
+        root.addEventListener('slotchange', () => {
+          markRoot(root);
+          settle();
+        }, { signal });
+      }
       try {
-        observer?.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: [MASK_NAME, 'name'] });
+        observer?.observe(root, OBSERVE_ROOT);
       } catch {
         // A root that cannot be watched is marked as found.
       }
@@ -203,46 +241,129 @@
       markRoot(root);
     }
 
-    /** Watches every open shadow root in `node`. */
-    function find(node) {
-      if (node.shadowRoot) watch(node.shadowRoot);
-      for (const el of node.querySelectorAll?.('*') ?? []) if (el.shadowRoot) watch(el.shadowRoot);
+    function frameDocument(frame) {
+      try {
+        return frame.contentDocument ?? null;
+      } catch {
+        return null;
+      }
+    }
+
+    /** Watches a same-origin frame's document, and the next one it loads. */
+    function watchFrame(frame, touched) {
+      if (!listened.has(frame)) {
+        listened.add(frame);
+        frame.addEventListener?.('load', () => {
+          watchDocument(frameDocument(frame));
+          settle();
+        }, { signal });
+      }
+      watchDocument(frameDocument(frame), touched);
+    }
+
+    function watchDocument(doc, touched) {
+      if (!doc) return;
+      if (!documents.has(doc)) {
+        documents.add(doc);
+        try {
+          observer?.observe(doc, OBSERVE_DOCUMENT);
+        } catch {
+          // Found as it is now only.
+        }
+      }
+      find(doc, touched);
+    }
+
+    /**
+     * Watches every open shadow root and same-origin frame in `node`; the
+     * roots already watched that it holds go into `touched`, to be marked again.
+     */
+    function find(node, touched) {
+      const look = (el) => {
+        if (el.shadowRoot) {
+          if (roots.has(el.shadowRoot)) touched?.add(el.shadowRoot);
+          else watch(el.shadowRoot);
+        }
+        if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') watchFrame(el, touched);
+      };
+      if (node.nodeType === 1) look(node);
+      for (const el of node.querySelectorAll?.('*') ?? []) look(el);
+    }
+
+    function onRecords(records) {
+      let all = false;
+      const touched = new Set();
+      for (const record of records) {
+        const target = record.target;
+        if (record.type === 'attributes' && record.attributeName === MASK_NAME) {
+          // A mark that came or went may mask a slot anywhere below it, out
+          // of roots and frames: every root is marked again (a mark is never
+          // taken back here). The marks this sets itself are handled as set.
+          if (!(ours.has(target) && target.hasAttribute(MASK_NAME))) all = true;
+          continue;
+        }
+        if (record.type === 'childList') for (const node of record.addedNodes ?? []) if (node.nodeType === 1) find(node, touched);
+        // The light content of a host changed (a child added, or its slot
+        // attribute): its root, which may have been attached since it was
+        // last looked at, assigns it.
+        const host = record.type === 'childList' ? target : target.parentNode;
+        if (host?.shadowRoot) {
+          if (roots.has(host.shadowRoot)) touched.add(host.shadowRoot);
+          else watch(host.shadowRoot);
+        }
+        // A slot added, renamed or moved inside a root.
+        const root = target.getRootNode?.();
+        if (roots.has(root)) touched.add(root);
+      }
+      for (const root of all ? roots : touched) markRoot(root);
+      settle();
     }
 
     function start(abortSignal) {
       if (!fields || fields.mode?.showSecrets) return;
       signal = abortSignal;
-      if (typeof MutationObserver === 'function') {
-        observer = new MutationObserver((records) => {
-          for (const record of records) {
-            for (const node of record.addedNodes ?? []) if (node.nodeType === 1) find(node);
-          }
-          // A mark that came or went may mask a slot or stop masking it:
-          // each root is marked again (a mark is never taken back here).
-          for (const root of roots) markRoot(root);
-        });
-        try {
-          observer.observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: [MASK_NAME] });
-        } catch {
-          // Found when the recording starts only.
-        }
+      if (typeof MutationObserver === 'function') observer = new MutationObserver(onRecords);
+      try {
+        watchDocument(document);
+        settle();
+      } catch {
+        // A page that cannot be read is masked as rrweb finds it.
+      }
+    }
+
+    /**
+     * Run every two seconds: lets go of the roots whose host left the page,
+     * and finds roots attached since without a change around them.
+     */
+    function rescan() {
+      if (!signal || signal.aborted) return;
+      for (const root of roots) {
+        const host = root.host;
+        if (!host?.isConnected || host.ownerDocument?.defaultView === null) roots.delete(root);
       }
       try {
         find(document);
+        for (const root of [...roots]) find(root);
+        settle();
       } catch {
-        // A page that cannot be read is masked as rrweb finds it.
+        // As in start().
       }
     }
 
     function stop() {
       observer?.disconnect();
       observer = null;
+      signal = null;
       for (const { ref, name } of added) ref.deref()?.removeAttribute(name);
       added = [];
+      fresh = [];
       roots = new Set();
+      listened = new WeakSet();
+      documents = new WeakSet();
+      ours = new WeakSet();
     }
 
-    return { start, stop, defaultSlotMasked };
+    return { start, stop, rescan, defaultSlotMasked };
   })();
 
   const MASKING = {
@@ -569,8 +690,12 @@
       return;
     }
     styleTimer = setInterval(() => {
-      if (!live()) stop();
-      else if (document.visibilityState === 'visible') styles.check();
+      if (!live()) {
+        stop();
+        return;
+      }
+      slots.rescan();
+      if (document.visibilityState === 'visible') styles.check();
     }, STYLE_CHECK_MS);
   }
 
