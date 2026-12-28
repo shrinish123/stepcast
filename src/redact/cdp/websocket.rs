@@ -278,7 +278,7 @@ fn masks_in(text: &str, out: &str) -> Vec<Range<usize>> {
     if out == text {
         return Vec::new();
     }
-    text::masked_ranges(text, out).unwrap_or_else(|| vec![0..text.len()])
+    text::masked_ranges(text, out).unwrap_or_else(|| std::iter::once(0..text.len()).collect())
 }
 
 /// What a request body's reading of `body` masks in it, as ranges of it. A
