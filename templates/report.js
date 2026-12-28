@@ -734,12 +734,19 @@
     const resizer = devtools.querySelector('.devtools-resizer');
     if (resizer) {
       const root = document.documentElement;
+      /** The divider's value for screen readers: the panel's width, and its range. */
+      const showWidth = (width, max) => {
+        resizer.setAttribute('aria-valuemin', '400');
+        resizer.setAttribute('aria-valuemax', String(Math.max(400, max)));
+        resizer.setAttribute('aria-valuenow', String(width));
+      };
+      showWidth(Math.round(devtools.getBoundingClientRect().width), Math.round(devtools.closest('main').getBoundingClientRect().width - 320));
       const setWidth = (px) => {
         // The two columns are the page's own (templates/report.html).
-        const box = devtools.closest('main').getBoundingClientRect();
-        const width = Math.round(Math.min(Math.max(px, 400), box.width - 320));
+        const max = Math.round(devtools.closest('main').getBoundingClientRect().width - 320);
+        const width = Math.round(Math.min(Math.max(px, 400), max));
         root.style.setProperty('--devtools-w', `${width}px`);
-        resizer.setAttribute('aria-valuenow', String(width));
+        showWidth(width, max);
         try {
           localStorage.setItem('stepcast-devtools-width', String(width));
         } catch {
@@ -763,10 +770,11 @@
         resizer.addEventListener('pointercancel', up, { once: true });
       });
       resizer.addEventListener('keydown', (event) => {
-        const step = { ArrowLeft: 32, ArrowRight: -32 }[event.key];
-        if (!step) return;
+        const now = devtools.getBoundingClientRect().width;
+        const to = { ArrowLeft: now + 32, ArrowRight: now - 32, Home: 400, End: Infinity }[event.key];
+        if (to === undefined) return;
         event.preventDefault();
-        setWidth(devtools.getBoundingClientRect().width + step);
+        setWidth(to);
       });
       resizer.addEventListener('dblclick', () => {
         root.style.removeProperty('--devtools-w');

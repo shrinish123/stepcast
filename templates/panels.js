@@ -1017,10 +1017,26 @@
   const STATUSES = [['4xx', '4xx'], ['5xx', '5xx'], ['failed', 'Failed']];
   // The first column numbers the requests in the order they started, and
   // its number shows that moment in the player; the second is their kind.
+  // <columns>
   const COLUMNS = [
     ['at', ''], ['kind', ''], ['name', 'Name'], ['method', 'Method'], ['status', 'Status'], ['domain', 'Domain'],
     ['type', 'Type'], ['size', 'Size'], ['duration', 'Time'], ['waterfall', 'Waterfall'],
   ];
+  /** The names of the two headers with no text, for screen readers. */
+  const COLUMN_NAMES = { at: 'Number', kind: 'Kind' };
+  /** What each column sorts by; a column without one has no sort button. */
+  const SORT_VALUES = {
+    at: (r) => r.row.at,
+    method: (r) => r.entry.request.method,
+    status: (r) => r.status || (r.row.state === 'failed' ? 1000 : 0),
+    name: (r) => r.name.toLowerCase(),
+    domain: (r) => r.url?.host ?? '',
+    type: (r) => r.entry._resourceType ?? '',
+    size: (r) => r.size ?? -1,
+    waterfall: (r) => r.row.at,
+    duration: (r) => r.duration ?? Infinity,
+  };
+  // </columns>
 
   function networkPanel(root, data) {
     const entries = data.har?.log?.entries ?? [];
@@ -1105,21 +1121,20 @@
     // Table.
     const nameCount = el('span', { class: 'dt-head-count num' });
     const headCells = COLUMNS.map(([key, label]) => {
-      const button = el('button', { type: 'button', class: 'dt-sort', 'data-key': key }, label, key === 'name' ? nameCount : null);
+      const name = COLUMN_NAMES[key] ?? null;
+      if (!SORT_VALUES[key]) return el('div', { role: 'columnheader', class: `dt-col-${key}`, 'aria-label': name });
+      const button = el('button', { type: 'button', class: 'dt-sort', 'data-key': key, 'aria-label': name }, label, key === 'name' ? nameCount : null);
       return el('div', { role: 'columnheader', class: `dt-col-${key}`, 'aria-sort': key === 'at' ? 'ascending' : 'none' }, button);
     });
     // Only the rows in sight are in the page (virtualList): sort, filter
     // and search work on the requests, and the list draws what they leave.
     const head = el('div', { class: 'dt-row dt-head', role: 'row', 'aria-rowindex': '1' }, headCells);
     const rows = virtualList({ build: (r) => buildRow(r), estimate: () => 25, active: () => state.selected });
-    // The table scrolls sideways when the pane is narrower than its columns,
-    // as DevTools does: its body in a box of its own, the header (which stays
-    // in sight on scrolling down) following it.
+    // A pane narrower than the columns scrolls sideways, as DevTools does:
+    // the pane itself, so the bar is at its bottom edge, and the header row
+    // (which stays in sight on scrolling down) moves with the rows.
     const headBox = el('div', { class: 'dt-head-box', role: 'rowgroup' }, head);
     const bodyBox = el('div', { class: 'dt-body-box' }, rows.element);
-    bodyBox.addEventListener('scroll', () => {
-      headBox.scrollLeft = bodyBox.scrollLeft;
-    }, { passive: true });
     const table = el('div', { class: 'dt-table dt-body', role: 'grid', 'aria-label': 'Requests', 'aria-readonly': 'true' }, headBox, bodyBox);
     const list = el('div', { class: 'dt-list', role: 'region', 'aria-label': 'Requests' }, table);
     const pane = el('div', { class: 'dt-pane', hidden: true, role: 'region', 'aria-label': 'Request details' });
@@ -1218,7 +1233,7 @@
           && (q === '' || matches(r, q, pattern));
       });
       if (!(state.sort === 'at' && !state.desc)) {
-        const value = sortValue[state.sort];
+        const value = SORT_VALUES[state.sort];
         filtered.sort((a, b) => {
           const x = value(a);
           const y = value(b);
@@ -1278,17 +1293,6 @@
     const registerRows = () => window.stepcast?.registerPanel(paneBox.id, paneBox, []);
     let playback = null;
 
-    const sortValue = {
-      at: (r) => r.row.at,
-      method: (r) => r.entry.request.method,
-      status: (r) => r.status || (r.row.state === 'failed' ? 1000 : 0),
-      name: (r) => r.name.toLowerCase(),
-      domain: (r) => r.url?.host ?? '',
-      type: (r) => r.entry._resourceType ?? '',
-      size: (r) => r.size ?? -1,
-      waterfall: (r) => r.row.at,
-      duration: (r) => r.duration ?? Infinity,
-    };
     const sort = () => {
       apply();
       for (const th of headCells) {

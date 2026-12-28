@@ -63,12 +63,16 @@
   /* Number, kind, Name, Method, Status, Domain, Type, Size, Time,
      Waterfall: every column at every width; a narrow pane scrolls the
      table sideways. */
-  .dt-table { --dt-cols: 44px 28px minmax(180px, 1fr) 76px 64px minmax(120px, 180px) 80px 72px 64px minmax(140px, 16%); --dt-min-w: 868px; }
-  .dt-head-box { position: sticky; top: calc(var(--dt-top) + var(--dt-toolbar-h, 0px)); z-index: 2; overflow: hidden; background: var(--color-surface-container-low); }
-  .dt-body-box { overflow-x: auto; overflow-y: hidden; }
+  .dt-table { --dt-cols: 56px 28px minmax(180px, 1fr) 76px 64px minmax(120px, 180px) 80px 72px 64px minmax(140px, 16%); --dt-min-w: 880px; }
+  .dt-head-box { position: sticky; top: calc(var(--dt-top) + var(--dt-toolbar-h, 0px)); z-index: 2; background: var(--color-surface-container-low); }
   .dt-table .dt-row, .dt-table .dt-vspace { min-width: var(--dt-min-w); }
+  /* The pane scrolls sideways (the table is wider): the filters stay put. */
+  .dt-toolbar { left: 0; }
+  /* With the details open, the number and the name only, beside them. */
+  .dt-split.open .dt-table { --dt-cols: 56px 28px minmax(0, 1fr); --dt-min-w: 0px; }
+  .dt-split.open :is(.dt-col-method, .dt-col-status, .dt-col-domain, .dt-col-type, .dt-col-size, .dt-col-duration, .dt-col-waterfall) { display: none; }
   @container (min-width: 560px) {
-    .dt-split.open .dt-pane { width: min(560px, 80%); }
+    .dt-split.open .dt-pane { width: min(560px, calc(100% - 220px)); }
   }
   .dt-row { display: grid; grid-template-columns: var(--dt-cols); border-bottom: 1px solid var(--color-outline-variant); }
   .dt-row[hidden] { display: none; }
