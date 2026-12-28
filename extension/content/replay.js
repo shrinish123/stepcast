@@ -155,13 +155,16 @@
    * marked element, and marked again when the slot's content changes. A
    * text node cannot carry a mark: a shadow host whose default slot is
    * marked gets SLOT_HOST, so rrweb hands its own text to maskTextFn, which
-   * stars it. The marks this adds are taken away when the recording stops.
+   * stars it. The marks this adds are taken away when the recording stops,
+   * but not a mark the page set on the same element since.
    *
    * Shadow roots are found when the recording starts, as nodes are added,
    * and when the light content of a host changes. A root attached later
    * without a change around it, as a late customElements.define() does, is
    * found within two seconds on an element that was not defined yet when it
-   * was found, and by a walk of the whole page every 30 seconds otherwise.
+   * was found, and by a walk of the whole page otherwise. A walk starts every
+   * 30 seconds and runs in idle turns; on a page that is never idle it takes
+   * WALK_SLICE_BUSY elements each second, about 12 seconds for 60,000.
    * Neither runs while the tab is hidden.
    * Same-origin frames, which rrweb records too, are looked through the same
    * way, frames that load later included. Closed shadow roots cannot be seen.
@@ -172,9 +175,15 @@
   const UNDEFINED = ':not(:defined)';
   /** The two-second ticks between walks of the whole page (30 seconds). */
   const FULL_WALK_TICKS = 15;
-  /** The elements a walk looks at in one idle turn. */
+  /** The elements a walk looks at in one turn when the turn has no deadline. */
   const WALK_SLICE = 1000;
-  /** Runs `job` when the page is idle, or within a second. */
+  /** The elements a walk looks at in a turn that came after a second with no idle time. */
+  const WALK_SLICE_BUSY = 5000;
+  /** The elements looked at between two reads of the idle time left. */
+  const WALK_CHUNK = 100;
+  /** The value of the marks this sets, so a mark the page sets since is told apart. */
+  const OUR_MARK = 'stepcast';
+  /** Runs `job` when the page is idle, or within a second; it gets the idle deadline. */
   const whenIdle = (job) => (typeof requestIdleCallback === 'function' ? requestIdleCallback(job, { timeout: 1000 }) : setTimeout(job, 0));
   const slots = (() => {
     let roots = new Set();
@@ -199,7 +208,7 @@
 
     const mark = (el, name) => {
       if (el.hasAttribute(name)) return;
-      el.setAttribute(name, '');
+      el.setAttribute(name, OUR_MARK);
       added.push({ ref: new WeakRef(el), name });
       if (name === MASK_NAME) {
         ours.add(el);
@@ -323,7 +332,7 @@
           // A mark that came or went may mask a slot anywhere below it, out
           // of roots and frames: every root is marked again (a mark is never
           // taken back here). The marks this sets itself are handled as set.
-          if (!(ours.has(target) && target.hasAttribute(MASK_NAME))) all = true;
+          if (!(ours.has(target) && target.getAttribute(MASK_NAME) === OUR_MARK)) all = true;
           continue;
         }
         if (record.type === 'childList') for (const node of record.addedNodes ?? []) if (node.nodeType === 1) find(node, touched);
@@ -376,18 +385,24 @@
     }
 
     /**
-     * Walks the page and the roots watched, WALK_SLICE elements at a time
-     * when the page is idle, for roots attached without a change around
-     * them to elements already defined. At the end it lets go of the roots
-     * whose host left the page.
+     * Walks the page and the roots watched when the page is idle, for roots
+     * attached without a change around them to elements already defined.
+     * A turn lasts as long as the idle time left, WALK_SLICE_BUSY elements
+     * when the page had none for a second, and WALK_SLICE without
+     * requestIdleCallback. At the end it lets go of the roots whose host
+     * left the page.
      */
     function startWalk() {
       const state = { queue: [document, ...roots], list: null, at: 0 };
       walk = state;
-      const step = () => {
+      const step = (deadline) => {
         if (walk !== state || !signal || signal.aborted) return;
+        let limit = WALK_SLICE;
+        if (deadline?.didTimeout) limit = WALK_SLICE_BUSY;
+        else if (typeof deadline?.timeRemaining === 'function') limit = Infinity;
         try {
-          for (let n = 0; n < WALK_SLICE; n += 1) {
+          for (let n = 0; n < limit; n += 1) {
+            if (limit === Infinity && n > 0 && n % WALK_CHUNK === 0 && deadline.timeRemaining() <= 0) break;
             if (state.list && state.at < state.list.length) {
               look(state.list[state.at]);
               state.at += 1;
@@ -426,7 +441,11 @@
       observer?.disconnect();
       observer = null;
       signal = null;
-      for (const { ref, name } of added) ref.deref()?.removeAttribute(name);
+      // A mark whose value is no longer ours was set by the page: it stays.
+      for (const { ref, name } of added) {
+        const el = ref.deref();
+        if (el?.getAttribute(name) === OUR_MARK) el.removeAttribute(name);
+      }
       added = [];
       fresh = [];
       roots = new Set();
