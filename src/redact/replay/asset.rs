@@ -22,9 +22,8 @@
 //!   [`sniff`] knows, whatever the page called it, and at most
 //!   [`MAX_ASSET_BYTES`]. An SVG is kept only if it is a plain drawing,
 //!   and is written out again from its parts ([`super::svg`]). Another
-//!   origin's stylesheet keeps its style rules without strings, escapes
-//!   and free text, and its `@font-face` rules written out again from
-//!   their allowed descriptors ([`kept_rules`]), then gets the CSS pass;
+//!   origin's stylesheet keeps only its `@font-face` rules, written out
+//!   again from their allowed descriptors, then gets the CSS pass;
 //! - nothing else of the event is kept.
 //!
 //! Fonts are binary and are kept as they are: public files, as the page
@@ -147,230 +146,27 @@ impl Redactor {
     }
 }
 
-/// Another origin's stylesheet (a library on a CDN), kept as the rules a
-/// replay can draw with, so a page styled from a CDN does not replay
-/// unstyled: [`kept_rules`] keeps its style rules and the blocks around them
-/// without the strings, escapes and free text that could carry what the
-/// page did not show, and its `@font-face` rules written out again
-/// ([`font_face`]) for a family the page's CSS or the sheet's own rules use
-/// (an icon font). The rest then gets the CSS pass, as the page's own CSS
-/// does. `None` when nothing is left, or when it comes to more than
-/// [`MAX_ASSET_BYTES`]. A stylesheet of the page's own origin comes with
-/// rrweb's snapshot, as the page's CSS.
+/// Another origin's stylesheet, kept only for the web fonts the page uses:
+/// its top-level `@font-face` rules, each written out again from the
+/// descriptors it is allowed ([`font_face`]), and only those whose family
+/// the page's own CSS names (`font-family`, `font`, a custom property; see
+/// [`families_named`]) before it. `None` when none is left, or when the
+/// rules come to more than [`MAX_ASSET_BYTES`]. A stylesheet of the page's
+/// own origin comes with rrweb's snapshot, as the page's CSS; this is for
+/// libraries on a CDN (Google Fonts, icon fonts), whose other rules are not
+/// embedded, so an icon font, which only those rules use, is not either.
 fn stylesheet_asset(page: &ReplayPage, css: &str) -> Option<String> {
-    let css = without_comments(css);
-    let mut own = std::collections::HashSet::new();
-    families_named(&css, |family| {
-        own.insert(family.to_string());
-    });
-    let used = |family: &str| own.contains(family) || page.urls.contains(&super::family_key(family));
-    let mut text = String::new();
-    kept_rules(&css, &used, 0, &mut text);
-    (!text.is_empty() && text.len() <= MAX_ASSET_BYTES).then_some(text)
-}
-
-/// Writes to `out` the rules of `css` (without comments) that another
-/// origin's stylesheet keeps, fail closed:
-/// - a style rule whose selector holds no string, escape or nested rule,
-///   with the declarations [`plain_declaration`] keeps, if any is;
-/// - an `@font-face` rule written out again ([`font_face`]), if its family
-///   is `used`;
-/// - `@media`, `@supports`, `@layer`, `@container` and `@keyframes`
-///   blocks whose prelude holds no string or escape, with the rules in them
-///   kept the same way, if any is, four deep at most;
-/// - nothing else: `@import`, `@charset`, `@namespace`, other at-rules, and
-///   a block that is never closed (with all that follows it).
-fn kept_rules(css: &str, used: &dyn Fn(&str) -> bool, depth: usize, out: &mut String) {
-    let bytes = css.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        // The prelude runs to a `{` outside strings and parentheses; a `;`
-        // or a stray `}` ends a statement, which is left out.
-        let start = i;
-        let mut parens = 0i32;
-        let mut open = None;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'\\' => i += 2,
-                quote @ (b'"' | b'\'') => {
-                    i += 1;
-                    i += string_end(&css[i..], quote as char) + 1;
-                }
-                b'(' => {
-                    parens += 1;
-                    i += 1;
-                }
-                b')' => {
-                    parens -= 1;
-                    i += 1;
-                }
-                b'{' if parens <= 0 => {
-                    open = Some(i);
-                    break;
-                }
-                b';' | b'}' if parens <= 0 => break,
-                _ => i += 1,
-            }
-        }
-        let Some(open) = open else {
-            i += 1;
-            continue;
-        };
-        let end = block_end(css, open + 1);
-        if end >= bytes.len() {
-            return;
-        }
-        let prelude = css[start..open].trim();
-        let body = &css[open + 1..end];
-        i = end + 1;
-        if prelude.is_empty() || prelude.contains(['"', '\'', '\\', ';', '}']) {
-            continue;
-        }
-        if let Some(at) = prelude.strip_prefix('@') {
-            let name = at
-                .split(|c: char| c.is_whitespace() || c == '(')
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            match name.as_str() {
-                "font-face" => {
-                    if let Some((family, rule)) = font_face(body)
-                        && used(&family)
-                    {
-                        out.push_str(&rule);
-                    }
-                }
-                "media" | "supports" | "layer" | "container" | "keyframes" | "-webkit-keyframes"
-                    if depth < 4 =>
-                {
-                    let mut inner = String::new();
-                    kept_rules(body, used, depth + 1, &mut inner);
-                    if !inner.is_empty() {
-                        out.push_str(prelude);
-                        out.push('{');
-                        out.push_str(&inner);
-                        out.push('}');
-                    }
-                }
-                _ => {}
-            }
-            continue;
-        }
-        if body.contains(['{', '}']) {
-            continue;
-        }
-        let kept: Vec<String> = split_outside(body, b';')
-            .into_iter()
-            .filter_map(plain_declaration)
-            .collect();
-        if !kept.is_empty() {
-            out.push_str(prelude);
-            out.push('{');
-            out.push_str(&kept.join(";"));
-            out.push('}');
-        }
-    }
-}
-
-/// A declaration of a style rule another origin's stylesheet keeps, as
-/// `name:value`, or `None` to leave it out. Left out: `content`, `quotes`
-/// and `string-set`, which put text on the page; a value with an escape or
-/// a string, but a URL in `url()` and a font's name in `font-family` or
-/// `font` ([`is_font_name`]); and a custom property (`--name`) with a word
-/// that is not lower-case letters and hyphens, or more than two words in a
-/// row (function names and `--names` are not words).
-fn plain_declaration(declaration: &str) -> Option<String> {
-    let (name, value) = declaration.split_once(':')?;
-    let (name, value) = (name.trim(), value.trim());
-    let is_name = |text: &str| {
-        !text.is_empty()
-            && text
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    };
-    if !is_name(name) || value.is_empty() || value.contains('\\') {
-        return None;
-    }
-    let lower = name.to_ascii_lowercase();
-    if matches!(lower.as_str(), "content" | "quotes" | "string-set") {
-        return None;
-    }
-    let font = matches!(lower.as_str(), "font-family" | "font");
-    let bytes = value.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let after_word =
-            i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'-' | b'_'));
-        if !after_word
-            && bytes
-                .get(i..i + 4)
-                .is_some_and(|word| word.eq_ignore_ascii_case(b"url("))
-        {
-            let close = i + 4 + value[i + 4..].find(')')?;
-            let inner = value[i + 4..close].trim();
-            let url = quoted(inner).unwrap_or(inner);
-            if url.contains(['"', '\'', '(', ' ', '\t']) {
-                return None;
-            }
-            i = close + 1;
-            continue;
-        }
-        match bytes[i] {
-            quote @ (b'"' | b'\'') => {
-                let from = i + 1;
-                let to = from + string_end(&value[from..], quote as char);
-                if !font || bytes.get(to) != Some(&quote) || !is_font_name(&value[from..to]) {
-                    return None;
-                }
-                i = to + 1;
-            }
-            _ => i += 1,
-        }
-    }
-    if lower.starts_with("--") {
-        // Its words: runs of letters, digits, `-` and `_`, but numbers,
-        // `--names`, function names (a URL in `url()` with them) and colours
-        // in hex.
-        let is_part = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
-        let mut run = 0;
-        let mut i = 0;
-        while i < bytes.len() {
-            if !is_part(bytes[i]) {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            while i < bytes.len() && is_part(bytes[i]) {
-                i += 1;
-            }
-            let word = &value[start..i];
-            if bytes.get(i) == Some(&b'(') {
-                if word.eq_ignore_ascii_case("url") {
-                    i += value[i..].find(')')?;
-                }
-                run = 0;
-                continue;
-            }
-            let number = word
-                .trim_start_matches('-')
-                .starts_with(|c: char| c.is_ascii_digit());
-            if number || word.starts_with("--") || (start > 0 && bytes[start - 1] == b'#') {
-                run = 0;
-                continue;
-            }
-            run += 1;
-            if run > 2 || !word.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
-                return None;
-            }
-        }
-    }
-    Some(format!("{name}:{value}"))
+    let rules: Vec<String> = font_faces(css)
+        .into_iter()
+        .filter(|(family, _)| page.urls.contains(&super::family_key(family)))
+        .map(|(_, rule)| rule)
+        .collect();
+    let text = rules.join("\n");
+    (!rules.is_empty() && text.len() <= MAX_ASSET_BYTES).then_some(text)
 }
 
 /// The top-level `@font-face` rules of `css` written out again
-/// ([`font_face`]), each with its family's name: the rebuild alone, for
-/// its tests.
-#[cfg(test)]
+/// ([`font_face`]), each with its family's name.
 fn font_faces(css: &str) -> Vec<(String, String)> {
     let css = without_comments(css);
     top_level_font_faces(&css).filter_map(font_face).collect()
@@ -474,7 +270,6 @@ fn font_face_blocks(css: &str) -> Vec<std::ops::Range<usize>> {
 
 /// The bodies (between the braces) of the top-level `@font-face` rules of
 /// `css`, which has no comments; strings and nested blocks are skipped.
-#[cfg(test)]
 fn top_level_font_faces(css: &str) -> impl Iterator<Item = &str> {
     let bytes = css.as_bytes();
     let mut i = 0;
@@ -1483,105 +1278,6 @@ mod tests {
         );
     }
 
-    /// The rules another origin's stylesheet keeps, every family used.
-    fn kept(css: &str) -> String {
-        let mut out = String::new();
-        kept_rules(&without_comments(css), &|_| true, 0, &mut out);
-        out
-    }
-
-    #[test]
-    fn another_origins_stylesheet_keeps_its_plain_rules() {
-        // A CDN library's shape: plain rules, custom properties, blocks.
-        for css in [
-            ".btn{display:inline-block;padding:.375rem .75rem;color:var(--bs-btn-color);border:1px solid transparent}",
-            ":root{--bs-blue:#0d6efd;--bs-gutter-x:1.5rem;--tw-ring-offset-shadow:var(--tw-ring-inset) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color);--tw-ring-inset:inset}",
-            ".hero{background:url(https://cdn.test/a.png) no-repeat;background-image:url(\"https://cdn.test/b.png\")}",
-            "@media (min-width:576px){.container{max-width:540px}}",
-            "@supports (display:grid){@media print{.g{display:grid}}}",
-            "@keyframes spin{from{transform:rotate(0)}to{transform:rotate(360deg)}}",
-            "@layer base{h1{font-weight:700}}",
-            ".fa{font-family:\"Font Awesome 6 Free\",sans-serif;font-weight:900}",
-            ".a>.b:hover,.c~.d::after{color:red}",
-        ] {
-            assert_eq!(kept(css), css, "{css}");
-        }
-        // Comments, statements and space between rules go.
-        assert_eq!(
-            kept(
-                "/* SECRETC1 */ @charset \"UTF-8\"; @import url(https://cdn.test/x.css);\n.a { color: red ; }\n"
-            ),
-            ".a{color:red}"
-        );
-    }
-
-    #[test]
-    fn another_origins_stylesheet_keeps_no_text_the_page_did_not_show() {
-        // What earlier rounds kept and the reviewers' ways around that: no
-        // part of these is kept, or only the parts that carry no text.
-        for css in [
-            ".a{--k:\"x\\\" api_key=SECRETV1\"} .b::after{content:\"api_key=SECRETV2\"}",
-            ".a::after{content:\"a\\\nSECRETNL1\"} .b::after{content:\"x\nSECRETNL2\"}",
-            ".a{--k:plain SECRETW1 words}",
-            ".a{--k:plain secret words here}",
-            ":root{--k:SECRETC3}",
-            ".fa-x::before{content:\"\\f00d\"} .q{quotes:\"\\201C\" \"\\201D\"}",
-            ".a::after{content:attr(title)}",
-            ".a{background:image-set(\"x.png\" 1x, \")\" \"Logged in as Jane Doe\")}",
-            ".a{background:url(x\"y.png) .b::after{content:\"Logged in as Jane Doe\"}",
-            ".a{background:url(https://x.test/a.png?\\74 oken=SECRETH1)}",
-            ".a{background:xurl(\"Logged in as Jane Doe\")}",
-            ".a{background:url(\"https://x.test/Jane Doe.png\")}",
-            "@import \"https://x.test/t.css\\3f token\\3d SECRETH8\";",
-            ".a[title=\"Jane Doe\"]{color:red}",
-            ".a\\:SECRETE1{color:red}",
-            ".a{grid-template-areas:\"Jane Doe\"}",
-            ".a{font-family:\"api_key=SECRETF1\"}",
-            "@media (x:\"Jane Doe\"){.a{color:red}}",
-            "@page{@top-left{content:\"Jane Doe\"}}",
-            ".a{color:red;.b{content:\"Jane Doe\"}}",
-            ".a{color:red} .b{color:blue",
-            "@font-face{font-family:A;src:url(a.woff2)",
-            ".a{x:{y};content:\"Jane Doe\"}",
-        ] {
-            let out = kept(css);
-            assert!(
-                !out.contains("SECRET")
-                    && !out.contains("Jane")
-                    && !out.contains("secret")
-                    && !out.contains("api_key"),
-                "{css} -> {out}"
-            );
-        }
-        assert_eq!(kept(".a{color:red} .b{color:blue"), ".a{color:red}");
-        assert_eq!(kept(".a{color:red;content:\"x\";--k:SECRETC3}"), ".a{color:red}");
-    }
-
-    #[test]
-    fn another_origins_stylesheet_is_read_without_a_panic() {
-        // Pieces of CSS, multi-byte characters among them, put together at
-        // random, and cut at random bytes.
-        const PIECES: [&str; 16] = [
-            "@media", "{", "}", ";", ":", "\"", "'", "\\", "(", ")", "url(", "--k", "é", "微", " ", ".a",
-        ];
-        let mut state = 0x2545_f491_4f6c_dd1du64;
-        let mut next = |n: usize| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state % n as u64) as usize
-        };
-        for _ in 0..2000 {
-            let css: String = (0..next(24)).map(|_| PIECES[next(PIECES.len())]).collect();
-            let _ = kept(&css);
-            let mut cut = next(css.len() + 1);
-            while !css.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            let _ = kept(&css[..cut]);
-        }
-    }
-
     #[test]
     fn any_characters_in_an_at_font_face_are_read_without_a_panic() {
         for face in [
@@ -1683,10 +1379,10 @@ mod tests {
             ]}
         ]}}});
         r.redact_replay_event(&mut page, snapshot).unwrap();
-        // Roboto Web is used, through a custom property; the icon font by
-        // the CDN's own rules, which come with it; an @font-face names a
-        // family it does not use.
-        let css = "@font-face{font-family:\"Roboto Web\";src:url(https://cdn.test/r.woff2)} @font-face{font-family:Icons;src:url(https://cdn.test/i.woff2)} @font-face{font-family:Unused;src:url(https://cdn.test/u.woff2)} .fa{font-family:Icons}";
+        // Roboto Web is used, through a custom property; the icon font only
+        // by the CDN's own rules, and an @font-face names a family it does
+        // not use.
+        let css = "@font-face{font-family:\"Roboto Web\";src:url(https://cdn.test/r.woff2)} @font-face{font-family:Icons;src:url(https://cdn.test/i.woff2)} .fa{font-family:Icons}";
         let kept = r
             .redact_replay_event(
                 &mut page,
@@ -1695,7 +1391,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             kept["data"]["payload"]["text"],
-            "@font-face{font-family:\"Roboto Web\";src:url(\"https://cdn.test/r.woff2\")}@font-face{font-family:\"Icons\";src:url(\"https://cdn.test/i.woff2\")}.fa{font-family:Icons}"
+            "@font-face{font-family:\"Roboto Web\";src:url(\"https://cdn.test/r.woff2\")}"
         );
         let font = |url: &str| {
             asset(
@@ -1709,10 +1405,6 @@ mod tests {
         );
         assert!(
             r.redact_replay_event(&mut page, font("https://cdn.test/i.woff2"))
-                .is_some()
-        );
-        assert!(
-            r.redact_replay_event(&mut page, font("https://cdn.test/u.woff2"))
                 .is_none()
         );
         // A sheet whose families the page never uses is not embedded. (Icons

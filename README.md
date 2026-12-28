@@ -463,11 +463,7 @@ took about 1.3 to 2.2 MB a minute:
 | 5 min 20 s | 10.4 MB | 146, 8.8 MB | 26.4 MB, video inside |
 | 15 min 20 s | 34.2 MB | 425, 25.9 MB | 17.7 MB, video beside it, 207 screenshots shown; 63.4 MB with `--embed-video` |
 
-A quieter page takes less, as only what changes on screen costs bytes.
-`report.html` also holds the page [replay](#replay), compressed, and the replay
-counts toward the file's size as the video does: up to 32 MiB of it, so a busy
-page recorded for long can make the report up to that much larger than its
-video and screenshots alone, `--no-video` copies included. A report
+A quieter page takes less, as only what changes on screen costs bytes. A report
 that its embedded video takes past 25 MB, the attachment limit of email and
 GitHub, says so: share a copy made with `--no-video` (12.5 MB for the 5-minute
 session above).
@@ -585,8 +581,8 @@ Limits:
   asks a server for anything itself: it copies the responses the page
   received while it recorded with Chrome's debugger (images the page
   displays, images its CSS shows on elements outside masked parts, web fonts
-  in use, and stylesheets from other origins such as a CDN library or Google
-  Fonts). What
+  in use, and the `@font-face` rules of stylesheets from other origins such as
+  Google Fonts). What
   the page had loaded before recording started is not there, so the first
   page shows empty boxes for those images and its text in another font; the
   report's Info pane says so. Without the debugger the replay gets none of these. An
@@ -601,17 +597,14 @@ Limits:
   little off; an EXIF rotation is written back alone. SVG files keep only
   plain drawing elements. AVIF and ICO images are left out. Web fonts come as
   the page loaded them (they are public files). A stylesheet from another
-  origin, such as a CDN library, keeps its style rules and the `@media`,
-  `@supports`, `@layer`, `@container` and `@keyframes` blocks around them,
-  without anything that can carry text: a rule whose selector holds a string
-  or an escape goes, and so do `content` and `quotes`, values with strings
-  (but a URL in `url()` and a font's name), values with escapes, and custom
-  properties with words other than two lower-case ones in a row. Icons drawn
-  from a font with `content` show as blank boxes. Its `@font-face` rules are
-  written out again from their font name, sources, weight, style, stretch,
-  display and unicode range, and kept only for a font family the page's own
-  CSS or the stylesheet's rules use. A font inside such a stylesheet (a
-  `data:` URL) is kept only if it is one. The page's own stylesheets come with the replay as the
+  origin, such as a CDN library, keeps only its `@font-face` rules, written
+  out again from their font name, sources, weight, style, stretch, display
+  and unicode range, and only for a font family the page's own CSS uses
+  (in `font-family`, `font` or a custom property). Its other rules are not
+  embedded, so a CDN library's styling is missing from the replay, and so are
+  fonts only those rules use, such as icon fonts (their icons show as blank
+  boxes or letters). A font inside such a stylesheet (a `data:` URL) is kept
+  only if it is one. The page's own stylesheets come with the replay as the
   page's CSS.
 - The recorder runs in the extension's own world, apart from the page's
   scripts, so it changes nothing the page sees. Stylesheet rules that page
