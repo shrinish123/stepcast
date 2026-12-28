@@ -1451,6 +1451,7 @@ fn record_huge_values(paths: &Paths, name: &str) {
                 id: long.clone(),
                 placeholder: long.clone(),
                 input_type: long.clone(),
+                ordinal: 0,
             },
             url: format!("https://app.test/{}", "\"".repeat(3_000)),
             value: Some(quoted.clone()),
