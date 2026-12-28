@@ -1351,3 +1351,23 @@ fn a_private_key_pasted_into_a_note() {
     off.redact_json(&mut kept);
     assert_eq!(kept, json!({"note": key}));
 }
+
+#[test]
+fn a_run_encoded_twice_in_a_body_that_looks_like_a_form() {
+    // The form rules read what the text passes leave; a run encoded twice
+    // masked before them kept them from masking the value around it.
+    let mut r = Redactor::new();
+    let out = r.redact_body(
+        "GHP_</p>c?Yb%=%=?1/-\"XZ/Y8bX-<<'-:%257B%2522password%2522%253A%2522x%2522%257D",
+        Some("text/plain"),
+    );
+    assert_eq!(out, "GHP_</p>c?Yb%=%=?[redacted]");
+    let out = r.redact_body(
+        "\"XApP-%257B%2522password%2522%253A%2522x%2522%257D#\\r\\ncc=SK_LIVE_ya29.hF_Password=pasS_word=Cookie:SECRET=\"",
+        Some("text/html"),
+    );
+    assert!(!out.contains("SK_LIVE"), "{out}");
+    assert!(!out.contains("%2522password"), "{out}");
+    // Remembered from the form rules' reading, as on main.
+    assert_eq!(r.redact_text("x SK_LIVE_ya29.hF_Password"), "x [redacted]");
+}

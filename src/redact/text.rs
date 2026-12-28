@@ -365,6 +365,12 @@ impl Redactor {
     /// The passes of the text pipeline after the remembered values.
     fn text_passes(&mut self, text: &str, kind: TextKind) -> Option<String> {
         let out = self.first_passes(text, kind);
+        self.with_added_masks(text, out)
+    }
+
+    /// `out`, what the other passes made of `text`, with what the passes
+    /// added later find in `text` masked on top.
+    pub(super) fn with_added_masks(&mut self, text: &str, out: Option<String>) -> Option<String> {
         // Only in a text read on its own: inside a URL, another value (a
         // query value, a cookie) or an event with an AWS access key ID (whose
         // 40-character words are masked after its texts), the outer reading

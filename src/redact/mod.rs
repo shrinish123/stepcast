@@ -95,9 +95,11 @@ pub struct Redactor {
     /// `"secret": "…"`) are remembered. Tokens there, by name or by shape,
     /// are as likely to change on every request as the cookie itself.
     churning_inside: bool,
-    /// Set while a URL is redacted ([`Redactor::url_changed`]): the text
-    /// passes read inside it make no masks of their own on top of the others
-    /// ([`Redactor::text_passes`]), as the URL's own reading goes by theirs.
+    /// Set while a URL is redacted ([`Redactor::url_changed`]), or a body
+    /// that looks like a form is read by the text passes before the form
+    /// rules: the text passes read inside make no masks of their own on top
+    /// of the others ([`Redactor::with_added_masks`]), as the outer reading
+    /// goes by theirs.
     in_url: bool,
     /// Set while the URL pass only finds out whether it would change a URL
     /// ([`Redactor::url_pass_changes`]): nothing masked is remembered.
