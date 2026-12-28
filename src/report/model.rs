@@ -13,8 +13,8 @@ pub use super::detail::Frame as StackFrame;
 use super::detail::{self, Initiator, Timing};
 use super::text::{clip, cut, truncate};
 use crate::host::replay::ReplayMeta;
-pub use crate::protocol::FIRST_TAB;
 use crate::host::store::SessionMeta;
+pub use crate::protocol::FIRST_TAB;
 use crate::protocol::{
     CaptureMode, Element, Environment, EnvironmentPhase, Millis, Navigation, NavigationSource, Record,
     ShotWait, Size, StepKind, VideoSource,
@@ -1012,7 +1012,9 @@ impl RecordingBuilder {
                         replay: None,
                     });
                 }
-                if !self.recording.tabs.iter().any(|known| known.number == *tab) && self.recording.tabs.len() < MAX_TABS {
+                if !self.recording.tabs.iter().any(|known| known.number == *tab)
+                    && self.recording.tabs.len() < MAX_TABS
+                {
                     self.recording.tabs.push(Tab {
                         number: *tab,
                         url: truncate(url, MAX_TEXT),
@@ -1029,7 +1031,9 @@ impl RecordingBuilder {
             Record::TabClose { t, tab, reason } => {
                 if let Some(known) = self.recording.tabs.iter_mut().find(|known| known.number == *tab) {
                     known.closed_at.get_or_insert(*t);
-                    known.close_reason.get_or_insert_with(|| truncate(reason, MAX_NAME));
+                    known
+                        .close_reason
+                        .get_or_insert_with(|| truncate(reason, MAX_NAME));
                 }
             }
             // Read by `report::read_recording`, which hands each tab's records to a builder of its own.
@@ -1796,7 +1800,8 @@ pub fn merge_tabs(mut lead: Recording, tabs: Vec<(u32, Recording)>) -> Recording
         requests = merged_requests;
         console = merged_console;
         let renumber = |(tab, entry): (u32, Entry), theirs: bool| {
-            let moved = |index: usize, at: &[usize], own: &[usize]| if theirs { at[index] } else { own[index] };
+            let moved =
+                |index: usize, at: &[usize], own: &[usize]| if theirs { at[index] } else { own[index] };
             let entry = match entry {
                 Entry::ConsoleError { at, index } => Entry::ConsoleError {
                     at,
@@ -1811,7 +1816,11 @@ pub fn merge_tabs(mut lead: Recording, tabs: Vec<(u32, Recording)>) -> Recording
             (tab, entry)
         };
         let ours: Vec<(u32, Entry)> = timeline.into_iter().map(|e| renumber(e, false)).collect();
-        let theirs: Vec<(u32, Entry)> = rec.timeline.into_iter().map(|e| renumber((number, e), true)).collect();
+        let theirs: Vec<(u32, Entry)> = rec
+            .timeline
+            .into_iter()
+            .map(|e| renumber((number, e), true))
+            .collect();
         timeline = merge_by(ours, theirs, |(_, entry)| entry.at()).0;
         let totals = &mut lead.totals;
         let more = rec.totals;
@@ -1832,7 +1841,11 @@ pub fn merge_tabs(mut lead: Recording, tabs: Vec<(u32, Recording)>) -> Recording
         lead.bodies_recorded |= rec.bodies_recorded;
         lead.debugger_free.extend(rec.debugger_free);
         for skipped in rec.skipped_shots {
-            match lead.skipped_shots.iter_mut().find(|known| known.reason == skipped.reason) {
+            match lead
+                .skipped_shots
+                .iter_mut()
+                .find(|known| known.reason == skipped.reason)
+            {
                 Some(known) => known.count += skipped.count,
                 None => lead.skipped_shots.push(skipped),
             }

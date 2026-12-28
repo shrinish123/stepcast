@@ -319,6 +319,10 @@ pub fn summary(loaded: &Loaded, report: Option<&Path>, first: usize) -> Value {
         "first_console_errors": errors,
         "note": UNTRUSTED_NOTE,
     });
+    // The tabs a session that followed tabs recorded.
+    if rec.has_tabs() {
+        summary["tabs"] = json!(tabs(loaded));
+    }
     // What the person or the agent said at the stop, when anything.
     if !rec.given_title.is_empty() {
         summary["report_title"] = json!(rec.given_title);
@@ -435,8 +439,9 @@ pub fn steps(loaded: &Loaded) -> Vec<Value> {
     let mut number = 0;
     // The item index and time of each step, for screenshots that name their step.
     let mut step_items: Vec<(usize, Millis)> = Vec::new();
-    for entry in &loaded.recording.timeline {
-        let item = match entry {
+    let rec = &loaded.recording;
+    for (entry_index, entry) in rec.timeline.iter().enumerate() {
+        let mut item = match entry {
             Entry::Step {
                 at,
                 kind,
@@ -539,9 +544,38 @@ pub fn steps(loaded: &Loaded) -> Vec<Value> {
                 continue;
             }
         };
+        // Of a session that followed tabs, the tab each item is of.
+        if rec.has_tabs() {
+            item["tab"] = json!(rec.entry_tab(entry_index));
+        }
         items.push(item);
     }
     items
+}
+
+/// The tabs of a session that followed tabs, the first tab first; empty
+/// for a session of one tab.
+pub fn tabs(loaded: &Loaded) -> Vec<Value> {
+    let rec = &loaded.recording;
+    if !rec.has_tabs() {
+        return Vec::new();
+    }
+    rec.tabs
+        .iter()
+        .map(|tab| {
+            json!({
+                "tab": tab.number,
+                "title": clip(&tab.title, MAX_TEXT),
+                "url": clip(&tab.url, MAX_URL),
+                "final_url": tab.final_url.as_deref().map(|url| clip(url, MAX_URL)),
+                "opener": tab.opener,
+                "opened_ms": offset(loaded, tab.opened_at),
+                "closed_ms": tab.closed_at.map(|at| offset(loaded, at)),
+                "close_reason": tab.close_reason,
+                "replay": tab.replay.is_some(),
+            })
+        })
+        .collect()
 }
 
 fn attach_problem(items: &mut [Value], kind: &str, index: usize) {
@@ -640,7 +674,7 @@ pub fn suggest_locator(element: &Element) -> Option<String> {
 
 /// One request as a list row.
 pub fn request_row(loaded: &Loaded, index: usize, request: &Request) -> Value {
-    json!({
+    let mut row = json!({
         "index": index,
         "t_ms": offset(loaded, request.started_at),
         "method": request.method,
@@ -653,7 +687,11 @@ pub fn request_row(loaded: &Loaded, index: usize, request: &Request) -> Value {
         "type": request.resource_type,
         "duration_ms": request.duration().map(round),
         "target": target_json(request.target.as_ref()),
-    })
+    });
+    if loaded.recording.has_tabs() {
+        row["tab"] = json!(request.tab);
+    }
+    row
 }
 
 /// The frame on another site or the worker a request or console message
@@ -881,7 +919,7 @@ pub fn severity(level: ConsoleLevel) -> usize {
 }
 
 pub fn console_row(loaded: &Loaded, index: usize, message: &ConsoleMessage) -> Value {
-    json!({
+    let mut row = json!({
         "index": index,
         "t_ms": offset(loaded, message.at),
         "level": message.level.label(),
@@ -893,7 +931,11 @@ pub fn console_row(loaded: &Loaded, index: usize, message: &ConsoleMessage) -> V
         },
         "text": clip(&message.text, MAX_TEXT),
         "target": target_json(message.target.as_ref()),
-    })
+    });
+    if loaded.recording.has_tabs() {
+        row["tab"] = json!(message.tab);
+    }
+    row
 }
 
 #[cfg(test)]

@@ -147,10 +147,12 @@ impl Tools {
         let url_match = args.text("match", MAX_MATCH)?;
         let video = args.flag("video")?.unwrap_or(false);
         let redact = args.flag("redact")?.unwrap_or(true);
+        let follow = args.flag("follow_tabs")?.unwrap_or(false);
         let before = self.session_names()?;
         // The host answers once the extension has started recording (or
         // failed to), within about 15 seconds.
-        let started = record::start(&self.socket(), url_match.clone(), video, redact).map_err(host_error)?;
+        let started =
+            record::start(&self.socket(), url_match.clone(), video, redact, follow).map_err(host_error)?;
         // The session folder is created before the host answers.
         let sessions: Vec<String> = self.session_names()?.difference(&before).cloned().collect();
         Ok(Output::Json(json!({
@@ -158,6 +160,7 @@ impl Tools {
             "match": url_match,
             "video": video,
             "redact": started.redacted,
+            "follow_tabs": follow,
             "sessions": sessions,
             "limits": started.limits,
             "next": "Do the work in the browser, call add_note at key moments, then stop_recording.",
@@ -755,6 +758,7 @@ pub fn definitions() -> Vec<ToolDef> {
                 json!({
                     "match": {"type": "string", "maxLength": MAX_MATCH, "description": "Record the first tab whose URL contains this text, for example \"localhost:3000\". Default: the active tab."},
                     "redact": {"type": "boolean", "description": "Redact the recording (default true). false records it with redaction off: passwords, tokens, cookies, typed values and screenshots are saved as the page had them, and the report and get_summary say so. Only when the user asks for it, for test accounts."},
+                    "follow_tabs": {"type": "boolean", "description": "Also record, in the same session, the tabs the recorded tab opens: popups (OAuth, payment), window.open and links opened in a new tab (default false). Each such tab joins with a number from 2; steps, requests and console messages then carry `tab`, get_summary lists `tabs`, and bringing a tab to the front is a `switch` step. Only the first tab gets a video."},
                     "video": {"type": "boolean", "description": "Also record a video of the tab (default false). Not redacted: it shows everything on screen. For a recording started by an agent it is made from Chrome's screencast frames, about 5 a second and only while the page changes, or, while the tab is not the one showing in its window, from frames captured 2 a second. On a page where Chrome refuses the debugger (a password manager's frame) there is no video; `limits` says so."},
                 }),
                 &[],
@@ -765,6 +769,7 @@ pub fn definitions() -> Vec<ToolDef> {
                     "match": {"type": ["string", "null"]},
                     "video": {"type": "boolean", "description": "Whether a video was asked for; get_summary says whether one was recorded."},
                     "redact": {"type": "boolean", "description": "false: the recording has redaction off. true after asking for false means the stepcast app or extension is too old to turn it off."},
+                    "follow_tabs": {"type": "boolean", "description": "Whether the tabs it opens are followed into the session."},
                     "sessions": {"type": "array", "items": {"type": "string"}, "description": "Names of the sessions this started."},
                     "limits": {"type": "array", "items": {"type": "string"}, "description": "What this recording will lack and why, such as screenshots or a video Chrome does not allow for this tab. Empty when nothing. Tell the user before relying on screenshots."},
                     "next": {"type": "string"},

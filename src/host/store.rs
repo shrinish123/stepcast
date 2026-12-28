@@ -357,7 +357,9 @@ impl OpenSession {
     /// A tab joins the session: from then on its messages are taken.
     /// Refused for a number taken already, or past [`MAX_TABS`].
     fn open_tab(&mut self, t: Millis, tab: u32, url: &str, title: &str, opener: Option<u32>) -> Result<()> {
-        let taken = tab == FIRST_TAB || self.tabs.contains_key(&tab) || self.closed_tabs.iter().any(|(n, _)| *n == tab);
+        let taken = tab == FIRST_TAB
+            || self.tabs.contains_key(&tab)
+            || self.closed_tabs.iter().any(|(n, _)| *n == tab);
         if taken || tab > MAX_TABS {
             bail!("session {}: tab {tab} cannot join it", self.id);
         }
@@ -373,7 +375,9 @@ impl OpenSession {
         let url = self.redactor.redact_url(url);
         let title = self.redactor.redact_text(title);
         // An opener the session does not know is left out.
-        let opener = opener.filter(|n| *n == FIRST_TAB || self.tabs.contains_key(n) || self.closed_tabs.iter().any(|(c, _)| c == n));
+        let opener = opener.filter(|n| {
+            *n == FIRST_TAB || self.tabs.contains_key(n) || self.closed_tabs.iter().any(|(c, _)| c == n)
+        });
         self.append(&Record::TabOpen {
             t,
             tab,
@@ -590,7 +594,9 @@ impl OpenSession {
         self.events.get_ref().sync_all().context("writing events.jsonl")?;
         let replay = self.replay.finish()?;
         let mut tab_replays = BTreeMap::new();
-        let open = std::mem::take(&mut self.tabs).into_iter().map(|(n, tab)| (n, tab.replay));
+        let open = std::mem::take(&mut self.tabs)
+            .into_iter()
+            .map(|(n, tab)| (n, tab.replay));
         for (n, mut log) in std::mem::take(&mut self.closed_tabs).into_iter().chain(open) {
             if let Some(meta) = log.finish()? {
                 tab_replays.insert(n, meta);

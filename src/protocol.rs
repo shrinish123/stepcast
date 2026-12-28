@@ -68,7 +68,10 @@ pub fn scoped_session(name: &str) -> Option<(&str, u32)> {
         None => Some((name, FIRST_TAB)),
         Some((session, tab)) => {
             // Written as the extension writes it: no sign, no leading zero.
-            let n = tab.parse::<u32>().ok().filter(|n| *n > FIRST_TAB && n.to_string() == tab)?;
+            let n = tab
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n > FIRST_TAB && n.to_string() == tab)?;
             Some((session, n))
         }
     }

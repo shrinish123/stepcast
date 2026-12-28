@@ -21,13 +21,20 @@ pub struct Started {
 
 /// Asks the extension to record the first tab whose URL contains `url_match`,
 /// or the active tab, to film it when `video` is set, and to record it with
-/// redaction off when `redact` is not.
-pub fn start(socket: &Path, url_match: Option<String>, video: bool, redact: bool) -> Result<Started> {
+/// redaction off when `redact` is not, and to follow the tabs it opens into
+/// the same recording when `follow` is set.
+pub fn start(
+    socket: &Path,
+    url_match: Option<String>,
+    video: bool,
+    redact: bool,
+    follow: bool,
+) -> Result<Started> {
     let request = ControlRequest::Start {
         url_match,
         video,
         redact,
-        follow: false,
+        follow,
     };
     match control::request(socket, &request)? {
         ControlResponse::Ok { limits, redacted } => Ok(Started { limits, redacted }),
@@ -246,7 +253,7 @@ mod tests {
     #[test]
     fn start_sends_the_match() {
         let (_tmp, socket, host) = fake_host(ControlResponse::ok());
-        start(&socket, Some("localhost:3000".into()), false, true).unwrap();
+        start(&socket, Some("localhost:3000".into()), false, true, false).unwrap();
         assert_eq!(
             sent(host),
             ControlRequest::Start {
@@ -264,7 +271,7 @@ mod tests {
             limits: Vec::new(),
             redacted: false,
         });
-        assert!(!start(&socket, None, false, false).unwrap().redacted);
+        assert!(!start(&socket, None, false, false, false).unwrap().redacted);
         assert_eq!(
             sent(host),
             ControlRequest::Start {
@@ -283,9 +290,14 @@ mod tests {
             limits: limits.clone(),
             redacted: true,
         });
-        assert_eq!(start(&socket, None, true, true).unwrap().limits, limits);
+        assert_eq!(start(&socket, None, true, true, false).unwrap().limits, limits);
         let (_tmp, socket, _host) = fake_host(ControlResponse::ok());
-        assert!(start(&socket, None, false, true).unwrap().limits.is_empty());
+        assert!(
+            start(&socket, None, false, true, false)
+                .unwrap()
+                .limits
+                .is_empty()
+        );
     }
 
     /// A CLI or MCP server from before `limits` (a long-lived MCP server
@@ -314,7 +326,7 @@ mod tests {
     #[test]
     fn start_asks_for_video_when_told_to() {
         let (_tmp, socket, host) = fake_host(ControlResponse::ok());
-        start(&socket, None, true, true).unwrap();
+        start(&socket, None, true, true, false).unwrap();
         assert_eq!(
             sent(host),
             ControlRequest::Start {
