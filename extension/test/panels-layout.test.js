@@ -63,6 +63,8 @@ test('the console chip row is one line, scrolling sideways when it must', () => 
   const rules = topLevelRules('.dt-chip-row');
   assert.match(rules, /overflow-x:\s*auto/);
   assert.doesNotMatch(rules, /flex-wrap:\s*wrap/);
+  // Narrow, the chips are icons, their names kept for screen readers.
+  assert.match(css, /\.dt-chip-row \.dt-chip-label \{ display: inline; position: absolute; width: 1px;/);
 });
 
 test('below 1100 px both lists get a box as high as the window', () => {

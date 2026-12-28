@@ -304,7 +304,10 @@
   @container (max-width: 879px) {
     .dt-chip-row { gap: 12px; padding: 8px 12px; }
     .dt-chip-row > .dt-chips { gap: 6px; }
-    .dt-toolbar .dt-chip-row .dt-chip-label { display: inline; }
+    /* Narrower than the labels need: the icons, the names kept for screen
+       readers and in each chip's tooltip, so every chip fits on one line. */
+    .dt-toolbar .dt-chip-row .dt-chip { position: relative; padding: 0 9px; }
+    .dt-toolbar .dt-chip-row .dt-chip-label { display: inline; position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   }
   /* A narrow details pane: the copy buttons under the name, the tabs closer. */
   .dt-pane { container: dt-pane / inline-size; }
