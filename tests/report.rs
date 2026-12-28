@@ -659,7 +659,8 @@ fn a_session_of_one_tab_has_no_tab_filter_or_tab_marks() {
         .unwrap()
         .unwrap();
     let html = std::fs::read_to_string(report::build(&dir).unwrap()).unwrap();
-    for absent in ["data-tab", "tabs-data", "replay-events-tab", "stepcastTabs", "\"tab\""] {
+    // (panels.js names its own detail tabs `'data-tab'`: the attribute in the page is what counts.)
+    for absent in [" data-tab=\"", "tabs-data", "replay-events-tab", "stepcastTabs"] {
         assert!(!html.contains(absent), "{absent}");
     }
     assert!(unpack_block(&html, "network-data").get("tabs").is_none());

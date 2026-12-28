@@ -3394,6 +3394,73 @@ mod tests {
         );
     }
 
+    /// A recording with `rec`'s records, as one that followed two tabs.
+    fn in_two_tabs(mut rec: Recording) -> Recording {
+        rec.tabs = [1, 2]
+            .map(|number| model::Tab {
+                number,
+                url: format!("https://t{number}.test/"),
+                title: format!("T{number}"),
+                opener: (number == 2).then_some(1),
+                opened_at: rec.started_at,
+                closed_at: None,
+                close_reason: None,
+                final_url: None,
+                replay: None,
+            })
+            .to_vec();
+        rec
+    }
+
+    #[test]
+    fn each_tab_s_replay_is_embedded_and_the_tabs_script_is_allowed() {
+        let rec = in_two_tabs(Recording::from_records(&[session_start(), step_at(1_766_570_400_500.0)], None));
+        let html = ReportPage::new(&rec, &|_| None)
+            .with_replay(&rec, replay_of(REPLAY_LINES))
+            .with_tab_replays(&rec, vec![(2, replay_of(REPLAY_LINES))])
+            .render()
+            .unwrap();
+        assert!(html.contains(r#"<script type="application/octet-stream" id="replay-events-tab2" data-tab="2">"#));
+        assert!(html.contains(r#"<script type="application/json" id="tabs-data">"#));
+        let policy = html
+            .split_once(r#"<meta http-equiv="Content-Security-Policy" content=""#)
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(policy, _)| policy)
+            .unwrap();
+        assert!(policy.contains(&script_hash(TABS_SCRIPT)));
+        assert!(html.contains(&format!("<script>{TABS_SCRIPT}</script>")));
+    }
+
+    #[test]
+    fn a_tab_s_replay_that_does_not_fit_is_said_and_one_without_the_first_tab_s_is_not_shown() {
+        let rec = in_two_tabs(Recording::from_records(&[session_start(), step_at(1_766_570_400_500.0)], None));
+        let page = ReportPage::new(&rec, &|_| None)
+            .with_replay(&rec, replay_of(REPLAY_LINES))
+            .with_tab_replays(&rec, vec![(2, Replay::TooLarge { compressed: 1 })]);
+        assert!(page.tab_replays.is_empty());
+        assert!(
+            page.notices
+                .iter()
+                .any(|n| n.starts_with("The replay of Tab 2: T2 does not fit") && n.contains("replay-tab2.jsonl")),
+            "{:?}",
+            page.notices
+        );
+        let page = ReportPage::new(&rec, &|_| None).with_tab_replays(&rec, vec![(2, replay_of(REPLAY_LINES))]);
+        assert!(page.tab_replays.is_empty());
+        assert!(page.notices.iter().any(|n| n.contains("the first tab has none")));
+    }
+
+    #[test]
+    fn a_report_of_one_tab_names_no_tab() {
+        let rec = Recording::from_records(&[session_start(), step_at(1_766_570_400_500.0)], None);
+        let page = ReportPage::new(&rec, &|_| None).with_replay(&rec, replay_of(REPLAY_LINES));
+        assert!(page.tabs_data.is_none());
+        assert!(page.timeline.iter().all(|row| row.tab.is_none()));
+        let html = page.render().unwrap();
+        assert!(!html.contains(&script_hash(TABS_SCRIPT)));
+        assert!(!html.contains(r#" data-tab=""#));
+    }
+
     #[test]
     fn rrweb_s_files_can_be_written_into_the_page_as_they_are() {
         // Text that would end the element or start a comment early in the HTML parser.
