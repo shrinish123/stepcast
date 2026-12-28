@@ -379,3 +379,13 @@ test('the speed button steps through 1×, 2×, 4× and 8×, then back to 1×', a
   ]);
   assert.deepEqual(hooks.replayer.configs, [{ speed: 2 }, { speed: 4 }, { speed: 8 }, { speed: 1 }]);
 });
+
+test('without rrweb, the replay says it could not be played instead of loading for ever', () => {
+  const status = { textContent: 'Loading the replay…' };
+  const panel = { querySelector: (selector) => (selector === '.replay-status' ? status : null) };
+  const context = vm.createContext({
+    document: { getElementById: (id) => ({ replay: panel, 'replay-events': { textContent: '' } })[id] ?? null },
+  });
+  vm.runInContext(SOURCE, context);
+  assert.equal(status.textContent, 'The replay could not be played.');
+});

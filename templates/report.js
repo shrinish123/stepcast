@@ -507,8 +507,9 @@
   };
 
   // The players: the replay and the video. Each is an object the media
-  // panel holds: show(at, inSight), now() and pause(), with `at` in ms after
-  // the recording started; it tells where it is with moved(at, playing).
+  // panel holds: show(at, inSight), now(), pause() and, if it has one, end(),
+  // with `at` in ms after the recording started; it tells where it is with
+  // moved(at, playing).
   // The video's player is below; the replay's comes from replay.js, with a
   // `stepcast:player` event, once its events are unpacked. With both, a
   // switch above them shows one at a time, at the moment the other was at.
@@ -565,7 +566,14 @@
       if (before) {
         return;
       }
+      // A row past the player's end: the player stops at its end, short of
+      // the row, which stays marked; what comes next marks as usual.
+      const end = players.get(id)?.end?.();
+      const pinned = pinnedUntil;
       pinnedUntil = null;
+      if (!playing && Number.isFinite(end) && pinned > end + 0.5 && at >= end - 0.5) {
+        return;
+      }
     }
     // Moved while paused (the position bar, the other player) is a jump;
     // a player saying where it is as it arrives moves no list.
@@ -825,7 +833,9 @@
       return;
     }
     if (mediaPanels.includes(target)) {
+      // The browser could not scroll to it while it was hidden.
       selectMedia(target.id);
+      target.scrollIntoView({ block: 'start' });
       return;
     }
     const pane = paneOf(target);
@@ -1014,7 +1024,10 @@
             video.currentTime = time;
           }
         },
-        now: () => (measuring ? null : offset + video.currentTime * 1000),
+        // Its end, once the browser knows its length.
+        end: () => (measuring || !Number.isFinite(video.duration) ? null : offset + video.duration * 1000),
+        // While its length is measured, the moment it will show.
+        now: () => offset + (measuring ? seekTo ?? 0 : video.currentTime) * 1000,
         pause: () => video.pause(),
       };
       video.addEventListener('seeked', () => {
