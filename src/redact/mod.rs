@@ -104,6 +104,9 @@ pub struct Redactor {
     dry_run: bool,
     /// Which reading is under way ([`Redactor::entry`]).
     mode: Reading,
+    /// In the second reading of an entry, the remembered values its text
+    /// holds: a piece of one is not remembered on its own ([`Self::mask_as`]).
+    second_known: Vec<String>,
     /// Remembered values masked so far, as main reads them.
     hits_seen: usize,
     /// Make the first reading only ([`Redactor::entry`]), as before, to
@@ -304,12 +307,23 @@ impl Redactor {
             // what a rule masks here (`/[redacted]?Passwd=…` is no longer a
             // URL): remembered too, apart, so the memory the first reading
             // gave is not changed and the value is still masked where it
-            // comes back alone.
-            if !secret.contains(MASK) {
-                self.deferred.push((secret.to_string(), recall, Kept::Apart));
+            // comes back alone. Not a piece of a value remembered whole
+            // (`sid=<a>/<b>` cut at the `/`): masked first, the piece would
+            // split that value where it comes again, and show the rest.
+            let pieces: Vec<&str> = if secret.contains(MASK) {
+                secret
+                    .split(MASK)
+                    .map(|piece| piece.trim_matches(|c: char| !c.is_alphanumeric()))
+                    .collect()
             } else {
-                for piece in secret.split(MASK) {
-                    let piece = piece.trim_matches(|c: char| !c.is_alphanumeric());
+                vec![secret]
+            };
+            for piece in pieces {
+                let inside_known = self
+                    .second_known
+                    .iter()
+                    .any(|known| known.len() > piece.len() && known.contains(piece));
+                if !inside_known {
                     self.deferred.push((piece.to_string(), recall, Kept::Apart));
                 }
             }
@@ -1019,10 +1033,11 @@ impl Redactor {
     /// - The result masks the ranges either reading masks; if the second
     ///   cannot be aligned to the text, the first reading is the result.
     ///
-    /// Inside an event or JSON value that holds an AWS access key ID, an
-    /// entry is its first reading only: their texts are masked again after
-    /// ([`Redactor::mask_aws_secrets`]), remembering what that finds, which
-    /// must read them as they always were.
+    /// Inside an event or JSON value that holds an AWS access key ID, their
+    /// texts are masked again after ([`Redactor::mask_aws_secrets`]),
+    /// remembering what that finds: the masks the second reading adds there
+    /// come with the secret-key-shaped words of the first masked whole
+    /// ([`Self::with_aws_words`]), so none is cut short.
     ///
     /// So an entry never shows what the first reading hides, and the memory
     /// learns what it always did. Texts met without a remembered value, most
@@ -1054,15 +1069,18 @@ impl Redactor {
         if self.memory_first_only {
             return first;
         }
-        // An event with an AWS key ID is masked again after its texts
-        // (`mask_aws_secrets`), remembering what that finds: it must read
-        // the texts as they always were.
-        if self.aws_event || (self.hits_seen == hits && self.memory.generation() == generation) {
+        if self.hits_seen == hits && self.memory.generation() == generation {
             return first;
         }
         let search = self.memory.search_state();
         let count = self.count;
         let frozen = std::mem::replace(&mut self.memory.frozen, true);
+        self.second_known = self
+            .memory
+            .spans_in(text)
+            .into_iter()
+            .filter_map(|span| text.get(span).map(str::to_string))
+            .collect();
         self.mode = Reading::New;
         // A panic in the second reading is caught: the first reading is the
         // entry's result then, and the event is not lost.
@@ -1082,6 +1100,7 @@ impl Redactor {
         self.mode = Reading::Entry;
         self.memory.frozen = frozen;
         self.count = count;
+        self.second_known.clear();
         self.memory.restore_search_state(search);
         (self.nesting, self.parts, self.dry_run, self.churning_inside) = flags;
         let Ok(extra) = second else {
@@ -1089,7 +1108,17 @@ impl Redactor {
             return first;
         };
         let base = first.clone().unwrap_or_else(|| text.to_string());
-        match text::with_masks(text, &base, extra) {
+        let merged = text::with_masks(text, &base, extra);
+        // An event with an AWS key ID is masked again after its texts
+        // (`mask_aws_secrets`), remembering what that finds: a mask the
+        // second reading adds in the middle of a secret-key-shaped word
+        // would leave it too short to be found there, so those words are
+        // masked over the text as it came too, as that pass would.
+        let merged = match self.aws_event {
+            true => self.with_aws_words(text, &base, merged.filter(|out| *out != base)),
+            false => merged,
+        };
+        match merged {
             Some(out) if out != base => {
                 // The masks the second reading added count too.
                 let added = out
@@ -2049,6 +2078,14 @@ mod tests {
         );
     }
 
+    /// Everything `old` remembers, `new` does too.
+    fn assert_known_by(new: &Redactor, old: &Redactor) {
+        let known = new.memory.known_values();
+        for value in old.memory.known_values() {
+            assert!(known.contains(&value), "{value:?} forgotten");
+        }
+    }
+
     /// A new redactor and one that makes the first reading only (as
     /// before), with the same texts read.
     fn new_and_old(seen: &[&str]) -> (Redactor, Redactor) {
@@ -2100,8 +2137,10 @@ mod tests {
                 old.redact_cdp_event("Runtime.consoleAPICalled", &mut b),
             );
             assert_eq!(verdicts.0, verdicts.1);
-            assert_eq!(a, b, "{event}");
-            assert_eq!(new.memory.known_values(), old.memory.known_values(), "{event}");
+            // The second reading may mask more there now, never less, and
+            // remembers apart what a remembered value hid.
+            assert!(shows_no_more(&a.to_string(), &b.to_string()), "{event}: {a} {b}");
+            assert_known_by(&new, &old);
             assert!(
                 shows_no_more(&new.redact_text(&later), &old.redact_text(&later)),
                 "{later}"
@@ -2155,8 +2194,8 @@ mod tests {
             let (mut a, mut b) = (value.clone(), value.clone());
             new.redact_json(&mut a);
             old.redact_json(&mut b);
-            assert_eq!(a, b, "{value}");
-            assert_eq!(new.memory.known_values(), old.memory.known_values(), "{value}");
+            assert!(shows_no_more(&a.to_string(), &b.to_string()), "{value}: {a} {b}");
+            assert_known_by(&new, &old);
             assert!(
                 shows_no_more(&new.redact_text(&later), &old.redact_text(&later)),
                 "{later}"

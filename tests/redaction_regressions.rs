@@ -898,7 +898,9 @@ fn pr_83_round_2_aws_words_beside_added_masks_are_masked_and_remembered() {
     // A remembered password, an AKIA URL and an encoded form body.
     let mut r = Redactor::new();
     let _ = r.redact_body(r#"{"password": "Tr0ub4dor&913x"}"#, Some("application/json"));
-    let mut sent = json!({"request": {"url": "AKIAPZTHR3JW5GQI7WX2", "headers": {"Content-Type": "x-www-form-urlencoded"},
+    // Written split, so that secret scanners do not take it for a real key.
+    let key = ["AKIA", "PZTHR3JW5GQI7WX2"].concat();
+    let mut sent = json!({"request": {"url": key, "headers": {"Content-Type": "x-www-form-urlencoded"},
         "postData": "%2Fe%2FD26u0pPLyiatxi1bYY1XEntFNejugLkbnuPj%25Tr0ub4dor%25252526913x"}});
     let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut sent);
     assert!(
@@ -1042,4 +1044,105 @@ fn pr_83_review_an_auth_argument_masks_every_variable_under_it() {
         !out.contains("google-workspace") && !out.contains("dashboard"),
         "{out}"
     );
+}
+
+/// Runs `ops` (as the review's repro files list them: `{"k": "text" |
+/// "cdp" | "replay", ...}`) through one redactor; the output of the last.
+/// `@` is taken out first: the AWS-shaped test values are written split so
+/// that secret scanners do not take them for real ones.
+fn run_ops(ops: &str) -> String {
+    let ops: Vec<Value> = serde_json::from_str(&ops.replace('@', "")).expect("ops are JSON");
+    let mut r = Redactor::new();
+    let mut last = String::new();
+    for op in ops {
+        last = match op["k"].as_str() {
+            Some("text") => r.redact_text(op["v"].as_str().unwrap_or_default()),
+            Some("cdp") => {
+                let mut v = op["v"].clone();
+                let _ = r.redact_cdp_event(op["m"].as_str().unwrap_or_default(), &mut v);
+                v.to_string()
+            }
+            Some("replay") => {
+                let mut page = stepcast::redact::ReplayPage::new();
+                r.redact_replay_event(&mut page, op["v"].clone())
+                    .map(|v| v.to_string())
+                    .unwrap_or_default()
+            }
+            other => panic!("unknown op {other:?}"),
+        };
+    }
+    last
+}
+
+#[test]
+fn pr_83_review_5_a_piece_of_a_remembered_value_is_not_remembered_apart() {
+    // A piece the second reading masks (`sid=<a>/<b>` cut at the `/`) of a value remembered whole is not remembered on its own: masked first, it would split the value where it comes back percent-encoded.
+    let out = run_ops(
+        r#"[{"k": "text", "v": "token=Zq8vLm2Rt5Xw9Kp3Nd7Ya/Hj4Ks6LpQ2"}, {"k": "text", "v": "p:///;sid=Zq8vLm2Rt5Xw9Kp3Nd7Ya/Hj4Ks6LpQ2"}, {"k": "text", "v": "%5B%22Zq8vLm2Rt5Xw9Kp3Nd7Ya%2FHj4Ks6LpQ2"}]"#,
+    );
+    assert!(
+        !out.contains("Hj4Ks6LpQ2") && !out.contains("Zq8vLm2Rt5Xw9Kp3Nd7Ya"),
+        "{out}"
+    );
+}
+
+#[test]
+fn pr_83_review_5_a_piece_is_not_remembered_apart_in_an_aws_event() {
+    // As r565, with the piece masked first in a console message of an event with an AWS key ID.
+    let out = run_ops(
+        r#"[{"k": "cdp", "m": "Network.requestWillBeSent", "v": {"request": {"postData": "otp:TG843iOxm9mR1/0/VVSEDcRwL4gkhuyQZmuCfB"}}}, {"k": "cdp", "m": "Network.responseBody", "v": {"body": "s:///;sessionid=TG843iOxm9mR1/0/VVSEDcRwL4gkhuyQZmuCfB"}}, {"k": "cdp", "m": "Runtime.consoleAPICalled", "v": {"args": [{"value": "AK@IAIXXWG34GOFB4U2DJ /TG843iOxm9mR1/confirm/%6Df4gRTEZJJ"}]}}]"#,
+    );
+    // The piece alone is not a secret here (main shows it too); what follows it is.
+    assert!(out.contains("/confirm/[redacted]"), "{out}");
+}
+
+#[test]
+fn pr_83_review_5_a_piece_is_not_remembered_apart_from_a_replay_text() {
+    // As r565, with the value in a replay text and a log entry.
+    let out = run_ops(
+        r#"[{"k": "cdp", "m": "Network.requestWillBeSent", "v": {"request": {"urlFragment": "token=rE8nb6xl@M0G882SzDds0QD9zW4c/IXBAOqYgguUA"}}}, {"k": "replay", "v": {"type": 2, "timestamp": 1000, "data": {"node": {"type": 0, "id": 1, "childNodes": [{"type": 2, "tagName": "l", "id": 3, "childNodes": [{"type": 2, "tagName": "y", "id": 4, "childNodes": [{"type": 2, "tagName": "a", "id": 8, "childNodes": [{"type": 3, "textContent": "p:///;sid=rE8nb6xl@M0G882SzDds0QD9zW4c/IXBAOqYgguUA", "id": 9}]}]}]}]}}}}, {"k": "cdp", "m": "Log.entryAdded", "v": {"entry": {"text": "%5B%22rE8nb6xl@M0G882SzDds0QD9zW4c%2FIXBAOqYgguUA"}}}]"#,
+    );
+    assert!(
+        !out.contains("IXBAOqYgguUA") && !out.contains("rE8nb6xlM0G882SzDds0QD9zW4c"),
+        "{out}"
+    );
+}
+
+#[test]
+fn pr_83_review_5_the_second_reading_remembers_in_an_aws_event() {
+    // In an event with an AWS key ID, a remembered value (here a GraphQL list default) masked first still does not hide from memory the secret after it: the second reading runs there too, for what it remembers.
+    let out = run_ops(
+        r#"[{"k": "cdp", "m": "Log.entryAdded", "v": {"entry": {"url": "?QUERY=query%24p%3A%3D%20%5B%22uFqRp1AwAQIDP0d%22credential%3A%20%24p"}}}, {"k": "cdp", "m": "Network.requestWillBeSent", "v": {"request": {"postData": "/uFqRp1AwAQIDP0d/verify/OhYf@sG2g%2BPw87sjJkHGK7r3ZRnia3Pv6lOYKR0Qx=AK@IAGKZHPRWTVMMA7AQG"}}}, {"k": "text", "v": "OhYf@sG2g%2BPw87sjJkHGK7r3ZRnia3Pv6lOYKR0Qx"}]"#,
+    );
+    assert!(!out.contains("Pw87sjJkHGK7r3ZRnia3Pv6lOYKR0Qx"), "{out}");
+}
+#[test]
+fn pr_83_review_5_a_harmless_value_under_an_auth_argument_is_not_remembered() {
+    // Masked with all the argument holds, but not for the rest of the
+    // session: only a random-looking value under it is remembered.
+    let mut r = Redactor::new();
+    let body = json!({"query": "mutation($p: String, $k: String){ signIn(auth: {provider: $p, key: $k}) { t } }",
+        "variables": {"p": "Google-Workspace", "k": "q8Zr2pLmN4vW7xT1"}});
+    let out = r.redact_body(&body.to_string(), Some("application/json"));
+    assert!(
+        !out.contains("Google-Workspace") && !out.contains("q8Zr2pLmN4vW7xT1"),
+        "{out}"
+    );
+    assert_eq!(
+        r.redact_text("Signed in with Google-Workspace"),
+        "Signed in with Google-Workspace"
+    );
+    assert_eq!(r.redact_text("key q8Zr2pLmN4vW7xT1"), "key [redacted]");
+}
+
+#[test]
+fn pr_83_review_5_a_remembered_value_does_not_cut_a_path_token_short_in_an_aws_event() {
+    // The GraphQL list default is remembered; masked first in an event with
+    // an AWS key ID, it kept the path segment after it from being masked
+    // whole. The second reading's masks are kept there too now.
+    let out = run_ops(
+        r#"[{"k": "cdp", "m": "Log.entryAdded", "v": {"entry": {"url": "?QUERY=query%24p%3A%3D%20%5B%22uFqRp1AwAQIDP0d%22credential%3A%20%24p"}}},
+        {"k": "cdp", "m": "Network.requestWillBeSent", "v": {"request": {"postData": "/uFqRp1AwAQIDP0d/verify/87sX-AK@IAGKZHPRWTVMMA7AQG"}}}]"#,
+    );
+    assert!(!out.contains("87sX") && !out.contains("uFqRp1AwAQIDP0d"), "{out}");
 }

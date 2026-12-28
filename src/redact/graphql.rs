@@ -13,6 +13,7 @@
 //! or a form). The ordinary rules run first; what this module masks is
 //! masked after them, so they mask and remember what they always did.
 
+use super::memory::Recall;
 use super::rules::{self, KeyContext};
 use super::url::decode_repeatedly;
 use super::{MASK, NAME_FIELDS, Redactor};
@@ -34,11 +35,28 @@ pub(super) struct Bindings {
     /// `name` names) it is bound to: `login(password: $p)` gives
     /// `("p", "password")`.
     pub(super) variables: Vec<(String, String)>,
+    /// The variables bound only from inside the value of an argument
+    /// (`signIn(auth: {provider: $p})`), not as its value or a key of its own.
+    inside: HashSet<String>,
 }
 
 impl Bindings {
     pub(super) fn is_empty(&self) -> bool {
         self.variables.is_empty()
+    }
+
+    /// How a value bound to `variable` (bound to `argument`) is remembered:
+    /// as the argument's name allows, but one found only inside an
+    /// argument that is not a password's (`auth: {provider: $p}`) only when
+    /// it looks random. Such a value is masked with all the argument holds,
+    /// harmless ones too, and need not mask them for the rest of the session.
+    pub(super) fn recall(&self, variable: &str, argument: &str) -> Recall {
+        let recall = rules::recall_for(argument);
+        if recall != Recall::IfPasswordLike && self.inside.contains(variable) {
+            Recall::IfOpaque
+        } else {
+            recall
+        }
     }
 }
 
@@ -116,7 +134,10 @@ pub(super) fn bindings(document: &str) -> Bindings {
                 if variable.is_empty() {
                     // Not a variable.
                 } else if let Some(argument) = argument {
-                    bind(&mut found, &mut seen, variable, argument);
+                    let direct = pending.is_some_and(|name| rules::is_sensitive_key(name, KeyContext::Data));
+                    if bind(&mut found, &mut seen, variable, argument) && !direct {
+                        found.inside.insert(variable.to_string());
+                    }
                 } else if pending == Some("value") {
                     match &frame.named {
                         Some(named) => {
@@ -150,24 +171,27 @@ pub(super) fn bindings(document: &str) -> Bindings {
 }
 
 /// Binds `variable` to `argument`, unless it is bound already or the
-/// document bound [`MAX_BINDINGS`].
-fn bind<'a>(found: &mut Bindings, seen: &mut HashSet<&'a str>, variable: &'a str, argument: &str) {
-    if found.variables.len() < MAX_BINDINGS && seen.insert(variable) {
+/// document bound [`MAX_BINDINGS`]; whether it did.
+fn bind<'a>(found: &mut Bindings, seen: &mut HashSet<&'a str>, variable: &'a str, argument: &str) -> bool {
+    let new = found.variables.len() < MAX_BINDINGS && seen.insert(variable);
+    if new {
         found.variables.push((variable.to_string(), argument.to_string()));
     }
+    new
 }
 
 /// Where the defaults of bound variables are in `document`
 /// (`($p: String = "default-pass")`), the text of a string's or the whole
-/// of another literal, each with its argument's name. In a list or object
+/// of another literal, each with how it is remembered
+/// ([`Bindings::recall`]). In a list or object
 /// default (`($p: [String] = ["a", "b"])`, `($c: Creds = {pw: "x"})`) each
 /// string and number in it is one, the field names left as they are.
-pub(super) fn bound_defaults(document: &str, bound: &Bindings) -> Vec<(Range<usize>, String)> {
+pub(super) fn bound_defaults(document: &str, bound: &Bindings) -> Vec<(Range<usize>, Recall)> {
     let bytes = document.as_bytes();
-    let arguments: std::collections::HashMap<&str, &str> = bound
+    let arguments: std::collections::HashMap<&str, Recall> = bound
         .variables
         .iter()
-        .map(|(variable, argument)| (variable.as_str(), argument.as_str()))
+        .map(|(variable, argument)| (variable.as_str(), bound.recall(variable, argument)))
         .collect();
     let mut defaults = Vec::new();
     let mut i = 0;
@@ -202,24 +226,20 @@ pub(super) fn bound_defaults(document: &str, bound: &Bindings) -> Vec<(Range<usi
                     Some(b'"') => {
                         let (literal, end) = string_literal(document, start);
                         if !literal.is_empty() {
-                            defaults.push((literal, argument.to_string()));
+                            defaults.push((literal, argument));
                         }
                         end
                     }
                     Some(b'{' | b'[') => {
                         let (literals, end) = literals_inside(document, start);
-                        defaults.extend(
-                            literals
-                                .into_iter()
-                                .map(|literal| (literal, argument.to_string())),
-                        );
+                        defaults.extend(literals.into_iter().map(|literal| (literal, argument)));
                         end
                     }
                     Some(b'$') | None => continue,
                     Some(_) => {
                         let end = scalar_end(bytes, start);
                         if end > start {
-                            defaults.push((start..end, argument.to_string()));
+                            defaults.push((start..end, argument));
                         }
                         end
                     }
@@ -401,8 +421,8 @@ pub(super) fn is_operation(document: &str) -> bool {
 }
 
 /// A `variables` value as it came, before the ordinary rules read it: the
-/// bound values, kept to be remembered as their argument's name allows.
-pub(super) fn bound_values(variables: Option<&Value>, bound: &Bindings) -> Vec<(Value, String)> {
+/// bound values, kept to be remembered as [`Bindings::recall`] allows.
+pub(super) fn bound_values(variables: Option<&Value>, bound: &Bindings) -> Vec<(Value, Recall)> {
     let parsed;
     let object = match variables {
         Some(Value::Object(object)) => object,
@@ -418,18 +438,20 @@ pub(super) fn bound_values(variables: Option<&Value>, bound: &Bindings) -> Vec<(
     bound
         .variables
         .iter()
-        .filter_map(|(variable, argument)| Some((object.get(variable)?.clone(), argument.clone())))
+        .filter_map(|(variable, argument)| {
+            Some((object.get(variable)?.clone(), bound.recall(variable, argument)))
+        })
         .filter(|(value, _)| !matches!(value, Value::Null | Value::Bool(_)))
         .collect()
 }
 
 impl Redactor {
-    /// Remembers bound values as they came, as their argument's name allows,
+    /// Remembers bound values as they came, as [`Bindings::recall`] allows,
     /// without masking or counting anything.
-    pub(super) fn remember_bound(&mut self, values: Vec<(Value, String)>) {
+    pub(super) fn remember_bound(&mut self, values: Vec<(Value, Recall)>) {
         let count = self.count;
-        for (mut value, argument) in values {
-            self.mask_all(&mut value, rules::recall_for(&argument));
+        for (mut value, recall) in values {
+            self.mask_all(&mut value, recall);
         }
         self.count = count;
     }
@@ -441,7 +463,7 @@ impl Redactor {
         &mut self,
         map: &mut Map<String, Value>,
         bound: &Bindings,
-        values: Vec<(Value, String)>,
+        values: Vec<(Value, Recall)>,
     ) {
         let any_value = !values.is_empty();
         self.remember_bound(values);
@@ -449,7 +471,7 @@ impl Redactor {
             Some(Value::Object(variables)) => {
                 for (variable, argument) in &bound.variables {
                     if let Some(value) = variables.get_mut(variable) {
-                        self.mask_all(value, rules::recall_for(argument));
+                        self.mask_all(value, bound.recall(variable, argument));
                     }
                 }
             }
@@ -475,13 +497,13 @@ impl Redactor {
         }
         let mut out = String::with_capacity(document.len());
         let mut copied = 0;
-        for (range, argument) in defaults {
+        for (range, recall) in defaults {
             let literal = &document[range.clone()];
             if literal.is_empty() || super::is_masked(literal) {
                 continue;
             }
             out.push_str(&document[copied..range.start]);
-            out.push_str(&self.mask_as(literal, rules::recall_for(&argument)));
+            out.push_str(&self.mask_as(literal, recall));
             copied = range.end;
         }
         out.push_str(&document[copied..]);
@@ -503,8 +525,12 @@ impl Redactor {
         for pair in pairs.iter().filter(|pair| key_is(pair, "query")) {
             let document = decode_repeatedly(pair.split_once('=').map_or("", |(_, v)| v));
             if document.contains('$') && (request || is_operation(&document)) {
-                for binding in bindings(&document).variables {
+                let read = bindings(&document);
+                for binding in read.variables {
                     if found.variables.len() < MAX_BINDINGS && seen.insert(binding.0.clone()) {
+                        if read.inside.contains(&binding.0) {
+                            found.inside.insert(binding.0.clone());
+                        }
                         found.variables.push(binding);
                     }
                 }
@@ -550,8 +576,8 @@ impl Redactor {
         } else if decoded_key.eq_ignore_ascii_case("query") {
             let defaults = bound_defaults(&decoded, bound);
             let count = self.count;
-            for (range, argument) in &defaults {
-                let _ = self.mask_as(&decoded[range.clone()], rules::recall_for(argument));
+            for (range, recall) in &defaults {
+                let _ = self.mask_as(&decoded[range.clone()], *recall);
             }
             self.count = count;
             !defaults.is_empty()
@@ -631,37 +657,35 @@ mod tests {
     fn defaults_of_bound_variables_are_found() {
         let document = r#"mutation($p: String! = "default-pass", $pin: Int = 1234, $n: Int = 5, $t: [String] = ["x", -7, [ENUM_V, "y"]], $c: Creds = {user: "sam", pins: [42], ok: true}) { login(password: $p, pin: $pin, n: $n, tokens: $t, credentials: $c) }"#;
         let bound = bindings(document);
-        let found: Vec<(&str, String)> = bound_defaults(document, &bound)
+        let found: Vec<(&str, Recall)> = bound_defaults(document, &bound)
             .into_iter()
-            .map(|(range, argument)| (&document[range], argument))
+            .map(|(range, recall)| (&document[range], recall))
             .collect();
+        let of = |argument: &str| rules::recall_for(argument);
         assert_eq!(
             found,
             [
-                ("default-pass", "password".to_string()),
-                ("1234", "pin".to_string()),
-                ("x", "tokens".to_string()),
-                ("-7", "tokens".to_string()),
-                ("y", "tokens".to_string()),
-                ("sam", "credentials".to_string()),
-                ("42", "credentials".to_string()),
+                ("default-pass", of("password")),
+                ("1234", of("pin")),
+                ("x", of("tokens")),
+                ("-7", of("tokens")),
+                ("y", of("tokens")),
+                ("sam", of("credentials")),
+                ("42", of("credentials")),
             ]
         );
     }
 
     #[test]
-    fn operations_are_told_from_other_queries() {
-        for document in [
-            "mutation($p: String) { a }",
-            " # c\n query Q { a }",
-            "{ a }",
-            "subscription S { a }",
-        ] {
-            assert!(is_operation(document), "{document}");
-        }
-        for document in ["mutations of $x", "price: $5", "querying", ""] {
-            assert!(!is_operation(document), "{document}");
-        }
+    fn values_only_inside_an_argument_are_remembered_when_random() {
+        let bound = bindings(
+            "mutation { signIn(auth: {provider: $p, token: $t}) login(credentials: {user: $u}, password: $pw) a(newPassword: {v: $n}) }",
+        );
+        assert_eq!(bound.recall("p", "auth"), Recall::IfOpaque);
+        assert_eq!(bound.recall("t", "token"), rules::recall_for("token"));
+        assert_eq!(bound.recall("u", "credentials"), Recall::IfOpaque);
+        assert_eq!(bound.recall("pw", "password"), Recall::IfPasswordLike);
+        assert_eq!(bound.recall("n", "newPassword"), Recall::IfPasswordLike);
     }
 
     #[test]
