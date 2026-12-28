@@ -53,7 +53,7 @@ function fakeSheet(ownerNode, rules) {
 }
 
 /** Runs replay.js in a fresh top document. */
-function loadPage({ top = true, first = [], fields = false, passwords = [], collectAssets, showSecrets = false } = {}) {
+function loadPage({ top = true, first = [], fields = false, passwords = [], elements = [], collectAssets, showSecrets = false } = {}) {
   const listeners = [];
   const window = {
     addEventListener(type, fn, options) {
@@ -65,7 +65,7 @@ function loadPage({ top = true, first = [], fields = false, passwords = [], coll
   const page = {
     record: fakeRecord(first),
     runtime: { id: 'extension-id', sent: [], reply: { recording: true, replay: true } },
-    document: { styleSheets: [], visibilityState: 'visible', querySelectorAll: () => passwords },
+    document: { styleSheets: [], visibilityState: 'visible', querySelectorAll: (selector) => (selector === '*' ? elements : passwords) },
     timers: [],
     context: null,
     inject() {
@@ -318,7 +318,7 @@ test('a field found secret once stays masked, however the page changes it', () =
 test('an editor is recorded as page text, unless it looks secret or is marked to be masked', () => {
   const { maskTextSelector, maskTextFn } = loadPage({ fields: true }).record.calls[0];
   // Editors and marked elements are handed to maskTextFn; other page text is not.
-  assert.equal(maskTextSelector, '[data-stepcast-mask],[contenteditable]:not([contenteditable=false]),[slot]');
+  assert.equal(maskTextSelector, '[data-stepcast-mask],[contenteditable]:not([contenteditable=false]),[slot],[data-stepcast-slot-host]');
   const editor = new FakeElement('div', { attrs: { contenteditable: 'true', 'aria-label': 'Message' }, editable: true });
   const paragraph = new FakeElement('p', { parent: editor, editable: true });
   assert.equal(maskTextFn('hello there', paragraph), 'hello there');
@@ -573,4 +573,80 @@ test('text and fields shown in a marked named slot are masked', () => {
   const open = new FakeElement('span', { attrs: { slot: 'title' } });
   open.assignedSlot = new FakeElement('slot', { attrs: { name: 'title' } });
   assert.equal(maskTextFn('Plan', open), 'Plan', 'an unmarked slot');
+});
+
+/** A shadow host with an open root holding `slots`, each given what it shows. */
+function shadowHost(slots) {
+  const host = new FakeElement('x-card');
+  const listeners = [];
+  const root = {
+    nodeType: 11,
+    host,
+    listeners,
+    addEventListener: (type, fn) => listeners.push({ type, fn }),
+    querySelectorAll: (selector) => (selector === 'slot' ? slots.map(({ slot }) => slot) : []),
+    querySelector: (selector) => (selector === 'slot:not([name])' ? (slots.find(({ slot }) => !slot.hasAttribute('name'))?.slot ?? null) : null),
+  };
+  host.shadowRoot = root;
+  for (const entry of slots) {
+    entry.slot.getRootNode = () => root;
+    entry.slot.assignedElements = () => entry.shows;
+  }
+  return host;
+}
+
+// Enough of setAttribute and removeAttribute for the marks a slot gets.
+{
+  const el = FakeElement.prototype;
+  el.setAttribute = function setAttribute(name, value) {
+    this.attrs = { ...this.attrs, [name]: value };
+  };
+  el.removeAttribute = function removeAttribute(name) {
+    const rest = { ...this.attrs };
+    delete rest[name];
+    this.attrs = rest;
+  };
+}
+
+test('what a marked slot shows is marked for the replay while recording, and unmarked after', () => {
+  const amount = new FakeElement('span', { attrs: { slot: 'amount' } });
+  const title = new FakeElement('span', { attrs: { slot: 'title' } });
+  const entries = [
+    { slot: new FakeElement('slot', { attrs: { name: 'amount', 'data-stepcast-mask': '' } }), shows: [amount] },
+    { slot: new FakeElement('slot', { attrs: { name: 'title' } }), shows: [title] },
+  ];
+  const host = shadowHost(entries);
+  const page = loadPage({ fields: true, elements: [host] });
+  assert.equal(amount.hasAttribute('data-stepcast-mask'), true);
+  assert.equal(title.hasAttribute('data-stepcast-mask'), false, 'an unmarked slot');
+  assert.equal(host.hasAttribute('data-stepcast-slot-host'), false, 'no default slot is marked');
+  // The page puts other content in the marked slot.
+  const later = new FakeElement('b');
+  entries[0].shows = [later];
+  for (const { type, fn } of host.shadowRoot.listeners) if (type === 'slotchange') fn();
+  assert.equal(later.hasAttribute('data-stepcast-mask'), true, 'marked again at slotchange');
+  page.replay.disarm();
+  assert.equal(amount.hasAttribute('data-stepcast-mask'), false, 'the marks it added go when it stops');
+  assert.equal(later.hasAttribute('data-stepcast-mask'), false);
+});
+
+test("a shadow host's own text, shown in its marked default slot, is masked", () => {
+  const entries = [{ slot: new FakeElement('slot', { attrs: { 'data-stepcast-mask': '' } }), shows: [] }];
+  const host = shadowHost(entries);
+  const page = loadPage({ fields: true, elements: [host] });
+  assert.equal(host.hasAttribute('data-stepcast-slot-host'), true);
+  const { maskTextFn } = page.record.calls[0];
+  assert.equal(maskTextFn('Sam Jones', host), '*** *****');
+  // A host whose default slot is not marked keeps its text.
+  const plainHost = shadowHost([{ slot: new FakeElement('slot'), shows: [] }]);
+  plainHost.setAttribute('data-stepcast-slot-host', '');
+  assert.equal(maskTextFn('Sam Jones', plainHost), 'Sam Jones');
+});
+
+test('with redaction off, no slot content is marked', () => {
+  const shown = new FakeElement('span');
+  const host = shadowHost([{ slot: new FakeElement('slot', { attrs: { 'data-stepcast-mask': '' } }), shows: [shown] }]);
+  loadPage({ fields: true, showSecrets: true, elements: [host] });
+  assert.equal(shown.hasAttribute('data-stepcast-mask'), false);
+  assert.equal(host.hasAttribute('data-stepcast-slot-host'), false);
 });

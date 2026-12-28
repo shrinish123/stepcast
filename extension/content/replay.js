@@ -147,10 +147,108 @@
     editors.set(host, { secret, at: now });
     return secret;
   }
+  /**
+   * Content a shadow root shows in a marked <slot> (or a slot in a marked
+   * element) is the page's own, outside the marked element: rrweb and the
+   * host see no mark on it. While recording, each element assigned to such
+   * a slot is marked `data-stepcast-mask` here, so both mask it as any
+   * marked element, and marked again when the slot's content changes. A
+   * text node cannot carry a mark: a shadow host whose default slot is
+   * marked gets SLOT_HOST, so rrweb hands its own text to maskTextFn, which
+   * stars it. The marks this adds are taken away when the recording stops.
+   *
+   * Shadow roots are found when the recording starts and as nodes are
+   * added; a root a page attaches to an element already there is found at
+   * the next change around it.
+   */
+  const SLOT_HOST = 'data-stepcast-slot-host';
+  const MASK_NAME = 'data-stepcast-mask';
+  const slots = (() => {
+    let roots = new Set();
+    let added = [];
+    let observer = null;
+    let signal = null;
+
+    const mark = (el, name) => {
+      if (el.hasAttribute(name)) return;
+      el.setAttribute(name, '');
+      added.push({ ref: new WeakRef(el), name });
+    };
+
+    /** Whether the default slot of the shadow host `host` is masked. */
+    function defaultSlotMasked(host) {
+      const slot = host.shadowRoot?.querySelector('slot:not([name])');
+      return Boolean(slot) && fields.isMasked(slot);
+    }
+
+    /** Marks what each masked slot of `root` shows. */
+    function markRoot(root) {
+      for (const slot of root.querySelectorAll('slot')) {
+        if (!fields.isMasked(slot)) continue;
+        for (const el of slot.assignedElements({ flatten: true })) mark(el, MASK_NAME);
+        if (!slot.hasAttribute('name') && root.host) mark(root.host, SLOT_HOST);
+      }
+    }
+
+    function watch(root) {
+      if (roots.has(root)) return;
+      roots.add(root);
+      root.addEventListener('slotchange', () => markRoot(root), { signal });
+      try {
+        observer?.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: [MASK_NAME, 'name'] });
+      } catch {
+        // A root that cannot be watched is marked as found.
+      }
+      find(root);
+      markRoot(root);
+    }
+
+    /** Watches every open shadow root in `node`. */
+    function find(node) {
+      if (node.shadowRoot) watch(node.shadowRoot);
+      for (const el of node.querySelectorAll?.('*') ?? []) if (el.shadowRoot) watch(el.shadowRoot);
+    }
+
+    function start(abortSignal) {
+      if (!fields || fields.mode?.showSecrets) return;
+      signal = abortSignal;
+      if (typeof MutationObserver === 'function') {
+        observer = new MutationObserver((records) => {
+          for (const record of records) {
+            for (const node of record.addedNodes ?? []) if (node.nodeType === 1) find(node);
+          }
+          // A mark that came or went may mask a slot or stop masking it:
+          // each root is marked again (a mark is never taken back here).
+          for (const root of roots) markRoot(root);
+        });
+        try {
+          observer.observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: [MASK_NAME] });
+        } catch {
+          // Found when the recording starts only.
+        }
+      }
+      try {
+        find(document);
+      } catch {
+        // A page that cannot be read is masked as rrweb finds it.
+      }
+    }
+
+    function stop() {
+      observer?.disconnect();
+      observer = null;
+      for (const { ref, name } of added) ref.deref()?.removeAttribute(name);
+      added = [];
+      roots = new Set();
+    }
+
+    return { start, stop, defaultSlotMasked };
+  })();
+
   const MASKING = {
     // `[slot]`: content a shadow root shows in a named <slot>, which a
     // marked slot masks (fields.isMasked follows it there).
-    maskTextSelector: '[data-stepcast-mask],[contenteditable]:not([contenteditable=false]),[slot]',
+    maskTextSelector: `[data-stepcast-mask],[contenteditable]:not([contenteditable=false]),[slot],[${SLOT_HOST}]`,
     maskInputFn: (text, element) => {
       try {
         return fields && element && !fields.isSecretValue(element) ? text : '*'.repeat(text.length);
@@ -161,6 +259,8 @@
     maskTextFn: (text, element) => {
       try {
         if (!fields || !element || fields.isMasked(element)) return stars(text);
+        // Text right in a shadow host is shown in its default slot.
+        if (element.hasAttribute(SLOT_HOST) && slots.defaultSlotMasked(element)) return stars(text);
         const host = fields.editingHost(element);
         // Text inside an editor's non-editable part is page text.
         return host && secretEditor(host) ? stars(text) : text;
@@ -433,6 +533,8 @@
     window.addEventListener('pagehide', onPageHide, { capture: true, signal: controller.signal });
     starting = true;
     stoppedWhileStarting = false;
+    // Before the first snapshot, so it carries the marks.
+    slots.start(controller.signal);
     try {
       assets = collectAssets?.({ mirror: record.mirror, emit: onEvent, request: requestAsset }) ?? null;
     } catch {
@@ -478,6 +580,7 @@
     queuedUnits = 0;
     controller?.abort();
     controller = null;
+    slots.stop();
     assets?.stop();
     assets = null;
   }
