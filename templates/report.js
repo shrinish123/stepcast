@@ -791,7 +791,7 @@
       return;
     }
     // The pane focuses the row it opens (panels.js, once it has drawn it):
-    // that one move is undone, so the focus stays where it was, on the
+    // that is undone, so the focus stays where it was, on the
     // page (a mouse press takes none) or on the mark (from the keyboard),
     // and the player's keys keep working.
     const before = document.activeElement;
@@ -800,19 +800,21 @@
       document.removeEventListener('pointerdown', stop, true);
       document.removeEventListener('keydown', stop, true);
     };
+    // The pane may focus the row more than once as it draws it: each of
+    // those moves is undone, nothing else.
     const undo = (event) => {
-      stop();
-      if (devtools?.contains(event.target)) {
-        if (before && before !== document.body && before.isConnected) {
-          before.focus({ preventScroll: true });
-        } else {
-          event.target.blur();
-        }
+      if (!devtools?.contains(event.target) || !event.target.closest('[role="row"]')) {
+        return;
+      }
+      if (before && before !== document.body && before.isConnected) {
+        before.focus({ preventScroll: true });
+      } else {
+        event.target.blur();
       }
     };
     document.addEventListener('focusin', undo);
-    // A press or a key of the reader's own, or two seconds gone by (the
-    // pane focused nothing), and the focus is theirs to move.
+    // A press or a key of the reader's own, or two seconds gone by, and
+    // the focus is theirs to move.
     document.addEventListener('pointerdown', stop, true);
     document.addEventListener('keydown', stop, true);
     setTimeout(stop, 2000);
