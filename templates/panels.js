@@ -1621,7 +1621,7 @@
         const view = filterMessages(all, state.wsQuery, state.wsDirection);
         shown.textContent = view.length === all.length ? `${all.length} ${all.length === 1 ? 'message' : 'messages'}` : `${view.length} of ${all.length}`;
         list.replaceChildren(el('div', { class: 'dt-ws-row dt-head', role: 'presentation' },
-          el('span', { class: 'visually-hidden', text: 'Direction' }), el('span', { text: 'Data' }), el('span', { class: 'num', text: 'Length' }), el('span', { text: 'Time' })));
+          el('span', {}, el('span', { class: 'visually-hidden', text: 'Direction' })), el('span', { text: 'Data' }), el('span', { class: 'num', text: 'Length' }), el('span', { text: 'Time' })));
         for (const m of view) {
           const node = el('div', { class: `dt-ws-row dt-ws-${m.kind}`, role: 'option', 'aria-selected': String(m === chosen) },
             el('span', { class: 'dt-ws-dir', title: WS_KIND_NAMES[m.kind] }, icon(m.kind === 'error' ? 'error' : 'arrow-upward'), el('span', { class: 'visually-hidden', text: WS_KIND_NAMES[m.kind] })),
