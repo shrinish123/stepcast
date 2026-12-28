@@ -401,7 +401,6 @@ never blocked or changed, and only for a tab being recorded without it), and
 access to all sites (`<all_urls>`: record any tab, and capture it without the
 debugger).
 
-
 ## Tabs
 
 A recording can follow the user across tabs. With **Follow new tabs** on in the
@@ -419,6 +418,7 @@ Network panes then have a tab filter, and the replay shows the tab in front at
 each moment. The video films the first tab only; the player says when a moment
 is in another tab. A tab that closes leaves the recording, which goes on; when
 the first tab closes, the recording ends.
+
 ## Video
 
 A recording can include a video of the tab, which the report plays beside the
