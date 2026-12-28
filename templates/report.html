@@ -249,7 +249,7 @@
   /* ── Devtools panel: Steps, Console, Network and Info, one at a time once
      the script runs (all of them, one below the other, without it). Each
      pane is a .panel; in the panel it loses its frame. ── */
-  .devtools { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .devtools { display: flex; flex-direction: column; min-width: 0; min-height: 0; container: devtools / inline-size; }
   .devtools > .panel { margin-bottom: var(--space-page-gap); }
   :root.scripted .devtools { background: var(--color-surface-container); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-lg); box-shadow: var(--shadow-1); overflow: clip; }
   /* Without a player the panel is as long as its pane: its tabs stay at the top. */
@@ -367,12 +367,13 @@
     .devtools-tabs > button { padding: 0 10px; }
   }
   /* A phone too narrow for the top bar in one row (320, 360 px): the
-     buttons go under the name. The pane tabs come closer together, and
-     their row scrolls when they still do not fit. */
+     buttons go under the name. */
   @media (max-width: 380px) {
     .topbar { flex-wrap: wrap; row-gap: 8px; }
   }
-  @media (max-width: 420px) {
+  /* A narrow panel (a phone, the divider dragged far): the pane tabs come
+     closer together, and their row scrolls when they still do not fit. */
+  @container devtools (max-width: 440px) {
     .devtools-tabs { scrollbar-width: thin; }
     .devtools-tabs > button { gap: 4px; padding: 0 7px; font-size: 13px; }
   }
