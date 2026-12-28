@@ -12,7 +12,8 @@
 //!    (`card_spans`): 13 to 19 digits in whole groups joined by spaces or
 //!    dashes, that pass the Luhn check and start as a card network's do (2,
 //!    3, 4, 5 or 6; a millisecond timestamp starts with 1), also with more
-//!    digits before or after them (an expiry, a CVV) and glued to letters;
+//!    digits before or after them (an expiry, a CVV) and glued to letters,
+//!    when grouped as cards are printed or with a card word near them;
 //! 6. JSON hidden in an encoding: base64 (`eyJ…`, `ew0K…`) and percent
 //!    encoding (`%7B%22…`), opened and masked whole if anything inside is
 //!    secret;
