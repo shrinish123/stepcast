@@ -339,6 +339,7 @@
   .player-tick { position: absolute; bottom: 0; width: 2px; height: 6px; margin-left: -1px; border-radius: 1px; background: var(--color-outline); }
   .player-problem { position: absolute; top: 50%; z-index: 1; display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 4px; margin: -8px 0 0 -8px; font: inherit; font-size: 10px; font-weight: 600; line-height: 1; font-variant-numeric: tabular-nums; color: var(--color-surface-container); background: var(--color-error); border: 2px solid var(--color-surface-container); border-radius: var(--radius-full); pointer-events: auto; cursor: pointer; }
   .player-problem:hover { background: color-mix(in srgb, var(--color-error) 82%, var(--color-on-surface)); }
+  .media > .panel:focus { outline: none; }
   .player-problem:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 1px; }
   .player-problem:empty { min-width: 14px; height: 14px; margin: -7px 0 0 -7px; padding: 0; }
   .replay-time { color: var(--color-on-surface-variant); font-size: 13px; white-space: nowrap; }
@@ -422,7 +423,7 @@
 {% if self.has_media() %}
 <section class="media" id="media" aria-label="{{ self.media_title() }}"{% if let Some(at) = open_at %} data-open-at="{{ at }}"{% endif %}>
   {% if self.media_count() > 1 %}<div class="media-switch" role="tablist" aria-label="Show" hidden>{% if replay.is_some() %}<button type="button" role="tab" class="media-tab" id="media-tab-replay" aria-controls="replay" aria-selected="true">Replay</button>{% endif %}{% if video.is_some() %}<button type="button" role="tab" class="media-tab" id="media-tab-video" aria-controls="video" aria-selected="false" tabindex="-1">Video</button>{% endif %}{% if !shots.is_empty() %}<button type="button" role="tab" class="media-tab" id="media-tab-shots" aria-controls="shots" aria-selected="false" tabindex="-1">Screenshots</button>{% endif %}</div>{% endif %}
-  {% if !problems.is_empty() && (replay.is_some() || video.is_some()) %}<ul class="media-problems" hidden>{% for mark in problems %}<li data-at="{{ mark.at }}" data-target="{{ mark.target }}">{{ mark.title }}</li>{% endfor %}</ul>{% endif %}
+  {% if !problems.is_empty() && (replay.is_some() || video.is_some()) %}<ul class="media-problems" hidden>{% for mark in problems %}<li data-at="{{ mark.at }}" data-time="{{ mark.time }}" data-target="{{ mark.target }}">{{ mark.title }}</li>{% endfor %}</ul>{% endif %}
   {% if replay.is_some() %}
   <section class="panel replay" id="replay" aria-labelledby="replay-title" data-start="{{ start_ms }}" data-end="{{ end_ms }}"{% if let Some(stopped) = replay_stopped_ms %} data-stopped="{{ stopped }}"{% endif %}>
     <h2 id="replay-title" class="visually-hidden">Replay</h2>

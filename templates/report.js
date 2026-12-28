@@ -130,10 +130,14 @@
     return action;
   }
 
-  /** The report's own address, opening at `ms` on the steps' clock: `?t=` in seconds. */
+  /**
+   * The report's own address, opening at `ms` on the steps' clock: `?t=` in
+   * seconds, to a tenth, rounded up so it never opens before the moment (a
+   * step at 3115 ms opens at 3.2, on that step, not at 3.1 on the one before).
+   */
   function linkAt(href, ms) {
     const url = new URL(href);
-    url.searchParams.set('t', String(Math.round(Math.max(0, ms) / 100) / 10));
+    url.searchParams.set('t', String(Math.ceil(Math.max(0, ms) / 100) / 10));
     return url.href;
   }
 
@@ -167,6 +171,11 @@
     }
     for (const [id, pane] of panes) {
       pane.element.hidden = id !== name;
+      // A smooth scroll cut short by hiding its pane fires no scrollend.
+      if (pane.element.hidden) {
+        pane.ownScrolling = false;
+        pane.smoothUntil = 0;
+      }
     }
     // Also when a link or the panels' own code showed it: the address says
     // what is in sight.
@@ -386,6 +395,7 @@
     if (!row || box.hidden || !onPage(row)) {
       return;
     }
+    pane.unfollowed = false;
     const now = performance.now();
     if (now - pane.scrolledAt < FOLLOW_PAUSE_MS || (!force && now < pane.smoothUntil)) {
       return;
@@ -475,12 +485,15 @@
     const playing = how === 'play';
     const changed = setCurrent(pane, pane.rows[index] ?? null, playing);
     if (how === null) {
+      // A row marked without following (the player saying where it is as
+      // it arrives) is followed by the next move that would, even inside it.
+      pane.unfollowed ||= changed;
       return;
     }
     // When the current row changes, and while playing every
     // FOLLOW_CHECK_MS too, which brings back a row that went out of sight.
     // follow() scrolls only when the row is out of sight.
-    if (changed || (playing && performance.now() - pane.followedAt > FOLLOW_CHECK_MS)) {
+    if (changed || pane.unfollowed || (playing && performance.now() - pane.followedAt > FOLLOW_CHECK_MS)) {
       follow(pane, false);
     }
   };
@@ -571,6 +584,7 @@
         ownScrollRange: [0, 0],
         ownScrollTarget: 0,
         ownScrolling: false,
+        unfollowed: false,
         smoothUntil: 0,
         watched: new WeakSet(),
       };
@@ -761,16 +775,43 @@
    * first in the pane in sight (a failed request and the console error it
    * caused share a spot), by the address, as a link to it would.
    */
-  const openProblem = (group) => {
+  const openProblem = (group, home) => {
     const kind = { network: 'request-', console: 'console-' }[shownPane];
     const picked = (kind && group.find(({ row }) => row.dataset.target.startsWith(kind))) ?? group[0];
     const target = picked.row.dataset.target;
     seek(picked.at, { play: false });
+    // In full screen the details would open out of sight: the mark only seeks.
+    if (document.fullscreenElement) {
+      return;
+    }
+    keepFocus(home);
     if (location.hash === `#${target}`) {
       window.dispatchEvent(new HashChangeEvent('hashchange'));
     } else {
       location.hash = target;
     }
+  };
+
+  /** The marks' boxes that already move the focus between their marks. */
+  const roving = new WeakSet();
+
+  /**
+   * Keeps the keyboard on the player after a mark opened a problem's
+   * details: the pane focuses the row it shows (a little later, once it
+   * has drawn it), which would take Space and the arrows from the player.
+   */
+  const keepFocus = (home) => {
+    if (!home) {
+      return;
+    }
+    const back = (event) => {
+      if (devtools?.contains(event.target)) {
+        home.focus({ preventScroll: true });
+      }
+    };
+    document.addEventListener('focusin', back);
+    setTimeout(() => document.removeEventListener('focusin', back), 1500);
+    home.focus({ preventScroll: true });
   };
 
   /** Draws a player's marks for its bar's range: a tick per step and note, a dot per group of problems. */
@@ -797,13 +838,37 @@
       dot.className = 'player-problem';
       dot.style.left = `${place(group[0].at) * 100}%`;
       dot.textContent = group.length > 1 ? String(group.length) : '';
-      const lines = group.map(({ row, at }) => `${clockText(at)} ${row.textContent}`);
+      // Each at the time its row in the pane says.
+      const lines = group.map(({ row, at }) => `${row.dataset.time || clockText(at)} ${row.textContent}`);
       dot.title = lines.join('\n');
       dot.setAttribute('aria-label', group.length > 1 ? `${group.length} problems: ${lines.join('; ')}` : `Show ${lines[0]}`);
-      dot.addEventListener('click', () => openProblem(group));
+      dot.addEventListener('click', () => openProblem(group, player.screen));
       return dot;
     });
+    // One tab stop for the marks; Left and Right go between them.
+    const focusedAt = dots.length > 0 ? Math.min(box.roving ?? 0, dots.length - 1) : 0;
+    dots.forEach((dot, i) => {
+      dot.tabIndex = i === focusedAt ? 0 : -1;
+    });
     box.replaceChildren(...ticks, ...dots);
+    if (!roving.has(box)) {
+      roving.add(box);
+      box.addEventListener('keydown', (event) => {
+        const all = Array.from(box.querySelectorAll('.player-problem'));
+        const at = all.indexOf(event.target);
+        const step = { ArrowLeft: -1, ArrowRight: 1, Home: -Infinity, End: Infinity }[event.key];
+        if (at < 0 || step === undefined) {
+          return;
+        }
+        const next = Math.min(all.length - 1, Math.max(0, Number.isFinite(step) ? at + step : step > 0 ? all.length - 1 : 0));
+        all.forEach((dot, i) => {
+          dot.tabIndex = i === next ? 0 : -1;
+        });
+        box.roving = next;
+        all[next].focus();
+        event.preventDefault();
+      });
+    }
   };
 
   /** The controls in a player's panel, set up once it has registered. */
@@ -811,6 +876,10 @@
     const panel = document.getElementById(id);
     if (!panel) {
       return;
+    }
+    // Focused from script, after a mark opened a problem (keepFocus).
+    if (player.screen && !player.screen.hasAttribute('tabindex')) {
+      player.screen.tabIndex = -1;
     }
     if (player.marks) {
       drawMarks(player);
@@ -890,15 +959,27 @@
   };
 
   /** Full screen for the player in sight, or back. */
+  // Where the page was scrolled before full screen, put back after it: a
+  // narrow page can come back scrolled far down.
+  let scrolledBefore = null;
   const fullscreen = (player) => {
     if (document.fullscreenElement) {
       document.exitFullscreen?.().catch(() => {});
     } else if (player?.screen?.requestFullscreen) {
-      player.screen.requestFullscreen().catch(() => {});
+      scrolledBefore = [window.scrollX, window.scrollY];
+      player.screen.requestFullscreen().catch(() => {
+        scrolledBefore = null;
+      });
     }
   };
   document.addEventListener('fullscreenchange', () => {
     const on = Boolean(document.fullscreenElement);
+    if (!on && scrolledBefore) {
+      const [x, y] = scrolledBefore;
+      scrolledBefore = null;
+      // Once the page has its own size again.
+      requestAnimationFrame(() => window.scrollTo(x, y));
+    }
     for (const button of document.querySelectorAll('.player-fullscreen')) {
       const label = on ? 'Exit full screen (F)' : 'Full screen (F)';
       button.setAttribute('aria-label', label);
@@ -957,6 +1038,21 @@
     const ok = await copyText(linkAt(location.href, at));
     say(ok ? `Copied a link to ${clockText(at)}.` : 'Could not copy: the browser refused.');
   };
+
+  // A player's button or a media tab pressed with the mouse does not take
+  // the focus, so Space plays or pauses afterwards rather than pressing it
+  // again, and the arrows step rather than switching tabs. The keyboard's
+  // Tab still focuses them.
+  media?.addEventListener('mousedown', (event) => {
+    if (event.button === 0 && event.target.closest('.player-row button, .player-problem, .media-tab')) {
+      event.preventDefault();
+      // A field typed in before keeps no hold on the keys.
+      const active = document.activeElement;
+      if (active && active !== document.body && !media.contains(active)) {
+        active.blur();
+      }
+    }
+  });
 
   document.addEventListener('keydown', (event) => {
     const player = players.get(shown);

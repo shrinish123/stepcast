@@ -255,6 +255,8 @@ pub struct TimelineRow {
 /// network or console row with its details.
 pub struct ProblemMark {
     pub at: i64,
+    /// When, as the panes' rows say it (`1.6s`), for the mark's label.
+    pub time: String,
     pub title: String,
     pub target: String,
 }
@@ -1053,6 +1055,7 @@ fn problem_marks(rec: &Recording) -> Vec<ProblemMark> {
             match entry {
                 Entry::ConsoleError { index, .. } => Some(ProblemMark {
                     at,
+                    time: relative(entry.at(), start),
                     title: format!(
                         "Console error: {}",
                         truncate(&rec.console[*index].text, MAX_TIMELINE_TEXT)
@@ -1061,6 +1064,7 @@ fn problem_marks(rec: &Recording) -> Vec<ProblemMark> {
                 }),
                 Entry::FailedRequest { index, .. } => Some(ProblemMark {
                     at,
+                    time: relative(entry.at(), start),
                     title: format!("Request failed: {}", status_label(&rec.requests[*index])),
                     target: request_id(*index),
                 }),

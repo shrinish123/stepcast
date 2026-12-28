@@ -75,12 +75,21 @@ test('no shortcut while typing in a field, with a modifier, or once a control to
 });
 
 test('a link to a moment keeps the report\'s address and its view, with t in seconds', () => {
-  assert.equal(linkAt('file:///Users/a/s/report.html', 12_540), 'file:///Users/a/s/report.html?t=12.5');
+  assert.equal(linkAt('file:///Users/a/s/report.html', 12_500), 'file:///Users/a/s/report.html?t=12.5');
   assert.equal(
     linkAt('file:///s/report.html?pane=network&t=3#request-2', 61_000),
     'file:///s/report.html?pane=network&t=61#request-2',
   );
   assert.equal(linkAt('file:///s/r.html', -40), 'file:///s/r.html?t=0');
+});
+
+test('a linked moment is never before the moment copied: a step at 3115 ms opens at 3.2 s', () => {
+  assert.equal(linkAt('file:///s/r.html', 3115), 'file:///s/r.html?t=3.2');
+  for (let ms = 0; ms < 20_000; ms += 7.3) {
+    const back = linkedMoment(new URL(linkAt('file:///s/r.html', ms)).search);
+    assert.ok(back >= ms, `${ms} opened at ${back}`);
+    assert.ok(back - ms < 100.001, `${ms} opened at ${back}, more than a tenth later`);
+  }
 });
 
 test('?t= opens at its moment; anything else is ignored', () => {
@@ -90,7 +99,7 @@ test('?t= opens at its moment; anything else is ignored', () => {
     assert.equal(linkedMoment(bad), null, bad);
   }
   // What the link writes, it reads back.
-  assert.equal(linkedMoment(new URL(linkAt('file:///r.html', 12_540)).search), 12_500);
+  assert.equal(linkedMoment(new URL(linkAt('file:///r.html', 12_540)).search), 12_600);
 });
 
 test('the clock reads as the replay\'s does', () => {

@@ -610,7 +610,7 @@ fn a_video_has_its_problems_marked_and_the_player_controls() {
     assert!(problems < video, "listed once, before the players");
     assert_eq!(html.matches(r#"class="media-problems""#).count(), 1);
     assert!(
-        html.contains(r#"data-target="console-1">Console error: Uncaught TypeError: x is undefined</li>"#),
+        html.contains(r#"data-time="0.8s" data-target="console-1">Console error: Uncaught TypeError: x is undefined</li>"#),
         "{html}"
     );
     let panel = &html[video..];
