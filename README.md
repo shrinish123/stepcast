@@ -434,7 +434,7 @@ How the tab is filmed:
   where Chrome refuses it](#pages-where-chrome-refuses-the-debugger), and does
   not come back with the debugger.
 
-Either way the extension encodes WebM (VP9, or VP8 where Chrome has no VP9
+Either way the extension encodes WebM (VP8, or VP9 where Chrome has no VP8
 encoder) at most 1,280 × 800 pixels and 1 Mbit/s, in an offscreen document, and
 streams it to the host a second at a time; the host appends it to `video.webm`
 as it comes, so a recording cut short keeps the video up to its last second.
@@ -444,8 +444,9 @@ session is still recorded, and the report says where the video stops.
 
 Measured with headless Chrome for Testing recording an article page (1,440 ×
 753 pixels at a device scale of 2) with one click, typing or scroll a second, so
-a step and its screenshot every few seconds. A video takes about 1.3 to 2.2 MB
-a minute:
+a step and its screenshot every few seconds. These figures were measured with
+VP9; the VP8 video now used comes out about a fifth to a third larger. A video
+took about 1.3 to 2.2 MB a minute:
 
 | Session | `video.webm` | Screenshots (WebP) | `report.html` |
 |---|---|---|---|

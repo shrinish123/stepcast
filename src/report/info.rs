@@ -25,6 +25,8 @@ pub struct InfoRow {
     pub value: String,
     /// A second line, smaller: a change during the session, an address.
     pub detail: Option<String>,
+    /// The value is machine text (an id, a command), shown as code.
+    pub code: bool,
 }
 
 impl InfoRow {
@@ -33,7 +35,13 @@ impl InfoRow {
             label,
             value: value.into(),
             detail: None,
+            code: false,
         }
+    }
+
+    fn code(mut self) -> Self {
+        self.code = true;
+        self
     }
 
     fn detail(mut self, detail: Option<String>) -> Self {
@@ -68,6 +76,23 @@ pub fn groups(rec: &Recording) -> Vec<InfoGroup> {
             rows: redaction_rows(rec),
         },
     ]
+}
+
+/// How an agent reads the session `session`: by its id, with stepcast's
+/// MCP server.
+pub fn agent_group(session: &str) -> InfoGroup {
+    InfoGroup {
+        title: "Agent",
+        id: None,
+        rows: vec![
+            InfoRow::new("Session id", session).code(),
+            InfoRow::new("MCP server", "claude mcp add stepcast -- stepcast mcp")
+                .code()
+                .detail(Some(
+                    "Adds it to Claude Code. Other agents run stepcast mcp as a local MCP server.".into(),
+                )),
+        ],
+    }
 }
 
 /// The id of the Info pane's Redaction heading, which the footer links to.
@@ -365,13 +390,13 @@ fn replay_row(rec: &Recording) -> InfoRow {
     row
 }
 
-fn software(s: &Software) -> String {
+pub(super) fn software(s: &Software) -> String {
     format!("{} {}", s.name, s.version).trim().to_string()
 }
 
 /// The platform as people name it: Chrome reports Windows 11 as Windows 13
 /// and up, and Windows 10 as 1 to 10.
-fn operating_system(os: &Software) -> String {
+pub(super) fn operating_system(os: &Software) -> String {
     let major = os.version.split('.').next().and_then(|m| m.parse::<u32>().ok());
     if os.name.eq_ignore_ascii_case("windows") {
         let name = match major {

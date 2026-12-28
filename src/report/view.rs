@@ -22,12 +22,12 @@ const MAX_TITLE: usize = 120;
 const MAX_HEADER_URL: usize = 300;
 const MAX_TIMELINE_TEXT: usize = 300;
 /// Characters of a typed value or a page name in a step description.
-const MAX_STEP_NAME: usize = 80;
+pub(super) const MAX_STEP_NAME: usize = 80;
 /// Characters of an element's name in a step's row, cut at a word; the
 /// row's tooltip has the whole description.
 const MAX_SHOWN_NAME: usize = 40;
 /// The heading of a session that has neither a page title nor an address.
-const UNTITLED: &str = "Untitled session";
+pub(super) const UNTITLED: &str = "Untitled session";
 
 /// What email and GitHub take as an attachment.
 const ATTACHMENT_LIMIT: u64 = 25_000_000;
@@ -87,6 +87,8 @@ const PLAYER_SCRIPT: &str = include_str!("../../templates/replay.js");
 /// The network and console panels' script and styles.
 const PANELS_SCRIPT: &str = include_str!("../../templates/panels.js");
 const PANELS_STYLE: &str = include_str!("../../templates/panels.css");
+/// "Copy for agent": puts the session's brief on the clipboard.
+const AGENT_SCRIPT: &str = include_str!("../../templates/agent.js");
 
 /// `'sha256-…'` for a script, as a Content-Security-Policy names it.
 fn script_hash(script: &str) -> String {
@@ -95,12 +97,22 @@ fn script_hash(script: &str) -> String {
 
 /// The scripts the report runs: its own, and with a replay, rrweb's
 /// replayer and the player that drives it, by their hashes for the policy.
-static SCRIPT_HASHES: LazyLock<String> =
-    LazyLock::new(|| [THEME_SCRIPT, PANELS_SCRIPT, SCRIPT].map(script_hash).join(" "));
-static SCRIPT_HASHES_WITH_REPLAY: LazyLock<String> = LazyLock::new(|| {
-    [THEME_SCRIPT, PANELS_SCRIPT, SCRIPT, RRWEB_REPLAY, PLAYER_SCRIPT]
+static SCRIPT_HASHES: LazyLock<String> = LazyLock::new(|| {
+    [THEME_SCRIPT, PANELS_SCRIPT, SCRIPT, AGENT_SCRIPT]
         .map(script_hash)
         .join(" ")
+});
+static SCRIPT_HASHES_WITH_REPLAY: LazyLock<String> = LazyLock::new(|| {
+    [
+        THEME_SCRIPT,
+        PANELS_SCRIPT,
+        SCRIPT,
+        AGENT_SCRIPT,
+        RRWEB_REPLAY,
+        PLAYER_SCRIPT,
+    ]
+    .map(script_hash)
+    .join(" ")
 });
 
 /// What a report does with the session's video.
@@ -206,6 +218,8 @@ pub struct ReportPage<'a> {
     pub stage_ratio: Option<String>,
     /// Recorded with redaction off: the footer says nothing was redacted.
     pub unredacted: bool,
+    /// The markdown "Copy for agent" copies; see [`super::brief`].
+    pub brief: String,
 }
 
 pub struct TimelineRow {
@@ -224,6 +238,14 @@ pub struct TimelineRow {
     pub full_title: Option<String>,
     /// Empty when there is nothing more to say: "via /callback".
     pub detail: String,
+    /// What the person typed, shown in a chip after `title` ("Entered"),
+    /// followed by `title_after` ("in textbox “Search”"); `None` for every
+    /// other step, and for a value that is a password or holds a redaction.
+    pub typed: Option<String>,
+    pub title_after: String,
+    /// The element as a short selector, after the title: `button#go`,
+    /// `[data-testid=pay]`; empty when the element has neither.
+    pub selector: String,
 }
 
 /// A problem's mark under the replay's position bar: when, what, and the
@@ -294,7 +316,21 @@ impl<'a> ReportPage<'a> {
             video: None,
             info: super::info::groups(rec),
             stage_ratio: stage_ratio(&rec.environment),
+            brief: super::brief::brief(rec, None),
         }
+    }
+
+    /// Names the session the report is of, `session` as `stepcast mcp`
+    /// knows it: the brief and the Info pane say how an agent reads it.
+    pub fn with_session(mut self, rec: &Recording, session: &str) -> Self {
+        self.brief = super::brief::brief(rec, Some(session));
+        let at = self
+            .info
+            .iter()
+            .position(|group| group.id == Some(super::info::REDACTION_ID))
+            .unwrap_or(self.info.len());
+        self.info.insert(at, super::info::agent_group(session));
+        self
     }
 
     /// A replay or a video shows each step's moment: the screenshots stay in
@@ -395,6 +431,7 @@ impl<'a> ReportPage<'a> {
         let shots: u64 = self.shots.iter().map(|frame| base64(frame.image.size())).sum();
         let mut data = self.network.len() + self.console.len() + FONT_FACES.len();
         data += SCRIPT.len() + THEME_SCRIPT.len() + PANELS_SCRIPT.len() + PANELS_STYLE.len();
+        data += AGENT_SCRIPT.len() + self.brief.len();
         if let Some(replay) = &self.replay {
             data += replay.embedded_len() + RRWEB_REPLAY.len() + RRWEB_STYLE.len() + PLAYER_SCRIPT.len();
         }
@@ -484,6 +521,20 @@ impl ReportPage<'_> {
 
     fn panels_style(&self) -> &'static str {
         PANELS_STYLE
+    }
+
+    fn agent_script(&self) -> &'static str {
+        AGENT_SCRIPT
+    }
+
+    /// The brief as a JSON string, safe inside a `<script>` element: no
+    /// `<`, `>` or `&` in it can end the element or start a comment.
+    fn brief_json(&self) -> String {
+        serde_json::to_string(&self.brief)
+            .unwrap_or_default()
+            .replace('<', "\\u003c")
+            .replace('>', "\\u003e")
+            .replace('&', "\\u0026")
     }
 
     /// The page's address beside its title, unless the title is the address.
@@ -892,6 +943,9 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
             title,
             full_title: None,
             detail: String::new(),
+            typed: None,
+            title_after: String::new(),
+            selector: String::new(),
         };
         let row = match entry {
             Entry::Step {
@@ -904,10 +958,11 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
                 ..
             } => {
                 number += 1;
+                let mut typed = None;
+                let mut title_after = String::new();
                 let (title, full_title) = match navigation {
                     Some(navigation) => (describe_navigation(*navigation, url, page), None),
                     None => {
-                        let title = describe_step(*kind, element, value.as_deref(), rec.unredacted);
                         let full = describe_step_named(
                             *kind,
                             element,
@@ -915,7 +970,22 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
                             MAX_STEP_NAME,
                             rec.unredacted,
                         );
-                        let full_title = (full != title).then_some(full);
+                        let (title, shown) =
+                            match shown_value(*kind, element, value.as_deref(), rec.unredacted) {
+                                Some(value) => {
+                                    let chip = truncate(value, MAX_SHOWN_NAME);
+                                    title_after = format!("in {}", step_target(element, MAX_SHOWN_NAME));
+                                    let shown = format!("Entered “{chip}” {title_after}");
+                                    typed = Some(chip);
+                                    ("Entered".to_string(), shown)
+                                }
+                                None => {
+                                    let title =
+                                        describe_step(*kind, element, value.as_deref(), rec.unredacted);
+                                    (title.clone(), title)
+                                }
+                            };
+                        let full_title = (full != shown).then_some(full);
                         (title, full_title)
                     }
                 };
@@ -937,6 +1007,13 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
                     numbered: true,
                     full_title,
                     detail,
+                    typed,
+                    title_after,
+                    selector: if navigation.is_some() {
+                        String::new()
+                    } else {
+                        element_selector(element)
+                    },
                     ..plain(&number.to_string(), "step", title)
                 }
             }
@@ -1338,15 +1415,9 @@ fn short_name(text: &str, max: usize) -> String {
     format!("{}…", cut[..at_word.unwrap_or(cut.len())].trim_end())
 }
 
-/// A password's value shows only in a session recorded with redaction off
-/// (`unredacted`).
-fn describe_step_named(
-    kind: StepKind,
-    element: &Element,
-    value: Option<&str>,
-    name_max: usize,
-    unredacted: bool,
-) -> String {
+/// "button “Create project”", "textbox", "element": what a step acted on,
+/// its name cut at a word near `name_max` characters.
+fn step_target(element: &Element, name_max: usize) -> String {
     let what = if !element.role.is_empty() {
         element.role.as_str()
     } else if !element.tag.is_empty() {
@@ -1354,14 +1425,66 @@ fn describe_step_named(
     } else {
         "element"
     };
-    let target = if element.name.is_empty() {
+    if element.name.is_empty() {
         what.to_string()
     } else {
         format!("{what} “{}”", short_name(&element.name, name_max))
+    }
+}
+
+/// The extension never sends password values; if one slips through, it
+/// still does not reach a report people share, unless redaction was off.
+fn is_secret(element: &Element, unredacted: bool) -> bool {
+    !unredacted && element.input_type.eq_ignore_ascii_case("password")
+}
+
+/// The value an input step shows in its chip: none for a password, an empty
+/// value, or one redaction masked (in part or whole), which reads better in
+/// the sentence "Entered “[redacted]” in …" than as a chip.
+fn shown_value<'v>(
+    kind: StepKind,
+    element: &Element,
+    value: Option<&'v str>,
+    unredacted: bool,
+) -> Option<&'v str> {
+    let value = value.filter(|v| kind == StepKind::Input && !v.trim().is_empty())?;
+    (!is_secret(element, unredacted) && !value.contains(crate::redact::MASK)).then_some(value)
+}
+
+/// Characters of an element's id or test id in its selector.
+const MAX_SELECTOR: usize = 60;
+
+/// The element a step acted on as a short selector, the way a developer
+/// finds it in the page's code: `[data-testid=pay]` when the page gave it a
+/// test id, `button#go` when it has an id, and nothing otherwise, since the
+/// title already names its role.
+pub(super) fn element_selector(element: &Element) -> String {
+    let clean = |text: &str| {
+        truncate(
+            &text.split_whitespace().collect::<Vec<_>>().join(" "),
+            MAX_SELECTOR,
+        )
     };
-    // The extension never sends password values; if one slips through, it
-    // still does not reach a report people share, unless redaction was off.
-    let secret = !unredacted && element.input_type.eq_ignore_ascii_case("password");
+    if !element.testid.trim().is_empty() {
+        format!("[data-testid={}]", clean(&element.testid))
+    } else if !element.id.trim().is_empty() {
+        format!("{}#{}", element.tag.to_ascii_lowercase(), clean(&element.id))
+    } else {
+        String::new()
+    }
+}
+
+/// A password's value shows only in a session recorded with redaction off
+/// (`unredacted`).
+pub(super) fn describe_step_named(
+    kind: StepKind,
+    element: &Element,
+    value: Option<&str>,
+    name_max: usize,
+    unredacted: bool,
+) -> String {
+    let target = step_target(element, name_max);
+    let secret = is_secret(element, unredacted);
     match (kind, value) {
         (StepKind::Click, _) => format!("Clicked {target}"),
         (StepKind::Input, Some(_)) if secret => format!("Entered a password in {target}"),
@@ -2631,9 +2754,180 @@ mod tests {
                 assert!(!policy.contains(&hash));
             }
         }
-        assert_eq!(scripts, 3, "the theme's, the panels' and the report's");
+        assert_eq!(
+            scripts, 4,
+            "the theme's, the panels', the report's and Copy for agent's"
+        );
         let head = html.split_once("<style>").unwrap().0;
         assert!(head.contains("Content-Security-Policy"), "the policy comes first");
+    }
+
+    #[test]
+    fn a_step_row_shows_what_was_typed_in_a_chip_and_the_element_s_selector() {
+        let step = |t: Millis, kind, element: Element, value: Option<&str>| Record::Step {
+            t,
+            kind,
+            element,
+            url: "https://a.test/".into(),
+            value: value.map(Into::into),
+            navigation: None,
+        };
+        let search = Element {
+            tag: "input".into(),
+            id: "q".into(),
+            ..element("textbox", "Search products")
+        };
+        let pay = Element {
+            tag: "button".into(),
+            id: "pay-button".into(),
+            testid: "pay".into(),
+            ..element("button", "Pay")
+        };
+        let password = Element {
+            input_type: "password".into(),
+            ..element("textbox", "Password")
+        };
+        let records = [
+            session_start(),
+            step(1_766_570_400_100.0, StepKind::Input, search, Some("blue mug")),
+            step(1_766_570_400_200.0, StepKind::Click, pay, None),
+            step(1_766_570_400_300.0, StepKind::Input, password, Some("hunter2")),
+            step(
+                1_766_570_400_400.0,
+                StepKind::Input,
+                element("textbox", "Card"),
+                Some("4111 [redacted]"),
+            ),
+        ];
+        let rec = Recording::from_records(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        let rows: Vec<_> = page
+            .timeline
+            .iter()
+            .map(|r| {
+                (
+                    r.title.as_str(),
+                    r.typed.as_deref(),
+                    r.title_after.as_str(),
+                    r.selector.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "Entered",
+                    Some("blue mug"),
+                    "in textbox “Search products”",
+                    "input#q"
+                ),
+                ("Clicked button “Pay”", None, "", "[data-testid=pay]"),
+                // A password, and a value redaction masked, stay in the sentence.
+                ("Entered a password in textbox “Password”", None, "", ""),
+                ("Entered “4111 [redacted]” in textbox “Card”", None, "", ""),
+            ]
+        );
+        // Nothing was cut, so no tooltip repeats the row.
+        assert!(page.timeline.iter().all(|r| r.full_title.is_none()));
+        let html = page.render().unwrap();
+        assert!(
+            html.contains(
+                r#"Entered <span class="typed">blue mug</span> in textbox “Search products” <code class="selector">input#q</code>"#
+            ),
+            "{html}"
+        );
+        assert!(html.contains(r#"Clicked button “Pay” <code class="selector">[data-testid=pay]</code>"#));
+        assert!(!html.contains("hunter2"));
+    }
+
+    #[test]
+    fn a_long_typed_value_is_cut_in_its_chip_and_whole_in_the_tooltip() {
+        let long = "a very long search phrase that goes on and on past the chip";
+        let records = [
+            session_start(),
+            Record::Step {
+                t: 1_766_570_400_100.0,
+                kind: StepKind::Input,
+                element: element("searchbox", "Search"),
+                url: "https://a.test/".into(),
+                value: Some(long.into()),
+                navigation: None,
+            },
+        ];
+        let rec = Recording::from_records(&records, None);
+        let row = &ReportPage::new(&rec, &|_| None).timeline[0];
+        assert_eq!(
+            row.typed.as_deref(),
+            Some(truncate(long, MAX_SHOWN_NAME).as_str())
+        );
+        assert_eq!(
+            row.full_title.as_deref(),
+            Some(format!("Entered “{long}” in searchbox “Search”").as_str())
+        );
+    }
+
+    #[test]
+    fn selectors_prefer_the_test_id_then_the_id() {
+        let with = |tag: &str, id: &str, testid: &str| Element {
+            tag: tag.into(),
+            id: id.into(),
+            testid: testid.into(),
+            ..Element::default()
+        };
+        assert_eq!(element_selector(&with("BUTTON", "go", "")), "button#go");
+        assert_eq!(
+            element_selector(&with("button", "go", "pay")),
+            "[data-testid=pay]"
+        );
+        assert_eq!(element_selector(&with("div", "", "")), "");
+        assert_eq!(element_selector(&with("", "a\nb", "")), "#a b");
+        assert_eq!(element_selector(&with("a", "x\n y", "")), "a#x y");
+        let long = "x".repeat(100);
+        assert_eq!(
+            element_selector(&with("a", &long, "")).chars().count(),
+            2 + MAX_SELECTOR + 1
+        );
+    }
+
+    #[test]
+    fn a_report_of_a_session_says_how_an_agent_reads_it() {
+        let rec = Recording::from_records(&[session_start(), end("stopped")], None);
+        let page = ReportPage::new(&rec, &|_| None).with_session(&rec, "2026-12-27T20-41-10-193-t1");
+        let titles: Vec<_> = page.info.iter().map(|g| g.title).collect();
+        assert_eq!(titles, ["Environment", "Page", "Recording", "Agent", "Redaction"]);
+        let agent = &page.info[3];
+        assert_eq!(agent.rows[0].value, "2026-12-27T20-41-10-193-t1");
+        assert_eq!(agent.rows[1].value, "claude mcp add stepcast -- stepcast mcp");
+        assert!(agent.rows.iter().all(|row| row.code));
+        assert!(
+            page.brief.contains("session id `2026-12-27T20-41-10-193-t1`"),
+            "{}",
+            page.brief
+        );
+        let html = page.render().unwrap();
+        assert!(html.contains("<dd><code>claude mcp add stepcast -- stepcast mcp</code>"));
+        assert!(html.contains(r#"class="button sm agent-copy""#));
+    }
+
+    #[test]
+    fn the_brief_in_the_page_cannot_end_its_script_element() {
+        let records = [
+            session_start(),
+            Record::Mark {
+                t: 1_766_570_400_100.0,
+                text: "</script><script>alert(1)</script><!-- & -->".into(),
+            },
+        ];
+        let rec = Recording::from_records(&records, None);
+        let page = ReportPage::new(&rec, &|_| None);
+        let html = page.render().unwrap();
+        let (_, rest) = html.split_once(r#"id="agent-brief">"#).unwrap();
+        let (json, _) = rest.split_once("</script>").unwrap();
+        assert!(!json.contains(['<', '>', '&']), "{json}");
+        let back: String = serde_json::from_str(json).unwrap();
+        assert_eq!(back, page.brief);
+        assert!(back.contains("</script><script>alert(1)</script><!-- & -->"));
     }
 
     #[test]
@@ -2694,6 +2988,7 @@ mod tests {
                         r#" type="application/octet-stream" id="replay-events""#,
                         r#" type="application/octet-stream" id="network-data""#,
                         r#" type="application/octet-stream" id="console-data""#,
+                        r#" type="application/octet-stream" id="agent-brief""#,
                     ]
                     .contains(&attributes),
                     "{attributes}"
@@ -2702,8 +2997,8 @@ mod tests {
             }
         }
         assert_eq!(
-            scripts, 5,
-            "the theme's, the panels', the report's, rrweb's replayer and the player"
+            scripts, 6,
+            "the theme's, the panels', the report's, Copy for agent's, rrweb's replayer and the player"
         );
         assert!(html.contains(r#"<section class="media" id="media" aria-label="Replay">"#));
         // The devtools panel is beside it, with a tab for each pane that has
@@ -2753,8 +3048,8 @@ mod tests {
         ] {
             assert!(!html.contains(absent), "{absent}");
         }
-        // The theme's, the panels' and the page's own.
-        assert_eq!(html.matches("<script>").count(), 3);
+        // The theme's, the panels', the page's own and Copy for agent's.
+        assert_eq!(html.matches("<script>").count(), 4);
     }
 
     #[test]
