@@ -81,8 +81,11 @@ pub fn build_with(session_dir: &Path, video: VideoMode) -> Result<PathBuf> {
         .as_ref()
         .and_then(|v| embed::video(session_dir, &v.file));
     let session = session_dir.file_name().unwrap_or_default().to_string_lossy();
+    let first_replay = replay::load(session_dir);
+    let tab_replays = tab_replays(session_dir, &recording, &first_replay);
     let page = ReportPage::new(&recording, &|file| shots.get(file))
-        .with_replay(&recording, replay::load(session_dir))
+        .with_replay(&recording, first_replay)
+        .with_tab_replays(&recording, tab_replays)
         .with_video(&recording, found, video)
         .with_session(&recording, &session)
         .with_size_notice(&session);
@@ -114,6 +117,29 @@ pub fn build_with(session_dir: &Path, video: VideoMode) -> Result<PathBuf> {
     // is in place either way, so a failure here is not the build's.
     let _ = File::open(session_dir).and_then(|dir| dir.sync_all());
     Ok(path)
+}
+
+/// The replays of the tabs after the first of a session that followed tabs,
+/// packed within what the first tab's (`first`) left of
+/// [`replay::MAX_EMBEDDED_BYTES`], one after another: a tab that does not
+/// fit is left out, and the report says so.
+fn tab_replays(session_dir: &Path, rec: &Recording, first: &replay::Replay) -> Vec<(u32, replay::Replay)> {
+    let mut room = replay::MAX_EMBEDDED_BYTES.saturating_sub(match first {
+        replay::Replay::Packed(packed) => packed.size(),
+        _ => 0,
+    });
+    rec.tabs
+        .iter()
+        .filter(|tab| tab.number != FIRST_TAB)
+        .map(|tab| {
+            let file = crate::host::replay::tab_replay_file(tab.number);
+            let loaded = replay::load_file(session_dir, &file, room);
+            if let replay::Replay::Packed(packed) = &loaded {
+                room = room.saturating_sub(packed.size());
+            }
+            (tab.number, loaded)
+        })
+        .collect()
 }
 
 /// Removes temporary files named `prefix...suffix` older than

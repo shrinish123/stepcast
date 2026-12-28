@@ -88,6 +88,9 @@ impl Serialize for Network<'_> {
         map.serialize_entry("rows", &NetworkRows(rec))?;
         map.serialize_entry("total", &rec.totals.requests)?;
         map.serialize_entry("bodies", &bodies.borrow().bodies)?;
+        if rec.has_tabs() {
+            map.serialize_entry("tabs", &tabs(rec))?;
+        }
         map.end()
     }
 }
@@ -99,7 +102,11 @@ impl Serialize for NetworkRows<'_> {
         let rec = self.0;
         let mut seq = serializer.serialize_seq(Some(rec.requests.len()))?;
         for (i, r) in rec.requests.iter().enumerate() {
-            seq.serialize_element(&network_row(rec, i, r, rec.started_at))?;
+            let mut row = network_row(rec, i, r, rec.started_at);
+            if rec.has_tabs() {
+                row["tab"] = r.tab.into();
+            }
+            seq.serialize_element(&row)?;
         }
         seq.end()
     }
@@ -115,6 +122,9 @@ impl Serialize for Console<'_> {
         map.serialize_entry("total", &rec.totals.console)?;
         map.serialize_entry("fromExtensions", &rec.totals.console_from_extensions)?;
         map.serialize_entry("events", &console_events(rec))?;
+        if rec.has_tabs() {
+            map.serialize_entry("tabs", &tabs(rec))?;
+        }
         map.end()
     }
 }
@@ -124,16 +134,21 @@ struct ConsoleRows<'a>(&'a Recording);
 impl Serialize for ConsoleRows<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let rec = self.0;
-        // Failed-load messages link to their request, by Chrome's ID.
-        let requests: HashMap<&str, usize> = rec
+        // Failed-load messages link to their request, by Chrome's ID in its
+        // tab: two tabs' IDs can be alike.
+        let requests: HashMap<(u32, &str), usize> = rec
             .requests
             .iter()
             .enumerate()
-            .map(|(i, r)| (r.id.as_str(), i))
+            .map(|(i, r)| ((r.tab, r.id.as_str()), i))
             .collect();
         let mut seq = serializer.serialize_seq(Some(rec.console.len()))?;
         for (i, m) in rec.console.iter().enumerate() {
-            seq.serialize_element(&console_row(i, m, rec.started_at, &requests))?;
+            let mut row = console_row(i, m, rec.started_at, &requests);
+            if rec.has_tabs() {
+                row["tab"] = m.tab.into();
+            }
+            seq.serialize_element(&row)?;
         }
         seq.end()
     }
@@ -158,9 +173,9 @@ fn console_events(rec: &Recording) -> Vec<Value> {
         };
         json!({"kind": "page", "at": ms(at, start), "how": how, "text": text})
     };
-    for entry in &rec.timeline {
+    for (i, entry) in rec.timeline.iter().enumerate() {
         let at = entry.at();
-        let event = match entry {
+        let mut event = match entry {
             Entry::Step {
                 navigation: Some(how),
                 url,
@@ -188,6 +203,9 @@ fn console_events(rec: &Recording) -> Vec<Value> {
             }
             Entry::Note { .. } | Entry::Screenshot { .. } | Entry::ConsoleError { .. } => continue,
         };
+        if rec.has_tabs() {
+            event["tab"] = rec.entry_tab(i).into();
+        }
         events.push((at, event));
     }
     if let Some(video) = &rec.video {
@@ -328,7 +346,16 @@ fn timing_note(r: &Request) -> Option<&'static str> {
     }
 }
 
-fn console_row(index: usize, m: &ConsoleMessage, start: Millis, requests: &HashMap<&str, usize>) -> Value {
+/// The tabs of a session that followed tabs, for the panes' tab filter:
+/// `[{n, label}]`, in the order they joined.
+pub fn tabs(rec: &Recording) -> Value {
+    rec.tabs
+        .iter()
+        .map(|tab| json!({"n": tab.number, "label": tab.label()}))
+        .collect()
+}
+
+fn console_row(index: usize, m: &ConsoleMessage, start: Millis, requests: &HashMap<(u32, &str), usize>) -> Value {
     let stack: Vec<Value> = m
         .stack
         .iter()
@@ -351,7 +378,7 @@ fn console_row(index: usize, m: &ConsoleMessage, start: Millis, requests: &HashM
         "stack": stack,
         "loc": m.location.as_ref().map(|(url, line, column)| json!([url, line, column])),
         "depth": m.depth,
-        "request": m.request.as_deref().and_then(|id| requests.get(id)).map(|i| format!("request-{}", i + 1)),
+        "request": m.request.as_deref().and_then(|id| requests.get(&(m.tab, id))).map(|i| format!("request-{}", i + 1)),
         "problem": m.is_problem(),
         "target": target(m.target.as_ref()),
     })

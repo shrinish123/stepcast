@@ -28,6 +28,16 @@
   /** The query's value for `key`, or '' when it has none. */
   const param = (key) => new URLSearchParams(location.search).get(key) ?? '';
 
+  /**
+   * Whether a row of a session that followed tabs is of the tab the report
+   * shows (?tab=, which templates/tabs.js sets): rows of a session of one
+   * tab have no `tab`, and always are.
+   */
+  const ofTab = (row) => {
+    const only = Number(param('tab'));
+    return !only || row?.tab === undefined || row.tab === only;
+  };
+
   // <url-state> (the same as in templates/report.js; extension/test/url-state.test.js)
   /**
    * Sets each key of `values` in the query, taking out the empty ones.
@@ -1230,6 +1240,7 @@
         return (state.type === 'all' || r.row.cat === state.type)
           && (state.statuses.size === 0 || [...state.statuses].some((key) => st[key]))
           && (!state.ownSite || r.site === pageSite)
+          && ofTab(r.row)
           && (q === '' || matches(r, q, pattern));
       });
       if (!(state.sort === 'at' && !state.desc)) {
@@ -1573,6 +1584,8 @@
 
     showFilters();
     apply();
+    // The tab filter of a session that followed tabs (templates/tabs.js).
+    document.addEventListener('stepcast:tab', () => apply());
     playback = followPlayback(paneBox, rows, (r) => r.row.at, () => state.sort === 'at' && !state.desc);
     return {
       reveal(id) {
@@ -1906,14 +1919,14 @@
         // An event shows with its chip, whatever the levels, and leaves the
         // console's groups be.
         if (group.event) {
-          if (state.context.has(chipOf(group.event)) && (q === '' || haystack(group).includes(q))) list.push(group);
+          if (state.context.has(chipOf(group.event)) && ofTab(group.event) && (q === '' || haystack(group).includes(q))) list.push(group);
           continue;
         }
         const { row } = group;
         if (row.depth <= hiddenBelow) hiddenBelow = Infinity;
         const inClosed = row.depth > hiddenBelow;
         const repeated = failedOn && row.request && !row.problem && failedShown.has(row.request);
-        const show = !inClosed && !repeated && (state.levels.size === 0 || state.levels.has(levelOf(row))) && (q === '' || haystack(group).includes(q));
+        const show = !inClosed && !repeated && ofTab(row) && (state.levels.size === 0 || state.levels.has(levelOf(row))) && (q === '' || haystack(group).includes(q));
         if (show) {
           list.push(group);
           count += group.repeats.length;
@@ -1923,7 +1936,7 @@
       view = list;
       const total = rows.length;
       // A count only when it says something: a filter is on, or the list is cut short.
-      const filtered = state.levels.size > 0 || q !== '';
+      const filtered = state.levels.size > 0 || q !== '' || Number(param('tab')) > 0;
       shown.textContent = filtered ? `Showing ${num(count)} of ${num(total)}` : data.total > total ? `Listing ${num(total)} of ${num(data.total)}` : '';
       saveParams(byUser);
       messages.setItems(view);
@@ -1995,6 +2008,8 @@
       apply(true);
     }, rows.length));
     apply();
+    // The tab filter of a session that followed tabs (templates/tabs.js).
+    document.addEventListener('stepcast:tab', () => apply());
     playback = followPlayback(paneBox, messages, (group) => (group.event ?? group.row).at, () => true);
 
     return {

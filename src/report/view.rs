@@ -8,6 +8,7 @@ use super::model::{self, Entry, Recording, Request};
 use super::panels;
 use super::replay::{self, Packed, Replay};
 use super::text::{count, truncate};
+use crate::host::replay::ReplayMeta;
 use crate::host::video::{SESSION_ENDED, VIDEO_FILE};
 use crate::protocol::{Element, Millis, Navigation, NavigationSource, StepKind};
 use askama::Template;
@@ -89,6 +90,14 @@ const PANELS_SCRIPT: &str = include_str!("../../templates/panels.js");
 const PANELS_STYLE: &str = include_str!("../../templates/panels.css");
 /// "Copy for agent": puts the session's brief on the clipboard.
 const AGENT_SCRIPT: &str = include_str!("../../templates/agent.js");
+/// The tab filter and the players' tab in front, in a report of a session
+/// that followed tabs, and only there.
+const TABS_SCRIPT: &str = include_str!("../../templates/tabs.js");
+/// How the Info pane names each tab of a session that followed tabs.
+const TAB_NAMES: [&str; model::MAX_TABS] = [
+    "Tab 1", "Tab 2", "Tab 3", "Tab 4", "Tab 5", "Tab 6", "Tab 7", "Tab 8", "Tab 9", "Tab 10", "Tab 11",
+    "Tab 12", "Tab 13", "Tab 14", "Tab 15", "Tab 16",
+];
 
 /// `'sha256-…'` for a script, as a Content-Security-Policy names it.
 fn script_hash(script: &str) -> String {
@@ -223,6 +232,19 @@ pub struct ReportPage<'a> {
     pub unredacted: bool,
     /// The markdown "Copy for agent" copies; see [`super::brief`].
     pub brief: String,
+    /// For a session that followed tabs, `{tabs, spans}` for
+    /// templates/tabs.js as JSON safe in a `<script>` (see [`tabs_data`]);
+    /// `None` for a session of one tab, whose report is as before.
+    pub tabs_data: Option<String>,
+    /// The packed replays of the tabs after the first, which play over its
+    /// replay while they are in front.
+    pub tab_replays: Vec<TabReplay>,
+}
+
+/// A followed tab's packed replay.
+pub struct TabReplay {
+    pub tab: u32,
+    pub events: Packed,
 }
 
 pub struct TimelineRow {
@@ -249,6 +271,8 @@ pub struct TimelineRow {
     /// The element as a short selector, after the title: `button#go`,
     /// `[data-testid=pay]`; empty when the element has neither.
     pub selector: String,
+    /// Its tab, for the tab filter, in a session that followed tabs.
+    pub tab: Option<u32>,
 }
 
 /// A problem's mark under the replay's position bar: when, what, and the
@@ -271,6 +295,8 @@ pub struct ShotFrame {
     pub label: String,
     /// A note's screenshot, which the budget does not thin out.
     pinned: bool,
+    /// The tab it shows, in a session that followed tabs.
+    pub tab: Option<u32>,
 }
 
 impl<'a> ReportPage<'a> {
@@ -323,9 +349,11 @@ impl<'a> ReportPage<'a> {
             open_at: opening_at(rec, None),
             replay: None,
             video: None,
-            info: super::info::groups(rec),
+            info: tab_info(rec, super::info::groups(rec)),
             stage_ratio: stage_ratio(&rec.environment),
             brief: super::brief::brief(rec, None),
+            tabs_data: rec.has_tabs().then(|| tabs_data(rec)),
+            tab_replays: Vec::new(),
         }
     }
 
@@ -362,7 +390,9 @@ impl<'a> ReportPage<'a> {
                 let meta = rec.replay.as_ref();
                 let whole = packed.skipped == 0
                     && meta.is_none_or(|meta| meta.stopped_at.is_none() && meta.broken_segments == 0);
-                if whole {
+                // With other tabs, the screenshots stay until every tab has
+                // its replay (see with_tab_replays).
+                if whole && !rec.has_tabs() {
                     self.drop_shots();
                 }
                 self.notices.extend(replay_notices(rec, &packed));
@@ -378,6 +408,51 @@ impl<'a> ReportPage<'a> {
             Replay::Unreadable(why) => self
                 .notices
                 .push(format!("The page replay is not included: {why}.")),
+        }
+        self
+    }
+
+    /// Adds the replays of the tabs after the first of a session that
+    /// followed tabs, as [`replay::load_file`] read them, after the first
+    /// tab's ([`Self::with_replay`]), which they play over: without it they
+    /// are not shown. Once every tab has its whole replay, the screenshots
+    /// are left out, as they are for a session of one tab.
+    pub fn with_tab_replays(mut self, rec: &Recording, replays: Vec<(u32, Replay)>) -> Self {
+        let whole = |packed: &Packed, meta: Option<&ReplayMeta>| {
+            packed.skipped == 0 && meta.is_none_or(|meta| meta.stopped_at.is_none() && meta.broken_segments == 0)
+        };
+        let mut every_whole = self.replay.as_ref().is_some_and(|packed| whole(packed, rec.replay.as_ref()));
+        let mut shown = 0;
+        for (tab, replay) in replays {
+            let name = rec.tab(tab).map_or_else(|| format!("Tab {tab}"), model::Tab::label);
+            match replay {
+                Replay::None => every_whole = false,
+                Replay::Packed(packed) if self.replay.is_some() => {
+                    every_whole &= whole(&packed, rec.tab(tab).and_then(|t| t.replay.as_ref()));
+                    shown += 1;
+                    self.tab_replays.push(TabReplay { tab, events: packed });
+                }
+                Replay::Packed(_) => {
+                    every_whole = false;
+                    self.notices.push(format!(
+                        "The replay of {name} is not shown: the first tab has none to play it over."
+                    ));
+                }
+                Replay::TooLarge { .. } => {
+                    every_whole = false;
+                    self.notices.push(format!(
+                        "The replay of {name} does not fit in this report beside the others. It is in the session folder's {}.",
+                        crate::host::replay::tab_replay_file(tab)
+                    ));
+                }
+                Replay::Unreadable(why) => {
+                    every_whole = false;
+                    self.notices.push(format!("The replay of {name} is not included: {why}."));
+                }
+            }
+        }
+        if every_whole && rec.has_tabs() && shown + 1 == rec.tabs.len() {
+            self.drop_shots();
         }
         self
     }
@@ -421,7 +496,10 @@ impl<'a> ReportPage<'a> {
                 relative(end, start)
             ));
         }
-        self.drop_shots();
+        // A video films the first tab only: the other tabs keep their screenshots.
+        if !rec.has_tabs() {
+            self.drop_shots();
+        }
         self.video = Some(VideoView {
             src,
             offset: (video.started_at - start).round() as i64,
@@ -443,6 +521,10 @@ impl<'a> ReportPage<'a> {
         data += AGENT_SCRIPT.len() + self.brief.len();
         if let Some(replay) = &self.replay {
             data += replay.embedded_len() + RRWEB_REPLAY.len() + RRWEB_STYLE.len() + PLAYER_SCRIPT.len();
+        }
+        data += self.tab_replays.iter().map(|r| r.events.embedded_len()).sum::<usize>();
+        if let Some(tabs) = &self.tabs_data {
+            data += tabs.len() + TABS_SCRIPT.len();
         }
         let without = PAGE_OVERHEAD + shots + data as u64;
         let video = match &self.video {
@@ -534,6 +616,10 @@ impl ReportPage<'_> {
 
     fn agent_script(&self) -> &'static str {
         AGENT_SCRIPT
+    }
+
+    fn tabs_script(&self) -> &'static str {
+        TABS_SCRIPT
     }
 
     /// The brief as a JSON string, safe inside a `<script>` element: no
@@ -653,6 +739,12 @@ impl ReportPage<'_> {
         } else {
             &SCRIPT_HASHES
         };
+        // Only a report of a session that followed tabs runs the tabs' script.
+        let tabs = if self.tabs_data.is_some() {
+            format!(" {}", script_hash(TABS_SCRIPT))
+        } else {
+            String::new()
+        };
         // The page's own fonts are embedded. The replay's images and fonts
         // are too, and the player shows each from a blob: URL it makes once;
         // it empties every other URL in the replay, so nothing is fetched
@@ -663,7 +755,7 @@ impl ReportPage<'_> {
             "data:"
         };
         format!(
-            "default-src 'none'; img-src {local}; font-src {local};{media} style-src 'unsafe-inline'; script-src {scripts}; \
+            "default-src 'none'; img-src {local}; font-src {local};{media} style-src 'unsafe-inline'; script-src {scripts}{tabs}; \
              base-uri 'none'; form-action 'none'"
         )
     }
@@ -939,10 +1031,18 @@ fn console_id(index: usize) -> String {
 fn timeline(rec: &Recording) -> Vec<TimelineRow> {
     let start = rec.started_at;
     let mut number = 0;
-    // A step shows its page only when it is not the one already shown.
-    let mut page = rec.url.as_str();
+    // A step shows its page only when it is not the one already shown:
+    // each tab's own, in a session that followed tabs.
+    let mut pages: HashMap<u32, &str> = HashMap::from([(model::FIRST_TAB, rec.url.as_str())]);
     let mut rows = Vec::with_capacity(rec.timeline.len());
-    for entry in &rec.timeline {
+    for (index, entry) in rec.timeline.iter().enumerate() {
+        let of_tab = rec.entry_tab(index);
+        let tab = rec.has_tabs().then_some(of_tab);
+        let mut page = pages
+            .get(&of_tab)
+            .copied()
+            .or_else(|| rec.tab(of_tab).map(|t| t.url.as_str()))
+            .unwrap_or_default();
         let plain = |marker: &str, class, title: String| TimelineRow {
             at: (entry.at() - start).round() as i64,
             time: relative(entry.at(), start),
@@ -955,6 +1055,7 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
             typed: None,
             title_after: String::new(),
             selector: String::new(),
+            tab,
         };
         let row = match entry {
             Entry::Step {
@@ -970,9 +1071,12 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
                 number += 1;
                 let mut typed = None;
                 let mut title_after = String::new();
-                let (title, full_title) = match navigation {
-                    Some(navigation) => (describe_navigation(*navigation, *source, url, page), None),
-                    None => {
+                let switched = (*kind == StepKind::Switch).then(|| rec.tab(of_tab)).flatten();
+                let (title, full_title) = match (navigation, switched) {
+                    (Some(navigation), _) => (describe_navigation(*navigation, *source, url, page), None),
+                    // The tab named as the tab filter names it.
+                    (None, Some(switched)) => (format!("Switched to {}", switched.label()), None),
+                    (None, None) => {
                         let full = describe_step_named(
                             *kind,
                             element,
@@ -1019,7 +1123,7 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
                     detail,
                     typed,
                     title_after,
-                    selector: if navigation.is_some() {
+                    selector: if navigation.is_some() || *kind == StepKind::Switch {
                         String::new()
                     } else {
                         element_selector(element)
@@ -1033,14 +1137,88 @@ fn timeline(rec: &Recording) -> Vec<TimelineRow> {
             // A page change no step of the person's made (a redirect, an app
             // moving on) is not a step; one a click made is that click's.
             Entry::Navigation { url, .. } => {
-                page = url;
+                pages.insert(of_tab, url);
                 continue;
             }
             Entry::Screenshot { .. } | Entry::ConsoleError { .. } | Entry::FailedRequest { .. } => continue,
         };
+        pages.insert(of_tab, page);
         rows.push(row);
     }
     rows
+}
+
+/// What templates/tabs.js reads of a session that followed tabs, as JSON
+/// safe inside a `<script>`: the tabs, `[{n, label}]`, and which was in
+/// front from when, `[{at, tab}]` in ms after the recording started: the
+/// first tab to begin with, then the tab of each switch step.
+fn tabs_data(rec: &Recording) -> String {
+    let start = rec.started_at;
+    let mut spans = vec![serde_json::json!({"at": 0, "tab": model::FIRST_TAB})];
+    for (index, entry) in rec.timeline.iter().enumerate() {
+        if let Entry::Step {
+            kind: StepKind::Switch,
+            ..
+        } = entry
+        {
+            spans.push(serde_json::json!({
+                "at": (entry.at() - start).max(0.0).round() as i64,
+                "tab": rec.entry_tab(index),
+            }));
+        }
+    }
+    serde_json::json!({"tabs": panels::tabs(rec), "spans": spans})
+        .to_string()
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+}
+
+/// The Info pane's groups, with a group of the tabs for a session that
+/// followed tabs: each tab's title or address, when it was opened and by
+/// which tab, and when it closed.
+fn tab_info(rec: &Recording, mut groups: Vec<super::info::InfoGroup>) -> Vec<super::info::InfoGroup> {
+    if !rec.has_tabs() {
+        return groups;
+    }
+    let start = rec.started_at;
+    let rows = rec
+        .tabs
+        .iter()
+        .filter_map(|tab| {
+            let label = TAB_NAMES.get(usize::try_from(tab.number).ok()?.checked_sub(1)?)?;
+            let name = [tab.title.as_str(), tab.final_url.as_deref().unwrap_or_default(), tab.url.as_str()]
+                .into_iter()
+                .find(|text| !text.is_empty())
+                .unwrap_or("Untitled");
+            let mut said = Vec::new();
+            if tab.number != model::FIRST_TAB {
+                said.push(match tab.opener {
+                    Some(opener) => format!("Opened at {} by tab {opener}", relative(tab.opened_at, start)),
+                    None => format!("Added at {}", relative(tab.opened_at, start)),
+                });
+            }
+            if let Some(closed) = tab.closed_at {
+                said.push(format!("closed at {}", relative(closed, start)));
+            }
+            Some(super::info::InfoRow {
+                label,
+                value: truncate(name, MAX_HEADER_URL),
+                detail: (!said.is_empty()).then(|| said.join(", ")),
+                code: false,
+            })
+        })
+        .collect();
+    let at = groups.len().min(1);
+    groups.insert(
+        at,
+        super::info::InfoGroup {
+            title: "Tabs",
+            id: None,
+            rows,
+        },
+    );
+    groups
 }
 
 /// The failed requests and console errors, for the replay's position bar.
@@ -1077,7 +1255,7 @@ fn shot_frames(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<Sh
     let start = rec.started_at;
     let mut frames: Vec<ShotFrame> = Vec::new();
     let mut by_file: HashMap<&str, usize> = HashMap::new();
-    for entry in &rec.timeline {
+    for (index, entry) in rec.timeline.iter().enumerate() {
         let Entry::Screenshot {
             label,
             file,
@@ -1087,6 +1265,7 @@ fn shot_frames(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<Sh
         else {
             continue;
         };
+        let tab = rec.has_tabs().then(|| rec.entry_tab(index));
         let at = (entry.at() - start).round() as i64;
         if let Some(&n) = by_file.get(file.as_str()) {
             frames[n].times.push_str(&format!(" {at}"));
@@ -1108,6 +1287,7 @@ fn shot_frames(rec: &Recording, image: &dyn Fn(&str) -> Option<Image>) -> Vec<Sh
                 shot_label(label)
             },
             pinned: label == NOTE_LABEL,
+            tab,
         });
     }
     frames
