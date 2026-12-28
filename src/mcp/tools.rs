@@ -943,9 +943,8 @@ pub fn definitions() -> Vec<ToolDef> {
                 "Returns what happened, in order: clicks, inputs and submits (with the element's role, \
                  accessible name, test id, id, tag and placeholder, and the value typed, already \
                  redacted), page changes that were steps of their own, notes, other page \
-                 navigations and the page's own named events (kind `event`, with `name` and, when \
-                 it gave some, `data` as JSON text). The first of identical steps in a row has \
-                 `repeats`, how many there are. A page change no click, input or submit caused (an address typed, back \
+                 navigations and the page's named events (`event`: `name`, `data`). The first of \
+                 identical steps in a row has `repeats`, their count. A page change no click, input or submit caused (an address typed, back \
                  or forward, a reload, a page the app opened by itself) is a step of kind `navigate`, \
                  with `url` (where it went, after any redirect while its screenshot waited) and \
                  `navigation`: open, back, forward or reload, and `source` when Chrome said how the \
@@ -964,7 +963,7 @@ pub fn definitions() -> Vec<ToolDef> {
                  of failed requests and console errors that came before the next item; see get_request \
                  and get_console) and `suggested_locator`, a Playwright locator guessed from the \
                  element (getByTestId, then getByRole with the name, then getByPlaceholder, then \
-                 getByText): a suggestion to check, not a guarantee. {PAGED} {UNTRUSTED_NOTE}"
+                 getByText): a suggestion to check. {PAGED} {UNTRUSTED_NOTE}"
             ),
             input_schema: object(
                 json!({
