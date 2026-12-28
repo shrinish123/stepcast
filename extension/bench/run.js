@@ -71,6 +71,10 @@ function parseArgs(argv) {
       case '--profile': options.profile = true; break;
       case '--count-events': options.countEvents = true; break;
       case '--chrome-arg': options.chromeArgs.push(take()); break;
+      // Tabs recorded at once: the page opens the others (window.open, as a popup or a link would).
+      case '--tabs': options.tabs = Number(take()); break;
+      // How the others are recorded: `follow` (one recording, --follow-tabs) or `separate` (a start each, as before it).
+      case '--tab-start': options.tabStart = take(); break;
       default: throw new Error(`unknown argument ${flag}`);
     }
   }
@@ -316,11 +320,26 @@ async function open({ options, scenario, mode, variant, dir, server, index, runn
   // What the start costs the page (the first snapshot, injecting the scripts) is counted on its own.
   await page.evaluate('window.__benchReset()');
   let started = null;
-  if (mode === 'on' || mode === 'video') {
+  const recording = mode === 'on' || mode === 'video';
+  const follow = recording && (options.tabs ?? 1) > 1 && options.tabStart !== 'separate';
+  if (recording) {
     const matched = `${server.url.replace('http://', '')}/${scenario}.html`;
-    started = await cli(options.host, home, ['start', '--match', matched, ...(mode === 'video' ? ['--video'] : [])]);
+    started = await cli(options.host, home, ['start', '--match', matched, ...(mode === 'video' ? ['--video'] : []), ...(follow ? ['--follow-tabs'] : [])]);
     if (!started.ok) throw new Error(`stepcast start failed: ${started.out}`);
   }
+  // The other tabs, opened by the page, so a recording that follows tabs records them.
+  for (let n = 2; n <= (options.tabs ?? 1); n += 1) {
+    const opened = findTarget(cdp, (t) => t.type === 'page' && t.url.includes(`?tab=${n}`));
+    await page.send('Runtime.evaluate', { expression: `window.open(location.pathname + '?tab=${n}', '_blank')`, userGesture: true });
+    if (!(await opened)) throw new Error(`tab ${n} did not open`);
+    if (recording && !follow) {
+      const each = await cli(options.host, home, ['start', '--match', `?tab=${n}`]);
+      if (!each.ok) throw new Error(`stepcast start of tab ${n} failed: ${each.out}`);
+    }
+    await sleep(500);
+  }
+  // The scenario drives the first tab, in front again.
+  if ((options.tabs ?? 1) > 1) await cdp.send('Target.activateTarget', { targetId });
   await sleep(1500);
   return { cdp, child, page, sw, home, statsFile, url, targetId };
 }
