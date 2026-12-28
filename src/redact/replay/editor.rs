@@ -83,6 +83,11 @@ const MAX_SETTLE_VISITS: usize = 1 << 16;
 /// nodes are redacted on their own, as nodes outside editors are.
 const MAX_JOINED: usize = 1 << 20;
 
+/// The most elements a document makes editors by changing their attributes
+/// whose nodes are put in order then: each costs a pass over the page's
+/// nodes. Past it, an element made an editor holds its text per node.
+const MAX_ADOPTED: u32 = 64;
+
 /// A map by node id. rrweb numbers the nodes itself, from 1 up, so the ids
 /// need no hash that resists chosen keys: a multiply spreads them, at a
 /// fraction of the default's cost, which these maps pay for every node an
@@ -144,6 +149,9 @@ pub(super) struct Edits {
     /// What was held when the page was lost track of (a lost batch), read
     /// then, to go out with the next settled text.
     lost: Vec<Settling>,
+    /// How many elements made editors by an attribute change were put in
+    /// order ([`ReplayPage::adopt_editor`]).
+    adopted: u32,
 }
 
 /// Where a node is among its parent's children, and where its own are.
@@ -683,6 +691,51 @@ impl ReplayPage {
             node = self.nodes.get(&current).and_then(|placed| placed.parent);
         }
         found
+    }
+
+    /// Puts in order what is already in the element `editor`, which a
+    /// change to its attributes made an editor, so text added among it later
+    /// is read in context. rrweb numbers the nodes of a snapshot in document
+    /// order, so the order of their ids is the page's. The tags of the
+    /// elements in it are not known, so each counts as a line of its own:
+    /// their text, shown as page text before, is not joined. Up to
+    /// [`MAX_ADOPTED`] per document, and [`MAX_SETTLE_VISITS`] nodes each.
+    pub(super) fn adopt_editor(&mut self, editor: u64) {
+        if self.edits.adopted >= MAX_ADOPTED {
+            return;
+        }
+        self.edits.adopted += 1;
+        let mut children: ById<Vec<u64>> = ById::default();
+        for (&id, placed) in &self.nodes {
+            if let Some(parent) = placed.parent {
+                children.entry(parent).or_default().push(id);
+            }
+        }
+        let mut stack = vec![(editor, 0usize)];
+        let mut visits = 0;
+        // Each parent's children are taken once: a loop ends there.
+        while let Some((parent, depth)) = stack.pop() {
+            let Some(mut kids) = children.remove(&parent) else {
+                continue;
+            };
+            kids.sort_unstable();
+            for kid in kids {
+                visits += 1;
+                if visits > MAX_SETTLE_VISITS {
+                    return;
+                }
+                self.edits.note_child(parent, kid);
+                if matches!(
+                    self.nodes.get(&kid).map(|placed| placed.node),
+                    Some(Node::Element(_))
+                ) {
+                    self.edits.blocks.insert(kid);
+                }
+                if depth + 1 < super::MAX_DEPTH {
+                    stack.push((kid, depth + 1));
+                }
+            }
+        }
     }
 
     /// The outermost editors, for reading each whole once.

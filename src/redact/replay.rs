@@ -240,6 +240,20 @@ const IMAGE_ATTRIBUTES: [&str; 8] = [
     "data",
 ];
 
+/// Attributes whose text the page shows, or reads out, as an element's own
+/// text: stars inside a masked element, as its text is.
+const TEXT_ATTRIBUTES: [&str; 9] = [
+    "title",
+    "alt",
+    "placeholder",
+    "label",
+    "aria-label",
+    "aria-description",
+    "aria-placeholder",
+    "aria-roledescription",
+    "aria-valuetext",
+];
+
 /// Input types whose `value` is the label the button shows, not something typed.
 const BUTTON_INPUT_TYPES: [&str; 4] = ["button", "submit", "reset", "image"];
 
@@ -409,7 +423,8 @@ const MAX_NODES: usize = 500_000;
 /// nothing for them: a node cut off is masked, and so is one not known, and
 /// changes to either are left out or masked. What is known of the
 /// forgotten form fields goes with them (a field not known is masked);
-/// marks and editors are kept whole, so an element moved back keeps them.
+/// marks and editors are kept, so an element moved back keeps them, up to
+/// the newest [`MAX_FORGOTTEN_MARKS`] of nodes no longer known.
 /// If the document itself is still that large, the page is lost track of,
 /// as when events were lost, until the next full snapshot.
 #[derive(Debug)]
@@ -472,6 +487,11 @@ const MAX_REPLACED: usize = 64;
 /// Removed secret fields remembered by node id, for when the page puts one
 /// back: a page removes this many secret fields only in a loop.
 const MAX_SECRET_REMOVED: usize = 1 << 16;
+
+/// How many marks and editors are kept for nodes the page no longer has:
+/// the newest, as rrweb numbers nodes as it meets them. A node moved back
+/// keeps its mark or editor as long as it is one of them.
+const MAX_FORGOTTEN_MARKS: usize = 1 << 16;
 
 /// A secret field the page removed.
 #[derive(Debug, Clone)]
@@ -588,8 +608,37 @@ impl ReplayPage {
         // The text held in editors goes too: a node swept is masked anyway.
         // The secret fields removed stay, as marks do.
         self.edits.retain(|id| nodes.contains_key(&id));
+        self.prune_marks();
         if self.too_large() {
             self.lose_track();
+        }
+    }
+
+    /// Bounds the marks and editors of nodes the page no longer has (swept,
+    /// or only ever seen in an add whose parent was not known) to the newest
+    /// [`MAX_FORGOTTEN_MARKS`] of each. Those of nodes it has all stay.
+    fn prune_marks(&mut self) {
+        let nodes = &self.nodes;
+        for set in [&mut self.marked, &mut self.editors] {
+            let mut forgotten: Vec<u64> = set.iter().copied().filter(|id| !nodes.contains_key(id)).collect();
+            if forgotten.len() <= MAX_FORGOTTEN_MARKS {
+                continue;
+            }
+            let cut = forgotten.len() - MAX_FORGOTTEN_MARKS;
+            forgotten.select_nth_unstable(cut);
+            for id in &forgotten[..cut] {
+                set.remove(id);
+            }
+        }
+    }
+
+    /// Bounds the marks and editors of forgotten nodes once there are more
+    /// than the page's nodes and twice [`MAX_FORGOTTEN_MARKS`], so each
+    /// prune is paid for by as many notes.
+    fn note_kept(&mut self) {
+        let limit = self.nodes.len() + 2 * MAX_FORGOTTEN_MARKS;
+        if self.marked.len() > limit || self.editors.len() > limit {
+            self.prune_marks();
         }
     }
 
@@ -648,6 +697,7 @@ impl ReplayPage {
                 stack.extend(children.iter().map(|child| (child, depth + 1)));
             }
         }
+        self.note_kept();
     }
 
     /// Whether a full snapshot was read, so changes to it can be.
@@ -1176,6 +1226,8 @@ impl Redactor {
             }
             (_, "_csstext") => Some(self.counting(!masked, |r| r.redact_css_owned(text))),
             (_, "style") => Some(self.redact_css_owned(text)),
+            // What a masked element says of itself is masked, as its text is.
+            _ if masked && TEXT_ATTRIBUTES.contains(&name) => Some(self.mask_text(&text)),
             (_, "srcset") => self.redact_srcset(&text, tag == Tag::Image),
             // A `javascript:` URL is code.
             _ if URL_ATTRIBUTES.contains(&name) && is_javascript_url(&text) => None,
@@ -1818,8 +1870,13 @@ impl Redactor {
                     _ => tag,
                 };
                 page.update_field(id, &attributes);
+                // An element made an editor: what is in it is put in order.
                 if is_editor(&attributes) {
+                    let was = page.in_editor(id);
                     page.editors.insert(id);
+                    if !was {
+                        page.adopt_editor(id);
+                    }
                 }
                 // A `value` changed by a script follows what is typed (React
                 // keeps the attribute in step with every keystroke): masked
@@ -4848,5 +4905,138 @@ mod tests {
                 removing * 1e6 / m as f64
             );
         }
+    }
+
+    #[test]
+    fn adv8_what_a_marked_element_says_of_itself_is_masked() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let words = json!({"title": "SECRET_TITLE", "alt": "SECRET_ALT", "aria-label": "SECRET_ARIA",
+            "placeholder": "SECRET_PH", "class": "card"});
+        let out = redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![
+                element(
+                    10,
+                    "div",
+                    json!({"data-stepcast-mask": ""}),
+                    vec![element(11, "img", words.clone(), vec![])],
+                ),
+                element(20, "div", words.clone(), vec![]),
+            ]),
+        );
+        let body = &out["data"]["node"]["childNodes"][1]["childNodes"][1]["childNodes"];
+        let inner = &body[0]["childNodes"][0]["attributes"];
+        assert_eq!(inner["title"], "************", "{out}");
+        assert_eq!(inner["alt"], "**********");
+        assert_eq!(inner["aria-label"], "***********");
+        assert_eq!(inner["placeholder"], "*********");
+        assert_eq!(inner["class"], "card", "other attributes are kept");
+        // Outside a mark, they are shown.
+        assert_eq!(body[1]["attributes"]["title"], "SECRET_TITLE");
+        // Changed later, inside the mark and out.
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({"attributes": [
+                {"id": 11, "attributes": {"title": "SECRET_LATER"}},
+                {"id": 20, "attributes": {"title": "shown later"}},
+            ]})),
+        );
+        assert!(!out.to_string().contains("SECRET_LATER"), "{out}");
+        assert!(out.to_string().contains("shown later"), "{out}");
+    }
+
+    #[test]
+    fn adv8_marks_and_editors_of_nodes_no_longer_known_are_bounded() {
+        let mut page = ReplayPage::new();
+        // Adds whose parents are not known, each marked and an editor: what
+        // they say of their nodes is kept, but not without end.
+        let total = 3 * MAX_FORGOTTEN_MARKS as u64;
+        for id in 1..=total {
+            let add = json!({"node": {"type": 2, "id": id, "tagName": "div",
+                "attributes": {"data-stepcast-mask": "", "contenteditable": "true"}}});
+            page.note_left_out(add.as_object().expect("object"));
+        }
+        let limit = 2 * MAX_FORGOTTEN_MARKS + 1;
+        assert!(page.marked.len() <= limit, "{}", page.marked.len());
+        assert!(page.editors.len() <= limit, "{}", page.editors.len());
+        // The newest are kept.
+        assert!(page.marked.contains(&total) && page.editors.contains(&total));
+        assert!(!page.marked.contains(&1) && !page.editors.contains(&1));
+    }
+
+    #[test]
+    fn adv8_a_marked_element_moved_back_stays_marked_after_a_sweep() {
+        // The guarantee pruning keeps: a mark of a node swept stays while it
+        // is among the newest.
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::with_max_nodes(40);
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                10,
+                "div",
+                json!({"data-stepcast-mask": ""}),
+                vec![text(11, "x")],
+            )]),
+        );
+        redact(
+            &mut r,
+            &mut page,
+            mutation(json!({"removes": [{"parentId": 4, "id": 10}]})),
+        );
+        // Churn past the limit, so the removed element is swept.
+        for round in 0..4 {
+            redact(&mut r, &mut page, mutation(churn(1000 + round * 100, 20)));
+        }
+        assert!(!page.nodes.contains_key(&10), "swept");
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation(json!({"adds": [{"parentId": 4, "nextId": null,
+                "node": element(10, "div", json!({}), vec![text(12, "SECRET_BACK")])}]})),
+        );
+        assert!(!out.to_string().contains("SECRET_BACK"), "{out}");
+    }
+
+    #[test]
+    fn adv8_an_element_made_an_editor_later_reads_its_nodes_in_order() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                20,
+                "div",
+                json!({}),
+                vec![text(22, "a"), text(24, "b")],
+            )]),
+        );
+        // Made an editor, then a key and its value typed into its two nodes.
+        redact(
+            &mut r,
+            &mut page,
+            mutation_at(
+                2000,
+                json!({"attributes": [{"id": 20, "attributes": {"contenteditable": "true"}}]}),
+            ),
+        );
+        let typed = redact(
+            &mut r,
+            &mut page,
+            mutation_at(
+                2100,
+                json!({"texts": [{"id": 22, "value": "password="}, {"id": 24, "value": "LXGzbUxmwqH"}]}),
+            ),
+        );
+        assert!(!typed.to_string().contains("LXGz"), "held: {typed}");
+        let settled = r.settle_replay_edits(&mut page, f64::INFINITY).expect("settled");
+        let shown: String = texts_of(&settled).into_iter().map(|(_, t)| t).collect();
+        assert!(!shown.contains("LXGz"), "{shown}");
+        assert!(shown.contains("password="), "{shown}");
     }
 }
