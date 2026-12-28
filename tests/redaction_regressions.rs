@@ -1314,3 +1314,40 @@ fn misspelt_aadhaar_in_prose_without_a_separator() {
         assert_eq!(text(kept), kept);
     }
 }
+
+#[test]
+fn a_private_key_pasted_into_a_note() {
+    let key = "0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
+    for (field, value) in [
+        ("note", key.to_string()),
+        ("userNotes", key.trim_start_matches("0x").to_string()),
+        ("memo", format!(" {key} ")),
+        ("comments", key.to_uppercase().replacen("0X", "0x", 1)),
+        ("description", key.to_string()),
+    ] {
+        let mut r = Redactor::new();
+        let mut out = json!({ field: value });
+        r.redact_json(&mut out);
+        assert_eq!(out[field], MASK, "{field}");
+        // Remembered, like any other masked value.
+        assert_eq!(
+            r.redact_text(&format!("key {}", value.trim())),
+            "key [redacted]",
+            "{field}"
+        );
+    }
+    // Hashes keep their 64 hex digits, under their own keys or inside words.
+    for kept in [
+        json!({"hash": key, "sha256": key, "txHash": key, "digest": key, "id": key}),
+        json!({"note": format!("tx {key} confirmed")}),
+        json!({"note": &key[..65]}),
+        json!({"note": format!("{key}0")}),
+        json!({"keynoteTitle": key}),
+    ] {
+        assert_eq!(json(kept.clone()), kept);
+    }
+    let mut off = Redactor::off();
+    let mut kept = json!({"note": key});
+    off.redact_json(&mut kept);
+    assert_eq!(kept, json!({"note": key}));
+}

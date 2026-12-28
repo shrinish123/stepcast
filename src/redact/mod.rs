@@ -165,6 +165,8 @@ struct FieldKey {
     facts: rules::KeyFacts,
     /// [`is_url_key`].
     url: bool,
+    /// [`is_note_key`].
+    note: bool,
 }
 
 impl Redactor {
@@ -469,6 +471,7 @@ impl Redactor {
         known(&mut self.known_keys, key, || FieldKey {
             facts: rules::KeyFacts::of(key, KeyContext::Data),
             url: is_url_key(key),
+            note: is_note_key(key),
         })
     }
 
@@ -505,7 +508,7 @@ impl Redactor {
         if self.off {
             return;
         }
-        let FieldKey { facts, url } = self.field_key(key);
+        let FieldKey { facts, url, note } = self.field_key(key);
         match child {
             Value::Number(n) if is_card_number_value(n) => self.mask_leaf(child, Recall::IfTokenLike),
             Value::Number(_) if facts.counter => {}
@@ -532,6 +535,10 @@ impl Redactor {
             }
             Value::Number(n) if facts.shaped && rules::is_shaped_secret(key, &n.to_string()) => {
                 self.mask_leaf(child, Recall::IfTokenLike)
+            }
+            // A private key pasted into a note: `{"note": "0x4c08…"}`.
+            Value::String(text) if note && is_hex_key(text.trim()) => {
+                *text = self.mask_as(text, Recall::IfTokenLike)
             }
             _ => self.redact_value(child),
         }
@@ -1383,6 +1390,28 @@ fn is_url_key(key: &str) -> bool {
     lower.ends_with("url")
         || lower.ends_with("uri")
         || ["href", "referrer", "referer"].contains(&lower.as_str())
+}
+
+/// Keys of free text a person writes: `note`, `userNotes`, `memo`,
+/// `comment`, `remarks`, `description`. A value that is nothing but 64 hex
+/// digits there is a pasted private key (an Ethereum one, say) rather than a
+/// hash: a hash comes under `hash`, `sha256`, `digest` or `id`, which keep it.
+fn is_note_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    let name = lower.trim_end_matches('s');
+    ["note", "memo", "comment", "remark"]
+        .iter()
+        .any(|word| name.ends_with(word))
+        || ["description", "desc"].contains(&name)
+}
+
+/// 64 hex digits, alone, with or without `0x`: the shape of a 256-bit private key.
+fn is_hex_key(text: &str) -> bool {
+    let digits = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    digits.len() == 64 && digits.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 #[cfg(test)]
