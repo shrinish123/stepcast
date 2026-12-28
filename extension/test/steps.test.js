@@ -1788,43 +1788,58 @@ test('a long label is read whole for secrets: a cut for showing never hides "pas
 /** A message the page posted to its own window. */
 const post = (page, data, { source = page.window, trusted = true } = {}) =>
   page.window.dispatch('message', { type: 'message', isTrusted: trusted, source, data });
+/** Past the task the messages are read in. */
+const read = () => new Promise((resolve) => setTimeout(resolve, 5));
 const customSent = (page) => page.sent.filter((m) => m.stepcast === 'custom').map((m) => [m.custom, m.text, m.data]);
 
-test('the page’s own logs and events are sent while recording, and not after', () => {
+test('the page’s own logs and events are sent while recording, and not after', async () => {
   const page = loadPage();
   post(page, { stepcast: 'log', message: 'cart loaded', data: { items: 2 } });
   post(page, { stepcast: 'event', name: 'checkout' });
+  // Not while the page's own listeners are still to hear them.
+  assert.deepEqual(customSent(page), []);
+  await read();
   assert.deepEqual(customSent(page), [
     ['log', 'cart loaded', '{"items":2}'],
     ['event', 'checkout', null],
   ]);
   page.context.__stepcastDisarm();
   post(page, { stepcast: 'log', message: 'after' });
+  await read();
   assert.equal(customSent(page).length, 2);
 });
 
-test('only this window’s own posted messages are read', () => {
+test('a disarm sends what was posted and not read yet', () => {
   const page = loadPage();
-  let read = 0;
+  post(page, { stepcast: 'event', name: 'last' });
+  page.context.__stepcastDisarm();
+  assert.deepEqual(customSent(page), [['event', 'last', null]]);
+});
+
+test('only this window’s own posted messages are read', async () => {
+  const page = loadPage();
+  let reads = 0;
   const event = (isTrusted, source) => ({
     type: 'message',
     isTrusted,
     source,
     get data() {
-      read += 1;
+      reads += 1;
       return { stepcast: 'log', message: 'x' };
     },
   });
   // A made-up event's data is the page's own object, and another window's message is not the page's.
   page.window.dispatch('message', event(false, page.window));
   page.window.dispatch('message', event(true, {}));
-  assert.equal(read, 0);
+  await read();
+  assert.equal(reads, 0);
   assert.deepEqual(customSent(page), []);
   for (const data of [null, 'text', 7, {}, { stepcast: 'step' }, { stepcast: 'event' }, { stepcast: 'log' }]) post(page, data);
+  await read();
   assert.deepEqual(customSent(page), []);
 });
 
-test('text and data are sent whole or not at all, and well formed', () => {
+test('text and data are sent whole or not at all, and well formed', async () => {
   const page = loadPage();
   const cycle = {};
   cycle.self = cycle;
@@ -1834,6 +1849,7 @@ test('text and data are sent whole or not at all, and well formed', () => {
   post(page, { stepcast: 'log', message: 'big', data: { token: 'x'.repeat(5000) } });
   post(page, { stepcast: 'log', message: 'cycle', data: cycle });
   post(page, { stepcast: 'log', message: `${'a'.repeat(499)}\u{1f600} \ud800`, data: { 'k\ud800': ['\udc00', '\u{1f600}', '\\ud800'] } });
+  await read();
   const sent = customSent(page);
   assert.equal(sent[0][1], straddling);
   assert.equal(sent[1][1], '[message over 16000 characters left out]');
@@ -1844,13 +1860,15 @@ test('text and data are sent whole or not at all, and well formed', () => {
   assert.ok(sent[4][2].includes('\\ufffd') && !/(?<!\\)\\ud[89a-f]/.test(sent[4][2]));
 });
 
-test('a flood from one document stops being sent, until the next recording', () => {
+test('a flood from one document stops being sent, until the next recording', async () => {
   const page = loadPage();
   for (let i = 0; i < 5000; i += 1) post(page, { stepcast: 'log', message: 'again' });
+  await read();
   assert.equal(customSent(page).length, 1001);
   page.context.__stepcastDisarm();
   page.inject();
   post(page, { stepcast: 'log', message: 'fresh' });
+  await read();
   assert.equal(customSent(page).at(-1)[1], 'fresh');
 });
 

@@ -287,11 +287,27 @@
     }
   }
 
+  /** Messages heard and not read yet, with when each was heard. */
+  let heard = [];
+
   function onMessage(event) {
     // Only what the browser delivered from this window's own postMessage: the
     // data of a MessageEvent the page made up is the page's own object, and
     // reading it would run its getters.
     if (!event.isTrusted || event.source !== window || customSent >= MAX_CUSTOM) return;
+    // Read in a task of its own: reading copies the data, and a listener of
+    // the page's that comes after this one would hear it that much later.
+    if (heard.push([event, Date.now()]) === 1) setTimeout(readMessages, 0);
+  }
+
+  function readMessages() {
+    const waiting = heard;
+    heard = [];
+    for (const [event, t] of waiting) readMessage(event, t);
+  }
+
+  function readMessage(event, t) {
+    if (customSent >= MAX_CUSTOM) return;
     const message = event.data;
     const custom = message?.stepcast;
     if (custom !== 'log' && custom !== 'event') return;
@@ -302,7 +318,7 @@
     // An event needs a name; a log needs something to show.
     if (!text && (custom === 'event' || data === null)) return;
     customSent += 1;
-    post({ stepcast: 'custom', custom, text, data, t: Date.now() });
+    post({ stepcast: 'custom', custom, text, data, t });
   }
 
   /**
@@ -875,6 +891,7 @@
 
   /** Stops listening, dropping typing not yet reported. */
   function stop() {
+    heard = [];
     clearTimeout(edit?.timer);
     edit = null;
     focused = null;
@@ -890,7 +907,10 @@
    * after FLUSH_WAIT_MS: src/recorder.js ends the session after that.
    */
   function disarm() {
-    if (live() && controller) flushTyping();
+    if (live() && controller) {
+      flushTyping();
+      readMessages();
+    }
     stop();
     if (unanswered.size === 0) return Promise.resolve();
     return new Promise((resolve) => {
