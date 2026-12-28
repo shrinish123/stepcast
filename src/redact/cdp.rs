@@ -272,7 +272,7 @@ pub(super) fn console_plan(method: &str, params: &Value) -> Option<ConsolePlan> 
         _ => None,
     }?
     .as_array()?;
-    if args.is_empty() {
+    if args.is_empty() || !may_hold_a_shape(args) {
         return None;
     }
     let mut plan: Vec<ArgPlan> = args
@@ -314,6 +314,48 @@ pub(super) fn console_plan(method: &str, params: &Value) -> Option<ConsolePlan> 
         }
     }
     any.then_some(ConsolePlan { args: plan })
+}
+
+/// Words one of which every shape [`console_plan`] reads has in it, once the
+/// text is written in lowercase without separators: a secret's name
+/// ([`rules::secret_name_stems`]), or a word [`shaped_values`],
+/// [`joined_values`], the arrays or [`placeholder_shape`] read without one.
+const SHAPE_WORDS: [&str; 9] = [
+    "basic", "bearer", "seed", "phrase", "cred", "login", "logon", "signin", "auth",
+];
+
+static SHAPE_TRIGGERS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync::LazyLock::new(|| {
+    aho_corasick::AhoCorasick::new(rules::secret_name_stems().chain(SHAPE_WORDS))
+        .expect("the words form a valid automaton")
+});
+
+/// Whether a console call has a word in it that a shape [`console_plan`]
+/// reads needs ([`SHAPE_TRIGGERS`]): most calls have none, and are not read
+/// again. Their strings and their previews' names and values are written
+/// as names are compared, in lowercase without separators.
+fn may_hold_a_shape(args: &[Value]) -> bool {
+    let mut text = String::new();
+    let mut add = |shown: &str| {
+        for c in shown.chars() {
+            if !(c.is_whitespace() || matches!(c, '-' | '_' | '.' | '[' | ']')) {
+                text.extend(c.to_lowercase());
+            }
+        }
+    };
+    for arg in args {
+        if let Some(string) = string_arg(arg) {
+            add(string);
+        }
+        let properties = arg.pointer("/preview/properties").and_then(Value::as_array);
+        for property in properties.into_iter().flatten() {
+            for field in ["name", "value"] {
+                if let Some(shown) = property.get(field).and_then(Value::as_str) {
+                    add(shown);
+                }
+            }
+        }
+    }
+    SHAPE_TRIGGERS.is_match(&text)
 }
 
 /// Masks, in a console call as every other pass left it, what the shapes
@@ -2936,6 +2978,15 @@ mod tests {
         assert_eq!(p["entry"]["text"], text);
     }
 
+    /// A text that any shape a page's console call reads masks something in
+    /// passes the filter that spares the others that reading
+    /// ([`super::may_hold_a_shape`]).
+    fn shape_read_after_the_filter(text: &str) {
+        let read = !super::worker_console_spans(text, false).is_empty();
+        let passes = super::may_hold_a_shape(&[json!({"type": "string", "value": text})]);
+        assert!(!read || passes, "the console filter would skip {text:?}");
+    }
+
     /// The shapes of #105: each masked, and the prose beside it that must
     /// stay shown.
     #[test]
@@ -3105,6 +3156,7 @@ mod tests {
         ] {
             let mut r = Redactor::new();
             assert_eq!(worker_text(&mut r, text), masked, "{text}");
+            shape_read_after_the_filter(text);
         }
         for text in [
             // Counts and words.
@@ -3195,6 +3247,7 @@ mod tests {
         ] {
             let mut r = Redactor::new();
             assert_eq!(worker_text(&mut r, text), text);
+            shape_read_after_the_filter(text);
             assert_eq!(r.count(), 0, "{text}");
         }
     }
@@ -3416,6 +3469,13 @@ mod tests {
                 super::secret_named_at_end(word).filter(|_| super::may_name_a_secret(word)),
                 "{word:?}"
             );
+            // A word that names a secret passes the page console filter.
+            if super::name_in_word(word).is_some() {
+                assert!(
+                    super::may_hold_a_shape(&[json!({"type": "string", "value": word})]),
+                    "{word:?}"
+                );
+            }
         }
     }
 

@@ -252,37 +252,57 @@ const SECRET_PARTS: [&str; 63] = [
 static SECRET_PARTS_MATCHER: LazyLock<AhoCorasick> =
     LazyLock::new(|| AhoCorasick::new(SECRET_PARTS).expect("secret parts form a valid automaton"));
 
+// Words that are secrets only as the whole key (a trailing digit allowed: `pin2`).
+const EXACT_SECRETS: [&str; 12] = [
+    "pass",
+    "pw",
+    "auth",
+    "authorization",
+    "csc",
+    "ssn",
+    "session",
+    "sid",
+    "phpsessid",
+    "relaystate",
+    "clientassertion",
+    "passport",
+];
+// Words that are secrets at the end of a key: `_myapp_session`, `connect.sid`,
+// `card_no`, `account_no`, `acc_no`, `iban`, `passport_no`, `panNo`, `panCard`.
+const SECRET_SUFFIXES: [&str; 11] = [
+    "session",
+    "sid",
+    "cardno",
+    "accountno",
+    "acctno",
+    "accno",
+    "iban",
+    "passportno",
+    "panno",
+    "pancard",
+    "pancardno",
+];
+
+/// Words of which every name a key may hold a secret under in data has one
+/// inside it, once written in lowercase without separators (`[`, `]`, `-`,
+/// `_`, `.`, spaces): the parts and words [`is_sensitive_normalized`] reads,
+/// the stems of [`is_password_suffix`], [`is_pin_suffix`] and
+/// [`is_one_time_code`], and the keys [`may_hold_shaped_secret`] reads. A
+/// text with none of them names no secret, so a reading that needs a name
+/// can pass it over.
+pub fn secret_name_stems() -> impl Iterator<Item = &'static str> {
+    const STEMS: [&str; 12] = [
+        "pass", "pin", "otp", "totp", "mfa", "2fa", "code", "card", "number", "pan", "cc", "vid",
+    ];
+    SECRET_PARTS
+        .iter()
+        .chain(EXACT_SECRETS.iter())
+        .chain(SECRET_SUFFIXES.iter())
+        .chain(STEMS.iter())
+        .copied()
+}
+
 fn is_sensitive_normalized(key: &str, context: KeyContext) -> bool {
-    // Words that are secrets only as the whole key (a trailing digit allowed: `pin2`).
-    const EXACT: [&str; 12] = [
-        "pass",
-        "pw",
-        "auth",
-        "authorization",
-        "csc",
-        "ssn",
-        "session",
-        "sid",
-        "phpsessid",
-        "relaystate",
-        "clientassertion",
-        "passport",
-    ];
-    // Words that are secrets at the end of a key: `_myapp_session`, `connect.sid`,
-    // `card_no`, `account_no`, `acc_no`, `iban`, `passport_no`, `panNo`, `panCard`.
-    const SUFFIXES: [&str; 11] = [
-        "session",
-        "sid",
-        "cardno",
-        "accountno",
-        "acctno",
-        "accno",
-        "iban",
-        "passportno",
-        "panno",
-        "pancard",
-        "pancardno",
-    ];
     // Words that are secrets as the whole key in a URL (`?ticket=ST-…` is a CAS
     // login ticket), but ordinary words in data (`{"ticket": {"subject": …}}`).
     const URL_ONLY: [&str; 5] = ["key", "code", "sig", "oauthverifier", "ticket"];
@@ -293,8 +313,8 @@ fn is_sensitive_normalized(key: &str, context: KeyContext) -> bool {
     // `pass1`, `otp2`, `pin_1`: a trailing number does not change what a key holds.
     let base = key.trim_end_matches(|c: char| c.is_ascii_digit());
     let named_secret = SECRET_PARTS_MATCHER.is_match(key)
-        || EXACT.contains(&base)
-        || SUFFIXES.iter().any(|suffix| base.ends_with(suffix))
+        || EXACT_SECRETS.contains(&base)
+        || SECRET_SUFFIXES.iter().any(|suffix| base.ends_with(suffix))
         || is_password_suffix(base)
         || is_pin_suffix(base)
         || is_one_time_code(base)
