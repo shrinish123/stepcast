@@ -900,3 +900,64 @@ test('the whole page is walked every 30 seconds, in slices', () => {
   assert.equal(shown.hasAttribute('data-stepcast-mask'), true, 'found in the third slice');
   page.replay.disarm();
 });
+
+/** A requestIdleCallback the test runs by hand, with the deadline it is given. */
+function fakeIdle() {
+  const jobs = [];
+  const run = (deadline) => {
+    for (const job of jobs.splice(0)) job(deadline);
+  };
+  return { jobs, run, globals: { requestIdleCallback: (job) => jobs.push(job) } };
+}
+
+/** A page of `before` plain elements and then a defined host that attaches its root later; returns it and what its slot shows. */
+function quietPage(before, idle) {
+  const plain = Array.from({ length: before }, () => new FakeElement('div'));
+  const shown = new FakeElement('span');
+  const quiet = maskedDefaultHost([shown]);
+  const root = quiet.shadowRoot;
+  quiet.shadowRoot = null;
+  const page = loadPage({ fields: true, elements: [...plain, quiet], globals: { ...fakeObservers().globals, ...idle.globals } });
+  quiet.shadowRoot = root;
+  for (let i = 0; i < FULL_WALK_TICKS; i += 1) page.tickStyles();
+  return { page, shown };
+}
+
+test('a walk takes a big slice on a page with no idle time, and as much as the idle time allows', () => {
+  // A busy page: the turn comes at the timeout, with no time left.
+  const busy = fakeIdle();
+  const one = quietPage(4500, busy);
+  busy.run({ didTimeout: true, timeRemaining: () => 0 });
+  assert.equal(one.shown.hasAttribute('data-stepcast-mask'), true, 'the 4,501st element in the first busy turn');
+  one.page.replay.disarm();
+
+  // An idle turn with time to spare goes on past 1,000 elements.
+  const idle = fakeIdle();
+  const two = quietPage(2500, idle);
+  idle.run({ didTimeout: false, timeRemaining: () => 10 });
+  assert.equal(two.shown.hasAttribute('data-stepcast-mask'), true, 'the 2,501st element in one idle turn');
+  two.page.replay.disarm();
+
+  // An idle turn whose time runs out stops there, and the next one goes on.
+  const short = fakeIdle();
+  const three = quietPage(300, short);
+  short.run({ didTimeout: false, timeRemaining: () => 0 });
+  assert.equal(three.shown.hasAttribute('data-stepcast-mask'), false, 'no idle time left after the first 100 elements');
+  assert.equal(short.jobs.length, 1, 'the walk waits for the next idle turn');
+  short.run({ didTimeout: false, timeRemaining: () => 10 });
+  assert.equal(three.shown.hasAttribute('data-stepcast-mask'), true);
+  three.page.replay.disarm();
+});
+
+test('a mark the page set itself on an element this marked stays when the recording stops', () => {
+  const amount = new FakeElement('span', { attrs: { slot: 'amount' } });
+  const other = new FakeElement('span', { attrs: { slot: 'amount' } });
+  const host = shadowHost([{ slot: new FakeElement('slot', { attrs: { name: 'amount', 'data-stepcast-mask': '' } }), shows: [amount, other] }]);
+  const page = loadPage({ fields: true, elements: [host], globals: fakeObservers().globals });
+  assert.equal(amount.hasAttribute('data-stepcast-mask'), true);
+  // The page marks the element itself, after this did.
+  amount.setAttribute('data-stepcast-mask', '');
+  page.replay.disarm();
+  assert.equal(amount.getAttribute('data-stepcast-mask'), '', "the page's own mark stays");
+  assert.equal(other.hasAttribute('data-stepcast-mask'), false, 'the mark this added goes');
+});
