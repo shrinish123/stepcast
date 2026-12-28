@@ -318,7 +318,7 @@ test('a field found secret once stays masked, however the page changes it', () =
 test('an editor is recorded as page text, unless it looks secret or is marked to be masked', () => {
   const { maskTextSelector, maskTextFn } = loadPage({ fields: true }).record.calls[0];
   // Editors and marked elements are handed to maskTextFn; other page text is not.
-  assert.equal(maskTextSelector, '[data-stepcast-mask],[contenteditable]:not([contenteditable=false])');
+  assert.equal(maskTextSelector, '[data-stepcast-mask],[contenteditable]:not([contenteditable=false]),[slot]');
   const editor = new FakeElement('div', { attrs: { contenteditable: 'true', 'aria-label': 'Message' }, editable: true });
   const paragraph = new FakeElement('p', { parent: editor, editable: true });
   assert.equal(maskTextFn('hello there', paragraph), 'hello there');
@@ -542,4 +542,35 @@ test('the uncover attribute set on the fields a screenshot leaves uncovered is l
       { id: 9, attributes: { 'data-stepcast-uncover': '' } },
     ],
   ]);
+});
+
+test('a field the copy of fields.js in its own frame noted secret is masked by the top frame', () => {
+  const { maskInputFn } = loadPage({ fields: true }).record.calls[0];
+  // A same-origin frame: content/steps.js and its own fields.js run there.
+  const frame = vm.createContext({ getComputedStyle: () => ({ getPropertyValue: () => '' }), WeakRef });
+  vm.runInContext(FIELDS, frame);
+  const field = new FakeElement('input', { attrs: { name: 'note' } });
+  field.ownerDocument = { defaultView: frame };
+  assert.equal(maskInputFn('private', field), 'private', 'a plain field');
+  // Marked at focus in the frame, say, then moved out of the marked element.
+  frame.__stepcastFields.markSecret(field);
+  assert.equal(maskInputFn('private', field), '*******');
+  // A page's object is no WeakSet: nothing is asked of it, nothing throws.
+  const other = new FakeElement('input', { attrs: { name: 'note' } });
+  other.ownerDocument = { defaultView: { __stepcastFields: { secretOnce: { has: () => true } } } };
+  assert.equal(maskInputFn('plain', other), 'plain');
+});
+
+test('text and fields shown in a marked named slot are masked', () => {
+  const { maskTextFn, maskInputFn } = loadPage({ fields: true }).record.calls[0];
+  const slot = new FakeElement('slot', { attrs: { name: 'amount', 'data-stepcast-mask': '' } });
+  const slotted = new FakeElement('span', { attrs: { slot: 'amount' } });
+  slotted.assignedSlot = slot;
+  assert.equal(maskTextFn('Rs 9000', slotted), '** ****');
+  assert.equal(maskTextFn('Rs 9000', new FakeElement('b', { parent: slotted })), '** ****', 'deeper in it');
+  const field = new FakeElement('input', { attrs: { name: 'title' }, parent: slotted });
+  assert.equal(maskInputFn('Q3', field), '**');
+  const open = new FakeElement('span', { attrs: { slot: 'title' } });
+  open.assignedSlot = new FakeElement('slot', { attrs: { name: 'title' } });
+  assert.equal(maskTextFn('Plan', open), 'Plan', 'an unmarked slot');
 });

@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 
 /// Words in a field's name, id, placeholder or label that mark it secret,
 /// matched as whole words (`SECRET_WORDS` in fields.js).
-const SECRET_WORDS: [&str; 51] = [
+const SECRET_WORDS: [&str; 47] = [
     "password",
     "passwd",
     "pass",
@@ -61,13 +61,15 @@ const SECRET_WORDS: [&str; 51] = [
     "aadhaar",
     "aadhar",
     "pan",
-    "key",
-    "keys",
     "passkey",
     "privkey",
-    "seed",
-    "wallet",
 ];
+
+/// Words that mark a field secret only when they are all its hints say (a
+/// field named just `key` or `seed`); beside other words they need a pair
+/// ("API key", "seed phrase"), so `sortKey`, `public_key` or "Random seed"
+/// is plain: `LONE_SECRET_WORDS` in fields.js.
+const LONE_SECRET_WORDS: [&str; 3] = ["key", "keys", "seed"];
 
 /// Parts of a word that mark it secret wherever they are in it
 /// (`userPassword`, `authtoken`, `clientsecret`, `otpcode`, `cardcvc`):
@@ -91,8 +93,7 @@ const SECRET_EDGES: [&str; 1] = ["otp"];
 /// `SECRET_PHRASES` in fields.js, matched in the hints as they are.
 const SECRET_PHRASES_SOURCE: &str = r"\bcc[\s_-]?(num|number|no)\b|api[\s_-]?key|one[\s_-]?time|(security|verification|verify|auth|recovery|backup|sms|mfa|2fa|otp)[\s_-]?code|two[\s_-]?factor|social[\s_-]?security|access[\s_-]?(key|code)|private[\s_-]?key|licen[cs]e[\s_-]?key|(recovery|seed|secret|backup)[\s_-]?(phrase|words?)";
 /// `SECRET_WORD_PAIRS` in fields.js, matched in the hints' words.
-const SECRET_WORD_PAIRS_SOURCE: &str =
-    r"\b(account|routing) (number|num|no)\b|\bsecurity (answer|question)\b";
+const SECRET_WORD_PAIRS_SOURCE: &str = r"\b(account|routing) (number|num|no)\b|\bsecurity (answer|question)\b|\b(api|private|priv|access|auth|signing|encryption|master|client|license|licence|product|activation|recovery|wallet) keys?\b|\b(wallet|recovery|mnemonic) seed\b";
 /// `SECRET_AUTOCOMPLETE` in fields.js: passwords, one-time codes and card details.
 const SECRET_AUTOCOMPLETE_SOURCE: &str =
     r"\b(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp(-month|-year)?)\b";
@@ -231,6 +232,10 @@ impl FieldHints {
         short_code
             || SECRET_PHRASES.is_match(&hints)
             || SECRET_WORD_PAIRS.is_match(&split.join(" "))
+            || (!split.is_empty()
+                && split
+                    .iter()
+                    .all(|word| LONE_SECRET_WORDS.contains(&word.as_str())))
             || split.iter().any(|word| {
                 SECRET_WORDS.contains(&word.as_str())
                     || SECRET_PARTS.iter().any(|part| word.contains(part))
@@ -308,6 +313,9 @@ mod tests {
         let parts = js_constant("SECRET_PARTS");
         let js_parts: Vec<&str> = parts.split('\'').skip(1).step_by(2).collect();
         assert_eq!(SECRET_PARTS.to_vec(), js_parts);
+        let lone = js_constant("LONE_SECRET_WORDS");
+        let js_lone: Vec<&str> = lone.split('\'').skip(1).step_by(2).collect();
+        assert_eq!(LONE_SECRET_WORDS.to_vec(), js_lone);
         let edges = js_constant("SECRET_EDGES");
         let js_edges: Vec<&str> = edges.split('\'').skip(1).step_by(2).collect();
         assert_eq!(SECRET_EDGES.to_vec(), js_edges);
@@ -421,6 +429,45 @@ mod tests {
             json!({"type": "password"}).as_object().unwrap(),
         );
         assert!(!textarea.looks_secret(), "a textarea has no type");
+    }
+
+    #[test]
+    fn key_seed_and_wallet_alone_are_no_secret_beside_plain_words() {
+        // #51: names that only hold a key, seed or wallet word are plain.
+        for attributes in [
+            json!({"name": "sortKey"}),
+            json!({"name": "primary_key"}),
+            json!({"name": "public_key"}),
+            json!({"id": "publicKeys"}),
+            json!({"name": "wallet_address"}),
+            json!({"name": "wallet"}),
+            json!({"aria-label": "Random seed"}),
+            json!({"name": "seed", "aria-label": "Random seed"}),
+            json!({"name": "partition_key"}),
+        ] {
+            assert!(!input(attributes.clone()).looks_secret(), "{attributes}");
+        }
+        // Real secrets stay secret.
+        for attributes in [
+            json!({"name": "api_key"}),
+            json!({"name": "apiKey"}),
+            json!({"name": "secret_key"}),
+            json!({"name": "private_key"}),
+            json!({"name": "privateKey"}),
+            json!({"placeholder": "Wallet private key"}),
+            json!({"name": "seed_phrase"}),
+            json!({"aria-label": "Seed phrase"}),
+            json!({"aria-label": "Wallet seed"}),
+            json!({"name": "mnemonic"}),
+            json!({"name": "access_key"}),
+            json!({"name": "client_key"}),
+            json!({"name": "license_key"}),
+            json!({"name": "key"}),
+            json!({"name": "keys", "id": "key"}),
+            json!({"name": "seed"}),
+        ] {
+            assert!(input(attributes.clone()).looks_secret(), "{attributes}");
+        }
     }
 
     #[test]

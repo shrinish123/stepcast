@@ -148,7 +148,9 @@
     return secret;
   }
   const MASKING = {
-    maskTextSelector: '[data-stepcast-mask],[contenteditable]:not([contenteditable=false])',
+    // `[slot]`: content a shadow root shows in a named <slot>, which a
+    // marked slot masks (fields.isMasked follows it there).
+    maskTextSelector: '[data-stepcast-mask],[contenteditable]:not([contenteditable=false]),[slot]',
     maskInputFn: (text, element) => {
       try {
         return fields && element && !fields.isSecretValue(element) ? text : '*'.repeat(text.length);

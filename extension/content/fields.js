@@ -37,9 +37,13 @@
     'senha', 'contrasena', 'motdepasse', 'secret', 'token', 'apikey', 'otp', 'totp', 'mfa', '2fa',
     'twofactor', 'pin', 'mnemonic', 'credential', 'credentials', 'card', 'cardnumber', 'cardno', 'cardnum', 'creditcard',
     'ccnumber', 'ccnum', 'cvv', 'cvv2', 'cvc', 'cvc2', 'ccv', 'csc', 'cvn', 'iban',
-    'ssn', 'acct', 'aadhaar', 'aadhar', 'pan', 'key', 'keys', 'passkey', 'privkey', 'seed',
-    'wallet',
+    'ssn', 'acct', 'aadhaar', 'aadhar', 'pan', 'passkey', 'privkey',
   ]);
+  // Words that mark a field secret only when they are all its hints say (a
+  // field named just "key" or "seed"). Beside other words they need a pair
+  // below ("API key", "seed phrase"): a sort key, a public key, a primary
+  // key or a random seed is plain.
+  const LONE_SECRET_WORDS = ['key', 'keys', 'seed'];
   // Parts of a word that mark it secret wherever they are in it (userPassword,
   // authtoken, clientsecret, cardcvc).
   const SECRET_PARTS = ['password', 'passwd', 'token', 'secret', 'cvv', 'cvc', 'creditcard', 'cardnum'];
@@ -49,7 +53,8 @@
   const SECRET_PHRASES =
     /\bcc[\s_-]?(num|number|no)\b|api[\s_-]?key|one[\s_-]?time|(security|verification|verify|auth|recovery|backup|sms|mfa|2fa|otp)[\s_-]?code|two[\s_-]?factor|social[\s_-]?security|access[\s_-]?(key|code)|private[\s_-]?key|licen[cs]e[\s_-]?key|(recovery|seed|secret|backup)[\s_-]?(phrase|words?)/i;
   // Pairs of whole words, matched in the hints split into words.
-  const SECRET_WORD_PAIRS = /\b(account|routing) (number|num|no)\b|\bsecurity (answer|question)\b/;
+  const SECRET_WORD_PAIRS =
+    /\b(account|routing) (number|num|no)\b|\bsecurity (answer|question)\b|\b(api|private|priv|access|auth|signing|encryption|master|client|license|licence|product|activation|recovery|wallet) keys?\b|\b(wallet|recovery|mnemonic) seed\b/;
   // autocomplete tokens for passwords, one-time codes and card details.
   const SECRET_AUTOCOMPLETE = /\b(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp(-month|-year)?)\b/i;
 
@@ -224,6 +229,13 @@
       // A chain this long is no page's: count it as marked.
       if (hops === 64) return true;
       if (node.closest?.(MASK)) return true;
+      // What a shadow root shows in a <slot> is the host's: a marked slot,
+      // or one in a marked element, masks it.
+      const slot = assignedSlot(node);
+      if (slot) {
+        node = slot;
+        continue;
+      }
       // A shadow root, told by its node type, which works for the parent
       // frame's nodes too (instanceof does not) and which a document's
       // elements cannot stand in for, as they can for its `host`
@@ -244,6 +256,17 @@
     return false;
   }
 
+  /**
+   * The <slot> that `node`, or the element it is in, is shown in: only a
+   * child of a shadow host (with an open root) has one.
+   */
+  function assignedSlot(node) {
+    for (let at = node; at; at = at.parentElement) {
+      if (at.assignedSlot) return at.assignedSlot;
+    }
+    return null;
+  }
+
   /** Whether a marked element is inside `el` (not looking into shadow roots). */
   function holdsMask(el) {
     if (mode.showSecrets) return false;
@@ -255,10 +278,43 @@
     return isMasked(el) || holdsMask(el);
   }
 
+  /**
+   * Whether text that could name `el` is marked: it is marked or in a marked
+   * element, it holds a mark (a field's own text is no name), or one of its
+   * labels or labelling elements touches one.
+   */
+  function nameTouchesMask(el) {
+    if (mode.showSecrets) return false;
+    if (isMasked(el) || (!isField(el) && holdsMask(el))) return true;
+    const root = el.getRootNode?.();
+    const labelling = attr(el, 'aria-labelledby')
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((id) => root?.getElementById?.(id));
+    const labels = FORM_CONTROL.has(el.tagName) ? [...(el.labels ?? [])] : [];
+    return [...labelling, ...labels].some((labelElement) => Boolean(labelElement) && touchesMask(labelElement));
+  }
+
+  /**
+   * Whether the copy of this file in the frame `el` belongs to noted it
+   * secret. content/steps.js runs in every frame, but the replay records
+   * same-origin frames from the top one, whose copy is another: a frame's
+   * window, read from this world, holds that frame's copy. Only its WeakSet
+   * is asked (a page's object is no WeakSet, and could only mask more).
+   */
+  function secretInItsFrame(el) {
+    try {
+      const own = el.ownerDocument?.defaultView?.__stepcastFields;
+      return Boolean(own) && own.secretOnce !== secretOnce && WeakSet.prototype.has.call(own.secretOnce, el);
+    } catch {
+      return false;
+    }
+  }
+
   /** Whether what is typed into the field `el` is secret; once it is, it stays so. */
   function isSecretField(el) {
     if (mode.showSecrets) return false;
-    if (secretOnce.has(el)) return true;
+    if (secretOnce.has(el) || secretInItsFrame(el)) return true;
     const secret = looksSecret(el);
     if (secret) markSecret(el);
     return secret;
@@ -321,6 +377,7 @@
     const named =
       SECRET_PHRASES.test(hints) ||
       SECRET_WORD_PAIRS.test(split.join(' ')) ||
+      (split.length > 0 && split.every((word) => LONE_SECRET_WORDS.includes(word))) ||
       split.some(
         (word) =>
           SECRET_WORDS.has(word) ||
@@ -418,6 +475,7 @@
     isMasked,
     holdsMask,
     touchesMask,
+    nameTouchesMask,
     isSecretField,
     isSecretValue,
     isSecretEditor,
