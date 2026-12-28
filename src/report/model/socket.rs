@@ -97,8 +97,11 @@ impl RecordingBuilder {
             "Network.webSocketWillSendHandshakeRequest" => {
                 if let Some(request) = self.open_request(params) {
                     request.timing.sent = params["timestamp"].as_f64();
+                    // The headers as sent on the wire, cookies included.
                     if let Some(detail) = &mut request.detail {
-                        detail.request_headers = headers(&params["request"]["headers"]);
+                        let sent = headers(&params["request"]["headers"]);
+                        detail.wire_request_headers = Some(sent.clone());
+                        detail.request_headers = sent;
                     }
                 }
             }
@@ -441,6 +444,54 @@ mod tests {
         );
         assert!(socket.messages[1].cut);
         assert!(socket.messages[1].data.as_ref().unwrap().len() <= MAX_MESSAGE + 3);
+    }
+
+    #[test]
+    fn the_har_and_the_network_panel_carry_the_messages() {
+        let mut records = socket("9.1", 1000.0);
+        records.push(frame(1500.0, "9.1", true, "hello"));
+        records.push(cdp(
+            1600.0,
+            "Network.webSocketFrameReceived",
+            json!({"requestId": "9.1",
+            "response": {"opcode": 2, "payloadLength": 64}}),
+        ));
+        records.push(cdp(
+            1700.0,
+            "Network.webSocketFrameError",
+            json!({"requestId": "9.1", "errorMessage": "bad frame"}),
+        ));
+        records.push(cdp(
+            1800.0,
+            "Network.webSocketFramesOmitted",
+            json!({"requestId": "9.1", "frames": 2, "bytes": 10}),
+        ));
+        let mut rec = build(&records);
+        rec.started_at = 1000.0;
+        let har = crate::report::har::build(&rec);
+        let entry = &har["log"]["entries"][0];
+        assert_eq!(entry["_resourceType"], "WebSocket");
+        assert_eq!(
+            entry["_webSocketMessages"],
+            json!([
+                {"type": "send", "time": 1.5, "opcode": 1, "data": "hello", "_size": 5},
+                {"type": "receive", "time": 1.6, "opcode": 2, "data": "", "_size": 64},
+            ])
+        );
+        assert!(
+            entry["comment"]
+                .as_str()
+                .unwrap()
+                .contains("2 more messages were left out"),
+            "{entry}"
+        );
+        let network = crate::report::panels::network(&rec);
+        let row = &network["rows"][0];
+        assert_eq!(row["cat"], "ws");
+        assert_eq!(row["ws"]["t0"], 1000.0);
+        assert_eq!(row["ws"]["errors"], json!([{"at": 700, "text": "bad frame"}]));
+        assert!(row["ws"]["note"].as_str().unwrap().starts_with("2 more messages"));
+        assert_eq!(row["wire"], true);
     }
 
     #[test]
