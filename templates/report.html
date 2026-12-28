@@ -354,16 +354,20 @@
   .player-problem:empty { min-width: 14px; height: 14px; margin: -7px 0 0 -7px; padding: 0; }
   .replay-time { color: var(--color-on-surface-variant); font-size: 13px; white-space: nowrap; }
   /* What the step at the playhead did, on one line; it holds its height when empty. */
-  .player-row > .player-caption { flex: 1 1 0; min-width: 0; height: 20px; overflow: hidden; color: var(--color-on-surface-variant); font-size: 13px; white-space: nowrap; text-overflow: ellipsis; }
+  /* At least 12 characters of caption on the buttons' line, else a line of its own. */
+  .player-row > .player-caption { flex: 1 1 0; min-width: 12em; height: 20px; overflow: hidden; color: var(--color-on-surface-variant); font-size: 13px; white-space: nowrap; text-overflow: ellipsis; }
   /* One button that steps through the speeds; a fixed width, so the row
      never moves when its label changes. */
   .replay-speed { width: 44px; padding: 0; }
   .player-link-time { display: inline-block; min-width: 4.2ch; text-align: left; }
   /* The video's own controls play it; under it, its moment among the steps:
      a thin bar that fills as it plays, with the same marks. */
-  .video-track { position: relative; height: 22px; cursor: pointer; touch-action: none; user-select: none; }
-  .video-track::before { content: ""; position: absolute; left: 0; right: 0; top: 10px; height: 2px; border-radius: 1px; background: var(--color-outline-variant); }
-  .video-progress { position: absolute; left: 0; right: 0; top: 10px; height: 2px; border-radius: 1px; background: var(--color-on-surface); transform: scaleX(0); transform-origin: 0 0; }
+  /* As on the replay: the problems' dots in a lane above the line, the
+     steps' ticks below it, so each can be clicked. */
+  .video-track { position: relative; height: 34px; cursor: pointer; touch-action: none; user-select: none; }
+  .video-track::before { content: ""; position: absolute; left: 0; right: 0; top: 22px; height: 2px; border-radius: 1px; background: var(--color-outline-variant); }
+  .video-progress { position: absolute; left: 0; right: 0; top: 22px; height: 2px; border-radius: 1px; background: var(--color-on-surface); transform: scaleX(0); transform-origin: 0 0; }
+  .video-track .player-problem { top: 9px; }
   /* Full screen: the stage takes the room, the controls stay under it. */
   .replay:fullscreen, .video-panel:fullscreen { display: flex; flex-direction: column; border: 0; border-radius: 0; }
   .replay:fullscreen .replay-stage { flex: 1 1 auto; width: 100%; max-height: none; aspect-ratio: auto !important; }

@@ -178,13 +178,15 @@ function walkBack(times, { now, speed, gap, presses, floor = 0 }) {
   for (let i = 0; i < presses; i += 1) {
     const elapsed = last ? gap : Infinity;
     const clampedFrom = clamped && Math.abs(now - clamped.landed) <= 1 ? clamped.at : null;
-    const chainedFrom = chainedBack(last, now, elapsed, speed);
+    const fromPlayhead = prevStep(times, now, true, speed);
+    const picked = fromPlayhead < 0 ? 0 : times[fromPlayhead];
+    const chainedFrom = chainedBack(last, now, elapsed, speed, picked, true);
     const from = clampedFrom ?? chainedFrom ?? now;
     const index = prevStep(times, from, clampedFrom === null && chainedFrom === null, speed);
     const at = index < 0 ? 0 : times[index];
     const where = Math.max(at, floor);
     clamped = where !== at ? { at, landed: where } : null;
-    last = { at, landed: where };
+    last = { at, landed: where, playing: true };
     landed.push(at);
     // Playing on until the next press (clears the hold, as moved() does).
     now = where + gap * speed;
@@ -196,7 +198,12 @@ function walkBack(times, { now, speed, gap, presses, floor = 0 }) {
 test('back pressed every 800 ms while playing walks every step back, at 1x and 8x', () => {
   const times = [800, 1600, 2400, 3200, 4000];
   assert.deepEqual(walkBack(times, { now: 4300, speed: 1, gap: 800, presses: 6 }), [3200, 2400, 1600, 800, 0, 0]);
-  assert.deepEqual(walkBack(times, { now: 4300, speed: 8, gap: 800, presses: 6 }), [3200, 2400, 1600, 800, 0, 0]);
+  // At 8x, 800 ms plays 6.4 s: with steps 8 s apart none plays in between.
+  const far = [8000, 16000, 24000, 32000, 40000];
+  assert.deepEqual(walkBack(far, { now: 40300, speed: 8, gap: 800, presses: 6 }), [32000, 24000, 16000, 8000, 0, 0]);
+  // With steps 0.8 s apart, 6.4 s of play passes the last step again: back
+  // goes to that step, then walks on from it.
+  assert.deepEqual(walkBack(times, { now: 4300, speed: 8, gap: 800, presses: 3 }), [3200, 4000, 3200]);
 });
 
 test('back walks past the first frame of a video that starts late', () => {
@@ -206,10 +213,40 @@ test('back walks past the first frame of a video that starts late', () => {
 });
 
 test('back after a pause or a seek elsewhere goes from the playhead', () => {
-  const last = { at: 2400, landed: 2400 };
-  assert.equal(chainedBack(last, 2900, 400, 1), 2400, 'still just past it');
-  assert.equal(chainedBack(last, 9000, 400, 1), null, 'moved far since (a seek)');
-  assert.equal(chainedBack(last, 2000, 400, 1), null, 'before it');
-  assert.equal(chainedBack(last, 2600, 1600, 1), null, 'too long ago');
-  assert.equal(chainedBack(null, 2600, 0, 1), null);
+  const last = { at: 2400, landed: 2400, playing: true };
+  assert.equal(chainedBack(last, 2900, 400, 1, 2400, true), 2400, 'still just past it');
+  assert.equal(chainedBack(last, 9000, 400, 1, 2400, true), null, 'moved far since (a seek)');
+  assert.equal(chainedBack(last, 2000, 400, 1, 0, true), null, 'before it');
+  assert.equal(chainedBack(last, 2600, 1600, 1, 2400, true), null, 'too long ago');
+  assert.equal(chainedBack(null, 2600, 0, 1, 2400, true), null);
+});
+
+test('back takes a step that played since the last back (8x, steps 6 s apart)', () => {
+  const times = [3000, 9000, 15000, 21000];
+  // The last back went to 9 s; 1.3 s later at 8x the playhead is at 19.4 s,
+  // past 15 s by more than half a second as seen: back goes to 15 s.
+  const last = { at: 9000, landed: 9000, playing: true };
+  const now = 9000 + 1300 * 8;
+  const picked = times[prevStep(times, now, true, 8)];
+  assert.equal(picked, 15000);
+  assert.equal(chainedBack(last, now, 1300, 8, picked, true), null);
+});
+
+test('back after the bar was clicked elsewhere goes from there', () => {
+  const times = [3000, 9000, 15000, 21000];
+  const last = { at: 9000, landed: 9000, playing: false };
+  const now = 17400;
+  const picked = times[prevStep(times, now, false, 1)];
+  assert.equal(chainedBack(last, now, 500, 1, picked, false), null);
+  assert.equal(picked, 15000);
+});
+
+test('back after Space played on goes from the playhead (1x, steps 1.5 s apart)', () => {
+  const times = [2000, 3500, 5000, 6500];
+  // Paused, back went to 5 s; Space played 1.3 s, to 6.3 s: back goes to 5 s, its start.
+  const last = { at: 5000, landed: 5000, playing: false };
+  const now = 6300;
+  const index = prevStep(times, now, true, 1);
+  assert.equal(chainedBack(last, now, 1300, 1, times[index], true), null, 'played since');
+  assert.equal(times[index], 5000);
 });

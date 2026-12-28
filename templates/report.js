@@ -190,12 +190,18 @@
   /**
    * Back pressed again soon (within 1.5 s): the step the last back went
    * to, when the playhead is still just past where that back left the
-   * player (`landed`; it played on since, `speed` times `elapsed` ms), so
-   * back walks on from that step rather than landing on it again. Else
-   * null: back goes from the playhead.
+   * player (`landed`; it played on since, `speed` times `elapsed` ms) and
+   * back from the playhead would pick that step again or an earlier one
+   * (`picked`, its time), so back walks on rather than landing on it
+   * again. Else null: back goes from the playhead, which also takes a
+   * step that played in between. Played or paused since (`playing` is
+   * not what it was after that back): null too.
    */
-  function chainedBack(last, now, elapsed, speed) {
-    if (last === null || !(elapsed < 1500)) {
+  function chainedBack(last, now, elapsed, speed, picked, playing) {
+    // A step past where the last back left the player played since (a
+    // step a held player never showed, before a late video's first frame,
+    // did not).
+    if (last === null || !(elapsed < 1500) || picked > Math.max(last.at, last.landed) || playing !== last.playing) {
       return null;
     }
     return now >= last.landed - 1 && now <= last.landed + elapsed * speed + 500 ? last.at : null;
@@ -710,7 +716,17 @@
     // hold()): the caption and the steps say the step the reader chose,
     // until playing moves it on.
     if (playing && clamped !== null && Math.abs(at - clamped.landed) > 1) {
+      // The held step is behind it now (a video that ended plays from its
+      // start): its row is not waited for either.
+      if (pinnedUntil === clamped.at) {
+        pinnedUntil = null;
+      }
       clamped = null;
+    }
+    // The reader played, paused or moved the player since the last back
+    // (its bar, its own controls): the next back starts from the playhead.
+    if (lastBack !== null && (playing !== lastBack.playing || (!playing && Math.abs(at - lastBack.landed) > 1))) {
+      lastBack = null;
     }
     const held = !playing && clamped !== null && Math.abs(at - clamped.landed) <= 1;
     lastAt = at;
@@ -749,9 +765,11 @@
     // A row chosen before this player came is shown, paused; else the opening moment.
     if (wanted !== null) {
       player.show(wanted, false);
-      // A step it cannot show (`?t=` past its end, say) is held, as a seek holds it.
-      if (id === shown) {
-        hold(player, wanted);
+      // A step it cannot show (`?t=` past its end, say) is held, as a seek
+      // holds it; a moment with no step there is left where it clamps.
+      const step = stepNear(wanted);
+      if (id === shown && step !== null) {
+        hold(player, step);
       }
     } else if (Number.isFinite(openAt)) {
       opening.add(id);
@@ -783,8 +801,10 @@
     if (pane) {
       setCurrent(pane, row);
     }
+    // Playing from a moment past the player's end would start it over, and
+    // drop the step held there.
     for (const [id, player] of players) {
-      player.show(at, play && id === shown);
+      player.show(at, play && id === shown && !pastEnd(player, at));
     }
     hold(players.get(shown), at);
     // Stacked, the player is above the lists: bring it into sight.
@@ -816,6 +836,15 @@
     // The replay said where it is during the seek, before this knew it
     // was held: say it again, so the caption and the steps show the step.
     moved(shown, clamped.landed, false);
+  };
+
+  /**
+   * The step at `at`, or just before it by under a tenth of a second (a
+   * link rounds its moment up to the tenth), as its time; else null.
+   */
+  const stepNear = (at) => {
+    const index = lastAtOrBefore(stepTimes, at);
+    return index >= 0 && at - stepTimes[index] < 100 ? stepTimes[index] : null;
   };
 
   /** Whether `at` is at or past the end of what `player` can show: playing on from there would start over. */
@@ -1091,7 +1120,9 @@
     // just past where the last back went (it played on since): back from
     // that step, not from the playhead, or playing would keep landing on it.
     const last = direction < 0 && lastBack?.player === shown ? lastBack : null;
-    const chainedFrom = chainedBack(last, now, last ? performance.now() - last.time : Infinity, speed);
+    const fromPlayhead = prevStep(stepTimes, now, resume, speed);
+    const picked = fromPlayhead < 0 ? 0 : stepTimes[fromPlayhead];
+    const chainedFrom = chainedBack(last, now, last ? performance.now() - last.time : Infinity, speed, picked, resume);
     const chained = chainedFrom !== null;
     const from = clampedFrom ?? chainedFrom ?? now;
     let at;
@@ -1108,7 +1139,7 @@
     }
     seek(at, { play: false, row });
     if (direction < 0) {
-      lastBack = { at, landed: clamped?.landed ?? player.now() ?? at, time: performance.now(), player: shown };
+      lastBack = { at, landed: clamped?.landed ?? player.now() ?? at, time: performance.now(), player: shown, playing: resume && !pastEnd(player, at) };
     }
     // Playing on from the player's end would start it over.
     if (resume && !pastEnd(player, at)) {
@@ -1674,9 +1705,10 @@
           // row) that it cannot show is held, if it still stands there.
           const range = player.range();
           const now = player.now();
-          if (shown === panelId && clamped === null && wanted !== null && (wanted < range.from || wanted > range.to)
+          const step = wanted === null ? null : stepNear(wanted);
+          if (shown === panelId && clamped === null && step !== null && (step < range.from || step > range.to)
             && Number.isFinite(now) && (Math.abs(now - range.from) <= 1 || Math.abs(now - range.to) <= 1)) {
-            hold(player, wanted);
+            hold(player, step);
           }
         }
         showProgress();
@@ -1728,7 +1760,7 @@
           return;
         }
         showProgress();
-        player.moved(player.now(), false);
+        player.moved(player.now(), !video.paused && !video.ended);
       });
       video.addEventListener('timeupdate', () => {
         if (!measuring && !video.seeking) {
