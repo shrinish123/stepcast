@@ -158,13 +158,24 @@
    * stars it. The marks this adds are taken away when the recording stops.
    *
    * Shadow roots are found when the recording starts, as nodes are added,
-   * when the light content of a host changes (a root attached after the
-   * start, as a late customElements.define() does) and every two seconds.
+   * and when the light content of a host changes. A root attached later
+   * without a change around it, as a late customElements.define() does, is
+   * found within two seconds on an element that was not defined yet when it
+   * was found, and by a walk of the whole page every 30 seconds otherwise.
+   * Neither runs while the tab is hidden.
    * Same-origin frames, which rrweb records too, are looked through the same
    * way, frames that load later included. Closed shadow roots cannot be seen.
    */
   const SLOT_HOST = 'data-stepcast-slot-host';
   const MASK_NAME = 'data-stepcast-mask';
+  const DEFINED = ':defined';
+  const UNDEFINED = ':not(:defined)';
+  /** The two-second ticks between walks of the whole page (30 seconds). */
+  const FULL_WALK_TICKS = 15;
+  /** The elements a walk looks at in one idle turn. */
+  const WALK_SLICE = 1000;
+  /** Runs `job` when the page is idle, or within a second. */
+  const whenIdle = (job) => (typeof requestIdleCallback === 'function' ? requestIdleCallback(job, { timeout: 1000 }) : setTimeout(job, 0));
   const slots = (() => {
     let roots = new Set();
     /** Roots and frames given a listener, so one found again gets no second one. */
@@ -177,6 +188,11 @@
     let fresh = [];
     let observer = null;
     let signal = null;
+    /** Elements not defined yet (custom elements before define()), looked at for a root every tick. */
+    let waiting = new Set();
+    let ticks = 0;
+    /** The walk of the whole page under way, or null. */
+    let walk = null;
 
     const OBSERVE_ROOT = { subtree: true, childList: true, attributes: true, attributeFilter: [MASK_NAME, 'name', 'slot'] };
     const OBSERVE_DOCUMENT = { subtree: true, childList: true, attributes: true, attributeFilter: [MASK_NAME, 'slot'] };
@@ -279,15 +295,23 @@
      * roots already watched that it holds go into `touched`, to be marked again.
      */
     function find(node, touched) {
-      const look = (el) => {
-        if (el.shadowRoot) {
-          if (roots.has(el.shadowRoot)) touched?.add(el.shadowRoot);
-          else watch(el.shadowRoot);
-        }
-        if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') watchFrame(el, touched);
-      };
-      if (node.nodeType === 1) look(node);
-      for (const el of node.querySelectorAll?.('*') ?? []) look(el);
+      if (node.nodeType === 1) look(node, touched);
+      for (const el of node.querySelectorAll?.('*') ?? []) look(el, touched);
+      track(node);
+    }
+
+    function look(el, touched) {
+      if (el.shadowRoot) {
+        if (roots.has(el.shadowRoot)) touched?.add(el.shadowRoot);
+        else watch(el.shadowRoot);
+      }
+      if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') watchFrame(el, touched);
+    }
+
+    /** Notes the elements in `node`, itself included, that are not defined yet and have no root. */
+    function track(node) {
+      if (node.nodeType === 1 && !node.shadowRoot && node.matches(UNDEFINED)) waiting.add(node);
+      for (const el of node.querySelectorAll?.(UNDEFINED) ?? []) if (!el.shadowRoot) waiting.add(el);
     }
 
     function onRecords(records) {
@@ -332,22 +356,70 @@
     }
 
     /**
-     * Run every two seconds: lets go of the roots whose host left the page,
-     * and finds roots attached since without a change around them.
+     * Run every two seconds: finds the roots attached since to the elements
+     * that were not defined yet, which costs as many elements as wait, not
+     * the page. Every FULL_WALK_TICKS it starts a walk of the whole page.
      */
     function rescan() {
-      if (!signal || signal.aborted) return;
-      for (const root of roots) {
-        const host = root.host;
-        if (!host?.isConnected || host.ownerDocument?.defaultView === null) roots.delete(root);
-      }
+      if (!signal || signal.aborted || document.visibilityState === 'hidden') return;
       try {
-        find(document);
-        for (const root of [...roots]) find(root);
+        for (const el of waiting) {
+          if (el.shadowRoot) watch(el.shadowRoot);
+          if (!el.isConnected || el.matches(DEFINED)) waiting.delete(el);
+        }
         settle();
       } catch {
         // As in start().
       }
+      ticks += 1;
+      if (ticks % FULL_WALK_TICKS === 0 && !walk) startWalk();
+    }
+
+    /**
+     * Walks the page and the roots watched, WALK_SLICE elements at a time
+     * when the page is idle, for roots attached without a change around
+     * them to elements already defined. At the end it lets go of the roots
+     * whose host left the page.
+     */
+    function startWalk() {
+      const state = { queue: [document, ...roots], list: null, at: 0 };
+      walk = state;
+      const step = () => {
+        if (walk !== state || !signal || signal.aborted) return;
+        try {
+          for (let n = 0; n < WALK_SLICE; n += 1) {
+            if (state.list && state.at < state.list.length) {
+              look(state.list[state.at]);
+              state.at += 1;
+              continue;
+            }
+            const node = state.queue.pop();
+            if (!node) {
+              endWalk();
+              return;
+            }
+            track(node);
+            state.list = node.querySelectorAll?.('*') ?? [];
+            state.at = 0;
+          }
+          settle();
+        } catch {
+          // As in start().
+          walk = null;
+          return;
+        }
+        whenIdle(step);
+      };
+      whenIdle(step);
+    }
+
+    function endWalk() {
+      for (const root of roots) {
+        const host = root.host;
+        if (!host?.isConnected || host.ownerDocument?.defaultView === null) roots.delete(root);
+      }
+      settle();
+      walk = null;
     }
 
     function stop() {
@@ -361,6 +433,9 @@
       listened = new WeakSet();
       documents = new WeakSet();
       ours = new WeakSet();
+      waiting = new Set();
+      ticks = 0;
+      walk = null;
     }
 
     return { start, stop, rescan, defaultSlotMasked };

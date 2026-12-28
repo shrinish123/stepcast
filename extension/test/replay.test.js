@@ -53,7 +53,7 @@ function fakeSheet(ownerNode, rules) {
 }
 
 /** Runs replay.js in a fresh top document. */
-function loadPage({ top = true, first = [], fields = false, passwords = [], elements = [], collectAssets, showSecrets = false, globals = {} } = {}) {
+function loadPage({ top = true, first = [], fields = false, passwords = [], elements = [], undefinedElements = [], collectAssets, showSecrets = false, globals = {} } = {}) {
   const listeners = [];
   const window = {
     addEventListener(type, fn, options) {
@@ -65,7 +65,16 @@ function loadPage({ top = true, first = [], fields = false, passwords = [], elem
   const page = {
     record: fakeRecord(first),
     runtime: { id: 'extension-id', sent: [], reply: { recording: true, replay: true } },
-    document: { styleSheets: [], visibilityState: 'visible', querySelectorAll: (selector) => (selector === '*' ? elements : passwords) },
+    document: {
+      styleSheets: [],
+      visibilityState: 'visible',
+      queries: [],
+      querySelectorAll(selector) {
+        page.document.queries.push(selector);
+        if (selector === '*') return elements;
+        return selector === ':not(:defined)' ? undefinedElements : passwords;
+      },
+    },
     timers: [],
     context: null,
     inject() {
@@ -191,6 +200,9 @@ test('a first snapshot too large to send ends the document recording', () => {
 
 /** Whether `el` matches one of a list of attribute selectors such as `[role=textbox]` or `[data-stepcast-mask]`. */
 function matchesAttributes(el, selector) {
+  // `defined: false` stands for a custom element before customElements.define().
+  if (selector === ':defined') return el.defined !== false;
+  if (selector === ':not(:defined)') return el.defined === false;
   return selector.split(',').some((part) => {
     const [, name, value] = /^\[([\w-]+)(?:=([^\]]+))?\]$/.exec(part.trim().replace(/:not\(.*\)$/, '')) ?? [];
     if (!name) throw new Error(`the fake element does not support the selector ${part}`);
@@ -721,20 +733,21 @@ test('a shadow root attached after the start is found at the next change of its 
   const root = late.shadowRoot;
   late.shadowRoot = null;
   const quiet = new FakeElement('span');
-  const unseen = maskedDefaultHost([quiet]);
+  const unseen = Object.assign(maskedDefaultHost([quiet]), { defined: false });
   const unseenRoot = unseen.shadowRoot;
   unseen.shadowRoot = null;
   const observers = fakeObservers();
-  const page = loadPage({ fields: true, elements: [late, unseen], globals: observers.globals });
+  const page = loadPage({ fields: true, elements: [late, unseen], undefinedElements: [unseen], globals: observers.globals });
   // customElements.define() upgrades the hosts: no mutation says so.
   late.shadowRoot = root;
   unseen.shadowRoot = unseenRoot;
+  unseen.defined = true;
   observers.deliver({ type: 'childList', target: late, addedNodes: [added] });
   assert.equal(added.hasAttribute('data-stepcast-mask'), true, 'the child added to the host');
   assert.equal(late.hasAttribute('data-stepcast-slot-host'), true);
   assert.equal(quiet.hasAttribute('data-stepcast-mask'), false);
   page.tickStyles();
-  assert.equal(quiet.hasAttribute('data-stepcast-mask'), true, 'found by the two-second rescan');
+  assert.equal(quiet.hasAttribute('data-stepcast-mask'), true, 'found by the two-second rescan, as an element not defined at the start');
   page.replay.disarm();
 });
 
@@ -788,9 +801,102 @@ test('the roots of hosts that left the page are let go', () => {
   const page = loadPage({ fields: true, elements: [gone, kept], globals: observers.globals });
   gone.isConnected = false;
   page.document.querySelectorAll = (selector) => (selector === '*' ? [kept] : []);
-  page.tickStyles();
+  walkThePage(page);
   const before = [gone.shadowRoot.slotQueries, kept.shadowRoot.slotQueries];
   observers.deliver({ type: 'attributes', attributeName: 'data-stepcast-mask', target: new FakeElement('section', { attrs: { 'data-stepcast-mask': '' } }) });
   assert.deepEqual([gone.shadowRoot.slotQueries, kept.shadowRoot.slotQueries], [before[0], before[1] + 1]);
+  page.replay.disarm();
+});
+
+/** The two-second ticks between walks of the whole page, as in replay.js. */
+const FULL_WALK_TICKS = 15;
+
+/** Runs the ticks up to the next walk of the whole page, and the walk's slices. */
+function walkThePage(page) {
+  for (let i = 0; i < FULL_WALK_TICKS; i += 1) page.tickStyles();
+  for (let i = 0; i < 20; i += 1) page.tickFlush();
+}
+
+/** `el`, counting how often its shadowRoot is read. */
+function counted(el) {
+  let root = el.shadowRoot ?? null;
+  el.reads = 0;
+  Object.defineProperty(el, 'shadowRoot', {
+    get() {
+      el.reads += 1;
+      return root;
+    },
+    set(value) {
+      root = value;
+    },
+  });
+  return el;
+}
+
+test('a tick looks only at the elements not defined yet, not at the whole page', () => {
+  const plain = Array.from({ length: 50 }, () => counted(new FakeElement('div')));
+  const shown = new FakeElement('span');
+  const late = counted(Object.assign(maskedDefaultHost([shown]), { defined: false }));
+  const root = late.shadowRoot;
+  late.shadowRoot = null;
+  const page = loadPage({ fields: true, elements: [...plain, late], undefinedElements: [late], globals: fakeObservers().globals });
+  assert.ok(plain.every((el) => el.reads > 0), 'the start looks at every element');
+  for (const el of plain) el.reads = 0;
+  page.document.queries = [];
+  page.tickStyles();
+  page.tickStyles();
+  assert.equal(shown.hasAttribute('data-stepcast-mask'), false);
+  late.shadowRoot = root;
+  late.defined = true;
+  page.tickStyles();
+  assert.equal(shown.hasAttribute('data-stepcast-mask'), true, 'the root attached at define() is found');
+  const reads = late.reads;
+  page.tickStyles();
+  assert.equal(late.reads, reads, 'a defined element is looked at no more');
+  assert.deepEqual(plain.map((el) => el.reads), plain.map(() => 0), 'no other element is looked at');
+  assert.deepEqual(page.document.queries, [], 'nor is the document searched');
+  page.replay.disarm();
+});
+
+test('no tick runs while the tab is hidden', () => {
+  const shown = new FakeElement('span');
+  const late = Object.assign(maskedDefaultHost([shown]), { defined: false });
+  const root = late.shadowRoot;
+  late.shadowRoot = null;
+  const page = loadPage({ fields: true, elements: [late], undefinedElements: [late], globals: fakeObservers().globals });
+  late.shadowRoot = root;
+  late.defined = true;
+  page.document.visibilityState = 'hidden';
+  for (let i = 0; i < FULL_WALK_TICKS * 2; i += 1) page.tickStyles();
+  page.tickFlush();
+  assert.equal(shown.hasAttribute('data-stepcast-mask'), false, 'hidden: nothing is looked at');
+  page.document.visibilityState = 'visible';
+  page.tickStyles();
+  assert.equal(shown.hasAttribute('data-stepcast-mask'), true, 'visible again: the next tick finds it');
+  page.replay.disarm();
+});
+
+test('the whole page is walked every 30 seconds, in slices', () => {
+  const plain = Array.from({ length: 2500 }, () => new FakeElement('div'));
+  const shown = new FakeElement('span');
+  // A defined element that attaches its root later, with no change around it.
+  const quiet = maskedDefaultHost([shown]);
+  const root = quiet.shadowRoot;
+  quiet.shadowRoot = null;
+  const page = loadPage({ fields: true, elements: [...plain, quiet], globals: fakeObservers().globals });
+  quiet.shadowRoot = root;
+  page.document.queries = [];
+  for (let i = 1; i < FULL_WALK_TICKS; i += 1) page.tickStyles();
+  page.tickFlush();
+  assert.equal(shown.hasAttribute('data-stepcast-mask'), false, 'not before 30 seconds');
+  assert.deepEqual(page.document.queries, []);
+  page.tickStyles();
+  assert.deepEqual(page.document.queries, [], 'the walk waits for an idle turn');
+  page.tickFlush();
+  assert.equal(page.document.queries.filter((q) => q === '*').length, 1, 'the first slice starts the walk');
+  page.tickFlush();
+  assert.equal(shown.hasAttribute('data-stepcast-mask'), false, 'about 2,000 elements in two slices: the host is the 2,501st');
+  page.tickFlush();
+  assert.equal(shown.hasAttribute('data-stepcast-mask'), true, 'found in the third slice');
   page.replay.disarm();
 });

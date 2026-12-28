@@ -561,9 +561,10 @@ What it keeps out:
   `data-stepcast-block` for those. It does not change the
   screenshots either, which show the page as it was on screen. The step list
   cannot see a mark around a frame from another origin, nor a marked part
-  inside a component's own shadow root. A mark inside a component's shadow
-  root does not cover content slotted into it (`<slot>`), in the replay or
-  the step list: mark the slotted elements or the component itself.
+  inside a component's own shadow root. In the step list, a mark inside a
+  component's shadow root covers the elements slotted into it (`<slot>`)
+  but not the component's own name, so a step named by the component's text
+  can show what its marked slot shows: mark the component itself.
 - Images inside an element marked `data-stepcast-mask` are kept out like its
   text: the `src`, `srcset` and `poster` of the elements in it, an SVG
   `<image>`'s address and the `url(…)`s in their `style` are not recorded,
