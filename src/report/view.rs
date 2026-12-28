@@ -3003,7 +3003,7 @@ mod tests {
         );
         assert!(
             html.contains(
-                r#"Clicked button “Pay” <code class="selector">[data-testid=&quot;pay&quot;]</code>"#
+                r#"Clicked button “Pay” <code class="selector">[data-testid=&#34;pay&#34;]</code>"#
             )
         );
         assert!(!html.contains("hunter2"));
