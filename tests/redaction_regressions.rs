@@ -749,3 +749,45 @@ fn worker_console_copied_into_log_entries() {
     }
     assert_eq!(log("password reset email sent"), "password reset email sent");
 }
+
+/// #105: the worker console text shapes main showed, each masked, and the
+/// prose beside them that stays shown.
+#[test]
+fn worker_console_shapes_from_issue_105() {
+    let log = |text: &str| {
+        let mut params = json!({"entry": {"source": "worker", "level": "info", "text": text,
+            "url": "http://127.0.0.1:8000/frames/worker.js", "workerId": "FE814BE6C39669ED9B5ABC99EC90106E"}});
+        let _ = Redactor::new().redact_cdp_event("Log.entryAdded", &mut params);
+        params["entry"]["text"].as_str().unwrap().to_string()
+    };
+    let seed = "seed abandon ability able about above absent absorb abstract absurd abuse access accident";
+    for (text, secret) in [
+        ("password !@#$%12^&*( rejected", "12^"),
+        ("password **12** was wrong", "**12**"),
+        ("password ##99## failed again", "##99##"),
+        ("token refreshed abc123def456", "abc123def456"),
+        ("otp sent: 482913", "482913"),
+        ("user %s logged in with password %s ana hunter2", "hunter2"),
+        ("creds ana hunter2", "hunter2"),
+        ("basic YW5hOmh1bnRlcjI=", "YW5h"),
+        ("password,hunter2", "hunter2"),
+        ("code 482913", "482913"),
+        (seed, "abandon"),
+    ] {
+        let out = log(text);
+        assert!(!out.contains(secret), "{text} => {out}");
+        assert!(out.contains(MASK), "{out}");
+    }
+    for text in [
+        "wrong password 3 times",
+        "token refreshed in 250ms",
+        "otp sent to ana",
+        "creds for ana",
+        "basic auth enabled",
+        "password,email,name",
+        "exit code 1234",
+        "seed data loaded",
+    ] {
+        assert_eq!(log(text), text);
+    }
+}

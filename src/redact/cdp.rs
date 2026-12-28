@@ -324,7 +324,7 @@ fn worker_console_text(r: &mut Redactor, text: &str) -> Option<String> {
     if let Some(from) = start {
         pieces.push(from..text.len());
     }
-    if pieces.len() < 2 {
+    if pieces.is_empty() {
         return None;
     }
     let word = |i: usize| &text[pieces[i].clone()];
@@ -345,28 +345,55 @@ fn worker_console_text(r: &mut Redactor, text: &str) -> Option<String> {
     }
 
     // A format string's labelled placeholders take the words after it.
+    // A placeholder right after a secret's name at the end of longer prose
+    // (`user %s logged in with password %s`) takes a value as well, but the
+    // prose may as well go on after it (`reset password %s` and `failed`),
+    // so only the words after it that are not plain words are masked.
     let mut text_start = 0;
     let mut taken = 0;
     let mut labelled: Option<usize> = None;
+    let mut named_last: Option<usize> = None;
     for (at, placeholder) in placeholders(text) {
         if placeholder != "%%" {
             if labelled.is_none() {
                 labelled = secret_named_at_end(&text[text_start..at]).map(|_| taken);
             }
+            if named_last.is_none() && labelled.is_none() {
+                named_last = secret_named_last(&text[text_start..at]).map(|_| taken);
+            }
             taken += 1;
         }
         text_start = at + placeholder.len();
     }
-    if let Some(nth) = labelled {
+    if labelled.is_some() || named_last.is_some() {
         // An empty argument leaves two spaces in a row and no word.
         let empty = text.as_bytes()[text_start..]
             .windows(2)
             .filter(|pair| pair == b"  ")
             .count();
-        let after = (0..pieces.len()).filter(|&i| pieces[i].start > text_start);
-        for i in after.skip(nth.saturating_sub(empty)).filter(|&i| !objects[i]) {
-            values[i] = true;
-            spans.push(pieces[i].clone());
+        let after: Vec<usize> = (0..pieces.len())
+            .filter(|&i| pieces[i].start > text_start)
+            .collect();
+        let from = |nth: usize| {
+            after
+                .iter()
+                .copied()
+                .skip(nth.saturating_sub(empty))
+                .filter(|&i| !objects[i])
+        };
+        if let Some(nth) = named_last {
+            for i in from(nth) {
+                let value = ArgWord::of(word(i));
+                if value.readable() && !value.plain && !is_next_label(value.word) {
+                    spans.push(value.span(pieces[i].start));
+                }
+            }
+        }
+        if let Some(nth) = labelled {
+            for i in from(nth) {
+                values[i] = true;
+                spans.push(pieces[i].clone());
+            }
         }
     }
 
@@ -393,22 +420,84 @@ fn worker_console_text(r: &mut Redactor, text: &str) -> Option<String> {
         let verb = ["is", "was"].iter().any(|verb| label.eq_ignore_ascii_case(verb));
         let alone = |first: usize, at: usize| first == 0 && at == last && !verb;
         let phrase_long = last - at + 1 >= 12;
+        // Values whose shape tells them from prose without a secret's name
+        // before them. What these mask is only added: they never mark a word
+        // as taken, and the readings below still run, so all they would mask
+        // is masked as without them.
+        let bare_label = label.trim_end_matches([':', '=']);
+        // `basic YW5hOmh1bnRlcjI=`: a Basic credential, `user:password` in
+        // base64, without the header's name.
+        if bare_label.eq_ignore_ascii_case("basic") && is_basic_credential(value.inner) {
+            spans.push(value.span(pieces[at].start));
+        }
+        // `code 482913`, `Your code: 482913`: a one-time code, unless the
+        // word before says what other code it is (`exit code 1234`).
+        if bare_label.eq_ignore_ascii_case("code")
+            && (4..=8).contains(&value.inner.len())
+            && value.inner.bytes().all(|b| b.is_ascii_digit())
+            && (i == 0 || names_a_one_time_code(word(i - 1)))
+        {
+            spans.push(value.span(pieces[at].start));
+        }
+        // `seed abandon ability … about`: a wallet's words to the end.
+        if bare_label.eq_ignore_ascii_case("seed") && is_wallet_phrase((at..=last).map(word)) {
+            spans.push(value.span(pieces[at].start).start..text.len());
+            break;
+        }
+        // `creds ana hunter2`, `creds: ana hunter2`: a user's name and then
+        // a password, which, unlike a word of a sentence, is not a plain word.
+        if value.plain
+            && at < last
+            && !values[at + 1]
+            && (name_in_word(label).is_some_and(names_credentials)
+                || ["cred", "creds"]
+                    .iter()
+                    .any(|short| bare_label.eq_ignore_ascii_case(short)))
+            && reads_as_user(&value)
+        {
+            let password = ArgWord::of(word(at + 1));
+            if reads_as_password(&password) {
+                spans.push(value.span(pieces[at].start));
+                spans.push(password.span(pieces[at + 1].start));
+            }
+        }
         // Most words are not values: a plain word after a bare name is the
         // rest of a sentence, wherever the name, unless it is all there is or
         // a wallet's phrase.
-        if value.plain
-            && !separated
-            && !scheme
-            && !alone(i.saturating_sub(1), at)
-            && !(phrase_long && may_name_a_phrase(label))
-        {
+        let rest_of_sentence = |plain: bool| {
+            plain
+                && !separated
+                && !scheme
+                && !alone(i.saturating_sub(1), at)
+                && !(phrase_long && may_name_a_phrase(label))
+        };
+        if rest_of_sentence(value.plain) {
             continue;
         }
+        // A value read as prose on its core alone (`**12**`, `!Sunshine!`,
+        // `id=`) is masked, but not taken: the word may still label the next
+        // one (`session id= abc123`), as it did when it was read as prose.
+        let mut untaken = rest_of_sentence(value.core_plain);
+        // A word between the name and the value that says what happened
+        // to it (`token refreshed abc123…`, `otp sent: 482913`): the rest
+        // of a sentence may come after it as well (`token refreshed in
+        // 250ms`, `password changed 2 days ago`), so only a value that reads
+        // as nothing else is masked.
+        let mut between = false;
         let (name, first) = match name_in_word(label) {
             Some(name) => (Cow::Borrowed(name), i),
             None if i > 0 && reads_with_word_before(label) && may_name_a_secret(word(i - 1)) => {
                 match secret_named_at_end(&text[pieces[i - 1].start..pieces[i].end]) {
                     Some(name) => (Cow::Owned(name), i - 1),
+                    None => continue,
+                }
+            }
+            None if i > 0 && says_what_happened(label) && reads_as_value_after_a_word(&value) => {
+                match name_in_word(word(i - 1)) {
+                    Some(name) => {
+                        between = true;
+                        (Cow::Borrowed(name), i - 1)
+                    }
                     None => continue,
                 }
             }
@@ -433,16 +522,26 @@ fn worker_console_text(r: &mut Redactor, text: &str) -> Option<String> {
         if is_next_label(value.word)
             || (!rules::is_sensitive_key(&name, KeyContext::Data)
                 && !rules::is_shaped_secret(&name, value.inner))
-            || (rules::is_counter_key(&name) && value.core.bytes().all(|b| b.is_ascii_digit()))
+            || (rules::is_counter_key(&name) && value.inner.bytes().all(|b| b.is_ascii_digit()))
             || rules::is_ordinary_value_for(&name, value.inner)
         {
             continue;
         }
+        // `tokens #12`: no count on its core alone, as before #105.
+        untaken |= rules::is_counter_key(&name) && value.core.bytes().all(|b| b.is_ascii_digit());
         let rule = rules::prose_rule(&name);
+        if between {
+            // A phrase is plain words, never read across a word.
+            if rule != ProseRule::Never {
+                spans.push(value.span(pieces[at].start));
+            }
+            continue;
+        }
         if rule == ProseRule::Never {
             if value.plain && !separated && !phrase_long {
                 continue;
             }
+            untaken |= value.core_plain && !separated && !phrase_long;
             if separated || first == 0 || phrase_long {
                 spans.push(value.span(pieces[at].start).start..text.len());
                 break;
@@ -451,32 +550,35 @@ fn worker_console_text(r: &mut Redactor, text: &str) -> Option<String> {
         // A sentence goes on after a value with nothing closing it.
         let continues =
             at < last && value.closed && word(at + 1).starts_with(|c: char| c.is_ascii_lowercase());
-        // `Password changed`, `otp verified`: what happened, not the value.
-        let happened = value.core.len() > 3 && value.core.to_ascii_lowercase().ends_with("ed");
         // `wrong password 3 times`: a count of one or two digits a sentence
-        // goes on after, where no PIN, code or card security code is that short.
-        let count = !separated
-            && continues
-            && value.core.len() <= 2
-            && value.core.bytes().all(|b| b.is_ascii_digit());
-        let prose = match rule {
-            ProseRule::ProseWordsOnly => {
-                (value.plain && !separated && (!alone(first, at) || happened)) || count
-            }
-            _ if (value.plain || value.small_count) && continues => true,
-            _ => value.plain && !separated,
+        // goes on after, where no PIN, code or card security code is that
+        // short. What is masked is the count, not its core: `**12**` and
+        // `!@#$%12^&*(` are passwords.
+        let count = |digits: &str| {
+            !separated && continues && digits.len() <= 2 && digits.bytes().all(|b| b.is_ascii_digit())
         };
-        if prose {
+        let prose = |plain: bool, small_count: bool, happened: bool, count: bool| match rule {
+            // `Password changed`, `otp verified`: what happened, not the value.
+            ProseRule::ProseWordsOnly => (plain && !separated && (!alone(first, at) || happened)) || count,
+            _ if (plain || small_count) && continues => true,
+            _ => plain && !separated,
+        };
+        if prose(value.plain, value.small_count, value.happened, count(value.inner)) {
+            continue;
+        }
+        untaken |= prose(
+            value.core_plain,
+            value.core_small_count,
+            value.core_happened,
+            count(value.core),
+        );
+        spans.push(value.span(pieces[at].start));
+        if untaken {
             continue;
         }
         values[at] = true;
-        spans.push(value.span(pieces[at].start));
         // `credentials ana@x.test hunter2`: a user's address and then the password.
-        if value.inner.contains('@')
-            && name.to_ascii_lowercase().contains("cred")
-            && at < last
-            && !values[at + 1]
-        {
+        if value.inner.contains('@') && names_credentials(&name) && at < last && !values[at + 1] {
             let password = ArgWord::of(word(at + 1));
             if password.readable() && !is_next_label(password.word) {
                 values[at + 1] = true;
@@ -485,15 +587,58 @@ fn worker_console_text(r: &mut Redactor, text: &str) -> Option<String> {
         }
     }
 
+    // `password,hunter2`: an array as JavaScript prints it, its items joined
+    // by commas. A secret's name labels the next item, unless that is a
+    // plain word, as most arrays of names are (`password,email,name`).
+    for (i, piece) in pieces.iter().enumerate() {
+        let item = ArgWord::of(word(i));
+        if objects[i] || !item.inner.contains(',') {
+            continue;
+        }
+        let start = piece.start + (item.word.len() - item.opened.len());
+        let mut items = item.inner.split(',').scan(start, |at, part| {
+            let from = *at;
+            *at += part.len() + 1;
+            Some((from, part))
+        });
+        let Some(mut before) = items.next() else {
+            continue;
+        };
+        for (from, part) in items {
+            let value = ArgWord::of(part);
+            if let Some(name) = name_in_word(before.1)
+                && value.readable()
+                && !value.plain
+                && !is_next_label(value.word)
+                && (rules::is_sensitive_key(name, KeyContext::Data)
+                    || rules::is_shaped_secret(name, value.inner))
+                && !(rules::is_counter_key(name) && value.inner.bytes().all(|b| b.is_ascii_digit()))
+                && !rules::is_ordinary_value_for(name, value.inner)
+            {
+                spans.push(value.span(from));
+            }
+            before = (from, part);
+        }
+    }
+
     if spans.is_empty() {
         return None;
     }
-    spans.sort_by_key(|span| span.start);
+    // Spans that overlap are masked as one: none is cut short by another
+    // that starts before it.
+    spans.sort_by_key(|span| (span.start, std::cmp::Reverse(span.end)));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(spans.len());
+    for span in spans {
+        match merged.last_mut() {
+            Some(previous) if span.start < previous.end => previous.end = previous.end.max(span.end),
+            _ => merged.push(span),
+        }
+    }
     let mut masked = String::with_capacity(text.len());
     let mut copied = 0;
-    for span in spans {
+    for span in merged {
         let secret = &text[span.clone()];
-        if span.start < copied || secret.is_empty() || super::is_masked(secret) {
+        if secret.is_empty() || super::is_masked(secret) {
             continue;
         }
         masked.push_str(&text[copied..span.start]);
@@ -516,10 +661,22 @@ struct ArgWord<'a> {
     inner: &'a str,
     /// Without any punctuation around it.
     core: &'a str,
-    /// Letters only, and not longer than most words.
+    /// Letters only, and not longer than most words, but for what ends a
+    /// sentence or labels it (`changed.`, `reset:`, `id=`). Read on what is masked, not
+    /// on the core: `!Sunshine!` is a password, not a word.
     plain: bool,
-    /// Up to three digits.
+    /// Up to three digits, and nothing else in what is masked (`#12!` is not
+    /// a count).
     small_count: bool,
+    /// What happened rather than a value: a plain word in the past tense
+    /// (`changed`, `verified`).
+    happened: bool,
+    /// The three above read on the core, as they were before #105: where
+    /// they say prose and the others do not, the value is masked but the
+    /// word is not taken ([`worker_console_text`]).
+    core_plain: bool,
+    core_small_count: bool,
+    core_happened: bool,
     /// Nothing closes it (no quote, bracket or comma after it).
     closed: bool,
 }
@@ -529,13 +686,19 @@ impl<'a> ArgWord<'a> {
         let opened = word.trim_start_matches(['\'', '"', '`', '(', '[', '{']);
         let inner = opened.trim_end_matches(['\'', '"', '`', ')', ']', '}', ',', ';']);
         let core = inner.trim_matches(|c: char| !c.is_alphanumeric());
+        let bare = inner.trim_end_matches(['.', '!', '?', ':', '=', '…']);
+        let plain = !bare.is_empty() && bare.len() <= 16 && bare.bytes().all(|b| b.is_ascii_alphabetic());
         ArgWord {
             word,
             opened,
             inner,
             core,
-            plain: core.len() <= 16 && core.bytes().all(|b| b.is_ascii_alphabetic()),
-            small_count: core.len() <= 3 && core.bytes().all(|b| b.is_ascii_digit()),
+            plain,
+            small_count: !inner.is_empty() && inner.len() <= 3 && inner.bytes().all(|b| b.is_ascii_digit()),
+            happened: plain && bare.len() > 3 && bare.to_ascii_lowercase().ends_with("ed"),
+            core_plain: core.len() <= 16 && core.bytes().all(|b| b.is_ascii_alphabetic()),
+            core_small_count: core.len() <= 3 && core.bytes().all(|b| b.is_ascii_digit()),
+            core_happened: core.len() > 3 && core.to_ascii_lowercase().ends_with("ed"),
             closed: inner.len() == opened.len(),
         }
     }
@@ -639,6 +802,142 @@ fn reads_with_word_before(word: &str) -> bool {
     ["is", "was", "key", "code", "number", "no", "id", "phrase"]
         .iter()
         .any(|second| word.eq_ignore_ascii_case(second))
+}
+
+/// The secret named by the last words of a piece of prose before a
+/// placeholder, however long the prose (`logged in with password`, `the
+/// API key is`), as [`secret_named_at_end`] reads its last one to three
+/// words.
+fn secret_named_last(text: &str) -> Option<String> {
+    let text = text.trim_end();
+    let mut starts = text
+        .char_indices()
+        .filter(|&(at, c)| !c.is_whitespace() && (at == 0 || text[..at].ends_with(char::is_whitespace)))
+        .map(|(at, _)| at)
+        .collect::<Vec<_>>();
+    starts.reverse();
+    starts
+        .into_iter()
+        .take(3)
+        .find_map(|start| secret_named_at_end(&text[start..]))
+}
+
+/// Whether a word is HTTP Basic credentials: base64 of `user:password`,
+/// printable, with a user before the colon. Prose is not (`basic auth`
+/// decodes to bytes that are not text).
+fn is_basic_credential(word: &str) -> bool {
+    if !(8..=1024).contains(&word.len()) {
+        return false;
+    }
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(word) else {
+        return false;
+    };
+    let Ok(decoded) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    decoded
+        .split_once(':')
+        .is_some_and(|(user, password)| !user.is_empty() && !password.is_empty())
+        && !decoded.chars().any(char::is_control)
+}
+
+/// Whether the word before `code` makes it a one-time code (`your code`,
+/// `verification code`) rather than another code (`exit code`, `error
+/// code`, `postal code`).
+fn names_a_one_time_code(word: &str) -> bool {
+    const WORDS: [&str; 17] = [
+        "your",
+        "the",
+        "verification",
+        "login",
+        "signin",
+        "sign-in",
+        "otp",
+        "sms",
+        "security",
+        "confirmation",
+        "access",
+        "auth",
+        "2fa",
+        "mfa",
+        "one-time",
+        "entered",
+        "new",
+    ];
+    let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
+    WORDS.iter().any(|known| word.eq_ignore_ascii_case(known))
+}
+
+/// Whether words are a wallet's recovery phrase: 12, 15, 18, 21 or 24
+/// lowercase words of three to eight letters, as the BIP-39 lists' are.
+fn is_wallet_phrase<'a>(words: impl Iterator<Item = &'a str>) -> bool {
+    let mut count = 0;
+    for word in words {
+        let word = ArgWord::of(word);
+        let bare = word.inner.trim_end_matches(['.', '!', '?']);
+        if !(3..=8).contains(&bare.len()) || !bare.bytes().all(|b| b.is_ascii_lowercase()) {
+            return false;
+        }
+        count += 1;
+    }
+    [12, 15, 18, 21, 24].contains(&count)
+}
+
+/// Whether a name is a user's credentials (`creds`, `credentials`).
+fn names_credentials(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("cred")
+}
+
+/// Whether a plain word after `creds` may be a user's name rather than the
+/// rest of a sentence (`creds for ana`, `credentials loaded`).
+fn reads_as_user(word: &ArgWord) -> bool {
+    const WORDS: [&str; 22] = [
+        "for", "via", "to", "from", "in", "on", "at", "with", "of", "by", "and", "or", "as", "into", "until",
+        "since", "per", "ok", "are", "expire", "expires", "valid",
+    ];
+    !word.happened
+        && !says_what_happened(word.word)
+        && !WORDS.iter().any(|known| word.inner.eq_ignore_ascii_case(known))
+}
+
+/// Whether a word after a user's name reads as a password: not a plain
+/// word, a small count, a time or a measure (`250ms`), nor the next name.
+fn reads_as_password(word: &ArgWord) -> bool {
+    word.readable() && !is_next_label(word.word) && reads_as_value_after_a_word(word)
+}
+
+/// Whether a word says what happened to the value named before it, so the
+/// value may come after it: a word in the past tense other than those that
+/// say what is wrong (`refreshed`, `generated`, but not `required` or
+/// `expired`), or `sent`, `set`, `reset` or `got`.
+fn says_what_happened(word: &str) -> bool {
+    let word = word.trim_end_matches([':', '=']);
+    let happened = word.len() > 3 && word.len() <= 16 && word.to_ascii_lowercase().ends_with("ed");
+    word.bytes().all(|b| b.is_ascii_alphabetic())
+        && !rules::is_prose_word(word)
+        && (happened
+            || ["sent", "set", "reset", "got"]
+                .iter()
+                .any(|known| word.eq_ignore_ascii_case(known)))
+}
+
+/// Whether a word, read a word away from a secret's name, can be nothing
+/// but a value: not a plain word, a number of up to three digits, a date or
+/// a time (`2026-12-28T10:00:00Z`), or a measure (`250ms`, `3s`).
+fn reads_as_value_after_a_word(word: &ArgWord) -> bool {
+    let inner = word.inner;
+    let digits = inner.bytes().take_while(u8::is_ascii_digit).count();
+    let time = inner.bytes().any(|b| b.is_ascii_digit())
+        && inner.bytes().any(|b| b"-:/".contains(&b))
+        && inner
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b"-:./+TZ".contains(&b));
+    let unit = &inner[digits..];
+    let measure = digits > 0
+        && !unit.is_empty()
+        && unit.len() <= 3
+        && unit.bytes().all(|b| b.is_ascii_alphabetic() || b == b'%');
+    !word.plain && !word.core.is_empty() && !time && !measure && !(digits == inner.len() && digits < 4)
 }
 
 /// The text of a string console argument (`{"type": "string", "value": …}`).
@@ -1560,6 +1859,126 @@ mod tests {
         let mut p = json!({"entry": {"source": "rendering", "level": "verbose", "text": text}});
         let _ = Redactor::new().redact_cdp_event("Log.entryAdded", &mut p);
         assert_eq!(p["entry"]["text"], text);
+    }
+
+    /// The shapes of #105: each masked, and the prose beside it that must
+    /// stay shown.
+    #[test]
+    fn worker_console_shapes_without_a_label_beside_them() {
+        let wallet = "abandon ability able about above absent absorb abstract absurd abuse access accident";
+        let (seed, seed_separated) = (format!("seed {wallet}"), format!("seed: {wallet}"));
+        for (text, masked) in [
+            // What is masked is read, not its core: symbols around one or two
+            // digits are a password, not a count.
+            ("password !@#$%12^&*( rejected", "password [redacted] rejected"),
+            ("password **12** was wrong", "password [redacted] was wrong"),
+            ("password ##99## failed again", "password [redacted] failed again"),
+            ("password !Sunshine! for ana", "password [redacted] for ana"),
+            ("token #12! sent", "token [redacted] sent"),
+            // A label is not a value of the name before it.
+            ("session id= abc123def456", "session id= [redacted]"),
+            (
+                "secret key= {dragon99} color: red",
+                "secret key= {[redacted]} color: red",
+            ),
+            // A word between the name and the value.
+            ("token refreshed abc123def456", "token refreshed [redacted]"),
+            ("token refreshed abc123\u{2026}", "token refreshed [redacted]"),
+            ("otp sent: 482913", "otp sent: [redacted]"),
+            ("OTP generated 482913 for ana", "OTP generated [redacted] for ana"),
+            (
+                "api_key rotated sk_live_51Hxyz0123456789abcd",
+                "api_key rotated [redacted]",
+            ),
+            // Prose before a placeholder.
+            (
+                "user %s logged in with password %s ana hunter2",
+                "user %s logged in with password %s ana [redacted]",
+            ),
+            (
+                "signing in %s with the API key %s ana SECRET_K_3",
+                "signing in %s with the API key %s ana [redacted]",
+            ),
+            // A user and a password after `creds`, without labels.
+            ("creds ana hunter2", "creds [redacted] [redacted]"),
+            (
+                "credentials ana hunter2 loaded",
+                "credentials [redacted] [redacted] loaded",
+            ),
+            ("creds: ana hunter2", "creds: [redacted] [redacted]"),
+            // A Basic credential without the header's name.
+            ("basic YW5hOmh1bnRlcjI=", "basic [redacted]"),
+            (
+                "sending Basic YW5hOmh1bnRlcjI= now",
+                "sending Basic [redacted] now",
+            ),
+            // Arrays.
+            ("password,hunter2", "password,[redacted]"),
+            ("token,abc123def456,user,ana", "token,[redacted],user,ana"),
+            ("['password,hunter2']", "['password,[redacted]']"),
+            // A one-time code.
+            ("code 482913", "code [redacted]"),
+            ("Your code: 482913", "Your code: [redacted]"),
+            ("verification code 48291", "verification code [redacted]"),
+            // A wallet's words after `seed`.
+            (seed.as_str(), "seed [redacted]"),
+            (seed_separated.as_str(), "seed: [redacted]"),
+        ] {
+            let mut r = Redactor::new();
+            assert_eq!(worker_text(&mut r, text), masked, "{text}");
+        }
+        for text in [
+            // Counts and words.
+            "wrong password 3 times",
+            "otp 42 sent",
+            "Password changed.",
+            "password reset: done",
+            "password reset\u{2026} sent",
+            // What happened, and the rest of a sentence after it.
+            "token refreshed in 250ms",
+            "token refreshed 250ms ago",
+            "token refreshed 3 times",
+            "password changed 2 days ago",
+            "token refreshed 2026-12-28T10:00:00Z",
+            "otp sent to ana",
+            "otp sent: check your phone",
+            "password required 8chars",
+            "password expired 2026-12-01",
+            "User entered wrong password 3 times",
+            "seed phrase generated",
+            // Plain words after a placeholder of longer prose.
+            "user %s changed the password %s ana ok",
+            "user %s logged in with password %s",
+            // Not a user and a password.
+            "creds for ana",
+            "credentials loaded 3",
+            "creds expire 2027-01-01",
+            "credentials saved to disk",
+            "creds refreshed in 250ms",
+            // Not a Basic credential.
+            "basic auth enabled",
+            "basic dXNlcg==",
+            "Basic authentication failed",
+            // Arrays of names, and plain words.
+            "password,email,name",
+            "1,a",
+            "tokens,42",
+            // Other codes.
+            "exit code 1234",
+            "error code 10061",
+            "code 42",
+            "status code 200",
+            "code abc",
+            // Not a wallet's words.
+            "seed data loaded",
+            "seed 42",
+            "seed abandon ability able about above absent absorb abstract absurd abuse access",
+            "seed abandon ability able about above absent absorb abstract absurd abuse access accident xy",
+        ] {
+            let mut r = Redactor::new();
+            assert_eq!(worker_text(&mut r, text), text);
+            assert_eq!(r.count(), 0, "{text}");
+        }
     }
 
     /// Through one session, what the worker pass masks is not remembered: a
