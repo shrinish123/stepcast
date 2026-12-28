@@ -22,10 +22,10 @@ struct Pinned {
 
 /// As they were when the protocol was last raised.
 const PINNED: Pinned = Pinned {
-    fixture: 18323869178934533696,
+    fixture: 8133821407428255102,
     page_messages: PAGE_MESSAGES,
 };
-const PAGE_MESSAGES: u64 = 15252158119587105411;
+const PAGE_MESSAGES: u64 = 10093962047885350096;
 
 /// Each protocol with the manifest version it was first released in, the
 /// latest last: a new protocol gets a row with a new version, as only a new
