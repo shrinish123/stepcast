@@ -533,6 +533,35 @@ test('the step listener is armed when recording begins and disarmed in every fra
   assert.match(String(disarm.func), /__stepcastReplayDisarm/);
 });
 
+test("the page's disarm answers only once the step listener's last messages are answered", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  await recorder.stopAll();
+  const disarm = fake.scripts.find((script) => scriptKind(script) === 'disarm');
+  let answered;
+  const page = {
+    __stepcastDisarm: () => new Promise((resolve) => (answered = resolve)),
+    __stepcastReplayDisarm: () => ['rest'],
+  };
+  const run = new Function('page', `return (${disarm.func}).call(page);`);
+  const saved = globalThis.__stepcastDisarm;
+  const savedReplay = globalThis.__stepcastReplayDisarm;
+  Object.assign(globalThis, page);
+  try {
+    let result = null;
+    const done = run(page).then((value) => (result = value));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(result, null, 'the last steps are not in yet');
+    answered();
+    await done;
+    assert.deepEqual(result, ['rest']);
+  } finally {
+    globalThis.__stepcastDisarm = saved;
+    globalThis.__stepcastReplayDisarm = savedReplay;
+  }
+});
+
 test('typing the listener reports as it is disarmed still reaches the host', async () => {
   const host = fakeHost();
   const recorder = new Recorder(host);
@@ -999,6 +1028,29 @@ test('a recording films the tab only when asked, after its session-start', async
   assert.deepEqual(host.types(), ['session-start', 'shot', 'session-start', 'shot', 'video-start']);
   assert.equal(recorder.hasVideo(2), true);
   assert.equal(recorder.hasVideo(1), false);
+});
+
+test('why a video could not start is read however its start went', async () => {
+  for (const how of ['throws', 'ends the session first']) {
+    const host = fakeHost();
+    const video = fakeVideo();
+    const recorder = new Recorder(host, {}, video);
+    const taken = [];
+    video.takeFailure = (id) => {
+      taken.push(id);
+      return 'could not start: no frame came';
+    };
+    video.start = async () => {
+      if (how === 'throws') throw new Error('the document went away');
+      await recorder.stopAll();
+      return null;
+    };
+    await recorder.start(tab(2), null, { video: true }).catch(() => {});
+    assert.equal(taken.length, 1, how);
+    // The popup says why; a session that ended meanwhile is not given it.
+    assert.equal(recorder.videoFailure(2), how === 'throws' ? 'could not start: no frame came' : null, how);
+    await recorder.stopAll();
+  }
 });
 
 test('a step, a new page and a tab switched to tell the video of activity in the tab', async () => {
@@ -3043,15 +3095,17 @@ test('without the debugger page changes are steps too, with screenshots of the t
   await recorder.stopAll();
 });
 
-test('typing reported after the disarm is answered still reaches the host when the end screenshot fails at once', async () => {
+test('typing reported as the listener is disarmed reaches the host when the end screenshot fails at once', async () => {
   const host = fakeHost();
   const recorder = new Recorder(host);
   await recorder.start(tab());
   fake.failCommand = 'Page.captureScreenshot';
   fake.chrome.scripting.executeScript = async (injection) => {
-    // The listener's step is a message of its own, which comes after the disarm's answer.
+    // The listener's step is a message of its own; the disarm answers only
+    // once the worker has answered it (see disarmPage), however late it is.
     if (injection.func?.name === 'disarmPage') {
-      setTimeout(() => recorder.onStep(7, { kind: 'input', element: { tag: 'div' }, url: 'https://app.test/', value: 'draft' }), 20);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      recorder.onStep(7, { kind: 'input', element: { tag: 'div' }, url: 'https://app.test/', value: 'draft' });
     }
     return [];
   };
