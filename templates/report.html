@@ -235,7 +235,7 @@
        default, kept for the next report by theme.js). */
     :root.scripted main.has-media:has(> .with-media:not(.wide)) { display: grid; grid-template-columns: minmax(320px, 1fr) minmax(400px, var(--devtools-w, 40%)); grid-template-rows: auto auto auto 1fr; max-width: none; padding: 0; }
     :root.scripted main.has-media:has(> .with-media:not(.wide)) > .with-media { display: contents; }
-    :root.scripted main.has-media:has(> .with-media:not(.wide)) > .topbar { position: sticky; top: 0; grid-column: 1 / -1; grid-row: 1; margin: 0; padding-inline: 24px; min-height: 56px; }
+    :root.scripted main.has-media:has(> .with-media:not(.wide)) > .topbar { position: sticky; top: 0; grid-column: 1 / -1; grid-row: 1; margin: 0; padding: 12px 24px; min-height: 56px; }
     :root.scripted main.has-media:has(> .with-media:not(.wide)) .media { grid-column: 1; grid-row: 2; padding: 24px 24px 0; }
     :root.scripted main.has-media:has(> .with-media:not(.wide)) > .page-header { grid-column: 1; grid-row: 3; padding: 16px 24px 0; }
     :root.scripted main.has-media:has(> .with-media:not(.wide)) > footer { grid-column: 1; grid-row: 4; align-self: start; padding: 16px 24px 24px; }

@@ -1139,7 +1139,7 @@
     const list = el('div', { class: 'dt-list', role: 'region', 'aria-label': 'Requests' }, table);
     const pane = el('div', { class: 'dt-pane', hidden: true, role: 'region', 'aria-label': 'Request details' });
     const split = el('div', { class: 'dt-split' }, list, pane);
-    root.replaceChildren(toolbar, split);
+    root.replaceChildren(el('div', { class: 'dt-toolbar-box' }, toolbar), split);
     // The table's header sticks below the toolbar, whose height varies.
     new ResizeObserver(() => root.style.setProperty('--dt-toolbar-h', `${toolbar.offsetHeight}px`)).observe(toolbar);
 
@@ -1284,8 +1284,11 @@
     new ResizeObserver(() => {
       // Beside the player, or widened under it, the panel has the window's
       // height and its pane scrolls (templates/report.html).
+      // Narrower, the list has a box as high as the window (panels.css).
+      const bound = parseFloat(getComputedStyle(paneBox).maxHeight);
       const scrolls = paneBox.matches('.with-media > .devtools > .panel') && matchMedia('(min-width: 1100px)').matches && paneBox.clientHeight > 0;
       if (scrolls) root.style.setProperty('--dt-view-h', `${paneBox.clientHeight}px`);
+      else if (bound > 0) root.style.setProperty('--dt-view-h', `${bound}px`);
       else root.style.removeProperty('--dt-view-h');
     }).observe(paneBox);
     // The report marks and follows the rows itself only when they are in the
@@ -1672,10 +1675,11 @@
   const CONTEXT = [['page', 'Page navigations'], ['failed', 'Network errors'], ['activity', 'User activity']];
   const CONTEXT_DEFAULT = 'failed';
 
-  /** The chips the address's ?context= turns on: the default when it says nothing. */
+  /** The chips the address's ?context= turns on: the default when it says nothing, or nothing it knows. */
   function contextKinds(value) {
-    if (value === '') return new Set([CONTEXT_DEFAULT]);
-    return new Set(value.split(',').filter((key) => CONTEXT.some(([k]) => k === key)));
+    if (value === 'none') return new Set();
+    const kinds = new Set(value.split(',').filter((key) => CONTEXT.some(([k]) => k === key)));
+    return kinds.size ? kinds : new Set([CONTEXT_DEFAULT]);
   }
 
   /** The ?context= value for the chips on: empty for the default, `none` for none. */
@@ -1687,6 +1691,18 @@
 
   /** The chip an event comes under: the video's start goes with the steps. */
   const chipOf = (event) => (event.kind === 'video' ? 'activity' : event.kind);
+
+  /**
+   * Whether a console message only says again what failed requests' rows
+   * show: Chrome's network message ("Failed to load resource"), not a
+   * problem of the page's, every repeat of it naming a request whose row is
+   * in the list (`shownRequests`), while no search runs (a search finds it).
+   */
+  function repeatsFailedRows(group, shownRequests, query) {
+    const { row } = group;
+    if (query !== '' || row.source !== 'network' || row.problem) return false;
+    return group.repeats.every((r) => r.request && shownRequests.has(r.request));
+  }
 
   /** Two lists, each in time order by `atOf`, as one; at the same moment `b`'s come first. */
   function mergeByTime(a, b, atOf) {
@@ -1742,7 +1758,7 @@
     // The filters the address asks for, of those that apply.
     const state = { levels: new Set(param('level').split(',').filter((key) => counts[key] > 0)), query: param('messages'), context: contextKinds(param('context')) };
 
-    const search = el('input', { type: 'search', class: 'input dt-input', placeholder: 'Filter messages', 'aria-label': 'Filter console messages', value: state.query || null });
+    const search = el('input', { type: 'search', class: 'dt-input dt-input-bare', placeholder: 'Filter', title: 'By message, source or stack', 'aria-label': 'Filter console messages', value: state.query || null });
     // Only the levels this session has.
     const chips = LEVELS.filter(([key]) => counts[key] > 0).map(([key, label]) => el('button', {
       type: 'button', class: `dt-chip dt-level-${key}`, 'data-level': key, 'aria-pressed': String(state.levels.has(key)),
@@ -1753,8 +1769,17 @@
       type: 'button', class: 'dt-chip', 'data-context': key, 'aria-pressed': String(state.context.has(key)), title: `Show ${label.toLowerCase()} among the messages`,
     }, el('span', { class: `icon ${CONTEXT_ICONS[key]} dt-glyph-icon`, 'aria-hidden': 'true' }), el('span', { class: 'dt-chip-label', text: label })));
     const shown = el('span', { class: 'dt-shown num', 'aria-live': 'polite' });
-    const toolbar = el('div', { class: 'dt-toolbar' }, search, el('div', { class: 'dt-chips', role: 'group', 'aria-label': 'Levels' }, chips),
-      contextChips.length ? el('div', { class: 'dt-chips', role: 'group', 'aria-label': 'Show among the messages' }, contextChips) : null, shown);
+    // As the Network pane's: a grey band with the search, then a row with
+    // what to mix in on the left and the levels on the right.
+    const band = el('div', { class: 'dt-band' },
+      el('span', { class: 'icon i-search dt-band-icon', 'aria-hidden': 'true' }),
+      search,
+      shown);
+    const toolbar = el('div', { class: 'dt-toolbar dt-toolbar-stack' },
+      band,
+      chips.length || contextChips.length ? el('div', { class: 'dt-chip-row' },
+        contextChips.length ? el('div', { class: 'dt-chips', role: 'group', 'aria-label': 'Show among the messages' }, contextChips) : null,
+        chips.length ? el('div', { class: 'dt-chips dt-levels', role: 'group', 'aria-label': 'Levels' }, chips) : null) : null);
     // Only the messages in sight are in the page; heights are measured, as
     // a message can be several lines, and grows when an object or stack opens.
     const messages = virtualList({ build: (group) => (group.event ? buildEvent(group) : buildEntry(group)), estimate: () => 27, measure: true, keep: (group) => group.touched || group.selected, active: () => all.find((g) => g.selected) ?? null });
@@ -1804,8 +1829,8 @@
         'data-depth': row.depth,
         style: row.depth ? `--depth:${row.depth}` : null,
       },
-      el('span', { role: 'gridcell', class: 'dt-cell' }, levelOf(row) ? glyph(row.level, LEVEL_NAMES[row.level] ?? row.level) : el('span', { role: 'img', 'aria-label': 'Failed request', class: 'icon i-cloud-off dt-glyph-icon request-failed' })),
       el('span', { role: 'gridcell', class: 'dt-cell' }, timeButton(row.at)),
+      el('span', { role: 'gridcell', class: 'dt-cell' }, levelOf(row) ? glyph(row.level, LEVEL_NAMES[row.level] ?? row.level) : el('span', { role: 'img', 'aria-label': 'Failed request', class: 'icon i-cloud-off dt-glyph-icon request-failed' })),
       el('div', { class: 'dt-entry-main', role: 'gridcell' },
         el('div', { class: 'dt-entry-line' },
           group.repeats.length > 1 ? el('span', { class: 'dt-repeat num', title: `Logged ${group.repeats.length} times in a row, from ${clock(row.at)} to ${clock(group.repeats[group.repeats.length - 1].at)}`, text: String(group.repeats.length) }) : null,
@@ -1859,8 +1884,8 @@
         'data-at': event.at,
         role: 'row',
       },
-      el('span', { role: 'gridcell', class: 'dt-cell' }, el('span', { role: 'img', 'aria-label': EVENT_NAMES[event.kind] ?? event.kind, class: `icon ${eventIcon(event)} dt-glyph-icon event-${event.kind}` })),
       el('span', { role: 'gridcell', class: 'dt-cell' }, timeButton(event.at)),
+      el('span', { role: 'gridcell', class: 'dt-cell' }, el('span', { role: 'img', 'aria-label': EVENT_NAMES[event.kind] ?? event.kind, class: `icon ${eventIcon(event)} dt-glyph-icon event-${event.kind}` })),
       el('div', { class: 'dt-entry-main', role: 'gridcell' }, el('div', { class: 'dt-entry-line' }, el('div', { class: 'dt-msg' }, masked(event.text)))),
       el('div', { class: 'dt-entry-side', role: 'gridcell' },
         event.request ? el('a', { class: 'jump dt-loc', href: `#${event.request}`, title: 'Show the request in Network' }, 'Show request') : null));
@@ -1898,21 +1923,27 @@
     const apply = (byUser = false) => {
       const q = state.query.trim().toLowerCase();
       let count = 0;
+      let total = rows.length;
       const list = [];
       // Closed groups hide what is nested deeper than them, until a message at their depth or above.
       let hiddenBelow = Infinity;
-      const failedOn = state.context.has('failed');
+      const shownRequests = state.context.has('failed') ? failedShown : new Set();
       for (const group of all) {
         // An event shows with its chip, whatever the levels, and leaves the
-        // console's groups be.
+        // console's groups be; with its chip on it counts among the rows.
         if (group.event) {
-          if (state.context.has(chipOf(group.event)) && (q === '' || haystack(group).includes(q))) list.push(group);
+          if (!state.context.has(chipOf(group.event))) continue;
+          total += 1;
+          if (q === '' || haystack(group).includes(q)) {
+            list.push(group);
+            count += 1;
+          }
           continue;
         }
         const { row } = group;
         if (row.depth <= hiddenBelow) hiddenBelow = Infinity;
         const inClosed = row.depth > hiddenBelow;
-        const repeated = failedOn && row.request && !row.problem && failedShown.has(row.request);
+        const repeated = repeatsFailedRows(group, shownRequests, q);
         const show = !inClosed && !repeated && (state.levels.size === 0 || state.levels.has(levelOf(row))) && (q === '' || haystack(group).includes(q));
         if (show) {
           list.push(group);
@@ -1921,10 +1952,9 @@
         if ((group.open === false) && hiddenBelow === Infinity && !inClosed) hiddenBelow = row.depth;
       }
       view = list;
-      const total = rows.length;
       // A count only when it says something: a filter is on, or the list is cut short.
       const filtered = state.levels.size > 0 || q !== '';
-      shown.textContent = filtered ? `Showing ${num(count)} of ${num(total)}` : data.total > total ? `Listing ${num(total)} of ${num(data.total)}` : '';
+      shown.textContent = filtered ? `Showing ${num(count)} of ${num(total)}` : data.total > rows.length ? `Listing ${num(rows.length)} of ${num(data.total)}` : '';
       saveParams(byUser);
       messages.setItems(view);
       playback?.refresh();
