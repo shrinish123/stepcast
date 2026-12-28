@@ -2197,7 +2197,7 @@ mod tests {
     fn node_ids_spread_over_the_buckets() {
         use std::hash::BuildHasher;
         let hash = IdHash::default();
-        for step in [1u64, 1 << 7, 1 << 32, 1 << 57] {
+        for step in [1u64, 1 << 7, 1 << 32, 1 << 50] {
             let buckets: HashSet<u64> = (0..1024u64).map(|i| hash.hash_one(i * step) & 2047).collect();
             assert!(
                 buckets.len() > 600,
