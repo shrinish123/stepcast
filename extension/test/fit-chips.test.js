@@ -13,16 +13,17 @@ const context = {};
 vm.runInNewContext(`${part}; this.fitChips = fitChips;`, context);
 const { fitChips } = context;
 
-/** A row `width` wide whose chips need `names` px with names, `icons` px as icons, one line. */
-function row(width, names, icons) {
-  const classes = new Set(['icons', 'wrap']);
+/** A row `width` wide whose chips need `names` px with names, `compact` px closer together, `icons` px as icons, one line. */
+function row(width, names, icons, compact = names) {
+  const classes = new Set(['compact', 'icons', 'wrap']);
   return {
     classes,
     classList: { add: (...c) => c.forEach((x) => classes.add(x)), remove: (...c) => c.forEach((x) => classes.delete(x)) },
     clientWidth: width,
     get scrollWidth() {
       if (classes.has('wrap')) return width;
-      return classes.has('icons') ? icons : names;
+      if (classes.has('icons')) return icons;
+      return classes.has('compact') ? compact : names;
     },
   };
 }
@@ -33,14 +34,20 @@ test('names when they fit, whatever the row showed before', () => {
   assert.deepEqual([...r.classes], []);
 });
 
-test('icons when the names do not fit but the icons do', () => {
-  const r = row(500, 860, 330);
+test('names closer together before giving them up', () => {
+  const r = row(900, 950, 330, 880);
+  assert.equal(fitChips(r), 'compact');
+  assert.deepEqual([...r.classes], ['compact']);
+});
+
+test('icons when not even the closer names fit but the icons do', () => {
+  const r = row(500, 860, 330, 800);
   assert.equal(fitChips(r), 'icons');
-  assert.deepEqual([...r.classes], ['icons']);
+  assert.deepEqual([...r.classes].sort(), ['compact', 'icons']);
 });
 
 test('more lines when not even the icons fit', () => {
   const r = row(286, 860, 330);
   assert.equal(fitChips(r), 'wrap');
-  assert.deepEqual([...r.classes].sort(), ['icons', 'wrap']);
+  assert.deepEqual([...r.classes].sort(), ['compact', 'icons', 'wrap']);
 });

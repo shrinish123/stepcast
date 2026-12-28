@@ -136,6 +136,7 @@
   .dt-actions { display: flex; flex: 0 1 auto; flex-wrap: wrap; gap: 2px; }
   .dt-pane-close .i-arrow-back { display: none; }
   @container dt-root (max-width: 419px) {
+    .dt-pane-head { flex-wrap: wrap; row-gap: 4px; }
     .dt-pane-close { order: -1; }
     .dt-pane-head > .dt-pane-title { flex: 1 1 calc(100% - 48px); }
     .dt-pane-head > .dt-actions { flex-basis: 100%; margin-left: 0; }
@@ -313,6 +314,9 @@
      even those (panels.js fitChips); the names stay for screen readers and
      in each chip's tooltip. */
   .dt-toolbar .dt-chip-row .dt-chip-label { display: inline; }
+  .dt-chip-row.compact { gap: 10px; }
+  .dt-chip-row.compact > .dt-chips { gap: 4px; }
+  .dt-toolbar .dt-chip-row.compact .dt-chip { gap: 4px; padding: 0 8px; }
   .dt-toolbar .dt-chip-row.icons .dt-chip { position: relative; padding: 0 9px; }
   .dt-toolbar .dt-chip-row.icons .dt-chip-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .dt-chip-row.wrap, .dt-chip-row.wrap > .dt-chips { flex-wrap: wrap; flex-shrink: 1; row-gap: 6px; }
@@ -351,4 +355,10 @@
   @container dt-root (max-width: 359px) {
     .dt-band { flex-wrap: wrap; row-gap: 0; padding-block: 4px; }
     .dt-band .dt-input-bare { flex-basis: calc(100% - 40px); }
+  }
+  /* A narrow console: the source and Show request on their own line under
+     the message, rather than squeezed beside it. */
+  @container dt-root (max-width: 419px) {
+    .dt-entry { grid-template-columns: 56px 16px minmax(0, 1fr); }
+    .dt-entry > .dt-entry-side { grid-column: 3; max-width: 100%; justify-self: start; }
   }

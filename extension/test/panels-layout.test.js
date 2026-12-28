@@ -51,8 +51,12 @@ test('the open details pane covers a narrow panel and leaves the number and name
     assert.ok(w - pane >= 56 + 28 + 50, `table ${w - pane} at ${w}`);
   }
   // The close button turns into a back arrow at the top left only while the details cover the list.
-  assert.match(css, /@container dt-root \(max-width: (\d+)px\) \{\s*\.dt-pane-close \{ order: -1; \}/);
+  assert.match(css, /@container dt-root \(max-width: (\d+)px\) \{\s*\.dt-pane-head \{[^}]*\}\s*\.dt-pane-close \{ order: -1; \}/);
   assert.equal(Number(css.match(/@container dt-root \(max-width: (\d+)px\)/)[1]) + 1, from);
+  // There, the head wraps: the back arrow and the name, then the copy buttons under them.
+  const narrow = css.replace(/\/\*[\s\S]*?\*\//g, '').match(/@container dt-root \(max-width: \d+px\) \{([^@]*?)\n {2}\}/)[1];
+  assert.match(narrow, /\.dt-pane-head \{ flex-wrap: wrap;/);
+  assert.match(narrow, /\.dt-pane-head > \.dt-actions \{ flex-basis: 100%;/);
 });
 
 test('the network filters stay put when the table scrolls sideways', () => {
@@ -75,6 +79,13 @@ test('no console chip is ever cut off: names, else icons, else more lines', () =
   assert.doesNotMatch(topLevelRules('.dt-chip-row'), /overflow-x/);
   assert.match(css, /\.dt-chip-row\.icons \.dt-chip-label \{ position: absolute; width: 1px;/);
   assert.match(css, /\.dt-chip-row\.wrap, \.dt-chip-row\.wrap > \.dt-chips \{ flex-wrap: wrap;/);
+  assert.match(css, /\.dt-chip-row\.compact \{/);
+  // Measured a frame later, never inside the observer's own callback.
+  assert.match(js, /chipFrame = requestAnimationFrame\(\(\) => \{\n\s*chipFrame = 0;\n\s*chipWidth = root\.clientWidth;\n\s*fitChips\(chipRow\);/);
+});
+
+test('a narrow console puts the source and Show request under the message', () => {
+  assert.match(css, /@container dt-root \(max-width: 419px\) \{\s*\.dt-entry \{ grid-template-columns: 56px 16px minmax\(0, 1fr\); \}\s*\.dt-entry > \.dt-entry-side \{ grid-column: 3;/);
 });
 
 test('below 1100 px both lists get a box as high as the window', () => {

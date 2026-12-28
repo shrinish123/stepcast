@@ -97,3 +97,21 @@ test('the listener moves with the box, and is not added twice', () => {
   assert.equal(first.listeners.get('scroll').length, 0);
   assert.equal(context.window.listeners.get('scroll').length, 1);
 });
+
+test('a row that grows moves the list at the next frame, not inside the observer (no ResizeObserver loop)', () => {
+  const { context, observers, frames } = setUp();
+  const box = new FakeNode();
+  box.overflowY = 'auto';
+  box.parentElement = context.document.body;
+  const list = context.virtualList({ build: () => new FakeNode(), estimate: () => 25, measure: true });
+  box.append(list.element);
+  list.setItems(Array.from({ length: 50 }, (_, i) => ({ i })));
+  const before = list.element.style.height;
+  const row = list.nodeOf(list.items()[0]);
+  row.offsetHeight = 60;
+  // The first observer the list makes measures its rows.
+  observers[0]([{ target: row }]);
+  assert.equal(list.element.style.height, before, 'unchanged inside the callback');
+  for (const fn of frames.splice(0)) fn();
+  assert.notEqual(list.element.style.height, before, 'moved at the next frame');
+});

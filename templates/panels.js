@@ -182,6 +182,8 @@
     let frame = 0;
     let fixed = 0;
     let marked = { at: -1, dim: false };
+    let relayout = 0;
+    let shift = 0;
 
     const heightOf = (item) => (measure ? (item.h ?? estimate()) : (fixed || estimate()));
     const layout = () => {
@@ -235,13 +237,21 @@
         if ((index.get(item) ?? Infinity) < firstInSight) above += height - was;
       }
       if (!moved) return;
-      layout();
-      place();
-      if (above && scroller) {
-        if (scroller === window) window.scrollBy(0, above);
-        else scroller.scrollTop += above;
-      }
-      schedule();
+      // The new heights move the rows and the list's own height at the next
+      // frame, not in this callback: changing a size an observer watches
+      // here is a ResizeObserver loop.
+      shift += above;
+      relayout ||= requestAnimationFrame(() => {
+        relayout = 0;
+        layout();
+        place();
+        if (shift && scroller) {
+          if (scroller === window) window.scrollBy(0, shift);
+          else scroller.scrollTop += shift;
+        }
+        shift = 0;
+        render();
+      });
     }) : null;
     const drop = (item, node) => {
       sizes?.unobserve(node);
@@ -1728,10 +1738,12 @@
   // </console-context>
 
   // <fit-chips> (extension/test/fit-chips.test.js)
-  /** Names, else icons, else more lines: whichever first fits the row's width. */
+  /** Names, else names closer together, else icons, else more lines: whichever first fits the row's width. */
   function fitChips(row) {
-    row.classList.remove('icons', 'wrap');
+    row.classList.remove('compact', 'icons', 'wrap');
     if (row.scrollWidth <= row.clientWidth) return 'names';
+    row.classList.add('compact');
+    if (row.scrollWidth <= row.clientWidth) return 'compact';
     row.classList.add('icons');
     if (row.scrollWidth <= row.clientWidth) return 'icons';
     row.classList.add('wrap');
@@ -1804,12 +1816,18 @@
     // The chips with their names when they fit on one line, their icons
     // when only those fit, and on more lines when not even those do: no
     // chip is ever out of sight. Measured when the pane's width changes.
+    // Measured at the next frame, not in the observer's callback: wrapping
+    // changes the height of the box it watches.
     let chipWidth = -1;
+    let chipFrame = 0;
     if (chipRow) {
       new ResizeObserver(() => {
-        if (root.clientWidth === chipWidth || root.clientWidth === 0) return;
-        chipWidth = root.clientWidth;
-        fitChips(chipRow);
+        if (root.clientWidth === chipWidth || root.clientWidth === 0 || chipFrame) return;
+        chipFrame = requestAnimationFrame(() => {
+          chipFrame = 0;
+          chipWidth = root.clientWidth;
+          fitChips(chipRow);
+        });
       }).observe(root);
     }
     // Only the messages in sight are in the page; heights are measured, as
