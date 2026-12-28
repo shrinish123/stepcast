@@ -17,6 +17,7 @@ import {
   LOG_OFF,
   NOT_STARTED,
   QUIETED,
+  QUIETED_NO_COPIES,
   SHARED_NOT_RECORDED,
   THROTTLED,
   chromeMajor,
@@ -4356,5 +4357,40 @@ test("workers of a flooded frame are told by what their console was: quieted, or
   assert.ok(reasonsOf('https://p.test').includes(copiesOffReason(frame, 'flooded', 'copies')), 'it loses its whole console');
   fake.failCommand = null;
   delete fake.commandGates['Runtime.enable'];
+  await recorder.stopAll();
+});
+
+test("a worker attached after its frame's Log is off, recorded from its own session, is told its left-out lines cannot be recorded", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  attachChild('F1', 'iframe', 'https://widget.test/');
+  await released('F1');
+  for (let n = 0; n < 200; n += 1) emitFrom('F1', 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: `copy ${n}`, workerId: 'T-OTHER' } });
+  attachChild('WL', 'worker', 'https://late.test/w.js', { parent: 'F1' });
+  await released('WL');
+  const reasons = host.sent.filter((m) => m.method === 'Target.notRecorded' && m.params.stepcastTarget?.origin === 'https://late.test').map((m) => m.params.reason);
+  const late = copiesOffReason({ type: 'iframe' }, 'flooded', 'own', true);
+  assert.deepEqual(reasons, [late]);
+  assert.match(late, /^the lines of its console left out by its budget could not be recorded: the Log of the frame that runs it was .* before it started, and Chrome's copies there are what would have stood in/);
+  await recorder.stopAll();
+});
+
+test("a worker quieted after its frame's Log is off is not told copies of it still come", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  attachChild('F1', 'iframe', 'https://widget.test/');
+  await released('F1');
+  attachChild('W1', 'worker', 'https://hot.test/w.js', { parent: 'F1' });
+  await released('W1');
+  const child = recorder.sessions.get(7).children.get('W1');
+  await until(() => child.console === true);
+  for (let n = 0; n < 200; n += 1) emitFrom('F1', 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: `copy ${n}`, workerId: 'T-OTHER' } });
+  for (let n = 0; n < 150; n += 1) emitFrom('W1', 'Runtime.consoleAPICalled', workerLine(`hot ${n}`));
+  assert.equal(child.console, 'off');
+  const reasons = host.sent.filter((m) => m.method === 'Target.notRecorded' && m.params.stepcastTarget?.origin === 'https://hot.test').map((m) => m.params.reason);
+  assert.ok(reasons.includes(QUIETED_NO_COPIES));
+  assert.ok(!reasons.includes(QUIETED), 'not "but for some of the lines Chrome copied"');
   await recorder.stopAll();
 });

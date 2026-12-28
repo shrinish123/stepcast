@@ -186,6 +186,9 @@ export const THROTTLED = `it sent more than its share of what stepcast records o
 /** Why a child's console is no longer recorded: it stayed over its budget (see src/child-limits.js). */
 export const QUIETED =
   'it logged far more than stepcast records, so its console messages and errors were no longer recorded, but for some of the lines and the errors Chrome copied into its page';
+/** The same, for a worker whose copies no longer come either: the Log they came in was turned off before (see copiesOffReason). */
+export const QUIETED_NO_COPIES =
+  "it logged far more than stepcast records, so its console messages and errors were no longer recorded, and Chrome's copies of them no longer came either, as the Log they came in was turned off before";
 /** The same, for a frame, of whose console Chrome makes no copy. */
 export const QUIETED_FRAME = 'it logged far more than stepcast records, so its console messages and errors were no longer recorded';
 /**
@@ -218,7 +221,9 @@ export function copiesOffReason(carrier, cause, state, late = false) {
       : "turned off as Chrome copied its workers' console into it far too fast";
   const log = `the Log of ${where} was ${why}${late ? ' before it started' : ''}`;
   if (state === 'own') {
-    return `the lines of its console left out by its budget can no longer be recorded from then on: ${log}, and Chrome's copies there were what stood in for them`;
+    return late
+      ? `the lines of its console left out by its budget could not be recorded: ${log}, and Chrome's copies there are what would have stood in for them`
+      : `the lines of its console left out by its budget can no longer be recorded from then on: ${log}, and Chrome's copies there were what stood in for them`;
   }
   if (state === 'quieted') {
     return `its console, turned off as over its budget, was recorded only from some of Chrome's copies of its lines and its errors, which no longer came: ${log}, so none of its later console messages and errors were recorded`;
@@ -1865,7 +1870,8 @@ export class Recorder {
       for (const domain of ['Runtime', 'Log']) chrome.debugger.sendCommand(child.debuggee, `${domain}.disable`).catch(() => {});
       // It stays off: turning it on again makes Chrome send its whole
       // console again, thousands of old lines, which held up the page's own.
-      this.childLeftOut(session, child, child.type === 'iframe' ? QUIETED_FRAME : QUIETED);
+      const carrier = child.parent === null ? null : session.children.get(child.parent);
+      this.childLeftOut(session, child, child.type === 'iframe' ? QUIETED_FRAME : carrier?.copiesOff ? QUIETED_NO_COPIES : QUIETED);
       // Its Log is off too: copies of its own workers' console no longer come.
       this.copiesOff(session, child, 'quieted');
     } else if (

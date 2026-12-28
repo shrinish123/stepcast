@@ -137,10 +137,12 @@ export function copyKey(text) {
  * its copies, one for each line: a copy goes with the first line of its
  * text still waiting, a line with the first copy. A copy, or a recorded
  * line, waits COPY_WAIT_MS at most; a left-out line waits for its copy
- * however long, MAX_WAITING lines at most (recorded lines go first), as
- * that copy is all there is of it; copies are held MAX_HELD_CHARS at most. A copy Chrome never sent (its Log was turned off) leaves its line
- * waiting, so a later line of that text could take the wrong copy until
- * then, and their timestamps tell most of those apart.
+ * however long, as that copy is all there is of it. MAX_WAITING of each,
+ * recorded and left out, wait at most, the oldest going first; copies are
+ * held MAX_HELD_CHARS at most. A copy Chrome never sent (its Log was
+ * turned off) leaves its line waiting, so a later line of that text could
+ * take the wrong copy until then, and their timestamps tell most of those
+ * apart.
  */
 export class CopyLedger {
   constructor() {
@@ -163,10 +165,9 @@ export class CopyLedger {
     const i = this.copies.findIndex((copy) => copy.key === key && !before(copy.at, at));
     if (i >= 0) return this.dropCopy(i).held;
     this.lines.push({ key, at, refused, seen: now });
-    if (this.lines.length > MAX_WAITING) {
-      // A recorded line goes first: a left-out one's copy is all there is of it.
-      const recorded = this.lines.findIndex((line) => !line.refused);
-      this.lines.splice(recorded >= 0 ? recorded : 0, 1);
+    // Each kind capped apart: left-out lines waiting long never crowd out the recorded ones.
+    if (this.lines.filter((line) => line.refused === refused).length > MAX_WAITING) {
+      this.lines.splice(this.lines.findIndex((line) => line.refused === refused), 1);
     }
     return undefined;
   }

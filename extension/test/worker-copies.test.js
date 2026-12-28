@@ -137,13 +137,18 @@ test("a stale left-out line does not take the copy of a later line of its text t
   assert.equal(ledger.line('x', 60_000, false, 60_002), 'the copy', 'its own line takes it: dropped, not recorded twice');
 });
 
-test('past MAX_WAITING lines, recorded lines go before left-out ones', () => {
+test('recorded and left-out lines are capped apart: 500 left-out lines waiting never evict a new recorded one', () => {
   const ledger = new CopyLedger();
-  ledger.line('left out', 0, true, 0);
-  for (let n = 0; n < MAX_WAITING; n += 1) ledger.line(`r${n}`, n, false, 0);
-  assert.equal(ledger.lines.length, MAX_WAITING);
-  assert.equal(ledger.lines[0].key, 'left out');
-  assert.equal(ledger.lines[1].key, 'r1');
+  for (let n = 0; n < MAX_WAITING; n += 1) ledger.line(`left ${n}`, n, true, 0);
+  ledger.line('recorded', 1_000, false, 0);
+  assert.equal(ledger.copy('recorded', 1_001, 1), 'recorded', 'its copy is still told apart');
+  for (let n = 0; n < MAX_WAITING + 5; n += 1) ledger.line(`r${n}`, n, false, 0);
+  assert.equal(ledger.lines.filter((line) => !line.refused).length, MAX_WAITING);
+  assert.equal(ledger.lines.filter((line) => line.refused).length, MAX_WAITING);
+  assert.equal(ledger.lines.find((line) => !line.refused).key, 'r5', 'the oldest recorded go');
+  ledger.line('one more left out', 0, true, 0);
+  assert.equal(ledger.lines.find((line) => line.refused).key, 'left 1', 'the oldest left-out goes');
+  assert.equal(ledger.lines.filter((line) => line.refused).length, MAX_WAITING);
 });
 
 test('copies held are capped by their size too', () => {
