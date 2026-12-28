@@ -1078,15 +1078,28 @@ fn cut_member_name(body: &str) -> String {
 /// and upper case letters and a digit (`Zz9Yy8Xx7Ww6`). Versions, file
 /// names and i18n keys (a `.`), hex hashes and UUIDs (one case), and
 /// product codes (`SKU-59455-VMF`, no lower case) are not.
+///
+/// Nor are camel-case names with a number (`MyProductName2024`,
+/// `userProfile2`): a value with a run of 4 lower-case letters or more
+/// needs 2 digits or more among its letters (a number at the end does not
+/// count). The price is a random value with such a run and fewer such
+/// digits (about a third of 20 random letters and digits have a run of
+/// 4): it is kept, unless it is remembered or shaped like a known token.
 fn looks_random(value: &str) -> bool {
     let bytes = value.as_bytes();
-    bytes.len() >= 12
+    let shaped = bytes.len() >= 12
         && bytes
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
         && bytes.iter().any(u8::is_ascii_lowercase)
         && bytes.iter().any(u8::is_ascii_uppercase)
-        && bytes.iter().any(u8::is_ascii_digit)
+        && bytes.iter().any(u8::is_ascii_digit);
+    if !shaped {
+        return false;
+    }
+    let lower_run = bytes.split(|b| !b.is_ascii_lowercase()).any(|run| run.len() >= 4);
+    let body = value.trim_end_matches(|c: char| c.is_ascii_digit());
+    !lower_run || body.bytes().filter(u8::is_ascii_digit).count() >= 2
 }
 
 fn cookie_list(r: &mut Redactor, params: &mut Map<String, Value>, key: &str) {

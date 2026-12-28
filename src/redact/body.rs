@@ -149,8 +149,12 @@ impl Redactor {
         } else if self.nesting >= MAX_NESTING {
             out.push_str(&self.mask_only(content));
         } else {
+            // One layer deeper, which bounds the depth; a part, so it is
+            // read as a body ([`Redactor::opened_inside`]).
             self.nesting += 1;
+            self.parts += 1;
             let redacted = self.body_redacted(content, part.content_type.as_deref());
+            self.parts -= 1;
             self.nesting -= 1;
             out.push_str(&redacted);
         }

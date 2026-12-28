@@ -106,7 +106,7 @@ impl Redactor {
         if self.off {
             return None;
         }
-        let entry = self.mode == Reading::Entry && self.nesting == 0;
+        let entry = self.mode == Reading::Entry && !self.opened_inside();
         let out = self.entry(url, |r, url| r.url_changed_inner(url));
         if !entry {
             // The entry this URL is part of masks encoded secrets last.
@@ -319,7 +319,7 @@ impl Redactor {
     /// on the way.
     pub(super) fn query_redacted(&mut self, query: &str) -> String {
         // A GraphQL request: `query=…(password: $p)…&variables={"p": …}`.
-        let graphql = if mentions_variables(query) {
+        let graphql = if may_be_graphql(query) {
             Self::query_string_bindings(&query_pairs(query))
         } else {
             None
@@ -477,7 +477,7 @@ impl Redactor {
     pub(super) fn encoded_path_secrets_changed(&mut self, path: &str) -> Option<String> {
         // Inside what an ordinary rule reads to decide, a mask would change
         // its decision.
-        if self.off || !path.contains('%') || self.nesting > 0 {
+        if self.off || !path.contains('%') || self.opened_inside() {
             return None;
         }
         self.adding(|r| r.encoded_secrets_masked(path))
@@ -767,13 +767,17 @@ fn query_pairs(query: &str) -> Vec<&str> {
     pairs
 }
 
-/// Whether a query names `variables` anywhere, in any case: the cheap look
-/// before it is read as a GraphQL request.
-fn mentions_variables(query: &str) -> bool {
-    query
-        .as_bytes()
-        .windows(9)
-        .any(|w| w.eq_ignore_ascii_case(b"variables"))
+/// Whether a query names `variables`, `operationName` or `query=`
+/// anywhere, in any case: the cheap look before it is read as a GraphQL
+/// request (one with only a `query` is when that reads as an operation).
+fn may_be_graphql(query: &str) -> bool {
+    let mentions = |word: &[u8]| {
+        query
+            .as_bytes()
+            .windows(word.len())
+            .any(|w| w.eq_ignore_ascii_case(word))
+    };
+    mentions(b"variables") || mentions(b"operationName") || mentions(b"query=")
 }
 
 /// Whether text after a `;` starts another `name=` pair.

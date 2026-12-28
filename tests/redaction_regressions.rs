@@ -938,3 +938,108 @@ fn pr_83_round_2_added_values_do_not_push_out_ordinary_ones() {
     assert_eq!(r.redact_text("pw hunter2-ordinary-9"), "pw [redacted]");
     assert_eq!(r.redact_text("tok-01499-a1b2c3d4e5"), "[redacted]");
 }
+
+#[test]
+fn pr_83_review_multipart_parts_get_the_graphql_and_encoded_path_passes() {
+    // A GraphQL multipart upload: the `operations` part holds the request.
+    let operations = json!({
+        "query": "mutation Login($p: String!) { login(email: \"a@b.c\", password: $p) { token } }",
+        "variables": {"p": "Hunter2-blue", "file": null},
+    });
+    let body = format!(
+        "--XyZ\r\nContent-Disposition: form-data; name=\"operations\"\r\n\r\n{operations}\r\n--XyZ\r\nContent-Disposition: form-data; name=\"map\"\r\n\r\n{{\"0\":[\"variables.file\"]}}\r\n--XyZ\r\nContent-Disposition: form-data; name=\"0\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--XyZ--\r\n"
+    );
+    let mut params = json!({"requestId": "1", "request": {"url": "https://a.test/graphql", "method": "POST",
+        "headers": {"Content-Type": "multipart/form-data; boundary=XyZ"}, "postData": body}});
+    let mut r = Redactor::new();
+    let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut params);
+    let out = params.to_string();
+    assert!(!out.contains("Hunter2-blue") && out.contains("hello"), "{out}");
+    assert_eq!(r.redact_text("later Hunter2-blue"), "later [redacted]");
+    let out = Redactor::new().redact_body(&body, Some("multipart/form-data; boundary=XyZ"));
+    assert!(!out.contains("Hunter2-blue"), "{out}");
+
+    // A remembered password and a token, percent-encoded in a URL's path.
+    let mut r = Redactor::new();
+    let _ = r.redact_body(
+        r#"{"password":"correct horse battery"}"#,
+        Some("application/json"),
+    );
+    for (part, secret) in [
+        ("https://cdn.test/u/correct%20horse%20battery/a.png", "horse"),
+        (
+            "https://cdn.test/k/%67hp_abcdefghijklmnopqrstuvwxyz0123/a.png",
+            "hp_abc",
+        ),
+    ] {
+        let body =
+            format!("--XyZ\r\nContent-Disposition: form-data; name=\"avatar\"\r\n\r\n{part}\r\n--XyZ--\r\n");
+        let out = r.redact_body(&body, Some("multipart/form-data; boundary=XyZ"));
+        assert!(!out.contains(secret) && out.contains("[redacted]/a.png"), "{out}");
+    }
+}
+
+#[test]
+fn pr_83_review_a_remembered_value_masked_first_does_not_hide_a_pair() {
+    // The remembered hex value masked first leaves `/[redacted]?Passwd=…`,
+    // which no longer reads as a URL: the password is still remembered.
+    let mut r = Redactor::new();
+    let _ = r.redact_body(
+        r#"{"password":"642495f5ab1e5ea9d1599368445cd7b1"}"#,
+        Some("application/json"),
+    );
+    let out = r.redact_text("/642495f5ab1e5ea9d1599368445cd7b1?Passwd=horse%2367%2Fzebra");
+    assert!(!out.contains("642495") && !out.contains("zebra"), "{out}");
+    let mut params = json!({"requestId": "1", "request": {"url": "https://a.test/", "method": "POST",
+        "headers": {}, "postData": "horse#67/zebra"}});
+    let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut params);
+    assert!(!params.to_string().contains("zebra"), "{params}");
+}
+
+#[test]
+fn pr_83_review_graphql_list_defaults_and_requests_without_variables() {
+    for body in [
+        // A list default.
+        json!({"query": "mutation($p: [String] = [\"Hunter2-blue\"]){ login(passwords: $p) { t } }", "variables": {}}),
+        // No `variables` and no `operationName`.
+        json!({"query": "mutation($p: String = \"Hunter2-blue\"){ login(password: $p) { t } }"}),
+        json!({"query": "mutation($c: Creds = {user: \"sam\", secret: \"Hunter2-blue\"}){ login(credentials: $c) { t } }"}),
+    ] {
+        let out = Redactor::new().redact_body(&body.to_string(), Some("application/json"));
+        assert!(
+            !out.contains("Hunter2-blue") && out.contains("mutation("),
+            "{out}"
+        );
+    }
+    let out = url(
+        "https://a.test/graphql?query=mutation%20L(%24p%3AString%20%3D%20%22Hunter2-blue%22)%7Blogin(password%3A%24p)%7Bt%7D%7D",
+    );
+    assert!(!out.contains("Hunter2"), "{out}");
+}
+
+#[test]
+fn pr_83_review_camel_case_names_in_a_cut_body_are_kept() {
+    for (value, masked) in [
+        ("MyProductName2024", false),
+        ("userProfileImage2", false),
+        ("Zz9Yy8Xx7Ww6", true),
+        ("aB3cdefGh9iJkL", true),
+    ] {
+        let mut params = json!({"requestId": "1", "mimeType": "application/json", "base64Encoded": false,
+            "truncated": true, "body": format!(r#"[{{"value":"{value}","na"#)});
+        let _ = Redactor::new().redact_cdp_event("Network.responseBody", &mut params);
+        assert_eq!(!params.to_string().contains(value), masked, "{params}");
+    }
+}
+
+#[test]
+fn pr_83_review_an_auth_argument_masks_every_variable_under_it() {
+    // Documented in the README: harmless values under `auth` are masked too.
+    let body = json!({"query": "mutation($p: String, $r: String){ signIn(auth: {provider: $p, redirectTo: $r}) { t } }",
+        "variables": {"p": "google-workspace", "r": "https://app.test/dashboard"}});
+    let out = Redactor::new().redact_body(&body.to_string(), Some("application/json"));
+    assert!(
+        !out.contains("google-workspace") && !out.contains("dashboard"),
+        "{out}"
+    );
+}

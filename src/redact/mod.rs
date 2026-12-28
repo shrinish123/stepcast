@@ -74,6 +74,9 @@ pub struct Redactor {
     memory: SecretMemory,
     /// How deep the redactor is inside encoded values (`?next=%2Fcb%3Ftoken%3D…`).
     nesting: u8,
+    /// How many of those layers are parts of a multipart body, each read as
+    /// a body of its own ([`Redactor::opened_inside`]).
+    parts: u8,
     /// The URLs the replay event being redacted shows something from,
     /// redacted, by their hash (see `replay`): they let an asset of the page
     /// through.
@@ -107,6 +110,10 @@ pub struct Redactor {
     /// compare with.
     #[cfg(test)]
     memory_first_only: bool,
+    /// Remember nothing the second reading of an entry masks, as before, to
+    /// compare readings with the same memory.
+    #[cfg(test)]
+    second_reading_forgets: bool,
     /// Panic in this reading, in the middle of a pass, to test what a panic
     /// leaves.
     #[cfg(test)]
@@ -161,6 +168,7 @@ enum Kept {
 struct Flags {
     aws_event: bool,
     nesting: u8,
+    parts: u8,
     dry_run: bool,
     churning_inside: bool,
     adding: bool,
@@ -290,6 +298,21 @@ impl Redactor {
                     self.deferred.push((piece.to_string(), recall, kept));
                 }
             }
+        } else if self.mode == Reading::New && self.second_reading_remembers() {
+            // The second reading of an entry reads the text as it came. A
+            // remembered value masked first in the first reading can hide
+            // what a rule masks here (`/[redacted]?Passwd=…` is no longer a
+            // URL): remembered too, apart, so the memory the first reading
+            // gave is not changed and the value is still masked where it
+            // comes back alone.
+            if !secret.contains(MASK) {
+                self.deferred.push((secret.to_string(), recall, Kept::Apart));
+            } else {
+                for piece in secret.split(MASK) {
+                    let piece = piece.trim_matches(|c: char| !c.is_alphanumeric());
+                    self.deferred.push((piece.to_string(), recall, Kept::Apart));
+                }
+            }
         } else if secret.contains(MASK) {
             // Part of the value was masked by an earlier rule (`AKIA…:[redacted]`);
             // remember the rest on its own.
@@ -302,6 +325,16 @@ impl Redactor {
         }
         self.count += 1;
         MASK.to_string()
+    }
+
+    /// Whether what the second reading of an entry masks is remembered
+    /// ([`Self::mask_as`]): always, but in tests that compare readings.
+    fn second_reading_remembers(&self) -> bool {
+        #[cfg(test)]
+        if self.second_reading_forgets {
+            return false;
+        }
+        true
     }
 
     /// Runs `pass`, one that masks more than the ordinary rules do and
@@ -355,7 +388,7 @@ impl Redactor {
         }
         // Inside what an ordinary rule reads to decide (a value opened to
         // see whether a secret is inside), a mask would change its decision.
-        if self.nesting > 0 {
+        if self.opened_inside() {
             return false;
         }
         if self.in_text_entry && !self.additions_now {
@@ -363,6 +396,17 @@ impl Redactor {
             return false;
         }
         true
+    }
+
+    /// Whether the redactor is inside a value opened from another: one an
+    /// ordinary rule reads to decide whether a secret is inside
+    /// (`?next=%2Fcb%3Ftoken%3D…`), or JSON in a text. The parts of a
+    /// multipart body are not: each is redacted as a body of its own, and
+    /// what that makes of it is what the body shows, so the passes of
+    /// [`Self::adding`] read them as they read a body (a GraphQL
+    /// `operations` part, a URL with an encoded path).
+    fn opened_inside(&self) -> bool {
+        self.nesting > self.parts
     }
 
     /// Reads an entry text with `stages` as [`Self::entry`] does, as one
@@ -634,6 +678,7 @@ impl Redactor {
         Flags {
             aws_event: self.aws_event,
             nesting: self.nesting,
+            parts: self.parts,
             dry_run: self.dry_run,
             churning_inside: self.churning_inside,
             adding: self.adding,
@@ -648,6 +693,7 @@ impl Redactor {
         Flags {
             aws_event: self.aws_event,
             nesting: self.nesting,
+            parts: self.parts,
             dry_run: self.dry_run,
             churning_inside: self.churning_inside,
             adding: self.adding,
@@ -993,13 +1039,13 @@ impl Redactor {
         let (generation, hits) = (self.memory.generation(), self.hits_seen);
         // Flags the passes set and put back around what they read; a panic
         // in a pass skips the putting back.
-        let flags = (self.nesting, self.dry_run, self.churning_inside);
+        let flags = (self.nesting, self.parts, self.dry_run, self.churning_inside);
         self.mode = Reading::Main;
         let first = self.restoring(
             |r| stages(r, text),
             |r| {
                 r.mode = Reading::Entry;
-                (r.nesting, r.dry_run, r.churning_inside) = flags;
+                (r.nesting, r.parts, r.dry_run, r.churning_inside) = flags;
             },
         );
         #[cfg(test)]
@@ -1035,7 +1081,7 @@ impl Redactor {
         self.memory.frozen = frozen;
         self.count = count;
         self.memory.restore_search_state(search);
-        (self.nesting, self.dry_run, self.churning_inside) = flags;
+        (self.nesting, self.parts, self.dry_run, self.churning_inside) = flags;
         let Ok(extra) = second else {
             self.caught_panics += 1;
             return first;
@@ -2473,9 +2519,13 @@ mod tests {
                     (new.redact_body(&text, None), old.redact_body(&text, None))
                 };
                 assert!(shows_no_more(&a, &b), "{text:?}: {a:?} shows more than {b:?}");
-                // The second reading remembers nothing, so both keep the same
-                // values and later texts are read with the same memory.
-                assert_eq!(new.memory.known_values(), old.memory.known_values(), "{text:?}");
+                // The second reading remembers apart what it masks: the new
+                // redactor knows all the old one does, and later texts are
+                // read with as much memory or more.
+                let known = new.memory.known_values();
+                for value in old.memory.known_values() {
+                    assert!(known.contains(&value), "{text:?}: {value:?} forgotten");
+                }
                 changed += usize::from(a != b);
             }
             caught += new.caught_panics();

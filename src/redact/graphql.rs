@@ -159,8 +159,9 @@ fn bind<'a>(found: &mut Bindings, seen: &mut HashSet<&'a str>, variable: &'a str
 
 /// Where the defaults of bound variables are in `document`
 /// (`($p: String = "default-pass")`), the text of a string's or the whole
-/// of another literal, each with its argument's name. Object and list
-/// defaults are left out.
+/// of another literal, each with its argument's name. In a list or object
+/// default (`($p: [String] = ["a", "b"])`, `($c: Creds = {pw: "x"})`) each
+/// string and number in it is one, the field names left as they are.
 pub(super) fn bound_defaults(document: &str, bound: &Bindings) -> Vec<(Range<usize>, String)> {
     let bytes = document.as_bytes();
     let arguments: std::collections::HashMap<&str, &str> = bound
@@ -197,42 +198,114 @@ pub(super) fn bound_defaults(document: &str, bound: &Bindings) -> Vec<(Range<usi
                     continue;
                 }
                 let start = skip_ignored(bytes, j + 1);
-                let (literal, next) = match bytes.get(start) {
+                let next = match bytes.get(start) {
                     Some(b'"') => {
-                        let end = string_end(bytes, start);
-                        let quote = if bytes[start..].starts_with(b"\"\"\"") {
-                            "\"\"\""
-                        } else {
-                            "\""
-                        };
-                        let text = &document[start..end];
-                        let closed = text.len() >= 2 * quote.len() && text.ends_with(quote);
-                        (
-                            start + quote.len()..if closed { end - quote.len() } else { end },
-                            end,
-                        )
+                        let (literal, end) = string_literal(document, start);
+                        if !literal.is_empty() {
+                            defaults.push((literal, argument.to_string()));
+                        }
+                        end
                     }
-                    Some(b'{' | b'[' | b'$') | None => continue,
+                    Some(b'{' | b'[') => {
+                        let (literals, end) = literals_inside(document, start);
+                        defaults.extend(
+                            literals
+                                .into_iter()
+                                .map(|literal| (literal, argument.to_string())),
+                        );
+                        end
+                    }
+                    Some(b'$') | None => continue,
                     Some(_) => {
-                        let end = start
-                            + bytes[start..]
-                                .iter()
-                                .take_while(|&&b| {
-                                    !matches!(b, b',' | b')' | b' ' | b'\t' | b'\r' | b'\n' | b'@')
-                                })
-                                .count();
-                        (start..end, end)
+                        let end = scalar_end(bytes, start);
+                        if end > start {
+                            defaults.push((start..end, argument.to_string()));
+                        }
+                        end
                     }
                 };
                 i = next.max(i);
-                if !literal.is_empty() {
-                    defaults.push((literal, argument.to_string()));
-                }
             }
             _ => i += 1,
         }
     }
     defaults
+}
+
+/// The text of the string literal that starts at `start` (a `"`), without
+/// its quotes, and where the literal ends.
+fn string_literal(document: &str, start: usize) -> (Range<usize>, usize) {
+    let bytes = document.as_bytes();
+    let end = string_end(bytes, start);
+    let quote = if bytes[start..].starts_with(b"\"\"\"") {
+        "\"\"\""
+    } else {
+        "\""
+    };
+    let text = &document[start..end];
+    let closed = text.len() >= 2 * quote.len() && text.ends_with(quote);
+    (
+        start + quote.len()..if closed { end - quote.len() } else { end },
+        end,
+    )
+}
+
+/// Where the literal that is not a string, list or object (`482913`,
+/// `TOKEN_ENUM`), starting at `start`, ends.
+fn scalar_end(bytes: &[u8], start: usize) -> usize {
+    start
+        + bytes[start..]
+            .iter()
+            .take_while(|&&b| {
+                !matches!(
+                    b,
+                    b',' | b')' | b']' | b'}' | b' ' | b'\t' | b'\r' | b'\n' | b'@' | b'#' | b'"'
+                )
+            })
+            .count()
+}
+
+/// The strings and numbers of the list or object literal that starts at
+/// `start` (a `[` or `{`), at any depth, and where it ends: its field names
+/// and other names (`true`, `null`, enum values) are left out.
+fn literals_inside(document: &str, start: usize) -> (Vec<Range<usize>>, usize) {
+    let bytes = document.as_bytes();
+    let mut literals = Vec::new();
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'#' => i = line_end(bytes, i),
+            b'"' => {
+                let (literal, end) = string_literal(document, i);
+                if !literal.is_empty() {
+                    literals.push(literal);
+                }
+                i = end;
+            }
+            b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            // The end of the variable definitions: the literal was not closed.
+            b')' => break,
+            b if b.is_ascii_digit() || b == b'-' => {
+                let end = scalar_end(bytes, i);
+                literals.push(i..end);
+                i = end;
+            }
+            b if is_name_start(b) => i = name_end(bytes, i),
+            _ => i += 1,
+        }
+    }
+    (literals, i)
 }
 
 fn is_name_start(b: u8) -> bool {
@@ -306,9 +379,25 @@ fn string_content(document: &str, start: usize, end: usize) -> &str {
 pub(super) fn bindings_of(map: &Map<String, Value>) -> Bindings {
     let request = map.contains_key("variables") || map.contains_key("operationName");
     match map.get("query") {
-        Some(Value::String(query)) if request && query.contains('$') => bindings(query),
+        Some(Value::String(query)) if query.contains('$') && (request || is_operation(query)) => {
+            bindings(query)
+        }
         _ => Bindings::default(),
     }
+}
+
+/// Whether `document` reads as a GraphQL operation: `query`, `mutation` or
+/// `subscription` first (comments and white space aside), or a selection
+/// set. A request with neither `variables` nor `operationName` is one when
+/// its `query` is (`{"query": "mutation($p: String = \"…\") {…}"}`).
+pub(super) fn is_operation(document: &str) -> bool {
+    let bytes = document.as_bytes();
+    let start = skip_ignored(bytes, 0);
+    if bytes.get(start) == Some(&b'{') {
+        return true;
+    }
+    let word = &document[start..name_end(bytes, start)];
+    matches!(word, "query" | "mutation" | "subscription")
 }
 
 /// A `variables` value as it came, before the ordinary rules read it: the
@@ -406,14 +495,14 @@ impl Redactor {
             let key = pair.split_once('=').map_or(pair, |(key, _)| key);
             decode_repeatedly(key).eq_ignore_ascii_case(name)
         };
-        if !pairs.iter().any(|pair| key_is(pair, "variables")) {
-            return None;
-        }
+        let request = pairs
+            .iter()
+            .any(|pair| key_is(pair, "variables") || key_is(pair, "operationName"));
         let mut found = Bindings::default();
         let mut seen = HashSet::new();
         for pair in pairs.iter().filter(|pair| key_is(pair, "query")) {
             let document = decode_repeatedly(pair.split_once('=').map_or("", |(_, v)| v));
-            if document.contains('$') {
+            if document.contains('$') && (request || is_operation(&document)) {
                 for binding in bindings(&document).variables {
                     if found.variables.len() < MAX_BINDINGS && seen.insert(binding.0.clone()) {
                         found.variables.push(binding);
@@ -540,7 +629,7 @@ mod tests {
 
     #[test]
     fn defaults_of_bound_variables_are_found() {
-        let document = r#"mutation($p: String! = "default-pass", $pin: Int = 1234, $n: Int = 5, $t: [String] = ["x"]) { login(password: $p, pin: $pin, n: $n, tokens: $t) }"#;
+        let document = r#"mutation($p: String! = "default-pass", $pin: Int = 1234, $n: Int = 5, $t: [String] = ["x", -7, [ENUM_V, "y"]], $c: Creds = {user: "sam", pins: [42], ok: true}) { login(password: $p, pin: $pin, n: $n, tokens: $t, credentials: $c) }"#;
         let bound = bindings(document);
         let found: Vec<(&str, String)> = bound_defaults(document, &bound)
             .into_iter()
@@ -550,9 +639,29 @@ mod tests {
             found,
             [
                 ("default-pass", "password".to_string()),
-                ("1234", "pin".to_string())
+                ("1234", "pin".to_string()),
+                ("x", "tokens".to_string()),
+                ("-7", "tokens".to_string()),
+                ("y", "tokens".to_string()),
+                ("sam", "credentials".to_string()),
+                ("42", "credentials".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn operations_are_told_from_other_queries() {
+        for document in [
+            "mutation($p: String) { a }",
+            " # c\n query Q { a }",
+            "{ a }",
+            "subscription S { a }",
+        ] {
+            assert!(is_operation(document), "{document}");
+        }
+        for document in ["mutations of $x", "price: $5", "querying", ""] {
+            assert!(!is_operation(document), "{document}");
+        }
     }
 
     #[test]

@@ -2124,6 +2124,10 @@ mod tests {
             "url(  https://a.test/b?c=d  )",
         ];
         let (mut fast, mut slow) = (Redactor::new(), Redactor::new());
+        // The same memory on both sides: the slow way reads the pieces of a
+        // sheet as entries of their own, with second readings of their own.
+        fast.second_reading_forgets = true;
+        slow.second_reading_forgets = true;
         let mut seed = 0x51ED_2701_9C4A_7B31u64;
         for _ in 0..4_000 {
             let mut css = String::new();
