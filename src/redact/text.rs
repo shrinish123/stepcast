@@ -453,8 +453,8 @@ impl Redactor {
 
     /// The ranges of `text` the later passes mask, found in `text` as it
     /// is: hash-router routes (`#/reset/<token>`), passwords told in a
-    /// sentence ("Your password is hunter22"), and `key: value` pairs with a
-    /// separator written as an
+    /// sentence ("Your password is hunter22"), runs percent-encoded twice
+    /// (`token%253D…`), and `key: value` pairs with a separator written as an
     /// entity or in full width (`password&#58; …`). The caller counts the
     /// masks they add.
     fn added_masks(&mut self, text: &str) -> Vec<Range<usize>> {
@@ -484,6 +484,22 @@ impl Redactor {
                     .starts_with([':', '=']);
                 if !names_a_key && !secret.contains(MASK) && rules::is_password_in_prose(secret) {
                     ranges.push(found.range());
+                }
+            }
+        }
+        // Runs percent-encoded twice: `token%253D…`, `%257B%2522password%2522…`.
+        if text.contains("%25") {
+            let twice = ["%257b%2522", "%255b%257b", "%255b%2522", "%253d"];
+            let runs: Vec<Range<usize>> = PERCENT_RUN
+                .captures_iter(text)
+                .filter_map(|caps| caps.get(1).map(|run| run.range()))
+                .collect();
+            for run in runs {
+                let lower = text[run.clone()].to_ascii_lowercase();
+                if twice.iter().any(|escape| lower.contains(escape))
+                    && self.holds_encoded_secret(&text[run.clone()])
+                {
+                    ranges.push(run);
                 }
             }
         }
@@ -657,16 +673,21 @@ impl Redactor {
                 {
                     return false;
                 }
-                let decoded = url::decode_repeatedly(encoded);
-                r.holds_secret_inside(|r| {
-                    let _ = r.redact_text_changed(&decoded, TextKind::Free);
-                })
+                r.holds_encoded_secret(encoded)
             });
             if masked.is_some() {
                 out = masked;
             }
         }
         out
+    }
+
+    /// Whether a percent-encoded run holds a secret once decoded.
+    fn holds_encoded_secret(&mut self, encoded: &str) -> bool {
+        let decoded = url::decode_repeatedly(encoded);
+        self.holds_secret_inside(|r| {
+            let _ = r.redact_text_changed(&decoded, TextKind::Free);
+        })
     }
 
     /// Masks the group-1 runs of `pattern` in `text` for which `holds_secret`
