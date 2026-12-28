@@ -515,3 +515,35 @@ test('a screencast stops when the debugger goes, with the reason', async () => {
   assert.equal(host.sent.at(-1).type, 'video-end');
   assert.equal(video.has('s1'), false);
 });
+
+test('every screencast frame is acknowledged, so both frames Chrome keeps in flight stay in flight', async () => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
+  try {
+    fake.captureRefused = true;
+    const video = new VideoCapture();
+    const host = fakeHost();
+    await video.start(session, host.post);
+    // Two frames before the first is acknowledged.
+    video.onScreencastFrame('s1', { data: '/9j/', sessionId: 1 });
+    video.onScreencastFrame('s1', { data: '/9j/', sessionId: 2 });
+    video.onScreencastFrame('s1', { data: '/9j/', sessionId: 3 });
+    const acks = () => fake.commands.filter(([method]) => method === 'Page.screencastFrameAck').map(([, params]) => params.sessionId);
+    mock.timers.tick(0);
+    assert.deepEqual(acks(), [1]);
+    // Each FRAME_INTERVAL_MS after the one before: still at most 5 a second.
+    mock.timers.tick(199);
+    assert.deepEqual(acks(), [1]);
+    mock.timers.tick(1);
+    assert.deepEqual(acks(), [1, 2]);
+    mock.timers.tick(200);
+    assert.deepEqual(acks(), [1, 2, 3]);
+    video.onScreencastFrame('s1', { data: '/9j/', sessionId: 4 });
+    const stopping = video.stop('s1');
+    mock.timers.tick(1000);
+    assert.deepEqual(acks(), [1, 2, 3], 'no acknowledgement after the stop');
+    video.onDocumentMessage(fromDocument('ended', { t: 3, reason: 'stopped' }));
+    await stopping;
+  } finally {
+    mock.timers.reset();
+  }
+});

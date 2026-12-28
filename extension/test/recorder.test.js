@@ -533,6 +533,35 @@ test('the step listener is armed when recording begins and disarmed in every fra
   assert.match(String(disarm.func), /__stepcastReplayDisarm/);
 });
 
+test("the page's disarm answers only once the step listener's last messages are answered", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  await recorder.stopAll();
+  const disarm = fake.scripts.find((script) => scriptKind(script) === 'disarm');
+  let answered;
+  const page = {
+    __stepcastDisarm: () => new Promise((resolve) => (answered = resolve)),
+    __stepcastReplayDisarm: () => ['rest'],
+  };
+  const run = new Function('page', `return (${disarm.func}).call(page);`);
+  const saved = globalThis.__stepcastDisarm;
+  const savedReplay = globalThis.__stepcastReplayDisarm;
+  Object.assign(globalThis, page);
+  try {
+    let result = null;
+    const done = run(page).then((value) => (result = value));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(result, null, 'the last steps are not in yet');
+    answered();
+    await done;
+    assert.deepEqual(result, ['rest']);
+  } finally {
+    globalThis.__stepcastDisarm = saved;
+    globalThis.__stepcastReplayDisarm = savedReplay;
+  }
+});
+
 test('typing the listener reports as it is disarmed still reaches the host', async () => {
   const host = fakeHost();
   const recorder = new Recorder(host);
@@ -3043,15 +3072,17 @@ test('without the debugger page changes are steps too, with screenshots of the t
   await recorder.stopAll();
 });
 
-test('typing reported after the disarm is answered still reaches the host when the end screenshot fails at once', async () => {
+test('typing reported as the listener is disarmed reaches the host when the end screenshot fails at once', async () => {
   const host = fakeHost();
   const recorder = new Recorder(host);
   await recorder.start(tab());
   fake.failCommand = 'Page.captureScreenshot';
   fake.chrome.scripting.executeScript = async (injection) => {
-    // The listener's step is a message of its own, which comes after the disarm's answer.
+    // The listener's step is a message of its own; the disarm answers only
+    // once the worker has answered it (see disarmPage), however late it is.
     if (injection.func?.name === 'disarmPage') {
-      setTimeout(() => recorder.onStep(7, { kind: 'input', element: { tag: 'div' }, url: 'https://app.test/', value: 'draft' }), 20);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      recorder.onStep(7, { kind: 'input', element: { tag: 'div' }, url: 'https://app.test/', value: 'draft' });
     }
     return [];
   };

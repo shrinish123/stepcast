@@ -293,10 +293,6 @@ const SUBFRAME_INJECT_DELAY_MS = 500;
 // (When a step's screenshot is taken is up to src/settle.js.)
 const SCREENSHOT_TIMEOUT_MS = 3000;
 
-// How long after the step listener was disarmed a stop still takes what it
-// reported then: its messages can come after the disarm's own answer.
-const FLUSH_GRACE_MS = 200;
-
 // How long the end of a recording waits to read where the tab ended up.
 const ENVIRONMENT_END_TIMEOUT_MS = 500;
 
@@ -435,12 +431,16 @@ async function detachQuietly(target, ms) {
  * Run in every frame of a tab when its recording ends: stops the step
  * listener (see content/steps.js), the settle watcher (content/settle.js)
  * and, in the top document, the replay recorder, whose events not sent yet
- * come back as the result.
+ * come back as the result. The result comes once the worker has answered
+ * the step listener's last messages, so they have arrived by then.
  */
-function disarmPage() {
-  globalThis.__stepcastDisarm?.();
+async function disarmPage() {
+  // Resolves once the worker has taken the listener's last steps.
+  const sent = globalThis.__stepcastDisarm?.();
   globalThis.__stepcastSettle?.unwatch();
-  return globalThis.__stepcastReplayDisarm?.() ?? null;
+  const rest = globalThis.__stepcastReplayDisarm?.() ?? null;
+  await sent;
+  return rest;
 }
 
 /** Run in the top frame: watches the page for a step's screenshot (see content/settle.js). */
@@ -829,7 +829,6 @@ export class Recorder {
       body: timeouts.bodyTimeoutMs ?? BODY_TIMEOUT_MS,
       bodyDrain: timeouts.bodyDrainMs ?? BODY_DRAIN_MS,
       expand: timeouts.expandTimeoutMs ?? EXPAND_TIMEOUT_MS,
-      flush: timeouts.flushGraceMs ?? FLUSH_GRACE_MS,
       childResume: timeouts.childResumeTimeoutMs ?? CHILD_RESUME_TIMEOUT_MS,
     };
     this.settleOptions = timeouts.settle ?? {};
@@ -981,9 +980,12 @@ export class Recorder {
     // hold it up, on a loaded CPU, past its timeout.
     if (this.isCurrent(session) && !session.stopping && session.debugger === 'attached') await this.autoAttach(session).catch(() => {});
     if (video && this.isCurrent(session) && !session.stopping) {
-      await this.video.start(session, (message) => this.post(session, message), {
+      const how = await this.video.start(session, (message) => this.post(session, message), {
         noScreencast: session.debuggerFree ? NO_SCREENCAST : null,
       });
+      // The popup says why the video asked for is missing.
+      const failure = this.video.takeFailure?.(session.id) ?? null;
+      if (how === null && failure) session.videoFailure = failure;
     }
     await topFrame;
   }
@@ -1875,10 +1877,8 @@ export class Recorder {
     if (session.announced) {
       // Typing, replay events, console calls and response bodies not
       // reported yet are reported now, while the session takes them.
+      // The disarm answers once the listener's last steps have arrived.
       const disarmed = this.disarmPage(session);
-      // The listener's last steps are messages of their own, which the end
-      // screenshot usually outlasts; one that fails at once does not.
-      const reported = disarmed.then(() => new Promise((resolve) => setTimeout(resolve, this.timeouts.flush)));
       await Promise.all([
         disarmed,
         this.disarmPageConsole(session),
@@ -1889,7 +1889,6 @@ export class Recorder {
         capped(this.noteSharedTargets(session), SHARED_WORKERS_END_MS),
       ]);
       await this.screenshot(session, 'end');
-      await reported;
     }
     // The tab may have closed meanwhile, which ended the session already;
     // the tab may even be recorded again by now, so leave its debugger be.
@@ -2862,6 +2861,11 @@ export class Recorder {
   hasVideo(tabId) {
     const session = this.sessions.get(tabId);
     return session !== undefined && this.video.has(session.id);
+  }
+
+  /** Why the video asked for with the recording of `tabId` could not start, or null. */
+  videoFailure(tabId) {
+    return this.sessions.get(tabId)?.videoFailure ?? null;
   }
 
   /** Whether the recording of `tabId` hides secrets (it has redaction on). */
