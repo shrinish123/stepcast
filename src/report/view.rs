@@ -1458,7 +1458,7 @@ fn page_name(url: &str, from: &str) -> String {
     }
 }
 
-fn status_label(r: &Request) -> String {
+pub(super) fn status_label(r: &Request) -> String {
     match (&r.failure, r.status) {
         // The server's answer says more than the page giving up on it afterwards.
         (_, Some(status)) if r.error_status() => status.to_string(),
