@@ -712,6 +712,7 @@ const MAX_BODY: usize = 8_000;
 /// `export_har` has them all. Headers and the
 /// request body are kept only for the first [`DETAILED_REQUESTS`] failed and
 /// other requests; the result says when they were not.
+#[cfg(test)]
 pub fn request_detail(loaded: &Loaded, index: usize, request: &Request) -> Value {
     request_detail_from(loaded, index, request, 0)
 }
@@ -1503,6 +1504,63 @@ pub(crate) mod tests {
         assert_eq!(detail["status"], 500);
         assert_eq!(detail["served_from"], Value::Null);
         assert!(!detail["request_headers"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_sockets_messages_are_listed_in_pages_within_the_result() {
+        use crate::report::model::{Message, MessageKind, Socket};
+        let (_tmp, paths) = sample_paths();
+        let mut loaded = loaded(&paths);
+        let start = loaded.recording.started_at;
+        let request = &mut loaded.recording.requests[0];
+        request.resource_type = "WebSocket".into();
+        let messages = (0..300)
+            .map(|i| Message {
+                at: start + f64::from(i),
+                kind: if i % 2 == 0 {
+                    MessageKind::Sent
+                } else {
+                    MessageKind::Received
+                },
+                opcode: 1,
+                size: Some(3000),
+                data: Some(format!("{i:04}{}", "x".repeat(2996))),
+                cut: false,
+            })
+            .collect();
+        request.detail.as_mut().unwrap().socket = Some(Box::new(Socket {
+            messages,
+            omitted: 0,
+            omitted_by_extension: 7,
+            omitted_bytes: 70,
+        }));
+        let request = &loaded.recording.requests[0];
+        let first = request_detail_from(&loaded, 0, request, 0);
+        assert!(wire_size(&first) <= MAX_RESULT_BYTES, "{}", wire_size(&first));
+        let shown = first["messages"].as_array().unwrap();
+        assert!(!shown.is_empty() && shown.len() < 300, "{}", shown.len());
+        assert_eq!(shown[0]["direction"], "send");
+        assert_eq!(shown[1]["direction"], "receive");
+        assert_eq!(shown[0]["data_cut"], true, "cut at {MAX_MESSAGE} bytes");
+        assert!(shown[0]["data"].as_str().unwrap().starts_with("0000"));
+        assert_eq!(first["messages_total"], 300);
+        assert_eq!(first["messages_left_out"], 7);
+        let next = first["messages_next_offset"].as_u64().unwrap() as usize;
+        assert_eq!(next, shown.len());
+        assert!(
+            first["note"].as_str().unwrap().contains("message_offset"),
+            "{first}"
+        );
+        // The next page starts where the first stopped; the last says none follow.
+        let second = request_detail_from(&loaded, 0, request, next);
+        assert_eq!(second["messages"][0]["index"], next);
+        let last = request_detail_from(&loaded, 0, request, 299);
+        assert_eq!(last["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(last["messages_next_offset"], Value::Null);
+        // A request that is no socket has no messages field at all.
+        let mut plain = loaded.recording.requests[0].clone();
+        plain.detail.as_mut().unwrap().socket = None;
+        assert!(request_detail(&loaded, 0, &plain).get("messages").is_none());
     }
 
     #[test]
