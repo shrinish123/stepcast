@@ -1009,22 +1009,34 @@
   // ── Network ──
 
   const TYPES = [
-    ['all', 'All'], ['fetch', 'Fetch/XHR'], ['doc', 'Doc'], ['js', 'JS'], ['css', 'CSS'], ['img', 'Img'],
-    ['media', 'Media'], ['font', 'Font'], ['ws', 'WS'], ['other', 'Other'],
+    ['all', 'All'], ['fetch', 'Fetch/XHR'], ['ws', 'WS'], ['js', 'JS'], ['css', 'CSS'], ['img', 'Img'],
+    ['media', 'Media'], ['font', 'Font'], ['doc', 'Doc'], ['other', 'Other'],
   ];
+  /** The icon at the start of a request's row, by its kind. */
+  const TYPE_ICONS = { fetch: 'sync-alt', ws: 'sync-alt', js: 'code', css: 'code', img: 'image', media: 'image', font: 'description', doc: 'description', other: 'description' };
   const STATUSES = [['4xx', '4xx'], ['5xx', '5xx'], ['failed', 'Failed']];
+  // The first column numbers the requests in the order they started, and
+  // its number shows that moment in the player; the second is their kind.
+  // <columns>
   const COLUMNS = [
-    ['at', 'Time'], ['method', 'Method'], ['status', 'Status'], ['name', 'Name'], ['type', 'Type'],
-    ['initiator', 'Initiator'], ['size', 'Size'], ['duration', 'Duration'], ['waterfall', 'Waterfall'],
+    ['at', ''], ['kind', ''], ['name', 'Name'], ['method', 'Method'], ['status', 'Status'], ['domain', 'Domain'],
+    ['type', 'Type'], ['size', 'Size'], ['duration', 'Time'], ['waterfall', 'Waterfall'],
   ];
-
-  function initiatorText(init) {
-    if (!init) return '';
-    if (!init.url) return init.type;
-    const url = parseUrl(init.url);
-    const file = url ? (url.pathname.split('/').filter(Boolean).pop() ?? url.host) : init.url;
-    return init.lineNumber !== undefined ? `${file}:${init.lineNumber + 1}` : file;
-  }
+  /** The names of the two headers with no text, for screen readers. */
+  const COLUMN_NAMES = { at: 'Number', kind: 'Kind' };
+  /** What each column sorts by; a column without one has no sort button. */
+  const SORT_VALUES = {
+    at: (r) => r.row.at,
+    method: (r) => r.entry.request.method,
+    status: (r) => r.status || (r.row.state === 'failed' ? 1000 : 0),
+    name: (r) => r.name.toLowerCase(),
+    domain: (r) => r.url?.host ?? '',
+    type: (r) => r.entry._resourceType ?? '',
+    size: (r) => r.size ?? -1,
+    waterfall: (r) => r.row.at,
+    duration: (r) => r.duration ?? Infinity,
+  };
+  // </columns>
 
   function networkPanel(root, data) {
     const entries = data.har?.log?.entries ?? [];
@@ -1040,7 +1052,6 @@
         index: i,
         url,
         name: url ? `${last || url.host}${url.search}` : entry.request.url,
-        where: url ? `${url.host}${path.slice(0, path.length - last.length)}` : '',
         site: url ? site(url.hostname) : '',
         status: entry.response.status,
         duration: row.dur ?? (row.end !== null ? row.end - row.at : null),
@@ -1067,27 +1078,26 @@
     state.query = param('requests');
 
     // Toolbar.
-    const search = el('input', { type: 'search', class: 'input dt-input', placeholder: 'Filter by URL, header or body', 'aria-label': 'Filter requests by URL, method, status, header or body', value: state.query || null });
-    // Only the types and statuses this session has: a filter that would show nothing is left out.
-    // One row of chips, as DevTools has: the types this session has, and
-    // Failed. How many each holds is in its tooltip.
-    const typeChips = TYPES.filter(([key]) => key === 'all' || counts[key] > 0).map(([key, label]) => el('button', {
+    const search = el('input', { type: 'search', class: 'dt-input dt-input-bare', placeholder: 'Filter', title: 'By URL, method, status, header or body', 'aria-label': 'Filter requests by URL, method, status, header or body', value: state.query || null });
+    // A row of type chips under the search: every kind, as DevTools has, Img
+    // only when the session has images. How many each holds is in its tooltip.
+    const typeChips = TYPES.filter(([key]) => key !== 'img' || counts.img > 0).map(([key, label]) => el('button', {
       type: 'button', class: 'dt-chip', 'data-type': key, 'aria-pressed': String(key === state.type),
       title: `${num(counts[key] ?? 0)} ${(counts[key] ?? 0) === 1 ? 'request' : 'requests'}`,
     }, label));
     const failing = STATUSES.map(([key]) => key).filter((key) => statusCounts[key] > 0);
     const problemTotal = requests.filter((r) => Object.values(statusOf(r)).some(Boolean)).length;
-    const failedChip = failing.length ? el('button', {
-      type: 'button', class: 'dt-chip dt-chip-bad', 'data-failed': '', 'aria-pressed': String(state.statuses.size > 0),
-      title: `${num(problemTotal)} failed: ${failing.join(', ')}`,
-    }, 'Failed') : null;
+    // Errors only: the requests that failed or answered 4xx or 5xx.
+    const errorsOnly = el('input', { type: 'checkbox', 'data-failed': '', disabled: failing.length ? null : true });
+    errorsOnly.checked = state.statuses.size > 0;
+    const errorsLabel = el('label', { class: 'dt-check', title: failing.length ? `${num(problemTotal)} failed: ${failing.join(', ')}` : 'No request failed' }, errorsOnly, 'Errors only');
     const own = el('input', { type: 'checkbox' });
     if (pageSite && param('site') === 'same') {
       state.ownSite = true;
       own.checked = true;
     }
     const shown = el('span', { class: 'dt-shown num', 'aria-live': 'polite' });
-    const har = el('button', { type: 'button', class: 'button sm dt-har', title: 'HAR 1.2 with the recorded headers and bodies, redacted as they are here', 'aria-label': 'Download HAR' }, icon('download'), el('span', { class: 'dt-har-label', text: 'Download HAR' }));
+    const har = el('button', { type: 'button', class: 'button ghost sm dt-har', title: 'HAR 1.2 with the recorded headers and bodies, redacted as they are here', 'aria-label': 'Download HAR' }, icon('download'), el('span', { class: 'dt-har-label', text: 'Download HAR' }));
     har.addEventListener('click', () => {
       const blob = new Blob([JSON.stringify(data.har, null, 2)], { type: 'application/json' });
       const link = el('a', { href: URL.createObjectURL(blob), download: 'session.har' });
@@ -1096,26 +1106,36 @@
       link.remove();
       setTimeout(() => URL.revokeObjectURL(link.href), 10000);
     });
-    const toolbar = el('div', { class: 'dt-toolbar' },
+    // A grey band with the search and the checkboxes, then the type chips.
+    const band = el('div', { class: 'dt-band' },
+      el('span', { class: 'icon i-search dt-band-icon', 'aria-hidden': 'true' }),
       search,
-      el('div', { class: 'dt-chips', role: 'group', 'aria-label': 'Request type' }, typeChips, failedChip),
-      pageSite ? el('label', { class: 'dt-check', title: `Only requests to ${pageSite} and its subdomains` }, own, 'Same site') : null,
       shown,
-      el('span', { class: 'dt-spacer' }),
+      pageSite ? el('label', { class: 'dt-check', title: `Only requests to ${pageSite} and its subdomains` }, own, 'Same site') : null,
+      errorsLabel,
       har);
+    const toolbar = el('div', { class: 'dt-toolbar dt-toolbar-stack' },
+      band,
+      el('div', { class: 'dt-chips', role: 'group', 'aria-label': 'Request type' }, typeChips));
 
     // Table.
     const nameCount = el('span', { class: 'dt-head-count num' });
     const headCells = COLUMNS.map(([key, label]) => {
-      if (key === 'waterfall') return el('div', { role: 'columnheader', class: 'dt-col-waterfall' }, label);
-      const button = el('button', { type: 'button', class: 'dt-sort', 'data-key': key }, label, key === 'name' ? nameCount : null);
+      const name = COLUMN_NAMES[key] ?? null;
+      if (!SORT_VALUES[key]) return el('div', { role: 'columnheader', class: `dt-col-${key}`, 'aria-label': name });
+      const button = el('button', { type: 'button', class: 'dt-sort', 'data-key': key, 'aria-label': name }, label, key === 'name' ? nameCount : null);
       return el('div', { role: 'columnheader', class: `dt-col-${key}`, 'aria-sort': key === 'at' ? 'ascending' : 'none' }, button);
     });
     // Only the rows in sight are in the page (virtualList): sort, filter
     // and search work on the requests, and the list draws what they leave.
     const head = el('div', { class: 'dt-row dt-head', role: 'row', 'aria-rowindex': '1' }, headCells);
     const rows = virtualList({ build: (r) => buildRow(r), estimate: () => 25, active: () => state.selected });
-    const table = el('div', { class: 'dt-table dt-body', role: 'grid', 'aria-label': 'Requests', 'aria-readonly': 'true' }, el('div', { role: 'rowgroup' }, head), rows.element);
+    // A pane narrower than the columns scrolls sideways, as DevTools does:
+    // the pane itself, so the bar is at its bottom edge, and the header row
+    // (which stays in sight on scrolling down) moves with the rows.
+    const headBox = el('div', { class: 'dt-head-box', role: 'rowgroup' }, head);
+    const bodyBox = el('div', { class: 'dt-body-box' }, rows.element);
+    const table = el('div', { class: 'dt-table dt-body', role: 'grid', 'aria-label': 'Requests', 'aria-readonly': 'true' }, headBox, bodyBox);
     const list = el('div', { class: 'dt-list', role: 'region', 'aria-label': 'Requests' }, table);
     const pane = el('div', { class: 'dt-pane', hidden: true, role: 'region', 'aria-label': 'Request details' });
     const split = el('div', { class: 'dt-split' }, list, pane);
@@ -1123,6 +1143,15 @@
     // The table's header sticks below the toolbar, whose height varies.
     new ResizeObserver(() => root.style.setProperty('--dt-toolbar-h', `${toolbar.offsetHeight}px`)).observe(toolbar);
 
+    /** The request's number; with a player, a button that shows its moment there. */
+    const numberCell = (r) => {
+      const n = String(r.index + 1);
+      if (!hasMedia()) return el('span', { class: 'dt-time', title: clock(r.row.at), text: n });
+      return el('button', {
+        type: 'button', class: 'dt-time num seek', 'data-at': r.row.at,
+        'aria-label': `Show the recording at ${clock(r.row.at)}`, title: `Started at ${clock(r.row.at)}: show this moment`, text: n,
+      });
+    };
     const buildRow = (r) => {
       const { row, entry } = r;
       const statusText = row.state === 'canceled' ? '(canceled)' : row.state === 'pending' ? '(pending)'
@@ -1140,17 +1169,18 @@
         role: 'row',
         id: row.id,
         'data-at': row.at,
-        class: ['dt-row', row.bad ? 'bad' : '', row.state === 'canceled' ? 'canceled' : '', row.state === 'pending' ? 'pending' : '', selected ? 'selected' : ''].join(' ').trim(),
+        class: ['dt-row', r.pos % 2 ? 'odd' : '', row.bad ? 'bad' : '', row.state === 'canceled' ? 'canceled' : '', row.state === 'pending' ? 'pending' : '', selected ? 'selected' : ''].join(' ').trim(),
         tabindex: selected ? '0' : '-1',
         'aria-selected': String(selected),
       },
-      el('div', { role: 'gridcell', class: 'dt-col-at' }, timeButton(row.at)),
-      el('div', { role: 'gridcell', class: 'dt-col-method', text: entry.request.method }),
-      el('div', { role: 'gridcell', class: 'dt-col-status', title: [r.status ? `${r.status} ${entry.response.statusText ?? ''}`.trim() : '', row.failure ?? ''].filter(Boolean).join(', ') }, statusText),
+      el('div', { role: 'gridcell', class: 'dt-col-at num' }, numberCell(r)),
+      el('div', { role: 'gridcell', class: 'dt-col-kind' }, el('span', { class: `icon i-${TYPE_ICONS[row.cat] ?? 'description'} dt-kind dt-kind-${row.cat}`, title: entry._resourceType || row.cat, 'aria-hidden': 'true' })),
       el('div', { role: 'gridcell', class: 'dt-col-name', title: entry.request.url },
-        targetTag(row.target), masked(r.name, 'dt-name'), r.where ? masked(r.where, 'dt-host') : null),
-      el('div', { role: 'gridcell', class: 'dt-col-type', text: entry._resourceType || '' }),
-      el('div', { role: 'gridcell', class: 'dt-col-initiator', title: entry._initiator?.url ?? '' }, initiatorText(entry._initiator)),
+        targetTag(row.target), masked(r.name, 'dt-name')),
+      el('div', { role: 'gridcell', class: 'dt-col-method', text: entry.request.method }),
+      el('div', { role: 'gridcell', class: 'dt-col-status num', title: [r.status ? `${r.status} ${entry.response.statusText ?? ''}`.trim() : '', row.failure ?? ''].filter(Boolean).join(', ') }, statusText),
+      el('div', { role: 'gridcell', class: 'dt-col-domain', title: r.url?.host ?? '' }, r.url ? masked(r.url.host) : ''),
+      el('div', { role: 'gridcell', class: 'dt-col-type', text: (entry._resourceType || row.cat || '').toLowerCase() }),
       el('div', { role: 'gridcell', class: 'dt-col-size num', title: sizeTitle || null, text: sizeText }),
       el('div', { role: 'gridcell', class: 'dt-col-duration num', text: duration(r.duration) || (row.state === 'pending' ? 'pending' : '') }),
       el('div', { role: 'gridcell', class: 'dt-col-waterfall', 'aria-hidden': 'true' }, bar));
@@ -1203,7 +1233,7 @@
           && (q === '' || matches(r, q, pattern));
       });
       if (!(state.sort === 'at' && !state.desc)) {
-        const value = sortValue[state.sort];
+        const value = SORT_VALUES[state.sort];
         filtered.sort((a, b) => {
           const x = value(a);
           const y = value(b);
@@ -1212,6 +1242,10 @@
         });
       }
       view = filtered;
+      view.forEach((r, i) => {
+        r.pos = i;
+        rows.nodeOf(r)?.classList.toggle('odd', i % 2 === 1);
+      });
       const count = view.length;
       // A count only when it says something: a filter is on, or the list is cut short.
       shown.textContent = count !== total ? `Showing ${num(count)} of ${num(total)}` : data.total > total ? `Listing ${num(total)} of ${num(data.total)}` : '';
@@ -1245,21 +1279,20 @@
       }
     };
     const paneBox = root.closest('.panel') ?? root;
+    // When the pane box scrolls itself (beside the player), the details are
+    // as tall as it; otherwise as the window (panels.css).
+    new ResizeObserver(() => {
+      // Beside the player, or widened under it, the panel has the window's
+      // height and its pane scrolls (templates/report.html).
+      const scrolls = paneBox.matches('.with-media > .devtools > .panel') && matchMedia('(min-width: 1100px)').matches && paneBox.clientHeight > 0;
+      if (scrolls) root.style.setProperty('--dt-view-h', `${paneBox.clientHeight}px`);
+      else root.style.removeProperty('--dt-view-h');
+    }).observe(paneBox);
     // The report marks and follows the rows itself only when they are in the
     // page; this list draws its own highlight and veil (followPlayback).
     const registerRows = () => window.stepcast?.registerPanel(paneBox.id, paneBox, []);
     let playback = null;
 
-    const sortValue = {
-      at: (r) => r.row.at,
-      method: (r) => r.entry.request.method,
-      status: (r) => r.status || (r.row.state === 'failed' ? 1000 : 0),
-      name: (r) => r.name.toLowerCase(),
-      type: (r) => r.entry._resourceType ?? '',
-      initiator: (r) => initiatorText(r.entry._initiator),
-      size: (r) => r.size ?? -1,
-      duration: (r) => r.duration ?? Infinity,
-    };
     const sort = () => {
       apply();
       for (const th of headCells) {
@@ -1271,16 +1304,17 @@
     /** Shows the filter state on the chips. */
     const showFilters = () => {
       for (const c of typeChips) c.setAttribute('aria-pressed', String(c.dataset.type === state.type));
-      failedChip?.setAttribute('aria-pressed', String(state.statuses.size > 0));
+      errorsOnly.checked = state.statuses.size > 0;
     };
     toolbar.addEventListener('click', (event) => {
       const chip = event.target.closest('.dt-chip');
       if (!chip) return;
-      if (chip.dataset.type) {
-        state.type = chip.dataset.type;
-      } else {
-        state.statuses = new Set(state.statuses.size > 0 ? [] : failing);
-      }
+      state.type = chip.dataset.type;
+      showFilters();
+      apply(true);
+    });
+    errorsOnly.addEventListener('change', () => {
+      state.statuses = new Set(errorsOnly.checked ? failing : []);
       showFilters();
       apply(true);
     });
@@ -1387,7 +1421,7 @@
       const action = (name, label, text, done) => iconButton(name, label, () => copy(typeof text === 'function' ? text() : text, done));
       const actions = el('div', { class: 'dt-actions', role: 'group', 'aria-label': 'Copy' },
         action('link', 'Copy URL', entry.request.url, 'URL copied'),
-        action('terminal', 'Copy as cURL', () => curlCommand(entry), 'cURL command copied'),
+        el('button', { type: 'button', class: 'button sm dt-curl', onclick: (event) => { event.stopPropagation(); copy(curlCommand(entry), 'cURL command copied'); } }, 'Copy cURL'),
         entry.response.content?.text !== undefined ? action('data-object', 'Copy response', () => entry.response.content.text, 'Response copied') : null,
         entry.request.headers.length ? action('list', 'Copy request headers', () => entry.request.headers.map((h) => `${h.name}: ${h.value}`).join('\n'), 'Request headers copied') : null,
         close);
@@ -1558,17 +1592,6 @@
         rows.scrollToIndex(rows.indexOf(r), 'center');
         rows.render();
         return true;
-      },
-      /** Only the failed requests: the header's link. Every other filter and the search are cleared. */
-      showProblems() {
-        state.statuses = new Set(STATUSES.map(([key]) => key).filter((key) => statusCounts[key] > 0));
-        state.type = 'all';
-        state.query = '';
-        state.ownSite = false;
-        search.value = '';
-        own.checked = false;
-        showFilters();
-        apply();
       },
       registerRows,
       saveParams,
@@ -1907,6 +1930,15 @@
       playback?.refresh();
     };
     const paneBox = root.closest('.panel') ?? root;
+    // When the pane box scrolls itself (beside the player), the details are
+    // as tall as it; otherwise as the window (panels.css).
+    new ResizeObserver(() => {
+      // Beside the player, or widened under it, the panel has the window's
+      // height and its pane scrolls (templates/report.html).
+      const scrolls = paneBox.matches('.with-media > .devtools > .panel') && matchMedia('(min-width: 1100px)').matches && paneBox.clientHeight > 0;
+      if (scrolls) root.style.setProperty('--dt-view-h', `${paneBox.clientHeight}px`);
+      else root.style.removeProperty('--dt-view-h');
+    }).observe(paneBox);
     const registerRows = () => window.stepcast?.registerPanel(paneBox.id, paneBox, []);
     let playback = null;
 
@@ -1988,14 +2020,6 @@
         }
         choose(group, 'center');
         return true;
-      },
-      /** Only the errors: the header's link. The search is cleared. */
-      showProblems() {
-        state.levels = new Set(['error']);
-        state.query = '';
-        search.value = '';
-        for (const c of chips) c.setAttribute('aria-pressed', String(state.levels.has(c.dataset.level)));
-        apply();
       },
       registerRows,
       saveParams,
@@ -2113,18 +2137,5 @@
     window.addEventListener('hashchange', followHistory);
     window.addEventListener('popstate', followHistory);
     reveal();
-  });
-
-  // The header's links to the failed requests and the console errors show
-  // only those rows.
-  document.addEventListener('click', async (event) => {
-    const link = event.target.closest('a.problem-link');
-    if (!link) return;
-    const target = document.getElementById(link.hash.slice(1));
-    for (const root of roots) {
-      if (!target || !(target.contains(root) || root.contains(target))) continue;
-      const mounted = await mount(root);
-      mounted?.panel.showProblems();
-    }
   });
 })();

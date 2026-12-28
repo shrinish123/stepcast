@@ -9,54 +9,59 @@
 <script>{{ self.theme_script()|safe }}</script>
 <noscript><style>.replay-status { display: none; }</style></noscript>
 <style>
-  /* Design tokens (the Fivo design system's names and values). Each colour
-     holds its light and dark value; the page follows the system's theme
-     unless the reader picks one, which sets data-theme on <html>. */
+  /* Design tokens. Each colour holds its light and dark value; the page
+     follows the system's theme unless the reader picks one, which sets
+     data-theme on <html>. Light: a cool grey scale on a near-white page,
+     white panels framed by a 1px hairline with a faint shadow and 8px
+     corners. */
   {{ self.font_faces()|safe }}
   :root {
     color-scheme: light dark;
-    --color-background: light-dark(#f4f3ef, #0f0f0e);
-    --color-surface: light-dark(#f4f3ef, #0f0f0e);
-    --color-surface-container-lowest: light-dark(#f4f3ef, #0a0a09);
-    --color-surface-container-low: light-dark(#fafaf7, #151514);
+    --color-background: light-dark(#f9fafb, #0f0f0e);
+    --color-surface: light-dark(#f9fafb, #0f0f0e);
+    --color-surface-container-lowest: light-dark(#f9fafb, #0a0a09);
+    --color-surface-container-low: light-dark(#f9fafb, #151514);
     --color-surface-container: light-dark(#ffffff, #191918);
-    --color-surface-container-high: light-dark(#f1f0ec, #222220);
-    --color-surface-container-highest: light-dark(#e9e7e2, #2b2b29);
-    --color-surface-variant: light-dark(#eceae5, #2b2b29);
-    --color-on-surface: light-dark(#121212, #edebe6);
-    --color-on-surface-variant: light-dark(#4d4d4d, #a8a6a0);
-    --color-on-surface-muted: light-dark(#6b6a65, #8e8c86);
-    --color-outline: light-dark(#8b8a85, #7a7873);
-    --color-outline-variant: light-dark(#e2e0da, #2e2d2a);
+    --color-surface-container-high: light-dark(#f3f4f6, #222220);
+    --color-surface-container-highest: light-dark(#e5e7eb, #2b2b29);
+    --color-surface-variant: light-dark(#f3f4f6, #2b2b29);
+    --color-on-surface: light-dark(#111827, #edebe6);
+    --color-on-surface-variant: light-dark(#4b5563, #a8a6a0);
+    --color-on-surface-muted: light-dark(#6b7280, #8e8c86);
+    --color-outline: light-dark(#9ca3af, #7a7873);
+    --color-outline-variant: light-dark(#e5e7eb, #2e2d2a);
+    /* The frame of a button, an input or a filter chip: a step darker than
+       a panel's hairline in light. */
+    --color-control-border: light-dark(#d1d5db, #2e2d2a);
     --color-primary: light-dark(#047857, #34d399);
     --color-on-primary: light-dark(#ffffff, #052e1f);
     --color-primary-container: light-dark(#e4f4ec, #064e3b);
     --color-on-primary-container: light-dark(#064e3b, #a7f3d0);
     --color-tertiary: light-dark(#b45309, #fbbf24);
-    --color-tertiary-container: light-dark(#fdf3e3, #4a3410);
-    --color-on-tertiary-container: light-dark(#78350f, #fde68a);
-    --color-error: light-dark(#c62828, #f28b82);
-    --color-error-container: light-dark(#fdecea, #5c1a16);
-    --color-on-error-container: light-dark(#5f1412, #fad4d0);
-    --color-inverse-surface: light-dark(#121212, #edebe6);
-    --color-inverse-on-surface: light-dark(#f4f3ef, #1a1a19);
+    --color-tertiary-container: light-dark(#fef3c7, #4a3410);
+    --color-on-tertiary-container: light-dark(#92400e, #fde68a);
+    --color-error: light-dark(#dc2626, #f28b82);
+    --color-error-container: light-dark(#fee2e2, #5c1a16);
+    --color-on-error-container: light-dark(#991b1b, #fad4d0);
+    --color-inverse-surface: light-dark(#111827, #edebe6);
+    --color-inverse-on-surface: light-dark(#f9fafb, #1a1a19);
     --brand-tile: light-dark(#121212, #262624);
     --brand-bar: #e4f4ec;
     --brand-bar-accent: #0e9f6e;
-    --radius-chip: 4px;
+    --radius-chip: 9999px;
     --radius-md: 0.375rem;
     --radius-lg: 0.5rem;
     --radius-full: 9999px;
-    --shadow-1: 0 1px 2px light-dark(rgba(18, 18, 18, 0.05), rgba(0, 0, 0, 0.35));
-    --shadow-2: 0 4px 12px light-dark(rgba(18, 18, 18, 0.06), rgba(0, 0, 0, 0.35));
-    --font-body: "Manrope", ui-sans-serif, system-ui, sans-serif;
-    --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    --control-h: 32px;
-    --control-h-sm: 28px;
-    --chip-h: 20px;
-    --panel-header-h: 48px;
-    --space-row-y: 12px;
-    --space-panel-x: 16px;
+    --shadow-1: 0 1px 2px 0 light-dark(rgba(0, 0, 0, 0.05), rgba(0, 0, 0, 0.35));
+    --shadow-2: 0 4px 6px -1px light-dark(rgba(0, 0, 0, 0.1), rgba(0, 0, 0, 0.35)), 0 2px 4px -2px light-dark(rgba(0, 0, 0, 0.1), rgba(0, 0, 0, 0.35));
+    --font-body: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --control-h: 36px;
+    --control-h-sm: 30px;
+    --chip-h: 22px;
+    --panel-header-h: 52px;
+    --space-row-y: 16px;
+    --space-panel-x: 24px;
     --space-page-gap: 24px;
     /* A soft red behind a problem row, readable in both themes. */
     --problem-fill: color-mix(in srgb, var(--color-error) 8%, var(--color-surface-container));
@@ -71,11 +76,12 @@
   * { box-sizing: border-box; }
   body { margin: 0; font: 400 14px/20px var(--font-body); background: var(--color-background); color: var(--color-on-surface); -webkit-font-smoothing: antialiased; }
   ::selection { background: color-mix(in srgb, var(--color-primary) 30%, transparent); }
-  main { max-width: 1200px; margin: 0 auto; padding: 0 24px 48px; }
+  main { max-width: 1152px; margin: 0 auto; padding: 0 32px 48px; }
   main.has-media { max-width: 1480px; }
-  h1 { font-size: 22px; line-height: 1.25; font-weight: 600; letter-spacing: -0.02em; margin: 0; text-wrap: balance; overflow-wrap: anywhere; }
-  h2 { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; line-height: 20px; font-weight: 600; margin: 0; }
-  a { color: var(--color-primary); text-underline-offset: 3px; }
+  h1 { font-size: 24px; line-height: 32px; font-weight: 700; letter-spacing: -0.01em; margin: 0; text-wrap: balance; overflow-wrap: anywhere; }
+  h2 { display: inline-flex; align-items: center; gap: 8px; font-size: 16px; line-height: 24px; font-weight: 600; margin: 0; }
+  a { color: var(--color-primary); text-decoration: none; }
+  a:hover { text-decoration: underline; text-underline-offset: 3px; }
   :focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
   code, pre, kbd { font-family: var(--font-mono); }
   .meta { color: var(--color-on-surface-variant); font-size: 13px; line-height: 18px; overflow-wrap: anywhere; }
@@ -109,28 +115,28 @@
 
   /* ── Shared components, for every panel ── */
   /* Buttons: one control height; the one main action per view is ink. */
-  .button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: var(--control-h); padding: 0 12px; font: inherit; font-size: 13.5px; font-weight: 500; line-height: 1; white-space: nowrap; color: var(--color-on-surface); background: var(--color-surface-container); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-md); cursor: pointer; transition: background-color 150ms, border-color 150ms, opacity 150ms, color 150ms; }
-  .button:hover { background: var(--color-surface-container-high); }
+  .button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: var(--control-h); padding: 0 16px; font: inherit; font-size: 14px; font-weight: 500; line-height: 1; white-space: nowrap; color: var(--color-on-surface-variant); background: var(--color-surface-container); border: 1px solid var(--color-control-border); border-radius: var(--radius-md); box-shadow: var(--shadow-1); cursor: pointer; transition: background-color 150ms, border-color 150ms, opacity 150ms, color 150ms; }
+  .button:hover { color: var(--color-on-surface); background: var(--color-surface-container-low); }
   .button:disabled { opacity: 0.5; cursor: not-allowed; }
   .button .icon { font-size: 17px; }
   .button.primary { color: var(--color-surface); background: var(--color-on-surface); border-color: transparent; }
-  .button.primary:hover { opacity: 0.88; }
-  .button.ghost { color: var(--color-on-surface-variant); background: transparent; border-color: transparent; }
+  .button.primary:hover { color: var(--color-surface); opacity: 0.88; }
+  .button.ghost { color: var(--color-on-surface-muted); background: transparent; border-color: transparent; box-shadow: none; }
   .button.ghost:hover { color: var(--color-on-surface); background: var(--color-surface-container-high); }
-  .button.sm { height: var(--control-h-sm); padding: 0 10px; font-size: 12.5px; }
+  .button.sm { height: var(--control-h-sm); padding: 0 12px; font-size: 13px; }
   .button.icon-only { width: var(--control-h); padding: 0; }
   .button.sm.icon-only { width: var(--control-h-sm); }
   /* Text inputs and selects. */
-  .input, select { font: inherit; font-size: 13px; height: var(--control-h); padding: 0 10px; color: var(--color-on-surface); background: var(--color-surface-container); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-md); outline: none; transition: border-color 150ms, box-shadow 150ms; }
+  .input, select { font: inherit; font-size: 13px; height: var(--control-h); padding: 0 12px; color: var(--color-on-surface); background: var(--color-surface-container); border: 1px solid var(--color-control-border); border-radius: var(--radius-md); box-shadow: var(--shadow-1); outline: none; transition: border-color 150ms, box-shadow 150ms; }
   .input::placeholder { color: var(--color-on-surface-muted); }
   .input:focus, select:focus-visible { border-color: var(--color-outline); box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-primary) 18%, transparent); outline: none; }
   input[type="checkbox"] { accent-color: var(--color-primary); }
   /* Chips: a status, a method, a level. Add good, warn or bad for state, always with a word. */
-  .chip { display: inline-flex; align-items: center; gap: 4px; height: var(--chip-h); padding: 0 6px; font-size: 11.5px; font-weight: 500; line-height: 16px; color: var(--color-on-surface-variant); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-chip); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .chip { display: inline-flex; align-items: center; gap: 4px; height: var(--chip-h); padding: 0 10px; font-size: 12px; font-weight: 500; line-height: 16px; color: var(--color-on-surface-variant); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-chip); white-space: nowrap; font-variant-numeric: tabular-nums; }
   .chip .icon { font-size: 12px; }
-  .chip.good { color: var(--color-on-primary-container); background: var(--color-primary-container); border-color: transparent; }
-  .chip.warn { color: var(--color-on-tertiary-container); background: var(--color-tertiary-container); border-color: transparent; }
-  .chip.bad { color: var(--color-on-error-container); background: var(--color-error-container); border-color: transparent; }
+  .chip.good { color: var(--color-on-primary-container); background: var(--color-primary-container); border-color: light-dark(#bbf7d0, transparent); }
+  .chip.warn { color: var(--color-on-tertiary-container); background: var(--color-tertiary-container); border-color: light-dark(#fde68a, transparent); }
+  .chip.bad { color: var(--color-on-error-container); background: var(--color-error-container); border-color: light-dark(#fecaca, transparent); }
   .chip.count { min-width: 20px; justify-content: center; border-radius: var(--radius-full); }
   /* Segmented control: a few buttons, one pressed. */
   .segmented, .media-switch { display: inline-flex; padding: 2px; gap: 2px; background: var(--color-surface-container-high); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-md); }
@@ -143,13 +149,13 @@
   .segmented > button:hover, .media-switch > button:hover { color: var(--color-on-surface); }
   .media-switch > button[aria-selected="true"], .segmented > button[aria-pressed="true"] { color: var(--color-on-surface); background: var(--color-surface-container); box-shadow: 0 0 0 1px var(--color-outline-variant), var(--shadow-1); }
   /* Panels: white on the page, framed by a hairline. */
-  .panel { background: var(--color-surface-container); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-lg); margin-bottom: var(--space-page-gap); overflow: hidden; }
-  .panel-header { min-height: var(--panel-header-h); display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 8px var(--space-panel-x); border-bottom: 1px solid var(--color-outline-variant); }
+  .panel { background: var(--color-surface-container); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-lg); box-shadow: var(--shadow-1); margin-bottom: var(--space-page-gap); overflow: hidden; }
+  .panel-header { min-height: var(--panel-header-h); display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 12px var(--space-panel-x); border-bottom: 1px solid var(--color-outline-variant); }
   .empty { color: var(--color-on-surface-muted); padding: var(--space-row-y) var(--space-panel-x); margin: 0; }
   /* Tables: a header row on a faint fill, rows divided by hairlines. */
   table { width: 100%; border-collapse: collapse; }
-  th { text-align: left; font-size: 12.5px; line-height: 16px; font-weight: 500; color: var(--color-on-surface-variant); padding: 8px var(--space-panel-x); border-bottom: 1px solid var(--color-outline-variant); background: var(--color-surface-container-low); white-space: nowrap; }
-  td { padding: 8px var(--space-panel-x); border-bottom: 1px solid var(--color-outline-variant); vertical-align: top; }
+  th { text-align: left; font-size: 12px; line-height: 16px; font-weight: 500; letter-spacing: 0.02em; color: var(--color-on-surface-muted); padding: 12px var(--space-panel-x); border-bottom: 1px solid var(--color-outline-variant); background: var(--color-surface-container-low); white-space: nowrap; }
+  td { padding: 12px var(--space-panel-x); border-bottom: 1px solid var(--color-outline-variant); vertical-align: top; }
   tbody tr { transition: background-color 150ms; }
   tbody tr:hover td { background: var(--color-surface-container-low); }
   tbody tr:last-child td { border-bottom: 0; }
@@ -157,12 +163,12 @@
   summary { cursor: pointer; overflow-wrap: anywhere; }
   summary::marker { color: var(--color-on-surface-muted); }
   /* A block of machine text: a fill, no frame of its own inside its row. */
-  pre { font: 12px/18px var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0 0; padding: 8px 10px; background: var(--color-surface-container-low); border-radius: var(--radius-md); }
+  pre { font: 12px/18px var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0 0; padding: 8px 12px; background: var(--color-surface-container-high); border-radius: var(--radius-md); }
 
   /* ── Top bar: stepcast's name, and the theme ── */
-  .topbar { display: flex; align-items: center; gap: 12px; padding: 16px 0; }
-  .brand { display: inline-flex; align-items: center; gap: 8px; color: var(--color-on-surface); font-size: 15px; font-weight: 600; letter-spacing: -0.01em; text-decoration: none; }
-  .brand-mark { display: block; width: 24px; height: 24px; }
+  .topbar { position: relative; z-index: 4; display: flex; align-items: center; gap: 12px; min-height: 64px; padding: 14px 0; margin-bottom: 24px; background: var(--color-surface-container); box-shadow: 0 0 0 100vmax var(--color-surface-container), 0 1px 0 100vmax var(--color-outline-variant), 0 2px 3px 100vmax light-dark(rgba(0, 0, 0, 0.04), rgba(0, 0, 0, 0.3)); clip-path: inset(0 -100vmax -4px); }
+  .brand { display: inline-flex; align-items: center; gap: 8px; color: var(--color-on-surface); font-size: 20px; line-height: 28px; font-weight: 600; letter-spacing: -0.01em; text-decoration: none; }
+  .brand-mark { display: block; width: 28px; height: 28px; }
   .brand-mark .tile { fill: var(--brand-tile); }
   .brand-mark .bar { fill: var(--brand-bar); }
   .brand-mark .bar.accent { fill: var(--brand-bar-accent); }
@@ -174,7 +180,7 @@
   /* ── Page header: what was recorded, where and when ── */
   /* One line: what was recorded, where, and its problems as links that
      open the pane with only those rows; the player below leads the page. */
-  .page-header { padding: 4px 0 0; }
+  .page-header { padding: 0; }
   .title-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; }
   .title-row h1 { min-width: 0; }
   .page-url { min-width: 0; overflow-wrap: anywhere; }
@@ -182,28 +188,26 @@
      the text's own colour so it does not compete with the problems. */
   a.address { color: inherit; text-decoration: underline; text-decoration-color: var(--color-outline); text-underline-offset: 3px; }
   a.address:hover { text-decoration-color: currentColor; }
-  .problem-links { display: inline-flex; flex-wrap: wrap; gap: 4px 16px; margin-left: auto; font-size: 13.5px; font-weight: 500; }
-  .problem-link { color: var(--color-error); text-decoration: none; }
-  .problem-link:hover { text-decoration: underline; }
   .ended { margin: 4px 0 0; color: var(--color-tertiary); font-size: 13px; line-height: 18px; }
   /* Notices: what the report may not show, on a soft amber fill, no frame. */
-  .notices { display: grid; gap: 2px; margin: 12px 0 0; border-radius: var(--radius-lg); overflow: hidden; }
-  .notice { position: relative; margin: 0; padding: 8px 16px 8px 44px; color: var(--color-on-tertiary-container); background: var(--color-tertiary-container); font-size: 13px; line-height: 19px; }
-  .notice::before { content: "\f083" / ""; position: absolute; left: 16px; top: 8px; font-family: "Material Symbols Outlined"; font-weight: 200; font-size: 18px; line-height: 1; color: var(--color-tertiary); }
+  .notices { display: grid; margin: 16px 0 0; border: 1px solid light-dark(#fde68a, transparent); border-radius: var(--radius-lg); overflow: hidden; }
+  .notice { position: relative; margin: 0; padding: 12px 16px 12px 44px; color: var(--color-on-tertiary-container); background: light-dark(#fffbeb, #4a3410); font-size: 14px; line-height: 20px; }
+  .notice + .notice { border-top: 1px solid light-dark(#fde68a, #0f0f0e); }
+  .notice::before { content: "\f083" / ""; position: absolute; left: 16px; top: 13px; font-family: "Material Symbols Outlined"; font-weight: 200; font-size: 18px; line-height: 1; color: var(--color-tertiary); }
 
   /* ── Steps ── */
   ol.timeline { list-style: none; margin: 0; padding: 0; }
-  .timeline li { position: relative; display: grid; grid-template-columns: 52px 24px minmax(0, 1fr); gap: 4px 12px; padding: 10px var(--space-panel-x); border-top: 1px solid var(--color-outline-variant); align-items: start; transition: background-color 150ms; }
+  .timeline li { position: relative; display: grid; grid-template-columns: 52px 24px minmax(0, 1fr); gap: 4px 12px; padding: 14px var(--space-panel-x); border-top: 1px solid var(--color-outline-variant); align-items: start; transition: background-color 150ms; }
   .timeline li:first-child { border-top: 0; }
   .time { color: var(--color-on-surface-muted); font-size: 13px; font-variant-numeric: tabular-nums; padding-top: 1px; }
-  .marker { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; margin-top: -2px; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--color-on-surface); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-full); background: var(--color-surface-container); }
+  .marker { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; margin-top: -2px; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--color-on-surface); border: 1px solid var(--color-control-border); border-radius: var(--radius-full); background: var(--color-surface-container-high); }
   .marker.icon { font-size: 18px; border-color: transparent; background: none; color: var(--color-on-surface-muted); }
   .timeline li.note .marker { border-style: dashed; border-color: var(--color-outline); }
-  .row-title { font-weight: 500; overflow-wrap: anywhere; }
+  .row-title { font-weight: 500; color: var(--color-on-surface); overflow-wrap: anywhere; }
   /* What was typed, in a chip inside the sentence; the element's selector after it, muted. */
-  .typed { padding: 1px 6px; font-weight: 500; background: var(--color-surface-container-high); border-radius: var(--radius-chip); box-decoration-break: clone; -webkit-box-decoration-break: clone; }
+  .typed { padding: 1px 6px; font-weight: 500; background: var(--color-surface-container-high); border-radius: var(--radius-md); box-decoration-break: clone; -webkit-box-decoration-break: clone; }
   .selector { margin-left: 2px; font-size: 12px; font-weight: 400; color: var(--color-on-surface-muted); }
-  .detail { color: var(--color-on-surface-variant); font-size: 13px; line-height: 18px; overflow-wrap: anywhere; white-space: pre-wrap; }
+  .detail { margin-top: 2px; color: var(--color-on-surface-muted); font-size: 13px; line-height: 18px; overflow-wrap: anywhere; white-space: pre-wrap; }
   /* The console's "Show request" link. */
   .jump { display: inline-flex; align-items: center; gap: 2px; margin-top: 4px; font-size: 13px; font-weight: 500; text-decoration: none; }
   .jump:hover { text-decoration: underline; }
@@ -223,14 +227,20 @@
   .media { display: grid; gap: 12px; align-content: start; min-width: 0; }
   @media (min-width: 1100px) {
     /* Side by side only once the panes are under tabs: without scripts the
-       tables need the whole width. */
-    :root.scripted .with-media:not(.wide) { grid-template-columns: minmax(0, 2fr) minmax(400px, 1fr); align-items: start; }
-    :root.scripted .with-media:not(.wide) > .media { position: sticky; top: 16px; }
-    /* Beside the player, the panel is as tall as it (within the window), so
-       their bottoms line up: it stretches to the row, and its own content,
-       size-contained, never makes the row taller. CSS alone, so it holds
-       from the first paint. */
-    :root.scripted .with-media:not(.wide) > .devtools { position: sticky; top: 16px; align-self: stretch; contain: size; min-height: min(480px, calc(100vh - 32px)); max-height: calc(100vh - 32px); }
+       tables need the whole width. Two columns under the top bar, the page's
+       own: the player at full size on the left, with the title, notices and
+       footer under it; the panel on the right, flush to the window's edge
+       and as tall as the window below the bar, its pane scrolling inside.
+       The divider on the panel's edge sets its width (--devtools-w, 40% by
+       default, kept for the next report by theme.js). */
+    :root.scripted main.has-media:has(> .with-media:not(.wide)) { display: grid; grid-template-columns: minmax(320px, 1fr) minmax(400px, var(--devtools-w, 40%)); grid-template-rows: auto auto auto 1fr; max-width: none; padding: 0; }
+    :root.scripted main.has-media:has(> .with-media:not(.wide)) > .with-media { display: contents; }
+    :root.scripted main.has-media:has(> .with-media:not(.wide)) > .topbar { position: sticky; top: 0; grid-column: 1 / -1; grid-row: 1; margin: 0; padding-inline: 24px; min-height: 56px; }
+    :root.scripted main.has-media:has(> .with-media:not(.wide)) .media { grid-column: 1; grid-row: 2; padding: 24px 24px 0; }
+    :root.scripted main.has-media:has(> .with-media:not(.wide)) > .page-header { grid-column: 1; grid-row: 3; padding: 16px 24px 0; }
+    :root.scripted main.has-media:has(> .with-media:not(.wide)) > footer { grid-column: 1; grid-row: 4; align-self: start; padding: 16px 24px 24px; }
+    :root.scripted .with-media:not(.wide) > .devtools { grid-column: 2; grid-row: 2 / 5; position: sticky; top: 56px; height: calc(100vh - 56px); border-width: 0 0 0 1px; border-radius: 0; box-shadow: none; }
+    :root.scripted .with-media:not(.wide) > .devtools > .devtools-resizer { display: block; }
     :root.scripted .with-media.wide > .devtools { height: calc(100vh - 32px); }
   }
 
@@ -239,7 +249,7 @@
      pane is a .panel; in the panel it loses its frame. ── */
   .devtools { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
   .devtools > .panel { margin-bottom: var(--space-page-gap); }
-  :root.scripted .devtools { background: var(--color-surface-container); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-lg); overflow: clip; }
+  :root.scripted .devtools { background: var(--color-surface-container); border: 1px solid var(--color-outline-variant); border-radius: var(--radius-lg); box-shadow: var(--shadow-1); overflow: clip; }
   /* Without a player the panel is as long as its pane: its tabs stay at the top. */
   :root.scripted .workspace > .devtools > .devtools-bar { position: sticky; top: 0; z-index: 3; }
   :root.scripted .devtools tr, :root.scripted .devtools li { scroll-margin-top: 96px; }
@@ -260,18 +270,23 @@
      a header with nothing else in it goes. */
   :root.scripted .devtools > .panel > .panel-header > h2 { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   :root.scripted .devtools > .panel > .panel-header:not(:has(> :not(h2))) { display: none; }
-  .devtools-bar { display: flex; align-items: center; gap: 8px; min-height: var(--panel-header-h); padding: 0 8px 0 4px; border-bottom: 1px solid var(--color-outline-variant); background: var(--color-surface-container-low); }
+  .devtools-bar { display: flex; align-items: center; gap: 8px; min-height: var(--panel-header-h); padding: 0 8px 0 8px; border-bottom: 1px solid var(--color-outline-variant); background: var(--color-surface-container); }
   .devtools-bar[hidden] { display: none; }
   :root.scripted .devtools-bar[hidden] { display: flex; }
   .devtools-tabs { display: flex; align-self: stretch; gap: 2px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
-  .devtools-tabs > button { display: inline-flex; align-items: center; gap: 6px; padding: 0 12px; font: inherit; font-size: 13.5px; font-weight: 500; color: var(--color-on-surface-variant); background: none; border: 0; cursor: pointer; white-space: nowrap; transition: color 150ms, box-shadow 150ms; }
+  .devtools-tabs > button { display: inline-flex; align-items: center; gap: 8px; padding: 0 16px; font: inherit; font-size: 14px; font-weight: 500; color: var(--color-on-surface-muted); background: none; border: 0; cursor: pointer; white-space: nowrap; transition: color 150ms, box-shadow 150ms; }
   .devtools-tabs > button:hover { color: var(--color-on-surface); }
   .devtools-tabs > button[aria-selected="true"] { color: var(--color-on-surface); box-shadow: inset 0 -2px 0 var(--color-on-surface); }
   .devtools-tabs > button:focus-visible { outline-offset: -2px; }
-  .devtools-tabs .chip { height: 18px; padding: 0 5px; font-size: 11px; }
+  .devtools-tabs .chip { height: 20px; padding: 0 7px; font-size: 12px; }
   .devtools-tabs .chip[hidden] { display: none; }
   .devtools-tabs .chip + .chip { margin-left: -2px; }
   .devtools-widen { margin-left: auto; }
+  /* The divider between the player and the panel: its left edge, dragged
+     or moved with the arrow keys. */
+  .devtools-resizer { display: none; position: absolute; left: 0; top: 0; bottom: 0; z-index: 5; width: 8px; cursor: col-resize; touch-action: none; }
+  .devtools-resizer:hover, .devtools-resizer:focus-visible, .devtools-resizer.dragging { background: linear-gradient(to right, var(--color-outline) 0 2px, transparent 2px); outline: none; }
+  :root.resizing, :root.resizing * { cursor: col-resize !important; user-select: none; }
   /* The row the playhead is at, and the rows still to come, dimmed: two
      elements the script moves over each list (rows get .past and .current
      too, unstyled), so playback never restyles a long table. */
@@ -282,11 +297,11 @@
   .sync-veil { background: color-mix(in srgb, var(--color-surface-container) 50%, transparent); }
   /* Key and value rows, for Info and any details list. */
   .kv { margin: 0; }
-  .kv > div { display: grid; grid-template-columns: minmax(96px, 160px) minmax(0, 1fr); gap: 4px 16px; padding: 10px var(--space-panel-x); border-top: 1px solid var(--color-outline-variant); }
+  .kv > div { display: grid; grid-template-columns: minmax(96px, 180px) minmax(0, 1fr); gap: 4px 24px; padding: 12px var(--space-panel-x); border-top: 1px solid var(--color-outline-variant); }
   .kv > div:first-child { border-top: 0; }
-  .kv dt { color: var(--color-on-surface-variant); font-size: 13px; }
+  .kv dt { color: var(--color-on-surface-muted); font-size: 14px; font-weight: 500; }
   .kv dd { margin: 0; overflow-wrap: anywhere; }
-  .info-group { margin: 0; padding: 14px var(--space-panel-x) 4px; font-size: 13px; font-weight: 600; color: var(--color-on-surface); border-top: 1px solid var(--color-outline-variant); }
+  .info-group { margin: 0; padding: 12px var(--space-panel-x); font-size: 14px; line-height: 20px; font-weight: 600; color: var(--color-on-surface); background: var(--color-surface-container-low); border-top: 1px solid var(--color-outline-variant); border-bottom: 1px solid var(--color-outline-variant); }
   .info-group:first-of-type { border-top: 0; }
   .kv dd code { font-size: 12.5px; }
   .kv dd .detail { margin-top: 2px; font-size: 13px; color: var(--color-on-surface-variant); }
@@ -307,7 +322,7 @@
   .replay-stage { position: relative; overflow: hidden; min-height: 160px; max-height: 70vh; margin-inline: auto; background: var(--color-surface-container-high); }
   .replay-stage .replayer-wrapper { transform-origin: 0 0; }
   .replay-stage iframe { display: block; border: 0; background: #ffffff; }
-  .replay-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 10px var(--space-panel-x); border-top: 1px solid var(--color-outline-variant); }
+  .replay-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 12px var(--space-panel-x); border-top: 1px solid var(--color-outline-variant); }
   .replay-controls[hidden] { display: none; }
   :root.scripted .replay-controls[hidden] { display: flex; visibility: hidden; }
   .replay-play { min-width: 88px; }
@@ -322,7 +337,9 @@
   .replay-mark.problem { z-index: 1; }
   .replay-mark.problem::before { background: var(--color-error); }
   .replay-time { color: var(--color-on-surface-variant); font-size: 13px; }
-  .replay-speed { height: var(--control-h); padding: 0 6px; }
+  /* One button that steps through the speeds; a fixed width, so the row
+     never moves when its label changes. */
+  .replay-speed { width: 52px; padding: 0; }
   .video-panel video { display: block; width: 100%; height: auto; max-height: 70vh; background: #000; }
   /* Without a replay or a video, the screenshots in the player's place:
      one at a time, the one at or after the moment a step asks for. */
@@ -336,15 +353,16 @@
   .video-missing[hidden] { display: none; }
 
   /* ── Footer ── */
-  footer { margin-top: 8px; color: var(--color-on-surface-muted); font-size: 13px; line-height: 19px; }
+  footer { margin-top: 0; color: var(--color-on-surface-muted); font-size: 13px; line-height: 19px; }
   .footer-text { margin: 0; }
   footer a { color: inherit; margin-left: 4px; }
 
   @media (max-width: 640px) {
     main { padding: 0 16px 32px; }
-    .problem-links { margin-left: 0; }
-    .timeline li { grid-template-columns: 44px 24px minmax(0, 1fr); gap: 4px 8px; padding: 10px 12px; }
-    .devtools-tabs > button { padding: 0 8px; }
+    .topbar { margin-bottom: 16px; }
+    :root { --space-panel-x: 16px; }
+    .timeline li { grid-template-columns: 44px 24px minmax(0, 1fr); gap: 4px 8px; padding: 12px 16px; }
+    .devtools-tabs > button { padding: 0 10px; }
   }
   /* Stacked, the panel is below the player already. */
   @media (max-width: 1099px) {
@@ -368,7 +386,6 @@
   <div class="title-row">
     <h1>{{ title }}</h1>
     {% if self.shows_url() %}{% if let Some(href) = url_href %}<a class="page-url meta address" href="{{ href }}" target="_blank" rel="noopener noreferrer">{{ url }}</a>{% else %}<span class="page-url meta">{{ url }}</span>{% endif %}{% endif %}
-    {% if failed_requests > 0 || console_problems > 0 %}<span class="problem-links">{% if failed_requests > 0 %}<a class="problem-link" href="#network">{{ self.failed_label() }}</a>{% endif %}{% if console_problems > 0 %}<a class="problem-link" href="#console">{{ self.errors_label() }}</a>{% endif %}</span>{% endif %}
   </div>
   {% if let Some(reason) = ended %}<p class="ended">Ended early: {{ reason }}</p>{% endif %}
   {% if self.has_notices() %}<div class="notices">{% for notice in notices %}{% if !notice.trim().is_empty() %}<p class="notice" role="note">{{ notice }}</p>{% endif %}{% endfor %}</div>{% endif %}
@@ -388,7 +405,7 @@
       <button type="button" class="button primary replay-play"><span class="icon i-play" aria-hidden="true"></span><span class="replay-play-label">Play</span></button>
       <div class="replay-track"><input type="range" class="replay-seek" min="0" max="0" step="100" value="0" aria-label="Replay position"><div class="replay-marks"></div></div>
       <span class="replay-time num">0:00 / 0:00</span>
-      <select class="replay-speed" aria-label="Playback speed"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select>
+      <button type="button" class="button ghost replay-speed num" value="1" aria-label="Playback speed 1×, click to change" title="Playback speed">1×</button>
     </div>
   </section>
   {% endif %}
@@ -408,6 +425,7 @@
 </section>
 {% endif %}
 <section class="devtools" id="devtools" aria-label="Session details">
+  {% if self.has_media() %}<div class="devtools-resizer" role="separator" aria-orientation="vertical" aria-label="Width of the panel" title="Drag to resize" tabindex="0"></div>{% endif %}
   <div class="devtools-bar" hidden>
     <div class="devtools-tabs" role="tablist" aria-label="Panes">
       <button type="button" role="tab" id="devtools-tab-steps" aria-controls="steps" aria-selected="true" data-label="Steps">Steps</button>

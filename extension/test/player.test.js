@@ -25,8 +25,9 @@ let made = 0;
 
 /**
  * Plays `events` in the player and resolves to the events rrweb was given.
- * With `hooks`, its `stage` is the player's stage, and the replayer and its
- * event handlers are put on it once rrweb starts.
+ * With `hooks`, its `stage` is the player's stage, its `speed` the speed
+ * button, and the replayer and its event handlers are put on it once rrweb
+ * starts.
  */
 function play(events, hooks = null) {
   return new Promise((resolve, reject) => {
@@ -49,7 +50,10 @@ function play(events, hooks = null) {
       element.querySelector = () => stub();
       return element;
     };
-    const parts = new Map(hooks?.stage ? [['.replay-stage', hooks.stage]] : []);
+    const parts = new Map([
+      ...(hooks?.stage ? [['.replay-stage', hooks.stage]] : []),
+      ...(hooks?.speed ? [['.replay-speed', hooks.speed]] : []),
+    ]);
     const panel = {
       dataset: { start: '0', ...(hooks?.end ? { end: String(hooks.end) } : {}) },
       querySelector: (selector) => parts.get(selector) ?? parts.set(selector, stub()).get(selector),
@@ -76,6 +80,9 @@ function play(events, hooks = null) {
       }
       getCurrentTime() {
         return 0;
+      }
+      setConfig(config) {
+        (this.configs ??= []).push({ ...config });
       }
     }
     const context = vm.createContext({
@@ -292,4 +299,35 @@ test('the player runs to the end of the recording, past the replay\'s last chang
   // Already reaching the end: nothing added.
   const same = await play([meta], { end: 500 });
   assert.equal(same.length, 1);
+});
+
+test('the speed button steps through 1×, 2×, 4× and 8×, then back to 1×', async () => {
+  const listeners = {};
+  const attributes = {};
+  const speed = {
+    value: '1',
+    textContent: '1×',
+    addEventListener: (type, handler) => {
+      listeners[type] = handler;
+    },
+    setAttribute: (name, value) => {
+      attributes[name] = value;
+    },
+  };
+  const hooks = { speed };
+  await play([{ type: 4, timestamp: 0, data: { width: 800, height: 600 } }], hooks);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(typeof listeners.click, 'function', 'a click changes the speed');
+  const seen = [];
+  for (let i = 0; i < 4; i += 1) {
+    listeners.click();
+    seen.push([speed.value, speed.textContent, attributes['aria-label']]);
+  }
+  assert.deepEqual(seen, [
+    ['2', '2×', 'Playback speed 2×, click to change'],
+    ['4', '4×', 'Playback speed 4×, click to change'],
+    ['8', '8×', 'Playback speed 8×, click to change'],
+    ['1', '1×', 'Playback speed 1×, click to change'],
+  ]);
+  assert.deepEqual(hooks.replayer.configs, [{ speed: 2 }, { speed: 4 }, { speed: 8 }, { speed: 1 }]);
 });

@@ -16,6 +16,7 @@
   const seek = panel.querySelector('.replay-seek');
   const clock = panel.querySelector('.replay-time');
   const speed = panel.querySelector('.replay-speed');
+  const SPEEDS = [1, 2, 4, 8];
   const marks = panel.querySelector('.replay-marks');
   // When recording started, in ms since the epoch, as rrweb times its events;
   // the steps are timed from it.
@@ -532,7 +533,14 @@
         play(Number(seek.value) - lead);
       }
     });
-    speed.addEventListener('change', () => replayer.setConfig({ speed: Number(speed.value) }));
+    // The speed button steps 1×, 2×, 4×, 8× and back to 1×.
+    speed.addEventListener('click', () => {
+      const next = SPEEDS[(SPEEDS.indexOf(Number(speed.value)) + 1) % SPEEDS.length];
+      speed.value = String(next);
+      speed.textContent = `${next}×`;
+      speed.setAttribute('aria-label', `Playback speed ${next}×, click to change`);
+      replayer.setConfig({ speed: next });
+    });
 
     // A step plays the replay from just before it, so it shows the step
     // happen; out of sight, the replay waits at the step's moment.

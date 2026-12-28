@@ -59,12 +59,12 @@ const SCRIPT: &str = include_str!("../../templates/report.js");
 /// Run in the page's head, before it is drawn: puts back the theme the
 /// reader chose in an earlier report, so the page does not flash the other.
 const THEME_SCRIPT: &str = include_str!("../../templates/theme.js");
-/// Manrope and the icons, subset (see `templates/vendor/fonts/README.md`),
-/// embedded so the report looks the same offline and loads nothing.
-const MANROPE: &[u8] = include_bytes!("../../templates/vendor/fonts/manrope.woff2");
+/// The icons, subset (see `templates/vendor/fonts/README.md`), embedded so
+/// the report looks the same offline and loads nothing. Text is in the
+/// system's own sans-serif.
 const ICONS: &[u8] = include_bytes!("../../templates/vendor/fonts/icons.woff2");
 
-/// The `@font-face` rules for the two fonts, as `data:` URLs.
+/// The `@font-face` rule for the icon font, as a `data:` URL.
 static FONT_FACES: LazyLock<String> = LazyLock::new(|| {
     let face = |family: &str, weight: &str, font: &[u8]| {
         format!(
@@ -74,9 +74,7 @@ static FONT_FACES: LazyLock<String> = LazyLock::new(|| {
         )
     };
     [
-        "/* Manrope: SIL Open Font License 1.1. Material Symbols Outlined: Apache License 2.0. */"
-            .to_string(),
-        face("Manrope", "400 600", MANROPE),
+        "/* Material Symbols Outlined: Apache License 2.0. */".to_string(),
         face("Material Symbols Outlined", "200", ICONS),
     ]
     .join("\n")
@@ -542,16 +540,6 @@ impl ReportPage<'_> {
     /// The page's address beside its title, unless the title is the address.
     fn shows_url(&self) -> bool {
         !self.url.is_empty() && self.url != self.title
-    }
-
-    /// The header's link to the failed requests: "4 failed requests".
-    fn failed_label(&self) -> String {
-        plural(self.failed_requests, "failed request", "failed requests")
-    }
-
-    /// The header's link to the console errors: "1 console error".
-    fn errors_label(&self) -> String {
-        plural(self.console_problems, "console error", "console errors")
     }
 
     /// Where the footer's "About redaction" goes: the Info pane's Redaction group.
@@ -2471,7 +2459,7 @@ mod tests {
     }
 
     #[test]
-    fn the_header_links_to_the_problems_it_counts() {
+    fn the_tabs_count_the_problems_and_the_header_does_not() {
         let records = [
             session_start(),
             cdp(
@@ -2496,22 +2484,17 @@ mod tests {
             ),
         ];
         let (_, html) = page(&records, None);
-        assert!(
-            html.contains(r##"<a class="problem-link" href="#network">1 failed request</a>"##),
-            "{html}"
-        );
-        assert!(html.contains(r##"<a class="problem-link" href="#console">2 console errors</a>"##));
-        // The tabs show the same numbers.
+        // The tabs count them; the header does not repeat it.
+        assert!(!html.contains("problem-link"), "{html}");
         assert!(html.contains(r#"data-problems title="Failed">1</span>"#));
         assert!(html.contains(r#"data-problems title="Errors">2</span>"#));
         // No summary tiles, and no date: Info has it.
         assert!(!html.contains("class=\"stats\""));
         assert!(!html.contains("Recorded <time"));
 
-        // Nothing failed: no links at all.
+        // Nothing failed: no counts on the tabs.
         let (_, html) = page(&[session_start()], None);
-        assert!(!html.contains("problem-link\""));
-        assert!(!html.contains("class=\"problem-links\""));
+        assert!(!html.contains("problem-link"));
     }
 
     #[test]
@@ -2950,8 +2933,8 @@ mod tests {
     #[test]
     fn the_fonts_are_inside_the_page() {
         let html = page(&[session_start()], None).1;
-        assert_eq!(html.matches("src:url(data:font/woff2;base64,").count(), 2);
-        assert!(html.contains(r#"font-family:"Manrope""#));
+        assert_eq!(html.matches("src:url(data:font/woff2;base64,").count(), 1);
+        assert!(!html.contains("Manrope"), "text is in the system's font");
         assert!(html.contains(r#"font-family:"Material Symbols Outlined""#));
         assert!(!html.contains("fonts.googleapis.com") && !html.contains("fonts.gstatic.com"));
     }
