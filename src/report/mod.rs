@@ -29,11 +29,12 @@ pub mod view;
 
 use crate::host::files::open_regular;
 use crate::host::store::SessionMeta;
-use crate::protocol::Record;
+use crate::protocol::{FIRST_TAB, Record};
 use anyhow::{Context, Result, anyhow};
 use askama::Template;
 use embed::Screenshots;
 use model::{Recording, RecordingBuilder, SkippedLines};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read};
 use std::path::{Path, PathBuf};
@@ -145,10 +146,53 @@ pub(crate) fn remove_stale_partials(session_dir: &Path, prefix: &str, suffix: &s
 pub fn read_recording(session_dir: &Path) -> Result<Recording> {
     let file = open_regular(&session_dir.join(EVENTS_FILE)).context("opening events.jsonl")?;
     // Each record is folded in and dropped before the next line is read.
+    // The records of each tab a session followed go to a builder of their
+    // own (see model::merge_tabs), which reads them as a session of one tab.
     let mut builder = RecordingBuilder::default();
-    let skipped = for_each_record(BufReader::new(file), |record| builder.add(&record))?;
+    let mut tabs: BTreeMap<u32, RecordingBuilder> = BTreeMap::new();
+    let mut current = FIRST_TAB;
+    let skipped = for_each_record(BufReader::new(file), |record| match &record {
+        Record::InTab { tab } => current = *tab,
+        Record::TabOpen {
+            t, tab, url, title, ..
+        } => {
+            builder.add(&record);
+            if *tab != FIRST_TAB && tabs.len() < model::MAX_TABS {
+                tabs.entry(*tab).or_default().add(&Record::SessionStart {
+                    t: *t,
+                    url: url.clone(),
+                    title: title.clone(),
+                    redacted: true,
+                });
+            }
+        }
+        Record::TabClose { t, tab, reason } => {
+            builder.add(&record);
+            if let Some(of_tab) = tabs.get_mut(tab) {
+                of_tab.add(&Record::SessionEnd {
+                    t: *t,
+                    reason: reason.clone(),
+                });
+            }
+        }
+        _ => match tabs.get_mut(&current) {
+            Some(of_tab) if current != FIRST_TAB => of_tab.add(&record),
+            // The first tab's, or of a tab that never joined (the host writes none).
+            _ => builder.add(&record),
+        },
+    })?;
     let meta = read_meta(session_dir);
-    let mut recording = builder.finish(meta.as_ref().ok().and_then(Option::as_ref));
+    let meta_ok = meta.as_ref().ok().and_then(Option::as_ref);
+    let lead = builder.finish(meta_ok);
+    let tabs = tabs
+        .into_iter()
+        .map(|(number, of_tab)| {
+            let mut rec = of_tab.finish(None);
+            rec.replay = meta_ok.and_then(|m| m.tab_replays.get(&number).cloned());
+            (number, rec)
+        })
+        .collect::<Vec<_>>();
+    let mut recording = model::merge_tabs(lead, tabs);
     // Shown as a notice in the report.
     recording.meta_problem = meta.err();
     recording.skipped_lines = skipped;

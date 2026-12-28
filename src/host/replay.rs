@@ -35,6 +35,17 @@ use std::time::Instant;
 /// The replay events of a session, one JSON rrweb event per line.
 pub const REPLAY_FILE: &str = "replay.jsonl";
 
+/// The file of the replay of tab `tab` of a session that follows tabs
+/// ([`crate::protocol::FIRST_TAB`]'s is [`REPLAY_FILE`]): each tab's
+/// documents are a replay of their own, as they are shown side by side.
+pub fn tab_replay_file(tab: u32) -> String {
+    if tab == crate::protocol::FIRST_TAB {
+        REPLAY_FILE.to_string()
+    } else {
+        format!("replay-tab{tab}.jsonl")
+    }
+}
+
 /// The most a session's replay may take on disk. Compressed in the report,
 /// this is some megabytes; a long session on a busy page reaches it in about
 /// an hour.
@@ -236,9 +247,14 @@ pub(super) struct ReplayLog {
 
 impl ReplayLog {
     pub(super) fn new(session_dir: &Path, max_bytes: u64) -> Self {
+        Self::of_tab(session_dir, crate::protocol::FIRST_TAB, max_bytes)
+    }
+
+    /// The replay of tab `tab`, saved in [`tab_replay_file`].
+    pub(super) fn of_tab(session_dir: &Path, tab: u32, max_bytes: u64) -> Self {
         Self {
             writer: Writer {
-                path: session_dir.join(REPLAY_FILE),
+                path: session_dir.join(tab_replay_file(tab)),
                 file: None,
                 max_bytes,
                 meta: ReplayMeta::default(),

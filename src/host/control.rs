@@ -527,7 +527,8 @@ fn respond(request: ControlRequest, host: &Mutex<Host>, outbox: &Outbox) -> Cont
             url_match,
             video,
             redact,
-        } => start(host, outbox, url_match, video, redact),
+            follow,
+        } => start(host, outbox, url_match, video, redact, follow),
         ControlRequest::Mark { text } => mark(host, outbox, text),
         ControlRequest::Stop { title, description } => {
             stop(host, outbox, ToExtension::Stop { title, description })
@@ -541,7 +542,8 @@ fn respond(request: ControlRequest, host: &Mutex<Host>, outbox: &Outbox) -> Cont
 /// Asks the extension to record a tab and waits until it starts. The
 /// request's ID goes with the command, so the extension's answer reaches
 /// this request and no other `start` waiting. `video` asks the extension to
-/// film the tab too; `redact` false, to record it with redaction off.
+/// film the tab too; `redact` false, to record it with redaction off;
+/// `follow`, to follow the tabs it opens into the same recording.
 ///
 /// An extension that speaks another protocol is refused before it is asked
 /// (see [`crate::protocol::PROTOCOL`]); one that has not said hello yet, a
@@ -552,6 +554,7 @@ fn start(
     url_match: Option<String>,
     video: bool,
     redact: bool,
+    follow: bool,
 ) -> Result<ControlResponse> {
     let (reply, answer) = mpsc::channel();
     // Set as this request gives up, however it returns: an answer that comes
@@ -589,6 +592,7 @@ fn start(
         request: Some(id),
         video,
         redact,
+        follow,
     };
     // A `start` given up on is remembered, in case the extension answers it
     // after all (see `Host::late_start`).
@@ -1283,6 +1287,7 @@ mod tests {
             url_match: Some("app".into()),
             video: false,
             redact: true,
+            follow: false,
         });
         assert_eq!(f.captured.wait_for_start().0.as_deref(), Some("app"));
         f.extension_sends(session_start("s1"));
@@ -1296,6 +1301,7 @@ mod tests {
             url_match: None,
             video: true,
             redact: true,
+            follow: false,
         });
         f.captured.wait_for_start();
         let FromExtension::SessionStart {
@@ -1358,6 +1364,7 @@ mod tests {
                 url_match: None,
                 video: false,
                 redact: true,
+                follow: false,
             },
         )
         .unwrap();
@@ -1377,6 +1384,7 @@ mod tests {
             url_match: None,
             video: false,
             redact: true,
+            follow: false,
         });
         thread::sleep(HELLO_WAIT / 3);
         f.extension_sends(hello(Some(crate::protocol::PROTOCOL)));
@@ -1408,6 +1416,7 @@ mod tests {
             url_match: None,
             video: false,
             redact: true,
+            follow: false,
         });
         thread::sleep(HELLO_WAIT / 3);
         // The extension, which waits for that answer, would take a start
@@ -1447,6 +1456,7 @@ mod tests {
                 url_match: None,
                 video: false,
                 redact: true,
+                follow: false,
             },
         )
         .unwrap();
@@ -1467,6 +1477,7 @@ mod tests {
             url_match: None,
             video: false,
             redact: true,
+            follow: false,
         });
         f.captured.wait_for_start();
         f.extension_sends(FromExtension::Error {
@@ -1598,6 +1609,7 @@ mod tests {
                 url_match: None,
                 video: false,
                 redact: true,
+                follow: false,
             },
         )
         .unwrap();
@@ -2125,11 +2137,13 @@ mod tests {
             url_match: Some("one".into()),
             video: false,
             redact: true,
+            follow: false,
         });
         let second = f.request_in_background(ControlRequest::Start {
             url_match: Some("two".into()),
             video: false,
             redact: true,
+            follow: false,
         });
         let requests: Vec<(String, u64)> = wait_for_messages(&f.captured, 2)
             .into_iter()
@@ -2252,6 +2266,7 @@ mod tests {
             url_match: None,
             video: false,
             redact: true,
+            follow: false,
         };
         assert_eq!(request(&paths.control_socket(), &start).unwrap(), disconnected);
         // A frame may have been cut short: the extension is taken as gone.
@@ -2529,6 +2544,7 @@ mod tests {
             url_match: None,
             video: false,
             redact: true,
+            follow: false,
         };
         // Start A cannot be sent, and the host is stuck past its wait: it
         // returns without the host hearing that it gave up.
@@ -2560,6 +2576,7 @@ mod tests {
             url_match: None,
             video: false,
             redact: true,
+            follow: false,
         });
         let (_, id) = f.captured.wait_for_start();
         let (release, holder) = hold_host_lock(&f.host, |_| {});
@@ -2596,6 +2613,7 @@ mod tests {
             url_match: None,
             video: false,
             redact: true,
+            follow: false,
         });
         let deadline = Instant::now() + Duration::from_secs(5);
         let b_id = loop {
@@ -2631,6 +2649,7 @@ mod tests {
                     url_match: None,
                     video: false,
                     redact: true,
+                    follow: false,
                 },
             )
             .unwrap()
@@ -2662,6 +2681,7 @@ mod tests {
                     url_match: None,
                     video: false,
                     redact: true,
+                    follow: false,
                 },
             )
             .unwrap()
@@ -2706,6 +2726,7 @@ mod tests {
             url_match: None,
             video: false,
             redact: true,
+            follow: false,
         });
         let mark = f.request_in_background(ControlRequest::Mark { text: "note".into() });
         for reply in [start.join().unwrap(), mark.join().unwrap()] {
@@ -2733,6 +2754,7 @@ mod tests {
                 url_match: None,
                 video: false,
                 redact: true,
+                follow: false,
             },
         )
         .unwrap();
@@ -2777,6 +2799,7 @@ mod tests {
             url_match: None,
             video: false,
             redact: true,
+            follow: false,
         });
         let (_, id) = f.captured.wait_for_start();
         let reply = client.join().unwrap();
@@ -2819,6 +2842,7 @@ mod tests {
             url_match: None,
             video: false,
             redact: true,
+            follow: false,
         });
         let (_, id) = f.captured.wait_for_start();
         // The host is stuck from then on, past the start's own wait and the

@@ -27,6 +27,7 @@ pub fn start(socket: &Path, url_match: Option<String>, video: bool, redact: bool
         url_match,
         video,
         redact,
+        follow: false,
     };
     match control::request(socket, &request)? {
         ControlResponse::Ok { limits, redacted } => Ok(Started { limits, redacted }),
@@ -252,6 +253,7 @@ mod tests {
                 url_match: Some("localhost:3000".into()),
                 video: false,
                 redact: true,
+                follow: false,
             }
         );
     }
@@ -269,6 +271,7 @@ mod tests {
                 url_match: None,
                 video: false,
                 redact: false,
+                follow: false,
             }
         );
     }
@@ -318,6 +321,7 @@ mod tests {
                 url_match: None,
                 video: true,
                 redact: true,
+                follow: false,
             }
         );
     }

@@ -48,8 +48,31 @@ pub type RequestId = u64;
 /// `redact` to `start` and `session-start`, for a recording made with
 /// redaction off; 8 added `source` to page-change steps (how the tab got to
 /// the page, from `chrome.webNavigation`), the `details` message and the
-/// `title` and `description` of `stop`.
-pub const PROTOCOL: u32 = 8;
+/// `title` and `description` of `stop`; 9 added following the tabs a
+/// recorded tab opens: `follow` in `start`, the `tab-open` and `tab-close`
+/// messages, the messages of a followed tab sent under its scoped session
+/// name (see [`scoped_session`]), and `switch` steps.
+pub const PROTOCOL: u32 = 9;
+
+/// The tab a recording started in. The tabs it follows are numbered from 2,
+/// in the order they joined.
+pub const FIRST_TAB: u32 = 1;
+
+/// Splits the session a message names into the session and its tab: a
+/// followed tab's messages name `<session>:<tab>`, the first tab's the
+/// session alone ([`FIRST_TAB`]). A session name never holds a `:` (see
+/// `store::is_session_name`), so the split is never ambiguous. `None` for a
+/// tab number that is not one, or [`FIRST_TAB`] written out.
+pub fn scoped_session(name: &str) -> Option<(&str, u32)> {
+    match name.rsplit_once(':') {
+        None => Some((name, FIRST_TAB)),
+        Some((session, tab)) => {
+            // Written as the extension writes it: no sign, no leading zero.
+            let n = tab.parse::<u32>().ok().filter(|n| *n > FIRST_TAB && n.to_string() == tab)?;
+            Some((session, n))
+        }
+    }
+}
 
 /// For `skip_serializing_if`: a `false` flag is left out, so messages and
 /// records without it look as they did before it existed (`video`,
@@ -250,6 +273,33 @@ pub enum FromExtension {
     SessionEnd {
         session: String,
         t: Millis,
+        #[serde(default, deserialize_with = "null_as_default")]
+        reason: String,
+    },
+    /// A tab joined the recording `session` at `t`: one the recorded tabs
+    /// opened (a popup, a link opened in a new tab) while the recording
+    /// follows them, or one the person added from the popup. Numbered from
+    /// 2 ([`FIRST_TAB`] is the one the recording started in); its messages
+    /// come under `<session>:<tab>` from then on (see [`scoped_session`]).
+    /// `opener` is the number of the recorded tab that opened it, if one did.
+    TabOpen {
+        session: String,
+        t: Millis,
+        tab: u32,
+        #[serde(default, deserialize_with = "null_as_default")]
+        url: String,
+        #[serde(default, deserialize_with = "null_as_default")]
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opener: Option<u32>,
+    },
+    /// A followed tab left the recording at `t` (it closed, its debugging
+    /// banner was cancelled), while the recording goes on in its other tabs.
+    /// Nothing more comes under its name.
+    TabClose {
+        session: String,
+        t: Millis,
+        tab: u32,
         #[serde(default, deserialize_with = "null_as_default")]
         reason: String,
     },
@@ -572,7 +622,7 @@ pub enum ToExtension {
     /// `video` asks for a video of the tab too. `redact: false` asks for a
     /// recording with redaction off: the extension masks no typed value
     /// and covers no field in the screenshots, and says so in its
-    /// `session-start`. Left out, it is on.
+    /// `session-start`. Left out, it is on. `follow` follows the tabs it opens.
     Start {
         #[serde(rename = "match", skip_serializing_if = "Option::is_none")]
         url_match: Option<String>,
@@ -582,6 +632,11 @@ pub enum ToExtension {
         video: bool,
         #[serde(default = "yes", skip_serializing_if = "is_true")]
         redact: bool,
+        /// Follows the tabs the recorded tab opens (popups, links opened in
+        /// a new tab) into the same recording; left out, it records the one
+        /// tab, as before the field.
+        #[serde(default, skip_serializing_if = "is_false")]
+        follow: bool,
     },
     /// Stop recording every tab. A `title` or a `description` (from
     /// `stepcast stop`) goes into each session's [`FromExtension::Details`];
@@ -627,6 +682,10 @@ pub enum StepKind {
     /// forward, a reload, a page the app moved to by itself (see
     /// extension/src/navigation.js).
     Navigate,
+    /// The person brought another of the recording's tabs to the front.
+    /// It belongs to the tab switched to; its `url` is that tab's address,
+    /// and its element's `name` the tab's title.
+    Switch,
 }
 
 impl ToExtension {
@@ -792,6 +851,28 @@ pub enum Record {
         t: Millis,
         reason: String,
     },
+    /// The records after it, up to the next one, are of `tab`: written only
+    /// where the tab changes, so a session of one tab has none, and the
+    /// records before the first are of [`FIRST_TAB`]. A session's start,
+    /// end, video and details are of its first tab.
+    InTab {
+        tab: u32,
+    },
+    /// A tab joined the recording, redacted; see [`FromExtension::TabOpen`].
+    TabOpen {
+        t: Millis,
+        tab: u32,
+        url: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opener: Option<u32>,
+    },
+    /// A followed tab left the recording; see [`FromExtension::TabClose`].
+    TabClose {
+        t: Millis,
+        tab: u32,
+        reason: String,
+    },
     /// The video of the tab began at `t`, saved as `file` next to the events
     /// file.
     Video {
@@ -837,7 +918,8 @@ pub enum Record {
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum ControlRequest {
     /// Record a tab; `video` films it too; `redact: false` records it with
-    /// redaction off (left out, it is on).
+    /// redaction off (left out, it is on); `follow` follows the tabs it
+    /// opens into the same recording.
     Start {
         #[serde(rename = "match", skip_serializing_if = "Option::is_none")]
         url_match: Option<String>,
@@ -845,6 +927,8 @@ pub enum ControlRequest {
         video: bool,
         #[serde(default = "yes", skip_serializing_if = "is_true")]
         redact: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        follow: bool,
     },
     Mark {
         text: String,
@@ -1110,6 +1194,7 @@ mod tests {
             request: None,
             video: false,
             redact: true,
+            follow: false,
         })
         .unwrap();
         assert_eq!(json, json!({"type": "start", "match": "smartui"}));
@@ -1118,6 +1203,7 @@ mod tests {
             request: Some(7),
             video: true,
             redact: true,
+            follow: false,
         })
         .unwrap();
         assert_eq!(json, json!({"type": "start", "request": 7, "video": true}));
@@ -1126,6 +1212,7 @@ mod tests {
             request: Some(8),
             video: false,
             redact: false,
+            follow: false,
         })
         .unwrap();
         assert_eq!(json, json!({"type": "start", "request": 8, "redact": false}));
@@ -1254,12 +1341,14 @@ mod tests {
                 url_match: None,
                 video: false,
                 redact: true,
+                follow: false,
             }
         );
         let with_video = ControlRequest::Start {
             url_match: None,
             video: true,
             redact: true,
+            follow: false,
         };
         let json = serde_json::to_value(&with_video).unwrap();
         assert_eq!(json, json!({"type": "start", "video": true}));
@@ -1277,6 +1366,7 @@ mod tests {
             url_match: None,
             video: false,
             redact: false,
+            follow: false,
         };
         let json = serde_json::to_value(&off).unwrap();
         assert_eq!(json, json!({"type": "start", "redact": false}));

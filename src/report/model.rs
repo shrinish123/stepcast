@@ -13,6 +13,7 @@ pub use super::detail::Frame as StackFrame;
 use super::detail::{self, Initiator, Timing};
 use super::text::{clip, cut, truncate};
 use crate::host::replay::ReplayMeta;
+pub use crate::protocol::FIRST_TAB;
 use crate::host::store::SessionMeta;
 use crate::protocol::{
     CaptureMode, Element, Environment, EnvironmentPhase, Millis, Navigation, NavigationSource, Record,
@@ -151,6 +152,50 @@ pub struct Recording {
     /// The tab's address at the end, as far as the records tell: the last
     /// page its top frame opened.
     pub final_url: Option<String>,
+    /// The tabs of a session that followed tabs, in the order they joined,
+    /// the first tab first; empty for a session of one tab (see
+    /// [`merge_tabs`]).
+    pub tabs: Vec<Tab>,
+    /// The tab of each [`Self::timeline`] entry, by index, for a session of
+    /// several tabs; empty for one of one tab, whose entries are all of
+    /// [`FIRST_TAB`] (see [`Self::entry_tab`]).
+    pub entry_tabs: Vec<u32>,
+}
+
+/// A tab of a session that followed tabs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tab {
+    /// [`FIRST_TAB`] for the tab the session started in, then 2, 3, ...
+    pub number: u32,
+    pub url: String,
+    pub title: String,
+    /// The recorded tab that opened it (a popup, a link opened in a new
+    /// tab), if one did.
+    pub opener: Option<u32>,
+    pub opened_at: Millis,
+    /// When it left the session, and why; `None` while it was recorded to the end.
+    pub closed_at: Option<Millis>,
+    pub close_reason: Option<String>,
+    /// Its last address, as far as its records tell.
+    pub final_url: Option<String>,
+    /// What `meta.json` says of its page replay, when it has one.
+    pub replay: Option<ReplayMeta>,
+}
+
+impl Tab {
+    /// How the report names it: `Tab 2` and its title, or its address.
+    pub fn label(&self) -> String {
+        let name = if self.title.is_empty() {
+            self.final_url.as_deref().unwrap_or(&self.url)
+        } else {
+            &self.title
+        };
+        if name.is_empty() {
+            format!("Tab {}", self.number)
+        } else {
+            format!("Tab {}: {}", self.number, truncate(name, 60))
+        }
+    }
 }
 
 /// What the extension read of the browser and the page during a session.
@@ -490,6 +535,8 @@ pub struct Request {
     pub target: Option<Target>,
     /// Chrome's ID of the request, which its response body names.
     pub id: String,
+    /// The tab that made it: [`FIRST_TAB`] unless the session followed tabs.
+    pub tab: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -648,6 +695,8 @@ pub struct ConsoleMessage {
     /// The frame on another site or the worker that logged it; `None`
     /// for the tab's own document.
     pub target: Option<Target>,
+    /// The tab that logged it: [`FIRST_TAB`] unless the session followed tabs.
+    pub tab: u32,
 }
 
 impl ConsoleMessage {
@@ -698,6 +747,21 @@ impl Recording {
     }
 
     /// Console messages counted but not listed.
+    /// The tab of timeline entry `index` (see [`Self::entry_tabs`]).
+    pub fn entry_tab(&self, index: usize) -> u32 {
+        self.entry_tabs.get(index).copied().unwrap_or(FIRST_TAB)
+    }
+
+    /// Whether the session followed more than one tab.
+    pub fn has_tabs(&self) -> bool {
+        self.tabs.len() > 1
+    }
+
+    /// The tab numbered `number`, when the session followed tabs.
+    pub fn tab(&self, number: u32) -> Option<&Tab> {
+        self.tabs.iter().find(|tab| tab.number == number)
+    }
+
     pub fn console_omitted(&self) -> usize {
         self.totals.console - self.console.len()
     }
@@ -706,6 +770,10 @@ impl Recording {
 /// How soon after a click a submit is that click's (its form's submit
 /// button), not a second act.
 pub const SUBMIT_AFTER_CLICK_MS: Millis = 50.0;
+
+/// Tabs a session lists at most; the host lets no more join
+/// ([`crate::host::store::MAX_TABS`]).
+pub const MAX_TABS: usize = 16;
 
 /// Submits dropped as their click's act that a later screenshot may name.
 const DROPPED_SUBMITS_KEPT: usize = 8;
@@ -923,6 +991,49 @@ impl RecordingBuilder {
             Record::Environment { t, phase, info, host } => {
                 self.recording.environment.add(*t, *phase, info, host)
             }
+            Record::TabOpen {
+                t,
+                tab,
+                url,
+                title,
+                opener,
+            } => {
+                // The first tab is listed once another joins.
+                if self.recording.tabs.is_empty() {
+                    self.recording.tabs.push(Tab {
+                        number: FIRST_TAB,
+                        url: self.recording.url.clone(),
+                        title: self.recording.title.clone(),
+                        opener: None,
+                        opened_at: self.started.unwrap_or(*t),
+                        closed_at: None,
+                        close_reason: None,
+                        final_url: None,
+                        replay: None,
+                    });
+                }
+                if !self.recording.tabs.iter().any(|known| known.number == *tab) && self.recording.tabs.len() < MAX_TABS {
+                    self.recording.tabs.push(Tab {
+                        number: *tab,
+                        url: truncate(url, MAX_TEXT),
+                        title: truncate(title, MAX_NAME),
+                        opener: *opener,
+                        opened_at: *t,
+                        closed_at: None,
+                        close_reason: None,
+                        final_url: None,
+                        replay: None,
+                    });
+                }
+            }
+            Record::TabClose { t, tab, reason } => {
+                if let Some(known) = self.recording.tabs.iter_mut().find(|known| known.number == *tab) {
+                    known.closed_at.get_or_insert(*t);
+                    known.close_reason.get_or_insert_with(|| truncate(reason, MAX_NAME));
+                }
+            }
+            // Read by `report::read_recording`, which hands each tab's records to a builder of its own.
+            Record::InTab { .. } => {}
         }
     }
 
@@ -1421,6 +1532,7 @@ impl RecordingBuilder {
             debugger_free: id.starts_with("webrequest-"),
             target: Target::of(params),
             id: truncate(id, MAX_NAME),
+            tab: FIRST_TAB,
             ..Request::default()
         }
     }
@@ -1612,6 +1724,7 @@ impl RecordingBuilder {
             depth: self.group_depth,
             request: extra.request,
             target: extra.target,
+            tab: FIRST_TAB,
         });
     }
 
@@ -1650,6 +1763,126 @@ impl RecordingBuilder {
         rec.final_url = self.page_url.take();
         self.recording
     }
+}
+
+/// Joins the recordings of the tabs a session followed into the first
+/// tab's, `lead`: each tab's records were read by a builder of its own (see
+/// `report::read_recording`), as a session of its own, so its page changes,
+/// requests and screenshots are told apart as they would be in a session of
+/// one tab. Its timeline entries, requests and console messages are merged
+/// in time order with the first tab's, each keeping its own order, and
+/// marked with their tab; its counts are added up. A session of one tab is
+/// returned as it is.
+pub fn merge_tabs(mut lead: Recording, tabs: Vec<(u32, Recording)>) -> Recording {
+    if tabs.is_empty() {
+        return lead;
+    }
+    let mut timeline: Vec<(u32, Entry)> = std::mem::take(&mut lead.timeline)
+        .into_iter()
+        .map(|entry| (FIRST_TAB, entry))
+        .collect();
+    let mut requests = std::mem::take(&mut lead.requests);
+    let mut console = std::mem::take(&mut lead.console);
+    for (number, mut rec) in tabs {
+        for request in &mut rec.requests {
+            request.tab = number;
+        }
+        for message in &mut rec.console {
+            message.tab = number;
+        }
+        // Each list is in order: merged, the indices the timeline holds move.
+        let (merged_requests, request_at) = merge_by(requests, rec.requests, |r| r.started_at);
+        let (merged_console, console_at) = merge_by(console, rec.console, |m| m.at);
+        requests = merged_requests;
+        console = merged_console;
+        let renumber = |(tab, entry): (u32, Entry), theirs: bool| {
+            let moved = |index: usize, at: &[usize], own: &[usize]| if theirs { at[index] } else { own[index] };
+            let entry = match entry {
+                Entry::ConsoleError { at, index } => Entry::ConsoleError {
+                    at,
+                    index: moved(index, &console_at.1, &console_at.0),
+                },
+                Entry::FailedRequest { at, index } => Entry::FailedRequest {
+                    at,
+                    index: moved(index, &request_at.1, &request_at.0),
+                },
+                other => other,
+            };
+            (tab, entry)
+        };
+        let ours: Vec<(u32, Entry)> = timeline.into_iter().map(|e| renumber(e, false)).collect();
+        let theirs: Vec<(u32, Entry)> = rec.timeline.into_iter().map(|e| renumber((number, e), true)).collect();
+        timeline = merge_by(ours, theirs, |(_, entry)| entry.at()).0;
+        let totals = &mut lead.totals;
+        let more = rec.totals;
+        totals.requests += more.requests;
+        totals.failed_requests += more.failed_requests;
+        totals.pending_requests += more.pending_requests;
+        totals.requests_closed_early += more.requests_closed_early;
+        totals.requests_without_detail += more.requests_without_detail;
+        totals.console += more.console;
+        totals.console_errors += more.console_errors;
+        totals.console_from_extensions += more.console_from_extensions;
+        totals.steps += more.steps;
+        totals.notes += more.notes;
+        totals.timeline_omitted += more.timeline_omitted;
+        totals.navigations += more.navigations;
+        totals.navigations_omitted += more.navigations_omitted;
+        lead.ended_at = lead.ended_at.max(rec.ended_at);
+        lead.bodies_recorded |= rec.bodies_recorded;
+        lead.debugger_free.extend(rec.debugger_free);
+        for skipped in rec.skipped_shots {
+            match lead.skipped_shots.iter_mut().find(|known| known.reason == skipped.reason) {
+                Some(known) => known.count += skipped.count,
+                None => lead.skipped_shots.push(skipped),
+            }
+        }
+        lead.not_recorded.extend(rec.not_recorded);
+        lead.not_recorded_omitted += rec.not_recorded_omitted;
+        if let Some(tab) = lead.tabs.iter_mut().find(|tab| tab.number == number) {
+            tab.final_url = rec.final_url;
+            tab.replay = rec.replay;
+            // A tab closed without a record of it (the host stopped first) ends where its records do.
+            if tab.closed_at.is_none() && rec.end_reason.is_some() {
+                tab.closed_at = Some(rec.ended_at);
+            }
+        }
+    }
+    lead.debugger_free.sort_by(|a, b| a.from.total_cmp(&b.from));
+    lead.not_recorded.sort_by(|a, b| a.at.total_cmp(&b.at));
+    if let Some(first) = lead.tabs.first_mut() {
+        first.final_url.clone_from(&lead.final_url);
+        first.replay.clone_from(&lead.replay);
+    }
+    lead.requests = requests;
+    lead.console = console;
+    (lead.entry_tabs, lead.timeline) = timeline.into_iter().unzip();
+    lead
+}
+
+/// `a` and `b`, each in order of `at`, merged in that order, `a`'s first
+/// where times tie; with where each of `a`'s and of `b`'s items went.
+fn merge_by<T>(a: Vec<T>, b: Vec<T>, at: impl Fn(&T) -> Millis) -> (Vec<T>, (Vec<usize>, Vec<usize>)) {
+    let mut merged = Vec::with_capacity(a.len() + b.len());
+    let (mut to_a, mut to_b) = (Vec::with_capacity(a.len()), Vec::with_capacity(b.len()));
+    let mut a = a.into_iter().peekable();
+    let mut b = b.into_iter().peekable();
+    loop {
+        let take_a = match (a.peek(), b.peek()) {
+            (Some(x), Some(y)) => at(x).total_cmp(&at(y)).is_le(),
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        if take_a {
+            to_a.push(merged.len());
+            merged.extend(a.next());
+        } else {
+            to_b.push(merged.len());
+            merged.extend(b.next());
+        }
+    }
+    (merged, (to_a, to_b))
 }
 
 fn wire_headers(detail: &mut RequestDetail, request: bool, wire: Headers) {
@@ -1850,7 +2083,11 @@ fn record_time(record: &Record) -> Millis {
         | Record::VideoEnd { t, .. }
         | Record::CaptureMode { t, .. }
         | Record::ShotSkipped { t, .. }
-        | Record::Environment { t, .. } => *t,
+        | Record::Environment { t, .. }
+        | Record::TabOpen { t, .. }
+        | Record::TabClose { t, .. } => *t,
+        // Not a moment of its own.
+        Record::InTab { .. } => Millis::NAN,
     }
 }
 
