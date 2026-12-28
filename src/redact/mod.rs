@@ -329,12 +329,14 @@ impl Redactor {
 
     /// Whether what the second reading of an entry masks is remembered
     /// ([`Self::mask_as`]): always, but in tests that compare readings.
+    #[cfg(not(test))]
     fn second_reading_remembers(&self) -> bool {
-        #[cfg(test)]
-        if self.second_reading_forgets {
-            return false;
-        }
         true
+    }
+
+    #[cfg(test)]
+    fn second_reading_remembers(&self) -> bool {
+        !self.second_reading_forgets
     }
 
     /// Runs `pass`, one that masks more than the ordinary rules do and
