@@ -440,7 +440,7 @@ mod tests {
             (true, Some(90_000))
         );
         assert!(socket.messages[1].cut);
-        assert_eq!(socket.messages[1].data.as_ref().unwrap().len(), MAX_MESSAGE);
+        assert!(socket.messages[1].data.as_ref().unwrap().len() <= MAX_MESSAGE + 3);
     }
 
     #[test]

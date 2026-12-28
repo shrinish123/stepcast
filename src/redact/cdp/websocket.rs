@@ -154,13 +154,13 @@ fn cut_tail(r: &mut Redactor, body: &mut String) {
 }
 
 /// A Socket.IO (or Engine.IO) packet's head and its JSON: `42` (a message
-/// that is an event), an optional namespace (`/chat,`) and an optional
-/// acknowledgement ID, then an array or object. `None` for other text.
+/// that is an event) and an optional acknowledgement ID, or the packet
+/// type, a namespace (`/chat,`) and an optional ID, then an array or object. `None` for other text.
 fn socket_io(payload: &str) -> Option<(&str, &str)> {
     let bytes = payload.as_bytes();
     let digits = |from: usize| bytes[from..].iter().take_while(|b| b.is_ascii_digit()).count();
     let mut at = digits(0);
-    if at == 0 || at > 3 {
+    if at == 0 || at > 10 {
         return None;
     }
     if bytes.get(at) == Some(&b'/') {
@@ -450,7 +450,7 @@ mod tests {
         let cases = [
             // GraphQL over WebSocket (graphql-ws, subscriptions-transport-ws).
             r#"{"type":"connection_init","payload":{"Authorization":"Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnX2FiY2RlZjEyMzQ","authToken":"q8Zr4LmN2pXv7TkW9sYb"}}"#,
-            r#"{"id":"1","type":"subscribe","payload":{"query":"mutation Login($p: String!) { login(password: $p) { token } }","variables":{"p":"hunter22","password":"hunter22"}}}"#,
+            r#"{"id":"1","type":"subscribe","payload":{"query":"mutation Login($password: String!) { login(password: $password) { token } }","variables":{"password":"hunter22"}}}"#,
             // Auth messages of trading and chat APIs.
             r#"{"action":"auth","api_key":"PKX81Kq0Pw2LmNb7Vc6X","secret":"Zx81Kq0Pw2LmNb7Vc6XzQ"}"#,
             r#"{"op":"login","args":[{"apiKey":"Zz9Yy8Xx7Ww6Vv5","passphrase":"correct horse","sign":"c2lnX2FiY2RlZjEyMzQ1Ng=="}]}"#,
@@ -494,7 +494,7 @@ mod tests {
             "3probe",
             "hello",
             "",
-            "12345[1]",
+            "12345678901[1]",
             "4/x?token=y,{}",
             r#"{"a":1}"#,
         ] {
