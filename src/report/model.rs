@@ -820,10 +820,9 @@ struct Listed {
     pending_requests: Kept,
     console_errors: usize,
     other_console: usize,
-    other_console: usize,
     steps: usize,
     events: usize,
-    ations: usize,
+    navigations: usize,
 }
 
 impl Listed {
