@@ -1031,124 +1031,438 @@ impl Redactor {
         Some(redacted)
     }
 
-    /// The SVG `<text>` elements a mutation added, with what is in them,
-    /// read whole as the snapshot's are. rrweb lists an added subtree flat,
-    /// one add per node, each with the id of the sibling after it: `kept`
-    /// is that list, each node redacted already. A `<tspan>` added to a
-    /// `<text>` already on the page is read with its own text only.
-    pub(super) fn svg_texts_added(&mut self, page: &ReplayPage, kept: &mut [Value]) {
-        let node_id = |add: &Value| add.get("node").and_then(|n| n.get("id")).and_then(Value::as_u64);
-        let roots: Vec<usize> = (0..kept.len())
-            .filter(|&i| added_tag_name(&kept[i]).is_some_and(|t| t.eq_ignore_ascii_case("text")))
-            .collect();
-        if roots.is_empty() {
+    /// Reads again, whole, the SVG `<text>` elements of the page that a
+    /// mutation changed, as the snapshot's are read: one it added, or one a
+    /// node was added to or removed from, or whose text changed (a D3
+    /// relabel, a typewriter effect, a label wrapped into `<tspan>`s).
+    /// `adds` and `texts` are the mutation's, each node redacted already.
+    /// If reading a `<text>` whole masks more, its first text node holds it
+    /// all and the others are emptied: those the mutation adds or changes
+    /// where they are, the others by a text change of their own. Text set
+    /// after the page loaded can come a few letters at a time, so a word
+    /// that starts as a known token is masked whatever its length, as in an
+    /// editor. A `<text>` past [`MAX_READ_NODES`] or [`MAX_READ_BYTES`] is
+    /// read a node at a time, as before.
+    pub(super) fn svg_texts_changed(&mut self, page: &mut ReplayPage, adds: &mut [Value], texts: &mut Value) {
+        // Most mutations change no SVG text: nothing is built for them.
+        if page.svg_texts.touched.is_empty() {
             return;
         }
-        // The nodes added under each node, by index in `kept`.
-        let mut kids: HashMap<u64, Vec<usize>> = HashMap::new();
-        for (i, add) in kept.iter().enumerate() {
-            if let Some(parent) = add.get("parentId").and_then(Value::as_u64) {
-                kids.entry(parent).or_default().push(i);
-            }
+        let touched = std::mem::take(&mut page.svg_texts.touched);
+        let svg = &mut page.svg_texts;
+        let placed: Vec<(u64, u64, Option<u64>, Option<u64>)> = adds
+            .iter()
+            .filter_map(|add| {
+                let id = add.get("node")?.get("id")?.as_u64()?;
+                let parent = add.get("parentId")?.as_u64()?;
+                let sibling = |name: &str| add.get(name).and_then(Value::as_u64);
+                svg.is_in(id, parent)
+                    .then(|| (parent, id, sibling("previousId"), sibling("nextId")))
+            })
+            .collect();
+        if !placed.is_empty() {
+            svg.order(placed);
         }
-        let mut seen = HashSet::new();
+        let mut roots: Vec<u64> = touched.iter().filter_map(|&id| svg.root_of(id)).collect();
+        roots.sort_unstable();
+        roots.dedup();
+        // What each text node shows now, in the order they are found.
+        let mut set: Vec<(u64, String)> = Vec::new();
         for root in roots {
-            let Some(id) = node_id(&kept[root]) else {
-                continue;
-            };
-            if page.masked(id) || page.in_editor(id) || !seen.insert(root) {
+            if page.masked(root) || page.in_editor(root) {
                 continue;
             }
-            let mut texts = Vec::new();
-            let mut stack = vec![in_order(kept, kids.get(&id)).into_iter()];
-            while let Some(level) = stack.last_mut() {
-                let Some(i) = level.next() else {
-                    stack.pop();
-                    continue;
-                };
-                // A malformed list can name a node twice.
-                if !seen.insert(i) {
-                    continue;
-                }
-                let node = &kept[i]["node"];
-                if is_text_node(node) {
-                    texts.push(i);
-                } else if added_tag_name(&kept[i]).is_some_and(svg_text_part)
-                    && let Some(id) = node_id(&kept[i])
-                {
-                    stack.push(in_order(kept, kids.get(&id)).into_iter());
-                }
-            }
-            let pieces = texts
-                .iter()
-                .map(|&i| kept[i]["node"]["textContent"].as_str().unwrap_or_default());
-            let Some(redacted) = self.svg_read_whole(pieces) else {
+            let Some(pieces) = page.svg_texts.pieces(root) else {
                 continue;
             };
-            let mut first = Some(redacted);
-            for i in texts {
-                kept[i]["node"]["textContent"] = Value::String(first.take().unwrap_or_default());
+            // Text in a marked element is masked; what is around it is read apart.
+            for run in pieces.split(|&id| page.svg_marked(id, root)) {
+                let whole: String = run.iter().map(|&id| page.svg_texts.text(id)).collect();
+                // A node read alone was read so already, but for a token's start.
+                if run.is_empty() || run.len() == 1 && !super::TOKEN_PREFIX.is_match(&whole) {
+                    continue;
+                }
+                let count = self.count;
+                let redacted = self.editor_text_pass(&whole);
+                if redacted == whole {
+                    self.count = count;
+                    continue;
+                }
+                let mut first = Some(redacted);
+                set.extend(run.iter().map(|&id| (id, first.take().unwrap_or_default())));
+            }
+        }
+        if set.is_empty() {
+            return;
+        }
+        let index: HashMap<u64, usize> = set.iter().enumerate().map(|(i, (id, _))| (*id, i)).collect();
+        let mut done = vec![false; set.len()];
+        let id_of = |value: &Value| value.get("id").and_then(Value::as_u64);
+        for add in adds.iter_mut() {
+            if let Some(&i) = add.get("node").and_then(id_of).and_then(|id| index.get(&id)) {
+                add["node"]["textContent"] = Value::String(set[i].1.clone());
+                done[i] = true;
+            }
+        }
+        let Value::Array(texts) = texts else { return };
+        for change in texts.iter_mut() {
+            if let Some(&i) = id_of(change).and_then(|id| index.get(&id)) {
+                change["value"] = Value::String(set[i].1.clone());
+                done[i] = true;
+            }
+        }
+        for (i, (id, value)) in set.into_iter().enumerate() {
+            if !done[i] {
+                let mut change = serde_json::Map::new();
+                change.insert("id".into(), id.into());
+                change.insert("value".into(), value.into());
+                texts.push(Value::Object(change));
             }
         }
     }
 }
 
-/// The adds `siblings` (indices in `kept`, all under one node) in the order
-/// they are on the page: each goes before the one its `nextId` names. Those
-/// before a node not added here come first, then the ones at the end; a
-/// list that makes no such order is taken as it came.
-fn in_order(kept: &[Value], siblings: Option<&Vec<usize>>) -> Vec<usize> {
-    let Some(siblings) = siblings else {
-        return Vec::new();
-    };
-    let id = |i: usize| {
-        kept[i]
-            .get("node")
-            .and_then(|n| n.get("id"))
-            .and_then(Value::as_u64)
-    };
-    let next = |i: usize| kept[i].get("nextId").and_then(Value::as_u64);
-    let index: HashMap<u64, usize> = siblings.iter().filter_map(|&i| Some((id(i)?, i))).collect();
-    let mut before: HashMap<usize, usize> = HashMap::new();
-    for &i in siblings {
-        if let Some(&after) = next(i).and_then(|n| index.get(&n))
-            && before.insert(after, i).is_some()
+/// The most nodes of one SVG `<text>` a mutation reads whole: a label has a
+/// few. Past it, its text nodes are read on their own.
+const MAX_READ_NODES: usize = 1 << 10;
+
+/// The most text of one SVG `<text>` a mutation reads whole, in bytes.
+const MAX_READ_BYTES: usize = 1 << 14;
+
+/// What is known of the page's SVG `<text>` elements, to read one whole
+/// when a mutation changes it: which elements they are, where the nodes in
+/// them are, and each text node's text as the page set it. Only the nodes
+/// read with a `<text>` are kept (its text nodes, `<tspan>`s, `<textPath>`s
+/// and links, as [`svg_text_part`] says), as linked siblings, the way
+/// editors keep theirs ([`super::editor`]), so a change costs the same
+/// whatever the page's size. They go when the page forgets their nodes.
+#[derive(Debug, Default)]
+pub(super) struct Texts {
+    /// The `<text>` elements.
+    roots: super::IdSet,
+    /// Where each node in them is, and where the `<text>`s' children are.
+    links: super::IdMap<Link>,
+    /// The text of each text node in them, unredacted.
+    texts: super::IdMap<String>,
+    /// The nodes the mutation being read added, removed from or changed.
+    touched: Vec<u64>,
+}
+
+/// Where a node is among its parent's children, and where its own are.
+#[derive(Debug, Default, Clone, Copy)]
+struct Link {
+    parent: Option<u64>,
+    previous: Option<u64>,
+    next: Option<u64>,
+    first: Option<u64>,
+    last: Option<u64>,
+}
+
+/// Where a node goes among its parent's children.
+#[derive(Debug, Clone, Copy)]
+enum Place {
+    After(u64),
+    Before(u64),
+    End,
+}
+
+impl Texts {
+    /// Whether the nodes in `id` are read with a `<text>`: it is one, or an
+    /// element read with one.
+    fn holds(&self, id: u64) -> bool {
+        self.roots.contains(&id)
+            || self.links.get(&id).is_some_and(|link| link.parent.is_some()) && !self.texts.contains_key(&id)
+    }
+
+    /// The text of the text node `id`.
+    fn text(&self, id: u64) -> &str {
+        self.texts.get(&id).map_or("", String::as_str)
+    }
+
+    /// Whether `id` is among the children of `parent`.
+    fn is_in(&self, id: u64, parent: u64) -> bool {
+        self.links
+            .get(&id)
+            .is_some_and(|link| link.parent == Some(parent))
+    }
+
+    /// The `<text>` the node `id` is read with.
+    fn root_of(&self, id: u64) -> Option<u64> {
+        let mut at = id;
+        for _ in 0..MAX_DEPTH {
+            if self.roots.contains(&at) {
+                return Some(at);
+            }
+            at = self.links.get(&at)?.parent?;
+        }
+        None
+    }
+
+    /// The text nodes of the `<text>` `root`, in document order; `None` past
+    /// [`MAX_READ_NODES`] or [`MAX_READ_BYTES`].
+    fn pieces(&self, root: u64) -> Option<Vec<u64>> {
+        let mut pieces = Vec::new();
+        let mut bytes = 0;
+        let mut at = self.links.get(&root).and_then(|link| link.first);
+        for _ in 0..=MAX_READ_NODES {
+            let Some(node) = at else {
+                return Some(pieces);
+            };
+            if let Some(text) = self.texts.get(&node) {
+                bytes += text.len();
+                if bytes > MAX_READ_BYTES {
+                    return None;
+                }
+                pieces.push(node);
+            }
+            at = self.after(node, root);
+        }
+        None
+    }
+
+    /// The node read after `node` in document order, inside `root`.
+    fn after(&self, node: u64, root: u64) -> Option<u64> {
+        if let Some(first) = self.links.get(&node).and_then(|link| link.first) {
+            return Some(first);
+        }
+        let mut at = node;
+        for _ in 0..MAX_DEPTH {
+            if at == root {
+                return None;
+            }
+            let link = self.links.get(&at)?;
+            if let Some(next) = link.next {
+                return Some(next);
+            }
+            at = link.parent?;
+        }
+        None
+    }
+
+    /// Takes `id` out of its parent's children, if it is among them.
+    fn unlink(&mut self, id: u64) {
+        let Some(link) = self.links.get_mut(&id) else {
+            return;
+        };
+        let (parent, previous, next) = (link.parent.take(), link.previous.take(), link.next.take());
+        let Some(parent) = parent else { return };
+        match previous.and_then(|p| self.links.get_mut(&p)) {
+            Some(previous) => previous.next = next,
+            None => {
+                if let Some(parent) = self.links.get_mut(&parent) {
+                    parent.first = next;
+                }
+            }
+        }
+        match next.and_then(|n| self.links.get_mut(&n)) {
+            Some(next) => next.previous = previous,
+            None => {
+                if let Some(parent) = self.links.get_mut(&parent) {
+                    parent.last = previous;
+                }
+            }
+        }
+    }
+
+    /// Puts `id` in `parent`, at `place`, out of where it was: a node added
+    /// twice in a mutation is moved, never linked twice.
+    fn link(&mut self, parent: u64, id: u64, place: Place) {
+        self.unlink(id);
+        let place = match place {
+            Place::After(p) | Place::Before(p) if p == id || !self.is_in(p, parent) => Place::End,
+            place => place,
+        };
+        let (previous, next) = match place {
+            Place::After(p) => (Some(p), self.links[&p].next),
+            Place::Before(n) => (self.links[&n].previous, Some(n)),
+            Place::End => (self.links.get(&parent).and_then(|p| p.last), None),
+        };
+        let node = self.links.entry(id).or_default();
+        node.parent = Some(parent);
+        node.previous = previous;
+        node.next = next;
+        let parent_link = self.links.entry(parent).or_default();
+        if previous.is_none() {
+            parent_link.first = Some(id);
+        }
+        if next.is_none() {
+            parent_link.last = Some(id);
+        }
+        if let Some(previous) = previous.and_then(|p| self.links.get_mut(&p)) {
+            previous.next = Some(id);
+        }
+        if let Some(next) = next.and_then(|n| self.links.get_mut(&n)) {
+            next.previous = Some(id);
+        }
+    }
+
+    /// Puts the nodes a mutation added where the page put them, as
+    /// [`super::editor`] puts those added in editors: after their
+    /// `previousId`, or before their `nextId`, once that sibling is in
+    /// place; any left at the end. Each is `(parent, id, previous, next)`.
+    fn order(&mut self, added: Vec<(u64, u64, Option<u64>, Option<u64>)>) {
+        for &(_, id, ..) in &added {
+            self.unlink(id);
+        }
+        // A node listed twice is placed where it is listed last.
+        let mut last: HashMap<u64, usize> = HashMap::with_capacity(added.len());
+        for (k, &(_, id, ..)) in added.iter().enumerate() {
+            last.insert(id, k);
+        }
+        let mut waiting: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut placed = vec![false; added.len()];
+        let mut ready: Vec<usize> = (0..added.len()).rev().collect();
+        while let Some(k) = ready.pop() {
+            let (parent, id, previous, next) = added[k];
+            if placed[k] || last[&id] != k {
+                continue;
+            }
+            let after = previous.filter(|&p| p != id && self.is_in(p, parent));
+            let before = next.filter(|&n| n != id && self.is_in(n, parent));
+            // As rrweb's replayer: an add waits for the next sibling it
+            // names, not for the one before.
+            let at = match (after, before) {
+                (Some(p), _) => Some(Place::After(p)),
+                (None, Some(n)) => Some(Place::Before(n)),
+                _ if next.is_none() => Some(Place::End),
+                _ => None,
+            };
+            match at {
+                Some(place) => {
+                    self.link(parent, id, place);
+                    placed[k] = true;
+                    if let Some(after) = waiting.remove(&id) {
+                        ready.extend(after.into_iter().rev());
+                    }
+                }
+                None => {
+                    if let Some(next) = next {
+                        waiting.entry(next).or_default().push(k);
+                    }
+                }
+            }
+        }
+        for (k, &(parent, id, ..)) in added.iter().enumerate() {
+            if !placed[k] && last[&id] == k {
+                self.link(parent, id, Place::End);
+            }
+        }
+    }
+
+    /// Forgets the node `id`, removed from the page, and everything known
+    /// inside it; the `<text>` it was in is read again.
+    pub(super) fn forget(&mut self, id: u64) {
+        if self.roots.is_empty() && self.links.is_empty() {
+            return;
+        }
+        if let Some(parent) = self.links.get(&id).and_then(|link| link.parent) {
+            self.touched.push(parent);
+        }
+        self.unlink(id);
+        let mut stack = vec![id];
+        while let Some(node) = stack.pop() {
+            self.roots.remove(&node);
+            self.texts.remove(&node);
+            if let Some(link) = self.links.remove(&node) {
+                let mut kid = link.first;
+                // Bounded, in case a malformed event made the siblings a loop.
+                for _ in 0..self.links.len() + 1 {
+                    let Some(current) = kid else { break };
+                    stack.push(current);
+                    kid = self.links.get(&current).and_then(|link| link.next);
+                }
+            }
+        }
+    }
+
+    /// Keeps only what is known of the nodes `keep` keeps.
+    pub(super) fn retain(&mut self, keep: impl Fn(u64) -> bool) {
+        let gone: Vec<u64> = self.links.keys().copied().filter(|&id| !keep(id)).collect();
+        for &id in &gone {
+            self.unlink(id);
+        }
+        for id in gone {
+            self.links.remove(&id);
+        }
+        self.roots.retain(|&id| keep(id));
+        self.texts.retain(|&id, _| keep(id));
+    }
+}
+
+impl ReplayPage {
+    /// Notes the element `id`, called `tag_name`, in `parent`: a `<text>`,
+    /// or an element read with one.
+    pub(super) fn note_svg_element(&mut self, id: u64, parent: Option<u64>, tag_name: &str) {
+        let svg = &mut self.svg_texts;
+        if tag_name.eq_ignore_ascii_case("text") {
+            svg.roots.insert(id);
+        } else if !svg.roots.is_empty()
+            && let Some(parent) = parent
+            && svg.holds(parent)
+            && svg_text_part(tag_name)
         {
-            return siblings.clone();
-        }
-    }
-    // The last of each run: its next sibling, if any, was not added here.
-    let (mut ends, last): (Vec<usize>, Vec<usize>) = siblings
-        .iter()
-        .copied()
-        .filter(|&i| next(i).is_none_or(|n| !index.contains_key(&n)))
-        .partition(|&i| next(i).is_some());
-    ends.extend(last);
-    let mut out = Vec::with_capacity(siblings.len());
-    for end in ends {
-        let mut run = vec![end];
-        while let Some(&i) = before.get(run.last().expect("not empty")) {
-            if run.len() > siblings.len() {
-                return siblings.clone();
+            svg.link(parent, id, Place::End);
+            if !self.snapshotting {
+                svg.touched.push(id);
             }
-            run.push(i);
         }
-        out.extend(run.into_iter().rev());
     }
-    if out.len() == siblings.len() {
-        out
-    } else {
-        siblings.clone()
-    }
-}
 
-/// The tag name of the element an add of a mutation adds.
-fn added_tag_name(add: &Value) -> Option<&str> {
-    let node = add.get("node")?;
-    if node.get("type").and_then(Value::as_u64) != Some(super::ELEMENT_NODE) {
-        return None;
+    /// Notes the text node `id` in `parent`, with its `text`, if it is read
+    /// with a `<text>`.
+    pub(super) fn note_svg_text(&mut self, id: u64, parent: Option<u64>, text: &str) {
+        let svg = &mut self.svg_texts;
+        if !svg.roots.is_empty()
+            && let Some(parent) = parent
+            && svg.holds(parent)
+        {
+            svg.link(parent, id, Place::End);
+            svg.texts.insert(id, text.to_string());
+            if !self.snapshotting {
+                svg.touched.push(id);
+            }
+        }
     }
-    node.get("tagName").and_then(Value::as_str)
+
+    /// Notes the text change of the text node `id` to `value`, if it is read
+    /// with a `<text>`.
+    pub(super) fn note_svg_text_change(&mut self, id: u64, value: Option<&Value>) {
+        let svg = &mut self.svg_texts;
+        if svg.texts.is_empty() {
+            return;
+        }
+        let text = match value {
+            Some(Value::String(text)) => text.as_str(),
+            Some(Value::Null) => "",
+            _ => return,
+        };
+        if let Some(old) = svg.texts.get_mut(&id) {
+            text.clone_into(old);
+            svg.touched.push(id);
+        }
+    }
+
+    /// Whether the text node `id` of the `<text>` `root`, which is not
+    /// masked, is in an element marked `data-stepcast-mask`.
+    fn svg_marked(&self, id: u64, root: u64) -> bool {
+        if self.marked.is_empty() {
+            return false;
+        }
+        let mut at = id;
+        for _ in 0..MAX_DEPTH {
+            if at == root {
+                return false;
+            }
+            if self.marked.contains(&at) {
+                return true;
+            }
+            match self.svg_texts.links.get(&at).and_then(|link| link.parent) {
+                Some(parent) => at = parent,
+                None => return true,
+            }
+        }
+        true
+    }
 }
 
 /// Whether a node of the replay is a text node.
