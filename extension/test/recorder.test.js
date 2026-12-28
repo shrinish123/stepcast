@@ -4394,3 +4394,25 @@ test("a worker quieted after its frame's Log is off is not told copies of it sti
   assert.ok(!reasons.includes(QUIETED), 'not "but for some of the lines Chrome copied"');
   await recorder.stopAll();
 });
+
+test("a worker attached after its frame's Log is off whose Runtime then fails is told it never had copies", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  attachChild('F1', 'iframe', 'https://widget.test/');
+  await released('F1');
+  for (let n = 0; n < 200; n += 1) emitFrom('F1', 'Log.entryAdded', { entry: { source: 'worker', level: 'info', text: `copy ${n}`, workerId: 'T-OTHER' } });
+  fake.failCommand = 'Runtime.enable';
+  try {
+    attachChild('WF', 'worker', 'https://fails.test/w.js', { parent: 'F1' });
+    const session = recorder.sessions.get(7);
+    await until(() => session.children.get('WF')?.console === false);
+    const reasons = host.sent.filter((m) => m.method === 'Target.notRecorded' && m.params.stepcastTarget?.origin === 'https://fails.test').map((m) => m.params.reason);
+    const frame = { type: 'iframe' };
+    assert.deepEqual(reasons.filter((r) => r.includes('Log of the frame')), [copiesOffReason(frame, 'flooded', 'own', true), copiesOffReason(frame, 'flooded', 'copies', true)]);
+    assert.ok(!reasons.includes(copiesOffReason(frame, 'flooded', 'copies')), 'not "which no longer came"');
+  } finally {
+    fake.failCommand = null;
+    await recorder.stopAll();
+  }
+});

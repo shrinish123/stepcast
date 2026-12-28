@@ -1403,7 +1403,8 @@ export class Recorder {
     if (fromCopies) child.console = 'copies';
     // One started by a frame or worker whose Log is off already: its copies never come.
     const carrier = parent === null ? null : session.children.get(parent);
-    if (type === 'worker' && carrier?.copiesOff) this.tellCopiesOff(session, child, carrier, true);
+    const startedAfterOff = type === 'worker' && Boolean(carrier?.copiesOff);
+    if (startedAfterOff) this.tellCopiesOff(session, child, carrier, true);
     const domains = fromCopies ? CHILD_DOMAINS.filter(([domain]) => domain === 'Network') : CHILD_DOMAINS;
     const enables = domains.map(([domain, enable]) => send(`${domain}.enable`, enable));
     const resumed = waiting
@@ -1424,7 +1425,8 @@ export class Recorder {
       if (!child.console) {
         this.releaseCopies(session, child);
         // Told of only its left-out lines while it was being enabled: it loses its whole console.
-        if (carrier?.copiesOff && session.children.get(sessionId) === child) this.tellCopiesOff(session, child, carrier);
+        // One that started after the Log was off never had copies: said so again, of its whole console.
+        if (carrier?.copiesOff && session.children.get(sessionId) === child) this.tellCopiesOff(session, child, carrier, startedAfterOff);
       }
     }
     const failed = results
