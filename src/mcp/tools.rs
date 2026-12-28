@@ -944,9 +944,10 @@ pub fn definitions() -> Vec<ToolDef> {
                  accessible name, test id, id, tag and placeholder, and the value typed, already \
                  redacted), page changes that were steps of their own, notes, other page \
                  navigations and the page's named events (`event`: `name`, `data`). The first of \
-                 identical steps in a row has `repeats`, their count. A page change no click, input or submit caused (an address typed, back \
+                 identical steps in a row has `repeats`, their count. A \
+                 page change no click, input or submit caused (an address typed, back \
                  or forward, a reload, a page the app opened by itself) is a step of kind `navigate`, \
-                 with `url` (where it went, after any redirect while its screenshot waited) and \
+                 with `url` (where it went, after any redirect) and \
                  `navigation`: open, back, forward or reload, and `source` when Chrome said how the \
                  tab got to a new page (typed, link, form, bookmark, redirect, reload or \
                  back-forward); it has no element, and `via` lists \
@@ -962,8 +963,7 @@ pub fn definitions() -> Vec<ToolDef> {
                  long it waited for the page to settle; see get_screenshot), `problems_after` (indexes \
                  of failed requests and console errors that came before the next item; see get_request \
                  and get_console) and `suggested_locator`, a Playwright locator guessed from the \
-                 element (getByTestId, then getByRole with the name, then getByPlaceholder, then \
-                 getByText): a suggestion to check. {PAGED} {UNTRUSTED_NOTE}"
+                 element (test id, else role and name, placeholder or text): a suggestion to check. {PAGED} {UNTRUSTED_NOTE}"
             ),
             input_schema: object(
                 json!({
