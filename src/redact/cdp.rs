@@ -17,6 +17,8 @@ use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::ops::Range;
 
+mod websocket;
+
 /// The event types stepcast stores: [`apply_rules`] has the rules of each,
 /// and drops every other type, as a redactor that masks nothing does too
 /// ([`is_known`]).
@@ -41,7 +43,7 @@ const KNOWN: [&str; 16] = [
 
 /// Whether stepcast stores events of type `method`.
 pub(super) fn is_known(method: &str) -> bool {
-    KNOWN.contains(&method)
+    KNOWN.contains(&method) || websocket::EVENTS.contains(&method)
 }
 
 pub(super) fn redact(r: &mut Redactor, method: &str, params: &mut Value) -> Verdict {
@@ -176,7 +178,8 @@ fn apply_rules(
         // workers in general, could not be recorded, and why. Its own text;
         // the general pass covers it all the same.
         "Target.notRecorded" => &[],
-        _ => return None,
+        // A socket's handshake, frames and close (src/redact/cdp/websocket.rs).
+        _ => return websocket::apply_rules(r, method, params),
     };
     Some(handled)
 }
@@ -1688,7 +1691,7 @@ mod tests {
     fn unknown_events_are_dropped() {
         let mut r = Redactor::new();
         for method in [
-            "Network.webSocketFrameSent",
+            "Network.eventSourceMessageReceived",
             "Fetch.requestPaused",
             "Target.targetInfoChanged",
         ] {
@@ -2068,8 +2071,12 @@ mod tests {
         for method in KNOWN {
             assert!(apply_rules(&mut r, method, &mut Map::new()).is_some(), "{method}");
         }
+        for method in super::websocket::EVENTS {
+            assert!(is_known(method));
+            assert!(apply_rules(&mut r, method, &mut Map::new()).is_some(), "{method}");
+        }
         for method in [
-            "Network.webSocketFrameSent",
+            "Network.eventSourceMessageReceived",
             "Page.screencastFrame",
             "",
             "network.requestwillbesent",
@@ -2111,7 +2118,7 @@ mod tests {
         );
         assert_eq!(extra, before);
         assert_eq!(
-            off.redact_cdp_event("Network.webSocketFrameSent", &mut serde_json::json!({})),
+            off.redact_cdp_event("Network.eventSourceMessageReceived", &mut serde_json::json!({})),
             Verdict::Drop
         );
         assert_eq!(

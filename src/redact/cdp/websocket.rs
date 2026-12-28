@@ -1,0 +1,649 @@
+//! Redaction for the WebSocket events of the DevTools Protocol: a socket's
+//! creation, its handshake (request and response headers), the frames sent
+//! and received, frame errors and its close. And one event of stepcast's,
+//! `Network.webSocketFramesOmitted`, the frames the extension left out of a
+//! socket past its limits (counts only).
+//!
+//! The handshake's headers are redacted as a request's and a response's
+//! are. A text frame's payload is redacted as a request body of the same
+//! text is ([`Redactor::redact_body`]: JSON, forms, text), with two shapes
+//! read on top of that: Socket.IO packets (`42["login",{"token":…}]`, a
+//! packet type and an optional namespace before JSON) and STOMP frames
+//! (`CONNECT\npasscode:…\n\n…`, headers before a body). What those two
+//! readings keep is checked against the request body's reading of the
+//! whole text, and anything the latter hides is hidden too
+//! ([`no_weaker`]). A binary frame (any opcode but 1) keeps its size and
+//! opcode, not its bytes: there is no telling what they hold.
+//!
+//! A payload the extension sent only the start of (`stepcastCut`) loses the
+//! value it was cut in, as a response body cut short does, and one longer
+//! than [`MAX_PAYLOAD`] is cut so here.
+
+use super::super::rules::{self, KeyContext};
+use super::super::{MASK, Redactor, repair, text};
+use super::{MAX_CUT_RUN, cut_value_start, object, response_fields, url_field};
+use serde_json::{Map, Value};
+
+/// UTF-16 units of a text frame kept at most, as the extension cuts them
+/// (MAX_PAYLOAD in extension/src/websocket-frames.js); a longer one is cut
+/// here too, so a frame from elsewhere costs no more to read.
+pub(crate) const MAX_PAYLOAD: usize = 64 * 1024;
+
+/// The event types of WebSockets stepcast stores.
+pub(super) const EVENTS: [&str; 8] = [
+    "Network.webSocketCreated",
+    "Network.webSocketWillSendHandshakeRequest",
+    "Network.webSocketHandshakeResponseReceived",
+    "Network.webSocketFrameSent",
+    "Network.webSocketFrameReceived",
+    "Network.webSocketFrameError",
+    "Network.webSocketClosed",
+    "Network.webSocketFramesOmitted",
+];
+
+/// Redacts the fields a WebSocket event keeps secrets in; the JSON pointers
+/// of those it redacted, or `None` for another event.
+pub(super) fn apply_rules(
+    r: &mut Redactor,
+    method: &str,
+    params: &mut Map<String, Value>,
+) -> Option<&'static [&'static str]> {
+    Some(match method {
+        "Network.webSocketCreated" => {
+            url_field(r, params, "url");
+            if let Some(initiator) = params.get_mut("initiator") {
+                r.redact_value(initiator);
+            }
+            &["/url", "/initiator"]
+        }
+        "Network.webSocketWillSendHandshakeRequest" => {
+            if let Some(request) = object(params, "request") {
+                if let Some(headers) = request.get_mut("headers") {
+                    r.redact_headers(headers);
+                }
+                request.remove("headersText");
+            }
+            &["/request/headers"]
+        }
+        "Network.webSocketHandshakeResponseReceived" => {
+            if let Some(response) = object(params, "response") {
+                response_fields(r, response);
+            }
+            &["/response/url", "/response/headers", "/response/requestHeaders"]
+        }
+        "Network.webSocketFrameSent" | "Network.webSocketFrameReceived" => {
+            if let Some(frame) = object(params, "response") {
+                frame_payload(r, frame);
+            }
+            &["/response/payloadData"]
+        }
+        // Chrome's error text, and the counts of frames left out: the
+        // general pass reads them.
+        "Network.webSocketFrameError" | "Network.webSocketClosed" | "Network.webSocketFramesOmitted" => &[],
+        _ => return None,
+    })
+}
+
+/// A frame's payload: text redacted ([`text_payload`]), bytes dropped.
+fn frame_payload(r: &mut Redactor, frame: &mut Map<String, Value>) {
+    let text = frame.get("opcode").and_then(Value::as_u64) == Some(1);
+    let Some(Value::String(payload)) = frame.get_mut("payloadData") else {
+        frame.remove("payloadData");
+        return;
+    };
+    if !text {
+        // Base64 of the bytes: its length says theirs.
+        let padding = payload.bytes().rev().take_while(|&b| b == b'=').count().min(2);
+        let size = (payload.len() / 4 * 3).saturating_sub(padding);
+        frame.remove("payloadData");
+        frame.entry("payloadLength").or_insert(Value::from(size));
+        return;
+    }
+    let mut cut = frame.get("stepcastCut").and_then(Value::as_bool) == Some(true);
+    if payload.encode_utf16().nth(MAX_PAYLOAD).is_some() {
+        let end = payload
+            .char_indices()
+            .scan(0, |units, (at, c)| {
+                *units += c.len_utf16();
+                Some((at, *units))
+            })
+            .find(|&(_, units)| units > MAX_PAYLOAD)
+            .map_or(payload.len(), |(at, _)| at);
+        let length = payload.len();
+        payload.truncate(end);
+        cut = true;
+        frame.insert("stepcastCut".into(), Value::Bool(true));
+        frame.entry("payloadLength").or_insert(Value::from(length));
+    }
+    let Some(Value::String(payload)) = frame.get_mut("payloadData") else {
+        return;
+    };
+    *payload = text_payload(r, payload, cut);
+}
+
+/// A text frame's payload redacted, at least as a request body of the same
+/// text is (see the module's comment).
+pub(super) fn text_payload(r: &mut Redactor, payload: &str, cut: bool) -> String {
+    let (prefix, rest) = socket_io(payload).unwrap_or(("", payload));
+    let mut rest = rest.to_string();
+    if cut {
+        cut_tail(r, &mut rest);
+    }
+    if !prefix.is_empty() {
+        let shaped = format!("{prefix}{}", r.redact_body(&rest, Some("application/json")));
+        return no_weaker(r, &format!("{prefix}{rest}"), shaped);
+    }
+    if let Some(shaped) = stomp(r, &rest) {
+        return no_weaker(r, &rest, shaped);
+    }
+    r.redact_body(&rest, None)
+}
+
+/// The value a payload was cut in goes, as a response body's does: dropped
+/// when short, masked when a long run (a token of several KiB). A JSON
+/// payload is then closed where its last whole value ended.
+fn cut_tail(r: &mut Redactor, body: &mut String) {
+    let start = cut_value_start(body);
+    if body.len() - start <= MAX_CUT_RUN {
+        body.truncate(start);
+    } else {
+        let masked = r.mask(&body[start..]);
+        body.truncate(start);
+        body.push_str(&masked);
+    }
+    if body.trim_start().starts_with(['{', '['])
+        && let Some(closed) = repair::close_json(body)
+    {
+        *body = closed;
+    }
+}
+
+/// A Socket.IO (or Engine.IO) packet's head and its JSON: `42` (a message
+/// that is an event), an optional namespace (`/chat,`) and an optional
+/// acknowledgement ID, then an array or object. `None` for other text.
+fn socket_io(payload: &str) -> Option<(&str, &str)> {
+    let bytes = payload.as_bytes();
+    let digits = |from: usize| bytes[from..].iter().take_while(|b| b.is_ascii_digit()).count();
+    let mut at = digits(0);
+    if at == 0 || at > 3 {
+        return None;
+    }
+    if bytes.get(at) == Some(&b'/') {
+        let name = bytes[at..]
+            .iter()
+            .take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+            .count();
+        if bytes.get(at + name) != Some(&b',') {
+            return None;
+        }
+        at += name + 1;
+    }
+    at += digits(at);
+    matches!(bytes.get(at), Some(b'[' | b'{')).then(|| payload.split_at(at))
+}
+
+/// The commands a STOMP frame starts with, client's and server's.
+const STOMP_COMMANDS: [&str; 15] = [
+    "CONNECT",
+    "STOMP",
+    "CONNECTED",
+    "SEND",
+    "SUBSCRIBE",
+    "UNSUBSCRIBE",
+    "ACK",
+    "NACK",
+    "BEGIN",
+    "COMMIT",
+    "ABORT",
+    "DISCONNECT",
+    "MESSAGE",
+    "RECEIPT",
+    "ERROR",
+];
+
+/// A STOMP frame redacted: each header by its name, as an HTTP header is,
+/// and masked whole when its name is a secret's (`passcode`); the body as a
+/// request body of its `content-type`. `None` for other text.
+fn stomp(r: &mut Redactor, payload: &str) -> Option<String> {
+    let (command, after) = payload.split_once('\n')?;
+    if !STOMP_COMMANDS.contains(&command.trim_end_matches('\r')) {
+        return None;
+    }
+    let mut out = String::with_capacity(payload.len());
+    out.push_str(command);
+    out.push('\n');
+    let mut rest = after;
+    let mut content_type = None;
+    loop {
+        let (line, next) = match rest.split_once('\n') {
+            Some((line, next)) => (line, Some(next)),
+            None => (rest, None),
+        };
+        let content = line.trim_end_matches('\r');
+        if content.is_empty() {
+            out.push_str(line);
+            if let Some(body) = next {
+                out.push('\n');
+                let (body, end) = body.split_at(body.find('\0').unwrap_or(body.len()));
+                if !body.is_empty() {
+                    out.push_str(&r.redact_body(body, content_type.as_deref()));
+                }
+                out.push_str(end);
+            }
+            return Some(out);
+        }
+        match content.split_once(':') {
+            Some((name, value)) => {
+                if name.eq_ignore_ascii_case("content-type") {
+                    content_type = Some(value.to_string());
+                }
+                out.push_str(name);
+                out.push(':');
+                out.push_str(&stomp_header(r, name, value));
+                out.push_str(&line[content.len()..]);
+            }
+            // Not a header: the rest is read as text.
+            None => out.push_str(&r.redact_text(line)),
+        }
+        match next {
+            Some(next) => {
+                out.push('\n');
+                rest = next;
+            }
+            None => return Some(out),
+        }
+    }
+}
+
+/// One STOMP header's value: masked whole under a secret's name, else as an
+/// HTTP header of that name is.
+fn stomp_header(r: &mut Redactor, name: &str, value: &str) -> String {
+    if value.is_empty() {
+        return String::new();
+    }
+    if rules::is_sensitive_key(name, KeyContext::Data) && !rules::keeps_auth_scheme(name) {
+        return r.mask_key(name, value);
+    }
+    r.header_value_changed(name, value)
+        .unwrap_or_else(|| value.to_string())
+}
+
+/// `shaped`, a reading of `original` by its shape, with whatever the
+/// request body's reading of the whole of `original` hides hidden too, so a
+/// frame is never redacted less than the same text sent as a request's
+/// body. When that reading cannot be lined up with `original`, it is the
+/// answer.
+fn no_weaker(r: &mut Redactor, original: &str, shaped: String) -> String {
+    let before = r.count;
+    let base = r.redact_body(original, None);
+    if base == original {
+        r.count = before;
+        return shaped;
+    }
+    let Some(ranges) = text::masked_ranges(original, &base) else {
+        return base;
+    };
+    r.count = before;
+    let mut out = shaped;
+    for range in ranges {
+        let secret = &original[range];
+        if secret.is_empty() {
+            continue;
+        }
+        // As it is, and as JSON writes it inside a string.
+        let escaped = serde_json::to_string(secret).unwrap_or_default();
+        let escaped = &escaped[1..escaped.len().saturating_sub(1).max(1)];
+        for form in [secret, escaped] {
+            if !form.is_empty()
+                && let Some(masked) = masked_outside_masks(&out, form)
+            {
+                out = masked;
+                r.count += 1;
+            }
+        }
+    }
+    out
+}
+
+/// `text` with every `secret` in it that is not inside a mask masked, or
+/// `None` when there is none.
+fn masked_outside_masks(text: &str, secret: &str) -> Option<String> {
+    let pieces: Vec<&str> = text.split(MASK).collect();
+    if !pieces.iter().any(|piece| piece.contains(secret)) {
+        return None;
+    }
+    Some(
+        pieces
+            .iter()
+            .map(|piece| piece.replace(secret, MASK))
+            .collect::<Vec<_>>()
+            .join(MASK),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::{MASK, Redactor, Verdict};
+    use super::{MAX_PAYLOAD, socket_io, text_payload};
+    use serde_json::{Value, json};
+
+    fn frame(r: &mut Redactor, method: &str, opcode: u64, payload: &str) -> Value {
+        let mut p = json!({"requestId": "7.1", "timestamp": 12.5,
+            "response": {"opcode": opcode, "mask": true, "payloadData": payload}});
+        assert_eq!(r.redact_cdp_event(method, &mut p), Verdict::Keep);
+        p
+    }
+
+    fn sent(r: &mut Redactor, payload: &str) -> String {
+        frame(r, "Network.webSocketFrameSent", 1, payload)["response"]["payloadData"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// What the same text sent as a request's body comes out as.
+    fn as_request_body(payload: &str) -> String {
+        let mut p = json!({"requestId": "1", "request": {"url": "https://x.test/", "method": "POST",
+            "headers": {}, "postData": payload}});
+        let _ = Redactor::new().redact_cdp_event("Network.requestWillBeSent", &mut p);
+        p["request"]["postData"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn every_websocket_event_is_kept_and_redacted() {
+        let mut r = Redactor::new();
+        let mut created = json!({"requestId": "7.1", "url": "wss://x.test/live?token=SECRET_URL",
+            "initiator": {"type": "script", "url": "https://x.test/app.js?key=SECRET_INIT"}});
+        assert_eq!(
+            r.redact_cdp_event("Network.webSocketCreated", &mut created),
+            Verdict::Keep
+        );
+        let out = created.to_string();
+        assert!(
+            !out.contains("SECRET_URL") && !out.contains("SECRET_INIT"),
+            "{out}"
+        );
+        assert!(out.contains("wss://x.test/live"), "{out}");
+
+        let mut request = json!({"requestId": "7.1", "timestamp": 1.0, "wallTime": 1.7e9,
+            "request": {"headers": {"Cookie": "sid=SECRET_SID", "Sec-WebSocket-Protocol": "graphql-ws",
+                "Authorization": "Bearer SECRET_BEARER", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}}});
+        assert_eq!(
+            r.redact_cdp_event("Network.webSocketWillSendHandshakeRequest", &mut request),
+            Verdict::Keep
+        );
+        let out = request.to_string();
+        assert!(
+            !out.contains("SECRET_SID") && !out.contains("SECRET_BEARER"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Bearer [redacted]") && out.contains("graphql-ws"),
+            "{out}"
+        );
+        assert!(
+            out.contains("dGhlIHNhbXBsZSBub25jZQ=="),
+            "the handshake key is no secret: {out}"
+        );
+
+        let mut response = json!({"requestId": "7.1", "timestamp": 1.1, "response": {"status": 101,
+            "statusText": "Switching Protocols",
+            "headers": {"Set-Cookie": "sid=SECRET_SET; Path=/", "Upgrade": "websocket"},
+            "headersText": "HTTP/1.1 101\r\nSet-Cookie: sid=SECRET_SET",
+            "requestHeaders": {"Cookie": "sid=SECRET_SID"},
+            "requestHeadersText": "GET /live HTTP/1.1\r\nCookie: sid=SECRET_SID"}});
+        assert_eq!(
+            r.redact_cdp_event("Network.webSocketHandshakeResponseReceived", &mut response),
+            Verdict::Keep
+        );
+        let out = response.to_string();
+        assert!(
+            !out.contains("SECRET_SET") && !out.contains("SECRET_SID"),
+            "{out}"
+        );
+        assert!(response["response"].get("headersText").is_none(), "{out}");
+        assert_eq!(response["response"]["status"], 101);
+
+        let mut error = json!({"requestId": "7.1", "timestamp": 2.0,
+            "errorMessage": "Invalid frame header; token=SECRET_ERR"});
+        assert_eq!(
+            r.redact_cdp_event("Network.webSocketFrameError", &mut error),
+            Verdict::Keep
+        );
+        assert!(!error.to_string().contains("SECRET_ERR"), "{error}");
+        let mut closed = json!({"requestId": "7.1", "timestamp": 3.0});
+        assert_eq!(
+            r.redact_cdp_event("Network.webSocketClosed", &mut closed),
+            Verdict::Keep
+        );
+        let mut omitted = json!({"requestId": "7.1", "frames": 40, "bytes": 81920});
+        assert_eq!(
+            r.redact_cdp_event("Network.webSocketFramesOmitted", &mut omitted),
+            Verdict::Keep
+        );
+        assert_eq!(omitted["frames"], 40);
+    }
+
+    #[test]
+    fn a_binary_frame_keeps_its_size_and_opcode_not_its_bytes() {
+        let mut r = Redactor::new();
+        // "password=hunter2" as bytes: whatever they hold, they go.
+        let p = frame(
+            &mut r,
+            "Network.webSocketFrameReceived",
+            2,
+            "cGFzc3dvcmQ9aHVudGVyMg==",
+        );
+        assert!(p["response"].get("payloadData").is_none(), "{p}");
+        assert_eq!(p["response"]["payloadLength"], 16);
+        assert_eq!(p["response"]["opcode"], 2);
+        // A size the extension gave is kept as it gave it.
+        let mut given =
+            json!({"requestId": "1", "response": {"opcode": 2, "payloadData": "", "payloadLength": 9000}});
+        let _ = r.redact_cdp_event("Network.webSocketFrameSent", &mut given);
+        assert_eq!(given["response"]["payloadLength"], 9000);
+        // Any other opcode, or none, is not text either.
+        for opcode in [json!(8), json!(9), Value::Null] {
+            let mut p = json!({"requestId": "1", "response": {"opcode": opcode, "payloadData": "token=abc"}});
+            let _ = r.redact_cdp_event("Network.webSocketFrameSent", &mut p);
+            assert!(p["response"].get("payloadData").is_none(), "{p}");
+        }
+    }
+
+    #[test]
+    fn json_payloads_are_redacted_as_request_bodies() {
+        let cases = [
+            // GraphQL over WebSocket (graphql-ws, subscriptions-transport-ws).
+            r#"{"type":"connection_init","payload":{"Authorization":"Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnX2FiY2RlZjEyMzQ","authToken":"q8Zr4LmN2pXv7TkW9sYb"}}"#,
+            r#"{"id":"1","type":"subscribe","payload":{"query":"mutation Login($p: String!) { login(password: $p) { token } }","variables":{"p":"hunter22","password":"hunter22"}}}"#,
+            // Auth messages of trading and chat APIs.
+            r#"{"action":"auth","api_key":"PKX81Kq0Pw2LmNb7Vc6X","secret":"Zx81Kq0Pw2LmNb7Vc6XzQ"}"#,
+            r#"{"op":"login","args":[{"apiKey":"Zz9Yy8Xx7Ww6Vv5","passphrase":"correct horse","sign":"c2lnX2FiY2RlZjEyMzQ1Ng=="}]}"#,
+            r#"["password","hunter22"]"#,
+            r#"{"event":"pusher:subscribe","data":{"auth":"a1b2c3:9f8e7d6c5b4a39281706f5e4d3c2b1a0","channel":"private-user"}}"#,
+        ];
+        for payload in cases {
+            let mut r = Redactor::new();
+            let out = sent(&mut r, payload);
+            assert_eq!(out, as_request_body(payload), "{payload}");
+            for secret in [
+                "c2lnX2FiY2RlZjEyMzQ",
+                "q8Zr4LmN2pXv7TkW9sYb",
+                "hunter22",
+                "PKX81Kq0Pw2LmNb7Vc6X",
+                "Zx81Kq0Pw2LmNb7Vc6XzQ",
+                "Zz9Yy8Xx7Ww6Vv5",
+                "correct horse",
+                "9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+            ] {
+                assert!(!out.contains(secret), "{secret} in {out}");
+            }
+        }
+        // Nothing to mask: the payload as it came, number formatting and all.
+        let mut r = Redactor::new();
+        let plain = r#"{"type":"ticker","price":1.50,"size":3e2}"#;
+        assert_eq!(sent(&mut r, plain), plain);
+    }
+
+    #[test]
+    fn socket_io_packets_are_read_past_their_head() {
+        assert_eq!(socket_io(r#"42["a",1]"#), Some(("42", r#"["a",1]"#)));
+        assert_eq!(
+            socket_io(r#"40/chat,{"token":"x"}"#),
+            Some(("40/chat,", r#"{"token":"x"}"#))
+        );
+        assert_eq!(socket_io(r#"4217["a"]"#), Some(("4217", r#"["a"]"#)));
+        assert_eq!(socket_io(r#"431/admin,5[{}]"#), Some(("431/admin,5", "[{}]")));
+        for other in [
+            "2",
+            "3probe",
+            "hello",
+            "",
+            "12345[1]",
+            "4/x?token=y,{}",
+            r#"{"a":1}"#,
+        ] {
+            assert_eq!(socket_io(other), None, "{other}");
+        }
+        let cases = [
+            (r#"40{"token":"q8Zr4LmN2pXv7TkW9sYb"}"#, "q8Zr4LmN2pXv7TkW9sYb"),
+            (r#"40/admin,{"auth":{"password":"hunter22"}}"#, "hunter22"),
+            (r#"42["login",{"user":"sam","password":"hunter22"}]"#, "hunter22"),
+            (r#"42["password","hunter22"]"#, "hunter22"),
+            (
+                r#"421["auth","Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnX2FiY2RlZjEyMzQ"]"#,
+                "c2lnX2FiY2RlZjEyMzQ",
+            ),
+            (r#"430[{"session":"s3cr3tSig123abcXYZ"}]"#, "s3cr3tSig123abcXYZ"),
+        ];
+        for (payload, secret) in cases {
+            let mut r = Redactor::new();
+            let out = sent(&mut r, payload);
+            assert!(!out.contains(secret), "{payload} => {out}");
+            assert!(out.contains(MASK), "{out}");
+            // The packet's head is kept.
+            assert_eq!(&out[..2], &payload[..2], "{out}");
+            assert!(!as_request_body(payload).contains(MASK) || !out.contains(secret));
+        }
+        let mut r = Redactor::new();
+        assert_eq!(
+            sent(&mut r, r#"42["chat",{"text":"hello"}]"#),
+            r#"42["chat",{"text":"hello"}]"#
+        );
+    }
+
+    #[test]
+    fn stomp_frames_have_their_headers_and_body_redacted() {
+        let cases = [
+            (
+                "CONNECT\naccept-version:1.2\nhost:x.test\nlogin:sam\npasscode:hunter22\n\n\0",
+                "hunter22",
+            ),
+            (
+                "STOMP\r\nAuthorization:Bearer q8Zr4LmN2pXv7TkW9sYb\r\n\r\n\0",
+                "q8Zr4LmN2pXv7TkW9sYb",
+            ),
+            (
+                "CONNECT\nX-Auth-Token:Zx81Kq0Pw2LmNb7Vc6Xz\nheart-beat:0,0\n\n\0",
+                "Zx81Kq0Pw2LmNb7Vc6Xz",
+            ),
+            (
+                "SEND\ndestination:/app/login\ncontent-type:application/json\n\n{\"password\":\"hunter22\"}\0",
+                "hunter22",
+            ),
+            (
+                "MESSAGE\ndestination:/user/queue\ncontent-type:application/x-www-form-urlencoded\n\ntoken=s3cr3tSig123abc&a=1\0",
+                "s3cr3tSig123abc",
+            ),
+            (
+                "SUBSCRIBE\nid:0\ndestination:/topic/x\napi_key:PKX81Kq0Pw2LmNb7Vc6X\n\n\0",
+                "PKX81Kq0Pw2LmNb7Vc6X",
+            ),
+        ];
+        for (payload, secret) in cases {
+            let mut r = Redactor::new();
+            let out = sent(&mut r, payload);
+            assert!(!out.contains(secret), "{payload:?} => {out:?}");
+            let command = payload.split('\n').next().unwrap();
+            assert!(out.starts_with(command), "{out:?}");
+            assert!(out.ends_with('\0'), "{out:?}");
+        }
+        let mut r = Redactor::new();
+        let out = sent(&mut r, "CONNECT\nlogin:sam\npasscode:hunter22\n\n\0");
+        assert_eq!(out, format!("CONNECT\nlogin:sam\npasscode:{MASK}\n\n\0"));
+        // A frame with nothing secret comes out as it went in.
+        let plain = "MESSAGE\ndestination:/topic/prices\nmessage-id:42\n\n{\"price\":12.5}\0";
+        assert_eq!(sent(&mut r, plain), plain);
+    }
+
+    #[test]
+    fn a_shaped_reading_never_shows_what_the_body_reading_hides() {
+        // Text the body rules hide that a packet's own reading might keep.
+        let cases = [
+            "42[\"note\",\"password=hunter22 and more\"]",
+            "CONNECT\nnote:password=hunter22\n\n\0",
+            "SEND\ndestination:/x\n\nuser=sam&password=hunter22\0",
+            "42[\"x\",\"ghp_abcdefghijklmnopqrstuvwxyz0123\"]",
+        ];
+        for payload in cases {
+            let mut r = Redactor::new();
+            let out = text_payload(&mut r, payload, false);
+            let body = as_request_body(payload);
+            for secret in ["hunter22", "ghp_abcdefghijklmnopqrstuvwxyz0123"] {
+                if !body.contains(secret) {
+                    assert!(
+                        !out.contains(secret),
+                        "{payload:?} => {out:?} (as a body: {body:?})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_payload_cut_short_loses_the_value_it_was_cut_in() {
+        let mut r = Redactor::new();
+        let mut p = json!({"requestId": "1", "response": {"opcode": 1, "stepcastCut": true, "payloadLength": 90000,
+            "payloadData": r#"{"items":[{"id":1,"name":"a"}],"session":"q8Zr4Lm"#}});
+        let _ = r.redact_cdp_event("Network.webSocketFrameReceived", &mut p);
+        let out = p["response"]["payloadData"].as_str().unwrap();
+        assert!(!out.contains("q8Zr4Lm"), "{out}");
+        assert!(serde_json::from_str::<Value>(out).is_ok(), "closed again: {out}");
+        assert_eq!(p["response"]["payloadLength"], 90000);
+
+        // One longer than the extension sends is cut here.
+        let long = format!(
+            r#"{{"filler":"{}","token":"q8Zr4LmN2pXv7TkW9sYb"}}"#,
+            "x ".repeat(MAX_PAYLOAD)
+        );
+        let mut p = json!({"requestId": "1", "response": {"opcode": 1, "payloadData": long}});
+        let _ = r.redact_cdp_event("Network.webSocketFrameReceived", &mut p);
+        let out = p["response"]["payloadData"].as_str().unwrap();
+        assert!(out.encode_utf16().count() <= MAX_PAYLOAD + 2, "{}", out.len());
+        assert!(!out.contains("q8Zr4LmN2pXv7TkW9sYb"));
+        assert_eq!(p["response"]["stepcastCut"], true);
+        assert_eq!(p["response"]["payloadLength"], long.len());
+    }
+
+    #[test]
+    fn a_secret_seen_in_a_frame_is_remembered_elsewhere() {
+        let mut r = Redactor::new();
+        let _ = sent(&mut r, r#"{"type":"auth","token":"Q8zr4LmN2pXv7TkW9sYbHcJ"}"#);
+        let mut later =
+            json!({"type": "log", "args": [{"type": "string", "value": "got Q8zr4LmN2pXv7TkW9sYbHcJ back"}]});
+        let _ = r.redact_cdp_event("Runtime.consoleAPICalled", &mut later);
+        assert!(!later.to_string().contains("Q8zr4LmN2pXv7TkW9sYbHcJ"), "{later}");
+    }
+
+    #[test]
+    fn a_redactor_that_masks_nothing_keeps_frames_as_they_came() {
+        let mut off = Redactor::off();
+        let mut p = json!({"requestId": "1", "response": {"opcode": 1, "payloadData": "{\"password\":\"hunter22\"}"}});
+        let before = p.clone();
+        assert_eq!(
+            off.redact_cdp_event("Network.webSocketFrameSent", &mut p),
+            Verdict::Keep
+        );
+        assert_eq!(p, before);
+    }
+}

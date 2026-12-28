@@ -9,7 +9,7 @@
 //! start with `_` are stepcast's (and Chrome's, for `_initiator`,
 //! `_priority`, `_resourceType` and `_transferSize`).
 
-use super::model::{Headers, Recording, Request, ResponseBody};
+use super::model::{Headers, MessageKind, Recording, Request, ResponseBody};
 use crate::mcp::session_view::iso8601;
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Value, json};
@@ -352,6 +352,16 @@ fn entry_with(request: &Request, with_text: bool) -> Value {
     if headers_omitted > 0 {
         left_out.push(format!("{headers_omitted} headers were left out"));
     }
+    if let Some(socket) = detail.and_then(|d| d.socket.as_deref()) {
+        entry["_webSocketMessages"] = websocket_messages(socket);
+        if let Some(note) = detail.and_then(super::model::socket_note) {
+            let mut note = note.trim_end_matches('.').to_owned();
+            if let Some(first) = note.get_mut(..1) {
+                first.make_ascii_lowercase();
+            }
+            left_out.push(note);
+        }
+    }
     if !left_out.is_empty() {
         entry["comment"] = json!(format!("stepcast: {}.", left_out.join("; ")));
     }
@@ -362,6 +372,38 @@ fn entry_with(request: &Request, with_text: bool) -> Value {
         entry["_canceled"] = json!(true);
     }
     entry
+}
+
+/// A socket's messages as Chrome's HAR export writes them (`type` send or
+/// receive, `time` in seconds since the epoch, `opcode`, `data`), with
+/// `_size` and `_cut` of stepcast's. A binary frame's bytes are not
+/// recorded: its `data` is empty. Frame errors are not messages; the
+/// report shows them from its own rows.
+fn websocket_messages(socket: &super::model::Socket) -> Value {
+    let messages: Vec<Value> = socket
+        .messages
+        .iter()
+        .filter(|m| m.kind != MessageKind::Error)
+        .map(|m| {
+            let mut message = json!({
+                "type": m.kind.label(),
+                "time": m.at / 1000.0,
+                "opcode": m.opcode,
+                "data": m.data.as_deref().unwrap_or_default(),
+            });
+            if let Some(size) = m.size {
+                message["_size"] = json!(size);
+            }
+            if m.cut {
+                message["_cut"] = json!(true);
+            }
+            if m.data.is_none() && m.opcode == 1 {
+                message["_omitted"] = json!(true);
+            }
+            message
+        })
+        .collect();
+    json!(messages)
 }
 
 /// `93.184.216.34` of `93.184.216.34:443`, `::1` of `[::1]:8080`.

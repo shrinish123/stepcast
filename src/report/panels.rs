@@ -6,7 +6,9 @@
 //! missing when one is.
 
 use super::har;
-use super::model::{ConsoleMessage, ConsoleSource, Entry, Recording, Request, ResponseBody, Target};
+use super::model::{
+    ConsoleMessage, ConsoleSource, Entry, MessageKind, Recording, Request, ResponseBody, Target, socket_note,
+};
 use super::view::{describe_step, status_label};
 use crate::protocol::{Millis, Navigation};
 use base64::Engine;
@@ -248,7 +250,28 @@ fn network_row(rec: &Recording, index: usize, r: &Request, start: Millis) -> Val
         "bodyCut": r.detail.as_ref().is_some_and(|d| d.body_cut),
         "responseNote": response_note(rec, r),
         "timingNote": timing_note(r),
+        "ws": socket_row(r, start),
     })
+}
+
+/// What the Messages tab of a WebSocket shows beside the messages its HAR
+/// entry has (`_webSocketMessages`): the recording's start, to place them
+/// (`t0`, ms since the epoch), the frame errors, and why messages are
+/// missing (`note`). `None` for other requests.
+fn socket_row(r: &Request, start: Millis) -> Option<Value> {
+    let detail = r.detail.as_ref()?;
+    let socket = detail.socket.as_deref()?;
+    let errors: Vec<Value> = socket
+        .messages
+        .iter()
+        .filter(|m| m.kind == MessageKind::Error)
+        .map(|m| json!({"at": ms(m.at, start), "text": m.data}))
+        .collect();
+    Some(json!({
+        "t0": start,
+        "errors": errors,
+        "note": socket_note(detail),
+    }))
 }
 
 /// Why the response body is not in the report, or `None` when it is.

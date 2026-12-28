@@ -22,6 +22,9 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
+mod socket;
+pub use socket::{MAX_MESSAGES, MAX_MESSAGES_KEPT, Message, MessageKind, Socket, socket_note};
+
 /// Page changes this close together, with nothing between them, share a
 /// row: a redirect chain, a router that replaces the address it just set.
 /// Further apart, each is a page the tab showed for a while.
@@ -507,6 +510,8 @@ pub struct RequestDetail {
     pub wire_request_headers: Option<Headers>,
     /// The response headers as they came, `Set-Cookie` included.
     pub wire_response_headers: Option<Headers>,
+    /// A WebSocket's messages; `None` for other requests.
+    pub socket: Option<Box<Socket>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -731,8 +736,10 @@ pub struct RecordingBuilder {
     /// Listed requests that kept their detail, by Chrome request ID, for a
     /// response body that comes after the request finished.
     listed_ids: HashMap<String, usize>,
-    /// Bytes of bodies kept so far; see [`MAX_BODIES`].
+    /// Bytes of bodies kept so far, WebSocket messages' included; see [`MAX_BODIES`].
     body_chars: usize,
+    /// WebSocket messages kept so far, of every socket; see [`MAX_MESSAGES_KEPT`].
+    messages_kept: usize,
     /// The response bodies kept so far, by hash: one kept again costs nothing.
     body_hashes: std::collections::HashSet<u64>,
     /// Open `console.group`s.
@@ -1014,6 +1021,7 @@ impl RecordingBuilder {
         }
         match method {
             "Target.notRecorded" => self.not_recorded(t, params),
+            m if m.starts_with("Network.webSocket") => self.socket_event(t, m, params),
             "Network.requestWillBeSent" => self.request_started(t, params),
             "Network.responseReceived" => {
                 if let Some(request) = self.open_request(params) {
@@ -1441,7 +1449,8 @@ impl RecordingBuilder {
         let totals = &mut self.recording.totals;
         totals.requests += 1;
         let failed = request.failed();
-        let pending = !failed && request.finished_at.is_none();
+        // A socket still open is answered, not waiting.
+        let pending = !failed && request.finished_at.is_none() && !request.is_open_socket();
         totals.failed_requests += usize::from(failed);
         totals.pending_requests += usize::from(pending);
         let (kept, listed, detailed) = if failed {

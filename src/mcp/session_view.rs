@@ -713,6 +713,17 @@ const MAX_BODY: usize = 8_000;
 /// request body are kept only for the first [`DETAILED_REQUESTS`] failed and
 /// other requests; the result says when they were not.
 pub fn request_detail(loaded: &Loaded, index: usize, request: &Request) -> Value {
+    request_detail_from(loaded, index, request, 0)
+}
+
+/// Longest message payload in `get_request`, in bytes; `export_har` has
+/// them as recorded (the model kept 64 KiB of each).
+const MAX_MESSAGE: usize = 2_000;
+
+/// [`request_detail`], with a WebSocket's messages from `message_offset`
+/// on: as many as fit, each payload cut at [`MAX_MESSAGE`] bytes, and where
+/// the next page of them starts.
+pub fn request_detail_from(loaded: &Loaded, index: usize, request: &Request, message_offset: usize) -> Value {
     let headers = |headers: &Headers| -> Vec<Value> {
         headers
             .list
@@ -776,6 +787,41 @@ pub fn request_detail(loaded: &Loaded, index: usize, request: &Request) -> Value
     if let Some(shown) = &shown_body {
         left = left.saturating_sub(wire_size(&json!(shown)));
     }
+    let socket = detail.and_then(|d| d.socket.as_deref());
+    let mut messages_cut = false;
+    if let Some(socket) = socket {
+        let mut room = left.saturating_sub(kept);
+        let mut shown = Vec::new();
+        for (i, m) in socket.messages.iter().enumerate().skip(message_offset) {
+            let data = m.data.as_deref().map(|d| clip(d, MAX_MESSAGE));
+            let message = json!({
+                "index": i,
+                "t_ms": offset(loaded, m.at),
+                "direction": m.kind.label(),
+                "opcode": m.opcode,
+                "size": m.size,
+                "data": data,
+                "data_cut": m.cut || data.as_deref() != m.data.as_deref(),
+            });
+            let size = wire_size(&message) + 2;
+            if size > room {
+                break;
+            }
+            room -= size;
+            left = left.saturating_sub(size);
+            messages_cut |= m.cut || data.as_deref() != m.data.as_deref();
+            shown.push(message);
+        }
+        let next = message_offset.saturating_add(shown.len());
+        result["messages"] = json!(shown);
+        result["messages_total"] = json!(socket.messages.len());
+        result["messages_next_offset"] = if next < socket.messages.len() {
+            json!(next)
+        } else {
+            Value::Null
+        };
+        result["messages_left_out"] = json!(socket.left_out());
+    }
     let url_cut = url != request.url;
     let body_cut = shown_body.as_deref() != body;
     result["url"] = json!(url);
@@ -810,6 +856,26 @@ pub fn request_detail(loaded: &Loaded, index: usize, request: &Request) -> Value
     }
     if url_cut || body_cut {
         note.push_str("The URL or body was cut short here; export_har has them as recorded. ");
+    }
+    if let Some(socket) = socket {
+        if !result["messages_next_offset"].is_null() {
+            note.push_str(
+                "More WebSocket messages follow: call get_request again with message_offset set \
+                 to messages_next_offset. ",
+            );
+        }
+        if messages_cut {
+            note.push_str(&format!(
+                "Message payloads are cut at {MAX_MESSAGE} bytes here; export_har has them as recorded \
+                 (_webSocketMessages). "
+            ));
+        }
+        if socket.left_out() > 0 {
+            note.push_str(&format!(
+                "{} messages of this socket were not recorded, past the recording's limits. ",
+                socket.left_out()
+            ));
+        }
     }
     note.push_str(&format!("Response bodies are not recorded. {UNTRUSTED_NOTE}"));
     result["note"] = json!(note);
