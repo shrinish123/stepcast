@@ -1,0 +1,92 @@
+[auth] token refreshed in 182ms
+[auth] token expires in 3599s
+[auth] token ttl: 3600
+[auth] token exp: 1798339153 iat: 1798335553
+[auth] token alg: RS256 kid: 2026-12-key
+[auth] token iss: https://login.example.com/ aud: api://default
+[auth] token signed RS256
+[auth] token validated v2 endpoint
+[auth] id token decoded, sub: auth0|65a1
+[auth] access token length: 1184
+[auth] token size: 2048 bytes
+[auth] token version: 2.0
+[auth] token source: localStorage
+[auth] token provider: okta_v2
+[auth] token refreshed 1.5s before expiry
+[auth] token refreshed x2 in a row
+[auth] token refreshed #3
+[auth] token fetched 1.2KB
+[auth] token received HTTP/1.1 200
+[auth] token cached until 2026-12-28T10:00:00Z
+[auth] token issued v2
+[auth] password length: 12
+[auth] password policy: min8 upper1 digit1
+[auth] password strength: 3/4
+[auth] password attempts: 1024 total today
+[auth] password hashed bcrypt cost 10
+[auth] otp sent to +91******3210
+[auth] otp sent via sms in 1.2s
+[auth] otp expired after 300s
+[auth] otp length: 6
+[auth] pin length: 4
+[ws] code 1006 abnormal closure, reconnecting
+code 1001: going away
+code: 10061 connection refused
+the code 1234 is deprecated, use 5678
+new code 2048 deployed to prod
+code 4096 bytes written
+code 2026 release notes
+Error code 1234: rate limited
+WebSocket closed with code 1006
+[msal] credentials provider aws_sso
+[aws-sdk] credentials provider: fromCognitoIdentityPool
+[aws-sdk] credentials file ~/.aws/credentials not found
+[aws-sdk] credentials region us-east-1
+[aws-sdk] credentials profile prod-eu
+[aws-sdk] credentials chain #3 resolved
+[aws-sdk] credentials source env_vars
+[aws-sdk] credentials loaded from cache
+[aws-sdk] credentials expire 2026-12-28T11:00:00Z
+creds cache v2 hit
+cred helper git-credential-osxkeychain
+credentials type oauth2
+credentials manager v2.1 ready
+credentials loader 1.2.3
+creds store /tmp/creds.json
+seed data for every user and order from the main table now again
+seed users from the fixture file then start the app and run tests
+Seed accounts created for every tenant with default roles and sample orders today
+seed products into the local cache before the first sync runs each night
+seed loaded 12 users
+seed: 42
+seeding database...
+db seed complete in 340ms
+columns: id,name,password,created_at
+fields: email,password,password_confirmation
+headers: authorization,content-type,x_request_id
+password,8
+otp,6
+pin,4
+token,1,2,3
+secret,42
+token_type,bearer
+scope,openid profile
+user %s logged in from %s ana 10.0.0.1
+password reset requested for %s ana@x.test
+token refreshed for %s in %dms ana 120
+session created sess_abc
+secret updated v3
+key generated RSA-2048
+key rotated kid-2026-12
+password hint: dog's name
+token audience: api.example.com
+[firebase] auth/id-token-expired
+[firebase] token refreshed at 10:00:00
+[supabase] session refreshed: expires_at=1798339153
+[sw] token refresh scheduled in 300 s
+[sw] cache hit /api/token
+password changed successfully
+password changed 2 days ago
+token expired: please sign in again
+otp sent: check your phone
+code 42

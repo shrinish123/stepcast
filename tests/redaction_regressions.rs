@@ -791,3 +791,134 @@ fn worker_console_shapes_from_issue_105() {
         assert_eq!(log(text), text);
     }
 }
+
+/// Review of #129: ordinary worker log lines (auth libraries, the AWS SDK,
+/// WebSocket close codes, seeding) that main keeps are kept.
+#[test]
+fn ordinary_worker_lines_from_review_129_are_kept() {
+    for line in include_str!("fixtures/worker_ordinary_lines.txt").lines() {
+        let mut params = json!({"entry": {"source": "worker", "level": "info", "text": line}});
+        let mut redactor = Redactor::new();
+        let _ = redactor.redact_cdp_event("Log.entryAdded", &mut params);
+        assert_eq!(params["entry"]["text"], line);
+        assert_eq!(redactor.count(), 0, "{line}");
+    }
+}
+
+/// Review of #129: the shapes masked in a worker's console text, in a page's
+/// console call, where each argument is exactly one value.
+#[test]
+fn page_console_shapes_from_review_129() {
+    let call = |args: &[Value]| {
+        let args: Vec<Value> = args
+            .iter()
+            .map(|arg| match arg {
+                Value::String(text) => string_arg(text),
+                Value::Number(n) => json!({"type": "number", "value": n, "description": n.to_string()}),
+                other => other.clone(),
+            })
+            .collect();
+        console(Value::Array(args))
+    };
+    let shown = |out: &Value| -> Vec<String> {
+        out["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| {
+                arg["value"]
+                    .as_str()
+                    .map_or_else(|| arg["value"].to_string(), str::to_string)
+            })
+            .collect()
+    };
+    let seed = "abandon ability able about above absent absorb abstract absurd abuse access accident";
+    for (args, masked) in [
+        (
+            vec![
+                json!("user %s logged in with password %s"),
+                json!("ana"),
+                json!("hunter2"),
+            ],
+            vec![2],
+        ),
+        (
+            vec![
+                json!("user %o logged in with password %o"),
+                json!("ana"),
+                json!("hunter2"),
+            ],
+            vec![2],
+        ),
+        (
+            vec![json!("logged in with password %s"), json!("hunter2")],
+            vec![1],
+        ),
+        (
+            vec![json!("password for %s is %s"), json!("ana"), json!("hunter2")],
+            vec![2],
+        ),
+        (
+            vec![json!("Password for user %s: %s"), json!("ana"), json!("hunter2")],
+            vec![2],
+        ),
+        (
+            vec![
+                json!("setting password for %s to %s"),
+                json!("ana"),
+                json!("hunter2"),
+            ],
+            vec![2],
+        ),
+        (
+            vec![json!("token for %s: %s"), json!("ana"), json!("abc123def456")],
+            vec![2],
+        ),
+        (
+            vec![json!("login %s / %s"), json!("ana"), json!("hunter2")],
+            vec![2],
+        ),
+        (
+            vec![json!("signing in %s:%s"), json!("ana"), json!("hunter2")],
+            vec![2],
+        ),
+        (vec![json!("token refreshed %s"), json!("abc123def456")], vec![1]),
+        (vec![json!("otp sent: %s"), json!(482913)], vec![1]),
+        (vec![json!("otp sent:"), json!(482913)], vec![1]),
+        (vec![json!("token refreshed"), json!("abc123def456")], vec![1]),
+        (vec![json!("creds"), json!("ana"), json!("hunter2")], vec![1, 2]),
+        (vec![json!("code"), json!("482913")], vec![1]),
+        (vec![json!("seed"), json!(seed)], vec![1]),
+        (vec![json!("basic"), json!("YW5hOmh1bnRlcjI=")], vec![1]),
+    ] {
+        let out = call(&args);
+        let values = shown(&out);
+        for (i, value) in values.iter().enumerate() {
+            if masked.contains(&i) {
+                assert_eq!(value, MASK, "{args:?} => {values:?}");
+            } else {
+                assert_ne!(value, MASK, "{args:?} => {values:?}");
+            }
+        }
+    }
+    for args in [
+        vec![json!("the user reset their password %s"), json!("failed")],
+        vec![json!("token refreshed in %s"), json!("250ms")],
+        vec![json!("token refreshed"), json!("250ms")],
+        vec![
+            json!("user %s logged in from %s"),
+            json!("ana"),
+            json!("10.0.0.1"),
+        ],
+        vec![json!("close code"), json!(1006)],
+        vec![json!("creds"), json!("provider"), json!("aws_sso")],
+        vec![json!("seed"), json!("data for every user")],
+        vec![json!("basic"), json!("auth")],
+    ] {
+        let out = call(&args);
+        assert!(
+            !shown(&out).iter().any(|value| value == MASK),
+            "{args:?} => {out}"
+        );
+    }
+}

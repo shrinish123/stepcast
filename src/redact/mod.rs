@@ -840,6 +840,9 @@ impl Redactor {
             if method == "Log.entryAdded" && verdict == Verdict::Keep {
                 cdp::worker_console_entry(r, params);
             }
+            if verdict == Verdict::Keep {
+                cdp::late_console_entry(r, method, params);
+            }
             verdict
         })
     }
