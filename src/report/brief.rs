@@ -61,7 +61,7 @@ pub fn brief(rec: &Recording, session: Option<&str>) -> String {
         out.push('\n');
     }
     if !rec.url.is_empty() {
-        let _ = writeln!(out, "- Page: {}", plain(&rec.url, MAX_LINE));
+        let _ = writeln!(out, "- Page: {}", code(&rec.url));
     }
     if let Some(browser) = browser(rec) {
         let _ = writeln!(out, "- Browser: {browser}");
@@ -241,7 +241,7 @@ fn requests(out: &mut String, rec: &Recording) {
             relative(r.started_at, rec.started_at),
             plain(&r.method, 20),
             plain(&status_label(r), 80),
-            plain(&r.url, MAX_LINE)
+            code(&r.url)
         );
         if let Some(body) = body_start(r) {
             let _ = writeln!(out, "  Response: {body}");
@@ -341,9 +341,17 @@ fn plain(text: &str, max: usize) -> String {
 /// - `]` before `(`, `[` or `:` (a link, an image, a reference);
 /// - `*`, and `_` and `~` not inside a word (emphasis, strikethrough);
 /// - `\` before punctuation (which it would escape itself);
-/// - `#` and `>` at the start (a heading, a quote).
+/// - `#` and `>` at the start (a heading, a quote);
+/// - the first `=` or `-` of a line of nothing else, which would make the
+///   line above it a heading (or draw a rule).
+///
+/// Addresses are not escaped here: the brief writes them as code, which no
+/// renderer turns into a link.
 fn escape(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
+    let trimmed = text.trim();
+    let underline = !trimmed.is_empty()
+        && (trimmed.chars().all(|c| c == '=' || c == ' ') || trimmed.chars().all(|c| c == '-' || c == ' '));
     let word = |c: Option<&char>| c.is_some_and(|c| c.is_alphanumeric());
     let mut out = String::with_capacity(text.len());
     for (i, &c) in chars.iter().enumerate() {
@@ -358,6 +366,7 @@ fn escape(text: &str) -> String {
             '_' | '~' => !(word(prev) && word(next)),
             '\\' => next.is_some_and(char::is_ascii_punctuation),
             '#' | '>' => i == 0,
+            '=' | '-' => underline && chars[..i].iter().all(|c| *c == ' '),
             _ => false,
         };
         if acts {
@@ -498,7 +507,7 @@ mod tests {
         let brief = brief(&rec(&records), Some("2026-12-27T20-41-10-193-t1"));
         assert!(
             brief.starts_with(&format!(
-                "{FRAMING}\n\n# Cart\n\n- Page: https://shop.test/cart\n"
+                "{FRAMING}\n\n# Cart\n\n- Page: `https://shop.test/cart`\n"
             )),
             "{brief}"
         );
@@ -520,7 +529,7 @@ mod tests {
             "{brief}"
         );
         assert!(
-            brief.contains("## Failed requests\n\n- 0.3s POST 500 https://shop.test/api/cart\n  Response: {\"error\":\"boom\"}\n"),
+            brief.contains("## Failed requests\n\n- 0.3s POST 500 `https://shop.test/api/cart`\n  Response: {\"error\":\"boom\"}\n"),
             "{brief}"
         );
         assert!(brief.contains("## Notes\n\n- 0.4s Pay does nothing\n"), "{brief}");
@@ -537,7 +546,7 @@ mod tests {
         let brief = brief(&rec(&[start()]), None);
         assert_eq!(
             brief,
-            format!("{FRAMING}\n\n# Cart\n\n- Page: https://shop.test/cart\n")
+            format!("{FRAMING}\n\n# Cart\n\n- Page: `https://shop.test/cart`\n")
         );
     }
 
@@ -560,7 +569,7 @@ mod tests {
         assert!(
             brief.starts_with(&format!(
                 "{FRAMING}\n\n# Checkout fails\n\n> Pay does nothing.\n> \\# not a heading\n\
-                 > \\<b>nor\\</b> [a\\](javascript:x)\n\n- Page: https://shop.test/cart\n"
+                 > \\<b>nor\\</b> [a\\](javascript:x)\n\n- Page: `https://shop.test/cart`\n"
             )),
             "{brief}"
         );
@@ -706,6 +715,10 @@ mod tests {
             ("# 1", r"\# 1"),
             ("![x](y)", "![x\\](y)"),
             ("<https://x.test>", r"\<https://x.test>"),
+            ("===", r"\==="),
+            ("  ---", r"  \---"),
+            ("a - b", "a - b"),
+            ("x == y", "x == y"),
         ] {
             assert_eq!(escape(text), shown, "{text}");
         }
@@ -721,7 +734,7 @@ mod tests {
         .unwrap()];
         let brief = brief(&rec(&records), None);
         assert!(
-            brief.contains(r"- Page: https://shop.test/[x\](javascript:alert(1))"),
+            brief.contains("- Page: `https://shop.test/[x](javascript:alert(1))`"),
             "{brief}"
         );
     }

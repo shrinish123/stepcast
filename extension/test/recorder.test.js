@@ -927,7 +927,7 @@ test('the replay events a page had not sent come back with the disarm, before th
   fake.chrome.scripting.executeScript = async (injection) => {
     fake.scripts.push(injection);
     // No field of the page's carries the end screenshot's covering mark.
-    if (injection.func?.name === 'foreignUncovered') return [{ frameId: 0, result: 0 }];
+    if (injection.func?.name === 'checkUncovered') return [{ frameId: 0, result: { foreign: 0, changed: 0 } }];
     return injection.func ? [{ frameId: 2, result: batch(9) }, { frameId: 0, result: batch(4) }] : [];
   };
   await recorder.stopAll();

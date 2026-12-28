@@ -2912,11 +2912,6 @@ export class Recorder {
   }
 
   /**
-   * Sends a message about `session` to the host. A session whose host has
-   * gone is dropped instead.
-   * @returns {boolean} whether the message was sent
-   */
-  /**
    * Asks the host which of `values` (what the ordinary fields of `tabId`
    * hold, before a screenshot) it would mask in a step of the tab's
    * session (src/field-mask.js covers those). Resolves to one flag a value,
@@ -2948,6 +2943,11 @@ export class Recorder {
     waiting.resolve(masked.length === waiting.count ? masked : null);
   }
 
+  /**
+   * Sends a message about `session` to the host. A session whose host has
+   * gone is dropped instead.
+   * @returns {boolean} whether the message was sent
+   */
   post(session, message) {
     // Events from enabling the domains come before the session-start.
     if (!session.announced) return false;

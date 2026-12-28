@@ -25,6 +25,26 @@ const redactToggle = document.getElementById('redact');
 const detailsBox = document.getElementById('details');
 const titleInput = document.getElementById('title');
 const descriptionInput = document.getElementById('description');
+const cutNote = document.getElementById('details-cut');
+
+/**
+ * What the report keeps of a title and a description, in characters:
+ * MAX_DETAILS_TITLE and MAX_DETAILS_DESCRIPTION in src/host/store.rs. The
+ * fields take twice as much, so a paste is redacted before it is cut; past
+ * these the popup says what will be cut, rather than lose it unsaid.
+ */
+const KEPT_TITLE = 200;
+const KEPT_DESCRIPTION = 4000;
+
+/** Says, under the fields, how much of what was typed the report keeps. */
+function noteCut() {
+  const length = (text) => Array.from(text.trim()).length;
+  const over = [];
+  if (length(titleInput.value.replace(/\s+/g, ' ')) > KEPT_TITLE) over.push(`the title to ${KEPT_TITLE}`);
+  if (length(descriptionInput.value) > KEPT_DESCRIPTION) over.push(`the description to ${KEPT_DESCRIPTION.toLocaleString('en')}`);
+  cutNote.hidden = over.length === 0;
+  cutNote.textContent = over.length === 0 ? '' : `The report cuts ${over.join(' and ')} characters.`;
+}
 
 /**
  * chrome.storage.session key of the title and description typed, with the
@@ -59,6 +79,7 @@ function restoreDraft() {
       // Not over what was typed meanwhile.
       if (typeof draft.title === 'string' && !titleInput.value) titleInput.value = draft.title;
       if (typeof draft.description === 'string' && !descriptionInput.value) descriptionInput.value = draft.description;
+      noteCut();
     })
     .catch(() => {});
 }
@@ -72,6 +93,7 @@ function saveDraft() {
 function forgetDraft() {
   titleInput.value = '';
   descriptionInput.value = '';
+  noteCut();
   chrome.storage.session?.remove(DETAILS_DRAFT).catch(() => {});
 }
 
@@ -99,6 +121,8 @@ function followRecording(state) {
 }
 titleInput.addEventListener('input', saveDraft);
 descriptionInput.addEventListener('input', saveDraft);
+titleInput.addEventListener('input', noteCut);
+descriptionInput.addEventListener('input', noteCut);
 // Enter in the title stops, as does Ctrl or Cmd+Enter in the description, which takes Enter for its lines.
 titleInput.addEventListener('keydown', (event) => {
   if (event.key === 'Enter' && !event.isComposing) {

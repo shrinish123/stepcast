@@ -48,7 +48,7 @@ beforeEach(() => {
       },
       // A page with no field of its own carrying the covering's mark, unless a test says otherwise.
       async executeScript({ func }) {
-        if (func.name === 'foreignUncovered') return [{ result: 0 }];
+        if (func.name === 'checkUncovered') return [{ result: { foreign: 0, changed: 0 } }];
         throw new Error('no script runs in this fake page');
       },
     },
@@ -107,18 +107,46 @@ test('a capture that fails is uncovered too', async () => {
   assert.equal(fake.sheets, 0);
 });
 
-test('captures that overlap share one covering, which comes off after the last', async () => {
+test('captures that overlap each have a covering of their own, which comes off after its capture', async () => {
+  const sheets = new Set();
+  chrome.scripting.insertCSS = async ({ css }) => {
+    sheets.add(css);
+  };
+  chrome.scripting.removeCSS = async ({ css }) => {
+    sheets.delete(css);
+  };
   const mask = new FieldMask();
   const first = deferred();
   const a = mask.around(3, () => first.promise);
-  const b = mask.around(3, async () => fake.sheets);
-  assert.equal(await b, 1);
-  assert.equal(fake.sheets, 1, 'still covered for the first');
+  const b = mask.around(3, async () => sheets.size);
+  // Both coverings are in: a field shows only where each leaves it out.
+  assert.equal(await b, 2);
+  await tick();
+  assert.equal(sheets.size, 1, 'still covered for the first');
   first.resolve('done');
   await a;
   await tick();
-  assert.equal(fake.sheets, 0);
-  assert.deepEqual(fake.log.map(([what]) => what), ['insert', 'remove', 'remove']);
+  assert.equal(sheets.size, 0);
+});
+
+test('a capture that overlaps another reads and asks about the fields afresh', async () => {
+  const frame = frameWith([{ name: 'search', secret: false, value: 'blue mug' }]);
+  chrome.scripting.executeScript = async ({ func, args }) => [{ frameId: 0, result: frame.run(func, args) }];
+  const host = fakeHost();
+  const mask = new FieldMask({ classify: host.classify });
+  const first = deferred();
+  const a = mask.around(3, () => first.promise);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  // The page writes a secret into the field between the two captures.
+  frame.elements[0].value = 'a secret plan';
+  const b = await mask.around(3, async () => uncovered(frame));
+  first.resolve();
+  // The first covering's mark is still on the field, but the second's is not: it stays covered by the second sheet.
+  const names = (el) => Object.keys(el.attrs);
+  assert.deepEqual(host.asked.map(([, values]) => values), [['blue mug'], ['a secret plan']]);
+  assert.equal(b.length, 1);
+  assert.equal(names(frame.elements[0]).length, 1, 'only the first covering left it out');
+  await assert.rejects(a, /changed during the capture/);
 });
 
 test('a page that does not answer in time is not captured, and is uncovered once the cover went in', async () => {
@@ -212,13 +240,13 @@ test('the capture can wait for a frame painted with the fields covered', async (
   const painted = [];
   chrome.scripting.executeScript = async (injection) => {
     if (injection.func.name === 'nextPaint') painted.push([injection.target, injection.func.name, fake.sheets, injection.injectImmediately]);
-    return [{ result: injection.func.name === 'foreignUncovered' ? 0 : true }];
+    return [{ result: injection.func.name === 'checkUncovered' ? { foreign: 0, changed: 0 } : true }];
   };
   const mask = new FieldMask();
   await mask.around(3, async () => 'captured', { waitForPaint: true });
   assert.deepEqual(painted, [[{ tabId: 3 }, 'nextPaint', 1, true]]);
   // A page that never paints (hidden) holds the capture only briefly.
-  chrome.scripting.executeScript = async ({ func }) => (func.name === 'foreignUncovered' ? [{ result: 0 }] : new Promise(() => {}));
+  chrome.scripting.executeScript = async ({ func }) => (func.name === 'checkUncovered' ? [{ result: { foreign: 0, changed: 0 } }] : new Promise(() => {}));
   const quick = new FieldMask({ paintTimeoutMs: 10 });
   assert.equal(await quick.around(3, async () => 'captured', { waitForPaint: true }), 'captured');
 });
@@ -298,6 +326,7 @@ test('a covering left by a worker that stopped mid-capture is taken off from its
   chrome.storage = {
     session: {
       async get(key) {
+        if (key === null) return { ...stored };
         return key in stored ? { [key]: stored[key] } : {};
       },
       async set(items) {
@@ -314,23 +343,26 @@ test('a covering left by a worker that stopped mid-capture is taken off from its
   const mask = new FieldMask();
   const capture = mask.around(3, () => gate.promise);
   await tick();
-  const css = stored['cover-tab-3'];
+  const [key] = Object.keys(stored);
+  assert.match(key, /^cover-tab-3-data-stepcast-uncover-[a-z0-9]+$/);
+  const css = stored[key];
   assert.match(css, /data-stepcast-uncover-[a-z0-9]+/);
   // A new worker, which knows only the note.
   await uncoverTab(3);
   assert.ok(removed.includes(css));
-  assert.equal(stored['cover-tab-3'], undefined);
+  assert.equal(stored[key], undefined);
   gate.resolve();
   await capture;
 });
 
 /** A frame of fields for the covering to ask about: `secret` says which content/fields.js finds secret. */
 function frameWith(fields) {
-  const elements = fields.map(({ name, secret, throws = false, value = '' }) => ({
+  const elements = fields.map(({ name, secret, throws = false, value = '', props = {} }) => ({
     name,
     secret,
     throws,
     value,
+    ...props,
     attrs: {},
     setAttribute(attr, value) {
       this.attrs[attr] = value;
@@ -343,8 +375,7 @@ function frameWith(fields) {
     elements,
     globals: {
       // What the injected functions keep in the frame's isolated world.
-      __stepcastRead: undefined,
-      __stepcastMarked: undefined,
+      __stepcastCovers: undefined,
       __stepcastFields: {
         mode: { showSecrets: false },
         isSecretValue: (el) => {
@@ -426,23 +457,118 @@ test('fields the host would mask, and secret ones, stay covered: the others get 
   assert.deepEqual(scripts, [
     ['readOrdinaryFields', { tabId: 3, allFrames: true }, true],
     ['uncoverFields', { tabId: 3, frameIds: [0] }, true],
-    ['foreignUncovered', { tabId: 3, allFrames: true }, true],
+    ['checkUncovered', { tabId: 3, frameIds: [0] }, true],
     ['recoverFields', { tabId: 3, allFrames: true }, true],
   ]);
 });
 
 test('the fields uncovered are exactly those the host does not mask, for every value of the shared table', async () => {
   const { values } = JSON.parse(readFileSync(new URL('../../tests/fixtures/screenshot-cover-values.json', import.meta.url), 'utf8'));
-  // Which the host masks is its own business (src/host/store.rs tests it against the steps): here, every other one.
-  const flagged = new Set(values.filter((_, i) => i % 2 === 0));
+  const collapse = (value) => value.replace(/\s+/g, ' ').trim();
+  // Each field's value as it is, and with its spaces collapsed as its step sends it.
+  const texts = values.map((value) => (collapse(value) === value ? [value] : [value, collapse(value)]));
+  // Which the host masks is its own business (src/host/store.rs tests it against the steps): here, the texts of every other value.
+  const flagged = new Set(texts.filter((_, i) => i % 2 === 0).flat());
   const frame = frameWith(values.map((value, i) => ({ name: String(i), secret: false, value })));
   chrome.scripting.executeScript = async ({ func, args }) => [{ frameId: 0, result: frame.run(func, args) }];
-  const host = fakeHost((value) => flagged.has(value));
+  const host = fakeHost((text) => flagged.has(text));
   const shown = await new FieldMask({ classify: host.classify }).around(3, async () => uncovered(frame));
-  const asked = host.asked.flatMap(([, sent]) => sent);
-  // Up to the cap on how many one request asks about; the rest stay covered.
-  assert.deepEqual(asked, values.slice(0, MAX_CLASSIFY_VALUES));
-  assert.deepEqual(shown, values.slice(0, MAX_CLASSIFY_VALUES).map((value, i) => [value, i]).filter(([value]) => !flagged.has(value)).map(([, i]) => String(i)));
+  // Up to the cap on how many texts one request asks about; the fields past it stay covered.
+  const asked = [];
+  const expected = [];
+  texts.forEach((own, i) => {
+    if (asked.length + own.length > MAX_CLASSIFY_VALUES) return;
+    asked.push(...own);
+    if (!own.some((text) => flagged.has(text))) expected.push(String(i));
+  });
+  assert.deepEqual(host.asked.flatMap(([, sent]) => sent), asked);
+  assert.ok(expected.length > 50);
+  assert.deepEqual(shown, expected);
+});
+
+test('a field whose spaces its step collapses is asked about both ways', async () => {
+  const frame = frameWith([{ name: 'card', secret: false, value: '4111  1111  1111  1111' }]);
+  chrome.scripting.executeScript = async ({ func, args }) => [{ frameId: 0, result: frame.run(func, args) }];
+  const host = fakeHost((value) => value === '4111 1111 1111 1111');
+  assert.deepEqual(await new FieldMask({ classify: host.classify }).around(3, async () => uncovered(frame)), []);
+  assert.deepEqual(host.asked[0][1], ['4111  1111  1111  1111', '4111 1111 1111 1111']);
+});
+
+test('a select is asked about by the labels it shows, a list box by every option, and a number field with unreadable text stays covered', async () => {
+  const option = (label, selected = false) => ({ label, selected });
+  const frame = frameWith([
+    { name: 'select', secret: false, value: '1', props: { tagName: 'SELECT', type: 'select-one', options: [option('Card 4111 1111 1111 1111', true)], selectedOptions: [option('Card 4111 1111 1111 1111', true)] } },
+    { name: 'box', secret: false, value: 'a', props: { tagName: 'SELECT', type: 'select-multiple', multiple: true, options: [option('one', true), option('password: hunter2x', true)], selectedOptions: [] } },
+    { name: 'plain select', secret: false, value: 'x', props: { tagName: 'SELECT', type: 'select-one', options: [option('Blue'), option('Red', true)], selectedOptions: [option('Red', true)] } },
+    { name: 'number', secret: false, value: '', props: { type: 'number', validity: { badInput: true } } },
+  ]);
+  chrome.scripting.executeScript = async ({ func, args }) => [{ frameId: 0, result: frame.run(func, args) }];
+  const host = fakeHost((value) => /4111|hunter2x/.test(value));
+  assert.deepEqual(await new FieldMask({ classify: host.classify }).around(3, async () => uncovered(frame)), ['plain select']);
+  assert.deepEqual(host.asked[0][1], ['Card 4111 1111 1111 1111', 'one', 'password: hunter2x', 'Red']);
+});
+
+test('a field that changes once it is uncovered (a fill, typing) drops the shot', async () => {
+  const frame = frameWith([{ name: 'q', secret: false, value: 'blue mug' }]);
+  chrome.scripting.executeScript = async ({ func, args }) => [{ frameId: 0, result: frame.run(func, args) }];
+  const mask = new FieldMask({ classify: fakeHost().classify });
+  await assert.rejects(
+    mask.around(3, async () => {
+      // The page writes a card number in as soon as it sees the field uncovered.
+      frame.elements[0].value = '4111 1111 1111 1111';
+      return 'captured';
+    }),
+    /changed during the capture/,
+  );
+});
+
+test('a slow host uncovers nothing, so there is no mark to copy, however long it takes', async () => {
+  const frame = frameWith([
+    { name: 'date', secret: false, value: '2026-12-01', props: { type: 'date' } },
+    { name: 'q', secret: false, value: 'blue mug' },
+    { name: 'cc', secret: true, value: '4111 1111 1111 1111' },
+  ]);
+  chrome.scripting.executeScript = async ({ func, args }) => [{ frameId: 0, result: frame.run(func, args) }];
+  const classify = (_, values) => new Promise((resolve) => setTimeout(() => resolve(values.map(() => false)), 60));
+  const mask = new FieldMask({ classify, classifyTimeoutMs: 20 });
+  // A date picker needs no answer, so it shows; its frame is checked after the capture.
+  assert.deepEqual(await mask.around(3, async () => uncovered(frame)), ['date']);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(uncovered(frame), []);
+});
+
+test('a frame slow to read its fields keeps only its own covered, and the others do not wait for its answer', async () => {
+  const frames = new Map([
+    [0, frameWith([{ name: 'top', secret: false, value: 'blue mug' }])],
+    [5, frameWith([{ name: 'busy', secret: false, value: 'red mug' }])],
+  ]);
+  chrome.webNavigation = { getAllFrames: async () => [{ frameId: 0 }, { frameId: 5 }] };
+  chrome.scripting.executeScript = async ({ target, func, args }) => {
+    const [frameId] = target.frameIds ?? [0];
+    // Frame 5 is busy: it reads nothing in time.
+    if (frameId === 5 && func.name === 'readOrdinaryFields') return new Promise(() => {});
+    return [{ frameId, result: frames.get(frameId).run(func, args) }];
+  };
+  const started = Date.now();
+  const mask = new FieldMask({ classify: fakeHost().classify, classifyTimeoutMs: 200 });
+  const shown = await mask.around(3, async () => [...frames.values()].flatMap(uncovered));
+  assert.deepEqual(shown, ['top']);
+  assert.ok(Date.now() - started < 400, `${Date.now() - started} ms`);
+  delete chrome.webNavigation;
+});
+
+test('marks sent too late to be in time for the capture are not given', async () => {
+  const frame = frameWith([{ name: 'q', secret: false, value: 'blue mug' }]);
+  const covering = `${UNCOVER_PREFIX}late`;
+  const fns = {};
+  chrome.scripting.executeScript = async ({ func, args }) => {
+    fns[func.name] = func;
+    return [{ frameId: 0, result: frame.run(func, args) }];
+  };
+  await new FieldMask({ classify: fakeHost().classify }).around(3, async () => 'captured');
+  frame.run(fns.readOrdinaryFields, [covering, 'input']);
+  assert.equal(frame.run(fns.uncoverFields, [covering, [0], Date.now() - 1]), 0);
+  assert.equal(frame.run(fns.uncoverFields, [covering, [0], Date.now() + 1000]), 1);
 });
 
 test('without an answer from the host, every field stays covered', async () => {
@@ -488,7 +614,8 @@ test('each frame uncovers its own fields', async () => {
   };
   const host = fakeHost();
   const shown = await new FieldMask({ classify: host.classify }).around(3, async () => [...frames.values()].flatMap(uncovered));
-  assert.deepEqual(host.asked, [[3, ['blue mug', 'red mug', 'secret']]]);
+  // Each frame is asked about on its own.
+  assert.deepEqual(host.asked, [[3, ['blue mug']], [3, ['red mug', 'secret']]]);
   assert.deepEqual(shown, ['top', 'child']);
 });
 
@@ -509,10 +636,10 @@ test('a shot is dropped when the page copied the covering’s mark onto a field 
     /gave the covering's mark to a field of its own/,
   );
   // A frame that cannot be checked in time drops the shot too, and says so.
-  chrome.scripting.executeScript = async ({ func, args }) => (func.name === 'foreignUncovered' ? new Promise(() => {}) : [{ frameId: 0, result: frame.run(func, args) }]);
+  chrome.scripting.executeScript = async ({ func, args }) => (func.name === 'checkUncovered' ? new Promise(() => {}) : [{ frameId: 0, result: frame.run(func, args) }]);
   await assert.rejects(new FieldMask({ classify: fakeHost().classify, checkTimeoutMs: 10 }).around(3, async () => 'captured'), /could not check/);
   chrome.scripting.executeScript = async ({ func, args }) => {
-    if (func.name === 'foreignUncovered') throw new Error('Frame with ID 0 was removed.');
+    if (func.name === 'checkUncovered') throw new Error('Frame with ID 0 was removed.');
     return [{ frameId: 0, result: frame.run(func, args) }];
   };
   await assert.rejects(new FieldMask({ classify: fakeHost().classify }).around(3, async () => 'captured'), /could not check/);
@@ -523,11 +650,11 @@ test('with no field uncovered there is nothing to check after the capture', asyn
   const scripts = [];
   chrome.scripting.executeScript = async ({ func, args }) => {
     scripts.push(func.name);
-    if (func.name === 'foreignUncovered') throw new Error('not expected');
+    if (func.name === 'checkUncovered') throw new Error('not expected');
     return [{ frameId: 0, result: frame.run(func, args) }];
   };
   assert.equal(await new FieldMask({ classify: fakeHost().classify }).around(3, async () => 'captured'), 'captured');
-  assert.equal(scripts.includes('foreignUncovered'), false);
+  assert.equal(scripts.includes('checkUncovered'), false);
 });
 
 test('a frame that does not read its fields in time keeps all of them covered, and one answering late uncovers none', async () => {

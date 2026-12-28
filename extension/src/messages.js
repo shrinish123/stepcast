@@ -306,7 +306,8 @@ export function details(session, t, { title, description } = {}) {
     const points = Array.from(value);
     if (points.length <= max) return value;
     const kept = points.slice(0, max).join('');
-    return (/\s/.test(points[max]) ? kept : kept.replace(/\S+$/, '')).trimEnd();
+    // Unless the word is all there is (Chinese, one long address): then a hard cut.
+    return (/\s/.test(points[max]) ? kept : kept.replace(/\S+$/, '') || kept).trimEnd();
   };
   const line = cut(text(title).replace(/\s+/g, ' ').trim(), MAX_DETAILS_TITLE);
   const body = cut(text(description).trim(), MAX_DETAILS_DESCRIPTION);

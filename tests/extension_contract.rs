@@ -313,3 +313,16 @@ fn the_classify_caps_are_the_same_on_both_sides() {
         );
     }
 }
+
+/// The popup says what the host will cut: its kept sizes are the host's.
+#[test]
+fn the_popup_says_the_sizes_the_host_keeps() {
+    use stepcast::host::store::{MAX_DETAILS_DESCRIPTION, MAX_DETAILS_TITLE};
+    const POPUP_JS: &str = include_str!("../extension/popup/popup.js");
+    for line in [
+        format!("const KEPT_TITLE = {MAX_DETAILS_TITLE};"),
+        format!("const KEPT_DESCRIPTION = {MAX_DETAILS_DESCRIPTION};"),
+    ] {
+        assert!(POPUP_JS.lines().any(|l| l.trim() == line), "{line} in popup.js");
+    }
+}

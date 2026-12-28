@@ -1065,18 +1065,23 @@ fn redact_details(redactor: &mut Redactor, title: &str, description: &str) -> (S
 
 /// `text`, trimmed, cut to `max` characters; one that was longer loses the
 /// run of non-space characters the cut went through as well, so a token cut
-/// in half is not redacted as a shorter one that no rule recognises.
+/// in half is not redacted as a shorter one that no rule recognises. Text
+/// with no space before the cut (Chinese or Japanese, one long address) is
+/// cut at `max` instead, rather than to nothing.
 pub fn cut_between_words(text: &str, max: usize) -> String {
     let text = text.trim();
     let Some((end, _)) = text.char_indices().nth(max) else {
         return text.to_string();
     };
     let kept = &text[..end];
-    // Cut inside a word: that word goes too.
+    // Cut inside a word: that word goes too, unless it is all there is.
     let kept = if text[end..].starts_with(char::is_whitespace) {
         kept
     } else {
-        kept.trim_end_matches(|c: char| !c.is_whitespace())
+        match kept.trim_end_matches(|c: char| !c.is_whitespace()) {
+            "" => kept,
+            words => words,
+        }
     };
     kept.trim_end().to_string()
 }
@@ -1457,7 +1462,9 @@ mod tests {
         assert_eq!(cut_between_words("one two three", 7), "one two");
         assert_eq!(cut_between_words("one two three", 8), "one two");
         assert_eq!(cut_between_words("one two three", 6), "one");
-        assert_eq!(cut_between_words("ghp_abcdefghij", 5), "");
+        // No space before the cut: a hard cut, not nothing.
+        assert_eq!(cut_between_words("ghp_abcdefghij", 5), "ghp_a");
+        assert_eq!(cut_between_words("日本語のテキスト", 3), "日本語");
         assert_eq!(cut_between_words("é é é", 3), "é é");
     }
 

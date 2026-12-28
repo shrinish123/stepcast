@@ -23,13 +23,17 @@ function popup({ draft, recording = false } = {}) {
       classList: { toggle() {} },
       closest: () => ({ classList: { toggle() {} } }),
       addEventListener: (type, fn) => {
-        listeners[type] = fn;
+        (listeners[type] ??= []).push(fn);
       },
       focus() {
         if (!node.hidden && !node.disabled) document.activeElement = node;
       },
-      click: () => listeners.click?.(),
-      key: (event) => listeners.keydown?.({ isComposing: false, preventDefault() {}, ...event }),
+      click: () => listeners.click?.forEach((fn) => fn()),
+      key: (event) => listeners.keydown?.forEach((fn) => fn({ isComposing: false, preventDefault() {}, ...event })),
+      type: (text) => {
+        node.value = text;
+        listeners.input?.forEach((fn) => fn());
+      },
     };
     // A button that is disabled or hidden loses focus to the page, as in Chrome.
     for (const key of ['disabled', 'hidden']) {
@@ -44,7 +48,7 @@ function popup({ draft, recording = false } = {}) {
     }
     return node;
   };
-  const nodes = Object.fromEntries(['status', 'report', 'start', 'stop', 'video', 'redact', 'details', 'title', 'description'].map((id) => [id, element(id)]));
+  const nodes = Object.fromEntries(['status', 'report', 'start', 'stop', 'video', 'redact', 'details', 'title', 'description', 'details-cut'].map((id) => [id, element(id)]));
   document.getElementById = (id) => nodes[id];
   const state = { connected: true, recording, recordings: recording ? ['s1'] : [], tabs: [] };
   /** Each start is a new recording, with a session id of its own. */
@@ -206,4 +210,19 @@ test('the draft stays while the recording gains or loses a tab, and goes with it
   await settle();
   assert.equal(nodes.title.value, '');
   assert.equal(session.has('stopDetails'), false);
+});
+
+test('past what the report keeps, the popup says what it will cut', async () => {
+  const { nodes } = popup({ recording: true });
+  await settle();
+  nodes.title.type('x'.repeat(200));
+  assert.equal(nodes['details-cut'].hidden, true);
+  nodes.title.type('x'.repeat(201));
+  assert.equal(nodes['details-cut'].hidden, false);
+  assert.equal(nodes['details-cut'].textContent, 'The report cuts the title to 200 characters.');
+  nodes.description.type('y'.repeat(4001));
+  assert.equal(nodes['details-cut'].textContent, 'The report cuts the title to 200 and the description to 4,000 characters.');
+  nodes.title.type('short');
+  nodes.description.type('');
+  assert.equal(nodes['details-cut'].hidden, true);
 });
