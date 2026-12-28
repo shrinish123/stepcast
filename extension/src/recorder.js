@@ -3092,11 +3092,13 @@ export class Recorder {
    */
   async capture(session, stale = () => false, { classifyMs } = {}) {
     const { tabId } = session.target;
-    const covered = (take, options) => {
+    const covered = async (take, options) => {
       if (session.redact) return this.mask.around(tabId, take, { ...options, stale, classifyMs });
       // Nothing to cover, but a step's screenshot a later step overtook still would show that step's page.
       if (stale()) throw new FieldsUncovered(OVERTAKEN);
-      return take();
+      const shot = await take();
+      if (stale()) throw new FieldsUncovered(OVERTAKEN);
+      return shot;
     };
     const visible = () =>
       this.visibleTab.capture(tabId, captureParams(), this.timeouts.shot, (take) => covered(take, { waitForPaint: true, required: true }));

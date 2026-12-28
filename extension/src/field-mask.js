@@ -678,7 +678,7 @@ export class FieldMask {
       () => UNSCRIPTABLE,
     );
     const ready = inserted.then(async (how) => {
-      if (how === COVERED) await withTimeout(classified, budgetMs + 50, 'classifying the fields timed out').catch(() => {});
+      if (how === COVERED) await withTimeout(classified, budgetMs + 10, 'classifying the fields timed out').catch(() => {});
       return how;
     });
     try {
@@ -701,6 +701,8 @@ export class FieldMask {
       // Covering may take a while (a slow host): a step's capture that a later step overtook meanwhile is not taken.
       if (options.stale?.()) throw new FieldsUncovered(OVERTAKEN);
       const shot = await capture();
+      // And one a later step came during: the picture may show that step's page.
+      if (options.stale?.()) throw new FieldsUncovered(OVERTAKEN);
       // Every frame sent its marks, however slow the host was: a page that
       // saw one come may have copied it on. And every frame's document.
       if (covered === COVERED) await this.check(tabId, name, [...marked], before);
