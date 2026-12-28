@@ -325,10 +325,16 @@
   .replay-stage .replayer-wrapper { transform-origin: 0 0; }
   .replay-stage iframe { display: block; border: 0; background: #ffffff; }
   /* The controls under a player: its position bar, then one row of buttons. */
-  .replay-controls, .video-controls { display: grid; gap: 4px; padding: 8px var(--space-panel-x) 10px; border-top: 1px solid var(--color-outline-variant); }
+  /* The controls fit the player's own width (the divider changes it, not
+     only the window's): a container for the rules below. */
+  .replay-controls, .video-controls { container: player-controls / inline-size; display: grid; gap: 4px; padding: 8px var(--space-panel-x) 10px; border-top: 1px solid var(--color-outline-variant); }
   .replay-controls[hidden], .video-controls[hidden] { display: none; }
   :root.scripted .replay-controls[hidden], :root.scripted .video-controls[hidden] { display: grid; visibility: hidden; }
-  .player-row { display: flex; align-items: center; gap: 4px 8px; min-width: 0; }
+  /* Buttons keep their size; when the row runs out of room it wraps, the
+     speed, link and full screen buttons moving together, never alone. */
+  .player-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+  .player-row > *, .player-end > * { flex: none; }
+  .player-end { display: flex; align-items: center; gap: 8px; margin-left: auto; }
   .replay-play { min-width: 84px; }
   /* The problems' dots sit in a lane above the bar, clear of its thumb. */
   .replay-track { position: relative; padding: 20px 0 8px; }
@@ -348,7 +354,7 @@
   .player-problem:empty { min-width: 14px; height: 14px; margin: -7px 0 0 -7px; padding: 0; }
   .replay-time { color: var(--color-on-surface-variant); font-size: 13px; white-space: nowrap; }
   /* What the step at the playhead did, on one line; it holds its height when empty. */
-  .player-caption { flex: 1 1 0; min-width: 0; height: 20px; overflow: hidden; color: var(--color-on-surface-variant); font-size: 13px; white-space: nowrap; text-overflow: ellipsis; }
+  .player-row > .player-caption { flex: 1 1 0; min-width: 0; height: 20px; overflow: hidden; color: var(--color-on-surface-variant); font-size: 13px; white-space: nowrap; text-overflow: ellipsis; }
   /* One button that steps through the speeds; a fixed width, so the row
      never moves when its label changes. */
   .replay-speed { width: 44px; padding: 0; }
@@ -362,13 +368,17 @@
   .replay:fullscreen, .video-panel:fullscreen { display: flex; flex-direction: column; border: 0; border-radius: 0; }
   .replay:fullscreen .replay-stage { flex: 1 1 auto; width: 100%; max-height: none; aspect-ratio: auto !important; }
   .video-panel:fullscreen video { flex: 1 1 auto; min-height: 0; max-height: none; aspect-ratio: auto !important; }
-  @media (max-width: 640px) {
+  /* A narrow player: the link shows its icon only, and the caption takes
+     a line of its own rather than shrinking away. */
+  @container player-controls (max-width: 600px) {
     .player-link-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
     .player-link { width: var(--control-h-sm); padding: 0; }
+    .player-row > .player-caption { order: 1; flex-basis: 100%; }
+  }
+  /* Narrower still: Play shows its icon only. */
+  @container player-controls (max-width: 380px) {
     .replay-play { min-width: 0; width: var(--control-h-sm); padding: 0; }
     .replay-play-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-    .player-row { flex-wrap: wrap; }
-    .player-caption { order: 1; flex-basis: 100%; }
   }
   .video-panel video { display: block; width: 100%; height: auto; max-height: 70vh; background: #000; }
   /* Without a replay or a video, the screenshots in the player's place:
@@ -440,9 +450,7 @@
         <button type="button" class="button ghost sm icon-only player-next" aria-label="Next step (→)" title="Next step (→)"><span class="icon i-arrow-forward" aria-hidden="true"></span></button>
         <span class="replay-time num">0:00 / 0:00</span>
         <span class="player-caption" aria-live="off"></span>
-        <button type="button" class="button ghost sm replay-speed num" value="1" aria-label="Playback speed 1×, click to change" title="Playback speed">1×</button>
-        <button type="button" class="button ghost sm player-link" title="Copy a link that opens this report at this moment"><span class="icon i-link" aria-hidden="true"></span><span class="player-link-label">Copy link at <span class="player-link-time num">0:00</span></span></button>
-        <button type="button" class="button ghost sm icon-only player-fullscreen" aria-label="Full screen (F)" title="Full screen (F)"><span class="icon i-open-in-full" aria-hidden="true"></span></button>
+        <span class="player-end"><button type="button" class="button ghost sm replay-speed num" value="1" aria-label="Playback speed 1×, click to change" title="Playback speed">1×</button><button type="button" class="button ghost sm player-link" title="Copy a link that opens this report at this moment"><span class="icon i-link" aria-hidden="true"></span><span class="player-link-label">Copy link at <span class="player-link-time num">0:00</span></span></button><button type="button" class="button ghost sm icon-only player-fullscreen" aria-label="Full screen (F)" title="Full screen (F)"><span class="icon i-open-in-full" aria-hidden="true"></span></button></span>
       </div>
     </div>
   </section>
@@ -463,7 +471,7 @@
         <button type="button" class="button ghost sm icon-only player-prev" aria-label="Previous step (←)" title="Previous step (←)"><span class="icon i-arrow-back" aria-hidden="true"></span></button>
         <button type="button" class="button ghost sm icon-only player-next" aria-label="Next step (→)" title="Next step (→)"><span class="icon i-arrow-forward" aria-hidden="true"></span></button>
         <span class="player-caption" aria-live="off"></span>
-        <button type="button" class="button ghost sm player-link" title="Copy a link that opens this report at this moment"><span class="icon i-link" aria-hidden="true"></span><span class="player-link-label">Copy link at <span class="player-link-time num">0:00</span></span></button>
+        <span class="player-end"><button type="button" class="button ghost sm player-link" title="Copy a link that opens this report at this moment"><span class="icon i-link" aria-hidden="true"></span><span class="player-link-label">Copy link at <span class="player-link-time num">0:00</span></span></button></span>
       </div>
     </div>
     {% if !video.embedded() %}<p class="video-missing" role="alert" hidden>The video plays from {{ video.src }} beside this report, and it isn't there. Keep the two files in one folder, or rebuild the report with <code>stepcast report --embed-video</code> to put the video inside it.</p>{% endif %}
