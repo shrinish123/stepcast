@@ -463,7 +463,11 @@ took about 1.3 to 2.2 MB a minute:
 | 5 min 20 s | 10.4 MB | 146, 8.8 MB | 26.4 MB, video inside |
 | 15 min 20 s | 34.2 MB | 425, 25.9 MB | 17.7 MB, video beside it, 207 screenshots shown; 63.4 MB with `--embed-video` |
 
-A quieter page takes less, as only what changes on screen costs bytes. A report
+A quieter page takes less, as only what changes on screen costs bytes.
+`report.html` also holds the page [replay](#replay), compressed, and the replay
+counts toward the file's size as the video does: up to 32 MiB of it, so a busy
+page recorded for long can make the report up to that much larger than its
+video and screenshots alone, `--no-video` copies included. A report
 that its embedded video takes past 25 MB, the attachment limit of email and
 GitHub, says so: share a copy made with `--no-video` (12.5 MB for the 5-minute
 session above).
@@ -607,7 +611,10 @@ Limits:
   only if it is one. The page's own stylesheets come with the replay as the
   page's CSS.
 - The recorder runs in the extension's own world, apart from the page's
-  scripts, so it changes nothing the page sees. Stylesheet rules that page
+  scripts, so it changes nothing the page sees, except two attributes it sets
+  while it records and takes off at the stop: `data-stepcast-mask` on what a
+  masked `<slot>` shows, and `data-stepcast-slot-host` on a shadow host whose
+  default slot is masked. Stylesheet rules that page
   scripts insert (CSS-in-JS libraries do) are picked up by checking the page's
   stylesheets every two seconds, when their number of top-level rules
   changes; a rule replaced in place, rules inside `@media` blocks, and
