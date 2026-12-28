@@ -4,15 +4,15 @@
 
 use crate::protocol::{ControlResponse, FailedSession, RequestId};
 use std::collections::VecDeque;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Set by a `start` request as it gives up waiting. The request sets it and
 /// takes any answer that came under the lock; the host checks it and sends
 /// an answer under the lock too: an answer is either taken, or known to be
 /// late (see `Host::late_start`), never lost between the two.
 pub(crate) type GaveUp = Arc<Mutex<bool>>;
-use std::sync::mpsc::Sender;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Request IDs stay below this, JavaScript's largest exact integer, so the
 /// extension echoes them unchanged.
@@ -229,12 +229,14 @@ impl Waiting {
 
     /// Answers the `start` the extension's answer is for: the one whose ID
     /// it echoes, or, from an extension that echoes none, every one waiting.
-    /// Whether the `start` it echoes had given up without being forgotten
-    /// (its CLI request returned while the host was stuck under its lock):
-    /// such an answer comes too late, as one to an abandoned `start` does.
-    /// Requests that gave up are abandoned first (see
-    /// [`Waiting::abandon_given_up`]), so the caller finds an answer to one
-    /// with [`Waiting::take_abandoned`].
+    ///
+    /// `true` when the `start` it echoes is still registered but its request
+    /// gave up as this answer came (it set its [`GaveUp`] flag after the
+    /// prune below), or its receiver is gone: the answer is too late, as one
+    /// to an abandoned `start` is. Requests that had given up before are
+    /// abandoned first (see [`Waiting::abandon_given_up`]), so an answer to
+    /// one of those is `false` here and found with
+    /// [`Waiting::take_abandoned`].
     pub fn answer_start(&mut self, request: Option<WaitId>, response: &ControlResponse) -> bool {
         self.abandon_given_up();
         match request {
@@ -389,6 +391,35 @@ mod tests {
         };
         waiting.answer_start(Some(ids[0]), &error);
         assert_eq!(first.try_recv().unwrap(), error);
+    }
+
+    #[test]
+    fn an_answer_to_a_start_that_gave_up_is_late_and_not_sent() {
+        let (reply, answer) = mpsc::channel();
+        let gave_up: GaveUp = Arc::new(Mutex::new(true));
+        let waiter = StartWaiter {
+            id: 1,
+            reply,
+            gave_up: Some(gave_up),
+        };
+        assert!(waiter.answer(&ControlResponse::ok()));
+        assert!(answer.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_start_that_gave_up_is_abandoned_when_the_next_one_waits() {
+        let mut waiting = Waiting::default();
+        let (reply, _answer) = mpsc::channel();
+        let old = waiting.next_id();
+        let gave_up: GaveUp = Arc::default();
+        waiting.wait_for_start(old, reply, Some(gave_up.clone()));
+        *gave_up.lock().unwrap() = true;
+        let (reply, _answer) = mpsc::channel();
+        let new = waiting.next_id();
+        waiting.wait_for_start(new, reply, None);
+        assert!(waiting.start.iter().all(|w| w.id != old));
+        assert!(waiting.take_abandoned(old));
+        assert!(waiting.has_starts());
     }
 
     #[test]

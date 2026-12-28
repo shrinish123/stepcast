@@ -595,11 +595,17 @@ fn start(
     match command_within(host, outbox, id, &msg, &answer, left(), Host::abandon_start)? {
         Delivery::Answered(reply) => return Ok(reply),
         Delivery::Stuck { writing: false } => bail!("{}", busy(START_TIMEOUT)),
-        Delivery::Stuck { writing: true } => bail!(
-            "{}; the start was being sent to the extension, so it may still start recording: run \
-             `stepcast stop` if it does",
-            busy(START_TIMEOUT)
-        ),
+        Delivery::Stuck { writing: true } => {
+            // The start may have been written and answered meanwhile.
+            if let Ok(reply) = gave_up.now(|| answer.try_recv()) {
+                return Ok(reply);
+            }
+            bail!(
+                "{}; the start was being sent to the extension, so it may still start recording: \
+                 run `stepcast stop` if it does",
+                busy(START_TIMEOUT)
+            )
+        }
         Delivery::Unread {
             waited,
             writing: false,
@@ -2644,6 +2650,15 @@ mod tests {
         );
         release.send(()).unwrap();
         holder.join().unwrap();
+    }
+
+    #[test]
+    fn giving_up_takes_the_answer_under_the_flag_lock() {
+        let gave_up = GiveUp::default();
+        let flag = gave_up.0.clone();
+        let held = gave_up.now(|| matches!(flag.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+        assert!(held, "the answer was taken without the lock");
+        assert!(*flag.lock().unwrap());
     }
 
     #[test]
