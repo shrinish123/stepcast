@@ -1057,6 +1057,7 @@ fn run_ops(ops: &str) -> String {
     for op in ops {
         last = match op["k"].as_str() {
             Some("text") => r.redact_text(op["v"].as_str().unwrap_or_default()),
+            Some("body") => r.redact_body(op["v"].as_str().unwrap_or_default(), op["c"].as_str()),
             Some("cdp") => {
                 let mut v = op["v"].clone();
                 let _ = r.redact_cdp_event(op["m"].as_str().unwrap_or_default(), &mut v);
@@ -1145,4 +1146,21 @@ fn pr_83_review_5_a_remembered_value_does_not_cut_a_path_token_short_in_an_aws_e
         {"k": "cdp", "m": "Network.requestWillBeSent", "v": {"request": {"postData": "/uFqRp1AwAQIDP0d/verify/87sX-AK@IAGKZHPRWTVMMA7AQG"}}}]"#,
     );
     assert!(!out.contains("87sX") && !out.contains("uFqRp1AwAQIDP0d"), "{out}");
+}
+
+#[test]
+fn pr_83_review_6_a_variable_bound_again_to_a_password_is_remembered_as_one() {
+    // Inside `auth` first, then as a password, in another field or in the
+    // same object: remembered as a password, short or not.
+    for query in [
+        "mutation($p: String){ a: signIn(auth: {provider: $p}) { t } b: login(password: $p) { t } }",
+        "mutation($p: String){ signIn(auth: {provider: $p, password: $p}) { t } }",
+        "mutation($p: String){ b: login(password: $p) { t } a: signIn(auth: {provider: $p}) { t } }",
+    ] {
+        let mut r = Redactor::new();
+        let body = json!({"query": query, "variables": {"p": "hunter2pass"}});
+        let out = r.redact_body(&body.to_string(), Some("application/json"));
+        assert!(!out.contains("hunter2pass"), "{out}");
+        assert_eq!(r.redact_text("x hunter2pass y"), "x [redacted] y", "{query}");
+    }
 }

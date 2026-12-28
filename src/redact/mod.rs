@@ -365,32 +365,48 @@ impl Redactor {
 
     /// `masked`, what a pass of [`Self::adding`] made of `text` (a whole
     /// entry or URL) on top of `base`, what the ordinary rules made of it,
-    /// with the secret-key-shaped words of `base` masked too in an event
-    /// with an AWS access key ID, as the AWS pass at the end of the event
-    /// masks them there: a mask put in the middle of one would leave it too
-    /// short to be found. Remembered as that pass's are.
+    /// with the secret-key-shaped words masked too in an event with an AWS
+    /// access key ID, as the AWS pass at the end of the event masks them: a
+    /// mask put in the middle of one would leave it too short to be found.
+    /// The words are read in `base` (as that pass reads the entry) and in
+    /// `text` as it came (where a mask of `base` may have cut one).
+    /// Remembered as that pass's are.
     fn with_aws_words(&mut self, text: &str, base: &str, masked: Option<String>) -> Option<String> {
         let masked = masked?;
         if !self.aws_event {
             return Some(masked);
         }
-        let mut value = Value::String(base.to_string());
+        let words = self.aws_words_masked(base);
+        let mut out = match text::masked_ranges(text, &masked)
+            .and_then(|extra| text::with_masks(text, &words, extra))
+        {
+            Some(both) => both,
+            // Not aligned: the words alone, which keep what the ordinary
+            // rules and the AWS pass mask (the pass's own masks are lost).
+            None => words,
+        };
+        let raw = self.aws_words_masked(text);
+        if raw != text
+            && let Some(more) =
+                text::masked_ranges(text, &raw).and_then(|extra| text::with_masks(text, &out, extra))
+        {
+            out = more;
+        }
+        Some(out)
+    }
+
+    /// `text` with its secret-key-shaped words masked, as the AWS pass at the
+    /// end of an event masks them, remembered as that pass's are.
+    fn aws_words_masked(&mut self, text: &str) -> String {
+        let mut value = Value::String(text.to_string());
         let was = std::mem::replace(&mut self.aws_words, true);
         self.restoring(
             |r| r.adding(|r| r.mask_aws_secrets(&mut value)),
             |r| r.aws_words = was,
         );
-        let Value::String(words) = value else {
-            return Some(masked);
-        };
-        if words == base {
-            return Some(masked);
-        }
-        match text::masked_ranges(text, &masked).and_then(|extra| text::with_masks(text, &words, extra)) {
-            Some(both) => Some(both),
-            // Not aligned: the words alone, which keep what the ordinary
-            // rules and the AWS pass mask (the pass's own masks are lost).
-            None => Some(words),
+        match value {
+            Value::String(words) => words,
+            _ => text.to_string(),
         }
     }
 
@@ -1036,7 +1052,8 @@ impl Redactor {
     /// Inside an event or JSON value that holds an AWS access key ID, their
     /// texts are masked again after ([`Redactor::mask_aws_secrets`]),
     /// remembering what that finds: the masks the second reading adds there
-    /// come with the secret-key-shaped words of the first masked whole
+    /// come with the secret-key-shaped words masked whole, as read in the
+    /// first reading's output and in the text as it came
     /// ([`Self::with_aws_words`]), so none is cut short.
     ///
     /// So an entry never shows what the first reading hides, and the memory
@@ -1113,7 +1130,8 @@ impl Redactor {
         // (`mask_aws_secrets`), remembering what that finds: a mask the
         // second reading adds in the middle of a secret-key-shaped word
         // would leave it too short to be found there, so those words are
-        // masked over the text as it came too, as that pass would.
+        // masked whole, read in the first reading's output and in the text
+        // as it came.
         let merged = match self.aws_event {
             true => self.with_aws_words(text, &base, merged.filter(|out| *out != base)),
             false => merged,
@@ -2100,7 +2118,7 @@ mod tests {
     }
 
     #[test]
-    fn an_event_with_an_aws_key_id_is_read_as_before() {
+    fn an_event_with_an_aws_key_id_shows_no_more_than_before() {
         // Its texts are masked again after (40-character base64 words, as
         // the secret key that goes with the ID), remembering what that
         // finds: a mask from the second reading cutting such a word kept it
@@ -2149,7 +2167,7 @@ mod tests {
     }
 
     #[test]
-    fn a_json_value_with_an_aws_key_id_is_read_as_before() {
+    fn a_json_value_with_an_aws_key_id_shows_no_more_than_before() {
         // redact_json masks the base64 words of such a value after it, as
         // an event does: its entries must be read as they always were.
         let word = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";

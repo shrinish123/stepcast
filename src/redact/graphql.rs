@@ -18,7 +18,7 @@ use super::rules::{self, KeyContext};
 use super::url::decode_repeatedly;
 use super::{MASK, NAME_FIELDS, Redactor};
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 /// Bindings read from one document, at most: a document that binds more
@@ -38,11 +38,41 @@ pub(super) struct Bindings {
     /// The variables bound only from inside the value of an argument
     /// (`signIn(auth: {provider: $p})`), not as its value or a key of its own.
     inside: HashSet<String>,
+    /// Where each variable is in [`Self::variables`].
+    index: HashMap<String, usize>,
 }
 
 impl Bindings {
     pub(super) fn is_empty(&self) -> bool {
         self.variables.is_empty()
+    }
+
+    /// Binds `variable` to `argument`, as its value or a key of its own
+    /// (`direct`) or from inside it, unless [`MAX_BINDINGS`] are bound. A
+    /// variable bound again keeps its strongest binding: a password's
+    /// argument wins over another (`auth: {provider: $p}` then
+    /// `login(password: $p)`), and one direct binding is enough.
+    fn bind(&mut self, variable: &str, argument: &str, direct: bool) {
+        if let Some(&at) = self.index.get(variable) {
+            let bound = &mut self.variables[at].1;
+            if rules::recall_for(argument) == Recall::IfPasswordLike
+                && rules::recall_for(bound) != Recall::IfPasswordLike
+            {
+                *bound = argument.to_string();
+            }
+            if direct {
+                self.inside.remove(variable);
+            }
+            return;
+        }
+        if self.variables.len() >= MAX_BINDINGS {
+            return;
+        }
+        self.index.insert(variable.to_string(), self.variables.len());
+        self.variables.push((variable.to_string(), argument.to_string()));
+        if !direct {
+            self.inside.insert(variable.to_string());
+        }
     }
 
     /// How a value bound to `variable` (bound to `argument`) is remembered:
@@ -75,7 +105,6 @@ struct Frame<'a> {
 pub(super) fn bindings(document: &str) -> Bindings {
     let bytes = document.as_bytes();
     let mut found = Bindings::default();
-    let mut seen: HashSet<&str> = HashSet::new();
     let mut frames = vec![Frame::default()];
     // Brackets opened past [`MAX_DEPTH`], read as part of the innermost frame.
     let mut deeper = 0usize;
@@ -93,7 +122,7 @@ pub(super) fn bindings(document: &str) -> Bindings {
                     let named = string_content(document, i, end);
                     if rules::is_sensitive_key(named, KeyContext::Data) {
                         for variable in std::mem::take(&mut frame.values) {
-                            bind(&mut found, &mut seen, variable, named);
+                            found.bind(variable, named, true);
                         }
                         frame.named = Some(named.to_string());
                     }
@@ -135,14 +164,12 @@ pub(super) fn bindings(document: &str) -> Bindings {
                     // Not a variable.
                 } else if let Some(argument) = argument {
                     let direct = pending.is_some_and(|name| rules::is_sensitive_key(name, KeyContext::Data));
-                    if bind(&mut found, &mut seen, variable, argument) && !direct {
-                        found.inside.insert(variable.to_string());
-                    }
+                    found.bind(variable, argument, direct);
                 } else if pending == Some("value") {
                     match &frame.named {
                         Some(named) => {
                             let named = named.clone();
-                            bind(&mut found, &mut seen, variable, &named);
+                            found.bind(variable, &named, true);
                         }
                         None => frame.values.push(variable),
                     }
@@ -168,16 +195,6 @@ pub(super) fn bindings(document: &str) -> Bindings {
         }
     }
     found
-}
-
-/// Binds `variable` to `argument`, unless it is bound already or the
-/// document bound [`MAX_BINDINGS`]; whether it did.
-fn bind<'a>(found: &mut Bindings, seen: &mut HashSet<&'a str>, variable: &'a str, argument: &str) -> bool {
-    let new = found.variables.len() < MAX_BINDINGS && seen.insert(variable);
-    if new {
-        found.variables.push((variable.to_string(), argument.to_string()));
-    }
-    new
 }
 
 /// Where the defaults of bound variables are in `document`
@@ -521,18 +538,12 @@ impl Redactor {
             .iter()
             .any(|pair| key_is(pair, "variables") || key_is(pair, "operationName"));
         let mut found = Bindings::default();
-        let mut seen = HashSet::new();
         for pair in pairs.iter().filter(|pair| key_is(pair, "query")) {
             let document = decode_repeatedly(pair.split_once('=').map_or("", |(_, v)| v));
             if document.contains('$') && (request || is_operation(&document)) {
                 let read = bindings(&document);
-                for binding in read.variables {
-                    if found.variables.len() < MAX_BINDINGS && seen.insert(binding.0.clone()) {
-                        if read.inside.contains(&binding.0) {
-                            found.inside.insert(binding.0.clone());
-                        }
-                        found.variables.push(binding);
-                    }
+                for (variable, argument) in &read.variables {
+                    found.bind(variable, argument, !read.inside.contains(variable));
                 }
             }
         }
@@ -686,6 +697,24 @@ mod tests {
         assert_eq!(bound.recall("u", "credentials"), Recall::IfOpaque);
         assert_eq!(bound.recall("pw", "password"), Recall::IfPasswordLike);
         assert_eq!(bound.recall("n", "newPassword"), Recall::IfPasswordLike);
+    }
+
+    #[test]
+    fn a_variable_bound_again_keeps_its_strongest_binding() {
+        for document in [
+            "mutation { signIn(auth: {provider: $p}) login(password: $p) }",
+            "mutation { signIn(auth: {provider: $p, password: $p}) }",
+            "mutation { login(password: $p) signIn(auth: {provider: $p}) }",
+        ] {
+            let bound = bindings(document);
+            assert_eq!(bound.variables, [pair("p", "password")], "{document}");
+            assert_eq!(bound.recall("p", "password"), Recall::IfPasswordLike);
+        }
+        // Inside an argument, then directly bound to one that is not a
+        // password's: no longer only inside.
+        let bound = bindings("mutation { signIn(auth: {provider: $t}) verify(token: $t) }");
+        assert_eq!(bound.variables, [pair("t", "auth")]);
+        assert_eq!(bound.recall("t", "auth"), rules::recall_for("auth"));
     }
 
     #[test]
