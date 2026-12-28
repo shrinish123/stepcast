@@ -115,3 +115,23 @@ test('a row that grows moves the list at the next frame, not inside the observer
   for (const fn of frames.splice(0)) fn();
   assert.notEqual(list.element.style.height, before, 'moved at the next frame');
 });
+
+test('rows drawn by render never overlap, whatever height was guessed for them', () => {
+  const { context } = setUp();
+  const box = new FakeNode();
+  box.overflowY = 'auto';
+  box.parentElement = context.document.body;
+  // Rows 60 px high, guessed at 25 px: drawn and measured in the same render.
+  const build = () => {
+    const node = new FakeNode();
+    node.offsetHeight = 60;
+    return node;
+  };
+  const list = context.virtualList({ build, estimate: () => 25, measure: true });
+  box.append(list.element);
+  list.setItems(Array.from({ length: 40 }, (_, i) => ({ i })));
+  const ys = list.items().map((item) => list.nodeOf(item)).filter(Boolean)
+    .map((node) => Number(/translateY\((-?[\d.]+)px\)/.exec(node.style.transform)[1])).sort((a, b) => a - b);
+  assert.ok(ys.length > 5);
+  for (let k = 1; k < ys.length; k += 1) assert.ok(ys[k] - ys[k - 1] >= 60, `row ${k} at ${ys[k]}, the one above at ${ys[k - 1]}`);
+});

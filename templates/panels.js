@@ -145,6 +145,16 @@
     }
   });
 
+  /**
+   * Scrolls the page so a pane opened by a link is in sight: on a narrow
+   * screen it is below the player, with its tabs above it.
+   */
+  function bringIntoView(paneBox) {
+    const box = paneBox.getBoundingClientRect();
+    if (box.top >= 0 && box.bottom <= window.innerHeight + 1) return;
+    (paneBox.closest('.devtools') ?? paneBox).scrollIntoView({ block: 'start' });
+  }
+
   /** Runs `fn` once the report's window.stepcast is there. */
   const whenReady = (fn) => {
     if (window.stepcast) fn(window.stepcast);
@@ -275,7 +285,23 @@
       if (!space.isConnected || space.offsetParent === null) return;
       scroller ??= findScroller();
       ensureFixed();
+      // Rows that come into sight are measured here, at once, and the list
+      // laid out again before anything is painted, so they never overlap;
+      // a few passes, as what is in sight changes with their heights.
+      for (let pass = 0; pass < 4 && draw(); pass += 1) {
+        layout();
+        place();
+        if (shift && scroller) {
+          if (scroller === window) window.scrollBy(0, shift);
+          else scroller.scrollTop += shift;
+        }
+        shift = 0;
+      }
+    };
+    /** Draws the rows in sight; true when some came in with a height other than the one guessed. */
+    const draw = () => {
       const [from, to] = viewport();
+      const fresh = [];
       const first = Math.max(0, indexAt(from) - OVERSCAN);
       const last = Math.min(items.length - 1, indexAt(to) + OVERSCAN);
       const wanted = new Set();
@@ -300,9 +326,24 @@
           space.insertBefore(node, after);
           shown.set(item, node);
           sizes?.observe(node);
+          fresh.push(node);
         }
         node.style.transform = `translateY(${tops[i]}px)`;
         node.setAttribute('aria-rowindex', String(i + 2));
+      }
+      let moved = false;
+      if (measure) {
+        const firstInSight = indexAt(from);
+        for (const node of fresh) {
+          const height = node.offsetHeight;
+          const item = node.item;
+          if (!height || item.h === height) continue;
+          const was = heightOf(item);
+          item.h = height;
+          moved = true;
+          // A row above those in sight: what is in sight stays put.
+          if (index.get(item) < firstInSight) shift += height - was;
+        }
       }
       for (const [item, node] of shown) {
         // A row with focus stays until focus leaves it.
@@ -312,6 +353,7 @@
       const chosen = active();
       const tabbable = chosen && shown.has(chosen) ? chosen : items[Math.min(items.length - 1, indexAt(from))];
       for (const [item, node] of shown) node.tabIndex = item === tabbable ? 0 : -1;
+      return moved;
     };
     const schedule = () => {
       frame ||= requestAnimationFrame(render);
@@ -386,20 +428,25 @@
         if (i < 0 || i >= items.length || space.offsetParent === null) return;
         listen();
         ensureFixed();
-        const [from, to] = viewport();
-        const height = to - from;
-        // Sticky bars above the list cover its top part.
-        const covered = Math.min(height / 3, 80);
-        if (align === 'nearest' && tops[i] >= from + covered && tops[i + 1] <= to) return;
-        let target;
-        if (align === 'nearest') target = tops[i] < from + covered ? tops[i] - covered : tops[i + 1] - height;
-        else if (align === 'third') target = tops[i] - height / 3;
-        else target = tops[i] - height / 2 + (tops[i + 1] - tops[i]) / 2;
-        const delta = target - from;
-        if (Math.abs(delta) < 1) return;
-        const behavior = smooth && Math.abs(delta) <= height ? 'smooth' : 'auto';
-        (scroller === window ? window : scroller).scrollBy({ top: delta, behavior });
-        if (behavior === 'auto') render();
+        // Rows drawn on the way are measured, which can move row `i`: aim
+        // again until it stays (a jump, not a smooth scroll, only).
+        for (let pass = 0; pass < 4; pass += 1) {
+          const [from, to] = viewport();
+          const height = to - from;
+          // Sticky bars above the list cover its top part.
+          const covered = Math.min(height / 3, 80);
+          if (align === 'nearest' && tops[i] >= from + covered && tops[i + 1] <= to) return;
+          let target;
+          if (align === 'nearest') target = tops[i] < from + covered ? tops[i] - covered : tops[i + 1] - height;
+          else if (align === 'third') target = tops[i] - height / 3;
+          else target = tops[i] - height / 2 + (tops[i + 1] - tops[i]) / 2;
+          const delta = target - from;
+          if (Math.abs(delta) < 1) return;
+          const behavior = smooth && Math.abs(delta) <= height ? 'smooth' : 'auto';
+          (scroller === window ? window : scroller).scrollBy({ top: delta, behavior });
+          if (behavior !== 'auto') return;
+          render();
+        }
       },
     };
   }
@@ -1381,7 +1428,12 @@
       node.tabIndex = on ? 0 : -1;
     };
 
-    function select(r) {
+    /**
+     * Shows `r`'s details, or none. Opened by the reader (not by the
+     * address), they get a history entry, so Back closes them.
+     */
+    function select(r, { byAddress = false } = {}) {
+      const opening = r && !state.selected;
       markSelected(state.selected, false);
       state.selected = r;
       if (!r) {
@@ -1393,6 +1445,40 @@
       pane.hidden = false;
       split.classList.add('open');
       drawPane(r);
+      if (opening && !byAddress) {
+        try {
+          history.pushState({ ...history.state, details: true }, '', location.href);
+        } catch {
+          // A page that may not change its address: Back leaves it, as before.
+        }
+      }
+      // Covering the list (a narrow panel), the details take the focus from the row under them.
+      if (opening && covers()) pane.querySelector('.dt-pane-back')?.focus({ preventScroll: true });
+    }
+    /** Whether the details cover the list: a panel too narrow for both (panels.css, 420 px). */
+    const covers = () => root.clientWidth > 0 && root.clientWidth < 420;
+    // Back from the details' entry closes them.
+    window.addEventListener('popstate', () => {
+      if (state.selected && !history.state?.details) closeDetails(false);
+    });
+
+    /** Closes the details, focus back on the row; `pop` leaves their history entry. */
+    function closeDetails(pop = true) {
+      const r = state.selected;
+      if (!r) return;
+      select(null);
+      // A request the address pointed to stays closed after a reload or Back.
+      if (location.hash === `#${r.row.id}`) setParams({}, true);
+      const i = rows.indexOf(r);
+      rows.scrollToIndex(i, 'nearest');
+      rows.render();
+      // The row, or when a filter hid it meanwhile, the row in the tab order: focus stays in the list.
+      const node = rows.nodeOf(r) ?? list.querySelector('[role="row"][tabindex="0"]');
+      if (node) {
+        node.tabIndex = 0;
+        node.focus({ preventScroll: true });
+      }
+      if (pop && history.state?.details) history.back();
     }
 
     function drawPane(r) {
@@ -1423,20 +1509,13 @@
         tabs.querySelector('[aria-selected="true"]').focus();
         event.preventDefault();
       });
-      // At the right end beside the table; a back arrow at the left when the details cover it (panels.css).
-      const close = el('button', { type: 'button', class: 'button ghost sm icon-only dt-pane-close', 'aria-label': 'Close request details', title: 'Close (Esc)' }, icon('close'), icon('arrow-back'));
-      close.addEventListener('click', () => {
-        select(null);
-        const i = rows.indexOf(r);
-        rows.scrollToIndex(i, 'nearest');
-        rows.render();
-        // The row, or when a filter hid it meanwhile, the row in the tab order: focus stays in the list.
-        const node = rows.nodeOf(r) ?? list.querySelector('[role="row"][tabindex="0"]');
-        if (node) {
-          node.tabIndex = 0;
-          node.focus({ preventScroll: true });
-        }
-      });
+      // A close button at the right end beside the table; a back arrow,
+      // first in the head and in the tab order, when the details cover it
+      // (panels.css shows one of them).
+      const close = el('button', { type: 'button', class: 'button ghost sm icon-only dt-pane-close', 'aria-label': 'Close request details', title: 'Close (Esc)' }, icon('close'));
+      const back = el('button', { type: 'button', class: 'button ghost sm icon-only dt-pane-back', 'aria-label': 'Back to the requests', title: 'Back (Esc)' }, icon('arrow-back'));
+      close.addEventListener('click', () => closeDetails());
+      back.addEventListener('click', () => closeDetails());
       const action = (name, label, text, done) => iconButton(name, label, () => copy(typeof text === 'function' ? text() : text, done));
       const actions = el('div', { class: 'dt-actions', role: 'group', 'aria-label': 'Copy' },
         action('link', 'Copy URL', entry.request.url, 'URL copied'),
@@ -1446,6 +1525,7 @@
       const status = row.state === 'ok' || row.state === 'error' ? `${r.status} ${entry.response.statusText ?? ''}`.trim() : row.state;
       pane.replaceChildren(
         el('div', { class: 'dt-pane-head' },
+          back,
           el('div', { class: 'dt-pane-title', title: entry.request.url }, masked(r.name, 'dt-name'), el('span', { class: `dt-pane-status${row.bad ? ' bad' : ''}` }, el('span', { text: entry.request.method }), el('span', { text: status }))),
           actions,
           close),
@@ -1460,7 +1540,7 @@
     paneBox.addEventListener('keydown', (event) => {
       if (event.key !== 'Escape' || !state.selected) return;
       if (event.target.matches?.('input[type="search"]') && event.target.value !== '') return;
-      pane.querySelector('.dt-pane-close')?.click();
+      closeDetails();
     });
 
     function section(title, children, { open = true, copyText } = {}) {
@@ -1611,7 +1691,8 @@
           showFilters();
           apply();
         }
-        select(r);
+        select(r, { byAddress: true });
+        bringIntoView(paneBox);
         rows.scrollToIndex(rows.indexOf(r), 'center');
         rows.render();
         return true;
@@ -2101,6 +2182,7 @@
           for (const c of contextChips) c.setAttribute('aria-pressed', String(state.context.has(c.dataset.context)));
           apply();
         }
+        bringIntoView(paneBox);
         choose(group, 'center');
         return true;
       },

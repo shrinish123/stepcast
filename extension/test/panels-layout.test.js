@@ -51,7 +51,10 @@ test('the open details pane covers a narrow panel and leaves the number and name
     assert.ok(w - pane >= 56 + 28 + 50, `table ${w - pane} at ${w}`);
   }
   // The close button turns into a back arrow at the top left only while the details cover the list.
-  assert.match(css, /@container dt-root \(max-width: (\d+)px\) \{\s*\.dt-pane-head \{[^}]*\}\s*\.dt-pane-close \{ order: -1; \}/);
+  assert.match(css, /@container dt-root \(max-width: (\d+)px\) \{\s*\.dt-pane-head \{[^}]*\}\s*\.dt-pane-back \{ display: inline-flex; \}\s*\.dt-pane-close \{ display: none; \}/);
+  // The back arrow is first in the head, so first in the tab order too, not moved there by `order`.
+  assert.match(js, /el\('div', \{ class: 'dt-pane-head' \},\n\s*back,/);
+  assert.doesNotMatch(css, /\.dt-pane-back \{ order/);
   assert.equal(Number(css.match(/@container dt-root \(max-width: (\d+)px\)/)[1]) + 1, from);
   // There, the head wraps: the back arrow and the name, then the copy buttons under them.
   const narrow = css.replace(/\/\*[\s\S]*?\*\//g, '').match(/@container dt-root \(max-width: \d+px\) \{([^@]*?)\n {2}\}/)[1];
@@ -98,5 +101,16 @@ test('Esc closes the request details from anywhere in the pane, after a search b
   const handler = js.slice(js.indexOf("paneBox.addEventListener('keydown'"), js.indexOf('function section('));
   assert.ok(handler.length > 0, 'listens on the whole pane');
   assert.match(handler, /input\[type="search"\]'\) && event\.target\.value !== ''\) return;/);
-  assert.match(handler, /\.dt-pane-close'\)\?\.click\(\)/);
+  assert.match(handler, /closeDetails\(\);/);
+});
+
+test('details the reader opens get a history entry, so Back closes them', () => {
+  assert.match(js, /if \(opening && !byAddress\) \{\n\s*try \{\n\s*history\.pushState\(\{ \.\.\.history\.state, details: true \}/);
+  assert.match(js, /addEventListener\('popstate', \(\) => \{\n\s*if \(state\.selected && !history\.state\?\.details\) closeDetails\(false\);/);
+  // Covering the list, they take the focus from the row hidden under them.
+  assert.match(js, /if \(opening && covers\(\)\) pane\.querySelector\('\.dt-pane-back'\)\?\.focus/);
+});
+
+test('the narrow-screen box is for screens only, not print', () => {
+  assert.match(css, /@media screen and \(max-width: 1099px\) \{\s*:root\.scripted \.devtools > \.panel:has/);
 });

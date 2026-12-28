@@ -1,6 +1,6 @@
   /* ── Network and console panels (templates/panels.js). They size to the
      element they are drawn into, so they work full width or docked. ── */
-  .dt-root { --dt-top: var(--nav-h, 0px); container: dt-root / inline-size; font-size: 13px; line-height: 18px; }
+  .dt-root { --dt-top: var(--nav-h, 0px); --dt-min-w: 880px; container: dt-root / inline-size; font-size: 13px; line-height: 18px; }
   /* Beside the player the pane itself scrolls; below the page's bar otherwise. */
   .with-media > .devtools .dt-root { --dt-top: 0px; }
   /* Wide: one line, the search giving way first. Beside the player: the
@@ -63,14 +63,14 @@
   /* Number, kind, Name, Method, Status, Domain, Type, Size, Time,
      Waterfall: every column at every width; a narrow pane scrolls the
      table sideways. */
-  .dt-table { --dt-cols: 56px 28px minmax(180px, 1fr) 76px 64px minmax(120px, 180px) 80px 72px 64px minmax(140px, 16%); --dt-min-w: 880px; }
+  .dt-table { --dt-cols: 56px 28px minmax(180px, 1fr) 76px 64px minmax(120px, 180px) 80px 72px 64px minmax(140px, 16%); }
   .dt-head-box { position: sticky; top: calc(var(--dt-top) + var(--dt-toolbar-h, 0px)); z-index: 2; background: var(--color-surface-container-low); }
   .dt-table .dt-row, .dt-table .dt-vspace { min-width: var(--dt-min-w); }
   /* The pane scrolls sideways (the table is wider): the filters stay put.
      Their box is as wide as the table, so the toolbar, as wide as the pane
      (100cqw), can stick at the left edge however far the table scrolls. */
   .dt-toolbar-box { position: sticky; top: var(--dt-top); z-index: 3; }
-  .dt-root:has(> .dt-split:not(.open)) > .dt-toolbar-box { width: max(100%, 880px); }
+  .dt-root:has(> .dt-split:not(.open)) > .dt-toolbar-box { width: max(100%, var(--dt-min-w)); }
   .dt-toolbar-box > .dt-toolbar { position: sticky; top: auto; left: 0; width: 100cqw; }
   /* With the details open, the number and the name only, beside them. */
   .dt-split.open .dt-table { --dt-cols: 56px 28px minmax(0, 1fr); --dt-min-w: 0px; }
@@ -134,14 +134,15 @@
   .dt-pane-title { min-width: 0; flex: 1; }
   .dt-pane-title .dt-name { font-size: 14px; }
   .dt-actions { display: flex; flex: 0 1 auto; flex-wrap: wrap; gap: 2px; }
-  .dt-pane-close .i-arrow-back { display: none; }
+  /* Beside the list: a close button at the top right. Covering it: a back
+     arrow at the top left, first in the head and the tab order. */
+  .dt-pane-back { display: none; }
   @container dt-root (max-width: 419px) {
     .dt-pane-head { flex-wrap: wrap; row-gap: 4px; }
-    .dt-pane-close { order: -1; }
+    .dt-pane-back { display: inline-flex; }
+    .dt-pane-close { display: none; }
     .dt-pane-head > .dt-pane-title { flex: 1 1 calc(100% - 48px); }
     .dt-pane-head > .dt-actions { flex-basis: 100%; margin-left: 0; }
-    .dt-pane-close .i-close { display: none; }
-    .dt-pane-close .i-arrow-back { display: inline-flex; }
   }
   .dt-initiator { display: inline-flex; flex-wrap: wrap; gap: 0 8px; }
   .dt-pane-status { display: flex; gap: 8px; font-size: 12px; color: var(--color-on-surface-muted); }
@@ -335,8 +336,11 @@
   .dt-pane-status > * { white-space: nowrap; }
   @container dt-pane (max-width: 399px) {
     .dt-pane-head { flex-wrap: wrap; row-gap: 4px; }
-    .dt-pane-title { flex-basis: 100%; }
-    .dt-actions { margin-left: auto; }
+    /* The name and the close button on the first line, at its right end;
+       the copy buttons on the next. */
+    .dt-pane-title { flex: 1 1 calc(100% - 44px); }
+    .dt-pane-close { order: 1; }
+    .dt-actions { order: 2; flex-basis: 100%; justify-content: flex-end; }
     .dt-tabs { flex-wrap: wrap; gap: 0 12px; padding: 0 12px; }
     .dt-tab { flex: none; }
   }
@@ -344,7 +348,7 @@
      lists get a box as high as the window under the pane tabs, so their
      filters and the sideways scrollbar stay in sight (panels.js sets the
      details' height from it). */
-  @media (max-width: 1099px) {
+  @media screen and (max-width: 1099px) {
     :root.scripted .devtools > .panel:has(> .dt-root[data-stepcast-panel]) { max-height: calc(100vh - var(--panel-header-h, 52px)); }
     :root.scripted .devtools > .panel > .dt-root[data-stepcast-panel] { --dt-top: 0px; }
   }
