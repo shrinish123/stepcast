@@ -2580,6 +2580,27 @@ mod tests {
     }
 
     #[test]
+    fn a_redactor_that_masks_nothing_keeps_encoded_paths_in_css_as_they_came() {
+        // The pass over encoded paths runs last in a CSS text; with
+        // redaction off it wrote a token shape it found decoded.
+        let css = "a{background:url(/k/%67hp_abcdefghijklmnopqrstuvwxyz0123/x.png)}";
+        let mut r = Redactor::off();
+        let mut page = ReplayPage::new();
+        let out = redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![
+                element(10, "style", json!({}), vec![text(11, css)]),
+                element(12, "div", json!({"style": css}), vec![]),
+            ]),
+        );
+        let body = &out["data"]["node"]["childNodes"][1]["childNodes"][1]["childNodes"];
+        assert_eq!(body[0]["childNodes"][0]["textContent"], css, "{out}");
+        assert_eq!(body[1]["attributes"]["style"], css, "{out}");
+        assert_eq!(r.count(), 0);
+    }
+
+    #[test]
     fn a_redactor_that_masks_nothing_keeps_what_was_typed_but_not_page_scripts() {
         let mut r = Redactor::off();
         let mut page = ReplayPage::new();

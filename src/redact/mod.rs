@@ -111,7 +111,11 @@ pub struct Redactor {
     /// leaves.
     #[cfg(test)]
     panic_in: Option<Reading>,
-    /// Panics caught in second readings ([`Redactor::entry`]).
+    /// And only where this says so (inside a part, in a dry run).
+    #[cfg(test)]
+    panic_if: Option<fn(&Redactor) -> bool>,
+    /// Panics caught in second readings ([`Redactor::entry`],
+    /// [`Redactor::with_additions`]).
     caught_panics: usize,
     /// Masks nothing ([`Redactor::off`]).
     off: bool,
@@ -149,6 +153,21 @@ enum Kept {
     /// With the ordinary rules' values: a word the AWS pass at the end of
     /// the event remembers there.
     AwsWord,
+}
+
+/// The flags of a [`Redactor`] its passes set and put back around what
+/// they read ([`Redactor::guarded`]).
+#[derive(Debug, Clone, Copy)]
+struct Flags {
+    aws_event: bool,
+    nesting: u8,
+    dry_run: bool,
+    churning_inside: bool,
+    adding: bool,
+    aws_words: bool,
+    in_text_entry: bool,
+    additions_wanted: bool,
+    additions_now: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -289,9 +308,10 @@ impl Redactor {
     /// runs after them, with what it masks remembered later ([`Self::adding`]).
     fn adding<T>(&mut self, pass: impl FnOnce(&mut Self) -> T) -> T {
         let was = std::mem::replace(&mut self.adding, true);
-        let out = pass(self);
-        self.adding = was;
-        out
+        // Put back also when `pass` panics: a caught panic
+        // ([`Self::with_additions`]) must not leave the rest of the event
+        // read as such a pass.
+        self.restoring(pass, |r| r.adding = was)
     }
 
     /// `masked`, what a pass of [`Self::adding`] made of `text` (a whole
@@ -307,8 +327,10 @@ impl Redactor {
         }
         let mut value = Value::String(base.to_string());
         let was = std::mem::replace(&mut self.aws_words, true);
-        self.adding(|r| r.mask_aws_secrets(&mut value));
-        self.aws_words = was;
+        self.restoring(
+            |r| r.adding(|r| r.mask_aws_secrets(&mut value)),
+            |r| r.aws_words = was,
+        );
         let Value::String(words) = value else {
             return Some(masked);
         };
@@ -317,7 +339,8 @@ impl Redactor {
         }
         match text::masked_ranges(text, &masked).and_then(|extra| text::with_masks(text, &words, extra)) {
             Some(both) => Some(both),
-            // Not aligned: the words first, then the pass's masks on what is left.
+            // Not aligned: the words alone, which keep what the ordinary
+            // rules and the AWS pass mask (the pass's own masks are lost).
             None => Some(words),
         }
     }
@@ -365,14 +388,22 @@ impl Redactor {
         let (count, hits) = (self.count, self.hits_seen);
         let search = self.memory.search_state();
         let frozen = std::mem::replace(&mut self.memory.frozen, true);
+        let flags = self.flags();
         self.additions_now = true;
+        // A panic in this reading is caught, as in an entry's second one:
+        // the entry is the ordinary reading then.
         let added = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.entry(text, &mut stages)));
-        self.additions_now = false;
+        self.set_flags(flags);
         self.memory.frozen = frozen;
         self.memory.restore_search_state(search);
         (self.count, self.hits_seen) = (count, hits);
-        let Ok(Some(added)) = added else {
-            return out;
+        let added = match added {
+            Ok(Some(added)) => added,
+            Ok(None) => return out,
+            Err(_) => {
+                self.caught_panics += 1;
+                return out;
+            }
         };
         let base = out.clone().unwrap_or_else(|| text.to_string());
         let merged = text::masked_ranges(text, &added)
@@ -472,7 +503,9 @@ impl Redactor {
         self.guarded(|r| r.headers_redacted(headers));
     }
 
-    fn headers_redacted(&mut self, headers: &mut Value) {
+    /// [`Redactor::redact_headers`] inside its guard, for the passes that read one
+    /// on the way.
+    pub(super) fn headers_redacted(&mut self, headers: &mut Value) {
         let Value::Object(map) = headers else { return };
         for (name, value) in map.iter_mut() {
             match value {
@@ -553,9 +586,10 @@ impl Redactor {
         });
     }
 
-    /// How many panics were caught in second readings ([`Redactor::entry`]),
-    /// whose entries came out as their first reading: none, unless a pass is
-    /// broken.
+    /// How many panics were caught in second readings ([`Redactor::entry`],
+    /// [`Redactor::with_additions`]), whose entries came out as their first
+    /// reading: none, unless a pass is broken. For tests and fuzzing.
+    #[doc(hidden)]
     pub fn caught_panics(&self) -> usize {
         self.caught_panics
     }
@@ -566,39 +600,62 @@ impl Redactor {
     /// host catches a panic in one event and goes on with the same redactor,
     /// and a pass that panicked did not get to clear its flag.
     ///
-    /// The outermost one then remembers what the passes of
+    /// When `run` panics, the count is put back too: the host loses that
+    /// event. The outermost one then remembers what the passes of
     /// [`Self::adding`] masked.
-    pub(super) fn guarded<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
-        let flags = (
-            self.aws_event,
-            self.nesting,
-            self.dry_run,
-            self.churning_inside,
-            self.adding,
-            self.in_text_entry,
-            self.additions_now,
-        );
+    fn guarded<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        let flags = self.flags();
+        let count = self.count;
         self.guard_depth += 1;
-        self.restoring(run, |r| {
-            (
-                r.aws_event,
-                r.nesting,
-                r.dry_run,
-                r.churning_inside,
-                r.adding,
-                r.in_text_entry,
-                r.additions_now,
-            ) = flags;
-            r.guard_depth -= 1;
-            if r.guard_depth == 0 {
-                for (value, recall, kept) in std::mem::take(&mut r.deferred) {
-                    match kept {
-                        Kept::AwsWord => r.memory.remember(&value, recall),
-                        Kept::Apart => r.memory.remember_added(&value, recall),
-                    };
-                }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut *self)));
+        self.set_flags(flags);
+        self.guard_depth -= 1;
+        if result.is_err() {
+            // The event is lost: what was masked in it is not counted.
+            self.count = count;
+        }
+        if self.guard_depth == 0 {
+            for (value, recall, kept) in std::mem::take(&mut self.deferred) {
+                match kept {
+                    Kept::AwsWord => self.memory.remember(&value, recall),
+                    Kept::Apart => self.memory.remember_added(&value, recall),
+                };
             }
-        })
+        }
+        match result {
+            Ok(value) => value,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    /// The flags passes set and put back around what they read
+    /// ([`Self::guarded`]).
+    fn flags(&self) -> Flags {
+        Flags {
+            aws_event: self.aws_event,
+            nesting: self.nesting,
+            dry_run: self.dry_run,
+            churning_inside: self.churning_inside,
+            adding: self.adding,
+            aws_words: self.aws_words,
+            in_text_entry: self.in_text_entry,
+            additions_wanted: self.additions_wanted,
+            additions_now: self.additions_now,
+        }
+    }
+
+    fn set_flags(&mut self, flags: Flags) {
+        Flags {
+            aws_event: self.aws_event,
+            nesting: self.nesting,
+            dry_run: self.dry_run,
+            churning_inside: self.churning_inside,
+            adding: self.adding,
+            aws_words: self.aws_words,
+            in_text_entry: self.in_text_entry,
+            additions_wanted: self.additions_wanted,
+            additions_now: self.additions_now,
+        } = flags;
     }
 
     /// [`Self::redact_json`] without the look for AWS keys, which the
@@ -870,7 +927,7 @@ impl Redactor {
         passes: &mut dyn FnMut(&mut Self, &str) -> Option<String>,
     ) -> Option<String> {
         #[cfg(test)]
-        if self.panic_in == Some(self.mode) {
+        if self.panic_in == Some(self.mode) && self.panic_if.is_none_or(|when| when(self)) {
             // As a pass that set its flags and did not get to put them back.
             self.nesting += 1;
             self.dry_run = true;
@@ -2108,6 +2165,137 @@ mod tests {
             let _ = r.redact_text("token=abcdef123456ghij");
             assert_eq!(r.redact_text("see abcdef123456ghij"), "see [redacted]");
         }
+    }
+
+    #[test]
+    fn a_redactor_that_masks_nothing_runs_none_of_the_added_passes() {
+        // GraphQL variables, encoded path secrets, cut name and value pairs
+        // and split AWS keys: all kept as they came, nothing counted, and
+        // nothing remembered when the event is done.
+        let mut r = Redactor::off();
+        let graphql = r#"{"query":"mutation($p: String = \"d3fault-pass\") { login(password: $p) }","variables":{"p":"hunter2"}}"#;
+        assert_eq!(r.redact_body(graphql, Some("application/json")), graphql);
+        let query =
+            "query=mutation%20%7B%20login(password%3A%20%24p)%20%7D&variables=%7B%22p%22%3A%22hunter2%22%7D";
+        assert_eq!(r.redact_query(query), query);
+        let url = format!("https://api.test/graphql?{query}");
+        assert_eq!(r.redact_url(&url), url);
+        let encoded = "https://a.test/k/%67hp_abcdefghijklmnopqrstuvwxyz0123%2F/x#/r/%67hp_abcdefghijklmnopqrstuvwxyz0123";
+        assert_eq!(r.redact_url(encoded), encoded);
+        let text = format!("see {encoded} and /u/%67hp_abcdefghijklmnopqrstuvwxyz0123/a.png");
+        assert_eq!(r.redact_text(&text), text);
+        let form = "a=1&next=/u/%67hp_abcdefghijklmnopqrstuvwxyz0123/a.png";
+        assert_eq!(r.redact_body(form, None), form);
+        let events = [
+            json!({"requestId": "1", "mimeType": "application/json", "base64Encoded": false,
+                "truncated": true, "body": r#"[{"value":"Zz9Yy8Xx7Ww6","na"#}),
+            json!({"requestId": "1", "mimeType": "application/javascript", "base64Encoded": false,
+                "body": r#"var id = "AKIAIOSFODNN7EXAMPLE"; var k = "wJalrXUtnFEMI/K7MDENG" + "/bPxRfiCYEXAMPLEKEY";"#}),
+        ];
+        for event in events {
+            let mut params = event.clone();
+            assert_eq!(
+                r.redact_cdp_event("Network.responseBody", &mut params),
+                Verdict::Keep
+            );
+            assert_eq!(params, event);
+        }
+        let mut request = json!({"requestId": "1", "request": {"url": url, "method": "POST",
+            "headers": {"Content-Type": "application/json"}, "postData": graphql}});
+        let expected = request.clone();
+        let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut request);
+        assert_eq!(request, expected);
+        assert_eq!(r.count(), 0);
+        assert!(r.memory.known_values().is_empty());
+        assert!(r.deferred.is_empty());
+    }
+
+    #[test]
+    fn a_panic_inside_a_multipart_part_leaves_its_flags_and_count_as_before() {
+        // A part is read one layer deeper (`push_part_value`): a panic there
+        // skipped putting the nesting back.
+        let mut r = Redactor::new();
+        let _ = r.redact_text("password=hunter22");
+        let count = r.count();
+        let body = "--b\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nx hunter22 y\r\n--b--\r\n";
+        let event = || {
+            json!({"requestId": "1", "request": {"url": "https://a.test/up", "method": "POST",
+                "headers": {"Content-Type": "multipart/form-data; boundary=b"}, "postData": body}})
+        };
+        r.panic_in = Some(Reading::Main);
+        r.panic_if = Some(|r| r.nesting > 0);
+        let mut lost = event();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            r.redact_cdp_event("Network.requestWillBeSent", &mut lost)
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            (r.nesting, r.dry_run, r.churning_inside, r.aws_event),
+            (0, false, false, false)
+        );
+        assert_eq!(r.count(), count);
+        (r.panic_in, r.panic_if) = (None, None);
+        let mut kept = event();
+        assert_eq!(
+            r.redact_cdp_event("Network.requestWillBeSent", &mut kept),
+            Verdict::Keep
+        );
+        assert!(
+            kept["request"]["postData"]
+                .as_str()
+                .unwrap()
+                .contains("x [redacted] y"),
+            "{kept}"
+        );
+    }
+
+    #[test]
+    fn a_panic_in_the_reading_with_additions_is_caught_and_leaves_no_flag() {
+        // The first reading only notes that an added pass would mask; the
+        // second, with it masking, panics inside that pass. The entry is the
+        // first reading, the panic is counted, and the rest of the event is
+        // not read as an added pass.
+        let mut r = Redactor::new();
+        let out = r.guarded(|r| {
+            let out = r.with_additions("x y", |r, text| {
+                if r.additions_now {
+                    r.adding(|r| {
+                        r.nesting += 1;
+                        r.dry_run = true;
+                        panic!("an added pass panics")
+                    })
+                } else {
+                    assert!(!r.may_add());
+                    Some(text.replace('y', MASK))
+                }
+            });
+            assert!(!r.adding && !r.additions_now && !r.aws_words);
+            assert_eq!((r.nesting, r.dry_run), (0, false));
+            out
+        });
+        assert_eq!(out.as_deref(), Some("x [redacted]"));
+        assert_eq!(r.caught_panics(), 1);
+    }
+
+    #[test]
+    fn a_panic_in_an_event_puts_back_every_flag_and_the_count() {
+        let mut r = Redactor::new();
+        let _ = r.redact_text("password=hunter22");
+        let count = r.count();
+        let lost = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            r.guarded(|r| {
+                r.count += 3;
+                (r.aws_words, r.additions_wanted, r.adding, r.in_text_entry) = (true, true, true, true);
+                panic!("a pass panics")
+            })
+        }));
+        assert!(lost.is_err());
+        // The host loses the event: what was masked in it is not counted.
+        assert_eq!(r.count(), count);
+        assert!(!r.aws_words && !r.additions_wanted && !r.adding && !r.in_text_entry);
+        // A value an added pass finds is remembered apart, as before.
+        r.guarded(|r| r.adding(|r| r.mask("ghp_abcdefghijklmnopqrstuvwxyz0123")));
+        assert!(r.memory.is_added("ghp_abcdefghijklmnopqrstuvwxyz0123"));
     }
 
     #[test]

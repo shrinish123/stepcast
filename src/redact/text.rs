@@ -330,7 +330,7 @@ impl Redactor {
     /// ([`Redactor::encoded_path_secrets_changed`]). Last, so the passes
     /// before read the text, and remember from it, as they always did.
     pub(super) fn encoded_paths_in_text_changed(&mut self, text: &str) -> Option<String> {
-        if !text.contains('%') || !text.contains('/') {
+        if self.off || !text.contains('%') || !text.contains('/') {
             return None;
         }
         let original = text;

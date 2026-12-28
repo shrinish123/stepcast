@@ -29,7 +29,9 @@ impl Redactor {
         self.guarded(|r| r.body_redacted(body, content_type))
     }
 
-    fn body_redacted(&mut self, body: &str, content_type: Option<&str>) -> String {
+    /// [`Redactor::redact_body`] inside its guard, for the passes that read one
+    /// on the way.
+    pub(super) fn body_redacted(&mut self, body: &str, content_type: Option<&str>) -> String {
         let content_type = content_type.unwrap_or("");
         let lower_type = content_type.to_ascii_lowercase();
         let trimmed = body.trim();
@@ -50,7 +52,7 @@ impl Redactor {
         }
         if lower_type.contains("x-www-form-urlencoded") {
             // Form bodies are compared trimmed: a trailing newline carries nothing.
-            return self.redact_query(trimmed);
+            return self.query_redacted(trimmed);
         }
         let looks_like_form = trimmed.contains('=') && !trimmed.chars().any(char::is_whitespace);
         if looks_like_form && !lower_type.contains("json") {
@@ -62,7 +64,7 @@ impl Redactor {
             let entry = self.mode == super::Reading::Entry;
             let stages = |r: &mut Self, text: &str| {
                 let text = r.redact_text(text);
-                Some(r.redact_query(&text))
+                Some(r.query_redacted(&text))
             };
             let out = match entry {
                 true => self.with_additions(trimmed, stages),
@@ -148,7 +150,7 @@ impl Redactor {
             out.push_str(&self.mask_only(content));
         } else {
             self.nesting += 1;
-            let redacted = self.redact_body(content, part.content_type.as_deref());
+            let redacted = self.body_redacted(content, part.content_type.as_deref());
             self.nesting -= 1;
             out.push_str(&redacted);
         }

@@ -127,7 +127,7 @@ impl Redactor {
     /// the path of `url`, and of a hash route in its fragment, masked
     /// ([`Redactor::encoded_path_secrets_changed`]); `None` when there is none.
     pub(super) fn encoded_url_paths_changed(&mut self, url: &str) -> Option<String> {
-        if !url.contains('%') || has_opaque_scheme(url) {
+        if self.off || !url.contains('%') || has_opaque_scheme(url) {
             return None;
         }
         let (before_fragment, fragment) = match url.split_once('#') {
@@ -198,11 +198,11 @@ impl Redactor {
         let mut out = redacted_base.unwrap_or_else(|| base.to_string());
         if let Some(query) = query {
             out.push('?');
-            out.push_str(&self.redact_query(query));
+            out.push_str(&self.query_redacted(query));
         }
         if let Some(fragment) = fragment {
             out.push('#');
-            out.push_str(&self.redact_fragment(fragment));
+            out.push_str(&self.fragment_redacted(fragment));
         }
         Some(out)
     }
@@ -268,14 +268,16 @@ impl Redactor {
         self.guarded(|r| r.fragment_redacted(fragment))
     }
 
-    fn fragment_redacted(&mut self, fragment: &str) -> String {
+    /// [`Redactor::redact_fragment`] inside its guard, for the passes that read one
+    /// on the way.
+    pub(super) fn fragment_redacted(&mut self, fragment: &str) -> String {
         let (hash, body) = match fragment.strip_prefix('#') {
             Some(rest) => ("#", rest),
             None => ("", fragment),
         };
         let body = match body.split_once('?') {
             // `#/cb?token=…` (hash router) or `#access_token=…?x=1`.
-            Some((route, query)) => format!("{}?{}", self.redact_route(route), self.redact_query(query)),
+            Some((route, query)) => format!("{}?{}", self.redact_route(route), self.query_redacted(query)),
             None => self.redact_route(body),
         };
         format!("{hash}{body}")
@@ -293,7 +295,7 @@ impl Redactor {
             let path = self.redact_path(path);
             format!("{bang}{}", self.mask_known_tokens(&path))
         } else {
-            self.redact_query(route)
+            self.query_redacted(route)
         }
     }
 
@@ -313,7 +315,9 @@ impl Redactor {
         self.guarded(|r| r.query_redacted(query))
     }
 
-    fn query_redacted(&mut self, query: &str) -> String {
+    /// [`Redactor::redact_query`] inside its guard, for the passes that read one
+    /// on the way.
+    pub(super) fn query_redacted(&mut self, query: &str) -> String {
         // A GraphQL request: `query=…(password: $p)…&variables={"p": …}`.
         let graphql = if mentions_variables(query) {
             Self::query_string_bindings(&query_pairs(query))
@@ -408,7 +412,7 @@ impl Redactor {
                 && !decoded.contains(char::is_whitespace)
                 && !looks_like_base64_json(decoded)
             {
-                let _ = r.redact_query(decoded);
+                let _ = r.query_redacted(decoded);
             } else {
                 // Free text, and base64 JSON (`state=eyJyZXR1cm5Ubz…`), which
                 // the text passes open.
@@ -473,7 +477,7 @@ impl Redactor {
     pub(super) fn encoded_path_secrets_changed(&mut self, path: &str) -> Option<String> {
         // Inside what an ordinary rule reads to decide, a mask would change
         // its decision.
-        if !path.contains('%') || self.nesting > 0 {
+        if self.off || !path.contains('%') || self.nesting > 0 {
             return None;
         }
         self.adding(|r| r.encoded_secrets_masked(path))
@@ -661,11 +665,12 @@ pub(super) fn decode_repeatedly(value: &str) -> Cow<'_, str> {
 /// remain, and, when `offsets` is asked for, where in the path each byte of
 /// it was written: `offsets[i]` is where byte `i` starts and `offsets[len]`
 /// is the path's end, so a span of the decoded text covers whole escapes of
-/// the path. Unlike a query value, a `+` in a path is a `+`. `None` when
-/// nothing decodes, or it does not decode to text. The offsets are only
-/// worked out for a path that holds a secret, and take 4 bytes per byte.
+/// the path. Unlike a query value, a `+` in a path is a `+`, and an escape
+/// that does not decode to text (`caf%E9`, Latin-1) is kept as it is, so
+/// the rest of the path is still decoded. `None` when nothing decodes. The
+/// offsets are only worked out for a path that holds a secret, and take 4
+/// bytes per byte.
 fn decode_path(path: &str, offsets: bool) -> Option<(String, Vec<u32>)> {
-    let hex = |b: Option<&u8>| b.and_then(|&b| (b as char).to_digit(16)).map(|d| d as u8);
     let len = u32::try_from(path.len()).ok()?;
     let mut bytes = path.as_bytes().to_vec();
     let mut map: Vec<u32> = if offsets { (0..=len).collect() } else { Vec::new() };
@@ -678,21 +683,22 @@ fn decode_path(path: &str, offsets: bool) -> Option<(String, Vec<u32>)> {
         let mut next_map = Vec::with_capacity(if offsets { bytes.len() + 1 } else { 0 });
         let mut i = 0;
         while i < bytes.len() {
-            if offsets {
-                next_map.push(map[i]);
-            }
-            let escape = if bytes[i] == b'%' {
-                hex(bytes.get(i + 1)).zip(hex(bytes.get(i + 2)))
-            } else {
-                None
-            };
-            match escape {
-                Some((high, low)) => {
-                    next.push(high << 4 | low);
-                    i += 3;
+            let mut char_bytes = [0u8; 4];
+            match escaped_char(&bytes[i..], &mut char_bytes) {
+                Some(width) => {
+                    for (k, &byte) in char_bytes[..width].iter().enumerate() {
+                        next.push(byte);
+                        if offsets {
+                            next_map.push(map[i + 3 * k]);
+                        }
+                    }
+                    i += 3 * width;
                 }
                 None => {
                     next.push(bytes[i]);
+                    if offsets {
+                        next_map.push(map[i]);
+                    }
                     i += 1;
                 }
             }
@@ -700,12 +706,41 @@ fn decode_path(path: &str, offsets: bool) -> Option<(String, Vec<u32>)> {
         if offsets {
             next_map.push(map[bytes.len()]);
         }
-        if next.len() == bytes.len() || std::str::from_utf8(&next).is_err() {
+        if next.len() == bytes.len() {
             break;
         }
         (bytes, map, changed) = (next, next_map, true);
     }
-    changed.then(|| (String::from_utf8(bytes).expect("checked to be text"), map))
+    // Each round keeps the text whole: only whole characters are decoded.
+    changed.then(|| (String::from_utf8(bytes).expect("whole characters"), map))
+}
+
+/// The character written as escapes at the start of `bytes` (`%41`, or
+/// `%C3%A9` for `é`), put in `out`: how many bytes it takes, or `None` when
+/// `bytes` does not start with one.
+fn escaped_char(bytes: &[u8], out: &mut [u8; 4]) -> Option<usize> {
+    let hex = |b: Option<&u8>| b.and_then(|&b| (b as char).to_digit(16)).map(|d| d as u8);
+    let byte_at = |k: usize| {
+        let at = 3 * k;
+        (bytes.get(at) == Some(&b'%'))
+            .then(|| hex(bytes.get(at + 1)).zip(hex(bytes.get(at + 2))))
+            .flatten()
+            .map(|(high, low)| high << 4 | low)
+    };
+    let lead = byte_at(0)?;
+    let width = match lead {
+        0x00..=0x7f => 1,
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => return None,
+    };
+    out[0] = lead;
+    for (k, slot) in out.iter_mut().enumerate().take(width).skip(1) {
+        *slot = byte_at(k)?;
+    }
+    std::str::from_utf8(&out[..width]).ok()?;
+    Some(width)
 }
 
 /// Whether the character `c` at `i` of a query separates two pairs
@@ -1179,6 +1214,43 @@ mod tests {
         assert_eq!(
             r.redact_url("https://a.test/a+b%20c9d"),
             "https://a.test/[redacted]"
+        );
+    }
+
+    #[test]
+    fn an_escape_that_is_not_text_does_not_hide_an_encoded_secret_after_it() {
+        // `caf%E9` is Latin-1: it decodes to no text, and the whole path was
+        // left undecoded.
+        let mut r = Redactor::new();
+        let _ = r.redact_body(
+            r#"{"password":"correct horse battery"}"#,
+            Some("application/json"),
+        );
+        for (url, masked) in [
+            (
+                "https://cdn.test/caf%E9/u/correct%20horse%20battery/a.png",
+                "https://cdn.test/caf%E9/u/[redacted]/a.png",
+            ),
+            (
+                "https://cdn.test/u/correct%20horse%20battery/%FF%C3.png",
+                "https://cdn.test/u/[redacted]/%FF%C3.png",
+            ),
+            (
+                "https://cdn.test/r%C3%A9sum%C3%A9/correct%2520horse%2520battery%E9",
+                "https://cdn.test/r%C3%A9sum%C3%A9/[redacted]%E9",
+            ),
+        ] {
+            assert_eq!(r.redact_url(url), masked, "{url}");
+        }
+        assert_eq!(
+            r.redact_url("https://cdn.test/caf%E9/a%20b.png"),
+            "https://cdn.test/caf%E9/a%20b.png"
+        );
+        assert_eq!(
+            decode_path("/caf%E9/a%20%C3%A9", false)
+                .map(|(d, _)| d)
+                .as_deref(),
+            Some("/caf%E9/a é")
         );
     }
 

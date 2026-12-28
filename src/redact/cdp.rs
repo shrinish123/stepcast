@@ -97,7 +97,7 @@ fn apply_rules(
         }
         "Network.requestWillBeSentExtraInfo" => {
             if let Some(headers) = params.get_mut("headers") {
-                r.redact_headers(headers);
+                r.headers_redacted(headers);
             }
             cookie_list(r, params, "associatedCookies");
             // Older Chrome sends the cookies it did not attach here, values included.
@@ -112,7 +112,7 @@ fn apply_rules(
         }
         "Network.responseReceivedExtraInfo" => {
             if let Some(headers) = params.get_mut("headers") {
-                r.redact_headers(headers);
+                r.headers_redacted(headers);
             }
             for key in ["blockedCookies", "exemptedCookies"] {
                 if let Some(Value::Array(entries)) = params.get_mut(key) {
@@ -744,7 +744,7 @@ fn url_field(r: &mut Redactor, object: &mut Map<String, Value>, key: &str) {
 
 fn fragment_field(r: &mut Redactor, object: &mut Map<String, Value>, key: &str) {
     if let Some(Value::String(fragment)) = object.get_mut(key) {
-        *fragment = r.redact_fragment(fragment);
+        *fragment = r.fragment_redacted(fragment);
     }
 }
 
@@ -753,7 +753,7 @@ fn fragment_field(r: &mut Redactor, object: &mut Map<String, Value>, key: &str) 
 fn request_fields(r: &mut Redactor, request: &mut Map<String, Value>) {
     let content_type = header_value(request.get("headers"), "content-type");
     if let Some(headers) = request.get_mut("headers") {
-        r.redact_headers(headers);
+        r.headers_redacted(headers);
     }
     // Newer Chrome sends the body as base64 chunks in postDataEntries; join them
     // into postData so there is one redacted copy, then drop the raw chunks.
@@ -766,7 +766,7 @@ fn request_fields(r: &mut Redactor, request: &mut Map<String, Value>) {
     }
     request.remove("postDataEntries");
     if let Some(Value::String(body)) = request.get_mut("postData") {
-        *body = r.redact_body(body, content_type.as_deref());
+        *body = r.body_redacted(body, content_type.as_deref());
     }
     url_field(r, request, "url");
     fragment_field(r, request, "urlFragment");
@@ -776,7 +776,7 @@ fn response_fields(r: &mut Redactor, response: &mut Map<String, Value>) {
     url_field(r, response, "url");
     for key in ["headers", "requestHeaders"] {
         if let Some(headers) = response.get_mut(key) {
-            r.redact_headers(headers);
+            r.headers_redacted(headers);
         }
     }
     // Raw header text and TLS details duplicate the maps above or add nothing to a report.
@@ -1000,7 +1000,7 @@ fn response_body(r: &mut Redactor, params: &mut Map<String, Value>) {
         // Form fields and meta tags first: the text passes would not see a
         // CSRF token in a `value` attribute.
         mask_html_fields(r, &mime, body);
-        *body = r.redact_body(body, Some(&mime));
+        *body = r.body_redacted(body, Some(&mime));
         return;
     }
     // The type is the server's word; the bytes must say they are a picture.

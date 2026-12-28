@@ -413,8 +413,13 @@ impl SecretMemory {
         if self.frozen || !worth_remembering(value, recall) {
             return false;
         }
-        // Known only from the added values: remembered as new, as without them.
-        if !self.added_only.remove(value) && !self.known.insert(value.to_string()) {
+        // Known only from the added values: moved to the ordinary tiers, and
+        // remembered as new, as without them; the added tier holds only
+        // what they do not, so it never masks a value they have forgotten.
+        if self.added_only.remove(value) {
+            self.added.values.retain(|added| added != value);
+            self.added.invalidate();
+        } else if !self.known.insert(value.to_string()) {
             return false;
         }
         self.generation += 1;
@@ -436,6 +441,12 @@ impl SecretMemory {
             }
         }
         self.settled.invalidate();
+    }
+
+    /// Whether `value` is remembered apart ([`SecretMemory::remember_added`]).
+    #[cfg(test)]
+    pub(super) fn is_added(&self, value: &str) -> bool {
+        self.added_only.contains(value)
     }
 
     /// Every remembered value, sorted.
@@ -488,10 +499,8 @@ impl SecretMemory {
         self.generation += 1;
         self.added.push(value.to_string());
         while self.added.values.len() > MAX_ADDED {
-            // Forgotten unless the ordinary rules have remembered it since.
-            if let Some(oldest) = self.added.values.pop_front()
-                && self.added_only.remove(&oldest)
-            {
+            if let Some(oldest) = self.added.values.pop_front() {
+                self.added_only.remove(&oldest);
                 self.known.remove(&oldest);
             }
         }
@@ -963,6 +972,27 @@ mod tests {
         let (out, hits) = masked(&mut memory, &format!("x {newest} y token-value-000000"), "[m]");
         assert_eq!(out, "x [m] y token-value-000000");
         assert_eq!(hits, 1);
+    }
+
+    #[test]
+    fn a_value_the_ordinary_rules_remember_leaves_the_added_tier() {
+        // Then it lives as long as the ordinary rules keep it, as without
+        // the added tier: once they forget it, nothing masks it any more,
+        // and the memory says so.
+        let mut memory = SecretMemory::default();
+        let value = "token-added-000001";
+        assert!(memory.remember_added(value, Recall::IfTokenLike));
+        assert!(memory.remember(value, Recall::IfTokenLike));
+        assert!(memory.added.values.is_empty());
+        for i in 0..MAX_ENTRIES + RECENT_BATCH {
+            memory.remember(&format!("token-value-{i:06}"), Recall::IfTokenLike);
+        }
+        assert!(!memory.contains(value));
+        let text = format!("x {value} y");
+        assert_eq!(masked(&mut memory, &text, "[m]"), (text.clone(), 0));
+        // Remembered by the added passes again, it is masked again.
+        assert!(memory.remember_added(value, Recall::IfTokenLike));
+        assert_eq!(masked(&mut memory, &format!("x {value} y"), "[m]").1, 1);
     }
 
     #[test]
