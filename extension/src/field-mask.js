@@ -27,13 +27,25 @@
 // would mask. Those stay covered too; the rest are given the covering's
 // uncover attribute, which the stylesheet leaves out: a search box shows
 // what was searched, and a screenshot hides what the steps hide, by
-// construction (no rules of its own here to drift from the host's). Date,
-// month and time pickers that are not secret show. Fail closed: a frame
-// that does not answer in time, a host that does not (or a value too long
-// or too many to ask about), a field added or changed since it was read,
-// and one whose reading failed stay covered; so does every field of a
-// frame without content/fields.js. The attribute is taken off again after
-// the capture.
+// construction (no rules of its own here to drift from the host's). What a
+// field shows is what is asked about: a select's labels, a text field's
+// value as it is and as its step sends it. Date, month and time pickers
+// that are not secret show without asking, and fields not drawn stay
+// covered. Each frame is read and answered on its own, so a busy one keeps
+// only its own fields covered. Fail closed: a frame that does not answer in
+// time, a host that does not (or a value too long or too many to ask
+// about), a field added or changed since it was read, a number field whose
+// text cannot be read, and one whose reading failed stay covered; so does
+// every field of a frame without content/fields.js. The attribute is taken
+// off again after the capture.
+//
+// Each capture of a tab has a covering of its own, and they take turns; a
+// step's capture whose turn comes after a later step is not taken. After
+// the capture, every frame given marks is checked: a mark the page copied
+// onto a field of its own skips the shot; a field whose text changed, or a
+// frame that loaded a page with fields (which the stylesheet is not in),
+// takes it once more under a fresh covering, with the changed field
+// covered, and skips it if it happens again.
 //
 // What it cannot cover: fields inside shadow roots (a document's stylesheet
 // does not reach into them), text typed into rich editors (contenteditable),
@@ -111,10 +123,9 @@ export function maskCss(uncover) {
  * reads share one layout. Nothing is read once the covering came off (this
  * ran late), in a frame without content/fields.js, or in one whose
  * fields.js is not of a recording with redaction on (a frame left from one
- * with it off). Left covered without asking: read-only fields (a clock, a
- * countdown, a live total: what changes under the capture), fields not
- * drawn (no box, or hidden), and, for a `retake`, fields that changed
- * under the capture before it (see checkUncovered).
+ * with it off). Left covered without asking: fields not drawn (no box, or
+ * hidden), and, for a `retake`, fields that changed under the capture
+ * before it (a clock, a countdown, typing: see checkUncovered).
  * Nothing is given `uncover` here: only uncoverFields does, in time.
  * @returns {{fields: (string[] | null)[]} | null}
  */
@@ -148,7 +159,7 @@ function readOrdinaryFields(uncover, selector, retake) {
   const ordinary = [];
   for (const el of document.querySelectorAll(selector)) {
     try {
-      if (el.readOnly === true || unstable?.has(el) || !drawn(el)) continue;
+      if (unstable?.has(el) || !drawn(el)) continue;
       if (fields.isSecretValue(el)) continue;
       // A picker shows a date or a time: what it shows is noted, and it is not asked about.
       if (PICKERS.has(el.type) && !el.validity?.badInput) {
@@ -247,6 +258,11 @@ function checkUncovered(uncover) {
   return { foreign, changed };
 }
 
+/** Run in a frame that loaded a page during the capture: how many fields it has that the covering would have covered. */
+function countFields(selector) {
+  return document.querySelectorAll(selector).length;
+}
+
 /** Run in each frame of the tab once the covering came off: takes `uncover` off its fields, and keeps a late readOrdinaryFields or uncoverFields from setting it. */
 function recoverFields(uncover) {
   if (!(globalThis.__stepcastUncovered instanceof Set)) globalThis.__stepcastUncovered = new Set();
@@ -302,6 +318,9 @@ const COVER_TIMEOUT_MS = 1000;
  * time): a capture that needs them covered is not taken.
  */
 export class FieldsUncovered extends Error {}
+
+/** Why a step's capture that a later step overtook is not taken (see FieldMask.around). */
+const STALE = 'a later step came before it was taken, so it would have shown that step\'s page';
 
 /** A capture taken under a covering that something got past: taken again, once (see FieldMask.coveredCapture). */
 class Retake extends Error {}
@@ -540,28 +559,17 @@ export class FieldMask {
    */
   async check(tabId, uncover, frames, before) {
     // The frames now, and the document each shows: one that loaded a page
-    // since the covering went in shows that page uncovered.
+    // since the covering went in shows that page uncovered, if it has fields.
     const after = before === null ? null : await documents(tabId);
-    if (after !== null) {
-      for (const [frameId, documentId] of after) {
-        if (!before.has(frameId) || before.get(frameId) !== documentId) {
-          throw new Retake('a frame loaded a page while it was taken, which the covering did not reach');
-        }
-      }
+    if (before !== null && after === null) {
+      throw new FieldsUncovered('stepcast could not check afterwards which frames the page had loaded');
     }
-    if (frames.length === 0) return;
-    const results = await Promise.all(
-      frames.map((frameId) =>
-        withTimeout(
-          chrome.scripting.executeScript({ target: { tabId, frameIds: [frameId] }, func: checkUncovered, args: [uncover], injectImmediately: true }),
-          this.checkTimeoutMs,
-          'the frame did not answer in time',
-        ).then(
-          (answer) => answer?.[0]?.result ?? null,
-          () => null,
-        ),
-      ),
-    );
+    const loaded = after === null ? [] : [...after].filter(([frameId, documentId]) => !before.has(frameId) || before.get(frameId) !== documentId).map(([frameId]) => frameId);
+    const [results, newFields] = await Promise.all([
+      Promise.all(frames.map((frameId) => this.inFrame(tabId, frameId, checkUncovered, [uncover], this.checkTimeoutMs))),
+      // A new document with no field in it shows nothing the covering missed (a page adding empty frames).
+      Promise.all(loaded.map((frameId) => this.inFrame(tabId, frameId, countFields, [COVERABLE], this.checkTimeoutMs))),
+    ]);
     // A frame taken out of the page since has nothing left to show.
     const gone = (frameId) => after !== null && !after.has(frameId);
     if (results.some((result, i) => (!result || typeof result !== 'object') && !gone(frames[i]))) {
@@ -570,9 +578,20 @@ export class FieldMask {
     if (results.some((result) => result?.foreign > 0)) {
       throw new FieldsUncovered('the page gave the cover\'s mark to another field of its own, which might have shown a secret');
     }
-    if (results.some((result) => result?.changed > 0)) {
-      throw new Retake('a field\'s text changed while it was taken (typing, a fill, a clock)');
+    // Both are checked before either is said, so a field that changed is left covered by the retake either way.
+    const changed = results.some((result) => result?.changed > 0);
+    if (newFields.some((count, i) => count !== 0 && !gone(loaded[i]))) {
+      throw new Retake('a frame loaded a page with fields while it was taken, which the covering did not reach');
     }
+    if (changed) throw new Retake('a field\'s text changed while it was taken (typing, a fill, a clock)');
+  }
+
+  /** Runs `func` in one frame of `tabId`, within `timeoutMs`; its result, or null. */
+  inFrame(tabId, frameId, func, args, timeoutMs) {
+    return withTimeout(chrome.scripting.executeScript({ target: { tabId, frameIds: [frameId] }, func, args, injectImmediately: true }), timeoutMs, 'the frame did not answer in time').then(
+      (answer) => answer?.[0]?.result ?? null,
+      () => null,
+    );
   }
 
   /**
@@ -600,9 +619,14 @@ export class FieldMask {
    */
   async around(tabId, capture, options = {}) {
     // One capture of a tab at a time: a second covering's stylesheet would
-    // cover what the first one's capture shows.
+    // cover what the first one's capture shows. One whose turn comes after
+    // it went stale (a later step came: the page is that step's now) is
+    // not taken.
     const previous = this.queues.get(tabId) ?? Promise.resolve();
-    const turn = previous.then(() => this.coveredCapture(tabId, capture, options));
+    const turn = previous.then(() => {
+      if (options.stale?.()) throw new FieldsUncovered(STALE);
+      return this.coveredCapture(tabId, capture, options);
+    });
     // The next waits until this one's stylesheet came off too, but no longer than a capture may wait to be covered.
     const settled = turn
       .catch(() => {})
@@ -633,7 +657,8 @@ export class FieldMask {
     }
   }
 
-  async once(tabId, capture, { waitForPaint = false, required = false, retake = false } = {}) {
+  async once(tabId, capture, options = {}) {
+    const { waitForPaint = false, required = false, retake = false } = options;
     const name = uncoverAttribute();
     const css = maskCss(name);
     const key = coverKey(tabId, name);
@@ -667,6 +692,8 @@ export class FieldMask {
           throw new FieldsUncovered('the tab did not paint with its typed values hidden (its window may be hidden, or the page busy), so it was not captured');
         }
       }
+      // Covering may take a while (a slow host): a step's capture that a later step overtook meanwhile is not taken.
+      if (options.stale?.()) throw new FieldsUncovered(STALE);
       const shot = await capture();
       // Every frame sent its marks, however slow the host was: a page that
       // saw one come may have copied it on. And every frame's document.

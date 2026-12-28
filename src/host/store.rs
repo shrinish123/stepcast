@@ -1052,15 +1052,27 @@ pub const MAX_DETAILS_DESCRIPTION_SENT: usize = 2 * MAX_DETAILS_DESCRIPTION;
 /// pasted into a description is masked as one typed in a page would be),
 /// then cut to their size. The title is one line.
 fn redact_details(redactor: &mut Redactor, title: &str, description: &str) -> (String, String) {
-    let clip = |text: &str, max: usize| -> String { text.trim().chars().take(max).collect() };
+    let clip = |text: &str, max: usize| -> String { text.trim_matches(is_space).chars().take(max).collect() };
     let title = cut_between_words(
-        &title.split_whitespace().collect::<Vec<_>>().join(" "),
+        &title
+            .split(is_space)
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
         MAX_DETAILS_TITLE_SENT,
     );
     let description = cut_between_words(description, MAX_DETAILS_DESCRIPTION_SENT);
     let title = clip(&redactor.redact_text(&title), MAX_DETAILS_TITLE);
     let description = clip(&redactor.redact_text(&description), MAX_DETAILS_DESCRIPTION);
     (title, description)
+}
+
+/// What the title, the description and their cuts take for a space: Rust's
+/// whitespace and U+FEFF, the same set as `SPACE` in
+/// extension/src/messages.js (JavaScript's `\s` and U+0085), so the
+/// extension, the CLI and the host cut and join in the same places.
+pub fn is_space(c: char) -> bool {
+    c.is_whitespace() || c == '\u{feff}'
 }
 
 /// The most characters [`cut_between_words`] gives up to cut between words
@@ -1077,16 +1089,16 @@ const TOKEN_RUN: usize = 16;
 /// longer than 16 drops that run, under the same limit; else (Chinese or
 /// Japanese, one long address) it cuts at `max`.
 pub fn cut_between_words(text: &str, max: usize) -> String {
-    let text = text.trim();
+    let text = text.trim_matches(is_space);
     let chars: Vec<char> = text.chars().collect();
     if chars.len() <= max {
         return text.to_string();
     }
     let token = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '~' | '+' | '%');
-    let end = if chars[max].is_whitespace() {
+    let end = if is_space(chars[max]) {
         max
     } else {
-        let word = (0..max).rev().take_while(|&i| !chars[i].is_whitespace()).count();
+        let word = (0..max).rev().take_while(|&i| !is_space(chars[i])).count();
         let run_back = (0..max).rev().take_while(|&i| token(chars[i])).count();
         let run_on = chars[max..].iter().take_while(|&&c| token(c)).count();
         if word <= MAX_WORD_LOSS {
@@ -1097,7 +1109,11 @@ pub fn cut_between_words(text: &str, max: usize) -> String {
             max
         }
     };
-    chars[..end].iter().collect::<String>().trim_end().to_string()
+    chars[..end]
+        .iter()
+        .collect::<String>()
+        .trim_end_matches(is_space)
+        .to_string()
 }
 
 /// The longest text kept of an environment's names and versions.
@@ -1494,6 +1510,10 @@ mod tests {
             format!("https://x.test/{}/", "p".repeat(150))
         );
         assert_eq!(cut_between_words("é é é", 3), "é é");
+        // U+0085 and U+FEFF are spaces here, as in the extension.
+        assert_eq!(cut_between_words("one\u{85}two three", 6), "one");
+        assert_eq!(cut_between_words("one\u{feff}two three", 6), "one");
+        assert_eq!(cut_between_words("\u{feff} one \u{85}", 10), "one");
     }
 
     #[test]

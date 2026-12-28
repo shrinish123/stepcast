@@ -4080,3 +4080,24 @@ test('a screenshot\'s classify request goes to the host with the tab\'s session,
   // An answer for no request is ignored.
   recorder.onClassified({ request: 12345, masked: [] });
 });
+
+test('a step\'s screenshot not yet taken when a later step comes is stale; others never are', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  const session = [...recorder.sessions.values()][0];
+  const stale = [];
+  recorder.mask.around = async (tabId, take, options) => {
+    stale.push(options.stale);
+    return take();
+  };
+  await recorder.screenshot(session, 'after click');
+  assert.equal(stale[0](), false);
+  // The next step comes.
+  recorder.onStep(7, { kind: 'click', element: { tag: 'button' }, url: 'https://app.test/', t: Date.now() });
+  assert.equal(stale[0](), true, 'the first click\'s, once the second came');
+  await recorder.screenshot(session, 'note');
+  assert.equal(stale.at(-1)(), false, 'a note\'s screenshot is no step\'s');
+  recorder.onStep(7, { kind: 'click', element: { tag: 'button' }, url: 'https://app.test/', t: Date.now() });
+  assert.equal(stale.at(-1)(), false);
+});

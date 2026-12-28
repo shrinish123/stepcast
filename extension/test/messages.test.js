@@ -242,3 +242,9 @@ test('a classify request asks about text values only, within the host\'s caps; i
   assert.equal(messages.parseHostMessage({ type: 'classified', request: 1, masked: [1] }), null);
   assert.equal(messages.parseHostMessage({ type: 'classified', masked: [] }), null);
 });
+
+test('details take U+0085 and U+FEFF for spaces, as the host does', () => {
+  assert.equal(messages.details('s', 1, { title: '\ufeff Board\u0085is\ufeffempty \u0085' }).title, 'Board is empty');
+  const cut = messages.details('s', 1, { description: `${'a\u0085'.repeat(4000)}${'b'.repeat(40)}` });
+  assert.ok(!cut.description.includes('b'), 'cut where U+0085 is, between words');
+});

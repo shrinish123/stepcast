@@ -371,6 +371,8 @@ function frameWith(fields) {
     globals: {
       // What the injected functions keep in the frame's isolated world.
       __stepcastCovers: undefined,
+      __stepcastUnstable: undefined,
+      getComputedStyle: (el) => el.style ?? {},
       __stepcastFields: {
         mode: { showSecrets: false },
         isSecretValue: (el) => {
@@ -523,16 +525,60 @@ test('a field that changes once it is uncovered (a fill, a clock) is taken again
   assert.deepEqual(await mask.around(3, async () => uncovered(frame)), ['q', 'other']);
 });
 
-test('read-only fields and fields not drawn stay covered without asking', async () => {
+test('fields not drawn stay covered without asking; read-only fields are asked about like any other', async () => {
   const frame = frameWith([
-    { name: 'clock', secret: false, value: '10:30:01', props: { readOnly: true } },
+    { name: 'total', secret: false, value: '₹1,234.00', props: { readOnly: true } },
     { name: 'hidden', secret: false, value: 'blue', props: { getClientRects: () => [] } },
+    { name: 'invisible', secret: false, value: 'red', props: { getClientRects: () => [{}], style: { visibility: 'hidden' } } },
     { name: 'q', secret: false, value: 'blue mug', props: { getClientRects: () => [{}] } },
+    { name: 'token', secret: false, value: 'a secret link', props: { readOnly: true } },
   ]);
   chrome.scripting.executeScript = async ({ func, args }) => [{ frameId: 0, result: frame.run(func, args) }];
   const host = fakeHost();
-  assert.deepEqual(await new FieldMask({ classify: host.classify }).around(3, async () => uncovered(frame)), ['q']);
-  assert.deepEqual(host.asked[0][1], ['blue mug']);
+  assert.deepEqual(await new FieldMask({ classify: host.classify }).around(3, async () => uncovered(frame)), ['total', 'q']);
+  assert.deepEqual(host.asked[0][1], ['₹1,234.00', 'blue mug', 'a secret link']);
+});
+
+test('a frame that loads an empty page while it is taken is no reason to take it again; one with fields is', async () => {
+  const counts = new Map([[7, 0]]);
+  let documentId = 1;
+  chrome.webNavigation = { getAllFrames: async () => [{ frameId: 0, documentId: 'top' }, { frameId: 7, documentId: `child-${documentId}` }] };
+  chrome.scripting.executeScript = async ({ target, func }) => {
+    const frameId = target.frameIds?.[0] ?? 0;
+    if (func.name === 'countFields') return [{ frameId, result: counts.get(frameId) }];
+    return func.name === 'checkUncovered' ? [{ frameId, result: { foreign: 0, changed: 0 } }] : [];
+  };
+  const mask = new FieldMask();
+  let captures = 0;
+  const take = async () => {
+    captures += 1;
+    documentId += 1;
+    return 'captured';
+  };
+  assert.equal(await mask.around(3, take), 'captured');
+  assert.equal(captures, 1, 'an empty frame: not taken again');
+  counts.set(7, 2);
+  await assert.rejects(mask.around(3, take), /with fields/);
+  // Chrome stopped saying which frames there are: not checked, so skipped.
+  chrome.webNavigation = { getAllFrames: async () => (captures > 3 ? null : [{ frameId: 0, documentId: 'top' }]) };
+  await assert.rejects(mask.around(3, take), /could not check afterwards which frames/);
+  delete chrome.webNavigation;
+});
+
+test('a capture whose turn comes after it went stale is not taken', async () => {
+  const mask = new FieldMask();
+  const first = deferred();
+  const a = mask.around(3, () => first.promise);
+  let stale = false;
+  let taken = false;
+  const b = mask.around(3, async () => {
+    taken = true;
+  }, { stale: () => stale });
+  stale = true;
+  first.resolve('done');
+  await a;
+  await assert.rejects(b, /a later step came before it was taken/);
+  assert.equal(taken, false);
 });
 
 test('a frame that loads a page between the covering and the capture is taken again, and skipped if it does so again', async () => {
@@ -557,7 +603,7 @@ test('a frame that loads a page between the covering and the capture is taken ag
       documentId += 1;
       return 'captured';
     }),
-    /a frame loaded a page while it was taken.*and again when it was taken once more/,
+    /a frame loaded a page with fields while it was taken.*and again when it was taken once more/,
   );
   // A frame that appears is a new document too: taken again, with it covered.
   let extra = false;
@@ -824,4 +870,34 @@ test('the page scripts that leave the uncover attribute out match it by UNCOVER_
     assert.ok(prefixes.length > 0, path);
     for (const prefix of prefixes) assert.equal(prefix, UNCOVER_PREFIX, path);
   }
+});
+
+test('a screenshot taken once more keeps Chrome\'s spacing between captures, with a timeout of its own', async () => {
+  const capture = new VisibleTabCapture({ minIntervalMs: 80 });
+  // The covering takes it twice (a retake), as a field changed under the first.
+  const twice = async (take) => {
+    await take();
+    return take();
+  };
+  assert.equal(await capture.capture(3, { quality: 90 }, 100, twice), '/9j/AA==');
+  const at = fake.log.filter(([kind]) => kind === 'capture').map(([, , , t]) => t);
+  assert.equal(at.length, 2);
+  assert.ok(at[1] - at[0] >= 75, `${at[1] - at[0]} ms apart`);
+});
+
+test('a step\'s capture a later step overtook while it was being covered is not taken', async () => {
+  let stale = false;
+  const classify = async (_, values) => {
+    // The host is slow, and the next step comes meanwhile.
+    stale = true;
+    return values.map(() => false);
+  };
+  const frame = frameWith([{ name: 'q', secret: false, value: 'blue mug' }]);
+  chrome.scripting.executeScript = async ({ func, args }) => [{ frameId: 0, result: frame.run(func, args) }];
+  let taken = false;
+  await assert.rejects(
+    new FieldMask({ classify }).around(3, async () => { taken = true; }, { stale: () => stale }),
+    /a later step came before it was taken/,
+  );
+  assert.equal(taken, false);
 });

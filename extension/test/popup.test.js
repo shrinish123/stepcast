@@ -182,11 +182,10 @@ test('what was typed is dropped once the recording ends anywhere but the popup',
   assert.equal(session.has('stopDetails'), false);
 });
 
-test('the title and description fields take as much as is sent, so a paste is redacted before it is cut', async () => {
-  const { MAX_DETAILS_TITLE, MAX_DETAILS_DESCRIPTION } = await import('../src/messages.js');
+test('the title and description fields cut nothing themselves: a paste is cut between words by details(), then redacted before the host cuts it', () => {
   const html = readFileSync(new URL('../popup/popup.html', import.meta.url), 'utf8');
-  assert.match(html, new RegExp(`<input id="title"[^>]* maxlength="${MAX_DETAILS_TITLE}"`));
-  assert.match(html, new RegExp(`<textarea id="description"[^>]* maxlength="${MAX_DETAILS_DESCRIPTION}"`));
+  assert.doesNotMatch(html, /<input id="title"[^>]* maxlength=/);
+  assert.doesNotMatch(html, /<textarea id="description"[^>]* maxlength=/);
 });
 
 test('the draft stays while the recording gains or loses a tab, and goes with it', async () => {

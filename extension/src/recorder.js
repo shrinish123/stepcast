@@ -1965,6 +1965,8 @@ export class Recorder {
     }
     // Before the request the step may make, so a new page is told from a frame's.
     if (session.topFrame === null && !session.debuggerFree) this.findTopFrame(session);
+    // Counted first: a screenshot still to be taken for an earlier step would now show this one's page.
+    session.steps = (session.steps ?? 0) + 1;
     session.settler.step({ t: message.t, kind: message.kind });
   }
 
@@ -1982,6 +1984,7 @@ export class Recorder {
     this.video.activity(session.id);
     // As in onStep, so a redirect still to come is told from a frame's request.
     if (session.topFrame === null && !session.debuggerFree) this.findTopFrame(session);
+    session.steps = (session.steps ?? 0) + 1;
     session.settler.step(step);
   }
 
@@ -3084,9 +3087,9 @@ export class Recorder {
    * which rejects with a ShotSkipped when the tab is not the one on screen.
    * A recording with redaction off covers nothing.
    */
-  async capture(session) {
+  async capture(session, stale = () => false) {
     const { tabId } = session.target;
-    const covered = (take, options) => (session.redact ? this.mask.around(tabId, take, options) : take());
+    const covered = (take, options) => (session.redact ? this.mask.around(tabId, take, { ...options, stale }) : take());
     const visible = () =>
       this.visibleTab.capture(tabId, captureParams(), this.timeouts.shot, (take) => covered(take, { waitForPaint: true, required: true }));
     if (session.debuggerFree && !(await this.debuggerForShot(session))) return visible();
@@ -3147,9 +3150,12 @@ export class Recorder {
     if (!wanted()) return;
     const t = Date.now();
     const documentBefore = session.document;
+    // A step's screenshot not yet taken when a later step comes would show that step's page.
+    const steps = label.startsWith('after ') ? (session.steps ?? 0) : null;
+    const stale = () => steps !== null && (session.steps ?? 0) !== steps;
     let data;
     try {
-      data = await this.capture(session);
+      data = await this.capture(session, stale);
     } catch (error) {
       // Without the debugger, the host hears why; with it, the tab is
       // hidden or closing. Either way this screenshot is skipped.

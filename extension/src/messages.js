@@ -297,6 +297,15 @@ export const MAX_DETAILS_DESCRIPTION = 8000;
  * What the person or the agent said the recording shows, at its stop: the
  * title is one line. Null when both are empty, as nothing is then sent.
  */
+/**
+ * What details() takes for a space: JavaScript's \s and U+0085 (NEXT LINE),
+ * the same set as is_space in src/host/store.rs (Rust's whitespace and
+ * U+FEFF), so both cut and join in the same places.
+ */
+const SPACE = /[\s\u0085]/;
+const SPACES = /[\s\u0085]+/g;
+const trimSpaces = (value) => value.replace(/^[\s\u0085]+|[\s\u0085]+$/g, '');
+
 export function details(session, t, { title, description } = {}) {
   // Cut by code points, as the host counts, so no emoji is cut in half, and
   // between words, as cut_between_words in src/host/store.rs does: a token
@@ -304,7 +313,7 @@ export function details(session, t, { title, description } = {}) {
   const cut = (value, max) => {
     const points = Array.from(value);
     if (points.length <= max) return value;
-    const space = (c) => /\s/.test(c);
+    const space = (c) => SPACE.test(c);
     const token = (c) => /^[A-Za-z0-9_.~+%-]$/.test(c);
     const back = (test) => {
       let n = 0;
@@ -320,10 +329,10 @@ export function details(session, t, { title, description } = {}) {
       if (word <= 100) end = max - word;
       else if (runBack > 0 && runOn > 0 && runBack + runOn > 16 && runBack <= 100) end = max - runBack;
     }
-    return points.slice(0, end).join('').trimEnd();
+    return trimSpaces(points.slice(0, end).join(''));
   };
-  const line = cut(text(title).replace(/\s+/g, ' ').trim(), MAX_DETAILS_TITLE);
-  const body = cut(text(description).trim(), MAX_DETAILS_DESCRIPTION);
+  const line = cut(trimSpaces(text(title).replace(SPACES, ' ')), MAX_DETAILS_TITLE);
+  const body = cut(trimSpaces(text(description)), MAX_DETAILS_DESCRIPTION);
   if (!line && !body) return null;
   const message = { type: 'details', session, t: time(t) };
   if (line) message.title = line;
