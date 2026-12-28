@@ -1615,15 +1615,13 @@ impl RecordingBuilder {
     fn custom(&mut self, at: Millis, params: &Value) {
         let text = params["args"][0]["value"].as_str().unwrap_or_default();
         let data = params["args"][1]["value"].as_str().unwrap_or_default();
-        if params["stepcast"]["custom"] == "event" {
-            if self.listed.events < LISTED_EVENTS {
-                self.listed.events += 1;
-                self.recording.timeline.push(Entry::Event {
-                    at,
-                    name: truncate(text, MAX_NAME),
-                    data: truncate(data, MAX_TEXT),
-                });
-            }
+        if params["stepcast"]["custom"] == "event" && self.listed.events < LISTED_EVENTS {
+            self.listed.events += 1;
+            self.recording.timeline.push(Entry::Event {
+                at,
+                name: truncate(text, MAX_NAME),
+                data: truncate(data, MAX_TEXT),
+            });
         }
         let message = [text, data]
             .into_iter()
@@ -3204,6 +3202,7 @@ pub(crate) mod tests {
             Entry::Navigation { .. } => "nav",
             Entry::Screenshot { .. } => "shot",
             Entry::Note { .. } => "note",
+            Entry::Event { .. } => "event",
         }
     }
 
