@@ -43,7 +43,7 @@ export class VisibleTabCapture {
    *   the capture itself, after the wait for its turn (FieldMask.around)
    */
   capture(tabId, params, timeoutMs, around = (capture) => capture()) {
-    const caller = { gaveUp: false, deadline: Date.now() + timeoutMs, timeoutMs, shots: 0 };
+    const caller = { gaveUp: false, deadline: Date.now() + timeoutMs, timeoutMs };
     const taken = this.queue.then(() => this.take(tabId, params, around, caller));
     // One that failed does not hold up the next, but the next waits for it
     // to settle, even past its timeout, so their spacing is kept.
@@ -56,13 +56,12 @@ export class VisibleTabCapture {
   }
 
   /**
-   * One call of captureVisibleTab, at least minIntervalMs after the last;
-   * a second one for the same screenshot (the covering's retake) gets a
-   * timeout of its own, from when its spacing wait began.
+   * One call of captureVisibleTab, at least minIntervalMs after the last.
+   * Once a call is over, the screenshot has a timeout's time again, so a
+   * second call for it (the covering's retake), with its covering, does not
+   * run out on the first one's.
    */
   async shoot(windowId, quality, caller) {
-    if (caller.shots > 0) caller.deadline = Date.now() + this.minIntervalMs + caller.timeoutMs;
-    caller.shots += 1;
     const wait = this.lastAt + this.minIntervalMs - Date.now();
     if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
     if (caller.gaveUp) throw new ShotSkipped('the screenshot waited too long for its turn');
@@ -70,6 +69,8 @@ export class VisibleTabCapture {
       return await withDeadline(chrome.tabs.captureVisibleTab(windowId, { format: 'jpeg', quality }), CAPTURE_TIMEOUT_MS, 'no picture in time');
     } finally {
       this.lastAt = Date.now();
+      // Time for a retake from here, its covering included, should the covering ask for one.
+      caller.deadline = Math.max(caller.deadline, this.lastAt + this.minIntervalMs + caller.timeoutMs);
     }
   }
 

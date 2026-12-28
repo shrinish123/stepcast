@@ -320,7 +320,7 @@ const COVER_TIMEOUT_MS = 1000;
 export class FieldsUncovered extends Error {}
 
 /** Why a step's capture that a later step overtook is not taken (see FieldMask.around). */
-const STALE = 'a later step came before it was taken, so it would have shown that step\'s page';
+export const OVERTAKEN = 'a later step came before it was taken, so it would have shown that step\'s page';
 
 /** A capture taken under a covering that something got past: taken again, once (see FieldMask.coveredCapture). */
 class Retake extends Error {}
@@ -457,13 +457,13 @@ export class FieldMask {
   /**
    * Reads the ordinary fields of each frame of `tabId`, asks the host which
    * of their texts it would mask, and gives the fields whose texts it would
-   * all show `uncover`: each frame on its own, within classifyTimeoutMs, so
+   * all show `uncover`: each frame on its own, within `budgetMs`, so
    * a busy frame keeps only its own fields covered and holds up no other.
    * Each frame sent uncoverFields is added to `marked` first (the check
    * after the capture asks them). Never rejects: what failed stays covered.
    */
-  async uncoverOrdinary(tabId, uncover, marked, retake = false) {
-    const until = Date.now() + this.classifyTimeoutMs;
+  async uncoverOrdinary(tabId, uncover, marked, retake = false, budgetMs = this.classifyTimeoutMs) {
+    const until = Date.now() + budgetMs;
     const inTime = () => Date.now() < until;
     const ids = await frameIds(tabId);
     const read = (target) =>
@@ -570,8 +570,11 @@ export class FieldMask {
       // A new document with no field in it shows nothing the covering missed (a page adding empty frames).
       Promise.all(loaded.map((frameId) => this.inFrame(tabId, frameId, countFields, [COVERABLE], this.checkTimeoutMs))),
     ]);
-    // A frame taken out of the page since has nothing left to show.
-    const gone = (frameId) => after !== null && !after.has(frameId);
+    // A frame taken out of the page since has nothing left to show: one
+    // missing from the listing after the capture, or from one taken once
+    // the frames answered (or failed to: removed meanwhile).
+    const since = after === null || [...results, ...newFields].every((answer) => answer !== null && answer !== undefined) ? after : await documents(tabId);
+    const gone = (frameId) => (after !== null && !after.has(frameId)) || (since !== null && !since.has(frameId));
     if (results.some((result, i) => (!result || typeof result !== 'object') && !gone(frames[i]))) {
       throw new FieldsUncovered('stepcast could not check afterwards that only the fields it left uncovered showed');
     }
@@ -581,6 +584,7 @@ export class FieldMask {
     // Both are checked before either is said, so a field that changed is left covered by the retake either way.
     const changed = results.some((result) => result?.changed > 0);
     if (newFields.some((count, i) => count !== 0 && !gone(loaded[i]))) {
+      // A frame that answered with fields, or did not answer and is still there.
       throw new Retake('a frame loaded a page with fields while it was taken, which the covering did not reach');
     }
     if (changed) throw new Retake('a field\'s text changed while it was taken (typing, a fill, a clock)');
@@ -624,7 +628,7 @@ export class FieldMask {
     // not taken.
     const previous = this.queues.get(tabId) ?? Promise.resolve();
     const turn = previous.then(() => {
-      if (options.stale?.()) throw new FieldsUncovered(STALE);
+      if (options.stale?.()) throw new FieldsUncovered(OVERTAKEN);
       return this.coveredCapture(tabId, capture, options);
     });
     // The next waits until this one's stylesheet came off too, but no longer than a capture may wait to be covered.
@@ -659,6 +663,8 @@ export class FieldMask {
 
   async once(tabId, capture, options = {}) {
     const { waitForPaint = false, required = false, retake = false } = options;
+    // A step's capture waits less for the host (classifyMs): fields not answered for stay covered.
+    const budgetMs = Math.min(this.classifyTimeoutMs, options.classifyMs ?? this.classifyTimeoutMs);
     const name = uncoverAttribute();
     const css = maskCss(name);
     const key = coverKey(tabId, name);
@@ -666,13 +672,13 @@ export class FieldMask {
     const before = await documents(tabId);
     // Side by side with the stylesheet: until a frame and the host answer, its fields are covered.
     const marked = new Set();
-    const classified = this.uncoverOrdinary(tabId, name, marked, retake);
+    const classified = this.uncoverOrdinary(tabId, name, marked, retake, budgetMs);
     const inserted = cover(tabId, css, key).then(
       () => COVERED,
       () => UNSCRIPTABLE,
     );
     const ready = inserted.then(async (how) => {
-      if (how === COVERED) await withTimeout(classified, this.classifyTimeoutMs + 50, 'classifying the fields timed out').catch(() => {});
+      if (how === COVERED) await withTimeout(classified, budgetMs + 50, 'classifying the fields timed out').catch(() => {});
       return how;
     });
     try {
@@ -693,7 +699,7 @@ export class FieldMask {
         }
       }
       // Covering may take a while (a slow host): a step's capture that a later step overtook meanwhile is not taken.
-      if (options.stale?.()) throw new FieldsUncovered(STALE);
+      if (options.stale?.()) throw new FieldsUncovered(OVERTAKEN);
       const shot = await capture();
       // Every frame sent its marks, however slow the host was: a page that
       // saw one come may have copied it on. And every frame's document.

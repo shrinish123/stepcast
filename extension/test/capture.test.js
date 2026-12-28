@@ -901,3 +901,56 @@ test('a step\'s capture a later step overtook while it was being covered is not 
   );
   assert.equal(taken, false);
 });
+
+test('a step\'s capture waits only its short budget for the host: fields not answered for stay covered, and the shot is kept', async () => {
+  const frame = frameWith([
+    { name: 'date', secret: false, value: '2026-12-01', props: { type: 'date' } },
+    { name: 'q', secret: false, value: 'blue mug' },
+  ]);
+  chrome.scripting.executeScript = async ({ func, args }) => [{ frameId: 0, result: frame.run(func, args) }];
+  const classify = (_, values) => new Promise((resolve) => setTimeout(() => resolve(values.map(() => false)), 400));
+  const started = Date.now();
+  const shown = await new FieldMask({ classify }).around(3, async () => uncovered(frame), { classifyMs: 150 });
+  assert.deepEqual(shown, ['date'], 'the field the host had not answered for stayed covered');
+  assert.ok(Date.now() - started < 350, `${Date.now() - started} ms`);
+});
+
+test('a marked frame that cannot be checked because it was taken out meanwhile is gone, even when the listing after the capture still had it', async () => {
+  const frames = new Map([
+    [0, frameWith([{ name: 'q', secret: false, value: 'blue mug' }])],
+    [5, frameWith([{ name: 'r', secret: false, value: 'red mug' }])],
+  ]);
+  let removed = false;
+  let failed = false;
+  // Chrome still lists the frame just after the capture; it is gone by the time it is asked.
+  chrome.webNavigation = { getAllFrames: async () => [{ frameId: 0, documentId: 'top' }, ...(failed ? [] : [{ frameId: 5, documentId: 'child' }])] };
+  chrome.scripting.executeScript = async ({ target, func, args }) => {
+    const [frameId] = target.frameIds ?? [0];
+    if (removed && frameId === 5) {
+      failed = true;
+      throw new Error('No frame with id 5 in tab 3.');
+    }
+    return [{ frameId, result: frames.get(frameId).run(func, args) }];
+  };
+  const mask = new FieldMask({ classify: fakeHost().classify });
+  assert.equal(
+    await mask.around(3, async () => {
+      removed = true;
+      return 'captured';
+    }),
+    'captured',
+  );
+  delete chrome.webNavigation;
+});
+
+test('a retake\'s second covering does not run out on the first capture\'s timeout', async () => {
+  const capture = new VisibleTabCapture({ minIntervalMs: 20 });
+  const twice = async (take) => {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await take();
+    // The fresh covering takes a while, past the first capture's 200 ms from its start.
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    return take();
+  };
+  assert.equal(await capture.capture(3, { quality: 90 }, 200, twice), '/9j/AA==');
+});

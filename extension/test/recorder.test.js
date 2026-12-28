@@ -4091,13 +4091,39 @@ test('a step\'s screenshot not yet taken when a later step comes is stale; other
     stale.push(options.stale);
     return take();
   };
+  const step = (kind) => recorder.onStep(7, { kind, element: { tag: 'button' }, url: 'https://app.test/', t: Date.now() });
   await recorder.screenshot(session, 'after click');
   assert.equal(stale[0](), false);
-  // The next step comes.
-  recorder.onStep(7, { kind: 'click', element: { tag: 'button' }, url: 'https://app.test/', t: Date.now() });
+  // The next step comes, a moment later.
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  step('click');
   assert.equal(stale[0](), true, 'the first click\'s, once the second came');
   await recorder.screenshot(session, 'note');
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  step('click');
   assert.equal(stale.at(-1)(), false, 'a note\'s screenshot is no step\'s');
-  recorder.onStep(7, { kind: 'click', element: { tag: 'button' }, url: 'https://app.test/', t: Date.now() });
-  assert.equal(stale.at(-1)(), false);
+});
+
+test('typing, then a click on submit and its submit, or Tab and Enter, keep the typing\'s screenshot while it is taken', async () => {
+  for (const sequence of [['input', 'click', 'submit'], ['input', 'input', 'click', 'submit']]) {
+    const host = fakeHost();
+    const recorder = new Recorder(host);
+    await recorder.start(tab());
+    const gate = [];
+    const stale = [];
+    recorder.mask.around = async (tabId, take, options) => {
+      stale.push(options.stale);
+      // The capture is still in flight while the rest of the action comes.
+      await new Promise((resolve) => gate.push(resolve));
+      return take();
+    };
+    for (const kind of sequence) {
+      recorder.onStep(7, { kind, element: { tag: kind === 'click' ? 'button' : 'input' }, url: 'https://app.test/', t: Date.now(), value: kind === 'input' ? 'mug' : undefined });
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.ok(stale.length >= 1, sequence.join(' '));
+    assert.deepEqual(stale.map((overtaken) => overtaken()), stale.map(() => false), sequence.join(' '));
+    for (const resolve of gate) resolve();
+    recorder.stopAll?.().catch?.(() => {});
+  }
 });
