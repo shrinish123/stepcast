@@ -11,10 +11,10 @@ const SOURCE = readFileSync(new URL('../../templates/report.js', import.meta.url
 const part = SOURCE.slice(SOURCE.indexOf('// <player-helpers>'), SOURCE.indexOf('// </player-helpers>'));
 const helpers = {};
 vm.runInNewContext(
-  `${part}; Object.assign(out, { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment, nextStep, prevStep });`,
+  `${part}; Object.assign(out, { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment, nextStep, prevStep, chainedBack });`,
   { out: helpers, URL, URLSearchParams, String, Number, Math },
 );
-const { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment, nextStep, prevStep } = helpers;
+const { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment, nextStep, prevStep, chainedBack } = helpers;
 
 /** A focused element that matches `selectors` (a list of what closest() finds). */
 const focused = (...selectors) => ({
@@ -165,4 +165,51 @@ test('back while playing goes one step back however close the steps and fast the
   // Steps at one moment, closely spaced, at 8x: still one moment back.
   assert.equal(prevStep([1000, 1050, 1050, 1100], 1120, true, 8), 2);
   assert.equal(prevStep([1000, 1050, 1050, 1100], 1060, true, 8), 0);
+});
+
+/**
+ * Presses back `presses` times while playing at `speed`, `gap` ms apart,
+ * from `now`, on a player that can show from `floor`: where each lands.
+ */
+function walkBack(times, { now, speed, gap, presses, floor = 0 }) {
+  let last = null;
+  let clamped = null;
+  const landed = [];
+  for (let i = 0; i < presses; i += 1) {
+    const elapsed = last ? gap : Infinity;
+    const clampedFrom = clamped && Math.abs(now - clamped.landed) <= 1 ? clamped.at : null;
+    const chainedFrom = chainedBack(last, now, elapsed, speed);
+    const from = clampedFrom ?? chainedFrom ?? now;
+    const index = prevStep(times, from, clampedFrom === null && chainedFrom === null, speed);
+    const at = index < 0 ? 0 : times[index];
+    const where = Math.max(at, floor);
+    clamped = where !== at ? { at, landed: where } : null;
+    last = { at, landed: where };
+    landed.push(at);
+    // Playing on until the next press (clears the hold, as moved() does).
+    now = where + gap * speed;
+    clamped = null;
+  }
+  return landed;
+}
+
+test('back pressed every 800 ms while playing walks every step back, at 1x and 8x', () => {
+  const times = [800, 1600, 2400, 3200, 4000];
+  assert.deepEqual(walkBack(times, { now: 4300, speed: 1, gap: 800, presses: 6 }), [3200, 2400, 1600, 800, 0, 0]);
+  assert.deepEqual(walkBack(times, { now: 4300, speed: 8, gap: 800, presses: 6 }), [3200, 2400, 1600, 800, 0, 0]);
+});
+
+test('back walks past the first frame of a video that starts late', () => {
+  // The video starts at 3.5 s: steps before it are held at that frame.
+  const times = [1601, 2108, 3115, 4124];
+  assert.deepEqual(walkBack(times, { now: 4500, speed: 1, gap: 800, presses: 5, floor: 3500 }), [3115, 2108, 1601, 0, 0]);
+});
+
+test('back after a pause or a seek elsewhere goes from the playhead', () => {
+  const last = { at: 2400, landed: 2400 };
+  assert.equal(chainedBack(last, 2900, 400, 1), 2400, 'still just past it');
+  assert.equal(chainedBack(last, 9000, 400, 1), null, 'moved far since (a seek)');
+  assert.equal(chainedBack(last, 2000, 400, 1), null, 'before it');
+  assert.equal(chainedBack(last, 2600, 1600, 1), null, 'too long ago');
+  assert.equal(chainedBack(null, 2600, 0, 1), null);
 });

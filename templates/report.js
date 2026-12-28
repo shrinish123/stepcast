@@ -186,6 +186,20 @@
     }
     return index;
   }
+
+  /**
+   * Back pressed again soon (within 1.5 s): the step the last back went
+   * to, when the playhead is still just past where that back left the
+   * player (`landed`; it played on since, `speed` times `elapsed` ms), so
+   * back walks on from that step rather than landing on it again. Else
+   * null: back goes from the playhead.
+   */
+  function chainedBack(last, now, elapsed, speed) {
+    if (last === null || !(elapsed < 1500)) {
+      return null;
+    }
+    return now >= last.landed - 1 && now <= last.landed + elapsed * speed + 500 ? last.at : null;
+  }
   // </player-helpers>
 
   // The devtools panel beside the player: Steps, Console, Network and Info,
@@ -672,6 +686,9 @@
   // that frame, and a step after the player's end on its end. The next skip
   // goes on from the step, not from where the player is held.
   let clamped = null;
+  // Where the last back went, when and on which player, for presses close
+  // together (skip()).
+  let lastBack = null;
   // The moment the player in sight shows: where it is, or the step a
   // clamped skip went to. The caption and the copied link both say it.
   let shownMoment = null;
@@ -689,8 +706,12 @@
     if (id !== shown || !Number.isFinite(at)) {
       return;
     }
-    // Held at its first frame by a skip to a step before it (see skip()):
-    // the caption and the steps say the step the reader went to.
+    // Held at its first frame or its end by a step it cannot show (see
+    // hold()): the caption and the steps say the step the reader chose,
+    // until playing moves it on.
+    if (playing && clamped !== null && Math.abs(at - clamped.landed) > 1) {
+      clamped = null;
+    }
     const held = !playing && clamped !== null && Math.abs(at - clamped.landed) <= 1;
     lastAt = at;
     shownMoment = held ? clamped.at : at;
@@ -728,6 +749,10 @@
     // A row chosen before this player came is shown, paused; else the opening moment.
     if (wanted !== null) {
       player.show(wanted, false);
+      // A step it cannot show (`?t=` past its end, say) is held, as a seek holds it.
+      if (id === shown) {
+        hold(player, wanted);
+      }
     } else if (Number.isFinite(openAt)) {
       opening.add(id);
       player.show(openAt, false);
@@ -747,8 +772,8 @@
     }
     wanted = at;
     pinnedUntil = at;
-    // A skip says again if the player clamped it; any other seek starts afresh.
     clamped = null;
+    lastBack = null;
     opening.clear();
     if (players.size > 0) {
       engage();
@@ -761,6 +786,7 @@
     for (const [id, player] of players) {
       player.show(at, play && id === shown);
     }
+    hold(players.get(shown), at);
     // Stacked, the player is above the lists: bring it into sight.
     if (media) {
       const box = media.getBoundingClientRect();
@@ -768,6 +794,34 @@
         media.scrollIntoView({ block: 'start', behavior: 'smooth' });
       }
     }
+  };
+
+  /**
+   * A step the player in sight cannot show (before its first frame, or
+   * after its end): it is held at that bound, and the caption, the steps
+   * and the link say the step, until it plays on (moved()). Every way of
+   * choosing a moment comes here: a skip, a row, a tick, `?t=`.
+   */
+  const hold = (player, at) => {
+    const reach = player?.reach?.() ?? player?.range?.();
+    if (!reach || (at >= reach.from && at <= reach.to)) {
+      return;
+    }
+    // Where it says it is now: the replay reads back a few ms off the
+    // bound, and a video may read back the moment asked for until its seek
+    // ends.
+    const landed = player.now();
+    const inside = Number.isFinite(landed) && landed >= reach.from - 1 && landed <= reach.to + 1;
+    clamped = { at, landed: inside ? landed : at < reach.from ? reach.from : reach.to };
+    // The replay said where it is during the seek, before this knew it
+    // was held: say it again, so the caption and the steps show the step.
+    moved(shown, clamped.landed, false);
+  };
+
+  /** Whether `at` is at or past the end of what `player` can show: playing on from there would start over. */
+  const pastEnd = (player, at) => {
+    const reach = player?.reach?.() ?? player?.range?.();
+    return Boolean(reach) && at >= reach.to - 1;
   };
 
   /** Shows the media panel `id`, at the moment the one in sight was at. */
@@ -794,6 +848,7 @@
       pinnedUntil = null;
       // The other player shows where this one was, not a skip it clamped.
       clamped = null;
+      lastBack = null;
       players.get(id)?.show(at, false);
       lastAt = at;
       markAll(at, 'jump');
@@ -900,10 +955,11 @@
       tick.setAttribute('aria-hidden', 'true');
       // As the step buttons do: the step, playing on if the player was.
       tick.addEventListener('click', () => {
-        const resume = players.get(shown)?.playing?.() ?? false;
+        const player = players.get(shown);
+        const resume = player?.playing?.() ?? false;
         seek(at, { play: false, row });
-        if (resume) {
-          players.get(shown)?.play?.();
+        if (resume && !pastEnd(player, at)) {
+          player.play?.();
         }
       });
       return tick;
@@ -1029,8 +1085,15 @@
       return;
     }
     const resume = player.playing?.() ?? false;
+    const speed = player.rate?.() ?? 1;
     const clampedFrom = clamped !== null && Math.abs(now - clamped.landed) <= 1 ? clamped.at : null;
-    const from = clampedFrom ?? now;
+    // Back pressed again soon, on the same player, with the playhead still
+    // just past where the last back went (it played on since): back from
+    // that step, not from the playhead, or playing would keep landing on it.
+    const last = direction < 0 && lastBack?.player === shown ? lastBack : null;
+    const chainedFrom = chainedBack(last, now, last ? performance.now() - last.time : Infinity, speed);
+    const chained = chainedFrom !== null;
+    const from = clampedFrom ?? chainedFrom ?? now;
     let at;
     let row = null;
     if (direction > 0) {
@@ -1040,29 +1103,15 @@
       }
       ({ at, row } = stepRows[index]);
     } else {
-      const index = prevStep(stepTimes, from, resume && clampedFrom === null, player.rate?.() ?? 1);
+      const index = prevStep(stepTimes, from, resume && clampedFrom === null && !chained, speed);
       ({ at, row } = index >= 0 ? stepRows[index] : { at: 0, row: null });
     }
     seek(at, { play: false, row });
-    // Where the player went, when it clamped the moment: the moments it
-    // can show, which for the replay start where its events do.
-    // It is held where it says it is now (the replay reads back a few ms
-    // off the bound it clamped to).
-    const reach = player.reach?.() ?? player.range?.();
-    const landed = player.now();
-    if (reach && (at < reach.from || at > reach.to)) {
-      // A video may read back the moment asked for until its seek ends.
-      const inside = Number.isFinite(landed) && landed >= reach.from - 1 && landed <= reach.to + 1;
-      clamped = { at, landed: inside ? landed : at < reach.from ? reach.from : reach.to };
-    } else {
-      clamped = null;
+    if (direction < 0) {
+      lastBack = { at, landed: clamped?.landed ?? player.now() ?? at, time: performance.now(), player: shown };
     }
-    // The replay said where it is during the seek, before this knew it
-    // was held: say it again, so the caption and the steps show the step.
-    if (clamped) {
-      moved(shown, player.now(), false);
-    }
-    if (resume) {
+    // Playing on from the player's end would start it over.
+    if (resume && !pastEnd(player, at)) {
       player.play?.();
     }
   };
@@ -1607,6 +1656,7 @@
       };
       // Under the video, a thin bar of its moment among the steps, with the
       // replay's marks: it fills as the video plays, and a click on it seeks.
+      const panelId = video.closest('.panel').id;
       const bar = video.closest('.panel').querySelector('.video-controls');
       const track = bar?.querySelector('.video-track');
       const progress = bar?.querySelector('.video-progress');
@@ -1620,6 +1670,14 @@
         if (!drawn && player.range()) {
           drawn = true;
           drawMarks(player);
+          // Its length known only now: a moment asked for before (`?t=`, a
+          // row) that it cannot show is held, if it still stands there.
+          const range = player.range();
+          const now = player.now();
+          if (shown === panelId && clamped === null && wanted !== null && (wanted < range.from || wanted > range.to)
+            && Number.isFinite(now) && (Math.abs(now - range.from) <= 1 || Math.abs(now - range.to) <= 1)) {
+            hold(player, wanted);
+          }
         }
         showProgress();
       };
