@@ -1900,21 +1900,18 @@ test('an editor is searched for a mark at its first keystroke and after a change
   assert.deepEqual(watcher.targets, [], 'no longer watched once reported');
 });
 
-test('key, keys, seed and wallet name a secret field only alone or in a secret pair', () => {
-  const plain = [{ name: 'sortKey' }, { name: 'primary_key' }, { name: 'public_key' }, { name: 'wallet_address' }, { name: 'seed', 'aria-label': 'Random seed' }];
-  for (const attrs of plain) {
-    const page = loadPage();
-    page.fire('change', new FakeElement('input', { attrs, props: { value: 'abc' } }));
-    assert.equal(page.sent[0].value, 'abc', JSON.stringify(attrs));
-  }
+test('a field whose hints hold key, keys, seed or wallet is secret, as SSH, deploy and wallet fields are', () => {
   const secret = [
+    { 'aria-label': 'SSH key' },
+    { name: 'deploy_key' },
+    { placeholder: 'GPG key' },
+    { 'aria-label': 'Wi-Fi key' },
+    { name: 'sessionKey' },
+    { name: 'wallet' },
+    { 'aria-label': 'Wallet name' },
     { name: 'api_key' },
-    { name: 'secret_key' },
-    { name: 'private_key' },
-    { placeholder: 'Wallet private key' },
     { 'aria-label': 'Seed phrase' },
-    { name: 'mnemonic' },
-    { name: 'key' },
+    { name: 'keys' },
     { name: 'seed' },
   ];
   for (const attrs of secret) {

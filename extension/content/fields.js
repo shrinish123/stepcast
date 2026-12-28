@@ -37,13 +37,9 @@
     'senha', 'contrasena', 'motdepasse', 'secret', 'token', 'apikey', 'otp', 'totp', 'mfa', '2fa',
     'twofactor', 'pin', 'mnemonic', 'credential', 'credentials', 'card', 'cardnumber', 'cardno', 'cardnum', 'creditcard',
     'ccnumber', 'ccnum', 'cvv', 'cvv2', 'cvc', 'cvc2', 'ccv', 'csc', 'cvn', 'iban',
-    'ssn', 'acct', 'aadhaar', 'aadhar', 'pan', 'passkey', 'privkey',
+    'ssn', 'acct', 'aadhaar', 'aadhar', 'pan', 'key', 'keys', 'passkey', 'privkey', 'seed',
+    'wallet',
   ]);
-  // Words that mark a field secret only when they are all its hints say (a
-  // field named just "key" or "seed"). Beside other words they need a pair
-  // below ("API key", "seed phrase"): a sort key, a public key, a primary
-  // key or a random seed is plain.
-  const LONE_SECRET_WORDS = ['key', 'keys', 'seed'];
   // Parts of a word that mark it secret wherever they are in it (userPassword,
   // authtoken, clientsecret, cardcvc).
   const SECRET_PARTS = ['password', 'passwd', 'token', 'secret', 'cvv', 'cvc', 'creditcard', 'cardnum'];
@@ -53,8 +49,7 @@
   const SECRET_PHRASES =
     /\bcc[\s_-]?(num|number|no)\b|api[\s_-]?key|one[\s_-]?time|(security|verification|verify|auth|recovery|backup|sms|mfa|2fa|otp)[\s_-]?code|two[\s_-]?factor|social[\s_-]?security|access[\s_-]?(key|code)|private[\s_-]?key|licen[cs]e[\s_-]?key|(recovery|seed|secret|backup)[\s_-]?(phrase|words?)/i;
   // Pairs of whole words, matched in the hints split into words.
-  const SECRET_WORD_PAIRS =
-    /\b(account|routing) (number|num|no)\b|\bsecurity (answer|question)\b|\b(api|private|priv|access|auth|signing|encryption|master|client|license|licence|product|activation|recovery|wallet) keys?\b|\b(wallet|recovery|mnemonic) seed\b/;
+  const SECRET_WORD_PAIRS = /\b(account|routing) (number|num|no)\b|\bsecurity (answer|question)\b/;
   // autocomplete tokens for passwords, one-time codes and card details.
   const SECRET_AUTOCOMPLETE = /\b(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp(-month|-year)?)\b/i;
 
@@ -377,7 +372,6 @@
     const named =
       SECRET_PHRASES.test(hints) ||
       SECRET_WORD_PAIRS.test(split.join(' ')) ||
-      (split.length > 0 && split.every((word) => LONE_SECRET_WORDS.includes(word))) ||
       split.some(
         (word) =>
           SECRET_WORDS.has(word) ||
