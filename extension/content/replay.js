@@ -168,7 +168,13 @@
     },
   };
 
-  /** Counts arm() calls: an answer that comes after a newer arm does not stop it. */
+  /**
+   * Counts the recordings arm() started: an answer that comes after a newer
+   * one started does not stop it. An injection into a document that records
+   * already starts none, so it does not count: two injections that land
+   * late, after the recording ended, leave the answer that stops the
+   * recording they started in force.
+   */
   let arms = 0;
   /** rrweb's stop function while recording. */
   let stopRecording = null;
@@ -288,13 +294,23 @@
     }
   }
 
-  /** Sends a batch; an answer that the tab or its replay is not recorded stops the recording. */
+  /**
+   * Sends a batch; an answer that the tab or its replay is not recorded
+   * stops the recording. When the tab is not recorded, the events queued
+   * since go first: the recorder answers so as soon as it starts to disarm
+   * the page, and still takes them until the session ends, so a recording
+   * that armed late (its injection still on its way when the disarm ran)
+   * loses nothing.
+   */
   function post(batch) {
     const armsAtSend = arms;
     try {
       runtime.sendMessage({ stepcast: 'replay', ...batch, protocol: PROTOCOL }).then(
         (reply) => {
-          if (arms === armsAtSend && (reply?.recording === false || reply?.replay === false)) stop();
+          if (arms === armsAtSend && stopRecording && (reply?.recording === false || reply?.replay === false)) {
+            if (reply.recording === false) flush();
+            stop();
+          }
         },
         () => {},
       );
@@ -421,8 +437,8 @@
   }
 
   function arm() {
-    arms += 1;
     if (stopRecording || typeof record !== 'function') return;
+    arms += 1;
     segment = newSegment();
     seq = 0;
     // A password field shown as text before anything is typed stays masked.

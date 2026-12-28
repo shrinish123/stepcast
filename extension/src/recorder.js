@@ -681,7 +681,10 @@ class Session {
     /** The URLs of the assets sent this session: each is read and sent once, whatever page shows it. */
     this.assetUrls = new Set();
     this.assetTokens = 0;
-    /** Whether the page disarm has run; a replay recorder that answers after it stops. */
+    /**
+     * Whether the page disarm has run. A replay recorder that sends a batch
+     * once the disarm has started is answered to stop (see onReplay).
+     */
     this.pageDisarmed = false;
     /** Times each step's screenshot; set by the recorder. */
     this.settler = null;
@@ -970,12 +973,16 @@ export class Recorder {
     // timeout to answer, and neither the screenshot nor the video needs it.
     // The shared workers are looked for once the page's origin is known.
     const topFrame = this.findTopFrame(session).then(() => this.noteSharedTargets(session));
-    // Waited for, as before the merge: the recorder's start resolves with
-    // the page recorded for the replay. (`stepcast start` is answered at the
-    // session-start, before this.) On a page slow to snapshot, this holds
-    // the start screenshot and the video back by up to the script timeout.
-    await this.injectReplayRecorder(session);
+    // The replay recorder goes in once the start screenshot is taken, and
+    // the video does not wait for it: on a page slow to snapshot, rrweb's
+    // first snapshot held both back by up to the script timeout (covering
+    // the secret fields for the screenshot runs a script in the page too,
+    // which waited behind it). The replay shows the page from its first
+    // snapshot, a moment later. The recorder's start still resolves with
+    // the page recorded for the replay (`stepcast start` is answered at the
+    // session-start, before this).
     await this.screenshot(session, 'start');
+    const replayInjected = this.injectReplayRecorder(session);
     // The page's frames on other sites and its workers are followed once the
     // start screenshot is taken: a page full of busy ones would otherwise
     // hold it up, on a loaded CPU, past its timeout.
@@ -985,7 +992,7 @@ export class Recorder {
         noScreencast: session.debuggerFree ? NO_SCREENCAST : null,
       });
     }
-    await topFrame;
+    await Promise.all([topFrame, replayInjected]);
   }
 
   /** Times the screenshots of `session`'s steps. */
@@ -2652,7 +2659,17 @@ export class Recorder {
   onReplay(tabId, frameId, batch) {
     const session = this.sessions.get(tabId);
     if (!session) return { recording: false, replay: false };
-    if (frameId !== 0 || session.replayFull) return { recording: true, replay: false };
+    if (frameId !== 0) return { recording: true, replay: false };
+    this.takeReplay(session, batch);
+    // From the disarm's start: a recorder that armed late, after the disarm
+    // ran in the page, would otherwise go on recording. The page sends what
+    // it holds before it stops, which is taken while the session lasts.
+    return { recording: this.isCurrent(session) && !session.disarmed, replay: !session.replayFull };
+  }
+
+  /** Sends a batch of `session`'s replay events to the host, while its replay has room. */
+  takeReplay(session, batch) {
+    if (session.replayFull) return;
     const message = messages.replay(session.id, batch);
     if (message) {
       message.events = this.fillAssets(session, message.events);
@@ -2661,7 +2678,6 @@ export class Recorder {
       if (session.replayUnits > REPLAY_BUDGET_UNITS) session.replayFull = true;
       else this.post(session, message);
     }
-    return { recording: this.isCurrent(session) && !session.pageDisarmed, replay: !session.replayFull };
   }
 
   /**
@@ -2813,7 +2829,17 @@ export class Recorder {
     this.flushNavigation(session);
     this.cancelTimers(session);
     this.sessions.delete(session.target.tabId);
-    this.disarmPage(session);
+    // After the debugging banner was cancelled the page is still there, and
+    // its replay's last batch comes back with the disarm: it goes to the
+    // host before the session's end. (A closed tab has none to give; a stop
+    // has disarmed the page already.)
+    const waitForReplay = reason === 'canceled_by_user' && !session.disarmed;
+    const disarmed = this.disarmPage(session);
+    const lastBatch = waitForReplay
+      ? disarmed.then((rest) => {
+          if (rest) this.takeReplay(session, rest);
+        })
+      : null;
     this.stopWithoutDebugger(session);
     const tellHost = () => {
       if (session.announced && this.hostKnows(session)) {
@@ -2826,13 +2852,13 @@ export class Recorder {
     // nothing more to say, and its end is told at once.
     const final = reason === 'stopped' ? this.noteEnvironment(session, 'end') : null;
     if (!this.video.has(session.id)) {
-      if (!final) {
+      if (!final && !lastBatch) {
         tellHost();
         return Promise.resolve();
       }
-      return final.then(tellHost);
+      return Promise.all([final, lastBatch]).then(tellHost);
     }
-    return Promise.all([final, this.video.stop(session.id, videoEndReason(reason))]).then(tellHost);
+    return Promise.all([final, lastBatch, this.video.stop(session.id, videoEndReason(reason))]).then(tellHost);
   }
 
   /**
@@ -3026,7 +3052,8 @@ export class Recorder {
   /**
    * Stops the step listener in every frame and the replay recorder, once
    * per session. The replay events the page had not sent yet come back with
-   * the disarm, and are sent now, before the session ends.
+   * the disarm, and are sent now, before the session ends; once it has
+   * ended (end() went first), they are returned for end() to send.
    */
   async disarmPage(session) {
     if (session.disarmed || !session.announced) return;
@@ -3035,7 +3062,11 @@ export class Recorder {
     // A replay recorder that armed after this (its injection was still on
     // its way) is told to stop at its first batch.
     session.pageDisarmed = true;
-    if (rest && this.isCurrent(session)) this.onReplay(session.target.tabId, 0, rest);
+    if (rest && this.isCurrent(session)) {
+      this.onReplay(session.target.tabId, 0, rest);
+      return null;
+    }
+    return rest;
   }
 
   /**
