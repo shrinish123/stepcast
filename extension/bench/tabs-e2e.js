@@ -93,7 +93,8 @@ function recordsOf(dir) {
     if (!line.trim()) continue;
     const record = JSON.parse(line);
     if (record.type === 'in-tab') tab = record.tab;
-    else records.push({ ...record, tab });
+    // A tab-open or tab-close names its own tab.
+    else records.push(record.type === 'tab-open' || record.type === 'tab-close' ? record : { ...record, tab });
   }
   return records;
 }
@@ -161,7 +162,12 @@ async function main() {
     const records = recordsOf(dir);
     const opens = records.filter((r) => r.type === 'tab-open');
     check(
-      opens.length === 2 && opens[0].url.includes('/popup.html') && opens[0].opener === 1 && opens[1].url.includes('/help.html'),
+      opens.length === 2 &&
+        opens[0].tab === 2 &&
+        opens[0].url.includes('/popup.html') &&
+        opens[0].opener === 1 &&
+        opens[1].tab === 3 &&
+        opens[1].url.includes('/help.html'),
       `the popup joined as tab 2 and the new tab as tab 3, both opened by tab 1: ${JSON.stringify(opens.map((o) => [o.tab, o.url, o.opener]))}`,
     );
     const request = (part) => records.find((r) => r.type === 'cdp' && r.method === 'Network.requestWillBeSent' && r.params.request?.url?.includes(part));
