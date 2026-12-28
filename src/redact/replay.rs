@@ -383,6 +383,16 @@ fn has_attribute(attributes: &Map<String, Value>, name: &str) -> bool {
 
 /// How many stars masking `text` puts in the replay: one a character but
 /// spaces, or none for text that shows none (spaces, or stars already).
+impl ReplayPage {
+    /// Notes that the text node `id` now shows `text`: what a mark arriving
+    /// later stars of it.
+    fn set_stars(&mut self, id: u64, text: &str) {
+        if let Some(placed) = self.nodes.get_mut(&id) {
+            placed.stars = stars_of(text);
+        }
+    }
+}
+
 fn stars_of(text: &str) -> u32 {
     if !text.chars().any(|c| c != '*' && !c.is_whitespace()) {
         return 0;
@@ -1168,7 +1178,7 @@ impl Redactor {
                 }
                 let mut children = self.replay_children(page, node.remove("childNodes"), id);
                 if !page.masked(id) && !page.in_editor(id) {
-                    self.svg_text_read_whole(&out, &mut children);
+                    self.svg_text_read_whole(page, &out, &mut children);
                 }
                 out.insert("childNodes".into(), children);
             }
@@ -5547,5 +5557,117 @@ mod tests {
                 "attributes": [{"id": 10, "attributes": {"data-stepcast-mask": ""}}]})),
         );
         assert!(!page.has_snapshot());
+    }
+
+    /// An SVG element, as rrweb serializes one.
+    fn svg_el(id: u64, tag: &str, children: Vec<Value>) -> Value {
+        json!({"type": 2, "tagName": tag, "attributes": {}, "childNodes": children, "id": id, "isSVG": true})
+    }
+
+    /// Every text a replay's events show, joined: the snapshot's and every
+    /// text change's, in order, the last of each node kept.
+    fn shown_after(events: &[Value]) -> String {
+        let mut texts: std::collections::BTreeMap<u64, String> = std::collections::BTreeMap::new();
+        fn walk(node: &Value, texts: &mut std::collections::BTreeMap<u64, String>) {
+            if let (Some(id), Some(t)) = (node["id"].as_u64(), node["textContent"].as_str()) {
+                texts.insert(id, t.to_string());
+            }
+            for child in node["childNodes"].as_array().into_iter().flatten() {
+                walk(child, texts);
+            }
+        }
+        for event in events {
+            walk(&event["data"]["node"], &mut texts);
+            for add in event["data"]["adds"].as_array().into_iter().flatten() {
+                walk(&add["node"], &mut texts);
+            }
+            for change in event["data"]["texts"].as_array().into_iter().flatten() {
+                if let (Some(id), Some(v)) = (change["id"].as_u64(), change["value"].as_str()) {
+                    texts.insert(id, v.to_string());
+                }
+            }
+        }
+        texts.into_values().collect::<Vec<_>>().join("|")
+    }
+
+    #[test]
+    fn a_mark_arriving_over_an_svg_text_read_whole_stars_where_its_text_went() {
+        const PLAIN: &str = "MyPlainPhraseZebraQuartz";
+        const TAIL: &str = "SVGQ9r8GKYqrTwjUPD8ILPZIo2La";
+        let mark = |t| {
+            mutation_at(
+                t,
+                json!({"attributes": [{"id": 10, "attributes": {"data-stepcast-mask": ""}}]}),
+            )
+        };
+        // The whole text went into a node that was only white space.
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let mut events = vec![redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                10,
+                "div",
+                json!({}),
+                vec![svg_el(
+                    20,
+                    "svg",
+                    vec![svg_el(
+                        21,
+                        "text",
+                        vec![
+                            text(22, "\n  "),
+                            svg_el(23, "tspan", vec![text(24, &format!("card {PLAIN} whsec_"))]),
+                            svg_el(25, "tspan", vec![text(26, TAIL)]),
+                        ],
+                    )],
+                )],
+            )]),
+        )];
+        events.push(redact(&mut r, &mut page, mark(2000)));
+        let shown = shown_after(&events);
+        assert!(
+            !shown.contains(PLAIN) && !shown.contains("card"),
+            "ws first: {shown}"
+        );
+        // Joined later, by a tspan added.
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let mut events = vec![redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                10,
+                "div",
+                json!({}),
+                vec![svg_el(
+                    20,
+                    "svg",
+                    vec![svg_el(
+                        21,
+                        "text",
+                        vec![
+                            text(22, " "),
+                            svg_el(23, "tspan", vec![text(24, &format!("{PLAIN} whsec_"))]),
+                        ],
+                    )],
+                )],
+            )]),
+        )];
+        events.push(redact(
+            &mut r,
+            &mut page,
+            mutation_at(
+                1500,
+                json!({"adds": [
+                    {"parentId": 21, "nextId": null, "node": svg_el(25, "tspan", vec![])},
+                    {"parentId": 25, "nextId": null, "node": text(26, TAIL)},
+                ]}),
+            ),
+        ));
+        events.push(redact(&mut r, &mut page, mark(2000)));
+        let shown = shown_after(&events);
+        assert!(!shown.contains(PLAIN), "late join: {shown}");
     }
 }

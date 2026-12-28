@@ -978,7 +978,12 @@ impl Redactor {
     /// too, in order; a `<tspan>` or `<textPath>` reads its own text nodes
     /// (a `<text>` it is in reads it again). If reading them whole masks
     /// more, the first text node holds it all and the others are emptied.
-    pub(super) fn svg_text_read_whole(&mut self, out: &serde_json::Map<String, Value>, children: &mut Value) {
+    pub(super) fn svg_text_read_whole(
+        &mut self,
+        page: &mut ReplayPage,
+        out: &serde_json::Map<String, Value>,
+        children: &mut Value,
+    ) {
         let Value::Array(children) = children else {
             return;
         };
@@ -994,12 +999,12 @@ impl Redactor {
         } else {
             texts.extend(children.iter_mut().filter(|child| is_text_node(child)));
         }
-        self.svg_texts_read_whole(texts);
+        self.svg_texts_read_whole(page, texts);
     }
 
     /// Reads the text nodes `texts`, in order, as one; if that masks more,
     /// the first holds it all and the others are emptied.
-    fn svg_texts_read_whole(&mut self, mut texts: Vec<&mut Value>) {
+    fn svg_texts_read_whole(&mut self, page: &mut ReplayPage, mut texts: Vec<&mut Value>) {
         let pieces = texts.iter().map(|text| {
             text.get("textContent")
                 .and_then(Value::as_str)
@@ -1010,7 +1015,12 @@ impl Redactor {
         };
         let mut first = Some(redacted);
         for text in &mut texts {
-            text["textContent"] = Value::String(first.take().unwrap_or_default());
+            let value = first.take().unwrap_or_default();
+            // A mark that arrives later stars what the node shows now.
+            if let Some(id) = text.get("id").and_then(Value::as_u64) {
+                page.set_stars(id, &value);
+            }
+            text["textContent"] = Value::String(value);
         }
     }
 
@@ -1094,6 +1104,11 @@ impl Redactor {
         }
         if set.is_empty() {
             return;
+        }
+        // A mark that arrives later stars what each node shows now: the
+        // first all of the text, the others nothing.
+        for (id, value) in &set {
+            page.set_stars(*id, value);
         }
         let index: HashMap<u64, usize> = set.iter().enumerate().map(|(i, (id, _))| (*id, i)).collect();
         let mut done = vec![false; set.len()];

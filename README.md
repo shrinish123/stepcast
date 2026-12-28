@@ -554,14 +554,18 @@ What it keeps out:
   names a step's element (a button whose text holds a marked part is named
   by its other attributes). The host masks text under `data-stepcast-mask`
   again itself, from the moment the attribute appears, and keeps it masked if
-  the attribute is taken away, until the page's next full snapshot. Text the
-  element already held when the attribute appeared (a component defined
-  late, which marks what its slots show then) is masked from that moment
-  too, but what the first snapshot and the changes before it showed stays in
-  the replay up to that moment. In the replay the attribute masks text, not
-  attributes: a placeholder, a `title` or a button's label (`<input
-  type="submit" value>`) inside a marked element is still recorded; use
-  `data-stepcast-block` for those. It does not change the
+  the attribute is taken away, until the page's next full snapshot. The
+  masking starts when the mark arrives, not before: text the element already
+  held then is masked from that moment, but what the first snapshot and the
+  changes before it showed stays in the replay up to that moment. A mark the
+  page writes is seen at once. One the recorder sets on what a masked
+  `<slot>` shows arrives when the slot's content changes (at once), within
+  about 2 seconds of a component being defined late, and within about 30
+  seconds for a shadow root attached later to an element already defined
+  with nothing around it changing. Inside a marked element, `title`, `alt`,
+  `placeholder` and ARIA labels are masked too; a button's label (`<input
+  type="submit" value>`) is still recorded: use `data-stepcast-block` for
+  it. It does not change the
   screenshots either, which show the page as it was on screen. The step list
   cannot see a mark around a frame from another origin, nor a marked part
   inside a component's own shadow root. In the step list, a mark inside a
