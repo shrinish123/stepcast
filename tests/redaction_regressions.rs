@@ -1282,3 +1282,18 @@ fn a_redactor_that_is_off_keeps_what_the_new_passes_mask() {
     assert_eq!(params, before);
     assert_eq!(off.count(), 0);
 }
+
+#[test]
+fn misspelt_aadhaar_in_prose_without_a_separator() {
+    for (input, expected) in [
+        ("Adhaar 2345 6789 0123", "Adhaar [redacted]"),
+        ("adhar no 234567890123 linked", "adhar no [redacted] linked"),
+        ("ADHAAR number: 2345-6789-0123", "ADHAAR number: [redacted]"),
+        ("Aadhaar 2345 6789 0123", "Aadhaar [redacted]"),
+    ] {
+        assert_eq!(text(input), expected, "{input}");
+    }
+    for kept in ["adhaar card holder", "radhar 2345 6789 0123", "adhaar 2345"] {
+        assert_eq!(text(kept), kept);
+    }
+}

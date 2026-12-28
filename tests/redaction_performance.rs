@@ -312,3 +312,55 @@ fn many_small_replay_mutations() {
     let elapsed = started.elapsed();
     assert!(elapsed.as_secs_f64() < 4.0, "20,000 mutations took {elapsed:?}");
 }
+
+#[test]
+#[ignore = "timing test; run in release mode"]
+fn distinct_json_web_tokens_in_one_body() {
+    // Issue #14 measured 40-60 µs per distinct JWT-like value in JSON; each
+    // is remembered as it is masked. About 1 µs each in release mode.
+    let leaves: serde_json::Map<String, Value> = (0..10_000)
+        .map(|i| {
+            (
+                format!("t{i}"),
+                json!(format!(
+                    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLXtpfSIsIm4iOj{i:08}.c2lnLXtpfS1hYmNkZWZn{i:08}"
+                )),
+            )
+        })
+        .collect();
+    let mut body = Value::Object(leaves);
+    let started = Instant::now();
+    Redactor::new().redact_json(&mut body);
+    let elapsed = started.elapsed();
+    eprintln!("10,000 distinct JWTs in one body: {elapsed:?}");
+    assert!(
+        body.as_object()
+            .is_some_and(|map| map.values().all(|v| v == "[redacted]"))
+    );
+    assert!(
+        elapsed.as_secs_f64() < 0.25,
+        "10,000 distinct JWTs took {elapsed:?}"
+    );
+}
+
+#[test]
+#[ignore = "timing test; run in release mode"]
+fn new_secrets_between_long_texts() {
+    // A new secret, then a text too long to search value by value: the
+    // recent tier's automaton is used after every insert. Values added since
+    // it was built are searched beside it instead of rebuilding it each time.
+    let mut redactor = Redactor::new();
+    let filler = "rendering the dashboard for user 42, ".repeat(100);
+    let started = Instant::now();
+    for i in 0..20_000 {
+        let mut headers = json!({"Authorization": format!("Bearer tok-{i:08}-abcdefXYZ")});
+        redactor.redact_headers(&mut headers);
+        let _ = redactor.redact_text(&format!("{filler} retry tok-{:08}-abcdefXYZ", i / 2));
+    }
+    let elapsed = started.elapsed();
+    eprintln!("20,000 new secrets between 3.7 KB texts: {elapsed:?}");
+    assert!(
+        elapsed.as_secs_f64() < 2.0,
+        "20,000 new secrets between long texts took {elapsed:?}"
+    );
+}

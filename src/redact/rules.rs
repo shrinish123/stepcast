@@ -1276,6 +1276,13 @@ pub static TOKEN_SHAPES: LazyLock<Vec<TokenShape>> = LazyLock::new(|| {
             r"(?-u:\b)(?i:aadhaa?r)(?:\s+(?i:no|number|num|card|uid))?\.?\s*[:#-]?\s*(\d{4}[ -]?\d{4}[ -]?\d{4})(?-u:\b)",
             false,
         ),
+        // The same, as it is often misspelt (`Adhaar 2345 6789 0123`, `adhar
+        // no 2345…`): a shape of its own, so each keeps its literal prefix
+        // (`aadha`, `adha`) for the regex engine to skip ordinary text by.
+        shape(
+            r"(?-u:\b)(?i:adhaa?r)(?:\s+(?i:no|number|num|card|uid))?\.?\s*[:#-]?\s*(\d{4}[ -]?\d{4}[ -]?\d{4})(?-u:\b)",
+            false,
+        ),
         shape(
             r"(?-u:\b)(?:PAN|Pan|pan)(?:\s+(?i:no|number|card))?\.?\s*[:#-]?\s*([A-Z]{5}[0-9]{4}[A-Z])(?-u:\b)",
             false,

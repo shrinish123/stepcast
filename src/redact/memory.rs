@@ -73,6 +73,10 @@ const BUDGET_BASE: usize = 4096;
 const DIRECT_SEARCH_WORK: usize = 1 << 16;
 /// What one value costs a direct search at least, however short the text.
 const DIRECT_SEARCH_MIN_COST: usize = 64;
+/// Values added since a tier's automaton was built are searched one by one
+/// beside it, instead of rebuilding it, while that costs at most about this
+/// much (values times bytes of the stretches read).
+const PENDING_SEARCH_WORK: usize = 1 << 14;
 /// How many bytes at the end of each value the [`EndFilter`] holds.
 const GRAM: usize = 6;
 /// The [`EndFilter`] holds `2^FILTER_BITS` bits (32 KiB).
@@ -275,7 +279,10 @@ fn filter_slot(gram: u64) -> usize {
 #[derive(Debug)]
 struct Tier {
     values: VecDeque<String>,
+    /// The automaton of the first `matched` values: values pushed since are
+    /// searched beside it ([`Tier::search_beside`]) until it is rebuilt.
     matcher: Option<AhoCorasick>,
+    matched: usize,
     /// Whether the automaton counts as built since the last change: it is
     /// built when first needed, but the choice between it and a direct
     /// search goes by when it was first called for, read or not.
@@ -286,6 +293,13 @@ struct Tier {
     direct_search_work: usize,
     /// How much of it is left since the last change.
     direct_search_left: usize,
+    /// Rebuild the automaton after every change, as before values were
+    /// searched beside it, to compare with.
+    #[cfg(test)]
+    rebuild_always: bool,
+    /// How many searches the values pushed since were searched beside the automaton.
+    #[cfg(test)]
+    searched_beside: usize,
 }
 
 /// What a search found, and whether it looked at the whole text.
@@ -301,21 +315,35 @@ impl Tier {
         Self {
             values: VecDeque::new(),
             matcher: None,
+            matched: 0,
             built: false,
             version: 0,
             direct_search_work,
             direct_search_left: direct_search_work,
+            #[cfg(test)]
+            rebuild_always: false,
+            #[cfg(test)]
+            searched_beside: 0,
         }
     }
 
+    /// Adds a value. The automaton is kept: it still holds the values before.
     fn push(&mut self, value: String) {
         self.values.push_back(value);
-        self.invalidate();
+        self.changed();
     }
 
-    /// Drops the automaton after a change; it is rebuilt when next needed.
+    /// Drops the automaton after the values changed other than by a push;
+    /// it is rebuilt when next needed.
     fn invalidate(&mut self) {
         self.matcher = None;
+        self.matched = 0;
+        self.changed();
+    }
+
+    /// Notes a change of the values: the choice between a direct search and
+    /// the automaton starts again.
+    fn changed(&mut self) {
         self.built = false;
         self.version += 1;
         self.direct_search_left = self.direct_search_work;
@@ -343,14 +371,51 @@ impl Tier {
         if stretches.is_empty() {
             return;
         }
-        let values = &self.values;
-        let matcher = self.matcher.get_or_insert_with(|| {
-            AhoCorasick::builder()
-                // Quick to build and to search; both tiers are rebuilt now and then.
-                .kind(Some(AhoCorasickKind::ContiguousNFA))
-                .build(values.iter().map(|value| indexed_suffix(value)))
-                .expect("remembered values form a valid automaton")
-        });
+        #[cfg(test)]
+        if self.rebuild_always {
+            self.matcher = None;
+        }
+        let pending = self.values.len() - self.matched;
+        if self.matcher.is_some() && pending > 0 {
+            let read: usize = stretches.iter().map(ExactSizeIterator::len).sum();
+            if pending.saturating_mul(read) <= PENDING_SEARCH_WORK {
+                // The automaton and the values pushed since, one by one. If
+                // the budget runs out, what was found before it did depends
+                // on the order matches are read in, so the search is made
+                // again with one automaton, as it always was.
+                let (budget_before, found_before) = (*budget, found.spans.len());
+                self.search_matcher(text, stretches, budget, found);
+                self.search_beside(text, stretches, budget, found);
+                if !found.exhausted {
+                    #[cfg(test)]
+                    {
+                        self.searched_beside += 1;
+                    }
+                    return;
+                }
+                *budget = budget_before;
+                found.spans.truncate(found_before);
+                found.exhausted = false;
+            }
+        }
+        if self.matcher.is_none() || pending > 0 {
+            self.matcher = Some(
+                AhoCorasick::builder()
+                    // Quick to build and to search; both tiers are rebuilt now and then.
+                    .kind(Some(AhoCorasickKind::ContiguousNFA))
+                    .build(self.values.iter().map(|value| indexed_suffix(value)))
+                    .expect("remembered values form a valid automaton"),
+            );
+            self.matched = self.values.len();
+        }
+        self.search_matcher(text, stretches, budget, found);
+    }
+
+    /// The automaton's part of [`Tier::search`]: the first `matched` values.
+    fn search_matcher(&self, text: &str, stretches: &[Range<usize>], budget: &mut usize, found: &mut Found) {
+        let Some(matcher) = &self.matcher else {
+            return;
+        };
         // Pattern IDs follow the order of `values`; a suffix match counts only
         // when the whole value comes before it and stands as a whole token.
         // A stretch starts at least as far before each place a value could
@@ -360,22 +425,36 @@ impl Tier {
         for stretch in stretches {
             let offset = stretch.start;
             for m in matcher.find_overlapping_iter(&text.as_bytes()[stretch.clone()]) {
-                if *budget == 0 {
-                    found.exhausted = true;
+                if !take_suffix_match(
+                    &self.values[m.pattern().as_usize()],
+                    text,
+                    offset + m.end(),
+                    budget,
+                    found,
+                ) {
                     return;
                 }
-                *budget -= 1;
-                let end = offset + m.end();
-                let value = &values[m.pattern().as_usize()];
-                let Some(start) = end.checked_sub(value.len()) else {
-                    continue;
-                };
-                // The cheap boundary checks first; the comparison only for
-                // values longer than the indexed suffix.
-                if is_whole_token(text.as_bytes(), start, end)
-                    && (value.len() <= INDEXED_SUFFIX || text.get(start..end) == Some(value.as_str()))
-                {
-                    found.spans.push(start..end);
+            }
+        }
+    }
+
+    /// The values pushed since the automaton was built, searched one by one
+    /// the way it reads them: every place the indexed suffix of a value ends
+    /// inside a stretch, overlaps included, costs one unit of the budget, as
+    /// it would as a match of the automaton. So, with the budget left over,
+    /// the two parts find what one automaton of every value finds, and spend
+    /// as much.
+    fn search_beside(&self, text: &str, stretches: &[Range<usize>], budget: &mut usize, found: &mut Found) {
+        for value in self.values.range(self.matched..) {
+            let suffix = indexed_suffix(value).as_bytes();
+            for stretch in stretches {
+                let read = &text.as_bytes()[stretch.clone()];
+                let places = (read.len() + 1).saturating_sub(suffix.len());
+                for start in (0..places).filter(|&i| read[i] == suffix[0] && read[i..].starts_with(suffix)) {
+                    let end = stretch.start + start + suffix.len();
+                    if !take_suffix_match(value, text, end, budget, found) {
+                        return;
+                    }
                 }
             }
         }
@@ -407,6 +486,28 @@ impl Tier {
             }
         }
     }
+}
+
+/// Spends one unit of `budget` on a place where the indexed suffix of
+/// `value` ends in `text`, and adds the value's span to `found` if the whole
+/// value is there as a whole token. `false` once the budget is spent.
+fn take_suffix_match(value: &str, text: &str, end: usize, budget: &mut usize, found: &mut Found) -> bool {
+    if *budget == 0 {
+        found.exhausted = true;
+        return false;
+    }
+    *budget -= 1;
+    let Some(start) = end.checked_sub(value.len()) else {
+        return true;
+    };
+    // The cheap boundary checks first; the comparison only for values longer
+    // than the indexed suffix.
+    if is_whole_token(text.as_bytes(), start, end)
+        && (value.len() <= INDEXED_SUFFIX || text.get(start..end) == Some(value))
+    {
+        found.spans.push(start..end);
+    }
+    true
 }
 
 /// Texts up to this long are searched for a value by comparing at each
@@ -872,7 +973,7 @@ mod tests {
     /// longer than the indexed suffix, inside and next to other tokens, after
     /// escapes, in non-ASCII text, and runs that exhaust the budget.
     #[test]
-    fn the_end_filter_changes_nothing_found() {
+    fn the_end_filter_and_searches_beside_change_nothing_found() {
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut next = move |n: usize| {
             seed ^= seed << 13;
@@ -886,6 +987,11 @@ mod tests {
         };
         let (mut plain, mut filtered) = (SecretMemory::default(), SecretMemory::default());
         plain.filter.off = true;
+        // And one whose automatons are rebuilt after every change, against
+        // `filtered`, whose recent tier searches new values beside its automaton.
+        let mut rebuilt = SecretMemory::default();
+        rebuilt.settled.rebuild_always = true;
+        rebuilt.recent.rebuild_always = true;
         let mut values: Vec<String> = Vec::new();
         let tail = "Zz9-shared-tail-0123456789abcdef0123456789abcdef0123456789abcdef";
         let mut texts = 0;
@@ -913,6 +1019,7 @@ mod tests {
                 };
                 let added = plain.remember(&value, Recall::IfPasswordLike);
                 assert_eq!(filtered.remember(&value, Recall::IfPasswordLike), added);
+                assert_eq!(rebuilt.remember(&value, Recall::IfPasswordLike), added);
                 if added {
                     values.push(value);
                 }
@@ -940,9 +1047,12 @@ mod tests {
             }
             let expected = plain.mask_in(&text, "[m]");
             assert_eq!(filtered.mask_in(&text, "[m]"), expected, "{text:?}");
+            assert_eq!(rebuilt.mask_in(&text, "[m]"), expected, "{text:?}");
             for (a, b) in [
                 (&plain.settled, &filtered.settled),
                 (&plain.recent, &filtered.recent),
+                (&rebuilt.settled, &filtered.settled),
+                (&rebuilt.recent, &filtered.recent),
             ] {
                 assert_eq!((a.built, a.direct_search_left), (b.built, b.direct_search_left));
             }
@@ -954,6 +1064,12 @@ mod tests {
             values.len()
         );
         assert!(texts > 800, "texts with a value: {texts}");
+        assert_eq!(rebuilt.recent.searched_beside, 0);
+        assert!(
+            filtered.recent.searched_beside > 100,
+            "searched beside: {}",
+            filtered.recent.searched_beside
+        );
     }
 
     /// The end filter takes in each new value as it is remembered instead of
