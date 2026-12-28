@@ -4,7 +4,13 @@
 
 use crate::protocol::{ControlResponse, FailedSession, RequestId};
 use std::collections::VecDeque;
-use std::sync::Weak;
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// Set by a `start` request as it gives up waiting. The request sets it and
+/// takes any answer that came under the lock; the host checks it and sends
+/// an answer under the lock too: an answer is either taken, or known to be
+/// late (see `Host::late_start`), never lost between the two.
+pub(crate) type GaveUp = Arc<Mutex<bool>>;
 use std::sync::mpsc::Sender;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,15 +29,29 @@ pub(crate) type WaitId = RequestId;
 struct StartWaiter {
     id: WaitId,
     reply: Sender<ControlResponse>,
-    /// Alive while the CLI request still waits for the answer (see
-    /// [`Waiting::wait_for_start`]); `None` for one that waits until answered.
-    alive: Option<Weak<()>>,
+    /// Whether the CLI request gave up waiting (see [`GaveUp`]); `None` for
+    /// one that waits until answered.
+    gave_up: Option<GaveUp>,
 }
 
 impl StartWaiter {
     fn is_alive(&self) -> bool {
-        self.alive.as_ref().is_none_or(|alive| alive.strong_count() > 0)
+        self.gave_up.as_ref().is_none_or(|gave_up| !*lock(gave_up))
     }
+
+    /// Answers it, unless its request gave up: whether the answer came too late.
+    fn answer(self, response: &ControlResponse) -> bool {
+        let gave_up = self.gave_up.as_ref().map(|gave_up| lock(gave_up));
+        if gave_up.as_deref() == Some(&true) {
+            return true;
+        }
+        // Sent under the lock, so the request takes it if it is giving up now.
+        self.reply.send(response.clone()).is_err()
+    }
+}
+
+fn lock(gave_up: &Mutex<bool>) -> std::sync::MutexGuard<'_, bool> {
+    gave_up.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 struct StopWaiter {
@@ -138,12 +158,28 @@ impl Waiting {
         self.echoes_requests = true;
     }
 
-    /// Registers a `start` waiting for its answer, while `alive` has a
-    /// strong count: its request thread holds the `Arc` and lets go of it as
-    /// it returns, so an answer that comes later is known to be too late.
-    pub fn wait_for_start(&mut self, id: WaitId, reply: Sender<ControlResponse>, alive: Option<Weak<()>>) {
-        self.start.retain(StartWaiter::is_alive);
-        self.start.push(StartWaiter { id, reply, alive });
+    /// Registers a `start` waiting for its answer, until `gave_up` is set:
+    /// its request thread sets it as it returns, so an answer that comes
+    /// later is known to be too late.
+    pub fn wait_for_start(&mut self, id: WaitId, reply: Sender<ControlResponse>, gave_up: Option<GaveUp>) {
+        self.abandon_given_up();
+        self.start.push(StartWaiter { id, reply, gave_up });
+    }
+
+    /// Abandons the `start` requests that gave up without the host hearing
+    /// of it (they returned while it was stuck under its lock), as
+    /// [`Waiting::abandon_start`] would have: they count for nothing, and an
+    /// answer that comes for one later is known to be late.
+    fn abandon_given_up(&mut self) {
+        let gone: Vec<WaitId> = self
+            .start
+            .iter()
+            .filter(|w| !w.is_alive())
+            .map(|w| w.id)
+            .collect();
+        for id in gone {
+            self.abandon_start(id);
+        }
     }
 
     /// Forgets the `start` request `id`, which gave up, but remembers it, so
@@ -196,16 +232,16 @@ impl Waiting {
     /// Whether the `start` it echoes had given up without being forgotten
     /// (its CLI request returned while the host was stuck under its lock):
     /// such an answer comes too late, as one to an abandoned `start` does.
-    /// Requests that gave up are let go of here, so they count for nothing.
+    /// Requests that gave up are abandoned first (see
+    /// [`Waiting::abandon_given_up`]), so the caller finds an answer to one
+    /// with [`Waiting::take_abandoned`].
     pub fn answer_start(&mut self, request: Option<WaitId>, response: &ControlResponse) -> bool {
-        let late = match request {
+        self.abandon_given_up();
+        match request {
             Some(id) => {
                 self.echoes_requests = true;
                 match self.start.iter().position(|w| w.id == id) {
-                    Some(at) => {
-                        let waiter = self.start.remove(at);
-                        !waiter.is_alive() || waiter.reply.send(response.clone()).is_err()
-                    }
+                    Some(at) => self.start.remove(at).answer(response),
                     None => false,
                 }
             }
@@ -215,14 +251,12 @@ impl Waiting {
                 self.answer_every_start(response);
                 false
             }
-        };
-        self.start.retain(StartWaiter::is_alive);
-        late
+        }
     }
 
     pub fn answer_every_start(&mut self, response: &ControlResponse) {
-        for waiter in self.start.drain(..).filter(StartWaiter::is_alive) {
-            let _ = waiter.reply.send(response.clone());
+        for waiter in self.start.drain(..) {
+            waiter.answer(response);
         }
     }
 

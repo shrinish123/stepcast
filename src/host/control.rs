@@ -554,10 +554,10 @@ fn start(
     redact: bool,
 ) -> Result<ControlResponse> {
     let (reply, answer) = mpsc::channel();
-    // Held while this request waits: once it is let go of, an answer is too
-    // late, and the host stops the tab it started (see `Host::late_start`),
-    // even when the host was too stuck to be told the request gave up.
-    let waiting = Arc::new(());
+    // Set as this request gives up, however it returns: an answer that comes
+    // after is too late, and the host stops the tab it started (see
+    // `Host::late_start`), even when it was too stuck to be told.
+    let gave_up = GiveUp::default();
     let begun = Instant::now();
     let deadline = begun + HELLO_WAIT;
     // The host lock and the outbox are waited for only so long: a host stuck
@@ -573,7 +573,7 @@ fn start(
             match host.check_extension() {
                 Some(compatible) => {
                     compatible?;
-                    let id = host.wait_for_start(reply, Some(Arc::downgrade(&waiting)));
+                    let id = host.wait_for_start(reply, Some(gave_up.0.clone()));
                     host.note_start_redaction(id, redact);
                     break id;
                 }
@@ -628,11 +628,32 @@ fn start(
             if let Some(mut host) = lock_within(host, STUCK_LOCK_GRACE) {
                 host.abandon_start(id);
             }
-            // Let go of first: an answer that came before is taken here, and
-            // one that comes after is known to be late.
-            drop(waiting);
-            answer.try_recv().map_err(|_| anyhow::anyhow!("{START_TOO_LATE}"))
+            // Set and taken under one lock: an answer the host sent first is
+            // taken here, and one it sends after is known to be late.
+            gave_up
+                .now(|| answer.try_recv())
+                .map_err(|_| anyhow::anyhow!("{START_TOO_LATE}"))
         }
+    }
+}
+
+/// The [`super::waiting::GaveUp`] flag of a `start` request, set when it is
+/// dropped if not before.
+#[derive(Default)]
+struct GiveUp(super::waiting::GaveUp);
+
+impl GiveUp {
+    /// Sets the flag, running `take` under its lock.
+    fn now<T>(&self, take: impl FnOnce() -> T) -> T {
+        let mut gave_up = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *gave_up = true;
+        take()
+    }
+}
+
+impl Drop for GiveUp {
+    fn drop(&mut self) {
+        self.now(|| ());
     }
 }
 
@@ -2524,6 +2545,105 @@ mod tests {
         b.join().unwrap();
         f.extension_sends(answering(id, "late"));
         assert!(f.captured.messages().contains(&ToExtension::stop()));
+    }
+
+    /// A `start` sent to the extension, given up on while the host was
+    /// stuck past its wait: the host never heard it gave up.
+    fn start_given_up_on_while_stuck(f: &Fixture) -> RequestId {
+        let a = f.request_in_background(ControlRequest::Start {
+            url_match: None,
+            video: false,
+            redact: true,
+        });
+        let (_, id) = f.captured.wait_for_start();
+        let (release, holder) = hold_host_lock(&f.host, |_| {});
+        let reply = a.join().unwrap();
+        assert!(
+            matches!(&reply, ControlResponse::Error { message } if message.contains("in time")),
+            "{reply:?}"
+        );
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        id
+    }
+
+    #[test]
+    fn a_late_answer_after_an_unrelated_error_is_still_stopped() {
+        let f = Fixture::new();
+        let id = start_given_up_on_while_stuck(&f);
+        f.extension_sends(FromExtension::Error {
+            error: "unrelated".into(),
+            request: None,
+        });
+        f.extension_sends(answering(id, "late"));
+        assert!(
+            f.captured.messages().contains(&ToExtension::stop()),
+            "the late tab was left recording"
+        );
+    }
+
+    #[test]
+    fn a_late_answer_after_another_start_failed_is_still_stopped() {
+        let f = Fixture::new();
+        let id = start_given_up_on_while_stuck(&f);
+        let b = f.request_in_background(ControlRequest::Start {
+            url_match: None,
+            video: false,
+            redact: true,
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let b_id = loop {
+            let later = f.captured.messages().into_iter().find_map(|m| match m {
+                ToExtension::Start { request: Some(r), .. } if r != id => Some(r),
+                _ => None,
+            });
+            if let Some(b_id) = later {
+                break b_id;
+            }
+            assert!(Instant::now() < deadline, "the second start was never sent");
+            thread::sleep(Duration::from_millis(5));
+        };
+        f.extension_sends(FromExtension::Error {
+            error: "no tab".into(),
+            request: Some(b_id),
+        });
+        assert!(matches!(b.join().unwrap(), ControlResponse::Error { message } if message == "no tab"));
+        f.extension_sends(answering(id, "late"));
+        assert!(
+            f.captured.messages().contains(&ToExtension::stop()),
+            "the late tab was left recording"
+        );
+    }
+
+    #[test]
+    fn a_start_being_written_when_the_host_got_stuck_may_still_start() {
+        let (_tmp, host, _server, socket) = blocked_fixture();
+        let client = thread::spawn(move || {
+            request(
+                &socket,
+                &ControlRequest::Start {
+                    url_match: None,
+                    video: false,
+                    redact: true,
+                },
+            )
+            .unwrap()
+        });
+        // Registered, and so being written to the outbox that never takes it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !host.lock().unwrap().waiting.has_starts() {
+            assert!(Instant::now() < deadline, "start never waited");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (release, holder) = hold_host_lock(&host, |_| {});
+        let reply = client.join().unwrap();
+        assert!(
+            matches!(&reply, ControlResponse::Error { message }
+                if message.contains("busy") && message.contains("may still start")),
+            "{reply:?}"
+        );
+        release.send(()).unwrap();
+        holder.join().unwrap();
     }
 
     #[test]

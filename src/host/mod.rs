@@ -493,17 +493,17 @@ impl Host {
 
     /// Registers a CLI request to be answered when the session it asks for
     /// starts, or with the error the extension reports instead. Its ID goes
-    /// to the extension as the `start`'s `request`. `alive`, when given,
-    /// says whether the request still waits (see [`Waiting::wait_for_start`]).
+    /// to the extension as the `start`'s `request`. `gave_up`, when given,
+    /// says whether the request gave up waiting (see [`waiting::GaveUp`]).
     pub fn wait_for_start(
         &mut self,
         reply: Sender<ControlResponse>,
-        alive: Option<std::sync::Weak<()>>,
+        gave_up: Option<waiting::GaveUp>,
     ) -> WaitId {
         let id = self.waiting.next_id();
         match &self.gone {
             Some(gone) => drop(reply.send(gone_response(gone))),
-            None => self.waiting.wait_for_start(id, reply, alive),
+            None => self.waiting.wait_for_start(id, reply, gave_up),
         }
         id
     }
