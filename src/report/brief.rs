@@ -54,7 +54,7 @@ pub fn brief(rec: &Recording, session: Option<&str>) -> String {
     // The description given at the stop, quoted line by line (a lone `\r`
     // ends a line too), with its markdown and HTML shown as typed.
     if !rec.description.trim().is_empty() {
-        for line in rec.description.split(['\n', '\r']) {
+        for line in rec.description.replace("\r\n", "\n").split(['\n', '\r']) {
             let line = escape(line.trim_end());
             let _ = writeln!(out, "> {}", line);
         }

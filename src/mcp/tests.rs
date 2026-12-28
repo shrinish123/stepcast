@@ -1403,6 +1403,7 @@ fn record_huge_values(paths: &Paths, name: &str) {
                 role: long.clone(),
                 name: long.clone(),
                 testid: long.clone(),
+                testid_attr: long.clone(),
                 id: long.clone(),
                 placeholder: long.clone(),
                 input_type: long.clone(),
