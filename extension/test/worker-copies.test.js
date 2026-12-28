@@ -2,7 +2,9 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { COPY_WAIT_MS, CopyLedger, KEY_CHARS, MAX_WAITING, copyKey, copyText, lineText } from '../src/worker-copies.js';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
+import { COPY_WAIT_MS, CopyLedger, KEY_CHARS, MAX_HELD_CHARS, MAX_WAITING, copyKey, copyText, lineText } from '../src/worker-copies.js';
 
 const text = (...args) => copyText({ args });
 
@@ -107,8 +109,9 @@ for (const lag of [COPY_WAIT_MS + 100, 30_000]) {
     ledger.forgetOld(lag);
     assert.equal(ledger.settled(), true, 'nothing for the sweep to forget');
     assert.equal(ledger.lines.length, 1);
-    assert.equal(ledger.copy('late', 1_000 + lag, lag), 'refused');
-    assert.equal(ledger.copy('recorded', 1_000 + lag, lag), null);
+    // It comes late, stamped as Chrome stamps a copy: when the line was logged.
+    assert.equal(ledger.copy('late', 1_001, lag), 'refused');
+    assert.equal(ledger.copy('recorded', 1_001, lag), null);
   });
 }
 
@@ -119,7 +122,56 @@ test('a fresh line of its text takes the copy before an older left-out one', () 
   // The left-out line's copy never came: the recorded line takes this one, and the old line goes.
   assert.equal(ledger.copy('x', 20_001, 20_001), 'recorded');
   assert.equal(ledger.lines.length, 0);
-  // With no fresh line, an old left-out one still takes its copy.
+  // With no fresh line, an old left-out one still takes its copy, stamped near it.
   ledger.line('y', 0, true, 0);
-  assert.equal(ledger.copy('y', 25_000, 25_000), 'refused');
+  assert.equal(ledger.copy('y', 2, 25_000), 'refused');
+});
+
+test("a stale left-out line does not take the copy of a later line of its text that comes before that line", () => {
+  const ledger = new CopyLedger();
+  // Left out; its copy never comes.
+  ledger.line('x', 0, true, 0);
+  // A minute later the same text again: its copy comes first, stamped when it was logged.
+  assert.equal(ledger.copy('x', 60_000, 60_001), null);
+  ledger.hold('x', 60_000, 'the copy', 60_001);
+  assert.equal(ledger.line('x', 60_000, false, 60_002), 'the copy', 'its own line takes it: dropped, not recorded twice');
+});
+
+test('past MAX_WAITING lines, recorded lines go before left-out ones', () => {
+  const ledger = new CopyLedger();
+  ledger.line('left out', 0, true, 0);
+  for (let n = 0; n < MAX_WAITING; n += 1) ledger.line(`r${n}`, n, false, 0);
+  assert.equal(ledger.lines.length, MAX_WAITING);
+  assert.equal(ledger.lines[0].key, 'left out');
+  assert.equal(ledger.lines[1].key, 'r1');
+});
+
+test('copies held are capped by their size too', () => {
+  const ledger = new CopyLedger();
+  const big = 'b'.repeat(MAX_HELD_CHARS / 4 + 1);
+  for (let n = 0; n < 8; n += 1) ledger.hold(`${n}${big}`, n, n, 0);
+  assert.ok(ledger.heldChars <= MAX_HELD_CHARS, String(ledger.heldChars));
+  assert.deepEqual(ledger.copies.map((copy) => copy.held), [5, 6, 7]);
+  assert.equal(ledger.dropCopy(0).held, 5);
+  assert.equal(ledger.heldChars, 2 * (big.length + 1));
+  ledger.flush(0);
+  assert.equal(ledger.heldChars, 0);
+});
+
+test('a waiting line keeps only its key, not the whole of a long line', () => {
+  setFlagsFromString('--expose-gc');
+  const gc = runInNewContext('gc');
+  for (const make of [(i) => `${'a'.repeat(300_000)}${i}`, (i) => `a heading of line ${i}\n${'b'.repeat(300_000)}`]) {
+    gc();
+    const base = process.memoryUsage().heapUsed;
+    const ledger = new CopyLedger();
+    // Flat strings, as they come out of a debugger event.
+    for (let i = 0; i < MAX_WAITING; i += 1) ledger.line(JSON.parse(JSON.stringify(make(i))), i, true, i);
+    gc();
+    gc();
+    const held = (process.memoryUsage().heapUsed - base) / 1e6;
+    // 500 lines of 300 KB would be 150 MB.
+    assert.ok(held < 10, `${held.toFixed(1)} MB retained`);
+    assert.equal(ledger.lines.length, MAX_WAITING);
+  }
 });

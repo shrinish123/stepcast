@@ -13,6 +13,8 @@ const COPY_SLACK_MS = 50;
 export const MAX_WAITING = 500;
 /** The characters of a line's text it is matched by, at most: past that, its length stands for the rest. */
 export const KEY_CHARS = 200;
+/** The characters of the copies held for one worker, at most: the oldest go past that. */
+export const MAX_HELD_CHARS = 2 * 1024 * 1024;
 
 /**
  * The text Chrome's copy of a worker's own console event has, for those it
@@ -123,7 +125,10 @@ export function copyKey(text) {
     .replace(/^(?:Uncaught\s+)+/, '')
     .replace(/\[object [^\]]*\]/g, '[object]')
     .trimEnd();
-  return key.length > KEY_CHARS ? `${key.slice(0, KEY_CHARS)}…${key.length}` : key;
+  const short = key.length > KEY_CHARS ? `${key.slice(0, KEY_CHARS)}…${key.length}` : key;
+  // A copy of its own: V8 keeps a slice of a string as a view of the whole
+  // of it, which would keep each long line held in full while it waits.
+  return JSON.parse(JSON.stringify(short));
 }
 
 /**
@@ -132,8 +137,8 @@ export function copyKey(text) {
  * its copies, one for each line: a copy goes with the first line of its
  * text still waiting, a line with the first copy. A copy, or a recorded
  * line, waits COPY_WAIT_MS at most; a left-out line waits for its copy
- * however long, MAX_WAITING lines at most, as that copy is all there is of
- * it. A copy Chrome never sent (its Log was turned off) leaves its line
+ * however long, MAX_WAITING lines at most (recorded lines go first), as
+ * that copy is all there is of it; copies are held MAX_HELD_CHARS at most. A copy Chrome never sent (its Log was turned off) leaves its line
  * waiting, so a later line of that text could take the wrong copy until
  * then, and their timestamps tell most of those apart.
  */
@@ -141,8 +146,10 @@ export class CopyLedger {
   constructor() {
     /** @type {{key: string, at: number | undefined, refused: boolean, seen: number}[]} */
     this.lines = [];
-    /** @type {{key: string, at: number | undefined, held: unknown, seen: number}[]} */
+    /** @type {{key: string, at: number | undefined, held: unknown, seen: number, chars: number}[]} */
     this.copies = [];
+    /** The characters of the copies held. */
+    this.heldChars = 0;
   }
 
   /**
@@ -154,9 +161,13 @@ export class CopyLedger {
     this.forgetOld(now);
     const key = copyKey(text);
     const i = this.copies.findIndex((copy) => copy.key === key && !before(copy.at, at));
-    if (i >= 0) return this.copies.splice(i, 1)[0].held;
+    if (i >= 0) return this.dropCopy(i).held;
     this.lines.push({ key, at, refused, seen: now });
-    if (this.lines.length > MAX_WAITING) this.lines.shift();
+    if (this.lines.length > MAX_WAITING) {
+      // A recorded line goes first: a left-out one's copy is all there is of it.
+      const recorded = this.lines.findIndex((line) => !line.refused);
+      this.lines.splice(recorded >= 0 ? recorded : 0, 1);
+    }
     return undefined;
   }
 
@@ -166,9 +177,13 @@ export class CopyLedger {
    * waits. It goes with the first line of its text waiting that is fresh
    * (no older than COPY_WAIT_MS, by its timestamps and since it came); the
    * lines of its text before that one never had their copy, and are
-   * forgotten. Else with the first left-out line of its text however old,
-   * as main keeps a copy that comes late: a busy page's Log can lag its
-   * worker by more than that.
+   * forgotten. Else with the first left-out line of its text however long
+   * ago it came, as main keeps a copy that comes late (a busy page's Log
+   * can lag its worker by more than that), if the copy's timestamp is
+   * within COPY_WAIT_MS of the line's: Chrome stamps a copy with the time it
+   * was logged (within a millisecond of the worker's own, in Chrome 160), so
+   * a left-out line whose copy never came does not take that of a later
+   * line of its text.
    */
   copy(text, at, now) {
     this.forgetOld(now);
@@ -180,7 +195,7 @@ export class CopyLedger {
       this.lines = this.lines.filter((other, j) => j >= i || other.key !== key);
       return line.refused ? 'refused' : 'recorded';
     }
-    i = this.lines.findIndex((line) => line.key === key && line.refused && !before(at, line.at));
+    i = this.lines.findIndex((line) => line.key === key && line.refused && !before(at, line.at) && !(at - line.at > COPY_WAIT_MS));
     if (i < 0) return null;
     this.lines.splice(i, 1);
     return 'refused';
@@ -188,13 +203,23 @@ export class CopyLedger {
 
   /** Holds a copy whose line has not come yet, with `held`, what line() gives back. */
   hold(text, at, held, now) {
-    this.copies.push({ key: copyKey(text), at, held, seen: now });
-    if (this.copies.length > MAX_WAITING) this.copies.shift();
+    const chars = typeof text === 'string' ? text.length : 0;
+    this.copies.push({ key: copyKey(text), at, held, seen: now, chars });
+    this.heldChars += chars;
+    while (this.copies.length > MAX_WAITING || (this.heldChars > MAX_HELD_CHARS && this.copies.length > 1)) this.dropCopy(0);
+  }
+
+  /** Takes the copy at `i` out of those held. */
+  dropCopy(i) {
+    const [copy] = this.copies.splice(i, 1);
+    this.heldChars -= copy.chars;
+    return copy;
   }
 
   /** The copies held, given up: their lines will not come. Those held past COPY_WAIT_MS were dropped already. */
   flush(now) {
     this.forgetOld(now);
+    this.heldChars = 0;
     return this.copies.splice(0).map((copy) => copy.held);
   }
 
@@ -216,7 +241,7 @@ export class CopyLedger {
   forgetOld(now) {
     const old = (entry) => now - entry.seen > COPY_WAIT_MS;
     if (this.lines.some((line) => !line.refused && old(line))) this.lines = this.lines.filter((line) => line.refused || !old(line));
-    while (this.copies.length > 0 && old(this.copies[0])) this.copies.shift();
+    while (this.copies.length > 0 && old(this.copies[0])) this.dropCopy(0);
   }
 }
 
