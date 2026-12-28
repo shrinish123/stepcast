@@ -1017,10 +1017,12 @@ fn worker_console_spans(text: &str, labels: bool) -> Vec<Range<usize>> {
         spans.push(value.span(pieces[at].start));
         // `secret: correct horse battery staple`: after a label, a
         // passphrase's words run to the end of the clause.
-        if separated && value.plain && may_hold_a_passphrase(&name) {
-            if let Some(end) = clause_end(&words, at) {
-                spans.push(value.span(pieces[at].start).start..end);
-            }
+        if separated
+            && value.plain
+            && may_hold_a_passphrase(&name)
+            && let Some(end) = clause_end(&words, at)
+        {
+            spans.push(value.span(pieces[at].start).start..end);
         }
         if untaken {
             continue;
