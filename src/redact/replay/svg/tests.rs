@@ -697,7 +697,8 @@ mod page {
         // A `d` that is not path data gets the text pass.
         for d in [
             format!("M0 0 {SK}"),
-            "M4111111111111111 0".to_string(),
+            // A number too long for a path, with a card word: no path data.
+            "M0 0 card 4111111111111111".to_string(),
             "api_key=SECRETD1".to_string(),
         ] {
             let mut r = Redactor::new();
