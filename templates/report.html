@@ -166,7 +166,9 @@
   .brand-mark .tile { fill: var(--brand-tile); }
   .brand-mark .bar { fill: var(--brand-bar); }
   .brand-mark .bar.accent { fill: var(--brand-bar-accent); }
-  .theme-switch { margin-left: auto; }
+  .brand { margin-right: auto; }
+  .agent-copy[hidden] { display: none; }
+  :root.scripted .agent-copy[hidden] { display: inline-flex; visibility: hidden; }
   .theme-switch > button { padding: 0; width: 28px; }
 
   /* ── Page header: what was recorded, where and when ── */
@@ -200,6 +202,9 @@
   .marker.icon { font-size: 18px; border-color: transparent; background: none; color: var(--color-on-surface-muted); }
   .timeline li.note .marker { border-style: dashed; border-color: var(--color-outline); }
   .row-title { font-weight: 500; overflow-wrap: anywhere; }
+  /* What was typed, in a chip inside the sentence; the element's selector after it, muted. */
+  .typed { padding: 1px 6px; font-weight: 500; background: var(--color-surface-container-high); border-radius: var(--radius-chip); box-decoration-break: clone; -webkit-box-decoration-break: clone; }
+  .selector { margin-left: 2px; font-size: 12px; font-weight: 400; color: var(--color-on-surface-muted); }
   .detail { color: var(--color-on-surface-variant); font-size: 13px; line-height: 18px; overflow-wrap: anywhere; white-space: pre-wrap; }
   /* The console's "Show request" link. */
   .jump { display: inline-flex; align-items: center; gap: 2px; margin-top: 4px; font-size: 13px; font-weight: 500; text-decoration: none; }
@@ -285,6 +290,7 @@
   .kv dd { margin: 0; overflow-wrap: anywhere; }
   .info-group { margin: 0; padding: 14px var(--space-panel-x) 4px; font-size: 13px; font-weight: 600; color: var(--color-on-surface); border-top: 1px solid var(--color-outline-variant); }
   .info-group:first-of-type { border-top: 0; }
+  .kv dd code { font-size: 12.5px; }
   .kv dd .detail { margin-top: 2px; font-size: 13px; color: var(--color-on-surface-variant); }
   .media-switch { justify-self: start; }
   .media > .panel[hidden] { display: none; }
@@ -357,6 +363,7 @@
 <main{% if self.has_media() %} class="has-media"{% endif %}>
 <div class="topbar">
   <span class="brand"><svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><rect class="tile" width="24" height="24" rx="6"/><rect class="bar" x="5" y="13" width="3.5" height="6" rx="1.25"/><rect class="bar" x="10.25" y="9" width="3.5" height="10" rx="1.25"/><rect class="bar accent" x="15.5" y="5" width="3.5" height="14" rx="1.25"/></svg>stepcast</span>
+  <button type="button" class="button sm agent-copy" title="Copy a markdown summary of this session for a coding agent" hidden><span class="icon i-copy" aria-hidden="true"></span>Copy for agent</button>
   <div class="segmented theme-switch" role="group" aria-label="Theme" hidden><button type="button" value="system" aria-pressed="true" aria-label="Use the system theme" title="System theme"><span class="icon i-contrast" aria-hidden="true"></span></button><button type="button" value="light" aria-pressed="false" aria-label="Use the light theme" title="Light theme"><span class="icon i-light" aria-hidden="true"></span></button><button type="button" value="dark" aria-pressed="false" aria-label="Use the dark theme" title="Dark theme"><span class="icon i-dark" aria-hidden="true"></span></button></div>
 </div>
 <header class="page-header">
@@ -422,7 +429,7 @@
       {% if self.has_media() %}<button type="button" class="seek" aria-label="Show {{ self.media_name() }} at {{ row.time }}">{{ row.time }}</button>{% else %}<span class="time">{{ row.time }}</span>{% endif %}
       {% if row.numbered %}<span class="marker"><span class="visually-hidden">Step </span>{{ row.marker }}</span>{% else %}<span class="marker icon {{ self.marker_icon(row.class) }}" aria-hidden="true"></span>{% endif %}
       <div>
-        <div class="row-title"{% if let Some(full) = row.full_title %} title="{{ full }}"{% endif %}>{% if row.class == "note" %}<span class="visually-hidden">Note: </span>{% endif %}{{ row.title }}</div>
+        <div class="row-title"{% if let Some(full) = row.full_title %} title="{{ full }}"{% endif %}>{% if row.class == "note" %}<span class="visually-hidden">Note: </span>{% endif %}{{ row.title }}{% if let Some(typed) = row.typed %} <span class="typed">{{ typed }}</span> {{ row.title_after }}{% endif %}{% if !row.selector.is_empty() %} <code class="selector">{{ row.selector }}</code>{% endif %}</div>
         {% if !row.detail.is_empty() %}<div class="detail">{{ row.detail }}</div>{% endif %}
       </div>
     </li>
@@ -450,7 +457,7 @@
   {% for group in info %}
   <h3 class="info-group"{% if let Some(id) = group.id %} id="{{ id }}" tabindex="-1"{% endif %}>{{ group.title }}</h3>
   <dl class="kv">
-    {% for row in group.rows %}<div><dt>{{ row.label }}</dt><dd>{{ row.value }}{% if let Some(detail) = row.detail %}<div class="detail">{{ detail }}</div>{% endif %}</dd></div>
+    {% for row in group.rows %}<div><dt>{{ row.label }}</dt><dd>{% if row.code %}<code>{{ row.value }}</code>{% else %}{{ row.value }}{% endif %}{% if let Some(detail) = row.detail %}<div class="detail">{{ detail }}</div>{% endif %}</dd></div>
     {% endfor %}
   </dl>
   {% endfor %}
@@ -466,6 +473,8 @@
 <script type="application/octet-stream" id="console-data">{{ console|safe }}</script>
 <script>{{ self.panels_script()|safe }}</script>
 <script>{{ self.script()|safe }}</script>
+<script type="application/octet-stream" id="agent-brief">{{ self.brief_json()|safe }}</script>
+<script>{{ self.agent_script()|safe }}</script>
 {% if let Some(events) = replay %}<script type="application/octet-stream" id="replay-events">{{ events }}</script>{% for script in self.replay_scripts() %}<script>{{ script|safe }}</script>{% endfor %}{% endif %}
 </body>
 </html>
