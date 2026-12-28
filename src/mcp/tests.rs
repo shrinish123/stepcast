@@ -1943,3 +1943,30 @@ fn get_dom_at_reads_the_replay_again_once_it_changed() {
     }
     assert!(tools.doms_cached() <= 4);
 }
+
+#[test]
+fn get_dom_at_keeps_pages_in_memory_up_to_a_size() {
+    let (_tmp, paths, tools) = setup();
+    record_with_replay(&paths, NEWER);
+    let page = ok(&tools, "get_dom_at", json!({"session": NEWER}));
+    let size = page["html"].as_str().unwrap().len();
+    assert!(size > 0);
+    // A page larger than the cache holds is not kept: read again each time.
+    let mut small = Tools::new(paths.clone());
+    small.set_dom_bytes(size - 1);
+    ok(&small, "get_dom_at", json!({"session": NEWER}));
+    ok(&small, "get_dom_at", json!({"session": NEWER}));
+    assert_eq!(small.dom_reads(), 2);
+    assert_eq!(small.doms_cached(), 0);
+    // Room for one page: a new one takes the place of the oldest. Both
+    // moments are past the last change, so the pages are the same size.
+    let mut one = Tools::new(paths.clone());
+    one.set_dom_bytes(size + size / 2);
+    ok(&one, "get_dom_at", json!({"session": NEWER, "t_ms": 100_000}));
+    ok(&one, "get_dom_at", json!({"session": NEWER, "t_ms": 100_001}));
+    assert_eq!(one.doms_cached(), 1);
+    ok(&one, "get_dom_at", json!({"session": NEWER, "t_ms": 100_001}));
+    assert_eq!(one.dom_reads(), 2);
+    ok(&one, "get_dom_at", json!({"session": NEWER, "t_ms": 100_000}));
+    assert_eq!(one.dom_reads(), 3);
+}

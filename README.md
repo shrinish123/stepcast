@@ -553,9 +553,12 @@ What it keeps out:
   mention chip), and a `<select>` holding a marked option; marked text never
   names a step's element (a button whose text holds a marked part is named
   by its other attributes). The host masks text under `data-stepcast-mask`
-  again itself, from the moment the attribute appears (text recorded before
-  stays as it was), and keeps it masked if the attribute is taken away, until
-  the page's next full snapshot. In the replay the attribute masks text, not
+  again itself, from the moment the attribute appears, and keeps it masked if
+  the attribute is taken away, until the page's next full snapshot. Text the
+  element already held when the attribute appeared (a component defined
+  late, which marks what its slots show then) is masked from that moment
+  too, but what the first snapshot and the changes before it showed stays in
+  the replay up to that moment. In the replay the attribute masks text, not
   attributes: a placeholder, a `title` or a button's label (`<input
   type="submit" value>`) inside a marked element is still recorded; use
   `data-stepcast-block` for those. It does not change the
