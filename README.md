@@ -516,7 +516,10 @@ What it keeps out:
   is shown in the replay as its step shows it, after the same redaction of
   secrets by shape: tokens and keys, and card numbers that pass the Luhn
   check and start as a card network's do, also with an expiry or a CVV
-  next to them. Whether a checkbox or radio button is checked is recorded.
+  next to them, grouped or not and with or without a card word near them:
+  a run of 13 to 19 digits that passes the check is masked even when it is
+  no card (an IMEI, some order numbers), as a card shown costs more than an
+  id hidden. Whether a checkbox or radio button is checked is recorded.
 - A show-password button that swaps the field for a new text field is
   followed when the new field has the old one's name or id, or is put where
   the old one was within a second of its removal; a swap that moves the

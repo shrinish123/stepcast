@@ -691,14 +691,11 @@ mod page {
             "path data: {before} of {} masked by the text pass, 0 now",
             paths.len()
         );
-        // The card check (#51) no longer reads a path's numbers as a card, so
-        // the text pass may now leave all of them; the path check keeps the
-        // token shapes off path data either way.
+        assert!(before >= 1);
         // A `d` that is not path data gets the text pass.
         for d in [
             format!("M0 0 {SK}"),
-            // A number too long for a path, with a card word: no path data.
-            "M0 0 card 4111111111111111".to_string(),
+            "M4111111111111111 0".to_string(),
             "api_key=SECRETD1".to_string(),
         ] {
             let mut r = Redactor::new();
