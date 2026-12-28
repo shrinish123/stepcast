@@ -330,7 +330,9 @@
   :root.scripted .replay-controls[hidden], :root.scripted .video-controls[hidden] { display: grid; visibility: hidden; }
   .player-row { display: flex; align-items: center; gap: 4px 8px; min-width: 0; }
   .replay-play { min-width: 84px; }
-  .replay-track { position: relative; padding: 4px 0 8px; }
+  /* The problems' dots sit in a lane above the bar, clear of its thumb. */
+  .replay-track { position: relative; padding: 20px 0 8px; }
+  .replay-track .player-problem { top: 9px; }
   .replay-seek { display: block; width: 100%; margin: 0; accent-color: var(--color-on-surface); }
   /* Marks over the position bar: a tick under it for each step and note,
      and a red dot on it for problems, one dot with a count for those close
@@ -339,7 +341,6 @@
   .player-tick { position: absolute; bottom: 0; width: 2px; height: 6px; margin-left: -1px; border-radius: 1px; background: var(--color-outline); }
   .player-problem { position: absolute; top: 50%; z-index: 1; display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 4px; margin: -8px 0 0 -8px; font: inherit; font-size: 10px; font-weight: 600; line-height: 1; font-variant-numeric: tabular-nums; color: var(--color-surface-container); background: var(--color-error); border: 2px solid var(--color-surface-container); border-radius: var(--radius-full); pointer-events: auto; cursor: pointer; }
   .player-problem:hover { background: color-mix(in srgb, var(--color-error) 82%, var(--color-on-surface)); }
-  .media > .panel:focus { outline: none; }
   .player-problem:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 1px; }
   .player-problem:empty { min-width: 14px; height: 14px; margin: -7px 0 0 -7px; padding: 0; }
   .replay-time { color: var(--color-on-surface-variant); font-size: 13px; white-space: nowrap; }

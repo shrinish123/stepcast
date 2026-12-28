@@ -99,12 +99,15 @@
 
   /**
    * What a key press does to the player: 'toggle', 'prev', 'next',
-   * 'back' or 'forward' (a frame or a second), 'fullscreen', or null. Keys
-   * typed into a field, with a modifier, or that a control already used
-   * (tabs, the divider, a focused video or button) do nothing here.
+   * 'back' or 'forward' (a frame or a second), 'fullscreen', or null.
+   * `inPlayer` says the key was pressed on the page itself (<body>) or in
+   * the media panel, with the player at least partly in sight: anywhere
+   * else (the panes, a request's details, a field) the keys are the
+   * page's own, to type, scroll and read. Never with a modifier, and
+   * never a key a control already used.
    */
-  function shortcut(event) {
-    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) {
+  function shortcut(event, inPlayer) {
+    if (!inPlayer || event.defaultPrevented || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) {
       return null;
     }
     const target = event.target;
@@ -113,18 +116,16 @@
     if (event.repeat && (action === 'toggle' || action === 'fullscreen')) {
       return null;
     }
-    // The position bar, clicked first, keeps the other keys; its arrows are its own.
-    const slider = target?.closest?.('input[type="range"]');
-    if (slider) {
-      return action === 'prev' || action === 'next' ? null : action;
+    // On the position bar every key is the player's; its arrows go from step to step.
+    if (target?.closest?.('input[type="range"]')) {
+      return action;
     }
-    if (target?.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) {
+    // The video's own controls take Space and the arrows; a button focused
+    // from the keyboard is pressed with Space.
+    if (action === 'toggle' && target?.closest?.('button, video')) {
       return null;
     }
-    if (action === 'toggle' && target?.closest?.('button, a[href], summary, video, [role="tab"], [role="row"], [tabindex]:not([tabindex="-1"])')) {
-      return null;
-    }
-    if ((action === 'prev' || action === 'next') && target?.closest?.('video, [role="tablist"], [role="separator"], [role="grid"]')) {
+    if ((action === 'prev' || action === 'next') && target?.closest?.('video')) {
       return null;
     }
     return action;
@@ -137,8 +138,13 @@
    */
   function linkAt(href, ms) {
     const url = new URL(href);
-    url.searchParams.set('t', String(Math.ceil(Math.max(0, ms) / 100) / 10));
+    url.searchParams.set('t', String(linkTime(ms) / 1000));
     return url.href;
+  }
+
+  /** The moment a link to `ms` opens at, in ms: up to the next tenth of a second. */
+  function linkTime(ms) {
+    return Math.ceil(Math.max(0, ms) / 100) * 100;
   }
 
   /** The moment `?t=` asks for, in ms, or null. */
@@ -775,7 +781,7 @@
    * first in the pane in sight (a failed request and the console error it
    * caused share a spot), by the address, as a link to it would.
    */
-  const openProblem = (group, home) => {
+  const openProblem = (group) => {
     const kind = { network: 'request-', console: 'console-' }[shownPane];
     const picked = (kind && group.find(({ row }) => row.dataset.target.startsWith(kind))) ?? group[0];
     const target = picked.row.dataset.target;
@@ -784,7 +790,32 @@
     if (document.fullscreenElement) {
       return;
     }
-    keepFocus(home);
+    // The pane focuses the row it opens (panels.js, once it has drawn it):
+    // that one move is undone, so the focus stays where it was, on the
+    // page (a mouse press takes none) or on the mark (from the keyboard),
+    // and the player's keys keep working.
+    const before = document.activeElement;
+    const stop = () => {
+      document.removeEventListener('focusin', undo);
+      document.removeEventListener('pointerdown', stop, true);
+      document.removeEventListener('keydown', stop, true);
+    };
+    const undo = (event) => {
+      stop();
+      if (devtools?.contains(event.target)) {
+        if (before && before !== document.body && before.isConnected) {
+          before.focus({ preventScroll: true });
+        } else {
+          event.target.blur();
+        }
+      }
+    };
+    document.addEventListener('focusin', undo);
+    // A press or a key of the reader's own, or two seconds gone by (the
+    // pane focused nothing), and the focus is theirs to move.
+    document.addEventListener('pointerdown', stop, true);
+    document.addEventListener('keydown', stop, true);
+    setTimeout(stop, 2000);
     if (location.hash === `#${target}`) {
       window.dispatchEvent(new HashChangeEvent('hashchange'));
     } else {
@@ -794,25 +825,8 @@
 
   /** The marks' boxes that already move the focus between their marks. */
   const roving = new WeakSet();
-
-  /**
-   * Keeps the keyboard on the player after a mark opened a problem's
-   * details: the pane focuses the row it shows (a little later, once it
-   * has drawn it), which would take Space and the arrows from the player.
-   */
-  const keepFocus = (home) => {
-    if (!home) {
-      return;
-    }
-    const back = (event) => {
-      if (devtools?.contains(event.target)) {
-        home.focus({ preventScroll: true });
-      }
-    };
-    document.addEventListener('focusin', back);
-    setTimeout(() => document.removeEventListener('focusin', back), 1500);
-    home.focus({ preventScroll: true });
-  };
+  /** The problems each mark holds. */
+  const groupsOf = new WeakMap();
 
   /** Draws a player's marks for its bar's range: a tick per step and note, a dot per group of problems. */
   const drawMarks = (player) => {
@@ -842,17 +856,34 @@
       const lines = group.map(({ row, at }) => `${row.dataset.time || clockText(at)} ${row.textContent}`);
       dot.title = lines.join('\n');
       dot.setAttribute('aria-label', group.length > 1 ? `${group.length} problems: ${lines.join('; ')}` : `Show ${lines[0]}`);
-      dot.addEventListener('click', () => openProblem(group, player.screen));
+      dot.addEventListener('click', () => openProblem(group));
+      groupsOf.set(dot, group);
       return dot;
     });
-    // One tab stop for the marks; Left and Right go between them.
-    const focusedAt = dots.length > 0 ? Math.min(box.roving ?? 0, dots.length - 1) : 0;
+    // One tab stop for the marks; Left and Right go between them. A redraw
+    // (the bar changed width, so problems group differently) keeps it on
+    // the mark that holds the problem it was on.
+    const was = box.rovingAt;
+    const holding = was === undefined ? -1 : groups.findIndex((group) => group.some(({ at }) => at === was));
+    const focusedAt = holding >= 0 ? holding : dots.length > 0 ? Math.min(box.roving ?? 0, dots.length - 1) : 0;
+    box.roving = focusedAt;
     dots.forEach((dot, i) => {
       dot.tabIndex = i === focusedAt ? 0 : -1;
     });
+    // A redraw (the bar changed width) keeps the focus on the same mark.
+    const hadFocus = box.contains(document.activeElement);
     box.replaceChildren(...ticks, ...dots);
+    if (hadFocus && dots[focusedAt]) {
+      dots[focusedAt].focus({ preventScroll: true });
+    }
     if (!roving.has(box)) {
       roving.add(box);
+      box.addEventListener('focusin', (event) => {
+        const group = groupsOf.get(event.target);
+        if (group && !group.some(({ at }) => at === box.rovingAt)) {
+          box.rovingAt = group[0].at;
+        }
+      });
       box.addEventListener('keydown', (event) => {
         const all = Array.from(box.querySelectorAll('.player-problem'));
         const at = all.indexOf(event.target);
@@ -865,6 +896,7 @@
           dot.tabIndex = i === next ? 0 : -1;
         });
         box.roving = next;
+        box.rovingAt = groupsOf.get(all[next])?.[0].at;
         all[next].focus();
         event.preventDefault();
       });
@@ -876,10 +908,6 @@
     const panel = document.getElementById(id);
     if (!panel) {
       return;
-    }
-    // Focused from script, after a mark opened a problem (keepFocus).
-    if (player.screen && !player.screen.hasAttribute('tabindex')) {
-      player.screen.tabIndex = -1;
     }
     if (player.marks) {
       drawMarks(player);
@@ -915,7 +943,7 @@
       }
     }
     const time = panel.querySelector('.player-link-time');
-    const clock = clockText(at);
+    const clock = clockText(linkTime(at));
     if (time && time.textContent !== clock) {
       time.textContent = clock;
       panel.querySelector('.player-link').setAttribute('aria-label', `Copy link at ${clock}`);
@@ -927,6 +955,9 @@
    * if it was. Back from just past a step goes to the one before it, as a
    * second press would otherwise land on the same step.
    */
+  // The step the last skip went to, and when, for presses close together.
+  let lastSkip = null;
+  const SKIP_CHAIN_MS = 1200;
   const skip = (direction) => {
     const player = players.get(shown);
     const now = player?.now();
@@ -934,13 +965,29 @@
       return;
     }
     const resume = player.playing?.() ?? false;
-    const next = direction > 0
-      ? stepRows.find(({ at }) => at > now + 0.5)
-      : stepRows.findLast(({ at }) => at < now - (resume ? 500 : 0.5));
+    // Presses close together walk from the step the last one went to, not
+    // from the playhead, which at 8× has already played past it again.
+    const recent = lastSkip !== null && performance.now() - lastSkip.time < SKIP_CHAIN_MS;
+    const from = recent ? lastSkip.at : now;
+    let next = null;
+    if (direction > 0) {
+      next = stepRows.find(({ at }) => at > from + 0.5) ?? null;
+    } else {
+      // Back goes to the start of the step the playhead is in, or to the
+      // one before when it is just past that start: half a second as the
+      // reader sees it while playing (more of the replay at 8×), else none.
+      let index = lastAtOrBefore(stepTimes, from);
+      const allowance = resume && !recent ? 500 * (player.rate?.() ?? 1) : 0.5;
+      if (index >= 0 && from - stepTimes[index] < allowance) {
+        index -= 1;
+      }
+      next = stepRows[index] ?? null;
+    }
     const target = next ?? (direction > 0 ? null : stepRows[0]);
     if (!target) {
       return;
     }
+    lastSkip = { at: target.at, time: performance.now() };
     seek(target.at, { play: false, row: target.row });
     if (resume) {
       player.play?.();
@@ -1036,7 +1083,8 @@
       return;
     }
     const ok = await copyText(linkAt(location.href, at));
-    say(ok ? `Copied a link to ${clockText(at)}.` : 'Could not copy: the browser refused.');
+    // The time the link opens at, which rounds up.
+    say(ok ? `Copied a link to ${clockText(linkTime(at))}.` : 'Could not copy: the browser refused.');
   };
 
   // A player's button or a media tab pressed with the mouse does not take
@@ -1054,9 +1102,22 @@
     }
   });
 
+  /** Whether a key pressed on `target` is for the player: on the page itself or in the media panel, the player in sight. */
+  const forPlayer = (target) => {
+    const home = target === document.body || target === document.documentElement || Boolean(media?.contains(target));
+    if (!home || !media) {
+      return false;
+    }
+    if (document.fullscreenElement) {
+      return true;
+    }
+    const box = media.getBoundingClientRect();
+    return box.bottom > 0 && box.top < window.innerHeight;
+  };
+
   document.addEventListener('keydown', (event) => {
     const player = players.get(shown);
-    const action = player ? shortcut(event) : null;
+    const action = player ? shortcut(event, forPlayer(event.target)) : null;
     if (!action) {
       return;
     }
@@ -1450,6 +1511,7 @@
           video.play().catch(() => {});
         },
         playing: () => !video.paused && !video.ended,
+        rate: () => video.playbackRate || 1,
         // One frame at 30 a second.
         frame: 1000 / 30,
         screen: video.closest('.panel'),

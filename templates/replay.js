@@ -500,6 +500,7 @@
       setButton();
     };
     player.playing = playing;
+    player.rate = () => Number(speed.value) || 1;
     /** Plays from where it is, or from the start once at the end. */
     player.play = () => {
       const offset = replayer.getCurrentTime();

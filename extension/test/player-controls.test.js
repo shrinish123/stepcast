@@ -11,10 +11,10 @@ const SOURCE = readFileSync(new URL('../../templates/report.js', import.meta.url
 const part = SOURCE.slice(SOURCE.indexOf('// <player-helpers>'), SOURCE.indexOf('// </player-helpers>'));
 const helpers = {};
 vm.runInNewContext(
-  `${part}; Object.assign(out, { clockText, groupMarks, shortcut, linkAt, linkedMoment });`,
+  `${part}; Object.assign(out, { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment });`,
   { out: helpers, URL, URLSearchParams, String, Number, Math },
 );
-const { clockText, groupMarks, shortcut, linkAt, linkedMoment } = helpers;
+const { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment } = helpers;
 
 /** A focused element that matches `selectors` (a list of what closest() finds). */
 const focused = (...selectors) => ({
@@ -40,38 +40,38 @@ test('a group is never wider than the gap, however many problems chain', () => {
 });
 
 test('the shortcuts: Space, the arrows, comma and full stop, F', () => {
-  const seen = [' ', 'ArrowLeft', 'ArrowRight', ',', '.', 'f', 'F', 'x', 'Enter'].map((k) => shortcut(key(k)));
+  const seen = [' ', 'ArrowLeft', 'ArrowRight', ',', '.', 'f', 'F', 'x', 'Enter'].map((k) => shortcut(key(k), true));
   assert.deepEqual(seen, ['toggle', 'prev', 'next', 'back', 'forward', 'fullscreen', 'fullscreen', null, null]);
 });
 
-test('no shortcut while typing in a field, with a modifier, or once a control took the key', () => {
-  for (const field of ['input', 'textarea', 'select', '[contenteditable]']) {
-    for (const k of [' ', 'ArrowLeft', ',', 'f']) {
-      assert.equal(shortcut(key(k, focused(field))), null, `${k} in ${field}`);
+test('only on the page itself or the player, in sight: the panes keep their keys to scroll and read', () => {
+  for (const k of [' ', 'ArrowLeft', 'ArrowRight', ',', '.', 'f']) {
+    assert.equal(shortcut(key(k), false), null, `${k} outside the player`);
+  }
+});
+
+test('no shortcut with a modifier, held, or once a control took the key', () => {
+  for (const mod of ['shiftKey', 'altKey', 'ctrlKey', 'metaKey']) {
+    for (const k of [' ', 'ArrowLeft', 'f']) {
+      assert.equal(shortcut(key(k, focused(), { [mod]: true }), true), null, `${mod}+${k}`);
     }
   }
-  assert.equal(shortcut(key('f', focused(), { metaKey: true })), null, 'Cmd+F finds in the page');
-  assert.equal(shortcut(key('ArrowRight', focused(), { altKey: true })), null);
-  assert.equal(shortcut(key('ArrowRight', focused(), { defaultPrevented: true })), null, 'a pane used it');
-  // Space presses a focused button and the video plays itself; the tabs
-  // and the divider move with the arrows.
-  assert.equal(shortcut(key(' ', focused('button'))), null);
-  assert.equal(shortcut(key(' ', focused('video'))), null);
-  assert.equal(shortcut(key('ArrowLeft', focused('[role="tablist"]'))), null);
-  assert.equal(shortcut(key('ArrowLeft', focused('[role="separator"]'))), null);
-  assert.equal(shortcut(key('ArrowLeft', focused('video'))), null);
-  // The position bar, clicked first, keeps Space, comma, full stop and F; its arrows move it.
-  for (const [k, action] of [[' ', 'toggle'], [',', 'back'], ['.', 'forward'], ['f', 'fullscreen']]) {
-    assert.equal(shortcut(key(k, focused('input[type="range"]', 'input'))), action, `${k} on the bar`);
+  assert.equal(shortcut(key('ArrowRight', focused(), { defaultPrevented: true }), true), null, 'the marks or the tabs used it');
+  assert.equal(shortcut(key(' ', focused(), { repeat: true }), true), null);
+  assert.equal(shortcut(key('f', focused(), { repeat: true }), true), null);
+  assert.equal(shortcut(key('.', focused(), { repeat: true }), true), 'forward');
+  // Space presses a button focused from the keyboard; the video plays itself.
+  assert.equal(shortcut(key(' ', focused('button')), true), null);
+  assert.equal(shortcut(key(' ', focused('video')), true), null);
+  assert.equal(shortcut(key('ArrowLeft', focused('video')), true), null);
+  assert.equal(shortcut(key('ArrowLeft', focused('button')), true), 'prev');
+  assert.equal(shortcut(key('f', focused('button')), true), 'fullscreen');
+});
+
+test('on the position bar every key is the player\'s, its arrows going from step to step', () => {
+  for (const [k, action] of [[' ', 'toggle'], [',', 'back'], ['.', 'forward'], ['f', 'fullscreen'], ['ArrowLeft', 'prev'], ['ArrowRight', 'next']]) {
+    assert.equal(shortcut(key(k, focused('input[type="range"]', 'input')), true), action, `${k} on the bar`);
   }
-  assert.equal(shortcut(key('ArrowLeft', focused('input[type="range"]', 'input'))), null);
-  // A held Space or F does not repeat.
-  assert.equal(shortcut(key(' ', focused(), { repeat: true })), null);
-  assert.equal(shortcut(key('f', focused(), { repeat: true })), null);
-  assert.equal(shortcut(key('.', focused(), { repeat: true })), 'forward');
-  // A button's focus keeps the other shortcuts.
-  assert.equal(shortcut(key('ArrowLeft', focused('button'))), 'prev');
-  assert.equal(shortcut(key('f', focused('button'))), 'fullscreen');
 });
 
 test('a link to a moment keeps the report\'s address and its view, with t in seconds', () => {
@@ -85,6 +85,8 @@ test('a link to a moment keeps the report\'s address and its view, with t in sec
 
 test('a linked moment is never before the moment copied: a step at 3115 ms opens at 3.2 s', () => {
   assert.equal(linkAt('file:///s/r.html', 3115), 'file:///s/r.html?t=3.2');
+  // The label says the time the link opens at: 2950 ms is "0:03", as the link.
+  assert.equal(clockText(linkTime(2950)), '0:03');
   for (let ms = 0; ms < 20_000; ms += 7.3) {
     const back = linkedMoment(new URL(linkAt('file:///s/r.html', ms)).search);
     assert.ok(back >= ms, `${ms} opened at ${back}`);
