@@ -163,6 +163,8 @@ impl About {
             FromExtension::Shot { session, .. } => ("shot", Some(session), None),
             FromExtension::Replay { session, .. } => ("replay", Some(session), None),
             FromExtension::SessionEnd { session, .. } => ("session-end", Some(session), None),
+            FromExtension::TabOpen { session, .. } => ("tab-open", Some(session), None),
+            FromExtension::TabClose { session, .. } => ("tab-close", Some(session), None),
             FromExtension::VideoStart { session, .. } => ("video-start", Some(session), None),
             FromExtension::VideoChunk { session, .. } => ("video-chunk", Some(session), None),
             FromExtension::VideoEnd { session, .. } => ("video-end", Some(session), None),

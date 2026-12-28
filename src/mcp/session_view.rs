@@ -587,6 +587,7 @@ fn step_kind(kind: StepKind) -> &'static str {
         StepKind::Input => "input",
         StepKind::Submit => "submit",
         StepKind::Navigate => "navigate",
+        StepKind::Switch => "switch",
     }
 }
 

@@ -30,7 +30,7 @@ const PAGE_MESSAGES: u64 = 15252158119587105411;
 /// Each protocol with the manifest version it was first released in, the
 /// latest last: a new protocol gets a row with a new version, as only a new
 /// version makes Chrome replace a stale worker without a click.
-const PROTOCOL_VERSIONS: &[(u32, &str)] = &[(8, "0.1.7")];
+const PROTOCOL_VERSIONS: &[(u32, &str)] = &[(8, "0.1.7"), (9, "0.1.8")];
 
 /// The names in `RECORDED_EVENTS`. Every entry must be a plain quoted string,
 /// so a list this parser cannot read fails the test instead of shrinking it.
@@ -81,6 +81,8 @@ fn from_extension_type(msg: &FromExtension) -> &'static str {
         FromExtension::Shot { .. } => "shot",
         FromExtension::Replay { .. } => "replay",
         FromExtension::SessionEnd { .. } => "session-end",
+        FromExtension::TabOpen { .. } => "tab-open",
+        FromExtension::TabClose { .. } => "tab-close",
         FromExtension::VideoStart { .. } => "video-start",
         FromExtension::VideoChunk { .. } => "video-chunk",
         FromExtension::VideoEnd { .. } => "video-end",
@@ -89,7 +91,7 @@ fn from_extension_type(msg: &FromExtension) -> &'static str {
         FromExtension::Environment { .. } => "environment",
     }
 }
-const FROM_EXTENSION_TYPES: [&str; 16] = [
+const FROM_EXTENSION_TYPES: [&str; 18] = [
     "hello",
     "error",
     "session-start",
@@ -100,6 +102,8 @@ const FROM_EXTENSION_TYPES: [&str; 16] = [
     "shot",
     "replay",
     "session-end",
+    "tab-open",
+    "tab-close",
     "video-start",
     "video-chunk",
     "video-end",

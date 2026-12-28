@@ -95,6 +95,7 @@ impl Default for SessionMeta {
             dropped: 0,
             child_events_dropped: 0,
             replay: None,
+            tab_replays: BTreeMap::new(),
             redacted: true,
             shots_uncovered: false,
             shots_lost: 0,

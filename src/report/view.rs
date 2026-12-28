@@ -1505,6 +1505,9 @@ pub(super) fn describe_step_named(
         (StepKind::Submit, _) => format!("Submitted {target}"),
         // Named by describe_navigation, which knows the page it left.
         (StepKind::Navigate, _) => "Opened a page".into(),
+        // The tab's title; the timeline names the tab by its number too.
+        (StepKind::Switch, _) if element.name.is_empty() => "Switched to another tab".into(),
+        (StepKind::Switch, _) => format!("Switched to “{}”", short_name(&element.name, name_max)),
     }
 }
 
