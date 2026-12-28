@@ -948,15 +948,15 @@ pub fn definitions() -> Vec<ToolDef> {
                  page change no click, input or submit caused (an address typed, back \
                  or forward, a reload, a page the app opened by itself) is a step of kind `navigate`, \
                  with `url` (where it went, after any redirect) and \
-                 `navigation`: open, back, forward or reload, and `source` when Chrome said how the \
-                 tab got to a new page (typed, link, form, bookmark, redirect, reload or \
+                 `navigation`: open, back, forward or reload, and `source` when Chrome said how it \
+                 got there (typed, link, form, bookmark, redirect, reload or \
                  back-forward); it has no element, and `via` lists \
                  the addresses a redirect passed. Other page changes of \
                  the tab in a row (redirects, route changes a click made) share one navigation item: \
                  `url` is the last page and, when it stands for more than one, `count` says how many \
                  and `first_url` is the first page. t_ms is the time since the session started. \
                  A step (not a note or a `navigation` item) has `step`, its number in the report, from \
-                 1: what a user means by \"step 3\". It differs from `index`, the item's position in \
+                 1: what a user means by \"step 3\". It differs from `index`, the position in \
                  this list, from 0. Pass `step` to start the list at that step, or to get_screenshot \
                  for the screenshot taken after it. \
                  A step may carry `screenshot` (an index for get_screenshot) with `screenshot_wait` (how \
