@@ -87,15 +87,13 @@ pub(super) fn apply_rules(
 /// A frame's payload: text redacted ([`text_payload`]), bytes dropped.
 fn frame_payload(r: &mut Redactor, frame: &mut Map<String, Value>) {
     let text = frame.get("opcode").and_then(Value::as_u64) == Some(1);
-    let Some(Value::String(payload)) = frame.get_mut("payloadData") else {
-        frame.remove("payloadData");
+    let Some(Value::String(mut payload)) = frame.remove("payloadData") else {
         return;
     };
     if !text {
         // Base64 of the bytes: its length says theirs.
         let padding = payload.bytes().rev().take_while(|&b| b == b'=').count().min(2);
         let size = (payload.len() / 4 * 3).saturating_sub(padding);
-        frame.remove("payloadData");
         frame.entry("payloadLength").or_insert(Value::from(size));
         return;
     }
@@ -109,16 +107,13 @@ fn frame_payload(r: &mut Redactor, frame: &mut Map<String, Value>) {
             })
             .find(|&(_, units)| units > MAX_PAYLOAD)
             .map_or(payload.len(), |(at, _)| at);
-        let length = payload.len();
+        frame.entry("payloadLength").or_insert(Value::from(payload.len()));
         payload.truncate(end);
         cut = true;
         frame.insert("stepcastCut".into(), Value::Bool(true));
-        frame.entry("payloadLength").or_insert(Value::from(length));
     }
-    let Some(Value::String(payload)) = frame.get_mut("payloadData") else {
-        return;
-    };
-    *payload = text_payload(r, payload, cut);
+    let redacted = text_payload(r, &payload, cut);
+    frame.insert("payloadData".into(), Value::String(redacted));
 }
 
 /// A text frame's payload redacted, at least as a request body of the same
