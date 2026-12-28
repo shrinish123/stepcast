@@ -234,6 +234,11 @@ impl Edits {
         }
     }
 
+    /// Whether the text node `id` changed and is held, not settled yet.
+    pub(super) fn holds(&self, id: u64) -> bool {
+        self.pending.contains_key(&id) || self.parked_at.contains_key(&id)
+    }
+
     /// Notes the text of the text node `id`, in an editor.
     pub(super) fn note_text(&mut self, id: u64, text: &str) {
         if self.texts.get(&id).is_none_or(|old| old != text) {

@@ -81,6 +81,8 @@ pub struct Tools {
     /// The pages `get_dom_at` rebuilt last, so paging through one does not
     /// read the whole replay again for every page.
     doms: Mutex<VecDeque<CachedDom>>,
+    /// The most bytes of HTML the pages in `doms` hold together.
+    dom_bytes: usize,
     /// How many times `get_dom_at` read a replay, for tests.
     #[cfg(test)]
     dom_reads: std::sync::atomic::AtomicUsize,
@@ -89,6 +91,11 @@ pub struct Tools {
 /// Pages kept in memory. Each holds the page's HTML once (as large as the
 /// page is), and paging goes through one at a time.
 const CACHED_DOMS: usize = 4;
+
+/// The most bytes of HTML the cached pages hold together. A replay can
+/// rebuild a page of hundreds of MB; one larger than this is not kept, and
+/// the oldest go to make room for a new one.
+const CACHED_DOM_BYTES: usize = 64 << 20;
 
 /// A page `get_dom_at` rebuilt: from the replay of the session in `dir`, as
 /// it was (`stamp`), at `until` (its bits), with or without stylesheets.
@@ -126,6 +133,7 @@ impl Tools {
             paths,
             cache: Mutex::new(VecDeque::new()),
             doms: Mutex::new(VecDeque::new()),
+            dom_bytes: CACHED_DOM_BYTES,
             #[cfg(test)]
             dom_reads: Default::default(),
         }
@@ -369,16 +377,19 @@ impl Tools {
         Ok(match found {
             DomAt::Dom(dom) => {
                 let dom = Arc::new(dom);
-                // Kept only if the replay is as it was when it was stamped.
-                if stamp.is_some() {
+                // Kept only if the replay is as it was when it was stamped,
+                // and the page is not too large to keep.
+                if stamp.is_some() && dom.html.len() <= self.dom_bytes {
                     let mut doms = lock();
                     doms.retain(|c| c.key != key);
                     doms.push_back(CachedDom {
                         key,
                         dom: dom.clone(),
                     });
-                    while doms.len() > CACHED_DOMS {
-                        doms.pop_front();
+                    let mut bytes: usize = doms.iter().map(|c| c.dom.html.len()).sum();
+                    while doms.len() > CACHED_DOMS || bytes > self.dom_bytes {
+                        let Some(oldest) = doms.pop_front() else { break };
+                        bytes -= oldest.dom.html.len();
                     }
                 }
                 DomAt::Dom(dom)
@@ -392,6 +403,12 @@ impl Tools {
     #[cfg(test)]
     pub(super) fn dom_reads(&self) -> usize {
         self.dom_reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Sets the most bytes of HTML the cached pages hold, for tests.
+    #[cfg(test)]
+    pub(super) fn set_dom_bytes(&mut self, bytes: usize) {
+        self.dom_bytes = bytes;
     }
 
     /// How many pages `get_dom_at` keeps, for tests.
