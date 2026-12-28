@@ -112,6 +112,7 @@ import { PAGE_STATES, Settler } from './settle.js';
 import { TimeoutError, withTimeout } from './timing.js';
 import { VideoCapture } from './video.js';
 import { ShotSkipped, VisibleTabCapture } from './visible-tab.js';
+import { COPY_WAIT_MS, CopyLedger, lineText } from './worker-copies.js';
 
 /**
  * The response bodies the page's renderer keeps for the debugger
@@ -185,11 +186,52 @@ export const THROTTLED = `it sent more than its share of what stepcast records o
 /** Why a child's console is no longer recorded: it stayed over its budget (see src/child-limits.js). */
 export const QUIETED =
   'it logged far more than stepcast records, so its console messages and errors were no longer recorded, but for some of the lines and the errors Chrome copied into its page';
+/** The same, for a worker whose copies no longer come either: the Log they came in was turned off before (see copiesOffReason). */
+export const QUIETED_NO_COPIES =
+  "it logged far more than stepcast records, so its console messages and errors were no longer recorded, and Chrome's copies of them no longer came either, as the Log they came in was turned off before";
 /** The same, for a frame, of whose console Chrome makes no copy. */
 export const QUIETED_FRAME = 'it logged far more than stepcast records, so its console messages and errors were no longer recorded';
-/** Why a child's Log is no longer recorded: Chrome copied its workers' console into it far too fast. */
+/**
+ * Why a child's Log is no longer recorded: Chrome copied its workers'
+ * console into it far too fast. Those copies were all there was of the
+ * console of its workers not recorded from their own sessions.
+ */
 export const LOG_OFF =
-  "Chrome copied its workers' console into its Log far too fast, so its Log (messages of the browser, such as failed loads) was no longer recorded";
+  "Chrome copied its workers' console into its Log far too fast, so its Log (messages of the browser, such as failed loads, and those copies) was no longer recorded: of its workers whose console was recorded only from those copies, no console message or error was recorded from then on";
+/**
+ * What is said of a worker whose copies no longer come, as the Log of
+ * `carrier` (the frame or worker that runs it) was turned off for `cause`:
+ * 'flooded', Chrome copied its workers' console into it far too fast, or
+ * 'quieted', the carrier itself logged far more than stepcast records.
+ * `state`, what its console was then: 'copies', recorded only from those
+ * copies (also one whose Runtime could not be enabled); 'own', recorded
+ * from its own session, the copies standing in only for its lines left out
+ * by its budget; 'quieted', turned off as over its budget, some of its
+ * lines and its errors still coming from the copies. `late`: it started
+ * after the Log was turned off, so it never had any copies.
+ * @param {{type: string}} carrier
+ * @param {'flooded' | 'quieted'} cause
+ * @param {'copies' | 'own' | 'quieted'} state
+ */
+export function copiesOffReason(carrier, cause, state, late = false) {
+  const where = carrier.type === 'iframe' ? 'the frame that runs it' : 'the worker that started it';
+  const why =
+    cause === 'quieted'
+      ? 'turned off with its console, as it logged far more than stepcast records'
+      : "turned off as Chrome copied its workers' console into it far too fast";
+  const log = `the Log of ${where} was ${why}${late ? ' before it started' : ''}`;
+  if (state === 'own') {
+    return late
+      ? `the lines of its console left out by its budget could not be recorded: ${log}, and Chrome's copies there are what would have stood in for them`
+      : `the lines of its console left out by its budget can no longer be recorded from then on: ${log}, and Chrome's copies there were what stood in for them`;
+  }
+  if (state === 'quieted') {
+    return `its console, turned off as over its budget, was recorded only from some of Chrome's copies of its lines and its errors, which no longer came: ${log}, so none of its later console messages and errors were recorded`;
+  }
+  return late
+    ? `its console could be recorded only from Chrome's copies, but ${log}, so none of its console messages and errors were recorded`
+    : `its console was recorded only from Chrome's copies, which no longer came: ${log}, so none of its later console messages and errors were recorded`;
+}
 /** Why a child is no longer followed: its requests stayed over their budget. */
 export const LET_GO_HOT =
   'it made far more requests than stepcast records for several seconds running, so it was no longer followed: none of its later requests, console messages or errors were recorded';
@@ -293,10 +335,6 @@ const SUBFRAME_INJECT_DELAY_MS = 500;
 // (When a step's screenshot is taken is up to src/settle.js.)
 const SCREENSHOT_TIMEOUT_MS = 3000;
 
-// How long after the step listener was disarmed a stop still takes what it
-// reported then: its messages can come after the disarm's own answer.
-const FLUSH_GRACE_MS = 200;
-
 // How long the end of a recording waits to read where the tab ended up.
 const ENVIRONMENT_END_TIMEOUT_MS = 500;
 
@@ -374,12 +412,6 @@ function remember(set, id) {
   if (set.size > KEPT_CHILD_REQUESTS) set.delete(set.values().next().value);
 }
 
-/** The text Chrome puts in a worker's Log copy of a console call: its arguments, joined by spaces. */
-function copyText(params) {
-  const args = Array.isArray(params?.args) ? params.args : [];
-  return args.map((arg) => (arg?.type === 'string' ? arg.value : String(arg?.value ?? arg?.description ?? ''))).join(' ');
-}
-
 /** Whether a console event is an error: console.error or console.assert, an exception, or a Log entry of level error. */
 function isConsoleError(method, params) {
   if (method === 'Runtime.exceptionThrown') return true;
@@ -435,12 +467,16 @@ async function detachQuietly(target, ms) {
  * Run in every frame of a tab when its recording ends: stops the step
  * listener (see content/steps.js), the settle watcher (content/settle.js)
  * and, in the top document, the replay recorder, whose events not sent yet
- * come back as the result.
+ * come back as the result. The result comes once the worker has answered
+ * the step listener's last messages, so they have arrived by then.
  */
-function disarmPage() {
-  globalThis.__stepcastDisarm?.();
+async function disarmPage() {
+  // Resolves once the worker has taken the listener's last steps.
+  const sent = globalThis.__stepcastDisarm?.();
   globalThis.__stepcastSettle?.unwatch();
-  return globalThis.__stepcastReplayDisarm?.() ?? null;
+  const rest = globalThis.__stepcastReplayDisarm?.() ?? null;
+  await sent;
+  return rest;
 }
 
 /** Run in the top frame: watches the page for a step's screenshot (see content/settle.js). */
@@ -772,6 +808,8 @@ class Session {
     /** ExtraInfo events on the tab's session of requests not seen start yet, by request id (see holdExtra). */
     this.heldExtra = new Map();
     this.heldExtraTimer = null;
+    /** Forgets the workers' copies and recorded lines that waited too long for each other; left-out lines wait for theirs (see sweepCopies). */
+    this.copiesTimer = null;
     /** Notices left out past MAX_NOT_RECORDED, said in a count at the end. */
     this.notRecordedSuppressed = 0;
     /** Whether Chrome follows the tab's frames and workers (Target.setAutoAttach answered). */
@@ -829,10 +867,11 @@ export class Recorder {
       body: timeouts.bodyTimeoutMs ?? BODY_TIMEOUT_MS,
       bodyDrain: timeouts.bodyDrainMs ?? BODY_DRAIN_MS,
       expand: timeouts.expandTimeoutMs ?? EXPAND_TIMEOUT_MS,
-      flush: timeouts.flushGraceMs ?? FLUSH_GRACE_MS,
       childResume: timeouts.childResumeTimeoutMs ?? CHILD_RESUME_TIMEOUT_MS,
     };
     this.settleOptions = timeouts.settle ?? {};
+    /** The clock the sweep of the workers' lines and copies runs on (see sweepCopies): a test's, or the real one. */
+    this.copiesClock = timeouts.copiesClock ?? { now: () => Date.now(), setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (id) => clearTimeout(id) };
     const major = chromeMajor();
     /** Whether Chrome takes child sessions from extensions (see AUTO_ATTACH). */
     this.childSessions = timeouts.childSessions ?? (major === null || major >= CHILD_SESSIONS_CHROME);
@@ -981,9 +1020,17 @@ export class Recorder {
     // hold it up, on a loaded CPU, past its timeout.
     if (this.isCurrent(session) && !session.stopping && session.debugger === 'attached') await this.autoAttach(session).catch(() => {});
     if (video && this.isCurrent(session) && !session.stopping) {
-      await this.video.start(session, (message) => this.post(session, message), {
-        noScreencast: session.debuggerFree ? NO_SCREENCAST : null,
-      });
+      let how = null;
+      try {
+        how = await this.video.start(session, (message) => this.post(session, message), {
+          noScreencast: session.debuggerFree ? NO_SCREENCAST : null,
+        });
+      } finally {
+        // The popup says why the video asked for is missing. Taken however
+        // the start went, so no failure is left behind for an ended session.
+        const failure = this.video.takeFailure?.(session.id) ?? null;
+        if (how === null && failure && this.isCurrent(session)) session.videoFailure = failure;
+      }
     }
     await topFrame;
   }
@@ -1298,8 +1345,8 @@ export class Recorder {
       limits: new ChildLimits(),
       admitted: new Set(),
       refused: new Set(),
-      // The text of its own console lines left out by its budget, for their copies (see keepsCopy).
-      refusedLines: new Set(),
+      // Its own console lines and Chrome's copies of them in its page's Log, matched (see keepsCopy).
+      copies: new CopyLedger(),
       // Requests left out, kept until their answer, so a failed one is kept as a stub.
       refusedPending: new Map(),
       // What was said of it (see childOverLimit), once each.
@@ -1361,6 +1408,10 @@ export class Recorder {
     // thousands of lines from a busy one, which held up the page's own.
     const fromCopies = type === 'worker' && !waiting;
     if (fromCopies) child.console = 'copies';
+    // One started by a frame or worker whose Log is off already: its copies never come.
+    const carrier = parent === null ? null : session.children.get(parent);
+    const startedAfterOff = type === 'worker' && Boolean(carrier?.copiesOff);
+    if (startedAfterOff) this.tellCopiesOff(session, child, carrier, true);
     const domains = fromCopies ? CHILD_DOMAINS.filter(([domain]) => domain === 'Network') : CHILD_DOMAINS;
     const enables = domains.map(([domain, enable]) => send(`${domain}.enable`, enable));
     const resumed = waiting
@@ -1375,7 +1426,16 @@ export class Recorder {
     await Promise.all([nested, resumed]);
     const runtime = domains.findIndex(([domain]) => domain === 'Runtime');
     // Unless it was turned off meanwhile, as over its budget.
-    if (child.console === 'pending') child.console = results[runtime].status === 'fulfilled';
+    if (child.console === 'pending') {
+      child.console = results[runtime].status === 'fulfilled';
+      // Its lines will not come: the copies held for them are all there is.
+      if (!child.console) {
+        this.releaseCopies(session, child);
+        // Told of only its left-out lines while it was being enabled: it loses its whole console.
+        // One that started after the Log was off never had copies: said so again, of its whole console.
+        if (carrier?.copiesOff && session.children.get(sessionId) === child) this.tellCopiesOff(session, child, carrier, startedAfterOff);
+      }
+    }
     const failed = results
       .map((result, i) => (result.status === 'rejected' ? `${domains[i][0]}: ${messages.errorText(result.reason)}` : null))
       .filter(Boolean);
@@ -1472,30 +1532,54 @@ export class Recorder {
 
   /**
    * Whether Chrome's copy, in a Log, of what a worker logged (`entry`) is
-   * kept. It is left out where the worker's console is recorded from its
-   * own session (a child whose Runtime is on, or being turned on, since
-   * before the line was logged): the same line twice. Otherwise it is all
-   * there is of the line (a worker past the cap, one not followed yet, one
-   * whose console is off or failed), and kept, within COPIES_RATE a worker,
-   * QUIETED_COPIES_RATE for one whose console was turned off as over its
-   * budget; an error always. The host masks a copy's text as console
-   * arguments (#94).
+   * kept now. It is left out where the worker's console is recorded from
+   * its own session (a child whose Runtime is on, or being turned on, since
+   * before the line was logged), as the same line twice, unless its line
+   * was left out by its budget: the copy stands in. The two come through
+   * different sessions, in either order: a copy that comes before its line
+   * is held, `carrier` with it, until its line comes (see onWorkerLine),
+   * also once the worker's console is turned off, as the lines on their
+   * way still come; one whose line never matches (a value its RemoteObject
+   * does not tell) is dropped after COPY_WAIT_MS (see sweepCopies), as its
+   * line was recorded. Only if the worker's Runtime could not be enabled
+   * are the copies held sent: no line of it comes. A line recorded before
+   * the console was turned off still has its copy left out.
+   * Otherwise the copy is all there is of the line (a worker past the cap,
+   * one not followed yet, one whose console is off or failed), and kept
+   * (see admitsCopy). The host masks a copy's text as console arguments
+   * (#94).
+   * @param {object | null} carrier the child whose Log it came in; null for the tab's
    */
-  keepsCopy(session, entry, now) {
+  keepsCopy(session, entry, now, carrier = null) {
     const id = entry?.workerId;
-    let quieted = false;
     let owner = null;
     for (const child of session.children.values()) {
       if (child.targetId !== id) continue;
-      const at = entry?.timestamp;
-      const recorded = (child.console === true || child.console === 'pending') && !(Number.isFinite(at) && at < child.since);
-      // Unless its own line was left out by its budget: the copy stands in.
-      if (recorded && !child.refusedLines.has(entry?.text)) return false;
-      child.refusedLines.delete(entry?.text);
-      quieted = child.console === 'off';
       owner = child;
+      const at = entry?.timestamp;
+      // What it logged before it was followed has no line of its own.
+      if (Number.isFinite(at) && at < child.since) break;
+      const line = child.copies.copy(entry?.text, at, now);
+      if (line === 'recorded') return false;
+      if (line === null && (child.console === true || child.console === 'pending')) {
+        child.copies.hold(entry?.text, at, { entry, carrier }, now);
+        this.sweepCopies(session);
+        return false;
+      }
       break;
     }
+    return this.admitsCopy(session, entry, owner, now);
+  }
+
+  /**
+   * Whether a copy of `owner`'s line (null: a worker not followed), all
+   * there is of it, is kept: within COPIES_RATE a worker, QUIETED_COPIES_RATE
+   * for one whose console was turned off as over its budget; an error always,
+   * within a budget of its own.
+   */
+  admitsCopy(session, entry, owner, now) {
+    const id = entry?.workerId;
+    const quieted = owner?.console === 'off';
     // From before the recording began (Chrome sends a Log's past as it is
     // enabled): not recorded, as the page's own past is not.
     if (Number.isFinite(entry?.timestamp) && entry.timestamp < session.startedAt) return false;
@@ -1528,11 +1612,55 @@ export class Recorder {
     return false;
   }
 
-  /** Notes a worker's console line left out, whose copy in its page's Log is then kept instead (see keepsCopy). */
-  noteRefusedLine(child, method, params) {
-    if (child.type !== 'worker' || method !== 'Runtime.consoleAPICalled') return;
-    child.refusedLines.add(copyText(params));
-    if (child.refusedLines.size > 200) child.refusedLines.delete(child.refusedLines.values().next().value);
+  /**
+   * One of a worker's own console lines, recorded or `refused` by its
+   * budget, for its copy (see keepsCopy): a copy held for it is dropped, or
+   * for a refused line kept in its place.
+   */
+  onWorkerLine(session, child, method, params, refused, now) {
+    if (child.type !== 'worker') return;
+    const text = lineText(method, params);
+    if (text === null) return;
+    const held = child.copies.line(text, params?.timestamp ?? params?.exceptionDetails?.timestamp, refused, now);
+    if (held && refused) this.postCopy(session, child, held, now);
+    else if (held === undefined) this.sweepCopies(session);
+  }
+
+  /**
+   * Forgets, every COPY_WAIT_MS while any wait, the copies held and the
+   * recorded lines of the workers that waited that long for their other
+   * half (see CopyLedger): a held copy is dropped, its line taken as
+   * recorded. Left-out lines wait for their copies however long, and keep
+   * no sweep going.
+   */
+  sweepCopies(session) {
+    if (session.copiesTimer !== null) return;
+    const clock = this.copiesClock;
+    session.copiesTimer = clock.setTimeout(() => {
+      session.copiesTimer = null;
+      if (!this.isCurrent(session)) return;
+      const now = clock.now();
+      let waiting = false;
+      for (const child of session.children.values()) {
+        child.copies.forgetOld(now);
+        waiting ||= !child.copies.settled();
+      }
+      if (waiting) this.sweepCopies(session);
+    }, COPY_WAIT_MS);
+  }
+
+  /** Sends a held copy of `owner`'s line, as it is all there is of it, if admitsCopy keeps it. */
+  postCopy(session, owner, { entry, carrier }, now) {
+    if (session.stopping || !this.isCurrent(session)) return;
+    if (carrier && session.children.get(carrier.sessionId) !== carrier) return;
+    if (!this.admitsCopy(session, entry, owner, now)) return;
+    this.postConsole(session, now, 'Log.entryAdded', { entry }, carrier);
+  }
+
+  /** The copies held for `child`'s lines, which will not come (its Runtime could not be enabled), are sent as all there is of them. */
+  releaseCopies(session, child) {
+    const now = Date.now();
+    for (const held of child.copies.flush(now)) this.postCopy(session, child, held, now);
   }
 
   /** The children that sent anything in the last ACTIVE_MS, at least 1, among which their budgets are shared. */
@@ -1575,16 +1703,21 @@ export class Recorder {
       return;
     }
     if (CONSOLE_EVENTS.has(method)) {
-      if (child.console === 'off') return;
       // What it logged before it was followed, which enabling its domains
       // sends again, is left out, as the tab's is before its recording.
       const at = params?.timestamp ?? params?.entry?.timestamp;
       if (Number.isFinite(at) && at < child.since) return;
+      if (child.console === 'off') {
+        // A worker's lines on their way as it was turned off: left out, but
+        // the copies Chrome made of them, held or to come, stand in.
+        if (!isWorkerCopy(method, params)) this.onWorkerLine(session, child, method, params, true, now);
+        return;
+      }
       // Chrome copies the console of a worker it starts into its Log too, as
       // text: kept only where the worker's own console is not recorded (see
       // keepsCopy).
       if (isWorkerCopy(method, params)) {
-        if (this.keepsCopy(session, params.entry, now)) {
+        if (this.keepsCopy(session, params.entry, now, child)) {
           this.postConsole(session, now, method, params, child);
           return;
         }
@@ -1596,11 +1729,12 @@ export class Recorder {
           child.log = 'off';
           chrome.debugger.sendCommand(child.debuggee, 'Log.disable').catch(() => {});
           this.childLeftOut(session, child, LOG_OFF);
+          this.copiesOff(session, child, 'flooded');
         }
         return;
       }
       if (child.limits.isRepeat(consoleSignature(method, params), now)) {
-        this.noteRefusedLine(child, method, params);
+        this.onWorkerLine(session, child, method, params, true, now);
         child.limits.refuse('console', now);
         this.childLeftOut(session, child, FOLDED);
         this.stopIfHot(session, child, 'console');
@@ -1611,11 +1745,12 @@ export class Recorder {
         // An error, a failed assertion or an exception is kept beyond the
         // budget, as a failed request is (see admitChildRequest).
         if (!(isConsoleError(method, params) && session.childErrors.take(1, now))) {
-          this.noteRefusedLine(child, method, params);
+          this.onWorkerLine(session, child, method, params, true, now);
           this.childOverLimit(session, child, 'console');
           return;
         }
       }
+      this.onWorkerLine(session, child, method, params, false, now);
       this.postConsole(session, now, method, params, child);
     } else if (method.startsWith('Network.') && RECORDED_EVENTS.has(method)) {
       this.postChildNetwork(session, child, method, params, now);
@@ -1708,6 +1843,34 @@ export class Recorder {
     this.stopIfHot(session, child, stream);
   }
 
+  /**
+   * `carrier`'s Log is off, for `cause` (see copiesOffReason): Chrome's
+   * copies of its workers' console no longer come. Each worker of it is
+   * told so (see tellCopiesOff), and the lines of all of them waiting for
+   * their copies are given up. A worker it starts later is told as it is
+   * followed (see onChildAttached).
+   * @param {'flooded' | 'quieted'} cause
+   */
+  copiesOff(session, carrier, cause) {
+    carrier.copiesOff ??= cause;
+    for (const worker of session.children.values()) {
+      if (worker.parent !== carrier.sessionId || worker.type !== 'worker') continue;
+      worker.copies.forgetLines();
+      this.tellCopiesOff(session, worker, carrier);
+    }
+  }
+
+  /**
+   * Says of `worker` that its copies in `carrier`'s Log no longer come: of
+   * one recorded only from them, that none of its console is recorded from
+   * then on; of one recorded from its own session, that its lines left out
+   * by its budget are lost.
+   */
+  tellCopiesOff(session, worker, carrier, late = false) {
+    const state = worker.console === true || worker.console === 'pending' ? 'own' : worker.console === 'off' ? 'quieted' : 'copies';
+    this.childLeftOut(session, worker, copiesOffReason(carrier, carrier.copiesOff, state, late));
+  }
+
   /** Stops `child`'s `stream` at the source once it has stayed over its budget (see childOverLimit). */
   stopIfHot(session, child, stream) {
     if (!child.limits.isHot(stream)) return;
@@ -1716,7 +1879,10 @@ export class Recorder {
       for (const domain of ['Runtime', 'Log']) chrome.debugger.sendCommand(child.debuggee, `${domain}.disable`).catch(() => {});
       // It stays off: turning it on again makes Chrome send its whole
       // console again, thousands of old lines, which held up the page's own.
-      this.childLeftOut(session, child, child.type === 'iframe' ? QUIETED_FRAME : QUIETED);
+      const carrier = child.parent === null ? null : session.children.get(child.parent);
+      this.childLeftOut(session, child, child.type === 'iframe' ? QUIETED_FRAME : carrier?.copiesOff ? QUIETED_NO_COPIES : QUIETED);
+      // Its Log is off too: copies of its own workers' console no longer come.
+      this.copiesOff(session, child, 'quieted');
     } else if (
       stream === 'request' &&
       session.children.get(child.sessionId) === child &&
@@ -1875,10 +2041,8 @@ export class Recorder {
     if (session.announced) {
       // Typing, replay events, console calls and response bodies not
       // reported yet are reported now, while the session takes them.
+      // The disarm answers once the listener's last steps have arrived.
       const disarmed = this.disarmPage(session);
-      // The listener's last steps are messages of their own, which the end
-      // screenshot usually outlasts; one that fails at once does not.
-      const reported = disarmed.then(() => new Promise((resolve) => setTimeout(resolve, this.timeouts.flush)));
       await Promise.all([
         disarmed,
         this.disarmPageConsole(session),
@@ -1889,7 +2053,6 @@ export class Recorder {
         capped(this.noteSharedTargets(session), SHARED_WORKERS_END_MS),
       ]);
       await this.screenshot(session, 'end');
-      await reported;
     }
     // The tab may have closed meanwhile, which ended the session already;
     // the tab may even be recorded again by now, so leave its debugger be.
@@ -2864,6 +3027,11 @@ export class Recorder {
     return session !== undefined && this.video.has(session.id);
   }
 
+  /** Why the video asked for with the recording of `tabId` could not start, or null. */
+  videoFailure(tabId) {
+    return this.sessions.get(tabId)?.videoFailure ?? null;
+  }
+
   /** Whether the recording of `tabId` hides secrets (it has redaction on). */
   isRedacted(tabId) {
     return this.sessions.get(tabId)?.redact !== false;
@@ -2887,6 +3055,8 @@ export class Recorder {
   cancelTimers(session) {
     clearTimeout(session.heldExtraTimer);
     session.heldExtraTimer = null;
+    if (session.copiesTimer !== null) this.copiesClock.clearTimeout(session.copiesTimer);
+    session.copiesTimer = null;
     session.settler.cancel();
     clearTimeout(session.pendingInject);
     session.pendingInject = null;

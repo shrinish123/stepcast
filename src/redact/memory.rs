@@ -36,11 +36,6 @@
 //! checked by looking up each whitespace- or punctuation-delimited run whole,
 //! which is linear but misses values with spaces or brackets inside.
 
-// Written before the bump to Rust 1.88 (which rmcp needs), from which clippy
-// suggests let-chains. Remove once the stacked PRs have landed and this
-// module is updated.
-#![allow(clippy::collapsible_if)]
-
 use aho_corasick::{AhoCorasick, AhoCorasickKind};
 use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
@@ -533,11 +528,11 @@ impl SecretMemory {
             let run = text[start..i].trim_end_matches(['.', ':', '!', '?']);
             if self.known.contains(run) {
                 found.push(start..start + run.len());
-            } else if let Some((key, value)) = run.split_once('=') {
-                if self.known.contains(value) {
-                    let value_start = start + key.len() + 1;
-                    found.push(value_start..value_start + value.len());
-                }
+            } else if let Some((key, value)) = run.split_once('=')
+                && self.known.contains(value)
+            {
+                let value_start = start + key.len() + 1;
+                found.push(value_start..value_start + value.len());
             }
         }
     }

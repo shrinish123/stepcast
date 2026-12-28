@@ -677,7 +677,7 @@ const NORMAL_END: &str = "stopped";
 /// Chrome's reasons for detaching the debugger, and the host's for saving
 /// the sessions still open when it stopped, said plainly. Other reasons are
 /// already sentences from stepcast and are shown as they are.
-fn end_reason(reason: &str) -> String {
+pub(crate) fn end_reason(reason: &str) -> String {
     match reason {
         "target_closed" => "the tab was closed".into(),
         "canceled_by_user" => "recording was canceled from Chrome's debugging banner".into(),
