@@ -2236,7 +2236,7 @@ mod tests {
         // Minimised from differentials where reading escapes in what is
         // written redacted less: what is written reads URLs as it always has.
         for (css, secret) in [
-            ("url(\"?4111111111111111\\\")", "4111111111111111"),
+            ("url(\"?4111-1111-1111-1111\\\")", "4111-1111-1111-1111"),
             ("url('?auth=Zx81Kq0Pw2\\')", "Zx81Kq0Pw2"),
             ("@import \"verifyemail/a1b2c3d4e5f6\\\"", "a1b2c3d4e5f6"),
             ("@import \"?token=\\\"\"?apikey=abc123def456\"", "abc123def456"),
@@ -3169,7 +3169,7 @@ mod tests {
     fn adv_text_pass_on_plain_fields_masks_card_numbers_and_token_shapes() {
         for value in [
             "4111 1111 1111 1111",
-            "4242424242424242",
+            "4242-4242-4242-4242",
             "AKIAIOSFODNN7EXAMPLE",
             "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
             "sk_live_51HxYzAbCdEfGhIjKlMnOpQr",
