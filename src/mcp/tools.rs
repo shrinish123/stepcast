@@ -78,6 +78,23 @@ pub struct Tools {
     /// The sessions read last, so paging through one, or going back and forth
     /// between a few, does not read them again.
     cache: Mutex<VecDeque<Cached>>,
+    /// The pages `get_dom_at` rebuilt last, so paging through one does not
+    /// read the whole replay again for every page.
+    doms: Mutex<VecDeque<CachedDom>>,
+    /// How many times `get_dom_at` read a replay, for tests.
+    #[cfg(test)]
+    dom_reads: std::sync::atomic::AtomicUsize,
+}
+
+/// Pages kept in memory. Each holds the page's HTML once (as large as the
+/// page is), and paging goes through one at a time.
+const CACHED_DOMS: usize = 4;
+
+/// A page `get_dom_at` rebuilt: from the replay of the session in `dir`, as
+/// it was (`stamp`), at `until` (its bits), with or without stylesheets.
+struct CachedDom {
+    key: (PathBuf, Option<Stamp>, u64, bool),
+    dom: Arc<dom::Dom>,
 }
 
 /// Sessions kept in memory. A loaded session holds only what the report
@@ -108,6 +125,9 @@ impl Tools {
         Self {
             paths,
             cache: Mutex::new(VecDeque::new()),
+            doms: Mutex::new(VecDeque::new()),
+            #[cfg(test)]
+            dom_reads: Default::default(),
         }
     }
 
@@ -317,6 +337,67 @@ impl Tools {
     #[cfg(test)]
     pub(super) fn cached(&self) -> Vec<PathBuf> {
         self.lock_cache().iter().map(|c| c.dir.clone()).collect()
+    }
+
+    /// The page at `until` in the session's replay, from the pages rebuilt
+    /// last if the replay did not change since.
+    fn dom_at(&self, loaded: &Loaded, until: f64, styles: bool) -> Result<DomAt<Arc<dom::Dom>>, String> {
+        let replay = loaded.dir.join(crate::host::replay::REPLAY_FILE);
+        let stamp = fs::metadata(&replay).ok().map(|meta| {
+            (
+                meta.len(),
+                meta.modified().ok(),
+                loaded.dir.join(META_FILE).is_file(),
+            )
+        });
+        let key = (loaded.dir.clone(), stamp, until.to_bits(), styles);
+        let lock = || self.doms.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        {
+            let mut doms = lock();
+            if let Some(i) = doms.iter().position(|c| c.key == key) {
+                let cached = doms.remove(i).expect("found");
+                let dom = cached.dom.clone();
+                doms.push_back(cached);
+                return Ok(DomAt::Dom(dom));
+            }
+        }
+        #[cfg(test)]
+        self.dom_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Read outside the lock, as sessions are.
+        let found = dom::dom_at(&loaded.dir, until, styles)
+            .map_err(|e| format!("reading the replay of session {:?}: {e}", loaded.name))?;
+        Ok(match found {
+            DomAt::Dom(dom) => {
+                let dom = Arc::new(dom);
+                // Kept only if the replay is as it was when it was stamped.
+                if stamp.is_some() {
+                    let mut doms = lock();
+                    doms.retain(|c| c.key != key);
+                    doms.push_back(CachedDom {
+                        key,
+                        dom: dom.clone(),
+                    });
+                    while doms.len() > CACHED_DOMS {
+                        doms.pop_front();
+                    }
+                }
+                DomAt::Dom(dom)
+            }
+            DomAt::NoReplay => DomAt::NoReplay,
+            DomAt::NotYet { first } => DomAt::NotYet { first },
+        })
+    }
+
+    /// How many times `get_dom_at` read a replay, for tests.
+    #[cfg(test)]
+    pub(super) fn dom_reads(&self) -> usize {
+        self.dom_reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many pages `get_dom_at` keeps, for tests.
+    #[cfg(test)]
+    pub(super) fn doms_cached(&self) -> usize {
+        self.doms.lock().map_or(0, |doms| doms.len())
     }
 
     fn lock_cache(&self) -> std::sync::MutexGuard<'_, VecDeque<Cached>> {
@@ -561,9 +642,7 @@ impl Tools {
             }
             (None, None) => f64::INFINITY,
         };
-        let found = dom::dom_at(&loaded.dir, until, styles)
-            .map_err(|e| format!("reading the replay of session {:?}: {e}", loaded.name))?;
-        let dom = match found {
+        let dom = match self.dom_at(&loaded, until, styles)? {
             DomAt::Dom(dom) => dom,
             DomAt::NoReplay => {
                 return Err(format!(
@@ -578,6 +657,7 @@ impl Tools {
                 return Err(format!("the replay has no page by then{first}"));
             }
         };
+        let dom = dom.as_ref();
         let html = &dom.html;
         if offset > html.len() || !html.is_char_boundary(offset) {
             return Err(format!(

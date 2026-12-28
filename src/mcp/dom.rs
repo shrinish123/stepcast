@@ -45,16 +45,16 @@ const VOID: [&str; 14] = [
     "wbr",
 ];
 
-/// What the replay holds at a moment.
+/// What the replay holds at a moment: the page as `D`.
 #[derive(Debug)]
-pub enum DomAt {
+pub enum DomAt<D = Dom> {
     /// The session has no replay.
     NoReplay,
     /// The replay has no page by then: it starts at `first`, if it has one at all.
     NotYet {
         first: Option<Millis>,
     },
-    Dom(Dom),
+    Dom(D),
 }
 
 /// The page's DOM at a moment.
