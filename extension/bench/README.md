@@ -73,6 +73,15 @@ Pages in `bench/pages/`, served from 127.0.0.1 with their API by
 - `console`: 200 console calls a second of every kind, errors with stacks,
   uncaught errors and rejections.
 - `json`: a 2 MB JSON answer every 2 s and a 200 KB one every 500 ms.
+- `frames` (not in the default list; name it in `--scenarios`): a page
+  whose requests and console messages come from a frame on another site
+  (served by a second server, as `localhost`, so it runs in a process of
+  its own) with a worker of its own, a dedicated worker, a shared worker and
+  a service worker (the last two are said not recorded). Each
+  makes three requests and three console calls every 500 ms, with secrets
+  in their URLs, headers, bodies, responses, console messages and errors
+  (`SECRET_<context>_<where>_7f3a9c21`), so a kept session (`--keep`) can
+  be searched for any that got through.
 
 ## What is measured
 
@@ -226,3 +235,100 @@ same dump):
 - A video more than doubles the cost again: about 60–80 ms/s more in the
   extension's process (decoding each screencast frame, encoding VP9) and
   30–55 ms/s more in the browser (a JPEG per screencast frame).
+
+### Frames on other sites and workers
+
+What recording a page's frames on other sites and its dedicated workers
+costs (issue #7: the recorder follows them as child sessions of the tab's,
+within the budgets of `src/child-limits.js`), against `main`, which
+recorded none of them. 27 Dec 2026, an Embody Linux machine (4 cores,
+Chrome for Testing 159), 3 runs of 15 s each, medians [min–max], machine
+otherwise idle. The extension process's own CPU (OS) column is not
+measured on Linux, so the worker's (from the trace) stands in. On `frames`
+main records Chrome's text copy of the dedicated worker's console in the
+page's Log (in these runs, before #94 masked such copies, with 38
+`console.log('password', pw)` values in it) and nothing else of the frame
+or the workers. The service and shared workers are said not recorded.
+
+| scenario | variant | worker CPU ms/s | browser CPU (OS) ms/s | all CPU (OS) ms/s | host msgs/s | host KB/s | worker heap MB |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| frames | main | 1.93 [1.89–1.94] | 36.7 [35.3–37.3] | 70.0 [66.7–70.7] | 7.8 | 4.3 | 0.79 |
+| frames | children | 15.7 [15.6–16.1] | 60.0 [59.3–60.7] | 90.0 [88.7–91.3] | 98.5 | 79.8 | 1.02 |
+| static | main | 4.51 [4.45–4.60] | 36.0 [35.3–36.7] | 91.3 [91.3–92.0] | 2.2 | 43.5 | 1.29 |
+| static | children | 4.67 [4.58–4.70] | 36.7 [36.0–37.3] | 92.0 [90.7–94.7] | 2.2 | 43.5 | 1.32 |
+
+- On `frames` the extension records about 90 more events a second (the
+  frame's, its worker's and the page's worker's requests, bodies and
+  console calls, within their budgets): about 14 ms/s more in the worker
+  and 23 ms/s more in the browser, which sends the debugger events.
+- On `static`, which has no frame on another site and no worker, nothing
+  differs.
+- Each child has budgets of its own for console messages (10 a second,
+  64 KiB), requests (4 a second) and their bodies (one read at a time,
+  8 MiB in all), and its fair share of the children active in the last
+  5 s (30 messages, 12 requests, 256 KiB a second). Errors, failed
+  assertions, exceptions and failed requests are kept beyond those, 10 a
+  second each. A worker's lines its budget left out keep their copies in
+  the page's Log, all of them for the page's own worker. One far
+  over its console budget has its console turned off at the source; one
+  over its request budget for 3 s running is let go of, but never the
+  page's own worker.
+  The recorder follows 48 frames and 16 workers at most, and the host saves
+  128 MiB of their events at most.
+
+### What a video costs in memory
+
+Where the memory of a recording with `--video` goes, and what VP8 instead
+of VP9 saves. 28 Dec 2026, Apple Silicon, Chrome for Testing 160, headless,
+the machine heavily loaded (load average 40–160). The page adds 40 nodes
+and drops as many every 100 ms, fetches every 200 ms (2 KB answers) and
+logs every 300 ms, for 40 s; the CLI starts and stops the recording, as an
+agent would. Footprint is the per-process `MEM` column of `top` (physical
+footprint), sampled every 2 s, at its peak. Resident size moved by up to
+230 MB between runs of the same thing with the system's memory
+compression, so it is only listed. Allocators are a memory-infra dump at
+the end of the run, after a GC.
+
+Each process, with one part of the recording off at a time (MB, the
+range over the runs):
+
+| process | no extension | recording, no video | video, VP9 (main) | video, VP8 |
+| --- | --- | --- | --- | --- |
+| extension (worker, offscreen document), malloc | – | 13–14 | 114–115 | 60–62 |
+| extension, peak footprint | – | 39–59 | 142–147 | 112–121 |
+| GPU: gpu + IOSurface + IOAccelerator | 71–76 | 72–77 | 96–113 | 97–113 |
+| page renderer: malloc + Blink + V8 + PartitionAlloc | 29–31 | 46–48 | 42–48 | 46–48 |
+| page renderer, peak footprint | 50–61 | 106–109 | 108–109 | 105–109 |
+
+- The video encoder is most of it: Chrome's VP9 encoder holds about
+  100 MB in the extension's process for a 1280 × 600 video, VP8's about
+  47 MB. It does not depend on what the page does: encoding the same frame
+  over and over held as much. With a 960-pixel-wide video the whole
+  extension process held 84 MB with VP9 (about 114 MB at 1280), so it grows
+  with the size; the size is left as it is.
+- The GPU process holds 25–40 MB more while the screencast runs, the same
+  whatever the document does with the frames (decoded with `ImageDecoder`
+  instead of `createImageBitmap`, or not encoded at all).
+- The page's renderer holds about 15 MB more after a GC, but its footprint
+  grows by about 1.6 MB a second while recording, to about 108 MB after
+  40 s, where without the extension the page's garbage is given back as it
+  goes (50–61 MB). Turning off rrweb took about 17 MB off that peak;
+  turning off the Network domain, the Runtime and Log domains, the step
+  listener, the response bodies or the screenshots, one at a time,
+  changed nothing. Whether it levels off in a longer recording is not
+  measured here.
+
+Before and after, three runs each (main and VP8 interleaved), medians [runs]:
+
+| | no extension | main (VP9) | VP8 |
+| --- | --- | --- | --- |
+| all processes, peak footprint, MB | 405 [399, 405, 410] | 630 [625, 630, 632] | 605 [599, 605, 607] |
+| extension process, peak footprint, MB | – | 145 [142, 145, 146] | 114 [112, 114, 121] |
+| extension process, malloc at the end, MB | – | 114.6 [113.7, 114.6, 114.9] | 61.9 [61.5, 61.9, 62.2] |
+| all processes, peak resident size, MB | 810 [701, 810, 929] | 936 [931, 936, 940] | 992 [876, 992, 1045] |
+| CPU of all processes, s | 2.7 [2.54, 2.7, 3.2] | 8.8 [8.67, 8.8, 8.93] | 8.92 [8.87, 8.92, 9.01] |
+| video, KB | – | 946 [872, 946, 1,070] | 1,123 [1,123, 1,123, 1,126] |
+
+Every recording of both recorded the same: all 211 requests with their
+bodies, all 142 console lines, the 4 steps, 6 screenshots and the video
+(215–225 frames, 1280 × 600).

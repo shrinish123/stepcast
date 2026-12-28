@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  CHILD_LIMITS,
   MAX_IN_FLIGHT,
   MAX_QUEUED,
   OMITTED,
@@ -128,7 +129,7 @@ test('the params of a body are its ID, MIME type, encoding, body and size, or wh
 });
 
 /** ResponseBodies over a fake debugger: `answers` gives each read's answer (a value, or a promise). */
-function bodies({ answer = () => ({ body: 'ok', base64Encoded: false }), canRead = () => true, timeoutMs = 3000 } = {}) {
+function bodies({ answer = () => ({ body: 'ok', base64Encoded: false }), canRead = () => true, timeoutMs = 3000, limits } = {}) {
   const posted = [];
   const reads = [];
   const log = new ResponseBodies({
@@ -142,7 +143,7 @@ function bodies({ answer = () => ({ body: 'ok', base64Encoded: false }), canRead
     withTimeout,
     isTimeout: (error) => error instanceof TimeoutError,
     errorText: (error) => (error instanceof Error ? error.message : String(error)),
-  });
+  }, limits);
   return { log, posted, reads };
 }
 
@@ -325,4 +326,23 @@ test("Chrome's errors for a body it dropped are said plainly", () => {
   assert.equal(shortError('No resource with given identifier found'), OMITTED.gone);
   assert.equal(shortError('No data found for resource with given identifier'), OMITTED.gone);
   assert.equal(shortError('Something else\nwith detail'), 'Something else');
+});
+
+test("the bodies of frames and workers are read one at a time, from a queue and a budget of their own, and none of their pixels or beacons", async () => {
+  const pending = [];
+  const { log, posted, reads } = bodies({
+    limits: CHILD_LIMITS,
+    answer: () => new Promise((resolve) => pending.push(() => resolve({ body: 'x'.repeat(10), base64Encoded: false }))),
+  });
+  request(log, 'pixel', { type: 'Image', mimeType: 'image/gif' });
+  request(log, 'beacon', { type: 'Ping', mimeType: 'text/plain' });
+  for (let n = 0; n < CHILD_LIMITS.maxQueued + 3; n += 1) request(log, `f${n}`);
+  await tick();
+  assert.deepEqual(reads, ['f0'], 'one read at a time');
+  assert.equal(posted.filter(([params]) => params.omitted === OMITTED.busy).length, 2, 'past the queue: left out');
+  assert.equal(posted.some(([params]) => ['pixel', 'beacon'].includes(params.requestId)), false);
+  log.budget = 0;
+  request(log, 'late');
+  assert.equal(posted.at(-1)[0].omitted, CHILD_LIMITS.budgetOmitted);
+  for (const resolve of pending.splice(0)) resolve();
 });

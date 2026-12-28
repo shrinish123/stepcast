@@ -440,6 +440,9 @@ pub struct ReplayPage {
     style_owners: HashMap<u64, u64>,
     /// Set while a full snapshot is read: it is bounded as a whole, after.
     snapshotting: bool,
+    /// Marks (`data-stepcast-mask`) are not taken notice of: the redactor
+    /// reading the page masks nothing ([`Redactor::off`]).
+    ignore_marks: bool,
 }
 
 impl Default for ReplayPage {
@@ -494,6 +497,7 @@ impl ReplayPage {
             urls: HashSet::new(),
             style_owners: HashMap::new(),
             snapshotting: false,
+            ignore_marks: false,
         }
     }
 
@@ -662,7 +666,7 @@ impl ReplayPage {
     /// on it, also before it is placed (a node added in the same mutation).
     /// Taking the attribute away (`null`) leaves it marked.
     fn note_mask(&mut self, id: u64, attributes: &Map<String, Value>) {
-        if has_mask_attribute(attributes) {
+        if !self.ignore_marks && has_mask_attribute(attributes) {
             self.marked.insert(id);
             self.mark_select_around(id);
         }
@@ -809,6 +813,7 @@ impl Redactor {
         let kind = event.get("type")?.as_u64()?;
         let timestamp = number(event.get("timestamp"))?;
         page.now = timestamp.as_f64().unwrap_or(page.now);
+        page.ignore_marks = self.off;
         let Some(Value::Object(data)) = event.remove("data") else {
             return None;
         };
@@ -981,15 +986,15 @@ impl Redactor {
             Some(_) => return None,
         };
         let tag = Tag::of(&name, &attributes);
-        let marked = has_mask_attribute(&attributes);
+        let marked = !page.ignore_marks && has_mask_attribute(&attributes);
         let editor = is_editor(&attributes);
         // A field's value is masked or not by what the field is, which its
         // attributes and its options (a marked one) say.
         let field = tag.control().map(|control| {
             let hints = FieldHints::new(control, &attributes);
             let (name, id) = hints.identity();
-            let secret_by_place =
-                page.takes_place(name, id) || holds_marked_element(node.get("childNodes"), 0);
+            let secret_by_place = page.takes_place(name, id)
+                || (!page.ignore_marks && holds_marked_element(node.get("childNodes"), 0));
             (hints, secret_by_place)
         });
         let typed_secret = in_marked
@@ -1350,6 +1355,9 @@ impl Redactor {
     /// Text inside a masked element, as stars, keeping its spaces and line
     /// breaks, as rrweb masks text. Text that is stars already is not counted.
     fn mask_text(&mut self, text: &str) -> String {
+        if self.off {
+            return text.to_string();
+        }
         if text.chars().any(|c| c != '*' && !c.is_whitespace()) {
             self.count += 1;
         }
@@ -1371,6 +1379,9 @@ impl Redactor {
     /// What was typed, as stars, one per character, as rrweb masks it. A
     /// value that is not stars already counts as a redaction.
     fn mask_typed(&mut self, text: &str) -> String {
+        if self.off {
+            return text.to_string();
+        }
         if text.chars().any(|c| c != '*') {
             self.count += 1;
         }
@@ -2566,6 +2577,74 @@ mod tests {
         assert_eq!(body[2]["childNodes"][0]["attributes"].get("selected"), None);
         assert_eq!(body[2]["childNodes"][0]["childNodes"][0]["textContent"], "India");
         assert_eq!(body[3]["attributes"], json!({"name": "csrf-token"}));
+    }
+
+    #[test]
+    fn a_redactor_that_masks_nothing_keeps_what_was_typed_but_not_page_scripts() {
+        let mut r = Redactor::off();
+        let mut page = ReplayPage::new();
+        let out = redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![
+                element(
+                    10,
+                    "a",
+                    json!({"href": "https://app.test/cb?code=SECRET_CODE1", "data-api-key": "SECRET_KEY1",
+                        "onclick": "steal()"}),
+                    vec![text(11, "Your token: Bearer SECRET_BEARER_TOKEN1")],
+                ),
+                element(12, "script", json!({}), vec![text(13, "var k='js'")]),
+                element(
+                    14,
+                    "input",
+                    json!({"type": "password", "value": "hunter2"}),
+                    vec![],
+                ),
+                element(
+                    15,
+                    "input",
+                    json!({"type": "hidden", "value": "c5f1a9e2"}),
+                    vec![],
+                ),
+                element(
+                    16,
+                    "div",
+                    json!({"data-stepcast-mask": ""}),
+                    vec![text(17, "SECRET_MARKED")],
+                ),
+                element(
+                    18,
+                    "input",
+                    json!({"name": "cardnumber", "value": "4111 1111 1111 1111"}),
+                    vec![],
+                ),
+            ]),
+        );
+        let body = &out["data"]["node"]["childNodes"][1]["childNodes"][1]["childNodes"];
+        assert_eq!(
+            body[0]["attributes"]["href"],
+            "https://app.test/cb?code=SECRET_CODE1"
+        );
+        assert_eq!(body[0]["attributes"]["data-api-key"], "SECRET_KEY1");
+        assert_eq!(body[0]["attributes"].get("onclick"), None);
+        assert_eq!(
+            body[0]["childNodes"][0]["textContent"],
+            "Your token: Bearer SECRET_BEARER_TOKEN1"
+        );
+        assert_eq!(body[1]["childNodes"][0]["textContent"], SCRIPT_TEXT);
+        assert_eq!(body[2]["attributes"]["value"], "hunter2");
+        assert_eq!(body[3]["attributes"]["value"], "c5f1a9e2");
+        assert_eq!(body[4]["childNodes"][0]["textContent"], "SECRET_MARKED");
+        assert_eq!(body[5]["attributes"]["value"], "4111 1111 1111 1111");
+        let typed = r
+            .redact_replay_event(
+                &mut page,
+                json!({"type": 3, "timestamp": 3000, "data": {"source": INPUT, "id": 14, "text": "hunter22", "isChecked": false}}),
+            )
+            .expect("kept");
+        assert_eq!(typed["data"]["text"], "hunter22");
+        assert_eq!(r.count(), 0);
     }
 
     #[test]

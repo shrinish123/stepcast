@@ -113,6 +113,8 @@ pub struct Redactor {
     panic_in: Option<Reading>,
     /// Panics caught in second readings ([`Redactor::entry`]).
     caught_panics: usize,
+    /// Masks nothing ([`Redactor::off`]).
+    off: bool,
     /// Set while a pass that masks more than the ordinary rules runs
     /// ([`Redactor::adding`]): what it masks is remembered once the entry
     /// point the host called is done ([`Redactor::guarded`]), not at once,
@@ -202,6 +204,25 @@ impl Redactor {
         Self::default()
     }
 
+    /// A redactor that masks nothing, for a session recorded with redaction
+    /// off: every entry point hands back what it was given (an event type
+    /// the redactor does not know is still dropped, and the replay is still
+    /// rebuilt from the fields it knows, which keeps page scripts and event
+    /// handlers out of the report), without reading it for secrets. Its
+    /// count stays 0.
+    #[must_use]
+    pub fn off() -> Self {
+        Self {
+            off: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether this redactor masks nothing ([`Redactor::off`]).
+    pub fn is_off(&self) -> bool {
+        self.off
+    }
+
     /// How many values have been masked so far. A value masked in several
     /// places counts once per place, so this is approximate.
     pub fn count(&self) -> usize {
@@ -227,6 +248,9 @@ impl Redactor {
 
     /// Counts one masked value and remembers it as `recall` allows.
     fn mask_as(&mut self, secret: &str, recall: Recall) -> String {
+        if self.off {
+            return secret.to_string();
+        }
         let recall = if self.churning_inside && recall != Recall::IfPasswordLike {
             Recall::Never
         } else {
@@ -442,6 +466,9 @@ impl Redactor {
     /// (`Keep-Alive: timeout=5; max=100`) are not read as cookies. A header
     /// whose value is an array of strings has each one redacted.
     pub fn redact_headers(&mut self, headers: &mut Value) {
+        if self.off {
+            return;
+        }
         self.guarded(|r| r.headers_redacted(headers));
     }
 
@@ -507,6 +534,9 @@ impl Redactor {
     /// A value that holds an AWS access key ID anywhere has every
     /// 40-character base64 word in it masked too (see [`Self::redact_cdp_event`]).
     pub fn redact_json(&mut self, value: &mut Value) {
+        if self.off {
+            return;
+        }
         self.guarded(|r| {
             let aws = holds_aws_key_id(value);
             // Read as an event with an AWS key ID is ([`Redactor::entry`]).
@@ -574,6 +604,9 @@ impl Redactor {
     /// [`Self::redact_json`] without the look for AWS keys, which the
     /// caller makes once for the whole event.
     pub(super) fn redact_value(&mut self, value: &mut Value) {
+        if self.off {
+            return;
+        }
         match value {
             Value::Object(map) => self.redact_object(map),
             Value::Array(items) => {
@@ -674,6 +707,9 @@ impl Redactor {
 
     /// Redacts the value of one field of an object by its key.
     fn redact_field(&mut self, key: &str, child: &mut Value) {
+        if self.off {
+            return;
+        }
         let FieldKey { facts, url } = self.field_key(key);
         match child {
             Value::Number(n) if is_card_number_value(n) => self.mask_leaf(child, Recall::IfTokenLike),
@@ -891,6 +927,9 @@ impl Redactor {
         text: &str,
         mut stages: impl FnMut(&mut Self, &str) -> Option<String>,
     ) -> Option<String> {
+        if self.off {
+            return None;
+        }
         if self.mode != Reading::Entry {
             return stages(self, text);
         }
@@ -1034,6 +1073,14 @@ impl Redactor {
     /// access key it travels with: nested apart from the ID, in an array, a
     /// console argument or preview, or CSV or other text.
     pub fn redact_cdp_event(&mut self, method: &str, params: &mut Value) -> Verdict {
+        if self.off {
+            // Kept as it came, but only an event the redactor knows, as always.
+            return if params.is_object() && cdp::is_known(method) {
+                Verdict::Keep
+            } else {
+                Verdict::Drop
+            };
+        }
         self.guarded(|r| {
             let aws = holds_aws_key_id(params) || cut_in_aws_key_id(method, params);
             let was = r.aws_event;
@@ -1057,6 +1104,9 @@ impl Redactor {
 
     /// Masks the 40-character base64 words in every string of `value`.
     pub(super) fn mask_aws_secrets(&mut self, value: &mut Value) {
+        if self.off {
+            return;
+        }
         match value {
             Value::String(text) => {
                 let spans = aws_secret_spans(text);

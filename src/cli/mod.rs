@@ -74,6 +74,12 @@ enum Command {
         /// everything on screen. Off by default for recordings started here.
         #[arg(long)]
         video: bool,
+        /// Record with redaction off: passwords, tokens, cookies, typed
+        /// values and screenshots are saved as the page had them, and the
+        /// report says so. For test accounts, when whoever reads the report
+        /// may see everything.
+        #[arg(long)]
+        no_redact: bool,
     },
     /// Add a note to the step list of the current recording.
     Mark {
@@ -98,7 +104,16 @@ enum Command {
     ///
     /// With nothing recorded, it still waits 3 s before it says so: the
     /// extension may be starting a tab, which it then stops too.
-    Stop,
+    Stop {
+        /// A title for the report, in place of the page's: what went wrong,
+        /// in a line. Redacted as the recording is.
+        #[arg(long, value_name = "TEXT")]
+        title: Option<String>,
+        /// A description for the report, shown under its title as plain
+        /// text. Redacted as the recording is.
+        #[arg(long, value_name = "TEXT")]
+        description: Option<String>,
+    },
     /// Open a report in the default app for .html files, and print its path.
     Open {
         /// Session name, as shown by `stepcast list`; the latest report when left out.
@@ -155,9 +170,21 @@ pub fn run() -> Result<()> {
     match cli.command {
         Command::Install { user_data_dir } => install(user_data_dir.as_deref()),
         Command::Uninstall { user_data_dir } => uninstall(user_data_dir.as_deref()),
-        Command::Start { url_match, video } => {
-            let limits = to_host(|socket| record::start(socket, url_match, video))?;
+        Command::Start {
+            url_match,
+            video,
+            no_redact,
+        } => {
+            let started = to_host(|socket| record::start(socket, url_match, video, !no_redact))?;
             eprintln!("Recording started. Run `stepcast stop` to finish and build the report.");
+            if !started.redacted {
+                eprintln!("Redaction is off: secrets are not hidden in this recording.");
+            } else if no_redact {
+                eprintln!(
+                    "Redaction is on: the stepcast app or extension is older than --no-redact. Run `stepcast install` and reload the extension to record with it off."
+                );
+            }
+            let limits = started.limits;
             // What Chrome will not let the recording capture, said before
             // the work begins rather than found in the report afterwards.
             // Printable characters only, whatever the host sent.
@@ -168,10 +195,16 @@ pub fn run() -> Result<()> {
             Ok(())
         }
         Command::Mark { words } => to_host(|socket| record::mark(socket, &words)),
-        Command::Stop => {
+        Command::Stop { title, description } => {
             // One report path per line on stdout, newest last; sessions saved
             // without a report go to stderr and make the exit status 1.
-            let stopped = to_host(record::stop)?;
+            let stopped = to_host(|socket| {
+                record::stop(
+                    socket,
+                    title.as_deref().unwrap_or_default(),
+                    description.as_deref().unwrap_or_default(),
+                )
+            })?;
             for path in &stopped.reports {
                 println!("{path}");
             }
@@ -458,16 +491,23 @@ mod tests {
     fn start_takes_an_optional_match() {
         let cli = Cli::try_parse_from(["stepcast", "start", "--match", "localhost:3000"]).unwrap();
         assert!(
-            matches!(cli.command, Command::Start { url_match: Some(m), video: false } if m == "localhost:3000")
+            matches!(cli.command, Command::Start { url_match: Some(m), video: false, no_redact: false } if m == "localhost:3000")
         );
         let cli = Cli::try_parse_from(["stepcast", "start"]).unwrap();
         assert!(matches!(
             cli.command,
             Command::Start {
                 url_match: None,
-                video: false
+                video: false,
+                no_redact: false
             }
         ));
+    }
+
+    #[test]
+    fn start_turns_redaction_off_only_when_asked() {
+        let cli = Cli::try_parse_from(["stepcast", "start", "--no-redact"]).unwrap();
+        assert!(matches!(cli.command, Command::Start { no_redact: true, .. }));
     }
 
     #[test]
@@ -560,10 +600,36 @@ mod tests {
     }
 
     #[test]
+    fn stop_takes_an_optional_title_and_description() {
+        let cli = Cli::try_parse_from(["stepcast", "stop"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Stop {
+                title: None,
+                description: None
+            }
+        ));
+        let cli = Cli::try_parse_from([
+            "stepcast",
+            "stop",
+            "--title",
+            "Board is empty",
+            "--description",
+            "No runs.\nNone at all.",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Stop { title: Some(t), description: Some(d) }
+                if t == "Board is empty" && d == "No runs.\nNone at all."
+        ));
+    }
+
+    #[test]
     fn only_a_missing_host_counts_as_not_running() {
         let missing = control::request(
             Path::new("/nonexistent/host.sock"),
-            &crate::protocol::ControlRequest::Stop,
+            &crate::protocol::ControlRequest::stop(),
         )
         .unwrap_err();
         assert!(is_not_running(&missing), "{missing:#}");

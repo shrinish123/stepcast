@@ -25,6 +25,8 @@ pub struct InfoRow {
     pub value: String,
     /// A second line, smaller: a change during the session, an address.
     pub detail: Option<String>,
+    /// The value is machine text (an id, a command), shown as code.
+    pub code: bool,
 }
 
 impl InfoRow {
@@ -33,7 +35,13 @@ impl InfoRow {
             label,
             value: value.into(),
             detail: None,
+            code: false,
         }
+    }
+
+    fn code(mut self) -> Self {
+        self.code = true;
+        self
     }
 
     fn detail(mut self, detail: Option<String>) -> Self {
@@ -70,6 +78,23 @@ pub fn groups(rec: &Recording) -> Vec<InfoGroup> {
     ]
 }
 
+/// How an agent reads the session `session`: by its id, with stepcast's
+/// MCP server.
+pub fn agent_group(session: &str) -> InfoGroup {
+    InfoGroup {
+        title: "Agent",
+        id: None,
+        rows: vec![
+            InfoRow::new("Session id", session).code(),
+            InfoRow::new("MCP server", "claude mcp add stepcast -- stepcast mcp")
+                .code()
+                .detail(Some(
+                    "Adds it to Claude Code. Other agents run stepcast mcp as a local MCP server.".into(),
+                )),
+        ],
+    }
+}
+
 /// The id of the Info pane's Redaction heading, which the footer links to.
 pub const REDACTION_ID: &str = "info-redaction";
 
@@ -77,6 +102,12 @@ pub const REDACTION_ID: &str = "info-redaction";
 /// footer's sentence (which says what is not). The replay's masking is said
 /// on its own row, under Recording.
 fn redaction_rows(rec: &Recording) -> Vec<InfoRow> {
+    if rec.unredacted {
+        return vec![InfoRow::new(
+            "Redaction",
+            "Off for this recording: every value is as the page had it",
+        )];
+    }
     vec![
         InfoRow::new(
             "Values redacted",
@@ -335,11 +366,13 @@ fn replay_row(rec: &Recording) -> InfoRow {
     }
     // stepcast makes no request the page did not, so the replay has a copy
     // only of what the page loaded while it was recorded with the debugger.
-    notes.push(
-        "what was typed into secret fields (passwords, card numbers, one-time codes) is masked, as in \
-         the steps, and its text is redacted as best it can"
-            .to_string(),
-    );
+    if !rec.unredacted {
+        notes.push(
+            "what was typed into secret fields (passwords, card numbers, one-time codes) is masked, as in \
+             the steps, and its text is redacted as best it can"
+                .to_string(),
+        );
+    }
     notes.push(
         "images, fonts and stylesheets the page loaded before recording started, or without \
          Chrome's debugger, show as empty boxes"
@@ -357,13 +390,13 @@ fn replay_row(rec: &Recording) -> InfoRow {
     row
 }
 
-fn software(s: &Software) -> String {
+pub(super) fn software(s: &Software) -> String {
     format!("{} {}", s.name, s.version).trim().to_string()
 }
 
 /// The platform as people name it: Chrome reports Windows 11 as Windows 13
 /// and up, and Windows 10 as 1 to 10.
-fn operating_system(os: &Software) -> String {
+pub(super) fn operating_system(os: &Software) -> String {
     let major = os.version.split('.').next().and_then(|m| m.parse::<u32>().ok());
     if os.name.eq_ignore_ascii_case("windows") {
         let name = match major {
@@ -414,8 +447,6 @@ fn connection(c: &Connection) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
-/// `2026-12-25 14:03:21 (UTC+05:30)`: the time where it was recorded, or in
-/// UTC when the offset is not known.
 /// When the recording ended, without the date when it is the day it
 /// started: `10:01:40 (UTC+05:30)`. The Started row has the date.
 fn ended_time(start: Millis, end: Millis, offset_minutes: Option<i32>) -> String {
@@ -427,6 +458,8 @@ fn ended_time(start: Millis, end: Millis, offset_minutes: Option<i32>) -> String
     }
 }
 
+/// `2026-12-25 14:03:21 (UTC+05:30)`: the time where it was recorded, or in
+/// UTC when the offset is not known.
 pub fn local_time(ms: Millis, offset_minutes: Option<i32>) -> String {
     if !ms.is_finite() || ms <= 0.0 {
         return UNKNOWN.into();

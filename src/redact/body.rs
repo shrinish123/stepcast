@@ -23,6 +23,9 @@ impl Redactor {
     /// is treated as JSON. A JSON body with nothing to mask is returned exactly
     /// as recorded, so its number formatting and precision are kept.
     pub fn redact_body(&mut self, body: &str, content_type: Option<&str>) -> String {
+        if self.off {
+            return body.to_string();
+        }
         self.guarded(|r| r.body_redacted(body, content_type))
     }
 

@@ -4,7 +4,9 @@
 
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
-import { FieldMask, FieldsUncovered, MASK_CSS } from '../src/field-mask.js';
+import { COVERABLE, FieldMask, FieldsUncovered, UNCOVER_PREFIX, maskCss, uncoverAttribute, uncoverTab } from '../src/field-mask.js';
+
+const MASK_CSS = maskCss(`${UNCOVER_PREFIX}test`);
 import { NOT_SHOWN, ShotSkipped, VisibleTabCapture } from '../src/visible-tab.js';
 
 /** A promise to resolve by hand. */
@@ -57,17 +59,19 @@ beforeEach(() => {
   };
 });
 
-test('the stylesheet covers text fields and pickers, but not hidden fields, buttons or checkboxes', () => {
+test('the stylesheet covers text fields and pickers left without the uncover attribute, but not hidden fields, buttons or checkboxes', () => {
   const [textRule, placeholderRule, pickedRule] = MASK_CSS.split('\n');
-  assert.match(textRule, /-webkit-text-security: disc !important/);
-  // On the same fields, so content/fields.js tells the covering from a page's own dots.
-  assert.match(textRule, /--stepcast-covered: 1 !important/);
-  assert.match(textRule, /, textarea\):not\(\[data-stepcast-uncover\]\) \{/);
+  assert.match(textRule, /-webkit-text-fill-color: transparent !important/);
+  // A page's own dots (-webkit-text-security) are left as they are, for content/fields.js to read.
+  assert.doesNotMatch(MASK_CSS, /text-security|--stepcast-covered/);
+  assert.match(textRule, /, textarea\):not\(\[data-stepcast-uncover-test\]\) \{/);
   for (const type of ['hidden', 'button', 'submit', 'checkbox', 'radio', 'range', 'color', 'file', 'image', 'reset']) {
     assert.ok(textRule.includes(`:not([type=${type}])`), type);
   }
-  assert.match(placeholderRule, /::placeholder.*-webkit-text-security: none/);
-  assert.match(pickedRule, /^select, input\[type=date\].*color: transparent !important/);
+  assert.match(placeholderRule, /::placeholder \{ -webkit-text-fill-color: currentcolor !important; \}$/);
+  assert.match(pickedRule, /^:is\(select, input\[type=date\].*\):not\(\[data-stepcast-uncover-test\]\) \{ color: transparent !important; -webkit-text-fill-color: transparent !important;/);
+  // The frames are asked about every field the stylesheet covers.
+  for (const part of ['textarea', 'select', 'input[type=date]', 'input:not([type=hidden])']) assert.ok(COVERABLE.includes(part), part);
 });
 
 test('fields are covered during the capture, in every frame, as a user stylesheet, and uncovered after', async () => {
@@ -200,7 +204,7 @@ test('the capture runs inside the covering, after its turn came', async () => {
 test('the capture can wait for a frame painted with the fields covered', async () => {
   const painted = [];
   chrome.scripting.executeScript = async (injection) => {
-    painted.push([injection.target, injection.func.name, fake.sheets, injection.injectImmediately]);
+    if (injection.func.name === 'nextPaint') painted.push([injection.target, injection.func.name, fake.sheets, injection.injectImmediately]);
     return [{ result: true }];
   };
   const mask = new FieldMask();
@@ -261,6 +265,249 @@ test('a capture that needs a frame painted with the fields covered is refused wh
 test('the covering turns off the page’s own colour transitions, and leaves its animations be', () => {
   const [text, , picked] = MASK_CSS.split('\n');
   assert.match(picked, /transition: none !important;/);
+  assert.match(text, /transition: none !important;/);
   assert.doesNotMatch(MASK_CSS, /animation/);
-  assert.doesNotMatch(text, /transition/);
+});
+
+test('each covering names an uncover attribute of its own, and takes off the very sheet it put in', async () => {
+  const names = new Set(Array.from({ length: 20 }, uncoverAttribute));
+  assert.equal(names.size, 20);
+  for (const name of names) assert.match(name, /^data-stepcast-uncover-[a-z0-9]+$/);
+  const sheets = [];
+  chrome.scripting.insertCSS = async (injection) => sheets.push(['insert', injection.css]);
+  chrome.scripting.removeCSS = async (injection) => sheets.push(['remove', injection.css]);
+  const mask = new FieldMask();
+  await mask.around(3, async () => {});
+  await mask.around(3, async () => {});
+  await tick();
+  const inserted = sheets.filter(([what]) => what === 'insert').map(([, css]) => css);
+  assert.equal(inserted.length, 2);
+  for (const css of inserted) assert.ok(sheets.some(([what, removed]) => what === 'remove' && removed === css), 'each sheet comes off');
+  assert.notEqual(inserted[0], inserted[1], 'the next covering has another name');
+});
+
+test('a covering left by a worker that stopped mid-capture is taken off from its note', async () => {
+  const stored = {};
+  chrome.storage = {
+    session: {
+      async get(key) {
+        return key in stored ? { [key]: stored[key] } : {};
+      },
+      async set(items) {
+        Object.assign(stored, items);
+      },
+      async remove(key) {
+        delete stored[key];
+      },
+    },
+  };
+  const removed = [];
+  chrome.scripting.removeCSS = async (injection) => removed.push(injection.css);
+  const gate = deferred();
+  const mask = new FieldMask();
+  const capture = mask.around(3, () => gate.promise);
+  await tick();
+  const css = stored['cover-tab-3'];
+  assert.match(css, /data-stepcast-uncover-[a-z0-9]+/);
+  // A new worker, which knows only the note.
+  await uncoverTab(3);
+  assert.ok(removed.includes(css));
+  assert.equal(stored['cover-tab-3'], undefined);
+  gate.resolve();
+  await capture;
+});
+
+/** A frame of fields for the covering to ask about: `secret` says which content/fields.js finds secret. */
+function frameWith(fields) {
+  const elements = fields.map(({ name, secret, throws = false, value = '' }) => ({
+    name,
+    secret,
+    throws,
+    value,
+    attrs: {},
+    setAttribute(attr, value) {
+      this.attrs[attr] = value;
+    },
+    removeAttribute(attr) {
+      delete this.attrs[attr];
+    },
+  }));
+  const frame = {
+    elements,
+    globals: {
+      __stepcastFields: {
+        mode: { showSecrets: false },
+        isSecretValue: (el) => {
+          if (el.throws) throw new Error('could not read it');
+          return el.secret;
+        },
+      },
+    },
+    /** Runs a function injected with chrome.scripting.executeScript in this frame. */
+    run(func, args) {
+      const saved = { document: globalThis.document, own: {} };
+      for (const key of Object.keys(frame.globals)) saved.own[key] = globalThis[key];
+      Object.assign(globalThis, frame.globals);
+      globalThis.document = {
+        querySelectorAll: (selector) => (selector.startsWith('[') ? elements.filter((el) => selector.slice(1, -1) in el.attrs) : elements),
+      };
+      try {
+        return func(...args);
+      } finally {
+        for (const key of Object.keys(frame.globals)) {
+          frame.globals[key] = globalThis[key];
+          globalThis[key] = saved.own[key];
+        }
+        if (globalThis.__stepcastUncovered !== undefined) {
+          frame.globals.__stepcastUncovered = globalThis.__stepcastUncovered;
+          delete globalThis.__stepcastUncovered;
+        }
+        globalThis.document = saved.document;
+      }
+    },
+  };
+  return frame;
+}
+
+const uncovered = (frame) => frame.elements.filter((el) => Object.keys(el.attrs).some((name) => name.startsWith(UNCOVER_PREFIX))).map((el) => el.name);
+
+test('only secret fields stay covered: the others get the covering’s uncover attribute for the capture', async () => {
+  const frame = frameWith([
+    { name: 'search', secret: false },
+    { name: 'password', secret: true },
+    { name: 'card', secret: true },
+    { name: 'unreadable', secret: false, throws: true },
+  ]);
+  const scripts = [];
+  chrome.scripting.executeScript = async ({ target, func, args, injectImmediately }) => {
+    scripts.push([func.name, target, injectImmediately]);
+    return [{ result: frame.run(func, args) }];
+  };
+  let css = null;
+  const insert = chrome.scripting.insertCSS;
+  chrome.scripting.insertCSS = async (injection) => {
+    css = injection.css;
+    return insert(injection);
+  };
+  const mask = new FieldMask();
+  const during = await mask.around(3, async () => uncovered(frame));
+  // A field whose answer failed stays covered: fail closed.
+  assert.deepEqual(during, ['search']);
+  const name = Object.keys(frame.elements[0].attrs)[0];
+  assert.match(name, /^data-stepcast-uncover-[a-z0-9]+$/);
+  assert.ok(css.includes(`:not([${name}])`), 'the stylesheet leaves out what has that attribute');
+  for (let i = 0; i < 5; i += 1) await tick();
+  assert.deepEqual(uncovered(frame), [], 'taken off after the capture');
+  assert.deepEqual(scripts, [
+    ['uncoverOrdinaryFields', { tabId: 3, allFrames: true }, true],
+    ['recoverFields', { tabId: 3, allFrames: true }, true],
+  ]);
+});
+
+test('a frame that does not say in time which fields are secret keeps all of them covered, and one answering late uncovers none', async () => {
+  const frame = frameWith([{ name: 'search', secret: false }]);
+  const late = deferred();
+  const pending = [];
+  chrome.scripting.executeScript = async ({ func, args }) => {
+    if (func.name === 'uncoverOrdinaryFields') {
+      pending.push(late.promise.then(() => frame.run(func, args)));
+      return pending.at(-1).then((result) => [{ result }]);
+    }
+    return [{ result: frame.run(func, args) }];
+  };
+  const mask = new FieldMask({ classifyTimeoutMs: 10 });
+  assert.deepEqual(await mask.around(3, async () => uncovered(frame)), []);
+  for (let i = 0; i < 5; i += 1) await tick();
+  late.resolve();
+  await Promise.all(pending);
+  assert.deepEqual(uncovered(frame), [], 'the covering came off before it answered');
+});
+
+test('a frame without content/fields.js keeps all its fields covered', async () => {
+  const frame = frameWith([{ name: 'search', secret: false }]);
+  delete frame.globals.__stepcastFields;
+  chrome.scripting.executeScript = async ({ func, args }) => [{ result: frame.run(func, args) }];
+  const mask = new FieldMask();
+  assert.deepEqual(await mask.around(3, async () => uncovered(frame)), []);
+});
+
+test('selected text in a covered field is transparent too, whatever ::selection colour the page gives it', () => {
+  const selection = MASK_CSS.split('\n').find((rule) => rule.includes('::selection'));
+  assert.match(selection, /, textarea\):not\(\[data-stepcast-uncover-test\]\)::selection \{ color: transparent !important; -webkit-text-fill-color: transparent !important; text-shadow: none !important; \}/);
+});
+
+/** What a value shows as under the covering: the reviewer's must-cover list, and plain text that must show. */
+const MUST_COVER = [
+  ["card spaced", "4111 1111 1111 1111"],
+  ["card + cvv", "4111 1111 1111 1111 123"],
+  ["card + expiry", "4111 1111 1111 1111 12/29"],
+  ["card + mm yy", "4111111111111111 12 29"],
+  ["qty before card", "2 4111 1111 1111 1111"],
+  ["card dots", "4111.1111.1111.1111"],
+  ["card slashes", "4111/1111/1111/1111"],
+  ["card double space", "4111  1111  1111  1111"],
+  ["card newlines", "4111\n1111\n1111\n1111"],
+  ["card nbsp", "4111\u00a01111\u00a01111\u00a01111"],
+  ["card %20", "4111%201111%201111%201111"],
+  ["amex", "3782 822463 10005"],
+  ["bearer lower", "authorization: bearer abc123def456ghi"],
+  ["Bot token", "Bot abc123DEF456ghi789"],
+  ['shopify', `shpat${'_'}${'0123456789abcdef'.repeat(2)}`],
+  ['supabase', `sbp${'_'}${'a1'.repeat(20)}`],
+  ['mapbox', ['sk', 'eyJ1IjoiZXhhbXBsZSJ9aaaa', 'abcdefghij1234567890'].join('.')],
+  ['facebook', `EAA${'Gm0PX4ZCpsBAKZC9xq7rT2bVnLmQ8sW'}`],
+  ['telegram', ['123456789', 'AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw'].join(':')],
+  ['discord', ['MTA1NzQ2OTg4NDk2NzY4MDAxNQ', 'GkVbnD', 'aB3dEfGhIjKlMnOpQrStUvWxYz0123456789'].join('.')],
+  ["password=", "password=hunter2sunshine"],
+  ["url token", "https://app.test/cb?access_token=a8Fk29dLqPz71mNvXc04"],
+  ["conn string", "postgres://admin:S3cretPass99@db.local/app"],
+  ["otp text", "Your OTP is 482913"],
+  ["aadhaar", "aadhaar 2345 6789 0123"],
+  ["phone", "+91 98765 43210"],
+  ["uuid", "550e8400-e29b-41d4-a716-446655440000"],
+  ["order", "ORD-2026-000123456"],
+  ['github', `ghp${'_'}0123456789abcdefghijABCDEFGHIJ`],
+  ["jwt", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlMTIz"],
+  ['bare bearer', 'bearer abc123def456ghi'],
+  ['longer than 20,000 characters', 'x '.repeat(10001)],
+];
+const CLEARLY_PLAIN = [
+  ["Basic information", "Basic information"],
+  ["Token expiration", "Token expiration"],
+  ["Bearer authentication", "Bearer authentication"],
+  ["task slug", "task-management-dashboard-v2"],
+  ["risk slug", "risk-assessment-report-2026"],
+  ["help address", "https://app.test/help/desk-booking-for-new-employees"],
+  ["search", "TE-40514"],
+  ["words", "blue mug"],
+  ["empty", ""],
+];
+
+test('only clearly plain values are uncovered: digits, tokens, secrets by name, addresses with queries or passwords stay covered', async () => {
+  const all = [...MUST_COVER, ...CLEARLY_PLAIN];
+  const frame = frameWith(all.map(([name, value]) => ({ name, secret: false, value })));
+  chrome.scripting.executeScript = async ({ func, args }) => [{ result: frame.run(func, args) }];
+  const shown = await new FieldMask().around(3, async () => uncovered(frame));
+  assert.deepEqual(shown, CLEARLY_PLAIN.map(([name]) => name));
+});
+
+test('the plain-text check is linear: a long value costs a single pass', async () => {
+  const frame = frameWith([
+    { name: 'eyJ', secret: false, value: 'eyJ'.repeat(6000) },
+    { name: 'text', secret: false, value: 'lorem ipsum ab '.repeat(1300) },
+    { name: 'colons', secret: false, value: 'a:'.repeat(9000) },
+  ]);
+  chrome.scripting.executeScript = async ({ func, args }) => [{ result: frame.run(func, args) }];
+  const started = performance.now();
+  await new FieldMask().around(3, async () => uncovered(frame));
+  assert.ok(performance.now() - started < 200, `${performance.now() - started} ms`);
+});
+
+test('a frame whose classifier is not of a recording with redaction on uncovers nothing', async () => {
+  for (const mode of [{ showSecrets: true }, undefined]) {
+    const frame = frameWith([{ name: 'search', secret: false }]);
+    frame.globals.__stepcastFields.mode = mode;
+    chrome.scripting.executeScript = async ({ func, args }) => [{ result: frame.run(func, args) }];
+    assert.deepEqual(await new FieldMask().around(3, async () => uncovered(frame)), [], JSON.stringify(mode));
+  }
 });

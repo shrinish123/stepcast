@@ -114,10 +114,11 @@ export async function onHostMessage(raw) {
     switch (message.type) {
       case 'start':
         // Off unless the agent asked: a video is not redacted.
-        await startRecording(await findTab(message.match), request, { video: message.video });
+        await startRecording(await findTab(message.match), request, { video: message.video, redact: message.redact });
         break;
       case 'stop':
-        await stop();
+        // `stepcast stop --title … --description …`: saved in every session it ends.
+        await stop(undefined, { title: message.title, description: message.description });
         break;
       case 'mark':
         recorder.mark(message.text);
@@ -143,13 +144,14 @@ export async function onHostMessage(raw) {
 /**
  * Stops every recording. The last report, or why it failed, is forgotten
  * first, so the popup does not show it as this stop's while the host builds
- * that one.
+ * that one. `details`, a title and a description given at the stop, are
+ * saved in each session it ends (see Recorder.stopAll).
  */
-async function stop(reason) {
+async function stop(reason, details) {
   const forgetting = recorder.recording
     ? Promise.all([chrome.storage.local.remove('lastReport'), chrome.storage.local.remove('reportFailed')]).catch(() => {})
     : null;
-  await recorder.stopAll(reason);
+  await recorder.stopAll(reason, details);
   await forgetting;
 }
 
@@ -199,13 +201,15 @@ export async function onPopupMessage(message) {
     }
     case 'start':
       try {
-        await startRecording(await chrome.tabs.get(message.tabId), null, { video: message.video === true });
+        // Off only when the popup says so in as many words.
+        await startRecording(await chrome.tabs.get(message.tabId), null, { video: message.video === true, redact: message.redact !== false });
         return { ok: true };
       } catch (error) {
         return { ok: false, error: messages.errorText(error) };
       }
     case 'stop':
-      await stop();
+      // The popup's optional title and description.
+      await stop(undefined, { title: message.title, description: message.description });
       return { ok: true };
     default:
       return { ok: false, error: `unknown request ${message.popup}` };
@@ -223,6 +227,7 @@ async function recordedTabs() {
           url: tab.url ?? '',
           video: recorder.hasVideo(tab.id),
           debugger: !recorder.isDebuggerFree(tab.id),
+          redact: recorder.isRedacted(tab.id),
         }),
         () => null,
       ),

@@ -103,6 +103,9 @@ impl Redactor {
     /// [`Redactor::redact_url`], or `None` when the URL comes out as it went
     /// in (most do), so it need not be copied.
     pub(super) fn url_changed(&mut self, url: &str) -> Option<String> {
+        if self.off {
+            return None;
+        }
         let entry = self.mode == Reading::Entry && self.nesting == 0;
         let out = self.entry(url, |r, url| r.url_changed_inner(url));
         if !entry {
@@ -259,6 +262,9 @@ impl Redactor {
     /// `access_token=…&state=1`, hash-router `/cb?token=…` and `/reset/<token>`,
     /// and a bare token (`#eyJ…`) all work.
     pub fn redact_fragment(&mut self, fragment: &str) -> String {
+        if self.off {
+            return fragment.to_string();
+        }
         self.guarded(|r| r.fragment_redacted(fragment))
     }
 
@@ -301,6 +307,9 @@ impl Redactor {
     /// `password=hunter2;user=sam` (HTML 4 forms); a `;` inside a value
     /// (`password=ab;cd`) does not.
     pub fn redact_query(&mut self, query: &str) -> String {
+        if self.off {
+            return query.to_string();
+        }
         self.guarded(|r| r.query_redacted(query))
     }
 

@@ -6,10 +6,22 @@
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
-  <p id="status" aria-live="polite">Checking…</p>
-  <label class="toggle" title="The video isn't redacted: it shows everything this tab displays."><input type="checkbox" id="video" disabled> Record a video of the tab</label>
+  <!-- The toggles before a recording, the stop's title and description during one, in one place. -->
+  <div class="above">
+    <div class="toggles">
+      <label class="toggle" title="The video isn't redacted: it shows everything this tab displays."><input type="checkbox" id="video" disabled> Record a video of the tab</label>
+      <label class="toggle" title="Masks passwords, card numbers, tokens and cookies in the report. Turn off for one recording of a test account, to see every value."><input type="checkbox" id="redact" checked disabled> Hide secrets</label>
+    </div>
+    <!-- Both optional: Stop still takes one click. -->
+    <div id="details" hidden>
+      <input id="title" type="text" maxlength="200" placeholder="Title (optional)" aria-label="Title (optional)" autocomplete="off">
+      <textarea id="description" rows="2" maxlength="4000" placeholder="What went wrong? (optional)" aria-label="Description (optional)"></textarea>
+    </div>
+  </div>
   <button id="start" class="primary">Record this tab</button>
   <button id="stop" class="primary" hidden>Stop and build report</button>
+  <!-- Below the button, so a status of two lines moves nothing above it. -->
+  <p id="status" aria-live="polite">Checking…</p>
   <p id="report"></p>
   <script type="module" src="popup.js"></script>
 </body>

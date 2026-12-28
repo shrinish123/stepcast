@@ -101,9 +101,11 @@ function fakePlatform({ supported = ['video/webm;codecs=vp9', 'video/webm;codecs
 const startTab = (encoder) =>
   encoder.onMessage({ type: 'start', session: 's1', source: 'tab', streamId: 'stream-1', size: { width: 1280, height: 800 } });
 
-test('codecs: VP9, then VP8, then plain WebM', () => {
-  assert.equal(pickMimeType(() => true), 'video/webm;codecs=vp9');
-  assert.equal(pickMimeType((type) => type !== 'video/webm;codecs=vp9'), 'video/webm;codecs=vp8');
+test('codecs: VP8, then VP9, then plain WebM', () => {
+  // VP8 first: VP9's encoder holds about twice the memory (see MIME_TYPES).
+  assert.equal(pickMimeType(() => true), 'video/webm;codecs=vp8');
+  assert.equal(pickMimeType((type) => type !== 'video/webm;codecs=vp8'), 'video/webm;codecs=vp9');
+  assert.equal(pickMimeType((type) => type === 'video/webm'), 'video/webm');
   assert.equal(pickMimeType(() => false), null);
 });
 
@@ -127,7 +129,7 @@ test('bytes are split into pieces of at most CHUNK_BYTES', () => {
 test('a tab capture is recorded and handed over in numbered pieces, then ends', async () => {
   const platform = fakePlatform();
   const encoder = new Encoder(platform);
-  assert.deepEqual(await startTab(encoder), { ok: true, t: 1000, mime: 'video/webm;codecs=vp9' });
+  assert.deepEqual(await startTab(encoder), { ok: true, t: 1000, mime: 'video/webm;codecs=vp8' });
   const { mandatory } = platform.constraints[0].video;
   assert.equal(platform.constraints[0].audio, false, 'no sound is recorded');
   assert.deepEqual(
@@ -181,9 +183,9 @@ test('a tab that closes ends its video', async () => {
   assert.equal(encoder.videos.size, 0);
 });
 
-test('VP8 is used when this Chrome has no VP9, and no WebM at all is an error', async () => {
-  const vp8 = fakePlatform({ supported: ['video/webm;codecs=vp8'] });
-  assert.equal((await startTab(new Encoder(vp8))).mime, 'video/webm;codecs=vp8');
+test('VP9 is used when this Chrome has no VP8, and no WebM at all is an error', async () => {
+  const vp9 = fakePlatform({ supported: ['video/webm;codecs=vp9'] });
+  assert.equal((await startTab(new Encoder(vp9))).mime, 'video/webm;codecs=vp9');
   const none = fakePlatform({ supported: [] });
   assert.deepEqual(await startTab(new Encoder(none)), { ok: false, error: 'this Chrome cannot encode WebM video' });
 });
@@ -212,7 +214,7 @@ test('screencast frames are written as they come, and the last one again while t
     // The first frame, 100 ms in, starts the recorder, and the video.
     mock.timers.tick(100);
     encoder.onMessage({ type: 'frame', session: 's1', data: 'AQ==' });
-    assert.deepEqual(await starting, { ok: true, t: 1100, mime: 'video/webm;codecs=vp9' });
+    assert.deepEqual(await starting, { ok: true, t: 1100, mime: 'video/webm;codecs=vp8' });
     assert.deepEqual(platform.written, [['frame1', 100_000]]);
     mock.timers.tick(1000);
     assert.deepEqual(platform.written.at(-1), ['frame1', 1_100_000]);
