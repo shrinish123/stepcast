@@ -208,7 +208,13 @@ same dump):
   navigates: about 1.5 MB a minute more of Blink's heap on a page that
   makes three requests a second and never navigates. Only switching the
   domain off and on again clears it, which can lose a request that starts
-  in between; not done. Turning off the Runtime, Log or Page domain, rrweb
+  in between, so the recorder does it at most once a minute, after 100
+  requests or more, and only at a quiet moment: none of the page's requests
+  under way (but those running for 30 s or more), none of its workers',
+  no body being read and nothing heard from the network for 0.5 s (see
+  src/network-reset.js). A request Chrome then tells of without its start
+  is said. The replay can no longer read the bodies of responses from
+  before. Turning off the Runtime, Log or Page domain, rrweb
   or the step listener changed nothing measurable.
 - Resident size on macOS hides all of this under memory compression; read
   the allocators.
@@ -312,11 +318,18 @@ range over the runs):
 - The page's renderer holds about 15 MB more after a GC, but its footprint
   grows by about 1.6 MB a second while recording, to about 108 MB after
   40 s, where without the extension the page's garbage is given back as it
-  goes (50–61 MB). Turning off rrweb took about 17 MB off that peak;
-  turning off the Network domain, the Runtime and Log domains, the step
-  listener, the response bodies or the screenshots, one at a time,
-  changed nothing. Whether it levels off in a longer recording is not
-  measured here.
+  goes (50–61 MB). Turning off the Network domain, the Runtime and Log
+  domains, the step listener, the response bodies or the screenshots, one
+  at a time, changed nothing. Turning off rrweb seemed to take about 17 MB
+  off that peak, but that was the 40 s window (no full GC had run yet): in
+  120 s runs the page's footprint settles at about 105 MB with rrweb and
+  about 97 MB with only the step listener's field watcher, against about
+  50 MB with neither. Any MutationObserver over the document in the
+  extension's isolated world keeps Blink's heap at 40–58 MB (an empty
+  callback does as much), where the page's own observer lets Chrome give
+  the memory back after its first full GC: Chrome's behaviour, which
+  stepcast cannot avoid while rrweb records. In a 300 s recording the
+  footprint levels off at 99–110 MB from about 45 s: not a leak.
 
 Before and after, three runs each (main and VP8 interleaved), medians [runs]:
 

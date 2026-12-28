@@ -11,6 +11,7 @@ import {
   NETWORK_BODY_BYTES,
   REPLAY_BUDGET_UNITS,
   REPLAY_RECORDER,
+  RESET_MISSED,
   Recorder,
   SHOW_SECRETS,
   LET_GO_HOT,
@@ -4194,5 +4195,105 @@ test("copies held for lines that never come are kept once the worker's console i
   assert.deepEqual(copiesSent(host), []);
   for (let n = 0; n < 150; n += 1) emitFrom('W1', 'Runtime.consoleAPICalled', workerLine(`hot ${n}`));
   assert.ok(copiesSent(host).includes('in flight when quieted'));
+  await recorder.stopAll();
+});
+
+// Chrome's records of the page's finished requests, dropped at quiet moments (#57).
+
+/** The tab's Network domain turned off and on, in order. */
+const networkToggles = () => fake.targets.filter(([m, id]) => id === null && (m === 'Network.disable' || m === 'Network.enable'));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const request = (requestId) => ({ requestId, type: 'Fetch', frameId: 'F', request: { url: `https://app.test/${requestId}` } });
+
+/** A recording whose network records are due to be dropped at the next quiet moment. */
+async function dueRecording(host) {
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  const session = recorder.sessions.get(7);
+  session.networkReset.requests = 100;
+  session.networkReset.at -= 61_000;
+  return { recorder, session };
+}
+
+test("the page's network records are dropped at a quiet moment, the domain turned on again as it was", async () => {
+  const host = fakeHost();
+  const { recorder, session } = await dueRecording(host);
+  const before = networkToggles().length;
+  session.responses.set('https://app.test/a.css', { id: 'old', size: 1, url: 'https://app.test/a.css' });
+  emitFrom(null, 'Network.requestWillBeSent', request('r1'));
+  emitFrom(null, 'Network.loadingFinished', { requestId: 'r1' });
+  await until(() => networkToggles().length === before + 2);
+  const [off, on] = networkToggles().slice(before);
+  assert.equal(off[0], 'Network.disable');
+  assert.equal(on[0], 'Network.enable');
+  assert.deepEqual(on[2], networkToggles()[0][2], 'enabled with the same buffers');
+  assert.equal(session.responses.size, 0, 'the bodies went with the records');
+  assert.equal(session.networkReset.requests, 0);
+  // Not again before RESET_EVERY_MS.
+  emitFrom(null, 'Network.requestWillBeSent', request('r2'));
+  emitFrom(null, 'Network.loadingFinished', { requestId: 'r2' });
+  await sleep(700);
+  assert.equal(networkToggles().length, before + 2);
+  await recorder.stopAll();
+});
+
+test("the network records are not dropped while a request is under way, a body is read, or the network is busy", async () => {
+  const host = fakeHost();
+  const { recorder, session } = await dueRecording(host);
+  const before = networkToggles().length;
+  emitFrom(null, 'Network.requestWillBeSent', request('open'));
+  emitFrom(null, 'Network.requestWillBeSent', request('r1'));
+  emitFrom(null, 'Network.loadingFinished', { requestId: 'r1' });
+  await sleep(700);
+  assert.equal(networkToggles().length, before, 'a request under way');
+  emitFrom(null, 'Network.loadingFinished', { requestId: 'open' });
+  const reading = new Promise(() => {});
+  session.bodies.inFlight.add(reading);
+  await sleep(700);
+  assert.equal(networkToggles().length, before, 'a body being read');
+  session.bodies.inFlight.delete(reading);
+  // A request every 100 ms: never quiet.
+  for (let n = 0; n < 8; n += 1) {
+    emitFrom(null, 'Network.requestWillBeSent', request(`b${n}`));
+    emitFrom(null, 'Network.loadingFinished', { requestId: `b${n}` });
+    await sleep(100);
+  }
+  assert.equal(networkToggles().length, before, 'busy');
+  await sleep(700);
+  emitFrom(null, 'Network.requestWillBeSent', request('last'));
+  emitFrom(null, 'Network.loadingFinished', { requestId: 'last' });
+  await until(() => networkToggles().length === before + 2);
+  await recorder.stopAll();
+});
+
+test("a long-lived request does not hold the reset off; one told of without its start after it is said", async () => {
+  const host = fakeHost();
+  const { recorder, session } = await dueRecording(host);
+  const before = networkToggles().length;
+  emitFrom(null, 'Network.requestWillBeSent', request('stream'));
+  session.networkReset.open.set('stream', Date.now() - 31_000);
+  emitFrom(null, 'Network.requestWillBeSent', request('r1'));
+  emitFrom(null, 'Network.loadingFinished', { requestId: 'r1' });
+  await until(() => networkToggles().length === before + 2);
+  host.sent = [];
+  // The stream goes on; a request that started in the gap is told of without its start.
+  emitFrom(null, 'Network.dataReceived', { requestId: 'stream', dataLength: 10 });
+  emitFrom(null, 'Network.responseReceived', { requestId: 'gap', type: 'Fetch', response: { url: 'https://app.test/gap', status: 200 } });
+  emitFrom(null, 'Network.responseReceived', { requestId: 'gap', type: 'Fetch', response: { url: 'https://app.test/gap', status: 200 } });
+  const said = host.sent.filter((m) => m.method === 'Target.notRecorded').map((m) => m.params.reason);
+  assert.deepEqual(said, [RESET_MISSED]);
+  await recorder.stopAll();
+});
+
+test("the network domain not coming back on is asked again, then said", async () => {
+  const host = fakeHost();
+  const { recorder } = await dueRecording(host);
+  fake.failCommand = 'Network.enable';
+  emitFrom(null, 'Network.requestWillBeSent', request('r1'));
+  emitFrom(null, 'Network.loadingFinished', { requestId: 'r1' });
+  await until(() => host.sent.some((m) => m.method === 'Target.notRecorded'));
+  assert.match(host.sent.find((m) => m.method === 'Target.notRecorded').params.reason, /did not turn the page's network recording on again/);
+  assert.equal(networkToggles().filter(([m]) => m === 'Network.enable').length, 3, 'at the start, and twice after');
+  fake.failCommand = null;
   await recorder.stopAll();
 });
