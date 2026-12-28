@@ -36,11 +36,23 @@ function topLevelRules(selector) {
     .map(([, , body]) => body).join(';');
 }
 
-test('the open details pane leaves room for the number and name at every width', () => {
-  const rules = topLevelRules('.dt-split.open .dt-pane');
-  // At least # and about 100 px of Name beside it (56 + 28 + 100), and
-  // 220 px of table when there is room.
-  assert.match(rules, /width:\s*clamp\(min\(280px, calc\(100% - 184px\)\), calc\(100% - 220px\), 560px\)/);
+test('the open details pane covers a narrow panel and leaves the number and name beside it otherwise', () => {
+  // Narrow: as wide as the panel, with a back arrow at its top left.
+  assert.match(topLevelRules('.dt-split.open .dt-pane'), /width:\s*100%/);
+  const [, from, min, room, max] = css.replace(/\/\*[\s\S]*?\*\//g, '')
+    .match(/@container dt-root \(min-width: (\d+)px\) \{\s*\.dt-split\.open \.dt-pane \{ width: clamp\((\d+)px, calc\(100% - (\d+)px\), (\d+)px\); \}/).map(Number);
+  // From a panel as narrow as the one at a 1100 px window (439 px) up, the
+  // pane is at least 280 px, so its buttons and tabs fit, and the table
+  // keeps # (56 px), the kind icon (28 px) and the start of the name.
+  assert.ok(from <= 439 && from >= 400, `side by side from ${from} px`);
+  for (let w = from; w <= 1600; w += 1) {
+    const pane = Math.min(max, Math.max(min, w - room));
+    assert.ok(pane >= 280, `pane ${pane} at ${w}`);
+    assert.ok(w - pane >= 56 + 28 + 50, `table ${w - pane} at ${w}`);
+  }
+  // The close button turns into a back arrow at the top left only while the details cover the list.
+  assert.match(css, /@container dt-root \(max-width: (\d+)px\) \{\s*\.dt-pane-close \{ order: -1; \}/);
+  assert.equal(Number(css.match(/@container dt-root \(max-width: (\d+)px\)/)[1]) + 1, from);
 });
 
 test('the network filters stay put when the table scrolls sideways', () => {
@@ -59,12 +71,10 @@ test('the console filters are a band with a bare search, then a row of chips', (
   }
 });
 
-test('the console chip row is one line, scrolling sideways when it must', () => {
-  const rules = topLevelRules('.dt-chip-row');
-  assert.match(rules, /overflow-x:\s*auto/);
-  assert.doesNotMatch(rules, /flex-wrap:\s*wrap/);
-  // Narrow, the chips are icons, their names kept for screen readers.
-  assert.match(css, /\.dt-chip-row \.dt-chip-label \{ display: inline; position: absolute; width: 1px;/);
+test('no console chip is ever cut off: names, else icons, else more lines', () => {
+  assert.doesNotMatch(topLevelRules('.dt-chip-row'), /overflow-x/);
+  assert.match(css, /\.dt-chip-row\.icons \.dt-chip-label \{ position: absolute; width: 1px;/);
+  assert.match(css, /\.dt-chip-row\.wrap, \.dt-chip-row\.wrap > \.dt-chips \{ flex-wrap: wrap;/);
 });
 
 test('below 1100 px both lists get a box as high as the window', () => {
@@ -73,6 +83,9 @@ test('below 1100 px both lists get a box as high as the window', () => {
   assert.equal(resizes.length, 2, 'Network and Console both size their details from the box');
 });
 
-test('Esc closes the request details from the list too', () => {
-  assert.match(js, /split\.addEventListener\('keydown', \(event\) => \{\n\s*if \(event\.key === 'Escape' && state\.selected\)/);
+test('Esc closes the request details from anywhere in the pane, after a search box clears itself', () => {
+  const handler = js.slice(js.indexOf("paneBox.addEventListener('keydown'"), js.indexOf('function section('));
+  assert.ok(handler.length > 0, 'listens on the whole pane');
+  assert.match(handler, /input\[type="search"\]'\) && event\.target\.value !== ''\) return;/);
+  assert.match(handler, /\.dt-pane-close'\)\?\.click\(\)/);
 });

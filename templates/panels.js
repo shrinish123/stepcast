@@ -1413,7 +1413,8 @@
         tabs.querySelector('[aria-selected="true"]').focus();
         event.preventDefault();
       });
-      const close = el('button', { type: 'button', class: 'button ghost sm icon-only', 'aria-label': 'Close request details', title: 'Close (Esc)' }, icon('close'));
+      // At the right end beside the table; a back arrow at the left when the details cover it (panels.css).
+      const close = el('button', { type: 'button', class: 'button ghost sm icon-only dt-pane-close', 'aria-label': 'Close request details', title: 'Close (Esc)' }, icon('close'), icon('arrow-back'));
       close.addEventListener('click', () => {
         select(null);
         const i = rows.indexOf(r);
@@ -1431,22 +1432,25 @@
         action('link', 'Copy URL', entry.request.url, 'URL copied'),
         el('button', { type: 'button', class: 'button sm dt-curl', onclick: (event) => { event.stopPropagation(); copy(curlCommand(entry), 'cURL command copied'); } }, 'Copy cURL'),
         entry.response.content?.text !== undefined ? action('data-object', 'Copy response', () => entry.response.content.text, 'Response copied') : null,
-        entry.request.headers.length ? action('list', 'Copy request headers', () => entry.request.headers.map((h) => `${h.name}: ${h.value}`).join('\n'), 'Request headers copied') : null,
-        close);
+        entry.request.headers.length ? action('list', 'Copy request headers', () => entry.request.headers.map((h) => `${h.name}: ${h.value}`).join('\n'), 'Request headers copied') : null);
       const status = row.state === 'ok' || row.state === 'error' ? `${r.status} ${entry.response.statusText ?? ''}`.trim() : row.state;
       pane.replaceChildren(
         el('div', { class: 'dt-pane-head' },
           el('div', { class: 'dt-pane-title', title: entry.request.url }, masked(r.name, 'dt-name'), el('span', { class: `dt-pane-status${row.bad ? ' bad' : ''}` }, el('span', { text: entry.request.method }), el('span', { text: status }))),
-          actions),
+          actions,
+          close),
         tabs, body);
       show(state.tab);
     }
 
-    // Esc closes the details from them or from the list (a clicked row keeps focus).
-    split.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && state.selected) {
-        pane.querySelector('.dt-actions button[aria-label^="Close"]')?.click();
-      }
+    // Esc closes the details from anywhere in the pane: the list (a clicked
+    // row keeps focus), the details, the filters, or the pane itself after a
+    // click on something that takes no focus. A search box with text in it
+    // clears itself first.
+    paneBox.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || !state.selected) return;
+      if (event.target.matches?.('input[type="search"]') && event.target.value !== '') return;
+      pane.querySelector('.dt-pane-close')?.click();
     });
 
     function section(title, children, { open = true, copyText } = {}) {
@@ -1665,9 +1669,9 @@
       arg.preview.overflow ? el('caption', { class: 'dt-note', text: 'More rows were not recorded.' }) : null);
   }
 
-  /** A level's mark: an icon for errors, warnings and info, a dot for the rest. */
+  /** A level's mark: an icon for errors, warnings, info and debug, a dot for logs. */
   function glyph(level, label) {
-    const name = { error: 'error', warning: 'warning', info: 'info' }[level];
+    const name = { error: 'error', warning: 'warning', info: 'info', debug: 'bug' }[level];
     const props = label ? { role: 'img', 'aria-label': label } : { 'aria-hidden': 'true' };
     if (name) return el('span', { ...props, class: `icon i-${name} dt-glyph-icon ${level}` });
     return el('span', { ...props, class: `dt-glyph ${level}` });
@@ -1722,6 +1726,18 @@
     return out;
   }
   // </console-context>
+
+  // <fit-chips> (extension/test/fit-chips.test.js)
+  /** Names, else icons, else more lines: whichever first fits the row's width. */
+  function fitChips(row) {
+    row.classList.remove('icons', 'wrap');
+    if (row.scrollWidth <= row.clientWidth) return 'names';
+    row.classList.add('icons');
+    if (row.scrollWidth <= row.clientWidth) return 'icons';
+    row.classList.add('wrap');
+    return 'wrap';
+  }
+  // </fit-chips>
 
   /** An event's mark: how the page changed, what the person did. */
   function eventIcon(event) {
@@ -1781,11 +1797,21 @@
       el('span', { class: 'icon i-search dt-band-icon', 'aria-hidden': 'true' }),
       search,
       shown);
-    const toolbar = el('div', { class: 'dt-toolbar dt-toolbar-stack' },
-      band,
-      chips.length || contextChips.length ? el('div', { class: 'dt-chip-row' },
-        contextChips.length ? el('div', { class: 'dt-chips', role: 'group', 'aria-label': 'Show among the messages' }, contextChips) : null,
-        chips.length ? el('div', { class: 'dt-chips dt-levels', role: 'group', 'aria-label': 'Levels' }, chips) : null) : null);
+    const chipRow = chips.length || contextChips.length ? el('div', { class: 'dt-chip-row' },
+      contextChips.length ? el('div', { class: 'dt-chips', role: 'group', 'aria-label': 'Show among the messages' }, contextChips) : null,
+      chips.length ? el('div', { class: 'dt-chips dt-levels', role: 'group', 'aria-label': 'Levels' }, chips) : null) : null;
+    const toolbar = el('div', { class: 'dt-toolbar dt-toolbar-stack' }, band, chipRow);
+    // The chips with their names when they fit on one line, their icons
+    // when only those fit, and on more lines when not even those do: no
+    // chip is ever out of sight. Measured when the pane's width changes.
+    let chipWidth = -1;
+    if (chipRow) {
+      new ResizeObserver(() => {
+        if (root.clientWidth === chipWidth || root.clientWidth === 0) return;
+        chipWidth = root.clientWidth;
+        fitChips(chipRow);
+      }).observe(root);
+    }
     // Only the messages in sight are in the page; heights are measured, as
     // a message can be several lines, and grows when an object or stack opens.
     const messages = virtualList({ build: (group) => (group.event ? buildEvent(group) : buildEntry(group)), estimate: () => 27, measure: true, keep: (group) => group.touched || group.selected, active: () => all.find((g) => g.selected) ?? null });
