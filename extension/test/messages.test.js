@@ -30,6 +30,8 @@ const builders = {
   'shot-skipped': (m) => messages.shotSkipped(m.session, m.t, m.label, m.reason),
   'capture-mode': (m) => messages.captureMode(m.session, m.t, m.mode, m.reason),
   environment: (m) => messages.environment(m.session, m.t, m.phase, m.info),
+  'tab-open': (m) => messages.tabOpen(m.session, m.t, m.tab, { url: m.url, title: m.title, id: 77 }, m.opener),
+  'tab-close': (m) => messages.tabClose(m.session, m.t, m.tab, m.reason),
 };
 
 test('every message type the extension sends is in the fixture', () => {
@@ -37,7 +39,7 @@ test('every message type the extension sends is in the fixture', () => {
 });
 
 /** The functions messages.js exports that build no message. */
-const NOT_BUILDERS = new Set(['errorText', 'parseHostMessage']);
+const NOT_BUILDERS = new Set(['errorText', 'parseHostMessage', 'scopedSession']);
 
 test('every builder messages.js exports is checked against the fixture', () => {
   const exported = Object.entries(messages)
@@ -56,22 +58,30 @@ test('built messages match the fixture exactly', () => {
   }
 });
 
+test('a followed tab sends under its scoped session name, the first tab under the session', () => {
+  assert.equal(messages.scopedSession('s', messages.FIRST_TAB), 's');
+  assert.equal(messages.scopedSession('s', 3), 's:3');
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', follow: true }), { type: 'start', match: null, request: null, video: false, redact: true, follow: true });
+  assert.equal(messages.parseHostMessage({ type: 'start', follow: 'yes' }), null);
+  assert.equal('opener' in messages.tabOpen('s', 1, 2, { url: 'https://a.test' }, null), false);
+});
+
 test('every host message in the fixture is understood', () => {
   for (const message of fixture.toExtension) {
     const parsed = messages.parseHostMessage(message);
     assert.ok(parsed, JSON.stringify(message));
     assert.equal(parsed.type, message.type);
   }
-  assert.deepEqual(messages.parseHostMessage({ type: 'start' }), { type: 'start', match: null, request: null, video: false, redact: true });
-  assert.deepEqual(messages.parseHostMessage({ type: 'start', match: 'app' }), { type: 'start', match: 'app', request: null, video: false, redact: true });
-  assert.deepEqual(messages.parseHostMessage({ type: 'start', request: 0 }), { type: 'start', match: null, request: 0, video: false, redact: true });
-  assert.deepEqual(messages.parseHostMessage({ type: 'start', video: true }), { type: 'start', match: null, request: null, video: true, redact: true });
-  assert.deepEqual(messages.parseHostMessage({ type: 'start', redact: false }), { type: 'start', match: null, request: null, video: false, redact: false });
-  assert.deepEqual(messages.parseHostMessage({ type: 'start', redact: true }), { type: 'start', match: null, request: null, video: false, redact: true });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start' }), { type: 'start', match: null, request: null, video: false, redact: true, follow: false });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', match: 'app' }), { type: 'start', match: 'app', request: null, video: false, redact: true, follow: false });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', request: 0 }), { type: 'start', match: null, request: 0, video: false, redact: true, follow: false });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', video: true }), { type: 'start', match: null, request: null, video: true, redact: true, follow: false });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', redact: false }), { type: 'start', match: null, request: null, video: false, redact: false, follow: false });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', redact: true }), { type: 'start', match: null, request: null, video: false, redact: true, follow: false });
   assert.equal(messages.parseHostMessage({ type: 'start', redact: 'no' }), null);
   assert.equal(messages.parseHostMessage({ type: 'start', redact: 0 }), null);
   // Kept, so background.js can refuse it rather than record the active tab.
-  assert.deepEqual(messages.parseHostMessage({ type: 'start', match: '' }), { type: 'start', match: '', request: null, video: false, redact: true });
+  assert.deepEqual(messages.parseHostMessage({ type: 'start', match: '' }), { type: 'start', match: '', request: null, video: false, redact: true, follow: false });
   assert.deepEqual(messages.parseHostMessage({ type: 'stop' }), { type: 'stop', title: '', description: '' });
   assert.deepEqual(messages.parseHostMessage({ type: 'stop', title: 'Board is empty', description: 'No runs' }), {
     type: 'stop',

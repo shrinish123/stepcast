@@ -82,6 +82,9 @@ function fakeChrome() {
     activated: [],
     /** chrome.webNavigation.onCommitted listeners. */
     committed: [],
+    /** chrome.webNavigation.onCreatedNavigationTarget and chrome.windows.onFocusChanged listeners. */
+    createdTargets: [],
+    focused: [],
     /** Stylesheets in each tab, from insertCSS, and every insert and removal. */
     css: new Map(),
     cssCalls: [],
@@ -122,7 +125,13 @@ function fakeChrome() {
       onUpdated: event(state.updated),
       onActivated: event(state.activated),
     },
-    webNavigation: { onCommitted: event(state.committed) },
+    webNavigation: { onCommitted: event(state.committed), onCreatedNavigationTarget: event(state.createdTargets) },
+    windows: {
+      async get(id) {
+        return { id, focused: true, state: 'normal' };
+      },
+      onFocusChanged: event(state.focused),
+    },
     webRequest: Object.fromEntries(
       ['onBeforeRequest', 'onSendHeaders', 'onBeforeRedirect', 'onResponseStarted', 'onCompleted', 'onErrorOccurred'].map(
         (name) => [name, webRequestEvent(name)],
@@ -4469,4 +4478,158 @@ test("a worker attached after its frame's Log is off whose Runtime then fails is
     fake.failCommand = null;
     await recorder.stopAll();
   }
+});
+
+// Following tabs: the tabs a recorded tab opens join its recording.
+
+/** Chrome says tab `sourceTabId` opened `tabId` (window.open, a target=_blank link). */
+function openFrom(sourceTabId, tabId) {
+  for (const listener of fake.createdTargets) listener({ sourceTabId, tabId, url: 'https://auth.test/', timeStamp: Date.now() });
+}
+
+
+test('a tab the recorded tab opens joins its recording under a scoped name, and is filmed by its own debugger', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { settle: QUICK_SETTLE });
+  await recorder.start(tab(7), null, { follow: true });
+  const id = host.sent[0].session;
+  // Opened behind the first tab (a link opened in a new tab): no switch yet.
+  fake.hidden.add(8);
+  openFrom(7, 8);
+  await until(() => host.sent.some((m) => m.type === 'shot' && m.session === `${id}:2`));
+  const opened = host.sent.find((m) => m.type === 'tab-open');
+  assert.deepEqual([opened.session, opened.tab, opened.opener], [id, 2, 1]);
+  assert.ok(fake.calls.some(([call, tabId]) => call === 'attach' && tabId === 8));
+  assert.equal(host.sent.some((m) => m.kind === 'switch'), false);
+  // Its events go under its own name, the first tab's under the session's.
+  host.sent = [];
+  for (const listener of fake.events) listener({ tabId: 8 }, 'Page.loadEventFired', {});
+  for (const listener of fake.events) listener({ tabId: 7 }, 'Page.loadEventFired', {});
+  assert.deepEqual(
+    host.sent.filter((m) => m.type === 'cdp').map((m) => m.session),
+    [`${id}:2`, id],
+  );
+  assert.deepEqual(recorder.tabOf(8), { number: 2, follow: true });
+});
+
+test('a recording that does not follow tabs, or a tab no recorded tab opened, records nothing more', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab(7));
+  openFrom(7, 8);
+  openFrom(5, 9);
+  await tick();
+  await tick();
+  assert.equal(recorder.busy(8), false);
+  assert.equal(recorder.busy(9), false);
+  assert.equal(host.sent.some((m) => m.type === 'tab-open'), false);
+  assert.deepEqual(
+    fake.calls.filter(([call]) => call === 'attach').map(([, tabId]) => tabId),
+    [7],
+  );
+});
+
+test('bringing another tab of the recording to the front is a switch step of that tab, with its screenshot', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { settle: QUICK_SETTLE });
+  await recorder.start(tab(7), null, { follow: true });
+  const id = host.sent[0].session;
+  fake.hidden.add(8);
+  openFrom(7, 8);
+  await until(() => recorder.tabOf(8) !== null && host.sent.some((m) => m.type === 'shot' && m.session === `${id}:2`));
+  host.sent = [];
+  fake.hidden.delete(8);
+  fake.hidden.add(7);
+  for (const listener of fake.activated) listener({ tabId: 8, windowId: 1 });
+  await until(() => host.sent.some((m) => m.type === 'shot' && m.label === 'after switch'));
+  const step = host.sent.find((m) => m.type === 'step');
+  assert.deepEqual([step.session, step.kind, step.url], [`${id}:2`, 'switch', 'https://app.test/']);
+  assert.equal(host.sent.find((m) => m.label === 'after switch').session, `${id}:2`);
+  // The same tab again is no switch; back to the first is.
+  for (const listener of fake.activated) listener({ tabId: 8, windowId: 1 });
+  fake.hidden.delete(7);
+  for (const listener of fake.activated) listener({ tabId: 7, windowId: 1 });
+  await until(() => host.sent.filter((m) => m.kind === 'switch').length === 2);
+  assert.deepEqual(
+    host.sent.filter((m) => m.kind === 'switch').map((m) => m.session),
+    [`${id}:2`, id],
+  );
+});
+
+test('a followed tab that closes leaves with a tab-close; the recording goes on', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab(7), null, { follow: true });
+  const id = host.sent[0].session;
+  openFrom(7, 8);
+  await until(() => recorder.tabOf(8) !== null);
+  closeTab(8);
+  const closed = host.sent.find((m) => m.type === 'tab-close');
+  assert.deepEqual([closed.session, closed.tab, closed.reason], [id, 2, 'target_closed']);
+  assert.equal(recorder.busy(7), true);
+  assert.equal(recorder.notice, null);
+  assert.equal(host.types().includes('session-end'), false);
+});
+
+test('a stop ends the followed tabs before the session-end, so nothing of theirs comes after it', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab(7), null, { follow: true });
+  const id = host.sent[0].session;
+  openFrom(7, 8);
+  await until(() => recorder.tabOf(8) !== null);
+  await recorder.stopAll();
+  const end = host.sent.findIndex((m) => m.type === 'session-end');
+  const close = host.sent.findIndex((m) => m.type === 'tab-close');
+  assert.ok(close !== -1 && close < end, host.types().join());
+  assert.equal(host.sent.slice(end + 1).length, 0);
+  assert.ok(host.sent.some((m) => m.type === 'shot' && m.label === 'end' && m.session === `${id}:2`));
+  assert.equal(recorder.recording, false);
+});
+
+test('the first tab closing ends the whole recording, its followed tabs first', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab(7), null, { follow: true });
+  openFrom(7, 8);
+  await until(() => recorder.tabOf(8) !== null);
+  closeTab(7);
+  await until(() => host.types().includes('session-end'));
+  const types = host.types();
+  assert.ok(types.indexOf('tab-close') < types.indexOf('session-end'), types.join());
+  assert.equal(recorder.recording, false);
+  assert.deepEqual(host.sent.find((m) => m.type === 'tab-close').reason, 'the tab the recording started in ended');
+});
+
+test('a followed tab is recorded with its recording\'s redaction, and covered as the first tab is', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab(7), null, { follow: true, redact: false });
+  openFrom(7, 8);
+  await until(() => recorder.tabOf(8) !== null);
+  assert.equal(recorder.isRedacted(8), false);
+  const host2 = fakeHost();
+  fake = fakeChrome();
+  globalThis.chrome = fake.chrome;
+  const covered = new Recorder(host2);
+  await covered.start(tab(7), null, { follow: true });
+  openFrom(7, 8);
+  await until(() => covered.tabOf(8) !== null && host2.sent.some((m) => m.type === 'shot' && m.session.endsWith(':2')));
+  assert.equal(covered.isRedacted(8), true);
+  // Each screenshot of either tab was taken with its fields covered.
+  assert.ok(fake.debuggerCaptures.length >= 2);
+  assert.ok(fake.debuggerCaptures.every((shot) => shot.masked), JSON.stringify(fake.debuggerCaptures));
+});
+
+test('the person can add a tab to the recording; no tab joins once it is full or stopping', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab(7));
+  await recorder.addTab(9);
+  assert.deepEqual(recorder.tabOf(9), { number: 2, follow: false });
+  const opened = host.sent.find((m) => m.type === 'tab-open');
+  assert.equal('opener' in opened, false);
+  await assert.rejects(recorder.addTab(9), /already recording/);
+  await recorder.stopAll();
+  await assert.rejects(recorder.addTab(10), /nothing is being recorded/);
 });

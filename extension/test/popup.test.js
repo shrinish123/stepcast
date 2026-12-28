@@ -44,7 +44,7 @@ function popup({ draft, status } = {}) {
     }
     return node;
   };
-  const nodes = Object.fromEntries(['status', 'report', 'start', 'stop', 'video', 'redact', 'details', 'title', 'description'].map((id) => [id, element(id)]));
+  const nodes = Object.fromEntries(['status', 'report', 'start', 'stop', 'add', 'video', 'redact', 'follow', 'details', 'title', 'description'].map((id) => [id, element(id)]));
   document.getElementById = (id) => nodes[id];
   const state = { connected: true, recording: false, tabs: [], ...status };
   const sent = [];
