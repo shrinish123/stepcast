@@ -39,6 +39,13 @@ import { base64ToBytes, bytesToBase64 } from '../src/screenshots.js';
 export const ENDED_FALLBACK_MS = 2000;
 
 /**
+ * How long a stop waits for the last frame to be written again before it
+ * stops the recorder anyway: a track that never takes it must not keep the
+ * video from ending.
+ */
+export const LAST_FRAME_WAIT_MS = 500;
+
+/**
  * @typedef {object} Platform
  * @property {typeof MediaRecorder} MediaRecorder
  * @property {(constraints: object) => Promise<MediaStream>} getUserMedia
@@ -253,8 +260,14 @@ export class Encoder {
       // recorder stops only once the track has taken it: stopped at once, it
       // could stop before, and a still screencast end up to REPEAT_FRAME_MS early.
       const written = video.lastFrame ? this.writeFrame(video, video.lastFrame) : null;
-      if (written) written.then(() => this.stopRecorder(recorder));
-      else this.stopRecorder(recorder);
+      if (written) {
+        let timer;
+        const late = new Promise((resolve) => (timer = setTimeout(resolve, LAST_FRAME_WAIT_MS)));
+        Promise.race([written, late]).then(() => {
+          clearTimeout(timer);
+          this.stopRecorder(recorder);
+        });
+      } else this.stopRecorder(recorder);
     } else if (recorder && !video.started) {
       // It never started, so no stop event will come.
       this.ended(video);

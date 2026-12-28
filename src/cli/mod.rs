@@ -548,6 +548,8 @@ fn printable(text: &str) -> String {
                 Some('[') => skip_csi(&mut chars),
                 // OSC, DCS, SOS, PM, APC: a string up to BEL or ST (ESC \\).
                 Some(']' | 'P' | 'X' | '^' | '_') => skip_string(&mut chars),
+                // Intermediates, then a final byte: `ESC ( B` picks a character set.
+                Some('\u{20}'..='\u{2f}') => skip_escape(&mut chars),
                 // A two-character sequence; or a lone ESC at the end.
                 _ => {}
             },
@@ -570,6 +572,13 @@ fn skip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
             return;
         }
     }
+}
+
+/// The rest of an escape sequence with intermediate bytes: more of them,
+/// then one final byte.
+fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while chars.next_if(|c| ('\u{20}'..='\u{2f}').contains(c)).is_some() {}
+    chars.next_if(|c| ('\u{30}'..='\u{7e}').contains(c));
 }
 
 fn skip_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
@@ -609,6 +618,8 @@ mod tests {
         assert_eq!(printable("a\u{1b}=b\u{9b}2Kc\td"), "abcd");
         assert_eq!(printable("ends in \u{1b}"), "ends in ");
         assert_eq!(printable("caf\u{e9} \u{1b}[1;"), "caf\u{e9} ");
+        assert_eq!(printable("\u{1b}(Bplain\u{1b}(0x\u{1b}%Gy"), "plainxy");
+        assert_eq!(printable("\u{1b} \u{1b}("), "");
     }
 
     #[test]

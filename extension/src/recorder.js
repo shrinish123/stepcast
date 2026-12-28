@@ -980,12 +980,17 @@ export class Recorder {
     // hold it up, on a loaded CPU, past its timeout.
     if (this.isCurrent(session) && !session.stopping && session.debugger === 'attached') await this.autoAttach(session).catch(() => {});
     if (video && this.isCurrent(session) && !session.stopping) {
-      const how = await this.video.start(session, (message) => this.post(session, message), {
-        noScreencast: session.debuggerFree ? NO_SCREENCAST : null,
-      });
-      // The popup says why the video asked for is missing.
-      const failure = this.video.takeFailure?.(session.id) ?? null;
-      if (how === null && failure) session.videoFailure = failure;
+      let how = null;
+      try {
+        how = await this.video.start(session, (message) => this.post(session, message), {
+          noScreencast: session.debuggerFree ? NO_SCREENCAST : null,
+        });
+      } finally {
+        // The popup says why the video asked for is missing. Taken however
+        // the start went, so no failure is left behind for an ended session.
+        const failure = this.video.takeFailure?.(session.id) ?? null;
+        if (how === null && failure && this.isCurrent(session)) session.videoFailure = failure;
+      }
     }
     await topFrame;
   }

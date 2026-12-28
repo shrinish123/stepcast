@@ -179,18 +179,22 @@ impl Waiting {
 
     /// Answers the `start` the extension's answer is for: the one whose ID
     /// it echoes, or, from an extension that echoes none, every one waiting.
-    pub fn answer_start(&mut self, request: Option<WaitId>, response: &ControlResponse) {
+    /// Whether the `start` it echoes had given up without being forgotten
+    /// (its CLI request returned while the host was stuck under its lock):
+    /// such an answer comes too late, as one to an abandoned `start` does.
+    pub fn answer_start(&mut self, request: Option<WaitId>, response: &ControlResponse) -> bool {
         match request {
             Some(id) => {
                 self.echoes_requests = true;
                 if let Some(at) = self.start.iter().position(|w| w.id == id) {
-                    let _ = self.start.remove(at).reply.send(response.clone());
+                    return self.start.remove(at).reply.send(response.clone()).is_err();
                 }
             }
             // A recording started from the popup, or an error about something else.
             None if self.echoes_requests => {}
             None => self.answer_every_start(response),
         }
+        false
     }
 
     pub fn answer_every_start(&mut self, response: &ControlResponse) {

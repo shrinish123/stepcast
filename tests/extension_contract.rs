@@ -10,29 +10,27 @@ const FIXTURE: &str = include_str!("fixtures/extension-protocol.json");
 const MESSAGES_JS: &str = include_str!("../extension/src/messages.js");
 const MANIFEST: &str = include_str!("../extension/manifest.json");
 
-/// What a change to the messages has to be pinned with: the protocol, the
-/// extension's manifest version, the fixture's digest and the digest of the
-/// messages between the page scripts or offscreen document and the worker.
-/// See [`a_changed_fixture_is_a_reason_to_raise_the_protocol`].
+/// What a change to the messages has to be pinned with: the fixture's
+/// digest and the digest of the messages between the page scripts or
+/// offscreen document and the worker. See
+/// [`a_changed_fixture_is_a_reason_to_raise_the_protocol`].
 #[derive(Debug, PartialEq)]
 struct Pinned {
-    protocol: u32,
-    manifest_version: &'static str,
     fixture: u64,
     page_messages: u64,
 }
 
 /// As they were when the protocol was last raised.
 const PINNED: Pinned = Pinned {
-    protocol: 8,
-    manifest_version: "0.1.7",
     fixture: 18323869178934533696,
-    page_messages: 1835728449828932790,
+    page_messages: PAGE_MESSAGES,
 };
-/// The protocol and manifest version [`PINNED`] had before: raising the
-/// protocol without the manifest version fails, as only a new version makes
-/// Chrome replace a stale worker without a click.
-const PINNED_BEFORE: (u32, &str) = (8, "0.1.7");
+const PAGE_MESSAGES: u64 = 15252158119587105411;
+
+/// Each protocol with the manifest version it was first released in, the
+/// latest last: a new protocol gets a row with a new version, as only a new
+/// version makes Chrome replace a stale worker without a click.
+const PROTOCOL_VERSIONS: &[(u32, &str)] = &[(8, "0.1.7")];
 
 /// The names in `RECORDED_EVENTS`. Every entry must be a plain quoted string,
 /// so a list this parser cannot read fails the test instead of shrinking it.
@@ -179,12 +177,18 @@ fn manifest_version() -> &'static str {
     line.split('"').next().unwrap()
 }
 
-/// The object literals the page scripts, the offscreen document and the
-/// worker send each other (`{ stepcast: 'step', ... }`), with their
-/// whitespace taken out, in the order of the files and of the file.
+/// The messages the page scripts, the offscreen document and the worker
+/// send each other, with their whitespace taken out, in the order of the
+/// files and of the file: the object literals sent to the worker
+/// (`{ stepcast: 'step', ... }`), those sent to the offscreen document
+/// (`{ target: VIDEO_TARGET, ... }`), and the worker's `tell(recording,
+/// 'frame', { ... })` calls that fill them in.
 fn page_messages() -> Vec<String> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("extension");
-    let literal = regex::Regex::new(r"\{\s*stepcast:\s*'[a-z-]+'[^}]*\}").unwrap();
+    let literal = regex::Regex::new(
+        r"\{\s*stepcast:\s*'[a-z-]+'[^}]*\}|\{\s*target:\s*VIDEO_TARGET[^}]*\}|\btell\([^,()]+,\s*'[a-z-]+',\s*\{[^}]*\}\)",
+    )
+    .unwrap();
     let mut found = Vec::new();
     for folder in ["content", "offscreen", "src"] {
         let mut files: Vec<_> = std::fs::read_dir(root.join(folder))
@@ -216,11 +220,25 @@ fn a_changed_fixture_is_a_reason_to_raise_the_protocol() {
     let messages = page_messages();
     assert!(messages.len() >= 8, "{messages:#?}");
     let now = Pinned {
-        protocol: PROTOCOL,
-        manifest_version: manifest_version(),
         fixture: digest(FIXTURE.as_bytes()),
         page_messages: digest(messages.join("\n").as_bytes()),
     };
+    let &(protocol, version) = PROTOCOL_VERSIONS.last().unwrap();
+    assert_eq!(
+        (PROTOCOL, manifest_version()),
+        (protocol, version),
+        "PROTOCOL and the version in extension/manifest.json must be the last row of \
+         PROTOCOL_VERSIONS: a raised protocol gets a new row, with a new manifest version"
+    );
+    for (at, (protocol, version)) in PROTOCOL_VERSIONS.iter().enumerate() {
+        for (earlier, earlier_version) in &PROTOCOL_VERSIONS[..at] {
+            assert!(
+                earlier < protocol && earlier_version != version,
+                "PROTOCOL_VERSIONS: each protocol is higher than the one before, and has a \
+                 manifest version of its own"
+            );
+        }
+    }
     assert_eq!(
         now,
         PINNED,
@@ -228,17 +246,10 @@ fn a_changed_fixture_is_a_reason_to_raise_the_protocol() {
          the host), or one of these, between the page scripts or offscreen document and the \
          worker:\n{}\nIf a message changed, raise PROTOCOL in src/protocol.rs, \
          extension/src/messages.js, extension/content/*.js and the fixture's hellos, and the \
-         version in extension/manifest.json. Then, or if no message changed, set PINNED to the \
-         new values (and PINNED_BEFORE to the protocol and version PINNED had)",
+         version in extension/manifest.json, with a new row in PROTOCOL_VERSIONS. Then, or if \
+         no message changed, set PINNED to the new values",
         messages.join("\n")
     );
-    if PINNED.protocol != PINNED_BEFORE.0 {
-        assert_ne!(
-            PINNED.manifest_version, PINNED_BEFORE.1,
-            "PROTOCOL was raised without the version in extension/manifest.json, which is what \
-             makes Chrome replace a stale worker without a click"
-        );
-    }
 }
 
 #[test]

@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
-import { ENDED_FALLBACK_MS, Encoder } from '../offscreen/encoder.js';
+import { ENDED_FALLBACK_MS, Encoder, LAST_FRAME_WAIT_MS } from '../offscreen/encoder.js';
 import { CHUNK_BYTES, captureSize, pickMimeType, splitBytes } from '../src/video-format.js';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -318,4 +318,25 @@ test('a screencast stops its recorder only once the last frame is written again'
   await tick();
   await encoder.outbox;
   assert.equal(platform.sent.at(-1).type, 'ended');
+});
+
+test('a screencast whose last frame is never taken still stops its recorder', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const platform = fakePlatform();
+    const encoder = new Encoder(platform);
+    const starting = encoder.onMessage({ type: 'start', session: 's1', source: 'screencast' });
+    encoder.onMessage({ type: 'frame', session: 's1', data: 'AQ==' });
+    await starting;
+    const [recorder] = platform.recorders;
+    encoder.videos.get('s1').frames = () => new Promise(() => {});
+    encoder.onMessage({ type: 'stop', session: 's1', reason: 'stopped' });
+    await tick();
+    assert.equal(recorder.state, 'recording');
+    mock.timers.tick(LAST_FRAME_WAIT_MS);
+    await tick();
+    assert.equal(recorder.state, 'inactive');
+  } finally {
+    mock.timers.reset();
+  }
 });

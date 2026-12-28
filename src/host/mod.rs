@@ -374,21 +374,35 @@ impl Host {
     /// ended it by itself, as nothing else would say so.
     pub fn nothing_recorded(&self) -> String {
         match &self.last_end {
-            Some(why) => format!("{NOTHING_RECORDED} (last from the extension: {why})"),
+            Some(why) => format!("{NOTHING_RECORDED} ({why})"),
             None => NOTHING_RECORDED.to_string(),
         }
     }
 
-    /// Notes why the last recording ended, or what went wrong, for
-    /// [`Host::nothing_recorded`]: redacted and cut short, as it comes from
-    /// the extension.
-    fn note_last_end(&mut self, why: &str) {
-        let (short, cut) = shorten(why, MAX_LAST_END);
-        let mut why = self.log_redactor.redact_text(short);
+    /// Text from the extension for [`Host::last_end`]: redacted and cut short.
+    fn plain_from_extension(&mut self, text: &str) -> String {
+        let (short, cut) = shorten(text, MAX_LAST_END);
+        let mut text = self.log_redactor.redact_text(short);
         if cut {
-            why.push_str("...");
+            text.push_str("...");
         }
-        self.last_end = Some(why);
+        text
+    }
+
+    /// Notes how the session that `reason` ended went, for
+    /// [`Host::nothing_recorded`]: nothing for one stopped as asked;
+    /// Chrome's codes (`target_closed`) said as the report says them.
+    fn note_session_end(&mut self, reason: &str, saved: bool) {
+        if reason == STOPPED {
+            self.last_end = None;
+            return;
+        }
+        let why = crate::report::view::end_reason(&self.plain_from_extension(reason));
+        self.last_end = Some(if saved {
+            format!("the last recording ended because {why}; it was saved")
+        } else {
+            format!("the last recording ended because {why}, and could not be saved")
+        });
     }
 
     /// Notes that the `start` `id` asked for redaction on (`redact`), so its
@@ -815,8 +829,8 @@ impl Host {
                     }
                     Err(err) => error_response(err),
                 };
-                self.waiting.answer_start(request, &response);
-                if started.is_ok() && request.is_some_and(|id| self.waiting.take_abandoned(id)) {
+                let gave_up = self.waiting.answer_start(request, &response);
+                if started.is_ok() && (gave_up || request.is_some_and(|id| self.waiting.take_abandoned(id))) {
                     self.late_start(&session, t);
                 }
                 started.map(|()| None)
@@ -826,13 +840,13 @@ impl Host {
                 ref reason,
                 ..
             } => {
-                // A recording `stop` or the popup ended needs no word later.
-                if reason != STOPPED && self.store.is_open(session) {
-                    let why = reason.clone();
-                    self.note_last_end(&why);
+                let (session, reason) = (session.clone(), reason.clone());
+                let open = self.store.is_open(&session);
+                let ended = self.session_end(session, msg);
+                if open {
+                    self.note_session_end(&reason, matches!(ended, Ok(Some(_))));
                 }
-                let session = session.clone();
-                self.session_end(session, msg)
+                ended
             }
             FromExtension::VideoStart {
                 session,
@@ -1019,7 +1033,10 @@ impl Host {
             message.push_str("...");
         }
         if request.is_none() {
-            self.note_last_end(&message);
+            self.last_end = Some(format!(
+                "the extension said: {}",
+                self.plain_from_extension(&message)
+            ));
         }
         self.waiting
             .answer_start(request, &ControlResponse::Error { message });
@@ -1289,6 +1306,8 @@ fn leave(control: &control::ControlSlot, host: &Mutex<Host>, outbox: &Outbox, re
         log::info("exiting before every control request was answered");
     }
     let _ = sent.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    // Lines logged from threads of their own (see `log::info_detached`).
+    log::wait_for_detached(deadline.saturating_duration_since(Instant::now()));
 }
 
 /// On SIGTERM or SIGINT, leaves as when the browser closes the connection,
@@ -1934,21 +1953,37 @@ mod tests {
     fn nothing_recorded_says_why_the_extension_ended_the_last_recording() {
         let (_tmp, _paths, mut host, outbox) = setup();
         host.on_extension_message(start("s1"), &outbox).unwrap();
-        let reason = "the stepcast app speaks another protocol; click Reload on stepcast";
-        let ended = FromExtension::SessionEnd {
-            session: "s1".into(),
+        let ending = |session: &str, reason: &str| FromExtension::SessionEnd {
+            session: session.into(),
             t: 2.0,
             reason: reason.into(),
         };
-        host.on_extension_message(ended, &outbox).unwrap();
+        let reason = "the stepcast app speaks another protocol; click Reload on stepcast";
+        host.on_extension_message(ending("s1", reason), &outbox).unwrap();
         let err = format!("{:#}", host.require_recording().unwrap_err());
         assert_eq!(
             err,
-            format!("{NOTHING_RECORDED} (last from the extension: {reason})")
+            format!("{NOTHING_RECORDED} (the last recording ended because {reason}; it was saved)")
         );
-        // A recording that was stopped, after a new one started, needs no word.
+        // Chrome's codes are said plainly.
         host.on_extension_message(start("s2"), &outbox).unwrap();
-        host.on_extension_message(end("s2"), &outbox).unwrap();
+        host.on_extension_message(ending("s2", "target_closed"), &outbox)
+            .unwrap();
+        assert_eq!(
+            host.nothing_recorded(),
+            format!("{NOTHING_RECORDED} (the last recording ended because the tab was closed; it was saved)")
+        );
+        host.on_extension_message(start("s3"), &outbox).unwrap();
+        host.on_extension_message(ending("s3", "canceled_by_user"), &outbox)
+            .unwrap();
+        assert!(
+            host.nothing_recorded().contains("debugging banner"),
+            "{}",
+            host.nothing_recorded()
+        );
+        // A recording that was stopped as asked needs no word.
+        host.on_extension_message(start("s4"), &outbox).unwrap();
+        host.on_extension_message(end("s4"), &outbox).unwrap();
         assert_eq!(host.nothing_recorded(), NOTHING_RECORDED);
         // Nor does an error that answers a request; one that answers none does.
         let error = |request| FromExtension::Error {
@@ -1960,7 +1995,7 @@ mod tests {
         host.on_extension_message(error(None), &outbox).unwrap();
         assert!(
             host.nothing_recorded()
-                .ends_with("(last from the extension: no tab matches)")
+                .ends_with("(the extension said: no tab matches)")
         );
     }
 

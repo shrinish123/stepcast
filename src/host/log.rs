@@ -10,7 +10,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Size at which the log is moved aside and a new one started.
@@ -41,9 +42,36 @@ pub fn info_detached(message: &str) {
     }
 }
 
+/// How many lines [`info_detached`] has not written yet.
+static PENDING: Mutex<usize> = Mutex::new(0);
+static WRITTEN: Condvar = Condvar::new();
+
 fn append_detached(path: &Path, message: &str, max_bytes: u64) {
     let (path, message) = (path.to_path_buf(), message.to_string());
-    std::thread::spawn(move || append(&path, &message, max_bytes));
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    std::thread::spawn(move || {
+        append(&path, &message, max_bytes);
+        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        WRITTEN.notify_all();
+    });
+}
+
+/// Waits, up to `wait`, for the lines [`info_detached`] has yet to write,
+/// so that a host on its way out does not lose them. Whether none is left.
+pub fn wait_for_detached(wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    while *pending > 0 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        pending = WRITTEN
+            .wait_timeout(pending, left)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+    true
 }
 
 fn append(path: &Path, message: &str, max_bytes: u64) {
@@ -141,6 +169,8 @@ mod tests {
         // The line still arrives once the log can be written.
         let line = fs::read_to_string(&path).unwrap();
         assert!(line.ends_with("stuck\n"), "{line}");
+        // A host on its way out waits for it.
+        assert!(wait_for_detached(Duration::from_secs(5)));
     }
 
     #[test]

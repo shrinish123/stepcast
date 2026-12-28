@@ -395,6 +395,8 @@ export class VideoCapture {
    * gone to the host, or after the stop timeout.
    */
   stop(sessionId, reason = 'stopped') {
+    // A failure nobody read is not kept past its session's video.
+    if (reason !== this.failures.get(sessionId)) this.failures.delete(sessionId);
     const recording = this.recordings.get(sessionId);
     if (!recording) return Promise.resolve();
     if (!recording.stopping) {

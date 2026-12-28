@@ -208,6 +208,16 @@ test('a video that cannot start is told to the host, and the document closes', a
   assert.equal(fake.documentOpen, false);
 });
 
+test('a failure nobody read is dropped once its session stops', async () => {
+  fake.startReply = { ok: false, error: 'Permission denied' };
+  const video = new VideoCapture();
+  assert.equal(await video.start(session, fakeHost().post), null);
+  // The session ended before anyone asked why.
+  await video.stop('s1', 'stopped');
+  assert.equal(video.takeFailure('s1'), null);
+  assert.equal(video.failures.size, 0);
+});
+
 test('a document that does not answer in time is a video that could not start', async () => {
   fake.startGate = deferred();
   const video = new VideoCapture({ startTimeoutMs: 10 });

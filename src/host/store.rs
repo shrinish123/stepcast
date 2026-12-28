@@ -193,15 +193,22 @@ pub(super) fn flush_if_due(
 /// caller's next `sync_all` does that once for all of them. On Linux `fsync`
 /// is durable by itself.
 ///
-/// A file that cannot be handed over (a write deferred by the system that
+/// A file the drive will not take (a write the system deferred, which then
 /// failed) is removed and returned, rather than failing the whole folder:
 /// one lost screenshot must not cost the session. A session never names a
-/// picture that may be partly written; its report shows it as missing.
+/// picture that may be partly written; its report shows it as missing. A
+/// file that cannot even be opened fails the folder, as nothing is known
+/// about it; one gone already has nothing to sync.
 fn sync_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut lost = Vec::new();
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
-        if let Err(err) = fsync(&path) {
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        if let Err(err) = fsync(&file, &path) {
             log::info(&format!(
                 "error: writing {}: {err}; leaving it out",
                 path.display()
@@ -213,8 +220,18 @@ fn sync_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(lost)
 }
 
-fn fsync(path: &Path) -> std::io::Result<()> {
-    let file = File::open(path)?;
+#[cfg(test)]
+thread_local! {
+    /// The file name whose sync fails, for tests: no drive fails on cue.
+    static FAILING_SYNC: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn fsync(file: &File, path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAILING_SYNC.with_borrow(|name| name.as_deref() == path.file_name().and_then(|n| n.to_str())) {
+        return Err(std::io::Error::other("deferred write failed"));
+    }
+    let _ = path;
     // SAFETY: fsync only takes a descriptor, which `file` keeps open for the call.
     if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
         return Err(std::io::Error::last_os_error());
@@ -2457,15 +2474,33 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut store = SessionStore::new(tmp.path().to_path_buf());
         store.handle(start("s1")).unwrap();
-        // A picture that cannot be opened to sync it, even by root.
-        let lost = tmp.path().join("s1").join(SHOTS_DIR).join("0001.webp");
-        std::os::unix::fs::symlink(tmp.path().join("missing"), &lost).unwrap();
-        store.handle(end("s1")).unwrap();
-        // The session is saved without it, and says so.
-        assert!(lost.symlink_metadata().is_err());
+        let shots = tmp.path().join("s1").join(SHOTS_DIR);
+        fs::write(shots.join("0001.webp"), b"lost").unwrap();
+        fs::write(shots.join("0002.webp"), b"kept").unwrap();
+        FAILING_SYNC.set(Some("0001.webp".into()));
+        let ended = store.handle(end("s1"));
+        FAILING_SYNC.set(None);
+        ended.unwrap();
+        // The session is saved without it, and says so; the others stay.
+        assert!(!shots.join("0001.webp").exists());
+        assert!(shots.join("0002.webp").exists());
         let meta: SessionMeta =
             serde_json::from_slice(&fs::read(tmp.path().join("s1").join(META_FILE)).unwrap()).unwrap();
         assert_eq!(meta.shots_lost, 1);
+    }
+
+    #[test]
+    fn a_screenshot_that_cannot_be_opened_is_kept_and_fails_the_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path().to_path_buf());
+        store.handle(start("s1")).unwrap();
+        // A picture that cannot be opened, even by root: a link to itself.
+        let odd = tmp.path().join("s1").join(SHOTS_DIR).join("0001.webp");
+        std::os::unix::fs::symlink(&odd, &odd).unwrap();
+        let err = format!("{:#}", store.handle(end("s1")).unwrap_err());
+        assert!(err.contains("writing the screenshots"), "{err}");
+        assert!(odd.symlink_metadata().is_ok());
+        assert!(!tmp.path().join("s1").join(META_FILE).exists());
     }
 
     #[test]
