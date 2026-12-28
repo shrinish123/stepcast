@@ -1075,11 +1075,8 @@ export class Recorder {
       this.starting.delete(tab.id);
     }
     // The host has its answer; nothing from here on throws.
-    if (session.followed) {
-      session.recording.tabs.set(session.tabNumber, session);
-      // A popup comes to the front as it opens, before it joined.
-      this.noteFront(tab.id);
-    }
+    // A popup comes to the front as it opens, before it joined.
+    if (session.followed) this.noteFront(tab.id);
     await Promise.all([this.noteEnvironment(session, 'start'), this.injectStepListener(session)]);
     // Waited for only at the end: a busy page can take up to the script
     // timeout to answer, and neither the screenshot nor the video needs it.
@@ -1323,6 +1320,8 @@ export class Recorder {
     session.startedAt = t;
     if (session.followed) {
       const { recording } = session;
+      // One of its tabs from here, so the recording's end ends it first.
+      recording.tabs.set(session.tabNumber, session);
       this.host.send(messages.tabOpen(recording.id, t, session.tabNumber, tab, session.opener));
     } else {
       this.notice = null;
