@@ -208,6 +208,12 @@ pub fn run() -> Result<()> {
             for path in &stopped.reports {
                 println!("{path}");
             }
+            if stopped.details_dropped {
+                eprintln!(
+                    "stepcast: the running host is older than this stepcast and did not save the \
+                     title or description; quit and reopen Chrome to start the new host"
+                );
+            }
             if stopped.failed.is_empty() {
                 Ok(())
             } else {

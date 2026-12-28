@@ -993,6 +993,7 @@ fn redact_step(
         role: text(element.role),
         name: text(element.name),
         testid: text(element.testid),
+        testid_attr: text(element.testid_attr),
         id: text(element.id),
         input_type: text(element.input_type),
         placeholder: text(element.placeholder),
@@ -1012,18 +1013,25 @@ fn redact_step(
 /// is a line, a description a few paragraphs (the report keeps as much).
 pub const MAX_DETAILS_TITLE: usize = 200;
 pub const MAX_DETAILS_DESCRIPTION: usize = 4000;
+/// The most of each taken in, twice what is kept: the text is redacted
+/// before it is cut to its size, so a token that runs past the cut is masked
+/// whole, not saved in part. The extension and the CLI send no more.
+pub const MAX_DETAILS_TITLE_SENT: usize = 2 * MAX_DETAILS_TITLE;
+pub const MAX_DETAILS_DESCRIPTION_SENT: usize = 2 * MAX_DETAILS_DESCRIPTION;
 
-/// A stop's title and description, trimmed, cut to their size and
-/// redacted as free text (a token pasted into a description is masked as
-/// one typed in a page would be). The title is one line.
+/// A stop's title and description, trimmed, redacted as free text (a token
+/// pasted into a description is masked as one typed in a page would be),
+/// then cut to their size. The title is one line.
 fn redact_details(redactor: &mut Redactor, title: &str, description: &str) -> (String, String) {
     let clip = |text: &str, max: usize| -> String { text.trim().chars().take(max).collect() };
     let title = clip(
         &title.split_whitespace().collect::<Vec<_>>().join(" "),
-        MAX_DETAILS_TITLE,
+        MAX_DETAILS_TITLE_SENT,
     );
-    let description = clip(description, MAX_DETAILS_DESCRIPTION);
-    (redactor.redact_text(&title), redactor.redact_text(&description))
+    let description = clip(description, MAX_DETAILS_DESCRIPTION_SENT);
+    let title = clip(&redactor.redact_text(&title), MAX_DETAILS_TITLE);
+    let description = clip(&redactor.redact_text(&description), MAX_DETAILS_DESCRIPTION);
+    (title, description)
 }
 
 /// The longest text kept of an environment's names and versions.
@@ -1277,6 +1285,19 @@ mod tests {
         assert!(description.starts_with("Pasted:"), "{description}");
         // Saved just before the end.
         assert!(matches!(records[records.len() - 2], Record::Details { .. }));
+    }
+
+    #[test]
+    fn a_token_the_size_of_a_title_or_description_cuts_is_masked_whole() {
+        let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let title = format!("{} {token}", "y".repeat(MAX_DETAILS_TITLE - 12));
+        let description = format!("{}{token}", "x ".repeat((MAX_DETAILS_DESCRIPTION - 10) / 2));
+        let records = saved(true, vec![details(&title, &description)]);
+        let (title, description) = &saved_details(&records)[0];
+        assert!(!title.contains("ghp_abc"), "{title}");
+        assert!(!description.contains("ghp_abc"), "{description}");
+        assert!(title.ends_with(MASK), "{title}");
+        assert_eq!(description.chars().count(), MAX_DETAILS_DESCRIPTION);
     }
 
     #[test]

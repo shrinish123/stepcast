@@ -926,6 +926,8 @@ test('the replay events a page had not sent come back with the disarm, before th
   await recorder.start(tab());
   fake.chrome.scripting.executeScript = async (injection) => {
     fake.scripts.push(injection);
+    // No field of the page's carries the end screenshot's covering mark.
+    if (injection.func?.name === 'foreignUncovered') return [{ frameId: 0, result: 0 }];
     return injection.func ? [{ frameId: 2, result: batch(9) }, { frameId: 0, result: batch(4) }] : [];
   };
   await recorder.stopAll();
@@ -978,6 +980,9 @@ function fakeVideo() {
     },
     async debuggerLost(id, reason) {
       video.calls.push(['debugger-lost', id, reason]);
+    },
+    async debuggerBack(id) {
+      video.calls.push(['debugger-back', id]);
     },
     onScreencastFrame(id, params) {
       video.calls.push(['frame', id, params.sessionId]);
@@ -2953,7 +2958,7 @@ test('a page change is a step of its own, sent with its screenshot once the page
   assert.deepEqual(sentSteps(host), [['navigate', 'https://app.test/projects/123?tab=runs', 'open']]);
   const step = host.sent.find((m) => m.type === 'step');
   assert.equal(step.t, t);
-  assert.deepEqual(step.element, { tag: '', role: '', name: '', testid: '', id: '', inputType: '', placeholder: '' });
+  assert.deepEqual(step.element, { tag: '', role: '', name: '', testid: '', testidAttr: '', id: '', inputType: '', placeholder: '' });
   assert.deepEqual(stepShots(host)[0].wait, { step: t, ms: NETWORK_QUIET_MS, outcome: 'settled' });
   assert.equal(stepShots(host)[0].label, 'after navigate');
   await recorder.stopAll();

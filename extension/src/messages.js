@@ -23,7 +23,7 @@
  * host (the worker's hello is old), and from this version on also by the
  * page scripts, whose messages carry their copy (see background.js).
  */
-export const PROTOCOL = 8;
+export const PROTOCOL = 9;
 
 export const STEP_KINDS = Object.freeze(['click', 'input', 'submit', 'navigate']);
 
@@ -34,7 +34,7 @@ export const NAVIGATIONS = Object.freeze(['open', 'back', 'forward', 'reload']);
 export const NAVIGATION_SOURCES = Object.freeze(['typed', 'link', 'form', 'bookmark', 'redirect', 'reload', 'back-forward']);
 
 /** The fields of `Element` in src/protocol.rs, all strings. */
-export const ELEMENT_FIELDS = Object.freeze(['tag', 'role', 'name', 'testid', 'id', 'inputType', 'placeholder']);
+export const ELEMENT_FIELDS = Object.freeze(['tag', 'role', 'name', 'testid', 'testidAttr', 'id', 'inputType', 'placeholder']);
 
 const text = (value) => (typeof value === 'string' ? value : '');
 
@@ -285,9 +285,13 @@ export function replay(session, { segment, seq, events }) {
   return { type: 'replay', session, segment, seq, events };
 }
 
-/** The most of a stop's title and description sent: MAX_DETAILS_* in src/host/store.rs, which keeps no more. */
-export const MAX_DETAILS_TITLE = 200;
-export const MAX_DETAILS_DESCRIPTION = 4000;
+/**
+ * The most of a stop's title and description sent: MAX_DETAILS_*_SENT in
+ * src/host/store.rs, twice what it keeps, as it redacts before it cuts (a
+ * token that runs past the cut is masked whole, never saved in part).
+ */
+export const MAX_DETAILS_TITLE = 400;
+export const MAX_DETAILS_DESCRIPTION = 8000;
 
 /**
  * What the person or the agent said the recording shows, at its stop: the

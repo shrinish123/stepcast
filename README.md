@@ -153,7 +153,9 @@ The popup's Stop has an optional title and description beside it, and
 `stepcast stop` takes them as `--title` and `--description` (the MCP tool as
 `title` and `description`). The report shows the title as its heading, in
 place of the page's, and the description under it as plain text; both are
-redacted as the recording is.
+redacted as the recording is, then cut to 200 and 4,000 characters. A
+`stepcast stop` newer than the running host (Chrome not restarted since an
+update) warns that the host did not save them.
 
 `stepcast start` without `--match` records the active tab. It returns once the
 extension has started recording (or failed to, with the reason), within about
@@ -275,14 +277,18 @@ moment of each capture, a stylesheet that only the extension can add (not
 part of the page, and gone right after) draws the text of every other field
 transparent, selected text included, and hides the value of such selects and
 date fields. Could be one is a deliberately broad check, not the host's
-redaction: a run of 6 or more digits (spaces, dots, dashes and slashes
-between them do not count), a long mix of letters and digits, `name=` or
-`name:` with a secret-looking name, an address with a query string or a
-password, a known token prefix or a credential after `Bearer`, or more than
-20,000 characters. So a search
-box with "blue mug" or "TE-40514" shows what was searched, while a phone
-number or an order ID in a plain field stays covered, and so does a field
-the extension could not check in time. A screenshot is skipped
+redaction: a run of 6 or more digits (spaces, dots, dashes, slashes and `+`
+between them do not count; dates do not count), a long mix of letters and
+digits, `name=`, `name:`, `"name": ` or `<name>` with a secret-looking name, a
+short code after "OTP" or "PIN", an address with a query string (other than a
+search) or a password or a token in its path, a known token prefix or a
+credential after `Bearer`, a password on a `curl -u` or `mysql -p` command
+line, the same in percent-encoded text, or more than 20,000 characters. So a
+search box with "blue mug" or "TE-40514" shows what was searched, and a date
+picker its date, while a phone number or an order ID in a plain field stays
+covered, and so does a field the extension could not check in time. A page
+that copies the covering's mark onto a field of its own during a screenshot
+gets that screenshot dropped. A screenshot is skipped
 (the report says so) when the page does not take that stylesheet in time, and
 without the debugger also when the tab does not paint with it (a hidden
 window). It cannot reach fields inside web components (shadow roots) or rich
@@ -358,9 +364,11 @@ Without the debugger:
   with the debugger). Step screenshots still wait for the page to
   settle, on the requests `chrome.webRequest` sees.
 - **Video:** tab capture (recordings started from the popup) goes on. The
-  screencast (recordings an agent starts) needs the debugger: it stops when
-  the debugger is cut off, and does not start without it (`stepcast start`
-  says so); the report says so too.
+  screencast (recordings an agent starts) needs the debugger: when the
+  debugger is cut off the video holds its last picture, and goes on once
+  stepcast gets the debugger back; if it is not back within a minute the
+  video stops there, and the report says why. A screencast does not start
+  without the debugger (`stepcast start` says so).
 
 The report says which stretch was recorded without the debugger and why, and
 the MCP `get_summary` tool lists those stretches as `debugger_free`.

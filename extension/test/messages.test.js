@@ -107,7 +107,10 @@ test('details at a stop are one line of title and a description, cut to the host
   assert.equal(messages.details('s', 1, { title: 5, description: {} }), null);
   assert.deepEqual(messages.details('s', 1, { title: '  Board\n  is empty ', description: '' }), { type: 'details', session: 's', t: 1, title: 'Board is empty' });
   assert.deepEqual(messages.details('s', 1, { description: ' Line one\nLine two ' }), { type: 'details', session: 's', t: 1, description: 'Line one\nLine two' });
-  const long = messages.details('s', 1, { title: '😀'.repeat(500), description: 'x'.repeat(5000) });
+  const long = messages.details('s', 1, { title: '😀'.repeat(500), description: 'x'.repeat(9000) });
+  // Twice what the host keeps: it redacts before it cuts, so a token at the cut is masked whole.
+  assert.equal(messages.MAX_DETAILS_TITLE, 400);
+  assert.equal(messages.MAX_DETAILS_DESCRIPTION, 8000);
   // Cut by code points: no half of an emoji, which the host's JSON would refuse.
   assert.equal(Array.from(long.title).length, messages.MAX_DETAILS_TITLE);
   assert.equal(long.title, '😀'.repeat(messages.MAX_DETAILS_TITLE));
@@ -135,7 +138,7 @@ test('step fields of the wrong type become strings, so the host can parse them',
   // A form's `id` property is its control named "id" when it has one.
   const clobbered = { tag: 'form', role: 'form', name: 'Sign in', id: { nodeType: 1 }, inputType: undefined, testid: null };
   const built = messages.step('s', { kind: 'submit', element: clobbered, url: 'https://app.test', t: 1 });
-  assert.deepEqual(built.element, { tag: 'form', role: 'form', name: 'Sign in', testid: '', id: '', inputType: '', placeholder: '' });
+  assert.deepEqual(built.element, { tag: 'form', role: 'form', name: 'Sign in', testid: '', testidAttr: '', id: '', inputType: '', placeholder: '' });
   assert.equal(built.value, null);
   assert.deepEqual(messages.step('s', { kind: 'submit', element: 'nope', url: 1 }).element.tag, '');
 });

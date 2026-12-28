@@ -26,21 +26,59 @@ const detailsBox = document.getElementById('details');
 const titleInput = document.getElementById('title');
 const descriptionInput = document.getElementById('description');
 
-/** chrome.storage.session key of the title and description typed, until a stop takes them. */
+/**
+ * chrome.storage.session key of the title and description typed, with the
+ * recording they were typed for (its sessions' ids), until a stop takes
+ * them. A draft of another recording is dropped, not shown: a stop from the
+ * CLI or MCP, or a popup closed straight after Stop, leaves one behind, and
+ * it must not be saved with the next recording.
+ */
 const DETAILS_DRAFT = 'stopDetails';
 
-chrome.storage.session
-  ?.get(DETAILS_DRAFT)
-  .then((stored) => {
-    const draft = stored?.[DETAILS_DRAFT];
-    // Not over what was typed meanwhile.
-    if (typeof draft?.title === 'string' && !titleInput.value) titleInput.value = draft.title;
-    if (typeof draft?.description === 'string' && !descriptionInput.value) descriptionInput.value = draft.description;
-  })
-  .catch(() => {});
+/** The recording the popup shows (its sessions' ids, joined), or null when none is. */
+let recordingKey = null;
+/** Whether the draft of the recording shown was looked for. */
+let draftRestored = false;
+
+function restoreDraft(key) {
+  chrome.storage.session
+    ?.get(DETAILS_DRAFT)
+    .then((stored) => {
+      const draft = stored?.[DETAILS_DRAFT];
+      if (draft === undefined) return;
+      if (draft?.recording !== key || recordingKey !== key) {
+        chrome.storage.session.remove(DETAILS_DRAFT).catch(() => {});
+        return;
+      }
+      // Not over what was typed meanwhile.
+      if (typeof draft.title === 'string' && !titleInput.value) titleInput.value = draft.title;
+      if (typeof draft.description === 'string' && !descriptionInput.value) descriptionInput.value = draft.description;
+    })
+    .catch(() => {});
+}
 
 function saveDraft() {
-  chrome.storage.session?.set({ [DETAILS_DRAFT]: { title: titleInput.value, description: descriptionInput.value } }).catch(() => {});
+  if (recordingKey === null) return;
+  chrome.storage.session?.set({ [DETAILS_DRAFT]: { title: titleInput.value, description: descriptionInput.value, recording: recordingKey } }).catch(() => {});
+}
+
+/** Empties the fields and drops the draft: the recording they were for is over. */
+function forgetDraft() {
+  titleInput.value = '';
+  descriptionInput.value = '';
+  chrome.storage.session?.remove(DETAILS_DRAFT).catch(() => {});
+}
+
+/** Keeps the fields to the recording shown in `state`. */
+function followRecording(state) {
+  const key = state.recording ? (Array.isArray(state.recordings) ? state.recordings.join(' ') : '') : null;
+  if (key === recordingKey && draftRestored) return;
+  // Another recording, or none: what was typed was for the one before.
+  if (draftRestored && key !== recordingKey) forgetDraft();
+  recordingKey = key;
+  draftRestored = true;
+  if (key !== null) restoreDraft(key);
+  else chrome.storage.session?.remove(DETAILS_DRAFT).catch(() => {});
 }
 titleInput.addEventListener('input', saveDraft);
 descriptionInput.addEventListener('input', saveDraft);
@@ -149,6 +187,7 @@ function setText(el, text) {
 }
 
 function render(state) {
+  followRecording(state);
   // A stop forgets the last report, so one known now is this stop's answer:
   // "Building report…" no longer holds, even if it came before the reply.
   const answered = result.text === BUILDING && Boolean(state.lastReport || state.reportFailed);
@@ -214,11 +253,7 @@ stopButton.addEventListener('click', () =>
     async () => {
       const reply = await ask({ popup: 'stop', title: titleInput.value, description: descriptionInput.value });
       // Taken by this stop: the next recording starts with empty fields.
-      if (reply.ok) {
-        titleInput.value = '';
-        descriptionInput.value = '';
-        chrome.storage.session?.remove(DETAILS_DRAFT).catch(() => {});
-      }
+      if (reply.ok) forgetDraft();
       return reply;
     },
     // The report line updates when the host reports the saved file, or

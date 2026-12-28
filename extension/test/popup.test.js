@@ -10,7 +10,7 @@ import vm from 'node:vm';
 const SOURCE = readFileSync(new URL('../popup/popup.js', import.meta.url), 'utf8');
 
 /** Runs the popup; `state` is what the worker says, and a start or a stop flips it. */
-function popup({ draft } = {}) {
+function popup({ draft, recording = false } = {}) {
   const document = { activeElement: null };
   const element = (id) => {
     const listeners = {};
@@ -46,18 +46,23 @@ function popup({ draft } = {}) {
   };
   const nodes = Object.fromEntries(['status', 'report', 'start', 'stop', 'video', 'redact', 'details', 'title', 'description'].map((id) => [id, element(id)]));
   document.getElementById = (id) => nodes[id];
-  const state = { connected: true, recording: false, tabs: [] };
+  const state = { connected: true, recording, recordings: recording ? ['s1'] : [], tabs: [] };
+  /** Each start is a new recording, with a session id of its own. */
+  let starts = recording ? 1 : 0;
   const sent = [];
   const session = new Map(draft ? [['stopDetails', draft]] : []);
   const sendMessage = async (request) => {
     sent.push(request);
     if (request.popup === 'start') {
       state.recording = true;
+      starts += 1;
+      state.recordings = [`s${starts}`];
       state.tabs = [{ id: 1, title: 'A' }];
       return { ok: true };
     }
     if (request.popup === 'stop') {
       state.recording = false;
+      state.recordings = [];
       return { ok: true };
     }
     return { ...state };
@@ -80,7 +85,7 @@ function popup({ draft } = {}) {
     tabs: { query: async () => [{ id: 1 }] },
   };
   vm.runInNewContext(SOURCE, { document, chrome, setInterval: () => 0, Date, Promise, Error, String, Boolean });
-  return { document, nodes, sent, session };
+  return { document, nodes, sent, session, state };
 }
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
@@ -126,11 +131,9 @@ test('the title and description show only while recording, and Stop alone still 
 });
 
 test('Stop sends what was typed and forgets it; Enter in the title stops', async () => {
-  const { nodes, sent, session } = popup({ draft: { title: 'Board is empty', description: '' } });
+  const { nodes, sent, session } = popup({ draft: { title: 'Board is empty', description: '', recording: 's1' }, recording: true });
   await settle();
-  nodes.start.click();
-  await settle();
-  // The draft kept from a popup closed before.
+  // The draft kept from a popup closed before, for this recording.
   assert.equal(nodes.title.value, 'Board is empty');
   nodes.description.value = 'Opened the board.\nNo runs.';
   // Enter in the description is a new line; Ctrl+Enter stops.
@@ -142,5 +145,29 @@ test('Stop sends what was typed and forgets it; Enter in the title stops', async
   assert.deepEqual({ ...sent.find((r) => r.popup === 'stop') }, { popup: 'stop', title: 'Board is empty', description: 'Opened the board.\nNo runs.' });
   assert.equal(nodes.title.value, '');
   assert.equal(nodes.description.value, '');
+  assert.equal(session.has('stopDetails'), false);
+});
+
+test('a draft left by a recording stopped elsewhere is not shown for the next one', async () => {
+  // Stopped from the CLI with the popup closed; a new recording (s2) started since.
+  const { nodes, session, state } = popup({ draft: { title: 'Old title', description: 'Old', recording: 's1' }, recording: true });
+  state.recordings = ['s2'];
+  await settle();
+  assert.equal(nodes.title.value, '');
+  assert.equal(nodes.description.value, '');
+  assert.equal(session.has('stopDetails'), false);
+});
+
+test('what was typed is dropped once the recording ends anywhere but the popup', async () => {
+  const { nodes, session, state } = popup({ recording: true });
+  await settle();
+  nodes.title.value = 'Typed';
+  await settle();
+  // A stop from the CLI: the next status says nothing is recorded.
+  state.recording = false;
+  state.recordings = [];
+  nodes.start.click();
+  await settle();
+  assert.equal(nodes.title.value, '');
   assert.equal(session.has('stopDetails'), false);
 });

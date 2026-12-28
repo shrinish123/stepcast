@@ -88,14 +88,27 @@ test('a commit that comes after its page\'s report is found when the step is sen
   assert.equal(nav.sourceFor(alone), 'redirect');
 });
 
-test('a page typed, bookmarked, reloaded or gone back to just after a click is no result of it', () => {
-  for (const [type, qualifiers, how] of [['typed', [], 'navigate'], ['auto_bookmark', [], 'navigate'], ['reload', [], 'reload'], ['link', ['forward_back'], 'back_forward']]) {
+test('a page typed, bookmarked, or reloaded or gone back to a while after a click is no result of it', () => {
+  for (const [type, qualifiers, how, at] of [
+    ['typed', [], 'navigate', 200],
+    ['auto_bookmark', [], 'navigate', 200],
+    ['reload', [], 'reload', RECENT_MS + 200],
+    ['link', ['forward_back'], 'back_forward', RECENT_MS + 200],
+  ]) {
+    const nav = tracker();
+    const click = { t: START + 1000, kind: 'click' };
+    nav.userStep(click);
+    nav.committed(commit(START + 1000 + at + 10, 'https://app.test/next', type, qualifiers));
+    const step = nav.page(arrived(START + 1000 + at, 'https://app.test/next', how), click);
+    assert.ok(step, type);
+  }
+  // A click whose script goes back or reloads (history.back(), location.reload()) makes one step, the click.
+  for (const [type, qualifiers, how] of [['reload', [], 'reload'], ['link', ['forward_back'], 'back_forward']]) {
     const nav = tracker();
     const click = { t: START + 1000, kind: 'click' };
     nav.userStep(click);
     nav.committed(commit(START + 1210, 'https://app.test/next', type, qualifiers));
-    const step = nav.page(arrived(START + 1200, 'https://app.test/next', how), click);
-    assert.ok(step, type);
+    assert.equal(nav.page(arrived(START + 1200, 'https://app.test/next', how), click), null, type);
   }
   // A link the click followed, or a form it posted, stays the click's.
   for (const type of ['link', 'form_submit']) {
@@ -129,6 +142,7 @@ test('a typed address, a reload and a page the app opened by itself are steps', 
   assert.deepEqual(nav.page(arrived(START + 9000, 'https://app.test/projects/123', 'reload', `k${START + 100}`), null).page, {
     url: 'https://app.test/projects/123',
     navigation: 'reload',
+    source: 'reload',
   });
   assert.equal(nav.page(changed(START + 20000, 'https://app.test/runs', 'push'), null).page.navigation, 'open');
 });
@@ -312,4 +326,13 @@ test('a hash router’s pages are steps however soon they follow one another', (
   // Anchors still rest first.
   assert.ok(nav.page(changed(START + 10_000, 'https://app.test/hash#intro', 'push'), null));
   assert.equal(nav.page(changed(START + 10_500, 'https://app.test/hash#usage', 'push'), null), null);
+});
+
+test('a page back from the back/forward cache with no commit of its own still says it came back', () => {
+  const nav = tracker();
+  const step = nav.page(arrived(START + 5000, 'https://app.test/before', 'back_forward'), null);
+  assert.equal(step.page.source, 'back-forward');
+  assert.equal(nav.sourceFor(step), 'back-forward');
+  const reloaded = nav.page(arrived(START + 9000, 'https://app.test/before', 'reload'), null);
+  assert.equal(reloaded.page.source, 'reload');
 });

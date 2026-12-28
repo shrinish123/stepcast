@@ -193,6 +193,8 @@ export async function onPopupMessage(message) {
         error: host.lastError,
         mismatch: staleWorker ?? (onDisk !== null ? workerMismatch(onDisk) : host.mismatch),
         recording: recorder.recording,
+        // Which recording it is: the popup keeps a title typed for it to it.
+        recordings: [...recorder.sessions.values()].map((session) => session.id).sort(),
         tabs: await recordedTabs(),
         notice: recorder.notice,
         lastReport,

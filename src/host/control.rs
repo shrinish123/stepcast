@@ -595,6 +595,17 @@ fn mark(host: &Mutex<Host>, outbox: &Outbox, text: String) -> Result<ControlResp
 /// `msg` is the `stop` to send, with the title and description the request
 /// gave, which the extension saves in each session it ends.
 fn stop(host: &Mutex<Host>, outbox: &Outbox, msg: ToExtension) -> Result<ControlResponse> {
+    let given = matches!(&msg, ToExtension::Stop { title, description } if !title.is_empty() || !description.is_empty());
+    let mut reply = stop_and_wait(host, outbox, msg)?;
+    // Says the title and description were passed on, for the CLI: a host
+    // from before this says nothing, and the CLI warns they were dropped.
+    if let ControlResponse::Stopped { details, .. } = &mut reply {
+        *details = given;
+    }
+    Ok(reply)
+}
+
+fn stop_and_wait(host: &Mutex<Host>, outbox: &Outbox, msg: ToExtension) -> Result<ControlResponse> {
     let deadline = Instant::now() + STOP_TIMEOUT + REPORT_TIMEOUT;
     let left = || deadline.saturating_duration_since(Instant::now());
     let (reply, answer) = mpsc::channel();
@@ -723,7 +734,11 @@ fn stuck_reply(sessions: &[(String, PathBuf)], deadline: Instant) -> Result<Cont
             ))),
         }
     }
-    Ok(ControlResponse::Stopped { reports, failed })
+    Ok(ControlResponse::Stopped {
+        reports,
+        failed,
+        details: false,
+    })
 }
 
 /// Builds, in a thread of its own, the report of the session in `dir` if
@@ -1051,7 +1066,7 @@ mod tests {
     /// The reports and the failed sessions of a `stop` reply.
     fn stopped(reply: ControlResponse) -> (Vec<String>, Vec<FailedSession>) {
         match reply {
-            ControlResponse::Stopped { reports, failed } => (reports, failed),
+            ControlResponse::Stopped { reports, failed, .. } => (reports, failed),
             other => panic!("stop was not answered with what it saved: {other:?}"),
         }
     }
@@ -1309,7 +1324,12 @@ mod tests {
             t: 2.0,
             reason: "stopped".into(),
         });
-        client.join().unwrap();
+        // The reply says they were passed on, so the CLI need not warn.
+        let reply = client.join().unwrap();
+        assert!(
+            matches!(reply, ControlResponse::Stopped { details: true, .. }),
+            "{reply:?}"
+        );
         assert_eq!(f.captured.messages()[0], stop);
     }
 
@@ -2228,6 +2248,7 @@ mod tests {
         }
         let mut writes = Writes(0);
         let reply = ControlResponse::Stopped {
+            details: false,
             reports: vec!["/s/a/report.html".into()],
             failed: Vec::new(),
         };

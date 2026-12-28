@@ -57,6 +57,7 @@ impl StopWaiter {
             return None;
         }
         Some(ControlResponse::Stopped {
+            details: false,
             reports: self.saved,
             failed: self.failed,
         })
@@ -369,6 +370,7 @@ mod tests {
         assert_eq!(
             first.try_recv().unwrap(),
             ControlResponse::Stopped {
+                details: false,
                 reports: vec!["/s/a".into()],
                 failed: vec![failed("b")],
             }
@@ -377,6 +379,7 @@ mod tests {
         assert_eq!(
             second.try_recv().unwrap(),
             ControlResponse::Stopped {
+                details: false,
                 reports: Vec::new(),
                 failed: vec![failed("b")],
             }

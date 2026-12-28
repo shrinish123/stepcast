@@ -99,7 +99,7 @@
 import { ALL_CONSOLE, ALL_REQUESTS, ChildLimits, TokenBucket, consoleBytes, consoleSignature } from './child-limits.js';
 import { EXPAND_TIMEOUT_MS, EXPAND_TOTAL_MS, MAX_CALLS, MAX_EXPANDING, expandable, expandInto } from './console-objects.js';
 import { readEnvironment } from './environment.js';
-import { FieldMask, FieldsUncovered, uncoverTab } from './field-mask.js';
+import { FieldMask, FieldsUncovered, uncoverLeftTabs } from './field-mask.js';
 import * as messages from './messages.js';
 import { NetworkLog, isNoiseEvent } from './network-log.js';
 import { MAX_ENTRIES, armConsole, consoleEvent, disarmConsole, droppedEvent } from './page-console.js';
@@ -897,10 +897,11 @@ export class Recorder {
             detachQuietly({ tabId }, detachMs),
             disarmTab(tabId),
             disarmConsole(tabId, SCRIPT_TIMEOUT_MS),
-            uncoverTab(tabId),
           ]),
         ),
       );
+      // Every tab's covering, noted or not with an attachment.
+      await uncoverLeftTabs();
       await chrome.storage.session.remove(noted);
     } catch {
       // Nothing to release.
@@ -2641,6 +2642,8 @@ export class Recorder {
     }
     session.debugger = 'attached';
     this.backToDebugger(session);
+    // A screencast video paused when the debugger went goes on.
+    this.video.debuggerBack(session.id);
   }
 
   /**

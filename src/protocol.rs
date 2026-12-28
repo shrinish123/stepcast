@@ -48,8 +48,10 @@ pub type RequestId = u64;
 /// `redact` to `start` and `session-start`, for a recording made with
 /// redaction off; 8 added `source` to page-change steps (how the tab got to
 /// the page, from `chrome.webNavigation`), the `details` message and the
-/// `title` and `description` of `stop`.
-pub const PROTOCOL: u32 = 8;
+/// `title` and `description` of `stop`; 9 added `testidAttr` to a step's
+/// element, the attribute its test id came from (`data-testid` or
+/// `data-test`).
+pub const PROTOCOL: u32 = 9;
 
 /// For `skip_serializing_if`: a `false` flag is left out, so messages and
 /// records without it look as they did before it existed (`video`,
@@ -721,6 +723,14 @@ pub struct Element {
     pub name: String,
     #[serde(deserialize_with = "null_as_default")]
     pub testid: String,
+    /// The attribute [`Self::testid`] came from, `data-testid` or
+    /// `data-test`; empty (read as `data-testid`) from an extension older
+    /// than protocol 9.
+    #[serde(
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub testid_attr: String,
     #[serde(deserialize_with = "null_as_default")]
     pub id: String,
     #[serde(deserialize_with = "null_as_default")]
@@ -905,6 +915,11 @@ pub enum ControlResponse {
         /// ended. Empty when every session has its report.
         #[serde(default)]
         failed: Vec<FailedSession>,
+        /// `true` when the stop's title or description was passed on to the
+        /// extension; left out otherwise. A host from before the field never
+        /// says it, so a CLI that gave one learns that it was dropped.
+        #[serde(default, skip_serializing_if = "is_false")]
+        details: bool,
     },
     /// The request failed: nothing is being recorded, the extension did not
     /// answer in time, or it disconnected.
@@ -1145,6 +1160,7 @@ mod tests {
     #[test]
     fn a_stop_reply_lists_reports_and_failed_sessions() {
         let one = ControlResponse::Stopped {
+            details: false,
             reports: vec!["/r/a/report.html".into()],
             failed: Vec::new(),
         };
@@ -1163,6 +1179,7 @@ mod tests {
         assert_eq!(
             failed,
             ControlResponse::Stopped {
+                details: false,
                 reports: Vec::new(),
                 failed: vec![FailedSession {
                     session: "b".into(),
