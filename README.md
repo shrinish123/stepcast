@@ -280,10 +280,12 @@ part of the page, and gone right after) draws the text of those fields
 transparent, selected text included, and hides the value of such selects. So
 a search box with "blue mug" shows what was searched, and a date picker its
 date, while a field holding what a step would print as `[redacted]` stays
-covered. A field the app did not answer about in time, one the page changed
-meanwhile, and one with a very long value stay covered too. A page that
-copies the covering's mark onto a field of its own during a screenshot gets
-that screenshot dropped. A screenshot is skipped
+covered. A field the app did not answer about in time, one with a very long
+value, and a read-only field (a clock, a live total) stay covered too. A
+screenshot under which a field changed or a frame loaded a new page is taken
+once more, with that field covered; if it happens again, the screenshot is
+skipped, and so is one where the page copied the covering's mark onto a field
+of its own. A screenshot is skipped
 (the report says so) when the page does not take that stylesheet in time, and
 without the debugger also when the tab does not paint with it (a hidden
 window). It cannot reach fields inside web components (shadow roots) or rich

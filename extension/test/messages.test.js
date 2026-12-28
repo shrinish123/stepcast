@@ -122,6 +122,11 @@ test('details at a stop are one line of title and a description, cut to the host
   // With no space before the cut, a hard cut at the limit, not nothing.
   const cjk = messages.details('s', 1, { title: '日'.repeat(500) });
   assert.equal(cjk.title, '日'.repeat(messages.MAX_DETAILS_TITLE));
+  // One early space, then none: still a hard cut, not nearly nothing.
+  assert.equal(Array.from(messages.details('s', 1, { title: `a ${'b'.repeat(600)}` }).title).length, messages.MAX_DETAILS_TITLE);
+  // A long address: cut where the token the cut goes through starts.
+  const url = `https://x.test/${'p'.repeat(350)}/ghp_abcdefghijklmnopqrstuvwxyz0123456789`;
+  assert.equal(messages.details('s', 1, { title: url }).title, `https://x.test/${'p'.repeat(350)}/`);
 });
 
 test('an answer to a start echoes its request; any other message has none', () => {

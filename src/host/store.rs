@@ -1063,27 +1063,41 @@ fn redact_details(redactor: &mut Redactor, title: &str, description: &str) -> (S
     (title, description)
 }
 
-/// `text`, trimmed, cut to `max` characters; one that was longer loses the
-/// run of non-space characters the cut went through as well, so a token cut
-/// in half is not redacted as a shorter one that no rule recognises. Text
-/// with no space before the cut (Chinese or Japanese, one long address) is
-/// cut at `max` instead, rather than to nothing.
+/// The most characters [`cut_between_words`] gives up to cut between words
+/// rather than through one.
+const MAX_WORD_LOSS: usize = 100;
+/// A run of token characters longer than this, cut through, is cut at its
+/// start instead (when that loses at most [`MAX_WORD_LOSS`]).
+const TOKEN_RUN: usize = 16;
+
+/// `text`, trimmed, cut to at most `max` characters, so that a token cut in
+/// half is not redacted as a shorter one that no rule recognises: a cut
+/// through a word drops that word, if that loses at most 100 characters;
+/// else a cut through a run of token characters (letters, digits, `_-.~+%`)
+/// longer than 16 drops that run, under the same limit; else (Chinese or
+/// Japanese, one long address) it cuts at `max`.
 pub fn cut_between_words(text: &str, max: usize) -> String {
     let text = text.trim();
-    let Some((end, _)) = text.char_indices().nth(max) else {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max {
         return text.to_string();
-    };
-    let kept = &text[..end];
-    // Cut inside a word: that word goes too, unless it is all there is.
-    let kept = if text[end..].starts_with(char::is_whitespace) {
-        kept
+    }
+    let token = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '~' | '+' | '%');
+    let end = if chars[max].is_whitespace() {
+        max
     } else {
-        match kept.trim_end_matches(|c: char| !c.is_whitespace()) {
-            "" => kept,
-            words => words,
+        let word = (0..max).rev().take_while(|&i| !chars[i].is_whitespace()).count();
+        let run_back = (0..max).rev().take_while(|&i| token(chars[i])).count();
+        let run_on = chars[max..].iter().take_while(|&&c| token(c)).count();
+        if word <= MAX_WORD_LOSS {
+            max - word
+        } else if run_back > 0 && run_on > 0 && run_back + run_on > TOKEN_RUN && run_back <= MAX_WORD_LOSS {
+            max - run_back
+        } else {
+            max
         }
     };
-    kept.trim_end().to_string()
+    chars[..end].iter().collect::<String>().trim_end().to_string()
 }
 
 /// The longest text kept of an environment's names and versions.
@@ -1462,9 +1476,23 @@ mod tests {
         assert_eq!(cut_between_words("one two three", 7), "one two");
         assert_eq!(cut_between_words("one two three", 8), "one two");
         assert_eq!(cut_between_words("one two three", 6), "one");
-        // No space before the cut: a hard cut, not nothing.
-        assert_eq!(cut_between_words("ghp_abcdefghij", 5), "ghp_a");
-        assert_eq!(cut_between_words("日本語のテキスト", 3), "日本語");
+        // A word cut through goes, unless that loses over 100 characters.
+        assert_eq!(cut_between_words("ghp_abcdefghij", 5), "");
+        assert_eq!(cut_between_words("日本語のテキスト", 3), "");
+        let cjk = "日".repeat(300);
+        assert_eq!(cut_between_words(&cjk, 200), "日".repeat(200));
+        // One early space, then no other: a hard cut, not nearly nothing.
+        let long = format!("a {}", "b".repeat(300));
+        assert_eq!(cut_between_words(&long, 200).chars().count(), 200);
+        // A long address: cut where the token the cut goes through starts.
+        let url = format!(
+            "https://x.test/{}/ghp_abcdefghijklmnopqrstuvwxyz0123",
+            "p".repeat(150)
+        );
+        assert_eq!(
+            cut_between_words(&url, 180),
+            format!("https://x.test/{}/", "p".repeat(150))
+        );
         assert_eq!(cut_between_words("é é é", 3), "é é");
     }
 

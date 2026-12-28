@@ -298,16 +298,29 @@ export const MAX_DETAILS_DESCRIPTION = 8000;
  * title is one line. Null when both are empty, as nothing is then sent.
  */
 export function details(session, t, { title, description } = {}) {
-  // Cut by code points, as the host counts, so no emoji is cut in half; a
-  // word the cut goes through goes too, so a token cut in half is not
-  // redacted as a shorter one no rule recognises (cut_between_words in
-  // src/host/store.rs).
+  // Cut by code points, as the host counts, so no emoji is cut in half, and
+  // between words, as cut_between_words in src/host/store.rs does: a token
+  // cut in half is not redacted as a shorter one no rule recognises.
   const cut = (value, max) => {
     const points = Array.from(value);
     if (points.length <= max) return value;
-    const kept = points.slice(0, max).join('');
-    // Unless the word is all there is (Chinese, one long address): then a hard cut.
-    return (/\s/.test(points[max]) ? kept : kept.replace(/\S+$/, '') || kept).trimEnd();
+    const space = (c) => /\s/.test(c);
+    const token = (c) => /^[A-Za-z0-9_.~+%-]$/.test(c);
+    const back = (test) => {
+      let n = 0;
+      while (n < max && test(points[max - 1 - n])) n += 1;
+      return n;
+    };
+    let end = max;
+    if (!space(points[max])) {
+      const word = back((c) => !space(c));
+      const runBack = back(token);
+      let runOn = 0;
+      while (max + runOn < points.length && token(points[max + runOn])) runOn += 1;
+      if (word <= 100) end = max - word;
+      else if (runBack > 0 && runOn > 0 && runBack + runOn > 16 && runBack <= 100) end = max - runBack;
+    }
+    return points.slice(0, end).join('').trimEnd();
   };
   const line = cut(text(title).replace(/\s+/g, ' ').trim(), MAX_DETAILS_TITLE);
   const body = cut(text(description).trim(), MAX_DETAILS_DESCRIPTION);
