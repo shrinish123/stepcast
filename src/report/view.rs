@@ -336,7 +336,7 @@ impl<'a> ReportPage<'a> {
 
     /// Names the session the report is of, `session` as `stepcast mcp`
     /// knows it: the brief and the Info pane say how an agent reads it.
-    pub fn with_session(mut self, rec: &Recording, session: &str) -> Self {
+    pub fn with_session(mut self, session: &str) -> Self {
         self.session = Some(session.to_string());
         self.brief = std::cell::OnceCell::new();
         let at = self
@@ -3104,7 +3104,7 @@ mod tests {
     #[test]
     fn a_report_of_a_session_says_how_an_agent_reads_it() {
         let rec = Recording::from_records(&[session_start(), end("stopped")], None);
-        let page = ReportPage::new(&rec, &|_| None).with_session(&rec, "2026-12-27T20-41-10-193-t1");
+        let page = ReportPage::new(&rec, &|_| None).with_session("2026-12-27T20-41-10-193-t1");
         let titles: Vec<_> = page.info.iter().map(|g| g.title).collect();
         assert_eq!(titles, ["Environment", "Page", "Recording", "Agent", "Redaction"]);
         let agent = &page.info[3];
