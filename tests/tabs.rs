@@ -66,6 +66,7 @@ fn step(tab: u32, t: f64, kind: StepKind, name: &str, url: &str, value: Option<&
                 "button".into()
             },
             name: name.into(),
+            input_type: if kind == StepKind::Input { "password".into() } else { String::new() },
             ..Element::default()
         },
         url: url.into(),
@@ -209,7 +210,8 @@ fn each_tab_records_under_its_own_tab_and_a_session_of_one_tab_writes_no_marker(
     assert!(
         !fs::read_to_string(dir.join(EVENTS_FILE))
             .unwrap()
-            .contains("SECRET")
+            .contains("SECRET"),
+        "{lines:#?}"
     );
     assert!(!lines.iter().any(|line| line["element"]["name"] == "Late"));
     let unchanged: Vec<&Value> = lines.iter().filter(|line| line["unchanged"] == true).collect();
@@ -421,8 +423,8 @@ fn each_tab_has_a_replay_file_of_its_own() {
 fn the_new_records_read_back() {
     for line in [
         r#"{"type":"in-tab","tab":2}"#,
-        r#"{"type":"tab-open","t":1,"tab":2,"url":"u","title":"t","opener":1}"#,
-        r#"{"type":"tab-close","t":2,"tab":2,"reason":"target_closed"}"#,
+        r#"{"type":"tab-open","t":1.0,"tab":2,"url":"u","title":"t","opener":1}"#,
+        r#"{"type":"tab-close","t":2.0,"tab":2,"reason":"target_closed"}"#,
     ] {
         let record = Record::from_json(line.as_bytes()).unwrap();
         assert_eq!(serde_json::to_string(&record).unwrap(), line);
