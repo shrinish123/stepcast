@@ -15,7 +15,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS runners often wait 15-20 minutes for a machine, so pull
+        # requests run on Linux only; every push to main runs both.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -33,8 +35,9 @@ jobs:
       fail-fast: false
       matrix:
         # The Copy as cURL tests run commands in the system's shells, and
-        # macOS has its own: bash 3.2.
-        os: [ubuntu-latest, macos-latest]
+        # macOS has its own: bash 3.2. As above, macOS runs on pushes to
+        # main only.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest"]') }}
     defaults:
       run:
         working-directory: extension
