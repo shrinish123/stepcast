@@ -130,10 +130,12 @@ export function copyKey(text) {
  * The lines of one worker's own console waiting for their copies, and its
  * copies waiting for their lines. A worker's lines come in order, and so do
  * its copies, one for each line: a copy goes with the first line of its
- * text still waiting, a line with the first copy. Either waits COPY_WAIT_MS
- * at most: a copy Chrome never sent (its Log was turned off) leaves its
- * line waiting, so a later line of that text could take the wrong copy
- * until then, and their timestamps tell most of those apart.
+ * text still waiting, a line with the first copy. A copy, or a recorded
+ * line, waits COPY_WAIT_MS at most; a left-out line waits for its copy
+ * however long, MAX_WAITING lines at most, as that copy is all there is of
+ * it. A copy Chrome never sent (its Log was turned off) leaves its line
+ * waiting, so a later line of that text could take the wrong copy until
+ * then, and their timestamps tell most of those apart.
  */
 export class CopyLedger {
   constructor() {
@@ -161,18 +163,27 @@ export class CopyLedger {
   /**
    * A copy: 'refused' when its line was left out (the copy stands in),
    * 'recorded' when its line was recorded, null when no line of its text
-   * waits. Lines of its text older than COPY_WAIT_MS by their timestamps
-   * are passed over: copies Chrome never sent.
+   * waits. It goes with the first line of its text waiting that is fresh
+   * (no older than COPY_WAIT_MS, by its timestamps and since it came); the
+   * lines of its text before that one never had their copy, and are
+   * forgotten. Else with the first left-out line of its text however old,
+   * as main keeps a copy that comes late: a busy page's Log can lag its
+   * worker by more than that.
    */
   copy(text, at, now) {
     this.forgetOld(now);
     const key = copyKey(text);
-    const i = this.lines.findIndex((line) => line.key === key && !before(at, line.at) && !(at - line.at > COPY_WAIT_MS));
+    const fresh = (line) => now - line.seen <= COPY_WAIT_MS && !(at - line.at > COPY_WAIT_MS);
+    let i = this.lines.findIndex((line) => line.key === key && !before(at, line.at) && fresh(line));
+    if (i >= 0) {
+      const [line] = this.lines.splice(i, 1);
+      this.lines = this.lines.filter((other, j) => j >= i || other.key !== key);
+      return line.refused ? 'refused' : 'recorded';
+    }
+    i = this.lines.findIndex((line) => line.key === key && line.refused && !before(at, line.at));
     if (i < 0) return null;
-    const [line] = this.lines.splice(i, 1);
-    // The lines of its text before it never had their copy: forgotten.
-    this.lines = this.lines.filter((other, j) => j >= i || other.key !== key);
-    return line.refused ? 'refused' : 'recorded';
+    this.lines.splice(i, 1);
+    return 'refused';
   }
 
   /** Holds a copy whose line has not come yet, with `held`, what line() gives back. */
@@ -187,9 +198,9 @@ export class CopyLedger {
     return this.copies.splice(0).map((copy) => copy.held);
   }
 
-  /** Whether nothing waits. */
-  empty() {
-    return this.lines.length === 0 && this.copies.length === 0;
+  /** Whether nothing waits that forgetOld would forget: left-out lines wait for their copies however long. */
+  settled() {
+    return this.copies.length === 0 && this.lines.every((line) => line.refused);
   }
 
   /** The lines waiting are given up: their copies will not come. */
@@ -197,9 +208,14 @@ export class CopyLedger {
     this.lines.length = 0;
   }
 
+  /**
+   * Forgets the copies held and the recorded lines that waited past
+   * COPY_WAIT_MS; left-out lines stay until their copy comes, MAX_WAITING
+   * at most.
+   */
   forgetOld(now) {
     const old = (entry) => now - entry.seen > COPY_WAIT_MS;
-    while (this.lines.length > 0 && old(this.lines[0])) this.lines.shift();
+    if (this.lines.some((line) => !line.refused && old(line))) this.lines = this.lines.filter((line) => line.refused || !old(line));
     while (this.copies.length > 0 && old(this.copies[0])) this.copies.shift();
   }
 }

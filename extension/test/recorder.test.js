@@ -14,13 +14,13 @@ import {
   Recorder,
   SHOW_SECRETS,
   LET_GO_HOT,
-  COPIES_OFF,
   LOG_OFF,
   NOT_STARTED,
   QUIETED,
   SHARED_NOT_RECORDED,
   THROTTLED,
   chromeMajor,
+  copiesOffReason,
 } from '../src/recorder.js';
 import { NAVIGATION_CAP_MS, NETWORK_QUIET_MS, SETTLE_CAP_MS } from '../src/settle.js';
 import { capture, installFakeCanvas } from './fake-canvas.js';
@@ -4093,9 +4093,79 @@ test("a frame's Log turned off says so of each of its workers recorded only from
   const said = host.sent.filter((m) => m.method === 'Target.notRecorded');
   assert.ok(said.some((m) => m.params.reason === LOG_OFF));
   assert.match(LOG_OFF, /only from those copies/);
-  const off = said.filter((m) => m.params.reason === COPIES_OFF);
-  assert.equal(off.length, 1, 'only the worker recorded from its copies');
-  assert.deepEqual(off[0].params.stepcastTarget, { type: 'worker', origin: 'https://widget.test' });
+  const frame = { type: 'iframe' };
+  const reasons = said.map((m) => m.params.reason);
+  assert.ok(reasons.includes(copiesOffReason(frame, 'flooded', false)), 'the worker recorded from its copies: none of its console');
+  assert.ok(reasons.includes(copiesOffReason(frame, 'flooded', true)), 'the one recorded from its own session: its lines left out');
+  assert.match(copiesOffReason(frame, 'flooded', false), /only from Chrome's copies in the Log of the frame that runs it/);
+  // A worker the frame starts after: told as it is followed.
+  attachChild('WL', 'worker', 'https://later.test/c.js', { parent: 'F1', waiting: false });
+  await until(() => host.sent.some((m) => m.method === 'Target.notRecorded' && m.params.stepcastTarget?.origin === 'https://later.test'));
+  const later = host.sent.filter((m) => m.method === 'Target.notRecorded' && m.params.stepcastTarget?.origin === 'https://later.test');
+  assert.deepEqual(later.map((m) => m.params.reason), [copiesOffReason(frame, 'flooded', false)]);
+  await recorder.stopAll();
+});
+
+test("a frame quieted as over its budget says so of its workers, by that reason, and not as flooded", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  attachChild('F1', 'iframe', 'https://widget.test/');
+  await released('F1');
+  attachChild('WC', 'worker', 'https://widget.test/a.js', { parent: 'F1', waiting: false });
+  await until(() => childCommands('WC').includes('Network.enable'));
+  for (let n = 0; n < 200; n += 1) emitFrom('F1', 'Runtime.consoleAPICalled', workerLine(`hot ${n}`));
+  assert.equal(recorder.sessions.get(7).children.get('F1').console, 'off');
+  const reasons = host.sent.filter((m) => m.method === 'Target.notRecorded').map((m) => m.params.reason);
+  assert.ok(reasons.includes(copiesOffReason({ type: 'iframe' }, 'quieted', false)));
+  assert.ok(!reasons.includes(copiesOffReason({ type: 'iframe' }, 'flooded', false)));
+  assert.match(copiesOffReason({ type: 'worker' }, 'quieted', true), /the worker that started it, which was turned off with its console/);
+  await recorder.stopAll();
+});
+
+test("copies held while a worker's Runtime is being enabled are sent once it fails: no line of it comes", async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  fake.commandGates['Runtime.enable'] = deferred();
+  fake.failCommand = 'Runtime.enable';
+  attachChild('W1', 'worker', 'https://cdn.test/w.js');
+  await until(() => childCommands('W1').includes('Runtime.enable'));
+  const child = recorder.sessions.get(7).children.get('W1');
+  assert.equal(child.console, 'pending');
+  host.sent = [];
+  emitFrom(null, 'Log.entryAdded', copyOf('while enabling'));
+  assert.deepEqual(copiesSent(host), [], 'held for its line');
+  fake.commandGates['Runtime.enable'].resolve();
+  await until(() => child.console === false);
+  assert.deepEqual(copiesSent(host), ['while enabling']);
+  fake.failCommand = null;
+  delete fake.commandGates['Runtime.enable'];
+  await recorder.stopAll();
+});
+
+test("the sweep forgets copies and recorded lines that waited too long, and stops once only left-out lines wait", async () => {
+  const host = fakeHost();
+  const clock = new FakeClock(Date.now());
+  const recorder = new Recorder(host, { copiesClock: clock });
+  await recorder.start(tab());
+  attachChild('W1', 'worker', 'https://cdn.test/w.js');
+  await released('W1');
+  const session = recorder.sessions.get(7);
+  const child = session.children.get('W1');
+  await until(() => child.console === true);
+  host.sent = [];
+  emitFrom(null, 'Log.entryAdded', copyOf('never matched'));
+  emitFrom('W1', 'Runtime.consoleAPICalled', workerLine('recorded, its copy never comes'));
+  child.copies.line('left out', Date.now(), true, Date.now());
+  assert.equal(clock.pending, 1, 'one sweep armed');
+  // The first sweep finds them not quite that old yet: the next one does.
+  clock.advance(20_500);
+  assert.equal(child.copies.copies.length, 0, 'the held copy is dropped');
+  assert.deepEqual(child.copies.lines.map((line) => line.key), ['left out'], 'only the left-out line waits');
+  assert.deepEqual(copiesSent(host), [], 'nothing sent');
+  assert.equal(clock.pending, 0, 'not armed again');
+  assert.equal(session.copiesTimer, null);
   await recorder.stopAll();
 });
 
@@ -4231,3 +4301,25 @@ test("a worker's exception has Chrome's \"Uncaught\" copy of it left out, also o
   assert.deepEqual(copiesSent(host), ['Uncaught Error: after']);
   await recorder.stopAll();
 });
+
+for (const lag of [10_100, 30_000]) {
+  test(`a left-out line's copy ${lag} ms late still stands in for it, as main keeps it`, async () => {
+    const host = fakeHost();
+    const recorder = await spentWorker(host);
+    const child = recorder.sessions.get(7).children.get('W1');
+    child.since -= 60_000;
+    recorder.sessions.get(7).startedAt -= 60_000;
+    host.sent = [];
+    const real = Date.now;
+    const t = real();
+    emitFrom('W1', 'Runtime.consoleAPICalled', workerLine('left out', t));
+    try {
+      Date.now = () => real() + lag;
+      emitFrom(null, 'Log.entryAdded', copyOf('left out', t + lag));
+    } finally {
+      Date.now = real;
+    }
+    assert.deepEqual(copiesSent(host), ['left out']);
+    await recorder.stopAll();
+  });
+}

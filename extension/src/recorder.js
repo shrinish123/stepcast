@@ -195,9 +195,24 @@ export const QUIETED_FRAME = 'it logged far more than stepcast records, so its c
  */
 export const LOG_OFF =
   "Chrome copied its workers' console into its Log far too fast, so its Log (messages of the browser, such as failed loads, and those copies) was no longer recorded: of its workers whose console was recorded only from those copies, no console message or error was recorded from then on";
-/** The same, said of each of those workers it runs. */
-export const COPIES_OFF =
-  "its console was recorded only from Chrome's copies in the Log of the frame that runs it, which was turned off as Chrome copied its workers' console into it far too fast, so none of its later console messages and errors were recorded";
+/**
+ * What is said of a worker whose copies no longer come, as the Log of
+ * `carrier` (the frame or worker that runs it) was turned off for `cause`:
+ * 'flooded', Chrome copied its workers' console into it far too fast, or
+ * 'quieted', the carrier itself logged far more than stepcast records.
+ * `ownSession`: the worker's console is recorded from its own session, and
+ * only its lines left out by its budget had their copies stand in.
+ */
+export function copiesOffReason(carrier, cause, ownSession) {
+  const where = carrier.type === 'iframe' ? 'the frame that runs it' : 'the worker that started it';
+  const why =
+    cause === 'quieted'
+      ? 'which was turned off with its console, as it logged far more than stepcast records'
+      : "which was turned off as Chrome copied its workers' console into it far too fast";
+  return ownSession
+    ? `the lines of its console left out by its budget were recorded from Chrome's copies in the Log of ${where}, ${why}, so those were no longer recorded`
+    : `its console was recorded only from Chrome's copies in the Log of ${where}, ${why}, so none of its later console messages and errors were recorded`;
+}
 /** Why a child is no longer followed: its requests stayed over their budget. */
 export const LET_GO_HOT =
   'it made far more requests than stepcast records for several seconds running, so it was no longer followed: none of its later requests, console messages or errors were recorded';
@@ -837,6 +852,8 @@ export class Recorder {
       childResume: timeouts.childResumeTimeoutMs ?? CHILD_RESUME_TIMEOUT_MS,
     };
     this.settleOptions = timeouts.settle ?? {};
+    /** The clock the sweep of the workers' lines and copies runs on (see sweepCopies): a test's, or the real one. */
+    this.copiesClock = timeouts.copiesClock ?? { now: () => Date.now(), setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (id) => clearTimeout(id) };
     const major = chromeMajor();
     /** Whether Chrome takes child sessions from extensions (see AUTO_ATTACH). */
     this.childSessions = timeouts.childSessions ?? (major === null || major >= CHILD_SESSIONS_CHROME);
@@ -1365,6 +1382,9 @@ export class Recorder {
     // thousands of lines from a busy one, which held up the page's own.
     const fromCopies = type === 'worker' && !waiting;
     if (fromCopies) child.console = 'copies';
+    // One started by a frame or worker whose Log is off already: its copies never come.
+    const carrier = parent === null ? null : session.children.get(parent);
+    if (type === 'worker' && carrier?.copiesOff) this.tellCopiesOff(session, child, carrier);
     const domains = fromCopies ? CHILD_DOMAINS.filter(([domain]) => domain === 'Network') : CHILD_DOMAINS;
     const enables = domains.map(([domain, enable]) => send(`${domain}.enable`, enable));
     const resumed = waiting
@@ -1581,14 +1601,15 @@ export class Recorder {
    */
   sweepCopies(session) {
     if (session.copiesTimer !== null) return;
-    session.copiesTimer = setTimeout(() => {
+    const clock = this.copiesClock;
+    session.copiesTimer = clock.setTimeout(() => {
       session.copiesTimer = null;
       if (!this.isCurrent(session)) return;
-      const now = Date.now();
+      const now = clock.now();
       let waiting = false;
       for (const child of session.children.values()) {
         child.copies.forgetOld(now);
-        waiting ||= !child.copies.empty();
+        waiting ||= !child.copies.settled();
       }
       if (waiting) this.sweepCopies(session);
     }, COPY_WAIT_MS);
@@ -1674,7 +1695,7 @@ export class Recorder {
           child.log = 'off';
           chrome.debugger.sendCommand(child.debuggee, 'Log.disable').catch(() => {});
           this.childLeftOut(session, child, LOG_OFF);
-          this.copiesOff(session, child);
+          this.copiesOff(session, child, 'flooded');
         }
         return;
       }
@@ -1789,18 +1810,31 @@ export class Recorder {
   }
 
   /**
-   * `carrier`'s Log is off: Chrome's copies of its workers' console no
-   * longer come. A worker of it whose console was recorded only from them
-   * (not recorded from its own session, or turned off) is said to have none
-   * of it recorded from then on; the lines of all of them waiting for their
-   * copies are given up.
+   * `carrier`'s Log is off, for `cause` (see copiesOffReason): Chrome's
+   * copies of its workers' console no longer come. Each worker of it is
+   * told so (see tellCopiesOff), and the lines of all of them waiting for
+   * their copies are given up. A worker it starts later is told as it is
+   * followed (see onChildAttached).
+   * @param {'flooded' | 'quieted'} cause
    */
-  copiesOff(session, carrier) {
+  copiesOff(session, carrier, cause) {
+    carrier.copiesOff ??= cause;
     for (const worker of session.children.values()) {
       if (worker.parent !== carrier.sessionId || worker.type !== 'worker') continue;
       worker.copies.forgetLines();
-      if (worker.console !== true && worker.console !== 'pending') this.childLeftOut(session, worker, COPIES_OFF);
+      this.tellCopiesOff(session, worker, carrier);
     }
+  }
+
+  /**
+   * Says of `worker` that its copies in `carrier`'s Log no longer come: of
+   * one recorded only from them, that none of its console is recorded from
+   * then on; of one recorded from its own session, that its lines left out
+   * by its budget are lost.
+   */
+  tellCopiesOff(session, worker, carrier) {
+    const ownSession = worker.console === true || worker.console === 'pending';
+    this.childLeftOut(session, worker, copiesOffReason(carrier, carrier.copiesOff, ownSession));
   }
 
   /** Stops `child`'s `stream` at the source once it has stayed over its budget (see childOverLimit). */
@@ -1813,7 +1847,7 @@ export class Recorder {
       // console again, thousands of old lines, which held up the page's own.
       this.childLeftOut(session, child, child.type === 'iframe' ? QUIETED_FRAME : QUIETED);
       // Its Log is off too: copies of its own workers' console no longer come.
-      this.copiesOff(session, child);
+      this.copiesOff(session, child, 'quieted');
     } else if (
       stream === 'request' &&
       session.children.get(child.sessionId) === child &&
@@ -2984,7 +3018,7 @@ export class Recorder {
   cancelTimers(session) {
     clearTimeout(session.heldExtraTimer);
     session.heldExtraTimer = null;
-    clearTimeout(session.copiesTimer);
+    if (session.copiesTimer !== null) this.copiesClock.clearTimeout(session.copiesTimer);
     session.copiesTimer = null;
     session.settler.cancel();
     clearTimeout(session.pendingInject);

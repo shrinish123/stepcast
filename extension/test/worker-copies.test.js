@@ -54,8 +54,8 @@ test('a ledger matches lines and copies of one text in order, and gives each up 
   assert.equal(ledger.copy('x', 101, 1), 'refused');
   assert.equal(ledger.copy('x', 201, 1), 'recorded');
   assert.equal(ledger.copy('x', 301, 1), null);
-  // Waited too long: forgotten.
-  ledger.line('y', undefined, true, 0);
+  // A recorded line that waited too long: forgotten.
+  ledger.line('y', undefined, false, 0);
   assert.equal(ledger.copy('y', undefined, COPY_WAIT_MS + 1), null);
   ledger.hold('z', 10, 'held', 0);
   assert.equal(ledger.line('z', 5, true, COPY_WAIT_MS + 1), undefined);
@@ -96,5 +96,30 @@ test('flush gives up nothing that waited past COPY_WAIT_MS', () => {
   ledger.hold('old', 1, 'old', 0);
   ledger.hold('new', 1, 'new', COPY_WAIT_MS);
   assert.deepEqual(ledger.flush(COPY_WAIT_MS + 1), ['new']);
-  assert.equal(ledger.empty(), true);
+  assert.equal(ledger.settled(), true);
+});
+
+for (const lag of [COPY_WAIT_MS + 100, 30_000]) {
+  test(`a left-out line keeps waiting for a copy ${lag} ms late, as main keeps that copy`, () => {
+    const ledger = new CopyLedger();
+    ledger.line('late', 1_000, true, 0);
+    ledger.line('recorded', 1_000, false, 0);
+    ledger.forgetOld(lag);
+    assert.equal(ledger.settled(), true, 'nothing for the sweep to forget');
+    assert.equal(ledger.lines.length, 1);
+    assert.equal(ledger.copy('late', 1_000 + lag, lag), 'refused');
+    assert.equal(ledger.copy('recorded', 1_000 + lag, lag), null);
+  });
+}
+
+test('a fresh line of its text takes the copy before an older left-out one', () => {
+  const ledger = new CopyLedger();
+  ledger.line('x', 0, true, 0);
+  ledger.line('x', 20_000, false, 20_000);
+  // The left-out line's copy never came: the recorded line takes this one, and the old line goes.
+  assert.equal(ledger.copy('x', 20_001, 20_001), 'recorded');
+  assert.equal(ledger.lines.length, 0);
+  // With no fresh line, an old left-out one still takes its copy.
+  ledger.line('y', 0, true, 0);
+  assert.equal(ledger.copy('y', 25_000, 25_000), 'refused');
 });

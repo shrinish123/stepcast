@@ -209,13 +209,14 @@ same dump):
   makes three requests a second and never navigates. Only switching the
   domain off and on again clears it, which can lose a request that starts
   in between, and loses the bodies of those still under way (long polls,
-  streamed answers, slow uploads); not done. A smaller body buffer does not
-  bound it either: on a page making 5 requests a second for 240 s (no
-  video, 3 runs each), the page renderer's peak footprint was 107 MB
-  [109, 106, 107] with the 64 MiB buffer and 108 MB [109, 108, 105] with
-  2 MiB, its footprint at the end 101 and 103 MB; both level off at about
-  100 MB from 30 s, where the isolated world's MutationObserver (below)
-  outweighs the records. Turning off the Runtime, Log or Page domain, rrweb
+  streamed answers, slow uploads); not done. A smaller body buffer made
+  no measurable difference to the footprint: on a page making 5 requests
+  a second for 240 s (no video, 3 runs each), the page renderer's peak
+  footprint was 107 MB [109, 106, 107] with the 64 MiB buffer and 108 MB
+  [109, 108, 105] with 2 MiB, 101 and 103 MB at the end. Both level off at
+  about 100 MB from 30 s because of the MutationObserver in the
+  extension's isolated world (see below), which outweighs the records;
+  the records' own growth is in the Blink heap rows above. Turning off the Runtime, Log or Page domain, rrweb
   or the step listener changed nothing measurable.
 - Resident size on macOS hides all of this under memory compression; read
   the allocators.
