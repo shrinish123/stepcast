@@ -519,6 +519,8 @@ test('a field that changes once it is uncovered (a fill, a clock) is taken again
   });
   assert.equal(shot, 'captured');
   assert.deepEqual(shown, [['q', 'other'], ['other']]);
+  // Only that retake leaves it covered: the next capture asks about it again.
+  assert.deepEqual(await mask.around(3, async () => uncovered(frame)), ['q', 'other']);
 });
 
 test('read-only fields and fields not drawn stay covered without asking', async () => {
@@ -555,7 +557,7 @@ test('a frame that loads a page between the covering and the capture is taken ag
       documentId += 1;
       return 'captured';
     }),
-    /a frame loaded a page while it was taken.*twice in a row/,
+    /a frame loaded a page while it was taken.*and again when it was taken once more/,
   );
   // A frame that appears is a new document too: taken again, with it covered.
   let extra = false;

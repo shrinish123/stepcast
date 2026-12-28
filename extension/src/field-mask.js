@@ -113,12 +113,12 @@ export function maskCss(uncover) {
  * fields.js is not of a recording with redaction on (a frame left from one
  * with it off). Left covered without asking: read-only fields (a clock, a
  * countdown, a live total: what changes under the capture), fields not
- * drawn (no box, or hidden), and fields that changed under an earlier
- * capture of this page (see checkUncovered).
+ * drawn (no box, or hidden), and, for a `retake`, fields that changed
+ * under the capture before it (see checkUncovered).
  * Nothing is given `uncover` here: only uncoverFields does, in time.
  * @returns {{fields: (string[] | null)[]} | null}
  */
-function readOrdinaryFields(uncover, selector) {
+function readOrdinaryFields(uncover, selector, retake) {
   const done = globalThis.__stepcastUncovered;
   if (done instanceof Set && done.has(uncover)) return null;
   const fields = globalThis.__stepcastFields;
@@ -137,7 +137,9 @@ function readOrdinaryFields(uncover, selector) {
     const collapsed = collapse(el.value);
     return collapsed === el.value ? [el.value] : [el.value, collapsed];
   };
-  const unstable = globalThis.__stepcastUnstable instanceof WeakSet ? globalThis.__stepcastUnstable : null;
+  // The fields that changed under the capture before, left covered by its retake only.
+  if (!retake || !(globalThis.__stepcastUnstable instanceof WeakSet)) globalThis.__stepcastUnstable = new WeakSet();
+  const unstable = retake ? globalThis.__stepcastUnstable : null;
   const drawn = (el) => {
     if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) return false;
     const style = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
@@ -213,7 +215,7 @@ function uncoverFields(uncover, indexes, until) {
  * field), and how many of those given it no longer show what they showed
  * when they were (`changed`: typing, a password manager's fill, a value the
  * page wrote after it saw the attribute come). A field that changed is
- * left covered by every later capture of the page.
+ * left covered when the capture is taken again.
  */
 function checkUncovered(uncover) {
   const state = globalThis.__stepcastCovers instanceof Map ? globalThis.__stepcastCovers.get(uncover) : undefined;
@@ -237,7 +239,7 @@ function checkUncovered(uncover) {
     if (snapshot === undefined) foreign += 1;
     else if (JSON.stringify(shown(el)) !== snapshot) {
       changed += 1;
-      // It stays covered from now on, without asking: it changes under the capture.
+      // The retake leaves it covered, without asking: it changes under the capture.
       if (!(globalThis.__stepcastUnstable instanceof WeakSet)) globalThis.__stepcastUnstable = new WeakSet();
       globalThis.__stepcastUnstable.add(el);
     }
@@ -441,13 +443,13 @@ export class FieldMask {
    * Each frame sent uncoverFields is added to `marked` first (the check
    * after the capture asks them). Never rejects: what failed stays covered.
    */
-  async uncoverOrdinary(tabId, uncover, marked) {
+  async uncoverOrdinary(tabId, uncover, marked, retake = false) {
     const until = Date.now() + this.classifyTimeoutMs;
     const inTime = () => Date.now() < until;
     const ids = await frameIds(tabId);
     const read = (target) =>
       withTimeout(
-        chrome.scripting.executeScript({ target, func: readOrdinaryFields, args: [uncover, COVERABLE], injectImmediately: true }),
+        chrome.scripting.executeScript({ target, func: readOrdinaryFields, args: [uncover, COVERABLE, retake], injectImmediately: true }),
         Math.max(0, until - Date.now()),
         'the frame did not read its fields in time',
       );
@@ -543,7 +545,7 @@ export class FieldMask {
     if (after !== null) {
       for (const [frameId, documentId] of after) {
         if (!before.has(frameId) || before.get(frameId) !== documentId) {
-          throw new Retake('a frame loaded a page while it was taken, so that page\'s fields were not covered');
+          throw new Retake('a frame loaded a page while it was taken, which the covering did not reach');
         }
       }
     }
@@ -623,15 +625,15 @@ export class FieldMask {
     } catch (error) {
       if (!(error instanceof Retake)) throw error;
       try {
-        return await this.once(tabId, capture, options);
+        return await this.once(tabId, capture, { ...options, retake: true });
       } catch (again) {
-        if (again instanceof Retake) throw new FieldsUncovered(`${again.message}, twice in a row`);
+        if (again instanceof Retake) throw new FieldsUncovered(`${again.message}, and again when it was taken once more`);
         throw again;
       }
     }
   }
 
-  async once(tabId, capture, { waitForPaint = false, required = false } = {}) {
+  async once(tabId, capture, { waitForPaint = false, required = false, retake = false } = {}) {
     const name = uncoverAttribute();
     const css = maskCss(name);
     const key = coverKey(tabId, name);
@@ -639,7 +641,7 @@ export class FieldMask {
     const before = await documents(tabId);
     // Side by side with the stylesheet: until a frame and the host answer, its fields are covered.
     const marked = new Set();
-    const classified = this.uncoverOrdinary(tabId, name, marked);
+    const classified = this.uncoverOrdinary(tabId, name, marked, retake);
     const inserted = cover(tabId, css, key).then(
       () => COVERED,
       () => UNSCRIPTABLE,
