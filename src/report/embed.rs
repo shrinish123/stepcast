@@ -153,12 +153,40 @@ impl Webm {
 
 impl fmt::Display for Webm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let bytes = read_regular(&self.path).map_err(|_| fmt::Error)?;
-        write!(
-            f,
-            "data:video/webm;base64,{}",
-            Base64Display::new(&bytes, &STANDARD)
-        )
+        // Streamed: a video can be up to 256 MiB, too much to hold at once.
+        let file = open_regular(&self.path).map_err(|_| fmt::Error)?;
+        f.write_str("data:video/webm;base64,")?;
+        write_base64(f, file, VIDEO_CHUNK)
+    }
+}
+
+/// How much of the video is read and encoded at a time: a multiple of 3
+/// bytes, so that each piece encodes to base64 without padding and the
+/// pieces join into the encoding of the whole.
+const VIDEO_CHUNK: usize = 3 * 64 * 1024;
+
+/// Writes `reader`'s bytes to `f` as base64, `chunk` bytes (a multiple of
+/// 3) at a time. Each piece is filled before it is encoded, short reads and
+/// all, so only the last can be shorter and carry padding.
+fn write_base64(f: &mut impl fmt::Write, mut reader: impl Read, chunk: usize) -> fmt::Result {
+    debug_assert!(chunk > 0 && chunk.is_multiple_of(3));
+    let mut buf = vec![0; chunk];
+    loop {
+        let mut filled = 0;
+        while filled < chunk {
+            match reader.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(read) => filled += read,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return Err(fmt::Error),
+            }
+        }
+        if filled > 0 {
+            write!(f, "{}", Base64Display::new(&buf[..filled], &STANDARD))?;
+        }
+        if filled < chunk {
+            return Ok(());
+        }
     }
 }
 
@@ -224,6 +252,45 @@ mod tests {
         fs::remove_file(dir.join(VIDEO_FILE)).unwrap();
         std::os::unix::fs::symlink(dir.join("secret.webm"), dir.join(VIDEO_FILE)).unwrap();
         assert!(video(dir, VIDEO_FILE).is_none(), "a link");
+    }
+
+    /// Hands out at most `step` bytes a read, as a pipe or a slow disk might.
+    struct Trickle<'a> {
+        bytes: &'a [u8],
+        step: usize,
+    }
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.step.min(buf.len()).min(self.bytes.len());
+            buf[..n].copy_from_slice(&self.bytes[..n]);
+            self.bytes = &self.bytes[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_video_encoded_in_pieces_is_the_encoding_of_the_whole() {
+        let bytes: Vec<u8> = (0..1000u32).map(|i| (i * 7 % 251) as u8).collect();
+        for len in [0, 1, 2, 3, 4, 299, 300, 1000] {
+            let bytes = &bytes[..len];
+            let whole = Base64Display::new(bytes, &STANDARD).to_string();
+            for (chunk, step) in [(3, 1), (3, 2), (6, 4), (30, 7), (300, 1000)] {
+                let mut out = String::new();
+                write_base64(&mut out, Trickle { bytes, step }, chunk).unwrap();
+                assert_eq!(out, whole, "{len} bytes, pieces of {chunk}, reads of {step}");
+            }
+        }
+        // And through the file, larger than one piece.
+        let tmp = tempfile::tempdir().unwrap();
+        let big: Vec<u8> = bytes.iter().copied().cycle().take(VIDEO_CHUNK * 2 + 1).collect();
+        fs::write(tmp.path().join(VIDEO_FILE), &big).unwrap();
+        let webm = video(tmp.path(), VIDEO_FILE).unwrap();
+        let url = webm.to_string();
+        assert_eq!(
+            url.strip_prefix("data:video/webm;base64,").unwrap(),
+            Base64Display::new(&big, &STANDARD).to_string()
+        );
     }
 
     #[test]

@@ -89,6 +89,9 @@ const MAX_COUNTED_SESSIONS: usize = 256;
 /// The answer to a request that needs a recording when there is none.
 pub(crate) const NOTHING_RECORDED: &str = "nothing is being recorded";
 
+/// The reason of a session the extension ended because it was asked to.
+const STOPPED: &str = "stopped";
+
 /// Set by the first thread to [`leave`]: only that one ends the process.
 static LEAVING: AtomicBool = AtomicBool::new(false);
 
@@ -259,8 +262,8 @@ fn describe_extension(version: &str, protocol: u32) -> String {
 
 /// Several Chrome profiles share one control socket: the first host to
 /// start serves it.
-const ANOTHER_PROFILE: &str =
-    "With several Chrome profiles, the extension connected may be another profile's";
+const ANOTHER_PROFILE: &str = "With several Chrome profiles, the extension connected may be another \
+     profile's: click Reload on stepcast in every profile that has it, or close the other profiles.";
 
 /// What is wrong with the extension of manifest `version` and `protocol`,
 /// for people: `None` when it is this host's [`PROTOCOL`]. An extension
@@ -335,7 +338,15 @@ pub(crate) struct Host {
     /// (all but `--no-redact`), until their session-start: one that says
     /// redaction is off anyway is recorded with it on.
     redacted_starts: std::collections::HashSet<WaitId>,
+    /// Why the last recording ended, when the extension ended it by itself
+    /// (an out-of-date worker, a closed tab), or the last error it sent with
+    /// no request to answer: until a session starts, a request that finds
+    /// nothing recorded is told (see [`Host::nothing_recorded`]).
+    last_end: Option<String>,
 }
+
+/// The most of [`Host::last_end`] kept.
+const MAX_LAST_END: usize = 512;
 
 /// `start` requests noted in [`Host::redacted_starts`] at most; past it the
 /// oldest unanswered ones (abandoned) are forgotten, all at once.
@@ -354,7 +365,49 @@ impl Host {
             failures: Failures::default(),
             extension: Extension::Unknown,
             redacted_starts: std::collections::HashSet::new(),
+            last_end: None,
         }
+    }
+
+    /// What a request that needs a recording is told when there is none:
+    /// [`NOTHING_RECORDED`], with why the last one ended when the extension
+    /// ended it by itself, as nothing else would say so.
+    pub fn nothing_recorded(&self) -> String {
+        match &self.last_end {
+            Some(why) => format!("{NOTHING_RECORDED} ({why})"),
+            None => NOTHING_RECORDED.to_string(),
+        }
+    }
+
+    /// Text from the extension for [`Host::last_end`]: redacted and cut short.
+    fn plain_from_extension(&mut self, text: &str) -> String {
+        let (short, cut) = shorten(text, MAX_LAST_END);
+        let mut text = self.log_redactor.redact_text(short);
+        if cut {
+            text.push_str("...");
+        }
+        text
+    }
+
+    /// Notes how the session that `reason` ended went, for
+    /// [`Host::nothing_recorded`]: nothing for one stopped as asked;
+    /// Chrome's codes (`target_closed`) said as the report says them.
+    fn note_session_end(&mut self, reason: &str, saved: bool) {
+        if reason == STOPPED {
+            self.last_end = None;
+            return;
+        }
+        let why = crate::report::view::end_reason(&self.plain_from_extension(reason));
+        // "recording was canceled from ...": the recording is named already.
+        let why = match why.strip_prefix("recording ") {
+            Some(rest) => format!("it {rest}"),
+            None => why,
+        };
+        self.last_end = Some(if saved {
+            format!("the last recording was saved; it ended because {why}")
+        } else {
+            format!("the last recording could not be saved; it ended because {why}")
+        });
     }
 
     /// Notes that the `start` `id` asked for redaction on (`redact`), so its
@@ -433,19 +486,24 @@ impl Host {
     pub fn require_recording(&self) -> Result<()> {
         self.check_connected()?;
         if !self.is_recording() {
-            bail!("{NOTHING_RECORDED}");
+            bail!("{}", self.nothing_recorded());
         }
         Ok(())
     }
 
     /// Registers a CLI request to be answered when the session it asks for
     /// starts, or with the error the extension reports instead. Its ID goes
-    /// to the extension as the `start`'s `request`.
-    pub fn wait_for_start(&mut self, reply: Sender<ControlResponse>) -> WaitId {
+    /// to the extension as the `start`'s `request`. `gave_up`, when given,
+    /// says whether the request gave up waiting (see [`waiting::GaveUp`]).
+    pub fn wait_for_start(
+        &mut self,
+        reply: Sender<ControlResponse>,
+        gave_up: Option<waiting::GaveUp>,
+    ) -> WaitId {
         let id = self.waiting.next_id();
         match &self.gone {
             Some(gone) => drop(reply.send(gone_response(gone))),
-            None => self.waiting.wait_for_start(id, reply),
+            None => self.waiting.wait_for_start(id, reply, gave_up),
         }
         id
     }
@@ -771,6 +829,7 @@ impl Host {
                 }
                 let response = match &started {
                     Ok(()) => {
+                        self.last_end = None;
                         self.note_mismatch(&session, t);
                         self.waiting.session_started(&session);
                         ControlResponse::Ok {
@@ -780,15 +839,24 @@ impl Host {
                     }
                     Err(err) => error_response(err),
                 };
-                self.waiting.answer_start(request, &response);
-                if started.is_ok() && request.is_some_and(|id| self.waiting.take_abandoned(id)) {
+                let gave_up = self.waiting.answer_start(request, &response);
+                if started.is_ok() && (gave_up || request.is_some_and(|id| self.waiting.take_abandoned(id))) {
                     self.late_start(&session, t);
                 }
                 started.map(|()| None)
             }
-            FromExtension::SessionEnd { ref session, .. } => {
-                let session = session.clone();
-                self.session_end(session, msg)
+            FromExtension::SessionEnd {
+                ref session,
+                ref reason,
+                ..
+            } => {
+                let (session, reason) = (session.clone(), reason.clone());
+                let open = self.store.is_open(&session);
+                let ended = self.session_end(session, msg);
+                if open {
+                    self.note_session_end(&reason, matches!(ended, Ok(Some(_))));
+                }
+                ended
             }
             FromExtension::VideoStart {
                 session,
@@ -960,8 +1028,9 @@ impl Host {
     /// sessions have all ended and have their reports built: `stop` ends
     /// every recorded tab, and is answered once the last one is saved.
     fn answer_stop_if_idle(&mut self, ended: &str) {
+        let nothing = self.nothing_recorded();
         let (store, building) = (&self.store, &self.building);
-        self.waiting.answer_stops(ended, |sessions| {
+        self.waiting.answer_stops(ended, &nothing, |sessions| {
             !sessions
                 .iter()
                 .any(|s| store.is_open(s) || building.iter().any(|d| session_name(d) == *s))
@@ -985,6 +1054,12 @@ impl Host {
         log::info(&format!("extension error: {}", log::quote(&message)));
         if cut {
             message.push_str("...");
+        }
+        if request.is_none() {
+            self.last_end = Some(format!(
+                "the extension said: {}",
+                self.plain_from_extension(&message)
+            ));
         }
         self.waiting
             .answer_start(request, &ControlResponse::Error { message });
@@ -1151,12 +1226,26 @@ pub(crate) fn lock_within<T: ?Sized>(mutex: &Mutex<T>, wait: Duration) -> Option
 /// caught; it leaves the outbox poisoned, since a frame may be cut short,
 /// and every later message fails as if the extension had gone.
 pub(crate) fn send(outbox: &Outbox, msg: &ToExtension) -> Result<()> {
+    send_unless(outbox, msg, || false).map(drop)
+}
+
+/// [`send`], unless `cancelled` says otherwise once the outbox is free:
+/// a request that gave up waiting for the outbox must not have its command
+/// delivered later. Whether it was sent.
+pub(crate) fn send_unless(
+    outbox: &Outbox,
+    msg: &ToExtension,
+    cancelled: impl FnOnce() -> bool,
+) -> Result<bool> {
     // The guard is taken inside the closure, so that a panic poisons the lock.
     panic::catch_unwind(AssertUnwindSafe(|| {
         let mut out = outbox
             .lock()
             .map_err(|_| anyhow!("an earlier message to the extension was cut short"))?;
-        framing::write(&mut *out, msg)
+        if cancelled() {
+            return Ok(false);
+        }
+        framing::write(&mut *out, msg).map(|()| true)
     }))
     .unwrap_or_else(|_| Err(anyhow!("the host panicked writing to the extension")))
 }
@@ -1240,6 +1329,20 @@ fn leave(control: &control::ControlSlot, host: &Mutex<Host>, outbox: &Outbox, re
         log::info("exiting before every control request was answered");
     }
     let _ = sent.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    // Lines logged from threads of their own (see `log::info_detached`).
+    log::wait_for_detached(exit_log_wait(deadline));
+}
+
+/// The least time a host on its way out gives the lines logged from threads
+/// of their own, even past its other waits.
+const EXIT_LOG_WAIT: Duration = Duration::from_millis(100);
+
+/// How long a host on its way out waits for those lines: what is left until
+/// `deadline`, and at least [`EXIT_LOG_WAIT`].
+fn exit_log_wait(deadline: Instant) -> Duration {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .max(EXIT_LOG_WAIT)
 }
 
 /// On SIGTERM or SIGINT, leaves as when the browser closes the connection,
@@ -1631,7 +1734,7 @@ mod tests {
         let (_tmp, _paths, mut host, _outbox) = setup();
         host.shutdown("the browser closed the connection");
         let (reply, started) = mpsc::channel();
-        host.wait_for_start(reply);
+        host.wait_for_start(reply, None);
         let (reply, report) = mpsc::channel();
         host.wait_for_stop(reply);
         for answer in [started.try_recv(), report.try_recv()] {
@@ -1646,12 +1749,12 @@ mod tests {
     fn start_is_answered_by_session_start_or_extension_error() {
         let (_tmp, _paths, mut host, outbox) = setup();
         let (reply, started) = mpsc::channel();
-        host.wait_for_start(reply);
+        host.wait_for_start(reply, None);
         host.on_extension_message(start("s1"), &outbox).unwrap();
         assert_eq!(started.try_recv().unwrap(), ControlResponse::ok());
 
         let (reply, started) = mpsc::channel();
-        host.wait_for_start(reply);
+        host.wait_for_start(reply, None);
         let error = FromExtension::Error {
             error: "no tab to record".into(),
             request: None,
@@ -1669,7 +1772,7 @@ mod tests {
         let (reply, report) = mpsc::channel();
         host.wait_for_stop(reply);
         let (reply, started) = mpsc::channel();
-        host.wait_for_start(reply);
+        host.wait_for_start(reply, None);
 
         host.shutdown("the browser closed the connection");
         assert!(!host.is_recording());
@@ -1761,7 +1864,7 @@ mod tests {
     fn extension_errors_passed_to_start_are_cut_short() {
         let (_tmp, _paths, mut host, outbox) = setup();
         let (reply, started) = mpsc::channel();
-        host.wait_for_start(reply);
+        host.wait_for_start(reply, None);
         let error = format!("line one\n1766000000 [999] forged {}", "word ".repeat(100_000));
         host.on_extension_message(FromExtension::Error { error, request: None }, &outbox)
             .unwrap();
@@ -1878,6 +1981,76 @@ mod tests {
         assert!(
             matches!(reports.as_slice(), [path] if path.ends_with("b/report.html")),
             "{reports:?}"
+        );
+    }
+
+    #[test]
+    fn a_host_on_its_way_out_always_waits_a_moment_for_its_log() {
+        assert_eq!(exit_log_wait(Instant::now()), EXIT_LOG_WAIT);
+        assert!(exit_log_wait(Instant::now() + Duration::from_secs(1)) > Duration::from_millis(900));
+    }
+
+    #[test]
+    fn nothing_recorded_says_why_the_extension_ended_the_last_recording() {
+        let (_tmp, paths, mut host, outbox) = setup();
+        host.on_extension_message(start("s1"), &outbox).unwrap();
+        let ending = |session: &str, reason: &str| FromExtension::SessionEnd {
+            session: session.into(),
+            t: 2.0,
+            reason: reason.into(),
+        };
+        let reason = "the stepcast app speaks another protocol; click Reload on stepcast";
+        host.on_extension_message(ending("s1", reason), &outbox).unwrap();
+        let err = format!("{:#}", host.require_recording().unwrap_err());
+        assert_eq!(
+            err,
+            format!("{NOTHING_RECORDED} (the last recording was saved; it ended because {reason})")
+        );
+        // Chrome's codes are said plainly.
+        host.on_extension_message(start("s2"), &outbox).unwrap();
+        host.on_extension_message(ending("s2", "target_closed"), &outbox)
+            .unwrap();
+        assert_eq!(
+            host.nothing_recorded(),
+            format!("{NOTHING_RECORDED} (the last recording was saved; it ended because the tab was closed)")
+        );
+        host.on_extension_message(start("s3"), &outbox).unwrap();
+        host.on_extension_message(ending("s3", "canceled_by_user"), &outbox)
+            .unwrap();
+        assert!(
+            host.nothing_recorded()
+                .ends_with("it ended because it was canceled from Chrome's debugging banner)"),
+            "{}",
+            host.nothing_recorded()
+        );
+        // One that could not be saved says so.
+        host.on_extension_message(start("s5"), &outbox).unwrap();
+        fs::remove_dir_all(paths.session("s5")).unwrap();
+        assert!(
+            host.on_extension_message(ending("s5", "target_closed"), &outbox)
+                .is_err()
+        );
+        assert_eq!(
+            host.nothing_recorded(),
+            format!(
+                "{NOTHING_RECORDED} (the last recording could not be saved; it ended because the tab was closed)"
+            )
+        );
+        // A recording that was stopped as asked needs no word.
+        host.on_extension_message(start("s4"), &outbox).unwrap();
+        host.on_extension_message(end("s4"), &outbox).unwrap();
+        assert_eq!(host.nothing_recorded(), NOTHING_RECORDED);
+        // Nor does an error that answers a request; one that answers none does.
+        let error = |request| FromExtension::Error {
+            error: "no tab matches".into(),
+            request,
+        };
+        host.on_extension_message(error(Some(7)), &outbox).unwrap();
+        assert_eq!(host.nothing_recorded(), NOTHING_RECORDED);
+        host.on_extension_message(error(None), &outbox).unwrap();
+        assert!(
+            host.nothing_recorded()
+                .ends_with("(the extension said: no tab matches)")
         );
     }
 
@@ -2108,7 +2281,7 @@ mod tests {
     fn a_panic_starting_a_session_answers_the_start() {
         let (_tmp, _paths, mut host, _outbox) = setup();
         let (reply, started) = mpsc::channel();
-        host.wait_for_start(reply);
+        host.wait_for_start(reply, None);
         panicking_in(&mut host, "session-start");
         let host = Mutex::new(host);
         let outbox: Outbox = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -2212,9 +2385,9 @@ mod tests {
     fn the_extension_answers_the_start_whose_request_it_echoes() {
         let (_tmp, _paths, mut host, outbox) = setup();
         let (reply, first) = mpsc::channel();
-        let one = host.wait_for_start(reply);
+        let one = host.wait_for_start(reply, None);
         let (reply, second) = mpsc::channel();
-        let two = host.wait_for_start(reply);
+        let two = host.wait_for_start(reply, None);
         let started = FromExtension::SessionStart {
             limits: Vec::new(),
             session: "s2".into(),
@@ -2305,9 +2478,9 @@ mod tests {
     fn a_panic_handling_an_extension_error_answers_the_start_it_answers() {
         let (_tmp, _paths, mut host, _outbox) = setup();
         let (reply, started) = mpsc::channel();
-        let id = host.wait_for_start(reply);
+        let id = host.wait_for_start(reply, None);
         let (reply, other) = mpsc::channel();
-        host.wait_for_start(reply);
+        host.wait_for_start(reply, None);
         host.receive(FromExtension::Hello {
             version: "1".into(),
             protocol: Some(PROTOCOL),
@@ -2352,7 +2525,7 @@ mod tests {
         )
         .unwrap();
         let (reply, started) = mpsc::channel();
-        host.wait_for_start(reply);
+        host.wait_for_start(reply, None);
         // Started from the popup while the CLI's start is on its way.
         host.on_extension_message(start("popup"), &outbox).unwrap();
         assert!(started.try_recv().is_err());
@@ -2439,7 +2612,12 @@ mod tests {
             message.contains("update it to the checkout this app was installed from, then click Reload"),
             "{message}"
         );
-        assert!(message.contains("another profile's"), "{message}");
+        assert!(
+            message.contains(
+                "click Reload on stepcast in every profile that has it, or close the other profiles."
+            ),
+            "{message}"
+        );
         assert_eq!(protocol_mismatch("0.1.1", Some(PROTOCOL)), None);
     }
 
@@ -2495,7 +2673,17 @@ mod tests {
             self.written.extend_from_slice(buf);
             let mut input = Cursor::new(&self.written);
             if let Ok(Some(msg)) = framing::read::<ToExtension>(&mut input) {
-                let open = self.host.lock().unwrap().check_extension().is_some();
+                // `try_lock`: written under the host lock, as must never
+                // happen again, the test fails instead of hanging.
+                let host = match self.host.try_lock() {
+                    Ok(host) => host,
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        panic!("the answer to the hello was written under the host lock")
+                    }
+                    Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                };
+                let open = host.check_extension().is_some();
+                drop(host);
                 self.checked.lock().unwrap().push((msg, open));
                 self.written.clear();
             }
@@ -2659,10 +2847,10 @@ mod tests {
     fn a_late_start_is_left_recording_while_another_start_waits() {
         let (_tmp, _paths, mut host, _outbox) = setup();
         let (reply, _answer) = mpsc::channel();
-        let late = host.wait_for_start(reply);
+        let late = host.wait_for_start(reply, None);
         host.abandon_start(late);
         let (reply, _pending) = mpsc::channel();
-        host.wait_for_start(reply);
+        host.wait_for_start(reply, None);
         host.receive(started("late", Some(late))).unwrap();
         // `stop` would end the tab the second `start` asked for.
         assert!(!host.take_outgoing().contains(&ToExtension::stop()));
@@ -2692,7 +2880,7 @@ mod tests {
     fn an_error_cut_inside_a_word_is_redacted_whole() {
         let (_tmp, _paths, mut host, _outbox) = setup();
         let (reply, answer) = mpsc::channel();
-        host.wait_for_start(reply);
+        host.wait_for_start(reply, None);
         // A token across the cut, in text with nowhere to cut between words.
         let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
         let error = format!("{}/{secret}", "x.".repeat((MAX_FORWARDED_ERROR - 12) / 2));

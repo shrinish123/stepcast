@@ -102,6 +102,8 @@
   // is reported when the person leaves it, sends it (a chat box cleared after
   // Enter), acts elsewhere, leaves the page, or pauses this long.
   const EDIT_PAUSE_MS = 1500;
+  // How long a disarm waits for the worker to answer what was sent before it.
+  const FLUSH_WAIT_MS = 1000;
 
   const TEXT_INPUT =
     'input:not([type]),input[type=text],input[type=email],input[type=password],input[type=search],' +
@@ -221,16 +223,24 @@
     post(report);
   }
 
+  /**
+   * Sends not answered yet. The worker answers each once it has taken it,
+   * so a disarm that waits for them knows its last steps have arrived.
+   */
+  const unanswered = new Set();
+
   /** Sends a message to the service worker; one that says the tab is not recorded disarms. */
   function post(message) {
     const armsAtSend = arms;
     try {
-      runtime.sendMessage({ ...message, protocol: PROTOCOL }).then(
+      const sending = runtime.sendMessage({ ...message, protocol: PROTOCOL }).then(
         (reply) => {
           if (reply?.recording === false && arms === armsAtSend) stop();
         },
         () => {},
       );
+      unanswered.add(sending);
+      sending.finally(() => unanswered.delete(sending));
     } catch {
       // The extension was reloaded; this copy can never send again.
       disarm();
@@ -869,10 +879,22 @@
     fieldWatcher = null;
   }
 
-  /** Reports typing not yet reported, then stops listening. */
+  /**
+   * Reports typing not yet reported, then stops listening. Resolves once the
+   * worker has answered every message sent so far, these last ones too, or
+   * after FLUSH_WAIT_MS: src/recorder.js ends the session after that.
+   */
   function disarm() {
     if (live() && controller) flushTyping();
     stop();
+    if (unanswered.size === 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      const timer = setTimeout(resolve, FLUSH_WAIT_MS);
+      Promise.all(unanswered).then(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
   }
 
   globalThis.__stepcast = { live, arm, disarm };

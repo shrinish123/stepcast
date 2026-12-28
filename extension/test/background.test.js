@@ -396,10 +396,23 @@ test('the popup is told which tabs are recording', async () => {
   const status = await worker.onPopupMessage({ popup: 'status' });
   assert.equal(status.connected, true);
   assert.equal(status.recording, true);
-  assert.deepEqual(status.tabs, [{ id: 2, title: 'Board', url: 'https://app.test/board', video: false, debugger: true, redact: true }]);
+  assert.deepEqual(status.tabs, [{ id: 2, title: 'Board', url: 'https://app.test/board', video: false, videoFailure: null, debugger: true, redact: true }]);
   // A recorded tab that just closed is left out.
   browser.tabs = [];
   assert.deepEqual((await worker.onPopupMessage({ popup: 'status' })).tabs, []);
+});
+
+test('the popup is told why a video asked for could not start', async () => {
+  const worker = await startWorker();
+  browser.chrome.runtime.sendMessage = async (message) => {
+    browser.documentMessages.push(message);
+    return message.type === 'start' ? { ok: false, error: 'this Chrome cannot encode WebM video' } : undefined;
+  };
+  await worker.onPopupMessage({ popup: 'start', tabId: 2, video: true });
+  const [tab] = (await worker.onPopupMessage({ popup: 'status' })).tabs;
+  assert.equal(tab.video, false);
+  assert.equal(tab.videoFailure, 'could not start: this Chrome cannot encode WebM video');
+  await worker.recorder.stopAll();
 });
 
 test('popup requests get replies, page messages do not', async () => {
@@ -529,20 +542,68 @@ test('a host from before the protocol, which never answers the hello, records no
   browser.hostProtocol = null;
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
   const worker = await startWorker();
-  const { NO_HOST_HELLO } = await import('../src/native-host.js');
-  const started = worker.onHostMessage({ type: 'start', request: 3 });
-  // The start waits for the hello a moment, as a host just started may still answer.
-  while (worker.host.helloWaiters.length === 0) await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(worker.host.helloWaiters.length, 1);
-  assert.deepEqual(port().types(), ['hello']);
-  t.mock.timers.tick(2000);
-  await started;
-  // The old host passes the error on to `stepcast start`.
+  const { NO_HOST_HELLO, HOST_HELLO_WAIT_MS, HOST_NOT_ANSWERED } = await import('../src/native-host.js');
+  // A start the host forwards is decided at once, with no timer: a host of
+  // this protocol answers the hello before it forwards any start.
+  await worker.onHostMessage({ type: 'start', request: 3 });
+  assert.equal(worker.host.helloWaiters.length, 0);
   assert.deepEqual(port().posted.at(-1), { type: 'error', error: NO_HOST_HELLO, request: 3 });
   assert.match(NO_HOST_HELLO, /stepcast app is older than this extension/);
   assert.equal(worker.recorder.recording, false);
-  assert.equal((await worker.onPopupMessage({ popup: 'status' })).mismatch, NO_HOST_HELLO);
+  // The popup meanwhile says the app has not answered yet, not that it is old.
+  const early = await worker.onPopupMessage({ popup: 'status' });
+  assert.equal(early.mismatch, null);
+  assert.equal(early.waiting, HOST_NOT_ANSWERED);
+  t.mock.timers.tick(HOST_HELLO_WAIT_MS);
+  const late = await worker.onPopupMessage({ popup: 'status' });
+  assert.equal(late.mismatch, NO_HOST_HELLO);
+  assert.equal(late.waiting, null);
   assert.deepEqual(await worker.onPopupMessage({ popup: 'start', tabId: 2 }), { ok: false, error: NO_HOST_HELLO });
+});
+
+test('a host slow to answer its hello is not blamed by a start it forwards after answering', async (t) => {
+  browser.hostProtocol = null;
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  const worker = await startWorker();
+  // Its hello comes well past the 2 s the extension used to wait.
+  t.mock.timers.tick(5000);
+  port().deliver({ type: 'hello', protocol: PROTOCOL, version: '0.1.0' });
+  assert.equal((await worker.onPopupMessage({ popup: 'status' })).waiting, null);
+  t.mock.timers.reset();
+  await worker.onHostMessage({ type: 'start', request: 7 });
+  assert.ok(port().types().includes('session-start'));
+  assert.ok(!port().posted.some((message) => message.type === 'error'));
+  await worker.recorder.stopAll();
+});
+
+test('a popup start waits for a host still starting and records once it answers', async (t) => {
+  browser.hostProtocol = null;
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  const worker = await startWorker();
+  const started = worker.onPopupMessage({ popup: 'start', tabId: 2 });
+  while (worker.host.helloWaiters.length === 0) await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(3000);
+  port().deliver({ type: 'hello', protocol: PROTOCOL, version: '0.1.0' });
+  t.mock.timers.reset();
+  assert.deepEqual(await started, { ok: true });
+  await worker.recorder.stopAll();
+});
+
+test('the on-disk protocol is read from the real messages.js, and as leniently as the Rust guard', async () => {
+  const worker = await startWorker();
+  const real = readFileSync(new URL('../src/messages.js', import.meta.url), 'utf8');
+  assert.equal(worker.parseProtocol(real), PROTOCOL);
+  for (const line of ['export const PROTOCOL = 3 ;', 'export const PROTOCOL = 3; ', '  export const PROTOCOL = 3;', 'export const PROTOCOL = 3;\r']) {
+    assert.equal(worker.parseProtocol(`// head\n${line}\n// tail`), 3, JSON.stringify(line));
+  }
+  assert.equal(worker.parseProtocol('export const PROTOCOL = three;'), null);
+});
+
+test('files on disk with a space before the semicolon are still checked', async () => {
+  browser.files['src/messages.js'] = `export const PROTOCOL = ${PROTOCOL + 1} ;\n`;
+  const worker = await startWorker();
+  await worker.onHostMessage({ type: 'start', request: 9 });
+  assert.deepEqual(port().posted.at(-1), { type: 'error', error: worker.workerMismatch(PROTOCOL + 1), request: 9 });
 });
 
 test('a host of another protocol records nothing, and the popup says which side to update', async () => {

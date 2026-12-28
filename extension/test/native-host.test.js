@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
 import { PROTOCOL } from '../src/messages.js';
-import { HOST_HELLO_WAIT_MS, MAX_MESSAGE_UNITS, NO_HOST_HELLO, NativeHost, fitsHost, hostMismatch } from '../src/native-host.js';
+import { HOST_HELLO_WAIT_MS, HOST_NOT_ANSWERED, MAX_MESSAGE_UNITS, NO_HOST_HELLO, NativeHost, fitsHost, hostMismatch } from '../src/native-host.js';
 
 test('messages too large for the host are refused', () => {
   assert.equal(fitsHost({ type: 'shot', data: 'x'.repeat(100) }), true);
@@ -232,6 +232,31 @@ test('a host that has not answered the hello in time is older than the field', a
   // Its hello, should it come late after all, settles it.
   ports[0].deliver({ type: 'hello', protocol: PROTOCOL, version: '0.1.0' });
   assert.equal(await host.whyIncompatible(), null);
+});
+
+test('a forwarded start is decided by whether the hello came, with no wait', async () => {
+  const { host } = newHost();
+  host.connect();
+  assert.equal(host.waiting, true);
+  assert.equal(await host.whyIncompatible({ forwarded: true }), NO_HOST_HELLO);
+  assert.equal(host.helloWaiters.length, 0);
+  ports[0].deliver({ type: 'hello', protocol: PROTOCOL, version: '0.1.0' });
+  assert.equal(host.waiting, false);
+  assert.equal(await host.whyIncompatible({ forwarded: true }), null);
+  ports[0].deliver({ type: 'hello', protocol: PROTOCOL + 1, version: '0.3.0' });
+  assert.equal(await host.whyIncompatible({ forwarded: true }), hostMismatch(PROTOCOL + 1));
+});
+
+test('the popup waits long enough for a host slow to start', (t) => {
+  const { host } = newHost();
+  host.connect();
+  assert.ok(HOST_HELLO_WAIT_MS >= 10000, 'a debug binary on a busy machine can take over 2 s');
+  t.mock.timers.tick(5000);
+  assert.equal(host.mismatch, null);
+  assert.equal(host.waiting, true);
+  assert.match(HOST_NOT_ANSWERED, /has not answered yet/);
+  ports[0].exit();
+  assert.equal(host.waiting, false, 'nothing connected: nothing to wait for');
 });
 
 test('a start waiting for the hello goes on as soon as it comes, or the connection ends', async () => {
