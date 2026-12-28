@@ -17,6 +17,14 @@
 //! left out of what is written (a Font Awesome licence comment, Heroicons'
 //! `data-slot`), as they show nothing.
 //!
+//! Text is kept in `<text>` and its `<tspan>`s, and only there: the text
+//! of each `<text>` is read whole, as it shows, by the text pass
+//! ([`Redactor::redact_text`]), and written out redacted. If that masks
+//! anything and the text is in pieces (around `<tspan>`s or comments), it
+//! is all written into the first piece and the others are emptied, so no
+//! token split across them shows. Its characters may be XML's five
+//! references, but no other reference and no CDATA section.
+//!
 //! `<title>` and `<desc>` are left out too, with their text. Numbers are
 //! kept as the drawing they are, whatever their digits (`x="0.4111…"`, a
 //! `viewBox` of four spaced numbers), but for a number of 13 or more integer
@@ -24,7 +32,7 @@
 //!
 //! Anything else drops the asset, and the replay shows an empty box, as for
 //! any asset that did not come: text (any non-blank character between
-//! tags), `<text>`, `<style>`, `<script>`, `<title>`, `<foreignObject>` or
+//! tags) outside a `<text>`, `<style>`, `<script>`, `<title>`, `<foreignObject>` or
 //! any element not listed, an attribute not listed (event handlers, unknown
 //! names, other case), a value that does not parse, a number of 13 or more
 //! integer digits (a card number is no coordinate), a CDATA section, a
@@ -36,10 +44,11 @@
 //! in the asset's size whatever it holds.
 
 use super::Redactor;
+use serde_json::Value;
 use std::collections::HashSet;
 
 /// The elements an SVG asset may hold.
-const ELEMENTS: [&str; 19] = [
+const ELEMENTS: [&str; 21] = [
     "svg",
     "g",
     "path",
@@ -59,6 +68,8 @@ const ELEMENTS: [&str; 19] = [
     "stop",
     "pattern",
     "image",
+    "text",
+    "tspan",
 ];
 
 /// How deep elements may nest.
@@ -249,6 +260,9 @@ enum Kind {
     Keyword(&'static [&'static str]),
     /// A plain name (or names) the text pass leaves as it is.
     Name,
+    /// Font family names, quoted or not, apart by commas, that the text
+    /// pass leaves as they are.
+    Families,
     /// `#id` the text pass leaves as it is; on `<image>` also a binary data: image.
     Href,
     Style,
@@ -268,7 +282,32 @@ fn attribute_kind(name: &str) -> Option<Kind> {
         | "opacity" | "fill-opacity" | "stroke-opacity" | "stop-opacity" | "pathLength" | "refX" | "refY" => {
             Length
         }
-        "points" | "stroke-dasharray" => Numbers,
+        "points" | "stroke-dasharray" | "dx" | "dy" | "rotate" => Numbers,
+        "font-size" | "letter-spacing" | "word-spacing" | "textLength" => Length,
+        "font-family" => Families,
+        "font-weight" => Keyword(&[
+            "normal", "bold", "bolder", "lighter", "100", "200", "300", "400", "500", "600", "700", "800",
+            "900", "inherit",
+        ]),
+        "font-style" => Keyword(&["normal", "italic", "oblique", "inherit"]),
+        "text-anchor" => Keyword(&["start", "middle", "end", "inherit"]),
+        "dominant-baseline" | "alignment-baseline" => Keyword(&[
+            "auto",
+            "baseline",
+            "middle",
+            "central",
+            "hanging",
+            "alphabetic",
+            "ideographic",
+            "mathematical",
+            "text-top",
+            "text-bottom",
+            "text-before-edge",
+            "text-after-edge",
+            "inherit",
+        ]),
+        "lengthAdjust" => Keyword(&["spacing", "spacingAndGlyphs"]),
+        "xml:space" => Keyword(&["default", "preserve"]),
         "viewBox" => ViewBox,
         "d" => Path,
         "transform" | "gradientTransform" | "patternTransform" => Transform,
@@ -516,7 +555,7 @@ fn numbers(text: &str, letters: &[u8]) -> Option<usize> {
 /// One number or length (`12`, `-1.5e-3`, `24px`, `50%`), or `auto`.
 fn is_length(value: &str) -> bool {
     let value = value.trim();
-    if value == "auto" || value == "inherit" {
+    if matches!(value, "auto" | "inherit" | "normal") {
         return true;
     }
     let number = ["px", "em", "ex", "pt", "pc", "cm", "mm", "in", "%"]
@@ -581,6 +620,17 @@ impl Redactor {
     /// An SVG asset written out again from its allowlisted parts, or `None`
     /// to drop it (see the [module docs](self)).
     pub(super) fn sanitize_svg(&mut self, svg: &str) -> Option<String> {
+        // The text pass counts what it masks in a `<text>`, which a dropped
+        // asset does not show.
+        let count = self.count;
+        let out = self.svg_written(svg);
+        if out.is_none() {
+            self.count = count;
+        }
+        out
+    }
+
+    fn svg_written(&mut self, svg: &str) -> Option<String> {
         let mut scan = Scanner::new(svg.strip_prefix('\u{feff}').unwrap_or(svg));
         let mut out = String::with_capacity(svg.len());
         scan.whitespace();
@@ -590,15 +640,26 @@ impl Redactor {
         }
         let mut stack: Vec<&str> = Vec::new();
         let mut seen_root = false;
+        // The `<text>` open, if one is: where it is in `out`, and its text so
+        // far, each piece with where it goes after that.
+        let mut text: Option<(usize, Vec<(usize, String)>)> = None;
         loop {
-            let blank = scan.whitespace();
-            if !stack.is_empty() {
-                out.push_str(blank);
+            if let Some((start, pieces)) = &mut text {
+                let end = scan.rest().find('<').map_or(scan.text.len(), |len| scan.at + len);
+                if end > scan.at {
+                    pieces.push((out.len() - *start, decode(&scan.text[scan.at..end])?));
+                    scan.at = end;
+                }
+            } else {
+                let blank = scan.whitespace();
+                if !stack.is_empty() {
+                    out.push_str(blank);
+                }
             }
             match scan.peek() {
                 None => break,
                 Some(b'<') => {}
-                // Text: no element kept holds any.
+                // Text: only a `<text>` holds any.
                 Some(_) => return None,
             }
             if scan.eat("<!--") {
@@ -610,6 +671,10 @@ impl Redactor {
                 scan.whitespace();
                 if !scan.eat(">") || stack.pop() != Some(name) {
                     return None;
+                }
+                if name == "text" {
+                    let (start, pieces) = text.take()?;
+                    self.svg_text_written(&mut out, start, pieces);
                 }
                 out.push_str("</");
                 out.push_str(name);
@@ -632,6 +697,10 @@ impl Redactor {
             if !ELEMENTS.contains(&name) || (!seen_root && name != "svg") || stack.len() >= MAX_DEPTH {
                 return None;
             }
+            // A `<text>` holds text and `<tspan>`s; a `<tspan>` is in one.
+            if text.is_some() != (name == "tspan") {
+                return None;
+            }
             seen_root = true;
             let attributes = self.svg_attributes(&mut scan, name)?;
             out.push('<');
@@ -648,11 +717,35 @@ impl Redactor {
             } else if scan.eat(">") {
                 out.push('>');
                 stack.push(name);
+                if name == "text" {
+                    text = Some((out.len(), Vec::new()));
+                }
             } else {
                 return None;
             }
         }
         (seen_root && stack.is_empty()).then_some(out)
+    }
+
+    /// Writes the text of the `<text>` at `start` in `out` into it: its
+    /// `pieces`, each with where it goes after `start`, read whole by the
+    /// text pass. If that changes anything, the first piece holds it all.
+    fn svg_text_written(&mut self, out: &mut String, start: usize, mut pieces: Vec<(usize, String)>) {
+        let whole: String = pieces.iter().map(|(_, piece)| piece.as_str()).collect();
+        let redacted = self.redact_text(&whole);
+        if redacted != whole {
+            for (at, (_, piece)) in pieces.iter_mut().enumerate() {
+                *piece = if at == 0 { redacted.clone() } else { String::new() };
+            }
+        }
+        let tail = out.split_off(start);
+        let mut last = 0;
+        for (at, piece) in pieces {
+            out.push_str(&tail[last..at]);
+            out.push_str(&encode(&piece));
+            last = at;
+        }
+        out.push_str(&tail[last..]);
     }
 
     /// The `<?xml …?>` declaration: only `version`, `encoding` and
@@ -713,7 +806,11 @@ impl Redactor {
             if name.starts_with("data-") {
                 continue;
             }
-            let kind = attribute_kind(name)?;
+            let kind = match (element, name) {
+                // A list, a position for each character.
+                ("text" | "tspan", "x" | "y") => Kind::Numbers,
+                _ => attribute_kind(name)?,
+            };
             // An <image>'s data: picture, written out without its metadata.
             if matches!(kind, Kind::Href) && element == "image" && value.starts_with("data:") {
                 kept.push(Attribute {
@@ -735,7 +832,7 @@ impl Redactor {
             Kind::Length => is_length(value),
             Kind::Numbers => value.trim() == "none" || numbers(value, &[]).is_some_and(|n| n > 0),
             Kind::ViewBox => numbers(value, &[]) == Some(4),
-            Kind::Path => numbers(value, b"MmZzLlHhVvCcSsQqTtAa").is_some(),
+            Kind::Path => is_path_data(value),
             Kind::Transform => is_transform(value),
             Kind::Paint => {
                 let value = value.trim();
@@ -763,6 +860,20 @@ impl Redactor {
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b' ' | b'.' | b':'))
                     && self.svg_unchanged(value)
+            }
+            Kind::Families => {
+                value.split(',').all(|family| {
+                    let family = family.trim();
+                    let name = family
+                        .strip_prefix('"')
+                        .and_then(|f| f.strip_suffix('"'))
+                        .or_else(|| family.strip_prefix('\'').and_then(|f| f.strip_suffix('\'')))
+                        .unwrap_or(family);
+                    !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b' '))
+                }) && self.svg_unchanged(value)
             }
             Kind::Href => self.svg_fragment(value),
             Kind::Style => self.svg_style_fits(value, element),
@@ -830,6 +941,71 @@ fn data_image(value: &str) -> Option<String> {
     };
     let clean = super::image::without_metadata(&bytes, mime)?;
     Some(format!("data:image/{kind};base64,{}", STANDARD.encode(clean)))
+}
+
+/// The letters of SVG path data's commands.
+const PATH_COMMANDS: &[u8] = b"MmZzLlHhVvCcSsQqTtAa";
+
+/// Whether an attribute value is only path data: numbers of at most
+/// [`MAX_INTEGER_DIGITS`] integer digits, separators and path commands.
+pub(super) fn is_path_data(value: &str) -> bool {
+    numbers(value, PATH_COMMANDS).is_some()
+}
+
+/// What the text pass reads as one in an SVG element of the page: the text
+/// of a `<text>`, `<tspan>` or `<textPath>`.
+fn holds_svg_text(tag_name: &str) -> bool {
+    ["text", "tspan", "textpath"]
+        .iter()
+        .any(|name| tag_name.eq_ignore_ascii_case(name))
+}
+
+impl Redactor {
+    /// The path data (`d`) of an inline SVG element in the page, which
+    /// [`is_path_data`]: a shape, not text, so token shapes are not looked
+    /// for in it (they found some in long paths), but values seen before
+    /// are. A `d` that is anything else gets the text pass.
+    pub(super) fn svg_path_data(&mut self, d: String) -> String {
+        self.around_memory(&d, |_, _| None).unwrap_or(d)
+    }
+
+    /// The children of an element `out` of the page, each redacted already:
+    /// in an SVG `<text>`, `<tspan>` or `<textPath>`, its text nodes are read
+    /// again as one, as they show. A CDATA section between two, which the
+    /// replay empties, or a script that split the text, leaves a token in
+    /// pieces the text pass read apart. If reading them whole masks more,
+    /// the first text node holds it all and the others are emptied.
+    pub(super) fn svg_text_read_whole(&mut self, out: &serde_json::Map<String, Value>, children: &mut Value) {
+        let Value::Array(children) = children else {
+            return;
+        };
+        if !out
+            .get("tagName")
+            .and_then(Value::as_str)
+            .is_some_and(holds_svg_text)
+        {
+            return;
+        }
+        let is_text = |child: &Value| child.get("type").and_then(Value::as_u64) == Some(super::TEXT_NODE);
+        if children.iter().filter(|child| is_text(child)).count() < 2 {
+            return;
+        }
+        let whole: String = children
+            .iter()
+            .filter(|child| is_text(child))
+            .filter_map(|child| child.get("textContent").and_then(Value::as_str))
+            .collect();
+        let count = self.count;
+        let redacted = self.redact_text(&whole);
+        if redacted == whole {
+            self.count = count;
+            return;
+        }
+        let mut first = Some(redacted);
+        for child in children.iter_mut().filter(|child| is_text(child)) {
+            child["textContent"] = Value::String(first.take().unwrap_or_default());
+        }
+    }
 }
 
 #[cfg(test)]

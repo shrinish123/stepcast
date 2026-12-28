@@ -180,6 +180,28 @@ fn css_unescape(text: &str) -> std::borrow::Cow<'_, str> {
     })
 }
 
+/// CSS text with only its escapes of letters, digits, `-` and `_` read
+/// (`\53 K` is `SK`): those mean the same written plainly, in a string or a
+/// name, and the rest of the CSS is left as it is.
+fn css_unescape_plain(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\\') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    CSS_ESCAPE.replace_all(text, |caps: &regex::Captures| {
+        let read = match (caps.get(1), caps.get(2)) {
+            (Some(hex), _) => u32::from_str_radix(hex.as_str(), 16)
+                .ok()
+                .and_then(char::from_u32),
+            (_, Some(c)) => c.as_str().chars().next(),
+            _ => None,
+        };
+        match read {
+            Some(c) if c.is_alphanumeric() || matches!(c, '-' | '_') => c.to_string(),
+            _ => caps[0].to_string(),
+        }
+    })
+}
+
 /// `image-set(…)`, whose images can be plain strings; group 1 is what is in it.
 static IMAGE_SET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:-webkit-)?image-set\(((?:[^()]|\([^()]*\))*)\)").expect("image-set pattern is valid")
@@ -1024,7 +1046,10 @@ impl Redactor {
                 if marked {
                     page.mark_select_around(id);
                 }
-                let children = self.replay_children(page, node.remove("childNodes"), id);
+                let mut children = self.replay_children(page, node.remove("childNodes"), id);
+                if !page.masked(id) && !page.in_editor(id) {
+                    self.svg_text_read_whole(&out, &mut children);
+                }
                 out.insert("childNodes".into(), children);
             }
             TEXT_NODE => {
@@ -1237,6 +1262,7 @@ impl Redactor {
                 Some(url)
             }
             _ if URL_ATTRIBUTES.contains(&name) => Some(self.url_changed(&text).unwrap_or(text)),
+            (_, "d") if svg::is_path_data(&text) => Some(self.svg_path_data(text)),
             _ => {
                 // `data-api-key` is read as the key `api-key`.
                 let key = name.strip_prefix("data-").unwrap_or(name);
@@ -1410,8 +1436,24 @@ impl Redactor {
         }
         let strings_redacted = spliced.apply(current).or(urls_redacted);
         let current = strings_redacted.as_deref().unwrap_or(css);
-        self.around_memory(current, |r, text| r.token_shapes_masked(text))
-            .or(strings_redacted)
+        let shapes_masked = self
+            .around_memory(current, |r, text| r.token_shapes_masked(text))
+            .or(strings_redacted);
+        // A token written with escapes (`\73 k_live_…`) shows as itself.
+        let current = shapes_masked.as_deref().unwrap_or(css);
+        self.css_escapes_read(current).or(shapes_masked)
+    }
+
+    /// `css` with the escapes of letters and digits read, if the token
+    /// shapes and values seen before then mask more in it; `None` otherwise.
+    /// Only then is the CSS written so, which can change what an escaped
+    /// selector matches (`.\31 0`), but never shows more.
+    fn css_escapes_read(&mut self, css: &str) -> Option<String> {
+        let read = css_unescape_plain(css);
+        if read == css {
+            return None;
+        }
+        self.around_memory(&read, |r, text| r.token_shapes_masked(text))
     }
 
     /// Notes the URLs `css` shows something from, as the page reads them
@@ -2277,10 +2319,26 @@ mod tests {
         let (mut fast, mut slow) = (Redactor::new(), Redactor::new());
         fast.memory_first_only = true;
         slow.memory_first_only = true;
+        // But for a token written with escapes, now read (issue #66): there
+        // only more is masked.
+        let mut stronger = 0;
         for css in &corpus {
-            assert_eq!(fast.redact_css(css), slow.redact_css_as_before(css), "{css:?}");
-            assert_eq!(fast.count(), slow.count(), "{css:?}");
+            let (fast_before, slow_before) = (fast.count(), slow.count());
+            let (now, was) = (fast.redact_css(css), slow.redact_css_as_before(css));
+            let (fast_masks, slow_masks) = (fast.count() - fast_before, slow.count() - slow_before);
+            if now == was {
+                assert_eq!(fast_masks, slow_masks, "{css:?}");
+                continue;
+            }
+            assert!(
+                css.contains('\\')
+                    && now.matches(MASK).count() > was.matches(MASK).count()
+                    && fast_masks > slow_masks,
+                "{css:?}\nnow {now:?}\nwas {was:?}"
+            );
+            stronger += 1;
         }
+        eprintln!("css corpus: {stronger} of {} masked more", corpus.len());
     }
 
     #[test]
