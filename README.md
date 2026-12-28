@@ -617,7 +617,11 @@ Limits:
   scripts, so it changes nothing the page sees, except two attributes it sets
   while it records and takes off at the stop: `data-stepcast-mask` on what a
   masked `<slot>` shows, and `data-stepcast-slot-host` on a shadow host whose
-  default slot is masked. Stylesheet rules that page
+  default slot is masked. Page code that saves `innerHTML` or clones nodes
+  while the recording runs keeps those attributes in its copy, and a page's
+  own MutationObserver sees them being set and taken off. Closed shadow
+  roots cannot be seen from outside, so what their slots show is not
+  masked; mark the slotted elements or the component itself. Stylesheet rules that page
   scripts insert (CSS-in-JS libraries do) are picked up by checking the page's
   stylesheets every two seconds, when their number of top-level rules
   changes; a rule replaced in place, rules inside `@media` blocks, and
