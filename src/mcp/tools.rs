@@ -951,7 +951,7 @@ pub fn definitions() -> Vec<ToolDef> {
                  `navigation`: open, back, forward or reload, and `source` when Chrome said how the \
                  tab got to a new page (typed, link, form, bookmark, redirect, reload or \
                  back-forward); it has no element, and `via` lists \
-                 the addresses it passed on its way, when a redirect took it on. Other page changes of \
+                 the addresses a redirect passed. Other page changes of \
                  the tab in a row (redirects, route changes a click made) share one navigation item: \
                  `url` is the last page and, when it stands for more than one, `count` says how many \
                  and `first_url` is the first page. t_ms is the time since the session started. \
