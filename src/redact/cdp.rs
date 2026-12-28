@@ -492,7 +492,10 @@ fn worker_console_text(r: &mut Redactor, text: &str) -> Option<String> {
                     None => continue,
                 }
             }
-            None if i > 0 && says_what_happened(label) && reads_as_value_after_a_word(&value) => {
+            None if i > 0
+                && (says_what_happened(label) || labels_after_a_name(label))
+                && reads_as_value_after_a_word(&value) =>
+            {
                 match name_in_word(word(i - 1)) {
                     Some(name) => {
                         between = true;
@@ -919,6 +922,22 @@ fn says_what_happened(word: &str) -> bool {
             || ["sent", "set", "reset", "got"]
                 .iter()
                 .any(|known| word.eq_ignore_ascii_case(known)))
+}
+
+/// Whether a word is one of letters that labels what comes after it
+/// (`expired:`, `hash=`), as a word between a secret's name and its value
+/// does (`token expired: abc123…`), but not one that labels something else
+/// about it (`token error: invalid_grant`, `token scope: read_all`).
+fn labels_after_a_name(word: &str) -> bool {
+    const OTHER: [&str; 16] = [
+        "error", "errors", "status", "reason", "message", "type", "kind", "state", "mode", "result", "code",
+        "scope", "url", "path", "endpoint", "name",
+    ];
+    let bare = word.trim_end_matches([':', '=']);
+    bare.len() < word.len()
+        && (2..=16).contains(&bare.len())
+        && bare.bytes().all(|b| b.is_ascii_alphabetic())
+        && !OTHER.iter().any(|other| bare.eq_ignore_ascii_case(other))
 }
 
 /// Whether a word, read a word away from a secret's name, can be nothing
@@ -1885,6 +1904,7 @@ mod tests {
             ("token refreshed abc123def456", "token refreshed [redacted]"),
             ("token refreshed abc123\u{2026}", "token refreshed [redacted]"),
             ("otp sent: 482913", "otp sent: [redacted]"),
+            ("token expired: abc123def456", "token expired: [redacted]"),
             ("OTP generated 482913 for ana", "OTP generated [redacted] for ana"),
             (
                 "api_key rotated sk_live_51Hxyz0123456789abcd",
@@ -1942,6 +1962,11 @@ mod tests {
             "token refreshed 2026-12-28T10:00:00Z",
             "otp sent to ana",
             "otp sent: check your phone",
+            "token expired: please sign in again",
+            "token type: Bearer",
+            "token error: invalid_grant",
+            "token length: 32",
+            "token issued: 2026-12-28T10:00:00Z",
             "password required 8chars",
             "password expired 2026-12-01",
             "User entered wrong password 3 times",
