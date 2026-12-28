@@ -2653,6 +2653,34 @@ mod tests {
     }
 
     #[test]
+    fn a_start_being_written_that_was_answered_before_the_host_got_stuck_gets_its_answer() {
+        let (_tmp, host, _server, socket) = blocked_fixture();
+        let client = thread::spawn(move || {
+            request(
+                &socket,
+                &ControlRequest::Start {
+                    url_match: None,
+                    video: false,
+                    redact: true,
+                },
+            )
+            .unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !host.lock().unwrap().waiting.has_starts() {
+            assert!(Instant::now() < deadline, "start never waited");
+            thread::sleep(Duration::from_millis(5));
+        }
+        // The extension answers, and then the host is stuck past the wait.
+        let (release, holder) = hold_host_lock(&host, |host| {
+            host.waiting.answer_every_start(&ControlResponse::ok());
+        });
+        assert_eq!(client.join().unwrap(), ControlResponse::ok());
+        release.send(()).unwrap();
+        holder.join().unwrap();
+    }
+
+    #[test]
     fn giving_up_takes_the_answer_under_the_flag_lock() {
         let gave_up = GiveUp::default();
         let flag = gave_up.0.clone();
