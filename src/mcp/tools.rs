@@ -652,7 +652,7 @@ impl Tools {
             // as the step found it when none was taken.
             (None, Some(step)) => {
                 let items = view::steps(&loaded);
-                let item = &items[view::step_item(&items, step)?];
+                let item = &items[view::step_item(&items, step, loaded.recording.totals.timeline_omitted)?];
                 let shot = item["screenshot"]
                     .as_u64()
                     .and_then(|i| loaded.screenshots.get(i as usize));
