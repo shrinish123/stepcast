@@ -830,6 +830,8 @@ impl Redactor {
             let aws = holds_aws_key_id(params) || cut_in_aws_key_id(method, params);
             let was = r.aws_event;
             r.aws_event = was || aws;
+            // A console call is read as it came, and masked last.
+            let console = cdp::console_plan(method, params);
             let verdict = cdp::redact(r, method, params);
             r.aws_event = was;
             if aws && verdict == Verdict::Keep {
@@ -840,8 +842,10 @@ impl Redactor {
             if method == "Log.entryAdded" && verdict == Verdict::Keep {
                 cdp::worker_console_entry(r, params);
             }
-            if verdict == Verdict::Keep {
-                cdp::late_console_entry(r, method, params);
+            if verdict == Verdict::Keep
+                && let Some(console) = console
+            {
+                cdp::late_console_entry(r, method, params, console);
             }
             verdict
         })

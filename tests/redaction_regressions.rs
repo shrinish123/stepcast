@@ -792,8 +792,9 @@ fn worker_console_shapes_from_issue_105() {
     }
 }
 
-/// Review of #129: ordinary worker log lines (auth libraries, the AWS SDK,
-/// WebSocket close codes, seeding) that main keeps are kept.
+/// Review of #129: ordinary log lines (auth libraries, the AWS SDK, Prisma,
+/// Socket.IO and WebSocket close codes, Next.js, seeding) that main keeps
+/// are kept, in a worker's console text and in a page's console call.
 #[test]
 fn ordinary_worker_lines_from_review_129_are_kept() {
     for line in include_str!("fixtures/worker_ordinary_lines.txt").lines() {
@@ -802,6 +803,8 @@ fn ordinary_worker_lines_from_review_129_are_kept() {
         let _ = redactor.redact_cdp_event("Log.entryAdded", &mut params);
         assert_eq!(params["entry"]["text"], line);
         assert_eq!(redactor.count(), 0, "{line}");
+        let out = console(json!([string_arg(line)]));
+        assert_eq!(out["args"][0]["value"], line);
     }
 }
 
@@ -826,9 +829,20 @@ fn page_console_shapes_from_review_129() {
             .unwrap()
             .iter()
             .map(|arg| {
-                arg["value"]
-                    .as_str()
-                    .map_or_else(|| arg["value"].to_string(), str::to_string)
+                // An object shows its description, and its preview is
+                // masked with it.
+                let shown = if arg.get("value").is_some() {
+                    &arg["value"]
+                } else {
+                    &arg["description"]
+                };
+                if arg
+                    .get("preview")
+                    .is_some_and(|preview| preview.to_string().contains("hunter2"))
+                {
+                    return "preview shows hunter2".to_string();
+                }
+                shown.as_str().map_or_else(|| shown.to_string(), str::to_string)
             })
             .collect()
     };
@@ -890,12 +904,49 @@ fn page_console_shapes_from_review_129() {
         (vec![json!("code"), json!("482913")], vec![1]),
         (vec![json!("seed"), json!(seed)], vec![1]),
         (vec![json!("basic"), json!("YW5hOmh1bnRlcjI=")], vec![1]),
+        // Review of #129, round 2: the call is read as it came, so the
+        // argument main masks after `token` does not hide the token.
+        (
+            vec![json!("token"), json!("refreshed"), json!("abc123def456")],
+            vec![1, 2],
+        ),
+        (
+            vec![json!("authorization:"), json!("Bearer"), json!("abc123def456")],
+            vec![1, 2],
+        ),
+        (vec![json!("Bearer"), json!("abc123def456")], vec![1]),
+        (
+            vec![
+                json!("user %s logged in with password %s"),
+                json!({"type": "object", "className": "Object", "description": "Object",
+                    "preview": {"type": "object", "description": "Object", "overflow": false,
+                        "properties": [{"name": "name", "type": "string", "value": "ana"}]}}),
+                json!("hunter2"),
+            ],
+            vec![2],
+        ),
+        (
+            vec![
+                json!("creds"),
+                json!({"type": "object", "className": "Array", "description": "Array", "subtype": "array",
+                    "preview": {"type": "object", "description": "Array", "overflow": false, "subtype": "array",
+                        "properties": [{"name": "0", "type": "string", "value": "ana"},
+                            {"name": "1", "type": "string", "value": "hunter2"}]}}),
+            ],
+            vec![1],
+        ),
     ] {
         let out = call(&args);
         let values = shown(&out);
         for (i, value) in values.iter().enumerate() {
             if masked.contains(&i) {
-                assert_eq!(value, MASK, "{args:?} => {values:?}");
+                // A string, a number or an object without a preview masked
+                // whole; an object's preview masked where it showed it.
+                let object = args[i].get("preview").is_some();
+                assert!(
+                    value == MASK || (object && value != "preview shows hunter2"),
+                    "{args:?} => {values:?}"
+                );
             } else {
                 assert_ne!(value, MASK, "{args:?} => {values:?}");
             }
@@ -914,6 +965,12 @@ fn page_console_shapes_from_review_129() {
         vec![json!("creds"), json!("provider"), json!("aws_sso")],
         vec![json!("seed"), json!("data for every user")],
         vec![json!("basic"), json!("auth")],
+        vec![json!("[auth] code 1006 abnormal closure")],
+        vec![json!("Your code 2048 lines long")],
+        vec![json!("token fetched 2001")],
+        vec![json!(
+            "InvalidSignatureException: Signature expired: 20261228T101500Z"
+        )],
     ] {
         let out = call(&args);
         assert!(
