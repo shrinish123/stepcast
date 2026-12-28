@@ -532,6 +532,8 @@ pub struct ReplayPage {
     editors: IdSet,
     /// The text in editors, held until it settles ([`editor`]).
     edits: editor::Edits,
+    /// The SVG `<text>` elements, to read one whole when it changes.
+    svg_texts: svg::Texts,
     /// The secret fields the page removed, by node id: rrweb keeps a node's
     /// id when the page moves it (a removal and an add of the same id), and
     /// a field moved is the same field, whatever it looks like when it comes
@@ -610,6 +612,7 @@ impl ReplayPage {
             adding_in_place: false,
             editors: IdSet::default(),
             edits: editor::Edits::default(),
+            svg_texts: svg::Texts::default(),
             secret_removed: HashSet::new(),
             secret_removed_order: std::collections::VecDeque::new(),
             has_snapshot: false,
@@ -689,6 +692,7 @@ impl ReplayPage {
         // The text held in editors goes too: a node swept is masked anyway.
         // The secret fields removed stay, as marks do.
         self.edits.retain(|id| nodes.contains_key(&id));
+        self.svg_texts.retain(|id| nodes.contains_key(&id));
         self.prune_marks();
         if self.too_large() {
             self.lose_track();
@@ -746,6 +750,7 @@ impl ReplayPage {
         self.replaced = Vec::new();
         self.editors = IdSet::default();
         self.edits.start_over();
+        self.svg_texts = svg::Texts::default();
         self.secret_removed = HashSet::new();
         self.secret_removed_order = std::collections::VecDeque::new();
         self.has_snapshot = false;
@@ -1099,6 +1104,9 @@ impl Redactor {
                     page.edits.note_element(id, name);
                 }
                 page.place(id, Node::Element(tag), parent, marked);
+                if let Some(name) = out.get("tagName").and_then(Value::as_str) {
+                    page.note_svg_element(id, parent, name);
+                }
                 if let Some((hints, holds_mark)) = field {
                     page.note_field(id, hints, holds_mark);
                 }
@@ -1118,6 +1126,7 @@ impl Redactor {
                 };
                 let tag = page.tag(parent);
                 page.place(id, Node::Text(tag), parent, false);
+                page.note_svg_text(id, parent, &text);
                 let typed_secret = parent.is_none_or(|parent| page.typed_secret(parent));
                 let masked = page.masked(id);
                 let text = match page.editor_of(id) {
@@ -1787,15 +1796,16 @@ impl Redactor {
             copy_flags(&mut kept, remove, &["isShadow"]);
             if let Some(id) = remove.get("id").and_then(Value::as_u64) {
                 page.edits.forget(id);
+                page.svg_texts.forget(id);
                 page.nodes.remove(&id);
             }
             Some(kept)
         });
-        let adds = match data.remove("adds") {
+        let mut adds = match data.remove("adds") {
             Some(Value::Array(adds)) => self.added_nodes(page, adds),
             _ => Vec::new(),
         };
-        let texts = each_object(data.get("texts"), |change| {
+        let mut texts = each_object(data.get("texts"), |change| {
             let id = change.get("id")?.as_u64()?;
             let Some(Placed {
                 node: Node::Text(parent),
@@ -1806,6 +1816,7 @@ impl Redactor {
             };
             let mut kept = Map::new();
             copy_numbers(&mut kept, change, &["id"])?;
+            page.note_svg_text_change(id, change.get("value"));
             let masked = page.masked(id);
             let editor = page
                 .editor_of(id)
@@ -1842,6 +1853,7 @@ impl Redactor {
             Some(Value::Array(changes)) => self.attribute_changes(page, changes),
             _ => Vec::new(),
         };
+        self.svg_texts_changed(page, &mut adds, &mut texts);
         out.insert("texts".into(), texts);
         out.insert("attributes".into(), Value::Array(attributes));
         out.insert("removes".into(), removes);
@@ -1936,7 +1948,6 @@ impl Redactor {
                 if !in_editors.is_empty() {
                     page.edits.order(in_editors);
                 }
-                self.svg_texts_added(page, &mut kept);
                 return kept;
             }
             waiting = still_waiting;
