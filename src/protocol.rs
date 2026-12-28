@@ -726,10 +726,7 @@ pub struct Element {
     /// The attribute [`Self::testid`] came from, `data-testid` or
     /// `data-test`; empty (read as `data-testid`) from an extension older
     /// than protocol 9.
-    #[serde(
-        deserialize_with = "null_as_default",
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(deserialize_with = "null_as_default")]
     pub testid_attr: String,
     #[serde(deserialize_with = "null_as_default")]
     pub id: String,
