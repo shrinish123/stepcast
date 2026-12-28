@@ -30,8 +30,9 @@ let lastParts = new Map();
  * Plays `events` in the player and resolves to the events rrweb was given.
  * With `hooks`, its `stage` is the player's stage, its `speed` the speed
  * button, and the replayer and its event handlers are put on it once rrweb
- * starts. The replay lasts `hooks.totalTime` (1 ms by default); each time it
- * is paused at is put in `hooks.pauses`.
+ * starts. The replay starts `hooks.startTime` after the recording (0 by
+ * default) and lasts `hooks.totalTime` (1 ms); each time it is paused at is
+ * put in `hooks.pauses`.
  */
 function play(events, hooks = null) {
   const totalTime = hooks?.totalTime ?? 1;
@@ -78,7 +79,7 @@ function play(events, hooks = null) {
         resolve(JSON.parse(JSON.stringify(given)));
       }
       getMetaData() {
-        return { startTime: 0, totalTime };
+        return { startTime: hooks?.startTime ?? 0, totalTime };
       }
       on(type, handler) {
         this.handlers[type] = handler;
@@ -303,6 +304,32 @@ test('scrubbing to the end shows the events at the very end, as the text an edit
   seek.value = '0';
   seek.listeners.input();
   assert.equal(pauses.at(-1), 0);
+});
+
+test('a replay that starts after the recording: the slider counts from the recording, the end is still the end', async () => {
+  const pauses = [];
+  await play([{ type: 4, timestamp: 1000, data: { href: 'https://app.test/', width: 800, height: 600 } }], {
+    startTime: 1000,
+    totalTime: 5050,
+    pauses,
+  });
+  const seek = lastParts.get('.replay-seek');
+  assert.equal(seek.max, '6050', 'the recording\'s length');
+  seek.step = '100';
+  let value = '0';
+  Object.defineProperty(seek, 'value', {
+    get: () => value,
+    set: (v) => {
+      value = String(Math.floor(Math.min(Number(v), Number(seek.max)) / 100) * 100);
+    },
+  });
+  for (const at of ['2500', '6049', '0']) {
+    seek.value = at;
+    seek.listeners.input();
+  }
+  // 2.5 s into the recording is 1.5 s into the replay; the end snaps to
+  // 6000 and is the end; the start, before the replay, is its start.
+  assert.deepEqual(pauses.slice(-3), [1500, 5051, 0]);
 });
 
 test('in a replay shorter than a step, the start of the slider is still the start', async () => {

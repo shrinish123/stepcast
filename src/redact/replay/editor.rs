@@ -221,6 +221,12 @@ struct Chunk {
 }
 
 impl Edits {
+    /// How many lines are known to be typed into, held or done.
+    #[cfg(test)]
+    pub(super) fn busy_len(&self) -> usize {
+        self.busy.len()
+    }
+
     /// Notes the element `id`, in an editor, called `tag_name`.
     pub(super) fn note_element(&mut self, id: u64, tag_name: &str) {
         if is_block(tag_name) {
@@ -368,6 +374,8 @@ impl Edits {
             self.texts.remove(&node);
             self.blocks.remove(&node);
             self.pending.remove(&node);
+            // One waiting with its line is skipped when the line settles.
+            self.parked_at.remove(&node);
             self.sent_cuts.remove(&node);
             if let Some(link) = self.links.remove(&node) {
                 let mut kid = link.first;
@@ -464,6 +472,11 @@ impl Edits {
         self.texts.retain(|&id, _| keep(id));
         self.blocks.retain(|&id| keep(id));
         self.pending.retain(|&id, _| keep(id));
+        self.parked_at.retain(|&id, _| keep(id));
+        for parked in self.parked.values_mut() {
+            parked.nodes.retain(|&(id, _)| keep(id));
+        }
+        self.parked.retain(|_, parked| !parked.nodes.is_empty());
         self.sent_cuts.retain(|&id, _| keep(id));
     }
 
@@ -765,6 +778,18 @@ impl ReplayPage {
         if (self.edits.pending.is_empty() && self.edits.parked.is_empty()) || until < self.edits.next_due {
             return None;
         }
+        // A line done by now, with nothing on it held or waiting, is
+        // forgotten: not known, a line counts as done.
+        let edits = &mut self.edits;
+        let live: IdSet = edits
+            .pending
+            .values()
+            .map(|hold| hold.line)
+            .chain(edits.parked.keys().copied())
+            .collect();
+        edits
+            .busy
+            .retain(|line, &mut done| done > until || live.contains(line));
         let mut due: Vec<(u64, Hold)> = self
             .edits
             .pending
@@ -1207,9 +1232,19 @@ impl Redactor {
         let (before, dry_run) = (self.count, self.dry_run);
         self.dry_run = true;
         let out = self.editor_text_pass(joined);
+        let prefixes = || TOKEN_PREFIX.find_iter(joined).map(|m| m.range());
+        // JSON read and written again cannot be placed: the other passes,
+        // which only put masks in, can (a key and its value split across
+        // spans, `{"password": ` and `"hunter2"}`), and so can the prefixes.
+        let ranges = masked_ranges(joined, &out).unwrap_or_else(|| {
+            let plain = self
+                .redact_text_changed_not_json(joined, crate::redact::text::TextKind::Free)
+                .unwrap_or_else(|| joined.clone());
+            let mut ranges = masked_ranges(joined, &plain).unwrap_or_default();
+            ranges.extend(prefixes());
+            ranges
+        });
         (self.count, self.dry_run) = (before, dry_run);
-        let ranges = masked_ranges(joined, &out)
-            .unwrap_or_else(|| TOKEN_PREFIX.find_iter(joined).map(|m| m.range()).collect());
         for range in ranges.into_iter().filter(|range| !range.is_empty()) {
             // The spans are in order: the first that ends past the start.
             let first = spans.partition_point(|(.., span)| span.end <= range.start);

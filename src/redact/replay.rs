@@ -1037,7 +1037,7 @@ impl Redactor {
                 let typed_secret = parent.is_none_or(|parent| page.typed_secret(parent));
                 let masked = page.masked(id);
                 let text = match page.editor_of(id) {
-                    Some(editor) if editor::is_held(tag, masked) => {
+                    Some(editor) if !self.off && editor::is_held(tag, masked) => {
                         page.edits.note_text(id, &text);
                         if page.snapshotting {
                             self.text_in(tag, masked, typed_secret, true, text)
@@ -1320,6 +1320,10 @@ impl Redactor {
     /// glued to it (a card number right after a token). Counted as the masks
     /// it shows.
     pub(super) fn editor_text_pass(&mut self, text: &str) -> String {
+        // Redaction off shows the text as it is, and counts nothing.
+        if self.off {
+            return text.to_string();
+        }
         if !TOKEN_PREFIX.is_match(text) {
             return self
                 .redact_text_changed(text, super::text::TextKind::Free)
@@ -1702,7 +1706,9 @@ impl Redactor {
             let mut kept = Map::new();
             copy_numbers(&mut kept, change, &["id"])?;
             let masked = page.masked(id);
-            let editor = page.editor_of(id).filter(|_| editor::is_held(parent, masked));
+            let editor = page
+                .editor_of(id)
+                .filter(|_| !self.off && editor::is_held(parent, masked));
             // A textarea's text changed by a script follows what is typed,
             // keystroke by keystroke: masked always; the input event at the
             // change carries the value, as its step does. An editor's is
@@ -5038,5 +5044,91 @@ mod tests {
         let shown: String = texts_of(&settled).into_iter().map(|(_, t)| t).collect();
         assert!(!shown.contains("LXGz"), "{shown}");
         assert!(shown.contains("password="), "{shown}");
+    }
+
+    #[test]
+    fn adv8_with_redaction_off_editor_text_is_shown_as_typed_and_counts_nothing() {
+        let mut r = Redactor::off();
+        let mut page = ReplayPage::new();
+        redact(&mut r, &mut page, editor_line(&["token "]));
+        let typed = "whsec_Ab12Cd34Ef56Gh78 and sk-proj-Qw7Zx9Lm3Np5Rt8V end";
+        let out = redact(
+            &mut r,
+            &mut page,
+            mutation_at(2000, json!({"texts": [{"id": 22, "value": typed}]})),
+        );
+        assert_eq!(out["data"]["texts"][0]["value"], typed, "{out}");
+        assert!(
+            r.settle_replay_edits(&mut page, f64::INFINITY).is_none(),
+            "nothing held"
+        );
+        assert_eq!(r.count(), 0);
+    }
+
+    #[test]
+    fn adv8_a_json_key_and_its_value_split_across_spans_are_masked() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let out = redact(
+            &mut r,
+            &mut page,
+            editor_line(&["{\"password\": ", "\"hunter2xyzQ\"}"]),
+        );
+        assert!(!out.to_string().contains("hunter2xyzQ"), "snapshot: {out}");
+        // Typed the same way, after.
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        redact(&mut r, &mut page, editor_line(&["a", "b"]));
+        redact(
+            &mut r,
+            &mut page,
+            mutation_at(
+                2000,
+                json!({"texts": [{"id": 22, "value": "{\"password\": "}, {"id": 24, "value": "\"hunter2xyzQ\"}"}]}),
+            ),
+        );
+        let settled = r.settle_replay_edits(&mut page, f64::INFINITY).expect("settled");
+        let shown: String = texts_of(&settled).into_iter().map(|(_, t)| t).collect();
+        assert!(!shown.contains("hunter2xyzQ"), "{shown}");
+    }
+
+    #[test]
+    fn adv8_lines_done_are_forgotten_while_another_stays_held() {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        // A counter on a line of its own, changed every 100 ms, so something
+        // is always held; lines added, typed into and removed around it.
+        redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![element(
+                14,
+                "div",
+                json!({"contenteditable": "true"}),
+                vec![element(15, "div", json!({}), vec![text(16, "0")])],
+            )]),
+        );
+        let mut t = 2000;
+        for k in 0..400u64 {
+            let (line, node) = (1000 + 2 * k, 1001 + 2 * k);
+            for step in 0..30 {
+                t += 100;
+                r.settle_replay_edits(&mut page, t as f64);
+                let mut data = json!({"texts": [{"id": 16, "value": format!("{t}")}]});
+                if step == 0 {
+                    data["adds"] = json!([
+                        {"parentId": 14, "nextId": null, "node": element(line, "div", json!({}), vec![])},
+                        {"parentId": line, "nextId": null, "node": text(node, "word")},
+                    ]);
+                }
+                redact(&mut r, &mut page, mutation_at(t, data));
+            }
+            redact(
+                &mut r,
+                &mut page,
+                mutation_at(t, json!({"removes": [{"parentId": 14, "id": line}]})),
+            );
+        }
+        assert!(page.edits.busy_len() < 10, "{}", page.edits.busy_len());
     }
 }
