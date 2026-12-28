@@ -10,9 +10,11 @@
 //!   driving licence, bank account and IBAN numbers, and wallet seed phrases.
 //! - Some keys hold a secret only when the value has its shape: card numbers
 //!   (Luhn) under `card` or `number`, PANs under `pan…`, Aadhaar virtual ids
-//!   under `vid` ([`may_hold_shaped_secret`]).
+//!   under `vid` and Aadhaar numbers under `uid` (Verhoeff) ([`may_hold_shaped_secret`]).
 //! - Facts about a secret are kept: its type, length, strength, policy, mode,
-//!   name, URL or expiry (`passwordStrength`, `secretName`, `token_expires_at`).
+//!   name, URL or expiry (`passwordStrength`, `secretName`, `token_expires_at`),
+//!   and so are labels that name it (`"password": "Password"`) and states of a
+//!   session or sign-in (`auth: ok`, `?session=new`).
 //! - Names are matched after normalizing (`api-Key`, `api_key`, `apiKey` are
 //!   one name), as whole words, prefixes or suffixes chosen per word, so that
 //!   ordinary words that contain a secret word (`footprint`, `bypass`,
@@ -146,7 +148,9 @@ fn is_harmless(key: &str) -> bool {
 /// Keys in JSON, form bodies and URLs whose values are secrets. Form keys
 /// such as `card[cvc]` are also checked by their last bracketed part.
 pub fn is_sensitive_key(name: &str, context: KeyContext) -> bool {
-    has_sensitive_bracket(name, context) || is_sensitive_normalized(&normalize(name), context)
+    has_sensitive_bracket(name, context)
+        || is_sensitive_normalized(&normalize(name), context)
+        || ends_in_account_abbreviation(name)
 }
 
 /// `card[cvc]`, `user[password]`: the last bracketed part of a form key.
@@ -164,15 +168,14 @@ pub fn may_hold_secret(name: &str, context: KeyContext) -> bool {
         return false;
     }
     let key = normalize(name);
-    is_card_key(&key)
-        || key.starts_with("pan")
-        || key == "vid"
+    is_shaped_key(&key)
         || is_sensitive_normalized(&key, context)
         || has_sensitive_bracket(name, context)
+        || ends_in_account_abbreviation(name)
 }
 
 /// Substrings that mark a secret wherever they appear in a normalized key.
-const SECRET_PARTS: [&str; 63] = [
+const SECRET_PARTS: [&str; 66] = [
     "password",
     "passwd",
     "passphrase",
@@ -227,16 +230,22 @@ const SECRET_PARTS: [&str; 63] = [
     "xsrf",
     // Clerk sign-in tickets (`__clerk_ticket`).
     "clerkticket",
+    // Okta Identity Engine's sign-in state (`stateHandle`, as `stateToken` is).
+    "statehandle",
     // Wallet recovery phrases.
     "seedphrase",
     "recoveryphrase",
     "mnemonic",
     // Personal identifiers.
+    // Aadhaar, also as it is often misspelt: `adhaar`, `adhar`, `adharNumber`.
     "aadhaar",
     "aadhar",
+    "adhaar",
+    "adhar",
     "pannumber",
-    "accountnumber",
-    "acctnumber",
+    // `accountNumber`, `accountNum`, `acctNum`.
+    "accountnum",
+    "acctnum",
     "bankaccount",
     "beneficiaryaccount",
     "passportnumber",
@@ -269,8 +278,10 @@ fn is_sensitive_normalized(key: &str, context: KeyContext) -> bool {
         "passport",
     ];
     // Words that are secrets at the end of a key: `_myapp_session`, `connect.sid`,
-    // `card_no`, `account_no`, `acc_no`, `iban`, `passport_no`, `panNo`, `panCard`.
-    const SUFFIXES: [&str; 11] = [
+    // `card_no`, `account_no`, `acc_no`, `iban`, `passport_no`, `panNo`,
+    // `panCard`, and driving licence numbers (`dl_number`, `dlNo`). `ac_no`
+    // needs its word boundaries: see [`ends_in_account_abbreviation`].
+    const SUFFIXES: [&str; 14] = [
         "session",
         "sid",
         "cardno",
@@ -282,6 +293,9 @@ fn is_sensitive_normalized(key: &str, context: KeyContext) -> bool {
         "panno",
         "pancard",
         "pancardno",
+        "dlno",
+        "dlnum",
+        "dlnumber",
     ];
     // Words that are secrets as the whole key in a URL (`?ticket=ST-…` is a CAS
     // login ticket), but ordinary words in data (`{"ticket": {"subject": …}}`).
@@ -301,6 +315,63 @@ fn is_sensitive_normalized(key: &str, context: KeyContext) -> bool {
         || (context == KeyContext::Url && (URL_ONLY.contains(&base) || is_url_code(base)));
     // The exceptions last: most keys are not secret names at all.
     named_secret && !is_harmless(key)
+}
+
+/// Keys that end in the words `ac no`, `ac num` or `ac number`, a bank
+/// account number (`ac_no`, `bank_ac_no`, `fromAcNo`, `beneficiaryAcNumber`,
+/// `ACNO`). The words are read from the key as written, since `macNo` and
+/// `MAC_NO` (a MAC address number) end in the same letters.
+fn ends_in_account_abbreviation(name: &str) -> bool {
+    const NUMBERS: [&str; 3] = ["no", "num", "number"];
+    let is_number = |word: &str| NUMBERS.iter().any(|number| word.eq_ignore_ascii_case(number));
+    // Almost every key ends otherwise, which its last bytes tell without
+    // splitting it into words: it is asked of every key in every text.
+    let ends_in = |suffix: &str| {
+        name.len() >= suffix.len()
+            && name.as_bytes()[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+    };
+    if !NUMBERS.iter().any(|number| ends_in(number)) {
+        return false;
+    }
+    let words = key_words(name);
+    match words.as_slice() {
+        [.., ac, number] if ac.eq_ignore_ascii_case("ac") && is_number(number) => true,
+        [.., word] => {
+            word.get(..2).is_some_and(|ac| ac.eq_ignore_ascii_case("ac"))
+                && word.get(2..).is_some_and(is_number)
+        }
+        [] => false,
+    }
+}
+
+/// The words of a key as written: split at separators, at a lowercase letter
+/// or digit followed by a capital (`fromAcNo`), and before the last capital
+/// of a run followed by a lowercase letter (`ACNo` is `AC`, `No`).
+fn key_words(name: &str) -> Vec<&str> {
+    let bytes = name.as_bytes();
+    // Separators are ASCII, so every cut is at a character boundary.
+    let separates = |b: u8| b.is_ascii() && !b.is_ascii_alphanumeric();
+    let mut words = Vec::new();
+    let mut start = 0;
+    for i in 0..=bytes.len() {
+        let boundary = i == bytes.len()
+            || separates(bytes[i])
+            || (i > start
+                && bytes[i].is_ascii_uppercase()
+                && (!bytes[i - 1].is_ascii_uppercase()
+                    || bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase)));
+        if boundary {
+            if i > start {
+                words.push(&name[start..i]);
+            }
+            start = if i < bytes.len() && separates(bytes[i]) {
+                i + 1
+            } else {
+                i
+            };
+        }
+    }
+    words
 }
 
 /// `pass` at the end of a key is a password (`pass1`, `userPass`, `user_pass`),
@@ -390,9 +461,11 @@ fn is_one_time_code(key: &str) -> bool {
 /// In a URL any `…code` parameter is treated as secret (`oobCode`,
 /// `device_code`, `user_code`, `auth_code`), except codes that are public by
 /// nature: places, languages, currencies, statuses and errors, and marketing
-/// codes such as promo and referral codes, which are shared on purpose.
+/// codes such as promo and referral codes, which are shared on purpose, and
+/// the codes of banks and their branches (`ifsc_code`, `swift_code`,
+/// `sort_code`), which are printed on every cheque.
 fn is_url_code(key: &str) -> bool {
-    const PUBLIC: [&str; 52] = [
+    const PUBLIC: [&str; 57] = [
         "country",
         "status",
         "post",
@@ -445,6 +518,11 @@ fn is_url_code(key: &str) -> bool {
         "op",
         "bank",
         "branch",
+        "ifsc",
+        "swift",
+        "bic",
+        "routing",
+        "sort",
     ];
     key.strip_suffix("code")
         .is_some_and(|prefix| !PUBLIC.contains(&prefix))
@@ -459,11 +537,17 @@ fn is_card_key(key: &str) -> bool {
 
 /// Keys whose values are secrets only when they have the right shape: card
 /// numbers under card keys (`card`, `number`, `cc…`; Luhn), Indian PANs under
-/// `pan…` keys (`pan`, `PAN`, `pan_id`), and Aadhaar virtual ids under `vid`
-/// (16 digits; a `vid` is more often a video id). See [`is_shaped_secret`].
+/// `pan…` keys (`pan`, `PAN`, `pan_id`), Aadhaar virtual ids under `vid`
+/// (16 digits; a `vid` is more often a video id), and Aadhaar numbers under
+/// `uid` (12 digits that pass the Verhoeff check UIDAI uses; a `uid` is more
+/// often a user id). See [`is_shaped_secret`].
 pub fn may_hold_shaped_secret(name: &str) -> bool {
-    let key = normalize(name);
-    is_card_key(&key) || key.starts_with("pan") || key == "vid"
+    is_shaped_key(&normalize(name))
+}
+
+/// [`may_hold_shaped_secret`] for a normalized key.
+fn is_shaped_key(key: &str) -> bool {
+    is_card_key(key) || key.starts_with("pan") || key == "vid" || key == "uid"
 }
 
 /// Whether `value` is a secret of the shape its key may hold ([`may_hold_shaped_secret`]).
@@ -474,6 +558,7 @@ pub fn is_shaped_secret(name: &str, value: &str) -> bool {
     (is_card_key(&key) && (is_card_number(value) || is_piped_card(value)))
         || (key.starts_with("pan") && (is_pan(value) || is_card_number(value)))
         || (key == "vid" && digits_in_groups(value).is_some_and(|digits| digits == 16))
+        || (key == "uid" && is_aadhaar_number(value))
 }
 
 /// Longest value searched for a card number between `|` separators. Paytm's
@@ -504,7 +589,8 @@ pub fn may_hold_grouped_number(name: &str) -> bool {
     let key = normalize(name);
     is_card_key(&key)
         || key == "vid"
-        || ["cardnum", "ccnum", "aadhaar", "aadhar"]
+        || key == "uid"
+        || ["cardnum", "ccnum", "aadhaar", "aadhar", "adhaar", "adhar"]
             .iter()
             .any(|part| key.contains(part))
 }
@@ -543,6 +629,49 @@ fn digits_in_groups(value: &str) -> Option<usize> {
         }
     }
     (digits > 0).then_some(digits)
+}
+
+/// An Aadhaar number: 12 digits, optionally in groups (`2345 6789 0124`),
+/// that do not start with 0 or 1 and pass the Verhoeff check, as UIDAI
+/// issues them. One in ten 12-digit numbers passes the check by chance.
+pub fn is_aadhaar_number(value: &str) -> bool {
+    // The Verhoeff tables: multiplication in the dihedral group D5, and the
+    // permutation applied to a digit by its place from the right.
+    const D: [[u8; 10]; 10] = [
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+        [1, 2, 3, 4, 0, 6, 7, 8, 9, 5],
+        [2, 3, 4, 0, 1, 7, 8, 9, 5, 6],
+        [3, 4, 0, 1, 2, 8, 9, 5, 6, 7],
+        [4, 0, 1, 2, 3, 9, 5, 6, 7, 8],
+        [5, 9, 8, 7, 6, 0, 4, 3, 2, 1],
+        [6, 5, 9, 8, 7, 1, 0, 4, 3, 2],
+        [7, 6, 5, 9, 8, 2, 1, 0, 4, 3],
+        [8, 7, 6, 5, 9, 3, 2, 1, 0, 4],
+        [9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+    ];
+    const P: [[u8; 10]; 8] = [
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+        [1, 5, 7, 6, 2, 8, 3, 0, 9, 4],
+        [5, 8, 0, 3, 7, 9, 6, 1, 4, 2],
+        [8, 9, 1, 6, 0, 4, 3, 5, 2, 7],
+        [9, 4, 5, 3, 1, 2, 6, 8, 7, 0],
+        [4, 2, 8, 6, 5, 7, 3, 9, 0, 1],
+        [2, 7, 9, 3, 8, 0, 6, 4, 1, 5],
+        [7, 0, 4, 6, 9, 1, 3, 2, 5, 8],
+    ];
+    let value = value.trim();
+    if digits_in_groups(value) != Some(12) || value.starts_with(['0', '1']) {
+        return false;
+    }
+    let check = value
+        .bytes()
+        .filter(u8::is_ascii_digit)
+        .rev()
+        .enumerate()
+        .fold(0u8, |c, (i, b)| {
+            D[usize::from(c)][usize::from(P[i % 8][usize::from(b - b'0')])]
+        });
+    check == 0
 }
 
 /// An Indian Permanent Account Number: five letters, four digits, a letter
@@ -587,7 +716,7 @@ pub enum ProseRule {
 }
 
 pub fn prose_rule(name: &str) -> ProseRule {
-    const SHORT_SECRETS: [&str; 16] = [
+    const SHORT_SECRETS: [&str; 18] = [
         "cvv",
         "cvc",
         "cccsc",
@@ -596,10 +725,12 @@ pub fn prose_rule(name: &str) -> ProseRule {
         "ccnum",
         "aadhaar",
         "aadhar",
+        "adhaar",
+        "adhar",
         "pannumber",
         "panno",
-        "accountnumber",
-        "acctnumber",
+        "accountnum",
+        "acctnum",
         "bankaccount",
         "passport",
         "voterid",
@@ -623,17 +754,69 @@ pub fn prose_rule(name: &str) -> ProseRule {
 }
 
 /// Values that are ordinary whatever their key says: the working directory
-/// under `pwd` (`pwd: /home/sam`), and a Unix time under `sid` (Google
+/// under `pwd` (`pwd: /home/sam`) and a Unix time under `sid` (Google
 /// Analytics sends its session start as `sid=1735000000`).
 pub fn is_ordinary_value_for(name: &str, value: &str) -> bool {
     is_ordinary_value_for_normalized(&normalize(name), value)
 }
+
+/// A state under `session` or `auth` (`auth: ok`, `?session=new`), which
+/// hold a session or a credential otherwise. Unlike an ordinary value, it
+/// is found as a secret is, and shown only once the pass reading it is done
+/// (see `text::key_value_spans`), so what is read around it, and what is
+/// remembered, stays as it was before these were kept.
+pub fn is_state_value_for(name: &str, value: &str) -> bool {
+    matches!(normalize(name).as_str(), "session" | "auth") && is_state_word(value)
+}
+
+/// The keys [`is_ordinary_value_for`] may keep a value of.
+const KEYS_WITH_ORDINARY_VALUES: [&str; 4] = ["pwd", "sid", "session", "auth"];
 
 fn is_ordinary_value_for_normalized(key: &str, value: &str) -> bool {
     let unix_seconds = value.len() == 10
         && value.bytes().all(|b| b.is_ascii_digit())
         && ("1000000000".."2100000000").contains(&value);
     (key == "pwd" && (value.starts_with('/') || value.starts_with("~/"))) || (key == "sid" && unix_seconds)
+}
+
+/// Words that say what state a session or a sign-in is in, rather than
+/// hold one: `ok`, `new`, `expired`, `true`, `1`.
+fn is_state_word(value: &str) -> bool {
+    const WORDS: [&str; 32] = [
+        "ok",
+        "okay",
+        "new",
+        "none",
+        "null",
+        "undefined",
+        "true",
+        "false",
+        "yes",
+        "no",
+        "on",
+        "off",
+        "0",
+        "1",
+        "valid",
+        "invalid",
+        "expired",
+        "active",
+        "inactive",
+        "pending",
+        "success",
+        "succeeded",
+        "failed",
+        "failure",
+        "error",
+        "start",
+        "started",
+        "end",
+        "ended",
+        "required",
+        "optional",
+        "timeout",
+    ];
+    value.len() <= 9 && WORDS.iter().any(|word| value.eq_ignore_ascii_case(word))
 }
 
 /// What the rules say about a key of JSON data, from one normalization of
@@ -649,8 +832,8 @@ pub struct KeyFacts {
     pub sensitive: bool,
     /// [`may_hold_shaped_secret`].
     pub shaped: bool,
-    /// Whether the key normalizes to `pwd` or `sid`, the only keys whose
-    /// values [`is_ordinary_value_for`] may keep.
+    /// Whether the key normalizes to one of the only keys whose values
+    /// [`is_ordinary_value_for`] may keep ([`KEYS_WITH_ORDINARY_VALUES`]).
     ordinary: Option<&'static str>,
 }
 
@@ -661,9 +844,13 @@ impl KeyFacts {
         Self {
             counter: key.ends_with("tokens"),
             authorization: key.ends_with("authorization") || key == "auth",
-            sensitive: has_sensitive_bracket(name, context) || is_sensitive_normalized(&key, context),
-            shaped: is_card_key(&key) || key.starts_with("pan") || key == "vid",
-            ordinary: ["pwd", "sid"].into_iter().find(|ordinary| key == *ordinary),
+            sensitive: has_sensitive_bracket(name, context)
+                || is_sensitive_normalized(&key, context)
+                || ends_in_account_abbreviation(name),
+            shaped: is_shaped_key(&key),
+            ordinary: KEYS_WITH_ORDINARY_VALUES
+                .into_iter()
+                .find(|ordinary| key == *ordinary),
         }
     }
 
@@ -671,6 +858,12 @@ impl KeyFacts {
     pub fn is_ordinary_value(&self, value: &str) -> bool {
         self.ordinary
             .is_some_and(|key| is_ordinary_value_for_normalized(key, value))
+    }
+
+    /// [`is_state_value_for`] this key.
+    pub fn is_state_value(&self, value: &str) -> bool {
+        self.ordinary
+            .is_some_and(|key| matches!(key, "session" | "auth") && is_state_word(value))
     }
 }
 
@@ -691,7 +884,8 @@ pub fn recall_for(name: &str) -> Recall {
 fn recall_for_normalized(key: &str) -> Recall {
     const PASSWORD_LIKE: [&str; 6] = ["password", "passwd", "passphrase", "secret", "pwd", "mnemonic"];
     let base = key.trim_end_matches(|c: char| c.is_ascii_digit());
-    if key.contains("signature") || key == "sig" {
+    // PhonePe's `X-VERIFY` checksum is a signature too.
+    if key.contains("signature") || key == "sig" || key == "xverify" {
         Recall::Never
     } else if PASSWORD_LIKE.iter().any(|part| key.contains(part)) || is_password_suffix(base) {
         Recall::IfPasswordLike
@@ -775,6 +969,50 @@ pub fn is_prose_word(value: &str) -> bool {
     WORDS.iter().any(|word| value.eq_ignore_ascii_case(word))
 }
 
+/// Words that start a sentence rather than hold a value, such as `This` in
+/// "password: This field is required.": a value is one of them only when
+/// another word follows it, so a lone `password: this` is still masked.
+pub fn is_sentence_start(value: &str) -> bool {
+    const WORDS: [&str; 18] = [
+        "this", "that", "these", "those", "your", "you", "please", "enter", "choose", "use", "field",
+        "value", "at", "only", "minimum", "maximum", "min", "max",
+    ];
+    WORDS.iter().any(|word| value.eq_ignore_ascii_case(word))
+}
+
+/// Whether `value` is the name of its key written as a label, as UI
+/// strings and translation files hold them: `Password` under `password`,
+/// `Confirm password` under `confirmPassword` or `auth.login.confirm_password`,
+/// `PIN:` under `pin`. A label starts with a capital letter, and each of its
+/// words is capitalized, in lowercase or in capitals; `password` and
+/// `PaSsWoRd` may be the password itself and stay secrets.
+pub fn is_label_of(name: &str, value: &str) -> bool {
+    let label = value.trim().trim_end_matches([':', '*']).trim_end();
+    let is_label_word = |word: &str| {
+        let rest = word.get(1..).unwrap_or_default();
+        !word.is_empty()
+            && word.bytes().all(|b| b.is_ascii_alphabetic())
+            && (rest.bytes().all(|b| b.is_ascii_lowercase()) || word.bytes().all(|b| b.is_ascii_uppercase()))
+    };
+    if label.len() > 64
+        || !label.starts_with(|c: char| c.is_ascii_uppercase())
+        || !label.split(' ').all(is_label_word)
+    {
+        return false;
+    }
+    let label = normalize(label);
+    // The last part of a dotted or slashed path (`auth.login.password`).
+    let last = name.rsplit(['.', '/', ':']).next().unwrap_or(name);
+    label == normalize(name) || label == normalize(last)
+}
+
+/// Keys whose bare values in text may be passphrases of several words
+/// (`password: correct horse battery staple`): the password-like keys,
+/// whose values are remembered as passwords.
+pub fn may_hold_passphrase(name: &str) -> bool {
+    recall_for(name) == Recall::IfPasswordLike
+}
+
 /// Whether the word after an auth scheme is a credential rather than prose:
 /// `Bearer abc123…` or `Basic dXNlcjpwYXNz`, but not `Basic authentication` or
 /// a challenge parameter such as `Bearer realm=example.com`.
@@ -790,14 +1028,35 @@ pub fn is_credential_after_scheme(value: &str) -> bool {
     !parameter && (digits || symbols || padded || (inner_upper && lower))
 }
 
+/// Whether the word after "password is" is a password rather than a word of
+/// the sentence: six characters at least (the pattern asks for them), not an
+/// ordinary word, and letters with digits or symbols, or digits alone
+/// (`hunter22`, `p@ssword`, `482913`). Words joined by `-` or `/`, each
+/// plain letters or plain digits, and words in brackets are prose:
+/// `case-sensitive`, `10-128`, `6-digit`, `weak/strong`, `null/undefined`,
+/// `(optional`.
+pub fn is_password_in_prose(value: &str) -> bool {
+    let value = value.trim_start_matches(['(', '[']);
+    let plain_parts = value.split(['-', '/']).all(|part| {
+        part.bytes().all(|b| b.is_ascii_alphabetic()) || part.bytes().all(|b| b.is_ascii_digit())
+    });
+    let digits = value.bytes().any(|b| b.is_ascii_digit());
+    let letters = value.bytes().any(|b| b.is_ascii_alphabetic());
+    let symbols = value.bytes().any(|b| !b.is_ascii_alphanumeric());
+    let only_digits = value.len() >= 6 && value.bytes().all(|b| b.is_ascii_digit());
+    !is_prose_word(value) && (only_digits || (!plain_parts && letters && (digits || symbols)))
+}
+
 /// HTTP headers that carry credentials or session state.
 pub fn is_sensitive_header(name: &str) -> bool {
-    const EXACT: [&str; 5] = [
+    const EXACT: [&str; 6] = [
         "authorization",
         "proxy-authorization",
         "cookie",
         "set-cookie",
         "x-auth",
+        // PhonePe's request checksum: a signature of the payload with the merchant's salt key.
+        "x-verify",
     ];
     // Header names that only look like keys.
     const HARMLESS: [&str; 3] = ["secwebsocketkey", "idempotencykey", "xidempotencykey"];
@@ -1029,8 +1288,12 @@ pub static TOKEN_SHAPES: LazyLock<Vec<TokenShape>> = LazyLock::new(|| {
             false,
         ),
         // Aadhaar and PAN numbers right after their name, without a `key:`.
+        // Aadhaar as it is often misspelt too (`Adhaar 2345 6789 0123`, `adhar
+        // no 2345…`): one alternation of literals keeps the prefix the regex
+        // engine skips ordinary text by, where a shape of its own cost a
+        // search per text (about 9,000 allocations more over the bench).
         shape(
-            r"(?-u:\b)(?i:aadhaa?r)(?:\s+(?i:no|number|num|card|uid))?\.?\s*[:#-]?\s*(\d{4}[ -]?\d{4}[ -]?\d{4})(?-u:\b)",
+            r"(?-u:\b)(?i:aadhaa?r|adhaa?r)(?:\s+(?i:no|number|num|card|uid))?\.?\s*[:#-]?\s*(\d{4}[ -]?\d{4}[ -]?\d{4})(?-u:\b)",
             false,
         ),
         shape(
@@ -1038,6 +1301,17 @@ pub static TOKEN_SHAPES: LazyLock<Vec<TokenShape>> = LazyLock::new(|| {
             false,
         ),
     ]
+});
+
+/// A password told in a message, without a `key:`: "Your password is
+/// hunter22", "Your passcode was 482913". Group 1 is the candidate, which is
+/// the password only if [`is_password_in_prose`] says so, so "password is
+/// incorrect" and "password was changed" are left alone. Kept apart from
+/// [`TOKEN_SHAPES`], which every short text is checked against at once: few
+/// texts name a password, and the pattern's literal finds those quickly.
+pub static PASSWORD_IN_PROSE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?-u:\b)(?i:pass(?:word|wd|code))\s+(?i:is|was)\s*:?\s*([^\s"'<>]{5,}[^\s"'<>.,;:!?)])"#)
+        .expect("password pattern is valid")
 });
 
 /// A key followed by its separator in free text: `password=`, `auth_token: `,
@@ -1097,6 +1371,14 @@ pub static RELATIVE_URL_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
         .expect("relative url pattern is valid")
 });
 
+/// Hash-router routes inside free text (`navigate #/reset/<token>`,
+/// `#!/cb?token=…`), found as [`RELATIVE_URL_IN_TEXT`] finds paths. Group 1
+/// is the route, with its `#`.
+pub static HASH_ROUTE_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:^|[\s"'(\[=,])(#!?/[A-Za-z0-9._~!$*+,;:@%/-]*(?:[?#][^\s"'<>`)\]\\]*)?)"#)
+        .expect("hash route pattern is valid")
+});
+
 /// Decodes `%XX` escapes and `+`; invalid escapes are kept as they are.
 pub fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
@@ -1135,6 +1417,7 @@ mod tests {
     #[test]
     fn key_facts_agree_with_each_rule() {
         use super::*;
+
         let parts = [
             "",
             "a",
@@ -1271,6 +1554,50 @@ mod tests {
     }
 
     use super::*;
+    /// The account abbreviation check, as it was before it looked at a key's
+    /// end first, to compare with.
+    fn ends_in_account_abbreviation_by_words(name: &str) -> bool {
+        const NUMBERS: [&str; 3] = ["no", "num", "number"];
+        let words = key_words(name);
+        let last = |n: usize| words.len().checked_sub(n).map(|i| words[i].to_ascii_lowercase());
+        match (last(2), last(1)) {
+            (Some(ac), Some(number)) if ac == "ac" && NUMBERS.contains(&number.as_str()) => true,
+            (_, Some(word)) => word
+                .strip_prefix("ac")
+                .is_some_and(|number| NUMBERS.contains(&number)),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn the_account_abbreviation_check_reads_keys_as_before() {
+        let parts = [
+            "", "ac", "AC", "Ac", "acc", "from", "bank_", "mac", "é", "日本", "_", ".", "-",
+        ];
+        let ends = [
+            "no", "No", "NO", "num", "Num", "number", "Number", "NUMBER", "n", "o", "acno", "AcNo", "x",
+        ];
+        let mut checked = 0;
+        for a in parts {
+            for b in parts {
+                for end in ends {
+                    for name in [
+                        format!("{a}{b}{end}"),
+                        format!("{a}_{b}_{end}"),
+                        format!("{a}{b}.{end}"),
+                    ] {
+                        assert_eq!(
+                            ends_in_account_abbreviation(&name),
+                            ends_in_account_abbreviation_by_words(&name),
+                            "{name:?}"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 6_000);
+    }
 
     #[test]
     fn sensitive_keys() {

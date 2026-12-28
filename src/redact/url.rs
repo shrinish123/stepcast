@@ -109,6 +109,13 @@ impl Redactor {
     }
 
     fn url_changed_inner(&mut self, url: &str) -> Option<String> {
+        let in_url = std::mem::replace(&mut self.in_url, true);
+        let out = self.url_changed_in(url);
+        self.in_url = in_url;
+        out
+    }
+
+    fn url_changed_in(&mut self, url: &str) -> Option<String> {
         if has_opaque_scheme(url) {
             return self.opaque_url_changed(url);
         }
@@ -286,7 +293,10 @@ impl Redactor {
         }
         let decoded = decode_repeatedly(value);
         let facts = key.map(|key| (key, self.query_key(key)));
-        if facts.is_some_and(|(_, facts)| facts.is_ordinary_value(&decoded)) {
+        if facts.is_some_and(|(_, facts)| {
+            facts.is_ordinary_value(&decoded)
+                || (!self.url_in_text && self.inside == 0 && facts.is_state_value(&decoded))
+        }) {
             return None;
         }
         // `holds_shaped_secret`, with the key's facts known.

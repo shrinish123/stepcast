@@ -202,7 +202,10 @@ fn many_keys_that_redact_to_the_same_key() {
         let body = Value::Object(fields).to_string();
         assert!(body.len() > size, "{}", body.len());
         let mut redacted = String::new();
-        assert_fast(&format!("{} KB of {key}… keys", body.len() / 1000), 1.0, || {
+        // Generous, to hold under load: the quadratic numbering took 55 s and
+        // 152 s here; 0.7-1.1 s now. The end filter that made the `password=`
+        // keys cheaper is checked by count in `redact::memory`.
+        assert_fast(&format!("{} KB of {key}… keys", body.len() / 1000), 3.0, || {
             redacted = Redactor::new().redact_body(&body, Some("application/json"));
             String::new()
         });
@@ -311,4 +314,85 @@ fn many_small_replay_mutations() {
     }
     let elapsed = started.elapsed();
     assert!(elapsed.as_secs_f64() < 4.0, "20,000 mutations took {elapsed:?}");
+}
+
+/// How long `run` takes, the shortest of three runs: the least disturbed
+/// by other work on the machine.
+fn shortest(mut run: impl FnMut()) -> f64 {
+    (0..3)
+        .map(|_| {
+            let started = Instant::now();
+            run();
+            started.elapsed().as_secs_f64()
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+#[test]
+#[ignore = "timing test; run in release mode"]
+fn distinct_json_web_tokens_in_one_body() {
+    // Issue #14 measured 40-60 µs per distinct JWT-like value in JSON; each
+    // is remembered as it is masked. Once the memory was full, every batch
+    // of new values rebuilt the settled automaton. Timed against the same
+    // body with one JWT repeated, which reads as many JWTs and remembers
+    // one: about 4x that now, 11x before, measured on one Linux box. The
+    // rebuilds themselves are counted, whatever the load, in
+    // `new_values_past_the_cap_rarely_rebuild_the_settled_automaton`.
+    let body = |jwt: &dyn Fn(usize) -> String| {
+        Value::Object((0..10_000).map(|i| (format!("t{i}"), json!(jwt(i)))).collect())
+    };
+    let distinct = body(&|i| {
+        format!("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLXtpfSIsIm4iOj{i:08}.c2lnLXtpfS1hYmNkZWZn{i:08}")
+    });
+    let repeated = body(&|_| {
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLXtpfSIsIm4iOj00000001.c2lnLXtpfS1hYmNkZWZn00000001".to_string()
+    });
+    let time = |body: &Value| {
+        shortest(|| {
+            let mut body = body.clone();
+            Redactor::new().redact_json(&mut body);
+            assert!(
+                body.as_object()
+                    .is_some_and(|map| map.values().all(|v| v == "[redacted]"))
+            );
+        })
+    };
+    let (distinct, repeated) = (time(&distinct), time(&repeated));
+    eprintln!("10,000 JWTs in one body: {distinct:.3} s distinct, {repeated:.3} s one repeated");
+    assert!(
+        distinct < 7.0 * repeated,
+        "10,000 distinct JWTs took {distinct:.3} s, {:.1}x one JWT repeated",
+        distinct / repeated
+    );
+}
+
+#[test]
+#[ignore = "timing test; run in release mode"]
+fn new_secrets_between_long_texts() {
+    // A new secret, then a text too long to search value by value: the
+    // recent tier's automaton is used after every insert, and was rebuilt
+    // for it. Values added since it was built are searched beside it now.
+    // Timed against the same events with one secret, which search as many
+    // texts and remember one: about 0.6x that now, 1.1x before (the one
+    // secret is found in every text), on one Linux box. The rebuilds are counted in
+    // `new_values_past_the_cap_rarely_rebuild_the_settled_automaton`.
+    let filler = "rendering the dashboard for user 42, ".repeat(100);
+    let time = |token: &dyn Fn(usize) -> String| {
+        shortest(|| {
+            let mut redactor = Redactor::new();
+            for i in 0..20_000 {
+                let mut headers = json!({"Authorization": format!("Bearer {}", token(i))});
+                redactor.redact_headers(&mut headers);
+                let _ = redactor.redact_text(&format!("{filler} retry {}", token(i / 2)));
+            }
+        })
+    };
+    let new = time(&|i| format!("tok-{i:08}-abcdefXYZ"));
+    let one = time(&|_| "tok-00000000-abcdefXYZ".to_string());
+    eprintln!("20,000 events between 3.7 KB texts: {new:.3} s with new secrets, {one:.3} s with one");
+    assert!(
+        new < 0.85 * one,
+        "20,000 new secrets between long texts took {new:.3} s, {:.1}x one secret",
+        new / one
+    );
 }

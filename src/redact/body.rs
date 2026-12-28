@@ -49,11 +49,18 @@ impl Redactor {
             // spaces (`user:sam;password:hunter2`, `v=1&<password>…</password>`):
             // the text passes read it first, then the form rules. Both read
             // it as one entry ([`Redactor::entry`]), so the form rules read
-            // what the text passes made of it as they always did.
+            // what the text passes made of it as they always did: the passes
+            // added later are left out of that reading, as inside a URL, and
+            // what they find is masked on top of the form rules' result. A
+            // run they mask (`%257B%2522password…`) would otherwise keep the
+            // form rules from masking the value around it.
             return self
                 .entry(trimmed, |r, text| {
-                    let text = r.redact_text(text);
-                    Some(r.redact_query(&text))
+                    let in_url = std::mem::replace(&mut r.in_url, true);
+                    let read = r.redact_text(text);
+                    let form = r.redact_query(&read);
+                    r.in_url = in_url;
+                    r.with_added_masks(text, Some(form))
                 })
                 .unwrap_or_else(|| trimmed.to_string());
         }

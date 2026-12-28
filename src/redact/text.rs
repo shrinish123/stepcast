@@ -8,7 +8,8 @@
 //!    as `document.cookie` (see below);
 //! 4. URLs, of any scheme, including connection strings, and relative URLs
 //!    with a query or fragment (`/login?next=…`);
-//! 5. token shapes ([`rules::TOKEN_SHAPES`]), and card numbers on their own
+//! 5. token shapes ([`rules::TOKEN_SHAPES`]), passwords told in a sentence
+//!    ("Your password is hunter22"), and card numbers on their own
 //!    (`card_spans`): 13 to 19 digits in whole groups joined by spaces or
 //!    dashes, that pass the Luhn check and start as a card network's do (2,
 //!    3, 4, 5 or 6; a millisecond timestamp starts with 1), also with more
@@ -18,7 +19,9 @@
 //!    secret;
 //! 7. XML elements with sensitive names and text content (`<password>…</password>`);
 //! 8. `key: value` pairs with sensitive keys, also inside HTML-escaped and
-//!    `\u0022`-escaped JSON (`{&quot;password&quot;:…}`).
+//!    `\u0022`-escaped JSON (`{&quot;password&quot;:…}`), with separators
+//!    written as entities or in full width (`password&#58; …`, `password：…`),
+//!    and one-time codes in JSON inside text, beside what they verify.
 //!
 //! Where passes could disagree, this is the precedence:
 //! - Cookie strings versus `key=value` pairs. Text that is nothing but
@@ -34,7 +37,14 @@
 //!   key decides how far that reading goes ([`rules::prose_rule`]): never for
 //!   phrases, only ordinary words for passwords, PINs, one-time codes, card
 //!   security codes and personal identifiers (so `cvv: 123 entered` is
-//!   masked), and also counts and plain words for other keys.
+//!   masked), and also counts and plain words for other keys. A word that
+//!   starts a sentence (`password: This field is required.`) is prose when
+//!   another word follows it, and a label naming the key (`password:
+//!   Password`) is not a value.
+//! - Passphrases versus the words after a value. After a password-like key
+//!   and a space, a value of letters goes on over the next words of letters
+//!   (`password: correct horse battery staple`), up to the end of the line,
+//!   the next key or a word of a sentence (`secret: swordfish is wrong`).
 //! - A value's shape over its key's silence: a card number, PAN or Aadhaar
 //!   number is masked under keys that may hold one, and token shapes are
 //!   masked under any key or none.
@@ -42,6 +52,7 @@
 use super::html::EscapeMap;
 use super::rules::{self, KeyContext, ProseRule};
 use super::{MASK, MAX_NESTING, Redactor, is_masked, url};
+use aho_corasick::AhoCorasick;
 use base64::Engine;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use regex::Regex;
@@ -79,6 +90,10 @@ static BASE64_JSON: LazyLock<Regex> = LazyLock::new(|| {
 
 /// A run of percent-encoded text: group 1, from a letter, digit or escape to
 /// the last character a URL leaves unencoded.
+/// A `session` or `auth` pair in a URL in text, whose value may be a state
+/// (`/a?session=new&tab=1`), shown by [`Redactor::with_states_shown`].
+static STATE_IN_URL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)[?&#;](session|auth)=([a-z0-9]+)").expect("valid pattern"));
 static PERCENT_RUN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:^|[^A-Za-z0-9])([A-Za-z0-9._~!*'()+-]*%[0-9A-Fa-f]{2}[A-Za-z0-9%._~!*'()+-]*)")
         .expect("percent run pattern is valid")
@@ -94,8 +109,10 @@ const LENIENT: GeneralPurposeConfig = GeneralPurposeConfig::new()
 
 /// HTML character references and JavaScript escapes for quotes and
 /// ampersands, decoded before the `key: value` pass so JSON inside an HTML
-/// attribute or a JavaScript string is read as JSON.
-const ENTITIES: [(&str, char); 11] = [
+/// attribute or a JavaScript string is read as JSON. The first
+/// [`QUOTE_ENTITIES`] are those; the rest are separators written as entities
+/// or in full width, read by a pass of their own ([`Redactor::added_masks`]).
+const ENTITIES: [(&str, char); 21] = [
     ("&quot;", '"'),
     ("&#34;", '"'),
     ("&#x22;", '"'),
@@ -107,7 +124,51 @@ const ENTITIES: [(&str, char); 11] = [
     (r"\u0027", '\''),
     (r"\x22", '"'),
     (r"\x27", '\''),
+    ("&#58;", ':'),
+    ("&#x3a;", ':'),
+    ("&#x3A;", ':'),
+    ("&colon;", ':'),
+    ("&#61;", '='),
+    ("&#x3d;", '='),
+    ("&#x3D;", '='),
+    ("&equals;", '='),
+    ("\u{FF1A}", ':'),
+    ("\u{FF1D}", '='),
 ];
+
+/// How many of [`ENTITIES`] stand for quotes and ampersands.
+const QUOTE_ENTITIES: usize = 11;
+
+/// The quote and ampersand [`ENTITIES`] in one automaton: a text full of `&`
+/// (a long query string) is read once for all of them, not once for each.
+static ENTITY_MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    AhoCorasick::new(ENTITIES[..QUOTE_ENTITIES].iter().map(|(entity, _)| entity))
+        .expect("entities form a valid automaton")
+});
+
+/// The shortest text [`rules::PASSWORD_IN_PROSE`] can match: `passwd is 123456`.
+const MIN_PASSWORD_IN_PROSE: usize = 15;
+
+/// The separators of [`ENTITIES`]: `:` and `=` as HTML character references
+/// (`password&#58; …`) and in full width (`password：…`, U+FF1A and U+FF1D).
+const WRITTEN_SEPARATORS: [&str; 10] = [
+    "&#58;", "&#x3a;", "&#x3A;", "&colon;", "&#61;", "&#x3d;", "&#x3D;", "&equals;", "\u{FF1A}", "\u{FF1D}",
+];
+
+/// The separators written as entities ([`WRITTEN_SEPARATORS`]), found in one
+/// search: HTML holds many `&`, and a search per entity read it eight times.
+static WRITTEN_ENTITY_MATCHER: LazyLock<AhoCorasick> =
+    LazyLock::new(|| AhoCorasick::new(&WRITTEN_SEPARATORS[..8]).expect("entities form a valid automaton"));
+
+/// Whether `text` holds a separator written as an entity or in full width:
+/// each kind is looked for only where the text can hold it.
+fn has_written_separator(text: &str) -> bool {
+    let full_width = &WRITTEN_SEPARATORS[8..];
+    let bytes = text.as_bytes();
+    // The first byte of both full-width separators in UTF-8.
+    (bytes.contains(&0xEF) && full_width.iter().any(|separator| text.contains(separator)))
+        || (bytes.contains(&b'&') && WRITTEN_ENTITY_MATCHER.is_match(text))
+}
 
 /// What a text is, where that changes how it is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,6 +368,95 @@ impl Redactor {
 
     /// The passes of the text pipeline after the remembered values.
     fn text_passes(&mut self, text: &str, kind: TextKind) -> Option<String> {
+        let out = self.first_passes(text, kind);
+        self.with_added_masks(text, out)
+    }
+
+    /// `out`, what the other passes made of `text`, with what the passes
+    /// added later find in `text` masked on top.
+    pub(super) fn with_added_masks(&mut self, text: &str, out: Option<String>) -> Option<String> {
+        // Only in a text read on its own: inside a URL, another value (a
+        // query value, a cookie) or an event with an AWS access key ID (whose
+        // 40-character words are masked after its texts), the outer reading
+        // goes by what the passes above leave, as it always did.
+        if self.in_url || self.nesting > 0 || self.aws_event {
+            return out;
+        }
+        // What the passes added later find is masked on top of what the
+        // others leave, never fed to them: a pass that masks a route glued
+        // to the next key (`#/reset/<token>pin=…`) or cuts a private key in
+        // two must not keep the others from finding them.
+        // They mask this text only: what they find is not remembered, so the
+        // memory learns what it always did, from the passes above.
+        let (count, dry_run) = (self.count, self.dry_run);
+        self.dry_run = true;
+        let added = self.added_masks(text);
+        (self.count, self.dry_run) = (count, dry_run);
+        let out = if added.is_empty() {
+            out
+        } else {
+            let base = out.clone().unwrap_or_else(|| text.to_string());
+            match with_masks(text, &base, added) {
+                Some(joined) if joined != base => {
+                    self.count += joined
+                        .matches(MASK)
+                        .count()
+                        .saturating_sub(base.matches(MASK).count());
+                    Some(joined)
+                }
+                _ => out,
+            }
+        };
+        self.with_states_shown(text, out)
+    }
+
+    /// `out` with the states under `session` or `auth` in the URLs of `text`
+    /// (`/a?session=new&tab=1`) shown again where a mask holds exactly one:
+    /// the URL pass masks them in a text, as the passes after it read what
+    /// it leaves, so they are shown only once those are done, and what they
+    /// found and remembered is what it would be with the states masked.
+    fn with_states_shown(&mut self, text: &str, out: Option<String>) -> Option<String> {
+        let Some(masked) = out.as_deref() else {
+            return out;
+        };
+        if !text.contains('=') || !STATE_IN_URL.is_match(text) {
+            return out;
+        }
+        let shown: Vec<Range<usize>> = STATE_IN_URL
+            .captures_iter(text)
+            .filter_map(|caps| {
+                let (key, value) = (caps.get(1)?, caps.get(2)?);
+                // The whole value: it ends the URL or a pair.
+                let whole = text[value.end()..].chars().next().is_none_or(|c| {
+                    c.is_whitespace() || matches!(c, '&' | '#' | ';' | '"' | '\'' | '<' | '>' | ')' | ']')
+                });
+                (whole && rules::is_state_value_for(key.as_str(), value.as_str())).then(|| value.range())
+            })
+            .collect();
+        if shown.is_empty() {
+            return out;
+        }
+        let Some(ranges) = masked_ranges(text, masked) else {
+            return out;
+        };
+        let kept: Vec<Range<usize>> = ranges.iter().filter(|r| !shown.contains(r)).cloned().collect();
+        if kept.len() == ranges.len() {
+            return out;
+        }
+        self.count = self.count.saturating_sub(ranges.len() - kept.len());
+        let mut joined = String::with_capacity(masked.len());
+        let mut at = 0;
+        for range in kept {
+            joined.push_str(&text[at..range.start]);
+            joined.push_str(MASK);
+            at = range.end;
+        }
+        joined.push_str(&text[at..]);
+        (joined != text).then_some(joined)
+    }
+
+    /// The passes of the text pipeline, each on what the ones before it left.
+    fn first_passes(&mut self, text: &str, kind: TextKind) -> Option<String> {
         let mut out = None;
         // Which bytes the text holds, to skip the passes it cannot concern:
         // each pass below is skipped only when a byte it must find is absent.
@@ -358,6 +508,72 @@ impl Redactor {
         out
     }
 
+    /// The ranges of `text` the later passes mask, found in `text` as it
+    /// is: hash-router routes (`#/reset/<token>`), passwords told in a
+    /// sentence ("Your password is hunter22"), runs percent-encoded twice
+    /// (`token%253D…`), and `key: value` pairs with a separator written as an
+    /// entity or in full width (`password&#58; …`). The caller counts the
+    /// masks they add.
+    fn added_masks(&mut self, text: &str) -> Vec<Range<usize>> {
+        let mut ranges = Vec::new();
+        let bytes = text.as_bytes();
+        // A route starts `#/` or `#!/`, which two quick searches tell before
+        // the pattern reads the text.
+        if bytes.contains(&b'#') && (text.contains("#/") || text.contains("#!/")) {
+            for caps in rules::HASH_ROUTE_IN_TEXT.captures_iter(text) {
+                let route = caps.get(1).expect("group 1");
+                if let Some(redacted) = self.url_changed(route.as_str())
+                    && let Some(masked) = masked_ranges(route.as_str(), &redacted)
+                {
+                    ranges.extend(
+                        masked
+                            .into_iter()
+                            .map(|r| route.start() + r.start..route.start() + r.end),
+                    );
+                }
+            }
+        }
+        if text.len() >= MIN_PASSWORD_IN_PROSE && rules::PASSWORD_IN_PROSE.is_match(text) {
+            for caps in rules::PASSWORD_IN_PROSE.captures_iter(text) {
+                let found = caps.get(1).expect("group 1");
+                let secret = found.as_str();
+                // `password is api_key: …` names the next key, not a password.
+                let names_a_key = text[found.end()..]
+                    .trim_start_matches([' ', '\t'])
+                    .starts_with([':', '=']);
+                if !names_a_key && !secret.contains(MASK) && rules::is_password_in_prose(secret) {
+                    ranges.push(found.range());
+                }
+            }
+        }
+        // Runs percent-encoded twice: `token%253D…`, `%257B%2522password%2522…`.
+        if text.contains("%25") {
+            let twice = ["%257b%2522", "%255b%257b", "%255b%2522", "%253d"];
+            let runs: Vec<Range<usize>> = PERCENT_RUN
+                .captures_iter(text)
+                .filter_map(|caps| caps.get(1).map(|run| run.range()))
+                .collect();
+            for run in runs {
+                let lower = text[run.clone()].to_ascii_lowercase();
+                if twice.iter().any(|escape| lower.contains(escape))
+                    && self.holds_encoded_secret(&text[run.clone()])
+                {
+                    ranges.push(run);
+                }
+            }
+        }
+        if has_written_separator(text) && super::html::fits(text) {
+            let (decoded, offsets) = decode_entities(text, &ENTITIES);
+            ranges.extend(
+                key_value_spans(&decoded)
+                    .into_iter()
+                    .filter(|pair| !pair.shown)
+                    .map(|pair| offsets.source(pair.span.start)..offsets.source(pair.span.end)),
+            );
+        }
+        ranges
+    }
+
     /// Text that is JSON as a whole (a stringified object in a console message,
     /// a persisted store) is redacted as JSON, so nested objects and arrays of
     /// pairs are handled as they are in bodies. It is written back only if
@@ -384,6 +600,13 @@ impl Redactor {
     /// if one does: script bodies hold thousands of `/` (division, comments,
     /// paths) and almost none of them is a secret.
     fn redact_urls_in_text(&mut self, text: &str) -> Option<String> {
+        let url_in_text = std::mem::replace(&mut self.url_in_text, true);
+        let out = self.urls_in_text_changed(text);
+        self.url_in_text = url_in_text;
+        out
+    }
+
+    fn urls_in_text_changed(&mut self, text: &str) -> Option<String> {
         let mut out = None;
         if text.contains("://") {
             let mut changes = Vec::new();
@@ -517,16 +740,21 @@ impl Redactor {
                 {
                     return false;
                 }
-                let decoded = url::decode_repeatedly(encoded);
-                r.holds_secret_inside(|r| {
-                    let _ = r.redact_text_changed(&decoded, TextKind::Free);
-                })
+                r.holds_encoded_secret(encoded)
             });
             if masked.is_some() {
                 out = masked;
             }
         }
         out
+    }
+
+    /// Whether a percent-encoded run holds a secret once decoded.
+    fn holds_encoded_secret(&mut self, encoded: &str) -> bool {
+        let decoded = url::decode_repeatedly(encoded);
+        self.holds_secret_inside(|r| {
+            let _ = r.redact_text_changed(&decoded, TextKind::Free);
+        })
     }
 
     /// Masks the group-1 runs of `pattern` in `text` for which `holds_secret`
@@ -571,7 +799,9 @@ impl Redactor {
         }
         let before = self.count;
         self.nesting += 1;
+        self.inside += 1;
         redact(self);
+        self.inside -= 1;
         self.nesting -= 1;
         let found = self.count > before;
         self.count = before;
@@ -688,24 +918,36 @@ impl Redactor {
         if !text.contains([':', '=']) {
             return None;
         }
-        let has_entities = text.contains(['&', '\\'])
+        let bytes = text.as_bytes();
+        let has_entities = (bytes.contains(&b'&') || bytes.contains(&b'\\'))
             && super::html::fits(text)
-            && ENTITIES.iter().any(|(entity, _)| text.contains(entity));
+            && ENTITY_MATCHER.is_match(text);
+        // Inside a URL, or a reading that only finds out whether a value
+        // holds a secret, labels and states are masked as any secret: the
+        // reading around goes by what this pass leaves.
+        let show = !self.in_url && self.inside == 0;
         let (secrets, spans): (Vec<(String, String)>, Vec<Range<usize>>) = if has_entities {
-            let (decoded, offsets) = decode_entities(text);
+            let (decoded, offsets) = decode_entities(text, &ENTITIES[..QUOTE_ENTITIES]);
             key_value_spans(&decoded)
                 .into_iter()
-                .map(|(span, key)| {
+                .filter(|pair| !(show && pair.shown))
+                .map(|pair| {
                     (
-                        (key, decoded[span.clone()].to_string()),
-                        offsets.source(span.start)..offsets.source(span.end),
+                        (pair.key, decoded[pair.span.start..pair.remembered].to_string()),
+                        offsets.source(pair.span.start)..offsets.source(pair.span.end),
                     )
                 })
                 .unzip()
         } else {
             key_value_spans(text)
                 .into_iter()
-                .map(|(span, key)| ((key, text[span.clone()].to_string()), span))
+                .filter(|pair| !(show && pair.shown))
+                .map(|pair| {
+                    (
+                        (pair.key, text[pair.span.start..pair.remembered].to_string()),
+                        pair.span,
+                    )
+                })
                 .unzip()
         };
         if spans.is_empty() {
@@ -819,84 +1061,229 @@ impl CdataEnds {
 /// pair is searched too (in `Error: token: abc` the value of `Error` holds
 /// `token`), and work stays linear: a bare value inside one already measured
 /// shares its end ([`ValueEnds`]).
-fn key_value_spans(text: &str) -> Vec<(Range<usize>, String)> {
+///
+/// Each secret comes with where the part of it that is remembered ends: all
+/// of it, but a passphrase read over several words (`swordfish sent to
+/// server`) is remembered by its first word, the value a one-word reading
+/// has, so the memory learns what it always did.
+///
+/// A label or a state that is shown (`auth.login.password: Password`,
+/// `auth: ok`) is found as any secret is, so the pairs after it are read as
+/// they were before such values were shown, and then left as it is.
+fn key_value_spans(text: &str) -> Vec<KeyValue> {
     let mut locations = rules::VALUE_AFTER_KEY.capture_locations();
-    let mut bare_ends = ValueEnds::new(rules::ends_bare_value);
-    let mut phrase_ends = ValueEnds::new(ends_phrase);
-    let mut spans: Vec<(Range<usize>, String)> = Vec::new();
+    let mut ends = PairEnds::new();
+    let mut code_checks = 0;
+    let mut pairs: Vec<KeyValue> = Vec::new();
     for found in rules::KEY_IN_TEXT.find_iter(text) {
         let key_start = found.start();
-        if spans.last().is_some_and(|(last, _)| key_start < last.end) {
+        if pairs.last().is_some_and(|last| key_start < last.span.end) {
             // Inside a secret already found.
             continue;
         }
-        let key_end = text[key_start..]
-            .find(|c: char| !rules::is_key_char(c))
-            .map_or(text.len(), |i| key_start + i);
-        let (key, name_start) = two_word_key(text, key_start, key_end);
-        let context = if text[..name_start].ends_with(['?', '&', '#', ';']) {
-            // A query or form pair in text: `/cb?code=…`, `…;AccountKey=…`.
-            KeyContext::Url
-        } else {
-            KeyContext::Data
-        };
-        if !rules::may_hold_secret(&key, context) {
-            continue;
-        }
-        // Anchored at the key, so a key without a value costs nothing more.
-        let at_key = &text[key_start..];
-        if rules::VALUE_AFTER_KEY
-            .captures_read(&mut locations, at_key)
-            .is_none()
-        {
-            continue;
-        }
-        let Some(((start, end), group)) = (2..=5).find_map(|group| Some((locations.get(group)?, group)))
-        else {
-            continue;
-        };
-        let bare = group == 5;
-        let value_start = key_start + start;
-        let value = if !bare {
-            value_start..key_start + end
-        } else if rules::is_phrase_key(&key) {
-            // `mnemonic: abandon ability able …` runs to the end of the line.
-            let end = phrase_ends.end_of(text, key_start + end);
-            value_start..value_start + text[value_start..end].trim_end().len()
-        } else {
-            let end = bare_ends.end_of(text, key_start + end);
-            let value = value_start..end;
-            if rules::may_hold_grouped_number(&key) {
-                extend_digit_groups(text, value)
-            } else {
-                value
+        match read_pair(text, key_start, &mut locations, &mut ends, &mut code_checks) {
+            None => {}
+            Some(Pair::List(items)) => pairs.extend(items),
+            Some(Pair::One(pair)) => {
+                if pairs.last().is_some_and(|last| pair.span.start < last.span.end) {
+                    continue;
+                }
+                pairs.push(pair);
             }
-        };
-        // A GraphQL variable definition, `($password: String!)`, names a type
-        // (unlike a shell or PHP assignment, `$password = "…"`).
-        if text[..key_start].ends_with('$') && text[key_end..value.start].contains(':') {
-            continue;
         }
-        // A YAML list under the key: `secrets:\n  - abc\n  - def`.
-        if bare
-            && text[key_end..value.start].contains('\n')
-            && text[value.start..].starts_with("- ")
-            && rules::is_sensitive_key(&key, context)
-        {
-            for item in yaml_list_items(text, value.start) {
-                spans.push((item, key.clone()));
-            }
-            continue;
-        }
-        let Some(span) = secret_span(text, &key, context, value, bare) else {
-            continue;
-        };
-        if spans.last().is_some_and(|(last, _)| span.start < last.end) {
-            continue;
-        }
-        spans.push((span, key));
     }
-    spans
+    pairs
+}
+
+/// A secret after a key in text ([`key_value_spans`]).
+struct KeyValue {
+    span: Range<usize>,
+    key: String,
+    /// Where the part of the secret that is remembered ends.
+    remembered: usize,
+    /// A label or a state, found as a secret but shown and not remembered.
+    shown: bool,
+}
+
+/// What one key in text holds ([`read_pair`]).
+enum Pair {
+    One(KeyValue),
+    /// The items of a YAML list under the key.
+    List(Vec<KeyValue>),
+}
+
+/// Where bare values and phrases end, measured once for the values that share an end.
+struct PairEnds {
+    bare: ValueEnds,
+    phrase: ValueEnds,
+}
+
+impl PairEnds {
+    fn new() -> Self {
+        Self {
+            bare: ValueEnds::new(rules::ends_bare_value),
+            phrase: ValueEnds::new(ends_phrase),
+        }
+    }
+}
+
+/// The secret, if any, after the key found at `key_start`. `code_checks`
+/// counts the `code` keys read inside JSON ([`secret_code_in_json`]).
+fn read_pair(
+    text: &str,
+    key_start: usize,
+    locations: &mut regex::CaptureLocations,
+    ends: &mut PairEnds,
+    code_checks: &mut usize,
+) -> Option<Pair> {
+    let key_end = text[key_start..]
+        .find(|c: char| !rules::is_key_char(c))
+        .map_or(text.len(), |i| key_start + i);
+    let (key, name_start) = two_word_key(text, key_start, key_end);
+    let context = if text[..name_start].ends_with(['?', '&', '#', ';']) {
+        // A query or form pair in text: `/cb?code=…`, `…;AccountKey=…`.
+        KeyContext::Url
+    } else {
+        KeyContext::Data
+    };
+    if !rules::may_hold_secret(&key, context) {
+        // `code` in JSON inside text is secret beside what it verifies:
+        // `verify {"phone": "…", "code": "482913"}`.
+        if key == "code" && context == KeyContext::Data && *code_checks < MAX_CODE_CHECKS {
+            *code_checks += 1;
+            let span = secret_code_in_json(text, key_start)?;
+            let remembered = span.end;
+            return Some(Pair::One(KeyValue {
+                span,
+                key,
+                remembered,
+                shown: false,
+            }));
+        }
+        return None;
+    }
+    // Anchored at the key, so a key without a value costs nothing more.
+    let at_key = &text[key_start..];
+    rules::VALUE_AFTER_KEY.captures_read(locations, at_key)?;
+    let ((start, end), group) = (2..=5).find_map(|group| Some((locations.get(group)?, group)))?;
+    let bare = group == 5;
+    let value_start = key_start + start;
+    let value = if !bare {
+        value_start..key_start + end
+    } else if rules::is_phrase_key(&key) {
+        // `mnemonic: abandon ability able …` runs to the end of the line.
+        let end = ends.phrase.end_of(text, key_start + end);
+        value_start..value_start + text[value_start..end].trim_end().len()
+    } else {
+        let end = ends.bare.end_of(text, key_start + end);
+        let value = value_start..end;
+        if rules::may_hold_grouped_number(&key) {
+            extend_digit_groups(text, value)
+        } else {
+            value
+        }
+    };
+    // A GraphQL variable definition, `($password: String!)`, names a type
+    // (unlike a shell or PHP assignment, `$password = "…"`).
+    if text[..key_start].ends_with('$') && text[key_end..value.start].contains(':') {
+        return None;
+    }
+    // A YAML list under the key: `secrets:\n  - abc\n  - def`.
+    if bare
+        && text[key_end..value.start].contains('\n')
+        && text[value.start..].starts_with("- ")
+        && rules::is_sensitive_key(&key, context)
+    {
+        let items = yaml_list_items(text, value.start)
+            .into_iter()
+            .map(|item| KeyValue {
+                remembered: item.end,
+                span: item,
+                key: key.clone(),
+                shown: false,
+            })
+            .collect();
+        return Some(Pair::List(items));
+    }
+    // A label is shown after `: ` under a dotted path, as translation files
+    // write UI strings (`auth.login.password: Password`), never after `=` in
+    // properties or env files (`spring.datasource.password=Password`), under
+    // a bare key (`password: "Password"` may be the password), or under a
+    // quoted key, as in JSON inside text, whose other fields are not read.
+    let separator = text[key_end..value.start].trim_end_matches(['"', '\'']);
+    let label_allowed =
+        key.contains('.') && separator.ends_with(": ") && !text[..name_start].ends_with(['"', '\'']);
+    let (span, remembered, shown) = secret_span(text, &key, context, value, bare, label_allowed)?;
+    Some(Pair::One(KeyValue {
+        span,
+        key,
+        remembered,
+        shown,
+    }))
+}
+
+/// How many `code` keys in one text are read as part of the JSON object
+/// around them ([`secret_code_in_json`]), at most: each costs up to two
+/// [`MAX_CODE_OBJECT`] stretches of the text, so a text of many `code` keys
+/// stays linear.
+const MAX_CODE_CHECKS: usize = 256;
+/// Longest JSON object around a `code` key that is read.
+const MAX_CODE_OBJECT: usize = 1024;
+
+/// The value of a `"code"` key at `key_start` in JSON inside text, when the
+/// object around it holds a secret code as a parsed one would
+/// ([`super::holds_secret_code`]): a one-time code beside the phone number,
+/// email or session it verifies, or an OAuth code beside its redirect URI.
+fn secret_code_in_json(text: &str, key_start: usize) -> Option<Range<usize>> {
+    if !text[..key_start].ends_with('"') {
+        return None;
+    }
+    // The `{` that opens the object: the first one before the key that is
+    // not closed again before it.
+    let mut window_start = key_start.saturating_sub(MAX_CODE_OBJECT);
+    while !text.is_char_boundary(window_start) {
+        window_start += 1;
+    }
+    let mut depth = 0usize;
+    let open = text[window_start..key_start].bytes().rposition(|b| match b {
+        b'}' => {
+            depth += 1;
+            false
+        }
+        b'{' if depth == 0 => true,
+        b'{' => {
+            depth -= 1;
+            false
+        }
+        _ => false,
+    })? + window_start;
+    let mut window_end = (open + MAX_CODE_OBJECT).min(text.len());
+    while !text.is_char_boundary(window_end) {
+        window_end -= 1;
+    }
+    let object = &text[open..window_end];
+    let mut values = serde_json::Deserializer::from_str(object).into_iter::<Value>();
+    let Some(Ok(Value::Object(map))) = values.next() else {
+        return None;
+    };
+    let end = open + values.byte_offset();
+    if end <= key_start || !super::holds_secret_code(&map) {
+        return None;
+    }
+    // The value of this key, as the pattern finds it.
+    let caps = rules::VALUE_AFTER_KEY.captures(&text[key_start..end])?;
+    let value = caps.get(2).or_else(|| caps.get(5))?;
+    let mut span = key_start + value.start()..key_start + value.end();
+    if caps.get(5).is_some() {
+        // A bare number runs to the end of its digits.
+        span.end = span.start
+            + text[span.start..end]
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .count();
+    }
+    let secret = &text[span.clone()];
+    (!secret.is_empty() && !is_masked(secret)).then_some(span)
 }
 
 /// The key that ends at `key_end`, and where its name starts. `key`,
@@ -1013,15 +1400,18 @@ impl ValueEnds {
     }
 }
 
-/// Where the secret of a `key: value` match in free text is, if it has one.
-/// `bare` values are unquoted, so they can be prose or a scheme word.
+/// Where the secret of a `key: value` match in free text is, if it has one,
+/// where the part of it to remember ends ([`key_value_spans`]), and whether
+/// it is a label (where `label_allowed`) or a state, to be shown. `bare`
+/// values are unquoted, so they can be prose or a scheme word.
 fn secret_span(
     text: &str,
     key: &str,
     context: KeyContext,
     value: Range<usize>,
     bare: bool,
-) -> Option<Range<usize>> {
+    label_allowed: bool,
+) -> Option<(Range<usize>, usize, bool)> {
     let shaped = rules::may_hold_shaped_secret(key) && rules::is_shaped_secret(key, &text[value.clone()]);
     if !shaped && !rules::is_sensitive_key(key, context) {
         return None;
@@ -1051,7 +1441,73 @@ fn secret_span(
         || (bare && (secret.starts_with('$') || is_format_placeholder(secret) || reads_as_prose(text, key, span.clone())))
         || (rules::is_counter_key(key) && secret.bytes().all(|b| b.is_ascii_digit()))
         || rules::is_ordinary_value_for(key, secret);
-    (!ordinary).then_some(span)
+    if ordinary {
+        return None;
+    }
+    // A label in UI strings (`auth.login.password: Password`) or a state
+    // (`auth: ok`): found where a secret would be, and shown.
+    if (label_allowed && rules::is_label_of(key, secret)) || rules::is_state_value_for(key, secret) {
+        return Some((span.clone(), span.end, true));
+    }
+    // Spaced from its separator (`password: correct horse`, not
+    // `password=hunter2 next`), a passphrase may go on over several words;
+    // its first word is the part remembered.
+    let one_word = span.end;
+    if bare && text[..span.start].ends_with([' ', '\t']) && rules::may_hold_passphrase(key) {
+        span.end = passphrase_end(text, span.clone());
+    }
+    Some((span, one_word, false))
+}
+
+/// Most words a passphrase after a password-like key runs to in text.
+const MAX_PASSPHRASE_WORDS: usize = 8;
+/// Longest word of such a passphrase.
+const MAX_PASSPHRASE_WORD_LEN: usize = 24;
+
+/// Where a bare value of letters after a password-like key and a space ends
+/// when it is a passphrase (`password: correct horse battery staple`): it goes on across
+/// single spaces before more words of letters, up to the end of the line or
+/// a word that ends otherwise (`hunter2`, `user:`), an ordinary word of a
+/// sentence (`secret is wrong`), or [`MAX_PASSPHRASE_WORDS`] words. A value
+/// that is not a word of letters (`hunter2 sent`) ends where it did.
+fn passphrase_end(text: &str, value: Range<usize>) -> usize {
+    let is_word = |word: &str| {
+        (1..=MAX_PASSPHRASE_WORD_LEN).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_alphabetic())
+    };
+    if !is_word(&text[value.clone()]) {
+        return value.end;
+    }
+    let mut end = value.end;
+    for _ in 1..MAX_PASSPHRASE_WORDS {
+        let Some(rest) = text[end..].strip_prefix(' ') else {
+            break;
+        };
+        let len = rest
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(rest.len());
+        let word = &rest[..len];
+        // A word glued to anything but the end of the text, white space or
+        // punctuation that ends a value is not one of the phrase (`user:`, `bob@x`).
+        // Punctuation ends one only before white space or the end of the
+        // text: in `session.token=…` the dot joins a key.
+        let after = &rest[len..];
+        // A word before `:` or `=` is the next key (`password: foo token = x`).
+        if after.trim_start_matches([' ', '\t']).starts_with([':', '=']) {
+            break;
+        }
+        let ends_word = after.is_empty()
+            || after.starts_with(char::is_whitespace)
+            || (after.starts_with(['.', ',', ';', '!', '?', ')', '"', '\''])
+                && after[1..].chars().next().is_none_or(char::is_whitespace));
+        // An article goes on with the phrase (`Use The Force`); another
+        // ordinary word starts a sentence (`swordfish is wrong`).
+        let article = ["a", "an", "the"].iter().any(|a| word.eq_ignore_ascii_case(a));
+        if !is_word(word) || !ends_word || (rules::is_prose_word(word) && !article) {
+            break;
+        }
+        end += 1 + len;
+    }
+    end
 }
 
 /// A `console.log` format placeholder: `%s`, `%d`, `%i`, `%f`, `%o`, `%O`, `%c`.
@@ -1080,6 +1536,22 @@ fn reads_as_prose(text: &str, key: &str, span: Range<usize>) -> bool {
     let value = &text[span.clone()];
     if rules::is_prose_word(value) {
         return true;
+    }
+    // `password: This field is required.`: a word that starts a sentence,
+    // after `: `, then the rest of a sentence on the line, which an ordinary
+    // word in lowercase other than an article shows (`Use The Force` and
+    // `Max Power` may be the passphrase).
+    if text[..span.start].ends_with(": ") && rules::is_sentence_start(value) {
+        let line = text[span.end..].split(['\n', '\r']).next().unwrap_or_default();
+        let sentence = line.split_whitespace().any(|word| {
+            let word = word.trim_end_matches(['.', ',', '!', '?', ';', ':']);
+            word.bytes().all(|b| b.is_ascii_lowercase())
+                && !matches!(word, "a" | "an" | "the" | "it")
+                && rules::is_prose_word(word)
+        });
+        if sentence {
+            return true;
+        }
     }
     if rule == ProseRule::ProseWordsOnly {
         return false;
@@ -1117,14 +1589,17 @@ fn credential_after_scheme(text: &str, value: Range<usize>, bare: bool) -> Optio
 
 /// `text` with [`ENTITIES`] decoded, and where its bytes came from in
 /// `text`, so spans found in the decoded text can be masked in the original.
-fn decode_entities(text: &str) -> (String, EscapeMap) {
+fn decode_entities(text: &str, entities: &[(&str, char)]) -> (String, EscapeMap) {
     let mut decoded = String::with_capacity(text.len());
     let mut map = EscapeMap::default();
     let mut at = 0;
-    while let Some(found) = text[at..].find(['&', '\\']) {
+    let full_width = entities.len() > QUOTE_ENTITIES;
+    while let Some(found) = text[at..]
+        .find(|c: char| c == '&' || c == '\\' || (full_width && matches!(c, '\u{FF1A}' | '\u{FF1D}')))
+    {
         let i = at + found;
         decoded.push_str(&text[at..i]);
-        match ENTITIES.iter().find(|(entity, _)| text[i..].starts_with(entity)) {
+        match entities.iter().find(|(entity, _)| text[i..].starts_with(entity)) {
             Some((entity, c)) => {
                 map.push(decoded.len(), i, c.len_utf8(), entity.len());
                 decoded.push(*c);
@@ -1285,6 +1760,33 @@ fn splice(text: &str, changes: Vec<(Range<usize>, String)>) -> Option<String> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    /// The one search for entity separators finds what a search per
+    /// separator finds.
+    #[test]
+    fn written_separators_are_found_in_one_search() {
+        let pieces = [
+            "&#58;", "&#x3A;", "&#x3a;", "&colon;", "&COLON;", "&#61;", "&#x3D;", "&equals;", "&#5", "&",
+            "\u{FF1A}", "\u{FF1D}", "\u{FF1B}", "x", " ", "日本", "#/", "#!/",
+        ];
+        let mut checked = 0;
+        for a in pieces {
+            for b in pieces {
+                for c in pieces {
+                    let text = format!("{a}{b}{c}");
+                    assert_eq!(
+                        has_written_separator(&text),
+                        WRITTEN_SEPARATORS
+                            .iter()
+                            .any(|separator| text.contains(separator)),
+                        "{text:?}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 5_000);
+    }
 
     // ---- review #37 round 3: adversarial checks (scratch only) ----
 
@@ -1913,7 +2415,7 @@ pub(super) mod tests {
 
     #[test]
     fn entities_map_back_to_the_original() {
-        let (decoded, offsets) = decode_entities("a&quot;é&amp;b");
+        let (decoded, offsets) = decode_entities("a&quot;é&amp;b", &ENTITIES);
         assert_eq!(decoded, "a\"é&b");
         // Each character of the decoded text, and its end.
         let starts: Vec<usize> = [0, 1, 2, 4, 5, 6].iter().map(|&at| offsets.source(at)).collect();

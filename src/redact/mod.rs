@@ -95,6 +95,22 @@ pub struct Redactor {
     /// `"secret": "…"`) are remembered. Tokens there, by name or by shape,
     /// are as likely to change on every request as the cookie itself.
     churning_inside: bool,
+    /// Set while a URL is redacted ([`Redactor::url_changed`]), or a body
+    /// that looks like a form is read by the text passes before the form
+    /// rules: the text passes read inside make no masks of their own on top
+    /// of the others ([`Redactor::with_added_masks`]), as the outer reading
+    /// goes by theirs.
+    in_url: bool,
+    /// Set while the URLs in a text are redacted ([`Redactor::redact_urls_in_text`]):
+    /// a state under `session` or `auth` (`?session=new`) is masked there, as
+    /// the text passes after them read what they leave, and shown on top of
+    /// the text's redaction once it is done ([`Redactor::with_added_masks`]).
+    url_in_text: bool,
+    /// How many readings that only find out whether a value holds a secret
+    /// are under way ([`Redactor::holds_secret_inside`]). Labels and states
+    /// are not shown inside one: the reading around it goes by what it
+    /// finds, as it did before they were shown.
+    inside: u8,
     /// Set while the URL pass only finds out whether it would change a URL
     /// ([`Redactor::url_pass_changes`]): nothing masked is remembered.
     dry_run: bool,
@@ -161,6 +177,8 @@ struct FieldKey {
     facts: rules::KeyFacts,
     /// [`is_url_key`].
     url: bool,
+    /// [`is_note_key`].
+    note: bool,
 }
 
 impl Redactor {
@@ -216,6 +234,16 @@ impl Redactor {
         if self.off {
             return secret.to_string();
         }
+        self.remember_as(secret, recall);
+        self.count += 1;
+        MASK.to_string()
+    }
+
+    /// Remembers a masked value as `recall` allows, without counting it.
+    fn remember_as(&mut self, secret: &str, recall: Recall) {
+        if self.off {
+            return;
+        }
         let recall = if self.churning_inside && recall != Recall::IfPasswordLike {
             Recall::Never
         } else {
@@ -233,8 +261,6 @@ impl Redactor {
         } else {
             self.memory.remember(secret, recall);
         }
-        self.count += 1;
-        MASK.to_string()
     }
 
     /// Whether a value is a remembered secret or has a token shape, whatever
@@ -352,9 +378,23 @@ impl Redactor {
     /// host catches a panic in one event and goes on with the same redactor,
     /// and a pass that panicked did not get to clear its flag.
     pub(super) fn guarded<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
-        let flags = (self.aws_event, self.nesting, self.dry_run, self.churning_inside);
+        let flags = (
+            self.aws_event,
+            self.nesting,
+            self.dry_run,
+            self.churning_inside,
+            self.in_url,
+            (self.url_in_text, self.inside),
+        );
         self.restoring(run, |r| {
-            (r.aws_event, r.nesting, r.dry_run, r.churning_inside) = flags;
+            (
+                r.aws_event,
+                r.nesting,
+                r.dry_run,
+                r.churning_inside,
+                r.in_url,
+                (r.url_in_text, r.inside),
+            ) = flags;
         })
     }
 
@@ -380,8 +420,14 @@ impl Redactor {
     }
 
     fn redact_object(&mut self, map: &mut Map<String, Value>) {
-        let secret_name = secret_name_of_field(map);
+        let field_name = field_name(map);
+        let secret_name = field_name
+            .filter(|name| rules::is_sensitive_key(name, KeyContext::Data))
+            .map(str::to_string);
+        let shaped_value =
+            secret_name.is_none() && field_name.is_some_and(|name| self.holds_shaped_value(name, map));
         let secret_code = holds_secret_code(map);
+        let bank_account = holds_bank_account(map);
         // An LLM's log probabilities: `{"token": "Hello", "logprob": -0.1}`.
         let logprob = map.contains_key("logprob");
         // An AWS access key ID beside it: a secret access key's shape is a secret.
@@ -389,7 +435,20 @@ impl Redactor {
             .values()
             .any(|v| v.as_str().is_some_and(|v| is_aws_key_id(v.trim())));
         self.mask_preview_of_pair(map);
+        let ui_strings = if self.inside > 0 {
+            UiStrings::No
+        } else {
+            holds_ui_strings(map)
+        };
         for (key, child) in map.iter_mut() {
+            // A label in UI strings: `{"login": {"title": "Sign in", "password": "Password"}}`.
+            if let Value::String(text) = child
+                && ui_strings.shows_label(text)
+                && rules::is_label_of(key, text)
+                && self.field_key(key).facts.sensitive
+            {
+                continue;
+            }
             if let Value::String(text) = child
                 && is_aws_secret_shape(text)
                 && (aws_pair || key.to_ascii_lowercase().contains("aws"))
@@ -399,6 +458,14 @@ impl Redactor {
             }
             if let (Some(name), "value" | "valuePreview") = (secret_name.as_deref(), key.as_str()) {
                 self.mask_preview(child, rules::recall_for(name));
+                continue;
+            }
+            if shaped_value && key == "value" {
+                self.mask_leaf(child, Recall::IfTokenLike);
+                continue;
+            }
+            if bank_account && is_account_key(key) && is_account_number(child) {
+                self.mask_leaf(child, Recall::IfTokenLike);
                 continue;
             }
             if logprob && key == "token" {
@@ -414,11 +481,30 @@ impl Redactor {
         self.redact_keys(map);
     }
 
+    /// Whether an object that holds a name (`name`, see [`field_name`]) and a
+    /// value has a value of the shape the name may hold ([`rules::is_shaped_secret`]): a console
+    /// preview property `{"name": "pan", "value": "ABCDE1234F"}`, a form
+    /// field `{"field": "cardNumber", …}` of a card number. What the name
+    /// may hold is kept with the other facts about it: every property of a
+    /// console preview has a name.
+    fn holds_shaped_value(&mut self, name: &str, map: &Map<String, Value>) -> bool {
+        let value = map.get("value");
+        if !matches!(value, Some(Value::String(_) | Value::Number(_))) || !self.field_key(name).facts.shaped {
+            return false;
+        }
+        match value {
+            Some(Value::String(text)) => rules::is_shaped_secret(name, text.trim()),
+            Some(Value::Number(n)) => rules::is_shaped_secret(name, &n.to_string()),
+            _ => false,
+        }
+    }
+
     /// What the rules say about `key`, kept for the keys met again.
     fn field_key(&mut self, key: &str) -> FieldKey {
         known(&mut self.known_keys, key, || FieldKey {
             facts: rules::KeyFacts::of(key, KeyContext::Data),
             url: is_url_key(key),
+            note: is_note_key(key),
         })
     }
 
@@ -455,7 +541,7 @@ impl Redactor {
         if self.off {
             return;
         }
-        let FieldKey { facts, url } = self.field_key(key);
+        let FieldKey { facts, url, note } = self.field_key(key);
         match child {
             Value::Number(n) if is_card_number_value(n) => self.mask_leaf(child, Recall::IfTokenLike),
             Value::Number(_) if facts.counter => {}
@@ -463,7 +549,12 @@ impl Redactor {
             Value::String(text) if facts.authorization && starts_with_auth_scheme(text) => {
                 *text = self.redact_credential(key, text)
             }
-            Value::String(text) if facts.is_ordinary_value(text) => {}
+            Value::String(text)
+                if facts.is_ordinary_value(text) || (self.inside == 0 && facts.is_state_value(text)) => {}
+            // Tokenizer output: `{"tokens": ["Hello", "world"]}`.
+            Value::Array(items) if key.eq_ignore_ascii_case("tokens") && is_word_pieces(items) => {
+                items.iter_mut().for_each(|item| self.redact_value(item))
+            }
             Value::Object(fields) if facts.sensitive && is_schema(fields) => self.redact_schema(fields),
             _ if facts.sensitive => self.mask_all(child, rules::recall_for(key)),
             Value::String(text) if url => {
@@ -476,6 +567,10 @@ impl Redactor {
             }
             Value::Number(n) if facts.shaped && rules::is_shaped_secret(key, &n.to_string()) => {
                 self.mask_leaf(child, Recall::IfTokenLike)
+            }
+            // A private key pasted into a note: `{"note": "0x4c08…"}`.
+            Value::String(text) if note && is_hex_key(text.trim()) => {
+                *text = self.mask_as(text, Recall::IfTokenLike)
             }
             _ => self.redact_value(child),
         }
@@ -774,13 +869,17 @@ impl Redactor {
     fn mask_all(&mut self, value: &mut Value, recall: Recall) {
         match value {
             Value::Object(map) => {
+                let error = describes_an_error(map);
                 for (key, child) in map.iter_mut() {
                     if child.is_number() && rules::is_counter_key(key) {
                         continue;
                     }
                     // Facts about the secret (`type`, `status`, `expires_at`,
-                    // `username`) are redacted as ordinary fields, not masked.
-                    if rules::is_metadata_key(key) {
+                    // `username`), and a sentence saying what is wrong with it
+                    // (`{"password": {"error": "Too short"}}`), are redacted
+                    // as ordinary fields, not masked.
+                    if rules::is_metadata_key(key) || (error && is_error_key(key) && is_error_message(child))
+                    {
                         self.redact_field(key, child);
                         continue;
                     }
@@ -1062,12 +1161,12 @@ pub(super) fn is_masked(value: &str) -> bool {
             .is_some_and(|(scheme, rest)| rest == MASK && rules::is_scheme_word(scheme))
 }
 
-/// The sensitive name of an object that holds a name and a value, whose
-/// `value` is then the secret: a settings entry `{"key": "smtp_password",
+/// The name in an object that holds a name and a value. A sensitive name
+/// makes the `value` a secret: a settings entry `{"key": "smtp_password",
 /// "value": …}`, a form field `{"field": "otp", "value": …}`, a Chrome
 /// console property `{"name": "password", "value": "hunter2"}`, or a console
 /// Map entry `{"key": {"description": "password"}, "value": {…}}`.
-fn secret_name_of_field(map: &Map<String, Value>) -> Option<String> {
+fn field_name(map: &Map<String, Value>) -> Option<&str> {
     const NAME_FIELDS: [&str; 7] = [
         "name",
         "key",
@@ -1080,11 +1179,183 @@ fn secret_name_of_field(map: &Map<String, Value>) -> Option<String> {
     if !map.contains_key("value") && !map.contains_key("valuePreview") {
         return None;
     }
-    let name = NAME_FIELDS
+    NAME_FIELDS
         .iter()
         .find_map(|field| map.get(*field)?.as_str())
-        .or_else(|| map.get("key")?.get("description")?.as_str())?;
-    rules::is_sensitive_key(name, KeyContext::Data).then(|| name.to_string())
+        .or_else(|| map.get("key")?.get("description")?.as_str())
+}
+
+/// Whether an object's strings are the text of a UI ([`UiStrings`]).
+fn holds_ui_strings(map: &Map<String, Value>) -> UiStrings {
+    let mut labels = 0;
+    for value in map.values() {
+        let Value::String(text) = value else { continue };
+        if looks_like_identity(text) {
+            return UiStrings::No;
+        }
+        labels += usize::from(looks_like_label(text));
+    }
+    if map.len() < 2 || labels < 2 {
+        UiStrings::No
+    } else {
+        UiStrings::Labels
+    }
+}
+
+/// Whether the strings of an object are the text of a UI (`{"title": "Sign
+/// in", "email": "Email", "password": "Password"}`), where a sensitive key
+/// may hold its own name as a label. Not when the object has one field, or
+/// one other label at most besides it, or when a string beside it names
+/// someone (`{"username": "admin", "password": "Password"}`): then it is
+/// a request, and `Password` may be the password.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UiStrings {
+    No,
+    Labels,
+}
+
+impl UiStrings {
+    fn shows_label(self, text: &str) -> bool {
+        self == Self::Labels && looks_like_label(text)
+    }
+}
+
+/// Text written for a person to read on a screen: a capital first, then
+/// words of letters (`Sign in`, `Confirm password`, `PIN:`, `Email *`).
+fn looks_like_label(text: &str) -> bool {
+    let text = text.trim().trim_end_matches([':', '*', '.', '?', '!']).trim_end();
+    (1..=64).contains(&text.len())
+        && text.starts_with(|c: char| c.is_ascii_uppercase())
+        && text.bytes().all(|b| b.is_ascii_alphabetic() || b == b' ')
+}
+
+/// A value that names someone: an email address, or a user name in
+/// lowercase (`admin`, `sam.k`, `user_42`).
+fn looks_like_identity(text: &str) -> bool {
+    let text = text.trim();
+    text.contains('@')
+        || ((2..=64).contains(&text.len())
+            && text.starts_with(|c: char| c.is_ascii_lowercase())
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')))
+}
+
+/// Whether an object holds an Indian bank's IFSC (`{"account": …, "ifsc":
+/// …}`): its account number may then sit under a plain `account` or `acc`.
+fn holds_bank_account(map: &Map<String, Value>) -> bool {
+    // Most objects have no account key, which one byte of each key tells.
+    map.keys().any(|key| is_account_key(key))
+        && map.keys().any(|key| {
+            // `ifsc`, `ifscCode`, `beneficiary_ifsc`, but not `ifscVerified`.
+            let name: String = key
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            name.ends_with("ifsc") || name.ends_with("ifsccode")
+        })
+}
+
+/// Keys that hold an account number beside an IFSC ([`holds_bank_account`]).
+fn is_account_key(key: &str) -> bool {
+    key.starts_with(['a', 'A'])
+        && ["account", "acc", "acct", "ac", "accountid", "account_id"]
+            .iter()
+            .any(|name| key.eq_ignore_ascii_case(name))
+}
+
+/// An Indian bank account number: 9 to 18 digits, as a string or a number.
+fn is_account_number(value: &Value) -> bool {
+    let digits = |text: &str| (9..=18).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
+    match value {
+        Value::String(text) => digits(text.trim()),
+        Value::Number(n) => n.as_u64().is_some_and(|n| digits(&n.to_string())),
+        _ => false,
+    }
+}
+
+/// Whether an object under a sensitive key says what is wrong with it, as
+/// form libraries report errors: `{"error": "Too short"}`, `{"errors": […]}`,
+/// or React Hook Form's `{"type": "minLength", "message": "Too short"}` (one
+/// of its rule names as the `type`, not any `type`).
+fn describes_an_error(map: &Map<String, Value>) -> bool {
+    const RULES: [&str; 8] = [
+        "required",
+        "minLength",
+        "maxLength",
+        "min",
+        "max",
+        "pattern",
+        "validate",
+        "value",
+    ];
+    map.keys()
+        .any(|key| is_error_key(key) && key != "message" && key != "messages")
+        || (map.contains_key("message")
+            && map
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|rule| RULES.contains(&rule)))
+}
+
+/// Whether an error report's value is a message in words (`"Too short"`,
+/// `["Must have a digit"]`): two words at least, none of them a token, a
+/// number of four digits or more, or a word with digits or symbols that a
+/// password could be (`'Tr0ub4dor&3' is too common`). Anything else under a
+/// sensitive key stays masked.
+fn is_error_message(value: &Value) -> bool {
+    let is_message = |text: &str| {
+        let mut words = 0;
+        let plain = text.split_whitespace().all(|word| {
+            words += 1;
+            let word = word.trim_matches(|c: char| {
+                matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '(' | ')' | '"' | '\'')
+            });
+            let digits = word.bytes().filter(u8::is_ascii_digit).count();
+            word.bytes()
+                .all(|b| b.is_ascii_alphabetic() || b == b'-' || b == b'\'')
+                || (digits == word.len() && digits < 4)
+        });
+        plain && words >= 2
+    };
+    match value {
+        Value::String(text) => is_message(text),
+        Value::Array(items) => {
+            !items.is_empty() && items.iter().all(|item| item.as_str().is_some_and(is_message))
+        }
+        _ => false,
+    }
+}
+
+/// The keys of an error report ([`describes_an_error`]).
+fn is_error_key(key: &str) -> bool {
+    matches!(
+        key,
+        "error" | "errors" | "errorMessage" | "error_message" | "message" | "messages"
+    )
+}
+
+/// Whether an array under `tokens` is a tokenizer's output,
+/// word pieces such as `["Hello", "world"]`, rather than a list of secrets:
+/// two pieces or more, all short strings, none of them token-like, a mix of
+/// letters and digits (`hunter22`), a number of four digits or more (backup
+/// codes, `38291047`), or a long word of mixed case (`aZqLmWpRtY`).
+fn is_word_pieces(items: &[Value]) -> bool {
+    items.len() >= 2
+        && items.iter().all(|item| {
+            item.as_str().is_some_and(|piece| {
+                let letters = piece.bytes().any(|b| b.is_ascii_alphabetic());
+                let digits = piece.bytes().filter(u8::is_ascii_digit).count();
+                let mixed_case = piece.bytes().skip(1).any(|b| b.is_ascii_uppercase())
+                    && piece.bytes().any(|b| b.is_ascii_lowercase());
+                piece.chars().count() <= 24
+                    && !(letters && digits > 0)
+                    && digits < 4
+                    && !(mixed_case && piece.len() > 8)
+                    && !memory::is_token_like(piece)
+            })
+        })
 }
 
 /// The sensitive name of a two-element array `[name, value]`, as FormData,
@@ -1104,7 +1375,7 @@ fn secret_name_of_pair(items: &[Value]) -> Option<String> {
 /// number, next to the session or the phone number or email it verifies
 /// (Firebase's `{"sessionInfo": …, "code": "482913"}`, Stytch's `method_id`);
 /// `{"code": 404, "message": …}` and a `code` alone are not.
-fn holds_secret_code(map: &Map<String, Value>) -> bool {
+pub(super) fn holds_secret_code(map: &Map<String, Value>) -> bool {
     const OAUTH_FIELDS: [&str; 5] = [
         "grant_type",
         "redirect_uri",
@@ -1125,13 +1396,14 @@ fn holds_secret_code(map: &Map<String, Value>) -> bool {
     let Some(code) = map.get("code") else {
         return false;
     };
-    let digits = match code {
-        Value::String(text) => Some(text.clone()),
-        Value::Number(n) => n.as_u64().map(|n| n.to_string()),
-        _ => None,
+    let is_code =
+        |digits: &str| (4..=8).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit());
+    let one_time_code = match code {
+        Value::String(text) => is_code(text),
+        // 4 to 8 digits, and a number has no leading zeros.
+        Value::Number(n) => n.as_u64().is_some_and(|n| (1_000..=99_999_999).contains(&n)),
+        _ => false,
     };
-    let one_time_code =
-        digits.is_some_and(|d| (4..=8).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit()));
     OAUTH_FIELDS.iter().any(|field| map.contains_key(*field))
         || (map.contains_key("state") && code.as_str().is_some_and(memory::is_token_like))
         || (one_time_code && OTP_FIELDS.iter().any(|field| map.contains_key(*field)))
@@ -1206,6 +1478,33 @@ fn is_url_key(key: &str) -> bool {
     lower.ends_with("url")
         || lower.ends_with("uri")
         || ["href", "referrer", "referer"].contains(&lower.as_str())
+}
+
+/// Keys of free text a person writes: `note`, `userNotes`, `memo`,
+/// `comment`, `remarks`, `description`. A value that is nothing but 64 hex
+/// digits there is a pasted private key (an Ethereum one, say) rather than a
+/// hash: a hash comes under `hash`, `sha256`, `digest` or `id`, which keep it.
+fn is_note_key(key: &str) -> bool {
+    let name = key.trim_end_matches(['s', 'S']);
+    let ends_with = |word: &str| {
+        name.len() >= word.len()
+            && name.as_bytes()[name.len() - word.len()..].eq_ignore_ascii_case(word.as_bytes())
+    };
+    ["note", "memo", "comment", "remark"]
+        .iter()
+        .any(|word| ends_with(word))
+        || ["description", "desc"]
+            .iter()
+            .any(|word| name.eq_ignore_ascii_case(word))
+}
+
+/// 64 hex digits, alone, with or without `0x`: the shape of a 256-bit private key.
+fn is_hex_key(text: &str) -> bool {
+    let digits = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    digits.len() == 64 && digits.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 #[cfg(test)]
