@@ -1375,38 +1375,46 @@ mod tests {
     fn a_screenshot_covers_a_field_value_exactly_when_its_step_would_mask_it() {
         let values = cover_values();
         assert!(values.len() > 300);
-        let (_tmp, mut store) = open_store(true);
-        let masked = store.classify("s1", &values);
-        // Each value typed as a step, into a plain text field.
-        let steps = values
-            .iter()
-            .enumerate()
-            .map(|(i, value)| FromExtension::Step {
-                session: "s1".into(),
-                t: 2000.0 + i as f64,
-                kind: StepKind::Input,
-                element: Element {
-                    tag: "input".into(),
-                    input_type: "text".into(),
-                    ..Element::default()
-                },
-                url: "https://app.test/".into(),
-                value: Some(value.clone()),
-                navigation: None,
-                source: None,
-            })
-            .collect();
-        let records = saved(true, steps);
-        let typed: Vec<&str> = records
-            .iter()
-            .filter_map(|r| match r {
-                Record::Step { value: Some(v), .. } => Some(v.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(typed.len(), values.len());
-        for ((value, saved), masked) in values.iter().zip(typed).zip(masked) {
-            assert_eq!(masked, saved != value, "{value:?} is saved as {saved:?}");
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        // Each value in a session of its own, so what one remembers (a
+        // token seen before) does not decide another: typed (its step) and
+        // then asked about for a screenshot of the field.
+        for (i, value) in values.iter().enumerate() {
+            let id = format!("v{i}");
+            store.handle(start(&id)).unwrap();
+            let masked = store.classify(&id, std::slice::from_ref(value));
+            store
+                .handle(FromExtension::Step {
+                    session: id.clone(),
+                    t: 2000.0,
+                    kind: StepKind::Input,
+                    element: Element {
+                        tag: "input".into(),
+                        input_type: "text".into(),
+                        ..Element::default()
+                    },
+                    url: "https://app.test/".into(),
+                    value: Some(value.clone()),
+                    navigation: None,
+                    source: None,
+                })
+                .unwrap();
+            let end = FromExtension::SessionEnd {
+                session: id,
+                t: 9000.0,
+                reason: "stopped".into(),
+            };
+            let dir = store.handle(end).unwrap().unwrap();
+            let saved = read_records(&dir)
+                .unwrap()
+                .into_iter()
+                .find_map(|r| match r {
+                    Record::Step { value, .. } => value,
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(masked, [saved != *value], "{value:?} is saved as {saved:?}");
         }
     }
 
@@ -1484,7 +1492,7 @@ mod tests {
         let records = saved(true, vec![details("  ", "\n\t ")]);
         assert!(saved_details(&records).is_empty());
         // Cut to their size, by characters.
-        let records = saved(true, vec![details(&"é".repeat(500), &"ü".repeat(9000))]);
+        let records = saved(true, vec![details(&"éé ".repeat(500), &"üü ".repeat(9000))]);
         let (title, description) = &saved_details(&records)[0];
         assert_eq!(title.chars().count(), MAX_DETAILS_TITLE);
         assert_eq!(description.chars().count(), MAX_DETAILS_DESCRIPTION);
