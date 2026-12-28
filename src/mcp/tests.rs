@@ -1886,7 +1886,9 @@ fn get_dom_at_pages_a_large_page() {
     .unwrap();
     let mut offset = 0;
     let mut html = String::new();
+    let mut pages = 0;
     loop {
+        pages += 1;
         let page = ok(&tools, "get_dom_at", json!({"session": NEWER, "offset": offset}));
         assert!(
             view::wire_size(&page) <= view::MAX_RESULT_BYTES,
@@ -1904,4 +1906,40 @@ fn get_dom_at_pages_a_large_page() {
             .count(),
         5_000
     );
+    // The replay was read once for all the pages, not once a page.
+    assert!(pages > 2, "{pages}");
+    assert_eq!(tools.dom_reads(), 1);
+}
+
+#[test]
+fn get_dom_at_reads_the_replay_again_once_it_changed() {
+    let (_tmp, paths, tools) = setup();
+    record_with_replay(&paths, NEWER);
+    let first = ok(&tools, "get_dom_at", json!({"session": NEWER}));
+    ok(&tools, "get_dom_at", json!({"session": NEWER}));
+    assert_eq!(tools.dom_reads(), 1);
+    // Another moment, or with the stylesheets, is another page.
+    ok(&tools, "get_dom_at", json!({"session": NEWER, "t_ms": 400}));
+    ok(&tools, "get_dom_at", json!({"session": NEWER, "styles": true}));
+    assert_eq!(tools.dom_reads(), 3);
+    // A replay that changed since is read again.
+    let replay = paths.session(NEWER).join(crate::host::replay::REPLAY_FILE);
+    let snapshot = json!({"type": 2, "timestamp": 1_766_570_400_900.0_f64, "data": {"initialOffset": {"top": 0, "left": 0},
+        "node": {"type": 0, "id": 1, "childNodes": [{"type": 2, "id": 2, "tagName": "b", "attributes": {}, "childNodes": []}]}}});
+    let mut text = fs::read_to_string(&replay).unwrap();
+    text.push_str(&format!("{snapshot}\n"));
+    fs::write(&replay, text).unwrap();
+    let again = ok(&tools, "get_dom_at", json!({"session": NEWER}));
+    assert_eq!(tools.dom_reads(), 4);
+    assert_ne!(first["html"], again["html"]);
+    assert_eq!(again["html"], "<b></b>");
+    // Only the last few pages are kept.
+    for t_ms in 0..10 {
+        ok(
+            &tools,
+            "get_dom_at",
+            json!({"session": NEWER, "t_ms": 900 + t_ms}),
+        );
+    }
+    assert!(tools.doms_cached() <= 4);
 }

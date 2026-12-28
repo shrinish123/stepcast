@@ -43,9 +43,9 @@
 //! The scanner reads the text once, from left to right: its time is linear
 //! in the asset's size whatever it holds.
 
-use super::Redactor;
+use super::{Redactor, ReplayPage};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// The elements an SVG asset may hold.
 const ELEMENTS: [&str; 21] = [
@@ -970,40 +970,220 @@ impl Redactor {
     }
 
     /// The children of an element `out` of the page, each redacted already:
-    /// in an SVG `<text>`, `<tspan>` or `<textPath>`, its text nodes are read
-    /// again as one, as they show. A CDATA section between two, which the
-    /// replay empties, or a script that split the text, leaves a token in
-    /// pieces the text pass read apart. If reading them whole masks more,
-    /// the first text node holds it all and the others are emptied.
+    /// in an SVG `<text>`, `<tspan>` or `<textPath>`, its text is read again
+    /// as one, as it shows. A CDATA section between two text nodes, which
+    /// the replay empties, a script that split the text, or a `<tspan>` in
+    /// the middle of it, leaves a token in pieces the text pass read apart.
+    /// A `<text>` reads the text of its `<tspan>`s, `<textPath>`s and links
+    /// too, in order; a `<tspan>` or `<textPath>` reads its own text nodes
+    /// (a `<text>` it is in reads it again). If reading them whole masks
+    /// more, the first text node holds it all and the others are emptied.
     pub(super) fn svg_text_read_whole(&mut self, out: &serde_json::Map<String, Value>, children: &mut Value) {
         let Value::Array(children) = children else {
             return;
         };
-        if !out
-            .get("tagName")
-            .and_then(Value::as_str)
-            .is_some_and(holds_svg_text)
-        {
+        let Some(tag_name) = out.get("tagName").and_then(Value::as_str) else {
+            return;
+        };
+        if !holds_svg_text(tag_name) {
             return;
         }
-        let is_text = |child: &Value| child.get("type").and_then(Value::as_u64) == Some(super::TEXT_NODE);
-        if children.iter().filter(|child| is_text(child)).count() < 2 {
-            return;
+        let mut texts = Vec::new();
+        if tag_name.eq_ignore_ascii_case("text") {
+            svg_texts_in(children, &mut texts);
+        } else {
+            texts.extend(children.iter_mut().filter(|child| is_text_node(child)));
         }
-        let whole: String = children
-            .iter()
-            .filter(|child| is_text(child))
-            .filter_map(|child| child.get("textContent").and_then(Value::as_str))
-            .collect();
+        self.svg_texts_read_whole(texts);
+    }
+
+    /// Reads the text nodes `texts`, in order, as one; if that masks more,
+    /// the first holds it all and the others are emptied.
+    fn svg_texts_read_whole(&mut self, mut texts: Vec<&mut Value>) {
+        let pieces = texts.iter().map(|text| {
+            text.get("textContent")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        });
+        let Some(redacted) = self.svg_read_whole(pieces) else {
+            return;
+        };
+        let mut first = Some(redacted);
+        for text in &mut texts {
+            text["textContent"] = Value::String(first.take().unwrap_or_default());
+        }
+    }
+
+    /// The text of `pieces` read whole, if it masks more than they were
+    /// read apart; `None` when there are fewer than two, or nothing more.
+    fn svg_read_whole<'a>(&mut self, pieces: impl Iterator<Item = &'a str>) -> Option<String> {
+        let pieces: Vec<&str> = pieces.collect();
+        if pieces.len() < 2 {
+            return None;
+        }
+        let whole = pieces.concat();
         let count = self.count;
         let redacted = self.redact_text(&whole);
         if redacted == whole {
             self.count = count;
+            return None;
+        }
+        Some(redacted)
+    }
+
+    /// The SVG `<text>` elements a mutation added, with what is in them,
+    /// read whole as the snapshot's are. rrweb lists an added subtree flat,
+    /// one add per node, each with the id of the sibling after it: `kept`
+    /// is that list, each node redacted already. A `<tspan>` added to a
+    /// `<text>` already on the page is read with its own text only.
+    pub(super) fn svg_texts_added(&mut self, page: &ReplayPage, kept: &mut [Value]) {
+        let node_id = |add: &Value| add.get("node").and_then(|n| n.get("id")).and_then(Value::as_u64);
+        let roots: Vec<usize> = (0..kept.len())
+            .filter(|&i| added_tag_name(&kept[i]).is_some_and(|t| t.eq_ignore_ascii_case("text")))
+            .collect();
+        if roots.is_empty() {
             return;
         }
-        let mut first = Some(redacted);
-        for child in children.iter_mut().filter(|child| is_text(child)) {
-            child["textContent"] = Value::String(first.take().unwrap_or_default());
+        // The nodes added under each node, by index in `kept`.
+        let mut kids: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (i, add) in kept.iter().enumerate() {
+            if let Some(parent) = add.get("parentId").and_then(Value::as_u64) {
+                kids.entry(parent).or_default().push(i);
+            }
+        }
+        let mut seen = HashSet::new();
+        for root in roots {
+            let Some(id) = node_id(&kept[root]) else {
+                continue;
+            };
+            if page.masked(id) || page.in_editor(id) || !seen.insert(root) {
+                continue;
+            }
+            let mut texts = Vec::new();
+            let mut stack = vec![in_order(kept, kids.get(&id)).into_iter()];
+            while let Some(level) = stack.last_mut() {
+                let Some(i) = level.next() else {
+                    stack.pop();
+                    continue;
+                };
+                // A malformed list can name a node twice.
+                if !seen.insert(i) {
+                    continue;
+                }
+                let node = &kept[i]["node"];
+                if is_text_node(node) {
+                    texts.push(i);
+                } else if added_tag_name(&kept[i]).is_some_and(svg_text_part)
+                    && let Some(id) = node_id(&kept[i])
+                {
+                    stack.push(in_order(kept, kids.get(&id)).into_iter());
+                }
+            }
+            let pieces = texts
+                .iter()
+                .map(|&i| kept[i]["node"]["textContent"].as_str().unwrap_or_default());
+            let Some(redacted) = self.svg_read_whole(pieces) else {
+                continue;
+            };
+            let mut first = Some(redacted);
+            for i in texts {
+                kept[i]["node"]["textContent"] = Value::String(first.take().unwrap_or_default());
+            }
+        }
+    }
+}
+
+/// The adds `siblings` (indices in `kept`, all under one node) in the order
+/// they are on the page: each goes before the one its `nextId` names. Those
+/// before a node not added here come first, then the ones at the end; a
+/// list that makes no such order is taken as it came.
+fn in_order(kept: &[Value], siblings: Option<&Vec<usize>>) -> Vec<usize> {
+    let Some(siblings) = siblings else {
+        return Vec::new();
+    };
+    let id = |i: usize| {
+        kept[i]
+            .get("node")
+            .and_then(|n| n.get("id"))
+            .and_then(Value::as_u64)
+    };
+    let next = |i: usize| kept[i].get("nextId").and_then(Value::as_u64);
+    let index: HashMap<u64, usize> = siblings.iter().filter_map(|&i| Some((id(i)?, i))).collect();
+    let mut before: HashMap<usize, usize> = HashMap::new();
+    for &i in siblings {
+        if let Some(&after) = next(i).and_then(|n| index.get(&n))
+            && before.insert(after, i).is_some()
+        {
+            return siblings.clone();
+        }
+    }
+    // The last of each run: its next sibling, if any, was not added here.
+    let (mut ends, last): (Vec<usize>, Vec<usize>) = siblings
+        .iter()
+        .copied()
+        .filter(|&i| next(i).is_none_or(|n| !index.contains_key(&n)))
+        .partition(|&i| next(i).is_some());
+    ends.extend(last);
+    let mut out = Vec::with_capacity(siblings.len());
+    for end in ends {
+        let mut run = vec![end];
+        while let Some(&i) = before.get(run.last().expect("not empty")) {
+            if run.len() > siblings.len() {
+                return siblings.clone();
+            }
+            run.push(i);
+        }
+        out.extend(run.into_iter().rev());
+    }
+    if out.len() == siblings.len() {
+        out
+    } else {
+        siblings.clone()
+    }
+}
+
+/// The tag name of the element an add of a mutation adds.
+fn added_tag_name(add: &Value) -> Option<&str> {
+    let node = add.get("node")?;
+    if node.get("type").and_then(Value::as_u64) != Some(super::ELEMENT_NODE) {
+        return None;
+    }
+    node.get("tagName").and_then(Value::as_str)
+}
+
+/// Whether a node of the replay is a text node.
+fn is_text_node(node: &Value) -> bool {
+    node.get("type").and_then(Value::as_u64) == Some(super::TEXT_NODE)
+}
+
+/// Whether an element in an SVG `<text>` is read with it: a `<tspan>`, a
+/// `<textPath>` or a link. Another `<text>` is read on its own.
+pub(super) fn svg_text_part(tag_name: &str) -> bool {
+    ["tspan", "textpath", "a"]
+        .iter()
+        .any(|name| tag_name.eq_ignore_ascii_case(name))
+}
+
+/// The text nodes in `children` of an SVG `<text>`, and in the elements in
+/// it that are read with it, in document order. Without recursion, as the
+/// tree is walked elsewhere: a page can nest them deep.
+fn svg_texts_in<'a>(children: &'a mut [Value], texts: &mut Vec<&'a mut Value>) {
+    let mut stack: Vec<std::slice::IterMut<'a, Value>> = vec![children.iter_mut()];
+    while let Some(level) = stack.last_mut() {
+        let Some(child) = level.next() else {
+            stack.pop();
+            continue;
+        };
+        if is_text_node(child) {
+            texts.push(child);
+            continue;
+        }
+        let part = child
+            .get("tagName")
+            .and_then(Value::as_str)
+            .is_some_and(svg_text_part);
+        if part && let Some(Value::Array(inner)) = child.get_mut("childNodes") {
+            stack.push(inner.iter_mut());
         }
     }
 }

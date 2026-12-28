@@ -646,8 +646,7 @@ mod page {
         assert!(!out.contains(split[1]) && !out.contains("51Hxyz"), "{out}");
         assert_eq!(masks(&out), 1, "{out}");
         assert_eq!(r.count(), 1);
-        // Split across <tspan>s by a script, each node is read as it is: a
-        // <text> reads only its own text nodes as one.
+        // Text split by CDATA that is no token stays as it was.
         let mut r = Redactor::new();
         let out = redacted(
             &mut r,
@@ -767,5 +766,146 @@ mod page {
             assert_eq!(r.redact_css(css), css);
         }
         assert_eq!(r.count(), 0);
+    }
+
+    /// A webhook secret split by a `<tspan>`: neither piece is one alone.
+    const WHSEC: [&str; 2] = ["whsec_", "SVGQ9r8GKYqrTwjUPD8ILPZIo2La"];
+
+    fn add(parent: u64, next: Option<u64>, node: Value) -> Value {
+        json!({"parentId": parent, "nextId": next, "node": node})
+    }
+
+    fn mutation(adds: Vec<Value>) -> Value {
+        json!({"type": 3, "timestamp": 2000, "data": {"source": 0, "adds": adds,
+            "removes": [], "texts": [], "attributes": []}})
+    }
+
+    #[test]
+    fn a_token_split_by_a_tspan_in_a_page_svg_text_is_masked() {
+        for piece in WHSEC {
+            assert_eq!(Redactor::new().redact_text(piece), piece);
+        }
+        let whole = WHSEC.concat();
+        assert_ne!(Redactor::new().redact_text(&whole), whole);
+        // In the snapshot, the <tspan> in the middle of the <text>, and in a
+        // <textPath> in it.
+        for wrap in ["tspan", "textPath"] {
+            let mut r = Redactor::new();
+            let out = redacted(
+                &mut r,
+                vec![svg(
+                    10,
+                    "svg",
+                    json!({}),
+                    vec![svg(
+                        11,
+                        "text",
+                        json!({}),
+                        vec![
+                            text(12, WHSEC[0]),
+                            svg(13, wrap, json!({}), vec![text(14, WHSEC[1])]),
+                            text(15, " ok"),
+                        ],
+                    )],
+                )],
+            );
+            assert!(!out.contains("SVGQ9r8") && !out.contains("whsec_"), "{out}");
+            assert_eq!(masks(&out), 1, "{out}");
+            assert_eq!(r.count(), 1);
+        }
+        // A plain label split the same way stays as it was.
+        let mut r = Redactor::new();
+        let out = redacted(
+            &mut r,
+            vec![svg(
+                11,
+                "text",
+                json!({}),
+                vec![
+                    text(12, "Total "),
+                    svg(13, "tspan", json!({}), vec![text(14, "42 EUR")]),
+                ],
+            )],
+        );
+        assert!(out.contains("\"Total \"") && out.contains("\"42 EUR\""), "{out}");
+        assert_eq!(r.count(), 0);
+    }
+
+    #[test]
+    fn a_token_split_by_a_tspan_in_an_svg_text_added_is_masked() {
+        // rrweb lists the subtree flat, one add per node; here not in the
+        // page's order, which the nextIds give.
+        let svg_node = |id: u64, tag: &str| svg(id, tag, json!({}), vec![]);
+        let adds = vec![
+            add(4, None, svg_node(20, "svg")),
+            add(20, None, svg_node(21, "text")),
+            add(21, None, svg_node(23, "tspan")),
+            add(23, None, text(24, WHSEC[1])),
+            add(21, Some(23), text(22, WHSEC[0])),
+        ];
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        r.redact_replay_event(&mut page, snapshot(vec![])).expect("kept");
+        let out = r
+            .redact_replay_event(&mut page, mutation(adds))
+            .expect("kept")
+            .to_string();
+        assert!(!out.contains("SVGQ9r8") && !out.contains("whsec_"), "{out}");
+        assert_eq!(masks(&out), 1, "{out}");
+        assert_eq!(r.count(), 1);
+        // The first in the page's order holds it: node 22, before the tspan.
+        let event: Value = serde_json::from_str(&out).unwrap();
+        let text_of = |id: u64| {
+            event["data"]["adds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["node"]["id"] == id)
+                .map(|a| a["node"]["textContent"].as_str().unwrap().to_owned())
+                .unwrap()
+        };
+        assert!(text_of(22).contains(crate::redact::MASK), "{out}");
+        assert_eq!(text_of(24), "");
+        // A label added the same way stays as it was.
+        let adds = vec![
+            add(4, None, svg_node(30, "text")),
+            add(30, None, text(31, "Total ")),
+            add(30, None, svg_node(32, "tspan")),
+            add(32, None, text(33, "42 EUR")),
+        ];
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        r.redact_replay_event(&mut page, snapshot(vec![])).expect("kept");
+        let out = r
+            .redact_replay_event(&mut page, mutation(adds))
+            .expect("kept")
+            .to_string();
+        assert!(out.contains("\"Total \"") && out.contains("\"42 EUR\""), "{out}");
+        assert_eq!(r.count(), 0);
+    }
+
+    #[test]
+    fn siblings_added_are_read_in_the_order_their_next_ids_give() {
+        let node = |id: u64| json!({"type": 3, "id": id, "textContent": ""});
+        // 3 before 1 before 2, then 5 at the end; 4 before a node on the page.
+        let kept = vec![
+            add(9, Some(2), node(1)),
+            add(9, None, node(2)),
+            add(9, Some(1), node(3)),
+            add(9, Some(77), node(4)),
+            add(9, None, node(5)),
+        ];
+        let siblings: Vec<usize> = (0..kept.len()).collect();
+        let ids: Vec<u64> = super::super::in_order(&kept, Some(&siblings))
+            .into_iter()
+            .map(|i| kept[i]["node"]["id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 5);
+        assert_eq!(ids[0], 4);
+        let pos = |id: u64| ids.iter().position(|&i| i == id).unwrap();
+        assert!(pos(3) < pos(1) && pos(1) < pos(2), "{ids:?}");
+        // A loop is taken as it came.
+        let kept = vec![add(9, Some(2), node(1)), add(9, Some(1), node(2))];
+        assert_eq!(super::super::in_order(&kept, Some(&vec![0, 1])), vec![0, 1]);
     }
 }

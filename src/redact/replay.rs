@@ -1936,6 +1936,7 @@ impl Redactor {
                 if !in_editors.is_empty() {
                     page.edits.order(in_editors);
                 }
+                self.svg_texts_added(page, &mut kept);
                 return kept;
             }
             waiting = still_waiting;
