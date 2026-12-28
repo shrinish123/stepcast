@@ -691,7 +691,9 @@ mod page {
             "path data: {before} of {} masked by the text pass, 0 now",
             paths.len()
         );
-        assert!(before >= 1);
+        // The card check (#51) no longer reads a path's numbers as a card, so
+        // the text pass may now leave all of them; the path check keeps the
+        // token shapes off path data either way.
         // A `d` that is not path data gets the text pass.
         for d in [
             format!("M0 0 {SK}"),

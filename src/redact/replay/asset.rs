@@ -1715,8 +1715,9 @@ mod tests {
             r.redact_replay_event(&mut page, font("https://cdn.test/u.woff2"))
                 .is_none()
         );
-        // A sheet whose families the page never uses is not embedded.
-        let css = "@font-face{font-family:Icons;src:url(https://cdn.test/i.woff2)}";
+        // A sheet whose families the page never uses is not embedded. (Icons
+        // is used now: by the rules kept from the sheet before.)
+        let css = "@font-face{font-family:Unused;src:url(https://cdn.test/u.woff2)}";
         let event = asset("https://cdn.test/f.css", json!({"type": "text/css", "text": css}));
         assert!(r.redact_replay_event(&mut page, event).is_none());
     }
