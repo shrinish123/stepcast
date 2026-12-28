@@ -197,7 +197,7 @@ fn a_recording_stopped_from_the_cli_is_saved_and_the_host_exits_cleanly() {
     let socket = host.socket();
     wait_until_served(&socket);
 
-    let cli = thread::spawn(move || control::request(&socket, &ControlRequest::Stop).unwrap());
+    let cli = thread::spawn(move || control::request(&socket, &ControlRequest::stop()).unwrap());
     assert_eq!(host.receive(), json!({"type": "stop"}));
     host.send(json!({"type": "session-end", "session": "s1", "t": 3.0, "reason": "stopped"}));
 

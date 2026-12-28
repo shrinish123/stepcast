@@ -272,7 +272,7 @@ pub fn summary(loaded: &Loaded, report: Option<&Path>, first: usize) -> Value {
             row
         })
         .collect();
-    json!({
+    let mut summary = json!({
         "session": loaded.name,
         "title": clip(&rec.title, MAX_TEXT),
         "url": clip(&rec.url, MAX_URL),
@@ -318,7 +318,15 @@ pub fn summary(loaded: &Loaded, report: Option<&Path>, first: usize) -> Value {
         "first_failed_requests": failed,
         "first_console_errors": errors,
         "note": UNTRUSTED_NOTE,
-    })
+    });
+    // What the person or the agent said at the stop, when anything.
+    if !rec.given_title.is_empty() {
+        summary["report_title"] = json!(rec.given_title);
+    }
+    if !rec.description.is_empty() {
+        summary["description"] = json!(rec.description);
+    }
+    summary
 }
 
 /// Where the session was recorded: the browser, the platform and the page,
@@ -436,6 +444,7 @@ pub fn steps(loaded: &Loaded) -> Vec<Value> {
                 value,
                 url,
                 navigation,
+                source,
                 via,
             } => {
                 number += 1;
@@ -451,6 +460,9 @@ pub fn steps(loaded: &Loaded) -> Vec<Value> {
                 match navigation {
                     Some(navigation) => item["navigation"] = json!(navigation),
                     None => item["element"] = element_json(element),
+                }
+                if let Some(source) = source {
+                    item["source"] = json!(source);
                 }
                 if !via.is_empty() {
                     item["via"] = json!(via.iter().map(|url| clip(url, MAX_URL)).collect::<Vec<_>>());
@@ -928,6 +940,7 @@ pub(crate) mod tests {
                 url: "https://app.test/login".into(),
                 value: None,
                 navigation: None,
+                source: None,
             },
             FromExtension::Shot {
                 session: id.into(),
@@ -991,6 +1004,7 @@ pub(crate) mod tests {
                 url: "https://app.test/login".into(),
                 value: Some("ana@example.test".into()),
                 navigation: None,
+                source: None,
             },
             FromExtension::Cdp {
                 session: id.into(),
@@ -1250,6 +1264,7 @@ pub(crate) mod tests {
                 url: "https://app.test/projects/1?token=abc".into(),
                 value: None,
                 navigation: Some(crate::protocol::Navigation::Back),
+                source: None,
             },
             FromExtension::SessionEnd {
                 session: id.into(),

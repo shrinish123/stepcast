@@ -9,7 +9,7 @@ use super::har;
 use super::session_view::{self as view, Loaded, MAX_RESULT_BYTES, UNTRUSTED_NOTE};
 use crate::cli::record;
 use crate::host::control;
-use crate::host::store::{EVENTS_FILE, META_FILE};
+use crate::host::store::{EVENTS_FILE, MAX_DETAILS_DESCRIPTION, MAX_DETAILS_TITLE, META_FILE};
 use crate::image::ImageFormat;
 use crate::paths::Paths;
 use crate::protocol::FailedSession;
@@ -118,7 +118,7 @@ impl Tools {
         match name {
             "start_recording" => self.start_recording(args),
             "add_note" => self.add_note(args),
-            "stop_recording" => self.stop_recording(),
+            "stop_recording" => self.stop_recording(args),
             "list_sessions" => self.list_sessions(args),
             "get_summary" => self.get_summary(args),
             "get_steps" => self.get_steps(args),
@@ -172,12 +172,16 @@ impl Tools {
         Ok(Output::Json(json!({"added": true, "text": text})))
     }
 
-    fn stop_recording(&self) -> ToolResult {
+    fn stop_recording(&self, args: &Args<'_>) -> ToolResult {
+        let title = args.text("title", MAX_DETAILS_TITLE)?.unwrap_or_default();
+        let description = args
+            .text("description", MAX_DETAILS_DESCRIPTION)?
+            .unwrap_or_default();
         // Every recorded tab stops; the host answers once each one is saved
         // and its report built, or after about 165 seconds. Its reply names
         // every session that ended while it waited: each tab is its own
         // session, with a report or in `failed` without one.
-        let stopped = record::stop(&self.socket()).map_err(host_error)?;
+        let stopped = record::stop(&self.socket(), &title, &description).map_err(host_error)?;
         let mut names: BTreeSet<String> = stopped.failed.iter().map(|f| f.session.clone()).collect();
         for path in &stopped.reports {
             if let Some(name) = Path::new(path)
@@ -787,9 +791,17 @@ pub fn definitions() -> Vec<ToolDef> {
                 tools work on it) and, per session, whether it ended normally, the number of steps, notes, \
                 failed requests and console errors, and events dropped at the size limit. Fails with \
                 \"nothing is being recorded\" when no tab is. Then read each session by its name with \
-                get_summary, get_network and get_console."
+                get_summary, get_network and get_console. Give a `title` (what went wrong, in a line) \
+                and a `description` when the report is for someone else: the report shows them at \
+                its top, redacted as the recording is."
                 .into(),
-            input_schema: object(json!({}), &[]),
+            input_schema: object(
+                json!({
+                    "title": {"type": "string", "description": "The report's title, in place of the page's: what went wrong, in a line.", "maxLength": MAX_DETAILS_TITLE},
+                    "description": {"type": "string", "description": "Shown under the title as plain text: what was expected and what happened.", "maxLength": MAX_DETAILS_DESCRIPTION},
+                }),
+                &[],
+            ),
             output_schema: output(
                 json!({
                     "stopped": {"type": "boolean", "description": "False when a tab listed in `failed` is still being recorded."},
@@ -836,7 +848,7 @@ pub fn definitions() -> Vec<ToolDef> {
             name: "get_summary",
             title: "Summarise a session",
             description: format!(
-                "Summarises a session: page title and URL, start time, duration, counts (steps, notes, \
+                "Summarises a session: page title and URL, the title and description given at the stop (`report_title`, `description`), start time, duration, counts (steps, notes, \
                  navigations, screenshots, requests, failed requests, requests that never finished, \
                  console messages and errors), \
                  whether it is complete (false while it is being recorded, or if it was interrupted) \
@@ -865,6 +877,8 @@ pub fn definitions() -> Vec<ToolDef> {
                 json!({
                     "session": {"type": "string"},
                     "title": {"type": "string"},
+                    "report_title": {"type": "string", "description": "The title given at the stop (the popup or stop_recording), which the report shows in place of the page's; left out without one."},
+                    "description": {"type": "string", "description": "The description given at the stop; left out without one."},
                     "url": {"type": "string"},
                     "started": {"type": "string"},
                     "duration_ms": {"type": "integer"},
@@ -918,7 +932,9 @@ pub fn definitions() -> Vec<ToolDef> {
                  navigations. A page change no click, input or submit caused (an address typed, back \
                  or forward, a reload, a page the app opened by itself) is a step of kind `navigate`, \
                  with `url` (where it went, after any redirect while its screenshot waited) and \
-                 `navigation`: open, back, forward or reload; it has no element, and `via` lists \
+                 `navigation`: open, back, forward or reload, and `source` when Chrome said how the \
+                 tab got to a new page (typed, link, form, bookmark, redirect, reload or \
+                 back-forward); it has no element, and `via` lists \
                  the addresses it passed on its way, when a redirect took it on. Other page changes of \
                  the tab in a row (redirects, route changes a click made) share one navigation item: \
                  `url` is the last page and, when it stands for more than one, `count` says how many \

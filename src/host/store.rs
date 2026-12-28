@@ -15,8 +15,8 @@ use super::replay::{MAX_REPLAY_BYTES, ReplayLog, ReplayMeta};
 use super::video::{self, Appended, MAX_VIDEO_BYTES, VIDEO_FILE, Video};
 use crate::image::ImageFormat;
 use crate::protocol::{
-    Connection, Element, Environment, FromExtension, Millis, Navigation, Record, ShotWait, Software,
-    StepKind, VideoSource,
+    Connection, Element, Environment, FromExtension, Millis, Navigation, NavigationSource, Record, ShotWait,
+    Software, StepKind, VideoSource,
 };
 use crate::redact::{MASK, Redactor, Verdict};
 use anyhow::{Context, Result, bail};
@@ -575,10 +575,19 @@ impl SessionStore {
                 url,
                 value,
                 navigation,
+                source,
             } => {
                 if let Some(s) = self.open.get_mut(&session) {
                     s.append_redacted(|redactor| {
-                        Some(redact_step(redactor, t, kind, element, &url, value, navigation))
+                        Some(redact_step(
+                            redactor,
+                            t,
+                            kind,
+                            element,
+                            &url,
+                            value,
+                            (navigation, source),
+                        ))
                     })?;
                 }
             }
@@ -587,6 +596,23 @@ impl SessionStore {
                     s.append_redacted(|redactor| {
                         let text = redactor.redact_text(&text);
                         Some(Record::Mark { t, text })
+                    })?;
+                }
+            }
+            FromExtension::Details {
+                session,
+                t,
+                title,
+                description,
+            } => {
+                if let Some(s) = self.open.get_mut(&session) {
+                    s.append_redacted(|redactor| {
+                        let (title, description) = redact_details(redactor, &title, &description);
+                        (!title.is_empty() || !description.is_empty()).then_some(Record::Details {
+                            t,
+                            title,
+                            description,
+                        })
                     })?;
                 }
             }
@@ -947,11 +973,11 @@ fn redact_step(
     element: Element,
     url: &str,
     value: Option<String>,
-    navigation: Option<Navigation>,
+    (navigation, source): (Option<Navigation>, Option<NavigationSource>),
 ) -> Record {
-    let navigation = match kind {
-        StepKind::Navigate => Some(navigation.unwrap_or(Navigation::Open)),
-        _ => None,
+    let (navigation, source) = match kind {
+        StepKind::Navigate => (Some(navigation.unwrap_or(Navigation::Open)), source),
+        _ => (None, None),
     };
     let is_password = !redactor.is_off() && element.input_type.eq_ignore_ascii_case("password");
     let value = value.map(|v| {
@@ -978,7 +1004,26 @@ fn redact_step(
         url: redactor.redact_url(url),
         value,
         navigation,
+        source,
     }
+}
+
+/// The most of a title and of a description kept, in characters: a title
+/// is a line, a description a few paragraphs (the report keeps as much).
+pub const MAX_DETAILS_TITLE: usize = 200;
+pub const MAX_DETAILS_DESCRIPTION: usize = 4000;
+
+/// A stop's title and description, trimmed, cut to their size and
+/// redacted as free text (a token pasted into a description is masked as
+/// one typed in a page would be). The title is one line.
+fn redact_details(redactor: &mut Redactor, title: &str, description: &str) -> (String, String) {
+    let clip = |text: &str, max: usize| -> String { text.trim().chars().take(max).collect() };
+    let title = clip(
+        &title.split_whitespace().collect::<Vec<_>>().join(" "),
+        MAX_DETAILS_TITLE,
+    );
+    let description = clip(description, MAX_DETAILS_DESCRIPTION);
+    (redactor.redact_text(&title), redactor.redact_text(&description))
 }
 
 /// The longest text kept of an environment's names and versions.
@@ -1108,6 +1153,7 @@ mod tests {
                 url: "https://app.test/login".into(),
                 value: Some("Bearer abc123def456ghi".into()),
                 navigation: None,
+                source: None,
             })
             .unwrap();
         store
@@ -1142,6 +1188,146 @@ mod tests {
         let meta: SessionMeta = serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
         assert_eq!(meta.screenshots, 1);
         assert_eq!(meta.redactions, 3);
+    }
+
+    /// Starts a session `s1`, with redaction on or off, hands it `messages`
+    /// and ends it; returns its records.
+    fn saved(redact: bool, messages: Vec<FromExtension>) -> Vec<Record> {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        let FromExtension::SessionStart {
+            session,
+            t,
+            url,
+            title,
+            request,
+            limits,
+            ..
+        } = start("s1")
+        else {
+            unreachable!()
+        };
+        store
+            .handle(FromExtension::SessionStart {
+                session,
+                t,
+                url,
+                title,
+                request,
+                limits,
+                redact,
+            })
+            .unwrap();
+        for message in messages {
+            store.handle(message).unwrap();
+        }
+        let dir = store
+            .handle(FromExtension::SessionEnd {
+                session: "s1".into(),
+                t: 9000.0,
+                reason: "stopped".into(),
+            })
+            .unwrap()
+            .expect("session folder");
+        read_records(&dir).unwrap()
+    }
+
+    fn details(title: &str, description: &str) -> FromExtension {
+        FromExtension::Details {
+            session: "s1".into(),
+            t: 8000.0,
+            title: title.into(),
+            description: description.into(),
+        }
+    }
+
+    fn saved_details(records: &[Record]) -> Vec<(String, String)> {
+        records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Details {
+                    title, description, ..
+                } => Some((title.clone(), description.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_stops_title_and_description_are_saved_redacted_as_free_text() {
+        let records = saved(
+            true,
+            vec![details(
+                "Login fails with\n token ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+                "  Pasted: Authorization: Bearer abc123def456ghi789\nThen <b>nothing</b>.  ",
+            )],
+        );
+        let kept = saved_details(&records);
+        assert_eq!(kept.len(), 1);
+        let (title, description) = &kept[0];
+        // One line, the token masked.
+        assert!(title.starts_with("Login fails with token "), "{title}");
+        assert!(
+            !title.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
+            "{title}"
+        );
+        assert!(!description.contains("abc123def456ghi789"), "{description}");
+        // Kept as text: the report escapes it.
+        assert!(description.ends_with("\nThen <b>nothing</b>."), "{description}");
+        assert!(description.starts_with("Pasted:"), "{description}");
+        // Saved just before the end.
+        assert!(matches!(records[records.len() - 2], Record::Details { .. }));
+    }
+
+    #[test]
+    fn a_stops_details_are_kept_as_given_with_redaction_off_and_left_out_when_empty() {
+        let secret = "token ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let records = saved(false, vec![details(secret, "")]);
+        assert_eq!(saved_details(&records), [(secret.to_string(), String::new())]);
+        let records = saved(true, vec![details("  ", "\n\t ")]);
+        assert!(saved_details(&records).is_empty());
+        // Cut to their size, by characters.
+        let records = saved(true, vec![details(&"é".repeat(500), &"ü".repeat(9000))]);
+        let (title, description) = &saved_details(&records)[0];
+        assert_eq!(title.chars().count(), MAX_DETAILS_TITLE);
+        assert_eq!(description.chars().count(), MAX_DETAILS_DESCRIPTION);
+    }
+
+    #[test]
+    fn a_page_change_step_keeps_how_it_came_and_other_steps_have_none() {
+        let step = |kind, source| FromExtension::Step {
+            session: "s1".into(),
+            t: 1500.0,
+            kind,
+            element: Element::default(),
+            url: "https://app.test/next".into(),
+            value: None,
+            navigation: (kind == StepKind::Navigate).then_some(Navigation::Open),
+            source,
+        };
+        let records = saved(
+            true,
+            vec![
+                step(StepKind::Navigate, Some(NavigationSource::Typed)),
+                step(StepKind::Navigate, None),
+                step(StepKind::Click, Some(NavigationSource::Link)),
+            ],
+        );
+        let sources: Vec<_> = records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Step { kind, source, .. } => Some((*kind, *source)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sources,
+            [
+                (StepKind::Navigate, Some(NavigationSource::Typed)),
+                (StepKind::Navigate, None),
+                (StepKind::Click, None),
+            ]
+        );
     }
 
     #[test]
@@ -1193,6 +1379,7 @@ mod tests {
                 url: "https://app.test/login?otp=123456".into(),
                 value: Some("hunter2".into()),
                 navigation: None,
+                source: None,
             })
             .unwrap();
         let dir = store
@@ -1255,6 +1442,7 @@ mod tests {
             url: url.into(),
             value: None,
             navigation,
+            source: None,
         };
         for message in [
             step(
@@ -1380,6 +1568,7 @@ mod tests {
             url: "https://app.test/".into(),
             value: Some(value.into()),
             navigation: None,
+            source: None,
         };
         store.handle(step("hunter2", "password")).unwrap();
         store.handle(step("plain text", "text")).unwrap();
@@ -1966,6 +2155,7 @@ mod tests {
                 url: "https://app.test/".into(),
                 value: None,
                 navigation: None,
+                source: None,
             })
             .unwrap();
         let dir = store.handle(end("s1")).unwrap().unwrap();
