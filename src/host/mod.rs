@@ -817,6 +817,19 @@ impl Host {
                 }
                 Ok(None)
             }
+            FromExtension::Replay {
+                session,
+                segment,
+                seq,
+                events,
+            } => {
+                // The host saves no more of this replay: the page can stop
+                // recording it.
+                if self.store.add_replay(&session, &segment, seq, events)? {
+                    self.outgoing.push(ToExtension::ReplayStop { session });
+                }
+                Ok(None)
+            }
             _ => self.store.handle(msg).map(|_| None),
         }
     }
@@ -1943,6 +1956,44 @@ mod tests {
                 .len(),
             4
         );
+    }
+
+    #[test]
+    fn a_replay_the_host_stops_saving_is_stopped_in_the_extension() {
+        let (_tmp, paths, mut host, outbox) = setup();
+        host.store = SessionStore::new(paths.sessions()).with_replay_limit(400);
+        host.on_extension_message(start("s1"), &outbox).unwrap();
+        let batch = |seq, events| FromExtension::Replay {
+            session: "s1".into(),
+            segment: "seg".into(),
+            seq,
+            events,
+        };
+        let snapshot = vec![serde_json::json!({"type": 2, "timestamp": 1, "data": {
+            "node": {"type": 0, "id": 1, "childNodes": []}, "initialOffset": {"top": 0, "left": 0}}})];
+        let scroll = |t: u64| serde_json::json!({"type": 3, "timestamp": t, "data": {"source": 3, "id": 1, "x": 0, "y": t}});
+        host.receive(batch(0, snapshot)).unwrap();
+        assert!(host.take_outgoing().is_empty());
+        // The scrolls fill the replay; the first that does not fit stops it.
+        host.receive(batch(1, (2..20).map(scroll).collect())).unwrap();
+        assert_eq!(
+            host.take_outgoing(),
+            [ToExtension::ReplayStop { session: "s1".into() }]
+        );
+        // A batch sent before the extension heard is ignored, and the
+        // extension is told only once.
+        host.receive(batch(2, vec![scroll(30)])).unwrap();
+        assert!(host.take_outgoing().is_empty());
+        // Another session's replay is its own.
+        host.on_extension_message(start("s2"), &outbox).unwrap();
+        host.receive(FromExtension::Replay {
+            session: "s2".into(),
+            segment: "seg".into(),
+            seq: 0,
+            events: vec![scroll(1)],
+        })
+        .unwrap();
+        assert!(host.take_outgoing().is_empty());
     }
 
     #[test]

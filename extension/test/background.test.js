@@ -503,6 +503,28 @@ test('a video the host stops saving is stopped in the document', async () => {
   assert.equal(worker.recorder.recording, true, 'the recording goes on without the video');
 });
 
+test('a replay the host stops saving stops in the page', async () => {
+  const worker = await startWorker();
+  await worker.onHostMessage({ type: 'start' });
+  const session = port().posted[1].session;
+  const [listener] = browser.listeners.message;
+  const batch = (seq) => ({ stepcast: 'replay', segment: 'seg', seq, events: [{ type: 3, timestamp: seq, data: {} }], units: 10, protocol: PROTOCOL });
+  const replies = [];
+  listener(batch(0), { tab: { id: 2 }, frameId: 0 }, (r) => replies.push(r));
+  assert.equal(port().posted.at(-1).type, 'replay');
+  const sent = port().posted.length;
+  await worker.onHostMessage({ type: 'replay-stop', session });
+  // The page's next batch is not sent, and its answer stops the page's recorder.
+  listener(batch(1), { tab: { id: 2 }, frameId: 0 }, (r) => replies.push(r));
+  assert.deepEqual(replies, [
+    { recording: true, replay: true },
+    { recording: true, replay: false },
+  ]);
+  assert.equal(port().posted.length, sent);
+  assert.equal(worker.recorder.recording, true, 'the recording goes on without the replay');
+  await worker.recorder.stopAll().catch(() => {});
+});
+
 test('a host from before the protocol, which never answers the hello, records nothing', async (t) => {
   browser.hostProtocol = null;
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });

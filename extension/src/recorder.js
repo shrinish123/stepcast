@@ -656,7 +656,7 @@ class Session {
     this.pendingInject = null;
     /** Replay events sent, in UTF-16 units of JSON. */
     this.replayUnits = 0;
-    /** Whether the replay reached REPLAY_BUDGET_UNITS. */
+    /** Whether the replay reached REPLAY_BUDGET_UNITS, or the host saves no more of it (stopReplay). */
     this.replayFull = false;
     /** Base64 characters of the page's assets read for the replay, up to ASSET_BUDGET_UNITS. */
     this.assetUnits = 0;
@@ -2877,6 +2877,17 @@ export class Recorder {
   /** The host saves no more of a session's video (its size limit, a lost piece): stop encoding it. */
   stopVideo(sessionId, reason) {
     return this.video.stop(sessionId, reason);
+  }
+
+  /**
+   * Stops the replay of session `sessionId`, which the host saves no more
+   * of: the page's recorder stops at its next batch's answer, and no later
+   * document of the tab records one.
+   */
+  stopReplay(sessionId) {
+    for (const session of this.sessions.values()) {
+      if (session.id === sessionId) session.replayFull = true;
+    }
   }
 
   /** A piece of video, or the end of one, from the offscreen document. */

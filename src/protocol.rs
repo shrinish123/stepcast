@@ -48,8 +48,9 @@ pub type RequestId = u64;
 /// `redact` to `start` and `session-start`, for a recording made with
 /// redaction off; 8 added `source` to page-change steps (how the tab got to
 /// the page, from `chrome.webNavigation`), the `details` message and the
-/// `title` and `description` of `stop`.
-pub const PROTOCOL: u32 = 8;
+/// `title` and `description` of `stop`; 9 added `replay-stop`, sent when
+/// the host saves no more of a session's replay.
+pub const PROTOCOL: u32 = 9;
 
 /// For `skip_serializing_if`: a `false` flag is left out, so messages and
 /// records without it look as they did before it existed (`video`,
@@ -601,6 +602,12 @@ pub enum ToExtension {
     VideoStop {
         session: String,
         reason: String,
+    },
+    /// Stop the page replay of `session`: it reached its size limit (the
+    /// replay's own or the session's), and the host saves no more of it.
+    /// The rest of the session goes on.
+    ReplayStop {
+        session: String,
     },
     /// A report was built for a finished session.
     Report {
