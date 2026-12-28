@@ -18,7 +18,7 @@ const { clockText, groupMarks, shortcut, linkAt, linkedMoment } = helpers;
 
 /** A focused element that matches `selectors` (a list of what closest() finds). */
 const focused = (...selectors) => ({
-  closest: (query) => (selectors.some((s) => query.split(/,\s*/).some((q) => q.startsWith(s))) ? {} : null),
+  closest: (query) => (selectors.some((s) => query.split(/,\s*/).some((q) => q === s || q.startsWith(`${s}:`))) ? {} : null),
 });
 const key = (k, target = focused(), extra = {}) => ({ key: k, target, defaultPrevented: false, altKey: false, ctrlKey: false, metaKey: false, ...extra });
 
@@ -60,6 +60,15 @@ test('no shortcut while typing in a field, with a modifier, or once a control to
   assert.equal(shortcut(key('ArrowLeft', focused('[role="tablist"]'))), null);
   assert.equal(shortcut(key('ArrowLeft', focused('[role="separator"]'))), null);
   assert.equal(shortcut(key('ArrowLeft', focused('video'))), null);
+  // The position bar, clicked first, keeps Space, comma, full stop and F; its arrows move it.
+  for (const [k, action] of [[' ', 'toggle'], [',', 'back'], ['.', 'forward'], ['f', 'fullscreen']]) {
+    assert.equal(shortcut(key(k, focused('input[type="range"]', 'input'))), action, `${k} on the bar`);
+  }
+  assert.equal(shortcut(key('ArrowLeft', focused('input[type="range"]', 'input'))), null);
+  // A held Space or F does not repeat.
+  assert.equal(shortcut(key(' ', focused(), { repeat: true })), null);
+  assert.equal(shortcut(key('f', focused(), { repeat: true })), null);
+  assert.equal(shortcut(key('.', focused(), { repeat: true })), 'forward');
   // A button's focus keeps the other shortcuts.
   assert.equal(shortcut(key('ArrowLeft', focused('button'))), 'prev');
   assert.equal(shortcut(key('f', focused('button'))), 'fullscreen');
@@ -77,7 +86,7 @@ test('a link to a moment keeps the report\'s address and its view, with t in sec
 test('?t= opens at its moment; anything else is ignored', () => {
   assert.equal(linkedMoment('?t=12.5'), 12_500);
   assert.equal(linkedMoment('?pane=info&t=0'), 0);
-  for (const bad of ['', '?t=', '?t=abc', '?t=-3', '?t=Infinity', '?t=%20']) {
+  for (const bad of ['', '?t=', '?t=abc', '?t=-3', '?t=Infinity', '?t=%20', '?t=1e300', '?t=2e9']) {
     assert.equal(linkedMoment(bad), null, bad);
   }
   // What the link writes, it reads back.

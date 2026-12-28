@@ -108,10 +108,19 @@
       return null;
     }
     const target = event.target;
+    const action = { ' ': 'toggle', ArrowLeft: 'prev', ArrowRight: 'next', ',': 'back', '.': 'forward', f: 'fullscreen', F: 'fullscreen' }[event.key] ?? null;
+    // A held Space or F would play and pause, or go in and out, over and over.
+    if (event.repeat && (action === 'toggle' || action === 'fullscreen')) {
+      return null;
+    }
+    // The position bar, clicked first, keeps the other keys; its arrows are its own.
+    const slider = target?.closest?.('input[type="range"]');
+    if (slider) {
+      return action === 'prev' || action === 'next' ? null : action;
+    }
     if (target?.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) {
       return null;
     }
-    const action = { ' ': 'toggle', ArrowLeft: 'prev', ArrowRight: 'next', ',': 'back', '.': 'forward', f: 'fullscreen', F: 'fullscreen' }[event.key] ?? null;
     if (action === 'toggle' && target?.closest?.('button, a[href], summary, video, [role="tab"], [role="row"], [tabindex]:not([tabindex="-1"])')) {
       return null;
     }
@@ -132,7 +141,8 @@
   function linkedMoment(search) {
     const t = new URLSearchParams(search).get('t');
     const seconds = t === null || t.trim() === '' ? NaN : Number(t);
-    return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : null;
+    // Past about 30 years is no recording's moment (and 1e300 s is Infinity in ms).
+    return Number.isFinite(seconds) && seconds >= 0 && seconds <= 1e9 ? seconds * 1000 : null;
   }
   // </player-helpers>
 
@@ -854,14 +864,14 @@
     if (now === null || now === undefined || stepRows.length === 0) {
       return;
     }
+    const resume = player.playing?.() ?? false;
     const next = direction > 0
       ? stepRows.find(({ at }) => at > now + 0.5)
-      : stepRows.findLast(({ at }) => at < now - 500);
+      : stepRows.findLast(({ at }) => at < now - (resume ? 500 : 0.5));
     const target = next ?? (direction > 0 ? null : stepRows[0]);
     if (!target) {
       return;
     }
-    const resume = player.playing?.() ?? false;
     seek(target.at, { play: false, row: target.row });
     if (resume) {
       player.play?.();
@@ -927,8 +937,10 @@
   toast.setAttribute('aria-live', 'polite');
   let toastTimer = 0;
   const say = (text) => {
-    if (!toast.isConnected) {
-      document.body.append(toast);
+    // In full screen only that element shows: the toast goes inside it.
+    const host = document.fullscreenElement ?? document.body;
+    if (toast.parentElement !== host) {
+      host.append(toast);
     }
     toast.textContent = text;
     toast.classList.add('shown');
