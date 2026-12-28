@@ -861,7 +861,7 @@ mod tests {
         // finds. They come out as on main, and the asset of the URL as
         // written is not kept, as the address the replay names is another.
         for (url, secret) in [
-            ("https://cdn.test/u/4111111111111111/a.png", "4111111111111111"),
+            ("https://cdn.test/card/4111111111111111/a.png", "4111111111111111"),
             ("https://cdn.test/a.png?passwd=hunter22", "hunter22"),
             ("https://user:pa55w0rd@cdn.test/a.png", "pa55w0rd"),
             (

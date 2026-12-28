@@ -156,9 +156,11 @@ mod tests {
     #[test]
     fn secrets_inside_cookie_values_are_remembered() {
         // Found by the review's fuzzing, minimised: the card number is masked
-        // with the cookie, and must stay masked where it shows up again.
+        // with the cookie, and must stay masked where it shows up again. It
+        // is grouped as cards are printed: an ungrouped run with no card word
+        // near is no card (#51).
         let mut r = Redactor::new();
-        let card = "4111111111111111";
+        let card = "4111-1111-1111-1111";
         let out = r.redact_text(&format!("'?CoOkIe:{card}A'Pass.Word={card}"));
         assert!(!out.contains(card), "{out}");
         let url = r.redact_url(&format!("https://shop.test/pay?ref={card}"));

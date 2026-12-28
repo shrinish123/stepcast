@@ -137,7 +137,13 @@ pub(super) enum TextKind {
 /// the Luhn check by chance; the network's start rules out millisecond
 /// timestamps (1…). Each window is checked in constant time from sums kept
 /// as it grows, so a long run of short groups costs no more than its length.
-fn card_spans(text: &str) -> Vec<Range<usize>> {
+///
+/// With `need_cue`, a window must also be grouped as cards are printed
+/// (fours, or Amex's 4-6-5 and Diners' 4-6-4), or have a card word near it
+/// ([`has_card_cue`]): an ungrouped run, or one grouped otherwise, is an
+/// order number (`403-1234567-1234567`), an IMEI, a pair of phone numbers
+/// or a 16-digit id about as often as a card.
+fn card_spans(text: &str, need_cue: bool) -> Vec<Range<usize>> {
     let bytes = text.as_bytes();
     // Fewer than 13 digits in all: no card. Most text stops here.
     if bytes.iter().filter(|b| b.is_ascii_digit()).nth(12).is_none() {
@@ -169,7 +175,7 @@ fn card_spans(text: &str) -> Vec<Range<usize>> {
         // A window is whole groups of 13 to 19 digits: a run of fewer
         // digits, or of longer groups only (a long id), has none.
         if digits >= 13 && run.groups.iter().any(|group| group.len() <= 19) {
-            run.card_windows(bytes, &mut spans);
+            run.card_windows(text, need_cue, &mut spans);
         }
     }
     spans
@@ -177,7 +183,93 @@ fn card_spans(text: &str) -> Vec<Range<usize>> {
 
 /// Whether `text` is one card number, whole, as [`card_spans`] finds them.
 pub(super) fn is_card_number_text(text: &str) -> bool {
-    card_spans(text).first() == Some(&(0..text.len()))
+    card_spans(text, false).first() == Some(&(0..text.len()))
+}
+
+/// Whether digit groups of these lengths are grouped as a card number is
+/// printed: two or more groups of four, the last of one to four (Visa's 13
+/// and 19 digits), or 4-6-5 (American Express) or 4-6-4 (Diners).
+fn card_grouped(lengths: &[usize]) -> bool {
+    match lengths {
+        [4, 6, 5] | [4, 6, 4] => true,
+        [first, .., last] => {
+            *first == 4 && (1..=4).contains(last) && lengths[..lengths.len() - 1].iter().all(|&len| len == 4)
+        }
+        _ => false,
+    }
+}
+
+/// How far from a digit run a card word is looked for, in bytes.
+const CUE_BEFORE: usize = 40;
+const CUE_AFTER: usize = 24;
+
+/// Whether a word near `span` says a card number is there: `card` (and words
+/// starting with it), `cc`, `cvv`, `cvc`, `exp`, `expiry`, a network's name,
+/// `credit`, `debit`, `pay` or `paid`, in any case and camelCase split, or
+/// `卡` (as in `卡号`).
+fn has_card_cue(text: &str, span: &Range<usize>) -> bool {
+    let mut from = span.start.saturating_sub(CUE_BEFORE);
+    while !text.is_char_boundary(from) {
+        from -= 1;
+    }
+    let mut to = (span.end + CUE_AFTER).min(text.len());
+    while !text.is_char_boundary(to) {
+        to += 1;
+    }
+    let near = [&text[from..span.start], &text[span.end..to]];
+    near.iter().any(|part| {
+        part.contains('卡')
+            || part
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .flat_map(split_camel)
+                .any(|word| {
+                    let word = word.to_ascii_lowercase();
+                    word.starts_with("card")
+                        || matches!(
+                            word.as_str(),
+                            "cc" | "ccnum"
+                                | "cvv"
+                                | "cvc"
+                                | "cvn"
+                                | "csc"
+                                | "exp"
+                                | "expiry"
+                                | "expires"
+                                | "expiration"
+                                | "visa"
+                                | "mastercard"
+                                | "amex"
+                                | "rupay"
+                                | "maestro"
+                                | "discover"
+                                | "diners"
+                                | "jcb"
+                                | "unionpay"
+                                | "credit"
+                                | "creditcard"
+                                | "debit"
+                                | "debitcard"
+                                | "pay"
+                                | "paid"
+                                | "payment"
+                        )
+                })
+    })
+}
+
+/// The camelCase parts of an ASCII word (`ccNumber` → `cc`, `Number`).
+fn split_camel(word: &str) -> impl Iterator<Item = &str> {
+    let bytes = word.as_bytes();
+    let mut starts: Vec<usize> = vec![0];
+    starts.extend(
+        (1..bytes.len()).filter(|&i| bytes[i - 1].is_ascii_lowercase() && bytes[i].is_ascii_uppercase()),
+    );
+    let ends: Vec<usize> = starts.iter().skip(1).copied().chain([bytes.len()]).collect();
+    starts
+        .into_iter()
+        .zip(ends)
+        .map(move |(start, end)| &word[start..end])
+        .filter(|part| !part.is_empty())
 }
 
 /// How many bytes at `i` join two groups of a card number's digits: a run
@@ -230,7 +322,8 @@ impl DigitRun {
     /// start, as they are and doubled: each window is checked in constant
     /// time, and each digit is read at most 19 times however short the
     /// groups.
-    fn card_windows(&self, bytes: &[u8], spans: &mut Vec<Range<usize>>) {
+    fn card_windows(&self, text: &str, need_cue: bool, spans: &mut Vec<Range<usize>>) {
+        let bytes = text.as_bytes();
         for first in 0..self.groups.len() {
             let start = self.groups[first].start;
             if !starts_as_card(&bytes[start..]) {
@@ -239,7 +332,7 @@ impl DigitRun {
             let mut plain = [0u32; 2];
             let mut doubled = [0u32; 2];
             let mut count = 0usize;
-            for group in &self.groups[first..] {
+            for (last, group) in self.groups.iter().enumerate().skip(first) {
                 if count + group.len() > 19 {
                     break;
                 }
@@ -259,6 +352,15 @@ impl DigitRun {
                     continue;
                 }
                 let span = start..group.end;
+                if need_cue {
+                    let lengths: Vec<usize> = self.groups[first..=last]
+                        .iter()
+                        .map(|group| group.len())
+                        .collect();
+                    if !card_grouped(&lengths) && !has_card_cue(text, &span) {
+                        continue;
+                    }
+                }
                 match spans.last_mut() {
                     Some(previous) if previous.end >= span.start => previous.end = previous.end.max(span.end),
                     _ => spans.push(span),
@@ -473,7 +575,7 @@ impl Redactor {
     /// Card numbers on their own in the text, or `None` when there is none
     /// (the text is not copied then). See [`card_spans`].
     pub(super) fn card_numbers_masked(&mut self, text: &str) -> Option<String> {
-        let spans = card_spans(text);
+        let spans = card_spans(text, true);
         if spans.is_empty() {
             return None;
         }
@@ -1355,7 +1457,7 @@ pub(super) mod tests {
         let mut sample = None;
         for _ in 0..n {
             let s = make(&mut rng);
-            if card_spans(&s).is_empty() {
+            if card_spans(&s, true).is_empty() {
                 continue;
             }
             hit += 1;
@@ -1604,11 +1706,11 @@ pub(super) mod tests {
         }
         for (text, kept_part) in [
             ("4111 1111 1111 1111 12/27", " 12/27"),
-            ("4111111111111111 123", " 123"),
+            ("4111111111111111 cvv 123", " cvv 123"),
             ("card 4111 1111 1111 1111 12 27 123", "card "),
             ("qty 2 4111 1111 1111 1111", "qty "),
             ("卡号4111111111111111", "卡号"),
-            ("nº4111111111111111", "nº"),
+            ("Card nº4111111111111111", "Card nº"),
             ("card_4111111111111111", "card_"),
             ("3782 822463 10005", ""),
             ("4111\n1111\n1111\n1111", ""),
@@ -1637,6 +1739,52 @@ pub(super) mod tests {
             "order 402-1234567-1234567",
         ] {
             assert_eq!(r.redact_text(kept), kept);
+        }
+    }
+
+    #[test]
+    fn digit_runs_not_grouped_as_cards_need_a_card_word_near() {
+        // #51: Luhn-valid runs that start as a card does, but are grouped
+        // otherwise or not at all, and have no card word near: kept.
+        let mut r = Redactor::new();
+        for kept in [
+            // An Amazon.in order number (3-7-7), whose digits pass Luhn.
+            "Order #403-1234567-1234563 placed",
+            // An IMEI (15 digits, Luhn) and one grouped as phones show it.
+            "IMEI 490154203237518",
+            "IMEI: 49-015420-323751-8",
+            // A 16-digit id starting with 4.
+            "user 4111111111111111 joined",
+            r#"{"id":"4111111111111111"}"#,
+            // Two phone numbers side by side, and one grouped 5-5-5.
+            "call 4111111111 111111",
+            "41111 11111 11116",
+            "41111111 11111111",
+        ] {
+            assert_eq!(r.redact_text(kept), kept, "{kept}");
+        }
+        // Grouped as a card, or near a card word: masked.
+        for text in [
+            "4111 1111 1111 1111",
+            "4111-1111-1111-1111",
+            "3782 822463 10005",
+            "4222 2222 2222 2",
+            "card 4111111111111111",
+            "cardNumber=4111111111111111",
+            r#"{"ccNumber":"4111111111111111"}"#,
+            "4111111111111111 exp 12/27",
+            "4111111111111111 CVV 123",
+            "Visa 4111111111111111",
+            "paid with 4242424242424242",
+            "debit 41111111 11111111",
+            "卡号4111111111111111",
+            "https://shop.example/cards/4111111111111111/charge",
+        ] {
+            let out = r.redact_text(text);
+            assert!(
+                out.contains(MASK) && !out.contains("4111") && !out.contains("4242") && !out.contains("3782"),
+                "{text} -> {out}"
+            );
         }
     }
 
