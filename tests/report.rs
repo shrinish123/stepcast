@@ -451,7 +451,9 @@ fn unpack_block(html: &str, id: &str) -> serde_json::Value {
     let (_, rest) = html.split_once(&format!(r#"id="{id}""#)).unwrap();
     let (_, rest) = rest.split_once('>').unwrap();
     let (packed, _) = rest.split_once("</script>").unwrap();
-    let gzip = base64::engine::general_purpose::STANDARD.decode(packed.trim()).unwrap();
+    let gzip = base64::engine::general_purpose::STANDARD
+        .decode(packed.trim())
+        .unwrap();
     let mut text = String::new();
     std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(gzip.as_slice()), &mut text).unwrap();
     serde_json::from_str(&text).unwrap()
@@ -488,7 +490,11 @@ fn two_tab_session(store: &mut SessionStore, id: &str) -> std::path::PathBuf {
         t,
         kind,
         element: Element {
-            role: if kind == StepKind::Click { "button".into() } else { String::new() },
+            role: if kind == StepKind::Click {
+                "button".into()
+            } else {
+                String::new()
+            },
             name: name.into(),
             ..Element::default()
         },
@@ -542,14 +548,26 @@ fn two_tab_session(store: &mut SessionStore, id: &str) -> std::path::PathBuf {
         title: "Sign in with Auth".into(),
         opener: Some(1),
     });
-    messages.push(step(&tab2, 1210.0, StepKind::Switch, "Sign in with Auth", "https://auth.test/authorize"));
+    messages.push(step(
+        &tab2,
+        1210.0,
+        StepKind::Switch,
+        "Sign in with Auth",
+        "https://auth.test/authorize",
+    ));
     messages.push(FromExtension::Replay {
         session: tab2.clone(),
         segment: "seg-2".into(),
         seq: 0,
         events: page_snapshot(1205, "second tab"),
     });
-    messages.push(step(&tab2, 1300.0, StepKind::Click, "Allow", "https://auth.test/authorize"));
+    messages.push(step(
+        &tab2,
+        1300.0,
+        StepKind::Click,
+        "Allow",
+        "https://auth.test/authorize",
+    ));
     messages.push(shot(&tab2, 1350.0));
     messages.extend(request(&tab2, 1320.0, "https://auth.test/token"));
     messages.push(FromExtension::Cdp {
@@ -594,21 +612,42 @@ fn a_session_that_followed_tabs_marks_each_row_with_its_tab_and_plays_each_tab()
     // The steps: each with its tab, a switch named by the tab.
     assert!(html.contains("Switched to Tab 2: Sign in with Auth"), "{html}");
     assert!(html.contains("Switched to Tab 1: App"));
-    assert_eq!(html.matches(r#" data-tab="2""#).count(), 2 + 1, "two steps and a screenshot of tab 2");
+    assert_eq!(
+        html.matches(r#" data-tab="2""#).count(),
+        2 + 1,
+        "two steps and a screenshot of tab 2"
+    );
     // The tabs' data, the second tab's replay and the script that uses them.
-    let (_, data) = html.split_once(r#"<script type="application/json" id="tabs-data">"#).unwrap();
+    let (_, data) = html
+        .split_once(r#"<script type="application/json" id="tabs-data">"#)
+        .unwrap();
     let (data, _) = data.split_once("</script>").unwrap();
     let data: serde_json::Value = serde_json::from_str(data).unwrap();
-    assert_eq!(data["tabs"][1], json!({"n": 2, "label": "Tab 2: Sign in with Auth"}));
-    assert_eq!(data["spans"], json!([{"at": 0, "tab": 1}, {"at": 210, "tab": 2}, {"at": 410, "tab": 1}]));
+    assert_eq!(
+        data["tabs"][1],
+        json!({"n": 2, "label": "Tab 2: Sign in with Auth"})
+    );
+    assert_eq!(
+        data["spans"],
+        json!([{"at": 0, "tab": 1}, {"at": 210, "tab": 2}, {"at": 410, "tab": 1}])
+    );
     let second = unpack_block(&html, "replay-events-tab2");
     assert!(second.to_string().contains("second tab"));
-    assert!(!unpack_block(&html, "replay-events").to_string().contains("second tab"));
+    assert!(
+        !unpack_block(&html, "replay-events")
+            .to_string()
+            .contains("second tab")
+    );
     assert!(html.contains("window.stepcastTabs"), "the tabs' script runs");
     // Requests and console messages carry their tab; a console message's
     // request link keeps to its own tab although both tabs used one ID.
     let network = unpack_block(&html, "network-data");
-    let tabs: Vec<u64> = network["rows"].as_array().unwrap().iter().map(|r| r["tab"].as_u64().unwrap()).collect();
+    let tabs: Vec<u64> = network["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["tab"].as_u64().unwrap())
+        .collect();
     assert_eq!(tabs, [1, 2]);
     assert_eq!(network["tabs"].as_array().unwrap().len(), 2);
     let console = unpack_block(&html, "console-data");
@@ -619,7 +658,10 @@ fn a_session_that_followed_tabs_marks_each_row_with_its_tab_and_plays_each_tab()
         .iter()
         .find(|row| row["request"].is_string())
         .expect("the failed load names its request");
-    assert_eq!(failed_load["request"], "request-2", "the second tab's request, not the first's");
+    assert_eq!(
+        failed_load["request"], "request-2",
+        "the second tab's request, not the first's"
+    );
     // The Info pane lists the tabs, with when the second came and went.
     assert!(html.contains("Opened at 0.2s by tab 1, closed at 0.4s"), "{html}");
 }

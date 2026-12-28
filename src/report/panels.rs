@@ -355,7 +355,12 @@ pub fn tabs(rec: &Recording) -> Value {
         .collect()
 }
 
-fn console_row(index: usize, m: &ConsoleMessage, start: Millis, requests: &HashMap<(u32, &str), usize>) -> Value {
+fn console_row(
+    index: usize,
+    m: &ConsoleMessage,
+    start: Millis,
+    requests: &HashMap<(u32, &str), usize>,
+) -> Value {
     let stack: Vec<Value> = m
         .stack
         .iter()

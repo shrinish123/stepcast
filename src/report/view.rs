@@ -419,12 +419,18 @@ impl<'a> ReportPage<'a> {
     /// are left out, as they are for a session of one tab.
     pub fn with_tab_replays(mut self, rec: &Recording, replays: Vec<(u32, Replay)>) -> Self {
         let whole = |packed: &Packed, meta: Option<&ReplayMeta>| {
-            packed.skipped == 0 && meta.is_none_or(|meta| meta.stopped_at.is_none() && meta.broken_segments == 0)
+            packed.skipped == 0
+                && meta.is_none_or(|meta| meta.stopped_at.is_none() && meta.broken_segments == 0)
         };
-        let mut every_whole = self.replay.as_ref().is_some_and(|packed| whole(packed, rec.replay.as_ref()));
+        let mut every_whole = self
+            .replay
+            .as_ref()
+            .is_some_and(|packed| whole(packed, rec.replay.as_ref()));
         let mut shown = 0;
         for (tab, replay) in replays {
-            let name = rec.tab(tab).map_or_else(|| format!("Tab {tab}"), model::Tab::label);
+            let name = rec
+                .tab(tab)
+                .map_or_else(|| format!("Tab {tab}"), model::Tab::label);
             match replay {
                 Replay::None => every_whole = false,
                 Replay::Packed(packed) if self.replay.is_some() => {
@@ -447,7 +453,8 @@ impl<'a> ReportPage<'a> {
                 }
                 Replay::Unreadable(why) => {
                     every_whole = false;
-                    self.notices.push(format!("The replay of {name} is not included: {why}."));
+                    self.notices
+                        .push(format!("The replay of {name} is not included: {why}."));
                 }
             }
         }
@@ -522,7 +529,11 @@ impl<'a> ReportPage<'a> {
         if let Some(replay) = &self.replay {
             data += replay.embedded_len() + RRWEB_REPLAY.len() + RRWEB_STYLE.len() + PLAYER_SCRIPT.len();
         }
-        data += self.tab_replays.iter().map(|r| r.events.embedded_len()).sum::<usize>();
+        data += self
+            .tab_replays
+            .iter()
+            .map(|r| r.events.embedded_len())
+            .sum::<usize>();
         if let Some(tabs) = &self.tabs_data {
             data += tabs.len() + TABS_SCRIPT.len();
         }
@@ -1187,10 +1198,14 @@ fn tab_info(rec: &Recording, mut groups: Vec<super::info::InfoGroup>) -> Vec<sup
         .iter()
         .filter_map(|tab| {
             let label = TAB_NAMES.get(usize::try_from(tab.number).ok()?.checked_sub(1)?)?;
-            let name = [tab.title.as_str(), tab.final_url.as_deref().unwrap_or_default(), tab.url.as_str()]
-                .into_iter()
-                .find(|text| !text.is_empty())
-                .unwrap_or("Untitled");
+            let name = [
+                tab.title.as_str(),
+                tab.final_url.as_deref().unwrap_or_default(),
+                tab.url.as_str(),
+            ]
+            .into_iter()
+            .find(|text| !text.is_empty())
+            .unwrap_or("Untitled");
             let mut said = Vec::new();
             if tab.number != model::FIRST_TAB {
                 said.push(match tab.opener {
@@ -3414,13 +3429,18 @@ mod tests {
 
     #[test]
     fn each_tab_s_replay_is_embedded_and_the_tabs_script_is_allowed() {
-        let rec = in_two_tabs(Recording::from_records(&[session_start(), step_at(1_766_570_400_500.0)], None));
+        let rec = in_two_tabs(Recording::from_records(
+            &[session_start(), step_at(1_766_570_400_500.0)],
+            None,
+        ));
         let html = ReportPage::new(&rec, &|_| None)
             .with_replay(&rec, replay_of(REPLAY_LINES))
             .with_tab_replays(&rec, vec![(2, replay_of(REPLAY_LINES))])
             .render()
             .unwrap();
-        assert!(html.contains(r#"<script type="application/octet-stream" id="replay-events-tab2" data-tab="2">"#));
+        assert!(
+            html.contains(r#"<script type="application/octet-stream" id="replay-events-tab2" data-tab="2">"#)
+        );
         assert!(html.contains(r#"<script type="application/json" id="tabs-data">"#));
         let policy = html
             .split_once(r#"<meta http-equiv="Content-Security-Policy" content=""#)
@@ -3433,7 +3453,10 @@ mod tests {
 
     #[test]
     fn a_tab_s_replay_that_does_not_fit_is_said_and_one_without_the_first_tab_s_is_not_shown() {
-        let rec = in_two_tabs(Recording::from_records(&[session_start(), step_at(1_766_570_400_500.0)], None));
+        let rec = in_two_tabs(Recording::from_records(
+            &[session_start(), step_at(1_766_570_400_500.0)],
+            None,
+        ));
         let page = ReportPage::new(&rec, &|_| None)
             .with_replay(&rec, replay_of(REPLAY_LINES))
             .with_tab_replays(&rec, vec![(2, Replay::TooLarge { compressed: 1 })]);
@@ -3441,11 +3464,13 @@ mod tests {
         assert!(
             page.notices
                 .iter()
-                .any(|n| n.starts_with("The replay of Tab 2: T2 does not fit") && n.contains("replay-tab2.jsonl")),
+                .any(|n| n.starts_with("The replay of Tab 2: T2 does not fit")
+                    && n.contains("replay-tab2.jsonl")),
             "{:?}",
             page.notices
         );
-        let page = ReportPage::new(&rec, &|_| None).with_tab_replays(&rec, vec![(2, replay_of(REPLAY_LINES))]);
+        let page =
+            ReportPage::new(&rec, &|_| None).with_tab_replays(&rec, vec![(2, replay_of(REPLAY_LINES))]);
         assert!(page.tab_replays.is_empty());
         assert!(page.notices.iter().any(|n| n.contains("the first tab has none")));
     }
