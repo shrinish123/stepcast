@@ -106,6 +106,9 @@
   .dt-vspace.printing { height: auto !important; }
   .dt-vspace.printing > .dt-row, .dt-vspace.printing > .dt-entry { position: static; transform: none !important; }
   .dt-vspace.printing > .sync-current, .dt-vspace.printing > .sync-veil { display: none; }
+  .dt-ws-list.printing { height: auto; overflow: visible; }
+  .dt-ws-list.printing > .dt-ws-space { height: auto !important; }
+  .dt-ws-list.printing > .dt-ws-space > .dt-ws-row { position: static; transform: none !important; }
   .dt-vspace > .dt-row { cursor: pointer; }
   .dt-vspace > .dt-row:focus-visible, .dt-vspace > .dt-entry:focus-visible { outline: 2px solid var(--color-primary); outline-offset: -2px; }
   .dt-head { font-size: 12px; font-weight: 500; letter-spacing: 0.02em; color: var(--color-on-surface-muted); background: var(--color-surface-container-low); }

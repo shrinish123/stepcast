@@ -145,6 +145,14 @@ test('printing draws every row in the page flow', () => {
   assert.match(js, /window\.addEventListener\('beforeprint', \(\) => printAll\(true\)\);/);
 });
 
+test('printing lays the player and the panel out as blocks, and prints every WebSocket message too', () => {
+  const report = readFileSync(new URL('../../templates/report.css', import.meta.url), 'utf8');
+  // A grid split across pages dropped the last rows of a long list (Letter: 119 of 121).
+  assert.match(report, /@media print \{\s*\.with-media, \.devtools \{ display: block; \}\s*\}/);
+  assert.match(css, /\.dt-ws-list\.printing > \.dt-ws-space > \.dt-ws-row \{ position: static; transform: none !important; \}/);
+  assert.match(js, /if \(on\) space\.replaceChildren\(\.\.\.view\.map\(\(m, i\) => rowNode\(m, i\)\)\);/);
+});
+
 test('the narrow-screen box is for screens only, not print', () => {
   assert.match(css, /@media screen and \(max-width: 1099px\) \{\s*:root\.scripted \.devtools > \.panel:has/);
 });

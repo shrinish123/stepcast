@@ -492,34 +492,52 @@
    * step's time), so the list never jumps away from what they are reading.
    */
   // <follow-playback> (extension/test/follow-playback.test.js)
+  /** What the lists following playback do when the reader acts on the player. */
+  const playerActs = new Set();
+  /** A press on the player or a time that seeks it, or a player key outside the lists and fields. */
+  const actsOnPlayer = (event) => {
+    const target = event.target;
+    if (!target?.closest) return false;
+    // A step in the Steps pane plays the replay from it (report.js).
+    if (event.type === 'pointerdown') return Boolean(target.closest('.media, .seek, .dt-seek, .timeline li[data-at]'));
+    if (target.closest('.media')) return true;
+    if (target.closest('input, textarea, select, [contenteditable="true"], .devtools')) return false;
+    return ['.', ',', 'k', 'j', 'l', 'ArrowLeft', 'ArrowRight'].includes(event.key);
+  };
+  for (const type of ['pointerdown', 'keydown']) {
+    document.addEventListener(type, (event) => {
+      if (actsOnPlayer(event)) for (const act of playerActs) act();
+    }, { capture: true, passive: true });
+  }
   function followPlayback(section, list, atOf, inTime) {
     const CHECK_MS = 250;
-    // A jump of the playhead the playback itself does not make: a seek.
-    const SEEK_MS = 2000;
     let detached = false;
-    let prevAt = null;
-    let prevPlaying = false;
     let followedAt = -Infinity;
     let firstAt = null;
     let engaged = false;
     let last = -1;
     let times = [];
     let timesOf = null;
+    // The reader takes over: scrolling, a press in the list (a row, an
+    // object opened), or keys that move through it. A row's time seeks the
+    // player instead, and the filters change what is listed, not where.
     const reader = (event) => {
-      if (event.type === 'pointerdown' && event.target.closest('button, input, select, label, a, summary, [role="row"]')) return;
-      if (event.type === 'keydown' && !['PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) return;
+      if (event.type === 'pointerdown' && event.target.closest('.seek, .dt-seek, .dt-toolbar')) return;
+      if (event.type === 'keydown') {
+        const fromRow = ['ArrowUp', 'ArrowDown', 'Enter'].includes(event.key) && event.target.closest('[role="row"]');
+        if (!fromRow && !['PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) return;
+      }
       detached = true;
     };
+    // Acting on the player again (playing, seeking, a step, a row's time)
+    // brings following back: told by the press itself, not guessed from
+    // how the time moved.
+    playerActs.add(() => {
+      detached = false;
+    });
     for (const type of ['wheel', 'touchmove', 'pointerdown', 'keydown']) section.addEventListener(type, reader, { passive: true });
     const update = (at, playing) => {
       if (!Number.isFinite(at)) return;
-      // Played, or moved by a seek or a step's time: following starts again.
-      if (prevAt !== null) {
-        const jump = at - prevAt;
-        if ((playing && !prevPlaying) || (!playing && jump !== 0) || jump < -100 || jump > SEEK_MS) detached = false;
-      }
-      prevAt = at;
-      prevPlaying = playing;
       if (firstAt === null) firstAt = at;
       if (playing || at !== firstAt) engaged = true;
       if (!inTime()) {
@@ -1929,6 +1947,21 @@
         paint();
       };
       list.addEventListener('scroll', paint, { passive: true });
+      // Printing: every message, one after another (panels.css); back after.
+      const printAll = (on) => {
+        if (!list.isConnected) {
+          window.removeEventListener('beforeprint', onBefore);
+          window.removeEventListener('afterprint', onAfter);
+          return;
+        }
+        list.classList.toggle('printing', on);
+        if (on) space.replaceChildren(...view.map((m, i) => rowNode(m, i)));
+        else paint();
+      };
+      const onBefore = () => printAll(true);
+      const onAfter = () => printAll(false);
+      window.addEventListener('beforeprint', onBefore);
+      window.addEventListener('afterprint', onAfter);
       list.addEventListener('keydown', (event) => {
         const page = Math.max(1, Math.floor(list.clientHeight / WS_ROW) - 1);
         const moves = { ArrowDown: 1, ArrowUp: -1, PageDown: page, PageUp: -page, Home: -Infinity, End: Infinity };

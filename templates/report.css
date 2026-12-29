@@ -382,3 +382,8 @@
   @media (prefers-reduced-motion: reduce) {
     *, *::before { transition: none !important; scroll-behavior: auto !important; }
   }
+  /* Printing: the player and the panel one below the other in plain
+     blocks; a grid split across pages drops the last rows of a long list. */
+  @media print {
+    .with-media, .devtools { display: block; }
+  }
