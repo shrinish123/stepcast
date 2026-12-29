@@ -341,6 +341,23 @@ test('on the video, a row chosen is kept by the report\'s seek and dropped by th
   assert.equal(p.current(), 2, 'by the moment now: the last row there');
 });
 
+test('on the video, the first of two report seeks landing while the second is pending does not make the second the reader\'s', async () => {
+  const p = await page({ steps: SHARED });
+  p.showVideo();
+  p.video.finishSeek();
+  // Two report seeks, A then B, set before the browser reports either.
+  p.stepcast.seek(4124, { play: false, row: p.rows[3] });
+  p.stepcast.seek(2108, { play: false, row: p.rows[1] });
+  // A's seeked arrives while B is still seeking (finishSeek never sets seeking itself).
+  p.video.seeking = true;
+  p.video.fire('seeked');
+  // B's seeking: still the report's.
+  p.video.fire('seeking');
+  p.video.seeking = false;
+  p.video.fire('seeked');
+  assert.equal(p.current(), 1, 'the row chosen for B, not the last row at 2.108 s');
+});
+
 test('on the video, a row past its end stays chosen: the report\'s seek, clamped by the video, is not taken for the reader\'s', async () => {
   const p = await page({ steps: PAST_END });
   p.showVideo();
