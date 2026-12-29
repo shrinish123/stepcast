@@ -32,11 +32,14 @@ export function customEvent({ custom, text, data, t } = {}, frame = null) {
   return ['Runtime.consoleAPICalled', params, Number.isFinite(t) ? t : undefined];
 }
 
+const warning = (message) => ['Runtime.consoleAPICalled', { type: 'warning', args: [string(message)] }];
+
 /** The console warning that says further entries are left out. */
-function limitEvent(what) {
-  const message = `stepcast: custom logs and events ${what} were left out`;
-  return ['Runtime.consoleAPICalled', { type: 'warning', args: [string(message)] }];
-}
+const limitEvent = (what) => warning(`stepcast: custom logs and events ${what} were left out`);
+
+/** The console warning of a recording whose posts listener Chrome would not register. */
+export const postsMissedEvent = (error) =>
+  warning(`stepcast: custom logs and events posted while a page loads may be missing: ${String(error?.message ?? error)}`);
 
 const count = (n) => n.toLocaleString('en-US');
 

@@ -157,6 +157,9 @@ function fakeChrome() {
       onDetach: { addListener: (listener) => state.detaches.push(listener) },
     },
     scripting: {
+      getRegisteredContentScripts: async () => [],
+      registerContentScripts: async () => {},
+      unregisterContentScripts: async () => {},
       async executeScript(injection) {
         // The environment reading (src/environment.js) is tested on its own.
         if (injection.func?.name === 'readPage') return state.pageEnvironment ? [{ result: state.pageEnvironment }] : [];
@@ -4557,4 +4560,17 @@ test('the page’s own entries are posted as console calls, a frame’s with its
   for (let i = 0; i < 1100; i += 1) recorder.onCustom(7, { custom: 'log', text: 'x' });
   assert.equal(sent().length, 1001);
   assert.match(sent().at(-1).params.args[0].value, /left out/);
+});
+
+test('a posts listener Chrome would not register is said in the recording, once', async () => {
+  fake.chrome.scripting.registerContentScripts = async () => {
+    throw new Error('refused');
+  };
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  await recorder.posts.set(true);
+  const said = host.sent.filter((m) => m.method === 'Runtime.consoleAPICalled').map((m) => m.params.args[0].value);
+  assert.deepEqual(said, ['stepcast: custom logs and events posted while a page loads may be missing: refused']);
+  await recorder.stopAll();
 });

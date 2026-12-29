@@ -149,6 +149,8 @@ function loadPage({ fields = true, frame = false, performance, navigation, showS
     context: null,
     /** The page's address. */
     location: { href: 'https://app.test/page' },
+    /** The delays of the timers set, with the posts listener. */
+    waits: [],
     /** What Date.now() says in the page, when set. */
     now: undefined,
     /**
@@ -193,7 +195,11 @@ function loadPage({ fields = true, frame = false, performance, navigation, showS
     ShadowRoot: FakeShadowRoot,
     getComputedStyle: (el) => ({ getPropertyValue: (name) => el.style[name] ?? '' }),
     // The edit pause must not keep the test process alive.
-    setTimeout: (fn, ms) => setTimeout(fn, ms).unref(),
+    // With the posts listener, its second before reading a message passes at once.
+    setTimeout: (fn, ms) => {
+      if (posts) page.waits.push(ms);
+      return setTimeout(fn, posts && ms > 500 && ms <= 1000 ? 1 : ms).unref();
+    },
     clearTimeout,
     AbortController,
     // The page's clock: real time unless a test sets `page.now`.
@@ -1805,8 +1811,10 @@ test('the page’s own logs and events are sent while recording, and not after',
   const page = loadPage({ posts: true });
   post(page, { stepcast: 'log', message: 'cart loaded', data: { items: 2 } });
   post(page, { stepcast: 'event', name: 'checkout' });
-  // Not while the page's own listeners are still to hear them.
+  // Not for a second, in which the page's own listeners read them: a
+  // transferred stream can be received only once.
   assert.deepEqual(customSent(page), []);
+  assert.ok(page.waits.filter((ms) => ms > 900 && ms <= 1000).length >= 2, `${page.waits}`);
   await read();
   assert.deepEqual(customSent(page), [
     ['log', 'cart loaded', '{"items":2}'],
@@ -1917,8 +1925,10 @@ test('a page listener added before cannot swallow what was listening first', asy
 
 /** content/custom-log.js alone, as it runs at the start of a new document. */
 function newDocument(reply) {
-  const page = loadPage();
+  const page = loadPage({ posts: true });
   page.context.__stepcastDisarm();
+  vm.runInContext('delete globalThis.__stepcastPosts', page.context);
+  page.window.listeners.length = 0;
   page.sent.length = 0;
   page.runtime.reply = reply;
   vm.runInContext(POSTS, page.context);

@@ -21,14 +21,30 @@ test('registered once, at document_start in every frame, and taken away', async 
       },
     },
   };
-  const posts = new PostListener();
+  const posts = new PostListener(() => assert.fail('nothing failed'));
   posts.set(true);
   await posts.set(true);
   const [script] = registered.values();
   assert.deepEqual([script.js, script.runAt, script.allFrames, script.persistAcrossSessions], [['content/custom-log.js'], 'document_start', true, false]);
+  // Frames without an address of their own (srcdoc, about:blank) too.
+  assert.equal(script.matchOriginAsFallback, true);
   posts.set(false);
   await posts.set(false);
   assert.deepEqual(calls, ['register', 'unregister']);
-  globalThis.chrome = { scripting: {} };
-  await new PostListener().set(true);
+});
+
+test('a change Chrome refuses is told, and the next one still made', async () => {
+  globalThis.chrome = {
+    scripting: {
+      getRegisteredContentScripts: async () => [],
+      registerContentScripts: async () => {
+        throw new Error('refused');
+      },
+    },
+  };
+  const told = [];
+  const posts = new PostListener((error, wanted) => told.push([error.message, wanted]));
+  posts.set(true);
+  await posts.set(true);
+  assert.deepEqual(told, [['refused', true], ['refused', true]]);
 });

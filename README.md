@@ -330,6 +330,11 @@ is delayed by the time that takes.
 - While any tab is recorded, stepcast's listener is in the new documents of
   other tabs too; it reads nothing there and lets go of what it heard at once.
 - A message posted just as the page is left may be lost.
+- Posted messages are read about a second later. A `ReadableStream` or
+  `TransformStream` transferred to the page's own window can be received only
+  once: **a listener of the page's that reads such a message more than a second
+  after it arrives gets `null` while the tab is recorded**, which also tells it
+  that it is.
 - They are redacted as console messages are, before anything is cut.
 - A string `data` is taken as it is, anything else as JSON. A message or name
   that is not a string shows as `[message is not a string]`.

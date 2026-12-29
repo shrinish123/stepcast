@@ -1670,6 +1670,12 @@ impl RecordingBuilder {
             ..Extra::default()
         };
         self.console(at, ConsoleLevel::Log, ConsoleSource::Custom, message, extra);
+        // Not inside the group open now: it may not have been when this was posted.
+        if let Some(last) = self.recording.console.last_mut()
+            && last.source == ConsoleSource::Custom
+        {
+            last.depth = 0;
+        }
     }
 
     fn console(
@@ -1759,6 +1765,7 @@ impl RecordingBuilder {
                 });
             }
         }
+        order_custom_messages(rec);
         // Stable sort keeps screenshots after the step they follow when times tie.
         rec.timeline.sort_by(|a, b| a.at().total_cmp(&b.at()));
         fold_page_changes(&mut rec.timeline);
@@ -1845,6 +1852,40 @@ const PAGE_CHANGE_SLACK_MS: Millis = 1000.0;
 
 /// Addresses a page-change step keeps of the pages it passed on its way.
 pub const MAX_VIA: usize = 10;
+
+/// Puts the page's own entries among the console messages where they were
+/// posted: they are read about a second later (extension/content/custom-log.js),
+/// so they arrive after what was logged meanwhile. The other messages keep
+/// their order, and the timeline's indexes follow.
+fn order_custom_messages(rec: &mut Recording) {
+    if !rec.console.iter().any(|m| m.source == ConsoleSource::Custom) {
+        return;
+    }
+    let (mut custom, others): (Vec<_>, Vec<_>) = std::mem::take(&mut rec.console)
+        .into_iter()
+        .enumerate()
+        .partition(|(_, m)| m.source == ConsoleSource::Custom);
+    custom.sort_by(|a, b| a.1.at.total_cmp(&b.1.at));
+    let mut custom = custom.into_iter().peekable();
+    let mut moved_to = vec![0; custom.len() + others.len()];
+    for (was, message) in others {
+        while let Some((custom_was, earlier)) = custom.next_if(|(_, c)| c.at < message.at) {
+            moved_to[custom_was] = rec.console.len();
+            rec.console.push(earlier);
+        }
+        moved_to[was] = rec.console.len();
+        rec.console.push(message);
+    }
+    for (was, message) in custom {
+        moved_to[was] = rec.console.len();
+        rec.console.push(message);
+    }
+    for entry in &mut rec.timeline {
+        if let Entry::ConsoleError { index, .. } = entry {
+            *index = moved_to[*index];
+        }
+    }
+}
 
 /// Takes out the page-change rows a page-change step stands for, and keeps
 /// the addresses they passed on the step (`via`): the rows reported from
@@ -2819,6 +2860,44 @@ pub(crate) mod tests {
         // Two elements that read the same.
         let rows = [click(1.0), on(2.0, StepKind::Click, 2, "", None)];
         assert_eq!(repeat_counts(&rows), [1, 1]);
+    }
+
+    #[test]
+    fn the_pages_entries_read_late_are_listed_where_they_were_posted() {
+        let log = |t: f64, kind: &str, text: &str| {
+            cdp(
+                t,
+                "Runtime.consoleAPICalled",
+                json!({"type": kind, "args": [{"type": "string", "value": text}]}),
+            )
+        };
+        let custom = |t: f64, text: &str| {
+            cdp(
+                t,
+                "Runtime.consoleAPICalled",
+                json!({"type": "log", "stepcast": {"custom": "log"}, "args": [{"type": "string", "value": text}]}),
+            )
+        };
+        let rec = build(&[
+            log(10.0, "log", "a"),
+            log(30.0, "error", "boom"),
+            custom(20.0, "posted between"),
+            custom(5.0, "posted first"),
+            custom(90.0, "posted last"),
+        ]);
+        let texts: Vec<_> = rec.console.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["posted first", "a", "posted between", "boom", "posted last"]
+        );
+        // The error's place in the timeline still names it.
+        assert!(
+            rec.timeline
+                .iter()
+                .any(|e| matches!(e, Entry::ConsoleError { index: 3, .. })),
+            "{:?}",
+            rec.timeline
+        );
     }
 
     #[test]

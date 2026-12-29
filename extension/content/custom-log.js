@@ -12,10 +12,15 @@
 // step listener, and hears after the page's earlier listeners.
 //
 // postMessage copies what is posted as it posts it, whether or not anything
-// listens, and the copy is read here in a later task: the page's code runs the
-// same, and posting takes as long, while the tab is recorded as while it is
-// not. (A page's CustomEvent will not do: reading its detail from this world
-// runs the page's getters.)
+// listens, and the copy is read here about a second later: the page's code
+// runs the same, and posting takes as long, while the tab is recorded as while
+// it is not. (A page's CustomEvent will not do: reading its detail from this
+// world runs the page's getters.)
+//
+// Why a second: a ReadableStream or TransformStream transferred with a message
+// can be received only once, by whoever reads the message first. Which
+// messages carry one cannot be told without reading them, so the page's
+// listeners get that long to read theirs.
 //
 // A classic script in the extension's isolated world. content/steps.js arms
 // and disarms it with its own listeners.
@@ -38,7 +43,9 @@
    */
   const MAX_CUSTOM_TEXT = 16000;
   const MAX_CUSTOM_DATA = 3000;
-  /** Messages kept unread while it is not yet known whether the tab is recorded. */
+  /** How long after a message is heard it is read (see above). */
+  const READ_AFTER_MS = 1000;
+  /** Messages kept unread at most: past it, a recorded tab reads the oldest at once. */
   const MAX_UNREAD = 5000;
 
   /** 'asking' until the worker says whether the tab is recorded, then 'on' or 'off'. */
@@ -107,6 +114,15 @@
     });
   }
 
+  /** Reads `entry` when its second is up, unless it was read before. Entries come due in the order heard. */
+  function readLater(entry) {
+    const wait = Math.min(READ_AFTER_MS, Math.max(0, entry[1] + READ_AFTER_MS - Date.now()));
+    setTimeout(() => {
+      if (state === 'on' && heard[0] === entry) read(...heard.shift());
+    }, wait);
+  }
+
+  /** Reads all that waits, without waiting: the page is being left, or the recording ends. */
   function readHeard() {
     if (state !== 'on') return;
     const waiting = heard;
@@ -119,10 +135,16 @@
     // data of a MessageEvent the page made up is the page's own object, and
     // reading it would run its getters.
     if (state === 'off' || !event.isTrusted || event.source !== window) return;
-    if (sent >= MAX_CUSTOM || heard.length >= MAX_UNREAD || !live()) return;
-    // Read in a task of its own: reading copies the data, and a listener of
-    // the page's that comes after this one would hear it that much later.
-    if (heard.push([event, Date.now()]) === 1 && state === 'on') setTimeout(readHeard, 0);
+    if (sent >= MAX_CUSTOM || !live()) return;
+    if (heard.length >= MAX_UNREAD) {
+      if (state !== 'on') return;
+      read(...heard.shift());
+    }
+    // Read later, never here: reading copies the data, and a listener of the
+    // page's that comes after this one would hear it that much later.
+    const entry = [event, Date.now()];
+    heard.push(entry);
+    if (state === 'on') readLater(entry);
   }
 
   function stop() {
@@ -132,8 +154,9 @@
   }
 
   function arm() {
+    if (state === 'on') return;
     state = 'on';
-    readHeard();
+    heard.forEach(readLater);
   }
 
   /** Sends what was heard, then stops reading. What is not answered yet, to wait for, or null. */

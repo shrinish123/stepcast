@@ -37,11 +37,23 @@ at('parse');
 addEventListener('DOMContentLoaded', () => at('dcl'));
 addEventListener('load', () => at('load'));
 addEventListener('pageshow', (e) => e.persisted && at('restored'));
+</script>
+<iframe srcdoc="<script>postMessage({stepcast:'log',message:'srcdoc:parse'},'*')</script>"></iframe>
+<script>
+// An about:blank frame, written by the page.
+const blank = document.body.appendChild(document.createElement('iframe'));
+blank.contentDocument.write("<script>postMessage({stepcast:'log',message:'blank:parse'},'*')</scr" + "ipt>");
 </script>`;
 
 // What a page can observe of its own post: how often its getter runs, the
 // order its listeners and tasks run in, and how long the call takes.
 const PROBE = `<!doctype html><title>Probe</title><script>
+// A transferred stream read by the page a moment after it arrives.
+window.stream = () => new Promise((done) => {
+  addEventListener('message', (e) => setTimeout(async () => done(e.data ? (await e.data.s.getReader().read()).value : null), 300), { once: true });
+  const s = new ReadableStream({ start(c) { c.enqueue('chunk'); c.close(); } });
+  postMessage({ s }, '*', [s]);
+});
 window.probe = async () => {
   let getter = 0;
   const order = [];
@@ -114,9 +126,14 @@ try {
   const probe = await open('/probe');
   const off = await probe.evaluate('probe()');
   let on;
+  let stream;
   await record('/probe', async () => {
     on = await probe.evaluate('probe()');
+    await probe.send('Page.reload');
+    await sleep(1500);
+    stream = await probe.evaluate('stream()');
   });
+  check('a transferred stream still reaches the page', stream === 'chunk', stream);
   console.log('probe, not recorded', off, '\nprobe, recorded', on);
   check('the getter runs as often recorded as not', on.getter === off.getter && off.getter === 1, [off.getter, on.getter]);
   check('listeners and tasks run in the same order', on.order === off.order, [off.order, on.order]);
@@ -143,6 +160,9 @@ try {
   for (const moment of ['parse', 'dcl', 'load']) {
     // Twice by the navigation and the reload; back may load it a third time.
     check(`after a navigation and a reload, the post at ${moment} is kept`, times(`second:${moment}`) >= 2 && times(`third:${moment}`) === 1, seen);
+  }
+  for (const frame of ['srcdoc', 'blank']) {
+    check(`what a ${frame === 'blank' ? 'about:blank' : frame} frame posts as it loads is kept`, times(`${frame}:parse`) >= 3, times(`${frame}:parse`));
   }
   check('after going back, the page is heard', times('second:restored') === 1 || times('second:parse') === 3, seen);
   check('a tab that is not recorded is not heard', seen.every((text) => !text.startsWith('other:')), seen);

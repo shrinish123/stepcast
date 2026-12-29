@@ -2,7 +2,7 @@
 // native host, which redacts and stores them. One session per recorded tab.
 //
 // Sessions live in memory only. An attached debugger keeps the service worker
-// alive (Chrome 118+, the manifest minimum), so the worker is not suspended
+// alive (Chrome 118+; the manifest minimum is 119), so the worker is not suspended
 // mid-recording; if it is restarted anyway (a crash), the host connection it
 // recorded through is gone too, and `ready` detaches the tabs it left behind.
 // It knows them from chrome.storage.session, where every tab this extension
@@ -102,7 +102,7 @@ import { readEnvironment } from './environment.js';
 import { FieldMask, FieldsUncovered, OVERTAKEN, uncoverLeftTabs } from './field-mask.js';
 import * as messages from './messages.js';
 import { NetworkLog, isNoiseEvent } from './network-log.js';
-import { CustomBudget, customEvent } from './custom-log.js';
+import { CustomBudget, customEvent, postsMissedEvent } from './custom-log.js';
 import { PostListener } from './post-listener.js';
 import { MAX_ENTRIES, armConsole, consoleEvent, disarmConsole, droppedEvent } from './page-console.js';
 import { RECORDED_EVENTS } from './recorded-events.js';
@@ -869,7 +869,7 @@ export class Recorder {
   constructor(host, timeouts = {}, video = new VideoCapture()) {
     this.host = host;
     this.video = video;
-    this.posts = new PostListener();
+    this.posts = new PostListener((error, wanted) => this.postsFailed(error, wanted));
     // A worker that was stopped mid-recording may have left it registered.
     this.posts.set(false);
     this.visibleTab = new VisibleTabCapture({ minIntervalMs: timeouts.visibleTabIntervalMs });
@@ -2154,6 +2154,20 @@ export class Recorder {
   /** Has new documents heard from their start while any tab is recorded. */
   syncPosts() {
     this.posts.set(this.sessions.size > 0);
+  }
+
+  /** A change of the posts listener Chrome refused: said on the console, and in each recording it costs. */
+  postsFailed(error, wanted) {
+    console.warn('stepcast: could not change the listener for posted messages', error);
+    if (!wanted) return;
+    for (const session of this.sessions.values()) {
+      if (session.postsWarned) continue;
+      session.postsWarned = true;
+      const [method, params] = postsMissedEvent(error);
+      const message = messages.cdp(session.id, Date.now(), method, params);
+      if (session.announced) this.post(session, message);
+      else session.notRecordedWaiting.push(message);
+    }
   }
 
   /**
