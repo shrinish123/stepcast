@@ -1053,12 +1053,9 @@ impl Redactor {
             let (last, _) = self.memory.mask_in(&cur, MASK);
             return Some(last.unwrap_or(cur));
         }
-        // Values only WebSocket messages gave are left to the second
-        // reading, which masks them over the text as it came: masked here,
-        // they could keep a rule from reading what it reads without them.
-        let (first, hits, from_frames) = self.memory.mask_in_first(text, MASK);
+        let (first, hits) = self.memory.mask_in(text, MASK);
         self.count += hits;
-        self.hits_seen += hits + from_frames;
+        self.hits_seen += hits;
         let out = passes(self, first.as_deref().unwrap_or(text));
         out.or(first)
     }
@@ -1277,6 +1274,12 @@ impl Redactor {
             if aws && verdict == Verdict::Keep {
                 r.mask_aws_secrets(params);
             }
+            // The values only WebSocket messages gave, over what the rules
+            // made of the event: the rules never read them, so they read it
+            // as they would without the messages.
+            if verdict == Verdict::Keep {
+                r.mask_from_frames(params);
+            }
             // Last, so it hides nothing from the passes that remember: the
             // AWS pass remembers the secret access key in a worker's text.
             if method == "Log.entryAdded" && verdict == Verdict::Keep {
@@ -1284,6 +1287,32 @@ impl Redactor {
             }
             verdict
         })
+    }
+
+    /// Masks, in every string of `value`, the values only WebSocket
+    /// messages gave ([`SecretMemory::frames_spans_in`]).
+    fn mask_from_frames(&mut self, value: &mut Value) {
+        match value {
+            Value::String(text) => {
+                let spans = self.memory.frames_spans_in(text);
+                if spans.is_empty() {
+                    return;
+                }
+                let mut out = String::with_capacity(text.len());
+                let mut at = 0;
+                for span in spans {
+                    out.push_str(&text[at..span.start]);
+                    out.push_str(MASK);
+                    at = span.end;
+                    self.count += 1;
+                }
+                out.push_str(&text[at..]);
+                *text = out;
+            }
+            Value::Array(items) => items.iter_mut().for_each(|item| self.mask_from_frames(item)),
+            Value::Object(map) => map.values_mut().for_each(|item| self.mask_from_frames(item)),
+            _ => {}
+        }
     }
 
     /// Masks the 40-character base64 words in every string of `value`.

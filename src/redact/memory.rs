@@ -167,11 +167,10 @@ impl Default for SecretMemory {
     }
 }
 
-/// Which values a search finds: all, all but those only WebSocket messages
+/// Which values a search finds: all but those only WebSocket messages
 /// gave, or those only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tiers {
-    All,
     Ordinary,
     Frames,
 }
@@ -572,20 +571,16 @@ impl SecretMemory {
         Self::masked(text, mask, spans)
     }
 
-    /// [`SecretMemory::mask_in`] for the first reading of an entry: the
-    /// values only WebSocket messages gave are not masked there, so the
-    /// rules read the text as they would without them, and are only
-    /// counted (the third number), for the second reading to mask over the
-    /// text as it came ([`super::Redactor::entry`]).
-    pub fn mask_in_first(&mut self, text: &str, mask: &str) -> (Option<String>, usize, usize) {
-        let spans = self.spans_of(text, false, Tiers::Ordinary);
-        let from_frames = if self.frames.values.is_empty() {
-            0
-        } else {
-            self.spans_of(text, false, Tiers::Frames).len()
-        };
-        let (out, hits) = Self::masked(text, mask, spans);
-        (out, hits, from_frames)
+    /// Where the values only WebSocket messages gave occur in `text`,
+    /// overlapping ones as one. The readings of the rules never see them
+    /// ([`SecretMemory::spans_in`] leaves them out), so they read every text
+    /// as they would without the messages; they are masked over what the
+    /// rules made of an event, after ([`super::Redactor::redact_cdp_event`]).
+    pub fn frames_spans_in(&mut self, text: &str) -> Vec<Range<usize>> {
+        if self.frames.values.is_empty() {
+            return Vec::new();
+        }
+        self.spans_of(text, true, Tiers::Frames)
     }
 
     fn masked(text: &str, mask: &str, spans: Vec<Range<usize>>) -> (Option<String>, usize) {
@@ -611,7 +606,7 @@ impl SecretMemory {
     }
 
     fn spans(&mut self, text: &str, merge: bool) -> Vec<Range<usize>> {
-        self.spans_of(text, merge, Tiers::All)
+        self.spans_of(text, merge, Tiers::Ordinary)
     }
 
     fn spans_of(&mut self, text: &str, merge: bool, tiers: Tiers) -> Vec<Range<usize>> {
@@ -641,7 +636,6 @@ impl SecretMemory {
             self.find_whole_runs(text, &mut runs);
             // Each run's value is of one tier or another.
             found.spans.extend(runs.into_iter().filter(|span| match tiers {
-                Tiers::All => true,
                 Tiers::Ordinary => !self.frames_only.contains(&text[span.clone()]),
                 Tiers::Frames => self.frames_only.contains(&text[span.clone()]),
             }));
