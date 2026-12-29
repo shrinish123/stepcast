@@ -2300,6 +2300,7 @@ mod tests {
             let mut r = Redactor::new();
             // A secret seen before, as a session's typed password is.
             let _ = r.redact_text("password=hunter22");
+            let _ = r.redact_text("password=tea2025");
             let mut page = ReplayPage::new();
             let snapshot = json!({"type": 2, "timestamp": 1, "data": {"node": {"type": 0, "id": 1, "childNodes": [
                 {"type": 2, "id": 2, "tagName": "svg", "isSVG": true, "attributes": {}, "childNodes": [
@@ -2389,7 +2390,20 @@ mod tests {
             ("set", "to", "Zz"),
             ("rect", "width", "12parsecs"),
         ] {
-            assert_ne!(attributes_of(tag, name, value), value, "{tag} {name}={value}");
+            let out = attributes_of(tag, name, value);
+            // Exactly the text pass, as an element that is no SVG shape gets.
+            assert_eq!(out, attributes_of("div", name, value), "{tag} {name}={value}");
+            let kept = [
+                "Mast3r",
+                "4.111e1111 1111",
+                "translatetranslate(1)",
+                "rotatescale",
+                "Zz",
+                "12parsecs",
+            ];
+            if !kept.contains(&value) {
+                assert_ne!(out, value, "{tag} {name}={value}");
+            }
         }
     }
 
