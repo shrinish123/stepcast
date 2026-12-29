@@ -102,6 +102,10 @@
   .dt-vspace { position: relative; contain: layout style; }
   .dt-vspace > .dt-row, .dt-vspace > .dt-entry { position: absolute; top: 0; left: 0; right: 0; will-change: transform; }
   .dt-vspace > .sync-current, .dt-vspace > .sync-veil { right: 0; }
+  /* Printing (panels.js printAll): every row, one after another. */
+  .dt-vspace.printing { height: auto !important; }
+  .dt-vspace.printing > .dt-row, .dt-vspace.printing > .dt-entry { position: static; transform: none !important; }
+  .dt-vspace.printing > .sync-current, .dt-vspace.printing > .sync-veil { display: none; }
   .dt-vspace > .dt-row { cursor: pointer; }
   .dt-vspace > .dt-row:focus-visible, .dt-vspace > .dt-entry:focus-visible { outline: 2px solid var(--color-primary); outline-offset: -2px; }
   .dt-head { font-size: 12px; font-weight: 500; letter-spacing: 0.02em; color: var(--color-on-surface-muted); background: var(--color-surface-container-low); }

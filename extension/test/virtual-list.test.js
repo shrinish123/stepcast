@@ -51,7 +51,7 @@ function setUp() {
   const context = {
     Node: FakeNode,
     document: { body: new FakeNode(), activeElement: null, createElement: () => new FakeNode(), createTextNode: () => new FakeNode() },
-    window: { innerHeight: 800 },
+    window: { innerHeight: 800, listeners: new Map(), addEventListener: FakeNode.prototype.addEventListener, removeEventListener: FakeNode.prototype.removeEventListener },
     getComputedStyle: (node) => ({ overflowY: node.overflowY }),
     requestAnimationFrame: (fn) => frames.push(fn),
     ResizeObserver: class { constructor(fn) { observers.push(fn); } observe() {} unobserve() {} },
@@ -91,8 +91,7 @@ test('the listener moves with the box, and is not added twice', () => {
   assert.equal(first.listeners.get('scroll').length, 1);
   // The box stops scrolling (a wider window): the page's window scrolls instead.
   first.overflowY = 'visible';
-  context.window.addEventListener = FakeNode.prototype.addEventListener;
-  context.window.listeners = new Map();
+  context.window.listeners.delete('scroll');
   for (const fn of observers) fn([]);
   assert.equal(first.listeners.get('scroll').length, 0);
   assert.equal(context.window.listeners.get('scroll').length, 1);
@@ -134,4 +133,28 @@ test('rows drawn by render never overlap, whatever height was guessed for them',
     .map((node) => Number(/translateY\((-?[\d.]+)px\)/.exec(node.style.transform)[1])).sort((a, b) => a - b);
   assert.ok(ys.length > 5);
   for (let k = 1; k < ys.length; k += 1) assert.ok(ys[k] - ys[k - 1] >= 60, `row ${k} at ${ys[k]}, the one above at ${ys[k - 1]}`);
+});
+
+test('printing draws every row in the page flow, and the list goes back to the rows in sight after', () => {
+  const { context } = setUp();
+  const box = new FakeNode();
+  box.overflowY = 'auto';
+  box.parentElement = context.document.body;
+  const list = context.virtualList({ build: () => new FakeNode(), estimate: () => 25 });
+  box.append(list.element);
+  list.setItems(Array.from({ length: 500 }, (_, i) => ({ i })));
+  const rows = () => list.element.children.filter((n) => n.item).length;
+  const inSight = rows();
+  assert.ok(inSight < 100, `only the rows in sight on screen (${inSight})`);
+  const classes = new Set();
+  list.element.classList = { toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)) };
+  for (const fn of context.window.listeners.get('beforeprint')) fn();
+  assert.equal(rows(), 500, 'every row while printing');
+  assert.ok(classes.has('printing'));
+  // In order, so the print reads top to bottom.
+  const order = list.element.children.filter((n) => n.item).map((n) => n.item.i);
+  assert.deepEqual(order, Array.from({ length: 500 }, (_, i) => i));
+  for (const fn of context.window.listeners.get('afterprint')) fn();
+  assert.ok(!classes.has('printing'));
+  assert.ok(rows() < 100, 'back to the rows in sight');
 });

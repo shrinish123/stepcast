@@ -282,7 +282,7 @@
     };
     const render = () => {
       frame = 0;
-      if (!space.isConnected || space.offsetParent === null) return;
+      if (printing || !space.isConnected || space.offsetParent === null) return;
       scroller ??= findScroller();
       ensureFixed();
       // Rows that come into sight are measured here, at once, and the list
@@ -358,6 +358,35 @@
     const schedule = () => {
       frame ||= requestAnimationFrame(render);
     };
+    // Printing: every row, in the page's flow (panels.css), so a print shows
+    // the whole list whatever box holds it on screen; back after.
+    let printing = false;
+    const printAll = (on) => {
+      if (on === printing) return;
+      printing = on;
+      space.classList.toggle('printing', on);
+      if (on) {
+        for (const item of items) {
+          let node = shown.get(item);
+          if (!node) {
+            node = item.node ?? build(item);
+            node.item = item;
+            item.node = node;
+            shown.set(item, node);
+          }
+          space.append(node);
+        }
+        return;
+      }
+      if (space.offsetParent === null) {
+        for (const [item, node] of shown) if (!node.contains(document.activeElement)) drop(item, node);
+      } else {
+        render();
+      }
+    };
+    window.addEventListener('beforeprint', () => printAll(true));
+    window.addEventListener('afterprint', () => printAll(false));
+    window.matchMedia?.('print').addEventListener?.('change', (event) => printAll(event.matches));
     // The box the scroll listener is on, apart from `scroller`, which render
     // may have found first: a list shown from the start still listens.
     let listened = null;
@@ -458,13 +487,18 @@
    * list following the playhead, drawn by the list itself, since rows out
    * of sight have no element for the report to mark. `inTime()` says whether
    * the list is in time order (sorted otherwise, nothing is marked);
-   * `atOf(item)` is an item's time. Following pauses for a few seconds after
-   * the reader scrolls the box, as the report's own lists do.
+   * `atOf(item)` is an item's time. Once the reader scrolls the box,
+   * following stops until they act on the player again (play, seek, a
+   * step's time), so the list never jumps away from what they are reading.
    */
+  // <follow-playback> (extension/test/follow-playback.test.js)
   function followPlayback(section, list, atOf, inTime) {
-    const PAUSE_MS = 4000;
     const CHECK_MS = 250;
-    let readerAt = -Infinity;
+    // A jump of the playhead the playback itself does not make: a seek.
+    const SEEK_MS = 2000;
+    let detached = false;
+    let prevAt = null;
+    let prevPlaying = false;
     let followedAt = -Infinity;
     let firstAt = null;
     let engaged = false;
@@ -474,11 +508,18 @@
     const reader = (event) => {
       if (event.type === 'pointerdown' && event.target.closest('button, input, select, label, a, summary, [role="row"]')) return;
       if (event.type === 'keydown' && !['PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) return;
-      readerAt = performance.now();
+      detached = true;
     };
     for (const type of ['wheel', 'touchmove', 'pointerdown', 'keydown']) section.addEventListener(type, reader, { passive: true });
     const update = (at, playing) => {
       if (!Number.isFinite(at)) return;
+      // Played, or moved by a seek or a step's time: following starts again.
+      if (prevAt !== null) {
+        const jump = at - prevAt;
+        if ((playing && !prevPlaying) || (!playing && jump !== 0) || jump < -100 || jump > SEEK_MS) detached = false;
+      }
+      prevAt = at;
+      prevPlaying = playing;
       if (firstAt === null) firstAt = at;
       if (playing || at !== firstAt) engaged = true;
       if (!inTime()) {
@@ -503,7 +544,7 @@
       const now = performance.now();
       const changed = index !== last;
       last = index;
-      if (section.hidden || index < 0 || now - readerAt < PAUSE_MS) return;
+      if (section.hidden || index < 0 || detached) return;
       if ((changed || (playing && now - followedAt > CHECK_MS)) && !list.inSight(index)) {
         followedAt = now;
         list.scrollToIndex(index, 'third', !matchMedia('(prefers-reduced-motion: reduce)').matches);
@@ -511,7 +552,7 @@
         // were (sizes are read after a frame's layout), until it is in sight.
         let tries = 8;
         const settle = () => {
-          if (last !== index || performance.now() - readerAt < PAUSE_MS) return;
+          if (last !== index || detached) return;
           if (!list.inSight(index)) list.scrollToIndex(index, 'third', false);
           if ((tries -= 1) > 0) setTimeout(settle, 40);
         };
@@ -525,6 +566,7 @@
     });
     return { refresh: () => update(window.stepcast?.now() ?? NaN, false) };
   }
+  // </follow-playback>
 
   /** `fn` run once typing pauses, on a list long enough for a filter to be felt. */
   function debounced(fn, size) {
@@ -1446,7 +1488,7 @@
       const opening = r && !state.selected;
       // The reader's choice replaces a request the address pointed to, so
       // Back or a reload never brings that one back.
-      if (r && !byAddress && /^#(request|console)-\d+$/.test(location.hash)) setParams({}, true);
+      if (r && !byAddress && /^#(network|(request|console)-\d+)$/.test(location.hash)) setParams({}, true);
       markSelected(state.selected, false);
       state.selected = r;
       if (!r) {
@@ -1465,6 +1507,8 @@
         openedBy = 'reader';
         try {
           // Back closes them where the page is, rather than scrolling it.
+          // The browser restores after popstate, with the mode then set, so
+          // it stays manual: the report's own code brings rows into sight.
           history.scrollRestoration = 'manual';
           history.pushState({ ...history.state, details: r.row.id }, '', location.href);
           pushed = true;
@@ -1482,7 +1526,7 @@
     let openedBy = null;
     /** Whether the current history entry is the one the details added. */
     let pushed = false;
-    /** The next popstate is the details' own entry being left by the page itself. */
+    /** The next popstate is the details' own entry being left by the page itself: where the page was then. */
     let ownPop = false;
     /** Whether the details cover the list: a panel too narrow for both (panels.css, 420 px). */
     const covers = () => root.clientWidth > 0 && root.clientWidth < 420;
@@ -1500,20 +1544,22 @@
       pushed = false;
       // A link may have added an entry on top of the details' one meanwhile: that one stays.
       if (!history.state?.details) return;
-      ownPop = true;
+      // Where the page is, put back after the step back: a page opened at a
+      // pane's address (#network) is otherwise scrolled to its top.
+      ownPop = { x: window.scrollX, y: window.scrollY };
       history.back();
     };
     // Back from the details' entry closes them; Back from a link's address
     // closes the details that link opened. Any other Back is not theirs.
     const onHistory = () => {
       if (ownPop) {
+        const { x, y } = ownPop;
         ownPop = false;
-        history.scrollRestoration = 'auto';
+        window.scrollTo(x, y);
         return;
       }
       if (pushed && !history.state?.details) {
         pushed = false;
-        history.scrollRestoration = 'auto';
         if (state.selected) closeDetails(false);
         return;
       }

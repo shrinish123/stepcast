@@ -107,13 +107,19 @@ test('Esc closes the request details from anywhere in the pane, after a search b
 test('details the reader opens get a history entry, so Back closes them', () => {
   const select = js.slice(js.indexOf('function select(r, { byAddress = false } = {})'), js.indexOf('/** How the details were opened'));
   // A stale request in the address goes before the entry is pushed, so Back never reveals it.
-  const drop = select.indexOf("if (r && !byAddress && /^#(request|console)-\\d+$/.test(location.hash)) setParams({}, true);");
+  // #network too: report.js would show the Network pane again on Back, swallowing the next tab click.
+  const drop = select.indexOf("if (r && !byAddress && /^#(network|(request|console)-\\d+)$/.test(location.hash)) setParams({}, true);");
   const push = select.indexOf('history.pushState({ ...history.state, details: r.row.id }');
   assert.ok(drop > 0 && push > drop, 'the stale hash is dropped before the push');
   assert.ok(select.indexOf("history.scrollRestoration = 'manual'") < push, 'Back keeps the page where it is');
   // Only the details' own entry closes them; a link's details close when Back leaves its address.
   assert.match(js, /if \(pushed && !history\.state\?\.details\) \{\n\s*pushed = false;/);
   assert.match(js, /if \(openedBy === 'address' && state\.selected && location\.hash !== `#\$\{state\.selected\.row\.id\}`\) closeDetails\(false\);/);
+  // Leaving the entry itself puts the page back where it was (a page opened at #network is otherwise scrolled to its top),
+  // and restoration stays manual: the browser restores after popstate with the mode then set.
+  assert.match(js, /ownPop = \{ x: window\.scrollX, y: window\.scrollY \};\n\s*history\.back\(\);/);
+  assert.match(js, /const \{ x, y \} = ownPop;\n\s*ownPop = false;\n\s*window\.scrollTo\(x, y\);/);
+  assert.doesNotMatch(js, /scrollRestoration = 'auto'/);
   // Another pane shown: the entry goes, so Back there does something.
   assert.match(js, /if \(paneBox\.hidden\) leaveEntry\(\);/);
   // A reload on the entry shows the details again.
@@ -132,6 +138,11 @@ test('the console count shows at every width and stays announced', () => {
   assert.doesNotMatch(css, /\.dt-band \.dt-shown[^{]*\{[^}]*display: none/);
   assert.match(css, /\.dt-root\[data-stepcast-panel="console"\] \.dt-band \.dt-shown \{ position: static;/);
   assert.match(js, /const shown = el\('span', \{ class: 'dt-shown num', 'aria-live': 'polite' \}\);[\s\S]*const shown = el\('span', \{ class: 'dt-shown num', 'aria-live': 'polite' \}\);/);
+});
+
+test('printing draws every row in the page flow', () => {
+  assert.match(css, /\.dt-vspace\.printing > \.dt-row, \.dt-vspace\.printing > \.dt-entry \{ position: static; transform: none !important; \}/);
+  assert.match(js, /window\.addEventListener\('beforeprint', \(\) => printAll\(true\)\);/);
 });
 
 test('the narrow-screen box is for screens only, not print', () => {
