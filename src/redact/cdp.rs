@@ -92,7 +92,7 @@ fn apply_rules(
         }
         "Network.requestWillBeSentExtraInfo" => {
             if let Some(headers) = params.get_mut("headers") {
-                r.redact_headers(headers);
+                r.headers_redacted(headers);
             }
             cookie_list(r, params, "associatedCookies");
             // Older Chrome sends the cookies it did not attach here, values included.
@@ -107,7 +107,7 @@ fn apply_rules(
         }
         "Network.responseReceivedExtraInfo" => {
             if let Some(headers) = params.get_mut("headers") {
-                r.redact_headers(headers);
+                r.headers_redacted(headers);
             }
             for key in ["blockedCookies", "exemptedCookies"] {
                 if let Some(Value::Array(entries)) = params.get_mut(key) {
@@ -2315,7 +2315,7 @@ fn url_field(r: &mut Redactor, object: &mut Map<String, Value>, key: &str) {
 
 fn fragment_field(r: &mut Redactor, object: &mut Map<String, Value>, key: &str) {
     if let Some(Value::String(fragment)) = object.get_mut(key) {
-        *fragment = r.redact_fragment(fragment);
+        *fragment = r.fragment_redacted(fragment);
     }
 }
 
@@ -2324,7 +2324,7 @@ fn fragment_field(r: &mut Redactor, object: &mut Map<String, Value>, key: &str) 
 fn request_fields(r: &mut Redactor, request: &mut Map<String, Value>) {
     let content_type = header_value(request.get("headers"), "content-type");
     if let Some(headers) = request.get_mut("headers") {
-        r.redact_headers(headers);
+        r.headers_redacted(headers);
     }
     // Newer Chrome sends the body as base64 chunks in postDataEntries; join them
     // into postData so there is one redacted copy, then drop the raw chunks.
@@ -2337,7 +2337,7 @@ fn request_fields(r: &mut Redactor, request: &mut Map<String, Value>) {
     }
     request.remove("postDataEntries");
     if let Some(Value::String(body)) = request.get_mut("postData") {
-        *body = r.redact_body(body, content_type.as_deref());
+        *body = r.body_redacted(body, content_type.as_deref());
     }
     url_field(r, request, "url");
     fragment_field(r, request, "urlFragment");
@@ -2347,7 +2347,7 @@ fn response_fields(r: &mut Redactor, response: &mut Map<String, Value>) {
     url_field(r, response, "url");
     for key in ["headers", "requestHeaders"] {
         if let Some(headers) = response.get_mut(key) {
-            r.redact_headers(headers);
+            r.headers_redacted(headers);
         }
     }
     // Raw header text and TLS details duplicate the maps above or add nothing to a report.
@@ -2513,6 +2513,14 @@ fn response_body(r: &mut Redactor, params: &mut Map<String, Value>) {
         return;
     };
     if !base64 {
+        // How many containers a cut JSON body left open ([`super::repair::close_json`]).
+        let mut cut_open = 0;
+        // The start of a member's name the cut came in (`…, "la`).
+        let cut_name = if truncated {
+            cut_member_name(body)
+        } else {
+            String::new()
+        };
         // A body sent only in part may end inside a secret, and a piece of
         // a token is not shaped like one: what follows the last delimiter
         // goes, so no half-token is left to read.
@@ -2533,9 +2541,10 @@ fn response_body(r: &mut Redactor, params: &mut Map<String, Value>) {
             // (One nested past the parser's depth limit falls through too:
             // the closers it gained do not change what those passes find.)
             if body.trim_start().starts_with(['{', '['])
-                && let Some(closed) = super::repair::close_json(body)
+                && let Some((closed, open)) = super::repair::close_json(body)
             {
                 *body = closed;
+                cut_open = open;
             }
         }
         // A JSON body is parsed once for both passes: the HTML fields in
@@ -2549,6 +2558,7 @@ fn response_body(r: &mut Redactor, params: &mut Map<String, Value>) {
                 mask_html_in_strings(r, &mut value);
             }
             r.redact_value(&mut value);
+            r.adding(|r| mask_values_of_cut_pairs(r, &mut value, cut_open, &cut_name));
             // Read parsed, so an escape (`\n`) does not join the word after it.
             if r.aws_event {
                 r.mask_aws_secrets(&mut value);
@@ -2561,7 +2571,7 @@ fn response_body(r: &mut Redactor, params: &mut Map<String, Value>) {
         // Form fields and meta tags first: the text passes would not see a
         // CSRF token in a `value` attribute.
         mask_html_fields(r, &mime, body);
-        *body = r.redact_body(body, Some(&mime));
+        *body = r.body_redacted(body, Some(&mime));
         return;
     }
     // The type is the server's word; the bytes must say they are a picture.
@@ -2570,6 +2580,97 @@ fn response_body(r: &mut Redactor, params: &mut Map<String, Value>) {
         params.remove("body");
         params.insert("omitted".into(), Value::String("binary body".into()));
     }
+}
+
+/// The objects a cut left open (`open` of them, the chain of last values
+/// from the top) may have had their `name` cut off: `{"value": "Zz9…",
+/// "na` is `{"name": "api_key", "value": "Zz9…"}` sent in part. After the
+/// JSON rules, a `value` they kept as the last member of one that names
+/// nothing (the cut came right after it: a `value` followed by other
+/// fields, `{"value": …, "label": …`, is no name and value pair) is masked
+/// when it is a token shape or remembered (and is remembered, as such a
+/// value is anywhere), or random-looking ([`looks_random`]: masked only,
+/// since nothing says it is a secret).
+///
+/// When the cut came inside the next member's name, a name that cannot
+/// become one of the fields that name a value (`"la`, the start of
+/// `label`) says the pair was not cut: nothing is masked then.
+fn mask_values_of_cut_pairs(r: &mut Redactor, value: &mut Value, open: usize, cut_name: &str) {
+    if !cut_name.is_empty() && !super::NAME_FIELDS.iter().any(|field| field.starts_with(cut_name)) {
+        return;
+    }
+    let mut container = value;
+    for _ in 0..open {
+        let next = match container {
+            Value::Object(map) => {
+                let field = match map.keys().next_back().map(String::as_str) {
+                    Some("value") => Some("value"),
+                    Some("valuePreview") => Some("valuePreview"),
+                    _ => None,
+                };
+                if !super::names_a_field(map)
+                    && let Some(field) = field
+                    && let Some(Value::String(text)) = map.get_mut(field)
+                    && !text.contains(super::MASK)
+                {
+                    if r.is_known_or_token_shaped(text) {
+                        *text = r.mask(text);
+                    } else if looks_random(text) {
+                        *text = r.mask_only(text);
+                    }
+                }
+                map.values_mut().next_back()
+            }
+            Value::Array(items) => items.last_mut(),
+            _ => None,
+        };
+        let Some(next) = next else { return };
+        container = next;
+    }
+}
+
+/// The start of a member's name a JSON body was cut in (`{"value": "…",
+/// "na` gives `na`), or nothing.
+fn cut_member_name(body: &str) -> String {
+    let Some(quote) = body.rfind('"') else {
+        return String::new();
+    };
+    let name = &body[quote + 1..];
+    let before = body[..quote].trim_end();
+    if before.ends_with(',') && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        name.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// A value that reads as a generated secret rather than an identifier:
+/// 12 characters or more of letters, digits, `-` and `_` only, with lower
+/// and upper case letters and a digit (`Zz9Yy8Xx7Ww6`). Versions, file
+/// names and i18n keys (a `.`), hex hashes and UUIDs (one case), and
+/// product codes (`SKU-59455-VMF`, no lower case) are not.
+///
+/// Nor are camel-case names with a number (`MyProductName2024`,
+/// `userProfile2`): a value with a run of 4 lower-case letters or more
+/// needs 2 digits or more among its letters (a number at the end does not
+/// count). The price is a random value with such a run and fewer such
+/// digits (about a third of 20 random letters and digits have a run of
+/// 4): it is kept, unless it is remembered or shaped like a known token.
+fn looks_random(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let shaped = bytes.len() >= 12
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && bytes.iter().any(u8::is_ascii_lowercase)
+        && bytes.iter().any(u8::is_ascii_uppercase)
+        && bytes.iter().any(u8::is_ascii_digit);
+    if !shaped {
+        return false;
+    }
+    let lower_run = bytes.split(|b| !b.is_ascii_lowercase()).any(|run| run.len() >= 4);
+    let body = value.trim_end_matches(|c: char| c.is_ascii_digit());
+    !lower_run || body.bytes().filter(u8::is_ascii_digit).count() >= 2
 }
 
 fn cookie_list(r: &mut Redactor, params: &mut Map<String, Value>, key: &str) {
@@ -3941,6 +4042,96 @@ mod tests {
             let value: serde_json::Value = serde_json::from_str(out).expect("the stored body is JSON again");
             assert!(value.as_array().unwrap().len() > 1000);
             assert!(out.contains("plain text"), "ordinary values stay");
+        }
+    }
+
+    #[test]
+    fn a_value_whose_name_was_cut_off_is_masked_when_shaped_like_a_secret() {
+        let pair = r#"{"id":1,"name":"api_key","value":"Q1w2E3r4T5y6U7i8O9p0"}"#;
+        for (cut, secret) in [
+            (format!(r#"[{pair},{{"value":"Zz9Yy8Xx7Ww6","na"#), "Zz9Yy8Xx7Ww6"),
+            (format!(r#"[{pair},{{"value":"Zz9Yy8Xx7Ww6","#), "Zz9Yy8Xx7Ww6"),
+            (format!(r#"[{pair},{{"value":"Zz9Yy8Xx7Ww6""#), "Zz9Yy8Xx7Ww6"),
+            (
+                r#"[{"valuePreview":"ghp_abcdefghijklmnopqrstuvwxyz0123","ty"#.to_string(),
+                "ghp_abcdefghijklmnopqrstuvwxyz0123",
+            ),
+        ] {
+            let mut r = Redactor::new();
+            let mut p = json!({"requestId": "1", "mimeType": "application/json", "base64Encoded": false, "body": cut, "truncated": true});
+            let _ = r.redact_cdp_event("Network.responseBody", &mut p);
+            let out = p["body"].as_str().unwrap();
+            assert!(!out.contains(secret) && !out.contains("Q1w2E3r4"), "{out}");
+            serde_json::from_str::<serde_json::Value>(out).expect("JSON");
+        }
+        // Masked for its looks only, it is not remembered for the session.
+        let mut r = Redactor::new();
+        let mut p = json!({"requestId": "1", "mimeType": "application/json", "base64Encoded": false,
+            "body": r#"[{"value":"Zz9Yy8Xx7Ww6","na"#, "truncated": true});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut p);
+        assert!(!p.to_string().contains("Zz9Yy8Xx7Ww6"), "{p}");
+        assert_eq!(r.redact_text("Zz9Yy8Xx7Ww6"), "Zz9Yy8Xx7Ww6");
+        // Ordinary values, values named before the cut, objects the cut did
+        // not reach and bodies sent whole are kept.
+        for (body, truncated, kept) in [
+            (r#"[{"value":"dark mode","na"#, true, "dark mode"),
+            (
+                r#"[{"name":"build","value":"Zz9Yy8Xx7Ww6","no"#,
+                true,
+                "Zz9Yy8Xx7Ww6",
+            ),
+            (
+                r#"[{"value":"Zz9Yy8Xx7Ww6","ok":true},{"value":"plain","na"#,
+                true,
+                "Zz9Yy8Xx7Ww6",
+            ),
+            (r#"[{"value":"Zz9Yy8Xx7Ww6"}]"#, false, "Zz9Yy8Xx7Ww6"),
+            // Cut inside a name that is not one of a pair's (`label`).
+            (r#"[{"value":"Zz9Yy8Xx7Ww6","la"#, true, "Zz9Yy8Xx7Ww6"),
+            // A value with other fields after it is no name and value pair.
+            (
+                r#"[{"value":"vSUayJwFS2vocolE","label":"résumé","no"#,
+                true,
+                "vSUayJwFS2vocolE",
+            ),
+            (
+                r#"[{"value":"Zz9Yy8Xx7Ww6","meta":{"updated":"2026"#,
+                true,
+                "Zz9Yy8Xx7Ww6",
+            ),
+            // Identifiers that are not secrets: product codes, versions,
+            // i18n keys, file names, hashes and UUIDs.
+            (
+                r#"[{"sku":"S1","value":"SKU-59455-VMF","pr"#,
+                true,
+                "SKU-59455-VMF",
+            ),
+            (r#"[{"value":"v1.10.17-beta1","na"#, true, "v1.10.17-beta1"),
+            (
+                r#"[{"value":"nav.menu.Item3Title","na"#,
+                true,
+                "nav.menu.Item3Title",
+            ),
+            (
+                r#"[{"value":"Report-Q3-2026.pdf","na"#,
+                true,
+                "Report-Q3-2026.pdf",
+            ),
+            (
+                r#"[{"value":"722e1a6795269aa59de3a84201bdd9cd","na"#,
+                true,
+                "722e1a6795269aa59de3a84201bdd9cd",
+            ),
+            (
+                r#"[{"value":"0f8fad5b-d9cb-469f-a165-70867728950e","na"#,
+                true,
+                "0f8fad5b-d9cb-469f-a165-70867728950e",
+            ),
+        ] {
+            let mut r = Redactor::new();
+            let mut p = json!({"requestId": "1", "mimeType": "application/json", "base64Encoded": false, "body": body, "truncated": truncated});
+            let _ = r.redact_cdp_event("Network.responseBody", &mut p);
+            assert!(p["body"].as_str().unwrap().contains(kept), "{body}: {p}");
         }
     }
 

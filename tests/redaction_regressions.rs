@@ -716,6 +716,53 @@ fn one_time_codes_next_to_a_phone_session() {
 }
 
 #[test]
+fn issue_64_remembered_secret_percent_encoded_in_a_path_segment() {
+    let mut r = Redactor::new();
+    let _ = r.redact_body(
+        r#"{"password":"correct horse battery"}"#,
+        Some("application/json"),
+    );
+    assert_eq!(
+        r.redact_url("https://cdn.test/u/correct%20horse%20battery/a.png"),
+        "https://cdn.test/u/[redacted]/a.png"
+    );
+}
+
+#[test]
+fn issue_50_graphql_variables_bound_to_sensitive_arguments() {
+    let mut r = Redactor::new();
+    let out = r.redact_body(
+        r#"{"query":"mutation { login(password: $p) }","variables":{"p":"hunter2"}}"#,
+        Some("application/json"),
+    );
+    assert!(!out.contains("hunter2"), "{out}");
+    let out = Redactor::new().redact_url(
+        "https://api.test/graphql?query=mutation%20%7B%20login(password%3A%20%24p)%20%7D&variables=%7B%22p%22%3A%22hunter2%22%7D",
+    );
+    assert!(!out.contains("hunter2"), "{out}");
+}
+
+#[test]
+fn issue_50_cut_body_before_a_pairs_name() {
+    let mut params = json!({"requestId": "1", "mimeType": "application/json", "base64Encoded": false,
+        "truncated": true, "body": r#"[{"value":"Zz9Yy8Xx7Ww6","na"#});
+    let _ = Redactor::new().redact_cdp_event("Network.responseBody", &mut params);
+    assert!(!params.to_string().contains("Zz9Yy8Xx7Ww6"), "{params}");
+}
+
+#[test]
+fn issue_50_aws_secret_key_split_across_concatenated_strings() {
+    let mut params = json!({"requestId": "1", "mimeType": "application/javascript", "base64Encoded": false,
+        "body": r#"var id = "AKIAIOSFODNN7EXAMPLE"; var k = "wJalrXUtnFEMI/K7MDENG" + "/bPxRfiCYEXAMPLEKEY";"#});
+    let _ = Redactor::new().redact_cdp_event("Network.responseBody", &mut params);
+    let out = params.to_string();
+    assert!(
+        !out.contains("wJalrXUtnFEMI") && !out.contains("bPxRfiCYEXAMPLEKEY"),
+        "{out}"
+    );
+}
+
+#[test]
 fn a_memory_cache_event_is_redacted_like_any_other() {
     // Chrome sends the request's ID only; anything else it came to carry is
     // still covered before the event is saved.
@@ -724,6 +771,82 @@ fn a_memory_cache_event_is_redacted_like_any_other() {
     let _ = Redactor::new().redact_cdp_event("Network.requestServedFromCache", &mut params);
     assert_eq!(params["requestId"], "1000.2");
     assert!(!params.to_string().contains("hunter22"), "{params}");
+}
+
+#[test]
+fn pr_83_review_an_encoded_secret_does_not_hide_the_key_after_it() {
+    for input in [
+        "/a/ghp_abcdefghijklmnopqrstuvwxyz0123%2Fpassword=hunter22xyz",
+        "see /u/%67hp_abcdefghijklmnopqrstuvwxyz0123%2Fpassword=hunter22xyz ok",
+        "https://a.test/u/%67hp_abcdefghijklmnopqrstuvwxyz0123;jsessionid=Ab12Cd34Ef56Gh78",
+    ] {
+        let out = text(input);
+        assert!(
+            !out.contains("hunter22xyz") && !out.contains("Ab12Cd34Ef56Gh78") && !out.contains("hp_abc"),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn pr_83_review_graphql_query_strings_mask_at_least_what_main_does() {
+    // A token shape in `variables` masks it whole, as on main, and the bound
+    // password is remembered.
+    let mut r = Redactor::new();
+    let out = r.redact_url(
+        "https://api.test/g?query=mutation%20%7B%20login(password%3A%20%24p)%20%7D&variables=%7B%22p%22%3A%22hunter2%22%2C%22t%22%3A%22ghp_abcdefghijklmnopqrstuvwxyz0123%22%7D",
+    );
+    assert!(out.ends_with("&variables=[redacted]"), "{out}");
+    assert_eq!(r.redact_text("pw hunter2"), "pw [redacted]");
+}
+
+#[test]
+fn pr_83_review_an_encoded_secret_does_not_cut_an_aws_key_short() {
+    // The remembered value starts at the last character of an AWS
+    // secret-key-shaped word: masking it first would leave the word one
+    // short of 40 characters. Also with the word starting in the host.
+    for (url, remembered, word) in [
+        (
+            "https://x.test/k/a,abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL/Z%78%38%31Kq0Pw2LmNb7Vc6Xz",
+            "Zx81Kq0Pw2LmNb7Vc6Xz",
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL",
+        ),
+        (
+            "http://x.test/482913/Zx81Kq0Pw2LmNb7Vc6Xz482913/r%252D9f8e7d6c5b4a",
+            "r-9f8e7d6c5b4a",
+            "Zx81Kq0Pw2LmNb7Vc6Xz482913",
+        ),
+    ] {
+        let mut r = Redactor::new();
+        let _ = r.redact_body(
+            &format!(r#"{{"password":"{remembered}"}}"#),
+            Some("application/json"),
+        );
+        let mut params = json!({"requestId": "1", "request": {"method": "GET", "headers": {"X-Id": "AKIAIOSFODNN7EXAMPLE"}, "url": url}});
+        let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut params);
+        let out = params.to_string();
+        assert!(!out.contains(word) && !out.contains(&remembered[6..]), "{out}");
+    }
+}
+
+#[test]
+fn pr_83_review_graphql_in_a_url_inside_text_reads_the_text_as_main_does() {
+    // A GraphQL query string inside text: what the later text passes read
+    // and remember is as on main; the bound value is masked as well.
+    let doc = "mutation%20%7B%20login(password%3A%20%24p)%20%7D";
+    let input = format!(
+        "see https://api.test/g?query={doc}&variables=%7B%22p%22%3A%22hunter2xyz%22%7D then token=Ab12Cd34Ef56Gh78Ij90"
+    );
+    let mut main_like = Redactor::new();
+    let out = main_like.redact_text(&input);
+    assert!(
+        !out.contains("hunter2xyz") && !out.contains("Ab12Cd34Ef56Gh78Ij90"),
+        "{out}"
+    );
+    assert_eq!(
+        main_like.redact_text("again Ab12Cd34Ef56Gh78Ij90 hunter2xyz"),
+        "again [redacted] [redacted]"
+    );
 }
 
 #[test]
@@ -748,6 +871,298 @@ fn worker_console_copied_into_log_entries() {
         assert!(out.contains(MASK), "{out}");
     }
     assert_eq!(log("password reset email sent"), "password reset email sent");
+}
+
+/// The PR #83 round-2 review's repros: in an event with an AWS key ID, the
+/// added masks must not hide part of a key word main masks and remembers.
+#[test]
+fn pr_83_round_2_aws_words_beside_added_masks_are_masked_and_remembered() {
+    // A log text with an apiKey, a GraphQL Variables pair and an AKIA ID,
+    // then a later event that shows the 40-character word on its own.
+    let mut r = Redactor::new();
+    let mut log = json!({"entry": {"text": "s://apiKey=/reset/FXHl6doH.png/646?u180.png&query=secret%3A%24A&Variables=1a16be17543249e5c0ef19695e60b6496166b640\nAKIACWO5HYU7CHB3Y6AX"}});
+    let _ = r.redact_cdp_event("Log.entryAdded", &mut log);
+    let mut later = json!({"url": "https://x.test/p/1a16be17543249e5c0ef19695e60b6496166b640"});
+    let _ = r.redact_cdp_event("Page.navigatedWithinDocument", &mut later);
+    assert_eq!(later["url"], "https://x.test/p/[redacted]");
+
+    let mut r = Redactor::new();
+    let mut log = json!({"entry": {"text": "s://a.test/?apiKey=/r/x.png&query=secret%3A%24A&Variables=1&k=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY AKIAIOSFODNN7EXAMPLE"}});
+    let _ = r.redact_cdp_event("Log.entryAdded", &mut log);
+    assert!(!log.to_string().contains("wJalrXUtnFEMI"), "{log}");
+    assert_eq!(
+        r.redact_text("later wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+        "later [redacted]"
+    );
+
+    // A remembered password, an AKIA URL and an encoded form body.
+    let mut r = Redactor::new();
+    let _ = r.redact_body(r#"{"password": "Tr0ub4dor&913x"}"#, Some("application/json"));
+    // Written split, so that secret scanners do not take it for a real key.
+    let key = ["AKIA", "PZTHR3JW5GQI7WX2"].concat();
+    let mut sent = json!({"request": {"url": key, "headers": {"Content-Type": "x-www-form-urlencoded"},
+        "postData": "%2Fe%2FD26u0pPLyiatxi1bYY1XEntFNejugLkbnuPj%25Tr0ub4dor%25252526913x"}});
+    let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut sent);
+    assert!(
+        !sent.to_string().contains("D26u0pPLyiatxi1bYY1XEntFNejugLkbnuPj"),
+        "{sent}"
+    );
+}
+
+#[test]
+fn pr_83_round_2_added_passes_do_not_change_an_ordinary_rules_decision() {
+    // A URL inside a query value is opened only to see whether it holds a
+    // secret: the passes that mask more do not run there, so the value is
+    // kept, as on main (the secret is encoded four times inside it, past what the
+    // ordinary rules decode).
+    let mut r = Redactor::new();
+    let _ = r.redact_body(
+        r#"{"password": "correct horse battery"}"#,
+        Some("application/json"),
+    );
+    let url = "https://a.test/r?next=https%3A%2F%2Fb.test%2Fu%2Fcorrect%25252520horse%25252520battery%2Fa.png&lang=en";
+    assert_eq!(r.redact_url(url), url);
+}
+
+#[test]
+fn pr_83_round_2_added_values_do_not_push_out_ordinary_ones() {
+    // A password the ordinary rules remembered, then more values than the
+    // memory keeps that only the GraphQL pass remembers: the password is
+    // still masked, as it is on main.
+    let mut r = Redactor::new();
+    let _ = r.redact_body(r#"{"password": "hunter2-ordinary-9"}"#, Some("application/json"));
+    for i in 0..1500 {
+        let body = format!(
+            r#"{{"query": "mutation($v: String) {{ login(token: $v) }}", "variables": {{"v": "tok-{i:05}-a1b2c3d4e5"}}}}"#
+        );
+        let _ = r.redact_body(&body, Some("application/json"));
+    }
+    assert_eq!(r.redact_text("pw hunter2-ordinary-9"), "pw [redacted]");
+    assert_eq!(r.redact_text("tok-01499-a1b2c3d4e5"), "[redacted]");
+}
+
+#[test]
+fn pr_83_review_multipart_parts_get_the_graphql_and_encoded_path_passes() {
+    // A GraphQL multipart upload: the `operations` part holds the request.
+    let operations = json!({
+        "query": "mutation Login($p: String!) { login(email: \"a@b.c\", password: $p) { token } }",
+        "variables": {"p": "Hunter2-blue", "file": null},
+    });
+    let body = format!(
+        "--XyZ\r\nContent-Disposition: form-data; name=\"operations\"\r\n\r\n{operations}\r\n--XyZ\r\nContent-Disposition: form-data; name=\"map\"\r\n\r\n{{\"0\":[\"variables.file\"]}}\r\n--XyZ\r\nContent-Disposition: form-data; name=\"0\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--XyZ--\r\n"
+    );
+    let mut params = json!({"requestId": "1", "request": {"url": "https://a.test/graphql", "method": "POST",
+        "headers": {"Content-Type": "multipart/form-data; boundary=XyZ"}, "postData": body}});
+    let mut r = Redactor::new();
+    let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut params);
+    let out = params.to_string();
+    assert!(!out.contains("Hunter2-blue") && out.contains("hello"), "{out}");
+    assert_eq!(r.redact_text("later Hunter2-blue"), "later [redacted]");
+    let out = Redactor::new().redact_body(&body, Some("multipart/form-data; boundary=XyZ"));
+    assert!(!out.contains("Hunter2-blue"), "{out}");
+
+    // A remembered password and a token, percent-encoded in a URL's path.
+    let mut r = Redactor::new();
+    let _ = r.redact_body(
+        r#"{"password":"correct horse battery"}"#,
+        Some("application/json"),
+    );
+    for (part, secret) in [
+        ("https://cdn.test/u/correct%20horse%20battery/a.png", "horse"),
+        (
+            "https://cdn.test/k/%67hp_abcdefghijklmnopqrstuvwxyz0123/a.png",
+            "hp_abc",
+        ),
+    ] {
+        let body =
+            format!("--XyZ\r\nContent-Disposition: form-data; name=\"avatar\"\r\n\r\n{part}\r\n--XyZ--\r\n");
+        let out = r.redact_body(&body, Some("multipart/form-data; boundary=XyZ"));
+        assert!(!out.contains(secret) && out.contains("[redacted]/a.png"), "{out}");
+    }
+}
+
+#[test]
+fn pr_83_review_a_remembered_value_masked_first_does_not_hide_a_pair() {
+    // The remembered hex value masked first leaves `/[redacted]?Passwd=…`,
+    // which no longer reads as a URL: the password is still remembered.
+    let mut r = Redactor::new();
+    let _ = r.redact_body(
+        r#"{"password":"642495f5ab1e5ea9d1599368445cd7b1"}"#,
+        Some("application/json"),
+    );
+    let out = r.redact_text("/642495f5ab1e5ea9d1599368445cd7b1?Passwd=horse%2367%2Fzebra");
+    assert!(!out.contains("642495") && !out.contains("zebra"), "{out}");
+    let mut params = json!({"requestId": "1", "request": {"url": "https://a.test/", "method": "POST",
+        "headers": {}, "postData": "horse#67/zebra"}});
+    let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut params);
+    assert!(!params.to_string().contains("zebra"), "{params}");
+}
+
+#[test]
+fn pr_83_review_graphql_list_defaults_and_requests_without_variables() {
+    for body in [
+        // A list default.
+        json!({"query": "mutation($p: [String] = [\"Hunter2-blue\"]){ login(passwords: $p) { t } }", "variables": {}}),
+        // No `variables` and no `operationName`.
+        json!({"query": "mutation($p: String = \"Hunter2-blue\"){ login(password: $p) { t } }"}),
+        json!({"query": "mutation($c: Creds = {user: \"sam\", secret: \"Hunter2-blue\"}){ login(credentials: $c) { t } }"}),
+    ] {
+        let out = Redactor::new().redact_body(&body.to_string(), Some("application/json"));
+        assert!(
+            !out.contains("Hunter2-blue") && out.contains("mutation("),
+            "{out}"
+        );
+    }
+    let out = url(
+        "https://a.test/graphql?query=mutation%20L(%24p%3AString%20%3D%20%22Hunter2-blue%22)%7Blogin(password%3A%24p)%7Bt%7D%7D",
+    );
+    assert!(!out.contains("Hunter2"), "{out}");
+}
+
+#[test]
+fn pr_83_review_camel_case_names_in_a_cut_body_are_kept() {
+    for (value, masked) in [
+        ("MyProductName2024", false),
+        ("userProfileImage2", false),
+        ("Zz9Yy8Xx7Ww6", true),
+        ("aB3cdefGh9iJkL", true),
+    ] {
+        let mut params = json!({"requestId": "1", "mimeType": "application/json", "base64Encoded": false,
+            "truncated": true, "body": format!(r#"[{{"value":"{value}","na"#)});
+        let _ = Redactor::new().redact_cdp_event("Network.responseBody", &mut params);
+        assert_eq!(!params.to_string().contains(value), masked, "{params}");
+    }
+}
+
+#[test]
+fn pr_83_review_an_auth_argument_masks_every_variable_under_it() {
+    // Documented in the README: harmless values under `auth` are masked too.
+    let body = json!({"query": "mutation($p: String, $r: String){ signIn(auth: {provider: $p, redirectTo: $r}) { t } }",
+        "variables": {"p": "google-workspace", "r": "https://app.test/dashboard"}});
+    let out = Redactor::new().redact_body(&body.to_string(), Some("application/json"));
+    assert!(
+        !out.contains("google-workspace") && !out.contains("dashboard"),
+        "{out}"
+    );
+}
+
+/// Runs `ops` (as the review's repro files list them: `{"k": "text" |
+/// "cdp" | "replay", ...}`) through one redactor; the output of the last.
+/// `@` is taken out first: the AWS-shaped test values are written split so
+/// that secret scanners do not take them for real ones.
+fn run_ops(ops: &str) -> String {
+    let ops: Vec<Value> = serde_json::from_str(&ops.replace('@', "")).expect("ops are JSON");
+    let mut r = Redactor::new();
+    let mut last = String::new();
+    for op in ops {
+        last = match op["k"].as_str() {
+            Some("text") => r.redact_text(op["v"].as_str().unwrap_or_default()),
+            Some("body") => r.redact_body(op["v"].as_str().unwrap_or_default(), op["c"].as_str()),
+            Some("cdp") => {
+                let mut v = op["v"].clone();
+                let _ = r.redact_cdp_event(op["m"].as_str().unwrap_or_default(), &mut v);
+                v.to_string()
+            }
+            Some("replay") => {
+                let mut page = stepcast::redact::ReplayPage::new();
+                r.redact_replay_event(&mut page, op["v"].clone())
+                    .map(|v| v.to_string())
+                    .unwrap_or_default()
+            }
+            other => panic!("unknown op {other:?}"),
+        };
+    }
+    last
+}
+
+#[test]
+fn pr_83_review_5_a_piece_of_a_remembered_value_is_not_remembered_apart() {
+    // A piece the second reading masks (`sid=<a>/<b>` cut at the `/`) of a value remembered whole is not remembered on its own: masked first, it would split the value where it comes back percent-encoded.
+    let out = run_ops(
+        r#"[{"k": "text", "v": "token=Zq8vLm2Rt5Xw9Kp3Nd7Ya/Hj4Ks6LpQ2"}, {"k": "text", "v": "p:///;sid=Zq8vLm2Rt5Xw9Kp3Nd7Ya/Hj4Ks6LpQ2"}, {"k": "text", "v": "%5B%22Zq8vLm2Rt5Xw9Kp3Nd7Ya%2FHj4Ks6LpQ2"}]"#,
+    );
+    assert!(
+        !out.contains("Hj4Ks6LpQ2") && !out.contains("Zq8vLm2Rt5Xw9Kp3Nd7Ya"),
+        "{out}"
+    );
+}
+
+#[test]
+fn pr_83_review_5_a_piece_is_not_remembered_apart_in_an_aws_event() {
+    // As r565, with the piece masked first in a console message of an event with an AWS key ID.
+    let out = run_ops(
+        r#"[{"k": "cdp", "m": "Network.requestWillBeSent", "v": {"request": {"postData": "otp:TG843iOxm9mR1/0/VVSEDcRwL4gkhuyQZmuCfB"}}}, {"k": "cdp", "m": "Network.responseBody", "v": {"body": "s:///;sessionid=TG843iOxm9mR1/0/VVSEDcRwL4gkhuyQZmuCfB"}}, {"k": "cdp", "m": "Runtime.consoleAPICalled", "v": {"args": [{"value": "AK@IAIXXWG34GOFB4U2DJ /TG843iOxm9mR1/confirm/%6Df4gRTEZJJ"}]}}]"#,
+    );
+    // The piece alone is not a secret here (main shows it too); what follows it is.
+    assert!(out.contains("/confirm/[redacted]"), "{out}");
+}
+
+#[test]
+fn pr_83_review_5_a_piece_is_not_remembered_apart_from_a_replay_text() {
+    // As r565, with the value in a replay text and a log entry.
+    let out = run_ops(
+        r#"[{"k": "cdp", "m": "Network.requestWillBeSent", "v": {"request": {"urlFragment": "token=rE8nb6xl@M0G882SzDds0QD9zW4c/IXBAOqYgguUA"}}}, {"k": "replay", "v": {"type": 2, "timestamp": 1000, "data": {"node": {"type": 0, "id": 1, "childNodes": [{"type": 2, "tagName": "l", "id": 3, "childNodes": [{"type": 2, "tagName": "y", "id": 4, "childNodes": [{"type": 2, "tagName": "a", "id": 8, "childNodes": [{"type": 3, "textContent": "p:///;sid=rE8nb6xl@M0G882SzDds0QD9zW4c/IXBAOqYgguUA", "id": 9}]}]}]}]}}}}, {"k": "cdp", "m": "Log.entryAdded", "v": {"entry": {"text": "%5B%22rE8nb6xl@M0G882SzDds0QD9zW4c%2FIXBAOqYgguUA"}}}]"#,
+    );
+    assert!(
+        !out.contains("IXBAOqYgguUA") && !out.contains("rE8nb6xlM0G882SzDds0QD9zW4c"),
+        "{out}"
+    );
+}
+
+#[test]
+fn pr_83_review_5_the_second_reading_remembers_in_an_aws_event() {
+    // In an event with an AWS key ID, a remembered value (here a GraphQL list default) masked first still does not hide from memory the secret after it: the second reading runs there too, for what it remembers.
+    let out = run_ops(
+        r#"[{"k": "cdp", "m": "Log.entryAdded", "v": {"entry": {"url": "?QUERY=query%24p%3A%3D%20%5B%22uFqRp1AwAQIDP0d%22credential%3A%20%24p"}}}, {"k": "cdp", "m": "Network.requestWillBeSent", "v": {"request": {"postData": "/uFqRp1AwAQIDP0d/verify/OhYf@sG2g%2BPw87sjJkHGK7r3ZRnia3Pv6lOYKR0Qx=AK@IAGKZHPRWTVMMA7AQG"}}}, {"k": "text", "v": "OhYf@sG2g%2BPw87sjJkHGK7r3ZRnia3Pv6lOYKR0Qx"}]"#,
+    );
+    assert!(!out.contains("Pw87sjJkHGK7r3ZRnia3Pv6lOYKR0Qx"), "{out}");
+}
+#[test]
+fn pr_83_review_5_a_harmless_value_under_an_auth_argument_is_not_remembered() {
+    // Masked with all the argument holds, but not for the rest of the
+    // session: only a random-looking value under it is remembered.
+    let mut r = Redactor::new();
+    let body = json!({"query": "mutation($p: String, $k: String){ signIn(auth: {provider: $p, key: $k}) { t } }",
+        "variables": {"p": "Google-Workspace", "k": "q8Zr2pLmN4vW7xT1"}});
+    let out = r.redact_body(&body.to_string(), Some("application/json"));
+    assert!(
+        !out.contains("Google-Workspace") && !out.contains("q8Zr2pLmN4vW7xT1"),
+        "{out}"
+    );
+    assert_eq!(
+        r.redact_text("Signed in with Google-Workspace"),
+        "Signed in with Google-Workspace"
+    );
+    assert_eq!(r.redact_text("key q8Zr2pLmN4vW7xT1"), "key [redacted]");
+}
+
+#[test]
+fn pr_83_review_5_a_remembered_value_does_not_cut_a_path_token_short_in_an_aws_event() {
+    // The GraphQL list default is remembered; masked first in an event with
+    // an AWS key ID, it kept the path segment after it from being masked
+    // whole. The second reading's masks are kept there too now.
+    let out = run_ops(
+        r#"[{"k": "cdp", "m": "Log.entryAdded", "v": {"entry": {"url": "?QUERY=query%24p%3A%3D%20%5B%22uFqRp1AwAQIDP0d%22credential%3A%20%24p"}}},
+        {"k": "cdp", "m": "Network.requestWillBeSent", "v": {"request": {"postData": "/uFqRp1AwAQIDP0d/verify/87sX-AK@IAGKZHPRWTVMMA7AQG"}}}]"#,
+    );
+    assert!(!out.contains("87sX") && !out.contains("uFqRp1AwAQIDP0d"), "{out}");
+}
+
+#[test]
+fn pr_83_review_6_a_variable_bound_again_to_a_password_is_remembered_as_one() {
+    // Inside `auth` first, then as a password, in another field or in the
+    // same object: remembered as a password, short or not.
+    for query in [
+        "mutation($p: String){ a: signIn(auth: {provider: $p}) { t } b: login(password: $p) { t } }",
+        "mutation($p: String){ signIn(auth: {provider: $p, password: $p}) { t } }",
+        "mutation($p: String){ b: login(password: $p) { t } a: signIn(auth: {provider: $p}) { t } }",
+    ] {
+        let mut r = Redactor::new();
+        let body = json!({"query": query, "variables": {"p": "hunter2pass"}});
+        let out = r.redact_body(&body.to_string(), Some("application/json"));
+        assert!(!out.contains("hunter2pass"), "{out}");
+        assert_eq!(r.redact_text("x hunter2pass y"), "x [redacted] y", "{query}");
+    }
 }
 
 /// #105: the worker console text shapes main showed, each masked, and the
