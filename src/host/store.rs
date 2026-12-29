@@ -1070,6 +1070,7 @@ fn redact_step(
         id: text(element.id),
         input_type: text(element.input_type),
         placeholder: text(element.placeholder),
+        ordinal: element.ordinal,
     };
     Record::Step {
         t,
@@ -1803,8 +1804,8 @@ mod tests {
             .handle(FromExtension::Cdp {
                 session: "s1".into(),
                 t: 1.5,
-                method: "Network.webSocketFrameSent".into(),
-                params: json!({"response": {"payloadData": "token=abc"}}),
+                method: "Network.eventSourceMessageReceived".into(),
+                params: json!({"data": "token=abc"}),
             })
             .unwrap();
         let dir = store

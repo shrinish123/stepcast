@@ -100,11 +100,11 @@
   {% if timeline.is_empty() %}<p class="empty">Nothing was recorded.</p>{% else %}
   <div class="timeline-box"><ol class="timeline">
   {% for row in timeline %}
-    <li class="{{ row.class }}"{% if self.has_media() %} data-at="{{ row.at }}"{% endif %}>
+    <li class="{{ row.class }}{% if row.repeat %} repeat{% endif %}"{% if row.more > 0 %} data-more="{{ row.more }}" data-folds="{{ row.folds }}"{% endif %}{% if self.has_media() %} data-at="{{ row.at }}"{% endif %}>
       {% if self.has_media() %}<button type="button" class="seek" aria-label="Show {{ self.media_name() }} at {{ row.time }}">{{ row.time }}</button>{% else %}<span class="time">{{ row.time }}</span>{% endif %}
       {% if row.numbered %}<span class="marker"><span class="visually-hidden">Step </span>{{ row.marker }}</span>{% else %}<span class="marker icon {{ self.marker_icon(row.class) }}" aria-hidden="true"></span>{% endif %}
       <div>
-        <div class="row-title"{% if let Some(full) = row.full_title %} title="{{ full }}"{% endif %}>{% if row.class == "note" %}<span class="visually-hidden">Note: </span>{% endif %}{{ row.title }}{% if let Some(typed) = row.typed %} <span class="typed">{{ typed }}</span> {{ row.title_after }}{% endif %}{% if !row.selector.is_empty() %} <code class="selector">{{ row.selector }}</code>{% endif %}</div>
+        <div class="row-title"{% if let Some(full) = row.full_title %} title="{{ full }}"{% endif %}>{% if row.class == "note" %}<span class="visually-hidden">Note: </span>{% endif %}{% if let Some(tag) = row.tag %}<span class="row-tag">{{ tag }}</span> {% endif %}{{ row.title }}{% if let Some(typed) = row.typed %} <span class="typed">{{ typed }}</span> {{ row.title_after }}{% endif %}{% if !row.selector.is_empty() %} <code class="selector">{{ row.selector }}</code>{% endif %}</div>
         {% if !row.detail.is_empty() %}<div class="detail">{{ row.detail }}</div>{% endif %}
       </div>
     </li>
