@@ -557,3 +557,73 @@ fn a_report_with_only_a_video_has_no_replay_scripts() {
     assert_eq!(html.matches("<script>").count(), 4);
     assert_eq!(policy(&html).matches("'sha256-").count(), 4);
 }
+
+/// A video without a replay still marks its problems: under the video, a
+/// bar with the marks, the step buttons, the caption and a link to the
+/// moment; the problems it marks are listed once, for whichever player.
+#[test]
+fn a_video_has_its_problems_marked_and_the_player_controls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = SessionStore::new(tmp.path());
+    let start = FromExtension::SessionStart {
+        limits: Vec::new(),
+        session: SESSION.into(),
+        t: 1000.0,
+        url: "https://app.test/board".into(),
+        title: "Board".into(),
+        request: None,
+        redact: true,
+    };
+    handle(&mut store, start);
+    handle(
+        &mut store,
+        FromExtension::VideoStart {
+            session: SESSION.into(),
+            t: 1250.0,
+            source: VideoSource::Tab,
+            mime: "video/webm".into(),
+        },
+    );
+    handle(&mut store, chunk(0, WEBM_START));
+    handle(
+        &mut store,
+        FromExtension::Cdp {
+            session: SESSION.into(),
+            t: 1800.0,
+            method: "Runtime.exceptionThrown".into(),
+            params: serde_json::json!({"exceptionDetails": {"text": "Uncaught", "exception": {"description": "TypeError: x is undefined"}}}),
+        },
+    );
+    let end = FromExtension::SessionEnd {
+        session: SESSION.into(),
+        t: 5000.0,
+        reason: "stopped".into(),
+    };
+    let dir = handle(&mut store, end).unwrap();
+    let html = build(&dir, VideoMode::Auto);
+    let video = html
+        .find(r#"<section class="panel video-panel" id="video""#)
+        .unwrap();
+    let problems = html
+        .find(r#"<ul class="media-problems" hidden>"#)
+        .expect("problems listed");
+    assert!(problems < video, "listed once, before the players");
+    assert_eq!(html.matches(r#"class="media-problems""#).count(), 1);
+    assert!(
+        html.contains(r#"data-time="0.8s" data-target="console-1">Console error: Uncaught TypeError: x is undefined</li>"#),
+        "{html}"
+    );
+    let panel = &html[video..];
+    for part in [
+        r#"<div class="video-controls" hidden>"#,
+        r#"<div class="player-marks">"#,
+        r#"class="button ghost sm icon-only player-prev" aria-label="Previous step (←)""#,
+        r#"class="button ghost sm icon-only player-next" aria-label="Next step (→)""#,
+        r#"<span class="player-caption" aria-live="off">"#,
+        r#"Copy link at <span class="player-link-time num">0:00</span>"#,
+    ] {
+        assert!(panel.contains(part), "{part}: {panel}");
+    }
+    // The video's own controls go full screen; only the replay brings a button.
+    assert!(!html.contains("icon-only player-fullscreen"));
+}
