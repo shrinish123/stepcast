@@ -47,6 +47,15 @@ pub(super) fn is_known(method: &str) -> bool {
 }
 
 pub(super) fn redact(r: &mut Redactor, method: &str, params: &mut Value) -> Verdict {
+    // What a socket's events make remembered is kept apart, with a budget
+    // of its own, so a chatty socket never pushes out the rest's.
+    if websocket::EVENTS.contains(&method) {
+        return r.reading_frame(|r| redact_fields(r, method, params));
+    }
+    redact_fields(r, method, params)
+}
+
+fn redact_fields(r: &mut Redactor, method: &str, params: &mut Value) -> Verdict {
     let Some(fields) = params.as_object_mut() else {
         return Verdict::Drop;
     };
