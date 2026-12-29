@@ -779,7 +779,7 @@ pub struct Element {
     /// How the element was styled and where it was when the step was taken,
     /// for the inspector to compare the replay with; `None` when not said.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub style: Option<StepStyle>,
+    pub style: Option<Box<StepStyle>>,
 }
 
 /// The [`STEP_STYLE_PROPERTIES`] of a step's element as the page computed

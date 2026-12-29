@@ -1083,7 +1083,7 @@ fn redact_step(
             redactor.redact_text(&v)
         }
     });
-    let style = element.style.map(|style| step_style(style, redactor));
+    let style = element.style.map(|style| Box::new(step_style(*style, redactor)));
     let mut text = |field: String| redactor.redact_text(&field);
     let element = Element {
         tag: text(element.tag),
