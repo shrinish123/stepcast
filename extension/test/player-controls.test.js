@@ -11,10 +11,10 @@ const SOURCE = readFileSync(new URL('../../templates/report.js', import.meta.url
 const part = SOURCE.slice(SOURCE.indexOf('// <player-helpers>'), SOURCE.indexOf('// </player-helpers>'));
 const helpers = {};
 vm.runInNewContext(
-  `${part}; Object.assign(out, { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment, nextStep, prevStep, chainedBack });`,
-  { out: helpers, URL, URLSearchParams, String, Number, Math },
+  `${part}; Object.assign(out, { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment, nextStep, prevStep, chainedBack, stepsOf });`,
+  { out: helpers, URL, URLSearchParams, String, Number, Math, Array },
 );
-const { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment, nextStep, prevStep, chainedBack } = helpers;
+const { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment, nextStep, prevStep, chainedBack, stepsOf } = helpers;
 
 /** A focused element that matches `selectors` (a list of what closest() finds). */
 const focused = (...selectors) => ({
@@ -249,4 +249,14 @@ test('back after Space played on goes from the playhead (1x, steps 1.5 s apart)'
   const index = prevStep(times, now, true, 1);
   assert.equal(chainedBack(last, now, 1300, 1, times[index], true), null, 'played since');
   assert.equal(times[index], 5000);
+});
+
+test('page events in the timeline (li.event) get no tick, no stop for previous and next, no caption', () => {
+  const row = (at, ...classes) => ({ dataset: { at: String(at) }, classList: { contains: (c) => classes.includes(c) } });
+  const rows = [row(1000, 'step'), row(1500, 'event'), row(2000, 'note'), row('x', 'step'), row(2500, 'event'), row(3000, 'step')];
+  const steps = stepsOf(rows);
+  assert.deepEqual(steps.map(({ at }) => at), [1000, 2000, 3000]);
+  const times = steps.map(({ at }) => at);
+  assert.equal(times[nextStep(times, 1000)], 2000, 'next skips the event at 1.5 s');
+  assert.equal(times[prevStep(times, 3000, false, 1)], 2000, 'back skips the event at 2.5 s');
 });

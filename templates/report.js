@@ -206,6 +206,18 @@
     }
     return now >= last.landed - 1 && now <= last.landed + elapsed * speed + 500 ? last.at : null;
   }
+
+  /**
+   * The steps the player's controls know (ticks, previous and next, the
+   * caption) from the timeline's rows: rows with a moment, not the page's
+   * own events (li.event), in page order, with their moments.
+   */
+  function stepsOf(rows) {
+    return Array.from(rows)
+      .filter((row) => !row.classList.contains('event'))
+      .map((row) => ({ row, at: Number(row.dataset.at) }))
+      .filter(({ at }) => Number.isFinite(at));
+  }
   // </player-helpers>
 
   // The devtools panel beside the player: Steps, Console, Network and Info,
@@ -889,9 +901,7 @@
   // moment and the keyboard. A player may bring range() (the moments its
   // bar spans), marks (the element they go in), screen (what full screen
   // shows), play(), playing() and frame (the ms a frame step moves).
-  const stepRows = Array.from(document.querySelectorAll('.timeline li[data-at]'))
-    .map((row) => ({ row, at: Number(row.dataset.at) }))
-    .filter(({ at }) => Number.isFinite(at));
+  const stepRows = stepsOf(document.querySelectorAll('.timeline li[data-at]:not(.event)'));
   const problemRows = Array.from(document.querySelectorAll('.media-problems > li[data-at]'))
     .map((row) => ({ row, at: Number(row.dataset.at) }))
     .filter(({ at }) => Number.isFinite(at))
