@@ -534,8 +534,13 @@ impl Redactor {
         for variant in [text, once.as_str(), twice.as_str()] {
             for (start, end) in aws_secret_spans(variant) {
                 let word = joined_literals(&variant[start..end]).into_owned();
+                let kept = if self.in_frame {
+                    Kept::Frames
+                } else {
+                    Kept::AwsWord
+                };
                 self.deferred
-                    .push((word, rules::recall_for("aws_secret_access_key"), Kept::AwsWord));
+                    .push((word, rules::recall_for("aws_secret_access_key"), kept));
             }
         }
     }
