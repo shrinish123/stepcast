@@ -23,6 +23,9 @@ use std::sync::LazyLock;
 /// `stepcast stop --title` take.
 const MAX_TITLE: usize = 200;
 const MAX_HEADER_URL: usize = 300;
+/// Events of a followed tab's requests the extension holds before it joins
+/// (MAX_EARLY_EVENTS in extension/src/recorder.js).
+const MAX_EARLY_EVENTS: usize = 500;
 const MAX_TIMELINE_TEXT: usize = 300;
 /// Characters of a typed value or a page name in a step description.
 pub(super) const MAX_STEP_NAME: usize = 80;
@@ -865,6 +868,15 @@ fn notices(rec: &Recording) -> Vec<String> {
             count(rec.dropped)
         ));
     }
+    for tab in rec.tabs.iter().filter(|tab| tab.missed > 0) {
+        let requests = if tab.missed == 1 { "request" } else { "requests" };
+        notices.push(format!(
+            "Tab {}: {} {requests} it made as it opened, before it joined the recording, were not recorded, past the {} held for a tab.",
+            tab.number,
+            count(tab.missed as usize),
+            MAX_EARLY_EVENTS
+        ));
+    }
     for skipped in &rec.tabs_skipped {
         let what = if skipped.count == 1 {
             format!(
@@ -1290,6 +1302,14 @@ fn tab_info(rec: &Recording, mut groups: Vec<super::info::InfoGroup>) -> Vec<sup
             }
             if tab.closed_at.is_some() {
                 said.push("closed".to_string());
+            }
+            // A tab that went before it could be recorded: what it asked for is all there is.
+            let seen = rec.timeline.iter().enumerate().any(|(i, entry)| {
+                rec.entry_tab(i) == tab.number
+                    && matches!(entry, Entry::Step { .. } | Entry::Screenshot { .. })
+            });
+            if tab.number != model::FIRST_TAB && !seen {
+                said.push("requests only, no steps or screenshots".to_string());
             }
             Some(super::info::InfoRow {
                 label,
@@ -3603,6 +3623,7 @@ mod tests {
                 close_reason: None,
                 final_url: None,
                 replay: None,
+                missed: 0,
             })
             .to_vec();
         rec

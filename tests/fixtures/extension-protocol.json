@@ -67,7 +67,7 @@
     { "type": "details", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568603950.5, "title": "Board shows no runs", "description": "Logged in, opened the board.\nThe runs list stays empty." },
     { "type": "details", "session": "2026-12-24T09-31-00-456-t43", "t": 1766568663950.5, "title": "Board is slow" },
     { "type": "tab-open", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568603600.5, "tab": 2, "url": "https://auth.test/authorize", "title": "Sign in", "opener": 1 },
-    { "type": "tab-open", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568603610.5, "tab": 3, "url": "https://app.test/help", "title": "" },
+    { "type": "tab-open", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568603610.5, "tab": 3, "url": "https://app.test/help", "title": "", "missed": 12 },
     {
       "type": "step", "session": "2026-12-24T09-30-00-123-t42:2", "t": 1766568603620.5, "kind": "switch",
       "element": { "tag": "", "role": "", "name": "Sign in", "testid": "", "testidAttr": "", "id": "", "inputType": "", "placeholder": "" },

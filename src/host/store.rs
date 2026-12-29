@@ -356,7 +356,14 @@ impl OpenSession {
 
     /// A tab joins the session: from then on its messages are taken.
     /// Refused for a number taken already, or past [`MAX_TABS`].
-    fn open_tab(&mut self, t: Millis, tab: u32, url: &str, title: &str, opener: Option<u32>) -> Result<()> {
+    fn open_tab(
+        &mut self,
+        t: Millis,
+        tab: u32,
+        (url, title): (&str, &str),
+        opener: Option<u32>,
+        missed: u32,
+    ) -> Result<()> {
         let taken = tab == FIRST_TAB
             || self.tabs.contains_key(&tab)
             || self.closed_tabs.iter().any(|(n, _)| *n == tab);
@@ -384,6 +391,7 @@ impl OpenSession {
             url,
             title,
             opener,
+            missed,
         })
     }
 
@@ -865,9 +873,10 @@ impl SessionStore {
                 url,
                 title,
                 opener,
+                missed,
             } => {
                 if let Some(s) = self.open.get_mut(&session) {
-                    s.open_tab(t, tab, &url, &title, opener)?;
+                    s.open_tab(t, tab, (&url, &title), opener, missed)?;
                 }
             }
             FromExtension::TabClose {
@@ -1722,6 +1731,7 @@ mod tests {
                 url: "https://auth.test/".into(),
                 title: String::new(),
                 opener: Some(1),
+                missed: 0,
             })
             .unwrap();
         assert_eq!(store.classify("s1:2", &values), store.classify("s1", &values));
@@ -1747,6 +1757,7 @@ mod tests {
                 url: String::new(),
                 title: String::new(),
                 opener: None,
+                missed: 0,
             })
             .unwrap();
         assert_eq!(store.classify("s1:2", &values), [false, false]);

@@ -31,7 +31,7 @@ const builders = {
   'shot-skipped': (m) => messages.shotSkipped(m.session, m.t, m.label, m.reason),
   'capture-mode': (m) => messages.captureMode(m.session, m.t, m.mode, m.reason),
   environment: (m) => messages.environment(m.session, m.t, m.phase, m.info),
-  'tab-open': (m) => messages.tabOpen(m.session, m.t, m.tab, { url: m.url, title: m.title, id: 77 }, m.opener),
+  'tab-open': (m) => messages.tabOpen(m.session, m.t, m.tab, { url: m.url, title: m.title, id: 77 }, m.opener, m.missed),
   'tab-close': (m) => messages.tabClose(m.session, m.t, m.tab, m.reason, m.title),
   'tab-skipped': (m) => messages.tabSkipped(m.session, m.t, m.url, m.reason),
 };

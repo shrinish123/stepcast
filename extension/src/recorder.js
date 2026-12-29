@@ -117,6 +117,7 @@ import { FieldMask, FieldsUncovered, OVERTAKEN, uncoverLeftTabs } from './field-
 import * as messages from './messages.js';
 import { FIRST_TAB, scopedSession } from './messages.js';
 import { EVENTS as WEB_REQUEST_EVENTS, NetworkLog, isNoiseEvent } from './network-log.js';
+import { DEBUGGER, EARLY, HOLD_MS, RequestPairs } from './request-pairs.js';
 import { MAX_ENTRIES, armConsole, consoleEvent, disarmConsole, droppedEvent } from './page-console.js';
 import { RECORDED_EVENTS } from './recorded-events.js';
 import { Navigations } from './navigation.js';
@@ -419,15 +420,15 @@ function tagged(params, child) {
 }
 
 /**
- * How long after a followed tab is announced its early log still takes the
- * requests that started before then (their events can come late), before it
+ * How long after a followed tab is announced its early log still takes new
+ * requests, as the debugger does (see src/request-pairs.js), before it
  * follows only its own to their end.
  */
 const EARLY_GRACE_MS = 3000;
 /** How long the requests of a tab that went before it could join are still taken: what it sent as it closed. */
 const EARLY_LAST_MS = 1000;
-/** Request ids a followed tab's debugger leaves to its early log, remembered at most. */
-const MAX_EARLY_OWNED = 2000;
+/** How long a followed tab's two records are paired at most, however long its early log's own requests take. */
+const MAX_PAIRING_MS = 60000;
 /** How long the requests of a tab a recorded tab opened are held for it to join (see onTabCreated). */
 const EARLY_MS = 10000;
 /** Requests a followed tab made before it joined, kept at most (see takeEarly). */
@@ -958,6 +959,8 @@ export class Recorder {
       expand: timeouts.expandTimeoutMs ?? EXPAND_TIMEOUT_MS,
       childResume: timeouts.childResumeTimeoutMs ?? CHILD_RESUME_TIMEOUT_MS,
       earlyLast: timeouts.earlyLastMs ?? EARLY_LAST_MS,
+      /** How long a followed tab's request waits for its twin (see src/request-pairs.js); a test's is short. */
+      pairHold: timeouts.pairHoldMs ?? HOLD_MS,
     };
     this.settleOptions = timeouts.settle ?? {};
     /** The clock the sweep of the workers' lines and copies runs on (see sweepCopies): a test's, or the real one. */
@@ -1210,21 +1213,20 @@ export class Recorder {
    * webRequest log of a tab recorded without it, takes over.
    */
   takeEarly(tabId, url) {
-    // `cutoff`: once the tab is announced, when; the early log owns the
-    // requests that started before it, the debugger those after (see
-    // ownedEarly). Null until then, and for a log the tab took over.
-    const early = { url: typeof url === 'string' ? url : '', events: [], session: null, log: null, cutoff: null, grace: null };
+    // `missed`: requests left out past MAX_EARLY_EVENTS before it joined, which its tab-open says.
+    const early = { url: typeof url === 'string' ? url : '', events: [], session: null, log: null, grace: null, missed: 0 };
     early.log = new NetworkLog(tabId, (method, params) => {
       const t = Date.now();
       const { session } = early;
       if (session?.announced) {
-        if (this.isCurrent(session)) this.post(session, messages.cdp(session.id, t, method, params));
+        if (this.isCurrent(session)) this.postEarly(session, messages.cdp(session.id, t, method, params));
       } else if (early.events.length < MAX_EARLY_EVENTS) {
         early.events.push([t, method, params]);
+      } else if (method === 'Network.requestWillBeSent') {
+        early.missed += 1;
       }
     });
     // Handed its events by the listener of every tab's (see listenEarly), there before the tab was.
-    early.log.admits = (details) => early.cutoff === null || !(details.timeStamp >= early.cutoff);
     early.log.start({ listen: false });
     this.early.get(tabId)?.log.stop();
     this.early.set(tabId, early);
@@ -1280,41 +1282,17 @@ export class Recorder {
   earlyDone(tabId, early) {
     if (!early) return;
     early.log.stopNew();
+    early.session?.pairs?.earlyStopped();
     if (early.log.done) this.dropEarly(tabId, early);
   }
 
   /** Forgets the early log of `tabId`, dropping what it follows. */
   dropEarly(tabId, early) {
     early.log.stop();
+    // Its record ended: the debugger's is the only one, nothing left to pair.
+    early.session?.pairs?.finish();
     if (this.early.get(tabId) === early) this.early.delete(tabId);
     this.unlistenEarly();
-  }
-
-  /**
-   * Whether a debugger network event of a followed tab is of a request its
-   * early log owns, and so left out with all its later events: one the
-   * debugger saw before the tab was announced (its events were not sent
-   * then), or that started before then by its own clock (`wallTime`, so the
-   * order its events come in does not matter), or whose first event is a
-   * redirect's next hop (its first hop came before). The early log takes
-   * just those by webRequest's own clock (see takeEarly).
-   */
-  ownedEarly(session, method, params) {
-    const id = params?.requestId;
-    if (typeof id !== 'string') return false;
-    session.earlyOwned ??= new Set();
-    const owned = session.earlyOwned;
-    if (owned.has(id)) return true;
-    const early = session.early;
-    const before =
-      !session.announced ||
-      (method === 'Network.requestWillBeSent' &&
-        (params.redirectResponse !== undefined ||
-          (early.cutoff !== null && Number.isFinite(params.wallTime) && params.wallTime * 1000 < early.cutoff)));
-    if (!before) return false;
-    owned.add(id);
-    if (owned.size > MAX_EARLY_OWNED) owned.delete(owned.values().next().value);
-    return true;
   }
 
   /**
@@ -1328,7 +1306,8 @@ export class Recorder {
     if (!early) return null;
     clearTimeout(early.grace);
     early.grace = null;
-    early.cutoff = null;
+    // The one record of its requests now: nothing to pair.
+    session.pairs?.finish();
     early.log.emit = emit;
     this.early.set(session.target.tabId, early);
     this.listenEarly();
@@ -1339,7 +1318,16 @@ export class Recorder {
   flushEarly(session) {
     const early = session.early;
     if (!early) return;
-    for (const [t, method, params] of early.events.splice(0)) this.post(session, messages.cdp(session.id, t, method, params));
+    for (const [t, method, params] of early.events.splice(0)) this.postEarly(session, messages.cdp(session.id, t, method, params));
+  }
+
+  /** Sends a message of a followed tab's early log: paired with the debugger's while both record (see src/request-pairs.js). */
+  postEarly(session, message) {
+    if (session.pairs?.active) {
+      if (session.announced && this.hostKnows(session)) session.pairs.add(EARLY, message);
+      return;
+    }
+    this.post(session, message);
   }
 
   /**
@@ -1402,7 +1390,9 @@ export class Recorder {
       await this.start(tab, null, { join: { recording, opener, early } });
     } catch (error) {
       // Closed already (a sign-in that closes at once), or a page that cannot be recorded (chrome://).
-      // What it sent as it went (a keepalive POST, a beacon) still comes: taken a moment longer.
+      // A request it made just before it went, whose events Chrome had not
+      // all sent yet, is taken a moment longer; one it sends as it closes
+      // can come after that, or never reach the early log at all.
       if (early && error?.message !== TABS_FULL && this.recordingGoesOn(recording)) {
         await new Promise((resolve) => {
           setTimeout(resolve, this.timeouts.earlyLast);
@@ -1598,24 +1588,24 @@ export class Recorder {
       recording.tabs.set(session.tabNumber, session);
       // A tab still on its way to its first page has no address yet: the one Chrome said it opens.
       const shown = tab.url && tab.url !== 'about:blank' ? tab : { ...tab, url: session.early?.url ?? tab.url };
-      this.host.send(messages.tabOpen(recording.id, t, session.tabNumber, shown, session.opener));
-      // The requests it made before its debugger was on (see takeEarly).
-      this.flushEarly(session);
-      // Only now does the debugger take its new requests: until it was
-      // announced, the debugger's events were not sent (see post), so the
-      // early log takes what it asks for while it joins (an OAuth callback's
-      // POST). Without the debugger, the tab's own log takes over as it starts.
-      // Requests are split by when they started (see ownedEarly): a request
-      // that started before now is the early log's, whenever its events
-      // come, so it takes those for a while yet; then, following only its
-      // own to their end, it stops.
+      this.host.send(messages.tabOpen(recording.id, t, session.tabNumber, shown, session.opener, session.early?.missed ?? 0));
       if (session.early) {
         const { early } = session;
-        early.cutoff = t;
+        // Both records take its requests for a while: the early log, which
+        // saw what it asked for before and while it joined (an OAuth
+        // callback's POST), and the debugger from now. Each request is
+        // kept once, by pairing them (src/request-pairs.js), never by time:
+        // no clock tells reliably which saw a request first. Then the early
+        // log takes no new one, following its own to their end, and once
+        // it is done the pairing stops.
+        session.pairs = new RequestPairs((message) => this.send(session, message), { holdMs: this.timeouts.pairHold });
+        this.flushEarly(session);
         early.grace = setTimeout(() => {
           early.grace = null;
-          if (early.cutoff !== null) this.earlyDone(session.target.tabId, early);
+          this.earlyDone(session.target.tabId, early);
         }, EARLY_GRACE_MS);
+        // However long its own requests take, the pairing stops in the end.
+        session.pairsTimer = setTimeout(() => session.pairs?.finish(), MAX_PAIRING_MS);
       }
     } else {
       this.notice = null;
@@ -2697,8 +2687,6 @@ export class Recorder {
     if (session.debugger === 'attaching' && session.announced) return;
     // An event stepcast makes up itself (see src/response-bodies.js), never Chrome's.
     if (method === 'Network.responseBody') return;
-    // A followed tab's request its early log took: one owner per request.
-    if (session.early && method.startsWith('Network.') && this.ownedEarly(session, method, params)) return;
     if (method.startsWith('Network.') && this.isNoise(session, method, params)) return;
     // Counted for the decoded size of the request's body, not recorded: one
     // per chunk of every response.
@@ -3479,6 +3467,9 @@ export class Recorder {
     if (!session.followed) this.unlistenEarly();
     const { recording } = session;
     if (session.followed) {
+      // What waits to be paired goes before it leaves (see src/request-pairs.js).
+      clearTimeout(session.pairsTimer);
+      session.pairs?.finish();
       // It leaves its recording, which goes on in its other tabs.
       if (recording.tabs.get(session.tabNumber) === session) recording.tabs.delete(session.tabNumber);
       if (session.announced && this.hostKnows(session)) {
@@ -3633,6 +3624,17 @@ export class Recorder {
    * @returns {boolean} whether the message was sent
    */
   post(session, message) {
+    // A followed tab's network events, while its early log records too, are paired with its (see postEarly).
+    if (session.pairs?.active && message?.type === 'cdp' && message.method?.startsWith('Network.') && session.announced) {
+      if (!this.hostKnows(session)) return this.send(session, message);
+      session.pairs.add(DEBUGGER, message);
+      return true;
+    }
+    return this.send(session, message);
+  }
+
+  /** Sends a message about `session` to the host, as `post` does, unpaired. */
+  send(session, message) {
     // Events from enabling the domains come before the session-start.
     if (!session.announced) return false;
     if (!this.hostKnows(session)) {

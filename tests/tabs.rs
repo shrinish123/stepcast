@@ -42,6 +42,7 @@ fn open(tab: u32, t: f64, url: &str, title: &str, opener: Option<u32>) -> FromEx
         url: url.into(),
         title: title.into(),
         opener,
+        missed: 0,
     }
 }
 
@@ -296,6 +297,7 @@ fn messages_of_a_tab_that_never_joined_or_a_bad_tab_name_are_dropped() {
             url: String::new(),
             title: String::new(),
             opener: None,
+            missed: 0,
         });
         assert!(refused.is_err(), "tab {tab}");
     }

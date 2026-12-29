@@ -4708,7 +4708,7 @@ test('the person can add a tab to the recording; no tab joins once it is full or
 
 test("a followed tab's first document request, made before its debugger was on, is its first request", async () => {
   const host = fakeHost();
-  const recorder = new Recorder(host);
+  const recorder = new Recorder(host, { pairHoldMs: 20 });
   await recorder.start(tab(7), null, { follow: true });
   const id = host.sent[0].session;
   fake.attachGate = deferred();
@@ -4721,18 +4721,22 @@ test("a followed tab's first document request, made before its debugger was on, 
   webRequest('onResponseStarted', { ...doc, statusCode: 200, statusLine: 'HTTP/1.1 200 OK', responseHeaders: [] });
   webRequest('onCompleted', { ...doc, statusCode: 200 });
   fake.attachGate.resolve();
-  await until(() => recorder.tabOf(8) !== null);
+  await until(() => host.sent.some((m) => m.session === `${id}:2` && m.method === 'Network.loadingFinished'));
   const opened = host.sent.findIndex((m) => m.type === 'tab-open');
   const first = host.sent.findIndex((m) => m.session === `${id}:2` && m.method === 'Network.requestWillBeSent');
   assert.ok(opened !== -1 && first > opened, host.types().join());
   assert.equal(host.sent[first].params.request.url, 'https://auth.test/authorize?code=1');
   assert.ok(host.sent.some((m) => m.session === `${id}:2` && m.method === 'Network.loadingFinished'));
-  // Its debugger takes the new ones: the early log took no more.
-  const later = { ...doc, requestId: '102', url: 'https://auth.test/later', type: 'xmlhttprequest', timeStamp: Date.now() + 1000 };
+  // Once it joined, both see its new requests: each is kept once, as the debugger saw it.
+  const later = { ...doc, requestId: '102', url: 'https://auth.test/later', type: 'xmlhttprequest', timeStamp: Date.now() };
   webRequest('onBeforeRequest', later);
   webRequest('onSendHeaders', { ...later, requestHeaders: [] });
+  for (const listener of fake.events) listener({ tabId: 8 }, 'Network.requestWillBeSent', { requestId: 'D102', request: { url: later.url, method: 'GET' }, type: 'XHR' });
   webRequest('onCompleted', later);
-  assert.equal(host.sent.some((m) => m.params?.request?.url === 'https://auth.test/later'), false);
+  await until(() => host.sent.some((m) => m.params?.request?.url === 'https://auth.test/later'));
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  const laters = host.sent.filter((m) => m.method === 'Network.requestWillBeSent' && m.params?.request?.url === 'https://auth.test/later');
+  assert.deepEqual(laters.map((m) => m.params.requestId), ['D102']);
   // An unrecorded tab's requests are heard and dropped; once nothing follows tabs, nothing listens.
   webRequest('onBeforeRequest', { ...doc, tabId: 5, requestId: '201', url: 'https://other.test/' });
   webRequest('onCompleted', { ...doc, tabId: 5, requestId: '201', url: 'https://other.test/' });
@@ -4811,7 +4815,7 @@ test('a followed tab Chrome refuses the debugger (an agent\'s overlay frame) is 
 
 test('a request a followed tab makes while it joins, after its debugger is on but before it is announced, is taken once', async () => {
   const host = fakeHost();
-  const recorder = new Recorder(host);
+  const recorder = new Recorder(host, { pairHoldMs: 20 });
   await recorder.start(tab(7), null, { follow: true });
   const id = host.sent[0].session;
   fake.hidden.add(8);
@@ -4827,13 +4831,15 @@ test('a request a followed tab makes while it joins, after its debugger is on bu
   fake.commandGates['Runtime.enable'].resolve();
   await until(() => recorder.tabOf(8) !== null);
   webRequest('onCompleted', { ...post, statusCode: 200 });
+  await until(() => host.sent.some((m) => m.session === `${id}:2` && m.method === 'Network.loadingFinished'));
   const starts = host.sent.filter((m) => m.method === 'Network.requestWillBeSent' && m.params?.request?.url === post.url);
   assert.equal(starts.length, 1, JSON.stringify(starts));
   assert.equal(starts[0].session, `${id}:2`);
   assert.ok(host.sent.some((m) => m.session === `${id}:2` && m.method === 'Network.loadingFinished'));
-  // Once announced, the debugger takes its new ones: the early log does not.
-  webRequest('onBeforeRequest', { ...post, requestId: '402', url: 'https://app.test/later', timeStamp: Date.now() + 1000 });
-  assert.equal(host.sent.some((m) => m.params?.request?.url === 'https://app.test/later'), false);
+  // A request the early log alone saw after it joined is kept too: nothing unpaired is dropped.
+  webRequest('onBeforeRequest', { ...post, requestId: '402', url: 'https://app.test/later' });
+  webRequest('onSendHeaders', { ...post, requestId: '402', url: 'https://app.test/later', requestHeaders: [] });
+  await until(() => host.sent.some((m) => m.params?.request?.url === 'https://app.test/later'));
 });
 
 /** Hops of a webRequest request, one at a time: its start with its headers, a redirect, the next hop, the end. */
@@ -4841,43 +4847,61 @@ function hop(details, name, extra = {}) {
   webRequest(name, { ...details, ...extra });
 }
 
-test("a request a followed tab started before it joined is the early log's alone, its later redirect hops included, whatever order the events come in", async () => {
+test("a followed tab's requests seen by both its records are kept once, a redirect whose first hop only the early log saw included", async () => {
   const host = fakeHost();
-  const recorder = new Recorder(host);
+  const recorder = new Recorder(host, { pairHoldMs: 20 });
   await recorder.start(tab(7), null, { follow: true });
   const id = host.sent[0].session;
   fake.hidden.add(8);
   fake.attachGate = deferred();
   openFrom(7, 8);
-  const started = Date.now() - 50;
-  const chain = { tabId: 8, requestId: '501', url: 'https://app.test/chain?hop=0', method: 'GET', type: 'xmlhttprequest', frameId: 0, timeStamp: started };
+  // Each record's clock is its own, and skewed: pairing reads neither.
+  const chain = { tabId: 8, requestId: '501', url: 'https://app.test/chain?hop=0', method: 'GET', type: 'xmlhttprequest', frameId: 0, timeStamp: Date.now() + 5000 };
   hop(chain, 'onBeforeRequest');
   hop(chain, 'onSendHeaders', { requestHeaders: [] });
   fake.attachGate.resolve();
-  await until(() => recorder.tabOf(8)?.number === 2);
-  // The redirect comes after it joined: from webRequest, and from the debugger, which also saw its first hop late.
-  hop(chain, 'onBeforeRedirect', { statusCode: 302, redirectUrl: 'https://app.test/chain?hop=1', responseHeaders: [], timeStamp: Date.now() });
-  hop(chain, 'onBeforeRequest', { url: 'https://app.test/chain?hop=1', timeStamp: Date.now() });
+  await until(() => host.sent.some((m) => m.session === `${id}:2` && m.params?.request?.url === 'https://app.test/chain?hop=0'));
+  // The redirect comes after it joined: both see the next hop; the debugger's late copy of the first hop comes too.
+  hop(chain, 'onBeforeRedirect', { statusCode: 302, redirectUrl: 'https://app.test/chain?hop=1', responseHeaders: [] });
+  hop(chain, 'onBeforeRequest', { url: 'https://app.test/chain?hop=1' });
   hop(chain, 'onSendHeaders', { url: 'https://app.test/chain?hop=1', requestHeaders: [] });
-  hop(chain, 'onCompleted', { url: 'https://app.test/chain?hop=1', statusCode: 200 });
-  const wall = started / 1000;
   for (const listener of fake.events) {
-    listener({ tabId: 8 }, 'Network.requestWillBeSent', { requestId: 'D1', request: { url: 'https://app.test/chain?hop=0', method: 'GET' }, wallTime: wall, type: 'XHR' });
-    listener({ tabId: 8 }, 'Network.requestWillBeSent', { requestId: 'D2', request: { url: 'https://app.test/redir?hop=1', method: 'GET' }, redirectResponse: { status: 302 }, wallTime: Date.now() / 1000, type: 'XHR' });
+    listener({ tabId: 8 }, 'Network.requestWillBeSent', { requestId: 'D1', request: { url: 'https://app.test/chain?hop=0', method: 'GET' }, wallTime: 1, type: 'XHR' });
+    listener({ tabId: 8 }, 'Network.requestWillBeSent', { requestId: 'D1', request: { url: 'https://app.test/chain?hop=1', method: 'GET' }, redirectResponse: { status: 302 }, wallTime: 1, type: 'XHR' });
     listener({ tabId: 8 }, 'Network.loadingFinished', { requestId: 'D1' });
   }
-  // A request that started after it joined is the debugger's: webRequest's copy is not taken.
-  const after = Date.now() + 10;
-  hop({ ...chain, requestId: '502', url: 'https://app.test/after', timeStamp: after }, 'onBeforeRequest');
-  hop({ ...chain, requestId: '502', url: 'https://app.test/after', timeStamp: after }, 'onSendHeaders', { requestHeaders: [] });
-  for (const listener of fake.events) listener({ tabId: 8 }, 'Network.requestWillBeSent', { requestId: 'D3', request: { url: 'https://app.test/after', method: 'GET' }, wallTime: after / 1000, type: 'XHR' });
-  const starts = (url) => host.sent.filter((m) => m.session === `${id}:2` && m.method === 'Network.requestWillBeSent' && m.params?.request?.url?.startsWith(url));
-  assert.equal(starts('https://app.test/chain?hop=0').length, 1);
-  assert.equal(starts('https://app.test/chain?hop=1').length, 1);
-  assert.equal(starts('https://app.test/redir').length, 0);
-  assert.equal(starts('https://app.test/after').length, 1);
-  assert.equal(starts('https://app.test/after')[0].params.requestId, 'D3');
+  hop(chain, 'onCompleted', { url: 'https://app.test/chain?hop=1', statusCode: 200 });
+  // One that started after it joined, seen by both: kept as the debugger saw it.
+  hop({ ...chain, requestId: '502', url: 'https://app.test/after' }, 'onBeforeRequest');
+  hop({ ...chain, requestId: '502', url: 'https://app.test/after' }, 'onSendHeaders', { requestHeaders: [] });
+  for (const listener of fake.events) listener({ tabId: 8 }, 'Network.requestWillBeSent', { requestId: 'D3', request: { url: 'https://app.test/after', method: 'GET' }, wallTime: 99999, type: 'XHR' });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const starts = (url) => host.sent.filter((m) => m.session === `${id}:2` && m.method === 'Network.requestWillBeSent' && m.params?.request?.url === url);
+  assert.deepEqual(starts('https://app.test/chain?hop=0').map((m) => m.params.requestId), ['webrequest-501']);
+  assert.deepEqual(starts('https://app.test/chain?hop=1').map((m) => m.params.requestId), ['webrequest-501']);
+  assert.deepEqual(starts('https://app.test/after').map((m) => m.params.requestId), ['D3']);
   assert.equal(host.sent.some((m) => m.method === 'Network.loadingFinished' && m.params?.requestId === 'D1'), false);
+});
+
+test('a redirect in a followed tab well after it joined is recorded through every hop', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { pairHoldMs: 20 });
+  await recorder.start(tab(7), null, { follow: true });
+  const id = host.sent[0].session;
+  fake.hidden.add(8);
+  openFrom(7, 8);
+  await until(() => recorder.tabOf(8)?.number === 2);
+  // Its early log is done: the debugger alone records.
+  recorder.earlyDone(8, recorder.sessions.get(8).early);
+  for (const [n, redirect] of [[0, false], [1, true], [2, true]]) {
+    const params = { requestId: 'L1', request: { url: `https://app.test/late?hop=${n}`, method: 'GET' }, type: 'Fetch' };
+    for (const listener of fake.events) listener({ tabId: 8 }, 'Network.requestWillBeSent', redirect ? { ...params, redirectResponse: { status: 302 } } : params);
+  }
+  await until(() => host.sent.filter((m) => m.session === `${id}:2` && m.params?.requestId === 'L1').length === 3);
+  assert.deepEqual(
+    host.sent.filter((m) => m.session === `${id}:2` && m.params?.requestId === 'L1').map((m) => m.params.request.url),
+    ['https://app.test/late?hop=0', 'https://app.test/late?hop=1', 'https://app.test/late?hop=2'],
+  );
 });
 
 test('a followed tab recorded without the debugger has one log of its requests: its early log, a redirect across its joining taken once', async () => {

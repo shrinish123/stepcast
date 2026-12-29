@@ -355,9 +355,10 @@ const MAX_TAB_URL = 2000;
 
 /**
  * Tab number `tab` joined recording `session`: `tab` is a chrome.tabs.Tab;
- * `opener` the number of the recorded tab that opened it, if any.
+ * `opener` the number of the recorded tab that opened it, if any; `missed`
+ * how many requests it made before it joined were left out.
  */
-export function tabOpen(session, t, number, tab, opener = null) {
+export function tabOpen(session, t, number, tab, opener = null, missed = 0) {
   const message = {
     type: 'tab-open',
     session,
@@ -367,6 +368,8 @@ export function tabOpen(session, t, number, tab, opener = null) {
     title: clipped(tab?.title, MAX_TAB_TITLE),
   };
   if (Number.isSafeInteger(opener) && opener >= FIRST_TAB) message.opener = opener;
+  // Requests it made before it joined that were left out, past what is held for it.
+  if (Number.isSafeInteger(missed) && missed > 0) message.missed = missed;
   return message;
 }
 

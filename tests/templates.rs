@@ -237,6 +237,7 @@ fn a_changed_tabs_script_shows_in_a_report_of_several_tabs() {
             url: "https://auth.test/".into(),
             title: "Sign in".into(),
             opener: Some(1),
+            missed: 0,
         },
         FromExtension::SessionEnd {
             session: name.into(),

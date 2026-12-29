@@ -191,6 +191,8 @@ pub struct Tab {
     pub final_url: Option<String>,
     /// What `meta.json` says of its page replay, when it has one.
     pub replay: Option<ReplayMeta>,
+    /// Requests it made before it joined that the extension left out.
+    pub missed: u32,
 }
 
 impl Tab {
@@ -1010,6 +1012,7 @@ impl RecordingBuilder {
                 url,
                 title,
                 opener,
+                missed,
             } => {
                 // The first tab is listed once another joins.
                 if self.recording.tabs.is_empty() {
@@ -1023,6 +1026,7 @@ impl RecordingBuilder {
                         close_reason: None,
                         final_url: None,
                         replay: None,
+                        missed: 0,
                     });
                 }
                 if !self.recording.tabs.iter().any(|known| known.number == *tab)
@@ -1038,6 +1042,7 @@ impl RecordingBuilder {
                         close_reason: None,
                         final_url: None,
                         replay: None,
+                        missed: *missed,
                     });
                 }
             }

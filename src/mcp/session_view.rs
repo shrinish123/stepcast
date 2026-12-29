@@ -1165,6 +1165,7 @@ pub(crate) mod tests {
                 url: "https://auth.test/".into(),
                 title: "Sign in".into(),
                 opener: Some(1),
+                missed: 0,
             },
             FromExtension::Step {
                 session: popup.clone(),

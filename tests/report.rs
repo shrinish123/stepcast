@@ -547,6 +547,7 @@ fn two_tab_session(store: &mut SessionStore, id: &str) -> std::path::PathBuf {
         url: "https://auth.test/authorize".into(),
         title: "Sign in with Auth".into(),
         opener: Some(1),
+        missed: 0,
     });
     messages.push(step(
         &tab2,

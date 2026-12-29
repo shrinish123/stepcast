@@ -94,6 +94,11 @@ fn is_false(flag: &bool) -> bool {
     !*flag
 }
 
+/// For `skip_serializing_if`: a count of none is left out.
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 /// For `skip_serializing_if`: a `true` flag that is true by default
 /// (`redact`) is left out, so messages and records of a session recorded
 /// as usual look as they did before it existed.
@@ -315,6 +320,11 @@ pub enum FromExtension {
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         opener: Option<u32>,
+        /// Requests it made before it joined that the extension left out,
+        /// past what it holds for a tab (MAX_EARLY_EVENTS in
+        /// extension/src/recorder.js); left out when none.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        missed: u32,
     },
     /// A followed tab left the recording at `t` (it closed, its debugging
     /// banner was cancelled), while the recording goes on in its other tabs.
@@ -922,6 +932,8 @@ pub enum Record {
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         opener: Option<u32>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        missed: u32,
     },
     /// A followed tab left the recording; see [`FromExtension::TabClose`].
     TabClose {
