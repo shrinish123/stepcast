@@ -123,7 +123,7 @@ fn to_extension_type(msg: &ToExtension) -> &'static str {
         ToExtension::Classified { .. } => "classified",
     }
 }
-const TO_EXTENSION_TYPES: [&str; 8] = [
+const TO_EXTENSION_TYPES: [&str; 9] = [
     "hello",
     "start",
     "stop",
