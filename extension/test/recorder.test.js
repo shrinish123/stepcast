@@ -1805,6 +1805,29 @@ test('a request in flight across a cut-off and the return ends once, as the debu
   await recorder.stopAll();
 });
 
+test('a console call the debugger reported just before it was cut off is not recorded again from the page console script', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000 });
+  await recorder.start(tab());
+  fake.attachError = new Error(REFUSED);
+  cutOff();
+  await until(() => modes(host).length === 1);
+  // Back, and cut off again: the script is kept from the first cut-off on.
+  fake.attachError = null;
+  for (const listener of fake.updated) listener(7, { status: 'complete' }, { id: 7 });
+  await until(() => modes(host).length === 2);
+  const now = Date.now();
+  emit('Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value: 'at the cut' }], timestamp: now - 3, executionContextId: 1 });
+  fake.attachError = new Error(REFUSED);
+  cutOff();
+  await until(() => modes(host).length === 3);
+  const entry = (value, t) => ({ kind: 'console', type: 'log', args: [{ type: 'string', value }], t });
+  recorder.onPageConsole(7, [entry('at the cut', now - 5), entry('after the cut', now - 1)], 0);
+  const logged = host.sent.filter((m) => m.method === 'Runtime.consoleAPICalled').map((m) => m.params.args[0].value);
+  assert.deepEqual(logged, ['at the cut', 'after the cut']);
+  await recorder.stopAll();
+});
+
 test('a WebSocket open across a cut-off and the return keeps its messages from after the return, under its ID', async () => {
   const host = fakeHost();
   const recorder = new Recorder(host, { reattachDelayMs: 60_000 });

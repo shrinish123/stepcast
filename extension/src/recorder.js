@@ -3029,9 +3029,10 @@ export class Recorder {
     if (Number.isSafeInteger(dropped) && dropped > 0) events.push(droppedEvent(dropped));
     const now = Date.now();
     const post = ([method, params, at]) => this.post(session, messages.cdp(session.id, at ?? now, method, params));
-    // Without the debugger, the script's messages are the only ones.
+    // Without the debugger, the script's messages are the only ones but
+    // for those the debugger reported just before it was cut off.
     if (session.debugger !== 'attached') {
-      for (const event of events) if (!post(event)) break;
+      for (const event of events) if (!this.reportedByDebugger(session, event) && !post(event)) break;
       return true;
     }
     // With it, those it reported too are left out, now or once it has had
