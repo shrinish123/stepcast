@@ -516,12 +516,14 @@ pub fn is_address_key_name(name: &str) -> bool {
 }
 
 /// Address keys, normalized, that name the person's own machine (`client_ip`,
-/// `userIp`, `X-Real-IP`, `X-Forwarded-For`): an address masked under one is
-/// remembered, and masked wherever it comes back. Under the others (`ip`,
-/// `remote_addr`, `originIp`) it may be any machine's, and is masked only
-/// there.
+/// `userIp`, `X-Real-IP`, `X-Forwarded-For`, `X-Proxy-Origin`): an address
+/// masked under one is remembered, and masked wherever it comes back. Under
+/// the others (`ip`, `remote_addr`, `originIp`) it may be any machine's, and
+/// is masked only there.
 fn is_client_address_key(key: &str) -> bool {
-    const ENDINGS: [&str; 13] = [
+    const ENDINGS: [&str; 14] = [
+        // `X-Proxy-Origin: <client>; <client>; <proxy host>` (Fastly, Vox Media).
+        "proxyorigin",
         "connectingipv6",
         "clientip",
         "clientipaddress",

@@ -2795,11 +2795,15 @@ mod tests {
         let mut h = json!({"X-Forwarded-For": private});
         r.redact_headers(&mut h);
         assert_eq!(h["X-Forwarded-For"], private);
-        // The client's address is remembered, wherever it comes back; one
-        // from a header that may name another machine is not.
-        let mut h = json!({"X-Request-Id": "49.36.17.201", "X-Note": "49.36.17.77"});
+        // The client's address is remembered, wherever it comes back
+        // (`X-Proxy-Origin` names the client too); a proxy's in `Forwarded:
+        // by=` or `Via` is not.
+        let mut h = json!({"X-Request-Id": "49.36.17.201", "X-Note": "49.36.17.77", "X-Hop": "49.36.17.9"});
         r.redact_headers(&mut h);
-        assert_eq!(h, json!({"X-Request-Id": MASK, "X-Note": "49.36.17.77"}));
+        assert_eq!(
+            h,
+            json!({"X-Request-Id": MASK, "X-Note": MASK, "X-Hop": "49.36.17.9"})
+        );
 
         // The server's address, which the report shows as the remote address.
         let mut event = json!({"requestId": "1", "type": "Document", "response": {"url": "https://a.test/", "status": 200, "headers": {"server": "nginx"}, "remoteIPAddress": "151.101.1.69", "remotePort": 443, "mimeType": "text/html", "protocol": "h2"}});
