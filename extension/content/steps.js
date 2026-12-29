@@ -60,7 +60,7 @@
   // PROTOCOL in src/messages.js, which this classic script cannot import:
   // sent with each message, so a service worker older than this file is
   // found out. test/protocol.test.js keeps the copies equal.
-  const PROTOCOL = 10;
+  const PROTOCOL = 11;
 
   // What an element is called and whether its value is secret, shared with
   // content/replay.js so the steps and the replay mask the same fields.
@@ -264,8 +264,51 @@
     return ordinals.get(el);
   }
 
+  /**
+   * The computed properties recorded with a step's element, for the report's
+   * inspector to compare the replay with (STEP_STYLE_PROPERTIES in
+   * src/protocol.rs). Not background images: their URLs may hold secrets.
+   */
+  const STYLE_PROPERTIES = [
+    'display', 'position', 'width', 'height', 'margin', 'padding', 'font-family', 'font-size',
+    'font-weight', 'line-height', 'color', 'background-color', 'z-index', 'visibility', 'opacity', 'overflow',
+  ];
+
+  /**
+   * How the page styled `el` and where it was, as the step happened: one
+   * computed style and one box per step, in the top document only (the
+   * replay records only that one).
+   */
+  function styleOf(el) {
+    if (!isTop) return undefined;
+    try {
+      const cs = getComputedStyle(el);
+      const computed = {};
+      for (const name of STYLE_PROPERTIES) computed[name] = cs.getPropertyValue(name);
+      const r = el.getBoundingClientRect();
+      return { computed, rect: [r.x, r.y, r.width, r.height].map((n) => Math.round(n * 100) / 100) };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The element's node id in the replay (content/replay.js), 0 when it has none. */
+  function replayIdOf(el) {
+    try {
+      const id = globalThis.__stepcastReplay?.idOf?.(el);
+      return Number.isInteger(id) && id > 0 ? id : 0;
+    } catch {
+      return 0;
+    }
+  }
+
   function send(kind, el, value, t, url = location.href) {
-    const step = { stepcast: 'step', kind, element: { ...describe(el), ordinal: ordinalOf(el) }, url, t, value };
+    const element = { ...describe(el), ordinal: ordinalOf(el) };
+    const replayId = replayIdOf(el);
+    if (replayId) element.replayId = replayId;
+    const style = styleOf(el);
+    if (style) element.style = style;
+    const step = { stepcast: 'step', kind, element, url, t, value };
     if (leaving) step.leaving = true;
     post(step);
   }

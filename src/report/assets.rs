@@ -21,12 +21,14 @@ const PANELS_STYLE: &str = "panels.css";
 const REPORT_STYLE: &str = "report.css";
 const PLAYER_SCRIPT: &str = "replay.js";
 const AGENT_SCRIPT: &str = "agent.js";
+const INSPECT_SCRIPT: &str = "inspect.js";
+const INSPECT_STYLE: &str = "inspect.css";
 const RRWEB_REPLAY: &str = "vendor/rrweb/replay.min.js";
 const RRWEB_STYLE: &str = "vendor/rrweb/replay.min.css";
 const ICONS: &str = "vendor/fonts/icons.woff2";
 
 /// The files read from the folder, relative to it: what `--watch` watches.
-pub const TEMPLATE_FILES: [&str; 10] = [
+pub const TEMPLATE_FILES: [&str; 12] = [
     SCRIPT,
     THEME_SCRIPT,
     PANELS_SCRIPT,
@@ -34,6 +36,8 @@ pub const TEMPLATE_FILES: [&str; 10] = [
     REPORT_STYLE,
     PLAYER_SCRIPT,
     AGENT_SCRIPT,
+    INSPECT_SCRIPT,
+    INSPECT_STYLE,
     RRWEB_REPLAY,
     RRWEB_STYLE,
     ICONS,
@@ -47,6 +51,8 @@ pub(super) struct Assets {
     pub report_style: Cow<'static, str>,
     pub player_script: Cow<'static, str>,
     pub agent_script: Cow<'static, str>,
+    pub inspect_script: Cow<'static, str>,
+    pub inspect_style: Cow<'static, str>,
     pub rrweb_replay: Cow<'static, str>,
     pub rrweb_style: Cow<'static, str>,
     /// The `@font-face` rules of the icon font.
@@ -64,6 +70,8 @@ impl Default for Assets {
             report_style: view::REPORT_STYLE.into(),
             player_script: view::PLAYER_SCRIPT.into(),
             agent_script: view::AGENT_SCRIPT.into(),
+            inspect_script: view::INSPECT_SCRIPT.into(),
+            inspect_style: view::INSPECT_STYLE.into(),
             rrweb_replay: view::RRWEB_REPLAY.into(),
             rrweb_style: view::RRWEB_STYLE.into(),
             font_faces: view::FONT_FACES.as_str().into(),
@@ -110,6 +118,8 @@ impl Assets {
             report_style: text(REPORT_STYLE)?,
             player_script: text(PLAYER_SCRIPT)?,
             agent_script: text(AGENT_SCRIPT)?,
+            inspect_script: text(INSPECT_SCRIPT)?,
+            inspect_style: text(INSPECT_STYLE)?,
             rrweb_replay: text(RRWEB_REPLAY)?,
             rrweb_style: text(RRWEB_STYLE)?,
             font_faces: view::font_face_rules(&bytes(ICONS)?).into(),

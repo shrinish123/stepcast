@@ -11,10 +11,10 @@ const SOURCE = readFileSync(new URL('../../templates/report.js', import.meta.url
 const part = SOURCE.slice(SOURCE.indexOf('// <player-helpers>'), SOURCE.indexOf('// </player-helpers>'));
 const helpers = {};
 vm.runInNewContext(
-  `${part}; Object.assign(out, { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment, nextStep, prevStep, chainedBack, stepsOf, leadInStep, readerSeek });`,
+  `${part}; Object.assign(out, { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment, nextStep, prevStep, chainedBack, stepsOf, leadInStep, readerSeek, firstMedia });`,
   { out: helpers, URL, URLSearchParams, String, Number, Math, Array },
 );
-const { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment, nextStep, prevStep, chainedBack, stepsOf, leadInStep, readerSeek } = helpers;
+const { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment, nextStep, prevStep, chainedBack, stepsOf, leadInStep, readerSeek, firstMedia } = helpers;
 
 /** A focused element that matches `selectors` (a list of what closest() finds). */
 const focused = (...selectors) => ({
@@ -285,4 +285,18 @@ test('a video seek is the reader\'s only when it lands somewhere the report did 
   asked = 4.124;
   assert.equal(readerSeek(asked, 4.124), false);
   assert.equal(readerSeek(asked, 2.6), true, 'the video\'s own controls, elsewhere');
+});
+
+test('the video opens first when there is one; the replay otherwise', () => {
+  assert.equal(firstMedia(['replay', 'shots', 'video']), 'video');
+  assert.equal(firstMedia(['replay', 'shots']), 'replay');
+  assert.equal(firstMedia(['shots']), 'shots');
+  assert.equal(firstMedia([]), null);
+});
+
+test('I inspects the replay, from the player; never with a modifier', () => {
+  assert.equal(shortcut(key('i'), true), 'inspect');
+  assert.equal(shortcut(key('I'), true), 'inspect');
+  assert.equal(shortcut(key('i'), false), null, 'typing in a pane or a field');
+  assert.equal(shortcut(key('i', focused(), { metaKey: true }), true), null);
 });

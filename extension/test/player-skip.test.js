@@ -127,7 +127,7 @@ function fakeVideo(panel, duration = LENGTH / 1000) {
 }
 
 /** Both scripts on a fake page with the bench's steps; resolves to their handles once the replay has started. */
-async function page({ steps = STEPS, videoLength } = {}) {
+async function page({ steps = STEPS, videoLength, open = 'replay' } = {}) {
   Replayer.last = null;
   // The Steps pane, whose rows the report marks: .current on the row the player is at.
   const list = element({ parentElement: element() });
@@ -192,7 +192,8 @@ async function page({ steps = STEPS, videoLength } = {}) {
   const context = vm.createContext({
     document,
     window: { innerHeight: 900, scrollX: 0, scrollY: 0, matchMedia: () => ({ matches: false }), addEventListener() {}, dispatchEvent() {}, scrollTo() {} },
-    location: new URL('file:///s/report.html'),
+    // The video opens first; these tests are about the replay unless they say so.
+    location: new URL(`file:///s/report.html${open ? `?media=${open}` : ''}`),
     history: { state: null, replaceState() {} },
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     navigator: {},
@@ -253,7 +254,7 @@ async function page({ steps = STEPS, videoLength } = {}) {
   const showVideo = () => switcher.fire('click', { target: { closest: () => tabs[1] } });
   /** The index of the row marked current in the Steps pane, or -1. */
   const current = () => rows.findIndex((row) => row.classes.has('current'));
-  return { stepcast: context.window.stepcast, replayer, video, videoPanel, rows, press, playTo, drag, caption, showVideo, current };
+  return { stepcast: context.window.stepcast, replayer, video, videoPanel, replay, rows, press, playTo, drag, caption, showVideo, current };
 }
 
 test('a row click plays the replay from a second before its step: the caption already says it, and → and ← go from it', async () => {
@@ -360,4 +361,16 @@ test('on the video, the seek that finds its length is not taken for the reader\'
   p.video.finishSeek();
   assert.equal(Math.round(p.video.currentTime * 1000), 2108);
   assert.equal(p.current(), 1, 'the row chosen, not the last row at that moment');
+});
+
+test('with a video and a replay, the video opens first and the replay waits a click away', async () => {
+  const p = await page({ open: null });
+  assert.equal(p.videoPanel.hidden, false, 'the video in sight');
+  assert.equal(p.replay.hidden, true, 'the replay behind its tab');
+  // A row click plays the video, and only moves the replay to the moment, paused.
+  p.stepcast.seek(3115);
+  p.video.finishSeek();
+  assert.equal(p.replayer.isPlaying(), false, 'the replay is not played');
+  assert.equal(Math.round(p.replayer.t), 3115, 'the replay waits at the step');
+  assert.equal(Math.round(p.video.currentTime * 1000), 3115, 'the video is at the step');
 });

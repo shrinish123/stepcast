@@ -248,3 +248,19 @@ test('details take U+0085 and U+FEFF for spaces, as the host does', () => {
   const cut = messages.details('s', 1, { description: `${'a\u0085'.repeat(4000)}${'b'.repeat(40)}` });
   assert.ok(!cut.description.includes('b'), 'cut where U+0085 is, between words');
 });
+
+test('a step element’s style keeps only the listed properties and a box of four numbers', () => {
+  const sent = messages.step('s', {
+    kind: 'click',
+    element: { tag: 'a', replayId: 9, style: { computed: { color: 'red', 'background-image': 'url(x)', content: '"hi"', 'font-size': 'x'.repeat(500) }, rect: [1, 2, 3, Number.NaN] } },
+    url: 'https://a.test/',
+    t: 1,
+  });
+  assert.equal(sent.element.replayId, 9);
+  assert.deepEqual(Object.keys(sent.element.style.computed), ['font-size', 'color']);
+  assert.equal(sent.element.style.computed['font-size'].length, 200);
+  assert.equal(sent.element.style.rect, undefined, 'a box with a NaN is left out');
+  const plain = messages.step('s', { kind: 'click', element: { tag: 'a', replayId: -1, style: 'x' }, url: 'https://a.test/', t: 1 });
+  assert.equal(plain.element.replayId, undefined);
+  assert.equal(plain.element.style, undefined);
+});

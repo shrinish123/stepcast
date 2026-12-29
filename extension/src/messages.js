@@ -23,7 +23,7 @@
  * host (the worker's hello is old), and from this version on also by the
  * page scripts, whose messages carry their copy (see background.js).
  */
-export const PROTOCOL = 10;
+export const PROTOCOL = 11;
 
 export const STEP_KINDS = Object.freeze(['click', 'input', 'submit', 'navigate']);
 
@@ -200,11 +200,33 @@ export function step(session, { kind, element, url, t, value, navigation, source
   };
   // Which element of which document it was: only compared, to fold repeats.
   if (Number.isSafeInteger(source.ordinal) && source.ordinal > 0) message.element.ordinal = source.ordinal;
+  // Its node in the replay, and how it was styled and placed (content/steps.js).
+  if (Number.isSafeInteger(source.replayId) && source.replayId > 0) message.element.replayId = source.replayId;
+  const style = stepStyle(source.style);
+  if (style) message.element.style = style;
   if (kind === 'navigate') {
     message.navigation = NAVIGATIONS.includes(navigation) ? navigation : 'open';
     if (NAVIGATION_SOURCES.includes(how)) message.source = how;
   }
   return message;
+}
+
+/** The computed properties a step's element may carry (STEP_STYLE_PROPERTIES in src/protocol.rs). */
+export const STEP_STYLE_PROPERTIES = Object.freeze([
+  'display', 'position', 'width', 'height', 'margin', 'padding', 'font-family', 'font-size',
+  'font-weight', 'line-height', 'color', 'background-color', 'z-index', 'visibility', 'opacity', 'overflow',
+]);
+const MAX_STYLE_VALUE = 200;
+
+/** A step element's style as content/steps.js reported it: the listed properties and a box of four finite numbers; null for anything else. */
+function stepStyle(style) {
+  if (!style || typeof style !== 'object' || !style.computed || typeof style.computed !== 'object') return null;
+  const computed = {};
+  for (const name of STEP_STYLE_PROPERTIES) {
+    if (typeof style.computed[name] === 'string') computed[name] = style.computed[name].slice(0, MAX_STYLE_VALUE);
+  }
+  const rect = Array.isArray(style.rect) && style.rect.length === 4 && style.rect.every(Number.isFinite) ? style.rect : null;
+  return { computed, ...(rect ? { rect } : {}) };
 }
 
 export function mark(session, t, note) {

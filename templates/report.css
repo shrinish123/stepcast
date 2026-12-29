@@ -254,10 +254,13 @@
   :root[data-pane="steps"] .devtools > .panel:not(#steps),
   :root[data-pane="console"] .devtools > .panel:not(#console),
   :root[data-pane="network"] .devtools > .panel:not(#network),
-  :root[data-pane="info"] .devtools > .panel:not(#info) { display: none; }
+  :root[data-pane="info"] .devtools > .panel:not(#info),
+  :root[data-pane="inspect"] .devtools > .panel:not(#inspect) { display: none; }
   :root[data-media="replay"] .media:has(> .media-switch) > .panel:not(#replay),
   :root[data-media="video"] .media:has(> .media-switch) > .panel:not(#video),
-  :root[data-media="shots"] .media:has(> .media-switch) > .panel:not(#shots) { display: none; }
+  :root[data-media="shots"] .media:has(> .media-switch) > .panel:not(#shots),
+  :root[data-media="first"] .media:has(> .media-switch):has(> #video) > .panel:not(#video),
+  :root[data-media="first"] .media:has(> .media-switch):not(:has(> #video)) > .panel:not(#replay) { display: none; }
   /* A link to a pane focuses it, for keyboards; its tab already shows which. */
   :root.scripted .devtools > .panel:focus, .info-group:focus { outline: none; }
   :root.scripted .devtools > .panel > .panel-header { position: sticky; top: 0; z-index: 2; background: var(--color-surface-container); }

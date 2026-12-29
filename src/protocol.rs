@@ -55,8 +55,9 @@ pub type RequestId = u64;
 /// `custom` reports of the page's own logs and events (which the extension
 /// sends on as `Runtime.consoleAPICalled` events marked `stepcast.custom`),
 /// the `posts` question their content script asks, and `ordinal` to a
-/// step's element.
-pub const PROTOCOL: u32 = 10;
+/// step's element; 11 added `replayId` and `style` to a step's element (its
+/// node in the replay, and its computed style and box).
+pub const PROTOCOL: u32 = 11;
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
@@ -771,7 +772,48 @@ pub struct Element {
     /// compared, so identical steps fold only when they acted on one element.
     #[serde(skip_serializing_if = "is_zero")]
     pub ordinal: u64,
+    /// The element's node id in the page replay (rrweb's), 0 when not said:
+    /// the report's inspector finds the element in the replay by it.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub replay_id: u64,
+    /// How the element was styled and where it was when the step was taken,
+    /// for the inspector to compare the replay with; `None` when not said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style: Option<StepStyle>,
 }
+
+/// The [`STEP_STYLE_PROPERTIES`] of a step's element as the page computed
+/// them, and its border box in the page's CSS pixels.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct StepStyle {
+    /// Property name to computed value; only the names listed are kept.
+    pub computed: std::collections::BTreeMap<String, String>,
+    /// x, y, width, height, from the top left of the viewport.
+    pub rect: Option<[f64; 4]>,
+}
+
+/// The computed properties recorded with each step's element (the
+/// extension's content/steps.js sends these and no more). Background images
+/// are not among them: their URLs may hold what the step must not.
+pub const STEP_STYLE_PROPERTIES: [&str; 16] = [
+    "display",
+    "position",
+    "width",
+    "height",
+    "margin",
+    "padding",
+    "font-family",
+    "font-size",
+    "font-weight",
+    "line-height",
+    "color",
+    "background-color",
+    "z-index",
+    "visibility",
+    "opacity",
+    "overflow",
+];
 
 /// One line of a session's `events.jsonl`, written after redaction.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]

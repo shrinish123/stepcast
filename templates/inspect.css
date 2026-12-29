@@ -1,0 +1,68 @@
+  /* ── The replay's element inspector (inspect.js): the glass over the
+     replay while Inspect is on, the box-model outline and its label, and
+     the Inspect pane. The outline's colours are the box model's usual
+     ones: content blue, padding green, border yellow, margin orange. ── */
+  .inspect-layer { position: absolute; inset: 0; z-index: 2; cursor: crosshair; touch-action: none; }
+  .inspect-box[hidden] { display: none; }
+  .inspect-box > div { position: absolute; left: 0; top: 0; box-sizing: border-box; pointer-events: none; border-style: solid; border-color: transparent; will-change: transform; }
+  .inspect-margin { border-color: rgba(246, 178, 107, 0.6) !important; }
+  .inspect-border { border-color: rgba(255, 229, 153, 0.7) !important; }
+  .inspect-padding { border-color: rgba(147, 196, 125, 0.55) !important; }
+  .inspect-content { background: rgba(111, 168, 220, 0.55); }
+  .inspect-box.pinned .inspect-content { outline: 1px solid rgba(37, 99, 235, 0.9); }
+  .inspect-box > .inspect-label { width: auto !important; height: auto !important; max-width: calc(100% - 8px); padding: 2px 6px; border: 0; border-radius: 4px; font: 11px/16px var(--font-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #f8fafc; background: rgba(15, 23, 42, 0.92); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3); }
+  .inspect-box:not(.pinned) + .inspect-box.pinned > .inspect-label { opacity: 0.85; }
+  .replay-inspect[aria-pressed="true"] { color: var(--color-on-surface); background: var(--color-surface-container-high); }
+
+  .inspect-root { display: flex; flex-direction: column; min-height: 0; }
+  .inspect-root > .empty { margin: 0; padding: 16px var(--space-panel-x, 16px); }
+  .inspect-toolbar { gap: 4px; }
+  .inspect-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .inspect-title code { font-size: 12.5px; }
+  .dt-spacer { flex: 1; }
+  .inspect-body { padding: 4px 16px 16px; }
+  .inspect-body code, .inspect-kv dd.mono { font-family: var(--font-mono); font-size: 12px; }
+  .inspect-notice { margin: 8px 0; padding: 8px 12px; border-radius: var(--radius-md); color: var(--color-on-surface); background: var(--color-surface-container-high); font-size: 13px; }
+  .inspect-notice summary { cursor: pointer; }
+  .inspect-notice ul { margin: 6px 0 0; padding-left: 18px; }
+  .inspect-notice li { overflow-wrap: anywhere; }
+  .inspect-recorded-note { margin: 8px 0; color: var(--color-on-surface-variant); font-size: 13px; }
+  .inspect-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 0; margin: 10px 0 6px; font: 12px/18px var(--font-mono); }
+  .inspect-crumb { font: inherit; color: var(--color-on-surface-variant); background: none; border: 0; padding: 0 2px; border-radius: 3px; cursor: pointer; max-width: 22ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .inspect-crumb:hover, .inspect-crumb.current { color: var(--color-on-surface); background: var(--color-surface-container-high); }
+  .inspect-tree { max-height: 280px; overflow: auto; padding: 4px 0; border: 1px solid var(--color-outline-variant); border-radius: var(--radius-md); }
+  .inspect-line { display: block; padding: 0 8px; white-space: nowrap; cursor: pointer; }
+  .inspect-line:hover { background: var(--color-surface-container-high); }
+  .inspect-node.current > .inspect-line { background: color-mix(in srgb, var(--color-primary) 16%, transparent); }
+  .inspect-line:focus-visible { outline: 2px solid var(--color-outline); outline-offset: -2px; }
+  .inspect-tag { color: var(--color-on-surface-variant); }
+  .inspect-text { color: var(--color-on-surface); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .inspect-copies { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 4px; }
+  .inspect-copy { display: inline-flex; align-items: center; gap: 4px; }
+  .inspect-copy .icon { font-size: 16px; }
+  .inspect-section > summary { font-size: 13px; }
+  .inspect-kv { margin-top: 4px; }
+  .inspect-filter { display: block; max-width: none; width: 100%; margin: 4px 0 8px; }
+  .inspect-styles tr.differs th, .inspect-styles tr.differs td { color: var(--color-error); }
+  .inspect-recorded { color: var(--color-error); font-size: 12px; }
+  .inspect-rule { padding: 6px 0; }
+  .inspect-rule + .inspect-rule { border-top: 1px solid var(--color-outline-variant); }
+  .inspect-rule-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; margin-bottom: 2px; }
+  .inspect-selector { overflow-wrap: anywhere; }
+  .inspect-source { font-size: 12px; overflow-wrap: anywhere; }
+  .inspect-textcontent { margin: 4px 0; }
+  .inspect-at { margin: 6px 0 0; font-size: 12px; }
+
+  .inspect-boxmodel { margin: 6px 0; font: 11px/14px var(--font-mono); text-align: center; }
+  .inspect-bm { position: relative; padding: 18px 26px; border: 1px dashed var(--color-outline); border-radius: 2px; }
+  .inspect-bm-margin { background: rgba(246, 178, 107, 0.22); }
+  .inspect-bm-border { background: rgba(255, 229, 153, 0.3); border-style: solid; }
+  .inspect-bm-padding { background: rgba(147, 196, 125, 0.25); }
+  .inspect-bm-content { padding: 6px 4px; background: rgba(111, 168, 220, 0.3); border: 1px solid var(--color-outline); }
+  .inspect-bm > span { position: absolute; color: var(--color-on-surface-variant); }
+  .inspect-bm-name { left: 4px; top: 2px; font-size: 10px; }
+  .inspect-bm-top { top: 2px; left: 0; right: 0; }
+  .inspect-bm-bottom { bottom: 2px; left: 0; right: 0; }
+  .inspect-bm-left { left: 4px; top: 50%; transform: translateY(-50%); }
+  .inspect-bm-right { right: 4px; top: 50%; transform: translateY(-50%); }
+  @container (max-width: 360px) { .inspect-bm { padding: 16px 18px; } }

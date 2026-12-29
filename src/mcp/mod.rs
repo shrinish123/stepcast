@@ -12,6 +12,7 @@
 //! stdout carries only MCP messages. Nothing here prints; errors that end the
 //! server go to stderr through `main`.
 
+mod element;
 mod har;
 pub(crate) mod session_view;
 mod tools;

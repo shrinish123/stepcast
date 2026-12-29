@@ -466,8 +466,16 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
     // One column beside the steps holds both, with a switch between them.
     assert_eq!(html.matches(r#"<div class="with-media">"#).count(), 1);
     assert!(html.contains(r#"<main class="has-media">"#));
-    assert!(html.contains(r#"<section class="media" id="media" aria-label="Replay and video">"#));
+    assert!(html.contains(r#"<section class="media" id="media" aria-label="Video and replay">"#));
     assert!(html.contains(r#"<div class="media-switch" role="tablist""#));
+    // Video first: its tab comes first and is the one selected; the replay is a click away.
+    let video_tab = html
+        .find(r#"id="media-tab-video" aria-controls="video" aria-selected="true">"#)
+        .expect("the video's tab, selected");
+    let replay_tab = html
+        .find(r#"id="media-tab-replay" aria-controls="replay" aria-selected="false" tabindex="-1">"#)
+        .expect("the replay's tab, not selected");
+    assert!(video_tab < replay_tab, "the video's tab first");
     let replay = html.find(r#"<section class="panel replay" id="replay""#).unwrap();
     let video = html
         .find(r#"<section class="panel video-panel" id="video""#)
@@ -481,7 +489,7 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
     assert!(html.contains(r#"data-start="1000""#));
     assert!(html.contains("data-offset=\"250\""));
     assert!(html.contains(r#"data-at="1500""#));
-    assert!(html.contains(r#"aria-label="Show the replay and the video at 1.5s""#));
+    assert!(html.contains(r#"aria-label="Show the video and the replay at 1.5s""#));
     assert!(
         html.contains("What was typed into secret fields"),
         "the Info pane's Replay row"
