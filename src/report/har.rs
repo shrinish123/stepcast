@@ -18,6 +18,10 @@ use std::collections::HashMap;
 
 pub const PAGE_ID: &str = "page_1";
 
+/// The URL a socket open before the recording has in a HAR, which wants
+/// one: its own is unknown, and this one is plainly not real.
+pub const OPENED_BEFORE_URL: &str = "wss://opened-before-recording.invalid/";
+
 /// The HAR document for a recording, as a value (for tests and small
 /// sessions); [`Har`] writes the same document without building it.
 pub fn build(rec: &Recording) -> Value {
@@ -356,6 +360,11 @@ fn entry_with(request: &Request, with_text: bool) -> Value {
         entry["_webSocketMessages"] = websocket_messages(socket);
         if socket.opened_before {
             entry["_webSocketOpenedBefore"] = json!(true);
+            // HAR wants a URI; the socket's own is unknown. `.invalid`
+            // is reserved for names that never resolve (RFC 6761).
+            if request.url.is_empty() {
+                entry["request"]["url"] = json!(OPENED_BEFORE_URL);
+            }
         }
         if let Some(note) = detail.and_then(super::model::socket_note) {
             let mut note = note.trim_end_matches('.').to_owned();

@@ -137,8 +137,9 @@ impl RecordingBuilder {
         match method {
             "Network.webSocketCreated" => self.socket_created(t, params),
             "Network.webSocketWillSendHandshakeRequest" => {
+                // Its times are the recording's, as its end's is: Chrome's
+                // own clock for a socket would not agree with them.
                 if let Some(request) = self.open_request(params) {
-                    request.timing.sent = params["timestamp"].as_f64();
                     // The headers as sent on the wire, cookies included.
                     if let Some(detail) = &mut request.detail {
                         let sent = headers(&params["request"]["headers"]);
@@ -179,7 +180,6 @@ impl RecordingBuilder {
             "Network.webSocketClosed" => {
                 if let Some(mut request) = self.take_open_request(params) {
                     request.finished_at = Some(t);
-                    request.timing.finished = params["timestamp"].as_f64();
                     // Closed before its handshake was answered (a refused
                     // upgrade): failed, with the frame error Chrome gave, if any.
                     let opened_before = request
@@ -507,6 +507,8 @@ mod tests {
             Some("Connection failed")
         );
         assert_eq!(rec.totals.failed_requests, 1);
+        // Its time is the recording's, as the Timing tab's total is.
+        assert_eq!(r.duration(), Some(6.0));
         // With Chrome's text, that is the failure.
         let rec = build(&[
             socket("2", 0.0).remove(0),
@@ -691,7 +693,26 @@ mod tests {
                 .len(),
             2
         );
-        assert_eq!(har["log"]["entries"][0]["_webSocketOpenedBefore"], true);
+        let entry = &har["log"]["entries"][0];
+        assert_eq!(entry["_webSocketOpenedBefore"], true);
+        // HAR wants a URI: a plainly unreal one, `scheme://host/`.
+        let url = entry["request"]["url"].as_str().unwrap();
+        assert_eq!(url, crate::report::har::OPENED_BEFORE_URL);
+        let rest = url.strip_prefix("wss://").unwrap();
+        let (host, path) = rest.split_once('/').unwrap();
+        assert!(
+            host.ends_with(".invalid")
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        );
+        assert_eq!(path, "");
+        assert!(
+            entry["comment"]
+                .as_str()
+                .unwrap()
+                .contains("open before the recording began")
+        );
         // Still open at the stop, it counts as open, not pending.
         let rec = build(&[frame(1.0, "early", true, "hi")]);
         assert_eq!(rec.totals.pending_requests, 0);

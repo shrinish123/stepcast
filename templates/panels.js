@@ -1111,7 +1111,7 @@
         entry,
         index: i,
         url,
-        name: url ? `${last || url.host}${url.search}` : entry.request.url || (row.ws?.before ? 'Socket opened before recording' : ''),
+        name: row.ws?.before ? 'Socket opened before recording' : url ? `${last || url.host}${url.search}` : entry.request.url,
         site: url ? site(url.hostname) : '',
         status: entry.response.status,
         duration: row.dur ?? (row.end !== null ? row.end - row.at : null),
@@ -1495,8 +1495,9 @@
       });
       const action = (name, label, text, done) => iconButton(name, label, () => copy(typeof text === 'function' ? text() : text, done));
       const actions = el('div', { class: 'dt-actions', role: 'group', 'aria-label': 'Copy' },
-        action('link', 'Copy URL', entry.request.url, 'URL copied'),
-        el('button', { type: 'button', class: 'button sm dt-curl', onclick: (event) => { event.stopPropagation(); copy(curlCommand(entry), 'cURL command copied'); } }, 'Copy cURL'),
+        // A socket open before the recording has no address to copy.
+        row.ws?.before ? null : action('link', 'Copy URL', entry.request.url, 'URL copied'),
+        row.ws?.before ? null : el('button', { type: 'button', class: 'button sm dt-curl', onclick: (event) => { event.stopPropagation(); copy(curlCommand(entry), 'cURL command copied'); } }, 'Copy cURL'),
         entry.response.content?.text !== undefined ? action('data-object', 'Copy response', () => entry.response.content.text, 'Response copied') : null,
         entry.request.headers.length ? action('list', 'Copy request headers', () => entry.request.headers.map((h) => `${h.name}: ${h.value}`).join('\n'), 'Request headers copied') : null,
         close);
@@ -1551,7 +1552,7 @@
           : row.state === 'pending' ? 'pending: no response while recording' : row.state === 'open' ? 'open: the socket was open before the recording began'
             : `${r.status} ${entry.response.statusText ?? ''}`.trim();
         out.push(section('General', general([
-          ['Request URL', entry.request.url + (row.urlCut ? ' … (cut short)' : '')],
+          ['Request URL', row.ws?.before ? '' : entry.request.url + (row.urlCut ? ' … (cut short)' : '')],
           ['Request method', entry.request.method],
           ['Status code', el('span', { class: `dt-status ${row.bad ? 'bad' : row.state}` }, statusLine)],
           ['Remote address', entry.serverIPAddress ?? ''],
