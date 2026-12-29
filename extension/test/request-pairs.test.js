@@ -265,3 +265,21 @@ test("a WebSocket's opening the early log sees once both record is left to the d
   pairs.add(EARLY, socket('w0'), true);
   assert.equal(sent.filter((m) => m.params.requestId === 'w0').length, 0, 'held as any start');
 });
+
+test("extra info the debugger sends before a start it never sent (its first hop came before the tab joined) does not keep its later hops from pairing", () => {
+  const { clock, pairs, starts } = setup();
+  const began = clock.time;
+  // The first hop only the early log sent: the debugger's came before the joining.
+  pairs.add(EARLY, start('w1', 'https://a.test/self', { wall: began - 1, t: began - 1 }), true);
+  pairs.add(DEBUGGER, { type: 'cdp', method: 'Network.responseReceivedExtraInfo', params: { requestId: 'd1', headers: { a: 'b' } } });
+  clock.advance(HOLD_MS);
+  for (let hop = 1; hop <= 4; hop += 1) {
+    clock.advance(2);
+    pairs.add(DEBUGGER, start('d1', 'https://a.test/self', { redirect: true, wall: clock.time }));
+    pairs.add(EARLY, start('w1', 'https://a.test/self', { redirect: true, wall: clock.time }));
+  }
+  pairs.add(DEBUGGER, end('d1'));
+  pairs.add(EARLY, end('w1'));
+  clock.advance(VERDICT_MS);
+  assert.equal(starts().length, 5);
+});

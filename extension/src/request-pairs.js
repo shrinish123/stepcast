@@ -24,8 +24,8 @@
 // Twins are paired one to one, the oldest first. One of the pair is set
 // aside: the early log's, unless the early log sent part of that request
 // already (a redirect whose first hops only it saw): then the debugger's. A
-// copy that sent anything already is never set aside; two that both did are
-// not paired. What is set aside waits for the verdict of the debugger's copy:
+// copy that sent a start already (a row in the report) is never set aside;
+// two that both did are not paired. What is set aside waits for the verdict of the debugger's copy:
 // if Chrome says a service worker or its memory cache answered it
 // (`fromServiceWorker`, Network.requestServedFromCache), webRequest cannot
 // have seen it, so the two were different requests, and the copy set aside
@@ -63,6 +63,8 @@ function unseenByWebRequest(message) {
 }
 
 /** Whether a message ends its request. */
+/** Whether `message` is of a WebSocket the debugger reports: a row of its own. */
+const isSocketEvent = (message) => message.method?.startsWith('Network.webSocket') ?? false;
 /** Whether `message` starts a WebSocket's opening (webRequest's type `websocket`). */
 const isSocketStart = (message) => message.method === 'Network.requestWillBeSent' && message.params?.type === 'WebSocket';
 const ends = (message) => message.method === 'Network.loadingFinished' || message.method === 'Network.loadingFailed';
@@ -315,7 +317,10 @@ export class RequestPairs {
   }
 
   pass(request, message) {
-    request.sent = true;
+    // Only a start makes a row of the request (the host keeps other events
+    // of a request it has no row of aside, unshown: extra info Chrome sends
+    // before the start, events of a start sent before the tab joined).
+    if (message.method === 'Network.requestWillBeSent' || isSocketEvent(message)) request.sent = true;
     this.send(message);
   }
 
