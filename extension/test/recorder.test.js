@@ -1464,7 +1464,8 @@ const REFUSED = 'Cannot access a chrome-extension:// URL of different extension'
 /** Sends a chrome.webRequest event to the listeners for `tabId`. */
 function webRequest(name, details) {
   for (const { listener, filter } of fake.webRequest[name] ?? []) {
-    if (filter.tabId === details.tabId) listener(details);
+    // A listener of every tab's (a recording that follows tabs: see listenEarly) hears each.
+    if (filter.tabId === undefined || filter.tabId === details.tabId) listener(details);
   }
 }
 
@@ -4659,6 +4660,12 @@ test("a followed tab's first document request, made before its debugger was on, 
   webRequest('onBeforeRequest', { ...doc, requestId: '102', url: 'https://auth.test/later', type: 'xmlhttprequest' });
   webRequest('onCompleted', { ...doc, requestId: '102', url: 'https://auth.test/later', type: 'xmlhttprequest' });
   assert.equal(host.sent.some((m) => m.params?.request?.url === 'https://auth.test/later'), false);
+  // An unrecorded tab's requests are heard and dropped; once nothing follows tabs, nothing listens.
+  webRequest('onBeforeRequest', { ...doc, tabId: 5, requestId: '201', url: 'https://other.test/' });
+  webRequest('onCompleted', { ...doc, tabId: 5, requestId: '201', url: 'https://other.test/' });
+  assert.equal(JSON.stringify(host.sent).includes('other.test'), false);
+  await recorder.stopAll();
+  assert.equal(webRequestListeners(), 0);
 });
 
 test('a tab that closes before it can join leaves a trace and takes no number; past the limit, tabs are said not recorded', async () => {

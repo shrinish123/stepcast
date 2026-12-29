@@ -116,7 +116,7 @@ import { readEnvironment } from './environment.js';
 import { FieldMask, FieldsUncovered, uncoverTab } from './field-mask.js';
 import * as messages from './messages.js';
 import { FIRST_TAB, scopedSession } from './messages.js';
-import { NetworkLog, isNoiseEvent } from './network-log.js';
+import { EVENTS as WEB_REQUEST_EVENTS, NetworkLog, isNoiseEvent } from './network-log.js';
 import { MAX_ENTRIES, armConsole, consoleEvent, disarmConsole, droppedEvent } from './page-console.js';
 import { RECORDED_EVENTS } from './recorded-events.js';
 import { Navigations } from './navigation.js';
@@ -988,8 +988,10 @@ export class Recorder {
     chrome.webNavigation?.onCreatedNavigationTarget?.addListener((details) => this.onTabOpened(details));
     // The same tab, told of sooner: its requests are taken from then on (see takeEarly).
     chrome.tabs.onCreated?.addListener((tab) => this.onTabCreated(tab));
-    /** Tabs opened by recorded tabs whose requests are taken until they join, by tab id. */
+    /** Tabs opened by recorded tabs whose requests are taken until they join, by tab id (see takeEarly). */
     this.early = new Map();
+    /** The listeners of every tab's requests, while a recording follows tabs (see listenEarly). */
+    this.earlyListeners = null;
     this.ready = Promise.all([Recorder.releaseOrphanedTabs(this.timeouts.script), video.closeOrphans()]);
   }
 
@@ -1096,6 +1098,8 @@ export class Recorder {
       this.starting.delete(tab.id);
     }
     // The host has its answer; nothing from here on throws.
+    // The tabs it opens have their first requests taken from the moment Chrome names them.
+    if (session.recording.follow) this.listenEarly();
     // A popup comes to the front as it opens, before it joined.
     if (session.followed) this.noteFront(tab.id);
     await Promise.all([this.noteEnvironment(session, 'start'), this.injectStepListener(session)]);
@@ -1151,7 +1155,6 @@ export class Recorder {
       return null;
     }
     const early = this.early.get(tabId) ?? this.takeEarly(tabId, details.url);
-    this.early.delete(tabId);
     if (!early.url && typeof details.url === 'string') early.url = details.url;
     return this.joinTab(recording, tabId, source.tabNumber, early);
   }
@@ -1166,11 +1169,9 @@ export class Recorder {
     const source = this.sessions.get(tab?.openerTabId);
     if (!source?.recording?.follow || !Number.isInteger(tab.id) || this.busy(tab.id) || this.early.has(tab.id)) return;
     const early = this.takeEarly(tab.id, tab.pendingUrl ?? (tab.url === 'about:blank' ? '' : tab.url));
-    this.early.set(tab.id, early);
+    // One that never joins has what was taken of it dropped, unsent.
     setTimeout(() => {
-      if (this.early.get(tab.id) !== early) return;
-      this.early.delete(tab.id);
-      early.log.stop();
+      if (!early.session && this.early.get(tab.id) === early) this.dropEarly(tab.id, early);
     }, EARLY_MS);
   }
 
@@ -1193,8 +1194,70 @@ export class Recorder {
         early.events.push([t, method, params]);
       }
     });
-    early.log.start();
+    // Handed its events by the listener of every tab's (see listenEarly), there before the tab was.
+    early.log.start({ listen: false });
+    this.early.get(tabId)?.log.stop();
+    this.early.set(tabId, early);
     return early;
+  }
+
+  /**
+   * Listens to every tab's requests while a recording follows tabs, so a tab
+   * one of its tabs opens has its first requests taken: one that starts
+   * listening for its own tab only when Chrome names it starts too late, as
+   * a popup's first request comes within milliseconds. Each request goes to
+   * the tab's early log (see takeEarly), if it has one; any other tab's is
+   * dropped at once, and nothing of it is kept.
+   */
+  listenEarly() {
+    if (this.earlyListeners) return;
+    this.earlyListeners = [];
+    for (const [name, extra] of WEB_REQUEST_EVENTS) {
+      const listener = (details) => this.onEarlyRequest(name, details);
+      try {
+        chrome.webRequest[name].addListener(listener, { urls: ['<all_urls>'] }, extra.length > 0 ? extra : undefined);
+        this.earlyListeners.push([name, listener]);
+      } catch {
+        // No webRequest: a followed tab's requests are taken once its debugger is on.
+      }
+    }
+  }
+
+  /** Stops listening to every tab's requests, once no recording follows tabs and no tab is being taken. */
+  unlistenEarly() {
+    if (!this.earlyListeners || this.early.size > 0) return;
+    const following = [...this.sessions.values()].some((session) => !session.followed && session.recording?.follow && !session.stopping);
+    if (following) return;
+    for (const [name, listener] of this.earlyListeners) {
+      try {
+        chrome.webRequest[name].removeListener(listener);
+      } catch {
+        // Gone with the permission.
+      }
+    }
+    this.earlyListeners = null;
+  }
+
+  /** A request event of any tab, while a recording follows tabs: to its tab's early log, if it has one. */
+  onEarlyRequest(name, details) {
+    const early = this.early.get(details?.tabId);
+    if (!early) return;
+    early.log.on(name, details);
+    if (early.log.done) this.dropEarly(details.tabId, early);
+  }
+
+  /** The early log of `tabId` takes no more: its debugger, or the tab's own log, does. */
+  earlyDone(tabId, early) {
+    if (!early) return;
+    early.log.stopNew();
+    if (early.log.done) this.dropEarly(tabId, early);
+  }
+
+  /** Forgets the early log of `tabId`, dropping what it follows. */
+  dropEarly(tabId, early) {
+    early.log.stop();
+    if (this.early.get(tabId) === early) this.early.delete(tabId);
+    this.unlistenEarly();
   }
 
   /** Sends the requests a tab made before it joined, as it joins. */
@@ -1246,7 +1309,7 @@ export class Recorder {
       await this.start(tab, null, { join: { recording, opener, early } });
     } catch (error) {
       // Closed already (a sign-in that closes at once), or a page that cannot be recorded (chrome://).
-      early?.log.stop();
+      if (early) this.dropEarly(tabId, early);
       if (this.recordingGoesOn(recording)) this.tabSkipped(recording, early?.url ?? '', error?.message === TABS_FULL ? TABS_FULL : TAB_GONE);
     }
   }
@@ -1537,7 +1600,7 @@ export class Recorder {
       for (const [domain, params] of DOMAINS) {
         await chrome.debugger.sendCommand(session.target, `${domain}.enable`, params);
         // The debugger takes the tab's new requests from here: the early ones end on their own.
-        if (domain === 'Network') session.early?.log.stopNew();
+        if (domain === 'Network') this.earlyDone(session.target.tabId, session.early);
         if (!this.isCurrent(session) || session.debuggerFree) break;
       }
     } catch (error) {
@@ -2902,7 +2965,7 @@ export class Recorder {
       this.post(session, messages.cdp(session.id, Date.now(), method, params));
     });
     session.network.start();
-    session.early?.log.stopNew();
+    this.earlyDone(session.target.tabId, session.early);
     // The load the debugger saw start (often the one that brought the other
     // extension's frame) is a new page when the tab says it arrived.
     session.network.documentRequested(session.documentRequested?.url);
@@ -3288,7 +3351,8 @@ export class Recorder {
     this.sessions.delete(session.target.tabId);
     this.disarmPage(session);
     this.stopWithoutDebugger(session);
-    session.early?.log.stop();
+    if (session.early) this.dropEarly(session.target.tabId, session.early);
+    if (!session.followed) this.unlistenEarly();
     const { recording } = session;
     if (session.followed) {
       // It leaves its recording, which goes on in its other tabs.
