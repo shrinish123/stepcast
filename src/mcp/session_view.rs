@@ -14,7 +14,7 @@ use crate::redact::MASK;
 use crate::report;
 use crate::report::model::{
     ConsoleLevel, ConsoleMessage, ConsoleSource, DETAILED_REQUESTS, Entry, Headers, Recording, Request,
-    Target,
+    Target, repeat_counts,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -435,7 +435,8 @@ pub fn steps(loaded: &Loaded) -> Vec<Value> {
     let mut number = 0;
     // The item index and time of each step, for screenshots that name their step.
     let mut step_items: Vec<(usize, Millis)> = Vec::new();
-    for entry in &loaded.recording.timeline {
+    let repeat_counts = repeat_counts(&loaded.recording.timeline);
+    for (entry, repeats) in loaded.recording.timeline.iter().zip(repeat_counts) {
         let item = match entry {
             Entry::Step {
                 at,
@@ -473,6 +474,10 @@ pub fn steps(loaded: &Loaded) -> Vec<Value> {
                 if let Some(locator) = suggest_locator(element) {
                     item["suggested_locator"] = json!(locator);
                 }
+                // Identical steps in a row are listed each; the first says how many.
+                if repeats > 1 {
+                    item["repeats"] = json!(repeats);
+                }
                 step_items.push((items.len(), *at));
                 item
             }
@@ -482,6 +487,26 @@ pub fn steps(loaded: &Loaded) -> Vec<Value> {
                 "kind": "note",
                 "text": clip(text, MAX_TEXT),
             }),
+            Entry::Event {
+                at,
+                name,
+                data,
+                target,
+            } => {
+                let mut item = json!({
+                    "index": items.len(),
+                    "t_ms": offset(loaded, *at),
+                    "kind": "event",
+                    "name": clip(name, MAX_TEXT),
+                });
+                if !data.is_empty() {
+                    item["data"] = json!(clip(data, MAX_TEXT));
+                }
+                if let Some(target) = target {
+                    item["target"] = target_json(Some(target));
+                }
+                item
+            }
             Entry::Navigation {
                 at,
                 url,
@@ -989,6 +1014,7 @@ pub fn console_row(loaded: &Loaded, index: usize, message: &ConsoleMessage) -> V
         "source": match message.source {
             ConsoleSource::Page => "page",
             ConsoleSource::Exception => "exception",
+            ConsoleSource::Custom => "custom",
             ConsoleSource::Browser => "browser",
             ConsoleSource::Network => "network",
         },

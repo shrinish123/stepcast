@@ -954,27 +954,28 @@ pub fn definitions() -> Vec<ToolDef> {
             description: format!(
                 "Returns what happened, in order: clicks, inputs and submits (with the element's role, \
                  accessible name, test id, id, tag and placeholder, and the value typed, already \
-                 redacted), page changes that were steps of their own, notes and other page \
-                 navigations. A page change no click, input or submit caused (an address typed, back \
+                 redacted), page changes that were steps of their own, notes, other page \
+                 navigations and the page's named events (`event`: `name`, `data`). The first of \
+                 identical steps in a row has `repeats`, their count. A \
+                 page change no click, input or submit caused (an address typed, back \
                  or forward, a reload, a page the app opened by itself) is a step of kind `navigate`, \
-                 with `url` (where it went, after any redirect while its screenshot waited) and \
-                 `navigation`: open, back, forward or reload, and `source` when Chrome said how the \
-                 tab got to a new page (typed, link, form, bookmark, redirect, reload or \
+                 with `url` (where it went, after any redirect) and \
+                 `navigation`: open, back, forward or reload, and `source` when Chrome said how it \
+                 got there (typed, link, form, bookmark, redirect, reload or \
                  back-forward); it has no element, and `via` lists \
-                 the addresses it passed on its way, when a redirect took it on. Other page changes of \
+                 the addresses a redirect passed. Other page changes of \
                  the tab in a row (redirects, route changes a click made) share one navigation item: \
                  `url` is the last page and, when it stands for more than one, `count` says how many \
                  and `first_url` is the first page. t_ms is the time since the session started. \
                  A step (not a note or a `navigation` item) has `step`, its number in the report, from \
-                 1: what a user means by \"step 3\". It differs from `index`, the item's position in \
+                 1: what a user means by \"step 3\". It differs from `index`, the position in \
                  this list, from 0. Pass `step` to start the list at that step, or to get_screenshot \
                  for the screenshot taken after it. \
                  A step may carry `screenshot` (an index for get_screenshot) with `screenshot_wait` (how \
                  long it waited for the page to settle; see get_screenshot), `problems_after` (indexes \
                  of failed requests and console errors that came before the next item; see get_request \
                  and get_console) and `suggested_locator`, a Playwright locator guessed from the \
-                 element (getByTestId, then getByRole with the name, then getByPlaceholder, then \
-                 getByText): a suggestion to check, not a guarantee. {PAGED} {UNTRUSTED_NOTE}"
+                 element (test id, else role and name, placeholder or text): a suggestion to check. {PAGED} {UNTRUSTED_NOTE}"
             ),
             input_schema: object(
                 json!({
@@ -1093,7 +1094,8 @@ pub fn definitions() -> Vec<ToolDef> {
             description: format!(
                 "Lists console messages in time order: index, time, level (debug, log, info, warning, \
                  error), source (page for console.* calls, exception for uncaught errors, browser, or \
-                 network for failed loads already listed by get_network), text and target: null for \
+                 network for failed loads already listed by get_network, custom for what the page added \
+                 itself for stepcast), text and target: null for \
                  the tab's own page, else the frame on another site or the worker that logged it, \
                  {{type, origin}}, type being iframe, worker, service_worker or shared_worker. `level` keeps that \
                  level and the more severe ones: \"error\" gives only errors. {PAGED} {UNTRUSTED_NOTE}"
