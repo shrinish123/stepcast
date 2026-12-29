@@ -353,8 +353,9 @@ fn card_windows(bytes: &[u8], groups: &[Range<usize>], starts: usize, spans: &mu
         }
         // Groups of at least 4 digits in another way, with one kind of
         // separator throughout (spaces and dashes count as one) and no
-        // decimal number next to them.
-        if fraction {
+        // decimal number next to them: not after a `.` (`.5` is a number in
+        // SVG and CSS), nor before a `.` and a digit.
+        if fraction || (group.start > 0 && bytes[group.start - 1] == b'.') {
             continue;
         }
         let mut total = 0;
