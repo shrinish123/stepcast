@@ -602,10 +602,9 @@ export class FieldMask {
    * Runs `capture` with the fields of `tabId` covered whose values the host
    * would mask in a step (and those not known in time), and uncovers them
    * after, however it ends. Each capture has a covering of its own, read
-   * and asked about afresh: one that overlaps another neither waits for it
-   * nor takes its answers, and a field shows only where every covering in
-   * leaves it out. A page that cannot be scripted (a chrome:// page) or
-   * does not answer in time is captured as it is.
+   * and asked about afresh, and the captures of a tab take turns. A page
+   * that cannot be scripted (a chrome:// page) or does not answer in time
+   * is captured as it is.
    *
    * With `waitForPaint`, the capture also waits (briefly) for a frame painted
    * with the fields covered: chrome.tabs.captureVisibleTab takes the last
@@ -618,7 +617,11 @@ export class FieldMask {
    * @template T
    * @param {number} tabId
    * @param {() => Promise<T>} capture
-   * @param {{waitForPaint?: boolean, required?: boolean}} [options]
+   * @param {object} [options]
+   * @param {boolean} [options.waitForPaint] wait for a frame painted with the fields covered (see above)
+   * @param {boolean} [options.required] reject with a FieldsUncovered rather than capture a page whose fields could not be covered
+   * @param {() => boolean} [options.stale] true once a later step overtook this step's capture: it is then not taken (checked at its turn, before and after the capture)
+   * @param {number} [options.classifyMs] how long to wait for the host's answer, at most classifyTimeoutMs: fields not answered for by then stay covered
    * @returns {Promise<T>}
    */
   async around(tabId, capture, options = {}) {
