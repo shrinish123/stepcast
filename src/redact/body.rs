@@ -21,6 +21,12 @@ impl Redactor {
         if self.off {
             return body.to_string();
         }
+        self.guarded(|r| r.body_redacted(body, content_type))
+    }
+
+    /// [`Redactor::redact_body`] inside its guard, for the passes that read one
+    /// on the way.
+    pub(super) fn body_redacted(&mut self, body: &str, content_type: Option<&str>) -> String {
         let content_type = content_type.unwrap_or("");
         let lower_type = content_type.to_ascii_lowercase();
         let trimmed = body.trim();
@@ -41,7 +47,7 @@ impl Redactor {
         }
         if lower_type.contains("x-www-form-urlencoded") {
             // Form bodies are compared trimmed: a trailing newline carries nothing.
-            return self.redact_query(trimmed);
+            return self.query_redacted(trimmed);
         }
         let looks_like_form = trimmed.contains('=') && !trimmed.chars().any(char::is_whitespace);
         if looks_like_form && !lower_type.contains("json") {
@@ -50,12 +56,21 @@ impl Redactor {
             // the text passes read it first, then the form rules. Both read
             // it as one entry ([`Redactor::entry`]), so the form rules read
             // what the text passes made of it as they always did.
-            return self
-                .entry(trimmed, |r, text| {
-                    let text = r.redact_text(text);
-                    Some(r.redact_query(&text))
-                })
-                .unwrap_or_else(|| trimmed.to_string());
+            let entry = self.mode == super::Reading::Entry;
+            let stages = |r: &mut Self, text: &str| {
+                let text = r.redact_text(text);
+                Some(r.query_redacted(&text))
+            };
+            let out = match entry {
+                true => self.with_additions(trimmed, stages),
+                false => self.entry(trimmed, stages),
+            }
+            .unwrap_or_else(|| trimmed.to_string());
+            // Encoded secrets in the paths of its URLs, last.
+            return match entry {
+                true => self.encoded_paths_in_text_changed(&out).unwrap_or(out),
+                false => out,
+            };
         }
         self.redact_text(body)
     }
@@ -129,8 +144,12 @@ impl Redactor {
         } else if self.nesting >= MAX_NESTING {
             out.push_str(&self.mask_only(content));
         } else {
+            // One layer deeper, which bounds the depth; a part, so it is
+            // read as a body ([`Redactor::opened_inside`]).
             self.nesting += 1;
-            let redacted = self.redact_body(content, part.content_type.as_deref());
+            self.parts += 1;
+            let redacted = self.body_redacted(content, part.content_type.as_deref());
+            self.parts -= 1;
             self.nesting -= 1;
             out.push_str(&redacted);
         }
