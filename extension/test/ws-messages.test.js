@@ -9,7 +9,7 @@ import vm from 'node:vm';
 const source = readFileSync(new URL('../../templates/panels.js', import.meta.url), 'utf8');
 const part = source.slice(source.indexOf('// <ws-messages>'), source.indexOf('// </ws-messages>'));
 const context = {};
-vm.runInNewContext(`${part}; this.socketMessages = socketMessages; this.filterMessages = filterMessages; this.WS_DIRECTIONS = WS_DIRECTIONS; this.preciseClock = preciseClock; this.socketIoParts = socketIoParts;`, context);
+vm.runInNewContext(`${part}; this.socketMessages = socketMessages; this.filterMessages = filterMessages; this.WS_DIRECTIONS = WS_DIRECTIONS; this.preciseClock = preciseClock; this.socketIoParts = socketIoParts; this.requestAddress = requestAddress;`, context);
 const plain = (value) => JSON.parse(JSON.stringify(value));
 const socketMessages = (...args) => plain(context.socketMessages(...args));
 const filterMessages = (...args) => plain(context.filterMessages(...args));
@@ -59,4 +59,11 @@ test('message times have milliseconds, and Socket.IO heads come off for the tree
   assert.deepEqual(plain(context.socketIoParts('40/chat,{"token":"x"}')), ['40/chat,', '{"token":"x"}']);
   assert.equal(context.socketIoParts('{"type":"ping"}'), null);
   assert.equal(context.socketIoParts('hello'), null);
+});
+
+test('a socket open before the recording is listed with no address, so no placeholder domain shows', () => {
+  const entry = { request: { url: 'wss://opened-before-recording.invalid/' } };
+  assert.equal(context.requestAddress(entry, { ws: { before: true } }), '');
+  assert.equal(context.requestAddress({ request: { url: 'wss://rt.app.test/live' } }, { ws: { before: false } }), 'wss://rt.app.test/live');
+  assert.equal(context.requestAddress({ request: { url: 'https://app.test/api' } }, {}), 'https://app.test/api');
 });

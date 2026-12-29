@@ -1070,6 +1070,14 @@
     return messages.filter((m) => (direction === 'all' || m.kind === direction || m.kind === 'error')
       && (!q || (m.data ?? m.preview).toLowerCase().includes(q)));
   }
+  /**
+   * The address a request's row is listed by. A socket open before the
+   * recording has none: its HAR URL is only a placeholder
+   * (`wss://opened-before-recording.invalid/`), so its domain stays blank.
+   */
+  function requestAddress(entry, row) {
+    return row.ws?.before ? '' : entry.request.url;
+  }
   // </ws-messages>
 
   /** The icon at the start of a request's row, by its kind. */
@@ -1103,7 +1111,7 @@
     const pageSite = site(parseUrl(data.page)?.hostname ?? '');
     const requests = data.rows.map((row, i) => {
       const entry = entries[i] ?? { request: { headers: [] }, response: { headers: [], content: {} } };
-      const url = parseUrl(entry.request.url);
+      const url = parseUrl(requestAddress(entry, row));
       const path = url ? url.pathname : entry.request.url;
       const last = url ? (path.split('/').filter(Boolean).pop() ?? '') : '';
       return {
