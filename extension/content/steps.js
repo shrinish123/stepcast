@@ -60,7 +60,7 @@
   // PROTOCOL in src/messages.js, which this classic script cannot import:
   // sent with each message, so a service worker older than this file is
   // found out. test/protocol.test.js keeps the copies equal.
-  const PROTOCOL = 9;
+  const PROTOCOL = 10;
 
   // What an element is called and whether its value is secret, shared with
   // content/replay.js so the steps and the replay mask the same fields.
@@ -89,6 +89,9 @@
     noteAdded: () => {},
   };
   const fields = globalThis.__stepcastFields ?? FAIL_CLOSED;
+  // The page's own logs and events, heard by content/custom-log.js. (A page's
+  // element of that name is no such thing: see __stepcast above.)
+  const posts = typeof globalThis.__stepcastPosts?.arm === 'function' ? globalThis.__stepcastPosts : null;
   const { attr, clip, inputType, accessibleName, editingHost, isMasked, touchesMask, isSecretEditor } = fields;
 
   const MAX_VALUE = 200;
@@ -125,15 +128,27 @@
     return '';
   }
 
+  /** The test id attribute the page used, and its value: the step's selector names the one it has. */
+  function testId(el) {
+    for (const name of ['data-testid', 'data-test']) {
+      const value = attr(el, name);
+      if (value) return { testid: value, testidAttr: name };
+    }
+    return { testid: '', testidAttr: '' };
+  }
+
   function describe(el) {
+    // An element in an area the app marked gives none of its attributes
+    // away: an id or test id may hold what the mark hides (an email).
+    const masked = isMasked(el);
     return {
       tag: el.tagName.toLowerCase(),
       role: attr(el, 'role') || implicitRole(el),
       name: accessibleName(el),
-      testid: attr(el, 'data-testid') || attr(el, 'data-test'),
-      id: attr(el, 'id'),
+      ...(masked ? { testid: '', testidAttr: '' } : testId(el)),
+      id: masked ? '' : attr(el, 'id'),
       inputType: inputType(el),
-      placeholder: isMasked(el) ? '' : attr(el, 'placeholder'),
+      placeholder: masked ? '' : attr(el, 'placeholder'),
     };
   }
 
@@ -253,80 +268,6 @@
     const step = { stepcast: 'step', kind, element: { ...describe(el), ordinal: ordinalOf(el) }, url, t, value };
     if (leaving) step.leaving = true;
     post(step);
-  }
-
-  // The page's own logs and events (README, "Custom logs"): messages it posts
-  // to its own window. postMessage copies what is posted as it posts it,
-  // whether or not anything listens, and the copy is read here in a later
-  // task: the page's code runs the same, and posting takes as long, while the
-  // tab is recorded as while it is not. (A page's CustomEvent will not do:
-  // reading its detail from this world runs the page's getters.)
-  /** Entries sent from one document while armed: the worker keeps 1,000, and says when there were more. */
-  const MAX_CUSTOM = 1001;
-  /**
-   * A longer message or name, or data, is left out whole: nothing is cut
-   * before the host has redacted it (the report shows 500 characters).
-   */
-  const MAX_CUSTOM_TEXT = 16000;
-  const MAX_CUSTOM_DATA = 3000;
-  let customSent = 0;
-
-  /**
-   * Half of a surrogate pair on its own, as JSON.stringify writes it, in a
-   * key or a value: the host cannot read it, and so could not redact by key.
-   */
-  const LONE_SURROGATE = /(?<!\\)((?:\\\\)*)\\ud[89a-f][0-9a-f]{2}/g;
-
-  /** The text of a string or a String object, else undefined. */
-  const stringOf = (value) => (Object.prototype.toString.call(value) === '[object String]' ? String(value) : undefined);
-
-  /**
-   * A string as it is, as console.log takes it: written as JSON it would be a
-   * string inside a string, where the host does not look for secrets' keys.
-   * Anything else as JSON.
-   */
-  function customData(data) {
-    try {
-      const text = stringOf(data)?.toWellFormed() ?? JSON.stringify(data)?.replace(LONE_SURROGATE, '$1\\ufffd');
-      if (text === undefined) return null;
-      return text.length > MAX_CUSTOM_DATA ? `[data over ${MAX_CUSTOM_DATA} characters left out]` : text;
-    } catch {
-      return '[data that could not be read]';
-    }
-  }
-
-  /** Messages heard and not read yet, with when each was heard. */
-  let heard = [];
-
-  function onMessage(event) {
-    // Only what the browser delivered from this window's own postMessage: the
-    // data of a MessageEvent the page made up is the page's own object, and
-    // reading it would run its getters.
-    if (!event.isTrusted || event.source !== window || customSent >= MAX_CUSTOM) return;
-    // Read in a task of its own: reading copies the data, and a listener of
-    // the page's that comes after this one would hear it that much later.
-    if (heard.push([event, Date.now()]) === 1) setTimeout(readMessages, 0);
-  }
-
-  function readMessages() {
-    const waiting = heard;
-    heard = [];
-    for (const [event, t] of waiting) readMessage(event, t);
-  }
-
-  function readMessage(event, t) {
-    if (customSent >= MAX_CUSTOM) return;
-    const message = event.data;
-    const custom = message?.stepcast;
-    if (custom !== 'log' && custom !== 'event') return;
-    const given = custom === 'event' ? message.name : message.message;
-    let text = stringOf(given)?.toWellFormed() ?? (given === undefined || given === null ? '' : '[message is not a string]');
-    if (text.length > MAX_CUSTOM_TEXT) text = `[message over ${MAX_CUSTOM_TEXT} characters left out]`;
-    const data = customData(message.data);
-    // An event needs a name; a log needs something to show.
-    if (!text && (custom === 'event' || data === null)) return;
-    customSent += 1;
-    post({ stepcast: 'custom', custom, text, data, t });
   }
 
   /**
@@ -496,9 +437,12 @@
    * The person's Tab key press whose default action (moving focus) may be
    * running now, or null. Focus moved while it is still dispatched (a page's
    * Tab handler calling focus()), after it was cancelled, or once it is over
-   * (a timer) is the page's, not the key's. Known limit: a page that sets
-   * its own tab order so that a plain Tab lands in its field is not told
-   * from a keyboard-only person's password-manager fill.
+   * (a timer) is the page's, not the key's; so is focus that comes with no
+   * sourceCapabilities, which Chrome gives to a script's focus() call (a
+   * page's own timer or task that runs before this one's, a focus handler
+   * that moves focus on). Known limit: a page that rearranges the tab order
+   * during the Tab, so that the browser's own move lands in its field, is
+   * not told from a keyboard-only person's password-manager fill.
    */
   let tabKey = null;
 
@@ -564,8 +508,11 @@
             keyed: false,
             filled: false,
             reported: false,
-            // Reached with Tab, the person's act just before focus came in.
-            byKey: lastFocusKey === acts && tabKey !== null && tabKey.eventPhase === 0 && !tabKey.defaultPrevented,
+            // Reached with Tab, the person's act just before focus came in;
+            // and focus the browser moved, not a script's focus() (which
+            // Chrome sends with no sourceCapabilities). A browser without
+            // them goes by the Tab alone.
+            byKey: lastFocusKey === acts && tabKey !== null && tabKey.eventPhase === 0 && !tabKey.defaultPrevented && (!('sourceCapabilities' in event) || event.sourceCapabilities != null),
             act: ++acts,
           }
         : null;
@@ -890,16 +837,14 @@
     listen(document, 'visibilitychange', onVisibilityChange);
     listen(window, 'pagehide', onPageHide);
     listen(window, 'pageshow', onPageShow);
-    // Heard at capture, so a page listener that stops the event there cannot keep it from this one.
-    customSent = 0;
-    listen(window, 'message', onMessage);
+    posts?.arm();
     if (isTop && globalThis.navigation) listen(globalThis.navigation, 'currententrychange', onEntryChange);
     reportArrival();
   }
 
   /** Stops listening, dropping typing not yet reported. */
   function stop() {
-    heard = [];
+    posts?.disarm();
     clearTimeout(edit?.timer);
     edit = null;
     focused = null;
@@ -915,15 +860,15 @@
    * after FLUSH_WAIT_MS: src/recorder.js ends the session after that.
    */
   function disarm() {
-    if (live() && controller) {
-      flushTyping();
-      readMessages();
-    }
+    if (live() && controller) flushTyping();
+    // Before stop(), which disarms it too: what it still has to send is waited for.
+    const posted = posts?.disarm();
     stop();
-    if (unanswered.size === 0) return Promise.resolve();
+    const sending = posted ? [...unanswered, posted] : [...unanswered];
+    if (sending.length === 0) return Promise.resolve();
     return new Promise((resolve) => {
       const timer = setTimeout(resolve, FLUSH_WAIT_MS);
-      Promise.all(unanswered).then(() => {
+      Promise.all(sending).then(() => {
         clearTimeout(timer);
         resolve();
       });

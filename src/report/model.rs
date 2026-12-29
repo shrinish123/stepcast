@@ -375,6 +375,8 @@ pub struct Totals {
     pub notes: usize,
     /// Steps and notes past [`LISTED_STEPS`].
     pub timeline_omitted: usize,
+    /// The notes among [`Self::timeline_omitted`].
+    pub notes_omitted: usize,
     /// Changes of the tab's address, listed or not.
     pub navigations: usize,
     /// Page changes past [`LISTED_NAVIGATIONS`] rows.
@@ -1080,6 +1082,9 @@ impl RecordingBuilder {
             self.recording.timeline.push(entry);
         } else {
             self.recording.totals.timeline_omitted += 1;
+            if matches!(entry, Entry::Note { .. }) {
+                self.recording.totals.notes_omitted += 1;
+            }
         }
     }
 
@@ -1975,6 +1980,7 @@ fn clip_element(element: &Element) -> Element {
         role: clip(&element.role),
         name: clip(&element.name),
         testid: clip(&element.testid),
+        testid_attr: clip(&element.testid_attr),
         id: clip(&element.id),
         input_type: clip(&element.input_type),
         placeholder: clip(&element.placeholder),
@@ -3291,6 +3297,7 @@ pub(crate) mod tests {
         assert_eq!(rec.totals.notes, LISTED_STEPS + 2);
         assert_eq!(rec.action_steps(), 0);
         assert_eq!(rec.totals.timeline_omitted, 2);
+        assert_eq!(rec.totals.notes_omitted, 2);
         let k = kinds(&rec);
         assert_eq!(k.iter().filter(|k| **k == "note").count(), LISTED_STEPS);
         assert_eq!(k.iter().filter(|k| **k == "error").count(), LISTED_CONSOLE);

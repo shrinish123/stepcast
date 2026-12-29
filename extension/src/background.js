@@ -139,6 +139,9 @@ export async function onHostMessage(raw) {
       case 'video-stop':
         await recorder.stopVideo(message.session, message.reason);
         break;
+      case 'classified':
+        recorder.onClassified(message);
+        break;
       case 'report':
         await chrome.storage.local.remove('reportFailed');
         await chrome.storage.local.set({ lastReport: message.path });
@@ -208,6 +211,8 @@ export async function onPopupMessage(message) {
         // The host may still answer its hello: Start waits until it does.
         waiting: host.waiting ? HOST_NOT_ANSWERED : null,
         recording: recorder.recording,
+        // Which recording it is: the popup keeps a title typed for it to it.
+        recordings: [...recorder.sessions.values()].map((session) => session.id).sort(),
         tabs: await recordedTabs(),
         notice: recorder.notice,
         lastReport,
@@ -305,12 +310,13 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     reply({ recording: recorder.sessions.has(tabId) });
     return false;
   }
-  if (message?.stepcast === 'step' || message?.stepcast === 'frame' || message?.stepcast === 'custom') {
+  if (message?.stepcast === 'step' || message?.stepcast === 'frame' || message?.stepcast === 'custom' || message?.stepcast === 'posts') {
     const tabId = sender.tab?.id;
     if (tabId === undefined) return false;
     if (message.stepcast === 'step') recorder.onStep(tabId, message);
     else if (message.stepcast === 'custom') recorder.onCustom(tabId, message, { frameId: sender.frameId, origin: sender.origin ?? '' });
-    else recorder.onFrameLoaded(tabId);
+    // content/custom-log.js asks, in a new document, only for the answer below.
+    else if (message.stepcast === 'frame') recorder.onFrameLoaded(tabId);
     // A listener in a tab that is not recorded (its disarm never reached it) disarms itself.
     reply({ recording: recorder.sessions.has(tabId) });
     return false;

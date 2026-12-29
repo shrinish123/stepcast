@@ -209,6 +209,9 @@ pub fn run() -> Result<()> {
             for path in &stopped.reports {
                 println!("{path}");
             }
+            if stopped.details_dropped {
+                eprintln!("stepcast: {}", record::DETAILS_DROPPED);
+            }
             if stopped.failed.is_empty() {
                 Ok(())
             } else {

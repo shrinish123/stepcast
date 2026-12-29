@@ -8,6 +8,7 @@ import vm from 'node:vm';
 import { PROTOCOL } from '../src/messages.js';
 
 const SOURCE = readFileSync(new URL('../content/steps.js', import.meta.url), 'utf8');
+const POSTS = readFileSync(new URL('../content/custom-log.js', import.meta.url), 'utf8');
 /** Injected before steps.js, as the recorder does. */
 const FIELDS = readFileSync(new URL('../content/fields.js', import.meta.url), 'utf8');
 const SHOW_SECRETS = readFileSync(new URL('../content/show-secrets.js', import.meta.url), 'utf8');
@@ -35,8 +36,15 @@ function eventTarget() {
       listeners.push(entry);
       options?.signal?.addEventListener('abort', () => listeners.splice(listeners.indexOf(entry), 1));
     },
+    // As Chrome calls the listeners of the window for its own events: in the
+    // order they were added, capture or not, until one stops the event.
     dispatch(type, event) {
-      for (const { fn } of listeners.filter((entry) => entry.type === type)) fn(event);
+      let stopped = false;
+      Object.assign(event, { stopImmediatePropagation: () => (stopped = true) });
+      for (const { fn } of listeners.filter((entry) => entry.type === type)) {
+        if (stopped) break;
+        fn(event);
+      }
     },
   };
 }
@@ -130,7 +138,7 @@ function fakeRuntime(id = 'extension-id') {
  * `performance` and `navigation` stand for the page's navigation timing and
  * Navigation API; without them the page reports no page change.
  */
-function loadPage({ fields = true, frame = false, performance, navigation, showSecrets = false } = {}) {
+function loadPage({ fields = true, frame = false, performance, navigation, showSecrets = false, posts = false } = {}) {
   const document = { ...eventTarget(), visibilityState: 'visible' };
   const window = eventTarget();
   window.top = frame ? eventTarget() : window;
@@ -151,6 +159,7 @@ function loadPage({ fields = true, frame = false, performance, navigation, showS
     inject({ showSecrets: show = false } = {}) {
       if (fields && show) vm.runInContext(SHOW_SECRETS, page.context);
       if (fields) vm.runInContext(FIELDS, page.context);
+      if (posts) vm.runInContext(POSTS, page.context);
       vm.runInContext(SOURCE, page.context);
     },
     /**
@@ -207,7 +216,7 @@ test('a click on a button is a step named by its text', () => {
   const { ordinal, ...element } = page.sent[0].element;
   assert.ok(ordinal > 0);
   assert.deepEqual(element, {
-    tag: 'button', role: 'button', name: 'Create project', testid: 'create', id: '', inputType: 'submit', placeholder: '',
+    tag: 'button', role: 'button', name: 'Create project', testid: 'create', testidAttr: 'data-testid', id: '', inputType: 'submit', placeholder: '',
   });
   assert.equal(page.sent[0].url, 'https://app.test/page');
 });
@@ -1793,7 +1802,7 @@ const read = () => new Promise((resolve) => setTimeout(resolve, 5));
 const customSent = (page) => page.sent.filter((m) => m.stepcast === 'custom').map((m) => [m.custom, m.text, m.data]);
 
 test('the page’s own logs and events are sent while recording, and not after', async () => {
-  const page = loadPage();
+  const page = loadPage({ posts: true });
   post(page, { stepcast: 'log', message: 'cart loaded', data: { items: 2 } });
   post(page, { stepcast: 'event', name: 'checkout' });
   // Not while the page's own listeners are still to hear them.
@@ -1810,7 +1819,7 @@ test('the page’s own logs and events are sent while recording, and not after',
 });
 
 test('string data is sent as it is, and a message that is not text is said to be', async () => {
-  const page = loadPage();
+  const page = loadPage({ posts: true });
   const body = '{"password":{"value":"hunter2"}}';
   post(page, { stepcast: 'log', message: 'response', data: body });
   post(page, { stepcast: 'log', message: new String('boxed'), data: new String('a "quoted"\nline\ud800') });
@@ -1828,14 +1837,14 @@ test('string data is sent as it is, and a message that is not text is said to be
 });
 
 test('a disarm sends what was posted and not read yet', () => {
-  const page = loadPage();
+  const page = loadPage({ posts: true });
   post(page, { stepcast: 'event', name: 'last' });
   page.context.__stepcastDisarm();
   assert.deepEqual(customSent(page), [['event', 'last', null]]);
 });
 
 test('only this window’s own posted messages are read', async () => {
-  const page = loadPage();
+  const page = loadPage({ posts: true });
   let reads = 0;
   const event = (isTrusted, source) => ({
     type: 'message',
@@ -1858,7 +1867,7 @@ test('only this window’s own posted messages are read', async () => {
 });
 
 test('text and data are sent whole or not at all, and well formed', async () => {
-  const page = loadPage();
+  const page = loadPage({ posts: true });
   const cycle = {};
   cycle.self = cycle;
   const straddling = `${'m'.repeat(470)} https://bob:pw@db.test/x`;
@@ -1879,7 +1888,7 @@ test('text and data are sent whole or not at all, and well formed', async () => 
 });
 
 test('a flood from one document stops being sent, until the next recording', async () => {
-  const page = loadPage();
+  const page = loadPage({ posts: true });
   for (let i = 0; i < 5000; i += 1) post(page, { stepcast: 'log', message: 'again' });
   await read();
   assert.equal(customSent(page).length, 1001);
@@ -1888,6 +1897,68 @@ test('a flood from one document stops being sent, until the next recording', asy
   post(page, { stepcast: 'log', message: 'fresh' });
   await read();
   assert.equal(customSent(page).at(-1)[1], 'fresh');
+});
+
+test('a page listener added before cannot swallow what was listening first', async () => {
+  // In a new document the script is there before the page's: nothing the page adds comes first.
+  const page = loadPage({ posts: true });
+  page.window.addEventListener('message', (event) => event.stopImmediatePropagation(), { capture: true });
+  post(page, { stepcast: 'event', name: 'heard' });
+  await read();
+  assert.deepEqual(customSent(page), [['event', 'heard', null]]);
+  // In a page already open, the page's earlier listener wins: the order decides.
+  const open = loadPage();
+  open.window.addEventListener('message', (event) => event.stopImmediatePropagation());
+  vm.runInContext(POSTS, open.context);
+  post(open, { stepcast: 'event', name: 'swallowed' });
+  await read();
+  assert.deepEqual(customSent(open), []);
+});
+
+/** content/custom-log.js alone, as it runs at the start of a new document. */
+function newDocument(reply) {
+  const page = loadPage();
+  page.context.__stepcastDisarm();
+  page.sent.length = 0;
+  page.runtime.reply = reply;
+  vm.runInContext(POSTS, page.context);
+  return page;
+}
+
+test('what a new document posts is sent once the worker says its tab is recorded', async () => {
+  const page = newDocument({ recording: true });
+  post(page, { stepcast: 'log', message: 'at parse' });
+  await read();
+  assert.deepEqual(page.sent.map((m) => m.stepcast), ['posts', 'custom']);
+  post(page, { stepcast: 'log', message: 'later' });
+  await read();
+  assert.deepEqual(customSent(page).map(([, text]) => text), ['at parse', 'later']);
+});
+
+test('in a tab that is not recorded nothing is read, until a recording arms it', async () => {
+  const page = newDocument({ recording: false });
+  let reads = 0;
+  const message = () => ({ type: 'message', isTrusted: true, source: page.window, get data() {
+    reads += 1;
+    return { stepcast: 'log', message: 'x' };
+  } });
+  page.window.dispatch('message', message());
+  await read();
+  page.window.dispatch('message', message());
+  await read();
+  assert.equal(reads, 0);
+  assert.deepEqual(page.sent.map((m) => m.stepcast), ['posts']);
+  page.context.__stepcastPosts.arm();
+  page.window.dispatch('message', message());
+  await read();
+  assert.equal(reads, 1);
+});
+
+test('what was posted just before the page is left is sent', () => {
+  const page = loadPage({ posts: true });
+  post(page, { stepcast: 'event', name: 'leaving' });
+  page.window.dispatch('pagehide', { type: 'pagehide', isTrusted: true });
+  assert.deepEqual(customSent(page), [['event', 'leaving', null]]);
 });
 
 test('each element keeps its own number, so repeats of one are told from another', () => {
@@ -1899,4 +1970,38 @@ test('each element keeps its own number, so repeats of one are told from another
   assert.ok(Number.isSafeInteger(a) && a > 0);
   assert.equal(a, b);
   assert.notEqual(a, c);
+});
+
+test('a step names the test id attribute the page used, data-testid or data-test', () => {
+  const page = loadPage();
+  page.fire('click', new FakeElement('button', { text: 'Pay', attrs: { 'data-test': 'pay-now' } }));
+  page.fire('click', new FakeElement('button', { text: 'Go', attrs: { 'data-testid': 'go', 'data-test': 'other' } }));
+  page.fire('click', new FakeElement('button', { text: 'Plain' }));
+  assert.deepEqual(page.sent.map((m) => [m.element.testid, m.element.testidAttr]), [['pay-now', 'data-test'], ['go', 'data-testid'], ['', '']]);
+});
+
+test('an element in a marked area gives away no id, test id or placeholder', () => {
+  const page = loadPage();
+  const panel = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
+  const field = new FakeElement('input', { attrs: { id: 'sam@app.test', 'data-testid': 'email-sam@app.test', placeholder: 'sam@app.test' }, parent: panel, props: { value: 'x' } });
+  page.fire('change', field);
+  const { id, testid, testidAttr, placeholder } = page.sent[0].element;
+  assert.deepEqual({ id, testid, testidAttr, placeholder }, { id: '', testid: '', testidAttr: '', placeholder: '' });
+});
+
+test('focus a script moves (no sourceCapabilities) right after the person\'s Tab is not reached by Tab', () => {
+  for (const [name, focus, recorded] of [
+    ['the browser moved focus', { sourceCapabilities: { firesTouchEvents: false } }, true],
+    ['a script called focus()', { sourceCapabilities: null }, false],
+    ['a browser without sourceCapabilities', {}, true],
+  ]) {
+    const page = loadPage();
+    page.context.navigator = { userActivation: { isActive: true } };
+    const { form, field } = formWith(page, 'Username');
+    page.fire('keydown', new FakeElement('input', { attrs: { 'aria-label': 'Search' } }), { key: 'Tab' });
+    page.fire('focusin', field, focus);
+    fill(page, field, 'PMAFTERTAB');
+    page.fire('submit', form);
+    assert.equal(stepsSent(page).some(([kind]) => kind === 'input'), recorded, name);
+  }
 });

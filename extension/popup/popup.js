@@ -25,25 +25,104 @@ const redactToggle = document.getElementById('redact');
 const detailsBox = document.getElementById('details');
 const titleInput = document.getElementById('title');
 const descriptionInput = document.getElementById('description');
+const cutNote = document.getElementById('details-cut');
 
-/** chrome.storage.session key of the title and description typed, until a stop takes them. */
+/**
+ * What the report keeps of a title and a description, in characters:
+ * MAX_DETAILS_TITLE and MAX_DETAILS_DESCRIPTION in src/host/store.rs. The
+ * fields take twice as much, so a paste is redacted before it is cut; past
+ * these the popup says what will be cut, rather than lose it unsaid.
+ */
+const KEPT_TITLE = 200;
+const KEPT_DESCRIPTION = 4000;
+
+/** Says, under the fields, how much of what was typed the report keeps. */
+function noteCut() {
+  const length = (text) => Array.from(text.trim()).length;
+  const over = [];
+  if (length(titleInput.value.replace(/\s+/g, ' ')) > KEPT_TITLE) over.push(`the title to ${KEPT_TITLE}`);
+  if (length(descriptionInput.value) > KEPT_DESCRIPTION) over.push(`the description to ${KEPT_DESCRIPTION.toLocaleString('en')}`);
+  cutNote.hidden = over.length === 0;
+  cutNote.textContent = over.length === 0 ? '' : `The report cuts ${over.join(' and ')} characters.`;
+}
+
+/**
+ * chrome.storage.session key of the title and description typed, with the
+ * recording they were typed for (its sessions' ids), until a stop takes
+ * them. A draft of another recording is dropped, not shown: a stop from the
+ * CLI or MCP, or a popup closed straight after Stop, leaves one behind, and
+ * it must not be saved with the next recording. A recording that gains or
+ * loses a tab (`stepcast start` on another tab, one tab closed) is still
+ * the one the draft was for, as long as some session is in both.
+ */
 const DETAILS_DRAFT = 'stopDetails';
 
-chrome.storage.session
-  ?.get(DETAILS_DRAFT)
-  .then((stored) => {
-    const draft = stored?.[DETAILS_DRAFT];
-    // Not over what was typed meanwhile.
-    if (typeof draft?.title === 'string' && !titleInput.value) titleInput.value = draft.title;
-    if (typeof draft?.description === 'string' && !descriptionInput.value) descriptionInput.value = draft.description;
-  })
-  .catch(() => {});
+/** The sessions of the recording the popup shows, or null when none is. */
+let recordingIds = null;
+/** Whether the draft of the recording shown was looked for. */
+let draftRestored = false;
+
+/** Whether two lists of session ids are of the same recording: some session is in both. */
+const sameRecording = (a, b) => Array.isArray(a) && Array.isArray(b) && a.some((id) => b.includes(id));
+
+function restoreDraft() {
+  const ids = recordingIds;
+  chrome.storage.session
+    ?.get(DETAILS_DRAFT)
+    .then((stored) => {
+      const draft = stored?.[DETAILS_DRAFT];
+      if (draft === undefined) return;
+      if (!sameRecording(draft?.recording, ids) || recordingIds !== ids) {
+        chrome.storage.session.remove(DETAILS_DRAFT).catch(() => {});
+        return;
+      }
+      // Not over what was typed meanwhile.
+      if (typeof draft.title === 'string' && !titleInput.value) titleInput.value = draft.title;
+      if (typeof draft.description === 'string' && !descriptionInput.value) descriptionInput.value = draft.description;
+      noteCut();
+    })
+    .catch(() => {});
+}
 
 function saveDraft() {
-  chrome.storage.session?.set({ [DETAILS_DRAFT]: { title: titleInput.value, description: descriptionInput.value } }).catch(() => {});
+  if (recordingIds === null) return;
+  chrome.storage.session?.set({ [DETAILS_DRAFT]: { title: titleInput.value, description: descriptionInput.value, recording: recordingIds } }).catch(() => {});
+}
+
+/** Empties the fields and drops the draft: the recording they were for is over. */
+function forgetDraft() {
+  titleInput.value = '';
+  descriptionInput.value = '';
+  noteCut();
+  chrome.storage.session?.remove(DETAILS_DRAFT).catch(() => {});
+}
+
+/** Keeps the fields to the recording shown in `state`. */
+function followRecording(state) {
+  const ids = state.recording ? (Array.isArray(state.recordings) ? state.recordings.filter((id) => typeof id === 'string') : []) : null;
+  if (!draftRestored) {
+    draftRestored = true;
+    recordingIds = ids;
+    if (ids !== null) restoreDraft();
+    else chrome.storage.session?.remove(DETAILS_DRAFT).catch(() => {});
+    return;
+  }
+  if (ids !== null && sameRecording(ids, recordingIds)) {
+    // The same recording, with a tab more or less: the draft follows it.
+    const changed = ids.length !== recordingIds.length || ids.some((id) => !recordingIds.includes(id));
+    recordingIds = ids;
+    if (changed && (titleInput.value || descriptionInput.value)) saveDraft();
+    return;
+  }
+  if (ids === null && recordingIds === null) return;
+  // Another recording, or none: what was typed was for the one before.
+  forgetDraft();
+  recordingIds = ids;
 }
 titleInput.addEventListener('input', saveDraft);
 descriptionInput.addEventListener('input', saveDraft);
+titleInput.addEventListener('input', noteCut);
+descriptionInput.addEventListener('input', noteCut);
 // Enter in the title stops, as does Ctrl or Cmd+Enter in the description, which takes Enter for its lines.
 titleInput.addEventListener('keydown', (event) => {
   if (event.key === 'Enter' && !event.isComposing) {
@@ -152,6 +231,7 @@ function setText(el, text) {
 }
 
 function render(state) {
+  followRecording(state);
   // A stop forgets the last report, so one known now is this stop's answer:
   // "Building report…" no longer holds, even if it came before the reply.
   const answered = result.text === BUILDING && Boolean(state.lastReport || state.reportFailed);
@@ -217,11 +297,7 @@ stopButton.addEventListener('click', () =>
     async () => {
       const reply = await ask({ popup: 'stop', title: titleInput.value, description: descriptionInput.value });
       // Taken by this stop: the next recording starts with empty fields.
-      if (reply.ok) {
-        titleInput.value = '';
-        descriptionInput.value = '';
-        chrome.storage.session?.remove(DETAILS_DRAFT).catch(() => {});
-      }
+      if (reply.ok) forgetDraft();
       return reply;
     },
     // The report line updates when the host reports the saved file, or
