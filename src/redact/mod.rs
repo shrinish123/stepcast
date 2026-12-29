@@ -154,7 +154,7 @@ pub struct Redactor {
     /// Set during the reading that masks it ([`Redactor::with_additions`]).
     additions_now: bool,
     /// Reading a WebSocket message: what it masks is remembered apart
-    /// ([`Redactor::from_frame`]).
+    /// ([`Redactor::reading_frame`]).
     in_frame: bool,
 }
 
@@ -167,7 +167,7 @@ enum Kept {
     /// the event remembers there.
     AwsWord,
     /// Apart, with the other values of WebSocket messages
-    /// ([`SecretMemory::remember_from_frames`]).
+    /// ([`SecretMemory::remember_reading_frames`]).
     Frames,
 }
 
@@ -363,10 +363,10 @@ impl Redactor {
     }
 
     /// Runs `read` on a WebSocket message: what it masks is remembered apart,
-    /// with a budget of its own ([`SecretMemory::remember_from_frames`]), so
+    /// with a budget of its own ([`SecretMemory::remember_reading_frames`]), so
     /// the messages of a chatty socket never push out what the rest of the
     /// session made remembered.
-    pub(super) fn from_frame<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
+    pub(super) fn reading_frame<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
         let was = std::mem::replace(&mut self.in_frame, true);
         let adding = std::mem::replace(&mut self.adding, true);
         self.restoring(read, |r| {
@@ -709,7 +709,7 @@ impl Redactor {
                 match kept {
                     Kept::AwsWord => self.memory.remember(&value, recall),
                     Kept::Apart => self.memory.remember_added(&value, recall),
-                    Kept::Frames => self.memory.remember_from_frames(&value, recall),
+                    Kept::Frames => self.memory.remember_reading_frames(&value, recall),
                 };
             }
         }

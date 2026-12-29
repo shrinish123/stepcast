@@ -501,7 +501,7 @@ mod tests {
         assert_eq!(socket.messages.len(), MAX_MESSAGES);
         // Those past the report's limit, and those the extension left out.
         assert_eq!(
-            (socket.omitted, socket.omitted_by_extension, socket.left_out()),
+            (socket.past_socket, socket.extension.socket, socket.left_out()),
             (25, 300, 325)
         );
         assert_eq!(socket.omitted_bytes, 1200);

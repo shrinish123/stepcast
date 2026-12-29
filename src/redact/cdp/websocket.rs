@@ -185,9 +185,9 @@ fn frame_payload(r: &mut Redactor, frame: &mut Map<String, Value>) {
 /// A text frame's payload redacted, at least as a request body of the same
 /// text is (see the module's comment). What it masks is remembered apart
 /// from what the rest of the session made remembered
-/// ([`Redactor::from_frame`]).
+/// ([`Redactor::reading_frame`]).
 pub(super) fn text_payload(r: &mut Redactor, payload: &str, cut: bool) -> String {
-    r.from_frame(|r| read_payload(r, payload, cut))
+    r.reading_frame(|r| read_payload(r, payload, cut))
 }
 
 /// Where a payload sent in part was cut in JSON: how many containers it
