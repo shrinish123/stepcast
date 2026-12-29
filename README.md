@@ -700,7 +700,8 @@ Limits:
   show, and the report keeps its screenshots.
 - An SVG drawing's geometry (`d`, `points`, `transform`, `viewBox`, `x`,
   `width`, `r` and the like, and animations' `values`, `keyTimes`, `from`,
-  `to`) is kept as drawn when it holds only numbers and drawing commands,
+  `to`) is kept as drawn when it parses as geometry (path data starting with
+  `M`, known transform functions with their numbers, numbers with units),
   without the text redaction: patterns read in drawing data would break
   icons, and a card number written as path data would be kept. An SVG's
   text (`<text>`, `<title>`, `<desc>`) and its other attributes are redacted
