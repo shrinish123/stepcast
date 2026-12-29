@@ -230,6 +230,16 @@
   }
   // A row plays the replay from a second before its step (templates/replay.js, LEAD_MS); a little slack.
   const LEAD_IN_MS = 1100;
+
+  /**
+   * Whether a video seek landing at `current` (s) is the reader's, with the
+   * video's own controls, rather than the report's: the report last set
+   * `asked` (s), or never set one. Two seeks the report sets before the
+   * browser reports the first both land on the second.
+   */
+  function readerSeek(asked, current) {
+    return asked === null || Math.abs(current - asked) > 0.001;
+  }
   // </player-helpers>
 
   // The devtools panel beside the player: Steps, Console, Network and Info,
@@ -919,6 +929,8 @@
       // The other player shows where this one was, not a skip it clamped.
       clamped = null;
       lastBack = null;
+      // The replay's lead-in is the replay's: the other player stands at the moment.
+      leadIn = null;
       players.get(id)?.show(at, false);
       lastAt = at;
       markAll(at, 'jump');
@@ -1686,8 +1698,8 @@
       // look; a seek asked for meanwhile, or made before (the opening
       // moment, set as the page loads), waits for that.
       let measuring = false;
-      // The report set currentTime itself, so the seek that follows is not the reader's.
-      let asked = false;
+      // The time the report last set (s): a seek that lands elsewhere is the reader's.
+      let askedTime = null;
       let seekTo = null;
       const measure = () => {
         if (video.duration === Infinity && !measuring) {
@@ -1709,7 +1721,7 @@
           if (measuring) {
             seekTo = time;
           } else {
-            asked = true;
+            askedTime = time;
             video.currentTime = time;
           }
         },
@@ -1798,16 +1810,15 @@
       // A seek the report did not ask for is the reader's, with the video's
       // own controls.
       video.addEventListener('seeking', () => {
-        if (!asked && !measuring) {
+        if (!measuring && readerSeek(askedTime, video.currentTime)) {
           player.scrubbed?.();
         }
-        asked = false;
       });
       video.addEventListener('seeked', () => {
         if (measuring) {
           measuring = false;
-          asked = true;
-          video.currentTime = seekTo ?? 0;
+          askedTime = seekTo ?? 0;
+          video.currentTime = askedTime;
           seekTo = null;
           known();
           return;

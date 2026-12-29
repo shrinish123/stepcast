@@ -476,12 +476,20 @@
       }
       pauseAt(Number(seek.value) - lead);
     });
-    seek.addEventListener('change', () => {
+    // A drag ends with a change event, or with none when it ends where it
+    // began: playing on, if it was, either way.
+    const endScrub = () => {
+      if (!scrubbing) {
+        return;
+      }
       scrubbing = false;
       if (resume) {
         play(Number(seek.value) - lead);
       }
-    });
+    };
+    seek.addEventListener('change', endScrub);
+    seek.addEventListener('pointerup', endScrub);
+    seek.addEventListener('pointercancel', endScrub);
     // The speed button steps 1×, 2×, 4×, 8× and back to 1×.
     speed.addEventListener('click', () => {
       const next = SPEEDS[(SPEEDS.indexOf(Number(speed.value)) + 1) % SPEEDS.length];

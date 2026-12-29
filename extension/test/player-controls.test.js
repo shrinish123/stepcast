@@ -11,10 +11,10 @@ const SOURCE = readFileSync(new URL('../../templates/report.js', import.meta.url
 const part = SOURCE.slice(SOURCE.indexOf('// <player-helpers>'), SOURCE.indexOf('// </player-helpers>'));
 const helpers = {};
 vm.runInNewContext(
-  `${part}; Object.assign(out, { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment, nextStep, prevStep, chainedBack, stepsOf, leadInStep });`,
+  `${part}; Object.assign(out, { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment, nextStep, prevStep, chainedBack, stepsOf, leadInStep, readerSeek });`,
   { out: helpers, URL, URLSearchParams, String, Number, Math, Array },
 );
-const { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment, nextStep, prevStep, chainedBack, stepsOf, leadInStep } = helpers;
+const { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment, nextStep, prevStep, chainedBack, stepsOf, leadInStep, readerSeek } = helpers;
 
 /** A focused element that matches `selectors` (a list of what closest() finds). */
 const focused = (...selectors) => ({
@@ -275,4 +275,14 @@ test('in a row\'s lead-in, back and next go from the step the row asked for', ()
   assert.equal(leadInStep(3115, 3400), null);
   assert.equal(leadInStep(3115, 1500), null);
   assert.equal(leadInStep(null, 3000), null);
+});
+
+test('a video seek is the reader\'s only when it lands somewhere the report did not ask for', () => {
+  assert.equal(readerSeek(null, 2.2), true, 'the report set nothing: the reader');
+  assert.equal(readerSeek(3.115, 3.115), false, 'where the report asked');
+  // Two seeks set before the first is reported: both land on the second.
+  let asked = 2.108;
+  asked = 4.124;
+  assert.equal(readerSeek(asked, 4.124), false);
+  assert.equal(readerSeek(asked, 2.6), true, 'the video\'s own controls, elsewhere');
 });
