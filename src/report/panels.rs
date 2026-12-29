@@ -271,6 +271,7 @@ fn socket_row(r: &Request, start: Millis) -> Option<Value> {
         "t0": start,
         "errors": errors,
         "note": socket_note(detail),
+        "before": socket.opened_before,
     }))
 }
 

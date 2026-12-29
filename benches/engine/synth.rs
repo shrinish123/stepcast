@@ -393,7 +393,13 @@ impl Session {
     }
 
     fn ws_frame(&mut self, round: usize) {
-        let i = self.rng.below(SOCKETS);
+        // Mostly plain JSON (GraphQL subscriptions), as most sockets are;
+        // Socket.IO and STOMP, read by their shape too, now and then.
+        let i = match self.rng.below(100) {
+            0..70 => 0,
+            70..85 => 1,
+            _ => 2,
+        };
         let id = Self::socket_id(round, i);
         let sent = self.rng.chance(30);
         let ts = self.t / 1000.0;

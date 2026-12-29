@@ -9,7 +9,7 @@ import vm from 'node:vm';
 const source = readFileSync(new URL('../../templates/panels.js', import.meta.url), 'utf8');
 const part = source.slice(source.indexOf('// <ws-messages>'), source.indexOf('// </ws-messages>'));
 const context = {};
-vm.runInNewContext(`${part}; this.socketMessages = socketMessages; this.filterMessages = filterMessages; this.WS_DIRECTIONS = WS_DIRECTIONS;`, context);
+vm.runInNewContext(`${part}; this.socketMessages = socketMessages; this.filterMessages = filterMessages; this.WS_DIRECTIONS = WS_DIRECTIONS; this.preciseClock = preciseClock; this.socketIoParts = socketIoParts;`, context);
 const plain = (value) => JSON.parse(JSON.stringify(value));
 const socketMessages = (...args) => plain(context.socketMessages(...args));
 const filterMessages = (...args) => plain(context.filterMessages(...args));
@@ -48,4 +48,15 @@ test('the direction filter keeps errors, the text filter reads the data', () => 
   assert.deepEqual(filterMessages(messages, 'price', 'receive').map((m) => m.at), [1500]);
   assert.deepEqual(filterMessages(messages, 'binary', 'all').map((m) => m.at), [1600]);
   assert.equal(filterMessages(messages, '', 'all').length, messages.length);
+});
+
+test('message times have milliseconds, and Socket.IO heads come off for the tree', () => {
+  assert.equal(context.preciseClock(1234), '1.234s');
+  assert.equal(context.preciseClock(1235.6), '1.236s');
+  assert.equal(context.preciseClock(65_300), '1:05.300');
+  assert.equal(context.preciseClock(3_725_007), '1:02:05.007');
+  assert.deepEqual(plain(context.socketIoParts('42["login",{"a":1}]')), ['42', '["login",{"a":1}]']);
+  assert.deepEqual(plain(context.socketIoParts('40/chat,{"token":"x"}')), ['40/chat,', '{"token":"x"}']);
+  assert.equal(context.socketIoParts('{"type":"ping"}'), null);
+  assert.equal(context.socketIoParts('hello'), null);
 });

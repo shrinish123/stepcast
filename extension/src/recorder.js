@@ -2050,8 +2050,6 @@ export class Recorder {
     session.stopping = true;
     this.stopFollowingChildren(session);
     this.releaseExtra(session, null, null);
-    // What was left out of the sockets still open.
-    for (const [method, params] of session.sockets.leftOut()) this.post(session, messages.cdp(session.id, Date.now(), method, params));
     if (session.notRecordedSuppressed > 0) {
       const n = session.notRecordedSuppressed;
       session.notRecordedSuppressed = 0;
@@ -2083,6 +2081,8 @@ export class Recorder {
     // The tab may have closed meanwhile, which ended the session already;
     // the tab may even be recorded again by now, so leave its debugger be.
     if (!this.isCurrent(session)) return;
+    // What was left out of the sockets still open, the stop's wait included.
+    for (const [method, params] of session.sockets.leftOut()) this.post(session, messages.cdp(session.id, Date.now(), method, params));
     // The screencast needs the debugger until the video has ended.
     const { tabId } = session.target;
     const closing = this.end(session, reason).then(() => detachQuietly(session.target));

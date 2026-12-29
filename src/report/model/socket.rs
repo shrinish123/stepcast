@@ -32,18 +32,52 @@ const MAX_MESSAGE: usize = 64 * 1024;
 pub struct Socket {
     /// In the order they came.
     pub messages: Vec<Message>,
-    /// Messages that came past the report's limits, not kept.
-    pub omitted: usize,
-    /// Messages the extension did not send, past its limits.
-    pub omitted_by_extension: usize,
-    /// Bytes of those, as far as the extension counted.
+    /// Messages that came past the report's limits, not kept: past the
+    /// first [`MAX_MESSAGES`] of the socket, and past the
+    /// [`MAX_MESSAGES_KEPT`] of the report.
+    pub past_socket: usize,
+    pub past_report: usize,
+    /// What the extension left out, as it last counted.
+    pub extension: LeftOut,
+    /// Bytes of the messages the extension left out, as far as it counted.
     pub omitted_bytes: u64,
+    /// No `webSocketCreated` came for it: it was open before the recording
+    /// began (or before Chrome's debugger was attached again), and its
+    /// address and handshake are unknown.
+    pub opened_before: bool,
+}
+
+/// Messages of a socket left out, by the limit each came past.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LeftOut {
+    /// Past the first [`MAX_MESSAGES`] of the socket.
+    pub socket: usize,
+    /// Past the 16 MiB of message text the extension sends a recording.
+    pub text: usize,
+    /// Of a socket past the 2,000 the extension follows at once.
+    pub sockets: usize,
+    /// Past the [`MAX_MESSAGES_KEPT`] a report keeps.
+    pub report: usize,
 }
 
 impl Socket {
+    /// The messages left out, by limit: the extension's and the report's.
+    pub fn left(&self) -> LeftOut {
+        LeftOut {
+            socket: self.extension.socket.saturating_add(self.past_socket),
+            text: self.extension.text,
+            sockets: self.extension.sockets,
+            report: self.past_report,
+        }
+    }
+
     /// Messages sent or received that are not in `messages`.
     pub fn left_out(&self) -> usize {
-        self.omitted.saturating_add(self.omitted_by_extension)
+        let left = self.left();
+        left.socket
+            .saturating_add(left.text)
+            .saturating_add(left.sockets)
+            .saturating_add(left.report)
     }
 }
 
@@ -86,7 +120,12 @@ impl Request {
     /// A WebSocket whose handshake was answered and that was still open
     /// when the recording stopped.
     pub fn is_open_socket(&self) -> bool {
-        self.resource_type == "WebSocket" && self.status.is_some() && self.finished_at.is_none()
+        let before = self
+            .detail
+            .as_ref()
+            .and_then(|d| d.socket.as_deref())
+            .is_some_and(|s| s.opened_before);
+        self.resource_type == "WebSocket" && (self.status.is_some() || before) && self.finished_at.is_none()
     }
 }
 
@@ -119,12 +158,18 @@ impl RecordingBuilder {
             "Network.webSocketFrameReceived" => self.message(t, MessageKind::Received, params),
             "Network.webSocketFrameError" => self.message(t, MessageKind::Error, params),
             "Network.webSocketFramesOmitted" => {
-                let frames = params["frames"].as_u64().unwrap_or(0);
+                let count =
+                    |key: &str| usize::try_from(params[key].as_u64().unwrap_or(0)).unwrap_or(usize::MAX);
+                let (frames, text, sockets) = (count("frames"), count("pastText"), count("pastSockets"));
                 let bytes = params["bytes"].as_u64().unwrap_or(0);
-                if let Some(socket) = self.socket_of(params) {
-                    // The extension's count so far, of the socket's whole life.
-                    let reported = usize::try_from(frames).unwrap_or(usize::MAX);
-                    socket.omitted_by_extension = socket.omitted_by_extension.max(reported);
+                if let Some(socket) = self.socket_or_placeholder(t, params) {
+                    // The extension's counts so far, of the socket's whole
+                    // life; what is not past the text or socket limits is
+                    // past the socket's own.
+                    let e = &mut socket.extension;
+                    e.socket = e.socket.max(frames.saturating_sub(text).saturating_sub(sockets));
+                    e.text = e.text.max(text);
+                    e.sockets = e.sockets.max(sockets);
                     socket.omitted_bytes = socket.omitted_bytes.max(bytes);
                 }
             }
@@ -159,19 +204,40 @@ impl RecordingBuilder {
         self.insert_open(id, request);
     }
 
-    /// The socket a request ID names, while it is open.
-    fn socket_of(&mut self, params: &Value) -> Option<&mut Socket> {
+    /// The socket a request ID names, while it is open; one never seen
+    /// open (it was open before the recording began) is listed from its
+    /// first message or count on, as such.
+    fn socket_or_placeholder(&mut self, t: Millis, params: &Value) -> Option<&mut Socket> {
+        let id = params["requestId"].as_str().filter(|id| !id.is_empty())?;
+        if !self.open.contains_key(id) {
+            let start = serde_json::json!({
+                "requestId": id,
+                "request": {"url": "", "method": "GET"},
+                "type": "WebSocket",
+                "stepcastTarget": params["stepcastTarget"],
+            });
+            let mut request = self.new_request(t, &start);
+            request.detail.as_mut()?.socket = Some(Box::new(Socket {
+                opened_before: true,
+                ..Socket::default()
+            }));
+            self.insert_open(id.to_string(), request);
+        }
         self.open_request(params)?.detail.as_mut()?.socket.as_deref_mut()
     }
 
     fn message(&mut self, at: Millis, kind: MessageKind, params: &Value) {
         let room = MAX_BODIES.saturating_sub(self.body_chars);
         let full = self.messages_kept >= MAX_MESSAGES_KEPT;
-        let Some(socket) = self.socket_of(params) else {
+        let Some(socket) = self.socket_or_placeholder(at, params) else {
             return;
         };
-        if full || socket.messages.len() >= MAX_MESSAGES {
-            socket.omitted += 1;
+        if socket.messages.len() >= MAX_MESSAGES {
+            socket.past_socket += 1;
+            return;
+        }
+        if full {
+            socket.past_report += 1;
             return;
         }
         let frame = &params["response"];
@@ -213,29 +279,52 @@ impl RecordingBuilder {
 /// Why a socket's messages are not all in the report, or `None` when they are.
 pub fn socket_note(detail: &RequestDetail) -> Option<String> {
     let socket = detail.socket.as_deref()?;
+    let count = super::super::text::count;
     let textless = socket
         .messages
         .iter()
         .filter(|m| m.data.is_none() && m.opcode == 1)
         .count();
+    let left = socket.left();
     let mut notes = Vec::new();
-    let left_out = socket.left_out();
-    if left_out > 0 {
+    let messages = |n: usize| format!("{} {}", count(n), if n == 1 { "message" } else { "messages" });
+    if socket.opened_before {
+        notes.push(
+            "this socket was open before the recording began (or before Chrome's debugger was attached), \
+             so its address and handshake are unknown"
+                .to_owned(),
+        );
+    }
+    if left.socket > 0 {
         notes.push(format!(
-            "{} more {} left out: a recording keeps the first {} messages of a socket",
-            super::super::text::count(left_out),
-            if left_out == 1 {
-                "message was"
-            } else {
-                "messages were"
-            },
-            super::super::text::count(MAX_MESSAGES),
+            "{} past the first {} of this socket were left out",
+            messages(left.socket),
+            count(MAX_MESSAGES)
+        ));
+    }
+    if left.text > 0 {
+        notes.push(format!(
+            "{} were left out past the 16 MiB of message text a recording keeps",
+            messages(left.text)
+        ));
+    }
+    if left.sockets > 0 {
+        notes.push(format!(
+            "{} were left out because more than 2,000 sockets were open at once",
+            messages(left.sockets)
+        ));
+    }
+    if left.report > 0 {
+        notes.push(format!(
+            "{} were left out past the {} messages a report keeps",
+            messages(left.report),
+            count(MAX_MESSAGES_KEPT)
         ));
     }
     if textless > 0 {
         notes.push(format!(
             "the text of {} was not kept, past the report's {} MiB of bodies",
-            super::super::text::count(textless),
+            messages(textless),
             MAX_BODIES >> 20
         ));
     }
@@ -417,7 +506,10 @@ mod tests {
         );
         assert_eq!(socket.omitted_bytes, 1200);
         let note = socket_note(detail).unwrap();
-        assert!(note.starts_with("325 more messages were left out"), "{note}");
+        assert!(
+            note.starts_with("325 messages past the first 1,000 of this socket were left out"),
+            "{note}"
+        );
     }
 
     #[test]
@@ -490,16 +582,90 @@ mod tests {
         assert_eq!(row["cat"], "ws");
         assert_eq!(row["ws"]["t0"], 1000.0);
         assert_eq!(row["ws"]["errors"], json!([{"at": 700, "text": "bad frame"}]));
-        assert!(row["ws"]["note"].as_str().unwrap().starts_with("2 more messages"));
+        assert!(
+            row["ws"]["note"]
+                .as_str()
+                .unwrap()
+                .starts_with("2 messages past the first")
+        );
         assert_eq!(row["wire"], true);
     }
 
     #[test]
-    fn frames_of_sockets_never_seen_open_are_ignored() {
+    fn a_socket_open_before_the_recording_is_listed_from_its_first_message() {
         let rec = build(&[
-            frame(1.0, "nope", true, "hi"),
-            cdp(2.0, "Network.webSocketClosed", json!({"requestId": "nope"})),
+            frame(1.0, "early", true, "hi"),
+            frame(2.0, "early", false, "there"),
+            cdp(3.0, "Network.webSocketClosed", json!({"requestId": "early"})),
         ]);
-        assert!(rec.requests.is_empty());
+        assert_eq!(rec.requests.len(), 1);
+        let r = &rec.requests[0];
+        assert_eq!(
+            (
+                r.resource_type.as_str(),
+                r.url.as_str(),
+                r.started_at,
+                r.finished_at
+            ),
+            ("WebSocket", "", 1.0, Some(3.0))
+        );
+        let detail = r.detail.as_ref().unwrap();
+        let socket = detail.socket.as_deref().unwrap();
+        assert!(socket.opened_before);
+        assert_eq!(socket.messages.len(), 2);
+        assert!(
+            socket_note(detail)
+                .unwrap()
+                .starts_with("This socket was open before the recording began")
+        );
+        let har = crate::report::har::build(&rec);
+        assert_eq!(
+            har["log"]["entries"][0]["_webSocketMessages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(har["log"]["entries"][0]["_webSocketOpenedBefore"], true);
+        // Still open at the stop, it counts as open, not pending.
+        let rec = build(&[frame(1.0, "early", true, "hi")]);
+        assert_eq!(rec.totals.pending_requests, 0);
+        // A close alone lists nothing.
+        assert!(
+            build(&[cdp(3.0, "Network.webSocketClosed", json!({"requestId": "x"}))])
+                .requests
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_note_names_the_limit_messages_came_past() {
+        let mut records = socket("1", 0.0);
+        records.push(cdp(
+            5.0,
+            "Network.webSocketFramesOmitted",
+            json!({"requestId": "1", "frames": 30, "bytes": 99, "pastText": 20, "pastSockets": 0}),
+        ));
+        let rec = build(&records);
+        let detail = rec.requests[0].detail.as_ref().unwrap();
+        let socket = detail.socket.as_deref().unwrap();
+        assert_eq!(
+            socket.left(),
+            LeftOut {
+                socket: 10,
+                text: 20,
+                sockets: 0,
+                report: 0
+            }
+        );
+        let note = socket_note(detail).unwrap();
+        assert!(
+            note.contains("10 messages past the first 1,000 of this socket"),
+            "{note}"
+        );
+        assert!(
+            note.contains("20 messages were left out past the 16 MiB"),
+            "{note}"
+        );
     }
 }

@@ -802,21 +802,33 @@ pub fn request_detail_from(loaded: &Loaded, index: usize, request: &Request, mes
         let mut room = left.saturating_sub(kept);
         let mut shown = Vec::new();
         for (i, m) in socket.messages.iter().enumerate().skip(message_offset) {
-            let data = m.data.as_deref().map(|d| clip(d, MAX_MESSAGE));
-            let message = json!({
-                "index": i,
-                "t_ms": offset(loaded, m.at),
-                "direction": m.kind.label(),
-                "opcode": m.opcode,
-                "size": m.size,
-                "data": data,
-                "data_cut": m.cut || data.as_deref() != m.data.as_deref(),
-            });
-            let size = wire_size(&message) + 2;
-            if size > room {
+            let entry = |data: Option<String>| {
+                json!({
+                    "index": i,
+                    "t_ms": offset(loaded, m.at),
+                    "direction": m.kind.label(),
+                    "opcode": m.opcode,
+                    "size": m.size,
+                    "data_cut": m.cut || data.as_deref() != m.data.as_deref(),
+                    "data": data,
+                })
+            };
+            let mut data = m.data.as_deref().map(|d| clip(d, MAX_MESSAGE));
+            let mut message = entry(data.clone());
+            let mut size = wire_size(&message) + 2;
+            if size > room && shown.is_empty() {
+                // A page always moves on: its first message is cut to fit.
+                let bare = wire_size(&entry(Some(String::new()))) + 2;
+                data = m
+                    .data
+                    .as_deref()
+                    .map(|d| clip_to_room(d, MAX_MESSAGE, room.saturating_sub(bare)));
+                message = entry(data.clone());
+                size = wire_size(&message) + 2;
+            } else if size > room {
                 break;
             }
-            room -= size;
+            room = room.saturating_sub(size);
             left = left.saturating_sub(size);
             messages_cut |= m.cut || data.as_deref() != m.data.as_deref();
             shown.push(message);
@@ -830,6 +842,7 @@ pub fn request_detail_from(loaded: &Loaded, index: usize, request: &Request, mes
             Value::Null
         };
         result["messages_left_out"] = json!(socket.left_out());
+        result["opened_before_recording"] = json!(socket.opened_before);
     }
     let url_cut = url != request.url;
     let body_cut = shown_body.as_deref() != body;
@@ -1548,9 +1561,12 @@ pub(crate) mod tests {
             .collect();
         request.detail.as_mut().unwrap().socket = Some(Box::new(Socket {
             messages,
-            omitted: 0,
-            omitted_by_extension: 7,
+            extension: crate::report::model::LeftOut {
+                socket: 7,
+                ..Default::default()
+            },
             omitted_bytes: 70,
+            ..Socket::default()
         }));
         let request = &loaded.recording.requests[0];
         let first = request_detail_from(&loaded, 0, request, 0);
@@ -1575,6 +1591,16 @@ pub(crate) mod tests {
         let last = request_detail_from(&loaded, 0, request, 299);
         assert_eq!(last["messages"].as_array().unwrap().len(), 1);
         assert_eq!(last["messages_next_offset"], Value::Null);
+        // A message whose escaped text alone would not fit still moves the page on.
+        let mut heavy = loaded.recording.requests[0].clone();
+        let socket = heavy.detail.as_mut().unwrap().socket.as_mut().unwrap();
+        for m in &mut socket.messages {
+            m.data = Some("\u{1}".repeat(2000));
+        }
+        let page = request_detail_from(&loaded, 0, &heavy, 5);
+        assert!(wire_size(&page) <= MAX_RESULT_BYTES, "{}", wire_size(&page));
+        assert_eq!(page["messages"][0]["index"], 5);
+        assert!(page["messages_next_offset"].as_u64().unwrap() > 5);
         // A request that is no socket has no messages field at all.
         let mut plain = loaded.recording.requests[0].clone();
         plain.detail.as_mut().unwrap().socket = None;

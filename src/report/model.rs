@@ -23,7 +23,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 mod socket;
-pub use socket::{MAX_MESSAGES, MAX_MESSAGES_KEPT, Message, MessageKind, Socket, socket_note};
+pub use socket::{LeftOut, MAX_MESSAGES, MAX_MESSAGES_KEPT, Message, MessageKind, Socket, socket_note};
 
 /// Page changes this close together, with nothing between them, share a
 /// row: a redirect chain, a router that replaces the address it just set.

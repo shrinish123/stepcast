@@ -1014,6 +1014,25 @@
   ];
   // <ws-messages> (extension/test/ws-messages.test.js)
   const WS_DIRECTIONS = [['all', 'All'], ['send', 'Sent'], ['receive', 'Received']];
+  /** The height of a message's row, in px (.dt-ws-row in panels.css). */
+  const WS_ROW = 27;
+
+  /** `12.345s` under a minute, then `1:05.300`: a message's time to the millisecond. */
+  function preciseClock(ms) {
+    const total = Math.round(Math.max(0, ms));
+    const minutes = Math.floor(total / 60000);
+    const secs = ((total % 60000) / 1000).toFixed(3);
+    if (minutes === 0) return `${secs}s`;
+    const hours = Math.floor(minutes / 60);
+    const pad = secs.padStart(6, '0');
+    return hours === 0 ? `${minutes}:${pad}` : `${hours}:${String(minutes % 60).padStart(2, '0')}:${pad}`;
+  }
+
+  /** A Socket.IO packet's head (`42`, `40/chat,`) and its JSON, or null for other text. */
+  function socketIoParts(data) {
+    const match = /^(\d{1,10}(?:\/[\w./-]*,)?\d*)([[{][\s\S]*)$/.exec(data);
+    return match ? [match[1], match[2]] : null;
+  }
   const WS_KIND_NAMES = { send: 'Sent', receive: 'Received', error: 'Error' };
 
   /**
@@ -1090,7 +1109,7 @@
         entry,
         index: i,
         url,
-        name: url ? `${last || url.host}${url.search}` : entry.request.url,
+        name: url ? `${last || url.host}${url.search}` : entry.request.url || (row.ws?.before ? 'Socket opened before recording' : ''),
         site: url ? site(url.hostname) : '',
         status: entry.response.status,
         duration: row.dur ?? (row.end !== null ? row.end - row.at : null),
@@ -1110,7 +1129,10 @@
     const statusCounts = { '4xx': 0, '5xx': 0, failed: 0 };
     for (const r of requests) for (const [key, on] of Object.entries(statusOf(r))) statusCounts[key] += on ? 1 : 0;
 
-    const state = { type: 'all', statuses: new Set(), query: '', ownSite: false, sort: 'at', desc: false, selected: null, tab: 'headers', wsQuery: '', wsDirection: 'all' };
+    const state = {
+      type: 'all', statuses: new Set(), query: '', ownSite: false, sort: 'at', desc: false, selected: null, tab: 'headers',
+      wsQuery: param('wsq'), wsDirection: ['send', 'receive'].includes(param('wsdir')) ? param('wsdir') : 'all',
+    };
     // The filters the address asks for, of those that apply.
     if (counts[param('type')] > 0 && param('type') !== 'all') state.type = param('type');
     for (const key of param('status').split(',')) if (statusCounts[key] > 0) state.statuses.add(key);
@@ -1603,53 +1625,77 @@
         chip.addEventListener('click', () => {
           state.wsDirection = key;
           for (const c of chips.children) c.setAttribute('aria-pressed', String(c.dataset.direction === key));
+          saveMessageFilters();
           draw();
         });
         chips.append(chip);
       }
       const shown = el('span', { class: 'dt-muted num' });
+      // Only the rows in sight are drawn: a socket can have thousands.
       const list = el('div', { class: 'dt-ws-list', role: 'listbox', 'aria-label': 'Messages', tabIndex: 0 });
+      const head = el('div', { class: 'dt-ws-row dt-head', role: 'presentation' },
+        el('span', {}, el('span', { class: 'visually-hidden', text: 'Direction' })), el('span', { text: 'Data' }), el('span', { class: 'num', text: 'Length' }), el('span', { text: 'Time' }));
+      const space = el('div', { class: 'dt-ws-space' });
+      const empty = el('p', { class: 'dt-note', hidden: true });
+      list.append(head, space, empty);
       const detail = el('div', { class: 'dt-ws-detail' });
-      let chosen = null;
-      const choose = (m, node) => {
-        chosen = m;
-        for (const n of list.querySelectorAll('[aria-selected="true"]')) n.setAttribute('aria-selected', 'false');
-        node?.setAttribute('aria-selected', 'true');
-        detail.replaceChildren(...messageDetail(m));
+      let view = [];
+      let chosen = -1;
+      const rowNode = (m, i) => {
+        const node = el('div', { class: `dt-ws-row dt-ws-${m.kind}`, role: 'option', 'aria-selected': String(i === chosen), style: `transform:translateY(${i * WS_ROW}px)` },
+          el('span', { class: 'dt-ws-dir', title: WS_KIND_NAMES[m.kind] }, icon(m.kind === 'error' ? 'error' : 'arrow-upward'), el('span', { class: 'visually-hidden', text: WS_KIND_NAMES[m.kind] })),
+          masked(m.preview, 'dt-ws-data'),
+          el('span', { class: 'num', text: m.size === null ? '' : bytes(m.size) }),
+          preciseTime(m.at));
+        node.addEventListener('click', (event) => {
+          if (event.target.closest('button')) return;
+          choose(i);
+        });
+        return node;
+      };
+      const paint = () => {
+        const top = Math.max(0, Math.floor(list.scrollTop / WS_ROW) - 10);
+        const end = Math.min(view.length, top + Math.ceil((list.clientHeight || 400) / WS_ROW) + 20);
+        const nodes = [];
+        for (let i = top; i < end; i++) nodes.push(rowNode(view[i], i));
+        space.replaceChildren(...nodes);
+      };
+      const choose = (i) => {
+        chosen = i;
+        for (const n of space.querySelectorAll('[aria-selected="true"]')) n.setAttribute('aria-selected', 'false');
+        space.children[i - Math.max(0, Math.floor(list.scrollTop / WS_ROW) - 10)]?.setAttribute('aria-selected', 'true');
+        detail.replaceChildren(...messageDetail(view[i]));
       };
       const draw = () => {
-        const view = filterMessages(all, state.wsQuery, state.wsDirection);
-        shown.textContent = view.length === all.length ? `${all.length} ${all.length === 1 ? 'message' : 'messages'}` : `${view.length} of ${all.length}`;
-        list.replaceChildren(el('div', { class: 'dt-ws-row dt-head', role: 'presentation' },
-          el('span', {}, el('span', { class: 'visually-hidden', text: 'Direction' })), el('span', { text: 'Data' }), el('span', { class: 'num', text: 'Length' }), el('span', { text: 'Time' })));
-        for (const m of view) {
-          const node = el('div', { class: `dt-ws-row dt-ws-${m.kind}`, role: 'option', 'aria-selected': String(m === chosen) },
-            el('span', { class: 'dt-ws-dir', title: WS_KIND_NAMES[m.kind] }, icon(m.kind === 'error' ? 'error' : 'arrow-upward'), el('span', { class: 'visually-hidden', text: WS_KIND_NAMES[m.kind] })),
-            masked(m.preview, 'dt-ws-data'),
-            el('span', { class: 'num', text: m.size === null ? '' : bytes(m.size) }),
-            timeButton(m.at, false));
-          node.addEventListener('click', (event) => {
-            if (event.target.closest('button')) return;
-            choose(m, node);
-          });
-          list.append(node);
-        }
-        if (view.length === 0) list.append(el('p', { class: 'dt-note', text: all.length ? 'No messages match.' : 'No messages while recording.' }));
-        if (chosen && !view.includes(chosen)) choose(null, null);
+        const was = view[chosen];
+        view = filterMessages(all, state.wsQuery, state.wsDirection);
+        // The count only says something when a filter hides messages.
+        shown.textContent = view.length === all.length ? '' : `${view.length} of ${all.length}`;
+        space.style.height = `${view.length * WS_ROW}px`;
+        empty.hidden = view.length > 0;
+        empty.textContent = all.length ? 'No messages match.' : 'No messages while recording.';
+        chosen = was ? view.indexOf(was) : -1;
+        if (chosen < 0) detail.replaceChildren();
+        paint();
       };
+      list.addEventListener('scroll', paint, { passive: true });
       list.addEventListener('keydown', (event) => {
-        const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
-        if (step === undefined) return;
-        const nodes = [...list.querySelectorAll('[role="option"]')];
-        if (nodes.length === 0) return;
-        const at = nodes.findIndex((n) => n.getAttribute('aria-selected') === 'true');
-        const next = nodes[Math.min(nodes.length - 1, Math.max(0, at + step))];
-        next.click();
-        next.scrollIntoView({ block: 'nearest' });
+        const page = Math.max(1, Math.floor(list.clientHeight / WS_ROW) - 1);
+        const moves = { ArrowDown: 1, ArrowUp: -1, PageDown: page, PageUp: -page, Home: -Infinity, End: Infinity };
+        if (!(event.key in moves) || view.length === 0) return;
         event.preventDefault();
+        const step = moves[event.key];
+        const next = Number.isFinite(step) ? Math.min(view.length - 1, Math.max(0, chosen + step)) : step > 0 ? view.length - 1 : 0;
+        // Into sight first, so its row is drawn, then chosen.
+        const y = next * WS_ROW;
+        if (y < list.scrollTop) list.scrollTop = y;
+        else if (y + WS_ROW > list.scrollTop + list.clientHeight - head.offsetHeight) list.scrollTop = y + WS_ROW - list.clientHeight + head.offsetHeight;
+        paint();
+        choose(next);
       });
       search.addEventListener('input', debounced(() => {
         state.wsQuery = search.value;
+        saveMessageFilters();
         draw();
       }, all.length));
       box.append(el('div', { class: 'dt-ws-bar' }, search, chips, shown), list, detail);
@@ -1658,13 +1704,31 @@
       return box;
     }
 
+    /** The message filters in the address, as the list's are. */
+    function saveMessageFilters() {
+      setParams({ wsq: state.wsQuery.trim(), wsdir: state.wsDirection === 'all' ? '' : state.wsDirection });
+    }
+
+    /** A message's time to the millisecond, so messages close together can be told apart; it seeks as the others do. */
+    function preciseTime(at) {
+      const node = timeButton(at, false);
+      node.textContent = preciseClock(at);
+      return node;
+    }
+
     function messageDetail(m) {
       if (!m) return [];
       if (m.kind === 'error') return [el('p', { class: 'dt-note', text: m.data })];
       if (m.data === null) {
         return [el('p', { class: 'dt-note', text: m.opcode === 1 ? 'The text of this message was not kept, past the report\'s limit on bodies.' : `Binary message${m.size === null ? '' : ` of ${bytes(m.size)}`}: its bytes are not recorded.` })];
       }
-      return [bodyView(m.data, '', { searchable: true }), m.cut ? el('p', { class: 'dt-note', text: `Cut short: the recording keeps the first 64 KiB of a message${m.size === null ? '' : ` of ${bytes(m.size)}`}.` }) : null];
+      // A Socket.IO packet: its JSON in the tree, its head named above it.
+      const packet = socketIoParts(m.data);
+      return [
+        packet ? el('p', { class: 'dt-muted', text: `Socket.IO packet ${packet[0]}` }) : null,
+        bodyView(packet ? packet[1] : m.data, '', { searchable: true }),
+        m.cut ? el('p', { class: 'dt-note', text: `Cut short: the recording keeps the first 65,536 characters of a message${m.size === null ? '' : ` (this one was ${bytes(m.size)})`}, without the value it was cut in, which is masked instead when longer than 4 KiB.` }) : null,
+      ].filter(Boolean);
     }
 
     function timingView(r) {

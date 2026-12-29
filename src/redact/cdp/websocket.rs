@@ -337,7 +337,7 @@ fn stomp(r: &mut Redactor, payload: &str) -> Vec<Range<usize>> {
             let body = &body[..body.find('\0').unwrap_or(body.len())];
             if !body.is_empty() {
                 ranges.extend(
-                    body_ranges(r, body, content_type.as_deref())
+                    body_ranges(r, body, content_type.as_deref(), None)
                         .into_iter()
                         .map(|range| range.start + start..range.end + start),
                 );

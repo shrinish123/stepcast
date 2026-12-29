@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { FRAMES_OMITTED, MAX_FRAMES, MAX_PAYLOAD, MAX_SOCKETS, MAX_TEXT, WebSocketFrames, utf8Length } from '../src/websocket-frames.js';
+import { FRAMES_OMITTED, MAX_FOLLOWED, MAX_FRAMES, MAX_PAYLOAD, MAX_SOCKETS, MAX_TEXT, WebSocketFrames, utf8Length } from '../src/websocket-frames.js';
 
 const frame = (id, payloadData, opcode = 1) => ['Network.webSocketFrameSent', { requestId: id, timestamp: 1, response: { opcode, mask: true, payloadData } }];
 
@@ -45,10 +45,10 @@ test('past MAX_FRAMES a socket\'s frames are counted, and the count goes before 
   for (let i = 0; i < MAX_FRAMES + 5; i++) sent += sockets.take(...frame('a', 'abcd')).length;
   sent += sockets.take(...frame('b', 'other socket')).length;
   assert.equal(sent, MAX_FRAMES + 1);
-  assert.deepEqual(sockets.leftOut(), [[FRAMES_OMITTED, { requestId: 'a', frames: 5, bytes: 20 }]]);
+  assert.deepEqual(sockets.leftOut(), [[FRAMES_OMITTED, { requestId: 'a', frames: 5, bytes: 20, pastText: 0, pastSockets: 0 }]]);
   const closed = { requestId: 'a', timestamp: 2 };
   assert.deepEqual(sockets.take('Network.webSocketClosed', closed), [
-    [FRAMES_OMITTED, { requestId: 'a', frames: 5, bytes: 20 }],
+    [FRAMES_OMITTED, { requestId: 'a', frames: 5, bytes: 20, pastText: 0, pastSockets: 0 }],
     ['Network.webSocketClosed', closed],
   ]);
   // Forgotten once closed; a socket with nothing left out sends no count.
@@ -69,15 +69,22 @@ test('text of a whole recording stops at MAX_TEXT, binary frames still go', () =
   }
   assert.equal(sockets.take(...frame('late', 'more text')).length, 0);
   assert.equal(sockets.take(...frame('late', 'AAAA', 2)).length, 1);
-  assert.deepEqual(sockets.leftOut(), [[FRAMES_OMITTED, { requestId: 'late', frames: 1, bytes: 9 }]]);
+  assert.deepEqual(sockets.leftOut(), [[FRAMES_OMITTED, { requestId: 'late', frames: 1, bytes: 9, pastText: 1, pastSockets: 0 }]]);
 });
 
-test('no more than MAX_SOCKETS are followed at once', () => {
+test('past MAX_SOCKETS recorded at once, a socket\'s messages are counted, up to MAX_FOLLOWED sockets', () => {
   const sockets = new WebSocketFrames();
   for (let i = 0; i < MAX_SOCKETS; i++) sockets.take(...frame(`s${i}`, 'hi'));
+  assert.deepEqual(sockets.take(...frame('one more', 'hello')), []);
   assert.deepEqual(sockets.take(...frame('one more', 'hi')), []);
+  assert.deepEqual(sockets.omitted('one more'), [[FRAMES_OMITTED, { requestId: 'one more', frames: 2, bytes: 7, pastText: 0, pastSockets: 2 }]]);
+  // A recorded socket that closes makes room for the next new one.
   sockets.take('Network.webSocketClosed', { requestId: 's0' });
-  assert.equal(sockets.take(...frame('one more', 'hi')).length, 1);
+  assert.equal(sockets.take(...frame('newer', 'hi')).length, 1);
+  // Past MAX_FOLLOWED, nothing more is followed.
+  for (let i = 0; sockets.sockets.size < MAX_FOLLOWED; i++) sockets.take(...frame(`c${i}`, 'x'));
+  assert.deepEqual(sockets.take(...frame('lost', 'x')), []);
+  assert.equal(sockets.sockets.has('lost'), false);
 });
 
 test('utf8Length counts as TextEncoder does', () => {

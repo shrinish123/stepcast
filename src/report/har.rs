@@ -354,6 +354,9 @@ fn entry_with(request: &Request, with_text: bool) -> Value {
     }
     if let Some(socket) = detail.and_then(|d| d.socket.as_deref()) {
         entry["_webSocketMessages"] = websocket_messages(socket);
+        if socket.opened_before {
+            entry["_webSocketOpenedBefore"] = json!(true);
+        }
         if let Some(note) = detail.and_then(super::model::socket_note) {
             let mut note = note.trim_end_matches('.').to_owned();
             if let Some(first) = note.get_mut(..1) {

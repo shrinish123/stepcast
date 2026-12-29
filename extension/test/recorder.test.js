@@ -1976,7 +1976,7 @@ test('a socket\'s events are sent within the limits on messages, and what was le
   assert.ok(!methods.includes('Network.webSocketFramesOmitted'), 'Chrome\'s event of that name is dropped');
   await recorder.stopAll();
   const omitted = host.sent.find((m) => m.method === 'Network.webSocketFramesOmitted');
-  assert.deepEqual(omitted.params, { requestId: 'ws1', frames: 3, bytes: 12 });
+  assert.deepEqual(omitted.params, { requestId: 'ws1', frames: 3, bytes: 12, pastText: 0, pastSockets: 0 });
   assert.ok(host.sent.indexOf(omitted) < host.sent.findIndex((m) => m.type === 'session-end'));
 });
 

@@ -3,27 +3,32 @@
 // log stream) costs the page and the host no more than a few of them do.
 //
 // Of each socket, the first MAX_FRAMES messages sent and received are
-// recorded; a text message's payload is cut at MAX_PAYLOAD characters
-// (`stepcastCut`, with `payloadLength` its whole size in bytes), and a
+// recorded; a text message's payload is cut at MAX_PAYLOAD UTF-16 units
+// (`stepcastCut`, with `payloadLength` its whole size in UTF-8 bytes), and a
 // binary one's bytes are not sent at all (the host would drop them: there
 // is no telling what they hold), only their size. Text payloads of the
-// whole recording take MAX_TEXT characters at most. Past any of these the
-// message is counted, not sent, and the count goes to the host as
-// `Network.webSocketFramesOmitted` (`{requestId, frames, bytes}`, of the
-// socket's life so far): when the socket closes, and for those still open
-// when the recording stops.
+// whole recording take MAX_TEXT UTF-16 units at most, and MAX_SOCKETS
+// sockets are recorded at once. Past any of these the message is counted,
+// not sent, and the count goes to the host as
+// `Network.webSocketFramesOmitted` (`{requestId, frames, bytes, pastText,
+// pastSockets}`: all left out, their size, and those of them past the text
+// and socket limits; the rest are past MAX_FRAMES; of the socket's life so
+// far): when the socket closes, and for those still open when the
+// recording stops.
 //
 // The other events of a socket (its creation, handshake, errors and close)
 // are sent as they come.
 
 /** Messages recorded of one socket (MAX_MESSAGES in src/report/model/socket.rs). */
 export const MAX_FRAMES = 1000;
-/** Characters of a text message sent (MAX_PAYLOAD in src/redact/cdp/websocket.rs). */
+/** UTF-16 units of a text message sent (MAX_PAYLOAD in src/redact/cdp/websocket.rs). */
 export const MAX_PAYLOAD = 64 * 1024;
-/** Characters of text messages sent in one recording, of all its sockets. */
+/** UTF-16 units of text messages sent in one recording, of all its sockets. */
 export const MAX_TEXT = 16 * 1024 * 1024;
-/** Sockets followed at once; the messages of more are not recorded. */
+/** Sockets recorded at once; the messages of more are only counted. */
 export const MAX_SOCKETS = 2000;
+/** Sockets followed at all, recorded or counted; past this a socket's messages are lost uncounted. */
+export const MAX_FOLLOWED = 20000;
 
 /** stepcast's own event, never Chrome's: one of that name from Chrome is dropped. */
 export const FRAMES_OMITTED = 'Network.webSocketFramesOmitted';
@@ -54,9 +59,11 @@ function base64Length(base64) {
 
 export class WebSocketFrames {
   constructor() {
-    /** By request ID: {frames, omitted, omittedBytes}. */
+    /** By request ID: {frames, omitted, omittedBytes, pastText, pastSockets, counted}. */
     this.sockets = new Map();
     this.text = 0;
+    /** Sockets in `sockets` whose messages are recorded, not only counted. */
+    this.recorded = 0;
   }
 
   /**
@@ -71,6 +78,7 @@ export class WebSocketFrames {
     if (FRAMES.has(method)) return this.frame(method, params, id);
     if (method === 'Network.webSocketClosed') {
       const out = this.omitted(id);
+      if (this.sockets.get(id)?.counted === false) this.recorded -= 1;
       this.sockets.delete(id);
       out.push([method, params]);
       return out;
@@ -81,16 +89,21 @@ export class WebSocketFrames {
   frame(method, params, id) {
     let socket = this.sockets.get(id);
     if (!socket) {
-      if (typeof id !== 'string' || this.sockets.size >= MAX_SOCKETS) return [];
-      socket = { frames: 0, omitted: 0, omittedBytes: 0 };
+      if (typeof id !== 'string' || this.sockets.size >= MAX_FOLLOWED) return [];
+      // Past MAX_SOCKETS recorded at once, a socket's messages are only counted.
+      socket = { frames: 0, omitted: 0, omittedBytes: 0, pastText: 0, pastSockets: 0, counted: this.recorded >= MAX_SOCKETS };
+      if (!socket.counted) this.recorded += 1;
       this.sockets.set(id, socket);
     }
     const frame = params?.response ?? {};
     const payload = typeof frame.payloadData === 'string' ? frame.payloadData : '';
     const text = frame.opcode === 1;
-    if (socket.frames >= MAX_FRAMES || (text && this.text >= MAX_TEXT)) {
+    const pastText = text && this.text >= MAX_TEXT;
+    if (socket.counted || socket.frames >= MAX_FRAMES || pastText) {
       socket.omitted += 1;
-      // About: characters for text, which is cheap to know.
+      if (socket.counted) socket.pastSockets += 1;
+      else if (socket.frames < MAX_FRAMES && pastText) socket.pastText += 1;
+      // About: UTF-16 units for text, which is cheap to know.
       socket.omittedBytes += text ? payload.length : base64Length(payload);
       return [];
     }
@@ -116,7 +129,7 @@ export class WebSocketFrames {
   omitted(id) {
     const socket = this.sockets.get(id);
     if (!socket?.omitted) return [];
-    return [[FRAMES_OMITTED, { requestId: id, frames: socket.omitted, bytes: socket.omittedBytes }]];
+    return [[FRAMES_OMITTED, { requestId: id, frames: socket.omitted, bytes: socket.omittedBytes, pastText: socket.pastText, pastSockets: socket.pastSockets }]];
   }
 
   /** The counts of what was left out of the sockets still open, to send as the recording stops. */
