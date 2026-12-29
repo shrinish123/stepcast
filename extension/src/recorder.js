@@ -3009,7 +3009,10 @@ export class Recorder {
    * was attached; null when there is none, or it is larger than
    * MAX_ASSET_BYTES. The CSS domain is enabled only for this, as it tells of
    * every stylesheet of the page as it is enabled, and costs the page while
-   * it is on.
+   * it is on. Enabling it makes Chrome load again, once a document and
+   * with the page's cookies, any of the document's stylesheets its cache
+   * does not hold (served no-store; bench/replay-fidelity's fixture shows
+   * it); a cached one, as a CDN's are, is read with no request.
    */
   async sheetText(session, url) {
     const { target } = session;
