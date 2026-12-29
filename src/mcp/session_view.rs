@@ -596,6 +596,7 @@ fn element_json(element: &Element) -> Value {
     for (key, value) in [
         ("role", &element.role),
         ("name", &element.name),
+        ("context", &element.context),
         ("testid", &element.testid),
         ("testid_attr", &element.testid_attr),
         ("id", &element.id),
@@ -1347,6 +1348,12 @@ pub(crate) mod tests {
         assert_eq!(suggest_locator(&el("textbox", MASK, MASK, "")), None);
         assert_eq!(suggest_locator(&Element::default()), None);
         // getByTestId reads data-testid: a page that used data-test is found by its attribute.
+        // Where an unnamed element is names nothing in a locator.
+        let unnamed = Element {
+            context: "in search form".into(),
+            ..el("button", "", "", "")
+        };
+        assert_eq!(suggest_locator(&unnamed), None);
         let data_test = Element {
             testid: "pay now".into(),
             testid_attr: "data-test".into(),

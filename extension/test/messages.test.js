@@ -150,7 +150,7 @@ test('step fields of the wrong type become strings, so the host can parse them',
   // A form's `id` property is its control named "id" when it has one.
   const clobbered = { tag: 'form', role: 'form', name: 'Sign in', id: { nodeType: 1 }, inputType: undefined, testid: null };
   const built = messages.step('s', { kind: 'submit', element: clobbered, url: 'https://app.test', t: 1 });
-  assert.deepEqual(built.element, { tag: 'form', role: 'form', name: 'Sign in', testid: '', testidAttr: '', id: '', inputType: '', placeholder: '' });
+  assert.deepEqual(built.element, { tag: 'form', role: 'form', name: 'Sign in', context: '', testid: '', testidAttr: '', id: '', inputType: '', placeholder: '' });
   assert.equal(built.value, null);
   assert.deepEqual(messages.step('s', { kind: 'submit', element: 'nope', url: 1 }).element.tag, '');
 });

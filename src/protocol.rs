@@ -52,7 +52,7 @@ pub type RequestId = u64;
 /// element, the attribute its test id came from (`data-testid` or
 /// `data-test`), and the `classify` request with its `classified` answer,
 /// which say which field values a screenshot covers.
-pub const PROTOCOL: u32 = 9;
+pub const PROTOCOL: u32 = 10;
 
 /// The most values a [`FromExtension::Classify`] is answered for, and the
 /// longest value, in characters, read: past them a value is masked. The
@@ -746,6 +746,11 @@ pub struct Element {
     /// Accessible name: aria-label, label text, button text or placeholder.
     #[serde(deserialize_with = "null_as_default")]
     pub name: String,
+    /// For an element with no [`Self::name`], where it is ("in Main
+    /// navigation"). Words about the element, not its name: no locator uses
+    /// it. Empty from an extension older than protocol 10.
+    #[serde(deserialize_with = "null_as_default")]
+    pub context: String,
     #[serde(deserialize_with = "null_as_default")]
     pub testid: String,
     /// The attribute [`Self::testid`] came from, `data-testid` or

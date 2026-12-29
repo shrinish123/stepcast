@@ -1,6 +1,6 @@
 {
   "fromExtension": [
-    { "type": "hello", "version": "0.1.8", "protocol": 9, "requests": true },
+    { "type": "hello", "version": "0.1.8", "protocol": 10, "requests": true },
     { "type": "error", "error": "there is no tab to record" },
     { "type": "error", "error": "no open tab's address contains \"nowhere.test\"", "request": 7 },
     { "type": "session-start", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568600123.5, "url": "https://app.test/login", "title": "Log in" },
@@ -10,27 +10,27 @@
     { "type": "cdp", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568600200.5, "method": "Page.loadEventFired", "params": { "timestamp": 1234.5 } },
     {
       "type": "step", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568601000.5, "kind": "input",
-      "element": { "tag": "input", "role": "textbox", "name": "Email", "testid": "email", "testidAttr": "data-test", "id": "email", "inputType": "email", "placeholder": "you@example.com" },
+      "element": { "tag": "input", "role": "textbox", "name": "Email", "context": "", "testid": "email", "testidAttr": "data-test", "id": "email", "inputType": "email", "placeholder": "you@example.com" },
       "url": "https://app.test/login", "value": "sam@app.test"
     },
     {
       "type": "step", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568602000.5, "kind": "click",
-      "element": { "tag": "button", "role": "button", "name": "Log in", "testid": "", "testidAttr": "", "id": "", "inputType": "submit", "placeholder": "" },
+      "element": { "tag": "button", "role": "button", "name": "Log in", "context": "", "testid": "", "testidAttr": "", "id": "", "inputType": "submit", "placeholder": "" },
       "url": "https://app.test/login", "value": null
     },
     {
       "type": "step", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568602700.5, "kind": "navigate",
-      "element": { "tag": "", "role": "", "name": "", "testid": "", "testidAttr": "", "id": "", "inputType": "", "placeholder": "" },
+      "element": { "tag": "", "role": "", "name": "", "context": "", "testid": "", "testidAttr": "", "id": "", "inputType": "", "placeholder": "" },
       "url": "https://app.test/projects/123", "value": null, "navigation": "back", "source": "back-forward"
     },
     {
       "type": "step", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568602800.5, "kind": "navigate",
-      "element": { "tag": "", "role": "", "name": "", "testid": "", "testidAttr": "", "id": "", "inputType": "", "placeholder": "" },
+      "element": { "tag": "", "role": "", "name": "", "context": "", "testid": "", "testidAttr": "", "id": "", "inputType": "", "placeholder": "" },
       "url": "https://app.test/search?q=runs", "value": null, "navigation": "open", "source": "typed"
     },
     {
       "type": "step", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568602900.5, "kind": "navigate",
-      "element": { "tag": "", "role": "", "name": "", "testid": "", "testidAttr": "", "id": "", "inputType": "", "placeholder": "" },
+      "element": { "tag": "", "role": "", "name": "", "context": "", "testid": "", "testidAttr": "", "id": "", "inputType": "", "placeholder": "" },
       "url": "https://app.test/projects", "value": null, "navigation": "open"
     },
     { "type": "mark", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568603000.5, "text": "logged in" },
@@ -69,7 +69,7 @@
     { "type": "session-end", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568604000.5, "reason": "stopped" }
   ],
   "toExtension": [
-    { "type": "hello", "protocol": 9, "version": "0.1.8" },
+    { "type": "hello", "protocol": 10, "version": "0.1.8" },
     { "type": "start" },
     { "type": "start", "match": "app.test" },
     { "type": "start", "match": "app.test", "request": 8 },

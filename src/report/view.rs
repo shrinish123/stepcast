@@ -1453,8 +1453,9 @@ fn short_name(text: &str, max: usize) -> String {
     format!("{}…", cut[..at_word.unwrap_or(cut.len())].trim_end())
 }
 
-/// "button “Create project”", "textbox", "element": what a step acted on,
-/// its name cut at a word near `name_max` characters.
+/// "button “Create project”", "textbox", "element", or, for one with no name
+/// whose place the page told, "unlabelled button in Main navigation": what a
+/// step acted on, its name cut at a word near `name_max` characters.
 fn step_target(element: &Element, name_max: usize) -> String {
     let what = if !element.role.is_empty() {
         element.role.as_str()
@@ -1463,7 +1464,9 @@ fn step_target(element: &Element, name_max: usize) -> String {
     } else {
         "element"
     };
-    if element.name.is_empty() {
+    if element.name.is_empty() && !element.context.is_empty() {
+        format!("unlabelled {what} {}", short_name(&element.context, name_max))
+    } else if element.name.is_empty() {
         what.to_string()
     } else {
         format!("{what} “{}”", short_name(&element.name, name_max))
@@ -1723,6 +1726,22 @@ mod tests {
 
     #[test]
     fn step_descriptions() {
+        let unnamed = Element {
+            context: "in Main navigation".into(),
+            ..element("button", "")
+        };
+        assert_eq!(
+            describe_step(StepKind::Click, &unnamed, None, false),
+            "Clicked unlabelled button in Main navigation"
+        );
+        let named = Element {
+            context: "in footer".into(),
+            ..element("link", "Help")
+        };
+        assert_eq!(
+            describe_step(StepKind::Click, &named, None, false),
+            "Clicked link “Help”"
+        );
         assert_eq!(
             describe_step(StepKind::Click, &element("button", "Create project"), None, false),
             "Clicked button “Create project”"

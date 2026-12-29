@@ -1865,6 +1865,7 @@ fn clip_element(element: &Element) -> Element {
         tag: clip(&element.tag),
         role: clip(&element.role),
         name: clip(&element.name),
+        context: clip(&element.context),
         testid: clip(&element.testid),
         testid_attr: clip(&element.testid_attr),
         id: clip(&element.id),

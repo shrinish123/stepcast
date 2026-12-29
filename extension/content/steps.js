@@ -60,7 +60,7 @@
   // PROTOCOL in src/messages.js, which this classic script cannot import:
   // sent with each message, so a service worker older than this file is
   // found out. test/protocol.test.js keeps the copies equal.
-  const PROTOCOL = 9;
+  const PROTOCOL = 10;
 
   // What an element is called and whether its value is secret, shared with
   // content/replay.js so the steps and the replay mask the same fields.
@@ -72,6 +72,7 @@
     clip: (text, max = 80) => (typeof text === 'string' ? text : '').replace(/\s+/g, ' ').trim().slice(0, max),
     inputType: (el) => (['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(el.tagName) && typeof el.type === 'string' ? el.type.toLowerCase() : ''),
     stepName: () => '',
+    stepContext: () => '',
     editingHost(el) {
       if (!el?.isContentEditable) return null;
       let host = el;
@@ -89,7 +90,7 @@
     noteAdded: () => {},
   };
   const fields = globalThis.__stepcastFields ?? FAIL_CLOSED;
-  const { attr, clip, inputType, stepName, editingHost, isMasked, touchesMask, isSecretEditor } = fields;
+  const { attr, clip, inputType, stepName, stepContext, editingHost, isMasked, touchesMask, isSecretEditor } = fields;
 
   const MAX_VALUE = 200;
   const REDACTED = '[redacted]';
@@ -138,10 +139,12 @@
     // An element in an area the app marked gives none of its attributes
     // away: an id or test id may hold what the mark hides (an email).
     const masked = isMasked(el);
+    const name = stepName(el);
     return {
       tag: el.tagName.toLowerCase(),
       role: attr(el, 'role') || implicitRole(el),
-      name: stepName(el),
+      name,
+      context: name ? '' : stepContext(el),
       ...(masked ? { testid: '', testidAttr: '' } : testId(el)),
       id: masked ? '' : attr(el, 'id'),
       inputType: inputType(el),
@@ -215,7 +218,6 @@
     const from = event.from?.index;
     const report = { stepcast: 'page', document: false, t: Date.now(), how, url: location.href, ...entry(), from: Number.isInteger(from) ? from : undefined };
     if (typingPending()) report.typing = true;
-    flushCancelledLabelClick();
     post(report);
   }
 
@@ -227,6 +229,11 @@
 
   /** Sends a message to the service worker; one that says the tab is not recorded disarms. */
   function post(message) {
+    // What follows a held click is listed after it.
+    if (held) {
+      held.after.push(message);
+      return;
+    }
     const armsAtSend = arms;
     try {
       const sending = runtime.sendMessage({ ...message, protocol: PROTOCOL }).then(
@@ -265,41 +272,51 @@
   }
 
   /**
-   * A click on a label, held while the page's handlers run. The label passes
-   * the click on to its control, and that click is the step; a page that
-   * cancels it (a filter drawn as a label around a checkbox) does not get
-   * one, and then the label's click is the step, told as its control's.
+   * A click held while the page's handlers run, as it may be no step:
+   * - on a label, which passes the click on to its control, and that click
+   *   is the step. A page that cancels it (a filter drawn as a label around
+   *   a checkbox) does not get one, and then the label's click is the step,
+   *   told as its control's.
+   * - on blank space (html or body), a step only if the page changed with it.
+   * What the page sends meanwhile (a submit its handler made, its address)
+   * waits, to be listed after the click.
    */
-  let labelClick = null;
+  let held = null;
 
-  function holdLabelClick(event, label) {
+  function hold(el, wanted = () => true, { control = null, done = () => {} } = {}) {
     flushEdit();
     // Described now, before the page redraws it.
-    const step = stepOf('click', label.control, undefined, Date.now());
-    const held = { step, event, control: label.control };
-    held.timer = setTimeout(flushLabelClick, 0);
-    labelClick = held;
+    const step = stepOf('click', el, undefined, Date.now());
+    held = { step, wanted, control, done, after: [], timer: setTimeout(flushHeld, 0) };
   }
 
-  /** Forgets the held label click: its control got the click. */
-  function dropLabelClick() {
-    clearTimeout(labelClick?.timer);
-    labelClick = null;
+  function holdBlankClick(el) {
+    let changed = false;
+    const url = location.href;
+    const watcher = typeof MutationObserver === 'function' ? new MutationObserver(() => (changed = true)) : null;
+    watcher?.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
+    const wanted = () => changed || location.href !== url || (watcher?.takeRecords().length ?? 0) > 0;
+    hold(el, wanted, { done: () => watcher?.disconnect() });
   }
 
-  function flushLabelClick() {
-    if (!labelClick) return;
-    const { step } = labelClick;
-    dropLabelClick();
-    post(marked(step));
+  /** Forgets the held click and hands back what waited for it. */
+  function release() {
+    if (!held) return [];
+    const { timer, done, after } = held;
+    clearTimeout(timer);
+    done();
+    held = null;
+    return after;
   }
 
-  /**
-   * Sends the held label click ahead of what the page did with it, once the
-   * page has cancelled it; until then its control's click may still come.
-   */
-  function flushCancelledLabelClick() {
-    if (labelClick?.event.defaultPrevented) flushLabelClick();
+  /** The end of the wait for the held click: sends it, if it is a step, then what waited. */
+  function flushHeld() {
+    if (!held) return;
+    const { step, wanted } = held;
+    const send = wanted();
+    const after = release();
+    if (send) post(marked(step));
+    after.forEach(post);
   }
 
   /**
@@ -343,7 +360,6 @@
    * Typing that came first is reported first.
    */
   function report(kind, el, value, t = Date.now(), url = location.href) {
-    flushCancelledLabelClick();
     flushEdit();
     send(kind, el, value, t, url);
   }
@@ -631,9 +647,9 @@
 
   /** Typing not yet reported, in an editor or a field. */
   function flushTyping({ leaving: away = false } = {}) {
-    flushLabelClick();
     flushEdit();
     flushField({ leaving: away });
+    flushHeld();
   }
 
   /** The shadow roots that have their own listeners while armed. */
@@ -704,16 +720,23 @@
     // The path goes through open shadow roots, where closest() stops.
     const el = event.composedPath().find((node) => node instanceof Element && node.matches(ACTIONABLE)) ?? target;
     // A label passes the click on to its control, and that click is the step;
-    // the label's own is one only if that never comes (see holdLabelClick).
+    // the label's own is one only if that never comes (see hold).
     // A click into a text field is none either way.
     if (el.tagName === 'LABEL' && el.control) {
-      flushLabelClick();
-      if (!el.control.disabled && !el.control.matches(TEXT_INPUT)) holdLabelClick(event, el);
+      flushHeld();
+      // A disabled control (its own, or its fieldset's) gets no click either.
+      if (!el.control.matches(':disabled') && !el.control.matches(TEXT_INPUT)) hold(el.control, undefined, { control: el.control });
       return;
     }
-    if (labelClick && event.composedPath().includes(labelClick.control)) dropLabelClick();
+    // The label's control got its click: that is the step.
+    if (held?.control && event.composedPath().includes(held.control)) release().forEach(post);
     // Clicking into a text field is not a step; typing into it is.
     if (el.matches(TEXT_INPUT) || el.matches(TEXT_ROLE) || target.isContentEditable || el.isContentEditable) return;
+    if (el === document.documentElement || el === document.body) {
+      flushHeld();
+      holdBlankClick(el);
+      return;
+    }
     report('click', el);
   }
 
@@ -886,7 +909,7 @@
   function stop() {
     clearTimeout(edit?.timer);
     edit = null;
-    dropLabelClick();
+    release();
     focused = null;
     controller?.abort();
     controller = null;
