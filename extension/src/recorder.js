@@ -104,6 +104,7 @@ import * as messages from './messages.js';
 import { NetworkLog, isNoiseEvent } from './network-log.js';
 import { MAX_ENTRIES, armConsole, consoleEvent, disarmConsole, droppedEvent } from './page-console.js';
 import { RECORDED_EVENTS } from './recorded-events.js';
+import { WebSocketFrames } from './websocket-frames.js';
 import { Navigations } from './navigation.js';
 import { MAX_ASSET_BYTES, absoluteCss, readReplayAsset } from './replay-assets.js';
 import { CHILD_LIMITS, NETWORK_BODY_BYTES, PAGE_LIMITS, ResponseBodies } from './response-bodies.js';
@@ -783,6 +784,8 @@ class Session {
     this.noise = new Set();
     /** The response bodies read from the debugger, and the decoded sizes of the requests; set by the recorder. */
     this.bodies = null;
+    /** The limits on WebSocket messages (src/websocket-frames.js). */
+    this.sockets = new WebSocketFrames();
     /**
      * Settles once the console messages the debugger sent so far are sent,
      * in the order they came: one whose objects are being asked for (see
@@ -1764,10 +1767,19 @@ export class Recorder {
       }
       this.onWorkerLine(session, child, method, params, false, now);
       this.postConsole(session, now, method, params, child);
+    } else if (method.startsWith('Network.webSocket') && RECORDED_EVENTS.has(method)) {
+      this.postSocket(session, method, params, now, child);
     } else if (method.startsWith('Network.') && RECORDED_EVENTS.has(method)) {
       this.postChildNetwork(session, child, method, params, now);
       // Its ExtraInfo events on the tab's session that came first, held until it started.
       if (method === 'Network.requestWillBeSent') this.releaseExtra(session, params?.requestId, child);
+    }
+  }
+
+  /** Sends a WebSocket event within the limits on messages; one of `child` tagged. */
+  postSocket(session, method, params, t, child = null) {
+    for (const [sent, sentParams] of session.sockets.take(method, params)) {
+      if (!this.post(session, messages.cdp(session.id, t, sent, child ? tagged(sentParams, child) : sentParams))) break;
     }
   }
 
@@ -2069,6 +2081,8 @@ export class Recorder {
     // The tab may have closed meanwhile, which ended the session already;
     // the tab may even be recorded again by now, so leave its debugger be.
     if (!this.isCurrent(session)) return;
+    // What was left out of the sockets still open, the stop's wait included.
+    for (const [method, params] of session.sockets.leftOut()) this.post(session, messages.cdp(session.id, Date.now(), method, params));
     // The screencast needs the debugger until the video has ended.
     const { tabId } = session.target;
     const closing = this.end(session, reason).then(() => detachQuietly(session.target));
@@ -2282,6 +2296,8 @@ export class Recorder {
       // keepsCopy).
       if (isWorkerCopy(method, params) && (session.stopping || !this.keepsCopy(session, params.entry, Date.now()))) return;
       this.postConsole(session, Date.now(), method, params);
+    } else if (method.startsWith('Network.webSocket') && RECORDED_EVENTS.has(method)) {
+      this.postSocket(session, method, params, Date.now());
     } else if (RECORDED_EVENTS.has(method)) {
       const t = Date.now();
       this.post(session, messages.cdp(session.id, t, method, this.withBodySize(session, method, params)));

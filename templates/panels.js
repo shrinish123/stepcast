@@ -1117,6 +1117,74 @@
     ['all', 'All'], ['fetch', 'Fetch/XHR'], ['ws', 'WS'], ['js', 'JS'], ['css', 'CSS'], ['img', 'Img'],
     ['media', 'Media'], ['font', 'Font'], ['doc', 'Doc'], ['other', 'Other'],
   ];
+  // <ws-messages> (extension/test/ws-messages.test.js)
+  const WS_DIRECTIONS = [['all', 'All'], ['send', 'Sent'], ['receive', 'Received']];
+  /** The height of a message's row, in px (.dt-ws-row in panels.css). */
+  const WS_ROW = 27;
+
+  /** `12.345s` under a minute, then `1:05.300`: a message's time to the millisecond. */
+  function preciseClock(ms) {
+    const total = Math.round(Math.max(0, ms));
+    const minutes = Math.floor(total / 60000);
+    const secs = ((total % 60000) / 1000).toFixed(3);
+    if (minutes === 0) return `${secs}s`;
+    const hours = Math.floor(minutes / 60);
+    const pad = secs.padStart(6, '0');
+    return hours === 0 ? `${minutes}:${pad}` : `${hours}:${String(minutes % 60).padStart(2, '0')}:${pad}`;
+  }
+
+  /** A Socket.IO packet's head (`42`, `40/chat,`) and its JSON, or null for other text. */
+  function socketIoParts(data) {
+    const match = /^(\d{1,10}(?:\/[\w./-]*,)?\d*)([[{][\s\S]*)$/.exec(data);
+    return match ? [match[1], match[2]] : null;
+  }
+  const WS_KIND_NAMES = { send: 'Sent', receive: 'Received', error: 'Error' };
+
+  /**
+   * A socket's messages from its HAR entry (`_webSocketMessages`, times in
+   * seconds since the epoch) and its frame errors from its row (`ws`), in
+   * time order: {kind, at (ms after the recording started), opcode, size,
+   * data (null when not recorded), cut, preview (one line)}.
+   */
+  function socketMessages(har, ws) {
+    const out = (har ?? []).map((m) => {
+      const binary = m.opcode !== 1;
+      const data = binary || m._omitted ? null : String(m.data ?? '');
+      return {
+        kind: m.type === 'send' ? 'send' : 'receive',
+        at: Math.max(0, Math.round(m.time * 1000 - ws.t0)),
+        opcode: m.opcode,
+        size: typeof m._size === 'number' ? m._size : null,
+        data,
+        cut: m._cut === true,
+        preview: data === null ? (binary ? 'Binary message' : 'Text not kept') : data.length > 300 ? `${data.slice(0, 300)}…` : data,
+      };
+    });
+    for (const e of ws.errors ?? []) {
+      // Chrome gives no text for some errors (a refused connection).
+      const text = String(e.text || 'Connection failed');
+      out.push({ kind: 'error', at: e.at, opcode: 0, size: null, data: text, cut: false, preview: text });
+    }
+    // Stable: errors come after the messages of the same moment.
+    return out.sort((a, b) => a.at - b.at);
+  }
+
+  /** The messages of `direction` ('all', 'send', 'receive'; errors show with either) whose data holds `query`, case aside. */
+  function filterMessages(messages, query, direction) {
+    const q = query.trim().toLowerCase();
+    return messages.filter((m) => (direction === 'all' || m.kind === direction || m.kind === 'error')
+      && (!q || (m.data ?? m.preview).toLowerCase().includes(q)));
+  }
+  /**
+   * The address a request's row is listed by. A socket open before the
+   * recording has none: its HAR URL is only a placeholder
+   * (`wss://opened-before-recording.invalid/`), so its domain stays blank.
+   */
+  function requestAddress(entry, row) {
+    return row.ws?.before ? '' : entry.request.url;
+  }
+  // </ws-messages>
+
   /** The icon at the start of a request's row, by its kind. */
   const TYPE_ICONS = { fetch: 'sync-alt', ws: 'sync-alt', js: 'code', css: 'code', img: 'image', media: 'image', font: 'description', doc: 'description', other: 'description' };
   const STATUSES = [['4xx', '4xx'], ['5xx', '5xx'], ['failed', 'Failed']];
@@ -1148,15 +1216,18 @@
     const pageSite = site(parseUrl(data.page)?.hostname ?? '');
     const requests = data.rows.map((row, i) => {
       const entry = entries[i] ?? { request: { headers: [] }, response: { headers: [], content: {} } };
-      const url = parseUrl(entry.request.url);
-      const path = url ? url.pathname : entry.request.url;
+      // Every place the list and the pane show or search the URL reads this.
+      const address = requestAddress(entry, row);
+      const url = parseUrl(address);
+      const path = url ? url.pathname : address;
       const last = url ? (path.split('/').filter(Boolean).pop() ?? '') : '';
       return {
         row,
         entry,
         index: i,
         url,
-        name: url ? `${last || url.host}${url.search}` : entry.request.url,
+        address,
+        name: row.ws?.before ? 'Socket opened before recording' : url ? `${last || url.host}${url.search}` : address,
         site: url ? site(url.hostname) : '',
         status: entry.response.status,
         duration: row.dur ?? (row.end !== null ? row.end - row.at : null),
@@ -1176,7 +1247,10 @@
     const statusCounts = { '4xx': 0, '5xx': 0, failed: 0 };
     for (const r of requests) for (const [key, on] of Object.entries(statusOf(r))) statusCounts[key] += on ? 1 : 0;
 
-    const state = { type: 'all', statuses: new Set(), query: '', ownSite: false, sort: 'at', desc: false, selected: null, tab: 'headers' };
+    const state = {
+      type: 'all', statuses: new Set(), query: '', ownSite: false, sort: 'at', desc: false, selected: null, tab: ['payload', 'response', 'timing', 'messages'].includes(param('detail')) ? param('detail') : 'headers',
+      wsQuery: param('wsq'), wsDirection: ['send', 'receive'].includes(param('wsdir')) ? param('wsdir') : 'all',
+    };
     // The filters the address asks for, of those that apply.
     if (counts[param('type')] > 0 && param('type') !== 'all') state.type = param('type');
     for (const key of param('status').split(',')) if (statusCounts[key] > 0) state.statuses.add(key);
@@ -1259,7 +1333,7 @@
     };
     const buildRow = (r) => {
       const { row, entry } = r;
-      const statusText = row.state === 'canceled' ? '(canceled)' : row.state === 'pending' ? '(pending)'
+      const statusText = row.state === 'canceled' ? '(canceled)' : row.state === 'pending' ? '(pending)' : row.state === 'open' ? '(open)'
         : row.state === 'failed' ? (row.failure ?? 'failed') : `${r.status}`;
       const sizeText = row.from ? `(${row.from})` : bytes(r.size) || (row.df ? '' : '—');
       const sizeTitle = row.from ? `Served from ${row.from}` : [r.size !== null ? `${bytes(r.size)} transferred` : '', r.resource ? `${bytes(r.resource)} body` : ''].filter(Boolean).join(', ');
@@ -1280,7 +1354,7 @@
       },
       el('div', { role: 'gridcell', class: 'dt-col-at num' }, numberCell(r)),
       el('div', { role: 'gridcell', class: 'dt-col-kind' }, el('span', { class: `icon i-${TYPE_ICONS[row.cat] ?? 'description'} dt-kind dt-kind-${row.cat}`, title: entry._resourceType || row.cat, 'aria-hidden': 'true' })),
-      el('div', { role: 'gridcell', class: 'dt-col-name', title: entry.request.url },
+      el('div', { role: 'gridcell', class: 'dt-col-name', title: r.address || r.name },
         targetTag(row.target), masked(r.name, 'dt-name')),
       el('div', { role: 'gridcell', class: 'dt-col-method', text: entry.request.method }),
       el('div', { role: 'gridcell', class: 'dt-col-status num', title: [r.status ? `${r.status} ${entry.response.statusText ?? ''}`.trim() : '', row.failure ?? ''].filter(Boolean).join(', ') }, statusText),
@@ -1301,7 +1375,7 @@
     const haystack = (r) => {
       if (r.haystack === null) {
         const e = r.entry;
-        const parts = [e.request.url, e.request.method, String(r.status), e.response.statusText, e._resourceType, r.row.failure ?? '', targetText(r.row.target)];
+        const parts = [r.address, r.name, e.request.method, String(r.status), e.response.statusText, e._resourceType, r.row.failure ?? '', targetText(r.row.target)];
         for (const h of [...e.request.headers, ...e.response.headers]) parts.push(`${h.name}: ${h.value}`);
         r.haystack = parts.join('\n').toLowerCase();
       }
@@ -1470,6 +1544,9 @@
 
     // Detail pane.
     const PANE_TABS = [['headers', 'Headers'], ['payload', 'Payload'], ['response', 'Response'], ['timing', 'Timing']];
+    /** A WebSocket's tabs, as DevTools has them: its messages in place of a body. */
+    const SOCKET_TABS = [['headers', 'Headers'], ['messages', 'Messages'], ['timing', 'Timing']];
+    const tabsOf = (r) => (r.row.cat === 'ws' ? SOCKET_TABS : PANE_TABS);
 
     /** Shows on the row of `r`, when it is in the page, whether it is the one selected. */
     const markSelected = (r, on) => {
@@ -1500,6 +1577,12 @@
       markSelected(r, true);
       pane.hidden = false;
       split.classList.add('open');
+      // A socket's message filters do not follow to a request that has no messages.
+      if (r.row.cat !== 'ws' && (state.wsQuery || state.wsDirection !== 'all')) {
+        state.wsQuery = '';
+        state.wsDirection = 'all';
+        setParams({ wsq: '', wsdir: '' });
+      }
       drawPane(r);
       if (byAddress) {
         openedBy = 'address';
@@ -1608,6 +1691,8 @@
       const body = el('div', { class: 'dt-pane-body', role: 'tabpanel' });
       const show = (key) => {
         state.tab = key;
+        // The tab in the address, as the filters are, so a reload opens it again.
+        setParams({ detail: key === 'headers' ? '' : key });
         for (const t of tabs.children) {
           const on = t.dataset.tab === key;
           t.setAttribute('aria-selected', String(on));
@@ -1616,13 +1701,14 @@
         body.replaceChildren(...paneTab(r, key));
         body.scrollTop = 0;
       };
-      for (const [key, label] of PANE_TABS) {
+      const paneTabs = tabsOf(r);
+      for (const [key, label] of paneTabs) {
         const tab = el('button', { type: 'button', role: 'tab', class: 'dt-tab', 'data-tab': key }, label);
         tab.addEventListener('click', () => show(key));
         tabs.append(tab);
       }
       tabs.addEventListener('keydown', (event) => {
-        const keys = PANE_TABS.map(([k]) => k);
+        const keys = paneTabs.map(([k]) => k);
         const at = keys.indexOf(state.tab);
         const step = { ArrowRight: 1, ArrowLeft: keys.length - 1 }[event.key];
         if (step === undefined) return;
@@ -1639,18 +1725,21 @@
       back.addEventListener('click', () => closeDetails());
       const action = (name, label, text, done) => iconButton(name, label, () => copy(typeof text === 'function' ? text() : text, done));
       const actions = el('div', { class: 'dt-actions', role: 'group', 'aria-label': 'Copy' },
-        action('link', 'Copy URL', entry.request.url, 'URL copied'),
-        el('button', { type: 'button', class: 'button sm dt-curl', onclick: (event) => { event.stopPropagation(); copy(curlCommand(entry), 'cURL command copied'); } }, 'Copy cURL'),
+        // A socket open before the recording has no address to copy.
+        r.address ? action('link', 'Copy URL', r.address, 'URL copied') : null,
+        !r.address ? null : el('button', { type: 'button', class: 'button sm dt-curl', onclick: (event) => { event.stopPropagation(); copy(curlCommand(entry), 'cURL command copied'); } }, 'Copy cURL'),
         entry.response.content?.text !== undefined ? action('data-object', 'Copy response', () => entry.response.content.text, 'Response copied') : null,
         entry.request.headers.length ? action('list', 'Copy request headers', () => entry.request.headers.map((h) => `${h.name}: ${h.value}`).join('\n'), 'Request headers copied') : null);
       const status = row.state === 'ok' || row.state === 'error' ? `${r.status} ${entry.response.statusText ?? ''}`.trim() : row.state;
       pane.replaceChildren(
         el('div', { class: 'dt-pane-head' },
           back,
-          el('div', { class: 'dt-pane-title', title: entry.request.url }, masked(r.name, 'dt-name'), el('span', { class: `dt-pane-status${row.bad ? ' bad' : ''}` }, el('span', { text: entry.request.method }), el('span', { text: status }))),
+          el('div', { class: 'dt-pane-title', title: r.address || r.name }, masked(r.name, 'dt-name'), el('span', { class: `dt-pane-status${row.bad ? ' bad' : ''}` }, el('span', { text: entry.request.method }), el('span', { text: status }))),
           actions,
           close),
         tabs, body);
+      // A tab this request has not (a socket's messages, a request's body): the one in its place.
+      if (!paneTabs.some(([key]) => key === state.tab)) state.tab = state.tab === 'payload' || state.tab === 'response' ? (r.row.cat === 'ws' ? 'messages' : 'headers') : state.tab === 'messages' ? 'response' : 'headers';
       show(state.tab);
     }
 
@@ -1695,9 +1784,10 @@
           }
         }
         const statusLine = row.state === 'failed' ? `${row.failure ?? 'failed'}` : row.state === 'canceled' ? `canceled${row.failure ? ` (${row.failure})` : ''}`
-          : row.state === 'pending' ? 'pending: no response while recording' : `${r.status} ${entry.response.statusText ?? ''}`.trim();
+          : row.state === 'pending' ? 'pending: no response while recording' : row.state === 'open' ? 'open: the socket was open before the recording began'
+            : `${r.status} ${entry.response.statusText ?? ''}`.trim();
         out.push(section('General', general([
-          ['Request URL', entry.request.url + (row.urlCut ? ' … (cut short)' : '')],
+          ['Request URL', r.address && r.address + (row.urlCut ? ' … (cut short)' : '')],
           ['Request method', entry.request.method],
           ['Status code', el('span', { class: `dt-status ${row.bad ? 'bad' : row.state}` }, statusLine)],
           ['Remote address', entry.serverIPAddress ?? ''],
@@ -1718,6 +1808,7 @@
         out.push(section(`Response headers (${entry.response.headers.length})`, headerList(entry.response.headers),
           { copyText: () => entry.response.headers.map((h) => `${h.name}: ${h.value}`).join('\n') }));
         const note = row.df ? 'Recorded without Chrome\'s debugger: Chrome leaves out Cookie, Referer, Origin, Accept-Language and Accept-Encoding.'
+          : row.ws?.before ? 'The handshake was not seen: the socket was open before the recording began.'
           : row.wire ? '' : 'Provisional headers: Chrome did not report the headers it sent on the wire, so cookies are not shown.';
         out.push(section(`Request headers (${entry.request.headers.length})`, [note ? el('p', { class: 'dt-note', text: note }) : null, headerList(entry.request.headers)],
           { copyText: () => entry.request.headers.map((h) => `${h.name}: ${h.value}`).join('\n') }));
@@ -1752,10 +1843,142 @@
           out.push(bodyView(content.text, content.mimeType, { searchable: true }));
           if (content.comment) out.push(el('p', { class: 'dt-note', text: content.comment.replace(/^stepcast: /, 'Cut short: ').replace(/the body was cut short/, `the report keeps the first 256 KiB of ${bytes(content.size) || 'the body'}.`) }));
         }
+      } else if (key === 'messages') {
+        out.push(messagesView(r));
       } else if (key === 'timing') {
         out.push(timingView(r));
       }
       return out;
+    }
+
+    /**
+     * A WebSocket's messages, as DevTools' Messages tab lists them: an
+     * arrow for each one sent (up) or received (down), its data, length and
+     * time, frame errors among them; a filter by text and by direction, and
+     * the chosen message's data in full below the list.
+     */
+    function messagesView(r) {
+      const { row } = r;
+      const box = el('div', { class: 'dt-ws' });
+      if (!row.ws) {
+        box.append(el('p', { class: 'dt-note', text: row.df ? 'Not recorded: a socket\'s messages need Chrome\'s debugger, and this one was recorded without it.'
+          : row.detail ? 'No messages were recorded.' : 'The messages of this socket were not kept, because of the size limits.' }));
+        return box;
+      }
+      const all = socketMessages(r.entry._webSocketMessages, row.ws);
+      const search = el('input', { type: 'search', class: 'input dt-input dt-input-sm', placeholder: 'Filter messages', 'aria-label': 'Filter messages', value: state.wsQuery });
+      const chips = el('div', { class: 'dt-chips', role: 'group', 'aria-label': 'Direction' });
+      for (const [key, label] of WS_DIRECTIONS) {
+        const chip = el('button', { type: 'button', class: 'dt-chip', 'aria-pressed': String(state.wsDirection === key), 'data-direction': key, text: label });
+        chip.addEventListener('click', () => {
+          state.wsDirection = key;
+          for (const c of chips.children) c.setAttribute('aria-pressed', String(c.dataset.direction === key));
+          saveMessageFilters();
+          draw();
+        });
+        chips.append(chip);
+      }
+      const shown = el('span', { class: 'dt-muted num' });
+      // Only the rows in sight are drawn: a socket can have thousands.
+      const list = el('div', { class: 'dt-ws-list', role: 'listbox', 'aria-label': 'Messages', tabIndex: 0 });
+      const head = el('div', { class: 'dt-ws-row dt-head', role: 'presentation' },
+        el('span', {}, el('span', { class: 'visually-hidden', text: 'Direction' })), el('span', { text: 'Data' }), el('span', { class: 'num', text: 'Length' }), el('span', { text: 'Time' }));
+      const space = el('div', { class: 'dt-ws-space' });
+      const empty = el('p', { class: 'dt-note', hidden: true });
+      list.append(head, space, empty);
+      const detail = el('div', { class: 'dt-ws-detail' });
+      let view = [];
+      let chosen = -1;
+      const rowNode = (m, i) => {
+        const node = el('div', { class: `dt-ws-row dt-ws-${m.kind}`, role: 'option', 'aria-selected': String(i === chosen), style: `transform:translateY(${i * WS_ROW}px)` },
+          el('span', { class: 'dt-ws-dir', title: WS_KIND_NAMES[m.kind] }, icon(m.kind === 'error' ? 'error' : 'arrow-upward'), el('span', { class: 'visually-hidden', text: WS_KIND_NAMES[m.kind] })),
+          masked(m.preview, 'dt-ws-data'),
+          el('span', { class: 'num', text: m.size === null ? '' : bytes(m.size) }),
+          preciseTime(m.at));
+        node.addEventListener('click', (event) => {
+          if (event.target.closest('button')) return;
+          choose(i);
+        });
+        return node;
+      };
+      const paint = () => {
+        const top = Math.max(0, Math.floor(list.scrollTop / WS_ROW) - 10);
+        const end = Math.min(view.length, top + Math.ceil((list.clientHeight || 400) / WS_ROW) + 20);
+        const nodes = [];
+        for (let i = top; i < end; i++) nodes.push(rowNode(view[i], i));
+        space.replaceChildren(...nodes);
+      };
+      const choose = (i) => {
+        chosen = i;
+        for (const n of space.querySelectorAll('[aria-selected="true"]')) n.setAttribute('aria-selected', 'false');
+        space.children[i - Math.max(0, Math.floor(list.scrollTop / WS_ROW) - 10)]?.setAttribute('aria-selected', 'true');
+        detail.replaceChildren(...messageDetail(view[i]));
+        // The chosen message in sight, below the list (the bar above stays).
+        detail.scrollIntoView({ block: 'nearest' });
+      };
+      const draw = () => {
+        const was = view[chosen];
+        view = filterMessages(all, state.wsQuery, state.wsDirection);
+        // The count only says something when a filter hides messages.
+        shown.textContent = view.length === all.length ? '' : `${view.length} of ${all.length}`;
+        space.style.height = `${view.length * WS_ROW}px`;
+        empty.hidden = view.length > 0;
+        empty.textContent = all.length ? 'No messages match.' : 'No messages while recording.';
+        chosen = was ? view.indexOf(was) : -1;
+        if (chosen < 0) detail.replaceChildren();
+        paint();
+      };
+      list.addEventListener('scroll', paint, { passive: true });
+      list.addEventListener('keydown', (event) => {
+        const page = Math.max(1, Math.floor(list.clientHeight / WS_ROW) - 1);
+        const moves = { ArrowDown: 1, ArrowUp: -1, PageDown: page, PageUp: -page, Home: -Infinity, End: Infinity };
+        if (!(event.key in moves) || view.length === 0) return;
+        event.preventDefault();
+        const step = moves[event.key];
+        const next = Number.isFinite(step) ? Math.min(view.length - 1, Math.max(0, chosen + step)) : step > 0 ? view.length - 1 : 0;
+        // Into sight first, so its row is drawn, then chosen.
+        const y = next * WS_ROW;
+        if (y < list.scrollTop) list.scrollTop = y;
+        else if (y + WS_ROW > list.scrollTop + list.clientHeight - head.offsetHeight) list.scrollTop = y + WS_ROW - list.clientHeight + head.offsetHeight;
+        paint();
+        choose(next);
+      });
+      search.addEventListener('input', debounced(() => {
+        state.wsQuery = search.value;
+        saveMessageFilters();
+        draw();
+      }, all.length));
+      box.append(el('div', { class: 'dt-ws-bar' }, search, chips, shown), list, detail);
+      if (row.ws.note) box.append(el('p', { class: 'dt-note', text: row.ws.note }));
+      draw();
+      return box;
+    }
+
+    /** The message filters in the address, as the list's are. */
+    function saveMessageFilters() {
+      setParams({ wsq: state.wsQuery.trim(), wsdir: state.wsDirection === 'all' ? '' : state.wsDirection });
+    }
+
+    /** A message's time to the millisecond, so messages close together can be told apart; it seeks as the others do. */
+    function preciseTime(at) {
+      const node = timeButton(at, false);
+      node.textContent = preciseClock(at);
+      return node;
+    }
+
+    function messageDetail(m) {
+      if (!m) return [];
+      if (m.kind === 'error') return [el('p', { class: 'dt-note', text: m.data })];
+      if (m.data === null) {
+        return [el('p', { class: 'dt-note', text: m.opcode === 1 ? 'The text of this message was not kept, past the report\'s limit on bodies.' : `Binary message${m.size === null ? '' : ` of ${bytes(m.size)}`}: its bytes are not recorded.` })];
+      }
+      // A Socket.IO packet: its JSON in the tree, its head named above it.
+      const packet = socketIoParts(m.data);
+      return [
+        packet ? el('p', { class: 'dt-muted', text: `Socket.IO packet ${packet[0]}` }) : null,
+        bodyView(packet ? packet[1] : m.data, '', { searchable: true }),
+        m.cut ? el('p', { class: 'dt-note', text: `Cut short: the recording keeps the first 65,536 characters of a message${m.size === null ? '' : ` (this one was ${bytes(m.size)})`}, without the value it was cut in, which is masked instead when longer than 4 KiB.` }) : null,
+      ].filter(Boolean);
     }
 
     function timingView(r) {

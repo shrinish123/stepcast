@@ -647,6 +647,20 @@ pub fn suggest_locator(element: &Element) -> Option<String> {
 
 /// One request as a list row.
 pub fn request_row(loaded: &Loaded, index: usize, request: &Request) -> Value {
+    let mut row = request_row_fields(loaded, index, request);
+    // A socket open before the recording: no address or handshake.
+    if request
+        .detail
+        .as_ref()
+        .and_then(|d| d.socket.as_deref())
+        .is_some_and(|s| s.opened_before)
+    {
+        row["opened_before_recording"] = json!(true);
+    }
+    row
+}
+
+fn request_row_fields(loaded: &Loaded, index: usize, request: &Request) -> Value {
     json!({
         "index": index,
         "t_ms": offset(loaded, request.started_at),
@@ -720,7 +734,19 @@ const MAX_BODY: usize = 8_000;
 /// `export_har` has them all. Headers and the
 /// request body are kept only for the first [`DETAILED_REQUESTS`] failed and
 /// other requests; the result says when they were not.
+#[cfg(test)]
 pub fn request_detail(loaded: &Loaded, index: usize, request: &Request) -> Value {
+    request_detail_from(loaded, index, request, 0)
+}
+
+/// Longest message payload in `get_request`, in bytes; `export_har` has
+/// them as recorded (the model kept 64 KiB of each).
+const MAX_MESSAGE: usize = 2_000;
+
+/// [`request_detail`], with a WebSocket's messages from `message_offset`
+/// on: as many as fit, each payload cut at [`MAX_MESSAGE`] bytes, and where
+/// the next page of them starts.
+pub fn request_detail_from(loaded: &Loaded, index: usize, request: &Request, message_offset: usize) -> Value {
     let headers = |headers: &Headers| -> Vec<Value> {
         headers
             .list
@@ -784,6 +810,54 @@ pub fn request_detail(loaded: &Loaded, index: usize, request: &Request) -> Value
     if let Some(shown) = &shown_body {
         left = left.saturating_sub(wire_size(&json!(shown)));
     }
+    let socket = detail.and_then(|d| d.socket.as_deref());
+    let mut messages_cut = false;
+    if let Some(socket) = socket {
+        let mut room = left.saturating_sub(kept);
+        let mut shown = Vec::new();
+        for (i, m) in socket.messages.iter().enumerate().skip(message_offset) {
+            let entry = |data: Option<String>| {
+                json!({
+                    "index": i,
+                    "t_ms": offset(loaded, m.at),
+                    "direction": m.kind.label(),
+                    "opcode": m.opcode,
+                    "size": m.size,
+                    "data_cut": m.cut || data.as_deref() != m.data.as_deref(),
+                    "data": data,
+                })
+            };
+            let mut data = m.data.as_deref().map(|d| clip(d, MAX_MESSAGE));
+            let mut message = entry(data.clone());
+            let mut size = wire_size(&message) + 2;
+            if size > room && shown.is_empty() {
+                // A page always moves on: its first message is cut to fit.
+                let bare = wire_size(&entry(Some(String::new()))) + 2;
+                data = m
+                    .data
+                    .as_deref()
+                    .map(|d| clip_to_room(d, MAX_MESSAGE, room.saturating_sub(bare)));
+                message = entry(data.clone());
+                size = wire_size(&message) + 2;
+            } else if size > room {
+                break;
+            }
+            room = room.saturating_sub(size);
+            left = left.saturating_sub(size);
+            messages_cut |= m.cut || data.as_deref() != m.data.as_deref();
+            shown.push(message);
+        }
+        let next = message_offset.saturating_add(shown.len());
+        result["messages"] = json!(shown);
+        result["messages_total"] = json!(socket.messages.len());
+        result["messages_next_offset"] = if next < socket.messages.len() {
+            json!(next)
+        } else {
+            Value::Null
+        };
+        result["messages_left_out"] = json!(socket.left_out());
+        result["opened_before_recording"] = json!(socket.opened_before);
+    }
     let url_cut = url != request.url;
     let body_cut = shown_body.as_deref() != body;
     result["url"] = json!(url);
@@ -818,6 +892,26 @@ pub fn request_detail(loaded: &Loaded, index: usize, request: &Request) -> Value
     }
     if url_cut || body_cut {
         note.push_str("The URL or body was cut short here; export_har has them as recorded. ");
+    }
+    if let Some(socket) = socket {
+        if !result["messages_next_offset"].is_null() {
+            note.push_str(
+                "More WebSocket messages follow: call get_request again with message_offset set \
+                 to messages_next_offset. ",
+            );
+        }
+        if messages_cut {
+            note.push_str(&format!(
+                "Message payloads are cut at {MAX_MESSAGE} bytes here; export_har has them as recorded \
+                 (_webSocketMessages). "
+            ));
+        }
+        if socket.left_out() > 0 {
+            note.push_str(&format!(
+                "{} messages of this socket were not recorded, past the recording's limits. ",
+                socket.left_out()
+            ));
+        }
     }
     note.push_str(&format!("Response bodies are not recorded. {UNTRUSTED_NOTE}"));
     result["note"] = json!(note);
@@ -1455,6 +1549,76 @@ pub(crate) mod tests {
         assert_eq!(detail["status"], 500);
         assert_eq!(detail["served_from"], Value::Null);
         assert!(!detail["request_headers"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_sockets_messages_are_listed_in_pages_within_the_result() {
+        use crate::report::model::{Message, MessageKind, Socket};
+        let (_tmp, paths) = sample_paths();
+        let mut loaded = loaded(&paths);
+        let start = loaded.recording.started_at;
+        let request = &mut loaded.recording.requests[0];
+        request.resource_type = "WebSocket".into();
+        let messages = (0..300)
+            .map(|i| Message {
+                at: start + f64::from(i),
+                kind: if i % 2 == 0 {
+                    MessageKind::Sent
+                } else {
+                    MessageKind::Received
+                },
+                opcode: 1,
+                size: Some(3000),
+                data: Some(format!("{i:04}{}", "x".repeat(2996))),
+                cut: false,
+            })
+            .collect();
+        request.detail.as_mut().unwrap().socket = Some(Box::new(Socket {
+            messages,
+            extension: crate::report::model::LeftOut {
+                socket: 7,
+                ..Default::default()
+            },
+            omitted_bytes: 70,
+            ..Socket::default()
+        }));
+        let request = &loaded.recording.requests[0];
+        let first = request_detail_from(&loaded, 0, request, 0);
+        assert!(wire_size(&first) <= MAX_RESULT_BYTES, "{}", wire_size(&first));
+        let shown = first["messages"].as_array().unwrap();
+        assert!(!shown.is_empty() && shown.len() < 300, "{}", shown.len());
+        assert_eq!(shown[0]["direction"], "send");
+        assert_eq!(shown[1]["direction"], "receive");
+        assert_eq!(shown[0]["data_cut"], true, "cut at {MAX_MESSAGE} bytes");
+        assert!(shown[0]["data"].as_str().unwrap().starts_with("0000"));
+        assert_eq!(first["messages_total"], 300);
+        assert_eq!(first["messages_left_out"], 7);
+        let next = first["messages_next_offset"].as_u64().unwrap() as usize;
+        assert_eq!(next, shown.len());
+        assert!(
+            first["note"].as_str().unwrap().contains("message_offset"),
+            "{first}"
+        );
+        // The next page starts where the first stopped; the last says none follow.
+        let second = request_detail_from(&loaded, 0, request, next);
+        assert_eq!(second["messages"][0]["index"], next);
+        let last = request_detail_from(&loaded, 0, request, 299);
+        assert_eq!(last["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(last["messages_next_offset"], Value::Null);
+        // A message whose escaped text alone would not fit still moves the page on.
+        let mut heavy = loaded.recording.requests[0].clone();
+        let socket = heavy.detail.as_mut().unwrap().socket.as_mut().unwrap();
+        for m in &mut socket.messages {
+            m.data = Some("\u{1}".repeat(2000));
+        }
+        let page = request_detail_from(&loaded, 0, &heavy, 5);
+        assert!(wire_size(&page) <= MAX_RESULT_BYTES, "{}", wire_size(&page));
+        assert_eq!(page["messages"][0]["index"], 5);
+        assert!(page["messages_next_offset"].as_u64().unwrap() > 5);
+        // A request that is no socket has no messages field at all.
+        let mut plain = loaded.recording.requests[0].clone();
+        plain.detail.as_mut().unwrap().socket = None;
+        assert!(request_detail(&loaded, 0, &plain).get("messages").is_none());
     }
 
     #[test]

@@ -24,6 +24,7 @@ import {
   copiesOffReason,
 } from '../src/recorder.js';
 import { NAVIGATION_CAP_MS, NETWORK_QUIET_MS, SETTLE_CAP_MS } from '../src/settle.js';
+import { MAX_FRAMES } from '../src/websocket-frames.js';
 import { capture, installFakeCanvas } from './fake-canvas.js';
 import { FakeClock } from './fake-clock.js';
 
@@ -1953,6 +1954,30 @@ test('requests for data: and blob: URLs and other extensions are left out, with 
     ['Network.loadingFinished', '5'],
   ]);
   await recorder.stopAll();
+});
+
+test('a socket\'s events are sent within the limits on messages, and what was left out is counted at the stop', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  host.sent = [];
+  const send = (method, params) => {
+    for (const listener of fake.events) listener({ tabId: 7 }, method, params);
+  };
+  send('Network.webSocketCreated', { requestId: 'ws1', url: 'wss://app.test/live' });
+  send('Network.webSocketHandshakeResponseReceived', { requestId: 'ws1', response: { status: 101, headers: {} } });
+  for (let i = 0; i < MAX_FRAMES + 3; i++) {
+    send('Network.webSocketFrameReceived', { requestId: 'ws1', response: { opcode: 1, mask: false, payloadData: 'tick' } });
+  }
+  send('Network.webSocketFramesOmitted', { requestId: 'ws1', frames: 99, bytes: 1 });
+  const methods = host.sent.map((m) => m.method);
+  assert.deepEqual(methods.slice(0, 2), ['Network.webSocketCreated', 'Network.webSocketHandshakeResponseReceived']);
+  assert.equal(methods.filter((m) => m === 'Network.webSocketFrameReceived').length, MAX_FRAMES);
+  assert.ok(!methods.includes('Network.webSocketFramesOmitted'), 'Chrome\'s event of that name is dropped');
+  await recorder.stopAll();
+  const omitted = host.sent.find((m) => m.method === 'Network.webSocketFramesOmitted');
+  assert.deepEqual(omitted.params, { requestId: 'ws1', frames: 3, bytes: 12, pastText: 0, pastSockets: 0 });
+  assert.ok(host.sent.indexOf(omitted) < host.sent.findIndex((m) => m.type === 'session-end'));
 });
 
 test('a finished request is sent with its decoded size, then its body, read from the debugger', async () => {
