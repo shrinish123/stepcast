@@ -301,10 +301,13 @@ fn card_windows(bytes: &[u8], groups: &[DigitGroup], starts: usize, spans: &mut 
             }
             lengths[count] = next.digits.len();
             count += 1;
-            let joined = next
-                .separator
-                .as_ref()
-                .is_some_and(|s| &bytes[s.clone()] == separator);
+            // No grouping has a second group but of 4 or 6 digits.
+            if count == 2 && !matches!(lengths[1], 4 | 6) {
+                break;
+            }
+            let joined = next.separator.as_ref().is_some_and(|s| {
+                s.len() == separator.len() && bytes[s.start] == separator[0] && &bytes[s.clone()] == separator
+            });
             if next.whole_part || !joined {
                 break;
             }
