@@ -52,16 +52,16 @@ export const MAX_OPEN_REQUESTS = 5000;
 export const ADOPT_MS = 30_000;
 /** How far apart the debugger's start of a request and its resource timing's may be. */
 const ADOPTED_START_MS = 2000;
-/** How long after the cut-off a request's resource timing may say it started, as clocks go. */
+/** How far either side of the cut-off a request's resource timing may say it started or ended, as clocks go. */
 const CUT_SLACK_MS = 50;
 
 /**
  * The request in `adopted` (see NetworkLog.adopt) that ended as `end`
  * says (`{url, start}`, from the page's resource timing), taken off the
  * list, or null: one with the same address that started before it was
- * handed over (a request the page makes again after the cut-off is
- * another), the closest in time to when the debugger saw it start, within
- * ADOPTED_START_MS.
+ * handed over and ended after (a request the page makes again after the
+ * cut-off is another, and so is one that ended before it), the closest in
+ * time to when the debugger saw it start, within ADOPTED_START_MS.
  */
 export function takeEnded(adopted, end) {
   const url = withoutFragment(end?.url);
@@ -70,6 +70,9 @@ export function takeEnded(adopted, end) {
   for (let i = 0; i < adopted.length; i += 1) {
     const request = adopted[i];
     if (request.url !== url || !Number.isFinite(request.t) || end.start > request.cutAt + CUT_SLACK_MS) continue;
+    // In flight at the cut-off, it ended after it: an identical request
+    // that ended well before (the debugger told of its end) is another.
+    if (!Number.isFinite(end.end) || end.end < request.cutAt - CUT_SLACK_MS) continue;
     if (Math.abs(request.t - end.start) > ADOPTED_START_MS) continue;
     if (best === -1 || Math.abs(request.t - end.start) < Math.abs(adopted[best].t - end.start)) best = i;
   }

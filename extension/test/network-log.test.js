@@ -289,12 +289,14 @@ test('the resource timing ends a request that started before the cut-off, closes
     { ...seen('D2', 'poll', cut - 100), cutAt: cut },
   ];
   // The page polls again after the cut-off: that entry is not one of them.
-  assert.equal(takeEnded(adopted, { url: 'https://a.test/poll', start: cut + 400 }), null);
-  assert.equal(takeEnded(adopted, { url: 'https://a.test/poll', start: cut - 95 })?.requestId, 'D2');
-  assert.equal(takeEnded(adopted, { url: 'https://a.test/poll#x', start: cut - 899 })?.requestId, 'D1');
+  assert.equal(takeEnded(adopted, { url: 'https://a.test/poll', start: cut + 400, end: cut + 450 }), null);
+  // Nor is an identical request that ended well before the cut-off (its end was the debugger's).
+  assert.equal(takeEnded(adopted, { url: 'https://a.test/poll', start: cut - 100, end: cut - 500 }), null);
+  assert.equal(takeEnded(adopted, { url: 'https://a.test/poll', start: cut - 95, end: cut + 300 })?.requestId, 'D2');
+  assert.equal(takeEnded(adopted, { url: 'https://a.test/poll#x', start: cut - 899, end: cut + 10 })?.requestId, 'D1');
   assert.equal(adopted.length, 0);
   // Too far from when the debugger saw it start.
-  assert.equal(takeEnded([{ ...seen('D3', 'x', cut - 5000), cutAt: cut }], { url: 'https://a.test/x', start: cut - 100 }), null);
+  assert.equal(takeEnded([{ ...seen('D3', 'x', cut - 5000), cutAt: cut }], { url: 'https://a.test/x', start: cut - 100, end: cut + 5 }), null);
 });
 
 test('when the debugger is back, the requests it saw start are its again: no end of theirs is sent twice', () => {
