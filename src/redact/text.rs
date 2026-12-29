@@ -9,10 +9,13 @@
 //! 4. URLs, of any scheme, including connection strings, and relative URLs
 //!    with a query or fragment (`/login?next=…`);
 //! 5. token shapes ([`rules::TOKEN_SHAPES`]), and card numbers on their own
-//!    (`card_spans`): 13 to 19 digits in whole groups joined by spaces or
-//!    dashes, that pass the Luhn check and start as a card network's do (2,
-//!    3, 4, 5 or 6; a millisecond timestamp starts with 1), also with more
-//!    digits before or after them (an expiry, a CVV) and glued to letters;
+//!    (`card_spans`): 13 to 19 digits in one run or in the groups cards are
+//!    printed in (4-4-4-4, 4-6-5), joined by the same space or dash
+//!    throughout, that pass the Luhn check and start as a card network's do
+//!    (2, 3, 4, 5 or 6; a millisecond timestamp starts with 1), also with
+//!    more digits before or after them (an expiry, a CVV) and glued to
+//!    letters; never digits of a decimal number (`13.41`), as SVG paths and
+//!    CSS are full of them;
 //! 6. JSON hidden in an encoding: base64 (`eyJ…`, `ew0K…`) and percent
 //!    encoding (`%7B%22…`), opened and masked whole if anything inside is
 //!    secret;
@@ -119,19 +122,38 @@ pub(super) enum TextKind {
     HeaderValue,
 }
 
-/// The spans of `text` that hold a card number: a window of whole digit
-/// groups of 13 to 19 digits that passes the Luhn check and starts as a card
-/// network's number does (Visa 4, Mastercard 51-55 and 22-27, American
-/// Express and Diners 3, Discover, RuPay and UnionPay 6). Groups are joined
-/// by any run of white space (spaces, tabs, line breaks, no-break and thin
-/// spaces) or by one `-`, `.`, `/`, `+` or `%20`. Every window of a run of
-/// groups is tried, so digits before or after the card (an expiry, a CVV, a
-/// quantity) do not hide it, and windows that pass and overlap are masked as
-/// one. Digits are told by their bytes, so a card glued to a letter of any
-/// script (`卡号4111…`, `card_4111…`) is found. One in ten windows passes
-/// the Luhn check by chance; the network's start rules out millisecond
-/// timestamps (1…). Each window is checked in constant time from sums kept
-/// as it grows, so a long run of short groups costs no more than its length.
+/// The spans of `text` that hold a card number, written as cards are, that
+/// pass the Luhn check and start as a card network's number does (Visa 4,
+/// Mastercard 51-55 and 22-27, American Express and Diners 3, Discover,
+/// RuPay and UnionPay 6). The ways a card is written:
+/// - 13 to 19 digits in one run;
+/// - groups in a layout card networks print (4-4-4-4, 4-6-5 and 4-3-3-5
+///   for American Express, 4-6-4 for Diners, 4-4-4-4-3 for 19 digits, 4-4-4
+///   and a shorter group for 13 to 15), joined by white space or dashes,
+///   mixed or not (`4111 1111-1111\u{a0}1111`, `4111 - 1111 - …`), or all by
+///   `+` or all by `%20`, as forms and URLs encode a space;
+/// - two to five groups of at least 4 digits (the last of 3 at least), 13
+///   to 19 in all, joined by one kind of separator throughout (spaces and
+///   dashes count as one: `4111 1111 11111111`, `378282 246310005`), with
+///   no decimal number next to them;
+/// - 4-4-4-4 or 4-6-5 all joined by `.`, by `/` or by `%2F`, on its own
+///   (`4111.1111.1111.1111`; not `v1.4111.1111…` or `…1111.5`), also after
+///   an abbreviation (`no.4111.1111.1111.1111`).
+///
+/// The fraction of a decimal number (`.41`, `0.4111…`) is never a card,
+/// unless a card in a layout follows it (`Step 1.4111 1111 1111 1111`); so a
+/// run of 13 to 19 digits after any `<digit>.` (`1.4111111111111111`, which
+/// reads as a JavaScript number) is left alone. A `.` after two letters is
+/// an abbreviation's (`Card no.4111 1111 11111111`), not a decimal's. A
+/// whole part (`13.`) ends one at most (`4111…1111.00`, a card and an amount
+/// run together). So numbers in SVG paths, CSS and page data (`414
+/// 1.414-5.102-5.102`), which one in ten would pass the Luhn check, are left
+/// alone. Every group of a run of groups is tried as a card's first, so
+/// digits before or after the card (an expiry, a CVV, a quantity) do not
+/// hide it, and cards that overlap are masked as one. Digits are told by
+/// their bytes, so a card glued to a letter of any script (`卡号4111…`,
+/// `card_4111…`) is found; the network's start rules out millisecond
+/// timestamps (1…).
 fn card_spans(text: &str) -> Vec<Range<usize>> {
     let bytes = text.as_bytes();
     // Fewer than 13 digits in all: no card. Most text stops here.
@@ -139,7 +161,11 @@ fn card_spans(text: &str) -> Vec<Range<usize>> {
         return Vec::new();
     }
     let mut spans: Vec<Range<usize>> = Vec::new();
-    let mut run = DigitRun::default();
+    let mut groups: Vec<Range<usize>> = Vec::new();
+    // The kind of separator after each group but the last.
+    let mut joins: Vec<Separator> = Vec::new();
+    // A group of 4 digits before a `.`, `/` or `%`: a dotted card may start there.
+    let mut dotted = false;
     let mut i = 0;
     while i < bytes.len() {
         if !bytes[i].is_ascii_digit() {
@@ -147,25 +173,39 @@ fn card_spans(text: &str) -> Vec<Range<usize>> {
             continue;
         }
         // A run of groups starts here (the byte before is no digit).
-        run.groups.clear();
+        groups.clear();
+        joins.clear();
         let mut digits = 0;
         loop {
             let start = i;
             while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
             }
-            run.groups.push(start..i);
+            groups.push(start..i);
             digits += i - start;
+            dotted |= i - start == 4 && matches!(bytes.get(i), Some(b'.' | b'/' | b'%'));
             match separator_len(bytes, i) {
-                Some(len) if bytes.get(i + len).is_some_and(u8::is_ascii_digit) => i += len,
+                Some(len) if bytes.get(i + len).is_some_and(u8::is_ascii_digit) => {
+                    joins.push(Separator::of(&bytes[i..i + len]));
+                    i += len;
+                }
                 _ => break,
             }
+            // A long run is read as it goes: the groups no card that starts
+            // later can reach are let go, so only a few are kept.
+            if groups.len() >= RUN_CHUNK {
+                let starts = groups.len() - (MAX_CARD_GROUPS - 1);
+                card_windows(bytes, &groups, &joins, starts, &mut spans);
+                groups.drain(..starts);
+                joins.drain(..starts);
+            }
         }
-        // A window is whole groups of 13 to 19 digits: a run of fewer
-        // digits, or of longer groups only (a long id), has none.
-        if digits >= 13 && run.groups.iter().any(|group| group.len() <= 19) {
-            run.card_windows(bytes, &mut spans);
+        if digits >= 13 {
+            card_windows(bytes, &groups, &joins, groups.len(), &mut spans);
         }
+    }
+    if dotted {
+        dotted_cards(bytes, &mut spans);
     }
     spans
 }
@@ -175,38 +215,304 @@ pub(super) fn is_card_number_text(text: &str) -> bool {
     card_spans(text).first() == Some(&(0..text.len()))
 }
 
-/// How many bytes at `i` join two groups of a card number's digits: a run
-/// of white space (ASCII, no-break U+00A0, the U+2000 to U+200A spaces,
-/// U+202F, U+3000), or one `-`, `.`, `/`, `+`, or `%20`; `None` for none.
+/// How many bytes at `i` may join two groups of a card number's digits: a
+/// run of white space (ASCII, no-break U+00A0, the U+2000 to U+200A spaces,
+/// U+202F, U+3000) with at most one `-` in it (`4111 - 1111`), one `-`, one
+/// `+`, or `%20`; `None` for none. What kind of separator it is
+/// ([`Separator::of`]) decides which cards it may join.
 fn separator_len(bytes: &[u8], i: usize) -> Option<usize> {
-    let mut at = i;
-    loop {
-        let rest = &bytes[at.min(bytes.len())..];
-        let len = match rest {
-            [b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c, ..] => 1,
-            [0xc2, 0xa0, ..] => 2,
-            [0xe2, 0x80, 0x80..=0x8a | 0xaf, ..] | [0xe3, 0x80, 0x80, ..] => 3,
-            _ => 0,
-        };
-        if len == 0 {
-            break;
+    let space = |at: usize| match &bytes[at.min(bytes.len())..] {
+        [b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c, ..] => 1,
+        [0xc2, 0xa0, ..] => 2,
+        [0xe2, 0x80, 0x80..=0x8a | 0xaf, ..] | [0xe3, 0x80, 0x80, ..] => 3,
+        _ => 0,
+    };
+    let spaces = |mut at: usize| {
+        while let len @ 1.. = space(at) {
+            at += len;
         }
-        at += len;
+        at
+    };
+    let mut at = spaces(i);
+    if bytes.get(at) == Some(&b'-') {
+        at = spaces(at + 1);
     }
     if at > i {
         return Some(at - i);
     }
     match &bytes[i.min(bytes.len())..] {
-        [b'-' | b'.' | b'/' | b'+', ..] => Some(1),
+        [b'+', ..] => Some(1),
         [b'%', b'2', b'0', ..] => Some(3),
         _ => None,
     }
 }
 
-/// One run of digit groups: their bytes in the text.
-#[derive(Default)]
-struct DigitRun {
-    groups: Vec<Range<usize>>,
+/// The kind of separator between two groups of digits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Separator {
+    /// White space only.
+    Space,
+    /// One `-`, with white space around it or not.
+    Dash,
+    /// `+`, a space in a form or a query.
+    Plus,
+    /// `%20`, a space in a URL.
+    Escaped,
+}
+
+impl Separator {
+    fn of(bytes: &[u8]) -> Self {
+        match bytes {
+            [b'+'] => Self::Plus,
+            [b'%', ..] => Self::Escaped,
+            _ if bytes.contains(&b'-') => Self::Dash,
+            _ => Self::Space,
+        }
+    }
+
+    /// Whether a card may be joined by both: white space, dashes and `+`
+    /// mix (`4111 1111-1111 1111`, `4111+1111 1111+1111`), `%20` only with
+    /// itself.
+    fn mixes_with(self, other: Self) -> bool {
+        self == other
+            || matches!(
+                (self, other),
+                (
+                    Self::Space | Self::Dash | Self::Plus,
+                    Self::Space | Self::Dash | Self::Plus
+                )
+            )
+    }
+}
+
+/// Whether the digits at `group` are the fraction of a decimal number (`.41`).
+fn is_fraction(bytes: &[u8], group: &Range<usize>) -> bool {
+    group.start >= 2 && bytes[group.start - 1] == b'.' && bytes[group.start - 2].is_ascii_digit()
+}
+
+/// Whether the byte before `at` is the `.` of an abbreviation (`no.`,
+/// `Nr.`): two ASCII letters before it. A number after one is no decimal.
+fn after_abbreviation(bytes: &[u8], at: usize) -> bool {
+    at >= 3
+        && bytes[at - 1] == b'.'
+        && bytes[at - 2].is_ascii_alphabetic()
+        && bytes[at - 3].is_ascii_alphabetic()
+}
+
+/// Whether the digits at `group` are the whole part of a decimal number (`13.`).
+fn is_whole_part(bytes: &[u8], group: &Range<usize>) -> bool {
+    bytes.get(group.end) == Some(&b'.') && bytes.get(group.end + 1).is_some_and(u8::is_ascii_digit)
+}
+
+/// The layouts card networks print a number in: 16 digits as 4-4-4-4 (and
+/// 13 to 15 as 4-4-4 and a shorter group, 17 to 19 as 4-4-4-4 and one more),
+/// American Express as 4-6-5 or 4-3-3-5, Diners as 4-6-4.
+const CARD_LAYOUTS: [&[usize]; 10] = [
+    &[4, 4, 4, 4],
+    &[4, 4, 4, 4, 3],
+    &[4, 4, 4, 4, 2],
+    &[4, 4, 4, 4, 1],
+    &[4, 4, 4, 3],
+    &[4, 4, 4, 2],
+    &[4, 4, 4, 1],
+    &[4, 6, 5],
+    &[4, 6, 4],
+    &[4, 3, 3, 5],
+];
+
+/// The most groups a card is written in ([`CARD_LAYOUTS`]).
+const MAX_CARD_GROUPS: usize = 5;
+
+/// How many groups of a run [`card_spans`] keeps before it reads them.
+const RUN_CHUNK: usize = 64;
+
+/// Adds the span of each card number that starts in the first `starts` of
+/// a run of `groups`, joined as `joins` says, to `spans`, joining
+/// overlapping ones: from each group that starts as a card does, the group
+/// alone if it has 13 to 19 digits, the groups after it in a card's layout
+/// ([`CARD_LAYOUTS`]), or two to five groups of at least 4 digits, as
+/// [`card_spans`] says. Each start reads at most five groups, so a long run
+/// of groups costs no more than its length.
+fn card_windows(
+    bytes: &[u8],
+    groups: &[Range<usize>],
+    joins: &[Separator],
+    starts: usize,
+    spans: &mut Vec<Range<usize>>,
+) {
+    let mut add = |span: Range<usize>| add_span(spans, span);
+    let separator_after = |at: usize| joins.get(at).copied();
+    for (first, group) in groups.iter().enumerate().take(starts) {
+        if !starts_as_card(&bytes[group.start..]) {
+            continue;
+        }
+        let fraction = is_fraction(bytes, group);
+        let len = group.len();
+        if (13..=19).contains(&len) && !fraction && passes_luhn(bytes, std::slice::from_ref(group)) {
+            add(group.clone());
+        }
+        let Some(separator) = separator_after(first).filter(|_| len >= 4) else {
+            continue;
+        };
+        // The groups from this one that may be a card's, by the kind of
+        // separator after each: up to a whole part at the most, and to a
+        // group of fewer than 3 digits, which only ends a layout.
+        let mut lengths = [0usize; MAX_CARD_GROUPS];
+        let mut kinds = [separator; MAX_CARD_GROUPS];
+        let mut count = 0;
+        for (at, next) in groups.iter().enumerate().skip(first).take(MAX_CARD_GROUPS) {
+            lengths[count] = next.len();
+            count += 1;
+            let after = separator_after(at);
+            if is_whole_part(bytes, next) || next.len() < 3 || !after.is_some_and(|s| s.mixes_with(separator))
+            {
+                break;
+            }
+            if count < MAX_CARD_GROUPS {
+                kinds[count] = after.expect("joined");
+            }
+        }
+        let lengths = &lengths[..count];
+        // In a layout the first group may follow a list number: `Step
+        // 1.4111 1111 1111 1111`.
+        for layout in CARD_LAYOUTS {
+            if lengths.starts_with(layout) {
+                let window = &groups[first..first + layout.len()];
+                if passes_luhn(bytes, window) {
+                    add(group.start..window[window.len() - 1].end);
+                }
+            }
+        }
+        // Groups of at least 4 digits in another way, with one kind of
+        // separator throughout (spaces and dashes count as one) and no
+        // decimal number next to them: not after a `.` (`.5` is a number in
+        // SVG and CSS), nor before a `.` and a digit.
+        if fraction
+            || (group.start > 0 && bytes[group.start - 1] == b'.' && !after_abbreviation(bytes, group.start))
+        {
+            continue;
+        }
+        let mut total = 0;
+        for size in 1..=count {
+            let last = &groups[first + size - 1];
+            // The last group may be of 3 digits (`4111 11111 1111 111`).
+            let short = lengths[size - 1] < 4;
+            if (short && (size == 1 || lengths[size - 1] < 3))
+                || (size > 1 && !kinds[size - 1].mixes_with(separator))
+            {
+                break;
+            }
+            total += lengths[size - 1];
+            if total > 19 {
+                break;
+            }
+            let layout = CARD_LAYOUTS.contains(&&lengths[..size]);
+            if size >= 2 && total >= 13 && !layout && !is_whole_part(bytes, last) {
+                let window = &groups[first..first + size];
+                if passes_luhn(bytes, window) {
+                    add(group.start..last.end);
+                }
+            }
+            if short {
+                break;
+            }
+        }
+    }
+}
+
+/// Adds `span` to `spans`, sorted by start, joined with any it overlaps.
+fn add_span(spans: &mut Vec<Range<usize>>, span: Range<usize>) {
+    match spans.last_mut() {
+        Some(previous) if previous.end >= span.start && previous.start <= span.start => {
+            previous.end = previous.end.max(span.end)
+        }
+        Some(previous) if previous.start > span.start => {
+            // Found by a later scan (`dotted_cards`): put in its place.
+            let at = spans.partition_point(|s| s.start <= span.start);
+            spans.insert(at, span);
+            let mut merged: Vec<Range<usize>> = Vec::with_capacity(spans.len());
+            for span in spans.drain(..) {
+                match merged.last_mut() {
+                    Some(previous) if previous.end >= span.start => previous.end = previous.end.max(span.end),
+                    _ => merged.push(span),
+                }
+            }
+            *spans = merged;
+        }
+        _ => spans.push(span),
+    }
+}
+
+/// Adds cards written 4-4-4-4 or 4-6-5 with `.`, `/` or `%2F` between the
+/// groups, the same throughout (`4111.1111.1111.1111`), to `spans`. Only on
+/// their own: not after a digit, `.`, `/` or an ASCII letter, and not before
+/// a digit or a `.` or `/` and a digit, so versions, dates, IP addresses
+/// and paths of numbers are left alone.
+fn dotted_cards(bytes: &[u8], spans: &mut Vec<Range<usize>>) {
+    let digits_at =
+        |at: usize, n: usize| bytes.len() >= at + n && bytes[at..at + n].iter().all(u8::is_ascii_digit);
+    let separator_at = |at: usize| match &bytes[at.min(bytes.len())..] {
+        [b'.' | b'/', ..] => Some(1),
+        [b'%', b'2', b'F' | b'f', ..] => Some(3),
+        _ => None,
+    };
+    // A card's first separator comes after 4 digits: only those are read.
+    for first in 4..bytes.len() {
+        if !matches!(bytes[first], b'.' | b'/' | b'%') {
+            continue;
+        }
+        let i = first - 4;
+        let before = i.checked_sub(1).map(|at| bytes[at]);
+        let alone = !before.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'/')
+            || after_abbreviation(bytes, i);
+        if !alone || !digits_at(i, 4) || !starts_as_card(&bytes[i..]) {
+            continue;
+        }
+        let Some(len) = separator_at(first) else {
+            continue;
+        };
+        let separator = &bytes[first..first + len];
+        for layout in [&[4usize, 4, 4, 4][..], &[4, 6, 5]] {
+            let mut at = i;
+            let mut window = [0..0, 0..0, 0..0, 0..0];
+            let mut fits = true;
+            for (k, &n) in layout.iter().enumerate() {
+                if k > 0 {
+                    if bytes.get(at..at + len) != Some(separator) {
+                        fits = false;
+                        break;
+                    }
+                    at += len;
+                }
+                if !digits_at(at, n) {
+                    fits = false;
+                    break;
+                }
+                window[k] = at..at + n;
+                at += n;
+            }
+            let after = bytes.get(at).copied();
+            let followed = after.is_some_and(|b| b.is_ascii_digit())
+                || (matches!(after, Some(b'.' | b'/')) && bytes.get(at + 1).is_some_and(u8::is_ascii_digit));
+            if fits && !followed && passes_luhn(bytes, &window[..layout.len()]) {
+                add_span(spans, i..at);
+            }
+        }
+    }
+}
+
+/// Whether the digits of `groups`, in order, pass the Luhn check.
+fn passes_luhn(bytes: &[u8], groups: &[Range<usize>]) -> bool {
+    let mut sum = 0;
+    let mut doubled = false;
+    for group in groups.iter().rev() {
+        for &b in bytes[group.clone()].iter().rev() {
+            let digit = u32::from(b - b'0');
+            sum += if doubled { luhn_doubled(digit) } else { digit };
+            doubled = !doubled;
+        }
+    }
+    sum.is_multiple_of(10)
 }
 
 /// A digit as the Luhn check doubles it.
@@ -214,52 +520,6 @@ fn luhn_doubled(digit: u32) -> u32 {
     match digit * 2 {
         d if d > 9 => d - 9,
         d => d,
-    }
-}
-
-impl DigitRun {
-    /// Adds the span of each window of whole groups that holds a card
-    /// number to `spans`, joining overlapping ones. From each group that
-    /// starts as a card does, the window grows a group at a time, keeping
-    /// the Luhn sums of its digits by the parity of their place from its
-    /// start, as they are and doubled: each window is checked in constant
-    /// time, and each digit is read at most 19 times however short the
-    /// groups.
-    fn card_windows(&self, bytes: &[u8], spans: &mut Vec<Range<usize>>) {
-        for first in 0..self.groups.len() {
-            let start = self.groups[first].start;
-            if !starts_as_card(&bytes[start..]) {
-                continue;
-            }
-            let mut plain = [0u32; 2];
-            let mut doubled = [0u32; 2];
-            let mut count = 0usize;
-            for group in &self.groups[first..] {
-                if count + group.len() > 19 {
-                    break;
-                }
-                for &b in &bytes[group.clone()] {
-                    let digit = u32::from(b - b'0');
-                    plain[count % 2] += digit;
-                    doubled[count % 2] += luhn_doubled(digit);
-                    count += 1;
-                }
-                if count < 13 {
-                    continue;
-                }
-                // From the right, the last digit counts as it is, the one
-                // before it doubled, and so on.
-                let kept = (count - 1) % 2;
-                if !(plain[kept] + doubled[1 - kept]).is_multiple_of(10) {
-                    continue;
-                }
-                let span = start..group.end;
-                match spans.last_mut() {
-                    Some(previous) if previous.end >= span.start => previous.end = previous.end.max(span.end),
-                    _ => spans.push(span),
-                }
-            }
-        }
     }
 }
 
@@ -1660,8 +1920,6 @@ pub(super) mod tests {
             ("4111  1111  1111  1111", ""),
             ("4111\u{a0}1111\u{a0}1111\u{a0}1111", ""),
             ("4111\u{202f}1111\u{202f}1111\u{202f}1111", ""),
-            ("4111.1111.1111.1111", ""),
-            ("4111/1111/1111/1111", ""),
             ("n=4111+1111+1111+1111&x=1", "&x=1"),
             ("n=4111%201111%201111%201111", "n="),
             (r#"{"note":"paid 4111111111111111"}"#, "paid "),
@@ -1681,6 +1939,101 @@ pub(super) mod tests {
             "order 402-1234567-1234567",
         ] {
             assert_eq!(r.redact_text(kept), kept);
+        }
+    }
+
+    #[test]
+    fn cards_anywhere_in_a_long_run_of_groups_are_masked() {
+        let mut r = Redactor::new();
+        for before in 0..140 {
+            let text = format!("{}4111 1111 1111 1111 7 7 7 7 7", "7 ".repeat(before));
+            let out = r.redact_text(&text);
+            assert!(
+                !out.contains("4111") && out.ends_with("7 7 7 7 7"),
+                "{before}: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn numbers_that_only_add_up_to_a_card_are_kept() {
+        let mut r = Redactor::new();
+        for kept in [
+            // Wikipedia's search icon: `414 1.414-5.102-5.102` read as one
+            // number is 414141451025102, which passes the Luhn check.
+            "M8 1a7 7 0 015.605 11.191l5.102 5.102-1.414 1.414-5.102-5.102A7 7 0 118 1",
+            "M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z",
+            "M9.08414 13.8688C10.5546 12.555 13 9.89704 13 6.75C13 5.42392 12.4732 4.15215 11.5355 3.21447",
+            "transform: matrix(1.4142 0.4142 1.5102 5.1021 0 0)",
+            // Groups of digits too short for a card, decimals, versions.
+            "4111 111 1111 1111 1",
+            "v4111.1111111111111",
+            "v4111.1111.1111.1111",
+            "1.4111.1111.1111.1111",
+            "4111.1111.1111.1111.5",
+            "/4111/1111/1111/1111/2",
+            "4111.1111.1111.1112",
+            "0.4111111111111111",
+            // A run of 16 digits after `1.` reads as a JavaScript number.
+            "at 1.4111111111111111s",
+            "4111 1111.1111 1111",
+            "4111 1111 11111111.5",
+        ] {
+            assert_eq!(r.redact_text(kept), kept);
+        }
+        for (text, kept_part) in [
+            ("4111 1111 1111 1111.", "."),
+            ("card no.4111111111111111", "card no."),
+            ("4111-1111-1111-1111 exp 12.27", " exp 12.27"),
+            ("4222 2222 2222 2", ""),
+            ("3056 930902 5904", ""),
+            ("6250 9410 0652 8599 016", ""),
+            ("4111 1111 1111 1111 1", ""),
+            ("4111111111111111.00", ".00"),
+            ("7 7 7 4111 1111 1111 1111 7 7", " 7 7"),
+            ("4111 1111 1111 1111.5", ".5"),
+            // Separators mixed, as people type them.
+            ("4111 1111\u{a0}1111 1111", ""),
+            ("4111\t1111 1111 1111", ""),
+            ("4111  1111 1111 1111", ""),
+            ("4111 1111-1111-1111", ""),
+            ("4111 - 1111 - 1111 - 1111", ""),
+            // Groups in other ways.
+            ("4111 1111 11111111", ""),
+            ("41111111 11111111", ""),
+            ("4111 111111111111", ""),
+            ("411111111111 1111", ""),
+            ("4111111 111111111", ""),
+            ("4111-1111-11111111", ""),
+            ("4111 111111 111111", ""),
+            ("41111 11111 111111", ""),
+            ("3782 822 463 10005", ""),
+            ("4111 11111 1111 111", ""),
+            ("378282 246310005", ""),
+            // Dots and slashes, on their own.
+            ("4111.1111.1111.1111", ""),
+            ("card 4111.1111.1111.1111 exp", " exp"),
+            ("4111/1111/1111/1111", ""),
+            ("n=4111%2F1111%2F1111%2F1111", "n="),
+            ("3782.822463.10005", ""),
+            // A list number before a grouped card.
+            ("Step 1.4111 1111 1111 1111 entered", " entered"),
+            ("1.4111-1111-1111-1111", ""),
+            // `+` mixes with spaces; a `.` after a word is an abbreviation.
+            ("4111+1111 1111+1111", ""),
+            ("Card no.4111 1111 11111111", "Card no."),
+            ("no.4111.1111.1111.1111", "no."),
+        ] {
+            let out = r.redact_text(text);
+            assert!(out.contains(MASK) && out.contains(kept_part), "{text} -> {out}");
+            let digits: String = out.chars().filter(char::is_ascii_digit).collect();
+            assert!(
+                !digits.contains("1111111")
+                    && !out.contains("2222")
+                    && !out.contains("9410")
+                    && !out.contains("822"),
+                "{text} -> {out}"
+            );
         }
     }
 

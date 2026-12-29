@@ -10,7 +10,11 @@
 //!   driving licence, bank account and IBAN numbers, and wallet seed phrases.
 //! - Some keys hold a secret only when the value has its shape: card numbers
 //!   (Luhn) under `card` or `number`, PANs under `pan…`, Aadhaar virtual ids
-//!   under `vid` ([`may_hold_shaped_secret`]).
+//!   under `vid`, and public IP addresses under `ip`, `client_ip` and the
+//!   like ([`may_hold_shaped_secret`]).
+//! - Headers that pass on the address of the machine (`X-Forwarded-For`,
+//!   `X-Client-IP`, `Forwarded: for=…`) have its public addresses masked
+//!   ([`is_address_header`]); private and local ones are kept.
 //! - Facts about a secret are kept: its type, length, strength, policy, mode,
 //!   name, URL or expiry (`passwordStrength`, `secretName`, `token_expires_at`).
 //! - Names are matched after normalizing (`api-Key`, `api_key`, `apiKey` are
@@ -21,6 +25,7 @@
 //!   mask `publicKey`, `queryKey`, `sortKey`, `issueKey`, `storageKey` and many
 //!   other ordinary fields. Secret kinds of key are listed by name instead.
 
+use super::address;
 use super::memory::Recall;
 use aho_corasick::AhoCorasick;
 use regex::{Regex, RegexSet, SetMatches};
@@ -167,6 +172,7 @@ pub fn may_hold_secret(name: &str, context: KeyContext) -> bool {
     is_card_key(&key)
         || key.starts_with("pan")
         || key == "vid"
+        || is_address_key(&key)
         || is_sensitive_normalized(&key, context)
         || has_sensitive_bracket(name, context)
 }
@@ -463,7 +469,95 @@ fn is_card_key(key: &str) -> bool {
 /// (16 digits; a `vid` is more often a video id). See [`is_shaped_secret`].
 pub fn may_hold_shaped_secret(name: &str) -> bool {
     let key = normalize(name);
-    is_card_key(&key) || key.starts_with("pan") || key == "vid"
+    is_card_key(&key) || key.starts_with("pan") || key == "vid" || is_address_key(&key)
+}
+
+/// Keys, normalized, whose values are the IP address of someone's machine:
+/// `ip`, `client_ip`, `userIp`, `remote_addr`, `ip_address`, `x-forwarded-for`.
+/// Their values are masked only when they hold a public address. Not the
+/// addresses of servers: Chrome's `remoteIPAddress` (the "Remote address" a
+/// report shows), `server_ip`, `hostIp`, `peerIp`.
+fn is_address_key(key: &str) -> bool {
+    const ENDINGS: [&str; 22] = [
+        "clientip",
+        "userip",
+        "remoteip",
+        "realip",
+        "sourceip",
+        "srcip",
+        "originip",
+        "originatingip",
+        "visitorip",
+        "viewerip",
+        "publicip",
+        "connectingip",
+        "ipaddr",
+        "ipaddress",
+        "ipv4",
+        "ipv6",
+        "forwardedfor",
+        "remoteaddr",
+        "remoteaddress",
+        "clientaddr",
+        "clientaddress",
+        "proxyorigin",
+    ];
+    let server = key == "remoteipaddress"
+        || ["server", "host", "peer"]
+            .iter()
+            .any(|part| key.starts_with(part));
+    !server && (matches!(key, "ip" | "xip" | "myip") || ENDINGS.iter().any(|ending| key.ends_with(ending)))
+}
+
+/// Whether `name` is a key whose values are a machine's IP address
+/// ([`is_address_key`]).
+pub fn is_address_key_name(name: &str) -> bool {
+    is_address_key(&normalize(name))
+}
+
+/// Address keys, normalized, that name the person's own machine (`client_ip`,
+/// `userIp`, `X-Real-IP`, `X-Forwarded-For`, `X-Proxy-Origin`): an address
+/// masked under one is remembered, and masked wherever it comes back. Under
+/// the others (`ip`, `remote_addr`, `originIp`) it may be any machine's, and
+/// is masked only there.
+fn is_client_address_key(key: &str) -> bool {
+    const ENDINGS: [&str; 14] = [
+        // `X-Proxy-Origin: <client>; <client>; <proxy host>` (Fastly, Vox Media).
+        "proxyorigin",
+        "connectingipv6",
+        "clientip",
+        "clientipaddress",
+        "clientaddr",
+        "clientaddress",
+        "userip",
+        "useripaddress",
+        "realip",
+        "visitorip",
+        "viewerip",
+        "publicip",
+        "connectingip",
+        "forwardedfor",
+    ];
+    is_address_key(key)
+        && (key == "myip" || key.ends_with("originatingip") || ENDINGS.iter().any(|e| key.ends_with(e)))
+}
+
+/// Headers that pass on the address of the machine a request came from, as
+/// proxies and CDNs add them: `X-Forwarded-For`, `Forwarded` (its `for=`
+/// values), `X-Real-IP`, `X-Client-IP`, `True-Client-IP`, `CF-Connecting-IP`,
+/// `X-Proxy-Origin`, `X-Originating-IP`, `X-Cluster-Client-IP`. Their public
+/// addresses are masked ([`address`]), the rest of the value is kept.
+pub fn is_address_header(name: &str) -> bool {
+    let key = normalize(name);
+    is_address_key(&key) || key == "forwarded"
+}
+
+/// Whether an address masked in the header `name` is the person's own and
+/// so remembered ([`is_client_address_key`]); `Forwarded` names the client
+/// in `for=`.
+pub fn remembers_address_header(name: &str) -> bool {
+    let key = normalize(name);
+    is_client_address_key(&key) || key == "forwarded"
 }
 
 /// Whether `value` is a secret of the shape its key may hold ([`may_hold_shaped_secret`]).
@@ -474,6 +568,7 @@ pub fn is_shaped_secret(name: &str, value: &str) -> bool {
     (is_card_key(&key) && (is_card_number(value) || is_piped_card(value)))
         || (key.starts_with("pan") && (is_pan(value) || is_card_number(value)))
         || (key == "vid" && digits_in_groups(value).is_some_and(|digits| digits == 16))
+        || (is_address_key(&key) && address::holds_public_address(value))
 }
 
 /// Longest value searched for a card number between `|` separators. Paytm's
@@ -662,7 +757,7 @@ impl KeyFacts {
             counter: key.ends_with("tokens"),
             authorization: key.ends_with("authorization") || key == "auth",
             sensitive: has_sensitive_bracket(name, context) || is_sensitive_normalized(&key, context),
-            shaped: is_card_key(&key) || key.starts_with("pan") || key == "vid",
+            shaped: is_card_key(&key) || key.starts_with("pan") || key == "vid" || is_address_key(&key),
             ordinary: ["pwd", "sid"].into_iter().find(|ordinary| key == *ordinary),
         }
     }
@@ -691,7 +786,9 @@ pub fn recall_for(name: &str) -> Recall {
 fn recall_for_normalized(key: &str) -> Recall {
     const PASSWORD_LIKE: [&str; 6] = ["password", "passwd", "passphrase", "secret", "pwd", "mnemonic"];
     let base = key.trim_end_matches(|c: char| c.is_ascii_digit());
-    if key.contains("signature") || key == "sig" {
+    if is_client_address_key(key) {
+        Recall::Address
+    } else if key.contains("signature") || key == "sig" || is_address_key(key) {
         Recall::Never
     } else if PASSWORD_LIKE.iter().any(|part| key.contains(part)) || is_password_suffix(base) {
         Recall::IfPasswordLike

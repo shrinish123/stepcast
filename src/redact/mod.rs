@@ -25,6 +25,7 @@
 //! bits lose precision and whitespace is not kept there. JSON with nothing to
 //! mask is returned exactly as recorded.
 
+mod address;
 mod body;
 mod cdp;
 mod cookies;
@@ -206,6 +207,7 @@ enum HeaderRule {
     Cookies,
     Credential,
     Masked,
+    Addresses,
     Url,
     Text,
 }
@@ -288,7 +290,11 @@ impl Redactor {
         if self.off {
             return secret.to_string();
         }
-        let recall = if self.churning_inside && recall != Recall::IfPasswordLike {
+        let recall = if self.churning_inside
+            && !matches!(
+                recall,
+                Recall::IfPasswordLike | Recall::Address | Recall::HeaderAddress
+            ) {
             Recall::Never
         } else {
             recall
@@ -641,8 +647,63 @@ impl Redactor {
             HeaderRule::Cookies => Some(self.redact_cookies(name, text)),
             HeaderRule::Credential => Some(self.redact_credential(name, text)),
             HeaderRule::Masked => Some(self.mask_key(name, text)),
+            // The text pass too, as for any header: nothing else is kept that was masked.
+            HeaderRule::Addresses => {
+                let masked = self.public_addresses_masked(name, text);
+                let current = masked.as_deref().unwrap_or(text);
+                self.redact_text_changed(current, text::TextKind::HeaderValue)
+                    .or(masked)
+            }
             HeaderRule::Url => self.url_changed(text),
             HeaderRule::Text => self.redact_text_changed(text, text::TextKind::HeaderValue),
+        }
+    }
+
+    /// The public IP addresses in a header that passes on where a request
+    /// came from (`X-Forwarded-For: [redacted], 10.0.0.2`), masked, and the
+    /// first remembered if the header names the client
+    /// ([`rules::remembers_address_header`]); the rest, private and local
+    /// addresses among it, kept. In `Forwarded`, only the `for=` values.
+    /// `None` when it holds none.
+    fn public_addresses_masked(&mut self, name: &str, text: &str) -> Option<String> {
+        let spans = if name.eq_ignore_ascii_case("forwarded") {
+            address::forwarded_for_spans(text)
+        } else {
+            address::public_address_spans(text)
+        };
+        if spans.is_empty() {
+            return None;
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0;
+        // Only the first address is the client's: the hops after it in
+        // `X-Forwarded-For` are proxies'.
+        for (index, span) in spans.into_iter().enumerate() {
+            out.push_str(&text[last..span.start]);
+            let address = &text[span.clone()];
+            out.push_str(&if index == 0 && rules::remembers_address_header(name) {
+                self.mask_as(address, Recall::HeaderAddress)
+            } else {
+                self.mask_only(address)
+            });
+            last = span.end;
+        }
+        out.push_str(&text[last..]);
+        Some(out)
+    }
+
+    /// Masks each string under the address key `key`, at any depth, that
+    /// holds a public address.
+    fn mask_addresses_under(&mut self, key: &str, value: &mut Value) {
+        match value {
+            Value::String(text) if address::holds_public_address(text) => *text = self.mask_key(key, text),
+            Value::Array(items) => items
+                .iter_mut()
+                .for_each(|item| self.mask_addresses_under(key, item)),
+            Value::Object(fields) => fields
+                .values_mut()
+                .for_each(|item| self.mask_addresses_under(key, item)),
+            _ => {}
         }
     }
 
@@ -860,6 +921,8 @@ impl Redactor {
                 HeaderRule::Credential
             } else if rules::is_sensitive_header(name) {
                 HeaderRule::Masked
+            } else if rules::is_address_header(name) {
+                HeaderRule::Addresses
             } else if rules::is_url_header(name) {
                 HeaderRule::Url
             } else {
@@ -890,7 +953,12 @@ impl Redactor {
                 }
             }
             Value::String(text) if facts.shaped && rules::is_shaped_secret(key, text) => {
-                *text = self.mask(text)
+                *text = self.mask_key(key, text)
+            }
+            // `{"ip": ["49.36.17.201", "10.0.0.1"]}`, `{"client_ip": {"v": …}}`.
+            Value::Array(_) | Value::Object(_) if facts.shaped && rules::is_address_key_name(key) => {
+                self.redact_value(child);
+                self.mask_addresses_under(key, child);
             }
             Value::Number(n) if facts.shaped && rules::is_shaped_secret(key, &n.to_string()) => {
                 self.mask_leaf(child, Recall::IfTokenLike)
@@ -2694,6 +2762,220 @@ mod tests {
         assert_eq!(h["X-Api-Key"], MASK);
         assert_eq!(h["Accept"], "application/json");
         assert_eq!(h["X-Empty-Token"], "");
+    }
+
+    #[test]
+    fn public_addresses_of_the_machine_are_masked() {
+        let mut r = Redactor::new();
+        let mut h = json!({
+            "X-Forwarded-For": "49.36.17.201, 10.0.0.2",
+            "x-real-ip": "49.36.17.201",
+            "X-Client-IP": "2401:4900:1c2a:8f3e::12",
+            "True-Client-IP": "49.36.17.201",
+            "CF-Connecting-IP": "49.36.17.201",
+            "Forwarded": "for=49.36.17.201;proto=https;by=49.36.17.9;host=1.2.3.4.nip.io",
+            "x-proxy-origin": "49.36.17.77; 431.lb.ewr1.prod.cdn.test",
+            "X-Originating-IP": "[49.36.17.201]",
+            "X-Cluster-Client-IP": "49.36.17.201:52144",
+            "Via": "1.1 49.36.17.9 (squid), 1.1 varnish",
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-Host": "151.101.1.69:8443",
+        });
+        r.redact_headers(&mut h);
+        assert_eq!(h["X-Forwarded-For"], "[redacted], 10.0.0.2");
+        assert_eq!(
+            h["Forwarded"],
+            "for=[redacted];proto=https;by=49.36.17.9;host=1.2.3.4.nip.io"
+        );
+        assert_eq!(h["x-proxy-origin"], "[redacted]; 431.lb.ewr1.prod.cdn.test");
+        assert_eq!(h["X-Cluster-Client-IP"], "[redacted]:52144");
+        assert_eq!(h["X-Originating-IP"], "[[redacted]]");
+        for name in ["x-real-ip", "X-Client-IP", "True-Client-IP", "CF-Connecting-IP"] {
+            assert_eq!(h[name], MASK, "{name}");
+        }
+        // A proxy's hops and the server's own address are kept.
+        assert_eq!(h["Via"], "1.1 49.36.17.9 (squid), 1.1 varnish");
+        assert_eq!(h["X-Forwarded-Proto"], "https");
+        assert_eq!(h["X-Forwarded-Host"], "151.101.1.69:8443");
+        let private = "10.0.0.2, 127.0.0.1, 192.168.1.5, ::1, fd12::7, 203.0.113.9";
+        let mut h = json!({"X-Forwarded-For": private});
+        r.redact_headers(&mut h);
+        assert_eq!(h["X-Forwarded-For"], private);
+        // The client's address is remembered, wherever it comes back
+        // (`X-Proxy-Origin` names the client too); a proxy's in `Forwarded:
+        // by=` or `Via` is not.
+        let mut h = json!({"X-Request-Id": "49.36.17.201", "X-Note": "49.36.17.77", "X-Hop": "49.36.17.9"});
+        r.redact_headers(&mut h);
+        assert_eq!(
+            h,
+            json!({"X-Request-Id": MASK, "X-Note": MASK, "X-Hop": "49.36.17.9"})
+        );
+
+        // The server's address, which the report shows as the remote address.
+        let mut event = json!({"requestId": "1", "type": "Document", "response": {"url": "https://a.test/", "status": 200, "headers": {"server": "nginx"}, "remoteIPAddress": "151.101.1.69", "remotePort": 443, "mimeType": "text/html", "protocol": "h2"}});
+        assert_eq!(
+            r.redact_cdp_event("Network.responseReceived", &mut event),
+            Verdict::Keep
+        );
+        assert_eq!(event["response"]["remoteIPAddress"], "151.101.1.69");
+        assert_eq!(
+            r.redact_text("connected to 151.101.1.69 ok"),
+            "connected to 151.101.1.69 ok"
+        );
+
+        let url = r.redact_url(
+            "https://rr3.video.test/play?expire=1767000000&ip=49.36.17.201&id=o-AB&clientip=2401%3A4900%3A1c2a%3A8f3e%3A%3A12&user_ip=10.0.0.1&userIp=49.36.17.201",
+        );
+        assert_eq!(
+            url,
+            "https://rr3.video.test/play?expire=1767000000&ip=[redacted]&id=o-AB&clientip=[redacted]&user_ip=10.0.0.1&userIp=[redacted]"
+        );
+        assert_eq!(
+            r.redact_text("client_ip=49.36.17.201 ok"),
+            "client_ip=[redacted] ok"
+        );
+        assert_eq!(r.redact_text("ip: 10.0.0.1"), "ip: 10.0.0.1");
+
+        // Data: lists and objects under address keys too; server keys kept.
+        let mut r = Redactor::new();
+        let mut v = json!({
+            "ip": ["49.36.17.55", "10.0.0.1"],
+            "client_ip": {"v": "49.36.17.54"},
+            "visitor_ip": "49.36.17.56",
+            "ip_address": "49.36.17.57:1234",
+            "geo": {"ipAddress": "2401:4900:1c2a:8f3e::12"},
+            "userIp": "n/a",
+            "ipv4": true,
+            "server_ip": "151.101.1.69",
+            "hostIp": "1.1.1.1",
+            "peerIp": "9.9.9.9",
+            "tip": "49.36.17.58",
+        });
+        r.redact_json(&mut v);
+        assert_eq!(
+            v,
+            json!({
+                "ip": [MASK, "10.0.0.1"],
+                "client_ip": {"v": MASK},
+                "visitor_ip": MASK,
+                "ip_address": MASK,
+                "geo": {"ipAddress": MASK},
+                "userIp": "n/a",
+                "ipv4": true,
+                "server_ip": "151.101.1.69",
+                "hostIp": "1.1.1.1",
+                "peerIp": "9.9.9.9",
+                "tip": "49.36.17.58",
+            })
+        );
+        // Remembered from `visitor_ip`, short as it is; not from `ip`,
+        // which may name any machine.
+        assert_eq!(r.redact_text("seen 49.36.17.56"), "seen [redacted]");
+        assert_eq!(r.redact_text("seen 49.36.17.55"), "seen 49.36.17.55");
+
+        // A short address from a client header is remembered too, and found
+        // where binary data runs it into a digit no octet could take.
+        let mut r = Redactor::new();
+        let mut h = json!({"X-Real-IP": "49.36.1.2", "X-Forwarded-For": "49.36.17.201"});
+        r.redact_headers(&mut h);
+        assert_eq!(r.redact_text("from 49.36.1.2 ok"), "from [redacted] ok");
+        assert_eq!(r.redact_text("\u{e}49.36.17.2011\t"), "\u{e}[redacted]1\t");
+        // `49.36.1.2` then `5` may be `49.36.1.25`, another address.
+        assert_eq!(r.redact_text("x 49.36.1.25 y"), "x 49.36.1.25 y");
+    }
+
+    #[test]
+    fn many_addresses_never_push_a_secret_out_of_memory() {
+        let mut r = Redactor::new();
+        let mut login = json!({"requestId": "1", "request": {"url": "https://a.test/login", "method": "POST", "headers": {"Content-Type": "application/json"}, "postData": "{\"password\": \"tangerine-otter-42\"}"}});
+        let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut login);
+        let mut first = json!({"X-Real-IP": "49.36.17.201"});
+        r.redact_headers(&mut first);
+        // A body that lists many clients, and many requests that name others.
+        let rows: Vec<Value> = (0..1500)
+            .map(|i| json!({"client_ip": format!("49.36.{}.{}", i / 250, i % 250 + 1)}))
+            .collect();
+        let mut body = json!({"requestId": "2", "body": json!({"rows": rows}).to_string(), "base64Encoded": false, "mimeType": "application/json"});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut body);
+        for i in 0..1100 {
+            let mut h = json!({"X-Real-IP": format!("49.37.{}.{}", i / 250, i % 250 + 1)});
+            r.redact_headers(&mut h);
+        }
+        assert_eq!(r.redact_text("after tangerine-otter-42"), "after [redacted]");
+        assert_eq!(r.redact_text("from 49.36.17.201"), "from [redacted]");
+    }
+
+    #[test]
+    fn only_the_client_address_is_remembered_and_only_whole() {
+        let mut r = Redactor::new();
+        // A response that echoes X-Forwarded-For with the server's own hop.
+        let mut h = json!({"X-Forwarded-For": "49.36.17.201, 151.101.1.69"});
+        r.redact_headers(&mut h);
+        assert_eq!(h["X-Forwarded-For"], "[redacted], [redacted]");
+        assert_eq!(r.redact_text("served by 151.101.1.69"), "served by 151.101.1.69");
+        assert_eq!(r.redact_text("from 49.36.17.201"), "from [redacted]");
+        // A longer address that only starts or ends like a remembered one.
+        assert_eq!(r.redact_text("v 49.36.17.201.5"), "v 49.36.17.201.5");
+        assert_eq!(r.redact_text("v 5.49.36.17.201"), "v 5.49.36.17.201");
+        let mut h = json!({"X-Client-IP": "2401:4900:1c2a:8f3e::12"});
+        r.redact_headers(&mut h);
+        assert_eq!(r.redact_text("at 2401:4900:1c2a:8f3e::12 ok"), "at [redacted] ok");
+        assert_eq!(
+            r.redact_text("at 2401:4900:1c2a:8f3e::12:5 ok"),
+            "at 2401:4900:1c2a:8f3e::12:5 ok"
+        );
+        assert_eq!(
+            r.redact_text("at 12:2401:4900:1c2a:8f3e::12 ok"),
+            "at 12:2401:4900:1c2a:8f3e::12 ok"
+        );
+        // A `:` or a word next to it is not a longer address.
+        for (text, out) in [
+            (
+                "2401:4900:1c2a:8f3e::12: connection refused",
+                "[redacted]: connection refused",
+            ),
+            ("peer=2401:4900:1c2a:8f3e::12:", "peer=[redacted]:"),
+            ("seen at:2401:4900:1c2a:8f3e::12", "seen at:[redacted]"),
+            ("src 2401:4900:1c2a:8f3e::12:dst", "src [redacted]:dst"),
+        ] {
+            assert_eq!(r.redact_text(text), out, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_forwarded_for_in_a_response_is_remembered_as_in_a_request() {
+        // On real pages a response's `X-Forwarded-For` echoes the person's
+        // address; one that holds only a server's masks that one elsewhere.
+        let mut r = Redactor::new();
+        let mut event = json!({"requestId": "1", "type": "XHR", "response": {"url": "https://a.test/", "status": 200, "headers": {"X-Forwarded-For": "151.101.1.69, 151.101.1.70"}, "mimeType": "text/html", "protocol": "h2"}});
+        assert_eq!(
+            r.redact_cdp_event("Network.responseReceived", &mut event),
+            Verdict::Keep
+        );
+        assert_eq!(
+            event["response"]["headers"]["X-Forwarded-For"],
+            "[redacted], [redacted]"
+        );
+        assert_eq!(
+            r.redact_text("server 151.101.1.69 and 151.101.1.70 ok"),
+            "server [redacted] and 151.101.1.70 ok"
+        );
+    }
+
+    #[test]
+    fn addresses_in_data_never_take_the_slots_of_header_addresses() {
+        let mut r = Redactor::new();
+        let rows: Vec<Value> = (1..=40)
+            .map(|i| json!({"client_ip": format!("49.36.2.{i}")}))
+            .collect();
+        let mut body = json!({"requestId": "1", "body": json!({"rows": rows}).to_string(), "base64Encoded": false, "mimeType": "application/json"});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut body);
+        let mut event = json!({"requestId": "2", "type": "XHR", "response": {"url": "https://a.test/", "status": 200, "headers": {"X-Client-IP": "49.36.17.201"}, "mimeType": "text/html", "protocol": "h2"}});
+        assert_eq!(
+            r.redact_cdp_event("Network.responseReceived", &mut event),
+            Verdict::Keep
+        );
+        assert_eq!(r.redact_text("from 49.36.17.201"), "from [redacted]");
     }
 
     #[test]
