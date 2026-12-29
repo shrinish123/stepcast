@@ -52,6 +52,10 @@ export const MAX_OPEN_REQUESTS = 5000;
 export const ADOPT_MS = 30_000;
 /** How far apart the debugger's start of a request and its resource timing's may be. */
 const ADOPTED_START_MS = 2000;
+/** How far apart chrome.webRequest's end of a request and its resource timing's may be. */
+const TOLD_END_MS = 250;
+/** Ends of handed-over requests chrome.webRequest told of, kept to tell their resource timing from the others'. */
+const MAX_TOLD_ENDS = 200;
 /** How far either side of the cut-off a request's resource timing may say it started or ended, as clocks go. */
 const CUT_SLACK_MS = 50;
 
@@ -63,9 +67,15 @@ const CUT_SLACK_MS = 50;
  * cut-off is another, and so is one that ended before it), the closest in
  * time to when the debugger saw it start, within ADOPTED_START_MS.
  */
-export function takeEnded(adopted, end) {
+export function takeEnded(adopted, end, ended = []) {
   const url = withoutFragment(end?.url);
   if (!Number.isFinite(end?.start)) return null;
+  // The end of one chrome.webRequest has told of already is that one's.
+  const told = ended.findIndex((seen) => seen.url === url && Math.abs(seen.at - end.end) <= TOLD_END_MS);
+  if (told !== -1) {
+    ended.splice(told, 1);
+    return null;
+  }
   const candidates = [];
   for (let i = 0; i < adopted.length; i += 1) {
     const request = adopted[i];
@@ -316,6 +326,8 @@ export class NetworkLog {
     /** Requests the debugger saw start and not end, waited for by URL and method (see adopt): {requestId, url, method, until}. */
     this.adopted = [];
     this.adoptTimer = null;
+    /** When chrome.webRequest saw handed-over requests end: {url, at} (see takeEnded). */
+    this.toldEnds = [];
   }
 
   /**
@@ -336,7 +348,7 @@ export class NetworkLog {
 
   /** The request the debugger saw start that ended as `end` says, taken off the list (see takeEnded), or null. */
   takeEnded(end) {
-    const request = takeEnded(this.adopted, end);
+    const request = takeEnded(this.adopted, end, this.toldEnds);
     // The caller sends its end now; nothing else may be left to listen for.
     if (request) queueMicrotask(() => this.stopIfDone());
     return request;
@@ -503,6 +515,10 @@ export class NetworkLog {
 
   end(id, request) {
     if (this.requests.get(id) === request) this.requests.delete(id);
+    if (request.id !== null) {
+      this.toldEnds.push({ url: withoutFragment(request.details.url), at: Date.now() });
+      if (this.toldEnds.length > MAX_TOLD_ENDS) this.toldEnds.shift();
+    }
     this.stopIfDone();
   }
 

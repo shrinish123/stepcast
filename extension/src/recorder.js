@@ -728,7 +728,9 @@ function resourceEnds(urls, watch, watchMs) {
     }
     const wanted = new Set(urls);
     const ends = performance.getEntriesByType('resource').filter((entry) => entry.responseEnd > 0).map(of);
-    return [...ends, ...seen.values()].filter((end) => wanted.has(end.url));
+    // The same entry can be in both.
+    const all = new Map([...ends, ...seen.values()].map((end) => [`${end.url} ${end.start}`, end]));
+    return [...all.values()].filter((end) => wanted.has(end.url));
   } catch {
     return [];
   }
@@ -2221,7 +2223,7 @@ export class Recorder {
     if (!Array.isArray(ends) || !this.isCurrent(session) || !session.network) return;
     // Oldest first, as identical requests end in the order they were made (see takeEnded).
     for (const end of ends.filter((entry) => Number.isFinite(entry?.start)).sort((a, b) => a.start - b.start)) {
-      const request = list ? takeEnded(list, end) : session.network.takeEnded(end);
+      const request = list ? takeEnded(list, end, session.network.toldEnds) : session.network.takeEnded(end);
       if (!request) continue;
       const t = Number.isFinite(end.end) ? Math.min(end.end, Date.now()) : Date.now();
       if (!request.responded && Number.isSafeInteger(end.status) && end.status > 0) {

@@ -329,3 +329,15 @@ test('identical requests made together take their resource timing ends in the or
   assert.equal(takeEnded(adopted, { url: 'https://a.test/slow', start: cut - 301, end: cut + 2700 })?.requestId, 'D2');
   assert.deepEqual(adopted.map((request) => request.requestId), ['D3']);
 });
+
+test('the resource timing of a request chrome.webRequest ended already is not taken for another identical one', () => {
+  const { log } = recording();
+  const t = Date.now();
+  log.adopt(['D1', 'D2', 'D3'].map((id) => seen(id, 'slow', t)));
+  fire('onCompleted', { requestId: '7', url: 'https://a.test/slow', type: 'xmlhttprequest', statusCode: 200 });
+  const left = log.stopNew();
+  assert.deepEqual(left.map((request) => request.requestId), ['D2', 'D3']);
+  // Its entry, then the next one's.
+  assert.equal(takeEnded(left, { url: 'https://a.test/slow', start: t, end: Date.now() }, log.toldEnds), null);
+  assert.equal(takeEnded(left, { url: 'https://a.test/slow', start: t, end: Date.now() + 1500 }, log.toldEnds)?.requestId, 'D2');
+});
