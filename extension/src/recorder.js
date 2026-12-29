@@ -385,6 +385,8 @@ let lastDetachAt = -Infinity;
 // timing only once its body is in (measured: not at once, but within 1.5 s
 // in Chrome for Testing 159).
 const RESOURCE_TIMING_DELAY_MS = 1000;
+/** How long the page notes the resource timing of requests as they end, from a cut-off. */
+const RESOURCE_WATCH_MS = 5000;
 /** The page's requests in flight kept for a cut-off (see noteInFlight); past this, new ones are not. */
 const MAX_IN_FLIGHT = 1000;
 /** Network requests the debugger reported that are left out (see isNoiseEvent), remembered to leave out their other events too. */
@@ -665,24 +667,39 @@ async function tabShown(tabId) {
 
 /** Whether a script can run in the top document of `tabId`: what recording without the debugger needs. */
 /**
- * Runs in the page: when each of the requests for `urls` that have ended
- * started and ended, by the wall clock, with its status and its size, from
- * the resource timing.
+ * Runs in the page (its isolated world): with `watch`, starts noting the
+ * resource timing of requests as they end, for RESOURCE_WATCH_MS, as a page
+ * whose resource timing buffer is full (250 entries unless it asks for
+ * more) keeps no more; without, says when each of the requests for `urls`
+ * that have ended started and ended, by the wall clock, with its status and
+ * its size.
  */
-function resourceEnds(urls) {
+function resourceEnds(urls, watch, watchMs) {
   try {
-    const wanted = new Set(urls);
     const origin = performance.timeOrigin;
-    return performance
-      .getEntriesByType('resource')
-      .filter((entry) => wanted.has(entry.name) && entry.responseEnd > 0)
-      .map((entry) => ({
-        url: entry.name,
-        start: origin + entry.startTime,
-        end: origin + entry.responseEnd,
-        status: entry.responseStatus || 0,
-        size: entry.transferSize || 0,
-      }));
+    const of = (entry) => ({
+      url: entry.name,
+      start: origin + entry.startTime,
+      end: origin + entry.responseEnd,
+      status: entry.responseStatus || 0,
+      size: entry.transferSize || 0,
+    });
+    const seen = (globalThis.__stepcastResourceEnds ??= new Map());
+    if (watch) {
+      const observer = new PerformanceObserver((list) => {
+        for (const entry of list.getEntries()) if (seen.size < 1000) seen.set(`${entry.name} ${entry.startTime}`, of(entry));
+      });
+      observer.observe({ type: 'resource' });
+      setTimeout(() => {
+        observer.disconnect();
+        // What another watch, begun since, still needs stays.
+        for (const [key, end] of seen) if (end.end < Date.now() - watchMs) seen.delete(key);
+      }, watchMs);
+      return [];
+    }
+    const wanted = new Set(urls);
+    const ends = performance.getEntriesByType('resource').filter((entry) => entry.responseEnd > 0).map(of);
+    return [...ends, ...seen.values()].filter((end) => wanted.has(end.url));
   } catch {
     return [];
   }
@@ -2121,8 +2138,9 @@ export class Recorder {
    * (the top document's: a request of the page's own frames there, and its
    * fetches): its response's status, if the debugger had not seen it, and
    * when it ended. Those still in flight are left to chrome.webRequest.
-   * A page that filled its resource timing buffer (250 entries unless it
-   * asks for more) tells of no later ones.
+   * The page notes them as they end from the cut-off on, too (see
+   * resourceEnds), as one that filled its resource timing buffer keeps no
+   * more.
    */
   async endFromTiming(session) {
     if (!this.isCurrent(session) || !session.network) return;
@@ -2131,7 +2149,7 @@ export class Recorder {
     let ends;
     try {
       const results = await withTimeout(
-        chrome.scripting.executeScript({ target: { tabId: session.target.tabId }, func: resourceEnds, args: [requests.map((request) => request.url)] }),
+        chrome.scripting.executeScript({ target: { tabId: session.target.tabId }, func: resourceEnds, args: [requests.map((request) => request.url), false, 0] }),
         this.timeouts.script,
         'reading the resource timing timed out',
       );
@@ -2793,7 +2811,12 @@ export class Recorder {
     const inFlight = [...session.inFlight].map(([requestId, request]) => ({ requestId, ...request }));
     session.inFlight.clear();
     session.network.adopt(inFlight);
-    if (inFlight.length > 0) setTimeout(() => this.endFromTiming(session), this.timeouts.resourceTiming);
+    if (inFlight.length > 0) {
+      chrome.scripting
+        .executeScript({ target: { tabId: session.target.tabId }, func: resourceEnds, args: [[], true, RESOURCE_WATCH_MS] })
+        .catch(() => {});
+      setTimeout(() => this.endFromTiming(session), this.timeouts.resourceTiming);
+    }
     this.keeper.hold(session.id);
     // The load the debugger saw start (often the one that brought the other
     // extension's frame) is a new page when the tab says it arrived.
