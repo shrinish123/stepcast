@@ -1553,7 +1553,18 @@ impl Redactor {
         if css.trim().is_empty() {
             return None;
         }
-        self.entry(css, |r, css| r.css_stages(css))
+        let entry = self.mode == super::Reading::Entry;
+        let out = if entry {
+            self.with_additions(css, |r, css| r.css_stages(css))
+        } else {
+            self.entry(css, |r, css| r.css_stages(css))
+        };
+        if !entry {
+            return out;
+        }
+        // Encoded secrets in the paths of its URLs, last.
+        self.encoded_paths_in_text_changed(out.as_deref().unwrap_or(css))
+            .or(out)
     }
 
     fn css_stages(&mut self, css: &str) -> Option<String> {
@@ -2613,6 +2624,10 @@ mod tests {
             "url(  https://a.test/b?c=d  )",
         ];
         let (mut fast, mut slow) = (Redactor::new(), Redactor::new());
+        // The same memory on both sides: the slow way reads the pieces of a
+        // sheet as entries of their own, with second readings of their own.
+        fast.second_reading_forgets = true;
+        slow.second_reading_forgets = true;
         let mut seed = 0x51ED_2701_9C4A_7B31u64;
         for _ in 0..4_000 {
             let mut css = String::new();
@@ -3066,6 +3081,27 @@ mod tests {
         assert_eq!(body[2]["childNodes"][0]["attributes"].get("selected"), None);
         assert_eq!(body[2]["childNodes"][0]["childNodes"][0]["textContent"], "India");
         assert_eq!(body[3]["attributes"], json!({"name": "csrf-token"}));
+    }
+
+    #[test]
+    fn a_redactor_that_masks_nothing_keeps_encoded_paths_in_css_as_they_came() {
+        // The pass over encoded paths runs last in a CSS text; with
+        // redaction off it wrote a token shape it found decoded.
+        let css = "a{background:url(/k/%67hp_abcdefghijklmnopqrstuvwxyz0123/x.png)}";
+        let mut r = Redactor::off();
+        let mut page = ReplayPage::new();
+        let out = redact(
+            &mut r,
+            &mut page,
+            snapshot(vec![
+                element(10, "style", json!({}), vec![text(11, css)]),
+                element(12, "div", json!({"style": css}), vec![]),
+            ]),
+        );
+        let body = &out["data"]["node"]["childNodes"][1]["childNodes"][1]["childNodes"];
+        assert_eq!(body[0]["childNodes"][0]["textContent"], css, "{out}");
+        assert_eq!(body[1]["attributes"]["style"], css, "{out}");
+        assert_eq!(r.count(), 0);
     }
 
     #[test]

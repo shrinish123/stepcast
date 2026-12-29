@@ -29,6 +29,7 @@ mod body;
 mod cdp;
 mod cookies;
 mod fields;
+mod graphql;
 mod html;
 mod memory;
 mod repair;
@@ -73,6 +74,9 @@ pub struct Redactor {
     memory: SecretMemory,
     /// How deep the redactor is inside encoded values (`?next=%2Fcb%3Ftoken%3D…`).
     nesting: u8,
+    /// How many of those layers are parts of a multipart body, each read as
+    /// a body of its own ([`Redactor::opened_inside`]).
+    parts: u8,
     /// The URLs the replay event being redacted shows something from,
     /// redacted, by their hash (see `replay`): they let an asset of the page
     /// through.
@@ -100,20 +104,81 @@ pub struct Redactor {
     dry_run: bool,
     /// Which reading is under way ([`Redactor::entry`]).
     mode: Reading,
+    /// In the second reading of an entry, the remembered values its text
+    /// holds: a piece of one is not remembered on its own ([`Self::mask_as`]).
+    second_known: Vec<String>,
     /// Remembered values masked so far, as main reads them.
     hits_seen: usize,
     /// Make the first reading only ([`Redactor::entry`]), as before, to
     /// compare with.
     #[cfg(test)]
     memory_first_only: bool,
+    /// Remember nothing the second reading of an entry masks, as before, to
+    /// compare readings with the same memory.
+    #[cfg(test)]
+    second_reading_forgets: bool,
     /// Panic in this reading, in the middle of a pass, to test what a panic
     /// leaves.
     #[cfg(test)]
     panic_in: Option<Reading>,
-    /// Panics caught in second readings ([`Redactor::entry`]).
+    /// And only where this says so (inside a part, in a dry run).
+    #[cfg(test)]
+    panic_if: Option<fn(&Redactor) -> bool>,
+    /// Panics caught in second readings ([`Redactor::entry`],
+    /// [`Redactor::with_additions`]).
     caught_panics: usize,
     /// Masks nothing ([`Redactor::off`]).
     off: bool,
+    /// Set while a pass that masks more than the ordinary rules runs
+    /// ([`Redactor::adding`]): what it masks is remembered once the entry
+    /// point the host called is done ([`Redactor::guarded`]), not at once,
+    /// so the rest of the event is read with what the ordinary rules
+    /// remember alone, as it always was. A value only such a pass finds is
+    /// masked where that pass finds it; elsewhere in the same event it is
+    /// shown, and from the next event on it is masked wherever it appears.
+    adding: bool,
+    /// What those passes masked, to remember, as what, and whether it is a
+    /// word the AWS pass at the end of the event masks.
+    deferred: Vec<(String, Recall, Kept)>,
+    /// Set while [`Redactor::with_aws_words`] masks the AWS words of a text.
+    aws_words: bool,
+    /// How many entry points are under way ([`Redactor::guarded`]).
+    guard_depth: u32,
+    /// Set while an entry text is read whose passes read on after a URL or
+    /// value inside it (a text, a CSS text, a form-like body): a pass of
+    /// [`Self::adding`] there would change what they read, so it only
+    /// notes that it would mask something ([`Self::additions_wanted`]).
+    in_text_entry: bool,
+    /// A pass of [`Self::adding`] found something it did not mask.
+    additions_wanted: bool,
+    /// Set during the reading that masks it ([`Redactor::with_additions`]).
+    additions_now: bool,
+}
+
+/// Where a value a pass of [`Redactor::adding`] masked is remembered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    /// Apart, with a budget of its own ([`SecretMemory::remember_added`]).
+    Apart,
+    /// With the ordinary rules' values: a word the AWS pass at the end of
+    /// the event remembers there.
+    AwsWord,
+}
+
+/// The flags of a [`Redactor`] its passes set and put back around what
+/// they read ([`Redactor::guarded`]).
+#[derive(Debug, Clone, Copy)]
+struct Flags {
+    aws_event: bool,
+    nesting: u8,
+    parts: u8,
+    dry_run: bool,
+    churning_inside: bool,
+    adding: bool,
+    aws_words: bool,
+    in_text_entry: bool,
+    additions_wanted: bool,
+    additions_now: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +288,45 @@ impl Redactor {
         };
         if self.dry_run {
             // Only finding out: counted (and the count put back), not remembered.
+        } else if self.adding {
+            if !self.memory.frozen || self.additions_now {
+                self.defer_aws_words(secret);
+                let kept = if self.aws_words {
+                    Kept::AwsWord
+                } else {
+                    Kept::Apart
+                };
+                for piece in secret.split(MASK) {
+                    let piece = piece.trim_matches(|c: char| !c.is_alphanumeric());
+                    self.deferred.push((piece.to_string(), recall, kept));
+                }
+            }
+        } else if self.mode == Reading::New && self.second_reading_remembers() {
+            // The second reading of an entry reads the text as it came. A
+            // remembered value masked first in the first reading can hide
+            // what a rule masks here (`/[redacted]?Passwd=…` is no longer a
+            // URL): remembered too, apart, so the memory the first reading
+            // gave is not changed and the value is still masked where it
+            // comes back alone. Not a piece of a value remembered whole
+            // (`sid=<a>/<b>` cut at the `/`): masked first, the piece would
+            // split that value where it comes again, and show the rest.
+            let pieces: Vec<&str> = if secret.contains(MASK) {
+                secret
+                    .split(MASK)
+                    .map(|piece| piece.trim_matches(|c: char| !c.is_alphanumeric()))
+                    .collect()
+            } else {
+                vec![secret]
+            };
+            for piece in pieces {
+                let inside_known = self
+                    .second_known
+                    .iter()
+                    .any(|known| known.len() > piece.len() && known.contains(piece));
+                if !inside_known {
+                    self.deferred.push((piece.to_string(), recall, Kept::Apart));
+                }
+            }
         } else if secret.contains(MASK) {
             // Part of the value was masked by an earlier rule (`AKIA…:[redacted]`);
             // remember the rest on its own.
@@ -235,6 +339,208 @@ impl Redactor {
         }
         self.count += 1;
         MASK.to_string()
+    }
+
+    /// Whether what the second reading of an entry masks is remembered
+    /// ([`Self::mask_as`]): always, but in tests that compare readings.
+    #[cfg(not(test))]
+    fn second_reading_remembers(&self) -> bool {
+        true
+    }
+
+    #[cfg(test)]
+    fn second_reading_remembers(&self) -> bool {
+        !self.second_reading_forgets
+    }
+
+    /// Runs `pass`, one that masks more than the ordinary rules do and
+    /// runs after them, with what it masks remembered later ([`Self::adding`]).
+    fn adding<T>(&mut self, pass: impl FnOnce(&mut Self) -> T) -> T {
+        let was = std::mem::replace(&mut self.adding, true);
+        // Put back also when `pass` panics: a caught panic
+        // ([`Self::with_additions`]) must not leave the rest of the event
+        // read as such a pass.
+        self.restoring(pass, |r| r.adding = was)
+    }
+
+    /// `masked`, what a pass of [`Self::adding`] made of `text` (a whole
+    /// entry or URL) on top of `base`, what the ordinary rules made of it,
+    /// with the secret-key-shaped words masked too in an event with an AWS
+    /// access key ID, as the AWS pass at the end of the event masks them: a
+    /// mask put in the middle of one would leave it too short to be found.
+    /// The words are read in `base`, as that pass reads the entry.
+    /// Remembered as that pass's are.
+    fn with_aws_words(&mut self, text: &str, base: &str, masked: Option<String>) -> Option<String> {
+        let masked = masked?;
+        if !self.aws_event {
+            return Some(masked);
+        }
+        let words = self.aws_words_masked(base);
+        let out = match text::masked_ranges(text, &masked)
+            .and_then(|extra| text::with_masks(text, &words, extra))
+        {
+            Some(both) => both,
+            // Not aligned: the words alone, which keep what the ordinary
+            // rules and the AWS pass mask (the pass's own masks are lost).
+            None => words,
+        };
+        Some(out)
+    }
+
+    /// `text` with its secret-key-shaped words masked, as the AWS pass at the
+    /// end of an event masks them, remembered as that pass's are.
+    fn aws_words_masked(&mut self, text: &str) -> String {
+        let mut value = Value::String(text.to_string());
+        let was = std::mem::replace(&mut self.aws_words, true);
+        self.restoring(
+            |r| r.adding(|r| r.mask_aws_secrets(&mut value)),
+            |r| r.aws_words = was,
+        );
+        match value {
+            Value::String(words) => words,
+            _ => text.to_string(),
+        }
+    }
+
+    /// Whether a pass of [`Self::adding`] that changes what later passes of
+    /// the same entry read may mask now; when not, it notes that it would.
+    fn may_add(&mut self) -> bool {
+        // The second reading of an entry is the ordinary one: its masks are
+        // aligned to the first's ([`Self::entry`]).
+        if self.mode == Reading::New {
+            return false;
+        }
+        // Inside what an ordinary rule reads to decide (a value opened to
+        // see whether a secret is inside), a mask would change its decision.
+        if self.opened_inside() {
+            return false;
+        }
+        if self.in_text_entry && !self.additions_now {
+            self.additions_wanted = true;
+            return false;
+        }
+        true
+    }
+
+    /// Whether the redactor is inside a value opened from another: one an
+    /// ordinary rule reads to decide whether a secret is inside
+    /// (`?next=%2Fcb%3Ftoken%3D…`), or JSON in a text. The parts of a
+    /// multipart body are not: each is redacted as a body of its own, and
+    /// what that makes of it is what the body shows, so the passes of
+    /// [`Self::adding`] read them as they read a body (a GraphQL
+    /// `operations` part, a URL with an encoded path).
+    fn opened_inside(&self) -> bool {
+        self.nesting > self.parts
+    }
+
+    /// Reads an entry text with `stages` as [`Self::entry`] does, as one
+    /// whose later passes read what earlier ones made of it: the passes of
+    /// [`Self::adding`] inside it only note what they would mask, so the
+    /// reading is the ordinary one. If they noted something, the text is
+    /// read once more with them masking, and nothing remembered but what
+    /// they mask; the masks that reading adds are kept too.
+    pub(super) fn with_additions(
+        &mut self,
+        text: &str,
+        mut stages: impl FnMut(&mut Self, &str) -> Option<String>,
+    ) -> Option<String> {
+        let (in_text, wanted) = (self.in_text_entry, self.additions_wanted);
+        self.in_text_entry = true;
+        self.additions_wanted = false;
+        let out = self.entry(text, &mut stages);
+        let found = std::mem::replace(&mut self.additions_wanted, wanted);
+        self.in_text_entry = in_text;
+        if !found {
+            return out;
+        }
+        let (count, hits) = (self.count, self.hits_seen);
+        let search = self.memory.search_state();
+        let frozen = std::mem::replace(&mut self.memory.frozen, true);
+        let flags = self.flags();
+        self.additions_now = true;
+        // A panic in this reading is caught, as in an entry's second one:
+        // the entry is the ordinary reading then.
+        let added = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.entry(text, &mut stages)));
+        self.set_flags(flags);
+        self.memory.frozen = frozen;
+        self.memory.restore_search_state(search);
+        (self.count, self.hits_seen) = (count, hits);
+        let added = match added {
+            Ok(Some(added)) => added,
+            Ok(None) => return out,
+            Err(_) => {
+                self.caught_panics += 1;
+                return out;
+            }
+        };
+        let base = out.clone().unwrap_or_else(|| text.to_string());
+        let merged = text::masked_ranges(text, &added)
+            .and_then(|extra| text::with_masks(text, &base, extra))
+            .filter(|merged| *merged != base);
+        // In an event with an AWS key ID, its key words are masked over the
+        // text as it came, so the masks added do not cut one short.
+        match self.with_aws_words(text, &base, merged) {
+            Some(merged) if merged != base => {
+                self.count += merged
+                    .matches(MASK)
+                    .count()
+                    .saturating_sub(base.matches(MASK).count());
+                Some(merged)
+            }
+            _ => out,
+        }
+    }
+
+    /// In an event with an AWS access key ID, the secret-key-shaped words of
+    /// a text a pass of [`Self::adding`] is about to hide, which the AWS
+    /// pass at the end of the event would have masked and remembered.
+    fn defer_aws_words(&mut self, text: &str) {
+        if !self.aws_event || self.dry_run || (self.memory.frozen && !self.additions_now) {
+            return;
+        }
+        // The AWS pass reads a body's JSON as text too, where a string's
+        // escapes are escaped again (`\\Zx81…` is a `\\` and a word there):
+        // the text as it reads one and two levels deep as well.
+        let once = serde_json::to_string(text).unwrap_or_default();
+        let twice = serde_json::to_string(&once).unwrap_or_default();
+        for variant in [text, once.as_str(), twice.as_str()] {
+            for (start, end) in aws_secret_spans(variant) {
+                let word = joined_literals(&variant[start..end]).into_owned();
+                self.deferred
+                    .push((word, rules::recall_for("aws_secret_access_key"), Kept::AwsWord));
+            }
+        }
+    }
+
+    /// In an event with an AWS key ID, the secret-key-shaped words of every
+    /// string of `value` as it came, and of a JSON body in one as it is
+    /// written back, remembered once the event is done: what the AWS pass
+    /// at its end remembers is so remembered too, whatever the passes of
+    /// [`Self::adding`] masked before it.
+    fn defer_event_aws_words(&mut self, value: &Value, depth: u8) {
+        match value {
+            Value::String(text) => {
+                self.defer_aws_words(text);
+                let trimmed = text.trim_start();
+                if depth < MAX_NESTING
+                    && trimmed.starts_with(['{', '['])
+                    && let Some(parsed) = serde_json::from_str::<Value>(trimmed).ok().or_else(|| {
+                        let (closed, _) = repair::close_json(trimmed)?;
+                        serde_json::from_str(&closed).ok()
+                    })
+                {
+                    self.defer_aws_words(&parsed.to_string());
+                    self.defer_event_aws_words(&parsed, depth + 1);
+                }
+            }
+            Value::Array(items) => items
+                .iter()
+                .for_each(|item| self.defer_event_aws_words(item, depth)),
+            Value::Object(map) => map
+                .values()
+                .for_each(|item| self.defer_event_aws_words(item, depth)),
+            _ => {}
+        }
     }
 
     /// Whether a value is a remembered secret or has a token shape, whatever
@@ -262,6 +568,12 @@ impl Redactor {
         if self.off {
             return;
         }
+        self.guarded(|r| r.headers_redacted(headers));
+    }
+
+    /// [`Redactor::redact_headers`] inside its guard, for the passes that read one
+    /// on the way.
+    pub(super) fn headers_redacted(&mut self, headers: &mut Value) {
         let Value::Object(map) = headers else { return };
         for (name, value) in map.iter_mut() {
             match value {
@@ -331,6 +643,9 @@ impl Redactor {
             // Read as an event with an AWS key ID is ([`Redactor::entry`]).
             let was = r.aws_event;
             r.aws_event = was || aws;
+            if aws {
+                r.defer_event_aws_words(value, 0);
+            }
             r.redact_value(value);
             r.aws_event = was;
             if aws {
@@ -339,9 +654,10 @@ impl Redactor {
         });
     }
 
-    /// How many panics were caught in second readings ([`Redactor::entry`]),
-    /// whose entries came out as their first reading: none, unless a pass is
-    /// broken.
+    /// How many panics were caught in second readings ([`Redactor::entry`],
+    /// [`Redactor::with_additions`]), whose entries came out as their first
+    /// reading: none, unless a pass is broken. For tests and fuzzing.
+    #[doc(hidden)]
     pub fn caught_panics(&self) -> usize {
         self.caught_panics
     }
@@ -351,11 +667,65 @@ impl Redactor {
     /// nesting, a dry run, a churning cookie), also when `run` panics: the
     /// host catches a panic in one event and goes on with the same redactor,
     /// and a pass that panicked did not get to clear its flag.
-    pub(super) fn guarded<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
-        let flags = (self.aws_event, self.nesting, self.dry_run, self.churning_inside);
-        self.restoring(run, |r| {
-            (r.aws_event, r.nesting, r.dry_run, r.churning_inside) = flags;
-        })
+    ///
+    /// When `run` panics, the count is put back too: the host loses that
+    /// event. The outermost one then remembers what the passes of
+    /// [`Self::adding`] masked.
+    fn guarded<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        let flags = self.flags();
+        let count = self.count;
+        self.guard_depth += 1;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut *self)));
+        self.set_flags(flags);
+        self.guard_depth -= 1;
+        if result.is_err() {
+            // The event is lost: what was masked in it is not counted.
+            self.count = count;
+        }
+        if self.guard_depth == 0 {
+            for (value, recall, kept) in std::mem::take(&mut self.deferred) {
+                match kept {
+                    Kept::AwsWord => self.memory.remember(&value, recall),
+                    Kept::Apart => self.memory.remember_added(&value, recall),
+                };
+            }
+        }
+        match result {
+            Ok(value) => value,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    /// The flags passes set and put back around what they read
+    /// ([`Self::guarded`]).
+    fn flags(&self) -> Flags {
+        Flags {
+            aws_event: self.aws_event,
+            nesting: self.nesting,
+            parts: self.parts,
+            dry_run: self.dry_run,
+            churning_inside: self.churning_inside,
+            adding: self.adding,
+            aws_words: self.aws_words,
+            in_text_entry: self.in_text_entry,
+            additions_wanted: self.additions_wanted,
+            additions_now: self.additions_now,
+        }
+    }
+
+    fn set_flags(&mut self, flags: Flags) {
+        Flags {
+            aws_event: self.aws_event,
+            nesting: self.nesting,
+            parts: self.parts,
+            dry_run: self.dry_run,
+            churning_inside: self.churning_inside,
+            adding: self.adding,
+            aws_words: self.aws_words,
+            in_text_entry: self.in_text_entry,
+            additions_wanted: self.additions_wanted,
+            additions_now: self.additions_now,
+        } = flags;
     }
 
     /// [`Self::redact_json`] without the look for AWS keys, which the
@@ -388,6 +758,15 @@ impl Redactor {
         let aws_pair = map
             .values()
             .any(|v| v.as_str().is_some_and(|v| is_aws_key_id(v.trim())));
+        // A GraphQL request: `login(password: $p)` makes `variables.p` a
+        // secret. Its bound values are kept as they came, to be remembered
+        // as the argument's name allows after the ordinary rules read them.
+        let graphql = graphql::bindings_of(map);
+        let bound = if graphql.is_empty() {
+            Vec::new()
+        } else {
+            graphql::bound_values(map.get("variables"), &graphql)
+        };
         self.mask_preview_of_pair(map);
         for (key, child) in map.iter_mut() {
             if let Value::String(text) = child
@@ -412,6 +791,9 @@ impl Redactor {
             self.redact_field(key, child);
         }
         self.redact_keys(map);
+        if !graphql.is_empty() && self.may_add() {
+            self.adding(|r| r.mask_graphql_request(map, &graphql, bound));
+        }
     }
 
     /// What the rules say about `key`, kept for the keys met again.
@@ -615,7 +997,7 @@ impl Redactor {
         passes: &mut dyn FnMut(&mut Self, &str) -> Option<String>,
     ) -> Option<String> {
         #[cfg(test)]
-        if self.panic_in == Some(self.mode) {
+        if self.panic_in == Some(self.mode) && self.panic_if.is_none_or(|when| when(self)) {
             // As a pass that set its flags and did not get to put them back.
             self.nesting += 1;
             self.dry_run = true;
@@ -659,10 +1041,11 @@ impl Redactor {
     /// - The result masks the ranges either reading masks; if the second
     ///   cannot be aligned to the text, the first reading is the result.
     ///
-    /// Inside an event or JSON value that holds an AWS access key ID, an
-    /// entry is its first reading only: their texts are masked again after
-    /// ([`Redactor::mask_aws_secrets`]), remembering what that finds, which
-    /// must read them as they always were.
+    /// Inside an event or JSON value that holds an AWS access key ID, their
+    /// texts are masked again after ([`Redactor::mask_aws_secrets`]),
+    /// remembering what that finds: the masks the second reading adds there
+    /// come with the secret-key-shaped words of the first reading's output
+    /// masked whole ([`Self::with_aws_words`]), so none is cut short.
     ///
     /// So an entry never shows what the first reading hides, and the memory
     /// learns what it always did. Texts met without a remembered value, most
@@ -681,28 +1064,31 @@ impl Redactor {
         let (generation, hits) = (self.memory.generation(), self.hits_seen);
         // Flags the passes set and put back around what they read; a panic
         // in a pass skips the putting back.
-        let flags = (self.nesting, self.dry_run, self.churning_inside);
+        let flags = (self.nesting, self.parts, self.dry_run, self.churning_inside);
         self.mode = Reading::Main;
         let first = self.restoring(
             |r| stages(r, text),
             |r| {
                 r.mode = Reading::Entry;
-                (r.nesting, r.dry_run, r.churning_inside) = flags;
+                (r.nesting, r.parts, r.dry_run, r.churning_inside) = flags;
             },
         );
         #[cfg(test)]
         if self.memory_first_only {
             return first;
         }
-        // An event with an AWS key ID is masked again after its texts
-        // (`mask_aws_secrets`), remembering what that finds: it must read
-        // the texts as they always were.
-        if self.aws_event || (self.hits_seen == hits && self.memory.generation() == generation) {
+        if self.hits_seen == hits && self.memory.generation() == generation {
             return first;
         }
         let search = self.memory.search_state();
         let count = self.count;
         let frozen = std::mem::replace(&mut self.memory.frozen, true);
+        self.second_known = self
+            .memory
+            .spans_in(text)
+            .into_iter()
+            .filter_map(|span| text.get(span).map(str::to_string))
+            .collect();
         self.mode = Reading::New;
         // A panic in the second reading is caught: the first reading is the
         // entry's result then, and the event is not lost.
@@ -722,14 +1108,25 @@ impl Redactor {
         self.mode = Reading::Entry;
         self.memory.frozen = frozen;
         self.count = count;
+        self.second_known.clear();
         self.memory.restore_search_state(search);
-        (self.nesting, self.dry_run, self.churning_inside) = flags;
+        (self.nesting, self.parts, self.dry_run, self.churning_inside) = flags;
         let Ok(extra) = second else {
             self.caught_panics += 1;
             return first;
         };
         let base = first.clone().unwrap_or_else(|| text.to_string());
-        match text::with_masks(text, &base, extra) {
+        let merged = text::with_masks(text, &base, extra);
+        // An event with an AWS key ID is masked again after its texts
+        // (`mask_aws_secrets`), remembering what that finds: a mask the
+        // second reading adds in the middle of a secret-key-shaped word
+        // would leave it too short to be found there, so those words are
+        // masked whole, as read in the first reading's output.
+        let merged = match self.aws_event {
+            true => self.with_aws_words(text, &base, merged.filter(|out| *out != base)),
+            false => merged,
+        };
+        match merged {
             Some(out) if out != base => {
                 // The masks the second reading added count too.
                 let added = out
@@ -830,6 +1227,9 @@ impl Redactor {
             let aws = holds_aws_key_id(params) || cut_in_aws_key_id(method, params);
             let was = r.aws_event;
             r.aws_event = was || aws;
+            if aws {
+                r.defer_event_aws_words(params, 0);
+            }
             let verdict = cdp::redact(r, method, params);
             r.aws_event = was;
             if aws && verdict == Verdict::Keep {
@@ -859,7 +1259,8 @@ impl Redactor {
                 let mut copied = 0;
                 for (start, end) in spans {
                     out.push_str(&text[copied..start]);
-                    out.push_str(&self.mask_key("aws_secret_access_key", &text[start..end]));
+                    let secret = joined_literals(&text[start..end]);
+                    out.push_str(&self.mask_key("aws_secret_access_key", &secret));
                     copied = end;
                 }
                 out.push_str(&text[copied..]);
@@ -986,63 +1387,184 @@ fn escape_at(bytes: &[u8], at: usize) -> (usize, bool) {
 /// escaped (a script, a JSON body): an escape ends a word (`\n`, `\t`, `\"`)
 /// but `\/` and `\u002f` are a `/` inside it, as `%2F`, `%2B` and `%3D`
 /// are `/`, `+` and `=` in a URL-encoded one.
+///
+/// A word may also be split across string literals joined in a script
+/// (`"wJalrXUtnFEMI/K7MDENG" + "/bPxRfiCYEXAMPLEKEY"`): the span then runs
+/// over the `" + "` between them.
 fn aws_secret_spans(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
-    // `=` is only padding, at the end: `b=wJalr…` is a key and a value.
-    let in_word = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+');
     let mut spans = Vec::new();
     if bytes.len() < 40 {
         return spans;
     }
+    // The words of string literals joined by `" + "`, in order.
+    let mut chain: Vec<Word> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
             i += escape_at(bytes, i).0;
             continue;
         }
-        if !in_word(bytes[i]) {
+        if !is_base64_byte(bytes[i]) {
             i += 1;
             continue;
         }
-        let start = i;
-        let (mut chars, mut lower, mut other) = (0, false, false);
-        while i < bytes.len() {
-            let b = bytes[i];
-            if in_word(b) {
-                lower |= b.is_ascii_lowercase();
-                other |= b.is_ascii_uppercase() || b.is_ascii_digit();
-                chars += 1;
-                i += 1;
-            } else if b == b'=' {
-                // Padding ends the word; an `=` the word goes on after
-                // splits it (`key=value`).
-                let run = bytes[i..].iter().take_while(|&&c| c == b'=').count();
-                if bytes.get(i + run).is_some_and(|&c| in_word(c)) {
-                    break;
-                }
-                chars += run;
-                i += run;
-                break;
-            } else if b == b'\\' && escape_at(bytes, i).1 {
-                chars += 1;
-                i += escape_at(bytes, i).0;
-            } else if b == b'%'
-                && bytes
-                    .get(i + 1..i + 3)
-                    .is_some_and(|h| matches!(h, b"2F" | b"2f" | b"2B" | b"2b" | b"3D" | b"3d"))
-            {
-                // URL-encoded `/`, `+` or `=` (a form or query value).
-                chars += 1;
-                i += 3;
-            } else {
-                break;
-            }
-        }
-        if chars == 40 && lower && other {
-            spans.push((start, i));
+        let (word, padded) = base64_word(bytes, i);
+        i = word.end;
+        chain.push(word);
+        let glue = if padded { 0 } else { concatenation_at(bytes, i) };
+        if glue > 0 && bytes.get(i + glue).is_some_and(|&b| is_base64_byte(b)) {
+            // `" + "`: the word may go on in the next literal.
+            i += glue;
+        } else {
+            push_aws_spans(&chain, &mut spans);
+            chain.clear();
         }
     }
+    push_aws_spans(&chain, &mut spans);
     spans
+}
+
+/// A byte of a base64 word. `=` is only padding, at the end: `b=wJalr…` is
+/// a key and a value.
+fn is_base64_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+')
+}
+
+/// One word of [`aws_secret_spans`]: where it is, how many characters of
+/// base64 it holds, and whether it has a lower-case letter and a digit or
+/// capital.
+struct Word {
+    start: usize,
+    end: usize,
+    chars: usize,
+    lower: bool,
+    other: bool,
+}
+
+/// The base64 word that starts at `start`, and whether it ended in padding.
+fn base64_word(bytes: &[u8], start: usize) -> (Word, bool) {
+    let mut word = Word {
+        start,
+        end: start,
+        chars: 0,
+        lower: false,
+        other: false,
+    };
+    let mut i = start;
+    let mut padded = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if is_base64_byte(b) {
+            word.lower |= b.is_ascii_lowercase();
+            word.other |= b.is_ascii_uppercase() || b.is_ascii_digit();
+            word.chars += 1;
+            i += 1;
+        } else if b == b'=' {
+            // Padding ends the word; an `=` the word goes on after
+            // splits it (`key=value`).
+            let run = bytes[i..].iter().take_while(|&&c| c == b'=').count();
+            if bytes.get(i + run).is_some_and(|&c| is_base64_byte(c)) {
+                break;
+            }
+            word.chars += run;
+            i += run;
+            padded = true;
+            break;
+        } else if b == b'\\' && escape_at(bytes, i).1 {
+            word.chars += 1;
+            i += escape_at(bytes, i).0;
+        } else if b == b'%'
+            && bytes
+                .get(i + 1..i + 3)
+                .is_some_and(|h| matches!(h, b"2F" | b"2f" | b"2B" | b"2b" | b"3D" | b"3d"))
+        {
+            // URL-encoded `/`, `+` or `=` (a form or query value).
+            word.chars += 1;
+            i += 3;
+        } else {
+            break;
+        }
+    }
+    word.end = i;
+    (word, padded)
+}
+
+/// The runs of whole words of `chain` (one word, or literals joined) that
+/// hold exactly 40 characters with a lower-case letter and a digit or
+/// capital in them, read in one pass: a run that comes to more starts one
+/// word later (`"x" + "<the key>"`).
+fn push_aws_spans(chain: &[Word], spans: &mut Vec<(usize, usize)>) {
+    let (mut first, mut chars, mut lower, mut other) = (0, 0, 0, 0);
+    for (last, word) in chain.iter().enumerate() {
+        chars += word.chars;
+        lower += usize::from(word.lower);
+        other += usize::from(word.other);
+        while chars > 40 {
+            chars -= chain[first].chars;
+            lower -= usize::from(chain[first].lower);
+            other -= usize::from(chain[first].other);
+            first += 1;
+        }
+        if chars == 40 && lower > 0 && other > 0 {
+            spans.push((chain[first].start, word.end));
+            (first, chars, lower, other) = (last + 1, 0, 0, 0);
+        }
+    }
+}
+
+/// The length of what joins two string literals at `at` in a script: a
+/// closing quote, `+` and an opening quote, white space around the `+`
+/// (`" + "`, `'+'`, and `\" + \"` in a script written in a string); 0
+/// when there is none at `at`.
+fn concatenation_at(bytes: &[u8], at: usize) -> usize {
+    let quote = |i: usize| match bytes.get(i) {
+        Some(b'"' | b'\'' | b'`') => 1,
+        Some(b'\\') if matches!(bytes.get(i + 1), Some(b'"' | b'\'')) => 2,
+        _ => 0,
+    };
+    let spaces = |mut i: usize| {
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        i
+    };
+    let closing = quote(at);
+    if closing == 0 {
+        return 0;
+    }
+    let plus = spaces(at + closing);
+    if bytes.get(plus) != Some(&b'+') {
+        return 0;
+    }
+    let opening = spaces(plus + 1);
+    match quote(opening) {
+        0 => 0,
+        n => opening + n - at,
+    }
+}
+
+/// A span of [`aws_secret_spans`] without what joins its string literals:
+/// the secret itself, to remember.
+fn joined_literals(span: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = span.as_bytes();
+    if !bytes.iter().any(|b| matches!(b, b'"' | b'\'' | b'`')) {
+        return std::borrow::Cow::Borrowed(span);
+    }
+    let mut out = String::with_capacity(span.len());
+    let (mut i, mut copied) = (0, 0);
+    while i < bytes.len() {
+        match concatenation_at(bytes, i) {
+            0 => i += 1,
+            glue => {
+                out.push_str(&span[copied..i]);
+                i += glue;
+                copied = i;
+            }
+        }
+    }
+    out.push_str(&span[copied..]);
+    std::borrow::Cow::Owned(out)
 }
 
 /// The shape of an AWS secret access key: 40 characters of base64.
@@ -1068,15 +1590,6 @@ pub(super) fn is_masked(value: &str) -> bool {
 /// console property `{"name": "password", "value": "hunter2"}`, or a console
 /// Map entry `{"key": {"description": "password"}, "value": {…}}`.
 fn secret_name_of_field(map: &Map<String, Value>) -> Option<String> {
-    const NAME_FIELDS: [&str; 7] = [
-        "name",
-        "key",
-        "field",
-        "param",
-        "parameter",
-        "fieldName",
-        "paramName",
-    ];
     if !map.contains_key("value") && !map.contains_key("valuePreview") {
         return None;
     }
@@ -1085,6 +1598,23 @@ fn secret_name_of_field(map: &Map<String, Value>) -> Option<String> {
         .find_map(|field| map.get(*field)?.as_str())
         .or_else(|| map.get("key")?.get("description")?.as_str())?;
     rules::is_sensitive_key(name, KeyContext::Data).then(|| name.to_string())
+}
+
+/// The fields that name the `value` beside them ([`secret_name_of_field`]).
+const NAME_FIELDS: [&str; 7] = [
+    "name",
+    "key",
+    "field",
+    "param",
+    "parameter",
+    "fieldName",
+    "paramName",
+];
+
+/// Whether an object has a field that names its `value`
+/// ([`secret_name_of_field`]), sensitive or not.
+fn names_a_field(map: &Map<String, Value>) -> bool {
+    NAME_FIELDS.iter().any(|field| map.contains_key(*field))
 }
 
 /// The sensitive name of a two-element array `[name, value]`, as FormData,
@@ -1275,6 +1805,65 @@ mod tests {
         let mut params = json!({"type": "log", "args": [{"type": "string", "value": secret}]});
         let _ = r.redact_cdp_event("Runtime.consoleAPICalled", &mut params);
         assert!(params.to_string().contains(secret));
+    }
+
+    #[test]
+    fn aws_secret_keys_split_across_concatenated_strings() {
+        let id = "AKIAIOSFODNN7EXAMPLE";
+        let (left, right) = ("wJalrXUtnFEMI/K7MDENG", "/bPxRfiCYEXAMPLEKEY");
+        for (body, masked) in [
+            (
+                format!(r#"var id="{id}", k="{left}" + "{right}";"#),
+                r#"k="[redacted]";"#,
+            ),
+            (
+                format!("const k = '{left}'+\n  '{right}'; // {id}"),
+                "k = '[redacted]';",
+            ),
+            // Three literals, and a script written in a string.
+            (
+                format!(r#"{{"src":"k=\"wJalr\" + \"XUtnFEMI/K7MDENG\" + \"{right}\"; id=\"{id}\""}}"#),
+                r#"k=\"[redacted]\";"#,
+            ),
+        ] {
+            let mut r = Redactor::new();
+            let mut params = json!({"requestId": "1", "mimeType": "application/javascript", "base64Encoded": false, "body": body});
+            let _ = r.redact_cdp_event("Network.responseBody", &mut params);
+            let out = params["body"].as_str().unwrap();
+            assert!(
+                !out.contains("wJalr") && !out.contains("bPxRfiCYEXAMPLEKEY"),
+                "{out}"
+            );
+            assert!(out.contains(masked), "{out}");
+            // The key is remembered whole, without the quotes and the `+`.
+            assert_eq!(
+                r.redact_text(&format!("later {left}{right}")),
+                "later [redacted]",
+                "{body}"
+            );
+        }
+        // A key in a literal after a short one is still found, and literals
+        // that only join to 40 characters without an ID in the event stay.
+        let secret = format!("{left}{right}");
+        let mut r = Redactor::new();
+        let mut params = json!({"requestId": "1", "mimeType": "application/javascript", "base64Encoded": false,
+            "body": format!(r#"var id="{id}", k="x" + "{secret}" + "y";"#)});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut params);
+        assert!(!params["body"].as_str().unwrap().contains("wJalr"), "{params}");
+        // A long chain of short literals is read in one pass.
+        let chain = format!(r#"var id="{id}"; k="{}{secret}";"#, "a\" + \"".repeat(200_000));
+        let start = std::time::Instant::now();
+        let mut r = Redactor::new();
+        let mut params = json!({"requestId": "1", "mimeType": "application/javascript", "base64Encoded": false, "body": chain});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut params);
+        assert!(!params["body"].as_str().unwrap().contains("wJalr"));
+        let limit = if cfg!(debug_assertions) { 10.0 } else { 1.0 };
+        assert!(start.elapsed().as_secs_f64() < limit, "{:?}", start.elapsed());
+        let mut r = Redactor::new();
+        let body = format!(r#"var k="{left}" + "{right}";"#);
+        let mut params = json!({"requestId": "1", "mimeType": "application/javascript", "base64Encoded": false, "body": body});
+        let _ = r.redact_cdp_event("Network.responseBody", &mut params);
+        assert_eq!(params["body"], body);
     }
 
     #[test]
@@ -1497,6 +2086,14 @@ mod tests {
         );
     }
 
+    /// Everything `old` remembers, `new` does too.
+    fn assert_known_by(new: &Redactor, old: &Redactor) {
+        let known = new.memory.known_values();
+        for value in old.memory.known_values() {
+            assert!(known.contains(&value), "{value:?} forgotten");
+        }
+    }
+
     /// A new redactor and one that makes the first reading only (as
     /// before), with the same texts read.
     fn new_and_old(seen: &[&str]) -> (Redactor, Redactor) {
@@ -1511,7 +2108,7 @@ mod tests {
     }
 
     #[test]
-    fn an_event_with_an_aws_key_id_is_read_as_before() {
+    fn an_event_with_an_aws_key_id_shows_no_more_than_before() {
         // Its texts are masked again after (40-character base64 words, as
         // the secret key that goes with the ID), remembering what that
         // finds: a mask from the second reading cutting such a word kept it
@@ -1548,8 +2145,10 @@ mod tests {
                 old.redact_cdp_event("Runtime.consoleAPICalled", &mut b),
             );
             assert_eq!(verdicts.0, verdicts.1);
-            assert_eq!(a, b, "{event}");
-            assert_eq!(new.memory.known_values(), old.memory.known_values(), "{event}");
+            // The second reading may mask more there now, never less, and
+            // remembers apart what a remembered value hid.
+            assert!(shows_no_more(&a.to_string(), &b.to_string()), "{event}: {a} {b}");
+            assert_known_by(&new, &old);
             assert!(
                 shows_no_more(&new.redact_text(&later), &old.redact_text(&later)),
                 "{later}"
@@ -1558,7 +2157,7 @@ mod tests {
     }
 
     #[test]
-    fn a_json_value_with_an_aws_key_id_is_read_as_before() {
+    fn a_json_value_with_an_aws_key_id_shows_no_more_than_before() {
         // redact_json masks the base64 words of such a value after it, as
         // an event does: its entries must be read as they always were.
         let word = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
@@ -1603,8 +2202,8 @@ mod tests {
             let (mut a, mut b) = (value.clone(), value.clone());
             new.redact_json(&mut a);
             old.redact_json(&mut b);
-            assert_eq!(a, b, "{value}");
-            assert_eq!(new.memory.known_values(), old.memory.known_values(), "{value}");
+            assert!(shows_no_more(&a.to_string(), &b.to_string()), "{value}: {a} {b}");
+            assert_known_by(&new, &old);
             assert!(
                 shows_no_more(&new.redact_text(&later), &old.redact_text(&later)),
                 "{later}"
@@ -1661,6 +2260,137 @@ mod tests {
             let _ = r.redact_text("token=abcdef123456ghij");
             assert_eq!(r.redact_text("see abcdef123456ghij"), "see [redacted]");
         }
+    }
+
+    #[test]
+    fn a_redactor_that_masks_nothing_runs_none_of_the_added_passes() {
+        // GraphQL variables, encoded path secrets, cut name and value pairs
+        // and split AWS keys: all kept as they came, nothing counted, and
+        // nothing remembered when the event is done.
+        let mut r = Redactor::off();
+        let graphql = r#"{"query":"mutation($p: String = \"d3fault-pass\") { login(password: $p) }","variables":{"p":"hunter2"}}"#;
+        assert_eq!(r.redact_body(graphql, Some("application/json")), graphql);
+        let query =
+            "query=mutation%20%7B%20login(password%3A%20%24p)%20%7D&variables=%7B%22p%22%3A%22hunter2%22%7D";
+        assert_eq!(r.redact_query(query), query);
+        let url = format!("https://api.test/graphql?{query}");
+        assert_eq!(r.redact_url(&url), url);
+        let encoded = "https://a.test/k/%67hp_abcdefghijklmnopqrstuvwxyz0123%2F/x#/r/%67hp_abcdefghijklmnopqrstuvwxyz0123";
+        assert_eq!(r.redact_url(encoded), encoded);
+        let text = format!("see {encoded} and /u/%67hp_abcdefghijklmnopqrstuvwxyz0123/a.png");
+        assert_eq!(r.redact_text(&text), text);
+        let form = "a=1&next=/u/%67hp_abcdefghijklmnopqrstuvwxyz0123/a.png";
+        assert_eq!(r.redact_body(form, None), form);
+        let events = [
+            json!({"requestId": "1", "mimeType": "application/json", "base64Encoded": false,
+                "truncated": true, "body": r#"[{"value":"Zz9Yy8Xx7Ww6","na"#}),
+            json!({"requestId": "1", "mimeType": "application/javascript", "base64Encoded": false,
+                "body": r#"var id = "AKIAIOSFODNN7EXAMPLE"; var k = "wJalrXUtnFEMI/K7MDENG" + "/bPxRfiCYEXAMPLEKEY";"#}),
+        ];
+        for event in events {
+            let mut params = event.clone();
+            assert_eq!(
+                r.redact_cdp_event("Network.responseBody", &mut params),
+                Verdict::Keep
+            );
+            assert_eq!(params, event);
+        }
+        let mut request = json!({"requestId": "1", "request": {"url": url, "method": "POST",
+            "headers": {"Content-Type": "application/json"}, "postData": graphql}});
+        let expected = request.clone();
+        let _ = r.redact_cdp_event("Network.requestWillBeSent", &mut request);
+        assert_eq!(request, expected);
+        assert_eq!(r.count(), 0);
+        assert!(r.memory.known_values().is_empty());
+        assert!(r.deferred.is_empty());
+    }
+
+    #[test]
+    fn a_panic_inside_a_multipart_part_leaves_its_flags_and_count_as_before() {
+        // A part is read one layer deeper (`push_part_value`): a panic there
+        // skipped putting the nesting back.
+        let mut r = Redactor::new();
+        let _ = r.redact_text("password=hunter22");
+        let count = r.count();
+        let body = "--b\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nx hunter22 y\r\n--b--\r\n";
+        let event = || {
+            json!({"requestId": "1", "request": {"url": "https://a.test/up", "method": "POST",
+                "headers": {"Content-Type": "multipart/form-data; boundary=b"}, "postData": body}})
+        };
+        r.panic_in = Some(Reading::Main);
+        r.panic_if = Some(|r| r.nesting > 0);
+        let mut lost = event();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            r.redact_cdp_event("Network.requestWillBeSent", &mut lost)
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            (r.nesting, r.dry_run, r.churning_inside, r.aws_event),
+            (0, false, false, false)
+        );
+        assert_eq!(r.count(), count);
+        (r.panic_in, r.panic_if) = (None, None);
+        let mut kept = event();
+        assert_eq!(
+            r.redact_cdp_event("Network.requestWillBeSent", &mut kept),
+            Verdict::Keep
+        );
+        assert!(
+            kept["request"]["postData"]
+                .as_str()
+                .unwrap()
+                .contains("x [redacted] y"),
+            "{kept}"
+        );
+    }
+
+    #[test]
+    fn a_panic_in_the_reading_with_additions_is_caught_and_leaves_no_flag() {
+        // The first reading only notes that an added pass would mask; the
+        // second, with it masking, panics inside that pass. The entry is the
+        // first reading, the panic is counted, and the rest of the event is
+        // not read as an added pass.
+        let mut r = Redactor::new();
+        let out = r.guarded(|r| {
+            let out = r.with_additions("x y", |r, text| {
+                if r.additions_now {
+                    r.adding(|r| {
+                        r.nesting += 1;
+                        r.dry_run = true;
+                        panic!("an added pass panics")
+                    })
+                } else {
+                    assert!(!r.may_add());
+                    Some(text.replace('y', MASK))
+                }
+            });
+            assert!(!r.adding && !r.additions_now && !r.aws_words);
+            assert_eq!((r.nesting, r.dry_run), (0, false));
+            out
+        });
+        assert_eq!(out.as_deref(), Some("x [redacted]"));
+        assert_eq!(r.caught_panics(), 1);
+    }
+
+    #[test]
+    fn a_panic_in_an_event_puts_back_every_flag_and_the_count() {
+        let mut r = Redactor::new();
+        let _ = r.redact_text("password=hunter22");
+        let count = r.count();
+        let lost = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            r.guarded(|r| {
+                r.count += 3;
+                (r.aws_words, r.additions_wanted, r.adding, r.in_text_entry) = (true, true, true, true);
+                panic!("a pass panics")
+            })
+        }));
+        assert!(lost.is_err());
+        // The host loses the event: what was masked in it is not counted.
+        assert_eq!(r.count(), count);
+        assert!(!r.aws_words && !r.additions_wanted && !r.adding && !r.in_text_entry);
+        // A value an added pass finds is remembered apart, as before.
+        r.guarded(|r| r.adding(|r| r.mask("ghp_abcdefghijklmnopqrstuvwxyz0123")));
+        assert!(r.memory.is_added("ghp_abcdefghijklmnopqrstuvwxyz0123"));
     }
 
     #[test]
@@ -1838,9 +2568,13 @@ mod tests {
                     (new.redact_body(&text, None), old.redact_body(&text, None))
                 };
                 assert!(shows_no_more(&a, &b), "{text:?}: {a:?} shows more than {b:?}");
-                // The second reading remembers nothing, so both keep the same
-                // values and later texts are read with the same memory.
-                assert_eq!(new.memory.known_values(), old.memory.known_values(), "{text:?}");
+                // The second reading remembers apart what it masks: the new
+                // redactor knows all the old one does, and later texts are
+                // read with as much memory or more.
+                let known = new.memory.known_values();
+                for value in old.memory.known_values() {
+                    assert!(known.contains(&value), "{text:?}: {value:?} forgotten");
+                }
                 changed += usize::from(a != b);
             }
             caught += new.caught_panics();

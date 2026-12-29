@@ -821,6 +821,29 @@ mod tests {
     }
 
     #[test]
+    fn a_panic_while_an_assets_url_is_checked_leaves_no_dry_run_behind() {
+        // The check (`url_pass_changes`) runs the URL pass as a dry run: a
+        // panic in it skipped putting the flag and the count back, and the
+        // redactor remembered nothing from then on.
+        let mut r = Redactor::new();
+        let _ = r.redact_text("password=hunter22");
+        let url = "https://cdn.test/a.png";
+        let mut page = page_naming(&mut r, &[url]);
+        let count = r.count();
+        r.panic_in = Some(crate::redact::Reading::Main);
+        r.panic_if = Some(|r| r.dry_run);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            r.redact_replay_event(&mut page, png_asset(url))
+        }));
+        assert!(panicked.is_err());
+        assert_eq!((r.dry_run, r.nesting, r.count()), (false, 0, count));
+        (r.panic_in, r.panic_if) = (None, None);
+        assert!(r.redact_replay_event(&mut page, png_asset(url)).is_some());
+        let _ = r.redact_text("token=abcdef123456ghij");
+        assert_eq!(r.redact_text("see abcdef123456ghij"), "see [redacted]");
+    }
+
+    #[test]
     fn an_asset_the_page_names_is_kept_as_what_its_bytes_are() {
         let mut r = Redactor::new();
         let mut page = page_naming(&mut r, &["https://cdn.test/a.png"]);
