@@ -1973,3 +1973,28 @@ test('a checkbox with no label is named by the text beside it', () => {
   page.fire('click', box);
   assert.deepEqual(names(page), ['In stock only']);
 });
+
+test('a small element that repeats what was typed in a field is not named by it', () => {
+  const page = loadPage();
+  const field = el('input', { attrs: { type: 'password' }, props: { value: 'correct horse' } });
+  const ownerDocument = { querySelectorAll: () => [field] };
+  page.fire('click', el('div', { text: 'correct horse', props: { ownerDocument } }));
+  page.fire('click', el('div', { text: 'Show password', props: { ownerDocument } }));
+  assert.deepEqual(names(page), ['', 'Show password']);
+});
+
+test('the options of a select neither name its label nor make it too large to be named', () => {
+  const page = loadPage();
+  const label = el('label', {
+    text: 'x'.repeat(2000),
+    props: {
+      get childNodes() {
+        return [{ nodeType: 3, textContent: 'Country' }, this.children[0]];
+      },
+    },
+  });
+  const select = el('select', { parent: label, text: 'India', props: { labels: [label], selectedOptions: [{ label: 'India' }] } });
+  label.control = select;
+  page.fire('change', select);
+  assert.deepEqual(names(page), ['Country']);
+});

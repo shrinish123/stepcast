@@ -193,8 +193,21 @@
 
   /** The text an element shows, without what any field in it holds; '' for a large one. */
   function shownText(el, max) {
-    if (isField(el) || holdsMask(el) || isLarge(el)) return '';
-    return clip(el.querySelector?.(HOLDS_VALUE) ? textWithoutFields(el) : el.innerText, max);
+    if (isField(el) || holdsMask(el)) return '';
+    if (!el.querySelector?.(HOLDS_VALUE)) return isLarge(el) ? '' : clip(el.innerText, max);
+    // Sized without the fields: a select's options do not make its label large.
+    const text = textWithoutFields(el);
+    return text.length > MAX_OWN_TEXT ? '' : clip(text, max);
+  }
+
+  /** Whether `text` repeats what a field of the page holds (a preview of what is being typed). */
+  function echoesField(el, text) {
+    return [...(el.ownerDocument?.querySelectorAll?.('input,textarea') ?? [])].some(
+      (field) =>
+        !['button', 'submit', 'reset', 'hidden', 'checkbox', 'radio'].includes(inputType(field)) &&
+        field.value?.length >= 3 &&
+        text.includes(clip(field.value, MAX_NAME)),
+    );
   }
 
   /** What a picture or icon says it is. */
@@ -318,7 +331,7 @@
     // Last, a small element's own short text (a div a script listens on).
     // Words only: the digits of a keypad or a code box drawn in divs spell a secret.
     const text = shownText(el, max);
-    return hasWords(text) ? text : '';
+    return hasWords(text) && !echoesField(el, text) ? text : '';
   }
 
   /** Whether the element holds what the person typed or picked. */
