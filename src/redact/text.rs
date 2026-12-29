@@ -147,7 +147,7 @@ fn card_spans(text: &str) -> Vec<Range<usize>> {
         return Vec::new();
     }
     let mut spans: Vec<Range<usize>> = Vec::new();
-    let mut groups: Vec<DigitGroup> = Vec::new();
+    let mut groups: Vec<Range<usize>> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         if !bytes[i].is_ascii_digit() {
@@ -162,21 +162,11 @@ fn card_spans(text: &str) -> Vec<Range<usize>> {
             while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
             }
-            let fraction = start >= 2 && bytes[start - 1] == b'.' && bytes[start - 2].is_ascii_digit();
-            let whole_part = bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit);
+            groups.push(start..i);
             digits += i - start;
-            let separator = separator_len(bytes, i)
-                .filter(|&len| bytes.get(i + len).is_some_and(u8::is_ascii_digit))
-                .map(|len| i..i + len);
-            groups.push(DigitGroup {
-                digits: start..i,
-                fraction,
-                whole_part,
-                separator: separator.clone(),
-            });
-            match separator {
-                Some(separator) => i = separator.end,
-                None => break,
+            match separator_len(bytes, i) {
+                Some(len) if bytes.get(i + len).is_some_and(u8::is_ascii_digit) => i += len,
+                _ => break,
             }
             // A long run is read as it goes: the groups no card that starts
             // later can reach are let go, so only a few are kept.
@@ -227,14 +217,14 @@ fn separator_len(bytes: &[u8], i: usize) -> Option<usize> {
     }
 }
 
-/// One group of digits in a run: its bytes in the text, whether it is the
-/// fraction (`.41`) or the whole part (`13.`) of a decimal number, and the
-/// separator after it, if another group follows.
-struct DigitGroup {
-    digits: Range<usize>,
-    fraction: bool,
-    whole_part: bool,
-    separator: Option<Range<usize>>,
+/// Whether the digits at `group` are the fraction of a decimal number (`.41`).
+fn is_fraction(bytes: &[u8], group: &Range<usize>) -> bool {
+    group.start >= 2 && bytes[group.start - 1] == b'.' && bytes[group.start - 2].is_ascii_digit()
+}
+
+/// Whether the digits at `group` are the whole part of a decimal number (`13.`).
+fn is_whole_part(bytes: &[u8], group: &Range<usize>) -> bool {
+    bytes.get(group.end) == Some(&b'.') && bytes.get(group.end + 1).is_some_and(u8::is_ascii_digit)
 }
 
 /// The lengths of the groups card networks print a number in, past the
@@ -265,50 +255,45 @@ const RUN_CHUNK: usize = 64;
 /// or the groups after it in a card's grouping ([`CARD_GROUPINGS`]), joined
 /// by the same separator. Each group is read at most once per grouping, so
 /// a long run of groups costs no more than its length.
-fn card_windows(bytes: &[u8], groups: &[DigitGroup], starts: usize, spans: &mut Vec<Range<usize>>) {
+fn card_windows(bytes: &[u8], groups: &[Range<usize>], starts: usize, spans: &mut Vec<Range<usize>>) {
     let mut add = |span: Range<usize>| match spans.last_mut() {
         Some(previous) if previous.end >= span.start => previous.end = previous.end.max(span.end),
         _ => spans.push(span),
     };
+    // The bytes between a group and the next one of the run.
+    let separator_after = |at: usize| groups.get(at + 1).map(|next| &bytes[groups[at].end..next.start]);
     for (first, group) in groups.iter().enumerate().take(starts) {
         // A fraction is never a card's start; a whole part only of a card
         // that ends there (`4111…1111.00`: a card and an amount run together).
-        if group.fraction || !starts_as_card(&bytes[group.digits.start..]) {
+        if !starts_as_card(&bytes[group.start..]) || is_fraction(bytes, group) {
             continue;
         }
-        let len = group.digits.len();
+        let len = group.len();
         if (13..=19).contains(&len) {
             if passes_luhn(bytes, std::slice::from_ref(group)) {
-                add(group.digits.clone());
+                add(group.clone());
             }
             continue;
         }
-        if len != 4 {
-            continue;
-        }
-        let Some(separator) = &group.separator else {
+        let Some(separator) = separator_after(first).filter(|_| len == 4) else {
             continue;
         };
-        let separator = &bytes[separator.clone()];
         // The lengths of the groups from this one that may be a card's: as
         // far as the same separator joins them, up to a fraction, and to a
         // whole part at the most.
         let mut lengths = [0usize; MAX_CARD_GROUPS];
         let mut count = 0;
-        for next in groups[first..].iter().take(MAX_CARD_GROUPS) {
-            if next.fraction {
+        for (at, next) in groups.iter().enumerate().skip(first).take(MAX_CARD_GROUPS) {
+            if count > 0 && is_fraction(bytes, next) {
                 break;
             }
-            lengths[count] = next.digits.len();
+            lengths[count] = next.len();
             count += 1;
             // No grouping has a second group but of 4 or 6 digits.
             if count == 2 && !matches!(lengths[1], 4 | 6) {
                 break;
             }
-            let joined = next.separator.as_ref().is_some_and(|s| {
-                s.len() == separator.len() && bytes[s.start] == separator[0] && &bytes[s.clone()] == separator
-            });
-            if next.whole_part || !joined {
+            if separator_after(at) != Some(separator) || is_whole_part(bytes, next) {
                 break;
             }
         }
@@ -317,20 +302,22 @@ fn card_windows(bytes: &[u8], groups: &[DigitGroup], starts: usize, spans: &mut 
             continue;
         }
         for grouping in CARD_GROUPINGS {
-            let window = &groups[first..first + grouping.len().min(count)];
-            if lengths[..count].starts_with(grouping) && passes_luhn(bytes, window) {
-                add(group.digits.start..window[window.len() - 1].digits.end);
+            if lengths[..count].starts_with(grouping) {
+                let window = &groups[first..first + grouping.len()];
+                if passes_luhn(bytes, window) {
+                    add(group.start..window[window.len() - 1].end);
+                }
             }
         }
     }
 }
 
 /// Whether the digits of `groups`, in order, pass the Luhn check.
-fn passes_luhn(bytes: &[u8], groups: &[DigitGroup]) -> bool {
+fn passes_luhn(bytes: &[u8], groups: &[Range<usize>]) -> bool {
     let mut sum = 0;
     let mut doubled = false;
     for group in groups.iter().rev() {
-        for &b in bytes[group.digits.clone()].iter().rev() {
+        for &b in bytes[group.clone()].iter().rev() {
             let digit = u32::from(b - b'0');
             sum += if doubled { luhn_doubled(digit) } else { digit };
             doubled = !doubled;
