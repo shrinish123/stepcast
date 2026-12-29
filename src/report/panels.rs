@@ -188,7 +188,11 @@ fn console_events(rec: &Recording) -> Vec<Value> {
                     "text": format!("{} {} {}", r.method, status_label(r), r.url),
                 })
             }
-            Entry::Note { .. } | Entry::Screenshot { .. } | Entry::ConsoleError { .. } => continue,
+            // A page's own event is among the messages already.
+            Entry::Note { .. }
+            | Entry::Event { .. }
+            | Entry::Screenshot { .. }
+            | Entry::ConsoleError { .. } => continue,
         };
         events.push((at, event));
     }
@@ -367,6 +371,7 @@ fn console_row(index: usize, m: &ConsoleMessage, start: Millis, requests: &HashM
         "source": match m.source {
             ConsoleSource::Page => "page",
             ConsoleSource::Exception => "exception",
+            ConsoleSource::Custom => "custom",
             ConsoleSource::Browser => "browser",
             ConsoleSource::Network => "network",
         },

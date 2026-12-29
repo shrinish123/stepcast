@@ -20,7 +20,7 @@ test('PROTOCOL is a whole number above 1, the protocol of extensions without one
 });
 
 test('every page script that messages the service worker keeps the same PROTOCOL and sends it', () => {
-  assert.deepEqual(senders.sort(), ['content/console-relay.js', 'content/replay.js', 'content/settle.js', 'content/steps.js']);
+  assert.deepEqual(senders.sort(), ['content/console-relay.js', 'content/custom-log.js', 'content/replay.js', 'content/settle.js', 'content/steps.js']);
   for (const path of senders) {
     const code = read(path);
     const copies = [...code.matchAll(/const PROTOCOL = (\d+);/g)].map((match) => Number(match[1]));

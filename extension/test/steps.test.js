@@ -8,6 +8,7 @@ import vm from 'node:vm';
 import { PROTOCOL } from '../src/messages.js';
 
 const SOURCE = readFileSync(new URL('../content/steps.js', import.meta.url), 'utf8');
+const POSTS = readFileSync(new URL('../content/custom-log.js', import.meta.url), 'utf8');
 /** Injected before steps.js, as the recorder does. */
 const FIELDS = readFileSync(new URL('../content/fields.js', import.meta.url), 'utf8');
 const SHOW_SECRETS = readFileSync(new URL('../content/show-secrets.js', import.meta.url), 'utf8');
@@ -35,8 +36,15 @@ function eventTarget() {
       listeners.push(entry);
       options?.signal?.addEventListener('abort', () => listeners.splice(listeners.indexOf(entry), 1));
     },
+    // As Chrome calls the listeners of the window for its own events: in the
+    // order they were added, capture or not, until one stops the event.
     dispatch(type, event) {
-      for (const { fn } of listeners.filter((entry) => entry.type === type)) fn(event);
+      let stopped = false;
+      Object.assign(event, { stopImmediatePropagation: () => (stopped = true) });
+      for (const { fn } of listeners.filter((entry) => entry.type === type)) {
+        if (stopped) break;
+        fn(event);
+      }
     },
   };
 }
@@ -130,7 +138,7 @@ function fakeRuntime(id = 'extension-id') {
  * `performance` and `navigation` stand for the page's navigation timing and
  * Navigation API; without them the page reports no page change.
  */
-function loadPage({ fields = true, frame = false, performance, navigation, showSecrets = false } = {}) {
+function loadPage({ fields = true, frame = false, performance, navigation, showSecrets = false, posts = false } = {}) {
   const document = { ...eventTarget(), visibilityState: 'visible' };
   const window = eventTarget();
   window.top = frame ? eventTarget() : window;
@@ -141,6 +149,10 @@ function loadPage({ fields = true, frame = false, performance, navigation, showS
     context: null,
     /** The page's address. */
     location: { href: 'https://app.test/page' },
+    /** When an array, timers are kept in it for the test to run, not set. */
+    held: null,
+    /** The delays of the timers set, with the posts listener. */
+    waits: [],
     /** What Date.now() says in the page, when set. */
     now: undefined,
     /**
@@ -151,6 +163,7 @@ function loadPage({ fields = true, frame = false, performance, navigation, showS
     inject({ showSecrets: show = false } = {}) {
       if (fields && show) vm.runInContext(SHOW_SECRETS, page.context);
       if (fields) vm.runInContext(FIELDS, page.context);
+      if (posts) vm.runInContext(POSTS, page.context);
       vm.runInContext(SOURCE, page.context);
     },
     /**
@@ -184,7 +197,12 @@ function loadPage({ fields = true, frame = false, performance, navigation, showS
     ShadowRoot: FakeShadowRoot,
     getComputedStyle: (el) => ({ getPropertyValue: (name) => el.style[name] ?? '' }),
     // The edit pause must not keep the test process alive.
-    setTimeout: (fn, ms) => setTimeout(fn, ms).unref(),
+    // With the posts listener, its second before reading a message passes at once.
+    setTimeout: (fn, ms) => {
+      if (posts) page.waits.push(ms);
+      if (page.held) return page.held.push(fn);
+      return setTimeout(fn, posts && ms > 500 && ms <= 1000 ? 1 : ms).unref();
+    },
     clearTimeout,
     AbortController,
     // The page's clock: real time unless a test sets `page.now`.
@@ -204,7 +222,9 @@ test('a click on a button is a step named by its text', () => {
   assert.equal(page.sent.length, 1);
   assert.equal(page.sent[0].kind, 'click');
   // Copied out of the page's realm, whose objects have another prototype.
-  assert.deepEqual({ ...page.sent[0].element }, {
+  const { ordinal, ...element } = page.sent[0].element;
+  assert.ok(ordinal > 0);
+  assert.deepEqual(element, {
     tag: 'button', role: 'button', name: 'Create project', testid: 'create', testidAttr: 'data-testid', id: '', inputType: 'submit', placeholder: '',
   });
   assert.equal(page.sent[0].url, 'https://app.test/page');
@@ -1781,6 +1801,214 @@ test('a long label is read whole for secrets: a cut for showing never hides "pas
       assert.ok(name.endsWith('…'), name);
     }
   }
+});
+
+/** A message the page posted to its own window. */
+const post = (page, data, { source = page.window, trusted = true } = {}) =>
+  page.window.dispatch('message', { type: 'message', isTrusted: trusted, source, data });
+/** Past the task the messages are read in. */
+const read = () => new Promise((resolve) => setTimeout(resolve, 5));
+const customSent = (page) => page.sent.filter((m) => m.stepcast === 'custom').map((m) => [m.custom, m.text, m.data]);
+
+test('the page’s own logs and events are sent while recording, and not after', async () => {
+  const page = loadPage({ posts: true });
+  post(page, { stepcast: 'log', message: 'cart loaded', data: { items: 2 } });
+  post(page, { stepcast: 'event', name: 'checkout' });
+  // Not for a second, in which the page's own listeners read them: a
+  // transferred stream can be received only once.
+  assert.deepEqual(customSent(page), []);
+  assert.ok(page.waits.filter((ms) => ms > 900 && ms <= 1000).length >= 2, `${page.waits}`);
+  await read();
+  assert.deepEqual(customSent(page), [
+    ['log', 'cart loaded', '{"items":2}'],
+    ['event', 'checkout', null],
+  ]);
+  page.context.__stepcastDisarm();
+  post(page, { stepcast: 'log', message: 'after' });
+  await read();
+  assert.equal(customSent(page).length, 2);
+});
+
+test('string data is sent as it is, and a message that is not text is said to be', async () => {
+  const page = loadPage({ posts: true });
+  const body = '{"password":{"value":"hunter2"}}';
+  post(page, { stepcast: 'log', message: 'response', data: body });
+  post(page, { stepcast: 'log', message: new String('boxed'), data: new String('a "quoted"\nline\ud800') });
+  post(page, { stepcast: 'log', message: 'long', data: 'x'.repeat(3001) });
+  post(page, { stepcast: 'log', message: 42 });
+  post(page, { stepcast: 'event', name: { id: 1 } });
+  await read();
+  assert.deepEqual(customSent(page), [
+    ['log', 'response', body],
+    ['log', 'boxed', 'a "quoted"\nline\ufffd'],
+    ['log', 'long', '[data over 3000 characters left out]'],
+    ['log', '[message is not a string]', null],
+    ['event', '[message is not a string]', null],
+  ]);
+});
+
+test('a disarm sends what was posted and not read yet', () => {
+  const page = loadPage({ posts: true });
+  post(page, { stepcast: 'event', name: 'last' });
+  page.context.__stepcastDisarm();
+  assert.deepEqual(customSent(page), [['event', 'last', null]]);
+});
+
+test('only this window’s own posted messages are read', async () => {
+  const page = loadPage({ posts: true });
+  let reads = 0;
+  const event = (isTrusted, source) => ({
+    type: 'message',
+    isTrusted,
+    source,
+    get data() {
+      reads += 1;
+      return { stepcast: 'log', message: 'x' };
+    },
+  });
+  // A made-up event's data is the page's own object, and another window's message is not the page's.
+  page.window.dispatch('message', event(false, page.window));
+  page.window.dispatch('message', event(true, {}));
+  await read();
+  assert.equal(reads, 0);
+  assert.deepEqual(customSent(page), []);
+  for (const data of [null, 'text', 7, {}, { stepcast: 'step' }, { stepcast: 'event' }, { stepcast: 'log' }]) post(page, data);
+  await read();
+  assert.deepEqual(customSent(page), []);
+});
+
+test('text and data are sent whole or not at all, and well formed', async () => {
+  const page = loadPage({ posts: true });
+  const cycle = {};
+  cycle.self = cycle;
+  const straddling = `${'m'.repeat(470)} https://bob:pw@db.test/x`;
+  post(page, { stepcast: 'log', message: straddling });
+  post(page, { stepcast: 'log', message: 'n'.repeat(16001) });
+  post(page, { stepcast: 'log', message: 'big', data: { token: 'x'.repeat(5000) } });
+  post(page, { stepcast: 'log', message: 'cycle', data: cycle });
+  post(page, { stepcast: 'log', message: `${'a'.repeat(499)}\u{1f600} \ud800`, data: { 'k\ud800': ['\udc00', '\u{1f600}', '\\ud800'] } });
+  await read();
+  const sent = customSent(page);
+  assert.equal(sent[0][1], straddling);
+  assert.equal(sent[1][1], '[message over 16000 characters left out]');
+  assert.equal(sent[2][2], '[data over 3000 characters left out]');
+  assert.equal(sent[3][2], '[data that could not be read]');
+  assert.equal(sent[4][1], `${'a'.repeat(499)}\u{1f600} \ufffd`);
+  assert.deepEqual(JSON.parse(sent[4][2]), { 'k\ufffd': ['\ufffd', '\u{1f600}', '\\ud800'] });
+  assert.ok(sent[4][2].includes('\\ufffd') && !/(?<!\\)\\ud[89a-f]/.test(sent[4][2]));
+});
+
+test('a flood from one document stops being sent, until the next recording', async () => {
+  const page = loadPage({ posts: true });
+  for (let i = 0; i < 5000; i += 1) post(page, { stepcast: 'log', message: 'again' });
+  await read();
+  assert.equal(customSent(page).length, 1001);
+  page.context.__stepcastDisarm();
+  page.inject();
+  post(page, { stepcast: 'log', message: 'fresh' });
+  await read();
+  assert.equal(customSent(page).at(-1)[1], 'fresh');
+});
+
+test('a page listener added before cannot swallow what was listening first', async () => {
+  // In a new document the script is there before the page's: nothing the page adds comes first.
+  const page = loadPage({ posts: true });
+  page.window.addEventListener('message', (event) => event.stopImmediatePropagation(), { capture: true });
+  post(page, { stepcast: 'event', name: 'heard' });
+  await read();
+  assert.deepEqual(customSent(page), [['event', 'heard', null]]);
+  // In a page already open, the page's earlier listener wins: the order decides.
+  const open = loadPage();
+  open.window.addEventListener('message', (event) => event.stopImmediatePropagation());
+  vm.runInContext(POSTS, open.context);
+  post(open, { stepcast: 'event', name: 'swallowed' });
+  await read();
+  assert.deepEqual(customSent(open), []);
+});
+
+/** content/custom-log.js alone, as it runs at the start of a new document. */
+function newDocument(reply) {
+  const page = loadPage({ posts: true });
+  page.context.__stepcastDisarm();
+  vm.runInContext('delete globalThis.__stepcastPosts', page.context);
+  page.window.listeners.length = 0;
+  page.sent.length = 0;
+  page.runtime.reply = reply;
+  vm.runInContext(POSTS, page.context);
+  return page;
+}
+
+test('what a new document posts is sent once the worker says its tab is recorded', async () => {
+  const page = newDocument({ recording: true });
+  post(page, { stepcast: 'log', message: 'at parse' });
+  await read();
+  assert.deepEqual(page.sent.map((m) => m.stepcast), ['posts', 'custom']);
+  post(page, { stepcast: 'log', message: 'later' });
+  await read();
+  assert.deepEqual(customSent(page).map(([, text]) => text), ['at parse', 'later']);
+});
+
+test('in a tab that is not recorded nothing is read, until a recording arms it', async () => {
+  const page = newDocument({ recording: false });
+  let reads = 0;
+  const message = () => ({ type: 'message', isTrusted: true, source: page.window, get data() {
+    reads += 1;
+    return { stepcast: 'log', message: 'x' };
+  } });
+  page.window.dispatch('message', message());
+  await read();
+  page.window.dispatch('message', message());
+  await read();
+  assert.equal(reads, 0);
+  assert.deepEqual(page.sent.map((m) => m.stepcast), ['posts']);
+  page.context.__stepcastPosts.arm();
+  page.window.dispatch('message', message());
+  await read();
+  assert.equal(reads, 1);
+});
+
+test('back from the back/forward cache, what the page posts is heard if its tab is recorded', async () => {
+  const page = loadPage({ posts: true });
+  page.runtime.reply = { recording: true };
+  const transition = (type) => page.window.dispatch(type, { type, isTrusted: true, persisted: true });
+  transition('pagehide');
+  transition('pageshow');
+  // Posted by the page's own pageshow listener, before the worker has answered.
+  post(page, { stepcast: 'event', name: 'restored' });
+  await read();
+  assert.deepEqual(customSent(page), [['event', 'restored', null]]);
+});
+
+test('every post is read when timers fire out of order, a later one first', () => {
+  const page = loadPage({ posts: true });
+  page.held = [];
+  for (const name of ['1', '2', '3', '4']) post(page, { stepcast: 'event', name });
+  const [first, second, third, fourth] = page.held;
+  // The second's timer before the first's, as two a millisecond apart can.
+  second();
+  assert.deepEqual(customSent(page).map(([, name]) => name), ['1', '2']);
+  first();
+  third();
+  fourth();
+  assert.deepEqual(customSent(page).map(([, name]) => name), ['1', '2', '3', '4']);
+});
+
+test('what was posted just before the page is left is sent', () => {
+  const page = loadPage({ posts: true });
+  post(page, { stepcast: 'event', name: 'leaving' });
+  page.window.dispatch('pagehide', { type: 'pagehide', isTrusted: true });
+  assert.deepEqual(customSent(page), [['event', 'leaving', null]]);
+});
+
+test('each element keeps its own number, so repeats of one are told from another', () => {
+  const page = loadPage();
+  const first = new FakeElement('button', { text: 'Delete' });
+  const second = new FakeElement('button', { text: 'Delete' });
+  for (const el of [first, first, second]) page.fire('click', el);
+  const [a, b, c] = page.sent.map((m) => m.element.ordinal);
+  assert.ok(Number.isSafeInteger(a) && a > 0);
+  assert.equal(a, b);
+  assert.notEqual(a, c);
 });
 
 test('a step names the test id attribute the page used, data-testid or data-test', () => {

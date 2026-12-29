@@ -157,8 +157,18 @@ fn apply_rules(
         // the general pass covers them, after arguments that follow a secret's
         // name (`console.log("password", pw)`) are masked.
         "Runtime.consoleAPICalled" => {
+            // The page's own entry (`stepcast:`) is a message and its data,
+            // not a format string: a `%` in the message must not stop the
+            // name it ends with labelling the data.
+            let custom = params.contains_key("stepcast");
             if let Some(Value::Array(args)) = params.get_mut("args") {
                 console_args(r, args);
+                if custom
+                    && let [message, data] = args.as_mut_slice()
+                    && let Some(name) = string_arg(message).and_then(secret_named_at_end)
+                {
+                    mask_console_value(r, data, &name);
+                }
             }
             &[]
         }
