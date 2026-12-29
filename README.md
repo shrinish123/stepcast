@@ -304,16 +304,22 @@ window.postMessage({ stepcast: 'event', name: 'checkout started', data: { plan: 
 
 Nothing is sent anywhere unless the tab is being recorded. `postMessage` copies
 what is posted at once, whether or not anything listens, and stepcast reads that
-copy later, so posting runs none of the page's code differently and takes no
-longer while recording. (A very large message still costs time on the page's
-thread when it is read, as other recording work does.) The page's own `message`
+copy later, so posting runs none of the page's code differently and the
+`postMessage` call takes no longer while recording. The page's own `message`
 listeners receive these too.
 
+**A page can still notice it is being recorded by timing.** While recording,
+every posted message is read on the page's own thread to see whether it is for
+stepcast, so after posting a very large one (megabytes) the page's later work
+is delayed by the time that takes.
+
 - They are redacted as console messages are, before anything is cut.
-- `data` must be what `JSON.stringify` can write. `postMessage` itself throws
+- A string `data` is taken as it is, anything else as JSON. A message or name
+  that is not a string shows as `[message is not a string]`.
+- `data` other than a string must be what `JSON.stringify` can write. `postMessage` itself throws
   for what cannot be copied, such as a function.
 - The report shows 500 characters of a message or name. One over 16,000, or
-  `data` over 3,000 characters of JSON, is left out whole.
+  `data` over 3,000 characters, is left out whole.
 - A frame inside the page can post to its own window; its entries say which
   origin they came from.
 - A recording keeps 1,000 entries, of which frames inside the page get 100
@@ -323,7 +329,9 @@ listeners receive these too.
 
 Identical steps in a row, such as the same button clicked five times, show as
 one step with "+4 more (steps 2–5)", which opens them. Steps are identical
-when they did the same to the same element, no more than 10 seconds apart;
+when they did the same to the same element on the same page address, no more
+than 10 seconds apart, so a step that changed the address (the next page of a
+list, with `pushState` or a full load) is not folded;
 tick boxes, radio buttons, and typed values that were hidden or cut are never
 folded. The "Copy for agent" brief says "1–5. … (5 times)".
 

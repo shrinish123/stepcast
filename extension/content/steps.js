@@ -277,11 +277,19 @@
    */
   const LONE_SURROGATE = /(?<!\\)((?:\\\\)*)\\ud[89a-f][0-9a-f]{2}/g;
 
+  /** The text of a string or a String object, else undefined. */
+  const stringOf = (value) => (Object.prototype.toString.call(value) === '[object String]' ? String(value) : undefined);
+
+  /**
+   * A string as it is, as console.log takes it: written as JSON it would be a
+   * string inside a string, where the host does not look for secrets' keys.
+   * Anything else as JSON.
+   */
   function customData(data) {
     try {
-      const json = JSON.stringify(data)?.replace(LONE_SURROGATE, '$1\\ufffd');
-      if (json === undefined) return null;
-      return json.length > MAX_CUSTOM_DATA ? `[data over ${MAX_CUSTOM_DATA} characters left out]` : json;
+      const text = stringOf(data)?.toWellFormed() ?? JSON.stringify(data)?.replace(LONE_SURROGATE, '$1\\ufffd');
+      if (text === undefined) return null;
+      return text.length > MAX_CUSTOM_DATA ? `[data over ${MAX_CUSTOM_DATA} characters left out]` : text;
     } catch {
       return '[data that could not be read]';
     }
@@ -312,7 +320,7 @@
     const custom = message?.stepcast;
     if (custom !== 'log' && custom !== 'event') return;
     const given = custom === 'event' ? message.name : message.message;
-    let text = typeof given === 'string' ? given.toWellFormed() : '';
+    let text = stringOf(given)?.toWellFormed() ?? (given === undefined || given === null ? '' : '[message is not a string]');
     if (text.length > MAX_CUSTOM_TEXT) text = `[message over ${MAX_CUSTOM_TEXT} characters left out]`;
     const data = customData(message.data);
     // An event needs a name; a log needs something to show.
@@ -882,9 +890,9 @@
     listen(document, 'visibilitychange', onVisibilityChange);
     listen(window, 'pagehide', onPageHide);
     listen(window, 'pageshow', onPageShow);
-    // Not a capture listener, so the page's own, added before, hear it first.
+    // Heard at capture, so a page listener that stops the event there cannot keep it from this one.
     customSent = 0;
-    window.addEventListener('message', (event) => (live() ? onMessage(event) : disarm()), { signal: controller.signal });
+    listen(window, 'message', onMessage);
     if (isTop && globalThis.navigation) listen(globalThis.navigation, 'currententrychange', onEntryChange);
     reportArrival();
   }

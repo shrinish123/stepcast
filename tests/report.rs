@@ -569,3 +569,73 @@ fn custom_entries_are_redacted_and_repeated_steps_folded() {
     assert_eq!(html.matches(r#"<li class="step repeat""#).count(), 4);
     assert_eq!(html.matches(r#"data-more="4" data-folds="steps 2–5""#).count(), 1);
 }
+
+/// String `data` reaches the host as the string it is: the page's own entry
+/// is redacted no less than the same two strings given to `console.log`.
+#[test]
+fn string_data_of_an_entry_is_redacted_as_console_log_redacts_it() {
+    let shapes = [
+        r#"{"password":{"value":"PlantedShape1a"}}"#,
+        r#"{"secrets":["PlantedShape2b"]}"#,
+        r#"{"name":"password","value":"PlantedShape3c"}"#,
+        "Host: api.test\nAuthorization: Bearer PlantedHeader4d9x8y7z\nCookie: session=PlantedCookie5e",
+        "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqPlantedPem6f\n-----END PRIVATE KEY-----",
+        r#"curl -H "Authorization: Bearer PlantedCurl7g9x8y7z" -d '{"password":"PlantedCurl8h"}' https://api.test"#,
+        "DB_PASSWORD=PlantedEnv9i\nAPI_KEY=\"PlantedEnv10j\"",
+    ];
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = SessionStore::new(tmp.path());
+    let id = "2026-12-24T10-00-00-000";
+    session(
+        &mut store,
+        FromExtension::SessionStart {
+            limits: Vec::new(),
+            session: id.into(),
+            t: 1000.0,
+            url: "https://app.test/".into(),
+            title: "App".into(),
+            request: None,
+            redact: true,
+        },
+    );
+    let mut t = 1000.0;
+    for data in shapes {
+        for custom in [false, true] {
+            t += 10.0;
+            let mut params = json!({"type": "log", "args": [
+                {"type": "string", "value": "response"}, {"type": "string", "value": data}]});
+            if custom {
+                params["stepcast"] = json!({"custom": "log"});
+            }
+            session(
+                &mut store,
+                FromExtension::Cdp {
+                    session: id.into(),
+                    t,
+                    method: "Runtime.consoleAPICalled".into(),
+                    params,
+                },
+            );
+        }
+    }
+    let dir = store
+        .handle(FromExtension::SessionEnd {
+            session: id.into(),
+            t: t + 100.0,
+            reason: "stopped".into(),
+        })
+        .unwrap()
+        .expect("session ended");
+    let stored = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    assert!(!stored.contains("Planted"), "{stored}");
+    let args: Vec<serde_json::Value> = stored
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|record| record["method"] == "Runtime.consoleAPICalled")
+        .map(|record| record["params"]["args"].clone())
+        .collect();
+    assert_eq!(args.len(), 2 * shapes.len());
+    for pair in args.chunks(2) {
+        assert_eq!(pair[0], pair[1]);
+    }
+}

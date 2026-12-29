@@ -1809,6 +1809,24 @@ test('the page’s own logs and events are sent while recording, and not after',
   assert.equal(customSent(page).length, 2);
 });
 
+test('string data is sent as it is, and a message that is not text is said to be', async () => {
+  const page = loadPage();
+  const body = '{"password":{"value":"hunter2"}}';
+  post(page, { stepcast: 'log', message: 'response', data: body });
+  post(page, { stepcast: 'log', message: new String('boxed'), data: new String('a "quoted"\nline\ud800') });
+  post(page, { stepcast: 'log', message: 'long', data: 'x'.repeat(3001) });
+  post(page, { stepcast: 'log', message: 42 });
+  post(page, { stepcast: 'event', name: { id: 1 } });
+  await read();
+  assert.deepEqual(customSent(page), [
+    ['log', 'response', body],
+    ['log', 'boxed', 'a "quoted"\nline\ufffd'],
+    ['log', 'long', '[data over 3000 characters left out]'],
+    ['log', '[message is not a string]', null],
+    ['event', '[message is not a string]', null],
+  ]);
+});
+
 test('a disarm sends what was posted and not read yet', () => {
   const page = loadPage();
   post(page, { stepcast: 'event', name: 'last' });
