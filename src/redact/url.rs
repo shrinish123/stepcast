@@ -6,10 +6,11 @@
 //! Works on the text rather than through a URL parser so the rest of the URL
 //! is kept exactly as recorded.
 
+use super::graphql::Bindings;
 use super::memory::{self, Recall};
 use super::rules::{self, KeyContext};
 use super::text::TextKind;
-use super::{MASK, MAX_NESTING, Redactor};
+use super::{MASK, MAX_NESTING, Reading, Redactor};
 use regex::Regex;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -105,7 +106,57 @@ impl Redactor {
         if self.off {
             return None;
         }
-        self.entry(url, |r, url| r.url_changed_inner(url))
+        let entry = self.mode == Reading::Entry && !self.opened_inside();
+        let out = self.entry(url, |r, url| r.url_changed_inner(url));
+        if !entry {
+            // The entry this URL is part of masks encoded secrets last.
+            return out;
+        }
+        let current = out.as_deref().unwrap_or(url);
+        if has_opaque_scheme(current) {
+            return self.encoded_paths_in_text_changed(current).or(out);
+        }
+        if !current.contains('%') {
+            return out;
+        }
+        let masked = self.encoded_url_paths_changed(current);
+        self.with_aws_words(current, current, masked).or(out)
+    }
+
+    /// The remembered secrets and token shapes written percent-encoded in
+    /// the path of `url`, and of a hash route in its fragment, masked
+    /// ([`Redactor::encoded_path_secrets_changed`]); `None` when there is none.
+    pub(super) fn encoded_url_paths_changed(&mut self, url: &str) -> Option<String> {
+        if self.off || !url.contains('%') || has_opaque_scheme(url) {
+            return None;
+        }
+        let (before_fragment, fragment) = match url.split_once('#') {
+            Some((before, fragment)) => (before, Some(fragment)),
+            None => (url, None),
+        };
+        let base_end = before_fragment.find('?').unwrap_or(before_fragment.len());
+        let base = self.encoded_base_changed(&before_fragment[..base_end]);
+        // `#/reset/<token>` and `#!/…`: a hash-router path.
+        let route = fragment.and_then(|fragment| {
+            let bang = usize::from(fragment.starts_with("!/"));
+            let path = &fragment[bang..];
+            if !path.starts_with('/') {
+                return None;
+            }
+            let end = path.find('?').unwrap_or(path.len());
+            let masked = self.encoded_path_secrets_changed(&path[..end])?;
+            Some(format!("{}{masked}{}", &fragment[..bang], &path[end..]))
+        });
+        if base.is_none() && route.is_none() {
+            return None;
+        }
+        let mut out = base.unwrap_or_else(|| before_fragment[..base_end].to_string());
+        out.push_str(&before_fragment[base_end..]);
+        if let Some(fragment) = fragment {
+            out.push('#');
+            out.push_str(route.as_deref().unwrap_or(fragment));
+        }
+        Some(out)
     }
 
     fn url_changed_inner(&mut self, url: &str) -> Option<String> {
@@ -147,11 +198,11 @@ impl Redactor {
         let mut out = redacted_base.unwrap_or_else(|| base.to_string());
         if let Some(query) = query {
             out.push('?');
-            out.push_str(&self.redact_query(query));
+            out.push_str(&self.query_redacted(query));
         }
         if let Some(fragment) = fragment {
             out.push('#');
-            out.push_str(&self.redact_fragment(fragment));
+            out.push_str(&self.fragment_redacted(fragment));
         }
         Some(out)
     }
@@ -171,6 +222,17 @@ impl Redactor {
         let user = self.mask_known_tokens(&url[..password.start]);
         let host_on = rest.strip_prefix(&url[..scheme_end]).unwrap_or(&rest);
         format!("{user}{masked}@{host_on}")
+    }
+
+    /// [`Redactor::encoded_path_secrets_changed`] on the path of `base`, the
+    /// part of a URL before its query: after the authority, if it has one.
+    fn encoded_base_changed(&mut self, base: &str) -> Option<String> {
+        let path_start = match base.find("://") {
+            Some(i) => base[i + 3..].find('/').map_or(base.len(), |j| i + 3 + j),
+            None => 0,
+        };
+        let path = self.encoded_path_secrets_changed(&base[path_start..])?;
+        Some(format!("{}{path}", &base[..path_start]))
     }
 
     /// Remembered secrets and token shapes, anywhere in a piece of a URL.
@@ -203,13 +265,19 @@ impl Redactor {
         if self.off {
             return fragment.to_string();
         }
+        self.guarded(|r| r.fragment_redacted(fragment))
+    }
+
+    /// [`Redactor::redact_fragment`] inside its guard, for the passes that read one
+    /// on the way.
+    pub(super) fn fragment_redacted(&mut self, fragment: &str) -> String {
         let (hash, body) = match fragment.strip_prefix('#') {
             Some(rest) => ("#", rest),
             None => ("", fragment),
         };
         let body = match body.split_once('?') {
             // `#/cb?token=…` (hash router) or `#access_token=…?x=1`.
-            Some((route, query)) => format!("{}?{}", self.redact_route(route), self.redact_query(query)),
+            Some((route, query)) => format!("{}?{}", self.redact_route(route), self.query_redacted(query)),
             None => self.redact_route(body),
         };
         format!("{hash}{body}")
@@ -227,7 +295,7 @@ impl Redactor {
             let path = self.redact_path(path);
             format!("{bang}{}", self.mask_known_tokens(&path))
         } else {
-            self.redact_query(route)
+            self.query_redacted(route)
         }
     }
 
@@ -244,27 +312,39 @@ impl Redactor {
         if self.off {
             return query.to_string();
         }
+        self.guarded(|r| r.query_redacted(query))
+    }
+
+    /// [`Redactor::redact_query`] inside its guard, for the passes that read one
+    /// on the way.
+    pub(super) fn query_redacted(&mut self, query: &str) -> String {
+        // A GraphQL request: `query=…(password: $p)…&variables={"p": …}`.
+        let graphql = if may_be_graphql(query) {
+            Self::query_string_bindings(&query_pairs(query))
+        } else {
+            None
+        };
         let mut out = String::with_capacity(query.len());
         let mut start = 0;
         for (i, c) in query.char_indices() {
-            let separates = match c {
-                '&' | '?' => true,
-                ';' => starts_pair(&query[i + 1..]),
-                _ => false,
-            };
-            if separates {
-                self.push_pair(&mut out, &query[start..i]);
+            if separates_pairs(query, i, c) {
+                self.push_pair(&mut out, &query[start..i], graphql.as_ref());
                 out.push(c);
                 start = i + 1;
             }
         }
-        self.push_pair(&mut out, &query[start..]);
+        self.push_pair(&mut out, &query[start..], graphql.as_ref());
         out
     }
 
     /// Appends one pair of a query, redacted.
-    fn push_pair(&mut self, out: &mut String, pair: &str) {
-        match self.pair_changed(pair) {
+    fn push_pair(&mut self, out: &mut String, pair: &str, graphql: Option<&Bindings>) {
+        let redacted = self.pair_changed(pair);
+        let redacted = match graphql {
+            Some(bound) if self.may_add() => self.graphql_pair_changed(pair, redacted, bound),
+            _ => redacted,
+        };
+        match redacted {
             Some(redacted) => out.push_str(&redacted),
             None => out.push_str(pair),
         }
@@ -332,7 +412,7 @@ impl Redactor {
                 && !decoded.contains(char::is_whitespace)
                 && !looks_like_base64_json(decoded)
             {
-                let _ = r.redact_query(decoded);
+                let _ = r.query_redacted(decoded);
             } else {
                 // Free text, and base64 JSON (`state=eyJyZXR1cm5Ubz…`), which
                 // the text passes open.
@@ -383,6 +463,99 @@ impl Redactor {
         let params = self.path_params_changed(path);
         self.path_tokens_changed(params.as_deref().unwrap_or(path))
             .or(params)
+    }
+
+    /// Masks the remembered secrets and token shapes a path holds
+    /// percent-encoded (`/u/correct%20horse%20battery/a.png` once that
+    /// password was seen), decoded as query values are; `None` when there
+    /// is none. Only the escapes the secret is written in are masked
+    /// (`/u/[redacted]/a.png`, `/a/[redacted]%2Fpassword=…`), so the URL
+    /// stays a URL and what follows the secret is still read.
+    ///
+    /// It runs after the other passes over the path, on what they left, so
+    /// what they mask and remember is as it always was.
+    pub(super) fn encoded_path_secrets_changed(&mut self, path: &str) -> Option<String> {
+        // Inside what an ordinary rule reads to decide, a mask would change
+        // its decision.
+        if self.off || !path.contains('%') || self.opened_inside() {
+            return None;
+        }
+        self.adding(|r| r.encoded_secrets_masked(path))
+    }
+
+    fn encoded_secrets_masked(&mut self, path: &str) -> Option<String> {
+        let (decoded, _) = decode_path(path, false)?;
+        // Each span, and whether it is a remembered value.
+        let mut spans: Vec<(Range<usize>, bool)> = self
+            .memory
+            .spans_in(&decoded)
+            .into_iter()
+            .map(|span| (span, true))
+            .collect();
+        spans.extend(
+            self.token_shape_spans(&decoded)
+                .into_iter()
+                .map(|span| (span, false)),
+        );
+        if spans.is_empty() {
+            return None;
+        }
+        spans.sort_by_key(|(span, _)| span.start);
+        // Overlapping spans are masked as one, remembered unless every one
+        // of them is remembered already.
+        let mut merged: Vec<(Range<usize>, bool)> = Vec::with_capacity(spans.len());
+        for (span, remembered) in spans {
+            match merged.last_mut() {
+                Some((last, known)) if span.start < last.end => {
+                    last.end = last.end.max(span.end);
+                    *known &= remembered;
+                }
+                _ => merged.push((span, remembered)),
+            }
+        }
+        let (_, offsets) = decode_path(path, true)?;
+        let mut out = String::with_capacity(path.len());
+        let mut copied = 0;
+        for (span, remembered) in merged {
+            let raw = offsets[span.start] as usize..offsets[span.end] as usize;
+            // Written as it is: the passes before read it there, and left it.
+            if path[raw.clone()] == decoded[span.clone()] {
+                continue;
+            }
+            let secret = &decoded[span];
+            out.push_str(&path[copied..raw.start]);
+            out.push_str(&if remembered {
+                self.mask_only(secret)
+            } else {
+                self.mask(secret)
+            });
+            copied = raw.end;
+        }
+        if copied == 0 {
+            return None;
+        }
+        // The AWS pass at the end of the event reads the path as it was.
+        self.defer_aws_words(path);
+        out.push_str(&path[copied..]);
+        Some(out)
+    }
+
+    /// Where the token shapes are in `text`, as
+    /// [`Redactor::token_shapes_masked`] finds them, without masking them.
+    fn token_shape_spans(&self, text: &str) -> Vec<Range<usize>> {
+        let candidates = rules::token_shape_candidates(text);
+        let mut spans = Vec::new();
+        for (index, shape) in rules::TOKEN_SHAPES.iter().enumerate() {
+            if !candidates.may_match(index) {
+                continue;
+            }
+            spans.extend(shape.secrets(text).into_iter().filter(|span| {
+                let secret = &text[span.clone()];
+                !secret.contains(MASK)
+                    && (!shape.needs_token_like_value || rules::is_credential_after_scheme(secret))
+            }));
+        }
+        spans
     }
 
     /// Masks random-looking segments that follow a reset, verification or
@@ -486,6 +659,125 @@ pub(super) fn decode_repeatedly(value: &str) -> Cow<'_, str> {
         decoded = rules::percent_decode(&decoded);
     }
     Cow::Owned(decoded)
+}
+
+/// A path percent-decoded up to [`MAX_DECODES`] times while escapes
+/// remain, and, when `offsets` is asked for, where in the path each byte of
+/// it was written: `offsets[i]` is where byte `i` starts and `offsets[len]`
+/// is the path's end, so a span of the decoded text covers whole escapes of
+/// the path. Unlike a query value, a `+` in a path is a `+`, and an escape
+/// that does not decode to text (`caf%E9`, Latin-1) is kept as it is, so
+/// the rest of the path is still decoded. `None` when nothing decodes. The
+/// offsets are only worked out for a path that holds a secret, and take 4
+/// bytes per byte.
+fn decode_path(path: &str, offsets: bool) -> Option<(String, Vec<u32>)> {
+    let len = u32::try_from(path.len()).ok()?;
+    let mut bytes = path.as_bytes().to_vec();
+    let mut map: Vec<u32> = if offsets { (0..=len).collect() } else { Vec::new() };
+    let mut changed = false;
+    for _ in 0..MAX_DECODES {
+        if !bytes.contains(&b'%') {
+            break;
+        }
+        let mut next = Vec::with_capacity(bytes.len());
+        let mut next_map = Vec::with_capacity(if offsets { bytes.len() + 1 } else { 0 });
+        let mut i = 0;
+        while i < bytes.len() {
+            let mut char_bytes = [0u8; 4];
+            match escaped_char(&bytes[i..], &mut char_bytes) {
+                Some(width) => {
+                    for (k, &byte) in char_bytes[..width].iter().enumerate() {
+                        next.push(byte);
+                        if offsets {
+                            next_map.push(map[i + 3 * k]);
+                        }
+                    }
+                    i += 3 * width;
+                }
+                None => {
+                    next.push(bytes[i]);
+                    if offsets {
+                        next_map.push(map[i]);
+                    }
+                    i += 1;
+                }
+            }
+        }
+        if offsets {
+            next_map.push(map[bytes.len()]);
+        }
+        if next.len() == bytes.len() {
+            break;
+        }
+        (bytes, map, changed) = (next, next_map, true);
+    }
+    // Each round keeps the text whole: only whole characters are decoded.
+    changed.then(|| (String::from_utf8(bytes).expect("whole characters"), map))
+}
+
+/// The character written as escapes at the start of `bytes` (`%41`, or
+/// `%C3%A9` for `é`), put in `out`: how many bytes it takes, or `None` when
+/// `bytes` does not start with one.
+fn escaped_char(bytes: &[u8], out: &mut [u8; 4]) -> Option<usize> {
+    let hex = |b: Option<&u8>| b.and_then(|&b| (b as char).to_digit(16)).map(|d| d as u8);
+    let byte_at = |k: usize| {
+        let at = 3 * k;
+        (bytes.get(at) == Some(&b'%'))
+            .then(|| hex(bytes.get(at + 1)).zip(hex(bytes.get(at + 2))))
+            .flatten()
+            .map(|(high, low)| high << 4 | low)
+    };
+    let lead = byte_at(0)?;
+    let width = match lead {
+        0x00..=0x7f => 1,
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => return None,
+    };
+    out[0] = lead;
+    for (k, slot) in out.iter_mut().enumerate().take(width).skip(1) {
+        *slot = byte_at(k)?;
+    }
+    std::str::from_utf8(&out[..width]).ok()?;
+    Some(width)
+}
+
+/// Whether the character `c` at `i` of a query separates two pairs
+/// ([`Redactor::redact_query`]).
+fn separates_pairs(query: &str, i: usize, c: char) -> bool {
+    match c {
+        '&' | '?' => true,
+        ';' => starts_pair(&query[i + 1..]),
+        _ => false,
+    }
+}
+
+/// The pairs of a query, split as [`Redactor::redact_query`] splits them.
+fn query_pairs(query: &str) -> Vec<&str> {
+    let mut pairs = Vec::new();
+    let mut start = 0;
+    for (i, c) in query.char_indices() {
+        if separates_pairs(query, i, c) {
+            pairs.push(&query[start..i]);
+            start = i + 1;
+        }
+    }
+    pairs.push(&query[start..]);
+    pairs
+}
+
+/// Whether a query names `variables`, `operationName` or `query=`
+/// anywhere, in any case: the cheap look before it is read as a GraphQL
+/// request (one with only a `query` is when that reads as an operation).
+fn may_be_graphql(query: &str) -> bool {
+    let mentions = |word: &[u8]| {
+        query
+            .as_bytes()
+            .windows(word.len())
+            .any(|w| w.eq_ignore_ascii_case(word))
+    };
+    mentions(b"variables") || mentions(b"operationName") || mentions(b"query=")
 }
 
 /// Whether text after a `;` starts another `name=` pair.
@@ -841,6 +1133,128 @@ mod tests {
         assert_eq!(
             r.redact_query(r#"payload={"password":"SECRET_RAW"}&theme={"dark":true}"#),
             r#"payload=[redacted]&theme={"dark":true}"#
+        );
+    }
+
+    #[test]
+    fn remembered_secrets_percent_encoded_in_path_segments() {
+        let mut r = Redactor::new();
+        let _ = r.redact_body(
+            r#"{"password":"correct horse battery"}"#,
+            Some("application/json"),
+        );
+        for (url, masked) in [
+            (
+                "https://cdn.test/u/correct%20horse%20battery/a.png",
+                "https://cdn.test/u/[redacted]/a.png",
+            ),
+            // Encoded twice, in a file name, relative, and in a hash route.
+            (
+                "https://cdn.test/u/correct%2520horse%2520battery/a.png?w=2",
+                "https://cdn.test/u/[redacted]/a.png?w=2",
+            ),
+            (
+                "https://cdn.test/u/correct%20horse%20battery.png",
+                "https://cdn.test/u/[redacted].png",
+            ),
+            ("/u/correct%20horse%20battery/a.png", "/u/[redacted]/a.png"),
+            (
+                "https://app.test/#/u/correct%20horse%20battery",
+                "https://app.test/#/u/[redacted]",
+            ),
+        ] {
+            assert_eq!(r.redact_url(url), masked, "{url}");
+            assert!(r.url_pass_changes(url), "{url}");
+        }
+        assert_eq!(
+            r.redact_text("see /u/correct%20horse%20battery/a.png"),
+            "see /u/[redacted]/a.png"
+        );
+        // Only the secret's own escapes are masked: a key after it, a path
+        // parameter and what the other passes mask stay as they were.
+        for (text, kept) in [
+            (
+                "/u/correct%20horse%20battery%2Fpassword=hunter22xyz",
+                "%2Fpassword=[redacted]",
+            ),
+            (
+                "/u/correct%20horse%20battery;jsessionid=Ab12Cd34Ef56Gh78",
+                ";jsessionid=[redacted]",
+            ),
+            (
+                "/a/ghp_abcdefghijklmnopqrstuvwxyz0123%2Fpassword=hunter22xyz",
+                "password=[redacted]",
+            ),
+        ] {
+            let out = r.redact_text(&format!("see {text} now"));
+            assert!(
+                out.contains(kept) && !out.contains("horse") && !out.contains("hunter22xyz"),
+                "{out}"
+            );
+        }
+        // A token met encoded is remembered itself, and masked where it
+        // comes again.
+        let token = "ghp_abcdefghijklmnopqrstuvwxyz0123";
+        let out = Redactor::new().redact_url(&format!("https://a.test/{token}%2a?{token}="));
+        assert!(!out.contains(token), "{out}");
+        let mut fresh = Redactor::new();
+        let _ = fresh.redact_url("https://a.test/u/%67hp_abcdefghijklmnopqrstuvwxyz0123/x");
+        assert_eq!(fresh.redact_text(&format!("then {token}")), "then [redacted]");
+        // A token shape written encoded is masked too.
+        assert_eq!(
+            redact("https://a.test/k/%67hp_abcdefghijklmnopqrstuvwxyz0123%2F/x"),
+            "https://a.test/k/[redacted]%2F/x"
+        );
+        // Ordinary encoded segments, and a `+` that a path keeps, stay.
+        for url in [
+            "https://cdn.test/u/correct%20horse/a%20b.png",
+            "https://cdn.test/files/100%25/a+b.png",
+            "https://cdn.test/files/100%/x",
+        ] {
+            assert_eq!(r.redact_url(url), url);
+        }
+        let mut r = Redactor::new();
+        let _ = r.redact_body(r#"{"password":"a+b c9d"}"#, Some("application/json"));
+        assert_eq!(
+            r.redact_url("https://a.test/a+b%20c9d"),
+            "https://a.test/[redacted]"
+        );
+    }
+
+    #[test]
+    fn an_escape_that_is_not_text_does_not_hide_an_encoded_secret_after_it() {
+        // `caf%E9` is Latin-1: it decodes to no text, and the whole path was
+        // left undecoded.
+        let mut r = Redactor::new();
+        let _ = r.redact_body(
+            r#"{"password":"correct horse battery"}"#,
+            Some("application/json"),
+        );
+        for (url, masked) in [
+            (
+                "https://cdn.test/caf%E9/u/correct%20horse%20battery/a.png",
+                "https://cdn.test/caf%E9/u/[redacted]/a.png",
+            ),
+            (
+                "https://cdn.test/u/correct%20horse%20battery/%FF%C3.png",
+                "https://cdn.test/u/[redacted]/%FF%C3.png",
+            ),
+            (
+                "https://cdn.test/r%C3%A9sum%C3%A9/correct%2520horse%2520battery%E9",
+                "https://cdn.test/r%C3%A9sum%C3%A9/[redacted]%E9",
+            ),
+        ] {
+            assert_eq!(r.redact_url(url), masked, "{url}");
+        }
+        assert_eq!(
+            r.redact_url("https://cdn.test/caf%E9/a%20b.png"),
+            "https://cdn.test/caf%E9/a%20b.png"
+        );
+        assert_eq!(
+            decode_path("/caf%E9/a%20%C3%A9", false)
+                .map(|(d, _)| d)
+                .as_deref(),
+            Some("/caf%E9/a é")
         );
     }
 

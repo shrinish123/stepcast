@@ -289,6 +289,12 @@ window). It cannot reach fields inside web components (shadow roots) or rich
 editors, and the video is not covered (its frames from the moment of a
 screenshot show the secret fields blank).
 
+In a GraphQL request, a variable passed to an argument with a secret's name
+(`login(password: $p)`) is masked in `variables`, and so is its default in the
+query. Under an argument named for signing in (`auth`, `credentials`) every
+variable is masked, harmless ones too: `signIn(auth: {provider: $p,
+redirectTo: $r})` hides both values.
+
 ### Custom logs
 
 A page can add its own lines to a recording, with no library to load. It posts
