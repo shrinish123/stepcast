@@ -111,6 +111,10 @@ pub enum Recall {
     IfTokenLike,
     /// Values under password-like keys: anything that could be a password.
     IfPasswordLike,
+    /// The IP address of the person's machine, from a client header or key
+    /// (`X-Real-IP`, `client_ip`): remembered whatever its length, if it is
+    /// one address.
+    Address,
 }
 
 #[derive(Debug)]
@@ -415,6 +419,7 @@ fn worth_remembering(value: &str, recall: Recall) -> bool {
         Recall::IfOpaque => is_opaque_token(value),
         Recall::IfTokenLike => is_token_like(value),
         Recall::IfPasswordLike => is_token_like(value) || is_password_like(value),
+        Recall::Address => value.parse::<std::net::IpAddr>().is_ok(),
     }
 }
 
@@ -708,11 +713,36 @@ fn is_token_byte(b: u8) -> bool {
 /// a long run of token characters that rejects every match but the last.
 fn is_whole_token(text: &[u8], start: usize, end: usize) -> bool {
     let ends_token = is_token_byte(text[end - 1]);
-    if ends_token && text.get(end).is_some_and(|&b| is_token_byte(b)) {
+    if ends_token
+        && text
+            .get(end)
+            .is_some_and(|&b| is_token_byte(b) && !ends_address(&text[start..end], b))
+    {
         return false;
     }
     let starts_token = is_token_byte(text[start]);
     !starts_token || start == 0 || !is_token_byte(text[start - 1]) || follows_escape(text, start)
+}
+
+/// Whether `value`, an IPv4 address, ends where it is even with the byte
+/// `next` after it: `next` is no digit, or no octet could take it (`.201`
+/// then `1`, `.47` then `9`), as in binary data that runs a remembered
+/// address into the next field.
+fn ends_address(value: &[u8], next: u8) -> bool {
+    if !next.is_ascii_digit() || value.iter().filter(|&&b| b == b'.').count() != 3 {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(value) else {
+        return false;
+    };
+    if text.parse::<std::net::Ipv4Addr>().is_err() {
+        return false;
+    }
+    let last = text.rsplit('.').next().unwrap_or_default();
+    last.len() == 3
+        || last
+            .parse::<u32>()
+            .is_ok_and(|n| n * 10 + u32::from(next - b'0') > 255)
 }
 
 /// Whether the bytes just before `at` are a `%XX` or `\x` escape.

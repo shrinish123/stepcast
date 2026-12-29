@@ -784,7 +784,9 @@ pub fn recall_for(name: &str) -> Recall {
 fn recall_for_normalized(key: &str) -> Recall {
     const PASSWORD_LIKE: [&str; 6] = ["password", "passwd", "passphrase", "secret", "pwd", "mnemonic"];
     let base = key.trim_end_matches(|c: char| c.is_ascii_digit());
-    if key.contains("signature") || key == "sig" || (is_address_key(key) && !is_client_address_key(key)) {
+    if is_client_address_key(key) {
+        Recall::Address
+    } else if key.contains("signature") || key == "sig" || is_address_key(key) {
         Recall::Never
     } else if PASSWORD_LIKE.iter().any(|part| key.contains(part)) || is_password_suffix(base) {
         Recall::IfPasswordLike

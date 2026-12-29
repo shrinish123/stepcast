@@ -290,7 +290,7 @@ impl Redactor {
         if self.off {
             return secret.to_string();
         }
-        let recall = if self.churning_inside && recall != Recall::IfPasswordLike {
+        let recall = if self.churning_inside && !matches!(recall, Recall::IfPasswordLike | Recall::Address) {
             Recall::Never
         } else {
             recall
@@ -676,7 +676,7 @@ impl Redactor {
             out.push_str(&text[last..span.start]);
             let address = &text[span.clone()];
             out.push_str(&if rules::remembers_address_header(name) {
-                self.mask(address)
+                self.mask_as(address, Recall::Address)
             } else {
                 self.mask_only(address)
             });
@@ -2858,8 +2858,20 @@ mod tests {
                 "tip": "49.36.17.58",
             })
         );
-        // Not remembered from `ip`, which may name any machine.
+        // Remembered from `visitor_ip`, short as it is; not from `ip`,
+        // which may name any machine.
+        assert_eq!(r.redact_text("seen 49.36.17.56"), "seen [redacted]");
         assert_eq!(r.redact_text("seen 49.36.17.55"), "seen 49.36.17.55");
+
+        // A short address from a client header is remembered too, and found
+        // where binary data runs it into a digit no octet could take.
+        let mut r = Redactor::new();
+        let mut h = json!({"X-Real-IP": "49.36.1.2", "X-Forwarded-For": "49.36.17.201"});
+        r.redact_headers(&mut h);
+        assert_eq!(r.redact_text("from 49.36.1.2 ok"), "from [redacted] ok");
+        assert_eq!(r.redact_text("\u{e}49.36.17.2011\t"), "\u{e}[redacted]1\t");
+        // `49.36.1.2` then `5` may be `49.36.1.25`, another address.
+        assert_eq!(r.redact_text("x 49.36.1.25 y"), "x 49.36.1.25 y");
     }
 
     #[test]

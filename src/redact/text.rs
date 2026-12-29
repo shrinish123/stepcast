@@ -137,10 +137,14 @@ pub(super) enum TextKind {
 ///   dashes count as one: `4111 1111 11111111`, `378282 246310005`), with
 ///   no decimal number next to them;
 /// - 4-4-4-4 or 4-6-5 all joined by `.`, by `/` or by `%2F`, on its own
-///   (`4111.1111.1111.1111`; not `v1.4111.1111…` or `…1111.5`).
+///   (`4111.1111.1111.1111`; not `v1.4111.1111…` or `…1111.5`), also after
+///   an abbreviation (`no.4111.1111.1111.1111`).
 ///
 /// The fraction of a decimal number (`.41`, `0.4111…`) is never a card,
-/// unless a card in a layout follows it (`Step 1.4111 1111 1111 1111`), and a
+/// unless a card in a layout follows it (`Step 1.4111 1111 1111 1111`); so a
+/// run of 13 to 19 digits after any `<digit>.` (`1.4111111111111111`, which
+/// reads as a JavaScript number) is left alone. A `.` after two letters is
+/// an abbreviation's (`Card no.4111 1111 11111111`), not a decimal's. A
 /// whole part (`13.`) ends one at most (`4111…1111.00`, a card and an amount
 /// run together). So numbers in SVG paths, CSS and page data (`414
 /// 1.414-5.102-5.102`), which one in ten would pass the Luhn check, are left
@@ -160,6 +164,8 @@ fn card_spans(text: &str) -> Vec<Range<usize>> {
     let mut groups: Vec<Range<usize>> = Vec::new();
     // The kind of separator after each group but the last.
     let mut joins: Vec<Separator> = Vec::new();
+    // A group of 4 digits before a `.`, `/` or `%`: a dotted card may start there.
+    let mut dotted = false;
     let mut i = 0;
     while i < bytes.len() {
         if !bytes[i].is_ascii_digit() {
@@ -177,6 +183,7 @@ fn card_spans(text: &str) -> Vec<Range<usize>> {
             }
             groups.push(start..i);
             digits += i - start;
+            dotted |= i - start == 4 && matches!(bytes.get(i), Some(b'.' | b'/' | b'%'));
             match separator_len(bytes, i) {
                 Some(len) if bytes.get(i + len).is_some_and(u8::is_ascii_digit) => {
                     joins.push(Separator::of(&bytes[i..i + len]));
@@ -197,7 +204,9 @@ fn card_spans(text: &str) -> Vec<Range<usize>> {
             card_windows(bytes, &groups, &joins, groups.len(), &mut spans);
         }
     }
-    dotted_cards(bytes, &mut spans);
+    if dotted {
+        dotted_cards(bytes, &mut spans);
+    }
     spans
 }
 
@@ -261,13 +270,17 @@ impl Separator {
         }
     }
 
-    /// Whether a card printed in a layout may be joined by both: white
-    /// space and dashes mix (`4111 1111-1111 1111`), the encoded ones not.
+    /// Whether a card may be joined by both: white space, dashes and `+`
+    /// mix (`4111 1111-1111 1111`, `4111+1111 1111+1111`), `%20` only with
+    /// itself.
     fn mixes_with(self, other: Self) -> bool {
         self == other
             || matches!(
                 (self, other),
-                (Self::Space | Self::Dash, Self::Space | Self::Dash)
+                (
+                    Self::Space | Self::Dash | Self::Plus,
+                    Self::Space | Self::Dash | Self::Plus
+                )
             )
     }
 }
@@ -275,6 +288,15 @@ impl Separator {
 /// Whether the digits at `group` are the fraction of a decimal number (`.41`).
 fn is_fraction(bytes: &[u8], group: &Range<usize>) -> bool {
     group.start >= 2 && bytes[group.start - 1] == b'.' && bytes[group.start - 2].is_ascii_digit()
+}
+
+/// Whether the byte before `at` is the `.` of an abbreviation (`no.`,
+/// `Nr.`): two ASCII letters before it. A number after one is no decimal.
+fn after_abbreviation(bytes: &[u8], at: usize) -> bool {
+    at >= 3
+        && bytes[at - 1] == b'.'
+        && bytes[at - 2].is_ascii_alphabetic()
+        && bytes[at - 3].is_ascii_alphabetic()
 }
 
 /// Whether the digits at `group` are the whole part of a decimal number (`13.`).
@@ -365,7 +387,9 @@ fn card_windows(
         // separator throughout (spaces and dashes count as one) and no
         // decimal number next to them: not after a `.` (`.5` is a number in
         // SVG and CSS), nor before a `.` and a digit.
-        if fraction || (group.start > 0 && bytes[group.start - 1] == b'.') {
+        if fraction
+            || (group.start > 0 && bytes[group.start - 1] == b'.' && !after_abbreviation(bytes, group.start))
+        {
             continue;
         }
         let mut total = 0;
@@ -439,7 +463,8 @@ fn dotted_cards(bytes: &[u8], spans: &mut Vec<Range<usize>>) {
         }
         let i = first - 4;
         let before = i.checked_sub(1).map(|at| bytes[at]);
-        let alone = !before.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'/');
+        let alone = !before.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'/')
+            || after_abbreviation(bytes, i);
         if !alone || !digits_at(i, 4) || !starts_as_card(&bytes[i..]) {
             continue;
         }
@@ -1994,6 +2019,10 @@ pub(super) mod tests {
             // A list number before a grouped card.
             ("Step 1.4111 1111 1111 1111 entered", " entered"),
             ("1.4111-1111-1111-1111", ""),
+            // `+` mixes with spaces; a `.` after a word is an abbreviation.
+            ("4111+1111 1111+1111", ""),
+            ("Card no.4111 1111 11111111", "Card no."),
+            ("no.4111.1111.1111.1111", "no."),
         ] {
             let out = r.redact_text(text);
             assert!(out.contains(MASK) && out.contains(kept_part), "{text} -> {out}");
