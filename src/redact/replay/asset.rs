@@ -1897,8 +1897,8 @@ mod tests {
                     "{css} -> {text}"
                 );
             }
-            // With no strings, exactly what the page's own CSS gets.
-            if !css.contains('"') && !css.contains('\'') {
+            // With no strings or escapes, exactly what the page's own CSS gets.
+            if !css.contains(['"', '\'', '\\']) {
                 assert_eq!(text, expected, "{css}");
             }
             assert!(

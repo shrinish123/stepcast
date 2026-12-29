@@ -2056,9 +2056,20 @@ const SVG_SHAPES: [&str; 26] = [
 impl Redactor {
     /// SVG geometry ([`is_geometry`]) with any card number in it masked,
     /// found as everywhere else but that `.` joins no digits (a fraction is
-    /// a number of its own), the rest as drawn.
+    /// a number of its own) and its groups are of 3 digits or more, the
+    /// rest as drawn.
     fn cards_in_geometry_masked(&mut self, text: String) -> String {
-        let spans = super::text::card_spans_without_dots(&text);
+        // A card's digits come in groups of 3 or more (4-4-4-4, 4-6-5): a
+        // run of short numbers (`30 40 40 50 50 60 60`) is a drawing.
+        let spans: Vec<_> = super::text::card_spans_without_dots(&text)
+            .into_iter()
+            .filter(|span| {
+                text[span.clone()]
+                    .split(|c: char| !c.is_ascii_digit())
+                    .filter(|group| !group.is_empty())
+                    .all(|group| group.len() >= 3)
+            })
+            .collect();
         if spans.is_empty() {
             return text;
         }
