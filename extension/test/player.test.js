@@ -319,6 +319,11 @@ test('a page too large to record shows as such, not as the page before it', asyn
   const meta = { type: 4, data: { href: 'https://app.test/', width: 800, height: 600 }, timestamp: 0 };
   const snapshot = { type: 2, data: { node: { type: 0, id: 1, childNodes: [] } }, timestamp: 0 };
   const tooLarge = { type: 5, timestamp: 1, data: { tag: 'stepcast-too-large', payload: { units: 17_000_000 } } };
+  // A recording that starts on a page too large to record: labelled from the start.
+  const first = { stage: { ...stage, dataset: {}, toggleAttribute() {} }, seek: { ...seek, addEventListener() {} } };
+  await play([{ ...meta, timestamp: 0 }, { ...tooLarge, timestamp: 0.5 }, { ...snapshot, timestamp: 1 }], first);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.match(first.stage.dataset.stoppedLabel ?? '', /too large to replay/, 'at load');
   await play([meta, snapshot, tooLarge], hooks);
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(stage.dataset.stoppedLabel, undefined, 'the first page is shown');

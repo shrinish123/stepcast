@@ -371,7 +371,9 @@
     const TOO_LARGE_LABEL = `This page was too large to replay.${shownElsewhere}`;
     /** Whether the page at `offset` is one too large to record. */
     const tooLargeAt = (offset) => {
-      let last = null;
+      // Before the first page starts (its meta event), rrweb shows the first
+      // snapshot it has: the first page's state stands.
+      let last = pageStarts[0] ?? null;
       for (const page of pageStarts) {
         if (page.offset > offset) break;
         last = page;
