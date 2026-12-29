@@ -160,9 +160,8 @@
   // A name ends up in reports, so it is never taken from text that may repeat
   // what was typed. An element one can act on is named by what it says, as in
   // accessibleName; anything else only by its attributes and its icon's
-  // title. Page text is not compared with field values to tell an echo of
-  // typing from a caption: a mirror can cut, restyle or split what it
-  // repeats.
+  // title. A page can copy what is typed into any of these, so
+  // content/steps.js has the last word: it blanks what repeats a typed value.
 
   /** What shows a value that was typed or picked: a toggle and a button input show none. */
   const HOLDS_VALUE = `input${['checkbox', 'radio', 'submit', 'button', 'reset', 'image', 'hidden'].map((type) => `:not([type=${type}])`).join('')},textarea,select,[contenteditable]:not([contenteditable=false]),${FIELD_ROLE}`;
@@ -178,7 +177,7 @@
   /** Elements looked at for a picture's name, at most. */
   const MAX_PICTURES = 40;
   const LANDMARKS = [
-    ['search area', '[role=search],search'],
+    ['search form', '[role=search],search'],
     ['dialog', 'dialog,[role=dialog],[role=alertdialog]'],
     ['navigation', 'nav,[role=navigation]'],
     ['header', 'header,[role=banner]'],
@@ -189,6 +188,8 @@
   const ANY_LANDMARK = LANDMARKS.map(([, selector]) => selector).join(',');
 
   const meaningful = (text, max) => (NO_NAME.test(text ?? '') ? '' : clip(text, max));
+  /** A video's length, as a badge over its thumbnail shows it. */
+  const DURATION = /^\s*\d{1,2}(:\d{2}){1,2}\s*$/;
 
   /** Whether `el` is a link that goes to a page, such as a product's. */
   function leadsToPage(el) {
@@ -203,7 +204,9 @@
    * typed into it (the mirror a textarea grows by, an editor's preview).
    */
   function shownText(el, max) {
-    if (isField(el) || holdsMask(el)) return '';
+    // Sized before anything searches it. A label is let through: its
+    // select's options do not make its caption large.
+    if (isField(el) || (el.tagName !== 'LABEL' && isLarge(el)) || holdsMask(el)) return '';
     if (!el.querySelector?.(HOLDS_VALUE)) return isLarge(el) ? '' : clip(el.innerText, max);
     const own = clip([...(el.childNodes ?? [])].filter((node) => node.nodeType === 3).map((node) => node.textContent).join(' '), max);
     if (own) return own;
@@ -254,15 +257,22 @@
       if (text) return text;
     }
     // A label is its control's caption, links in it and all.
-    const container = !link && el.tagName !== 'LABEL' && Boolean(el.querySelector?.(NESTED));
+    const caption = el.tagName === 'LABEL';
+    if (!link && !caption && isLarge(el)) return '';
+    const container = !link && !caption && Boolean(el.querySelector?.(NESTED));
     if (container && long) return '';
-    return shownText(el, max) || (container ? '' : pictureName(el, max));
+    const text = shownText(el, max);
+    // A thumbnail's badge says how long the video is, not which it is.
+    if (text && !(DURATION.test(text) && el.querySelector?.('img'))) return text;
+    return container ? '' : pictureName(el, max);
   }
 
   /** The name a step gives `el`, cut for showing: only what the element is itself called. */
   function stepName(el, max = MAX_NAME) {
     // A marked element's names are page text the app keeps out.
     if (isMasked(el)) return '';
+    const label = clip(attr(el, 'aria-label'), max);
+    if (label) return label;
     const root = el.getRootNode();
     const labelledBy = clip(
       attr(el, 'aria-labelledby')
@@ -272,8 +282,7 @@
         .join(' '),
       max,
     );
-    const said = labelledBy || clip(attr(el, 'aria-label'), max);
-    if (said) return said;
+    if (labelledBy) return labelledBy;
     // A form is named by what it says it is, never by what is in it.
     if (el.tagName === 'FORM') return clip(attr(el, 'title'), max);
     const labels = FORM_CONTROL.has(el.tagName) ? [...(el.labels ?? [])] : [];
@@ -290,7 +299,9 @@
       const icon = el.closest?.('svg');
       content = icon ? iconName(icon, max) : '';
     }
-    return content || meaningful(attr(el, 'placeholder'), max) || meaningful(attr(el, 'title'), max) || meaningful(attr(el, 'alt'), max);
+    const attributes = content || meaningful(attr(el, 'placeholder'), max) || meaningful(attr(el, 'title'), max) || meaningful(attr(el, 'alt'), max);
+    // A form field's `name` is the developer's word for it, never typed.
+    return attributes || (FORM_CONTROL.has(el.tagName) && el.tagName !== 'BUTTON' ? clip(attr(el, 'name'), max) : '');
   }
 
   /** Whether `form` searches: by its role, its address or the field in it. */
@@ -317,13 +328,19 @@
     const submits = (tag === 'BUTTON' && inputType(el) === 'submit') || (tag === 'INPUT' && ['submit', 'image'].includes(inputType(el)));
     if (form && submits && searches(form)) return 'in search form';
     const called = (node) => (isMasked(node) ? '' : clip(attr(node, 'aria-label') || attr(node, 'title'), max));
+    // "in Main navigation": the name is cut, never the kind, and a name that
+    // ends with the kind does not say it twice.
+    const within = (name, kind) => {
+      if (!name) return `in ${kind}`;
+      if (name.toLowerCase().endsWith(kind.split(' ').at(-1))) return `in ${name}`;
+      return `in ${clip(name, max - kind.length - 4)} ${kind}`;
+    };
     const formName = form ? called(form) : '';
-    if (formName) return clip(`in ${formName} form`, max);
+    if (formName) return within(formName, 'form');
     const landmark = el.closest?.(ANY_LANDMARK);
-    if (!landmark) return form ? 'in a form' : '';
+    if (!landmark) return '';
     const kind = LANDMARKS.find(([, selector]) => landmark.matches(selector))[0];
-    const own = called(landmark);
-    return clip(own ? `in ${own} ${kind}` : `in ${kind}`, max);
+    return within(called(landmark), kind);
   }
 
   /** Whether the element holds what the person typed or picked. */

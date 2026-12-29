@@ -98,6 +98,9 @@
   // is reported when the person leaves it, sends it (a chat box cleared after
   // Enter), acts elsewhere, leaves the page, or pauses this long.
   const EDIT_PAUSE_MS = 1500;
+  // How long a click on blank space waits for the page to change: a render
+  // that follows a request is its effect too.
+  const BLANK_CLICK_MS = 5000;
   // How long a disarm waits for the worker to answer what was sent before it.
   const FLUSH_WAIT_MS = 1000;
 
@@ -126,6 +129,129 @@
     return '';
   }
 
+  // What was typed, to keep it out of everything a step says about an
+  // element: a page copies it into captions, attributes and previews, which
+  // no rule about where a name comes from can tell from the page's own words.
+  // Compared here only; none of it is sent. Kept for the page's life, so a
+  // field since cleared (a chat box) still counts.
+
+  /** The shortest value looked for, and the shortest part of one, in characters and in digits. */
+  const MIN_TYPED = 3;
+  const TYPED_RUN = 4;
+  const DIGIT_RUN = 3;
+  /** Values kept at most, and characters of each. */
+  const MAX_TYPED_VALUES = 500;
+  const MAX_TYPED_LENGTH = 20000;
+  /** Inputs whose value is not typed text. */
+  const NOT_TYPED = new Set(['button', 'submit', 'reset', 'checkbox', 'radio', 'hidden', 'image', 'range', 'color', 'file']);
+
+  /** Text as it is compared: one case, and none of the spaces and signs that a page may split it by. */
+  const squash = (text) => text.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+  const flat = (text) => text.toLowerCase().replace(/\s+/g, ' ').trim();
+
+  const typedValues = [];
+  const latestValue = new WeakMap();
+  /** The boxes of a code typed a character each stand for one value. */
+  const codeBoxes = {};
+
+  function keepValue(field, value) {
+    if (typeof value !== 'string' || !value) return;
+    const text = value.slice(0, MAX_TYPED_LENGTH);
+    const last = latestValue.get(field);
+    // Typing and deleting go on from the last value: keep the longest.
+    if (last?.text.includes(text)) return;
+    if (last && text.includes(last.text)) {
+      Object.assign(last, { text, flat: flat(text), squashed: squash(text) });
+      return;
+    }
+    const entry = { text, flat: flat(text), squashed: squash(text) };
+    latestValue.set(field, entry);
+    typedValues.push(entry);
+    if (typedValues.length > MAX_TYPED_VALUES) typedValues.shift();
+  }
+
+  /** Keeps what `el` holds, if it is a field or an editor. */
+  function noteValue(el) {
+    const host = editingHost(el);
+    if (host) keepValue(host, host.textContent);
+    else if (el?.tagName === 'TEXTAREA' || (el?.tagName === 'INPUT' && !NOT_TYPED.has(inputType(el)))) keepValue(el, el.value);
+  }
+
+  /**
+   * Editors typed in and not read since: an editor's text is read a moment
+   * after it, not at every keystroke, and before anything the person does
+   * that may clear it (Enter, a press of the mouse, leaving it).
+   */
+  const unread = new Set();
+  const EDITOR_READ_MS = 300;
+  let editorRead;
+
+  function noteEditorSoon(host) {
+    unread.add(host);
+    editorRead ??= setTimeout(noteEditors, EDITOR_READ_MS);
+  }
+
+  function noteEditors() {
+    clearTimeout(editorRead);
+    editorRead = undefined;
+    for (const host of unread) noteValue(host);
+    unread.clear();
+  }
+
+  /** Keeps what every field and editor holds now, in open shadow roots too. */
+  function noteValues() {
+    noteEditors();
+    const roots = [document];
+    let code = '';
+    for (const root of roots) {
+      for (const el of root.querySelectorAll?.('*') ?? []) {
+        if (el.shadowRoot) roots.push(el.shadowRoot);
+        const tag = el.tagName;
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA' && !el.hasAttribute('contenteditable')) continue;
+        noteValue(el);
+        if (tag === 'INPUT' && attr(el, 'maxlength') === '1' && !NOT_TYPED.has(inputType(el))) code += el.value;
+      }
+    }
+    keepValue(codeBoxes, code);
+  }
+
+  /** Whether `text` holds a typed value, or a part of one. */
+  function repeatsTyped(text) {
+    const plain = flat(text);
+    const joined = squash(text);
+    return typedValues.some((value) => {
+      if (value.flat.length < MIN_TYPED) return false;
+      if (plain.includes(value.flat) || (value.squashed.length >= MIN_TYPED && joined.includes(value.squashed))) return true;
+      for (let at = 0; at + DIGIT_RUN <= joined.length; at += 1) {
+        const run = joined.slice(at, at + TYPED_RUN);
+        if (run.length === TYPED_RUN && value.squashed.includes(run)) return true;
+        const digits = joined.slice(at, at + DIGIT_RUN);
+        if (/^\d+$/.test(digits) && value.squashed.includes(digits)) return true;
+      }
+      return false;
+    });
+  }
+
+  /** `text`, or '' when it repeats what was typed. */
+  const untyped = (text) => (text && !repeatsTyped(text) ? text : '');
+
+  /** Whether an id or test id holds a whole typed value: parts of words are common in them. */
+  const holdsTyped = (text) => typedValues.some((value) => value.squashed.length >= MIN_TYPED && squash(text).includes(value.squashed));
+
+  /**
+   * What each field was called when the person got to it, before anything was
+   * typed: its input step says that, whatever the page has copied since.
+   */
+  let calledAtFocus = new WeakMap();
+
+  const isFieldElement = (el) => ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName);
+
+  function noteName(field) {
+    if (!field || calledAtFocus.has(field)) return;
+    const { name, context, placeholder } = describe(field);
+    calledAtFocus.set(field, { name, context, placeholder });
+  }
+
   /** The test id attribute the page used, and its value: the step's selector names the one it has. */
   function testId(el) {
     for (const name of ['data-testid', 'data-test']) {
@@ -139,16 +265,18 @@
     // An element in an area the app marked gives none of its attributes
     // away: an id or test id may hold what the mark hides (an email).
     const masked = isMasked(el);
-    const name = stepName(el);
+    noteValues();
+    const name = untyped(stepName(el));
+    const id = testId(el);
     return {
       tag: el.tagName.toLowerCase(),
       role: attr(el, 'role') || implicitRole(el),
       name,
-      context: name ? '' : stepContext(el),
-      ...(masked ? { testid: '', testidAttr: '' } : testId(el)),
-      id: masked ? '' : attr(el, 'id'),
+      context: name ? '' : untyped(stepContext(el)),
+      ...(masked || holdsTyped(id.testid) ? { testid: '', testidAttr: '' } : id),
+      id: masked || holdsTyped(attr(el, 'id')) ? '' : attr(el, 'id'),
       inputType: inputType(el),
-      placeholder: masked ? '' : attr(el, 'placeholder'),
+      placeholder: masked ? '' : untyped(attr(el, 'placeholder')),
     };
   }
 
@@ -229,10 +357,14 @@
 
   /** Sends a message to the service worker; one that says the tab is not recorded disarms. */
   function post(message) {
-    // What follows a held click is listed after it.
     if (held) {
-      held.after.push(message);
-      return;
+      // What a label's click made the page do is listed after it. A blank
+      // click is settled by what comes next instead: it may wait seconds.
+      if (held.control) {
+        held.after.push(message);
+        return;
+      }
+      flushHeld();
     }
     const armsAtSend = arms;
     try {
@@ -258,7 +390,8 @@
   let leaving = false;
 
   function stepOf(kind, el, value, t, url = location.href) {
-    return { stepcast: 'step', kind, element: describe(el), url, t, value };
+    const element = { ...describe(el), ...(kind === 'input' ? calledAtFocus.get(el) : undefined) };
+    return { stepcast: 'step', kind, element, url, t, value };
   }
 
   function send(kind, el, value, t, url) {
@@ -283,20 +416,26 @@
    */
   let held = null;
 
-  function hold(el, wanted = () => true, { control = null, done = () => {} } = {}) {
+  function hold(el, wanted = () => true, { control = null, done = () => {}, wait = 0 } = {}) {
     flushEdit();
     // Described now, before the page redraws it.
     const step = stepOf('click', el, undefined, Date.now());
-    held = { step, wanted, control, done, after: [], timer: setTimeout(flushHeld, 0) };
+    held = { step, wanted, control, done, after: [], timer: setTimeout(flushHeld, wait) };
   }
 
   function holdBlankClick(el) {
     let changed = false;
     const url = location.href;
-    const watcher = typeof MutationObserver === 'function' ? new MutationObserver(() => (changed = true)) : null;
+    const watcher =
+      typeof MutationObserver === 'function'
+        ? new MutationObserver(() => {
+            changed = true;
+            flushHeld();
+          })
+        : null;
     watcher?.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
     const wanted = () => changed || location.href !== url || (watcher?.takeRecords().length ?? 0) > 0;
-    hold(el, wanted, { done: () => watcher?.disconnect() });
+    hold(el, wanted, { done: () => watcher?.disconnect(), wait: BLANK_CLICK_MS });
   }
 
   /** Forgets the held click and hands back what waited for it. */
@@ -403,6 +542,7 @@
   // editor before the next event: keep its text from before the page acts.
   function onKeyDown(event) {
     if (!event.isTrusted) return;
+    if (event.key === 'Enter') noteEditors();
     const isField = focused !== null && eventElement(event) === focused.el;
     if (writingKey(event)) lastWritingKey = { el: eventElement(event), act: ++acts };
     // Tab moves focus: the field it goes into was reached by the person.
@@ -497,6 +637,7 @@
 
   function onPointer(event) {
     if (!event.isTrusted) return;
+    noteEditors();
     const el = eventElement(event);
     if (event.type !== 'mouseup') lastPointer = { el, act: ++acts };
     pointerInto = el;
@@ -531,6 +672,8 @@
   function onBeforeInput(event) {
     if (!event.isTrusted) return;
     const el = eventElement(event);
+    // A field focused before the recording began is named now, still untyped.
+    noteName(editingHost(el) ?? el);
     typingInto = editingHost(el) ?? el;
     if (focused?.el === el && focused.reported) {
       // Typing again after a report (a chat box the page cleared): the same
@@ -544,6 +687,7 @@
     if (!event.isTrusted) return;
     watchShadowRoots(event);
     const el = eventElement(event);
+    if (el && (el.isContentEditable || isFieldElement(el))) noteName(editingHost(el) ?? el);
     // Whether it is marked is noted now: the page may take it out of the
     // marked element before its typing is reported.
     focused =
@@ -764,6 +908,9 @@
 
   function onInput(event) {
     const el = eventElement(event);
+    // Whoever wrote it: a password manager's fill is a typed value too.
+    if (editingHost(el)) noteEditorSoon(editingHost(el));
+    else noteValue(el);
     // Anything that says the field changed, trusted or not: a password manager's fill.
     if (focused && el === focused.el) focused.filled = true;
     if (!event.isTrusted) return;
@@ -801,6 +948,7 @@
   // script's blur() may end it too.
   function onFocusOut(event) {
     const el = eventElement(event);
+    noteEditors();
     if (edit && editingHost(el) === edit.host) flushEdit();
     // Its change event, if any, came first.
     if (focused?.el === el) focused = null;
@@ -881,6 +1029,7 @@
     watched = new WeakSet();
     handled = new WeakSet();
     typingSince = new WeakMap();
+    calledAtFocus = new WeakMap();
     watchFields(document);
     listen(document, 'click', onClick);
     listen(document, 'change', onChange);

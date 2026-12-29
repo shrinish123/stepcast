@@ -771,7 +771,7 @@ test('an element is not named by marked text', () => {
   assert.equal(page.sent.at(-1).element.placeholder, '');
   const label = new FakeElement('label', { text: 'Salary 9000', parent: panel });
   page.fire('click', new FakeElement('input', { attrs: { type: 'checkbox', name: 'opt' }, props: { labels: [label] } }));
-  assert.equal(name(), '', 'a label inside a marked element does not name');
+  assert.equal(name(), 'opt', 'a label inside a marked element does not name');
   const button = new FakeElement('button', { text: 'Pay Sam 500' });
   const amount = new FakeElement('span', { text: 'Sam 500', parent: button, attrs: { 'data-stepcast-mask': '' } });
   holding(button, amount);
@@ -1930,7 +1930,7 @@ test('an unnamed control has no name, and says where it is in its context', () =
   page.fire('click', el('button', { parent: nav, attrs: { type: 'button' } }));
   page.fire('click', el('a', { parent: el('footer'), attrs: { href: '/' } }));
   assert.deepEqual(names(page), ['', '', '', '', '']);
-  assert.deepEqual(contexts(page), ['in search form', 'in Checkout form', 'in a form', 'in Main navigation', 'in footer']);
+  assert.deepEqual(contexts(page), ['in search form', 'in Checkout form', '', 'in Main navigation', 'in footer']);
 });
 
 test('text of an element one cannot act on is never its name, however short', () => {
@@ -2127,4 +2127,139 @@ test('a checkbox keeps the name of a long label that has a link in it', () => {
   const box = el('input', { attrs: { type: 'checkbox' }, props: { labels: [label] } });
   page.fire('click', box);
   assert.match(names(page)[0], /^I agree to the terms/);
+});
+
+/** A page whose document holds `fields`, as a scan for typed values finds them, and one of them typed `value` into. */
+function typedPage(value, { type = 'text', tag = 'input' } = {}) {
+  const page = loadPage();
+  const field = el(tag, { attrs: { type }, props: { value } });
+  const fields = [field];
+  page.context.document.querySelectorAll = () => fields;
+  return { page, field, fields };
+}
+
+/** The name and context of a click on an element that `make` builds to repeat what was typed. */
+function clicked(page, make) {
+  page.fire('click', make());
+  const { name, context } = page.sent.at(-1).element;
+  return `${name}|${context}`;
+}
+
+test('nothing a step says about an element repeats what a field holds, wherever the page copied it', () => {
+  const { page } = typedPage('violet harbor 4821');
+  const button = (options) => el('button', { ...options, attrs: { type: 'button', ...options.attrs } });
+  const echoes = [
+    () => button({ text: 'Copy violet harbor 4821' }),
+    () => button({ text: 'VIOLET  Harbor' }),
+    // Cut short, split in boxes, and its digits alone.
+    () => button({ text: 'viol…' }),
+    () => button({ text: '4 8\n2 1' }),
+    () => button({ text: 'Card ending 821' }),
+    () => button({ attrs: { 'aria-label': 'violet harbor' } }),
+    () => button({ attrs: { title: 'violet harbor' } }),
+    () => el('a', { attrs: { href: '/p', title: 'Open violet harbor' } }),
+    () => el('div', { attrs: { title: 'violet harbor' } }),
+  ];
+  for (const make of echoes) assert.equal(clicked(page, make), '|');
+  assert.equal(clicked(page, () => button({ text: 'Save' })), 'Save|');
+});
+
+test('where an element is is blanked too, and so is a placeholder, a test id and an id', () => {
+  const { page } = typedPage('hunter2pass', { type: 'password' });
+  const nav = el('nav', { attrs: { 'aria-label': 'hunter2pass' } });
+  const button = el('button', { parent: nav, attrs: { type: 'button', placeholder: 'hunter', id: 'row-hunter2pass', 'data-testid': 'hunter2pass' } });
+  page.fire('click', button);
+  const { name, context, placeholder, id, testid } = page.sent[0].element;
+  assert.deepEqual([name, context, placeholder, id, testid], ['', '', '', '', '']);
+});
+
+test('a field since cleared still counts, typed or written by a password manager', () => {
+  const { page, field } = typedPage('');
+  for (const value of ['s', 'sec', 'secret plan', '']) {
+    field.value = value;
+    page.fire('input', field, { trusted: value !== 'sec' });
+  }
+  assert.equal(clicked(page, () => el('button', { text: 'Send secret plan' })), '|');
+});
+
+test('the boxes of a code typed a character each stand for one value', () => {
+  const { page, fields } = typedPage('');
+  fields.splice(0, 1, ...['4', '8', '2', '1'].map((value) => el('input', { attrs: { type: 'text', maxlength: '1' }, props: { value } })));
+  assert.equal(clicked(page, () => el('button', { text: 'Code 4821' })), '|');
+});
+
+test('what is typed in an editor is kept out, though the message was sent and the editor cleared', () => {
+  const page = loadPage();
+  const editor = el('div', { attrs: { contenteditable: 'true' }, props: { isContentEditable: true } });
+  editor.textContent = 'meet at the harbor';
+  page.fire('input', editor);
+  page.fire('keydown', editor, { key: 'Enter' });
+  editor.textContent = '';
+  page.fire('click', el('button', { text: 'meet at the harbor' }));
+  assert.equal(page.sent.at(-1).element.name, '');
+});
+
+test('an input step says what its field was called before anything was typed', () => {
+  const page = loadPage();
+  const label = el('label', { text: 'Email' });
+  const field = el('input', { attrs: { type: 'email' }, props: { labels: [label], value: '' } });
+  page.fire('focusin', field);
+  page.fire('input', field);
+  // The page copies the typing into the caption, and the value shares a part with the caption.
+  field.value = 'mail@example.com';
+  label.innerText = 'mail@example.com';
+  page.fire('input', field);
+  page.fire('change', field);
+  assert.equal(page.sent.at(-1).element.name, 'Email');
+});
+
+test('aria-label comes before aria-labelledby, as secret detection reads them', () => {
+  const page = loadPage();
+  const button = el('button', { attrs: { 'aria-label': 'Copy', 'aria-labelledby': 'preview' } });
+  button.getRootNode = () => ({ getElementById: () => el('div', { text: 'other words' }) });
+  page.fire('click', button);
+  assert.deepEqual(names(page), ['Copy']);
+});
+
+test('a context says its kind once, and keeps it however long the name is', () => {
+  const page = loadPage();
+  const inside = (tag, attrs) => el('button', { parent: el(tag, { attrs }), attrs: { type: 'button' } });
+  page.fire('click', inside('nav', { 'aria-label': 'Main navigation' }));
+  page.fire('click', inside('div', { role: 'dialog', 'aria-label': 'Share Dialog' }));
+  page.fire('click', inside('nav', { 'aria-label': 'word '.repeat(40) }));
+  const [first, second, third] = contexts(page);
+  assert.equal(first, 'in Main navigation');
+  assert.equal(second, 'in Share Dialog');
+  assert.match(third, /^in word .*… navigation$/);
+  assert.ok(third.length <= 84);
+});
+
+test('a thumbnail link is not named by the length on its badge', () => {
+  const page = loadPage();
+  const link = el('a', { attrs: { href: '/watch' }, text: '3:46' });
+  el('img', { parent: link, attrs: { alt: '' } });
+  page.fire('click', link);
+  assert.deepEqual(names(page), ['']);
+});
+
+test('a blank click waits for a late change, and holds up nothing meanwhile', () => {
+  const page = loadPage();
+  let observed;
+  page.context.MutationObserver = class {
+    constructor(changed) {
+      observed = changed;
+    }
+    observe() {}
+    takeRecords() {
+      return [];
+    }
+    disconnect() {}
+  };
+  const body = el('body');
+  page.context.document.body = body;
+  page.fire('click', body);
+  assert.deepEqual(page.sent, []);
+  // A render after a request.
+  observed();
+  assert.equal(page.sent.length, 1);
 });
