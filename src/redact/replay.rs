@@ -276,6 +276,9 @@ enum Tag {
     Image,
     /// `<video>`, whose `poster` is an image.
     Video,
+    /// An SVG element that draws (`<svg>`, `<path>`, `<g>`, an animation...):
+    /// its geometry attributes are numbers ([`is_geometry`]).
+    Shape,
     Other,
 }
 
@@ -300,6 +303,7 @@ impl Tag {
             "image" | "feimage" => Self::Graphic,
             "img" | "source" => Self::Image,
             "video" => Self::Video,
+            name if SVG_SHAPES.contains(&name) => Self::Shape,
             _ => Self::Other,
         }
     }
@@ -823,6 +827,7 @@ impl Redactor {
             META => self.replay_meta(&data)?,
             FULL_SNAPSHOT => self.full_snapshot(page, data)?,
             INCREMENTAL_SNAPSHOT if page.has_snapshot => self.incremental(page, data)?,
+            CUSTOM if data.get("tag").and_then(Value::as_str) == Some(TOO_LARGE_TAG) => too_large(&data)?,
             CUSTOM if page.has_snapshot => self.replay_asset(page, &data)?,
             _ => return None,
         };
@@ -1096,6 +1101,10 @@ impl Redactor {
                 Some(self.typed(&text, typed_secret))
             }
             _ if text.is_empty() => Some(text),
+            // An SVG shape's geometry draws it, and is kept as drawn (see
+            // is_geometry): a run of its numbers read as text (`229.232 0 0
+            // 229.232`) was masked, which broke the drawing.
+            (Tag::Shape | Tag::Graphic, _) if is_geometry(name, &text) => Some(text),
             // A stylesheet inside a masked element styles the whole page; an
             // element's own style shows images in it.
             // Nothing a masked element's style names lets anything through.
@@ -1991,6 +2000,258 @@ fn is_javascript_url(url: &str) -> bool {
     scheme.eq_ignore_ascii_case("javascript:")
 }
 
+/// The tag of the custom event `extension/content/replay.js` sends in place
+/// of a page whose first snapshot was too large to send.
+const TOO_LARGE_TAG: &str = "stepcast-too-large";
+
+/// A page too large to record, rebuilt: its tag, and how large its snapshot
+/// was (UTF-16 units of JSON), a number.
+fn too_large(data: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let mut payload = Map::new();
+    if let Some(units) = data
+        .get("payload")
+        .and_then(|payload| payload.get("units"))
+        .and_then(Value::as_u64)
+    {
+        payload.insert("units".into(), units.into());
+    }
+    let mut out = Map::new();
+    out.insert("tag".into(), TOO_LARGE_TAG.into());
+    out.insert("payload".into(), Value::Object(payload));
+    Some(out)
+}
+
+/// SVG elements, by lowercase tag name, that no HTML element shares a name with.
+const SVG_SHAPES: [&str; 26] = [
+    "svg",
+    "g",
+    "path",
+    "polygon",
+    "polyline",
+    "line",
+    "rect",
+    "circle",
+    "ellipse",
+    "use",
+    "symbol",
+    "defs",
+    "marker",
+    "pattern",
+    "lineargradient",
+    "radialgradient",
+    "stop",
+    "clippath",
+    "mask",
+    "animate",
+    "animatetransform",
+    "animatemotion",
+    "set",
+    "text",
+    "tspan",
+    "textpath",
+];
+
+/// SVG attributes that hold only numbers and the letters of path commands
+/// or transforms, by lowercase name.
+const GEOMETRY_ATTRIBUTES: [&str; 37] = [
+    "d",
+    "points",
+    "viewbox",
+    "transform",
+    "gradienttransform",
+    "patterntransform",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "stroke-width",
+    "x",
+    "y",
+    "x1",
+    "y1",
+    "x2",
+    "y2",
+    "dx",
+    "dy",
+    "cx",
+    "cy",
+    "fx",
+    "fy",
+    "r",
+    "rx",
+    "ry",
+    "width",
+    "height",
+    "offset",
+    "pathlength",
+    "rotate",
+    "refx",
+    "refy",
+    "values",
+    "keytimes",
+    "keysplines",
+    "from",
+    "to",
+    "by",
+];
+
+/// Whether `text`, the attribute `name` of an SVG shape, is geometry by its
+/// grammar, and nothing else: path data for `d` (starting with `M` or `m`,
+/// then commands and numbers), a list of transform functions with as many
+/// numbers as each takes for the transforms, numbers or path data apart by
+/// `;` for animations' `values`, `from`, `to` and `by`, numbers (`;`-apart
+/// lists for `keyTimes` and `keySplines`) for the rest, with a unit or `%`
+/// after each where one can be. Such a value draws, and is kept as drawn,
+/// without the text pass: reading patterns in drawing data (a card number's
+/// digits, a token's shape) will always find one in some icon and break it,
+/// and secrets do not live in path data. Anything else in such an attribute
+/// (`tea2025`, `matrix(4111111111111111)`) gets the text pass, as before; so
+/// does an SVG's text (`<text>`, `<title>`, `<desc>`).
+fn is_geometry(name: &str, text: &str) -> bool {
+    if !GEOMETRY_ATTRIBUTES.contains(&name) || text.len() > 1 << 20 {
+        return false;
+    }
+    match name {
+        "d" => is_path_data(text),
+        "transform" | "gradienttransform" | "patterntransform" => is_transform_list(text),
+        "values" | "from" | "to" | "by" => text
+            .split(';')
+            .all(|item| item.trim().is_empty() || is_numbers(item, true) || is_path_data(item)),
+        "keytimes" | "keysplines" => text
+            .split(';')
+            .all(|item| item.trim().is_empty() || is_numbers(item, false)),
+        _ => is_numbers(text, true),
+    }
+}
+
+/// The end of the number (`-1.5e3`, `.5`) at `at` in `bytes`, if one starts there.
+fn number_end(bytes: &[u8], at: usize) -> Option<usize> {
+    let digits = |i: &mut usize| {
+        let from = *i;
+        while bytes.get(*i).is_some_and(u8::is_ascii_digit) {
+            *i += 1;
+        }
+        *i > from
+    };
+    let mut i = at;
+    if matches!(bytes.get(i), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    let whole = digits(&mut i);
+    let fraction = bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) && {
+        i += 1;
+        digits(&mut i)
+    };
+    if !whole && !fraction {
+        return None;
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        let mut j = i + 1;
+        if matches!(bytes.get(j), Some(b'+' | b'-')) {
+            j += 1;
+        }
+        if bytes.get(j).is_some_and(u8::is_ascii_digit) {
+            i = j;
+            digits(&mut i);
+        }
+    }
+    Some(i)
+}
+
+/// Whether `bytes[at]` is a separator between numbers: white space or a comma.
+fn is_separator(bytes: &[u8], at: usize) -> bool {
+    matches!(bytes.get(at), Some(b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b','))
+}
+
+/// The units a length or angle can have after its number.
+const UNITS: [&str; 15] = [
+    "px", "em", "ex", "rem", "ch", "vw", "vh", "pt", "pc", "cm", "mm", "in", "%", "deg", "rad",
+];
+
+/// Whether `text` is one or more numbers apart by white space or commas
+/// (or none, when the next starts with a sign or a point: `1-2`, `.5.5`),
+/// each with a unit or `%` after it if `units`.
+fn is_numbers(text: &str, units: bool) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut count = 0;
+    while i < bytes.len() {
+        if is_separator(bytes, i) {
+            i += 1;
+            continue;
+        }
+        let Some(end) = number_end(bytes, i) else {
+            return false;
+        };
+        i = end;
+        if units && let Some(unit) = UNITS.iter().find(|unit| text[i..].starts_with(**unit)) {
+            i += unit.len();
+        }
+        if i < bytes.len() && !is_separator(bytes, i) && !matches!(bytes[i], b'+' | b'-' | b'.') {
+            return false;
+        }
+        count += 1;
+    }
+    count > 0
+}
+
+/// Whether `text` is SVG path data: `M` or `m` first, then commands and
+/// numbers.
+fn is_path_data(text: &str) -> bool {
+    let bytes = text.trim_start().as_bytes();
+    if !matches!(bytes.first(), Some(b'M' | b'm')) {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if is_separator(bytes, i) || b"MmLlHhVvCcSsQqTtAaZz".contains(&bytes[i]) {
+            i += 1;
+        } else if let Some(end) = number_end(bytes, i) {
+            i = end;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `text` is a list of transform functions, each with as many
+/// numbers as it takes: `matrix` 6, `translate` and `scale` 1 or 2,
+/// `rotate` 1 or 3, `skewX` and `skewY` 1.
+fn is_transform_list(text: &str) -> bool {
+    let mut rest = text.trim();
+    let mut count = 0;
+    while !rest.is_empty() {
+        let (Some(open), Some(close)) = (rest.find('('), rest.find(')')) else {
+            return false;
+        };
+        if close < open {
+            return false;
+        }
+        let numbers: Vec<&str> = rest[open + 1..close]
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|n| !n.is_empty())
+            .collect();
+        if !numbers
+            .iter()
+            .all(|n| number_end(n.as_bytes(), 0) == Some(n.len()))
+        {
+            return false;
+        }
+        let takes = match rest[..open].trim() {
+            "matrix" => numbers.len() == 6,
+            "translate" | "scale" => matches!(numbers.len(), 1 | 2),
+            "rotate" => matches!(numbers.len(), 1 | 3),
+            "skewX" | "skewY" => numbers.len() == 1,
+            _ => false,
+        };
+        if !takes {
+            return false;
+        }
+        count += 1;
+        rest = rest[close + 1..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+    }
+    count > 0
+}
+
 /// `onclick`, `onload`: code.
 fn is_event_handler(lower: &str) -> bool {
     lower.len() > 2 && lower.starts_with("on") && lower[2..].bytes().all(|b| b.is_ascii_lowercase())
@@ -2010,6 +2271,141 @@ mod tests {
     use super::*;
     use crate::redact::MASK;
     use serde_json::json;
+
+    #[test]
+    fn a_page_too_large_to_record_is_said_so_with_its_size_only() {
+        let mut r = Redactor::new();
+        // A new document's segment: no snapshot before it.
+        let mut page = ReplayPage::new();
+        let event = json!({"type": 5, "timestamp": 9, "data": {"tag": "stepcast-too-large", "payload": {"units": 17_000_000, "href": "https://app.test/?token=SECRET1"}, "extra": 1}});
+        let out = r.redact_replay_event(&mut page, event).unwrap();
+        assert_eq!(
+            out,
+            json!({"type": 5, "timestamp": 9, "data": {"tag": "stepcast-too-large", "payload": {"units": 17_000_000}}})
+        );
+        // Another custom event before a snapshot is still dropped.
+        let other = json!({"type": 5, "timestamp": 9, "data": {"tag": "stepcast-asset", "payload": {}}});
+        assert!(r.redact_replay_event(&mut page, other).is_none());
+    }
+
+    #[test]
+    fn css_numbers_are_not_read_as_card_numbers() {
+        let css = ".a{transform:matrix(229.232 0 0 229.232 0 0)} .b{margin:4111 1111 1111 1111px} .c{d:path(\"M512 0C229.232 0 0 229.232 0 512\")}";
+        assert_eq!(Redactor::new().redact_css(css), css);
+    }
+
+    #[test]
+    fn svg_geometry_is_kept_as_drawn() {
+        let attributes_of = |tag: &str, name: &str, value: &str| {
+            let mut r = Redactor::new();
+            // A secret seen before, as a session's typed password is.
+            let _ = r.redact_text("password=hunter22");
+            let _ = r.redact_text("password=tea2025");
+            let mut page = ReplayPage::new();
+            let snapshot = json!({"type": 2, "timestamp": 1, "data": {"node": {"type": 0, "id": 1, "childNodes": [
+                {"type": 2, "id": 2, "tagName": "svg", "isSVG": true, "attributes": {}, "childNodes": [
+                    {"type": 2, "id": 3, "tagName": tag, "isSVG": true, "attributes": {name: value}, "childNodes": []}
+                ]}
+            ]}}});
+            let out = r.redact_replay_event(&mut page, snapshot).unwrap();
+            out["data"]["node"]["childNodes"][0]["childNodes"][0]["attributes"][name]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        // Drawing data is kept byte for byte, whatever its numbers look like:
+        // main put `[redacted]` into the first (Chrome then refused the path),
+        // and an earlier card check here broke YouTube's search icon.
+        for (tag, name, value) in [
+            (
+                "path",
+                "d",
+                "M512 0C229.232 0 0 229.232 0 512c0 282.784 229.232 512 512 512 282.784 0 512-229.216 512-512C1024 229.232 794.784 0 512 0z",
+            ),
+            ("path", "d", "M11 4a7 7 0 110 14 7 7 0 010-14Z"),
+            (
+                "path",
+                "d",
+                "M20.87 20.17l-5.59-5.59C16.35 13.35 17 11.75 17 10c0-3.87-3.13-7-7-7s-7 3.13-7 7 3.13 7 7 7c1.75 0 3.35-.65 4.58-1.71l5.59 5.59.7-.71zM10 16c-3.31 0-6-2.69-6-6s2.69-6 6-6 6 2.69 6 6-2.69 6-6 6z",
+            ),
+            ("path", "d", "M0.70710678118654752 1.4142135623730951L3 4"),
+            ("path", "d", "M0 0 0 0 0 0 0 0 0 0 0 0 0z"),
+            ("path", "d", "M10 20 30 40 50 60 70 80z"),
+            ("path", "d", "M100 200 300 400 500 600 700z"),
+            ("path", "d", "M1 2 3 4 5 6 7 8 9 1 2 3 4 5z"),
+            ("path", "d", "M4111 1111 1111 1111"),
+            ("polygon", "points", "0 0 100 0 100 100 0 100 50 50"),
+            ("polygon", "points", "200 10 250 190 160 210"),
+            ("polygon", "points", "10 10 20 20 30 30 40 40 50 50 60 60"),
+            (
+                "polyline",
+                "points",
+                "0 40 40 40 40 80 80 80 80 120 120 120 120 160",
+            ),
+            (
+                "g",
+                "transform",
+                "matrix(0.70710678 0.70710678 -0.70710678 0.70710678 12 -4.97) rotate(45 12 12)",
+            ),
+            ("svg", "viewBox", "0 0 1024 1024"),
+            ("rect", "width", "100%"),
+            ("circle", "r", "4.5"),
+            ("animate", "values", "0;1;0;1;0;1;0;1;0;1;0;1;0"),
+            ("animatetransform", "values", "0 12 12;360 12 12"),
+            ("animate", "keySplines", "0.4 0 0.2 1;0.4 0 0.2 1"),
+            ("animate", "keyTimes", "0;0.5;1"),
+            ("animate", "from", "M0 0L10 10"),
+            ("path", "stroke-dasharray", "4 4 4 4 4 4 4 4 4 4 4 4 4 4"),
+            ("path", "d", "  m1-2.5.5.5L3e2,4E-1z"),
+            ("rect", "x", "-12.5px"),
+            (
+                "g",
+                "transform",
+                "translate(10,20) scale(2) rotate(45 12 12) skewX(-3)",
+            ),
+            ("animate", "values", "M0 0L1 1;M0 0L2 2"),
+            ("stop", "offset", "50%"),
+        ] {
+            assert_eq!(attributes_of(tag, name, value), value, "{tag} {name}");
+        }
+        // Anything but geometry in such an attribute gets the text pass, as
+        // before; so do the same attributes on an element that is no SVG shape.
+        for (tag, name, value) in [
+            ("path", "d", "api_key=Zx81Kq0Pw2SECRET"),
+            ("g", "transform", "token=Zx81Kq0Pw2SECRET"),
+            ("path", "d", "hunter22"),
+            ("div", "values", "4111 1111 1111 1111"),
+            ("input", "d", "4111 1111 1111 1111"),
+            ("path", "data-card", "4111 1111 1111 1111"),
+            // Not by the grammar: no `M` first, a letter no command is, a
+            // transform with the wrong number of numbers or another name.
+            ("path", "d", "tea2025"),
+            ("path", "d", "Mast3r"),
+            ("path", "d", "4.111e1111 1111"),
+            ("g", "transform", "matrix(4111111111111111)"),
+            ("g", "transform", "skewX(4111 1111 1111 1111)"),
+            ("g", "transform", "translatetranslate(1)"),
+            ("g", "transform", "rotatescale"),
+            ("animate", "values", "hunter22;hunter22"),
+            ("set", "to", "Zz"),
+            ("rect", "width", "12parsecs"),
+        ] {
+            let out = attributes_of(tag, name, value);
+            // Exactly the text pass, as an element that is no SVG shape gets.
+            assert_eq!(out, attributes_of("div", name, value), "{tag} {name}={value}");
+            let kept = [
+                "Mast3r",
+                "4.111e1111 1111",
+                "translatetranslate(1)",
+                "rotatescale",
+                "Zz",
+                "12parsecs",
+            ];
+            if !kept.contains(&value) {
+                assert_ne!(out, value, "{tag} {name}={value}");
+            }
+        }
+    }
 
     impl Redactor {
         /// [`Redactor::redact_css`] as it was before it stopped rebuilding

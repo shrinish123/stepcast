@@ -15,6 +15,15 @@
 //!   `ANIMEXTS1.0` loop count.
 //! - WebP keeps `VP8X`, `VP8 `, `VP8L`, `ALPH`, `ANIM` and `ANMF`, a frame
 //!   with only its header and image chunks.
+//! - AVIF (a still image) is kept only if every box in it is one that draws
+//!   it: at the top `ftyp`, `meta` and `mdat` (`free` and `skip` are kept
+//!   zeroed); in `meta` only `hdlr` (a `pict` handler, its name zeroed),
+//!   `pitm`, `iloc`, `iinf`, `iref`, `iprp` and `idat`; items only of types
+//!   `av01`, `grid`, `iden` and `iovl` (their names zeroed); properties only
+//!   `ispe`, `pixi`, `av1C`, `colr` as `nclx`, `pasp`, `clap`, `irot`,
+//!   `imir`, an alpha `auxC`, `a1op`, `lsel`, `a1lx`, `clli` and `mdcv`.
+//!   Bytes are zeroed in place, as the item locations are offsets into the
+//!   file. Anything else, or one that does not read as such, is dropped.
 //!
 //! No colour profile is kept (ICC profiles hold text of their own): a
 //! wide-gamut image may show its colours a little off, as sRGB.
@@ -30,6 +39,7 @@ pub(super) fn without_metadata(bytes: &[u8], mime: &str) -> Option<Vec<u8>> {
         "image/jpeg" => jpeg(bytes),
         "image/gif" => gif(bytes),
         "image/webp" => webp(bytes),
+        "image/avif" => avif(bytes),
         _ => None,
     }
 }
@@ -483,6 +493,316 @@ fn webp(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// A box of an ISO base media file (AVIF): its type, and where its body is.
+struct IsoBox {
+    kind: [u8; 4],
+    body: std::ops::Range<usize>,
+}
+
+/// The boxes in `range` of `bytes`, or `None` when they do not read as
+/// boxes to its end.
+fn boxes_in(bytes: &[u8], range: std::ops::Range<usize>) -> Option<Vec<IsoBox>> {
+    if range.start > range.end || range.end > bytes.len() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut i = range.start;
+    while i < range.end {
+        let size = u64::from(u32::from_be_bytes(bytes.get(i..i + 4)?.try_into().ok()?));
+        let kind: [u8; 4] = bytes.get(i + 4..i + 8)?.try_into().ok()?;
+        let (header, size) = match size {
+            0 => (8, (range.end - i) as u64),
+            1 => (16, u64::from_be_bytes(bytes.get(i + 8..i + 16)?.try_into().ok()?)),
+            size => (8, size),
+        };
+        let end = i.checked_add(usize::try_from(size).ok()?)?;
+        if size < header as u64 || end > range.end {
+            return None;
+        }
+        out.push(IsoBox {
+            kind,
+            body: i + header..end,
+        });
+        i = end;
+    }
+    Some(out)
+}
+
+/// The properties an AVIF may hold, all of them numbers that draw it, and
+/// the size of each body: `None` for `pixi`, whose size its channels give
+/// (`colr` and `auxC` are checked apart).
+const AVIF_PROPERTIES: [(&[u8; 4], Option<usize>); 11] = [
+    (b"ispe", Some(12)),
+    (b"pixi", None),
+    (b"av1C", Some(4)),
+    (b"pasp", Some(8)),
+    (b"clap", Some(32)),
+    (b"irot", Some(1)),
+    (b"imir", Some(1)),
+    (b"a1op", Some(1)),
+    (b"lsel", Some(2)),
+    (b"clli", Some(4)),
+    (b"mdcv", Some(24)),
+];
+
+/// The auxiliary images an AVIF may name (`auxC`): its alpha plane.
+const AVIF_ALPHA: [&[u8]; 2] = [
+    b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha",
+    b"urn:mpeg:hevc:2015:auxid:1",
+];
+
+/// The references between items an AVIF may hold: an alpha plane, the
+/// tiles of a grid, a premultiplied image.
+const AVIF_REFERENCES: [&[u8; 4]; 3] = [b"auxl", b"dimg", b"prem"];
+
+/// A big-endian number of `size` bytes (0, 2, 4 or 8) at `at`.
+fn number_at(bytes: &[u8], at: usize, size: usize) -> Option<u64> {
+    let field = bytes.get(at..at.checked_add(size)?)?;
+    Some(field.iter().fold(0u64, |n, &b| (n << 8) | u64::from(b)))
+}
+
+/// Where an AVIF's items are (`iloc`): `(item, construction method, offset,
+/// length)` of each extent, offsets as the file (method 0) or `idat`
+/// (method 1) counts them. `None` when it does not read as such to its end,
+/// or names another file or an extent to the end of one.
+fn avif_extents(bytes: &[u8], body: std::ops::Range<usize>) -> Option<Vec<(u64, u16, u64, u64)>> {
+    let b = &bytes[body];
+    let version = *b.first()?;
+    if version > 2 {
+        return None;
+    }
+    let sizes = *b.get(4)?;
+    let (offset_size, length_size) = (usize::from(sizes >> 4), usize::from(sizes & 15));
+    let more = *b.get(5)?;
+    let (base_size, index_size) = (
+        usize::from(more >> 4),
+        if version == 0 { 0 } else { usize::from(more & 15) },
+    );
+    if [offset_size, length_size, base_size, index_size]
+        .iter()
+        .any(|s| !matches!(s, 0 | 4 | 8))
+    {
+        return None;
+    }
+    let id_size = if version == 2 { 4 } else { 2 };
+    let mut at = 6;
+    let items = number_at(b, at, id_size)?;
+    at += id_size;
+    let mut extents = Vec::new();
+    for _ in 0..items {
+        let item = number_at(b, at, id_size)?;
+        at += id_size;
+        let method = if version == 0 {
+            0
+        } else {
+            let method = number_at(b, at, 2)? as u16 & 15;
+            at += 2;
+            method
+        };
+        if method > 1 || number_at(b, at, 2)? != 0 {
+            return None;
+        }
+        at += 2;
+        let base = number_at(b, at, base_size)?;
+        at += base_size;
+        let count = number_at(b, at, 2)?;
+        at += 2;
+        for _ in 0..count {
+            at += index_size;
+            let offset = number_at(b, at, offset_size)?;
+            at += offset_size;
+            let length = number_at(b, at, length_size)?;
+            at += length_size;
+            if length == 0 {
+                return None;
+            }
+            extents.push((item, method, base.checked_add(offset)?, length));
+        }
+    }
+    (at == b.len()).then_some(extents)
+}
+
+/// `out[range]` zeroed but where `kept` (ranges of the file) covers it.
+fn zero_outside(out: &mut [u8], range: std::ops::Range<usize>, kept: &[std::ops::Range<usize>]) {
+    for i in range {
+        if !kept.iter().any(|k| k.contains(&i)) {
+            out[i] = 0;
+        }
+    }
+}
+
+/// `bytes` of a still AVIF image with what is not the picture zeroed, if
+/// every box in it is one that draws it; `None` otherwise (see the module
+/// docs).
+fn avif(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut out = bytes.to_vec();
+    let top = boxes_in(bytes, 0..bytes.len())?;
+    let ftyp = top.first()?;
+    if &ftyp.kind != b"ftyp" || !bytes[ftyp.body.clone()].chunks(4).any(|brand| brand == b"avif") {
+        return None;
+    }
+    let mut meta = None;
+    let mut mdats = Vec::new();
+    for each in &top[1..] {
+        match &each.kind {
+            b"mdat" => mdats.push(each.body.clone()),
+            b"free" | b"skip" => out[each.body.clone()].fill(0),
+            b"meta" if meta.is_none() => meta = Some(avif_meta(bytes, &mut out, each.body.clone())?),
+            _ => return None,
+        }
+    }
+    let (extents, idat) = meta?;
+    // What the items' extents do not cover is zeroed: in `mdat`, by the
+    // file's offsets; in `idat`, by its own.
+    let mut in_file = Vec::new();
+    let mut in_idat = Vec::new();
+    for (_, method, offset, length) in extents {
+        let start = usize::try_from(offset).ok()?;
+        let end = start.checked_add(usize::try_from(length).ok()?)?;
+        match (method, &idat) {
+            (0, _) if mdats.iter().any(|m| m.start <= start && end <= m.end) => in_file.push(start..end),
+            (1, Some(idat)) if end <= idat.len() => in_idat.push(idat.start + start..idat.start + end),
+            _ => return None,
+        }
+    }
+    for mdat in mdats {
+        zero_outside(&mut out, mdat, &in_file);
+    }
+    if let Some(idat) = idat {
+        zero_outside(&mut out, idat, &in_idat);
+    }
+    Some(out)
+}
+
+/// The `meta` box of an AVIF, whose body is `body`, checked, its names
+/// zeroed in `out`: the extents of its items, and where its `idat` is.
+#[allow(clippy::type_complexity)]
+fn avif_meta(
+    bytes: &[u8],
+    out: &mut [u8],
+    body: std::ops::Range<usize>,
+) -> Option<(Vec<(u64, u16, u64, u64)>, Option<std::ops::Range<usize>>)> {
+    let mut extents = None;
+    let mut idat = None;
+    // The items `iinf` names: an extent of any other is not the picture's.
+    let mut items = Vec::new();
+    // A full box: its version and flags first.
+    for child in boxes_in(bytes, body.start.checked_add(4)?..body.end)? {
+        let b = child.body.clone();
+        let len = b.len();
+        match &child.kind {
+            b"pitm" => {
+                if len != if *bytes.get(b.start)? == 0 { 6 } else { 8 } {
+                    return None;
+                }
+            }
+            b"iloc" if extents.is_none() => extents = Some(avif_extents(bytes, b)?),
+            b"idat" if idat.is_none() => idat = Some(b),
+            b"iref" => {
+                // Version and flags, then references from one item to others.
+                let id_size = if *bytes.get(b.start)? == 0 { 2 } else { 4 };
+                for reference in boxes_in(bytes, b.start + 4..b.end)? {
+                    let r = reference.body.clone();
+                    let count = usize::try_from(number_at(bytes, r.start + id_size, 2)?).ok()?;
+                    if !AVIF_REFERENCES.contains(&&reference.kind) || r.len() != id_size + 2 + count * id_size
+                    {
+                        return None;
+                    }
+                }
+            }
+            b"hdlr" => {
+                // Version and flags, pre_defined, handler_type, three reserved words, then a name.
+                if bytes.get(b.start + 8..b.start + 12)? != b"pict" || len < 24 {
+                    return None;
+                }
+                out[b.start + 24..b.end].fill(0);
+            }
+            b"iinf" => {
+                let skip = if *bytes.get(b.start)? == 0 { 6 } else { 8 };
+                for entry in boxes_in(bytes, b.start + skip..b.end)? {
+                    let e = entry.body.clone();
+                    let version = *bytes.get(e.start)?;
+                    if &entry.kind != b"infe" || !(2..=3).contains(&version) {
+                        return None;
+                    }
+                    // Version and flags, the item's id (2 or 4 bytes), protection, type, then a name.
+                    let id_size = if version == 2 { 2 } else { 4 };
+                    items.push(number_at(bytes, e.start + 4, id_size)?);
+                    let at = e.start + 4 + id_size + 2;
+                    if !matches!(bytes.get(at..at + 4)?, b"av01" | b"grid" | b"iden" | b"iovl") {
+                        return None;
+                    }
+                    out[at + 4..e.end].fill(0);
+                }
+            }
+            b"iprp" => {
+                for part in boxes_in(bytes, b)? {
+                    match &part.kind {
+                        b"ipma" => avif_associations(bytes, part.body.clone())?,
+                        b"ipco" => {
+                            for property in boxes_in(bytes, part.body.clone())? {
+                                avif_property(bytes, out, &property)?;
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    let extents = extents?;
+    if !extents.iter().all(|(item, ..)| items.contains(item)) {
+        return None;
+    }
+    Some((extents, idat))
+}
+
+/// An item property of an AVIF (in `ipco`), checked by its kind and size;
+/// an `auxC`'s subtype zeroed in `out`.
+fn avif_property(bytes: &[u8], out: &mut [u8], property: &IsoBox) -> Option<()> {
+    let p = property.body.clone();
+    let len = p.len();
+    match &property.kind {
+        b"pixi" => (len == 5 + usize::from(*bytes.get(p.start + 4)?)).then_some(()),
+        b"a1lx" => {
+            // One flags byte, then three sizes of 2 or 4 bytes.
+            let wide = bytes.get(p.start)? & 1 == 1;
+            (len == if wide { 13 } else { 7 }).then_some(())
+        }
+        b"colr" => (len == 11 && bytes[p].starts_with(b"nclx")).then_some(()),
+        b"auxC" => {
+            // Version and flags, then the type and its NUL.
+            let rest = bytes.get(p.start + 4..p.end)?;
+            let end = rest.iter().position(|&c| c == 0)?;
+            if !AVIF_ALPHA.contains(&&rest[..end]) {
+                return None;
+            }
+            out[p.start + 4 + end..p.end].fill(0);
+            Some(())
+        }
+        kind => AVIF_PROPERTIES
+            .iter()
+            .find(|(known, _)| *known == kind)
+            .and_then(|(_, size)| (Some(len) == *size).then_some(())),
+    }
+}
+
+/// The associations of items with properties (`ipma`), read to their end.
+fn avif_associations(bytes: &[u8], body: std::ops::Range<usize>) -> Option<()> {
+    let b = &bytes[body];
+    let version = *b.first()?;
+    let wide = b.get(3)? & 1 == 1;
+    let id_size = if version == 0 { 2 } else { 4 };
+    let mut at = 8;
+    for _ in 0..number_at(b, 4, 4)? {
+        at += id_size;
+        let count = usize::from(*b.get(at)?);
+        at += 1 + count * if wide { 2 } else { 1 };
+    }
+    (at == b.len()).then_some(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -762,9 +1082,259 @@ mod tests {
         assert!(!out.windows(6).any(|w| w == [7; 6] || w == [8; 6]));
     }
 
+    /// An ISO base media box of `kind` holding `body`.
+    fn iso_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// A still AVIF with items of `types` (each named `name`), the
+    /// properties `properties`, and the boxes `in_meta` and `at_top` too.
+    const PICTURE: &[u8] = b"\x12\0\x0a\x0aPICTURE";
+
+    fn avif_with(
+        types: &[&[u8; 4]],
+        name: &[u8],
+        properties: &[Vec<u8>],
+        in_meta: &[Vec<u8>],
+        at_top: &[Vec<u8>],
+    ) -> Vec<u8> {
+        // Built once to find where `mdat`'s picture lands, then with it.
+        let first = avif_at(0, types, name, properties, in_meta, at_top);
+        let offset = first.len() - PICTURE.len();
+        avif_at(offset as u32, types, name, properties, in_meta, at_top)
+    }
+
+    fn avif_at(
+        mdat_offset: u32,
+        types: &[&[u8; 4]],
+        name: &[u8],
+        properties: &[Vec<u8>],
+        in_meta: &[Vec<u8>],
+        at_top: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let mut infes = Vec::new();
+        for (id, kind) in types.iter().enumerate() {
+            let mut body = vec![2, 0, 0, 0];
+            body.extend_from_slice(&(id as u16 + 1).to_be_bytes());
+            body.extend_from_slice(&[0, 0]);
+            body.extend_from_slice(*kind);
+            body.extend_from_slice(name);
+            body.push(0);
+            infes.extend(iso_box(b"infe", &body));
+        }
+        let mut iinf = vec![0, 0, 0, 0];
+        iinf.extend_from_slice(&(types.len() as u16).to_be_bytes());
+        iinf.extend(infes);
+        let mut hdlr = vec![0; 8];
+        hdlr.extend_from_slice(b"pict");
+        hdlr.extend_from_slice(&[0; 12]);
+        hdlr.extend_from_slice(name);
+        hdlr.push(0);
+        let mut meta = vec![0, 0, 0, 0];
+        meta.extend(iso_box(b"hdlr", &hdlr));
+        meta.extend(iso_box(b"pitm", &[0, 0, 0, 0, 0, 1]));
+        // One extent of 4-byte offset and length: the picture in `mdat`, set below.
+        let mut iloc = vec![0, 0, 0, 0, 0x44, 0x00, 0, 1, 0, 1, 0, 0, 0, 1];
+        iloc.extend_from_slice(&mdat_offset.to_be_bytes());
+        iloc.extend_from_slice(&(PICTURE.len() as u32).to_be_bytes());
+        meta.extend(iso_box(b"iloc", &iloc));
+        meta.extend(iso_box(b"iinf", &iinf));
+        let mut ipco = Vec::new();
+        for property in properties {
+            ipco.extend_from_slice(property);
+        }
+        let mut iprp = iso_box(b"ipco", &ipco);
+        iprp.extend(iso_box(b"ipma", &[0, 0, 0, 0, 0, 0, 0, 0]));
+        meta.extend(iso_box(b"iprp", &iprp));
+        for extra in in_meta {
+            meta.extend_from_slice(extra);
+        }
+        let mut file = iso_box(b"ftyp", b"avif\0\0\0\0avifmif1miaf");
+        file.extend(iso_box(b"meta", &meta));
+        for extra in at_top {
+            file.extend_from_slice(extra);
+        }
+        file.extend(iso_box(b"mdat", PICTURE));
+        file
+    }
+
+    fn avif_file(types: &[&[u8; 4]], colr: Option<&[u8]>) -> Vec<u8> {
+        let properties: Vec<Vec<u8>> = colr.map(|colr| iso_box(b"colr", colr)).into_iter().collect();
+        avif_with(types, b"", &properties, &[], &[])
+    }
+
     #[test]
-    fn avif_and_ico_are_not_kept() {
-        assert_eq!(without_metadata(b"\0\0\0\x20ftypavif", "image/avif"), None);
+    fn a_still_avif_with_only_its_picture_is_kept_and_any_other_is_not() {
+        let nclx = iso_box(b"colr", b"nclx\0\x01\0\x0d\0\x06\x80");
+        let alpha = iso_box(b"auxC", b"\0\0\0\0urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\0");
+        let properties = [
+            iso_box(b"ispe", &[0; 12]),
+            iso_box(b"pixi", &[0, 0, 0, 0, 3, 8, 8, 8]),
+            iso_box(b"av1C", &[0x81, 0, 0, 0]),
+            nclx.clone(),
+            alpha,
+        ];
+        let plain = avif_with(
+            &[b"av01", b"av01", b"grid"],
+            b"",
+            &properties,
+            &[iso_box(b"idat", &[0, 0, 0, 0])],
+            &[],
+        );
+        assert_eq!(
+            without_metadata(&plain, "image/avif").as_deref(),
+            Some(&plain[..])
+        );
+        // What no item's extent covers, in `idat` or an `mdat`, is zeroed.
+        let spare = avif_with(
+            &[b"av01"],
+            b"",
+            &[],
+            &[iso_box(b"idat", b"SECRETIDAT1")],
+            &[iso_box(b"mdat", b"SECRETMDAT1")],
+        );
+        let out = without_metadata(&spare, "image/avif").unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(!text.contains("SECRET") && text.contains("PICTURE"), "{text}");
+        // Names, and free space, are kept zeroed, in place.
+        let named = avif_with(
+            &[b"av01"],
+            b"SECRETNAME1",
+            std::slice::from_ref(&nclx),
+            &[],
+            &[iso_box(b"free", b"SECRETFREE1"), iso_box(b"skip", b"SECRETSKIP1")],
+        );
+        let out = without_metadata(&named, "image/avif").unwrap();
+        assert_eq!(out.len(), named.len());
+        let text = String::from_utf8_lossy(&out);
+        assert!(!text.contains("SECRET"), "{text}");
+        // Anything else is dropped, a box at a time.
+        let drop =
+            |name: &str, file: Vec<u8>| assert_eq!(without_metadata(&file, "image/avif"), None, "{name}");
+        drop("EXIF item", avif_file(&[b"av01", b"Exif"], None));
+        drop("XMP item", avif_file(&[b"av01", b"mime"], None));
+        drop("uri item", avif_file(&[b"av01", b"uri "], None));
+        drop("JPEG thumbnail item", avif_file(&[b"av01", b"jpeg"], None));
+        drop("ICC profile", avif_file(&[b"av01"], Some(b"profSECRETICC")));
+        drop("ICC profile, rICC", avif_file(&[b"av01"], Some(b"rICCSECRETICC")));
+        for (name, kind) in [
+            ("xml", b"xml "),
+            ("bxml", b"bxml"),
+            ("dinf", b"dinf"),
+            ("uuid in meta", b"uuid"),
+        ] {
+            drop(
+                name,
+                avif_with(
+                    &[b"av01"],
+                    b"",
+                    &[],
+                    &[iso_box(kind, b"\0\0\0\0<x:xmpmeta>SECRET")],
+                    &[],
+                ),
+            );
+        }
+        for (name, kind) in [
+            ("udta", b"udta"),
+            ("uuid", b"uuid"),
+            ("idat at the top", b"idat"),
+            ("moov", b"moov"),
+        ] {
+            drop(
+                name,
+                avif_with(&[b"av01"], b"", &[], &[], &[iso_box(kind, b"SECRET")]),
+            );
+        }
+        for (name, kind) in [("udes", b"udes"), ("uuid property", b"uuid")] {
+            drop(
+                name,
+                avif_with(&[b"av01"], b"", &[iso_box(kind, b"\0\0\0\0SECRET\0")], &[], &[]),
+            );
+        }
+        drop(
+            "another auxiliary image",
+            avif_with(
+                &[b"av01"],
+                b"",
+                &[iso_box(b"auxC", b"\0\0\0\0urn:secret:depth\0")],
+                &[],
+                &[],
+            ),
+        );
+        // A box or property of a size other than its own, or a reference
+        // of another kind (a thumbnail, a description).
+        drop(
+            "ispe too long",
+            avif_with(&[b"av01"], b"", &[iso_box(b"ispe", &[0; 13])], &[], &[]),
+        );
+        drop(
+            "av1C with OBUs",
+            avif_with(
+                &[b"av01"],
+                b"",
+                &[iso_box(b"av1C", b"\x81\0\0\0SECRET")],
+                &[],
+                &[],
+            ),
+        );
+        drop(
+            "colr too long",
+            avif_with(
+                &[b"av01"],
+                b"",
+                &[iso_box(b"colr", b"nclx\0\x01\0\x0d\0\x06\x80SECRET")],
+                &[],
+                &[],
+            ),
+        );
+        drop(
+            "pitm too long",
+            avif_with(
+                &[b"av01"],
+                b"",
+                &[],
+                &[iso_box(b"pitm", b"\0\0\0\0\0\x01SECRET")],
+                &[],
+            ),
+        );
+        for kind in [b"thmb", b"cdsc"] {
+            let mut iref = vec![0, 0, 0, 0];
+            iref.extend(iso_box(kind, &[0, 2, 0, 1, 0, 1]));
+            drop(
+                "reference",
+                avif_with(&[b"av01"], b"", &[], &[iso_box(b"iref", &iref)], &[]),
+            );
+        }
+        let mut iref = vec![0, 0, 0, 0];
+        iref.extend(iso_box(b"auxl", &[0, 2, 0, 1, 0, 1, b'S', b'E']));
+        drop(
+            "reference too long",
+            avif_with(&[b"av01"], b"", &[], &[iso_box(b"iref", &iref)], &[]),
+        );
+        let mut iref = vec![0, 0, 0, 0];
+        iref.extend(iso_box(b"auxl", &[0, 2, 0, 1, 0, 1]));
+        assert!(
+            without_metadata(
+                &avif_with(&[b"av01", b"av01"], b"", &[], &[iso_box(b"iref", &iref)], &[]),
+                "image/avif"
+            )
+            .is_some()
+        );
+        // An extent of an item `iinf` does not name keeps nothing.
+        drop("an unnamed item's extent", avif_with(&[], b"", &[], &[], &[]));
+        // Something after the image, or a box cut short.
+        let mut trailing = plain.clone();
+        trailing.extend(iso_box(b"uuid", b"SECRET"));
+        drop("trailing uuid", trailing);
+        drop("cut short", plain[..plain.len() - 3].to_vec());
+        drop("only a header", b"\0\0\0\x20ftypavif".to_vec());
+    }
+
+    #[test]
+    fn ico_is_not_kept() {
         assert_eq!(without_metadata(b"\0\0\x01\0\x01\0", "image/x-icon"), None);
     }
 

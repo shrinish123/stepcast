@@ -53,6 +53,7 @@ function play(events, hooks = null) {
     const parts = new Map([
       ...(hooks?.stage ? [['.replay-stage', hooks.stage]] : []),
       ...(hooks?.speed ? [['.replay-speed', hooks.speed]] : []),
+      ...(hooks?.seek ? [['.replay-seek', hooks.seek]] : []),
     ]);
     const panel = {
       dataset: { start: '0', ...(hooks?.end ? { end: String(hooks.end) } : {}) },
@@ -299,6 +300,41 @@ test('the player runs to the end of the recording, past the replay\'s last chang
   // Already reaching the end: nothing added.
   const same = await play([meta], { end: 500 });
   assert.equal(same.length, 1);
+});
+
+test('a page too large to record shows as such, not as the page before it', async () => {
+  const flags = new Set();
+  const stage = {
+    style: {},
+    dataset: {},
+    clientWidth: 640,
+    clientHeight: 0,
+    querySelector: () => null,
+    append() {},
+    toggleAttribute: (name, on) => (on ? flags.add(name) : flags.delete(name)),
+  };
+  const listeners = {};
+  const seek = { value: '0', addEventListener: (type, handler) => (listeners[type] = handler), setAttribute() {} };
+  const hooks = { stage, seek };
+  const meta = { type: 4, data: { href: 'https://app.test/', width: 800, height: 600 }, timestamp: 0 };
+  const snapshot = { type: 2, data: { node: { type: 0, id: 1, childNodes: [] } }, timestamp: 0 };
+  const tooLarge = { type: 5, timestamp: 1, data: { tag: 'stepcast-too-large', payload: { units: 17_000_000 } } };
+  // A recording that starts on a page too large to record: labelled from the start.
+  const first = { stage: { ...stage, dataset: {}, toggleAttribute() {} }, seek: { ...seek, addEventListener() {} } };
+  await play([{ ...meta, timestamp: 0 }, { ...tooLarge, timestamp: 0.5 }, { ...snapshot, timestamp: 1 }], first);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.match(first.stage.dataset.stoppedLabel ?? '', /too large to replay/, 'at load');
+  await play([meta, snapshot, tooLarge], hooks);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(stage.dataset.stoppedLabel, undefined, 'the first page is shown');
+  seek.value = '1';
+  listeners.input();
+  assert.equal(stage.dataset.stoppedLabel, 'This page was too large to replay.', 'no video or screenshots to name');
+  assert.equal(flags.has('data-too-large'), true, 'the page rrweb shows then is hidden');
+  seek.value = '0';
+  listeners.input();
+  assert.equal(stage.dataset.stoppedLabel, undefined);
+  assert.equal(flags.has('data-too-large'), false);
 });
 
 test('the speed button steps through 1×, 2×, 4× and 8×, then back to 1×', async () => {

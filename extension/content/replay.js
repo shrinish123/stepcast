@@ -29,11 +29,12 @@
 //
 // This runs in the extension's isolated world, so the page can neither see
 // nor feed the recorder, and the recorder changes nothing the page sees. The
-// cost: rrweb cannot see stylesheet rules that page scripts insert through
-// the CSSOM (insertRule, as CSS-in-JS libraries do in production), since
-// its hooks live in this world. The style watcher below finds such changes in
-// the page's stylesheets and adds them to the replay itself, as far as a
-// change in a stylesheet's number of top-level rules shows them.
+// cost: rrweb cannot see what page scripts change in stylesheets through
+// the CSSOM (insertRule, as CSS-in-JS libraries do in production, and
+// adoptedStyleSheets), since its hooks live in this world. The style watcher
+// below finds such changes, in the document and its open shadow roots, and
+// adds them to the replay itself, as far as a change in a stylesheet's
+// top-level rules shows them.
 //
 // The images, fonts and stylesheets the page shows from elsewhere are added
 // to the replay as data by content/replay-assets.js, injected before this.
@@ -91,8 +92,17 @@
    * document's recording: it would make a message too large to pass on.
    */
   const MAX_EVENT_UNITS = 8 * 1024 * 1024;
+  /** The tag of the custom event that stands for a page too large to record. src/redact/replay.rs keeps it. */
+  const TOO_LARGE_TAG = 'stepcast-too-large';
   /** How often the style watcher looks at the page's stylesheets. */
   const STYLE_CHECK_MS = 2000;
+  /** Shadow roots the style watcher looks in, at most. */
+  const MAX_STYLE_ROOTS = 500;
+  /**
+   * The first number the style watcher gives a constructed stylesheet it
+   * adopts again: far above rrweb's own, which count from 1 in a document.
+   */
+  const FIRST_STYLE_ID = 1_000_000;
 
   const OPTIONS = {
     maskAllInputs: true,
@@ -240,13 +250,23 @@
       return;
     }
     if (units > MAX_EVENT_UNITS) {
+      // A page too large to record says so in its place, so the replay does
+      // not go on showing the page before as if it were this one.
+      if (event?.type === FULL_SNAPSHOT) {
+        queue.push({ type: CUSTOM, data: { tag: TOO_LARGE_TAG, payload: { units } }, timestamp: event.timestamp ?? Date.now() });
+        flush();
+      }
       stop();
       return;
     }
     queue.push(event);
     queuedUnits += units;
-    if (event.type === FULL_SNAPSHOT) styles.reset();
-    else if (event.type === INCREMENTAL_SNAPSHOT && event.data?.source === MUTATION) styles.noteAdded(event.data.adds);
+    if (event.type === FULL_SNAPSHOT) {
+      styles.reset();
+      styles.noteSnapshot(event.data?.node);
+    } else if (event.type === INCREMENTAL_SNAPSHOT && event.data?.source === MUTATION) {
+      styles.noteAdded(event.data.adds);
+    }
     try {
       assets?.scan(event);
     } catch {
@@ -305,25 +325,56 @@
   }
 
   /**
-   * Finds rules that page scripts inserted into or deleted from the page's
-   * stylesheets, which rrweb in this world does not see, and adds them to
-   * the replay as rrweb's own stylesheet rule events. Each stylesheet's
-   * rules are noted as rrweb records them: all of them when it takes a full
-   * snapshot, and a `<style>` or `<link>` element's when a mutation adds it
-   * (rrweb hands its events over as it makes them, so the rules are the
-   * ones it wrote down). A stylesheet whose number of rules then changes is
-   * told apart from its note by the rules the two share at the start and
-   * the end. A stylesheet first seen otherwise (its element's text changed)
-   * is noted as it is then. Stylesheets of other origins cannot be read,
-   * and constructed ones (adoptedStyleSheets) have no node to name.
+   * Finds what page scripts changed in the page's stylesheets through the
+   * CSSOM, which rrweb in this world does not see, and adds it to the replay
+   * as rrweb's own events: rules inserted into or deleted from a stylesheet
+   * (CSS-in-JS libraries insert theirs into an empty <style>), in the
+   * document and in the open shadow roots rrweb records, and the
+   * constructed stylesheets a document or shadow root adopts
+   * (adoptedStyleSheets), adopted later or changed in place.
+   *
+   * Each stylesheet's rules are noted as rrweb records them: all of them
+   * when it takes a full snapshot, and a `<style>` or `<link>` element's or a
+   * shadow root's when a mutation adds it (rrweb hands its events over as it
+   * makes them, so the rules are the ones it wrote down). A stylesheet whose
+   * number of rules, or first or last rule, then changes is told apart from
+   * its note by the rules the two share at the start and the end. A
+   * stylesheet first seen otherwise (its element's text changed) is noted
+   * as it is then. Stylesheets of other origins cannot be read, and a rule
+   * changed inside an @media block is not seen.
+   *
+   * rrweb names the constructed stylesheets it saw by numbers this world
+   * cannot read, so one that changes, and each adopted later, is adopted
+   * again under a number of this script's (from FIRST_STYLE_ID), with its
+   * rules, and changes from then on by that number.
    */
   const styles = {
     /** @type {WeakMap<CSSStyleSheet, string[]>} */
     noted: new WeakMap(),
+    /** The roots recorded: the document and open shadow roots, with rrweb's id of the document or the host. */
+    roots: new Map(),
+    /** The stylesheets each root adopted, as last seen. */
+    adopted: new WeakMap(),
+    /** The constructed stylesheets adopted again under this script's numbers. */
+    ours: new WeakMap(),
+    nextStyleId: FIRST_STYLE_ID,
 
     reset() {
       this.noted = new WeakMap();
-      for (const sheet of document.styleSheets) this.note(sheet);
+      this.roots = new Map();
+      this.adopted = new WeakMap();
+      this.ours = new WeakMap();
+      this.addRoot(document, record.mirror.getId(document));
+    },
+
+    /** A root rrweb recorded: its stylesheets and adopted ones, as they are now. */
+    addRoot(root, id) {
+      if (!root || (id < 0 && root !== document) || this.roots.has(root) || this.roots.size >= MAX_STYLE_ROOTS) return;
+      this.roots.set(root, id);
+      for (const sheet of root.styleSheets ?? []) this.note(sheet);
+      const adopted = adoptedOf(root);
+      this.adopted.set(root, adopted);
+      for (const sheet of adopted) this.note(sheet);
     },
 
     /** The rules of `sheet` as text, or null when they cannot be read. */
@@ -340,7 +391,18 @@
       if (rules) this.noted.set(sheet, rules);
     },
 
-    /** Notes the stylesheets of the elements a mutation added, at any depth. */
+    /** Whether `sheet` holds rules other than `before`, by their number and its first and last. */
+    changed(sheet, before) {
+      try {
+        const rules = sheet.cssRules;
+        if (rules.length !== before.length) return true;
+        return rules.length > 0 && (rules[0].cssText !== before[0] || rules[rules.length - 1].cssText !== before.at(-1));
+      } catch {
+        return false;
+      }
+    },
+
+    /** Notes the stylesheets of the elements a mutation added, at any depth, and the shadow roots among them. */
     noteAdded(adds) {
       const pending = Array.isArray(adds) ? adds.map((add) => add?.node) : [];
       while (pending.length > 0) {
@@ -350,49 +412,121 @@
           const sheet = record.mirror.getNode(node.id)?.sheet;
           if (sheet) this.note(sheet);
         }
+        if (node.isShadowHost) this.addRoot(record.mirror.getNode(node.id)?.shadowRoot, node.id);
         if (Array.isArray(node.childNodes)) pending.push(...node.childNodes);
       }
     },
 
+    /** Notes the shadow roots of a full snapshot. */
+    noteSnapshot(node) {
+      const pending = [node];
+      while (pending.length > 0) {
+        const each = pending.pop();
+        if (each?.type === ELEMENT_NODE && each.isShadowHost) this.addRoot(record.mirror.getNode(each.id)?.shadowRoot, each.id);
+        if (Array.isArray(each?.childNodes)) pending.push(...each.childNodes);
+      }
+    },
+
     check() {
-      for (const sheet of document.styleSheets) {
-        const before = this.noted.get(sheet);
-        if (!before) {
-          this.note(sheet);
+      for (const [root, id] of this.roots) {
+        // A component taken out of the page; one put back is noted again when rrweb adds it.
+        if (root !== document && !root.host?.isConnected) {
+          this.roots.delete(root);
           continue;
         }
-        if (before.length === safeLength(sheet)) continue;
+        for (const sheet of root.styleSheets ?? []) this.checkSheet(sheet);
+        if (id >= 0) this.checkAdopted(root, id);
+      }
+    },
+
+    /** A stylesheet of an element: the rules inserted and deleted since its note. */
+    checkSheet(sheet) {
+      const before = this.noted.get(sheet);
+      if (!before) {
+        this.note(sheet);
+        return;
+      }
+      if (!this.changed(sheet, before)) return;
+      const after = this.rules(sheet);
+      const id = sheet.ownerNode ? record.mirror.getId(sheet.ownerNode) : -1;
+      if (!after || id < 0) return;
+      this.noted.set(sheet, after);
+      // A rule's URLs are relative to its stylesheet.
+      this.emitChanges({ id }, before, after, sheet.href || document.baseURI);
+    },
+
+    /**
+     * The constructed stylesheets `root` adopts (rrweb's `id` for it): all
+     * of them adopted again when the list changed, or one of them that is
+     * not this script's changed; the rules inserted and deleted in one that is.
+     */
+    checkAdopted(root, id) {
+      const before = this.adopted.get(root) ?? [];
+      const now = adoptedOf(root);
+      let again = now.length !== before.length || now.some((sheet, i) => sheet !== before[i]);
+      const changes = [];
+      for (const sheet of now) {
+        const noted = this.noted.get(sheet);
+        if (!noted || !this.changed(sheet, noted)) continue;
         const after = this.rules(sheet);
-        const id = sheet.ownerNode ? record.mirror.getId(sheet.ownerNode) : -1;
-        if (!after || id < 0) continue;
+        if (!after) continue;
         this.noted.set(sheet, after);
-        const timestamp = Date.now();
-        for (const data of ruleChanges(id, before, after)) {
-          // A rule's URLs are relative to its stylesheet.
-          for (const add of data.adds ?? []) add.rule = absoluteCss(add.rule, sheet.href || document.baseURI);
-          onEvent({ type: INCREMENTAL_SNAPSHOT, data, timestamp });
+        const ours = this.ours.get(sheet);
+        if (ours === undefined) again = true;
+        else changes.push([ours, noted, after]);
+      }
+      if (again) {
+        this.adopted.set(root, now);
+        const styleIds = [];
+        const added = [];
+        for (const sheet of now) {
+          let styleId = this.ours.get(sheet);
+          if (styleId === undefined) {
+            const rules = this.noted.get(sheet) ?? this.rules(sheet);
+            if (!rules) continue;
+            this.noted.set(sheet, rules);
+            styleId = this.nextStyleId;
+            this.nextStyleId += 1;
+            this.ours.set(sheet, styleId);
+            added.push({ styleId, rules: rules.map((rule, index) => ({ rule: absoluteCss(rule), index })) });
+          }
+          styleIds.push(styleId);
         }
+        const data = { source: ADOPTED_STYLE_SHEET, id, styleIds };
+        if (added.length > 0) data.styles = added;
+        onEvent({ type: INCREMENTAL_SNAPSHOT, data, timestamp: Date.now() });
+      }
+      for (const [styleId, noted, after] of changes) this.emitChanges({ styleId }, noted, after, document.baseURI);
+    },
+
+    emitChanges(target, before, after, base) {
+      const timestamp = Date.now();
+      for (const data of ruleChanges(target, before, after)) {
+        for (const add of data.adds ?? []) add.rule = absoluteCss(add.rule, base);
+        onEvent({ type: INCREMENTAL_SNAPSHOT, data, timestamp });
       }
     },
   };
 
-  function safeLength(sheet) {
+  /** The stylesheets `root` adopts, as a plain array, or none. */
+  function adoptedOf(root) {
     try {
-      return sheet.cssRules.length;
+      return Array.from(root.adoptedStyleSheets ?? []);
     } catch {
-      return -1;
+      return [];
     }
   }
 
   /**
-   * The rules deleted from and inserted into a stylesheet that held `before`
-   * and now holds `after`: everything between the rules the two share at
-   * the start and at the end, as rrweb stylesheet rule events. rrweb's
-   * replayer applies an event's insertions before its deletions, so the
-   * deletions come in an event of their own, first; they run from the last,
-   * so each index still points at the rule meant.
+   * The rules deleted from and inserted into a stylesheet (`target` names
+   * it: rrweb's `id` of its element, or a constructed one's `styleId`) that
+   * held `before` and now holds `after`: everything between the rules the
+   * two share at the start and at the end, as rrweb stylesheet rule events.
+   * rrweb's replayer applies an event's insertions before its deletions, so
+   * the deletions come in an event of their own, first; they run from the
+   * last, so each index still points at the rule meant.
    */
-  function ruleChanges(id, before, after) {
+  function ruleChanges(target, before, after) {
     let start = 0;
     while (start < before.length && start < after.length && before[start] === after[start]) start += 1;
     let end = 0;
@@ -408,8 +542,8 @@
     const adds = [];
     for (let index = start; index < after.length - end; index += 1) adds.push({ rule: after[index], index });
     const changes = [];
-    if (removes.length > 0) changes.push({ source: STYLE_SHEET_RULE, id, removes });
-    if (adds.length > 0) changes.push({ source: STYLE_SHEET_RULE, id, adds });
+    if (removes.length > 0) changes.push({ source: STYLE_SHEET_RULE, ...target, removes });
+    if (adds.length > 0) changes.push({ source: STYLE_SHEET_RULE, ...target, adds });
     return changes;
   }
 

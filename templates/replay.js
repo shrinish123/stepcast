@@ -57,6 +57,8 @@
   // URL, made once: a page that uses an image a thousand times names it a
   // thousand times, and a data: URL there would copy the image each time.
   const ASSET_TAG = 'stepcast-asset';
+  // A page whose first snapshot was too large to send (content/replay.js).
+  const TOO_LARGE_TAG = 'stepcast-too-large';
   // A transparent pixel, for an image that did not come with the replay: an
   // empty box of its size rather than a broken image and its alt text.
   const BLANK_IMAGE = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
@@ -354,6 +356,30 @@
       mouseTail: false,
     });
     const { startTime, totalTime } = replayer.getMetaData();
+    // Where each page starts, in ms from the replay's start, and whether it
+    // was too large to record (content/replay.js says so in its place).
+    const pageStarts = events
+      .filter((event) => event?.type === 2 || (event?.type === 5 && event.data?.tag === TOO_LARGE_TAG))
+      .map((event) => ({ offset: Number(event.timestamp) - startTime, tooLarge: event.type === 5 }))
+      .sort((a, b) => a.offset - b.offset);
+    // What else in the report shows such a page.
+    const shownElsewhere = document.getElementById('video')
+      ? ' The video shows it.'
+      : document.querySelector?.('.shots-stage img')
+        ? ' The screenshots show it.'
+        : '';
+    const TOO_LARGE_LABEL = `This page was too large to replay.${shownElsewhere}`;
+    /** Whether the page at `offset` is one too large to record. */
+    const tooLargeAt = (offset) => {
+      // Before the first page starts (its meta event), rrweb shows the first
+      // snapshot it has: the first page's state stands.
+      let last = pageStarts[0] ?? null;
+      for (const page of pageStarts) {
+        if (page.offset > offset) break;
+        last = page;
+      }
+      return Boolean(last?.tooLarge);
+    };
     let viewport = { width: 0, height: 0 };
 
     // The recorded page keeps its own size, scaled down to fit the panel.
@@ -417,13 +443,18 @@
       }
       seek.setAttribute('aria-valuetext', format(at));
       clock.textContent = `${format(at)} / ${format(span)}`;
-      // Past the replay's end at its size limit, the page shown is stale.
+      // Past the replay's end at its size limit, the page shown is stale;
+      // so is the one before a page too large to record.
       const stopped = stoppedAt !== null && at > stoppedAt - recordingStart;
       if (stopped) {
         stage.dataset.stoppedLabel = `Replay stopped at ${format(stoppedAt - recordingStart)}`;
+      } else if (tooLargeAt(offset)) {
+        stage.dataset.stoppedLabel = TOO_LARGE_LABEL;
       } else {
         delete stage.dataset.stoppedLabel;
       }
+      // What rrweb shows then is another page: hidden, not dimmed.
+      stage.toggleAttribute?.('data-too-large', !stopped && tooLargeAt(offset));
     };
 
     const playing = () => replayer.isPlaying();

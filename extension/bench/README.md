@@ -59,6 +59,20 @@ Options:
   capture, then each stage of `src/screenshots.js`, in a worker, as wall
   time and as the CPU time of the processes doing it.
 
+- `node bench/replay-fidelity/run.js --ext DIR --host BIN --url URL --out DIR
+  [--limited] [--fixture]` records one page with the extension in `DIR` and
+  the host `BIN`, renders the report's replay at its end, and compares it
+  with a screenshot of the live page taken just before the recording
+  stopped: `result.json` (the share of pixels that differ, the assets the
+  replay carries and their size, the report's size), `live.png` and
+  `replay.png`. `--limited` records without the debugger (the copy of the
+  extension it runs is refused it). `node bench/replay-fidelity/server.js`
+  serves its fixture, a page on 127.0.0.1:8601 whose stylesheet, web font
+  and images come from localhost:8602 with no CORS headers, with CSS-in-JS
+  rules, adopted stylesheets and a shadow-DOM component, some of them
+  changed while it records (`--fixture` calls its `lateChanges()`); `FONT`
+  names a TrueType file for its web font.
+
 ## Scenarios
 
 Pages in `bench/pages/`, served from 127.0.0.1 with their API by

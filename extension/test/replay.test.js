@@ -177,15 +177,22 @@ test('a large batch goes out at once', () => {
   assert.equal(page.batches.length, 1);
 });
 
-test('a first snapshot too large to send ends the document recording', () => {
+test('a first snapshot too large to send ends the document recording, and says so in its place', () => {
   // rrweb emits the first snapshot before record() returns its stop function.
-  const huge = { type: 2, data: { node: { type: 0, id: 1, textContent: 'x'.repeat(9 * 1024 * 1024) } }, timestamp: 1 };
+  const huge = { type: 2, data: { node: { type: 0, id: 1, textContent: 'x'.repeat(9 * 1024 * 1024) } }, timestamp: 7 };
   const page = loadPage({ first: [huge] });
   assert.equal(page.record.running, false, "rrweb's own stop ran");
   assert.equal(page.record.stops, 1);
   page.tickStyles();
   page.tickFlush();
-  assert.equal(page.batches.length, 0);
+  assert.equal(page.batches.length, 1, 'one batch, sent at once');
+  const events = page.batches[0].events;
+  assert.equal(events.some((event) => JSON.stringify(event).length > 1024 * 1024), false, 'not the snapshot');
+  const marker = plain(events.at(-1));
+  assert.equal(marker.type, 5);
+  assert.equal(marker.data.tag, 'stepcast-too-large');
+  assert.equal(marker.timestamp, 7);
+  assert.ok(marker.data.payload.units > 9 * 1024 * 1024);
 });
 
 /** Whether `el` matches one of a list of attribute selectors such as `[role=textbox]` or `[data-stepcast-mask]`. */
@@ -451,6 +458,97 @@ test('a stylesheet a mutation adds is noted as rrweb recorded it', () => {
   page.tickFlush();
   const added = page.batches.at(-1).events.filter((event) => event.data.source === 8);
   assert.deepEqual(plain(added.map((event) => event.data)), [{ source: 8, id: 50, adds: [{ rule: '.later{}', index: 1 }] }]);
+});
+
+test('stylesheets adopted later, or changed in place, are adopted again under numbers of their own', () => {
+  const page = loadPage();
+  page.record.ids.set(page.document, 1);
+  const first = fakeSheet(null, ['.a{color:red}']);
+  page.document.adoptedStyleSheets = [first];
+  // rrweb recorded the first one in its snapshot, under a number this world cannot read.
+  page.record.emit({ type: 2, data: { node: { type: 0, id: 1, childNodes: [] } }, timestamp: 5 });
+  page.tickFlush();
+  page.tickStyles();
+  page.tickFlush();
+  const sent = page.batches.length;
+  assert.equal(page.batches.at(-1).events.some((event) => event.data?.source === 15), false, 'nothing changed yet');
+  // The page adopts another, as main-world code would, which rrweb's hook here does not see.
+  const late = fakeSheet(null, ['.late{outline:1px solid}']);
+  page.document.adoptedStyleSheets = [first, late];
+  page.tickStyles();
+  page.tickFlush();
+  assert.equal(page.batches.length, sent + 1);
+  const adopted = page.batches.at(-1).events.map((event) => event.data);
+  assert.deepEqual(plain(adopted), [
+    {
+      source: 15,
+      id: 1,
+      styleIds: [1_000_000, 1_000_001],
+      styles: [
+        { styleId: 1_000_000, rules: [{ rule: '.a{color:red}', index: 0 }] },
+        { styleId: 1_000_001, rules: [{ rule: '.late{outline:1px solid}', index: 0 }] },
+      ],
+    },
+  ]);
+  // From then on, a change in place goes by its number; one with the same number of rules is seen by its last.
+  first.rules.push('.b{}');
+  late.rules[0] = '.late{outline:2px solid}';
+  page.tickStyles();
+  page.tickFlush();
+  assert.deepEqual(plain(page.batches.at(-1).events.map((event) => event.data)), [
+    { source: 8, styleId: 1_000_000, adds: [{ rule: '.b{}', index: 1 }] },
+    { source: 8, styleId: 1_000_001, removes: [{ index: 0 }] },
+    { source: 8, styleId: 1_000_001, adds: [{ rule: '.late{outline:2px solid}', index: 0 }] },
+  ]);
+  // Dropped again: the list goes out once more, with no rules to send.
+  page.document.adoptedStyleSheets = [late];
+  page.tickStyles();
+  page.tickFlush();
+  assert.deepEqual(plain(page.batches.at(-1).events.map((event) => event.data)), [{ source: 15, id: 1, styleIds: [1_000_001] }]);
+});
+
+test('the stylesheets of shadow roots rrweb records are watched too, until their host leaves the page', () => {
+  const page = loadPage();
+  const host = { isConnected: true };
+  const styleNode = {};
+  const inner = fakeSheet(styleNode, ['.in{}']);
+  const adopted = fakeSheet(null, [':host{display:block}']);
+  host.shadowRoot = { host, styleSheets: [inner], adoptedStyleSheets: [adopted] };
+  page.record.ids.set(host, 7);
+  page.record.ids.set(styleNode, 8);
+  // A host in the snapshot, and its rules as rrweb recorded them.
+  page.record.emit({ type: 2, data: { node: { type: 0, id: 1, childNodes: [{ type: 2, id: 7, tagName: 'x-card', isShadowHost: true, childNodes: [] }] } }, timestamp: 5 });
+  page.tickFlush();
+  inner.rules.push('.in b{color:red}');
+  adopted.rules.push('.x{}');
+  page.tickStyles();
+  page.tickFlush();
+  assert.deepEqual(plain(page.batches.at(-1).events.map((event) => event.data)), [
+    { source: 8, id: 8, adds: [{ rule: '.in b{color:red}', index: 1 }] },
+    {
+      source: 15,
+      id: 7,
+      styleIds: [1_000_000],
+      styles: [{ styleId: 1_000_000, rules: [{ rule: ':host{display:block}', index: 0 }, { rule: '.x{}', index: 1 }] }],
+    },
+  ]);
+  // A host a mutation adds is watched from then on.
+  const later = { isConnected: true };
+  const laterSheet = fakeSheet(null, ['.l{}']);
+  later.shadowRoot = { host: later, styleSheets: [], adoptedStyleSheets: [] };
+  page.record.ids.set(later, 9);
+  page.record.emit({ type: 3, data: { source: 0, adds: [{ parentId: 1, nextId: null, node: { type: 2, id: 9, tagName: 'x-card', isShadowHost: true, childNodes: [] } }] }, timestamp: 6 });
+  later.shadowRoot.adoptedStyleSheets = [laterSheet];
+  page.tickStyles();
+  page.tickFlush();
+  assert.deepEqual(plain(page.batches.at(-1).events.filter((event) => event.data.source === 15).map((event) => event.data.id)), [9]);
+  // Gone from the page: no longer looked at.
+  host.isConnected = false;
+  inner.rules.push('.gone{}');
+  const sent = page.batches.length;
+  page.tickStyles();
+  page.tickFlush();
+  assert.equal(page.batches.length, sent);
 });
 
 test('stylesheets that cannot be read or have no recorded node are left alone', () => {

@@ -74,6 +74,9 @@ pub struct Packed {
     /// order recorded. The full snapshot each segment starts with counts as
     /// one, but for the first: it is the page as recording began.
     pub changes: Vec<Change>,
+    /// Pages too large to record, which the replay names in their place
+    /// (`stepcast-too-large`, from `extension/content/replay.js`).
+    pub too_large: usize,
 }
 
 impl Packed {
@@ -157,6 +160,10 @@ pub fn load(session_dir: &Path) -> Replay {
     }
 }
 
+/// rrweb's custom event, and the tag of the one for a page too large to record.
+const CUSTOM: u64 = 5;
+const TOO_LARGE: &[u8] = br#""tag":"stepcast-too-large""#;
+
 enum Packing {
     Done(Packed),
     /// Compressed, the replay reached at least this many bytes, past the limit.
@@ -172,6 +179,7 @@ fn pack(mut reader: impl BufRead, limit: usize) -> io::Result<Packing> {
     let (mut events, mut skipped) = (0, 0);
     let mut changes = Vec::new();
     let mut snapshots = 0;
+    let mut too_large = 0;
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -187,6 +195,9 @@ fn pack(mut reader: impl BufRead, limit: usize) -> io::Result<Packing> {
         match json::from_slice::<EventHead>(event) {
             Ok(head) => {
                 let change = head.change();
+                too_large += usize::from(
+                    head.kind == Some(CUSTOM) && event.windows(TOO_LARGE.len()).any(|w| w == TOO_LARGE),
+                );
                 let first_snapshot = head.kind == Some(FULL_SNAPSHOT) && {
                     snapshots += 1;
                     snapshots == 1
@@ -223,6 +234,7 @@ fn pack(mut reader: impl BufRead, limit: usize) -> io::Result<Packing> {
         events,
         skipped,
         changes,
+        too_large,
     }))
 }
 
@@ -263,6 +275,14 @@ mod tests {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
         );
+    }
+
+    #[test]
+    fn pages_too_large_to_record_are_counted() {
+        let packed = packed(
+            "{\"type\":2,\"timestamp\":1}\n{\"type\":5,\"timestamp\":2,\"data\":{\"tag\":\"stepcast-too-large\",\"payload\":{}}}\n{\"type\":5,\"timestamp\":3,\"data\":{\"tag\":\"stepcast-asset\",\"payload\":{\"url\":\"stepcast-too-large\"}}}\n",
+        );
+        assert_eq!((packed.events, packed.too_large), (3, 1));
     }
 
     #[test]

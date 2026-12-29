@@ -309,6 +309,7 @@
   .replay-status:empty { display: none; }
   /* Past where a replay stopped at its size limit: said over the stage, not
      a page that has since changed. */
+  .replay-stage[data-too-large] .replayer-wrapper { visibility: hidden; }
   .replay-stage[data-stopped-label]::after { content: attr(data-stopped-label); position: absolute; inset: 0; z-index: 1; display: grid; place-items: center; color: var(--color-on-surface-variant); font-size: 13px; background: color-mix(in srgb, var(--color-surface-container-high) 94%, transparent); }
   /* The stage keeps the recorded page's shape (an aspect-ratio from the
      report, its tallest viewport) before and after the replay loads. */

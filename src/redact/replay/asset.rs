@@ -103,7 +103,8 @@ impl Redactor {
             // The URLs in it are the page's too: the fonts and images it
             // names can come after it.
             kept.insert("type".into(), "text/css".into());
-            let text = stylesheet_asset(page, text)?;
+            let text = stylesheet_asset(page, text, &mut |prelude| self.prelude_redacted(prelude))?;
+            let text = self.css_strings_redacted(&text).unwrap_or(text);
             kept.insert("text".into(), self.redact_css_owned(text).into());
         } else {
             let encoded = payload.get("data")?.as_str()?;
@@ -118,7 +119,7 @@ impl Redactor {
             let head = STANDARD.decode(&encoded[..encoded.len().min(64)]).ok()?;
             let (mime, data) = match sniff_binary(&head) {
                 // An image without its metadata (EXIF, comments, text).
-                Some(mime @ ("image/png" | "image/jpeg" | "image/gif" | "image/webp")) => {
+                Some(mime @ ("image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif")) => {
                     let bytes = STANDARD.decode(encoded).ok()?;
                     (
                         mime,
@@ -146,30 +147,305 @@ impl Redactor {
     }
 }
 
-/// Another origin's stylesheet, kept only for the web fonts the page uses:
-/// its top-level `@font-face` rules, each written out again from the
-/// descriptors it is allowed ([`font_face`]), and only those whose family
-/// the page's own CSS names (`font-family`, `font`, a custom property; see
-/// [`families_named`]) before it. `None` when none is left, or when the
-/// rules come to more than [`MAX_ASSET_BYTES`]. A stylesheet of the page's
-/// own origin comes with rrweb's snapshot, as the page's CSS; this is for
-/// libraries on a CDN (Google Fonts, icon fonts), whose other rules are not
-/// embedded, so an icon font, which only those rules use, is not either.
-fn stylesheet_asset(page: &ReplayPage, css: &str) -> Option<String> {
-    let rules: Vec<String> = font_faces(css)
-        .into_iter()
-        .filter(|(family, _)| page.urls.contains(&super::family_key(family)))
-        .map(|(_, rule)| rule)
-        .collect();
-    let text = rules.join("\n");
-    (!rules.is_empty() && text.len() <= MAX_ASSET_BYTES).then_some(text)
+impl Redactor {
+    /// `css` with the text of each of its strings (`content:`, `quotes`,
+    /// custom properties) through the text pass, as page text is: what a
+    /// stylesheet shows through `content:` is text the page shows, which
+    /// rrweb never records as such. `None` when nothing changes. A URL in a
+    /// string is the CSS pass's.
+    fn css_strings_redacted(&mut self, css: &str) -> Option<String> {
+        // A quoted string, escapes and line continuations (`\` and a line
+        // break, CRLF as one) included; group 1 or 2 is its text. A comment matches too,
+        // with neither group.
+        static STRING: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r#"/\*(?s:.*?)\*/|"((?:[^"\\\n]|\\(?:\r\n|(?s:.)))*)"|'((?:[^'\\\n]|\\(?:\r\n|(?s:.)))*)'"#,
+            )
+            .expect("CSS string pattern is valid")
+        });
+        let mut spliced = super::Splice::default();
+        for caps in STRING.captures_iter(css) {
+            // A comment has neither group.
+            let Some(text) = caps.get(1).or_else(|| caps.get(2)) else {
+                continue;
+            };
+            let was = text.as_str();
+            if was.trim().is_empty() || crate::redact::url::looks_like_url(was) {
+                continue;
+            }
+            // As the page reads it: escapes (`\61 pi_key`) and line
+            // continuations undone. One that reads as something to redact
+            // is masked whole, as its escapes cannot be kept apart.
+            let joined = was
+                .replace("\\\r\n", "")
+                .replace("\\\n", "")
+                .replace("\\\r", "")
+                .replace("\\\u{c}", "");
+            let read = super::css_unescape(&joined);
+            if read != was {
+                if self.redact_text(&read) != read {
+                    spliced.replace(text.range(), was, Some(crate::redact::MASK.to_string()));
+                }
+                continue;
+            }
+            let now = self.redact_text(was);
+            if now == was {
+                continue;
+            }
+            // What the pass wrote must not end the string, or the CSS around it.
+            let quote = if caps.get(1).is_some() { '"' } else { '\'' };
+            let now = if now.contains([quote, '\n', '\r', '\u{c}']) || now.ends_with('\\') {
+                crate::redact::MASK.to_string()
+            } else {
+                now
+            };
+            spliced.replace(text.range(), was, Some(now));
+        }
+        let strings = spliced.apply(css);
+        let current = strings.as_deref().unwrap_or(css);
+        self.css_escapes_outside_strings_redacted(current).or(strings)
+    }
+
+    /// The selector or at-rule before a block of a stylesheet through the
+    /// text pass, when it holds what the pass reads as data (`=`, `: `, a
+    /// quote): junk before a rule (`api_key=SECRET .a`) is masked.
+    fn prelude_redacted(&mut self, prelude: &str) -> String {
+        if prelude.contains(['=', '"', '\'']) || prelude.contains(": ") {
+            self.redact_text(prelude)
+        } else {
+            prelude.to_string()
+        }
+    }
+
+    /// `css` with each unquoted `url(…)` and declaration value that has
+    /// escapes in it outside quotes read as the page reads it, and masked
+    /// whole if the text pass finds anything in that reading; `None` when
+    /// nothing changes.
+    fn css_escapes_outside_strings_redacted(&mut self, css: &str) -> Option<String> {
+        static ESCAPED: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"(?i)url\(\s*([^"'()\s]*\\[^)]*?)\s*\)|(?:^|[{;])\s*-?-?[a-z][a-z0-9_-]*\s*:([^;{}"']*\\[^;{}"']*)"#)
+                .expect("escaped CSS pattern is valid")
+        });
+        if !css.contains('\\') {
+            return None;
+        }
+        let mut spliced = super::Splice::default();
+        for caps in ESCAPED.captures_iter(css) {
+            let Some(value) = caps.get(1).or_else(|| caps.get(2)) else {
+                continue;
+            };
+            let read = super::css_unescape(value.as_str());
+            if self.redact_text(&read) != read {
+                spliced.replace(
+                    value.range(),
+                    value.as_str(),
+                    Some(crate::redact::MASK.to_string()),
+                );
+            }
+        }
+        spliced.apply(css)
+    }
 }
 
-/// The top-level `@font-face` rules of `css` written out again
-/// ([`font_face`]), each with its family's name.
-fn font_faces(css: &str) -> Vec<(String, String)> {
-    let css = without_comments(css);
-    top_level_font_faces(&css).filter_map(font_face).collect()
+/// Another origin's stylesheet (a CDN's, or a library's), as the replay
+/// shows it: its rules, without comments, which then get the CSS pass the
+/// page's own stylesheets get (see `replay_asset`), and its `@font-face`
+/// rules, at any depth, each written out again from the descriptors it is
+/// allowed ([`font_face`]), and only those whose family the page's own CSS
+/// names before it or this stylesheet's own rules name (`font-family`,
+/// `font`, a custom property; see [`families_named`]), as an icon font's
+/// are; a face that is not shaped as allowed is left out. `None` when
+/// nothing is left, or when it comes to more than [`MAX_ASSET_BYTES`].
+fn stylesheet_asset(page: &ReplayPage, css: &str, prelude: &mut dyn FnMut(&str) -> String) -> Option<String> {
+    let css = rules_only(&without_cdo_cdc(&without_comments(css)), prelude);
+    let mut own = std::collections::HashSet::new();
+    families_named(&css, |family| {
+        own.insert(super::family_key(family));
+    });
+    let used = |family: &str| {
+        let key = super::family_key(family);
+        own.contains(&key) || page.urls.contains(&key)
+    };
+    let mut out = String::with_capacity(css.len());
+    let mut last = 0;
+    for block in font_face_blocks(&css) {
+        if block.start < last {
+            continue;
+        }
+        out.push_str(&css[last..block.start]);
+        let open = block.start + css[block.start..].find('{').unwrap_or(0);
+        if let Some((family, rule)) = font_face(&css[open + 1..block.end])
+            && block.end < css.len()
+            && used(&family)
+        {
+            out.push_str(&rule);
+        }
+        // Past the closing brace, which is ASCII, or the end of a block never closed.
+        last = (block.end + 1).min(css.len());
+    }
+    out.push_str(&css[last..]);
+    (!out.trim().is_empty() && out.len() <= MAX_ASSET_BYTES).then_some(out)
+}
+
+/// At-rules whose block is a list of rules, read as the top level is.
+const RULE_LIST_AT_RULES: [&str; 6] = [
+    "@media",
+    "@supports",
+    "@layer",
+    "@container",
+    "@document",
+    "@starting-style",
+];
+
+/// The at-rules with a block of their own a stylesheet keeps whole, besides
+/// the rule lists of [`RULE_LIST_AT_RULES`]; a block of any other goes.
+/// (`@-webkit-keyframes` is the `@keyframes` many CDN sheets still carry.)
+const BLOCK_AT_RULES: [&str; 11] = [
+    "@font-face",
+    "@keyframes",
+    "@-webkit-keyframes",
+    "@page",
+    "@property",
+    "@counter-style",
+    "@font-palette-values",
+    "@font-feature-values",
+    "@scope",
+    "@position-try",
+    "@view-transition",
+];
+
+/// The at-rule statements (ended by `;`) a stylesheet keeps.
+const AT_RULE_STATEMENTS: [&str; 4] = ["@import", "@charset", "@namespace", "@layer"];
+
+/// Whether `text` (trimmed, lowercase) starts with the at-rule `name`, whole.
+fn starts_with_at_rule(text: &str, name: &str) -> bool {
+    text.starts_with(name) && !text[name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// `css`, which has no comments, without the `<!--` and `-->` that HTML once
+/// needed around a stylesheet, wherever they are outside strings and blocks
+/// (the CSSOM drops them there).
+fn without_cdo_cdc(css: &str) -> String {
+    if !css.contains("<!--") && !css.contains("-->") {
+        return css.to_string();
+    }
+    let bytes = css.as_bytes();
+    let mut out = String::with_capacity(css.len());
+    let mut last = 0;
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            quote @ (b'"' | b'\'') => {
+                i += 1;
+                i += string_end(&css[i..], quote as char) + 1;
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'<' if depth == 0 && css[i..].starts_with("<!--") => {
+                out.push_str(&css[last..i]);
+                i += 4;
+                last = i;
+            }
+            b'-' if depth == 0 && css[i..].starts_with("-->") => {
+                out.push_str(&css[last..i]);
+                i += 3;
+                last = i;
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&css[last.min(css.len())..]);
+    out
+}
+
+/// `css`, which has no comments, with what the CSSOM keeps of it outside
+/// rules: a statement at the level of a list of rules that ends with `;`
+/// and is not an at-rule (`api_key=SECRET;`) is left out, and so is
+/// whatever follows the last rule. The rule lists of [`RULE_LIST_AT_RULES`]
+/// are read the same way; every other block is kept as it is.
+fn rules_only(css: &str, prelude: &mut dyn FnMut(&str) -> String) -> String {
+    let bytes = css.as_bytes();
+    let mut out = String::with_capacity(css.len());
+    let mut start = 0;
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            quote @ (b'"' | b'\'') => {
+                i += 1;
+                i += string_end(&css[i..], quote as char) + 1;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+            }
+            b';' if depth <= 0 => {
+                let statement = &css[start..=i];
+                let at = statement.trim_start().to_ascii_lowercase();
+                if AT_RULE_STATEMENTS
+                    .iter()
+                    .any(|name| starts_with_at_rule(&at, name))
+                {
+                    out.push_str(statement);
+                }
+                i += 1;
+                start = i;
+                depth = 0;
+            }
+            b'{' if depth <= 0 => {
+                let end = block_end(css, i + 1);
+                let head = &css[start..i];
+                let at = head.trim_start().to_ascii_lowercase();
+                let list = RULE_LIST_AT_RULES
+                    .iter()
+                    .any(|name| starts_with_at_rule(&at, name));
+                // A block with no selector or at-rule before it is nothing,
+                // and so is one of an at-rule the CSSOM does not know.
+                let known = !at.starts_with('@')
+                    || list
+                    || BLOCK_AT_RULES.iter().any(|name| starts_with_at_rule(&at, name));
+                if !head.trim().is_empty() && known {
+                    out.push_str(&prelude(head));
+                    out.push('{');
+                    let body_end = end.min(css.len());
+                    if list {
+                        out.push_str(&rules_only(&css[i + 1..body_end], prelude));
+                    } else {
+                        out.push_str(&css[i + 1..body_end]);
+                    }
+                    if end < css.len() {
+                        out.push('}');
+                    }
+                }
+                if end >= css.len() {
+                    // Never closed: the CSSOM closes it at the end.
+                    return out;
+                }
+                i = end + 1;
+                start = i;
+                depth = 0;
+            }
+            _ => i += 1,
+        }
+    }
+    // Whitespace between rules is kept; anything else after the last is not a rule.
+    if css[start..].trim().is_empty() {
+        out.push_str(&css[start..]);
+    }
+    out
 }
 
 /// Calls `name` with each font family `css` names in a `font-family` or
@@ -256,52 +532,6 @@ fn font_face_blocks(css: &str) -> Vec<std::ops::Range<usize>> {
         from = end + 1;
     }
     blocks
-}
-
-/// The bodies (between the braces) of the top-level `@font-face` rules of
-/// `css`, which has no comments; strings and nested blocks are skipped.
-fn top_level_font_faces(css: &str) -> impl Iterator<Item = &str> {
-    let bytes = css.as_bytes();
-    let mut i = 0;
-    let mut depth = 0usize;
-    std::iter::from_fn(move || {
-        while i < bytes.len() {
-            match bytes[i] {
-                b'\\' => i += 2,
-                quote @ (b'"' | b'\'') => {
-                    i += 1;
-                    i += string_end(&css[i..], quote as char) + 1;
-                }
-                b'{' => {
-                    depth += 1;
-                    i += 1;
-                }
-                b'}' => {
-                    depth = depth.saturating_sub(1);
-                    i += 1;
-                }
-                b'@' if depth == 0
-                    && bytes
-                        .get(i..i + 10)
-                        .is_some_and(|word| word.eq_ignore_ascii_case(b"@font-face")) =>
-                {
-                    let after = i + 10;
-                    let open = after + css[after..].len() - css[after..].trim_start().len();
-                    if bytes.get(open) != Some(&b'{') {
-                        i = after;
-                        continue;
-                    }
-                    let end = block_end(css, open + 1);
-                    i = (end + 1).min(bytes.len());
-                    if end < bytes.len() {
-                        return Some(&css[open + 1..end]);
-                    }
-                }
-                _ => i += 1,
-            }
-        }
-        None
-    })
 }
 
 /// Where the block whose body starts at `start` ends: its closing brace,
@@ -730,8 +960,8 @@ pub(super) fn sniff_binary(bytes: &[u8]) -> Option<&'static str> {
         [0xff, 0xd8, 0xff, ..] => "image/jpeg",
         [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => "image/gif",
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "image/webp",
-        // AVIF and ICO hold metadata of their own, which is not read out:
-        // they are not kept.
+        [_, _, _, _, b'f', b't', b'y', b'p', b'a', b'v', b'i', b'f', ..] => "image/avif",
+        // ICO holds metadata of its own, which is not read out: it is not kept.
         [b'w', b'O', b'F', b'2', ..] => "font/woff2",
         [b'w', b'O', b'F', b'F', ..] => "font/woff",
         [0, 1, 0, 0, ..] | [b't', b'r', b'u', b'e', ..] => "font/ttf",
@@ -774,6 +1004,7 @@ fn is_svg(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::redact::MASK;
     use serde_json::json;
 
     /// A 1×1 PNG.
@@ -796,7 +1027,15 @@ mod tests {
     /// The `@font-face` rules of another origin's stylesheet as written out
     /// again, whatever families the page uses.
     fn rebuilt(css: &str) -> Option<String> {
-        let rules: Vec<String> = font_faces(css).into_iter().map(|(_, rule)| rule).collect();
+        let css = without_comments(css);
+        let rules: Vec<String> = font_face_blocks(&css)
+            .into_iter()
+            .filter(|block| block.end < css.len())
+            .filter_map(|block| {
+                let open = block.start + css[block.start..].find('{')?;
+                font_face(&css[open + 1..block.end]).map(|(_, rule)| rule)
+            })
+            .collect();
         (!rules.is_empty()).then(|| rules.join("\n"))
     }
 
@@ -1062,7 +1301,7 @@ mod tests {
             (b"\xff\xd8\xff\xe0", Some("image/jpeg")),
             (b"GIF89a..", Some("image/gif")),
             (b"RIFF\0\0\0\0WEBPVP8 ", Some("image/webp")),
-            (b"\0\0\0\x20ftypavif", None),
+            (b"\0\0\0\x20ftypavif", Some("image/avif")),
             (b"\0\0\x01\0\x01\0", None),
             (b"wOF2\0\x01", Some("font/woff2")),
             (b"wOFF\0\x01", Some("font/woff")),
@@ -1230,13 +1469,13 @@ mod tests {
     }
 
     #[test]
-    fn another_origins_stylesheet_keeps_only_its_font_faces_rebuilt() {
+    fn another_origins_font_faces_are_rebuilt() {
         // Google Fonts' shape, with what else a CDN sheet holds around it.
         let css = "/* SECRETC1 */ @font-face {\n  font-family: 'Roboto Web';\n  font-style: normal;\n  font-weight: 100 900;\n  font-display: swap;\n  src: local(\"Roboto\"), url(https://cdn.test/r.woff2) format('woff2'), url(\"https://cdn.test/r.woff\") format(\"woff\") tech(variations);\n  unicode-range: U+0000-00FF, U+0131, u+4??;\n  size-adjust: 90%;\n  ascent-override: SECRETC2;\n}\n.a::after{content:\"Logged in as Jane Doe\"} :root{--k:SECRETC3} @media print{@font-face{font-family:x;src:url(y)}}";
         assert_eq!(
             rebuilt(css).as_deref(),
             Some(
-                "@font-face{font-family:\"Roboto Web\";src:local(\"Roboto\"),url(\"https://cdn.test/r.woff2\") format(\"woff2\"),url(\"https://cdn.test/r.woff\") format(\"woff\") tech(\"variations\");font-style:normal;font-weight:100 900;font-display:swap;unicode-range:U+0000-00FF,U+0131,U+4??}"
+                "@font-face{font-family:\"Roboto Web\";src:local(\"Roboto\"),url(\"https://cdn.test/r.woff2\") format(\"woff2\"),url(\"https://cdn.test/r.woff\") format(\"woff\") tech(\"variations\");font-style:normal;font-weight:100 900;font-display:swap;unicode-range:U+0000-00FF,U+0131,U+4??}\n@font-face{font-family:\"x\";src:url(\"y\")}"
             )
         );
         // An @font-face with anything of the list in another shape is left
@@ -1263,8 +1502,8 @@ mod tests {
             let css = format!("@font-face{{{face}}}");
             assert_eq!(rebuilt(&css), None, "{css}");
         }
-        // Anything else is not embedded at all: what earlier rounds kept,
-        // emptied, and the reviewers' ways around that.
+        // Nothing else is a face to rebuild (the rest of the sheet gets the
+        // CSS pass; see a_cdn_stylesheet_gets_the_css_pass_of_the_pages_own).
         for css in [
             ".a{--k:\"x\\\" api_key=SECRETV1\"} .b::after{content:\"api_key=SECRETV2\"}",
             ".a::after{content:\"a\\\nSECRETNL1\"} .b::after{content:\"x\nSECRETNL2\"}",
@@ -1280,14 +1519,10 @@ mod tests {
         ] {
             assert_eq!(rebuilt(css), None, "{css}");
         }
-        // A `@font-face` in a string or a block is not one.
+        // A `@font-face` in a block is one too.
         assert_eq!(
-            rebuilt(".a::after{content:\"@font-face{font-family:A;src:url(a)}\"}"),
-            None
-        );
-        assert_eq!(
-            rebuilt("@supports (x){@font-face{font-family:A;src:url(a)}}"),
-            None
+            rebuilt("@supports (x){@font-face{font-family:A;src:url(a)}}").as_deref(),
+            Some("@font-face{font-family:\"A\";src:url(\"a\")}")
         );
     }
 
@@ -1392,10 +1627,10 @@ mod tests {
             ]}
         ]}}});
         r.redact_replay_event(&mut page, snapshot).unwrap();
-        // Roboto Web is used, through a custom property; the icon font only
-        // by the CDN's own rules, and an @font-face names a family it does
-        // not use.
-        let css = "@font-face{font-family:\"Roboto Web\";src:url(https://cdn.test/r.woff2)} @font-face{font-family:Icons;src:url(https://cdn.test/i.woff2)} .fa{font-family:Icons}";
+        // Roboto Web is used, through a custom property; the icon font by
+        // the CDN's own rules, which come with it; an @font-face names a
+        // family it does not use, and Unused is named nowhere.
+        let css = "@font-face{font-family:\"Roboto Web\";src:url(https://cdn.test/r.woff2)} @font-face{font-family:Icons;src:url(https://cdn.test/i.woff2)} @font-face{font-family:Unused;src:url(https://cdn.test/u.woff2)} .fa{font-family:Icons}";
         let kept = r
             .redact_replay_event(
                 &mut page,
@@ -1404,7 +1639,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             kept["data"]["payload"]["text"],
-            "@font-face{font-family:\"Roboto Web\";src:url(\"https://cdn.test/r.woff2\")}"
+            "@font-face{font-family:\"Roboto Web\";src:url(\"https://cdn.test/r.woff2\")} @font-face{font-family:\"Icons\";src:url(\"https://cdn.test/i.woff2\")}  .fa{font-family:Icons}"
         );
         let font = |url: &str| {
             asset(
@@ -1418,10 +1653,14 @@ mod tests {
         );
         assert!(
             r.redact_replay_event(&mut page, font("https://cdn.test/i.woff2"))
+                .is_some()
+        );
+        assert!(
+            r.redact_replay_event(&mut page, font("https://cdn.test/u.woff2"))
                 .is_none()
         );
-        // A sheet whose families the page never uses is not embedded.
-        let css = "@font-face{font-family:Icons;src:url(https://cdn.test/i.woff2)}";
+        // A sheet that holds only faces of families nobody uses is not embedded.
+        let css = "@font-face{font-family:Unused;src:url(https://cdn.test/u.woff2)}";
         let event = asset("https://cdn.test/f.css", json!({"type": "text/css", "text": css}));
         assert!(r.redact_replay_event(&mut page, event).is_none());
     }
@@ -1591,6 +1830,7 @@ mod tests {
             let start = std::time::Instant::now();
             families_named(&css, |_| {});
             let _ = rebuilt(&css);
+            let _ = stylesheet_asset(&ReplayPage::new(), &css, &mut |p| p.to_string());
             let took = start.elapsed();
             assert!(took < limit, "{name}: {took:?}");
         }
@@ -1606,6 +1846,268 @@ mod tests {
         r.redact_replay_event(&mut page, snapshot).unwrap();
         let css = "@font-face{font-family:\"Roboto Web\";src:url(https://cdn.test/r.woff2)}";
         let event = asset("https://cdn.test/f.css", json!({"type": "text/css", "text": css}));
+        assert!(r.redact_replay_event(&mut page, event).is_none());
+    }
+
+    /// A page with a stylesheet `<link>` to `href`, and `own` as its own CSS.
+    fn page_linking(r: &mut Redactor, href: &str, own: &str) -> ReplayPage {
+        let mut page = ReplayPage::new();
+        let snapshot = json!({"type": 2, "timestamp": 1, "data": {"node": {"type": 0, "id": 1, "childNodes": [
+            {"type": 2, "id": 2, "tagName": "link", "attributes": {"rel": "stylesheet", "href": href}, "childNodes": []},
+            {"type": 2, "id": 3, "tagName": "style", "attributes": {}, "childNodes": [
+                {"type": 3, "id": 4, "textContent": own, "isStyle": true}
+            ]}
+        ]}}});
+        r.redact_replay_event(&mut page, snapshot).unwrap();
+        page
+    }
+
+    #[test]
+    fn a_cdn_stylesheet_gets_the_css_pass_of_the_pages_own() {
+        // A CDN's stylesheet comes with its rules, which get exactly what
+        // the page's own CSS gets: tokens in URLs and strings are masked, the
+        // rest is kept. What earlier rounds and their reviewers tried, among
+        // them, comes out as it would from the page's own <style>.
+        let href = "https://cdn.test/app.css";
+        for css in [
+            ".a{background:url(https://cdn.test/b.png?token=SECRETTOK2)} .c{color:red}",
+            ".a{background-image:url('/img/bg.png?sig=Zx81Kq0Pw2&x=1')}",
+            ".b::after{content:\"sk_live_51HxyzABCDEF0123456789abcd\"}",
+            ":root{--u:'/p?access_token=SECRET2'}",
+            "@import \"https://cdn.test/x.css?sig=SECRET2\"; .a{color:blue}",
+            ".a{--k:\"x\\\" api_key=SECRETV1\"} .b::after{content:\"api_key=SECRETV2\"}",
+            ".a::after{content:\"a\\\nSECRETNL1\"} .b::after{content:\"x\nSECRETNL2\"}",
+            ".fa-x::before{content:\"\\f00d\"} .q{quotes:\"\\201C\" \"\\201D\"}",
+            ":root{--tw-ring-color:rgb(59 130 246 / 0.5);--tw-content:''}",
+            ".a{background:image-set(\"x.png\" 1x, \")\" \"Logged in as Jane Doe\")}",
+            ".a{background:url(x\"y.png) .b::after{content:\"Logged in as Jane Doe\"}",
+            ".a{background:url(https://x.test/a.png?\\74 oken=SECRETH1)}",
+            "@import \"https://x.test/t.css\\3f token\\3d SECRETH8\";",
+            "/* api_key=SECRETC1 */ .a{color:red}",
+        ] {
+            let mut r = Redactor::new();
+            let mut page = page_linking(&mut r, href, "");
+            let kept = r
+                .redact_replay_event(&mut page, asset(href, json!({"type": "text/css", "text": css})))
+                .unwrap_or_else(|| panic!("{css}"));
+            let text = kept["data"]["payload"]["text"].as_str().unwrap();
+            // The same CSS in the page's own <style>, in a session of its own.
+            let mut own = Redactor::new();
+            let mut own_page = ReplayPage::new();
+            let snapshot = json!({"type": 2, "timestamp": 1, "data": {"node": {"type": 0, "id": 1, "childNodes": [
+                {"type": 2, "id": 2, "tagName": "link", "attributes": {"rel": "stylesheet", "href": href}, "childNodes": []},
+                {"type": 2, "id": 3, "tagName": "style", "attributes": {}, "childNodes": [
+                    {"type": 3, "id": 4, "textContent": without_comments(css), "isStyle": true}
+                ]}
+            ]}}});
+            let out = own.redact_replay_event(&mut own_page, snapshot).unwrap();
+            let expected = out["data"]["node"]["childNodes"][1]["childNodes"][0]["textContent"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            // At least as strict: nothing the page's own CSS loses is kept,
+            // and its strings get the text pass too.
+            for secret in [
+                "SECRETTOK2",
+                "Zx81Kq0Pw2",
+                "sk_live_51Hxyz",
+                "SECRET2",
+                "SECRETH1",
+            ] {
+                assert!(
+                    expected.contains(secret) || !text.contains(secret),
+                    "{css} -> {text}"
+                );
+            }
+            // With no strings or escapes, exactly what the page's own CSS gets.
+            if !css.contains(['"', '\'', '\\']) {
+                assert_eq!(text, expected, "{css}");
+            }
+            assert!(
+                !text.contains("SECRETV1") && !text.contains("SECRETV2"),
+                "{css} -> {text}"
+            );
+            // (A URL whose `?` and `=` are escapes, SECRETH8's, is read as
+            // written, as in the page's own CSS.)
+            for secret in [
+                "SECRETTOK2",
+                "Zx81Kq0Pw2",
+                "sk_live_51Hxyz",
+                "SECRET2",
+                "SECRETC1",
+            ] {
+                assert!(!text.contains(secret), "{css} -> {text}");
+            }
+        }
+    }
+
+    /// [`rules_only`] with the preludes as they are.
+    fn rules(css: &str) -> String {
+        rules_only(&without_cdo_cdc(css), &mut |prelude| prelude.to_string())
+    }
+
+    #[test]
+    fn what_is_outside_a_cdn_stylesheets_rules_is_left_out() {
+        assert_eq!(
+            rules(
+                "api_key=SECRETJ1; .a{color:red} @charset \"utf-8\"; password: hunter2; .b{x:y} trailing SECRETJ2"
+            ),
+            " .a{color:red} @charset \"utf-8\"; .b{x:y}"
+        );
+        // In a list of rules, the same; in a rule's own block, nothing changes.
+        assert_eq!(
+            rules("@media (min-width:1px){token=SECRETJ3; .a{b:c}} .d{e:f; g}"),
+            "@media (min-width:1px){ .a{b:c}} .d{e:f; g}"
+        );
+        // Only the at-rule statements a stylesheet keeps; no block without a
+        // selector; `@scope`, whose block holds declarations, whole.
+        assert_eq!(
+            rules(
+                "@import \"a.css\"; @namespace svg url(x); @layer a, b; @secret SECRETJ4; @layering x; .a{b:c}"
+            ),
+            "@import \"a.css\"; @namespace svg url(x); @layer a, b; .a{b:c}"
+        );
+        assert_eq!(rules("{api_key:SECRETJ5} .a{b:c}"), " .a{b:c}");
+        // A block at-rule the CSSOM does not know goes; known ones stay whole.
+        assert_eq!(rules("@secret-thing x{api_key:SECRETJ7} .c{d:e}"), " .c{d:e}");
+        assert_eq!(
+            rules("@keyframes spin{from{a:b}to{a:c}} @-webkit-keyframes s{0%{a:b}} @page{margin:0}"),
+            "@keyframes spin{from{a:b}to{a:c}} @-webkit-keyframes s{0%{a:b}} @page{margin:0}"
+        );
+        assert_eq!(
+            rules("@scope (.card){color:red; .t{b:c}}"),
+            "@scope (.card){color:red; .t{b:c}}"
+        );
+        // `<!--` and `-->` around a sheet go, outside strings and blocks.
+        assert_eq!(rules("<!-- .a{b:c} -->"), " .a{b:c} ");
+        assert_eq!(
+            rules(".a::after{content:\"<!--\"}"),
+            ".a::after{content:\"<!--\"}"
+        );
+        // A `;` in a string, in parentheses or a block never closed.
+        assert_eq!(rules(".a[x=\";\"]{b:c}"), ".a[x=\";\"]{b:c}");
+        assert_eq!(rules(".a{b:url(x;y)"), ".a{b:url(x;y)");
+        let href = "https://cdn.test/app.css";
+        for (css, kept_text) in [
+            ("api_key=SECRETJ1; .a{color:red}", " .a{color:red}"),
+            // Junk in a selector (no `;` to end it) gets the text pass.
+            ("api_key=SECRETJ6 .a{color:red}", ""),
+        ] {
+            let mut r = Redactor::new();
+            let mut page = page_linking(&mut r, href, "");
+            let kept = r
+                .redact_replay_event(&mut page, asset(href, json!({"type": "text/css", "text": css})))
+                .unwrap();
+            let text = kept["data"]["payload"]["text"].as_str().unwrap();
+            assert!(!text.contains("SECRETJ"), "{css} -> {text}");
+            if !kept_text.is_empty() {
+                assert_eq!(text, kept_text);
+            }
+        }
+    }
+
+    #[test]
+    fn escapes_outside_strings_and_crlf_continuations_in_a_cdn_stylesheet_are_read() {
+        let href = "https://cdn.test/app.css";
+        for css in [
+            ".a::after{content:\"api_\\\r\nkey=SECRETE3\"}",
+            ":root{--k:\\61 pi_key\\3d SECRETE4}",
+            ".a{background:url(https://cdn.test/a.png\\3f token\\3d SECRETE5)}",
+            ".a{font-family:\\61 pi_key\\3d SECRETE6}",
+            ".a{color:red;grid-area:pass\\word\\3a  hunter2SECRET}",
+        ] {
+            let mut r = Redactor::new();
+            let mut page = page_linking(&mut r, href, "");
+            let kept = r
+                .redact_replay_event(&mut page, asset(href, json!({"type": "text/css", "text": css})))
+                .unwrap();
+            let text = kept["data"]["payload"]["text"].as_str().unwrap();
+            assert!(!text.contains("SECRET"), "{css:?} -> {text:?}");
+        }
+    }
+
+    #[test]
+    fn an_escaped_secret_in_a_cdn_stylesheets_string_is_masked_whole() {
+        let href = "https://cdn.test/app.css";
+        for css in [
+            ".a::after{content:\"\\61 pi_key=SECRETE1\"}",
+            ".a::after{content:\"api_\\\nkey=SECRETE2\"}",
+            ".a::after{content:'pass\\word: hunter2SECRET'}",
+        ] {
+            let mut r = Redactor::new();
+            let mut page = page_linking(&mut r, href, "");
+            let kept = r
+                .redact_replay_event(&mut page, asset(href, json!({"type": "text/css", "text": css})))
+                .unwrap();
+            let text = kept["data"]["payload"]["text"].as_str().unwrap();
+            assert!(!text.contains("SECRET"), "{css} -> {text}");
+            assert!(text.contains(MASK), "{css} -> {text}");
+        }
+        // An escape that reads as nothing secret is kept as written.
+        let mut r = Redactor::new();
+        let mut page = page_linking(&mut r, href, "");
+        let css = ".fa::before{content:\"\\f00d\"}";
+        let kept = r
+            .redact_replay_event(&mut page, asset(href, json!({"type": "text/css", "text": css})))
+            .unwrap();
+        assert_eq!(kept["data"]["payload"]["text"], css);
+    }
+
+    #[test]
+    fn what_a_cdn_stylesheet_shows_through_content_gets_the_text_pass() {
+        let href = "https://cdn.test/app.css";
+        let mut r = Redactor::new();
+        let mut page = page_linking(&mut r, href, "");
+        let css = ".note::after{content:\" api_key=SECRETCONTENT1 shown\"} .q{quotes:'password: hunter2SECRET' '\\201D'} .fa::before{content:\"\\f00d\"} .u{background:url(\"https://cdn.test/a.png\")}";
+        let kept = r
+            .redact_replay_event(&mut page, asset(href, json!({"type": "text/css", "text": css})))
+            .unwrap();
+        let text = kept["data"]["payload"]["text"].as_str().unwrap();
+        assert!(
+            !text.contains("SECRETCONTENT1") && !text.contains("hunter2SECRET"),
+            "{text}"
+        );
+        assert!(
+            text.contains("content:\"\\f00d\"") && text.contains("url(\"https://cdn.test/a.png\")"),
+            "{text}"
+        );
+        assert!(text.contains(".note::after{content:\""), "the rule stays: {text}");
+    }
+
+    #[test]
+    fn a_cdn_stylesheets_rules_come_with_it_and_its_masked_parts_do_not() {
+        let mut r = Redactor::new();
+        let href = "https://cdn.test/app.css";
+        let mut page = page_linking(&mut r, href, "body{font-family:Inter}");
+        let css = "@font-face{font-family:Inter;src:url(https://cdn.test/i.woff2);ascent-override:SECRETA1} .grid{display:grid;gap:8px} @media (min-width:600px){.grid{grid-template-columns:1fr 1fr}} .hero{background:url(https://cdn.test/h.jpg?token=SECRETTOK3)}";
+        let kept = r
+            .redact_replay_event(&mut page, asset(href, json!({"type": "text/css", "text": css})))
+            .unwrap();
+        let text = kept["data"]["payload"]["text"].as_str().unwrap();
+        assert!(
+            text.starts_with("@font-face{font-family:\"Inter\";src:url(\"https://cdn.test/i.woff2\")}"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                ".grid{display:grid;gap:8px} @media (min-width:600px){.grid{grid-template-columns:1fr 1fr}}"
+            ),
+            "{text}"
+        );
+        assert!(
+            !text.contains("SECRETA1") && !text.contains("SECRETTOK3"),
+            "{text}"
+        );
+        // The image the hero names, its URL redacted, is not the page's to keep.
+        assert!(
+            r.redact_replay_event(&mut page, png_asset("https://cdn.test/h.jpg?token=SECRETTOK3"))
+                .is_none()
+        );
+        // Only faces, none of them used: nothing to embed.
+        let event = asset(
+            href,
+            json!({"type": "text/css", "text": "@font-face{font-family:Unused;src:url(u.woff2)}"}),
+        );
         assert!(r.redact_replay_event(&mut page, event).is_none());
     }
 }
