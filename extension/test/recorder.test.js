@@ -24,6 +24,7 @@ import {
   copiesOffReason,
 } from '../src/recorder.js';
 import { NAVIGATION_CAP_MS, NETWORK_QUIET_MS, SETTLE_CAP_MS } from '../src/settle.js';
+import { MAX_FRAMES } from '../src/websocket-frames.js';
 import { capture, installFakeCanvas } from './fake-canvas.js';
 import { FakeClock } from './fake-clock.js';
 
@@ -157,6 +158,9 @@ function fakeChrome() {
       onDetach: { addListener: (listener) => state.detaches.push(listener) },
     },
     scripting: {
+      getRegisteredContentScripts: async () => [],
+      registerContentScripts: async () => {},
+      unregisterContentScripts: async () => {},
       async executeScript(injection) {
         // The environment reading (src/environment.js) is tested on its own.
         if (injection.func?.name === 'readPage') return state.pageEnvironment ? [{ result: state.pageEnvironment }] : [];
@@ -815,7 +819,7 @@ test('a recording with redaction off injects content/show-secrets.js just before
   assert.equal(host.sent[0].type, 'session-start');
   assert.equal(host.sent[0].redact, false);
   const listener = fake.scripts.find((script) => scriptKind(script) === 'inject');
-  assert.deepEqual(listener.files, [SHOW_SECRETS, 'content/fields.js', 'content/steps.js']);
+  assert.deepEqual(listener.files, [SHOW_SECRETS, 'content/fields.js', 'content/custom-log.js', 'content/steps.js']);
   const replay = fake.scripts.find((script) => scriptKind(script) === 'replay');
   assert.deepEqual(replay.files, [SHOW_SECRETS, ...REPLAY_RECORDER]);
   assert.equal(host.types().includes('shot'), true, 'the start screenshot is taken');
@@ -828,7 +832,7 @@ test('a recording with redaction off injects content/show-secrets.js just before
   const again = new Recorder(next);
   await again.start(tab());
   assert.equal('redact' in next.sent[0], false);
-  assert.deepEqual(fake.scripts.find((script) => scriptKind(script) === 'inject').files, ['content/fields.js', 'content/steps.js']);
+  assert.deepEqual(fake.scripts.find((script) => scriptKind(script) === 'inject').files, ['content/fields.js', 'content/custom-log.js', 'content/steps.js']);
   assert.ok(fake.cssCalls.some(([what]) => what === 'insert'), 'the start screenshot covers the secret fields');
   await again.stopAll();
 });
@@ -2213,6 +2217,30 @@ test('requests for data: and blob: URLs and other extensions are left out, with 
   await recorder.stopAll();
 });
 
+test('a socket\'s events are sent within the limits on messages, and what was left out is counted at the stop', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  host.sent = [];
+  const send = (method, params) => {
+    for (const listener of fake.events) listener({ tabId: 7 }, method, params);
+  };
+  send('Network.webSocketCreated', { requestId: 'ws1', url: 'wss://app.test/live' });
+  send('Network.webSocketHandshakeResponseReceived', { requestId: 'ws1', response: { status: 101, headers: {} } });
+  for (let i = 0; i < MAX_FRAMES + 3; i++) {
+    send('Network.webSocketFrameReceived', { requestId: 'ws1', response: { opcode: 1, mask: false, payloadData: 'tick' } });
+  }
+  send('Network.webSocketFramesOmitted', { requestId: 'ws1', frames: 99, bytes: 1 });
+  const methods = host.sent.map((m) => m.method);
+  assert.deepEqual(methods.slice(0, 2), ['Network.webSocketCreated', 'Network.webSocketHandshakeResponseReceived']);
+  assert.equal(methods.filter((m) => m === 'Network.webSocketFrameReceived').length, MAX_FRAMES);
+  assert.ok(!methods.includes('Network.webSocketFramesOmitted'), 'Chrome\'s event of that name is dropped');
+  await recorder.stopAll();
+  const omitted = host.sent.find((m) => m.method === 'Network.webSocketFramesOmitted');
+  assert.deepEqual(omitted.params, { requestId: 'ws1', frames: 3, bytes: 12, pastText: 0, pastSockets: 0 });
+  assert.ok(host.sent.indexOf(omitted) < host.sent.findIndex((m) => m.type === 'session-end'));
+});
+
 test('a finished request is sent with its decoded size, then its body, read from the debugger', async () => {
   const host = fakeHost();
   const recorder = new Recorder(host);
@@ -2388,7 +2416,7 @@ test('without the debugger, page changes come from the tab: a requested document
   // Once it has loaded, the step listener and the console script go into it.
   fake.scripts = [];
   update({ status: 'complete' });
-  await until(() => fake.scripts.some((script) => script.files?.[0] === 'content/fields.js' && script.files?.[1] === 'content/steps.js') && pageScripts().includes('MAIN:content/page-console.js'));
+  await until(() => fake.scripts.some((script) => script.files?.[0] === 'content/fields.js' && script.files?.[2] === 'content/steps.js') && pageScripts().includes('MAIN:content/page-console.js'));
   assert.ok(pageScripts().includes('MAIN:content/page-console.js'));
   await recorder.stopAll();
 });
@@ -3032,7 +3060,7 @@ test('a new top document gets the step listener, the settle watcher and the repl
     fake.scripts.slice(0, 2).map((script) => [script.files, script.target]),
     [
       [['content/settle.js'], { tabId: 7 }],
-      [['content/fields.js', 'content/steps.js'], { tabId: 7, allFrames: true }],
+      [['content/fields.js', 'content/custom-log.js', 'content/steps.js'], { tabId: 7, allFrames: true }],
     ],
   );
   await recorder.stopAll();
@@ -4799,4 +4827,34 @@ test("a worker attached after its frame's Log is off whose Runtime then fails is
     fake.failCommand = null;
     await recorder.stopAll();
   }
+});
+
+test('the page’s own entries are posted as console calls, a frame’s with its origin', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  recorder.onCustom(7, { custom: 'event', text: 'checkout', data: null, t: 12 });
+  recorder.onCustom(8, { custom: 'log', text: 'another tab' });
+  recorder.onCustom(7, { custom: 'log', text: 'widget' }, { frameId: 4, origin: 'https://ads.test' });
+  const sent = () => host.sent.filter((m) => m.type === 'cdp' && m.method === 'Runtime.consoleAPICalled');
+  assert.equal(sent().length, 2);
+  assert.equal(sent()[0].t, 12);
+  assert.equal(sent()[0].params.stepcastTarget, undefined);
+  assert.deepEqual(sent()[1].params.stepcastTarget, { type: 'iframe', origin: 'https://ads.test' });
+  for (let i = 0; i < 1100; i += 1) recorder.onCustom(7, { custom: 'log', text: 'x' });
+  assert.equal(sent().length, 1001);
+  assert.match(sent().at(-1).params.args[0].value, /left out/);
+});
+
+test('a posts listener Chrome would not register is said in the recording, once', async () => {
+  fake.chrome.scripting.registerContentScripts = async () => {
+    throw new Error('refused');
+  };
+  const host = fakeHost();
+  const recorder = new Recorder(host);
+  await recorder.start(tab());
+  await recorder.posts.set(true);
+  const said = host.sent.filter((m) => m.method === 'Runtime.consoleAPICalled').map((m) => m.params.args[0].value);
+  assert.deepEqual(said, ['stepcast: custom logs and events posted while a page loads may be missing: refused']);
+  await recorder.stopAll();
 });

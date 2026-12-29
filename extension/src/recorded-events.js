@@ -12,6 +12,12 @@
 // of the tab whose requests and console messages could not be recorded, and
 // why (see notRecorded in src/recorder.js). Events of such frames and workers
 // that were recorded are the ones above, with a `stepcastTarget` added.
+//
+// A WebSocket's events go through src/websocket-frames.js, which keeps its
+// messages within limits; Network.webSocketFramesOmitted is stepcast's, the
+// count of those it left out (one of that name from Chrome is dropped).
+// Chrome sends them only to the debugger: a tab recorded without it has its
+// sockets' handshakes (chrome.webRequest sees them), not their messages.
 export const RECORDED_EVENTS = new Set([
   'Network.requestWillBeSent',
   'Network.responseReceived',
@@ -21,6 +27,14 @@ export const RECORDED_EVENTS = new Set([
   'Network.responseBody',
   'Network.requestWillBeSentExtraInfo',
   'Network.responseReceivedExtraInfo',
+  'Network.webSocketCreated',
+  'Network.webSocketWillSendHandshakeRequest',
+  'Network.webSocketHandshakeResponseReceived',
+  'Network.webSocketFrameSent',
+  'Network.webSocketFrameReceived',
+  'Network.webSocketFrameError',
+  'Network.webSocketClosed',
+  'Network.webSocketFramesOmitted',
   'Runtime.consoleAPICalled',
   'Runtime.exceptionThrown',
   'Log.entryAdded',
