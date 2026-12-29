@@ -67,3 +67,12 @@ test('a socket open before the recording is listed with no address, so no placeh
   assert.equal(context.requestAddress({ request: { url: 'wss://rt.app.test/live' } }, { ws: { before: false } }), 'wss://rt.app.test/live');
   assert.equal(context.requestAddress({ request: { url: 'https://app.test/api' } }, {}), 'https://app.test/api');
 });
+
+test('the list and the pane read a request\'s URL only through requestAddress', () => {
+  // A socket open before the recording has a placeholder URL in its HAR
+  // entry: any other read of it would show or search that placeholder.
+  const reads = source.split('\n').filter((line) => /\.request\.url\b/.test(line));
+  assert.deepEqual(reads.map((line) => line.trim()), ["return row.ws?.before ? '' : entry.request.url;"]);
+  // cURL takes the whole request, and is only offered with an address.
+  assert.match(source, /!r\.address \? null : el\('button', \{ type: 'button', class: 'button sm dt-curl'/);
+});

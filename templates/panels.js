@@ -1111,15 +1111,18 @@
     const pageSite = site(parseUrl(data.page)?.hostname ?? '');
     const requests = data.rows.map((row, i) => {
       const entry = entries[i] ?? { request: { headers: [] }, response: { headers: [], content: {} } };
-      const url = parseUrl(requestAddress(entry, row));
-      const path = url ? url.pathname : entry.request.url;
+      // Every place the list and the pane show or search the URL reads this.
+      const address = requestAddress(entry, row);
+      const url = parseUrl(address);
+      const path = url ? url.pathname : address;
       const last = url ? (path.split('/').filter(Boolean).pop() ?? '') : '';
       return {
         row,
         entry,
         index: i,
         url,
-        name: row.ws?.before ? 'Socket opened before recording' : url ? `${last || url.host}${url.search}` : entry.request.url,
+        address,
+        name: row.ws?.before ? 'Socket opened before recording' : url ? `${last || url.host}${url.search}` : address,
         site: url ? site(url.hostname) : '',
         status: entry.response.status,
         duration: row.dur ?? (row.end !== null ? row.end - row.at : null),
@@ -1246,7 +1249,7 @@
       },
       el('div', { role: 'gridcell', class: 'dt-col-at num' }, numberCell(r)),
       el('div', { role: 'gridcell', class: 'dt-col-kind' }, el('span', { class: `icon i-${TYPE_ICONS[row.cat] ?? 'description'} dt-kind dt-kind-${row.cat}`, title: entry._resourceType || row.cat, 'aria-hidden': 'true' })),
-      el('div', { role: 'gridcell', class: 'dt-col-name', title: entry.request.url },
+      el('div', { role: 'gridcell', class: 'dt-col-name', title: r.address || r.name },
         targetTag(row.target), masked(r.name, 'dt-name')),
       el('div', { role: 'gridcell', class: 'dt-col-method', text: entry.request.method }),
       el('div', { role: 'gridcell', class: 'dt-col-status num', title: [r.status ? `${r.status} ${entry.response.statusText ?? ''}`.trim() : '', row.failure ?? ''].filter(Boolean).join(', ') }, statusText),
@@ -1267,7 +1270,7 @@
     const haystack = (r) => {
       if (r.haystack === null) {
         const e = r.entry;
-        const parts = [e.request.url, e.request.method, String(r.status), e.response.statusText, e._resourceType, r.row.failure ?? '', targetText(r.row.target)];
+        const parts = [r.address, r.name, e.request.method, String(r.status), e.response.statusText, e._resourceType, r.row.failure ?? '', targetText(r.row.target)];
         for (const h of [...e.request.headers, ...e.response.headers]) parts.push(`${h.name}: ${h.value}`);
         r.haystack = parts.join('\n').toLowerCase();
       }
@@ -1504,15 +1507,15 @@
       const action = (name, label, text, done) => iconButton(name, label, () => copy(typeof text === 'function' ? text() : text, done));
       const actions = el('div', { class: 'dt-actions', role: 'group', 'aria-label': 'Copy' },
         // A socket open before the recording has no address to copy.
-        row.ws?.before ? null : action('link', 'Copy URL', entry.request.url, 'URL copied'),
-        row.ws?.before ? null : el('button', { type: 'button', class: 'button sm dt-curl', onclick: (event) => { event.stopPropagation(); copy(curlCommand(entry), 'cURL command copied'); } }, 'Copy cURL'),
+        r.address ? action('link', 'Copy URL', r.address, 'URL copied') : null,
+        !r.address ? null : el('button', { type: 'button', class: 'button sm dt-curl', onclick: (event) => { event.stopPropagation(); copy(curlCommand(entry), 'cURL command copied'); } }, 'Copy cURL'),
         entry.response.content?.text !== undefined ? action('data-object', 'Copy response', () => entry.response.content.text, 'Response copied') : null,
         entry.request.headers.length ? action('list', 'Copy request headers', () => entry.request.headers.map((h) => `${h.name}: ${h.value}`).join('\n'), 'Request headers copied') : null,
         close);
       const status = row.state === 'ok' || row.state === 'error' ? `${r.status} ${entry.response.statusText ?? ''}`.trim() : row.state;
       pane.replaceChildren(
         el('div', { class: 'dt-pane-head' },
-          el('div', { class: 'dt-pane-title', title: entry.request.url }, masked(r.name, 'dt-name'), el('span', { class: `dt-pane-status${row.bad ? ' bad' : ''}` }, el('span', { text: entry.request.method }), el('span', { text: status }))),
+          el('div', { class: 'dt-pane-title', title: r.address || r.name }, masked(r.name, 'dt-name'), el('span', { class: `dt-pane-status${row.bad ? ' bad' : ''}` }, el('span', { text: entry.request.method }), el('span', { text: status }))),
           actions),
         tabs, body);
       // A tab this request has not (a socket's messages, a request's body): the one in its place.
@@ -1560,7 +1563,7 @@
           : row.state === 'pending' ? 'pending: no response while recording' : row.state === 'open' ? 'open: the socket was open before the recording began'
             : `${r.status} ${entry.response.statusText ?? ''}`.trim();
         out.push(section('General', general([
-          ['Request URL', row.ws?.before ? '' : entry.request.url + (row.urlCut ? ' … (cut short)' : '')],
+          ['Request URL', r.address && r.address + (row.urlCut ? ' … (cut short)' : '')],
           ['Request method', entry.request.method],
           ['Status code', el('span', { class: `dt-status ${row.bad ? 'bad' : row.state}` }, statusLine)],
           ['Remote address', entry.serverIPAddress ?? ''],
