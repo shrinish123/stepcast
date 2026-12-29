@@ -561,11 +561,11 @@ fn number_at(bytes: &[u8], at: usize, size: usize) -> Option<u64> {
     Some(field.iter().fold(0u64, |n, &b| (n << 8) | u64::from(b)))
 }
 
-/// Where an AVIF's items are (`iloc`): `(construction method, offset,
+/// Where an AVIF's items are (`iloc`): `(item, construction method, offset,
 /// length)` of each extent, offsets as the file (method 0) or `idat`
 /// (method 1) counts them. `None` when it does not read as such to its end,
 /// or names another file or an extent to the end of one.
-fn avif_extents(bytes: &[u8], body: std::ops::Range<usize>) -> Option<Vec<(u16, u64, u64)>> {
+fn avif_extents(bytes: &[u8], body: std::ops::Range<usize>) -> Option<Vec<(u64, u16, u64, u64)>> {
     let b = &bytes[body];
     let version = *b.first()?;
     if version > 2 {
@@ -590,6 +590,7 @@ fn avif_extents(bytes: &[u8], body: std::ops::Range<usize>) -> Option<Vec<(u16, 
     at += id_size;
     let mut extents = Vec::new();
     for _ in 0..items {
+        let item = number_at(b, at, id_size)?;
         at += id_size;
         let method = if version == 0 {
             0
@@ -615,7 +616,7 @@ fn avif_extents(bytes: &[u8], body: std::ops::Range<usize>) -> Option<Vec<(u16, 
             if length == 0 {
                 return None;
             }
-            extents.push((method, base.checked_add(offset)?, length));
+            extents.push((item, method, base.checked_add(offset)?, length));
         }
     }
     (at == b.len()).then_some(extents)
@@ -655,7 +656,7 @@ fn avif(bytes: &[u8]) -> Option<Vec<u8>> {
     // file's offsets; in `idat`, by its own.
     let mut in_file = Vec::new();
     let mut in_idat = Vec::new();
-    for (method, offset, length) in extents {
+    for (_, method, offset, length) in extents {
         let start = usize::try_from(offset).ok()?;
         let end = start.checked_add(usize::try_from(length).ok()?)?;
         match (method, &idat) {
@@ -680,9 +681,11 @@ fn avif_meta(
     bytes: &[u8],
     out: &mut [u8],
     body: std::ops::Range<usize>,
-) -> Option<(Vec<(u16, u64, u64)>, Option<std::ops::Range<usize>>)> {
+) -> Option<(Vec<(u64, u16, u64, u64)>, Option<std::ops::Range<usize>>)> {
     let mut extents = None;
     let mut idat = None;
+    // The items `iinf` names: an extent of any other is not the picture's.
+    let mut items = Vec::new();
     // A full box: its version and flags first.
     for child in boxes_in(bytes, body.start.checked_add(4)?..body.end)? {
         let b = child.body.clone();
@@ -723,7 +726,9 @@ fn avif_meta(
                         return None;
                     }
                     // Version and flags, the item's id (2 or 4 bytes), protection, type, then a name.
-                    let at = e.start + if version == 2 { 8 } else { 10 };
+                    let id_size = if version == 2 { 2 } else { 4 };
+                    items.push(number_at(bytes, e.start + 4, id_size)?);
+                    let at = e.start + 4 + id_size + 2;
                     if !matches!(bytes.get(at..at + 4)?, b"av01" | b"grid" | b"iden" | b"iovl") {
                         return None;
                     }
@@ -746,7 +751,11 @@ fn avif_meta(
             _ => return None,
         }
     }
-    Some((extents?, idat))
+    let extents = extents?;
+    if !extents.iter().all(|(item, ..)| items.contains(item)) {
+        return None;
+    }
+    Some((extents, idat))
 }
 
 /// An item property of an AVIF (in `ipco`), checked by its kind and size;
@@ -1314,6 +1323,8 @@ mod tests {
             )
             .is_some()
         );
+        // An extent of an item `iinf` does not name keeps nothing.
+        drop("an unnamed item's extent", avif_with(&[], b"", &[], &[], &[]));
         // Something after the image, or a box cut short.
         let mut trailing = plain.clone();
         trailing.extend(iso_box(b"uuid", b"SECRET"));

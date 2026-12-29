@@ -217,12 +217,13 @@ impl Redactor {
         }
     }
 
-    /// `css` with each unquoted `url(…)` and custom property value that has
-    /// escapes in it read as the page reads it, and masked whole if the text
-    /// pass finds anything in that reading; `None` when nothing changes.
+    /// `css` with each unquoted `url(…)` and declaration value that has
+    /// escapes in it outside quotes read as the page reads it, and masked
+    /// whole if the text pass finds anything in that reading; `None` when
+    /// nothing changes.
     fn css_escapes_outside_strings_redacted(&mut self, css: &str) -> Option<String> {
         static ESCAPED: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r#"(?i)url\(\s*([^"'()\s]*\\[^)]*?)\s*\)|--[a-z0-9_-]+\s*:([^;{}"']*\\[^;{}"']*)"#)
+            Regex::new(r#"(?i)url\(\s*([^"'()\s]*\\[^)]*?)\s*\)|(?:^|[{;])\s*-?-?[a-z][a-z0-9_-]*\s*:([^;{}"']*\\[^;{}"']*)"#)
                 .expect("escaped CSS pattern is valid")
         });
         if !css.contains('\\') {
@@ -294,6 +295,23 @@ const RULE_LIST_AT_RULES: [&str; 6] = [
     "@container",
     "@document",
     "@starting-style",
+];
+
+/// The at-rules with a block of their own a stylesheet keeps whole, besides
+/// the rule lists of [`RULE_LIST_AT_RULES`]; a block of any other goes.
+/// (`@-webkit-keyframes` is the `@keyframes` many CDN sheets still carry.)
+const BLOCK_AT_RULES: [&str; 11] = [
+    "@font-face",
+    "@keyframes",
+    "@-webkit-keyframes",
+    "@page",
+    "@property",
+    "@counter-style",
+    "@font-palette-values",
+    "@font-feature-values",
+    "@scope",
+    "@position-try",
+    "@view-transition",
 ];
 
 /// The at-rule statements (ended by `;`) a stylesheet keeps.
@@ -394,8 +412,12 @@ fn rules_only(css: &str, prelude: &mut dyn FnMut(&str) -> String) -> String {
                 let list = RULE_LIST_AT_RULES
                     .iter()
                     .any(|name| starts_with_at_rule(&at, name));
-                // A block with no selector or at-rule before it is nothing.
-                if !head.trim().is_empty() {
+                // A block with no selector or at-rule before it is nothing,
+                // and so is one of an at-rule the CSSOM does not know.
+                let known = !at.starts_with('@')
+                    || list
+                    || BLOCK_AT_RULES.iter().any(|name| starts_with_at_rule(&at, name));
+                if !head.trim().is_empty() && known {
                     out.push_str(&prelude(head));
                     out.push('{');
                     let body_end = end.min(css.len());
@@ -1946,6 +1968,12 @@ mod tests {
             "@import \"a.css\"; @namespace svg url(x); @layer a, b; .a{b:c}"
         );
         assert_eq!(rules("{api_key:SECRETJ5} .a{b:c}"), " .a{b:c}");
+        // A block at-rule the CSSOM does not know goes; known ones stay whole.
+        assert_eq!(rules("@secret-thing x{api_key:SECRETJ7} .c{d:e}"), " .c{d:e}");
+        assert_eq!(
+            rules("@keyframes spin{from{a:b}to{a:c}} @-webkit-keyframes s{0%{a:b}} @page{margin:0}"),
+            "@keyframes spin{from{a:b}to{a:c}} @-webkit-keyframes s{0%{a:b}} @page{margin:0}"
+        );
         assert_eq!(
             rules("@scope (.card){color:red; .t{b:c}}"),
             "@scope (.card){color:red; .t{b:c}}"
@@ -1985,6 +2013,8 @@ mod tests {
             ".a::after{content:\"api_\\\r\nkey=SECRETE3\"}",
             ":root{--k:\\61 pi_key\\3d SECRETE4}",
             ".a{background:url(https://cdn.test/a.png\\3f token\\3d SECRETE5)}",
+            ".a{font-family:\\61 pi_key\\3d SECRETE6}",
+            ".a{color:red;grid-area:pass\\word\\3a  hunter2SECRET}",
         ] {
             let mut r = Redactor::new();
             let mut page = page_linking(&mut r, href, "");

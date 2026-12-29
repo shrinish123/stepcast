@@ -2000,7 +2000,6 @@ fn is_javascript_url(url: &str) -> bool {
     scheme.eq_ignore_ascii_case("javascript:")
 }
 
-/// `onclick`, `onload`: code.
 /// The tag of the custom event `extension/content/replay.js` sends in place
 /// of a page whose first snapshot was too large to send.
 const TOO_LARGE_TAG: &str = "stepcast-too-large";
@@ -2094,35 +2093,166 @@ const GEOMETRY_ATTRIBUTES: [&str; 37] = [
     "by",
 ];
 
-/// Whether `text`, the attribute `name` of an SVG shape, is geometry and
-/// nothing else: numbers, separators, percentages, path commands (`M`,
-/// `c`, `z`, ...) or transform functions (`matrix(…)`, `rotate(…)`). Such
-/// a value draws, and is kept as drawn, without the text pass: reading
-/// patterns in drawing data (a card number's digits, a token's shape) will
-/// always find one in some icon and break it, and secrets do not live in
-/// path data. Anything else in such an attribute gets the text pass, as
-/// before; so does an SVG's text (`<text>`, `<title>`, `<desc>`).
+/// Whether `text`, the attribute `name` of an SVG shape, is geometry by its
+/// grammar, and nothing else: path data for `d` (starting with `M` or `m`,
+/// then commands and numbers), a list of transform functions with as many
+/// numbers as each takes for the transforms, numbers or path data apart by
+/// `;` for animations' `values`, `from`, `to` and `by`, numbers (`;`-apart
+/// lists for `keyTimes` and `keySplines`) for the rest, with a unit or `%`
+/// after each where one can be. Such a value draws, and is kept as drawn,
+/// without the text pass: reading patterns in drawing data (a card number's
+/// digits, a token's shape) will always find one in some icon and break it,
+/// and secrets do not live in path data. Anything else in such an attribute
+/// (`tea2025`, `matrix(4111111111111111)`) gets the text pass, as before; so
+/// does an SVG's text (`<text>`, `<title>`, `<desc>`).
 fn is_geometry(name: &str, text: &str) -> bool {
     if !GEOMETRY_ATTRIBUTES.contains(&name) || text.len() > 1 << 20 {
         return false;
     }
-    let plain = if name.ends_with("transform") || matches!(name, "values" | "from" | "to" | "by") {
-        let mut plain = text.to_string();
-        for function in ["matrix", "translate", "scale", "rotate", "skewX", "skewY"] {
-            plain = plain.replace(function, " ");
-        }
-        std::borrow::Cow::Owned(plain)
-    } else {
-        std::borrow::Cow::Borrowed(text)
-    };
-    plain.chars().all(|c| {
-        c.is_ascii_digit()
-            || c.is_ascii_whitespace()
-            || matches!(c, ',' | '.' | '+' | '-' | 'e' | 'E' | '(' | ')' | ';' | '%')
-            || "MmLlHhVvCcSsQqTtAaZz".contains(c)
-    })
+    match name {
+        "d" => is_path_data(text),
+        "transform" | "gradienttransform" | "patterntransform" => is_transform_list(text),
+        "values" | "from" | "to" | "by" => text
+            .split(';')
+            .all(|item| item.trim().is_empty() || is_numbers(item, true) || is_path_data(item)),
+        "keytimes" | "keysplines" => text
+            .split(';')
+            .all(|item| item.trim().is_empty() || is_numbers(item, false)),
+        _ => is_numbers(text, true),
+    }
 }
 
+/// The end of the number (`-1.5e3`, `.5`) at `at` in `bytes`, if one starts there.
+fn number_end(bytes: &[u8], at: usize) -> Option<usize> {
+    let digits = |i: &mut usize| {
+        let from = *i;
+        while bytes.get(*i).is_some_and(u8::is_ascii_digit) {
+            *i += 1;
+        }
+        *i > from
+    };
+    let mut i = at;
+    if matches!(bytes.get(i), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    let whole = digits(&mut i);
+    let fraction = bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) && {
+        i += 1;
+        digits(&mut i)
+    };
+    if !whole && !fraction {
+        return None;
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        let mut j = i + 1;
+        if matches!(bytes.get(j), Some(b'+' | b'-')) {
+            j += 1;
+        }
+        if bytes.get(j).is_some_and(u8::is_ascii_digit) {
+            i = j;
+            digits(&mut i);
+        }
+    }
+    Some(i)
+}
+
+/// Whether `bytes[at]` is a separator between numbers: white space or a comma.
+fn is_separator(bytes: &[u8], at: usize) -> bool {
+    matches!(bytes.get(at), Some(b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b','))
+}
+
+/// The units a length or angle can have after its number.
+const UNITS: [&str; 15] = [
+    "px", "em", "ex", "rem", "ch", "vw", "vh", "pt", "pc", "cm", "mm", "in", "%", "deg", "rad",
+];
+
+/// Whether `text` is one or more numbers apart by white space or commas
+/// (or none, when the next starts with a sign or a point: `1-2`, `.5.5`),
+/// each with a unit or `%` after it if `units`.
+fn is_numbers(text: &str, units: bool) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut count = 0;
+    while i < bytes.len() {
+        if is_separator(bytes, i) {
+            i += 1;
+            continue;
+        }
+        let Some(end) = number_end(bytes, i) else {
+            return false;
+        };
+        i = end;
+        if units && let Some(unit) = UNITS.iter().find(|unit| text[i..].starts_with(**unit)) {
+            i += unit.len();
+        }
+        if i < bytes.len() && !is_separator(bytes, i) && !matches!(bytes[i], b'+' | b'-' | b'.') {
+            return false;
+        }
+        count += 1;
+    }
+    count > 0
+}
+
+/// Whether `text` is SVG path data: `M` or `m` first, then commands and
+/// numbers.
+fn is_path_data(text: &str) -> bool {
+    let bytes = text.trim_start().as_bytes();
+    if !matches!(bytes.first(), Some(b'M' | b'm')) {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if is_separator(bytes, i) || b"MmLlHhVvCcSsQqTtAaZz".contains(&bytes[i]) {
+            i += 1;
+        } else if let Some(end) = number_end(bytes, i) {
+            i = end;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `text` is a list of transform functions, each with as many
+/// numbers as it takes: `matrix` 6, `translate` and `scale` 1 or 2,
+/// `rotate` 1 or 3, `skewX` and `skewY` 1.
+fn is_transform_list(text: &str) -> bool {
+    let mut rest = text.trim();
+    let mut count = 0;
+    while !rest.is_empty() {
+        let (Some(open), Some(close)) = (rest.find('('), rest.find(')')) else {
+            return false;
+        };
+        if close < open {
+            return false;
+        }
+        let numbers: Vec<&str> = rest[open + 1..close]
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|n| !n.is_empty())
+            .collect();
+        if !numbers
+            .iter()
+            .all(|n| number_end(n.as_bytes(), 0) == Some(n.len()))
+        {
+            return false;
+        }
+        let takes = match rest[..open].trim() {
+            "matrix" => numbers.len() == 6,
+            "translate" | "scale" => matches!(numbers.len(), 1 | 2),
+            "rotate" => matches!(numbers.len(), 1 | 3),
+            "skewX" | "skewY" => numbers.len() == 1,
+            _ => false,
+        };
+        if !takes {
+            return false;
+        }
+        count += 1;
+        rest = rest[close + 1..].trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+    }
+    count > 0
+}
+
+/// `onclick`, `onload`: code.
 fn is_event_handler(lower: &str) -> bool {
     lower.len() > 2 && lower.starts_with("on") && lower[2..].bytes().all(|b| b.is_ascii_lowercase())
 }
@@ -2225,6 +2355,15 @@ mod tests {
             ("animate", "keyTimes", "0;0.5;1"),
             ("animate", "from", "M0 0L10 10"),
             ("path", "stroke-dasharray", "4 4 4 4 4 4 4 4 4 4 4 4 4 4"),
+            ("path", "d", "  m1-2.5.5.5L3e2,4E-1z"),
+            ("rect", "x", "-12.5px"),
+            (
+                "g",
+                "transform",
+                "translate(10,20) scale(2) rotate(45 12 12) skewX(-3)",
+            ),
+            ("animate", "values", "M0 0L1 1;M0 0L2 2"),
+            ("stop", "offset", "50%"),
         ] {
             assert_eq!(attributes_of(tag, name, value), value, "{tag} {name}");
         }
@@ -2237,6 +2376,18 @@ mod tests {
             ("div", "values", "4111 1111 1111 1111"),
             ("input", "d", "4111 1111 1111 1111"),
             ("path", "data-card", "4111 1111 1111 1111"),
+            // Not by the grammar: no `M` first, a letter no command is, a
+            // transform with the wrong number of numbers or another name.
+            ("path", "d", "tea2025"),
+            ("path", "d", "Mast3r"),
+            ("path", "d", "4.111e1111 1111"),
+            ("g", "transform", "matrix(4111111111111111)"),
+            ("g", "transform", "skewX(4111 1111 1111 1111)"),
+            ("g", "transform", "translatetranslate(1)"),
+            ("g", "transform", "rotatescale"),
+            ("animate", "values", "hunter22;hunter22"),
+            ("set", "to", "Zz"),
+            ("rect", "width", "12parsecs"),
         ] {
             assert_ne!(attributes_of(tag, name, value), value, "{tag} {name}={value}");
         }
