@@ -844,7 +844,6 @@
 
   /** Stops listening, dropping typing not yet reported. */
   function stop() {
-    posts?.disarm();
     clearTimeout(edit?.timer);
     edit = null;
     focused = null;
@@ -861,7 +860,8 @@
    */
   function disarm() {
     if (live() && controller) flushTyping();
-    // Before stop(), which disarms it too: what it still has to send is waited for.
+    // The page's posts stop with the recording, not with stop(): back from the
+    // back/forward cache they ask for themselves (content/custom-log.js).
     const posted = posts?.disarm();
     stop();
     const sending = posted ? [...unanswered, posted] : [...unanswered];

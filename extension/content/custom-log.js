@@ -128,10 +128,10 @@
   function stop() {
     state = 'off';
     heard = [];
+    sent = 0;
   }
 
   function arm() {
-    if (state === 'off') sent = 0;
     state = 'on';
     readHeard();
   }
@@ -144,11 +144,14 @@
   }
 
   /** Asks the worker whether this tab is recorded; what was heard meanwhile is read if so. */
+  let asked = 0;
+
   function ask() {
     state = 'asking';
+    const mine = (asked += 1);
     post({ stepcast: 'posts' }).then((reply) => {
-      // content/steps.js may have armed or disarmed it meanwhile.
-      if (state !== 'asking') return;
+      // content/steps.js may have armed or disarmed it meanwhile, or it asked again.
+      if (state !== 'asking' || mine !== asked) return;
       if (reply?.recording === true) arm();
       else stop();
     });

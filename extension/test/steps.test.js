@@ -1954,6 +1954,18 @@ test('in a tab that is not recorded nothing is read, until a recording arms it',
   assert.equal(reads, 1);
 });
 
+test('back from the back/forward cache, what the page posts is heard if its tab is recorded', async () => {
+  const page = loadPage({ posts: true });
+  page.runtime.reply = { recording: true };
+  const transition = (type) => page.window.dispatch(type, { type, isTrusted: true, persisted: true });
+  transition('pagehide');
+  transition('pageshow');
+  // Posted by the page's own pageshow listener, before the worker has answered.
+  post(page, { stepcast: 'event', name: 'restored' });
+  await read();
+  assert.deepEqual(customSent(page), [['event', 'restored', null]]);
+});
+
 test('what was posted just before the page is left is sent', () => {
   const page = loadPage({ posts: true });
   post(page, { stepcast: 'event', name: 'leaving' });
