@@ -2731,7 +2731,10 @@ mod tests {
 
         // The server's address, which the report shows as the remote address.
         let mut event = json!({"requestId": "1", "type": "Document", "response": {"url": "https://a.test/", "status": 200, "headers": {"server": "nginx"}, "remoteIPAddress": "151.101.1.69", "remotePort": 443, "mimeType": "text/html", "protocol": "h2"}});
-        r.redact_cdp_event("Network.responseReceived", &mut event);
+        assert_eq!(
+            r.redact_cdp_event("Network.responseReceived", &mut event),
+            Verdict::Keep
+        );
         assert_eq!(event["response"]["remoteIPAddress"], "151.101.1.69");
         assert_eq!(
             r.redact_text("connected to 151.101.1.69 ok"),
@@ -2755,7 +2758,8 @@ mod tests {
         let mut r = Redactor::new();
         let mut v = json!({
             "ip": ["49.36.17.55", "10.0.0.1"],
-            "client_ip": {"v": "49.36.17.56"},
+            "client_ip": {"v": "49.36.17.54"},
+            "visitor_ip": "49.36.17.56",
             "ip_address": "49.36.17.57:1234",
             "geo": {"ipAddress": "2401:4900:1c2a:8f3e::12"},
             "userIp": "n/a",
@@ -2771,6 +2775,7 @@ mod tests {
             json!({
                 "ip": [MASK, "10.0.0.1"],
                 "client_ip": {"v": MASK},
+                "visitor_ip": MASK,
                 "ip_address": MASK,
                 "geo": {"ipAddress": MASK},
                 "userIp": "n/a",
@@ -2781,7 +2786,7 @@ mod tests {
                 "tip": "49.36.17.58",
             })
         );
-        // Remembered from `client_ip`, not from `ip`.
+        // Remembered from `visitor_ip`, not from `ip`.
         assert_eq!(r.redact_text("seen 49.36.17.56"), "seen [redacted]");
         assert_eq!(r.redact_text("seen 49.36.17.55"), "seen 49.36.17.55");
     }
