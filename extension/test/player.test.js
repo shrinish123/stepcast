@@ -53,6 +53,7 @@ function play(events, hooks = null) {
     const parts = new Map([
       ...(hooks?.stage ? [['.replay-stage', hooks.stage]] : []),
       ...(hooks?.speed ? [['.replay-speed', hooks.speed]] : []),
+      ...(hooks?.seek ? [['.replay-seek', hooks.seek]] : []),
     ]);
     const panel = {
       dataset: { start: '0', ...(hooks?.end ? { end: String(hooks.end) } : {}) },
@@ -299,6 +300,25 @@ test('the player runs to the end of the recording, past the replay\'s last chang
   // Already reaching the end: nothing added.
   const same = await play([meta], { end: 500 });
   assert.equal(same.length, 1);
+});
+
+test('a page too large to record shows as such, not as the page before it', async () => {
+  const stage = { style: {}, dataset: {}, clientWidth: 640, clientHeight: 0, querySelector: () => null, append() {} };
+  const listeners = {};
+  const seek = { value: '0', addEventListener: (type, handler) => (listeners[type] = handler), setAttribute() {} };
+  const hooks = { stage, seek };
+  const meta = { type: 4, data: { href: 'https://app.test/', width: 800, height: 600 }, timestamp: 0 };
+  const snapshot = { type: 2, data: { node: { type: 0, id: 1, childNodes: [] } }, timestamp: 0 };
+  const tooLarge = { type: 5, timestamp: 1, data: { tag: 'stepcast-too-large', payload: { units: 17_000_000 } } };
+  await play([meta, snapshot, tooLarge], hooks);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(stage.dataset.stoppedLabel, undefined, 'the first page is shown');
+  seek.value = '1';
+  listeners.input();
+  assert.match(stage.dataset.stoppedLabel, /too large to replay/);
+  seek.value = '0';
+  listeners.input();
+  assert.equal(stage.dataset.stoppedLabel, undefined);
 });
 
 test('the speed button steps through 1×, 2×, 4× and 8×, then back to 1×', async () => {

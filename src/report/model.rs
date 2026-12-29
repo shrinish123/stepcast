@@ -361,6 +361,9 @@ pub struct Totals {
     pub console_errors: usize,
     /// Console messages other extensions' scripts logged, left out.
     pub console_from_extensions: usize,
+    /// Console messages stepcast's own scripts in the page caused, left out:
+    /// Chrome's warnings about the page's CSS as its recorder read it.
+    pub console_from_stepcast: usize,
     /// Steps and notes.
     pub steps: usize,
     /// The notes among [`Self::steps`].
@@ -1573,16 +1576,29 @@ impl RecordingBuilder {
             url.get(..19)
                 .is_some_and(|s| s.eq_ignore_ascii_case("chrome-extension://"))
         };
-        if extra
+        let url = extra
             .location
             .as_ref()
-            .is_some_and(|(url, ..)| from_extension(url))
-            || extra
-                .stack
-                .first()
-                .is_some_and(|frame| from_extension(&frame.url))
-        {
-            rec.totals.console_from_extensions += 1;
+            .map(|(url, ..)| url.as_str())
+            .filter(|url| from_extension(url))
+            .or_else(|| {
+                extra
+                    .stack
+                    .first()
+                    .map(|frame| frame.url.as_str())
+                    .filter(|url| from_extension(url))
+            });
+        if let Some(url) = url {
+            // stepcast's own: its recorder reading the page's stylesheets
+            // makes Chrome warn about the page's CSS (a deprecated value).
+            let ours = url
+                .get(19..19 + crate::paths::EXTENSION_ID.len())
+                .is_some_and(|id| id == crate::paths::EXTENSION_ID);
+            if ours {
+                rec.totals.console_from_stepcast += 1;
+            } else {
+                rec.totals.console_from_extensions += 1;
+            }
             return;
         }
         let problem = is_problem(level, source);
@@ -2680,6 +2696,32 @@ pub(crate) mod tests {
         ];
         let served: Vec<_> = build(&records).requests.iter().map(|r| r.served_from).collect();
         assert_eq!(served, [Some("service worker"), Some("disk cache"), None]);
+    }
+
+    #[test]
+    fn stepcasts_own_console_warnings_are_not_said_to_be_other_extensions() {
+        let warn = |t, url: &str| {
+            cdp(
+                t,
+                "Log.entryAdded",
+                json!({"entry": {"level": "warning", "source": "deprecation", "text": "The `position-visibility: anchors-visible` value has been deprecated.", "url": url}}),
+            )
+        };
+        let records = vec![
+            warn(
+                1.0,
+                "chrome-extension://fciedhjkoaknjlnkbhkmlcjimflhdleh/vendor/rrweb/record.min.js",
+            ),
+            warn(
+                2.0,
+                "chrome-extension://nngceckbapebfimnlniiiahkandclblb/content.js",
+            ),
+            warn(3.0, "https://app.test/app.js"),
+        ];
+        let rec = build(&records);
+        assert_eq!(rec.totals.console_from_stepcast, 1);
+        assert_eq!(rec.totals.console_from_extensions, 1);
+        assert_eq!(rec.console.len(), 1);
     }
 
     #[test]

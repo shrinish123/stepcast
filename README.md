@@ -612,7 +612,8 @@ Limits:
   the parts of their format that draw them: no EXIF, XMP, comments, text,
   thumbnails or colour profiles, so a wide-gamut photo may show its colours a
   little off; an EXIF rotation is written back alone. SVG files keep only
-  plain drawing elements. AVIF and ICO images are left out. Web fonts come as
+  plain drawing elements. An AVIF image is kept only if it holds nothing but
+  its picture (no EXIF, XMP or colour profile); ICO images are left out. Web fonts come as
   the page loaded them (they are public files). A stylesheet from another
   origin, such as a CDN's, comes with its rules, without comments, through
   the same redaction as the page's own CSS (URLs get the URL pass, token
@@ -631,6 +632,10 @@ Limits:
   two seconds, when their number of top-level rules or their first or last
   rule changes; a rule changed in the middle with as many rules as before,
   rules changed inside `@media` blocks, and closed shadow roots are not.
+- A page whose first snapshot is over 16 MB of JSON (a DOM of around
+  100,000 nodes, such as a long pull request's files on GitHub) is not
+  replayed: the player says so while that page would show, and the report
+  keeps its screenshots.
 - Frames from other origins, canvases and video content are not recorded.
 - A replay keeps up to 64 MB a session (an hour or so of a busy page), and a
   report embeds up to 32 MB of it compressed; past either, the report says so

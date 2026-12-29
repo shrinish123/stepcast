@@ -92,6 +92,8 @@
    * document's recording: it would make a message too large to pass on.
    */
   const MAX_EVENT_UNITS = 8 * 1024 * 1024;
+  /** The tag of the custom event that stands for a page too large to record. src/redact/replay.rs keeps it. */
+  const TOO_LARGE_TAG = 'stepcast-too-large';
   /** How often the style watcher looks at the page's stylesheets. */
   const STYLE_CHECK_MS = 2000;
   /** Shadow roots the style watcher looks in, at most. */
@@ -248,6 +250,12 @@
       return;
     }
     if (units > MAX_EVENT_UNITS) {
+      // A page too large to record says so in its place, so the replay does
+      // not go on showing the page before as if it were this one.
+      if (event?.type === FULL_SNAPSHOT) {
+        queue.push({ type: CUSTOM, data: { tag: TOO_LARGE_TAG, payload: { units } }, timestamp: event.timestamp ?? Date.now() });
+        flush();
+      }
       stop();
       return;
     }

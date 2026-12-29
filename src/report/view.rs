@@ -367,6 +367,7 @@ impl<'a> ReportPage<'a> {
                 // moment: the screenshots stay, beside it.
                 let meta = rec.replay.as_ref();
                 let whole = packed.skipped == 0
+                    && packed.too_large == 0
                     && meta.is_none_or(|meta| meta.stopped_at.is_none() && meta.broken_segments == 0);
                 if whole {
                     self.drop_shots();
@@ -507,6 +508,23 @@ fn replay_notices(rec: &Recording, packed: &Packed) -> Vec<String> {
         notices.push(format!(
             "Some changes to the page did not reach stepcast, so the replay of {} has gaps.",
             plural(broken, "page", "pages")
+        ));
+    }
+    if packed.too_large > 0 {
+        notices.push(format!(
+            "{} too large to replay (a first snapshot over 16 MB); the replay says so where {} and \
+             the screenshots show {}.",
+            if packed.too_large == 1 {
+                "One page was".to_string()
+            } else {
+                format!("{} pages were", packed.too_large)
+            },
+            if packed.too_large == 1 {
+                "it is"
+            } else {
+                "they are"
+            },
+            if packed.too_large == 1 { "it" } else { "them" },
         ));
     }
     if packed.skipped > 0 {
@@ -791,6 +809,21 @@ fn notices(rec: &Recording) -> Vec<String> {
                 "console messages"
             ),
             if rec.totals.console_from_extensions == 1 {
+                "is"
+            } else {
+                "are"
+            }
+        ));
+    }
+    if rec.totals.console_from_stepcast > 0 {
+        notices.push(format!(
+            "{} that stepcast's own recorder caused in the page (Chrome's warnings about the page's CSS as it was read) {} left out of the console.",
+            plural(
+                rec.totals.console_from_stepcast,
+                "console message",
+                "console messages"
+            ),
+            if rec.totals.console_from_stepcast == 1 {
                 "is"
             } else {
                 "are"

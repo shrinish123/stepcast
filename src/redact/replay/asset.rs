@@ -119,7 +119,7 @@ impl Redactor {
             let head = STANDARD.decode(&encoded[..encoded.len().min(64)]).ok()?;
             let (mime, data) = match sniff_binary(&head) {
                 // An image without its metadata (EXIF, comments, text).
-                Some(mime @ ("image/png" | "image/jpeg" | "image/gif" | "image/webp")) => {
+                Some(mime @ ("image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif")) => {
                     let bytes = STANDARD.decode(encoded).ok()?;
                     (
                         mime,
@@ -733,8 +733,8 @@ pub(super) fn sniff_binary(bytes: &[u8]) -> Option<&'static str> {
         [0xff, 0xd8, 0xff, ..] => "image/jpeg",
         [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => "image/gif",
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "image/webp",
-        // AVIF and ICO hold metadata of their own, which is not read out:
-        // they are not kept.
+        [_, _, _, _, b'f', b't', b'y', b'p', b'a', b'v', b'i', b'f', ..] => "image/avif",
+        // ICO holds metadata of its own, which is not read out: it is not kept.
         [b'w', b'O', b'F', b'2', ..] => "font/woff2",
         [b'w', b'O', b'F', b'F', ..] => "font/woff",
         [0, 1, 0, 0, ..] | [b't', b'r', b'u', b'e', ..] => "font/ttf",
@@ -1073,7 +1073,7 @@ mod tests {
             (b"\xff\xd8\xff\xe0", Some("image/jpeg")),
             (b"GIF89a..", Some("image/gif")),
             (b"RIFF\0\0\0\0WEBPVP8 ", Some("image/webp")),
-            (b"\0\0\0\x20ftypavif", None),
+            (b"\0\0\0\x20ftypavif", Some("image/avif")),
             (b"\0\0\x01\0\x01\0", None),
             (b"wOF2\0\x01", Some("font/woff2")),
             (b"wOFF\0\x01", Some("font/woff")),

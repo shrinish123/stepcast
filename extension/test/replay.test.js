@@ -177,15 +177,22 @@ test('a large batch goes out at once', () => {
   assert.equal(page.batches.length, 1);
 });
 
-test('a first snapshot too large to send ends the document recording', () => {
+test('a first snapshot too large to send ends the document recording, and says so in its place', () => {
   // rrweb emits the first snapshot before record() returns its stop function.
-  const huge = { type: 2, data: { node: { type: 0, id: 1, textContent: 'x'.repeat(9 * 1024 * 1024) } }, timestamp: 1 };
+  const huge = { type: 2, data: { node: { type: 0, id: 1, textContent: 'x'.repeat(9 * 1024 * 1024) } }, timestamp: 7 };
   const page = loadPage({ first: [huge] });
   assert.equal(page.record.running, false, "rrweb's own stop ran");
   assert.equal(page.record.stops, 1);
   page.tickStyles();
   page.tickFlush();
-  assert.equal(page.batches.length, 0);
+  assert.equal(page.batches.length, 1, 'one batch, sent at once');
+  const events = page.batches[0].events;
+  assert.equal(events.some((event) => JSON.stringify(event).length > 1024 * 1024), false, 'not the snapshot');
+  const marker = plain(events.at(-1));
+  assert.equal(marker.type, 5);
+  assert.equal(marker.data.tag, 'stepcast-too-large');
+  assert.equal(marker.timestamp, 7);
+  assert.ok(marker.data.payload.units > 9 * 1024 * 1024);
 });
 
 /** Whether `el` matches one of a list of attribute selectors such as `[role=textbox]` or `[data-stepcast-mask]`. */

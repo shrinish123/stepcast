@@ -823,6 +823,7 @@ impl Redactor {
             META => self.replay_meta(&data)?,
             FULL_SNAPSHOT => self.full_snapshot(page, data)?,
             INCREMENTAL_SNAPSHOT if page.has_snapshot => self.incremental(page, data)?,
+            CUSTOM if data.get("tag").and_then(Value::as_str) == Some(TOO_LARGE_TAG) => too_large(&data)?,
             CUSTOM if page.has_snapshot => self.replay_asset(page, &data)?,
             _ => return None,
         };
@@ -1995,6 +1996,27 @@ fn is_javascript_url(url: &str) -> bool {
 }
 
 /// `onclick`, `onload`: code.
+/// The tag of the custom event `extension/content/replay.js` sends in place
+/// of a page whose first snapshot was too large to send.
+const TOO_LARGE_TAG: &str = "stepcast-too-large";
+
+/// A page too large to record, rebuilt: its tag, and how large its snapshot
+/// was (UTF-16 units of JSON), a number.
+fn too_large(data: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let mut payload = Map::new();
+    if let Some(units) = data
+        .get("payload")
+        .and_then(|payload| payload.get("units"))
+        .and_then(Value::as_u64)
+    {
+        payload.insert("units".into(), units.into());
+    }
+    let mut out = Map::new();
+    out.insert("tag".into(), TOO_LARGE_TAG.into());
+    out.insert("payload".into(), Value::Object(payload));
+    Some(out)
+}
+
 /// SVG attributes that hold only numbers and the letters of path commands
 /// or transforms, by lowercase name.
 const GEOMETRY_ATTRIBUTES: [&str; 8] = [
@@ -2073,6 +2095,28 @@ mod tests {
     use super::*;
     use crate::redact::MASK;
     use serde_json::json;
+
+    #[test]
+    fn a_page_too_large_to_record_is_said_so_with_its_size_only() {
+        let mut r = Redactor::new();
+        // A new document's segment: no snapshot before it.
+        let mut page = ReplayPage::new();
+        let event = json!({"type": 5, "timestamp": 9, "data": {"tag": "stepcast-too-large", "payload": {"units": 17_000_000, "href": "https://app.test/?token=SECRET1"}, "extra": 1}});
+        let out = r.redact_replay_event(&mut page, event).unwrap();
+        assert_eq!(
+            out,
+            json!({"type": 5, "timestamp": 9, "data": {"tag": "stepcast-too-large", "payload": {"units": 17_000_000}}})
+        );
+        // Another custom event before a snapshot is still dropped.
+        let other = json!({"type": 5, "timestamp": 9, "data": {"tag": "stepcast-asset", "payload": {}}});
+        assert!(r.redact_replay_event(&mut page, other).is_none());
+    }
+
+    #[test]
+    fn css_numbers_are_not_read_as_card_numbers() {
+        let css = ".a{transform:matrix(229.232 0 0 229.232 0 0)} .b{margin:4111 1111 1111 1111px} .c{d:path(\"M512 0C229.232 0 0 229.232 0 512\")}";
+        assert_eq!(Redactor::new().redact_css(css), css);
+    }
 
     #[test]
     fn svg_geometry_is_kept_as_drawn() {
