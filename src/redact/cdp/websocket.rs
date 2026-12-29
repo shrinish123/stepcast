@@ -969,6 +969,25 @@ mod tests {
     }
 
     #[test]
+    fn a_label_a_message_made_remembered_never_hides_a_worker_secret() {
+        let mut r = Redactor::new();
+        // A message that makes `password:` remembered, as a value.
+        let _ = sent(&mut r, r#"{"password":"password:"}"#);
+        let mut entry = json!({"entry": {"source": "worker", "level": "info",
+            "text": "password: %s Q8zr4LmN2pXv7TkW9sYbHcJ", "timestamp": 1}});
+        let _ = r.redact_cdp_event("Log.entryAdded", &mut entry);
+        assert!(!entry.to_string().contains("Q8zr4LmN2pXv7TkW9sYbHcJ"), "{entry}");
+        let mut main = Redactor::new();
+        let mut plain = json!({"entry": {"source": "worker", "level": "info",
+            "text": "password: %s Q8zr4LmN2pXv7TkW9sYbHcJ", "timestamp": 1}});
+        let _ = main.redact_cdp_event("Log.entryAdded", &mut plain);
+        assert!(
+            !plain.to_string().contains("Q8zr4LmN2pXv7TkW9sYbHcJ"),
+            "the rule masks it without the message too: {plain}"
+        );
+    }
+
+    #[test]
     fn a_redactor_that_masks_nothing_keeps_frames_as_they_came() {
         let mut off = Redactor::off();
         let mut p = json!({"requestId": "1", "response": {"opcode": 1, "payloadData": "{\"password\":\"hunter22\"}"}});

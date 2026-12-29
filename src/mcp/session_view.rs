@@ -647,6 +647,20 @@ pub fn suggest_locator(element: &Element) -> Option<String> {
 
 /// One request as a list row.
 pub fn request_row(loaded: &Loaded, index: usize, request: &Request) -> Value {
+    let mut row = request_row_fields(loaded, index, request);
+    // A socket open before the recording: no address or handshake.
+    if request
+        .detail
+        .as_ref()
+        .and_then(|d| d.socket.as_deref())
+        .is_some_and(|s| s.opened_before)
+    {
+        row["opened_before_recording"] = json!(true);
+    }
+    row
+}
+
+fn request_row_fields(loaded: &Loaded, index: usize, request: &Request) -> Value {
     json!({
         "index": index,
         "t_ms": offset(loaded, request.started_at),

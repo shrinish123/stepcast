@@ -1056,7 +1056,9 @@
       };
     });
     for (const e of ws.errors ?? []) {
-      out.push({ kind: 'error', at: e.at, opcode: 0, size: null, data: String(e.text ?? ''), cut: false, preview: String(e.text ?? '') });
+      // Chrome gives no text for some errors (a refused connection).
+      const text = String(e.text || 'Connection failed');
+      out.push({ kind: 'error', at: e.at, opcode: 0, size: null, data: text, cut: false, preview: text });
     }
     // Stable: errors come after the messages of the same moment.
     return out.sort((a, b) => a.at - b.at);
@@ -1130,7 +1132,7 @@
     for (const r of requests) for (const [key, on] of Object.entries(statusOf(r))) statusCounts[key] += on ? 1 : 0;
 
     const state = {
-      type: 'all', statuses: new Set(), query: '', ownSite: false, sort: 'at', desc: false, selected: null, tab: 'headers',
+      type: 'all', statuses: new Set(), query: '', ownSite: false, sort: 'at', desc: false, selected: null, tab: ['payload', 'response', 'timing', 'messages'].includes(param('detail')) ? param('detail') : 'headers',
       wsQuery: param('wsq'), wsDirection: ['send', 'receive'].includes(param('wsdir')) ? param('wsdir') : 'all',
     };
     // The filters the address asks for, of those that apply.
@@ -1438,6 +1440,12 @@
       markSelected(r, true);
       pane.hidden = false;
       split.classList.add('open');
+      // A socket's message filters do not follow to a request that has no messages.
+      if (r.row.cat !== 'ws' && (state.wsQuery || state.wsDirection !== 'all')) {
+        state.wsQuery = '';
+        state.wsDirection = 'all';
+        setParams({ wsq: '', wsdir: '' });
+      }
       drawPane(r);
     }
 
@@ -1447,6 +1455,8 @@
       const body = el('div', { class: 'dt-pane-body', role: 'tabpanel' });
       const show = (key) => {
         state.tab = key;
+        // The tab in the address, as the filters are, so a reload opens it again.
+        setParams({ detail: key === 'headers' ? '' : key });
         for (const t of tabs.children) {
           const on = t.dataset.tab === key;
           t.setAttribute('aria-selected', String(on));
@@ -1562,6 +1572,7 @@
         out.push(section(`Response headers (${entry.response.headers.length})`, headerList(entry.response.headers),
           { copyText: () => entry.response.headers.map((h) => `${h.name}: ${h.value}`).join('\n') }));
         const note = row.df ? 'Recorded without Chrome\'s debugger: Chrome leaves out Cookie, Referer, Origin, Accept-Language and Accept-Encoding.'
+          : row.ws?.before ? 'The handshake was not seen: the socket was open before the recording began.'
           : row.wire ? '' : 'Provisional headers: Chrome did not report the headers it sent on the wire, so cookies are not shown.';
         out.push(section(`Request headers (${entry.request.headers.length})`, [note ? el('p', { class: 'dt-note', text: note }) : null, headerList(entry.request.headers)],
           { copyText: () => entry.request.headers.map((h) => `${h.name}: ${h.value}`).join('\n') }));

@@ -1274,16 +1274,17 @@ impl Redactor {
             if aws && verdict == Verdict::Keep {
                 r.mask_aws_secrets(params);
             }
-            // The values only WebSocket messages gave, over what the rules
-            // made of the event: the rules never read them, so they read it
-            // as they would without the messages.
-            if verdict == Verdict::Keep {
-                r.mask_from_frames(params);
-            }
             // Last, so it hides nothing from the passes that remember: the
             // AWS pass remembers the secret access key in a worker's text.
             if method == "Log.entryAdded" && verdict == Verdict::Keep {
                 cdp::worker_console_entry(r, params);
+            }
+            // The values only WebSocket messages gave, over the finished
+            // event: no pass ever reads them, so every pass reads it as it
+            // would without the messages (a `password:` a message gave
+            // would hide the label the worker pass reads).
+            if verdict == Verdict::Keep {
+                r.mask_from_frames(params);
             }
             verdict
         })

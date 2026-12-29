@@ -24,6 +24,9 @@ use serde_json::Value;
 pub const MAX_MESSAGES: usize = 1_000;
 /// Messages kept in one report, of all its sockets.
 pub const MAX_MESSAGES_KEPT: usize = 50_000;
+/// What a socket's failure says when Chrome gave no text for it.
+const CONNECTION_FAILED: &str = "Connection failed";
+
 /// Characters kept of one message, as many as the host keeps
 /// (`websocket::MAX_PAYLOAD` in src/redact).
 const MAX_MESSAGE: usize = 64 * 1024;
@@ -177,6 +180,24 @@ impl RecordingBuilder {
                 if let Some(mut request) = self.take_open_request(params) {
                     request.finished_at = Some(t);
                     request.timing.finished = params["timestamp"].as_f64();
+                    // Closed before its handshake was answered (a refused
+                    // upgrade): failed, with the frame error Chrome gave, if any.
+                    let opened_before = request
+                        .detail
+                        .as_ref()
+                        .and_then(|d| d.socket.as_deref())
+                        .is_some_and(|s| s.opened_before);
+                    if request.status.is_none() && request.failure.is_none() && !opened_before {
+                        let error = request
+                            .detail
+                            .as_ref()
+                            .and_then(|d| d.socket.as_deref())
+                            .and_then(|s| s.messages.iter().rev().find(|m| m.kind == MessageKind::Error))
+                            .and_then(|m| m.data.clone())
+                            .filter(|text| !text.is_empty());
+                        request.failure = Some(error.unwrap_or_else(|| CONNECTION_FAILED.to_owned()));
+                        self.break_navigation();
+                    }
                     self.settle(request);
                 }
             }
@@ -244,6 +265,12 @@ impl RecordingBuilder {
         let (opcode, size, data, cut) = match kind {
             MessageKind::Error => {
                 let error = truncate(params["errorMessage"].as_str().unwrap_or_default(), MAX_NAME);
+                // Chrome gives no text for some (a refused connection).
+                let error = if error.is_empty() {
+                    CONNECTION_FAILED.to_owned()
+                } else {
+                    error
+                };
                 (0, None, Some(error), false)
             }
             _ => {
@@ -456,6 +483,44 @@ mod tests {
         assert_eq!(socket.messages[3].data.as_deref(), Some("Invalid frame header"));
         assert_eq!(socket_note(detail), None);
         assert_eq!(rec.totals.pending_requests, 0);
+    }
+
+    #[test]
+    fn a_refused_socket_is_a_failed_request() {
+        // A 403 to the upgrade: an error with no text, then the close, and no handshake answer.
+        let rec = build(&[
+            socket("1", 0.0).remove(0),
+            cdp(
+                5.0,
+                "Network.webSocketFrameError",
+                json!({"requestId": "1", "errorMessage": ""}),
+            ),
+            cdp(6.0, "Network.webSocketClosed", json!({"requestId": "1"})),
+        ]);
+        let r = &rec.requests[0];
+        assert!(r.failed());
+        assert_eq!(r.failure.as_deref(), Some("Connection failed"));
+        assert_eq!(
+            r.detail.as_ref().unwrap().socket.as_ref().unwrap().messages[0]
+                .data
+                .as_deref(),
+            Some("Connection failed")
+        );
+        assert_eq!(rec.totals.failed_requests, 1);
+        // With Chrome's text, that is the failure.
+        let rec = build(&[
+            socket("2", 0.0).remove(0),
+            cdp(
+                5.0,
+                "Network.webSocketFrameError",
+                json!({"requestId": "2", "errorMessage": "Unexpected response code: 403"}),
+            ),
+            cdp(6.0, "Network.webSocketClosed", json!({"requestId": "2"})),
+        ]);
+        assert_eq!(
+            rec.requests[0].failure.as_deref(),
+            Some("Unexpected response code: 403")
+        );
     }
 
     #[test]
