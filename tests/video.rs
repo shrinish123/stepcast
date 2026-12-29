@@ -545,7 +545,7 @@ fn a_report_with_a_replay_and_a_video_plays_both_beside_the_steps() {
     assert!(html.contains(r#"aria-label="Show the replay at 1.5s""#));
     let without = self::policy(&html);
     assert!(!without.contains("media-src"), "{without}");
-    assert_eq!(without.matches("'sha256-").count(), 6);
+    assert_eq!(without.matches("'sha256-").count(), 7);
 }
 
 /// A video without a replay: one panel, no switch, and only the report's own script.
