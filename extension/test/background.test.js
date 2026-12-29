@@ -112,6 +112,9 @@ function fakeBrowser(tabs) {
       onDetach: event([]),
     },
     scripting: {
+      getRegisteredContentScripts: async () => [],
+      registerContentScripts: async () => {},
+      unregisterContentScripts: async () => {},
       async executeScript(injection) {
         state.scripts.push(injection);
         return [];
