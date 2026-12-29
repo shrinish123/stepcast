@@ -3,6 +3,7 @@
 //! The model has already cut long values to what the report keeps; this cuts
 //! them further where a row only has room for a line.
 
+use super::assets::Assets;
 use super::embed::{Image, Webm};
 use super::model::{self, Entry, Recording, Request};
 use super::panels;
@@ -57,17 +58,20 @@ pub const EMBED_VIDEO_BYTES: u64 = 32 << 20;
 const VIDEO_END_SLACK_MS: Millis = 2000.0;
 
 /// The page's script, written into it as is.
-const SCRIPT: &str = include_str!("../../templates/report.js");
+pub(super) const SCRIPT: &str = include_str!("../../templates/report.js");
 /// Run in the page's head, before it is drawn: puts back the theme the
 /// reader chose in an earlier report, so the page does not flash the other.
-const THEME_SCRIPT: &str = include_str!("../../templates/theme.js");
+pub(super) const THEME_SCRIPT: &str = include_str!("../../templates/theme.js");
 /// The icons, subset (see `templates/vendor/fonts/README.md`), embedded so
 /// the report looks the same offline and loads nothing. Text is in the
 /// system's own sans-serif.
 const ICONS: &[u8] = include_bytes!("../../templates/vendor/fonts/icons.woff2");
 
+/// The `@font-face` rule for the embedded icon font.
+pub(super) static FONT_FACES: LazyLock<String> = LazyLock::new(|| font_face_rules(ICONS));
+
 /// The `@font-face` rule for the icon font, as a `data:` URL.
-static FONT_FACES: LazyLock<String> = LazyLock::new(|| {
+pub(super) fn font_face_rules(icons: &[u8]) -> String {
     let face = |family: &str, weight: &str, font: &[u8]| {
         format!(
             "@font-face{{font-family:\"{family}\";font-style:normal;font-weight:{weight};font-display:block;\
@@ -77,23 +81,25 @@ static FONT_FACES: LazyLock<String> = LazyLock::new(|| {
     };
     [
         "/* Material Symbols Outlined: Apache License 2.0. */".to_string(),
-        face("Material Symbols Outlined", "200", ICONS),
+        face("Material Symbols Outlined", "200", icons),
     ]
     .join("\n")
-});
+}
 /// rrweb's replayer and its styles (see `extension/scripts/vendor-rrweb.js`),
 /// and the player that drives it, in a report that has a replay.
-const RRWEB_REPLAY: &str = include_str!("../../templates/vendor/rrweb/replay.min.js");
-const RRWEB_STYLE: &str = include_str!("../../templates/vendor/rrweb/replay.min.css");
-const PLAYER_SCRIPT: &str = include_str!("../../templates/replay.js");
+pub(super) const RRWEB_REPLAY: &str = include_str!("../../templates/vendor/rrweb/replay.min.js");
+pub(super) const RRWEB_STYLE: &str = include_str!("../../templates/vendor/rrweb/replay.min.css");
+pub(super) const PLAYER_SCRIPT: &str = include_str!("../../templates/replay.js");
 /// The network and console panels' script and styles.
-const PANELS_SCRIPT: &str = include_str!("../../templates/panels.js");
-const PANELS_STYLE: &str = include_str!("../../templates/panels.css");
+pub(super) const PANELS_SCRIPT: &str = include_str!("../../templates/panels.js");
+pub(super) const PANELS_STYLE: &str = include_str!("../../templates/panels.css");
+/// The page's own styles, indented as they sit in its `<style>`.
+pub(super) const REPORT_STYLE: &str = include_str!("../../templates/report.css");
 /// "Copy for agent": puts the session's brief on the clipboard.
-const AGENT_SCRIPT: &str = include_str!("../../templates/agent.js");
+pub(super) const AGENT_SCRIPT: &str = include_str!("../../templates/agent.js");
 /// The tab filter and the players' tab in front, in a report of a session
 /// that followed tabs, and only there.
-const TABS_SCRIPT: &str = include_str!("../../templates/tabs.js");
+pub(super) const TABS_SCRIPT: &str = include_str!("../../templates/tabs.js");
 /// How the Info pane names each tab of a session that followed tabs.
 const TAB_NAMES: [&str; model::MAX_TABS] = [
     "Tab 1", "Tab 2", "Tab 3", "Tab 4", "Tab 5", "Tab 6", "Tab 7", "Tab 8", "Tab 9", "Tab 10", "Tab 11",
@@ -104,26 +110,6 @@ const TAB_NAMES: [&str; model::MAX_TABS] = [
 fn script_hash(script: &str) -> String {
     format!("'sha256-{}'", STANDARD.encode(Sha256::digest(script.as_bytes())))
 }
-
-/// The scripts the report runs: its own, and with a replay, rrweb's
-/// replayer and the player that drives it, by their hashes for the policy.
-static SCRIPT_HASHES: LazyLock<String> = LazyLock::new(|| {
-    [THEME_SCRIPT, PANELS_SCRIPT, SCRIPT, AGENT_SCRIPT]
-        .map(script_hash)
-        .join(" ")
-});
-static SCRIPT_HASHES_WITH_REPLAY: LazyLock<String> = LazyLock::new(|| {
-    [
-        THEME_SCRIPT,
-        PANELS_SCRIPT,
-        SCRIPT,
-        AGENT_SCRIPT,
-        RRWEB_REPLAY,
-        PLAYER_SCRIPT,
-    ]
-    .map(script_hash)
-    .join(" ")
-});
 
 /// What a report does with the session's video.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -236,6 +222,8 @@ pub struct ReportPage<'a> {
     /// The markdown "Copy for agent" copies, written once, when first asked
     /// for; see [`Self::brief`].
     brief: std::cell::OnceCell<String>,
+    /// The scripts and styles written into the page.
+    assets: Assets,
     /// For a session that followed tabs, `{tabs, spans}` for
     /// templates/tabs.js as JSON safe in a `<script>` (see [`tabs_data`]);
     /// `None` for a session of one tab, whose report is as before.
@@ -359,7 +347,14 @@ impl<'a> ReportPage<'a> {
             brief: std::cell::OnceCell::new(),
             tabs_data: rec.has_tabs().then(|| tabs_data(rec)),
             tab_replays: Vec::new(),
+            assets: Assets::default(),
         }
+    }
+
+    /// Writes `assets` into the page instead of the embedded ones.
+    pub(super) fn with_assets(mut self, assets: Assets) -> Self {
+        self.assets = assets;
+        self
     }
 
     /// Names the session the report is of, `session` as `stepcast mcp`
@@ -529,11 +524,15 @@ impl<'a> ReportPage<'a> {
         // Base64 makes four bytes of every three.
         let base64 = |bytes: u64| bytes.div_ceil(3) * 4;
         let shots: u64 = self.shots.iter().map(|frame| base64(frame.image.size())).sum();
-        let mut data = self.network.len() + self.console.len() + FONT_FACES.len();
-        data += SCRIPT.len() + THEME_SCRIPT.len() + PANELS_SCRIPT.len() + PANELS_STYLE.len();
-        data += AGENT_SCRIPT.len() + self.brief().len();
+        // `report_style` is counted in `PAGE_OVERHEAD`, with the markup.
+        let assets = &self.assets;
+        let mut data = self.network.len() + self.console.len() + assets.font_faces.len();
+        data += assets.script.len() + assets.theme_script.len();
+        data += assets.panels_script.len() + assets.panels_style.len();
+        data += assets.agent_script.len() + self.brief().len();
         if let Some(replay) = &self.replay {
-            data += replay.embedded_len() + RRWEB_REPLAY.len() + RRWEB_STYLE.len() + PLAYER_SCRIPT.len();
+            data += replay.embedded_len() + assets.rrweb_replay.len();
+            data += assets.rrweb_style.len() + assets.player_script.len();
         }
         data += self
             .tab_replays
@@ -541,7 +540,7 @@ impl<'a> ReportPage<'a> {
             .map(|r| r.events.embedded_len())
             .sum::<usize>();
         if let Some(tabs) = &self.tabs_data {
-            data += tabs.len() + TABS_SCRIPT.len();
+            data += tabs.len() + self.assets.tabs_script.len();
         }
         let without = PAGE_OVERHEAD + shots + data as u64;
         let video = match &self.video {
@@ -619,24 +618,24 @@ impl ReportPage<'_> {
         count(model::MAX_TEXT)
     }
 
-    fn script(&self) -> &'static str {
-        SCRIPT
+    fn script(&self) -> &str {
+        &self.assets.script
     }
 
-    fn panels_script(&self) -> &'static str {
-        PANELS_SCRIPT
+    fn panels_script(&self) -> &str {
+        &self.assets.panels_script
     }
 
-    fn panels_style(&self) -> &'static str {
-        PANELS_STYLE
+    fn panels_style(&self) -> &str {
+        &self.assets.panels_style
     }
 
-    fn agent_script(&self) -> &'static str {
-        AGENT_SCRIPT
+    fn agent_script(&self) -> &str {
+        &self.assets.agent_script
     }
 
-    fn tabs_script(&self) -> &'static str {
-        TABS_SCRIPT
+    fn tabs_script(&self) -> &str {
+        &self.assets.tabs_script
     }
 
     /// The markdown "Copy for agent" copies; see [`super::brief`].
@@ -678,12 +677,12 @@ impl ReportPage<'_> {
         }
     }
 
-    fn theme_script(&self) -> &'static str {
-        THEME_SCRIPT
+    fn theme_script(&self) -> &str {
+        &self.assets.theme_script
     }
 
-    fn font_faces(&self) -> &'static str {
-        &FONT_FACES
+    fn font_faces(&self) -> &str {
+        &self.assets.font_faces
     }
 
     /// Any notice with something to say: an empty one never draws a box.
@@ -734,12 +733,37 @@ impl ReportPage<'_> {
         }
     }
 
-    fn replay_scripts(&self) -> [&'static str; 2] {
-        [RRWEB_REPLAY, PLAYER_SCRIPT]
+    fn replay_scripts(&self) -> [&str; 2] {
+        [&self.assets.rrweb_replay, &self.assets.player_script]
     }
 
-    fn replay_style(&self) -> &'static str {
-        RRWEB_STYLE
+    /// The page's own styles; the template indents the first line itself.
+    fn report_style(&self) -> &str {
+        self.assets.report_style.trim_start()
+    }
+
+    /// The scripts the report runs: its own, and with a replay, rrweb's
+    /// replayer and the player that drives it, by their hashes for the policy.
+    fn script_hashes(&self) -> String {
+        let assets = &self.assets;
+        let mut scripts: Vec<&str> = vec![
+            &assets.theme_script,
+            &assets.panels_script,
+            &assets.script,
+            &assets.agent_script,
+        ];
+        if self.replay.is_some() {
+            scripts.extend(self.replay_scripts());
+        }
+        // Only a report of a session that followed tabs runs the tabs' script.
+        if self.tabs_data.is_some() {
+            scripts.push(&assets.tabs_script);
+        }
+        scripts.into_iter().map(script_hash).collect::<Vec<_>>().join(" ")
+    }
+
+    fn replay_style(&self) -> &str {
+        &self.assets.rrweb_style
     }
 
     /// The report loads nothing and runs only its own scripts, so text from a
@@ -757,17 +781,7 @@ impl ReportPage<'_> {
             Some(_) => " media-src 'self' file:;",
             None => "",
         };
-        let scripts: &str = if self.replay.is_some() {
-            &SCRIPT_HASHES_WITH_REPLAY
-        } else {
-            &SCRIPT_HASHES
-        };
-        // Only a report of a session that followed tabs runs the tabs' script.
-        let tabs = if self.tabs_data.is_some() {
-            format!(" {}", script_hash(TABS_SCRIPT))
-        } else {
-            String::new()
-        };
+        let scripts = self.script_hashes();
         // The page's own fonts are embedded. The replay's images and fonts
         // are too, and the player shows each from a blob: URL it makes once;
         // it empties every other URL in the replay, so nothing is fetched
@@ -778,7 +792,7 @@ impl ReportPage<'_> {
             "data:"
         };
         format!(
-            "default-src 'none'; img-src {local}; font-src {local};{media} style-src 'unsafe-inline'; script-src {scripts}{tabs}; \
+            "default-src 'none'; img-src {local}; font-src {local};{media} style-src 'unsafe-inline'; script-src {scripts}; \
              base-uri 'none'; form-action 'none'"
         )
     }

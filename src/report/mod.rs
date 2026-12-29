@@ -15,6 +15,7 @@
 //! [`view::MAX_SCREENSHOT_BYTES`] some are left out. The page replay is
 //! packed in memory, compressed, up to [`replay::MAX_EMBEDDED_BYTES`].
 
+mod assets;
 pub mod brief;
 mod console;
 pub mod detail;
@@ -32,6 +33,8 @@ use crate::host::store::SessionMeta;
 use crate::protocol::{FIRST_TAB, Record};
 use anyhow::{Context, Result, anyhow};
 use askama::Template;
+use assets::Assets;
+pub use assets::{TEMPLATE_FILES, TEMPLATES_VAR};
 use embed::Screenshots;
 use model::{Recording, RecordingBuilder, SkippedLines};
 use std::collections::BTreeMap;
@@ -74,6 +77,17 @@ pub fn build(session_dir: &Path) -> Result<PathBuf> {
 /// report or left out, as `video` says. A report without the video is a
 /// separate copy, [`NO_VIDEO_REPORT_FILE`], so `report.html` keeps its video.
 pub fn build_with(session_dir: &Path, video: VideoMode) -> Result<PathBuf> {
+    build_from(session_dir, video, None)
+}
+
+/// [`build_with`], for working on the report's look: with `templates`, a
+/// checkout's `templates` folder, the page's scripts, styles and font are
+/// read from it instead of the ones built into the binary.
+pub fn build_from(session_dir: &Path, video: VideoMode, templates: Option<&Path>) -> Result<PathBuf> {
+    let assets = match templates {
+        Some(dir) => Assets::read(dir)?,
+        None => Assets::default(),
+    };
     let recording = read_recording(session_dir).context("reading the session")?;
     let shots = Screenshots::new(session_dir);
     let found = recording
@@ -84,6 +98,7 @@ pub fn build_with(session_dir: &Path, video: VideoMode) -> Result<PathBuf> {
     let first_replay = replay::load(session_dir);
     let tab_replays = tab_replays(session_dir, &recording, &first_replay);
     let page = ReportPage::new(&recording, &|file| shots.get(file))
+        .with_assets(assets)
         .with_replay(&recording, first_replay)
         .with_tab_replays(&recording, tab_replays)
         .with_video(&recording, found, video)

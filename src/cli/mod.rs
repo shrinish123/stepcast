@@ -168,6 +168,10 @@ enum Command {
         /// yet gets that too.
         #[arg(long)]
         no_video: bool,
+        /// Development: build again whenever a file in $STEPCAST_TEMPLATES
+        /// changes, until interrupted.
+        #[arg(long, hide = true)]
+        watch: bool,
     },
 }
 
@@ -233,11 +237,25 @@ pub fn run() -> Result<()> {
             force,
             embed_video,
             no_video,
+            watch,
         } => {
+            // Development: the page's scripts and styles from a checkout.
+            let templates = std::env::var_os(report::TEMPLATES_VAR)
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from);
+            if watch && templates.is_none() {
+                bail!(
+                    "--watch needs {}: the templates folder to watch",
+                    report::TEMPLATES_VAR
+                );
+            }
             let dir = sessions::dir_to_build(&Paths::from_env()?, &session, force)?;
+            if let Some(templates) = &templates {
+                eprintln!("stepcast: reading templates from {}", templates.display());
+            }
             // The builder's errors say what failed, not where.
             let build = |video| {
-                report::build_with(&dir, video)
+                report::build_from(&dir, video, templates.as_deref())
                     .with_context(|| format!("building the report of {}", dir.display()))
             };
             // A copy to share is beside the session's report, not instead of
@@ -246,10 +264,44 @@ pub fn run() -> Result<()> {
                 let full = build(report::VideoMode::Auto)?;
                 eprintln!("Built {} too: the session had no report yet.", full.display());
             }
-            let report = build(video_mode(embed_video, no_video))?;
-            println!("{}", report.display());
-            Ok(())
+            let again = || -> Result<()> {
+                let report = build(video_mode(embed_video, no_video))?;
+                println!("{}", report.display());
+                Ok(())
+            };
+            match &templates {
+                Some(templates) if watch => watch_templates(templates, again),
+                _ => again(),
+            }
         }
+    }
+}
+
+/// Runs `build`, then again each time a template file's time or size
+/// changes, looking once a second. A build that fails (a file caught half
+/// saved) says so and waits for the next change.
+fn watch_templates(templates: &Path, build: impl Fn() -> Result<()>) -> Result<()> {
+    let stamps = || {
+        report::TEMPLATE_FILES.map(|file| {
+            let meta = std::fs::metadata(templates.join(file)).ok()?;
+            Some((meta.modified().ok()?, meta.len()))
+        })
+    };
+    eprintln!(
+        "Watching {} (Ctrl-C to stop). report.html's markup is compiled in: rebuild for that.",
+        templates.display()
+    );
+    let mut built = None;
+    loop {
+        // Read before the build, so a change made during it is seen next.
+        let now = stamps();
+        if built != Some(now) {
+            built = Some(now);
+            if let Err(err) = build() {
+                eprintln!("stepcast: {err:#}");
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 
