@@ -11,10 +11,10 @@ const SOURCE = readFileSync(new URL('../../templates/report.js', import.meta.url
 const part = SOURCE.slice(SOURCE.indexOf('// <player-helpers>'), SOURCE.indexOf('// </player-helpers>'));
 const helpers = {};
 vm.runInNewContext(
-  `${part}; Object.assign(out, { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment, nextStep, prevStep, chainedBack, stepsOf });`,
+  `${part}; Object.assign(out, { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment, nextStep, prevStep, chainedBack, stepsOf, leadInStep });`,
   { out: helpers, URL, URLSearchParams, String, Number, Math, Array },
 );
-const { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment, nextStep, prevStep, chainedBack, stepsOf } = helpers;
+const { clockText, groupMarks, shortcut, linkAt, linkTime, linkedMoment, nextStep, prevStep, chainedBack, stepsOf, leadInStep } = helpers;
 
 /** A focused element that matches `selectors` (a list of what closest() finds). */
 const focused = (...selectors) => ({
@@ -259,4 +259,20 @@ test('page events in the timeline (li.event) get no tick, no stop for previous a
   const times = steps.map(({ at }) => at);
   assert.equal(times[nextStep(times, 1000)], 2000, 'next skips the event at 1.5 s');
   assert.equal(times[prevStep(times, 3000, false, 1)], 2000, 'back skips the event at 2.5 s');
+});
+
+test('in a row\'s lead-in, back and next go from the step the row asked for', () => {
+  // The bench's steps; a click on step 3 plays from a second before it.
+  const times = [1601, 2108, 3115, 4124];
+  for (const now of [2115, 2600, 3114]) {
+    const from = leadInStep(3115, now) ?? now;
+    assert.equal(from, 3115, `at ${now}, inside the lead-in`);
+    assert.equal(times[prevStep(times, from, false, 1)], 2108, `← at ${now} goes to step 2`);
+    assert.equal(times[nextStep(times, from)], 4124, `→ at ${now} goes to step 4`);
+  }
+  // Past the step, or well before its lead-in (a scrub elsewhere), the playhead counts.
+  assert.equal(leadInStep(3115, 3115), null);
+  assert.equal(leadInStep(3115, 3400), null);
+  assert.equal(leadInStep(3115, 1500), null);
+  assert.equal(leadInStep(null, 3000), null);
 });

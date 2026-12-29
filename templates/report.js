@@ -218,6 +218,18 @@
       .map((row) => ({ row, at: Number(row.dataset.at) }))
       .filter(({ at }) => Number.isFinite(at));
   }
+
+  /**
+   * The step a row click asked for (`pinned`), while the player is still
+   * in the second before it that the replay plays first (the lead-in):
+   * the caption, the link and the step buttons go by that step, not the
+   * one the lead-in starts in. Else null.
+   */
+  function leadInStep(pinned, now) {
+    return pinned !== null && now < pinned && now >= pinned - LEAD_IN_MS ? pinned : null;
+  }
+  // A row plays the replay from a second before its step (templates/replay.js, LEAD_MS); a little slack.
+  const LEAD_IN_MS = 1100;
   // </player-helpers>
 
   // The devtools panel beside the player: Steps, Console, Network and Info,
@@ -742,7 +754,7 @@
     }
     const held = !playing && clamped !== null && Math.abs(at - clamped.landed) <= 1;
     lastAt = at;
-    shownMoment = held ? clamped.at : at;
+    shownMoment = held ? clamped.at : leadInStep(pinnedUntil, at) ?? at;
     showMoment(id, shownMoment);
     if (playing) {
       engage();
@@ -1126,6 +1138,8 @@
     const resume = player.playing?.() ?? false;
     const speed = player.rate?.() ?? 1;
     const clampedFrom = clamped !== null && Math.abs(now - clamped.landed) <= 1 ? clamped.at : null;
+    // In a row's lead-in: from the step the row asked for, as if there.
+    const leadFrom = clampedFrom === null ? leadInStep(pinnedUntil, now) : null;
     // Back pressed again soon, on the same player, with the playhead still
     // just past where the last back went (it played on since): back from
     // that step, not from the playhead, or playing would keep landing on it.
@@ -1134,7 +1148,7 @@
     const picked = fromPlayhead < 0 ? 0 : stepTimes[fromPlayhead];
     const chainedFrom = chainedBack(last, now, last ? performance.now() - last.time : Infinity, speed, picked, resume);
     const chained = chainedFrom !== null;
-    const from = clampedFrom ?? chainedFrom ?? now;
+    const from = clampedFrom ?? leadFrom ?? chainedFrom ?? now;
     let at;
     let row = null;
     if (direction > 0) {
@@ -1144,7 +1158,7 @@
       }
       ({ at, row } = stepRows[index]);
     } else {
-      const index = prevStep(stepTimes, from, resume && clampedFrom === null && !chained, speed);
+      const index = prevStep(stepTimes, from, resume && clampedFrom === null && leadFrom === null && !chained, speed);
       ({ at, row } = index >= 0 ? stepRows[index] : { at: 0, row: null });
     }
     seek(at, { play: false, row });
