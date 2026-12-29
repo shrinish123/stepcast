@@ -63,7 +63,7 @@
   {% if !shots.is_empty() %}
   <section class="panel shots-panel" id="shots" aria-labelledby="shots-title">
     <h2 id="shots-title" class="visually-hidden">Screenshots</h2>
-    <div class="shots-stage"{% if let Some(ratio) = stage_ratio %} style="--stage-ratio: {{ ratio }}"{% endif %}>{% for frame in shots %}<img src="{{ frame.image }}" alt="Screenshot: {{ frame.label }}" data-times="{{ frame.times }}" decoding="async">{% endfor %}</div>
+    <div class="shots-stage"{% if let Some(ratio) = stage_ratio %} style="--stage-ratio: {{ ratio }}"{% endif %}>{% for frame in shots %}<img src="{{ frame.image }}" alt="Screenshot: {{ frame.label }}" data-times="{{ frame.times }}"{% if let Some(tab) = frame.tab %} data-tab="{{ tab }}"{% endif %} decoding="async">{% endfor %}</div>
   </section>
   {% endif %}
   {% if let Some(video) = video %}
@@ -100,7 +100,7 @@
   {% if timeline.is_empty() %}<p class="empty">Nothing was recorded.</p>{% else %}
   <div class="timeline-box"><ol class="timeline">
   {% for row in timeline %}
-    <li class="{{ row.class }}{% if row.repeat %} repeat{% endif %}"{% if row.more > 0 %} data-more="{{ row.more }}" data-folds="{{ row.folds }}"{% endif %}{% if self.has_media() %} data-at="{{ row.at }}"{% endif %}>
+    <li class="{{ row.class }}{% if row.repeat %} repeat{% endif %}"{% if row.more > 0 %} data-more="{{ row.more }}" data-folds="{{ row.folds }}"{% endif %}{% if self.has_media() %} data-at="{{ row.at }}"{% endif %}{% if let Some(tab) = row.tab %} data-tab="{{ tab }}"{% endif %}>
       {% if self.has_media() %}<button type="button" class="seek" aria-label="Show {{ self.media_name() }} at {{ row.time }}">{{ row.time }}</button>{% else %}<span class="time">{{ row.time }}</span>{% endif %}
       {% if row.numbered %}<span class="marker"><span class="visually-hidden">Step </span>{{ row.marker }}</span>{% else %}<span class="marker icon {{ self.marker_icon(row.class) }}" aria-hidden="true"></span>{% endif %}
       <div>
@@ -150,6 +150,6 @@
 <script>{{ self.script()|safe }}</script>
 <script type="application/octet-stream" id="agent-brief">{{ self.brief_json()|safe }}</script>
 <script>{{ self.agent_script()|safe }}</script>
-{% if let Some(events) = replay %}<script type="application/octet-stream" id="replay-events">{{ events }}</script>{% for script in self.replay_scripts() %}<script>{{ script|safe }}</script>{% endfor %}{% endif %}
+{% if let Some(events) = replay %}<script type="application/octet-stream" id="replay-events">{{ events }}</script>{% for script in self.replay_scripts() %}<script>{{ script|safe }}</script>{% endfor %}{% endif %}{% if let Some(tabs) = tabs_data %}{% for other in tab_replays %}<script type="application/octet-stream" id="replay-events-tab{{ other.tab }}" data-tab="{{ other.tab }}">{{ other.events }}</script>{% endfor %}<script type="application/json" id="tabs-data">{{ tabs|safe }}</script><script>{{ self.tabs_script()|safe }}</script>{% endif %}
 </body>
 </html>

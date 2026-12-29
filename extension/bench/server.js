@@ -73,6 +73,27 @@ function listen(name, peer) {
       res.end(JSON.stringify({ access_token: `SECRET_${who}_RESPBODY_7f3a9c21`, expires_in: 3600 }));
       return;
     }
+    // A redirect to a page of this server, as a sign-in hands back to its callback.
+    if (url.pathname === '/go') {
+      const to = url.searchParams.get('to') ?? '/';
+      res.writeHead(302, { location: to.startsWith('/') && !to.startsWith('//') ? to : '/' }).end();
+      return;
+    }
+    // A chain of slow redirects, `n` hops of `d` ms each, then a page.
+    if (url.pathname === '/chain') {
+      const hop = Number(url.searchParams.get('hop')) || 0;
+      const n = Math.min(Number(url.searchParams.get('n')) || 0, 10);
+      const d = Math.min(Number(url.searchParams.get('d')) || 0, 5000);
+      setTimeout(() => {
+        if (hop < n) {
+          res.writeHead(302, { location: `/chain?hop=${hop + 1}&n=${n}&d=${d}`, 'cache-control': 'no-store' }).end();
+        } else {
+          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+          res.end('<!doctype html><title>Chained</title><h1>Chained</h1>');
+        }
+      }, d);
+      return;
+    }
     if (url.pathname === '/api/items') {
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       res.end(items(Number(url.searchParams.get('n')) || 20, url.searchParams.get('i') ?? '0'));

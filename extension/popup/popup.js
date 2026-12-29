@@ -4,8 +4,10 @@
 // without the popup: Chrome reports a missing app only after the port opens,
 // the app can exit mid-recording, and the CLI can start or stop a recording.
 //
-// The popup records one tab at a time: Start stays disabled while anything
-// records. `stepcast start` can record further tabs.
+// The popup starts one recording at a time: Start stays disabled while
+// anything records. With "Follow new tabs" on, the tabs the recorded tab
+// opens join it; while it records, another tab can join it with "Add this
+// tab". `stepcast start` can record further tabs apart.
 //
 // While recording, a title and a description of what went wrong can be
 // given for the report, both optional: Stop alone still stops. What is typed
@@ -22,6 +24,8 @@ const startButton = document.getElementById('start');
 const stopButton = document.getElementById('stop');
 const videoToggle = document.getElementById('video');
 const redactToggle = document.getElementById('redact');
+const followToggle = document.getElementById('follow');
+const addButton = document.getElementById('add');
 const detailsBox = document.getElementById('details');
 const titleInput = document.getElementById('title');
 const descriptionInput = document.getElementById('description');
@@ -139,6 +143,8 @@ descriptionInput.addEventListener('keydown', (event) => {
 
 /** chrome.storage.local key of the video toggle, kept between popups. */
 const VIDEO_SETTING = 'recordVideo';
+/** And of "Follow new tabs", on unless turned off. */
+const FOLLOW_SETTING = 'followTabs';
 
 /**
  * Whether the video toggle shows the saved setting yet. Until then it is
@@ -153,15 +159,19 @@ let settingsLoaded = false;
 // that choice is never stored, so every recording hides them unless the
 // person turns it off for that one.
 chrome.storage.local
-  .get(VIDEO_SETTING)
+  .get([VIDEO_SETTING, FOLLOW_SETTING])
   .catch(() => ({}))
   .then((stored) => {
     videoToggle.checked = stored[VIDEO_SETTING] !== false;
+    followToggle.checked = stored[FOLLOW_SETTING] !== false;
     settingsLoaded = true;
     refresh();
   });
 videoToggle.addEventListener('change', () => {
   chrome.storage.local.set({ [VIDEO_SETTING]: videoToggle.checked }).catch(() => {});
+});
+followToggle.addEventListener('change', () => {
+  chrome.storage.local.set({ [FOLLOW_SETTING]: followToggle.checked }).catch(() => {});
 });
 
 const BUILDING = 'Building report…';
@@ -198,6 +208,15 @@ function tabName(tab) {
   return `“${title.length > MAX_TITLE ? `${title.slice(0, MAX_TITLE - 1)}…` : title}”`;
 }
 
+/**
+ * Tabs opened during the recordings that they could not take, in all, said
+ * after the rest: each recording's count once, from its first tab's row.
+ */
+function skippedText(tabs) {
+  const skipped = tabs.filter((tab) => (tab.number ?? 1) === 1).reduce((sum, tab) => sum + (tab.skipped ?? 0), 0);
+  return skipped > 0 ? `; ${skipped} ${skipped === 1 ? 'tab opened during it was' : 'tabs opened during it were'} not recorded` : '';
+}
+
 function recordingText(tabs = []) {
   if (tabs.length === 0) return 'Recording';
   if (tabs.length === 1) {
@@ -206,9 +225,10 @@ function recordingText(tabs = []) {
     const without = tab.debugger === false ? ', without the debugger (no request bodies)' : '';
     const shown = tab.redact === false ? ', secrets not hidden' : '';
     const video = tab.video ? ' with video' : tab.videoFailure ? `, no video (it ${tab.videoFailure})` : '';
-    return `Recording ${tabName(tab)}${video}${shown}${without}`;
+    return `Recording ${tabName(tab)}${video}${shown}${without}${skippedText(tabs)}`;
   }
-  return `Recording ${tabs.length} tabs: ${tabs.map(tabName).join(', ')}`;
+  const shown = tabs.some((tab) => tab.redact === false) ? ', secrets not hidden' : '';
+  return `Recording ${tabs.length} tabs${shown}: ${tabs.map(tabName).join(', ')}${skippedText(tabs)}`;
 }
 
 function stateText(state) {
@@ -248,7 +268,11 @@ function render(state) {
   // stops: out of sight meanwhile, as the status says whether this one has
   // video or shows secrets, but keeping their place so the button below
   // does not move.
-  for (const toggle of [videoToggle, redactToggle]) {
+  // A tab not recorded can join the recording going on.
+  const recordedHere = (state.tabs ?? []).some((tab) => tab.id === activeTabId);
+  addButton.hidden = !state.recording || recordedHere || activeTabId === null;
+  addButton.disabled = pending || !state.connected || Boolean(state.mismatch);
+  for (const toggle of [videoToggle, redactToggle, followToggle]) {
     toggle.closest('label').classList.toggle('kept-out', state.recording);
     toggle.disabled = state.recording || !settingsLoaded;
   }
@@ -283,12 +307,28 @@ startButton.addEventListener('click', () =>
     async () => {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
       if (!tab) return { ok: false, error: 'no active tab' };
-      const reply = await ask({ popup: 'start', tabId: tab.id, video: videoToggle.checked, redact: redactToggle.checked });
+      const reply = await ask({
+        popup: 'start',
+        tabId: tab.id,
+        video: videoToggle.checked,
+        redact: redactToggle.checked,
+        follow: followToggle.checked,
+      });
       // Off was for this recording: the next one hides secrets unless turned off again.
       if (reply.ok) redactToggle.checked = true;
       return reply;
     },
     (reply) => (reply.ok ? null : `Could not start: ${reply.error}`),
+  ),
+);
+
+addButton.addEventListener('click', () =>
+  press(
+    async () => (activeTabId === null ? { ok: false, error: 'no active tab' } : ask({ popup: 'add', tabId: activeTabId })),
+    (reply) =>
+      reply.ok
+        ? `Added this tab${reply.redact === false ? ', with secrets not hidden, as in the rest of this recording' : ''}`
+        : `Could not add this tab: ${reply.error}`,
   ),
 );
 

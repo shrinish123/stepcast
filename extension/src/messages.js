@@ -23,9 +23,9 @@
  * host (the worker's hello is old), and from this version on also by the
  * page scripts, whose messages carry their copy (see background.js).
  */
-export const PROTOCOL = 10;
+export const PROTOCOL = 11;
 
-export const STEP_KINDS = Object.freeze(['click', 'input', 'submit', 'navigate']);
+export const STEP_KINDS = Object.freeze(['click', 'input', 'submit', 'navigate', 'switch']);
 
 /** What a page-change step did (Navigation in src/protocol.rs; see src/navigation.js). */
 export const NAVIGATIONS = Object.freeze(['open', 'back', 'forward', 'reload']);
@@ -342,6 +342,52 @@ export function details(session, t, { title, description } = {}) {
   return message;
 }
 
+/**
+ * The session name a followed tab's messages go under: `<session>:<tab>`;
+ * the tab a recording started in (FIRST_TAB) sends under the session's own
+ * (scoped_session in src/protocol.rs).
+ */
+export const FIRST_TAB = 1;
+export function scopedSession(session, tab) {
+  return tab === FIRST_TAB ? session : `${session}:${tab}`;
+}
+
+const MAX_TAB_TITLE = 200;
+const MAX_TAB_URL = 2000;
+
+/**
+ * Tab number `tab` joined recording `session`: `tab` is a chrome.tabs.Tab;
+ * `opener` the number of the recorded tab that opened it, if any; `missed`
+ * how many requests it made before it joined were left out.
+ */
+export function tabOpen(session, t, number, tab, opener = null, missed = 0) {
+  const message = {
+    type: 'tab-open',
+    session,
+    t: time(t),
+    tab: number,
+    url: stepUrl(tab?.url || tab?.pendingUrl).slice(0, MAX_TAB_URL),
+    title: clipped(tab?.title, MAX_TAB_TITLE),
+  };
+  if (Number.isSafeInteger(opener) && opener >= FIRST_TAB) message.opener = opener;
+  // Requests it made before it joined that were left out, past what is held for it.
+  if (Number.isSafeInteger(missed) && missed > 0) message.missed = missed;
+  return message;
+}
+
+/** A tab recording `session`'s tabs opened, to go to `url`, was not recorded, for `reason`. */
+export function tabSkipped(session, t, url, reason) {
+  return { type: 'tab-skipped', session, t: time(t), url: stepUrl(url).slice(0, MAX_TAB_URL), reason: text(reason) };
+}
+
+/** Tab number `tab` left recording `session`, for `reason`; `title` is its last title, left out when unknown. */
+export function tabClose(session, t, number, reason, title = '') {
+  const message = { type: 'tab-close', session, t: time(t), tab: number, reason: text(reason) };
+  const last = clipped(title, MAX_TAB_TITLE);
+  if (last) message.title = last;
+  return message;
+}
+
 export function sessionEnd(session, t, reason) {
   return { type: 'session-end', session, t: time(t), reason: text(reason) };
 }
@@ -401,7 +447,7 @@ export function videoEnd(session, t, reason) {
  * Checks a message from the host (ToExtension in src/protocol.rs). Returns
  * the command in a normalised form, or null for anything unknown or malformed.
  * @returns {null | {type: 'hello', protocol: number, version: string}
- *   | {type: 'start', match: string | null, request: number | null, video: boolean, redact: boolean}
+ *   | {type: 'start', match: string | null, request: number | null, video: boolean, redact: boolean, follow: boolean}
  *   | {type: 'stop', title: string, description: string}
  *   | {type: 'mark', text: string} | {type: 'report', session: string, path: string}
  *   | {type: 'report-failed', session: string, reason: string}
@@ -420,6 +466,7 @@ export function parseHostMessage(message) {
       if (message.request != null && !isRequestId(message.request)) return null;
       if (message.video != null && typeof message.video !== 'boolean') return null;
       if (message.redact != null && typeof message.redact !== 'boolean') return null;
+      if (message.follow != null && typeof message.follow !== 'boolean') return null;
       // An empty match is kept, so it is refused rather than taken for none.
       // Redaction is off only when the host says so in as many words.
       return {
@@ -428,6 +475,7 @@ export function parseHostMessage(message) {
         request: message.request ?? null,
         video: message.video === true,
         redact: message.redact !== false,
+        follow: message.follow === true,
       };
     case 'stop':
       // A title or a description of another type is none, not a reason to ignore the stop.

@@ -212,3 +212,55 @@ fn watch_builds_again_when_a_template_changes() {
 
     assert!(fs::read_to_string(path).unwrap().contains(".watched"));
 }
+
+/// A report of a session that followed tabs takes the tabs' script from the
+/// folder too, and runs it under its own hash; one of one tab has none.
+#[test]
+fn a_changed_tabs_script_shows_in_a_report_of_several_tabs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let name = "s2";
+    let mut store = SessionStore::new(tmp.path());
+    let messages = [
+        FromExtension::SessionStart {
+            limits: Vec::new(),
+            session: name.into(),
+            t: 1000.0,
+            url: "https://app.test/".into(),
+            title: "App".into(),
+            request: None,
+            redact: true,
+        },
+        FromExtension::TabOpen {
+            session: name.into(),
+            t: 1100.0,
+            tab: 2,
+            url: "https://auth.test/".into(),
+            title: "Sign in".into(),
+            opener: Some(1),
+            missed: 0,
+        },
+        FromExtension::SessionEnd {
+            session: name.into(),
+            t: 2000.0,
+            reason: "stopped".into(),
+        },
+    ];
+    for message in messages {
+        store.handle(message).unwrap();
+    }
+    let dir = tmp.path().join(name);
+    let templates = tmp.path().join("templates");
+    copy_of_templates(&templates);
+    append(&templates.join("tabs.js"), "// dev tabs script\n");
+
+    let html = build(&dir, Some(&templates));
+
+    let script = fs::read_to_string(templates.join("tabs.js")).unwrap();
+    assert!(html.contains(&format!("<script>{script}</script>")));
+    let hash = format!("'sha256-{}'", STANDARD.encode(Sha256::digest(&script)));
+    assert!(html.contains(&hash));
+    assert!(!build(&dir, None).contains(&hash));
+    // A report of one tab has no tabs' script, from the folder or not.
+    let one = session(tmp.path(), "s1");
+    assert!(!build(&one, Some(&templates)).contains("dev tabs script"));
+}

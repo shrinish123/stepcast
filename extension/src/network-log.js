@@ -37,7 +37,7 @@
 // carries the redirect response, as the debugger sends it.
 
 /** The webRequest events listened to, and what each one asks Chrome to include. */
-const EVENTS = [
+export const EVENTS = [
   ['onBeforeRequest', ['requestBody']],
   ['onSendHeaders', ['requestHeaders']],
   ['onBeforeRedirect', ['responseHeaders']],
@@ -215,6 +215,8 @@ export function requestWillBeSent(details, requestHeaders, redirect, body = null
   if (details.frameId === 0 && details.type === 'main_frame') params.documentURL = details.url;
   if (typeof details.initiator === 'string') params.initiator = { type: 'other', url: details.initiator };
   if (redirect) params.redirectResponse = response(redirect);
+  // When the request began, in seconds, as the debugger's wallTime says it.
+  if (Number.isFinite(details.timeStamp)) params.wallTime = details.timeStamp / 1000;
   return params;
 }
 
@@ -296,10 +298,19 @@ export class NetworkLog {
     return this.listeners.length > 0;
   }
 
-  /** Starts recording the tab's requests. */
-  start() {
+  /** Whether it takes no new request and follows none any more. */
+  get done() {
+    return !this.taking && this.requests.size === 0;
+  }
+
+  /**
+   * Starts recording the tab's requests. With `listen: false` it adds no
+   * listener of its own: its owner hands it the events (see `on`), from a
+   * listener of every tab's that was there before the tab existed.
+   */
+  start({ listen = true } = {}) {
     this.taking = true;
-    if (this.listening) return;
+    if (this.listening || !listen) return;
     const filter = { urls: ['<all_urls>'], tabId: this.tabId };
     for (const [name, extra] of EVENTS) {
       const listener = (details) => this.on(name, details);

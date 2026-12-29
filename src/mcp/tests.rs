@@ -987,6 +987,7 @@ fn start_recording_names_the_new_session() {
             url_match: Some("localhost:3000".into()),
             video: false,
             redact: true,
+            follow: false,
         }
     );
     assert_eq!(out["recording"], true);
@@ -1022,10 +1023,29 @@ fn start_recording_asks_for_video_only_when_told_to() {
             url_match: None,
             video: true,
             redact: true,
+            follow: false,
         }
     );
     assert_eq!(out["video"], true);
     assert!(err(&tools, "start_recording", json!({"video": "yes"})).contains("true or false"));
+}
+
+#[test]
+fn start_recording_follows_new_tabs_only_when_told_to() {
+    let (_tmp, paths, tools) = setup();
+    let host = fake_host(&paths, ControlResponse::ok(), || {});
+    let out = ok(&tools, "start_recording", json!({"follow_tabs": true}));
+    assert_eq!(
+        host.join().unwrap(),
+        ControlRequest::Start {
+            url_match: None,
+            video: false,
+            redact: true,
+            follow: true,
+        }
+    );
+    assert_eq!(out["follow_tabs"], true);
+    assert!(err(&tools, "start_recording", json!({"follow_tabs": 1})).contains("true or false"));
 }
 
 #[test]
@@ -1046,6 +1066,7 @@ fn start_recording_turns_redaction_off_only_when_told_to() {
             url_match: None,
             video: false,
             redact: false,
+            follow: false,
         }
     );
     assert_eq!(out["redact"], false);
@@ -1077,6 +1098,7 @@ fn start_recording_relays_the_extension_error() {
             url_match: Some("localhost:9".into()),
             video: false,
             redact: true,
+            follow: false,
         }
     );
 }

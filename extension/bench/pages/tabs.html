@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Shop</title></head>
+<body>
+  <!-- The tabs end-to-end test (bench/tabs-e2e.js): a sign-in popup, a link opened in a new tab. -->
+  <h1>Shop</h1>
+  <button id="sign-in" onclick="window.open('/popup.html', 'signin', 'popup,width=520,height=600')">Sign in</button>
+  <a id="help" href="/help.html" target="_blank">Help</a>
+ <button id="chain" onclick="window.open('/chain?hop=0&n=2&d=400', 'chain', 'popup,width=520,height=600')">Chain</button>
+  <button id="oauth" onclick="window.open('/go?to=/callback.html', 'callback', 'popup,width=520,height=600')">Connect</button>
+  <button id="buy" onclick="fetch('/api/items?i=from-first-tab').then((r) => r.json())">Buy</button>
+  <label>Card <input id="card" autocomplete="cc-number"></label>
+</body>
+</html>

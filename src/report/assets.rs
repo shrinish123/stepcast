@@ -21,12 +21,13 @@ const PANELS_STYLE: &str = "panels.css";
 const REPORT_STYLE: &str = "report.css";
 const PLAYER_SCRIPT: &str = "replay.js";
 const AGENT_SCRIPT: &str = "agent.js";
+const TABS_SCRIPT: &str = "tabs.js";
 const RRWEB_REPLAY: &str = "vendor/rrweb/replay.min.js";
 const RRWEB_STYLE: &str = "vendor/rrweb/replay.min.css";
 const ICONS: &str = "vendor/fonts/icons.woff2";
 
 /// The files read from the folder, relative to it: what `--watch` watches.
-pub const TEMPLATE_FILES: [&str; 10] = [
+pub const TEMPLATE_FILES: [&str; 11] = [
     SCRIPT,
     THEME_SCRIPT,
     PANELS_SCRIPT,
@@ -34,6 +35,7 @@ pub const TEMPLATE_FILES: [&str; 10] = [
     REPORT_STYLE,
     PLAYER_SCRIPT,
     AGENT_SCRIPT,
+    TABS_SCRIPT,
     RRWEB_REPLAY,
     RRWEB_STYLE,
     ICONS,
@@ -47,6 +49,8 @@ pub(super) struct Assets {
     pub report_style: Cow<'static, str>,
     pub player_script: Cow<'static, str>,
     pub agent_script: Cow<'static, str>,
+    /// Only in a report of a session that followed tabs.
+    pub tabs_script: Cow<'static, str>,
     pub rrweb_replay: Cow<'static, str>,
     pub rrweb_style: Cow<'static, str>,
     /// The `@font-face` rules of the icon font.
@@ -64,6 +68,7 @@ impl Default for Assets {
             report_style: view::REPORT_STYLE.into(),
             player_script: view::PLAYER_SCRIPT.into(),
             agent_script: view::AGENT_SCRIPT.into(),
+            tabs_script: view::TABS_SCRIPT.into(),
             rrweb_replay: view::RRWEB_REPLAY.into(),
             rrweb_style: view::RRWEB_STYLE.into(),
             font_faces: view::FONT_FACES.as_str().into(),
@@ -110,6 +115,7 @@ impl Assets {
             report_style: text(REPORT_STYLE)?,
             player_script: text(PLAYER_SCRIPT)?,
             agent_script: text(AGENT_SCRIPT)?,
+            tabs_script: text(TABS_SCRIPT)?,
             rrweb_replay: text(RRWEB_REPLAY)?,
             rrweb_style: text(RRWEB_STYLE)?,
             font_faces: view::font_face_rules(&bytes(ICONS)?).into(),

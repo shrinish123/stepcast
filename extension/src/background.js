@@ -127,7 +127,12 @@ export async function onHostMessage(raw) {
     switch (message.type) {
       case 'start':
         // Off unless the agent asked: a video is not redacted.
-        await startRecording(await findTab(message.match), request, { video: message.video, redact: message.redact }, true);
+        await startRecording(
+          await findTab(message.match),
+          request,
+          { video: message.video, redact: message.redact, follow: message.follow },
+          true,
+        );
         break;
       case 'stop':
         // `stepcast stop --title … --description …`: saved in every session it ends.
@@ -222,8 +227,24 @@ export async function onPopupMessage(message) {
     case 'start':
       try {
         // Off only when the popup says so in as many words.
-        await startRecording(await chrome.tabs.get(message.tabId), null, { video: message.video === true, redact: message.redact !== false });
+        // New tabs are followed unless the popup says otherwise in as many words.
+        await startRecording(await chrome.tabs.get(message.tabId), null, {
+          video: message.video === true,
+          redact: message.redact !== false,
+          follow: message.follow !== false,
+        });
         return { ok: true };
+      } catch (error) {
+        return { ok: false, error: messages.errorText(error) };
+      }
+    case 'add':
+      // The person adds the popup's tab to the recording going on.
+      try {
+        const mismatch = await whyNotRecord(false);
+        if (mismatch) throw new Error(mismatch);
+        // The tab is recorded as the recording it joins is: the popup says so when that shows secrets.
+        const { redact } = await recorder.addTab(message.tabId);
+        return { ok: true, redact };
       } catch (error) {
         return { ok: false, error: messages.errorText(error) };
       }
@@ -250,6 +271,11 @@ async function recordedTabs() {
           videoFailure: recorder.videoFailure(tab.id),
           debugger: !recorder.isDebuggerFree(tab.id),
           redact: recorder.isRedacted(tab.id),
+          // Its number in its recording, and whether the recording follows new tabs.
+          number: recorder.tabOf(tab.id)?.number ?? 1,
+          follow: recorder.tabOf(tab.id)?.follow === true,
+          // Tabs it opened that its recording could not take (past its tab limit, or gone first).
+          skipped: recorder.tabOf(tab.id)?.skipped ?? 0,
         }),
         () => null,
       ),

@@ -10,12 +10,13 @@
 //! has everything.
 
 use super::detail;
-use super::model::{ConsoleMessage, Entry, Recording, Request, ResponseBody, StackFrame, repeat_counts};
+use super::model::{ConsoleMessage, Entry, Recording, Request, ResponseBody, StackFrame};
 use super::text::{count, truncate};
 use super::view::{
     MAX_STEP_NAME, UNTITLED, describe_navigation, describe_step_named, element_selector, relative,
     status_label,
 };
+use crate::protocol::StepKind;
 use std::fmt::Write;
 
 /// Steps, console errors and failed requests listed; past these the brief
@@ -101,13 +102,32 @@ fn browser(rec: &Recording) -> Option<String> {
     .map(|text| plain(&text, MAX_LINE))
 }
 
+/// `[tab 2] ` before a line of a session that followed tabs, so an agent
+/// knows which tab it was in; nothing for a session of one tab.
+fn tab_mark(rec: &Recording, tab: u32) -> String {
+    if rec.has_tabs() {
+        format!("[tab {tab}] ")
+    } else {
+        String::new()
+    }
+}
+
 fn steps(out: &mut String, rec: &Recording) {
-    let mut page = rec.url.as_str();
+    // Each tab's own page, which its page changes are named against.
+    let mut pages: std::collections::HashMap<u32, &str> = std::collections::HashMap::new();
     // Each line with its step's number, as the report numbers them, and the
     // identical steps it stands for.
     let mut number = 0;
     let mut lines = Vec::new();
-    for (entry, repeats) in rec.timeline.iter().zip(repeat_counts(&rec.timeline)) {
+    for (index, (entry, repeats)) in rec.timeline.iter().zip(rec.repeat_counts()).enumerate() {
+        let tab = rec.entry_tab(index);
+        let page = pages.entry(tab).or_insert_with(|| {
+            if tab == crate::protocol::FIRST_TAB {
+                rec.url.as_str()
+            } else {
+                rec.tab(tab).map_or("", |known| known.url.as_str())
+            }
+        });
         match entry {
             Entry::Step {
                 kind,
@@ -121,6 +141,9 @@ fn steps(out: &mut String, rec: &Recording) {
                 let text = match navigation {
                     Some(navigation) => {
                         plain(&describe_navigation(*navigation, *source, url, page), MAX_LINE)
+                    }
+                    None if *kind == StepKind::Switch && rec.has_tabs() => {
+                        format!("Switched to tab {tab}: {}", plain(&element.name, MAX_STEP_NAME))
                     }
                     None => {
                         let text = plain(
@@ -140,14 +163,14 @@ fn steps(out: &mut String, rec: &Recording) {
                     }
                 };
                 if !url.is_empty() {
-                    page = url;
+                    *page = url;
                 }
                 number += 1;
                 if repeats > 0 {
-                    lines.push((number, text, repeats));
+                    lines.push((number, format!("{}{text}", tab_mark(rec, tab)), repeats));
                 }
             }
-            Entry::Navigation { url, .. } => page = url,
+            Entry::Navigation { url, .. } => *page = url,
             _ => {}
         }
     }
@@ -235,7 +258,8 @@ fn errors(out: &mut String, rec: &Recording) {
         };
         let _ = writeln!(
             out,
-            "- {} {}{repeat}",
+            "- {}{} {}{repeat}",
+            tab_mark(rec, message.tab),
             relative(message.at, rec.started_at),
             plain(&message.text, MAX_LINE)
         );
@@ -283,7 +307,8 @@ fn requests(out: &mut String, rec: &Recording) {
     for r in failed.iter().take(MAX_REQUESTS) {
         let _ = writeln!(
             out,
-            "- {} {} {} {}",
+            "- {}{} {} {} {}",
+            tab_mark(rec, r.tab),
             relative(r.started_at, rec.started_at),
             plain(&r.method, 20),
             plain(&status_label(r), 80),

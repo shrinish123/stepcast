@@ -11,6 +11,7 @@
     <div class="toggles">
       <label class="toggle" title="The video isn't redacted: it shows everything this tab displays."><input type="checkbox" id="video" disabled> Record a video of the tab</label>
       <label class="toggle" title="Masks passwords, card numbers, tokens and cookies in the report. Turn off for one recording of a test account, to see every value."><input type="checkbox" id="redact" checked disabled> Hide secrets</label>
+      <label class="toggle" title="Tabs this tab opens, such as sign-in and payment popups, join the recording."><input type="checkbox" id="follow" checked disabled> Follow new tabs</label>
     </div>
     <!-- Both optional: Stop still takes one click. No maxlength: a paste is cut by messages.js details(), between words, and redacted by the host before it is cut to size. -->
     <div id="details" hidden>
@@ -21,6 +22,7 @@
   </div>
   <button id="start" class="primary">Record this tab</button>
   <button id="stop" class="primary" hidden>Stop and build report</button>
+  <button id="add" hidden>Add this tab</button>
   <!-- Below the button, so a status of two lines moves nothing above it. -->
   <p id="status" aria-live="polite">Checking…</p>
   <p id="report"></p>

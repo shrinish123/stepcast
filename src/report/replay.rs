@@ -144,16 +144,23 @@ impl HtmlSafe for Packed {}
 
 /// Reads and packs the replay of the session in `session_dir`.
 pub fn load(session_dir: &Path) -> Replay {
-    let file = match open_regular(&session_dir.join(REPLAY_FILE)) {
-        Ok(file) => file,
+    load_file(session_dir, REPLAY_FILE, MAX_EMBEDDED_BYTES)
+}
+
+/// Reads and packs the replay in `file` of `session_dir` (a followed tab's,
+/// see [`crate::host::replay::tab_replay_file`]), giving up past `limit`
+/// compressed bytes.
+pub fn load_file(session_dir: &Path, file: &str, limit: usize) -> Replay {
+    let opened = match open_regular(&session_dir.join(file)) {
+        Ok(opened) => opened,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Replay::None,
-        Err(err) => return Replay::Unreadable(format!("{REPLAY_FILE} could not be opened ({})", err.kind())),
+        Err(err) => return Replay::Unreadable(format!("{file} could not be opened ({})", err.kind())),
     };
-    match pack(BufReader::new(file), MAX_EMBEDDED_BYTES) {
+    match pack(BufReader::new(opened), limit) {
         Ok(Packing::Done(packed)) if packed.events == 0 => Replay::None,
         Ok(Packing::Done(packed)) => Replay::Packed(packed),
         Ok(Packing::TooLarge(compressed)) => Replay::TooLarge { compressed },
-        Err(err) => Replay::Unreadable(format!("{REPLAY_FILE} could not be read ({})", err.kind())),
+        Err(err) => Replay::Unreadable(format!("{file} could not be read ({})", err.kind())),
     }
 }
 

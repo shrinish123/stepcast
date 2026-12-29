@@ -15,14 +15,14 @@ use super::replay::{MAX_REPLAY_BYTES, ReplayLog, ReplayMeta};
 use super::video::{self, Appended, MAX_VIDEO_BYTES, VIDEO_FILE, Video};
 use crate::image::ImageFormat;
 use crate::protocol::{
-    Connection, Element, Environment, FromExtension, MAX_CLASSIFY_CHARS, MAX_CLASSIFY_VALUES, Millis,
-    Navigation, NavigationSource, Record, ShotWait, Software, StepKind, VideoSource,
+    Connection, Element, Environment, FIRST_TAB, FromExtension, MAX_CLASSIFY_CHARS, MAX_CLASSIFY_VALUES,
+    Millis, Navigation, NavigationSource, Record, ShotWait, Software, StepKind, VideoSource, scoped_session,
 };
 use crate::redact::{MASK, Redactor, Verdict};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::os::fd::AsRawFd;
@@ -67,6 +67,10 @@ pub struct SessionMeta {
     /// The page replay, when one was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay: Option<ReplayMeta>,
+    /// The replays of the tabs the session followed, by tab number, for
+    /// those that recorded one (see [`super::replay::tab_replay_file`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tab_replays: BTreeMap<u32, ReplayMeta>,
     /// Whether the session was redacted: `false` for one recorded with
     /// redaction off, which saved what the tab sent as it is. Left out when
     /// true, so meta.json reads as it did before the field.
@@ -91,6 +95,7 @@ impl Default for SessionMeta {
             dropped: 0,
             child_events_dropped: 0,
             replay: None,
+            tab_replays: BTreeMap::new(),
             redacted: true,
             shots_uncovered: false,
             shots_lost: 0,
@@ -129,7 +134,19 @@ struct OpenSession {
     max_child_bytes: u64,
     child_dropped: usize,
     replay: ReplayLog,
+    max_replay_bytes: u64,
     last_shot: LastShot,
+    /// The tab the message being handled is of (see [`scoped_session`]),
+    /// and the tab of the last record written: an [`Record::InTab`] goes
+    /// between records of different tabs.
+    tab: u32,
+    written_tab: u32,
+    /// The followed tabs open, by number, with what is kept for each apart
+    /// from the first tab's: the last screenshot an unchanged one of the
+    /// tab stands for, and its replay.
+    tabs: BTreeMap<u32, TabState>,
+    /// Tabs that left; their replays are kept to the end.
+    closed_tabs: Vec<(u32, ReplayLog)>,
     video: VideoState,
     max_video_bytes: u64,
     noise: NoiseFilter,
@@ -149,6 +166,16 @@ enum VideoState {
     /// It ended, or never started; pieces still on their way are ignored.
     Ended,
 }
+
+/// What a session keeps of a tab it follows (see [`OpenSession::tabs`]).
+struct TabState {
+    last_shot: LastShot,
+    replay: ReplayLog,
+}
+
+/// The most tabs a session follows; the extension follows no more
+/// (MAX_TABS in extension/src/recorder.js).
+pub const MAX_TABS: u32 = 16;
 
 /// What became of the last screenshot the extension sent, which an
 /// unchanged one stands for.
@@ -307,9 +334,82 @@ impl OpenSession {
     }
 
     fn write_line(&mut self, line: &[u8]) -> Result<()> {
+        if self.tab != self.written_tab {
+            // Small enough to go whatever the size limit, with the record it goes before.
+            let marker = encode(&Record::InTab { tab: self.tab })?;
+            self.events.write_all(&marker).context("writing events.jsonl")?;
+            self.bytes_written += marker.len() as u64;
+            self.written_tab = self.tab;
+        }
         self.events.write_all(line).context("writing events.jsonl")?;
         self.bytes_written += line.len() as u64;
         Ok(())
+    }
+
+    /// The last screenshot of the tab being handled.
+    fn last_shot_mut(&mut self) -> &mut LastShot {
+        match self.tabs.get_mut(&self.tab) {
+            Some(tab) => &mut tab.last_shot,
+            None => &mut self.last_shot,
+        }
+    }
+
+    /// A tab joins the session: from then on its messages are taken.
+    /// Refused for a number taken already, or past [`MAX_TABS`].
+    fn open_tab(
+        &mut self,
+        t: Millis,
+        tab: u32,
+        (url, title): (&str, &str),
+        opener: Option<u32>,
+        missed: u32,
+    ) -> Result<()> {
+        let taken = tab == FIRST_TAB
+            || self.tabs.contains_key(&tab)
+            || self.closed_tabs.iter().any(|(n, _)| *n == tab);
+        if taken || tab > MAX_TABS {
+            bail!("session {}: tab {tab} cannot join it", self.id);
+        }
+        let replay = ReplayLog::of_tab(&self.dir, tab, self.max_replay_bytes);
+        self.tabs.insert(
+            tab,
+            TabState {
+                last_shot: LastShot::None,
+                replay,
+            },
+        );
+        self.tab = FIRST_TAB;
+        let url = self.redactor.redact_url(url);
+        let title = self.redactor.redact_text(title);
+        // An opener the session does not know is left out.
+        let opener = opener.filter(|n| {
+            *n == FIRST_TAB || self.tabs.contains_key(n) || self.closed_tabs.iter().any(|(c, _)| c == n)
+        });
+        self.append(&Record::TabOpen {
+            t,
+            tab,
+            url,
+            title,
+            opener,
+            missed,
+        })
+    }
+
+    /// A followed tab leaves the session: nothing more is taken of it.
+    fn close_tab(&mut self, t: Millis, tab: u32, reason: &str, title: &str) -> Result<()> {
+        let Some(state) = self.tabs.remove(&tab) else {
+            return Ok(());
+        };
+        self.closed_tabs.push((tab, state.replay));
+        self.tab = FIRST_TAB;
+        let reason = self.redactor.redact_text(reason);
+        let title = self.redactor.redact_text(title);
+        self.append(&Record::TabClose {
+            t,
+            tab,
+            reason,
+            title,
+        })
     }
 
     /// Whether `bytes` more still fit in the session; counts what does not.
@@ -352,7 +452,7 @@ impl OpenSession {
         wait: Option<ShotWait>,
     ) -> Result<()> {
         // Refused or dropped, it is not the screenshot an unchanged one stands for.
-        self.last_shot = LastShot::None;
+        *self.last_shot_mut() = LastShot::None;
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(base64)
             .context("decoding screenshot")?;
@@ -373,7 +473,7 @@ impl OpenSession {
         // The picture and its record fit together, or neither is kept.
         if !self.reserve(bytes.len() as u64 + line.len() as u64) {
             self.unsaved_redactions += self.redactor.count() - before;
-            self.last_shot = LastShot::Dropped;
+            *self.last_shot_mut() = LastShot::Dropped;
             return Ok(());
         }
         // Not synced here, under the host lock: `finish` syncs every picture
@@ -383,7 +483,7 @@ impl OpenSession {
         self.screenshots += 1;
         self.bytes_written += bytes.len() as u64;
         self.write_line(&line)?;
-        self.last_shot = LastShot::Saved(file);
+        *self.last_shot_mut() = LastShot::Saved(file);
         Ok(())
     }
 
@@ -391,7 +491,7 @@ impl OpenSession {
     /// same as the last one, naming that one's file. It is dropped with that
     /// one, and refused when that one was refused.
     fn save_unchanged_screenshot(&mut self, t: Millis, label: &str, wait: Option<ShotWait>) -> Result<()> {
-        let file = match &self.last_shot {
+        let file = match self.last_shot_mut() {
             LastShot::Saved(file) => file.clone(),
             LastShot::Dropped => {
                 self.dropped += 1;
@@ -474,7 +574,11 @@ impl OpenSession {
     /// size limit as well as the replay's own.
     fn save_replay(&mut self, segment: &str, seq: u64, events: Vec<serde_json::Value>) -> Result<()> {
         let room = self.max_bytes.saturating_sub(self.bytes_written);
-        let written = self.replay.save(
+        let replay = match self.tabs.get_mut(&self.tab) {
+            Some(tab) => &mut tab.replay,
+            None => &mut self.replay,
+        };
+        let written = replay.save(
             &mut self.redactor,
             segment,
             seq,
@@ -487,6 +591,7 @@ impl OpenSession {
     }
 
     fn finish(mut self, t: Millis, reason: &str) -> Result<PathBuf> {
+        self.tab = FIRST_TAB;
         if matches!(self.video, VideoState::Recording(_)) {
             self.end_video(t, video::SESSION_ENDED)?;
         }
@@ -502,6 +607,15 @@ impl OpenSession {
         // Synced before meta.json is written: a session with a meta.json is complete.
         self.events.get_ref().sync_all().context("writing events.jsonl")?;
         let replay = self.replay.finish()?;
+        let mut tab_replays = BTreeMap::new();
+        let open = std::mem::take(&mut self.tabs)
+            .into_iter()
+            .map(|(n, tab)| (n, tab.replay));
+        for (n, mut log) in std::mem::take(&mut self.closed_tabs).into_iter().chain(open) {
+            if let Some(meta) = log.finish()? {
+                tab_replays.insert(n, meta);
+            }
+        }
         // And the names of the pictures in their folder; meta.json's own
         // write syncs the session folder, with events.jsonl and shots/ in it.
         sync_dir(&self.dir.join(SHOTS_DIR));
@@ -511,6 +625,7 @@ impl OpenSession {
             dropped: self.dropped,
             child_events_dropped: self.child_dropped,
             replay,
+            tab_replays,
             redacted: !self.redactor.is_off(),
             shots_uncovered: self.shots_uncovered,
             shots_lost: lost,
@@ -600,7 +715,7 @@ impl SessionStore {
                 method,
                 mut params,
             } => {
-                if let Some(s) = self.open.get_mut(&session)
+                if let Some(s) = self.in_tab(&session)
                     && s.noise.keep(&method, &params)
                 {
                     let child = params.get("stepcastTarget").is_some();
@@ -621,7 +736,7 @@ impl SessionStore {
                 navigation,
                 source,
             } => {
-                if let Some(s) = self.open.get_mut(&session) {
+                if let Some(s) = self.in_tab(&session) {
                     s.append_redacted(|redactor| {
                         Some(redact_step(
                             redactor,
@@ -636,7 +751,7 @@ impl SessionStore {
                 }
             }
             FromExtension::Mark { session, t, text } => {
-                if let Some(s) = self.open.get_mut(&session) {
+                if let Some(s) = self.in_tab(&session) {
                     s.append_redacted(|redactor| {
                         let text = redactor.redact_text(&text);
                         Some(Record::Mark { t, text })
@@ -649,7 +764,7 @@ impl SessionStore {
                 title,
                 description,
             } => {
-                if let Some(s) = self.open.get_mut(&session) {
+                if let Some(s) = self.in_tab(&session).filter(|s| s.tab == FIRST_TAB) {
                     s.append_redacted(|redactor| {
                         let (title, description) = redact_details(redactor, &title, &description);
                         (!title.is_empty() || !description.is_empty()).then_some(Record::Details {
@@ -668,7 +783,7 @@ impl SessionStore {
                 unchanged,
                 wait,
             } => {
-                if let Some(s) = self.open.get_mut(&session) {
+                if let Some(s) = self.in_tab(&session) {
                     if unchanged {
                         s.save_unchanged_screenshot(t, &label, wait)?;
                     } else {
@@ -693,7 +808,7 @@ impl SessionStore {
                 self.add_video(&session, t, seq, &data)?;
             }
             FromExtension::VideoEnd { session, t, reason } => {
-                if let Some(s) = self.open.get_mut(&session) {
+                if let Some(s) = self.in_tab(&session).filter(|s| s.tab == FIRST_TAB) {
                     s.end_video(t, &reason)?;
                 }
             }
@@ -703,7 +818,7 @@ impl SessionStore {
                 mode,
                 reason,
             } => {
-                if let Some(s) = self.open.get_mut(&session) {
+                if let Some(s) = self.in_tab(&session) {
                     s.append_redacted(|redactor| {
                         let reason = redactor.redact_text(&reason);
                         Some(Record::CaptureMode { t, mode, reason })
@@ -716,7 +831,7 @@ impl SessionStore {
                 label,
                 reason,
             } => {
-                if let Some(s) = self.open.get_mut(&session) {
+                if let Some(s) = self.in_tab(&session) {
                     s.append_redacted(|redactor| {
                         let label = redactor.redact_text(&label);
                         let reason = redactor.redact_text(&reason);
@@ -730,7 +845,7 @@ impl SessionStore {
                 phase,
                 info,
             } => {
-                if let Some(s) = self.open.get_mut(&session) {
+                if let Some(s) = self.in_tab(&session).filter(|s| s.tab == FIRST_TAB) {
                     s.append_redacted(|redactor| {
                         Some(Record::Environment {
                             t,
@@ -747,8 +862,48 @@ impl SessionStore {
                 seq,
                 events,
             } => {
-                if let Some(s) = self.open.get_mut(&session) {
+                if let Some(s) = self.in_tab(&session) {
                     s.save_replay(&segment, seq, events)?;
+                }
+            }
+            FromExtension::TabOpen {
+                session,
+                t,
+                tab,
+                url,
+                title,
+                opener,
+                missed,
+            } => {
+                if let Some(s) = self.open.get_mut(&session) {
+                    s.open_tab(t, tab, (&url, &title), opener, missed)?;
+                }
+            }
+            FromExtension::TabClose {
+                session,
+                t,
+                tab,
+                reason,
+                title,
+            } => {
+                if let Some(s) = self.open.get_mut(&session) {
+                    s.close_tab(t, tab, &reason, &title)?;
+                }
+            }
+            FromExtension::TabSkipped {
+                session,
+                t,
+                url,
+                reason,
+            } => {
+                if let Some(s) = self.in_tab(&session).filter(|s| s.tab == FIRST_TAB) {
+                    s.append_redacted(|redactor| {
+                        Some(Record::TabSkipped {
+                            t,
+                            url: redactor.redact_url(&url),
+                            reason: redactor.redact_text(&reason),
+                        })
+                    })?;
                 }
             }
             FromExtension::SessionEnd { session, t, reason } => {
@@ -762,6 +917,20 @@ impl SessionStore {
         Ok(None)
     }
 
+    /// The open session a message of `scoped` is about, set to take the
+    /// records of its tab (see [`scoped_session`]): a followed tab's only
+    /// while it is open, so nothing comes from a tab that never joined, or
+    /// once it left.
+    fn in_tab(&mut self, scoped: &str) -> Option<&mut OpenSession> {
+        let (id, tab) = scoped_session(scoped)?;
+        let session = self.open.get_mut(id)?;
+        if tab != FIRST_TAB && !session.tabs.contains_key(&tab) {
+            return None;
+        }
+        session.tab = tab;
+        Some(session)
+    }
+
     /// Which of `values` (what a screenshot of `session` would show in its
     /// ordinary fields) the session's redactor masks, as it masks a step's
     /// value: a screenshot covers what the steps hide. Every value is masked
@@ -769,9 +938,10 @@ impl SessionStore {
     /// over [`MAX_CLASSIFY_CHARS`]; none with redaction off. What is masked
     /// here is not counted among the session's redactions (nothing is
     /// saved), though a token seen here is remembered, as it would be in a
-    /// step.
+    /// step. A followed tab's `<session>:<n>` is its recording's session, the
+    /// tab's while it is open (see [`Self::in_tab`]).
     pub fn classify(&mut self, session: &str, values: &[String]) -> Vec<bool> {
-        let Some(s) = self.open.get_mut(session) else {
+        let Some(s) = self.in_tab(session) else {
             return vec![true; values.len()];
         };
         if s.redactor.is_off() {
@@ -800,7 +970,7 @@ impl SessionStore {
         source: VideoSource,
         mime: &str,
     ) -> Result<Option<String>> {
-        match self.open.get_mut(session) {
+        match self.in_tab(session).filter(|s| s.tab == FIRST_TAB) {
             Some(s) => s.start_video(t, source, mime),
             None => Ok(None),
         }
@@ -816,7 +986,7 @@ impl SessionStore {
         seq: u64,
         data: &str,
     ) -> Result<Option<&'static str>> {
-        match self.open.get_mut(session) {
+        match self.in_tab(session).filter(|s| s.tab == FIRST_TAB) {
             Some(s) => s.add_video(t, seq, data),
             None => Ok(None),
         }
@@ -879,6 +1049,11 @@ impl SessionStore {
                 .replay
                 .flush(now)
                 .with_context(|| format!("session {}", session.id))?;
+            for tab in session.tabs.values_mut() {
+                tab.replay
+                    .flush(now)
+                    .with_context(|| format!("session {}", session.id))?;
+            }
         }
         Ok(())
     }
@@ -893,6 +1068,11 @@ impl SessionStore {
                 .replay
                 .flush_due(now)
                 .with_context(|| format!("session {}", session.id))?;
+            for tab in session.tabs.values_mut() {
+                tab.replay
+                    .flush_due(now)
+                    .with_context(|| format!("session {}", session.id))?;
+            }
         }
         Ok(())
     }
@@ -965,7 +1145,12 @@ impl SessionStore {
             max_child_bytes: self.max_child_event_bytes,
             child_dropped: 0,
             replay: ReplayLog::new(dir, self.max_replay_bytes),
+            max_replay_bytes: self.max_replay_bytes,
             last_shot: LastShot::None,
+            tab: FIRST_TAB,
+            written_tab: FIRST_TAB,
+            tabs: BTreeMap::new(),
+            closed_tabs: Vec::new(),
             video: VideoState::None,
             max_video_bytes: self.max_video_bytes,
             noise: NoiseFilter::default(),
@@ -1529,6 +1714,54 @@ mod tests {
         // Redaction off: nothing is covered.
         let (_tmp, mut store) = open_store(false);
         assert_eq!(store.classify("s1", &values), [false, false]);
+    }
+
+    /// A followed tab's screenshot is covered as its recording's first tab's
+    /// is: its scoped name is the recording's session, while the tab is open;
+    /// a tab that never joined, or left, is covered whole.
+    #[test]
+    fn a_followed_tabs_fields_are_classified_by_its_recordings_redactor() {
+        let values = vec!["blue mug".to_string(), "password=hunter2sunshine".to_string()];
+        let (_tmp, mut store) = open_store(true);
+        assert_eq!(store.classify("s1:2", &values), [true, true], "not joined yet");
+        store
+            .handle(FromExtension::TabOpen {
+                session: "s1".into(),
+                t: 1500.0,
+                tab: 2,
+                url: "https://auth.test/".into(),
+                title: String::new(),
+                opener: Some(1),
+                missed: 0,
+            })
+            .unwrap();
+        assert_eq!(store.classify("s1:2", &values), store.classify("s1", &values));
+        assert_eq!(store.classify("s1:2", &values), [false, true]);
+        assert_eq!(store.classify("s1:3", &values), [true, true], "another tab");
+        store
+            .handle(FromExtension::TabClose {
+                session: "s1".into(),
+                t: 1600.0,
+                tab: 2,
+                reason: "target_closed".into(),
+                title: String::new(),
+            })
+            .unwrap();
+        assert_eq!(store.classify("s1:2", &values), [true, true], "left");
+        // With redaction off, its tabs cover nothing either.
+        let (_tmp, mut store) = open_store(false);
+        store
+            .handle(FromExtension::TabOpen {
+                session: "s1".into(),
+                t: 1500.0,
+                tab: 2,
+                url: String::new(),
+                title: String::new(),
+                opener: None,
+                missed: 0,
+            })
+            .unwrap();
+        assert_eq!(store.classify("s1:2", &values), [false, false]);
     }
 
     #[test]

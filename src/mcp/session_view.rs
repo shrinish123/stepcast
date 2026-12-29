@@ -14,7 +14,7 @@ use crate::redact::MASK;
 use crate::report;
 use crate::report::model::{
     ConsoleLevel, ConsoleMessage, ConsoleSource, DETAILED_REQUESTS, Entry, Headers, Recording, Request,
-    Target, repeat_counts,
+    Target,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -319,6 +319,10 @@ pub fn summary(loaded: &Loaded, report: Option<&Path>, first: usize) -> Value {
         "first_console_errors": errors,
         "note": UNTRUSTED_NOTE,
     });
+    // The tabs a session that followed tabs recorded.
+    if rec.has_tabs() {
+        summary["tabs"] = json!(tabs(loaded));
+    }
     // What the person or the agent said at the stop, when anything.
     if !rec.given_title.is_empty() {
         summary["report_title"] = json!(rec.given_title);
@@ -435,9 +439,9 @@ pub fn steps(loaded: &Loaded) -> Vec<Value> {
     let mut number = 0;
     // The item index and time of each step, for screenshots that name their step.
     let mut step_items: Vec<(usize, Millis)> = Vec::new();
-    let repeat_counts = repeat_counts(&loaded.recording.timeline);
-    for (entry, repeats) in loaded.recording.timeline.iter().zip(repeat_counts) {
-        let item = match entry {
+    let rec = &loaded.recording;
+    for (entry_index, (entry, repeats)) in rec.timeline.iter().zip(rec.repeat_counts()).enumerate() {
+        let mut item = match entry {
             Entry::Step {
                 at,
                 kind,
@@ -564,9 +568,38 @@ pub fn steps(loaded: &Loaded) -> Vec<Value> {
                 continue;
             }
         };
+        // Of a session that followed tabs, the tab each item is of.
+        if rec.has_tabs() {
+            item["tab"] = json!(rec.entry_tab(entry_index));
+        }
         items.push(item);
     }
     items
+}
+
+/// The tabs of a session that followed tabs, the first tab first; empty
+/// for a session of one tab.
+pub fn tabs(loaded: &Loaded) -> Vec<Value> {
+    let rec = &loaded.recording;
+    if !rec.has_tabs() {
+        return Vec::new();
+    }
+    rec.tabs
+        .iter()
+        .map(|tab| {
+            json!({
+                "tab": tab.number,
+                "title": clip(&tab.title, MAX_TEXT),
+                "url": clip(&tab.url, MAX_URL),
+                "final_url": tab.final_url.as_deref().map(|url| clip(url, MAX_URL)),
+                "opener": tab.opener,
+                "opened_ms": offset(loaded, tab.opened_at),
+                "closed_ms": tab.closed_at.map(|at| offset(loaded, at)),
+                "close_reason": tab.close_reason,
+                "replay": tab.replay.is_some(),
+            })
+        })
+        .collect()
 }
 
 fn attach_problem(items: &mut [Value], kind: &str, index: usize) {
@@ -612,6 +645,7 @@ fn step_kind(kind: StepKind) -> &'static str {
         StepKind::Input => "input",
         StepKind::Submit => "submit",
         StepKind::Navigate => "navigate",
+        StepKind::Switch => "switch",
     }
 }
 
@@ -681,6 +715,9 @@ pub fn request_row(loaded: &Loaded, index: usize, request: &Request) -> Value {
         .is_some_and(|s| s.opened_before)
     {
         row["opened_before_recording"] = json!(true);
+    }
+    if loaded.recording.has_tabs() {
+        row["tab"] = json!(request.tab);
     }
     row
 }
@@ -1007,7 +1044,7 @@ pub fn severity(level: ConsoleLevel) -> usize {
 }
 
 pub fn console_row(loaded: &Loaded, index: usize, message: &ConsoleMessage) -> Value {
-    json!({
+    let mut row = json!({
         "index": index,
         "t_ms": offset(loaded, message.at),
         "level": message.level.label(),
@@ -1020,7 +1057,11 @@ pub fn console_row(loaded: &Loaded, index: usize, message: &ConsoleMessage) -> V
         },
         "text": clip(&message.text, MAX_TEXT),
         "target": target_json(message.target.as_ref()),
-    })
+    });
+    if loaded.recording.has_tabs() {
+        row["tab"] = json!(message.tab);
+    }
+    row
 }
 
 #[cfg(test)]
@@ -1208,6 +1249,115 @@ pub(crate) mod tests {
     /// Requests and console messages of a frame on another site and of
     /// workers say where they came from, redacted as the page's own, and
     /// the summary lists those that could not be recorded.
+    /// A session that followed tabs lists them, and its steps, requests
+    /// and console messages say which tab they are of; one of one tab says
+    /// nothing of tabs.
+    #[test]
+    fn the_tabs_of_a_session_are_listed_and_its_rows_name_their_tab() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(tmp.path());
+        let id = "2026-12-29T10-00-00-000-t7";
+        let t0 = 1_767_002_400_000.0;
+        let mut store = SessionStore::new(paths.sessions());
+        let cdp = |session: &str, t: f64, method: &str, params: Value| FromExtension::Cdp {
+            session: session.into(),
+            t: t0 + t,
+            method: method.into(),
+            params,
+        };
+        let popup = format!("{id}:2");
+        let msgs = vec![
+            FromExtension::SessionStart {
+                limits: Vec::new(),
+                session: id.into(),
+                t: t0,
+                url: "https://app.test/".into(),
+                title: "App".into(),
+                request: None,
+                redact: true,
+            },
+            FromExtension::TabOpen {
+                session: id.into(),
+                t: t0 + 10.0,
+                tab: 2,
+                url: "https://auth.test/".into(),
+                title: "Sign in".into(),
+                opener: Some(1),
+                missed: 0,
+            },
+            FromExtension::Step {
+                session: popup.clone(),
+                t: t0 + 20.0,
+                kind: StepKind::Switch,
+                element: Element {
+                    name: "Sign in".into(),
+                    ..Element::default()
+                },
+                url: "https://auth.test/".into(),
+                value: None,
+                navigation: None,
+                source: None,
+            },
+            cdp(
+                &popup,
+                30.0,
+                "Network.requestWillBeSent",
+                json!({"requestId": "1.1", "type": "Fetch", "request": {"method": "GET", "url": "https://auth.test/token"}}),
+            ),
+            cdp(
+                &popup,
+                31.0,
+                "Network.loadingFinished",
+                json!({"requestId": "1.1"}),
+            ),
+            cdp(
+                id,
+                40.0,
+                "Runtime.consoleAPICalled",
+                json!({"type": "log", "args": [{"type": "string", "value": "first tab"}], "timestamp": t0 + 40.0}),
+            ),
+            FromExtension::SessionEnd {
+                session: id.into(),
+                t: t0 + 50.0,
+                reason: "stopped".into(),
+            },
+        ];
+        for msg in msgs {
+            store.handle(msg).unwrap();
+        }
+        let loaded = load(id, &paths.session(id)).unwrap();
+        let summary = summary(&loaded, None, 5);
+        assert_eq!(summary["tabs"][1]["tab"], 2);
+        assert_eq!(summary["tabs"][1]["opener"], 1);
+        assert_eq!(summary["tabs"][1]["title"], "Sign in");
+        let items = steps(&loaded);
+        assert_eq!(
+            (items[0]["kind"].as_str(), items[0]["tab"].as_u64()),
+            (Some("switch"), Some(2))
+        );
+        let rec = &loaded.recording;
+        assert_eq!(request_row(&loaded, 0, &rec.requests[0])["tab"], 2);
+        assert_eq!(console_row(&loaded, 0, &rec.console[0])["tab"], 1);
+
+        let (_tmp, paths) = sample_paths();
+        let one = loaded_of(&paths);
+        assert!(summary_of(&one).get("tabs").is_none());
+        assert!(steps(&one).iter().all(|item| item.get("tab").is_none()));
+        assert!(
+            request_row(&one, 0, &one.recording.requests[0])
+                .get("tab")
+                .is_none()
+        );
+    }
+
+    fn loaded_of(paths: &Paths) -> Loaded {
+        load(SESSION, &paths.session(SESSION)).unwrap()
+    }
+
+    fn summary_of(loaded: &Loaded) -> Value {
+        summary(loaded, None, 5)
+    }
+
     #[test]
     fn frames_and_workers_are_named_and_redacted() {
         let tmp = tempfile::tempdir().unwrap();

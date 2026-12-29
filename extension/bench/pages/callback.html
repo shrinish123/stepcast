@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Connected</title></head>
+<body>
+  <!-- An OAuth callback: reached by a redirect, it posts its code as it loads, before anyone could click. -->
+  <h1>Connected</h1>
+  <script>fetch('/api/items?i=callback-post', { method: 'POST', body: 'code=CALLBACKCODE' }).then((r) => r.json());</script>
+</body>
+</html>

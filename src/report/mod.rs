@@ -30,13 +30,14 @@ pub mod view;
 
 use crate::host::files::open_regular;
 use crate::host::store::SessionMeta;
-use crate::protocol::Record;
+use crate::protocol::{FIRST_TAB, Record};
 use anyhow::{Context, Result, anyhow};
 use askama::Template;
 use assets::Assets;
 pub use assets::{TEMPLATE_FILES, TEMPLATES_VAR};
 use embed::Screenshots;
 use model::{Recording, RecordingBuilder, SkippedLines};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read};
 use std::path::{Path, PathBuf};
@@ -94,9 +95,12 @@ pub fn build_from(session_dir: &Path, video: VideoMode, templates: Option<&Path>
         .as_ref()
         .and_then(|v| embed::video(session_dir, &v.file));
     let session = session_dir.file_name().unwrap_or_default().to_string_lossy();
+    let first_replay = replay::load(session_dir);
+    let tab_replays = tab_replays(session_dir, &recording, &first_replay);
     let page = ReportPage::new(&recording, &|file| shots.get(file))
         .with_assets(assets)
-        .with_replay(&recording, replay::load(session_dir))
+        .with_replay(&recording, first_replay)
+        .with_tab_replays(&recording, tab_replays)
         .with_video(&recording, found, video)
         .with_session(&session)
         .with_size_notice(&session);
@@ -130,6 +134,29 @@ pub fn build_from(session_dir: &Path, video: VideoMode, templates: Option<&Path>
     Ok(path)
 }
 
+/// The replays of the tabs after the first of a session that followed tabs,
+/// packed within what the first tab's (`first`) left of
+/// [`replay::MAX_EMBEDDED_BYTES`], one after another: a tab that does not
+/// fit is left out, and the report says so.
+fn tab_replays(session_dir: &Path, rec: &Recording, first: &replay::Replay) -> Vec<(u32, replay::Replay)> {
+    let mut room = replay::MAX_EMBEDDED_BYTES.saturating_sub(match first {
+        replay::Replay::Packed(packed) => packed.size(),
+        _ => 0,
+    });
+    rec.tabs
+        .iter()
+        .filter(|tab| tab.number != FIRST_TAB)
+        .map(|tab| {
+            let file = crate::host::replay::tab_replay_file(tab.number);
+            let loaded = replay::load_file(session_dir, &file, room);
+            if let replay::Replay::Packed(packed) = &loaded {
+                room = room.saturating_sub(packed.size());
+            }
+            (tab.number, loaded)
+        })
+        .collect()
+}
+
 /// Removes temporary files named `prefix...suffix` older than
 /// [`STALE_PARTIAL`]: a build or export that was killed leaves its file
 /// behind. One that cannot be removed now is left for the next one.
@@ -160,10 +187,53 @@ pub(crate) fn remove_stale_partials(session_dir: &Path, prefix: &str, suffix: &s
 pub fn read_recording(session_dir: &Path) -> Result<Recording> {
     let file = open_regular(&session_dir.join(EVENTS_FILE)).context("opening events.jsonl")?;
     // Each record is folded in and dropped before the next line is read.
+    // The records of each tab a session followed go to a builder of their
+    // own (see model::merge_tabs), which reads them as a session of one tab.
     let mut builder = RecordingBuilder::default();
-    let skipped = for_each_record(BufReader::new(file), |record| builder.add(&record))?;
+    let mut tabs: BTreeMap<u32, RecordingBuilder> = BTreeMap::new();
+    let mut current = FIRST_TAB;
+    let skipped = for_each_record(BufReader::new(file), |record| match &record {
+        Record::InTab { tab } => current = *tab,
+        Record::TabOpen {
+            t, tab, url, title, ..
+        } => {
+            builder.add(&record);
+            if *tab != FIRST_TAB && tabs.len() < model::MAX_TABS {
+                tabs.entry(*tab).or_default().add(&Record::SessionStart {
+                    t: *t,
+                    url: url.clone(),
+                    title: title.clone(),
+                    redacted: true,
+                });
+            }
+        }
+        Record::TabClose { t, tab, reason, .. } => {
+            builder.add(&record);
+            if let Some(of_tab) = tabs.get_mut(tab) {
+                of_tab.add(&Record::SessionEnd {
+                    t: *t,
+                    reason: reason.clone(),
+                });
+            }
+        }
+        _ => match tabs.get_mut(&current) {
+            Some(of_tab) if current != FIRST_TAB => of_tab.add(&record),
+            // The first tab's, or of a tab that never joined (the host writes none).
+            _ => builder.add(&record),
+        },
+    })?;
     let meta = read_meta(session_dir);
-    let mut recording = builder.finish(meta.as_ref().ok().and_then(Option::as_ref));
+    let meta_ok = meta.as_ref().ok().and_then(Option::as_ref);
+    let lead = builder.finish(meta_ok);
+    let tabs = tabs
+        .into_iter()
+        .map(|(number, of_tab)| {
+            let mut rec = of_tab.finish(None);
+            rec.replay = meta_ok.and_then(|m| m.tab_replays.get(&number).cloned());
+            (number, rec)
+        })
+        .collect::<Vec<_>>();
+    let mut recording = model::merge_tabs(lead, tabs);
     // Shown as a notice in the report.
     recording.meta_problem = meta.err();
     recording.skipped_lines = skipped;

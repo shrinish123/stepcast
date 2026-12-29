@@ -530,6 +530,10 @@
     panel.dispatchEvent(new CustomEvent('stepcast:player', { bubbles: true, detail: player }));
   };
 
+  // The replays of the other tabs of a session that followed tabs are
+  // played by templates/tabs.js, which unpacks and prepares them as this does.
+  window.stepcastReplayKit = { unpack, prepare };
+
   unpack(packed.textContent)
     .then((events) => start(prepare(events)))
     .catch((error) => {

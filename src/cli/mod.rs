@@ -81,6 +81,11 @@ enum Command {
         /// may see everything.
         #[arg(long)]
         no_redact: bool,
+        /// Also record the tabs the recorded tab opens (popups such as a
+        /// sign-in or a payment, links opened in a new tab) in the same
+        /// recording, each as a tab of its own.
+        #[arg(long)]
+        follow_tabs: bool,
     },
     /// Add a note to the step list of the current recording.
     Mark {
@@ -179,8 +184,9 @@ pub fn run() -> Result<()> {
             url_match,
             video,
             no_redact,
+            follow_tabs,
         } => {
-            let started = to_host(|socket| record::start(socket, url_match, video, !no_redact))?;
+            let started = to_host(|socket| record::start(socket, url_match, video, !no_redact, follow_tabs))?;
             eprintln!("Recording started. Run `stepcast stop` to finish and build the report.");
             if !started.redacted {
                 eprintln!("Redaction is off: secrets are not hidden in this recording.");
@@ -692,7 +698,7 @@ mod tests {
     fn start_takes_an_optional_match() {
         let cli = Cli::try_parse_from(["stepcast", "start", "--match", "localhost:3000"]).unwrap();
         assert!(
-            matches!(cli.command, Command::Start { url_match: Some(m), video: false, no_redact: false } if m == "localhost:3000")
+            matches!(cli.command, Command::Start { url_match: Some(m), video: false, no_redact: false, follow_tabs: false } if m == "localhost:3000")
         );
         let cli = Cli::try_parse_from(["stepcast", "start"]).unwrap();
         assert!(matches!(
@@ -700,7 +706,8 @@ mod tests {
             Command::Start {
                 url_match: None,
                 video: false,
-                no_redact: false
+                no_redact: false,
+                follow_tabs: false
             }
         ));
     }
@@ -709,6 +716,18 @@ mod tests {
     fn start_turns_redaction_off_only_when_asked() {
         let cli = Cli::try_parse_from(["stepcast", "start", "--no-redact"]).unwrap();
         assert!(matches!(cli.command, Command::Start { no_redact: true, .. }));
+    }
+
+    #[test]
+    fn start_follows_new_tabs_only_when_asked() {
+        let cli = Cli::try_parse_from(["stepcast", "start", "--follow-tabs"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Start {
+                follow_tabs: true,
+                ..
+            }
+        ));
     }
 
     #[test]

@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Sign in</title></head>
+<body>
+  <h1>Sign in</h1>
+  <label>Password <input id="password" type="password"></label>
+  <button id="go" onclick="fetch('/api/items?i=from-popup').then((r) => r.json()).then(() => console.error('popup signed in'))">Continue</button>
+</body>
+</html>
