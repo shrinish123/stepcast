@@ -401,6 +401,8 @@
     // draws the steps and problems on it (`marks`).
     player.range = () => ({ from: fromReplay(-lead), to: fromReplay(-lead) + span });
     player.marks = marks;
+    // A step shown in sight plays from a second before it (player.show).
+    player.leadIn = LEAD_MS;
     // The moments it can show: from where its events start (the bar's lead
     // before that is the recording's, not the replay's) to their end.
     player.reach = () => ({ from: fromReplay(0), to: fromReplay(totalTime) });
@@ -466,6 +468,8 @@
     seek.max = String(span);
     let resume = false;
     seek.addEventListener('input', () => {
+      // The reader moving the bar: report.js waits for no row, and no lead-in stands.
+      player.scrubbed?.();
       if (!scrubbing) {
         resume = playing();
         scrubbing = true;

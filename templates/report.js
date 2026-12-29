@@ -719,6 +719,11 @@
   // Where the last back went, when and on which player, for presses close
   // together (skip()).
   let lastBack = null;
+  // The step a row click played the replay toward, from a second before
+  // it (the replay's lead-in, player.leadIn): until the player gets there,
+  // the caption, the link and the step buttons go by it. Only the report's
+  // own seeks set it; the reader moving the player clears it (scrubbed()).
+  let leadIn = null;
   // The moment the player in sight shows: where it is, or the step a
   // clamped skip went to. The caption and the copied link both say it.
   let shownMoment = null;
@@ -754,7 +759,10 @@
     }
     const held = !playing && clamped !== null && Math.abs(at - clamped.landed) <= 1;
     lastAt = at;
-    shownMoment = held ? clamped.at : leadInStep(pinnedUntil, at) ?? at;
+    if (leadIn !== null && at >= leadIn) {
+      leadIn = null;
+    }
+    shownMoment = held ? clamped.at : leadInStep(leadIn, at) ?? at;
     showMoment(id, shownMoment);
     if (playing) {
       engage();
@@ -785,6 +793,14 @@
     }
     players.set(id, player);
     player.moved = (at, playing) => moved(id, at, playing);
+    // The reader moved it with its own controls (the replay's bar, the
+    // video's): no row is waited for, and no lead-in stands.
+    player.scrubbed = () => {
+      if (id === shown) {
+        pinnedUntil = null;
+        leadIn = null;
+      }
+    };
     controls(id, player);
     // A row chosen before this player came is shown, paused; else the opening moment.
     if (wanted !== null) {
@@ -816,6 +832,7 @@
     pinnedUntil = at;
     clamped = null;
     lastBack = null;
+    leadIn = play && players.get(shown)?.leadIn && !pastEnd(players.get(shown), at) ? at : null;
     opening.clear();
     if (players.size > 0) {
       engage();
@@ -1139,7 +1156,7 @@
     const speed = player.rate?.() ?? 1;
     const clampedFrom = clamped !== null && Math.abs(now - clamped.landed) <= 1 ? clamped.at : null;
     // In a row's lead-in: from the step the row asked for, as if there.
-    const leadFrom = clampedFrom === null ? leadInStep(pinnedUntil, now) : null;
+    const leadFrom = clampedFrom === null ? leadInStep(leadIn, now) : null;
     // Back pressed again soon, on the same player, with the playhead still
     // just past where the last back went (it played on since): back from
     // that step, not from the playhead, or playing would keep landing on it.
@@ -1669,6 +1686,8 @@
       // look; a seek asked for meanwhile, or made before (the opening
       // moment, set as the page loads), waits for that.
       let measuring = false;
+      // The report set currentTime itself, so the seek that follows is not the reader's.
+      let asked = false;
       let seekTo = null;
       const measure = () => {
         if (video.duration === Infinity && !measuring) {
@@ -1690,6 +1709,7 @@
           if (measuring) {
             seekTo = time;
           } else {
+            asked = true;
             video.currentTime = time;
           }
         },
@@ -1775,9 +1795,18 @@
       track?.addEventListener('pointerup', () => {
         pressedOnMark = null;
       });
+      // A seek the report did not ask for is the reader's, with the video's
+      // own controls.
+      video.addEventListener('seeking', () => {
+        if (!asked && !measuring) {
+          player.scrubbed?.();
+        }
+        asked = false;
+      });
       video.addEventListener('seeked', () => {
         if (measuring) {
           measuring = false;
+          asked = true;
           video.currentTime = seekTo ?? 0;
           seekTo = null;
           known();
