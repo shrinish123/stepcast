@@ -353,6 +353,15 @@ impl Redactor {
         self.with_aws_words(original, original, masked)
     }
 
+    /// [`Redactor::redact_text_changed`] without reading the text as JSON:
+    /// every pass only puts masks in, so where they lie can be found again.
+    pub(super) fn redact_text_changed_not_json(&mut self, text: &str, kind: TextKind) -> Option<String> {
+        if self.off {
+            return None;
+        }
+        self.around_memory(text, |r, text| r.text_passes(text, kind))
+    }
+
     /// The passes of the text pipeline after the remembered values.
     fn text_passes(&mut self, text: &str, kind: TextKind) -> Option<String> {
         let mut out = None;

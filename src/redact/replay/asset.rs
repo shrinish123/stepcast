@@ -220,9 +220,19 @@ pub(super) fn families_named(css: &str, mut name: impl FnMut(&str)) {
             }
             words.make_ascii_lowercase();
             // Each trailing run of up to six words, shortest first; a name is
-            // at most 64 bytes long.
-            let starts = words.rmatch_indices(' ').take(5).map(|(at, _)| at + 1).chain([0]);
-            for start in starts {
+            // at most 64 bytes long. The whole value is one of them only when
+            // it has six words or fewer.
+            let mut starts = [0; 6];
+            let mut runs = 0;
+            for (at, _) in words.rmatch_indices(' ').take(6) {
+                starts[runs] = at + 1;
+                runs += 1;
+            }
+            if runs < 6 {
+                starts[runs] = 0;
+                runs += 1;
+            }
+            for &start in &starts[..runs] {
                 let family = &words[start..];
                 if family.len() > 64 {
                     break;
@@ -1086,7 +1096,7 @@ mod tests {
         let url = "https://app.test/icon.svg";
         let mut page = page_naming(&mut r, &[url]);
         for svg in [
-            r#"<svg xmlns="http://www.w3.org/2000/svg"><text>api_key=SECRETKEY2</text></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text><![CDATA[api_key=SECRETKEY2]]></text></svg>"#,
             r#"<svg xmlns="http://www.w3.org/2000/svg"><image href="https://cdn.test/p.png?token=SECRETTOK1"/></svg>"#,
         ] {
             let event = asset(url, json!({"type": SVG, "data": STANDARD.encode(svg)}));
@@ -1420,8 +1430,9 @@ mod tests {
             r.redact_replay_event(&mut page, font("https://cdn.test/i.woff2"))
                 .is_none()
         );
-        // A sheet whose families the page never uses is not embedded.
-        let css = "@font-face{font-family:Icons;src:url(https://cdn.test/i.woff2)}";
+        // A sheet whose families the page never uses is not embedded. (Icons
+        // is used now: by the rules kept from the sheet before.)
+        let css = "@font-face{font-family:Unused;src:url(https://cdn.test/u.woff2)}";
         let event = asset("https://cdn.test/f.css", json!({"type": "text/css", "text": css}));
         assert!(r.redact_replay_event(&mut page, event).is_none());
     }
@@ -1566,6 +1577,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_six_word_family_after_a_shorthands_sizes_is_named() {
+        let named = |css: &str| {
+            let mut names = Vec::new();
+            families_named(css, |family| names.push(family.to_string()));
+            names
+        };
+        // Seven words or more: the trailing six are a family.
+        let names = named("a{font:italic bold 12px/30px Noto Sans Mono CJK JP Bold}");
+        assert!(
+            names.iter().any(|n| n == "noto sans mono cjk jp bold"),
+            "{names:?}"
+        );
+        let names = named("a{font:12px Noto Sans Mono CJK JP Bold}");
+        assert!(
+            names.iter().any(|n| n == "noto sans mono cjk jp bold"),
+            "{names:?}"
+        );
+        // Six words or fewer: the whole value is one too.
+        let names = named("a{font:Noto Sans Mono CJK JP Bold}");
+        assert!(
+            names.iter().any(|n| n == "noto sans mono cjk jp bold"),
+            "{names:?}"
+        );
+        let names = named("a{font:Open Sans}");
+        assert_eq!(names, ["sans", "open sans"]);
     }
 
     #[test]

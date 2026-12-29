@@ -23,7 +23,7 @@
  * host (the worker's hello is old), and from this version on also by the
  * page scripts, whose messages carry their copy (see background.js).
  */
-export const PROTOCOL = 9;
+export const PROTOCOL = 10;
 
 export const STEP_KINDS = Object.freeze(['click', 'input', 'submit', 'navigate']);
 
@@ -404,6 +404,7 @@ export function videoEnd(session, t, reason) {
  *   | {type: 'mark', text: string} | {type: 'report', session: string, path: string}
  *   | {type: 'report-failed', session: string, reason: string}
  *   | {type: 'video-stop', session: string, reason: string}
+ *   | {type: 'replay-stop', session: string}
  *   | {type: 'classified', request: number, masked: boolean[]}}
  */
 export function parseHostMessage(message) {
@@ -441,6 +442,8 @@ export function parseHostMessage(message) {
     case 'video-stop':
       if (typeof message.session !== 'string' || typeof message.reason !== 'string') return null;
       return { type: 'video-stop', session: message.session, reason: message.reason };
+    case 'replay-stop':
+      return typeof message.session === 'string' ? { type: 'replay-stop', session: message.session } : null;
     case 'classified':
       if (!isRequestId(message.request) || !Array.isArray(message.masked) || !message.masked.every((m) => typeof m === 'boolean')) return null;
       return { type: 'classified', request: message.request, masked: message.masked };

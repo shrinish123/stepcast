@@ -333,7 +333,9 @@ fn the_round_four_probes_are_dropped_or_kept_safe() {
         (
             "p31-email",
             format!("<svg {X}><text>jane.doe@example.com</text></svg>"),
-            vec!["jane.doe@example.com"],
+            // Text in a <text> is now kept as the text pass leaves it, as the
+            // page's own text is (below).
+            vec![],
         ),
         (
             "p32-onload",
@@ -351,10 +353,22 @@ fn the_round_four_probes_are_dropped_or_kept_safe() {
     for (name, svg, secrets) in &cases {
         safe(name, svg, secrets);
     }
-    // Everything there is more than a drawing: dropped, not kept safe.
+    // Everything else there is more than a drawing: dropped, not kept safe.
+    // Plain text in a <text> is now kept, read by the text pass.
+    let kept = ["p5-comment-split", "p24-tspan-split", "p31-email"];
     for (name, svg, _) in &cases {
-        assert_eq!(sanitize(svg), None, "{name} should be dropped");
+        if !kept.contains(name) {
+            assert_eq!(sanitize(svg), None, "{name} should be dropped");
+        }
     }
+    let email = "jane.doe@example.com";
+    assert_eq!(
+        sanitize(&format!("<svg {X}><text>{email}</text></svg>")),
+        Some(format!(
+            "<svg {X}><text>{}</text></svg>",
+            Redactor::new().redact_text(email)
+        ))
+    );
 }
 
 #[test]
@@ -497,4 +511,612 @@ fn a_dropped_asset_counts_no_redaction() {
     let mut r = Redactor::new();
     assert_eq!(r.sanitize_svg(&format!("<svg {X}><g id=\"{SK}\"/></svg>")), None);
     assert_eq!(r.count(), 0);
+}
+
+/// The masks in `text`.
+fn masks(text: &str) -> usize {
+    text.matches(crate::redact::MASK).count()
+}
+
+#[test]
+fn text_is_kept_and_read_whole_by_the_text_pass() {
+    // Plain text, with its attributes, comes through as it was.
+    let plain = format!(
+        "<svg {X} viewBox=\"0 0 100 20\"><text x=\"1 2 3\" y=\"14\" dx=\"1\" font-family=\"'Open Sans', Arial, sans-serif\" font-size=\"12px\" font-weight=\"bold\" text-anchor=\"middle\" style=\"font-family: Arial; letter-spacing: normal\">Total &amp; tax: 42 <tspan fill=\"#c00\">EUR</tspan></text></svg>"
+    );
+    assert_eq!(sanitize(&plain).as_deref(), Some(plain.as_str()));
+    // A secret is masked, one token split across pieces too.
+    let cases = [
+        format!("<svg {X}><text>key {SK} api_key=SECRETKEY9</text></svg>"),
+        format!("<svg {X}><text>sk_live_<tspan>51HxyzABCDEF0123456789abcd</tspan></text></svg>"),
+        format!(
+            "<svg {X}><text>sk_live_<!-- -->51HxyzABCDEF0123456789abcd api_key=<!---->SECRETSPLIT2</text></svg>"
+        ),
+        format!(
+            "<svg {X}><text><tspan>sk_live_51Hxyz</tspan><tspan>ABCDEF0123456789abcd</tspan></text></svg>"
+        ),
+    ];
+    for svg in &cases {
+        let mut r = Redactor::new();
+        let out = r.sanitize_svg(svg).unwrap_or_else(|| panic!("kept: {svg}"));
+        for secret in [
+            "51HxyzABCDEF",
+            "ABCDEF0123456789abcd",
+            "SECRETKEY9",
+            "SECRETSPLIT2",
+        ] {
+            assert!(!out.contains(secret), "{secret} survived\n{out}");
+        }
+        assert!(masks(&out) >= 1 && r.count() >= 1, "{out}");
+    }
+    // What is not plain text or a <tspan> in it still drops the asset.
+    for svg in [
+        format!("<svg {X}><text><![CDATA[{SK}]]></text></svg>"),
+        format!("<svg {X}><text>sk&#95;live</text></svg>"),
+        format!("<svg {X}><text>a<?x?>b</text></svg>"),
+        format!("<svg {X}><text>a<rect width=\"1\"/></text></svg>"),
+        format!("<svg {X}><text>a<text>b</text></text></svg>"),
+        format!("<svg {X}><tspan>a</tspan></svg>"),
+        format!("<svg {X}><g>a</g></svg>"),
+        format!("<svg {X}><text>a</svg>"),
+        format!("<svg {X}><text font-family=\"url(https://x.test/?token=SECRETFF1)\">a</text></svg>"),
+        format!("<svg {X}><text font-family=\"{SK}\">a</text></svg>"),
+    ] {
+        let mut r = Redactor::new();
+        assert_eq!(r.sanitize_svg(&svg), None, "{svg}");
+        assert_eq!(r.count(), 0, "{svg}");
+    }
+}
+
+#[test]
+fn text_counts_before_and_after() {
+    // Before, an SVG with any <text> was dropped: none of these was shown.
+    // Now each is shown with its secrets masked.
+    let inputs = [
+        format!("<svg {X}><text>Plan: Pro</text></svg>"),
+        format!("<svg {X}><text>key {SK}</text></svg>"),
+        format!("<svg {X}><text>sk_live_<tspan>51HxyzABCDEF0123456789abcd</tspan></text></svg>"),
+        format!("<svg {X}><text>card 4111 1111 1111 1111</text></svg>"),
+    ];
+    let mut kept = 0;
+    let mut masked = 0;
+    for svg in &inputs {
+        if let Some(out) = sanitize(svg) {
+            kept += 1;
+            masked += masks(&out);
+        }
+    }
+    eprintln!("svg text: {kept} of {} kept, {masked} masks", inputs.len());
+    assert_eq!((kept, masked), (4, 3));
+}
+
+mod page {
+    use super::super::super::ReplayPage;
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn snapshot(body: Vec<Value>) -> Value {
+        json!({"type": 2, "timestamp": 1000, "data": {"node": {"type": 0, "id": 1, "childNodes": [
+            {"type": 2, "tagName": "html", "attributes": {}, "id": 3, "childNodes": [
+                {"type": 2, "tagName": "body", "attributes": {}, "id": 4, "childNodes": body}
+            ]}
+        ]}, "initialOffset": {"top": 0, "left": 0}}})
+    }
+
+    fn svg(id: u64, tag: &str, attributes: Value, children: Vec<Value>) -> Value {
+        json!({"type": 2, "tagName": tag, "attributes": attributes, "childNodes": children, "id": id, "isSVG": true})
+    }
+
+    fn text(id: u64, content: &str) -> Value {
+        json!({"type": 3, "textContent": content, "id": id})
+    }
+
+    fn cdata(id: u64) -> Value {
+        json!({"type": 4, "textContent": "", "id": id})
+    }
+
+    fn redacted(r: &mut Redactor, body: Vec<Value>) -> String {
+        let mut page = ReplayPage::new();
+        r.redact_replay_event(&mut page, snapshot(body))
+            .expect("kept")
+            .to_string()
+    }
+
+    #[test]
+    fn a_token_split_by_cdata_in_an_svg_text_is_masked() {
+        let split = ["sk_live_51Hxyz", "ABCDEF0123456789abcd"];
+        for piece in split {
+            assert_eq!(Redactor::new().redact_text(piece), piece);
+        }
+        let mut r = Redactor::new();
+        let out = redacted(
+            &mut r,
+            vec![svg(
+                10,
+                "svg",
+                json!({}),
+                vec![svg(
+                    11,
+                    "text",
+                    json!({"x": "0"}),
+                    vec![text(12, split[0]), cdata(13), text(14, split[1])],
+                )],
+            )],
+        );
+        assert!(!out.contains(split[1]) && !out.contains("51Hxyz"), "{out}");
+        assert_eq!(masks(&out), 1, "{out}");
+        assert_eq!(r.count(), 1);
+        // Text split by CDATA that is no token stays as it was.
+        let mut r = Redactor::new();
+        let out = redacted(
+            &mut r,
+            vec![svg(
+                10,
+                "text",
+                json!({}),
+                vec![text(12, "Plan "), cdata(13), text(14, "Pro")],
+            )],
+        );
+        assert!(out.contains("\"Plan \"") && out.contains("\"Pro\""), "{out}");
+        assert_eq!(r.count(), 0);
+    }
+
+    #[test]
+    fn path_data_gets_no_token_shapes_but_text_in_a_d_does() {
+        let paths = [
+            "M480-480q-66 0-113-47t-47-113q0-66 47-113t113-47q66 0 113 47t47 113q0 66-47 113t-113 47ZM160-160v-112q0-34 17.5-62.5T224-378q62-31 126-46.5T480-440q66 0 130 15.5T736-378q29 15 46.5 43.5T800-272v112H160Z",
+            "M10.97 4.97a.75.75 0 0 1 1.07 1.05l-3.99 4.99a.75.75 0 0 1-1.08.02L4.324 8.384a.75.75 0 1 1 1.06-1.06l2.094 2.093 3.473-4.425z",
+            PATH_SHAPED,
+        ];
+        let body = |d: &str| {
+            vec![svg(
+                10,
+                "svg",
+                json!({}),
+                vec![svg(11, "path", json!({"d": d}), vec![])],
+            )]
+        };
+        let mut before = 0;
+        for d in paths {
+            if Redactor::new().redact_text(d) != d {
+                before += 1;
+            }
+            let mut r = Redactor::new();
+            let out = redacted(&mut r, body(d));
+            assert!(out.contains(d), "{out}");
+            assert_eq!(r.count(), 0, "{d}");
+        }
+        eprintln!(
+            "path data: {before} of {} masked by the text pass, 0 now",
+            paths.len()
+        );
+        assert!(before >= 1);
+        // A `d` that is not path data gets the text pass.
+        for d in [
+            format!("M0 0 {SK}"),
+            "M4111111111111111 0".to_string(),
+            "api_key=SECRETD1".to_string(),
+        ] {
+            let mut r = Redactor::new();
+            let out = redacted(&mut r, body(&d));
+            assert!(!out.contains(&d) && r.count() >= 1, "{out}");
+        }
+        // A value seen before is masked in path data too.
+        let mut r = Redactor::new();
+        let seen = "M1047L2093L3311";
+        assert_ne!(
+            r.redact_text(&format!("password={seen}")),
+            format!("password={seen}")
+        );
+        assert_ne!(r.redact_text(seen), seen, "remembered");
+        let out = redacted(&mut r, body(&format!("M0 0 {seen}")));
+        assert!(!out.contains(seen), "{out}");
+    }
+
+    /// Long path data the text pass took for a token.
+    const PATH_SHAPED: &str = "M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z";
+
+    #[test]
+    fn an_escaped_token_in_the_pages_css_is_masked() {
+        let token = "sk_live_51HxyzABCDEF0123456789abcd";
+        let cases = [
+            // A token, its first letter escaped.
+            (
+                ".a::after{content:\"\\73 k_live_51HxyzABCDEF0123456789abcd\"}",
+                token,
+            ),
+            (
+                ".a::after{content:\"\\000073k_live_51HxyzABCDEF0123456789abcd\"}",
+                token,
+            ),
+            (
+                ".a::after{content:\"\\s\\k_live_51HxyzABCDEF0123456789abcd\"}",
+                token,
+            ),
+        ];
+        let mut before = 0;
+        let mut after = 0;
+        for (css, _) in cases {
+            let mut r = Redactor::new();
+            let out = r.redact_css(css);
+            assert!(!out.contains("51HxyzABCDEF"), "{out}");
+            assert!(out.starts_with(".a::after{content:\""), "{out}");
+            after += masks(&out);
+            // As it was: the escapes not read.
+            let mut r = Redactor::new();
+            let read_as_is = r.around_memory(css, |r, text| r.token_shapes_masked(text));
+            before += read_as_is.map_or(0, |out| masks(&out));
+        }
+        // A value seen before, escaped (`\53 ECRET…`).
+        let mut r = Redactor::new();
+        assert_ne!(r.redact_text("api_key=SECRETVALUE91"), "api_key=SECRETVALUE91");
+        let css = ".b::before{content:\"\\53 ECRETVALUE91\"}";
+        let out = r.redact_css(css);
+        assert!(!out.contains("ECRETVALUE91"), "{out}");
+        after += masks(&out);
+        eprintln!("escaped css: {before} masks as it was, {after} now");
+        assert_eq!((before, after), (0, 4));
+        // Escapes that read as nothing more are left as they are.
+        let mut r = Redactor::new();
+        for css in [
+            ".\\31 0{color:red}",
+            "a::after{content:\"\\201C\\\"\"}",
+            ".a\\:hover{x:y}",
+        ] {
+            assert_eq!(r.redact_css(css), css);
+        }
+        assert_eq!(r.count(), 0);
+    }
+
+    /// A webhook secret split by a `<tspan>`: neither piece is one alone.
+    const WHSEC: [&str; 2] = ["whsec_", "SVGQ9r8GKYqrTwjUPD8ILPZIo2La"];
+
+    fn add(parent: u64, next: Option<u64>, node: Value) -> Value {
+        json!({"parentId": parent, "nextId": next, "node": node})
+    }
+
+    fn mutation(adds: Vec<Value>) -> Value {
+        json!({"type": 3, "timestamp": 2000, "data": {"source": 0, "adds": adds,
+            "removes": [], "texts": [], "attributes": []}})
+    }
+
+    #[test]
+    fn a_token_split_by_a_tspan_in_a_page_svg_text_is_masked() {
+        for piece in WHSEC {
+            assert_eq!(Redactor::new().redact_text(piece), piece);
+        }
+        let whole = WHSEC.concat();
+        assert_ne!(Redactor::new().redact_text(&whole), whole);
+        // In the snapshot, the <tspan> in the middle of the <text>, and in a
+        // <textPath> in it.
+        for wrap in ["tspan", "textPath"] {
+            let mut r = Redactor::new();
+            let out = redacted(
+                &mut r,
+                vec![svg(
+                    10,
+                    "svg",
+                    json!({}),
+                    vec![svg(
+                        11,
+                        "text",
+                        json!({}),
+                        vec![
+                            text(12, WHSEC[0]),
+                            svg(13, wrap, json!({}), vec![text(14, WHSEC[1])]),
+                            text(15, " ok"),
+                        ],
+                    )],
+                )],
+            );
+            assert!(!out.contains("SVGQ9r8") && !out.contains("whsec_"), "{out}");
+            assert_eq!(masks(&out), 1, "{out}");
+            assert_eq!(r.count(), 1);
+        }
+        // A plain label split the same way stays as it was.
+        let mut r = Redactor::new();
+        let out = redacted(
+            &mut r,
+            vec![svg(
+                11,
+                "text",
+                json!({}),
+                vec![
+                    text(12, "Total "),
+                    svg(13, "tspan", json!({}), vec![text(14, "42 EUR")]),
+                ],
+            )],
+        );
+        assert!(out.contains("\"Total \"") && out.contains("\"42 EUR\""), "{out}");
+        assert_eq!(r.count(), 0);
+    }
+
+    #[test]
+    fn a_token_split_by_a_tspan_in_an_svg_text_added_is_masked() {
+        // rrweb lists the subtree flat, one add per node; here not in the
+        // page's order, which the nextIds give.
+        let svg_node = |id: u64, tag: &str| svg(id, tag, json!({}), vec![]);
+        let adds = vec![
+            add(4, None, svg_node(20, "svg")),
+            add(20, None, svg_node(21, "text")),
+            add(21, None, svg_node(23, "tspan")),
+            add(23, None, text(24, WHSEC[1])),
+            add(21, Some(23), text(22, WHSEC[0])),
+        ];
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        r.redact_replay_event(&mut page, snapshot(vec![])).expect("kept");
+        let out = r
+            .redact_replay_event(&mut page, mutation(adds))
+            .expect("kept")
+            .to_string();
+        assert!(!out.contains("SVGQ9r8") && !out.contains("whsec_"), "{out}");
+        assert_eq!(masks(&out), 1, "{out}");
+        assert_eq!(r.count(), 1);
+        // The first in the page's order holds it: node 22, before the tspan.
+        let event: Value = serde_json::from_str(&out).unwrap();
+        let text_of = |id: u64| {
+            event["data"]["adds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["node"]["id"] == id)
+                .map(|a| a["node"]["textContent"].as_str().unwrap().to_owned())
+                .unwrap()
+        };
+        assert!(text_of(22).contains(crate::redact::MASK), "{out}");
+        assert_eq!(text_of(24), "");
+        // A label added the same way stays as it was.
+        let adds = vec![
+            add(4, None, svg_node(30, "text")),
+            add(30, None, text(31, "Total ")),
+            add(30, None, svg_node(32, "tspan")),
+            add(32, None, text(33, "42 EUR")),
+        ];
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        r.redact_replay_event(&mut page, snapshot(vec![])).expect("kept");
+        let out = r
+            .redact_replay_event(&mut page, mutation(adds))
+            .expect("kept")
+            .to_string();
+        assert!(out.contains("\"Total \"") && out.contains("\"42 EUR\""), "{out}");
+        assert_eq!(r.count(), 0);
+    }
+
+    /// A mutation that removes, adds and changes text.
+    fn change(removes: Value, adds: Vec<Value>, texts: Value, at: u64) -> Value {
+        json!({"type": 3, "timestamp": at, "data": {"source": 0, "adds": adds,
+            "removes": removes, "texts": texts, "attributes": []}})
+    }
+
+    /// The events of `events`, after a snapshot of `body`, redacted, as one
+    /// text.
+    fn replayed(body: Vec<Value>, events: Vec<Value>) -> String {
+        let mut r = Redactor::new();
+        let mut page = ReplayPage::new();
+        let mut out = vec![r.redact_replay_event(&mut page, snapshot(body)).expect("kept")];
+        for event in events {
+            out.push(r.redact_replay_event(&mut page, event).expect("kept"));
+        }
+        serde_json::to_string(&out).unwrap()
+    }
+
+    /// What [`replayed`] gives after the snapshot.
+    fn later(out: &str) -> String {
+        let events: Vec<Value> = serde_json::from_str(out).unwrap();
+        serde_json::to_string(&events[1..]).unwrap()
+    }
+
+    /// An SVG with one `<text>` (21) holding `children`.
+    fn label(children: Vec<Value>) -> Vec<Value> {
+        vec![svg(
+            20,
+            "svg",
+            json!({}),
+            vec![svg(21, "text", json!({}), children)],
+        )]
+    }
+
+    fn tspan(id: u64, children: Vec<Value>) -> Value {
+        svg(id, "tspan", json!({}), children)
+    }
+
+    fn shows_no_whsec(out: &str) {
+        for piece in ["whsec_", "SVGQ9r8", "GQ9r8GKY", "qrTwj", "LPZIo2La"] {
+            assert!(!out.contains(piece), "{piece} in {out}");
+        }
+    }
+
+    #[test]
+    fn a_token_split_by_tspans_a_script_puts_in_a_text_on_the_page_is_masked() {
+        // A D3 relabel: the old tspan goes, two new ones come in one tick,
+        // listed against the page's order.
+        let out = replayed(
+            label(vec![tspan(22, vec![text(23, "old")])]),
+            vec![change(
+                json!([{"parentId": 21, "id": 22}]),
+                vec![
+                    add(21, None, tspan(33, vec![])),
+                    add(33, None, text(34, WHSEC[1])),
+                    add(21, Some(33), tspan(31, vec![])),
+                    add(31, None, text(32, WHSEC[0])),
+                ],
+                json!([]),
+                2000,
+            )],
+        );
+        shows_no_whsec(&out);
+        assert_eq!(masks(&out), 1, "{out}");
+        // The first in the page's order holds it.
+        let events: Value = serde_json::from_str(&out).unwrap();
+        let adds = events[1]["data"]["adds"].as_array().unwrap();
+        let text_of =
+            |id: u64| adds.iter().find(|a| a["node"]["id"] == id).unwrap()["node"]["textContent"].clone();
+        assert!(
+            text_of(32).as_str().unwrap().contains(crate::redact::MASK),
+            "{out}"
+        );
+        assert_eq!(text_of(34), "");
+        // A tspan added after a text node already there: that node is
+        // changed to hold it all.
+        let out = replayed(
+            label(vec![text(22, WHSEC[0])]),
+            vec![change(
+                json!([]),
+                vec![
+                    add(21, None, tspan(31, vec![])),
+                    add(31, None, text(32, WHSEC[1])),
+                ],
+                json!([]),
+                2000,
+            )],
+        );
+        shows_no_whsec(&later(&out));
+        let events: Value = serde_json::from_str(&out).unwrap();
+        let texts = events[1]["data"]["texts"].as_array().unwrap();
+        assert_eq!(texts.len(), 1, "{out}");
+        assert_eq!(texts[0]["id"], 22);
+        assert!(texts[0]["value"].as_str().unwrap().contains(crate::redact::MASK));
+        // A plain label relabelled the same way stays as it was.
+        let out = replayed(
+            label(vec![text(22, "Total ")]),
+            vec![change(
+                json!([]),
+                vec![
+                    add(21, None, tspan(31, vec![])),
+                    add(31, None, text(32, "42 EUR")),
+                ],
+                json!([]),
+                2000,
+            )],
+        );
+        assert!(out.contains("\"Total \"") && out.contains("\"42 EUR\""), "{out}");
+        assert!(out.contains("\"texts\":[]"), "{out}");
+    }
+
+    #[test]
+    fn a_token_typed_out_into_an_svg_text_shows_none_of_it() {
+        // A tspan a frame.
+        let frames = ["whs", "ec_SV", "GQ9r8GKY", "qrTwjUPD8I", "LPZIo2La"];
+        let events = frames
+            .iter()
+            .enumerate()
+            .map(|(k, piece)| {
+                let id = 40 + 2 * k as u64;
+                change(
+                    json!([]),
+                    vec![
+                        add(21, None, tspan(id, vec![])),
+                        add(id, None, text(id + 1, piece)),
+                    ],
+                    json!([]),
+                    2000 + 50 * k as u64,
+                )
+            })
+            .collect();
+        let out = replayed(label(vec![]), events);
+        for piece in &frames[1..] {
+            assert!(!out.contains(piece), "{piece} in {out}");
+        }
+        // One text node, changed a few letters at a time.
+        let typed = WHSEC.concat();
+        let events = (1..=typed.len())
+            .step_by(4)
+            .chain([typed.len()])
+            .enumerate()
+            .map(|(k, end)| {
+                change(
+                    json!([]),
+                    vec![],
+                    json!([{"id": 24, "value": &typed[..end]}]),
+                    2000 + 50 * k as u64,
+                )
+            })
+            .collect();
+        let out = replayed(label(vec![tspan(23, vec![text(24, "")])]), events);
+        assert!(!out.contains("whsec_"), "{out}");
+    }
+
+    #[test]
+    fn a_text_change_in_a_tspan_is_read_with_its_whole_text() {
+        let out = replayed(
+            label(vec![text(22, WHSEC[0]), tspan(23, vec![text(24, "x")])]),
+            vec![change(
+                json!([]),
+                vec![],
+                json!([{"id": 24, "value": WHSEC[1]}]),
+                2000,
+            )],
+        );
+        shows_no_whsec(&later(&out));
+        let events: Value = serde_json::from_str(&out).unwrap();
+        let texts = events[1]["data"]["texts"].as_array().unwrap();
+        let value_of = |id: u64| texts.iter().find(|t| t["id"] == id).unwrap()["value"].clone();
+        assert!(
+            value_of(22).as_str().unwrap().contains(crate::redact::MASK),
+            "{out}"
+        );
+        assert_eq!(value_of(24), "");
+        // A node removed between two pieces joins them.
+        let out = replayed(
+            label(vec![
+                text(22, WHSEC[0]),
+                tspan(23, vec![text(24, " - ")]),
+                text(25, WHSEC[1]),
+            ]),
+            vec![change(
+                json!([{"parentId": 21, "id": 23}]),
+                vec![],
+                json!([]),
+                2000,
+            )],
+        );
+        let events: Value = serde_json::from_str(&out).unwrap();
+        let texts = events[1]["data"]["texts"].as_array().unwrap();
+        assert_eq!(texts.len(), 2, "{out}");
+        assert!(
+            texts
+                .iter()
+                .all(|t| !t["value"].as_str().unwrap().contains("SVGQ9r8")),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_label_wrapped_into_tspans_is_read_whole() {
+        let out = replayed(
+            label(vec![]),
+            vec![change(
+                json!([]),
+                vec![
+                    add(21, Some(33), tspan(31, vec![])),
+                    add(31, None, text(32, "password:")),
+                    add(21, None, tspan(33, vec![])),
+                    add(33, None, text(34, "Hunter2Correct!x")),
+                ],
+                json!([]),
+                2000,
+            )],
+        );
+        assert!(!out.contains("Hunter2"), "{out}");
+        // Text in a marked tspan stays masked: it is not read with the rest.
+        let marked = svg(
+            23,
+            "tspan",
+            json!({"data-stepcast-mask": ""}),
+            vec![text(24, "Project Falcon")],
+        );
+        let out = replayed(
+            label(vec![text(22, "x"), marked]),
+            vec![change(
+                json!([]),
+                vec![add(21, Some(23), text(26, WHSEC[1]))],
+                json!([{"id": 22, "value": WHSEC[0]}]),
+                2000,
+            )],
+        );
+        shows_no_whsec(&later(&out));
+        assert!(!out.contains("Falcon"), "{out}");
+    }
 }

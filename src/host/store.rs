@@ -471,9 +471,11 @@ impl OpenSession {
     }
 
     /// Redacts and saves a batch of replay events, within the session's
-    /// size limit as well as the replay's own.
-    fn save_replay(&mut self, segment: &str, seq: u64, events: Vec<serde_json::Value>) -> Result<()> {
+    /// size limit as well as the replay's own. Returns whether this batch
+    /// stopped the replay, so the extension can be told to stop sending it.
+    fn save_replay(&mut self, segment: &str, seq: u64, events: Vec<serde_json::Value>) -> Result<bool> {
         let room = self.max_bytes.saturating_sub(self.bytes_written);
+        let stopped_before = self.replay.stopped();
         let written = self.replay.save(
             &mut self.redactor,
             segment,
@@ -483,7 +485,7 @@ impl OpenSession {
             &mut self.unsaved_redactions,
         )?;
         self.bytes_written += written;
-        Ok(())
+        Ok(!stopped_before && self.replay.stopped())
     }
 
     fn finish(mut self, t: Millis, reason: &str) -> Result<PathBuf> {
@@ -501,7 +503,11 @@ impl OpenSession {
             .len();
         // Synced before meta.json is written: a session with a meta.json is complete.
         self.events.get_ref().sync_all().context("writing events.jsonl")?;
-        let replay = self.replay.finish()?;
+        let room = self.max_bytes.saturating_sub(self.bytes_written);
+        let (replay, written) = self
+            .replay
+            .finish(&mut self.redactor, room, &mut self.unsaved_redactions)?;
+        self.bytes_written += written;
         // And the names of the pictures in their folder; meta.json's own
         // write syncs the session folder, with events.jsonl and shots/ in it.
         sync_dir(&self.dir.join(SHOTS_DIR));
@@ -747,9 +753,7 @@ impl SessionStore {
                 seq,
                 events,
             } => {
-                if let Some(s) = self.open.get_mut(&session) {
-                    s.save_replay(&segment, seq, events)?;
-                }
+                self.add_replay(&session, &segment, seq, events)?;
             }
             FromExtension::SessionEnd { session, t, reason } => {
                 if self.open.contains_key(&session) {
@@ -819,6 +823,22 @@ impl SessionStore {
         match self.open.get_mut(session) {
             Some(s) => s.add_video(t, seq, data),
             None => Ok(None),
+        }
+    }
+
+    /// Saves a batch of a session's replay. Returns whether this batch
+    /// stopped the replay (it reached its size limit), so the extension can
+    /// be told to stop sending it.
+    pub fn add_replay(
+        &mut self,
+        session: &str,
+        segment: &str,
+        seq: u64,
+        events: Vec<serde_json::Value>,
+    ) -> Result<bool> {
+        match self.open.get_mut(session) {
+            Some(s) => s.save_replay(segment, seq, events),
+            None => Ok(false),
         }
     }
 

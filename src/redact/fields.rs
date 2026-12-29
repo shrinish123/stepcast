@@ -424,6 +424,24 @@ mod tests {
     }
 
     #[test]
+    fn ssh_deploy_and_wallet_key_fields_are_secret() {
+        // As fields.js: a key, keys, seed or wallet word anywhere in the
+        // hints makes the field secret (#51's narrowing is not taken).
+        for attributes in [
+            json!({"aria-label": "SSH key"}),
+            json!({"name": "deploy_key"}),
+            json!({"placeholder": "GPG key"}),
+            json!({"aria-label": "Wi-Fi key"}),
+            json!({"name": "sessionKey"}),
+            json!({"name": "wallet"}),
+            json!({"aria-label": "Wallet name"}),
+            json!({"name": "seed"}),
+        ] {
+            assert!(input(attributes.clone()).looks_secret(), "{attributes}");
+        }
+    }
+
+    #[test]
     fn changed_attributes_are_taken_in() {
         let mut hints = input(json!({"name": "q"}));
         assert!(!hints.looks_secret());

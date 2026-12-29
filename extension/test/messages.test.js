@@ -81,6 +81,7 @@ test('every host message in the fixture is understood', () => {
   });
   // A title of another type is none: the stop still stops.
   assert.deepEqual(messages.parseHostMessage({ type: 'stop', title: 3, description: null }), { type: 'stop', title: '', description: '' });
+  assert.deepEqual(messages.parseHostMessage({ type: 'replay-stop', session: 's', extra: 1 }), { type: 'replay-stop', session: 's' });
   assert.deepEqual(messages.parseHostMessage({ type: 'video-stop', session: 's', reason: 'the video reached its size limit' }), {
     type: 'video-stop',
     session: 's',
@@ -141,7 +142,7 @@ test('an answer to a start echoes its request; any other message has none', () =
 });
 
 test('malformed host messages are refused', () => {
-  for (const message of [null, 'stop', {}, { type: 'mark' }, { type: 'start', match: 3 }, { type: 'start', request: -1 }, { type: 'start', request: '1' }, { type: 'start', request: 1.5 }, { type: 'report', path: 1 }, { type: 'report-failed', session: 's' }, { type: 'report-failed', reason: 'x' }, { type: 'start', video: 'yes' }, { type: 'video-stop', session: 's' }, { type: 'hello' }, { type: 'hello', protocol: '2' }, { type: 'hello', protocol: 1.5 }, { type: 'drive' }]) {
+  for (const message of [null, 'stop', {}, { type: 'mark' }, { type: 'start', match: 3 }, { type: 'start', request: -1 }, { type: 'start', request: '1' }, { type: 'start', request: 1.5 }, { type: 'report', path: 1 }, { type: 'report-failed', session: 's' }, { type: 'report-failed', reason: 'x' }, { type: 'start', video: 'yes' }, { type: 'video-stop', session: 's' }, { type: 'replay-stop' }, { type: 'replay-stop', session: 1 }, { type: 'hello' }, { type: 'hello', protocol: '2' }, { type: 'hello', protocol: 1.5 }, { type: 'drive' }]) {
     assert.equal(messages.parseHostMessage(message), null, JSON.stringify(message));
   }
 });

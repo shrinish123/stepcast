@@ -474,7 +474,11 @@ took about 1.3 to 2.2 MB a minute:
 | 5 min 20 s | 10.4 MB | 146, 8.8 MB | 26.4 MB, video inside |
 | 15 min 20 s | 34.2 MB | 425, 25.9 MB | 17.7 MB, video beside it, 207 screenshots shown; 63.4 MB with `--embed-video` |
 
-A quieter page takes less, as only what changes on screen costs bytes. A report
+A quieter page takes less, as only what changes on screen costs bytes.
+`report.html` also holds the page [replay](#replay), compressed, and the replay
+counts toward the file's size as the video does: up to 32 MiB of it, so a busy
+page recorded for long can make the report up to that much larger than its
+video and screenshots alone, `--no-video` copies included. A report
 that its embedded video takes past 25 MB, the attachment limit of email and
 GitHub, says so: share a copy made with `--no-video` (12.5 MB for the 5-minute
 session above).
@@ -523,7 +527,10 @@ What it keeps out:
   is shown in the replay as its step shows it, after the same redaction of
   secrets by shape: tokens and keys, and card numbers that pass the Luhn
   check and start as a card network's do, also with an expiry or a CVV
-  next to them. Whether a checkbox or radio button is checked is recorded.
+  next to them, grouped or not and with or without a card word near them:
+  a run of 13 to 19 digits that passes the check is masked even when it is
+  no card (an IMEI, some order numbers), as a card shown costs more than an
+  id hidden. Whether a checkbox or radio button is checked is recorded.
 - A show-password button that swaps the field for a new text field is
   followed when the new field has the old one's name or id, or is put where
   the old one was within a second of its removal; a swap that moves the
@@ -557,17 +564,25 @@ What it keeps out:
   mention chip), and a `<select>` holding a marked option; marked text never
   names a step's element (a button whose text holds a marked part is named
   by its other attributes). The host masks text under `data-stepcast-mask`
-  again itself, from the moment the attribute appears (text recorded before
-  stays as it was), and keeps it masked if the attribute is taken away, until
-  the page's next full snapshot. In the replay the attribute masks text, not
-  attributes: a placeholder, a `title` or a button's label (`<input
-  type="submit" value>`) inside a marked element is still recorded; use
-  `data-stepcast-block` for those. It does not change the
+  again itself, from the moment the attribute appears, and keeps it masked if
+  the attribute is taken away, until the page's next full snapshot. The
+  masking starts when the mark arrives, not before: text the element already
+  held then is masked from that moment, but what the first snapshot and the
+  changes before it showed stays in the replay up to that moment. A mark the
+  page writes is seen at once. One the recorder sets on what a masked
+  `<slot>` shows arrives when the slot's content changes (at once), within
+  about 2 seconds of a component being defined late, and within about 30
+  seconds for a shadow root attached later to an element already defined
+  with nothing around it changing. Inside a marked element, `title`, `alt`,
+  `placeholder` and ARIA labels are masked too; a button's label (`<input
+  type="submit" value>`) is still recorded: use `data-stepcast-block` for
+  it. It does not change the
   screenshots either, which show the page as it was on screen. The step list
   cannot see a mark around a frame from another origin, nor a marked part
-  inside a component's own shadow root. A mark inside a component's shadow
-  root does not cover content slotted into it (`<slot>`), in the replay or
-  the step list: mark the slotted elements or the component itself.
+  inside a component's own shadow root. In the step list, a mark inside a
+  component's shadow root covers the elements slotted into it (`<slot>`)
+  but not the component's own name, so a step named by the component's text
+  can show what its marked slot shows: mark the component itself.
 - Images inside an element marked `data-stepcast-mask` are kept out like its
   text: the `src`, `srcset` and `poster` of the elements in it, an SVG
   `<image>`'s address and the `url(…)`s in their `style` are not recorded,
@@ -618,7 +633,14 @@ Limits:
   only if it is one. The page's own stylesheets come with the replay as the
   page's CSS.
 - The recorder runs in the extension's own world, apart from the page's
-  scripts, so it changes nothing the page sees. Stylesheet rules that page
+  scripts, so it changes nothing the page sees, except two attributes it sets
+  while it records and takes off at the stop: `data-stepcast-mask` on what a
+  masked `<slot>` shows, and `data-stepcast-slot-host` on a shadow host whose
+  default slot is masked. Page code that saves `innerHTML` or clones nodes
+  while the recording runs keeps those attributes in its copy, and a page's
+  own MutationObserver sees them being set and taken off. Closed shadow
+  roots cannot be seen from outside, so what their slots show is not
+  masked; mark the slotted elements or the component itself. Stylesheet rules that page
   scripts insert (CSS-in-JS libraries do) are picked up by checking the page's
   stylesheets every two seconds, when their number of top-level rules
   changes; a rule replaced in place, rules inside `@media` blocks, and
@@ -688,6 +710,7 @@ Tools:
 | `get_console` | Console messages, from a lowest `level` up |
 | `export_har` | Writes `session.har` (HAR 1.2) into the session folder |
 | `get_screenshot` | A screenshot as an image (WebP; JPEG in older sessions), by `index` or by `step` (the number in the report) |
+| `get_dom_at` | The page's DOM as HTML at a `step` (when its screenshot was taken) or at `t_ms`, rebuilt from the session's page replay, which was redacted when it was saved; long pages come in pages (`offset`), stylesheet text only with `styles: true` |
 
 The reading tools take an optional `session` (a name from `list_sessions`; by
 default the most recently started session) and page long results with `limit`

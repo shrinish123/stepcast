@@ -93,7 +93,7 @@ fn conforms(name: &str, value: &Value) {
 #[test]
 fn tool_definitions_suit_mcp_clients() {
     let tools = tool_list();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
     let mut names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     for tool in &tools {
         let name = tool.name.as_ref();
@@ -122,6 +122,7 @@ fn tool_definitions_suit_mcp_clients() {
         "get_network",
         "get_request",
         "get_console",
+        "get_dom_at",
     ];
     for name in reading {
         let tool = tools.iter().find(|t| t.name == name).unwrap();
@@ -137,7 +138,7 @@ fn tool_definitions_suit_mcp_clients() {
     }
     names.sort_unstable();
     names.dedup();
-    assert_eq!(names.len(), 11, "names are unique");
+    assert_eq!(names.len(), 12, "names are unique");
 }
 
 #[test]
@@ -1756,4 +1757,229 @@ fn a_huge_offset_reads_as_the_end() {
         assert_eq!(page["returned"], 0);
         assert_eq!(page["next_offset"], Value::Null);
     }
+}
+
+/// Saves a replay for the sample session through the host's store, so it
+/// is redacted as a real one: a page at the start, a paragraph changed at
+/// 1,766,570,400,300 and a password typed at 1,766,570,400,600.
+fn record_with_replay(paths: &Paths, id: &str) {
+    let mut store = SessionStore::new(paths.sessions());
+    let t0 = 1_766_570_400_000.0;
+    let msgs = vec![
+        FromExtension::SessionStart {
+            limits: Vec::new(),
+            session: id.into(),
+            t: t0,
+            url: "https://app.test/login".into(),
+            title: "Login".into(),
+            request: None,
+            redact: true,
+        },
+        FromExtension::Step {
+            session: id.into(),
+            t: t0 + 100.0,
+            kind: StepKind::Click,
+            element: Element::default(),
+            url: "https://app.test/login".into(),
+            value: None,
+            navigation: None,
+            source: None,
+        },
+        FromExtension::Shot {
+            session: id.into(),
+            t: t0 + 150.0,
+            label: "after click".into(),
+            data: PIXEL_WEBP.into(),
+            unchanged: false,
+            wait: None,
+        },
+        FromExtension::Replay {
+            session: id.into(),
+            segment: "seg".into(),
+            seq: 0,
+            events: vec![
+                json!({"type": 4, "timestamp": t0 + 10.0, "data": {"href": "https://app.test/login?token=abc", "width": 800, "height": 600}}),
+                json!({"type": 2, "timestamp": t0 + 10.0, "data": {"initialOffset": {"top": 0, "left": 0}, "node":
+                    {"type": 0, "id": 1, "childNodes": [{"type": 2, "id": 2, "tagName": "body", "attributes": {}, "childNodes": [
+                        {"type": 2, "id": 3, "tagName": "p", "attributes": {}, "childNodes": [
+                            {"type": 3, "id": 4, "textContent": "key Bearer abc123def456ghi789"}]},
+                        {"type": 2, "id": 5, "tagName": "input", "attributes": {"type": "password"}, "childNodes": []}]}]}}}),
+                json!({"type": 3, "timestamp": t0 + 300.0, "data": {"source": 0, "adds": [], "removes": [], "attributes": [],
+                    "texts": [{"id": 4, "value": "Signed in"}]}}),
+                json!({"type": 3, "timestamp": t0 + 600.0, "data": {"source": 5, "id": 5, "text": "hunter2-password", "isChecked": false}}),
+            ],
+        },
+        FromExtension::SessionEnd {
+            session: id.into(),
+            t: t0 + 1000.0,
+            reason: "stopped".into(),
+        },
+    ];
+    for msg in msgs {
+        store.handle(msg).unwrap();
+    }
+}
+
+#[test]
+fn get_dom_at_rebuilds_the_redacted_page_at_a_step_or_a_time() {
+    let (_tmp, paths, tools) = setup();
+    record_with_replay(&paths, NEWER);
+    // At step 1, its screenshot's time: the first page, its token masked.
+    let at_step = ok(&tools, "get_dom_at", json!({"session": NEWER, "step": 1}));
+    let html = at_step["html"].as_str().unwrap();
+    assert!(html.starts_with("<body><p>"), "{html}");
+    assert!(!html.contains("abc123def456ghi789"), "{html}");
+    assert!(
+        !at_step["url"].as_str().unwrap().contains("token=abc"),
+        "{at_step}"
+    );
+    assert_eq!(
+        (
+            at_step["snapshot_t_ms"].as_i64(),
+            at_step["changes_applied"].as_u64()
+        ),
+        (Some(10), Some(0))
+    );
+    assert_eq!(at_step["next_offset"], Value::Null);
+    assert_eq!(at_step["total_bytes"].as_u64(), Some(html.len() as u64));
+    // By time, after the paragraph changed.
+    let later = ok(&tools, "get_dom_at", json!({"session": NEWER, "t_ms": 400}));
+    assert!(
+        later["html"].as_str().unwrap().contains("<p>Signed in</p>"),
+        "{later}"
+    );
+    assert_eq!(later["t_ms"], 300);
+    // As the replay ends: the password typed is masked.
+    let end = ok(&tools, "get_dom_at", json!({"session": NEWER}));
+    let html = end["html"].as_str().unwrap();
+    assert!(!html.contains("hunter2"), "{html}");
+    assert!(html.contains("value=\"*"), "{html}");
+    assert!(end["note"].as_str().unwrap().contains("untrusted"));
+
+    assert!(
+        err(&tools, "get_dom_at", json!({"session": NEWER, "t_ms": 1})).contains("first page is at t_ms 10")
+    );
+    assert!(
+        err(
+            &tools,
+            "get_dom_at",
+            json!({"session": NEWER, "t_ms": 1, "step": 1})
+        )
+        .contains("not both")
+    );
+    assert!(err(&tools, "get_dom_at", json!({"session": NEWER, "step": 9})).contains("no step 9"));
+    assert!(
+        err(
+            &tools,
+            "get_dom_at",
+            json!({"session": NEWER, "offset": 1_000_000})
+        )
+        .contains("next_offset")
+    );
+    // The sample session has no replay.
+    assert!(err(&tools, "get_dom_at", json!({"session": SESSION})).contains("no page replay"));
+}
+
+#[test]
+fn get_dom_at_pages_a_large_page() {
+    let (_tmp, paths, tools) = setup();
+    record_with_replay(&paths, NEWER);
+    // A page whose HTML is far larger than one result: written as the host
+    // would leave it, quotes and all.
+    let dir = paths.session(NEWER);
+    let children: Vec<Value> = (0..5_000)
+        .map(|i| json!({"type": 2, "id": 10 + i, "tagName": "a", "attributes": {"title": "say \"hi\""}, "childNodes": [{"type": 3, "id": 100_000 + i, "textContent": "line\n\t"}]}))
+        .collect();
+    let snapshot = json!({"type": 2, "timestamp": 1_766_570_400_010.0_f64, "data": {"initialOffset": {"top": 0, "left": 0},
+        "node": {"type": 0, "id": 1, "childNodes": children}}});
+    fs::write(
+        dir.join(crate::host::replay::REPLAY_FILE),
+        format!("{snapshot}\n"),
+    )
+    .unwrap();
+    let mut offset = 0;
+    let mut html = String::new();
+    let mut pages = 0;
+    loop {
+        pages += 1;
+        let page = ok(&tools, "get_dom_at", json!({"session": NEWER, "offset": offset}));
+        assert!(
+            view::wire_size(&page) <= view::MAX_RESULT_BYTES,
+            "{}",
+            view::wire_size(&page)
+        );
+        html.push_str(page["html"].as_str().unwrap());
+        match page["next_offset"].as_u64() {
+            Some(next) => offset = next,
+            None => break,
+        }
+    }
+    assert_eq!(
+        html.matches("<a title=\"say &quot;hi&quot;\">line\n\t</a>")
+            .count(),
+        5_000
+    );
+    // The replay was read once for all the pages, not once a page.
+    assert!(pages > 2, "{pages}");
+    assert_eq!(tools.dom_reads(), 1);
+}
+
+#[test]
+fn get_dom_at_reads_the_replay_again_once_it_changed() {
+    let (_tmp, paths, tools) = setup();
+    record_with_replay(&paths, NEWER);
+    let first = ok(&tools, "get_dom_at", json!({"session": NEWER}));
+    ok(&tools, "get_dom_at", json!({"session": NEWER}));
+    assert_eq!(tools.dom_reads(), 1);
+    // Another moment, or with the stylesheets, is another page.
+    ok(&tools, "get_dom_at", json!({"session": NEWER, "t_ms": 400}));
+    ok(&tools, "get_dom_at", json!({"session": NEWER, "styles": true}));
+    assert_eq!(tools.dom_reads(), 3);
+    // A replay that changed since is read again.
+    let replay = paths.session(NEWER).join(crate::host::replay::REPLAY_FILE);
+    let snapshot = json!({"type": 2, "timestamp": 1_766_570_400_900.0_f64, "data": {"initialOffset": {"top": 0, "left": 0},
+        "node": {"type": 0, "id": 1, "childNodes": [{"type": 2, "id": 2, "tagName": "b", "attributes": {}, "childNodes": []}]}}});
+    let mut text = fs::read_to_string(&replay).unwrap();
+    text.push_str(&format!("{snapshot}\n"));
+    fs::write(&replay, text).unwrap();
+    let again = ok(&tools, "get_dom_at", json!({"session": NEWER}));
+    assert_eq!(tools.dom_reads(), 4);
+    assert_ne!(first["html"], again["html"]);
+    assert_eq!(again["html"], "<b></b>");
+    // Only the last few pages are kept.
+    for t_ms in 0..10 {
+        ok(
+            &tools,
+            "get_dom_at",
+            json!({"session": NEWER, "t_ms": 900 + t_ms}),
+        );
+    }
+    assert!(tools.doms_cached() <= 4);
+}
+
+#[test]
+fn get_dom_at_keeps_pages_in_memory_up_to_a_size() {
+    let (_tmp, paths, tools) = setup();
+    record_with_replay(&paths, NEWER);
+    let page = ok(&tools, "get_dom_at", json!({"session": NEWER}));
+    let size = page["html"].as_str().unwrap().len();
+    assert!(size > 0);
+    // A page larger than the cache holds is not kept: read again each time.
+    let mut small = Tools::new(paths.clone());
+    small.set_dom_bytes(size - 1);
+    ok(&small, "get_dom_at", json!({"session": NEWER}));
+    ok(&small, "get_dom_at", json!({"session": NEWER}));
+    assert_eq!(small.dom_reads(), 2);
+    assert_eq!(small.doms_cached(), 0);
+    // Room for one page: a new one takes the place of the oldest. Both
+    // moments are past the last change, so the pages are the same size.
+    let mut one = Tools::new(paths.clone());
+    one.set_dom_bytes(size + size / 2);
+    ok(&one, "get_dom_at", json!({"session": NEWER, "t_ms": 100_000}));
+    ok(&one, "get_dom_at", json!({"session": NEWER, "t_ms": 100_001}));
+    assert_eq!(one.doms_cached(), 1);
+    ok(&one, "get_dom_at", json!({"session": NEWER, "t_ms": 100_001}));
+    assert_eq!(one.dom_reads(), 2);
+    ok(&one, "get_dom_at", json!({"session": NEWER, "t_ms": 100_000}));
+    assert_eq!(one.dom_reads(), 3);
 }

@@ -60,7 +60,7 @@
   // PROTOCOL in src/messages.js, which this classic script cannot import:
   // sent with each message, so a service worker older than this file is
   // found out. test/protocol.test.js keeps the copies equal.
-  const PROTOCOL = 9;
+  const PROTOCOL = 10;
 
   // What an element is called and whether its value is secret, shared with
   // content/replay.js so the steps and the replay mask the same fields.
@@ -79,7 +79,9 @@
       return host;
     },
     isMasked: () => true,
+    holdsMask: () => true,
     touchesMask: () => true,
+    nameTouchesMask: () => true,
     isSecretEditor: () => true,
     isSecretField: () => true,
     isSecretValue: () => true,
@@ -89,7 +91,10 @@
     noteAdded: () => {},
   };
   const fields = globalThis.__stepcastFields ?? FAIL_CLOSED;
-  const { attr, clip, inputType, accessibleName, editingHost, isMasked, touchesMask, isSecretEditor } = fields;
+  const { attr, clip, inputType, accessibleName, editingHost, isMasked, isSecretEditor } = fields;
+  // A copy of fields.js older than this file may lack these: fail closed.
+  const holdsMask = fields.holdsMask ?? (() => true);
+  const nameTouchesMask = fields.nameTouchesMask ?? (() => true);
 
   const MAX_VALUE = 200;
   const REDACTED = '[redacted]';
@@ -136,18 +141,30 @@
 
   function describe(el) {
     // An element in an area the app marked gives none of its attributes
-    // away: an id or test id may hold what the mark hides (an email).
-    const masked = isMasked(el);
+    // away: an id or test id may hold what the mark hides (an email). Text
+    // that was marked when the element got focus does not name it, even if
+    // the page took the mark away since.
+    const mark = focusMarks.get(el);
+    const masked = Boolean(mark?.masked) || isMasked(el);
     return {
       tag: el.tagName.toLowerCase(),
       role: attr(el, 'role') || implicitRole(el),
-      name: accessibleName(el),
+      name: mark?.unnamed ? '' : accessibleName(el),
       ...(masked ? { testid: '', testidAttr: '' } : testId(el)),
       id: masked ? '' : attr(el, 'id'),
       inputType: inputType(el),
       placeholder: masked ? '' : attr(el, 'placeholder'),
     };
   }
+
+  /**
+   * What was marked `data-stepcast-mask` when each element last got focus:
+   * the element itself (`masked`: its value is redacted) and the text that
+   * could name it (`unnamed`). Noted for every element, a select or a date,
+   * time or color field included: the page may take the mark away before
+   * its step is sent.
+   */
+  let focusMarks = new WeakMap();
 
   /** The value to report for a changed field, or undefined for none. */
   function changedValue(el) {
@@ -280,8 +297,47 @@
     return edit.atEnter !== undefined && !normalized(text).startsWith(edit.atEnter);
   }
 
+  /**
+   * Whether the editor typed in holds a marked element, kept between
+   * keystrokes: searching all of a long document at each one costs. A
+   * MutationObserver on the editor says when elements are added or removed
+   * or a mark changes, and only then is it searched again; typing into a
+   * text node does neither. Watched until its typing is reported.
+   */
+  let markWatch = null;
+  function editorHoldsMask(host) {
+    if (typeof MutationObserver !== 'function') return holdsMask(host);
+    if (markWatch?.host !== host) {
+      stopMarkWatch();
+      const watch = { host, observer: null, holds: false, changed: false };
+      watch.observer = new MutationObserver(() => {
+        watch.changed = true;
+      });
+      try {
+        watch.observer.observe(host, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-stepcast-mask'] });
+      } catch {
+        return holdsMask(host);
+      }
+      watch.holds = holdsMask(host);
+      markWatch = watch;
+      return watch.holds;
+    }
+    // Records not handed to the callback yet are taken here.
+    if (markWatch.observer.takeRecords().length > 0 || markWatch.changed) {
+      markWatch.changed = false;
+      markWatch.holds = holdsMask(host);
+    }
+    return markWatch.holds;
+  }
+
+  function stopMarkWatch() {
+    markWatch?.observer.disconnect();
+    markWatch = null;
+  }
+
   function flushEdit() {
     if (!edit) return;
+    stopMarkWatch();
     const { host, t, timer, secret, atEnterSecret } = edit;
     clearTimeout(timer);
     // textContent, not innerText: it costs no layout.
@@ -327,7 +383,7 @@
       sent = true;
     }
     clearTimeout(edit?.timer);
-    const secret = carried || touchesMask(host);
+    const secret = carried || isMasked(host) || editorHoldsMask(host);
     // The replay masks a marked editor's text from now on too.
     if (isMasked(host)) fields.markSecret(host);
     // Timed at its first keystroke: an edit goes on until it is reported.
@@ -378,7 +434,7 @@
     const text = normalized(edit.host.textContent ?? '');
     if (!text) return;
     edit.atEnter = text;
-    edit.secret ||= touchesMask(edit.host);
+    edit.secret ||= isMasked(edit.host) || editorHoldsMask(edit.host);
     edit.atEnterSecret = edit.secret || isSecretEditor(edit.host);
   }
 
@@ -482,12 +538,14 @@
     const el = eventElement(event);
     // Whether it is marked is noted now: the page may take it out of the
     // marked element before its typing is reported.
+    const mark = el ? { masked: isMasked(el), unnamed: nameTouchesMask(el) } : null;
+    if (el) focusMarks.set(el, mark);
     focused =
       el && el.matches(TEXT_INPUT) && typeof el.value === 'string'
         ? {
             el,
             value: el.value,
-            masked: isMasked(el),
+            masked: mark.masked,
             typed: false,
             url: null,
             keyed: false,
@@ -502,7 +560,7 @@
           }
         : null;
     // So the replay masks it as its step will, wherever the page moves it.
-    if (focused?.masked) fields.markSecret(el);
+    if (mark?.masked && el.matches('input,select,textarea')) fields.markSecret(el);
     // Classified now, before a show-password button can make it look plain.
     if (el && typeof el.value === 'string') {
       fields.isSecretField(el);
@@ -666,7 +724,7 @@
     const el = eventElement(event);
     if (!el) return;
     // Marked when it got focus, even if the page took the mark away since.
-    const masked = focused?.el === el && focused.masked;
+    const masked = focusMarks.get(el)?.masked === true;
     // Already reported, at Enter (which fires change in Chrome) or as the
     // page acted: not a second time.
     if (focused?.el === el && focused.flushed === el.value) return;
@@ -802,6 +860,7 @@
     watched = new WeakSet();
     handled = new WeakSet();
     typingSince = new WeakMap();
+    focusMarks = new WeakMap();
     watchFields(document);
     listen(document, 'click', onClick);
     listen(document, 'change', onChange);
@@ -830,6 +889,7 @@
   function stop() {
     clearTimeout(edit?.timer);
     edit = null;
+    stopMarkWatch();
     focused = null;
     controller?.abort();
     controller = null;

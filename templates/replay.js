@@ -4,7 +4,15 @@
   // just before it, and the step the replay is at is marked while it plays.
   const panel = document.getElementById('replay');
   const packed = document.getElementById('replay-events');
-  if (!panel || !packed || typeof rrwebReplay === 'undefined') {
+  if (!panel || !packed) {
+    return;
+  }
+  if (typeof rrwebReplay === 'undefined') {
+    // rrweb did not load: say so, not "Loading the replay…" for ever.
+    const status = panel.querySelector('.replay-status');
+    if (status) {
+      status.textContent = 'The replay could not be played.';
+    }
     return;
   }
   const stage = panel.querySelector('.replay-stage');
@@ -499,7 +507,10 @@
     };
     const pauseAt = (offset) => {
       const at = Math.min(Math.max(offset, 0), totalTime);
-      replayer.pause(at);
+      // rrweb applies the events before the time paused at, not those at
+      // it: at the end, past it, so the last (the text an editor settled
+      // to as the recording ended) shows.
+      replayer.pause(at >= totalTime ? totalTime + 1 : at);
       setButton();
       show(at);
       player.moved(fromReplay(at), false);
@@ -520,17 +531,24 @@
     });
     seek.max = String(span);
     let resume = false;
+    // The slider moves in steps, so its right end can fall short of the
+    // end by up to a step: there, it is the end. Its left end is the start,
+    // even in a replay shorter than a step.
+    const seeked = () => {
+      const at = Number(seek.value);
+      return at > 0 && at + (Number(seek.step) || 0) > span ? totalTime : at - lead;
+    };
     seek.addEventListener('input', () => {
       if (!scrubbing) {
         resume = playing();
         scrubbing = true;
       }
-      pauseAt(Number(seek.value) - lead);
+      pauseAt(seeked());
     });
     seek.addEventListener('change', () => {
       scrubbing = false;
       if (resume) {
-        play(Number(seek.value) - lead);
+        play(seeked());
       }
     });
     // The speed button steps 1×, 2×, 4×, 8× and back to 1×.
@@ -553,6 +571,7 @@
       }
     };
     player.now = () => fromReplay(replayer.getCurrentTime());
+    player.end = () => fromReplay(totalTime);
     player.pause = () => {
       replayer.pause();
       setButton();

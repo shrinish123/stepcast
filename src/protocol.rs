@@ -51,8 +51,9 @@ pub type RequestId = u64;
 /// `title` and `description` of `stop`; 9 added `testidAttr` to a step's
 /// element, the attribute its test id came from (`data-testid` or
 /// `data-test`), and the `classify` request with its `classified` answer,
-/// which say which field values a screenshot covers.
-pub const PROTOCOL: u32 = 9;
+/// which say which field values a screenshot covers; 10 added
+/// `replay-stop`, sent when the host saves no more of a session's replay.
+pub const PROTOCOL: u32 = 10;
 
 /// The most values a [`FromExtension::Classify`] is answered for, and the
 /// longest value, in characters, read: past them a value is masked. The
@@ -628,6 +629,12 @@ pub enum ToExtension {
     VideoStop {
         session: String,
         reason: String,
+    },
+    /// Stop the page replay of `session`: it reached its size limit (the
+    /// replay's own or the session's), and the host saves no more of it.
+    /// The rest of the session goes on.
+    ReplayStop {
+        session: String,
     },
     /// A report was built for a finished session.
     Report {

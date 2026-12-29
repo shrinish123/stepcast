@@ -52,7 +52,7 @@
   // PROTOCOL in src/messages.js, which this classic script cannot import:
   // sent with each message, so a service worker older than this file is
   // found out. test/protocol.test.js keeps the copies equal.
-  const PROTOCOL = 9;
+  const PROTOCOL = 10;
   // vendor/rrweb/record.min.js defines rrwebRecord, whose record() starts recording.
   const record = globalThis.rrwebRecord?.record;
   // content/replay-assets.js defines what collects the page's assets.
@@ -147,8 +147,368 @@
     editors.set(host, { secret, at: now });
     return secret;
   }
+  /**
+   * Content a shadow root shows in a marked <slot> (or a slot in a marked
+   * element) is the page's own, outside the marked element: rrweb and the
+   * host see no mark on it. While recording, each element assigned to such
+   * a slot is marked `data-stepcast-mask` here, so both mask it as any
+   * marked element, and marked again when the slot's content changes. A
+   * text node cannot carry a mark: a shadow host whose default slot is
+   * marked gets SLOT_HOST, so rrweb hands its own text to maskTextFn, which
+   * stars it. The marks this adds are taken away when the recording stops,
+   * but not a mark the page set on the same element since.
+   *
+   * Shadow roots are found when the recording starts, as nodes are added,
+   * and when the light content of a host changes. A root attached later
+   * without a change around it, as a late customElements.define() does, is
+   * found within two seconds on an element that was not defined yet when it
+   * was found, and by a walk of the whole page otherwise. A walk starts every
+   * 30 seconds and runs in idle turns; on a page that is never idle it takes
+   * WALK_SLICE_BUSY elements each second, about 12 seconds for 60,000.
+   * Neither runs while the tab is hidden.
+   * Same-origin frames, which rrweb records too, are looked through the same
+   * way, frames that load later included. Closed shadow roots cannot be seen.
+   */
+  const SLOT_HOST = 'data-stepcast-slot-host';
+  const MASK_NAME = 'data-stepcast-mask';
+  const DEFINED = ':defined';
+  const UNDEFINED = ':not(:defined)';
+  /** The two-second ticks between walks of the whole page (30 seconds). */
+  const FULL_WALK_TICKS = 15;
+  /** The elements a walk looks at in one turn when the turn has no deadline. */
+  const WALK_SLICE = 1000;
+  /** The elements a walk looks at in a turn that came after a second with no idle time. */
+  const WALK_SLICE_BUSY = 5000;
+  /** The elements looked at between two reads of the idle time left. */
+  const WALK_CHUNK = 100;
+  /** The value of the marks this sets, so a mark the page sets since is told apart. */
+  const OUR_MARK = 'stepcast';
+  /** Runs `job` when the page is idle, or within a second; it gets the idle deadline. */
+  const whenIdle = (job) => (typeof requestIdleCallback === 'function' ? requestIdleCallback(job, { timeout: 1000 }) : setTimeout(job, 0));
+  const slots = (() => {
+    let roots = new Set();
+    /** Roots and frames given a listener, so one found again gets no second one. */
+    let listened = new WeakSet();
+    /** Documents watched. */
+    let documents = new WeakSet();
+    let added = [];
+    /** Elements this marked `data-stepcast-mask`, and those marked in this pass. */
+    let ours = new WeakSet();
+    let fresh = [];
+    let observer = null;
+    let signal = null;
+    /** Elements not defined yet (custom elements before define()), looked at for a root every tick. */
+    let waiting = new Set();
+    let ticks = 0;
+    /** The walk of the whole page under way, or null. */
+    let walk = null;
+    /**
+     * The marks this set, by element: the names, so `added` holds each once,
+     * and the tick each was last set again after the page took it away. A
+     * page that takes a mark away at once (its own MutationObserver) gets it
+     * back once a tick, not in a loop of microtasks; the host keeps the text
+     * masked meanwhile, as it keeps a mark taken away.
+     */
+    let setBy = new WeakMap();
+    /** Marks the page took away again within a tick, set again at the next. */
+    let owed = [];
+
+    const OBSERVE_ROOT = { subtree: true, childList: true, attributes: true, attributeFilter: [MASK_NAME, 'name', 'slot'] };
+    const OBSERVE_DOCUMENT = { subtree: true, childList: true, attributes: true, attributeFilter: [MASK_NAME, 'slot'] };
+
+    const mark = (el, name) => {
+      if (el.hasAttribute(name)) return;
+      let set = setBy.get(el);
+      if (!set) {
+        set = { names: new Set(), tick: new Map(), owed: new Map() };
+        setBy.set(el, set);
+      }
+      if (set.names.has(name)) {
+        // Set before and taken away by the page: again once a tick.
+        if (set.tick.get(name) === ticks) {
+          if (set.owed.get(name) !== ticks) {
+            set.owed.set(name, ticks);
+            owed.push({ ref: new WeakRef(el), name });
+          }
+          return;
+        }
+        set.tick.set(name, ticks);
+      } else {
+        set.names.add(name);
+        added.push({ ref: new WeakRef(el), name });
+      }
+      el.setAttribute(name, OUR_MARK);
+      if (name === MASK_NAME) {
+        ours.add(el);
+        fresh.push(el);
+      }
+    };
+
+    /** Whether the default slot of the shadow host `host` is masked. */
+    function defaultSlotMasked(host) {
+      const slot = host.shadowRoot?.querySelector('slot:not([name])');
+      return Boolean(slot) && fields.isMasked(slot);
+    }
+
+    /** Marks what each masked slot of `root` shows. */
+    function markRoot(root) {
+      for (const slot of root.querySelectorAll('slot')) {
+        if (!fields.isMasked(slot)) continue;
+        for (const el of slot.assignedElements({ flatten: true })) mark(el, MASK_NAME);
+        if (!slot.hasAttribute('name') && root.host) mark(root.host, SLOT_HOST);
+      }
+    }
+
+    /**
+     * A mark this just set masks the slots of the roots under it too: they
+     * are marked again now, before rrweb writes their content down.
+     */
+    function settle() {
+      for (let el = fresh.pop(); el; el = fresh.pop()) {
+        const under = new Set();
+        find(el, under);
+        // Roots inside those roots are under the mark as well.
+        for (const root of under) {
+          markRoot(root);
+          find(root, under);
+        }
+      }
+    }
+
+    function watch(root) {
+      if (roots.has(root)) return;
+      roots.add(root);
+      if (!listened.has(root)) {
+        listened.add(root);
+        root.addEventListener('slotchange', () => {
+          markRoot(root);
+          settle();
+        }, { signal });
+      }
+      try {
+        observer?.observe(root, OBSERVE_ROOT);
+      } catch {
+        // A root that cannot be watched is marked as found.
+      }
+      find(root);
+      markRoot(root);
+    }
+
+    function frameDocument(frame) {
+      try {
+        return frame.contentDocument ?? null;
+      } catch {
+        return null;
+      }
+    }
+
+    /** Watches a same-origin frame's document, and the next one it loads. */
+    function watchFrame(frame, touched) {
+      if (!listened.has(frame)) {
+        listened.add(frame);
+        frame.addEventListener?.('load', () => {
+          watchDocument(frameDocument(frame));
+          settle();
+        }, { signal });
+      }
+      watchDocument(frameDocument(frame), touched);
+    }
+
+    function watchDocument(doc, touched) {
+      if (!doc) return;
+      if (!documents.has(doc)) {
+        documents.add(doc);
+        try {
+          observer?.observe(doc, OBSERVE_DOCUMENT);
+        } catch {
+          // Found as it is now only.
+        }
+      }
+      find(doc, touched);
+    }
+
+    /**
+     * Watches every open shadow root and same-origin frame in `node`; the
+     * roots already watched that it holds go into `touched`, to be marked again.
+     */
+    function find(node, touched) {
+      if (node.nodeType === 1) look(node, touched);
+      for (const el of node.querySelectorAll?.('*') ?? []) look(el, touched);
+      track(node);
+    }
+
+    function look(el, touched) {
+      if (el.shadowRoot) {
+        if (roots.has(el.shadowRoot)) touched?.add(el.shadowRoot);
+        else watch(el.shadowRoot);
+      }
+      if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') watchFrame(el, touched);
+    }
+
+    /** Notes the elements in `node`, itself included, that are not defined yet and have no root. */
+    function track(node) {
+      if (node.nodeType === 1 && !node.shadowRoot && node.matches(UNDEFINED)) waiting.add(node);
+      for (const el of node.querySelectorAll?.(UNDEFINED) ?? []) if (!el.shadowRoot) waiting.add(el);
+    }
+
+    function onRecords(records) {
+      let all = false;
+      const touched = new Set();
+      for (const record of records) {
+        const target = record.target;
+        if (record.type === 'attributes' && record.attributeName === MASK_NAME) {
+          // A mark that came or went may mask a slot anywhere below it, out
+          // of roots and frames: every root is marked again (a mark is never
+          // taken back here). The marks this sets itself are handled as set,
+          // and one of them the page took away is set again on its own
+          // (once a tick, see `mark`).
+          if (ours.has(target) && !target.hasAttribute(MASK_NAME)) mark(target, MASK_NAME);
+          else if (!(ours.has(target) && target.getAttribute(MASK_NAME) === OUR_MARK)) all = true;
+          continue;
+        }
+        if (record.type === 'childList') for (const node of record.addedNodes ?? []) if (node.nodeType === 1) find(node, touched);
+        // The light content of a host changed (a child added, or its slot
+        // attribute): its root, which may have been attached since it was
+        // last looked at, assigns it.
+        const host = record.type === 'childList' ? target : target.parentNode;
+        if (host?.shadowRoot) {
+          if (roots.has(host.shadowRoot)) touched.add(host.shadowRoot);
+          else watch(host.shadowRoot);
+        }
+        // A slot added, renamed or moved inside a root.
+        const root = target.getRootNode?.();
+        if (roots.has(root)) touched.add(root);
+      }
+      for (const root of all ? roots : touched) markRoot(root);
+      settle();
+    }
+
+    function start(abortSignal) {
+      if (!fields || fields.mode?.showSecrets) return;
+      signal = abortSignal;
+      if (typeof MutationObserver === 'function') observer = new MutationObserver(onRecords);
+      try {
+        watchDocument(document);
+        settle();
+      } catch {
+        // A page that cannot be read is masked as rrweb finds it.
+      }
+    }
+
+    /**
+     * Run every two seconds: finds the roots attached since to the elements
+     * that were not defined yet, which costs as many elements as wait, not
+     * the page. Every FULL_WALK_TICKS it starts a walk of the whole page.
+     */
+    function rescan() {
+      if (!signal || signal.aborted || document.visibilityState === 'hidden') return;
+      try {
+        for (const el of waiting) {
+          if (el.shadowRoot) watch(el.shadowRoot);
+          if (!el.isConnected || el.matches(DEFINED)) waiting.delete(el);
+        }
+        settle();
+      } catch {
+        // As in start().
+      }
+      ticks += 1;
+      // The marks the page took away more than once in the tick that ended.
+      const due = owed;
+      owed = [];
+      try {
+        for (const { ref, name } of due) {
+          const el = ref.deref();
+          if (el?.isConnected) mark(el, name);
+        }
+        settle();
+      } catch {
+        // As in start().
+      }
+      if (ticks % FULL_WALK_TICKS === 0 && !walk) startWalk();
+    }
+
+    /**
+     * Walks the page and the roots watched when the page is idle, for roots
+     * attached without a change around them to elements already defined.
+     * A turn lasts as long as the idle time left, WALK_SLICE_BUSY elements
+     * when the page had none for a second, and WALK_SLICE without
+     * requestIdleCallback. At the end it lets go of the roots whose host
+     * left the page.
+     */
+    function startWalk() {
+      const state = { queue: [document, ...roots], list: null, at: 0 };
+      walk = state;
+      const step = (deadline) => {
+        if (walk !== state || !signal || signal.aborted) return;
+        let limit = WALK_SLICE;
+        if (deadline?.didTimeout) limit = WALK_SLICE_BUSY;
+        else if (typeof deadline?.timeRemaining === 'function') limit = Infinity;
+        try {
+          for (let n = 0; n < limit; n += 1) {
+            if (limit === Infinity && n > 0 && n % WALK_CHUNK === 0 && deadline.timeRemaining() <= 0) break;
+            if (state.list && state.at < state.list.length) {
+              look(state.list[state.at]);
+              state.at += 1;
+              continue;
+            }
+            const node = state.queue.pop();
+            if (!node) {
+              endWalk();
+              return;
+            }
+            track(node);
+            state.list = node.querySelectorAll?.('*') ?? [];
+            state.at = 0;
+          }
+          settle();
+        } catch {
+          // As in start().
+          walk = null;
+          return;
+        }
+        whenIdle(step);
+      };
+      whenIdle(step);
+    }
+
+    function endWalk() {
+      for (const root of roots) {
+        const host = root.host;
+        if (!host?.isConnected || host.ownerDocument?.defaultView === null) roots.delete(root);
+      }
+      settle();
+      walk = null;
+    }
+
+    function stop() {
+      observer?.disconnect();
+      observer = null;
+      signal = null;
+      // A mark whose value is no longer ours was set by the page: it stays.
+      for (const { ref, name } of added) {
+        const el = ref.deref();
+        if (el?.getAttribute(name) === OUR_MARK) el.removeAttribute(name);
+      }
+      added = [];
+      setBy = new WeakMap();
+      owed = [];
+      fresh = [];
+      roots = new Set();
+      listened = new WeakSet();
+      documents = new WeakSet();
+      ours = new WeakSet();
+      waiting = new Set();
+      ticks = 0;
+      walk = null;
+    }
+
+    return { start, stop, rescan, defaultSlotMasked };
+  })();
+
   const MASKING = {
-    maskTextSelector: '[data-stepcast-mask],[contenteditable]:not([contenteditable=false])',
+    // `[slot]`: content a shadow root shows in a named <slot>, which a
+    // marked slot masks (fields.isMasked follows it there).
+    maskTextSelector: `[data-stepcast-mask],[contenteditable]:not([contenteditable=false]),[slot],[${SLOT_HOST}]`,
     maskInputFn: (text, element) => {
       try {
         return fields && element && !fields.isSecretValue(element) ? text : '*'.repeat(text.length);
@@ -159,6 +519,8 @@
     maskTextFn: (text, element) => {
       try {
         if (!fields || !element || fields.isMasked(element)) return stars(text);
+        // Text right in a shadow host is shown in its default slot.
+        if (element.hasAttribute(SLOT_HOST) && slots.defaultSlotMasked(element)) return stars(text);
         const host = fields.editingHost(element);
         // Text inside an editor's non-editable part is page text.
         return host && secretEditor(host) ? stars(text) : text;
@@ -168,7 +530,13 @@
     },
   };
 
-  /** Counts arm() calls: an answer that comes after a newer arm does not stop it. */
+  /**
+   * Counts the recordings arm() started: an answer that comes after a newer
+   * one started does not stop it. An injection into a document that records
+   * already starts none, so it does not count: two injections that land
+   * late, after the recording ended, leave the answer that stops the
+   * recording they started in force.
+   */
   let arms = 0;
   /** rrweb's stop function while recording. */
   let stopRecording = null;
@@ -288,13 +656,23 @@
     }
   }
 
-  /** Sends a batch; an answer that the tab or its replay is not recorded stops the recording. */
+  /**
+   * Sends a batch; an answer that the tab or its replay is not recorded
+   * stops the recording. When the tab is not recorded, the events queued
+   * since go first: the recorder answers so as soon as it starts to disarm
+   * the page, and still takes them until the session ends, so a recording
+   * that armed late (its injection still on its way when the disarm ran)
+   * loses nothing.
+   */
   function post(batch) {
     const armsAtSend = arms;
     try {
       runtime.sendMessage({ stepcast: 'replay', ...batch, protocol: PROTOCOL }).then(
         (reply) => {
-          if (arms === armsAtSend && (reply?.recording === false || reply?.replay === false)) stop();
+          if (arms === armsAtSend && stopRecording && (reply?.recording === false || reply?.replay === false)) {
+            if (reply.recording === false) flush();
+            stop();
+          }
         },
         () => {},
       );
@@ -421,8 +799,8 @@
   }
 
   function arm() {
-    arms += 1;
     if (stopRecording || typeof record !== 'function') return;
+    arms += 1;
     segment = newSegment();
     seq = 0;
     // A password field shown as text before anything is typed stays masked.
@@ -431,6 +809,8 @@
     window.addEventListener('pagehide', onPageHide, { capture: true, signal: controller.signal });
     starting = true;
     stoppedWhileStarting = false;
+    // Before the first snapshot, so it carries the marks.
+    slots.start(controller.signal);
     try {
       assets = collectAssets?.({ mirror: record.mirror, emit: onEvent, request: requestAsset }) ?? null;
     } catch {
@@ -449,8 +829,12 @@
       return;
     }
     styleTimer = setInterval(() => {
-      if (!live()) stop();
-      else if (document.visibilityState === 'visible') styles.check();
+      if (!live()) {
+        stop();
+        return;
+      }
+      slots.rescan();
+      if (document.visibilityState === 'visible') styles.check();
     }, STYLE_CHECK_MS);
   }
 
@@ -476,6 +860,7 @@
     queuedUnits = 0;
     controller?.abort();
     controller = null;
+    slots.stop();
     assets?.stop();
     assets = null;
   }

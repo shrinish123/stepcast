@@ -23,13 +23,20 @@ class TracedBlob extends Blob {
 /** blob: URLs the player made, by play(). */
 let made = 0;
 
+/** The parts of the panel the last play() looked up, by selector. */
+let lastParts = new Map();
+
 /**
  * Plays `events` in the player and resolves to the events rrweb was given.
  * With `hooks`, its `stage` is the player's stage, its `speed` the speed
  * button, and the replayer and its event handlers are put on it once rrweb
- * starts.
+ * starts. The replay starts `hooks.startTime` after the recording (0 by
+ * default) and lasts `hooks.totalTime` (1 ms); each time it is paused at is
+ * put in `hooks.pauses`.
  */
 function play(events, hooks = null) {
+  const totalTime = hooks?.totalTime ?? 1;
+  const pauses = hooks?.pauses ?? [];
   return new Promise((resolve, reject) => {
     // Any element the player looks up: every method answers another one.
     const stub = () => {
@@ -39,7 +46,10 @@ function play(events, hooks = null) {
         style: {},
         dataset: {},
         classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
-        addEventListener() {},
+        listeners: {},
+        addEventListener(type, listener) {
+          this.listeners[type] = listener;
+        },
         removeEventListener() {},
         setAttribute() {},
         removeAttribute() {},
@@ -54,6 +64,7 @@ function play(events, hooks = null) {
       ...(hooks?.stage ? [['.replay-stage', hooks.stage]] : []),
       ...(hooks?.speed ? [['.replay-speed', hooks.speed]] : []),
     ]);
+    lastParts = parts;
     const panel = {
       dataset: { start: '0', ...(hooks?.end ? { end: String(hooks.end) } : {}) },
       querySelector: (selector) => parts.get(selector) ?? parts.set(selector, stub()).get(selector),
@@ -68,12 +79,14 @@ function play(events, hooks = null) {
         resolve(JSON.parse(JSON.stringify(given)));
       }
       getMetaData() {
-        return { startTime: 0, totalTime: 1 };
+        return { startTime: hooks?.startTime ?? 0, totalTime };
       }
       on(type, handler) {
         this.handlers[type] = handler;
       }
-      pause() {}
+      pause(at) {
+        pauses.push(at);
+      }
       play() {}
       isPlaying() {
         return false;
@@ -267,6 +280,68 @@ test('a CSS hex escape in a URL is read as the page reads it', async () => {
   assert.equal(given[0].data.node.childNodes[0].attributes.style, 'background:url("blob:test/image/png/QUFB")');
 });
 
+test('scrubbing to the end shows the events at the very end, as the text an editor settled to', async () => {
+  const pauses = [];
+  await play([{ type: 4, timestamp: 0, data: { href: 'https://app.test/', width: 800, height: 600 } }], { totalTime: 5050, pauses });
+  const seek = lastParts.get('.replay-seek');
+  // As <input type=range step=100> does: a value snaps down to a step, within max.
+  seek.step = '100';
+  let value = '0';
+  Object.defineProperty(seek, 'value', {
+    get: () => value,
+    set: (v) => {
+      value = String(Math.floor(Math.min(Number(v), Number(seek.max)) / 100) * 100);
+    },
+  });
+  for (const at of ['2500', '5049', '5050', '9000']) {
+    seek.value = at;
+    seek.listeners.input();
+  }
+  // The end snaps to 5000; rrweb applies the events before the time paused
+  // at, so the end is paused past the last.
+  assert.deepEqual(pauses.slice(-4), [2500, 5051, 5051, 5051]);
+  // The start is the start.
+  seek.value = '0';
+  seek.listeners.input();
+  assert.equal(pauses.at(-1), 0);
+});
+
+test('a replay that starts after the recording: the slider counts from the recording, the end is still the end', async () => {
+  const pauses = [];
+  await play([{ type: 4, timestamp: 1000, data: { href: 'https://app.test/', width: 800, height: 600 } }], {
+    startTime: 1000,
+    totalTime: 5050,
+    pauses,
+  });
+  const seek = lastParts.get('.replay-seek');
+  assert.equal(seek.max, '6050', 'the recording\'s length');
+  seek.step = '100';
+  let value = '0';
+  Object.defineProperty(seek, 'value', {
+    get: () => value,
+    set: (v) => {
+      value = String(Math.floor(Math.min(Number(v), Number(seek.max)) / 100) * 100);
+    },
+  });
+  for (const at of ['2500', '6049', '0']) {
+    seek.value = at;
+    seek.listeners.input();
+  }
+  // 2.5 s into the recording is 1.5 s into the replay; the end snaps to
+  // 6000 and is the end; the start, before the replay, is its start.
+  assert.deepEqual(pauses.slice(-3), [1500, 5051, 0]);
+});
+
+test('in a replay shorter than a step, the start of the slider is still the start', async () => {
+  const pauses = [];
+  await play([{ type: 4, timestamp: 0, data: { href: 'https://app.test/', width: 800, height: 600 } }], { totalTime: 60, pauses });
+  const seek = lastParts.get('.replay-seek');
+  seek.step = '100';
+  seek.value = '0';
+  seek.listeners.input();
+  assert.equal(pauses.at(-1), 0);
+});
+
 test('a stage the report shaped keeps its height: the page is scaled to fit inside it', async () => {
   const meta = { type: 4, data: { href: 'https://app.test/', width: 1280, height: 600 }, timestamp: 1 };
   const shaped = { style: { aspectRatio: '1280 / 700' }, clientWidth: 640, clientHeight: 350, querySelector: () => null, append() {} };
@@ -330,4 +405,14 @@ test('the speed button steps through 1×, 2×, 4× and 8×, then back to 1×', a
     ['1', '1×', 'Playback speed 1×, click to change'],
   ]);
   assert.deepEqual(hooks.replayer.configs, [{ speed: 2 }, { speed: 4 }, { speed: 8 }, { speed: 1 }]);
+});
+
+test('without rrweb, the replay says it could not be played instead of loading for ever', () => {
+  const status = { textContent: 'Loading the replay…' };
+  const panel = { querySelector: (selector) => (selector === '.replay-status' ? status : null) };
+  const context = vm.createContext({
+    document: { getElementById: (id) => ({ replay: panel, 'replay-events': { textContent: '' } })[id] ?? null },
+  });
+  vm.runInContext(SOURCE, context);
+  assert.equal(status.textContent, 'The replay could not be played.');
 });

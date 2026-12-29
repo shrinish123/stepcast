@@ -99,7 +99,14 @@
    */
   const secretPlaces = Array.isArray(previous?.secretPlaces) ? previous.secretPlaces : [];
   const REPLACE_WINDOW_MS = 1000;
-  const MAX_KEPT = 64;
+  /**
+   * Secret fields watched at once: every one a page has, in practice (a page
+   * with more than this many is a loop). The fields the page dropped are let
+   * go of as they are found.
+   */
+  const MAX_FIELDS = 4096;
+  /** Places noted at once: each counts for REPLACE_WINDOW_MS only. */
+  const MAX_PLACES = 64;
 
   // A name cut short ends at a word, with an ellipsis, never mid-word.
   const clip = (text, max = MAX_NAME) => {
@@ -217,6 +224,13 @@
       // A chain this long is no page's: count it as marked.
       if (hops === 64) return true;
       if (node.closest?.(MASK)) return true;
+      // What a shadow root shows in a <slot> is the host's: a marked slot,
+      // or one in a marked element, masks it.
+      const slot = assignedSlot(node);
+      if (slot) {
+        node = slot;
+        continue;
+      }
       // A shadow root, told by its node type, which works for the parent
       // frame's nodes too (instanceof does not) and which a document's
       // elements cannot stand in for, as they can for its `host`
@@ -237,6 +251,17 @@
     return false;
   }
 
+  /**
+   * The <slot> that `node`, or the element it is in, is shown in: only a
+   * child of a shadow host (with an open root) has one.
+   */
+  function assignedSlot(node) {
+    for (let at = node; at; at = at.parentElement) {
+      if (at.assignedSlot) return at.assignedSlot;
+    }
+    return null;
+  }
+
   /** Whether a marked element is inside `el` (not looking into shadow roots). */
   function holdsMask(el) {
     if (mode.showSecrets) return false;
@@ -248,10 +273,43 @@
     return isMasked(el) || holdsMask(el);
   }
 
+  /**
+   * Whether text that could name `el` is marked: it is marked or in a marked
+   * element, it holds a mark (a field's own text is no name), or one of its
+   * labels or labelling elements touches one.
+   */
+  function nameTouchesMask(el) {
+    if (mode.showSecrets) return false;
+    if (isMasked(el) || (!isField(el) && holdsMask(el))) return true;
+    const root = el.getRootNode?.();
+    const labelling = attr(el, 'aria-labelledby')
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((id) => root?.getElementById?.(id));
+    const labels = FORM_CONTROL.has(el.tagName) ? [...(el.labels ?? [])] : [];
+    return [...labelling, ...labels].some((labelElement) => Boolean(labelElement) && touchesMask(labelElement));
+  }
+
+  /**
+   * Whether the copy of this file in the frame `el` belongs to noted it
+   * secret. content/steps.js runs in every frame, but the replay records
+   * same-origin frames from the top one, whose copy is another: a frame's
+   * window, read from this world, holds that frame's copy. Only its WeakSet
+   * is asked (a page's object is no WeakSet, and could only mask more).
+   */
+  function secretInItsFrame(el) {
+    try {
+      const own = el.ownerDocument?.defaultView?.__stepcastFields;
+      return Boolean(own) && own.secretOnce !== secretOnce && WeakSet.prototype.has.call(own.secretOnce, el);
+    } catch {
+      return false;
+    }
+  }
+
   /** Whether what is typed into the field `el` is secret; once it is, it stays so. */
   function isSecretField(el) {
     if (mode.showSecrets) return false;
-    if (secretOnce.has(el)) return true;
+    if (secretOnce.has(el) || secretInItsFrame(el)) return true;
     const secret = looksSecret(el);
     if (secret) markSecret(el);
     return secret;
@@ -291,7 +349,7 @@
       for (const node of removed) {
         if (node === field || node.contains?.(field)) {
           secretPlaces.push({ place: new WeakRef(target), at: now });
-          if (secretPlaces.length > MAX_KEPT) secretPlaces.shift();
+          if (secretPlaces.length > MAX_PLACES) secretPlaces.shift();
           break;
         }
       }
@@ -367,7 +425,11 @@
   function markSecret(el) {
     if (!secretOnce.has(el)) {
       secretFields.push(new WeakRef(el));
-      if (secretFields.length > MAX_KEPT) secretFields.shift();
+      if (secretFields.length > MAX_FIELDS) {
+        // The fields the page dropped go first; past that, the oldest.
+        const live = secretFields.filter((ref) => ref.deref());
+        secretFields.splice(0, secretFields.length, ...live.slice(-MAX_FIELDS));
+      }
     }
     secretOnce.add(el);
     for (const key of nameKeys(el)) secretNames.set(key, new WeakRef(el));
@@ -407,6 +469,7 @@
     isMasked,
     holdsMask,
     touchesMask,
+    nameTouchesMask,
     isSecretField,
     isSecretValue,
     isSecretEditor,

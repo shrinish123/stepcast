@@ -130,7 +130,7 @@ function fakeRuntime(id = 'extension-id') {
  * `performance` and `navigation` stand for the page's navigation timing and
  * Navigation API; without them the page reports no page change.
  */
-function loadPage({ fields = true, frame = false, performance, navigation, showSecrets = false } = {}) {
+function loadPage({ fields = true, frame = false, performance, navigation, showSecrets = false, MutationObserver } = {}) {
   const document = { ...eventTarget(), visibilityState: 'visible' };
   const window = eventTarget();
   window.top = frame ? eventTarget() : window;
@@ -192,6 +192,7 @@ function loadPage({ fields = true, frame = false, performance, navigation, showS
     WeakRef,
     ...(performance ? { performance } : {}),
     ...(navigation ? { navigation } : {}),
+    ...(MutationObserver ? { MutationObserver } : {}),
   });
   page.inject({ showSecrets });
   return page;
@@ -1090,6 +1091,24 @@ test('a field with no name or id put where a secret field was removed is secret,
   assert.equal(page.sent[0].value, '[redacted]');
 });
 
+test('a secret field swapped out is found among more than a few dozen others', () => {
+  const page = loadPage();
+  const wrap = new FakeElement('div');
+  wrap.contains = (node) => node.parentElement === wrap;
+  const old = new FakeElement('input', { parent: wrap, attrs: { type: 'password' }, props: { value: '' } });
+  page.fire('focusin', old);
+  // A page with many secret fields noted after it (a long form, a list of keys).
+  for (let k = 0; k < 200; k += 1) {
+    page.fire('focusin', new FakeElement('input', { attrs: { type: 'password', name: `pin${k}` }, props: { value: '' } }));
+  }
+  old.isConnected = false;
+  page.now = 1_000;
+  page.context.__stepcastFields.noteRemoved(wrap, [old]);
+  const swapped = new FakeElement('input', { parent: wrap, attrs: { type: 'text' }, props: { value: 'PWSWAP_many' } });
+  page.fire('change', swapped);
+  assert.equal(page.sent.at(-1).value, '[redacted]');
+});
+
 test('a password field in a shadow root, shown as text before anything is typed, stays secret', () => {
   const page = loadPage();
   const root = new FakeShadowRoot(new FakeElement('pw-field'));
@@ -1780,6 +1799,153 @@ test('a long label is read whole for secrets: a cut for showing never hides "pas
       assert.ok(Array.from(name).length <= 80, name);
       assert.ok(name.endsWith('…'), name);
     }
+  }
+});
+
+test('a select, a date, a time or a color field marked when it got focus is redacted, and noted secret, after the mark is gone', () => {
+  for (const [tag, attrs, value] of [
+    ['select', { name: 'assignee' }, 'u1'],
+    ['input', { type: 'date', name: 'dob' }, '1990-01-01'],
+    ['input', { type: 'time', name: 'at' }, '09:30'],
+    ['input', { type: 'color', name: 'shade' }, '#ff0000'],
+  ]) {
+    const page = loadPage();
+    const panel = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
+    const option = new FakeElement('option', { props: { label: 'Sam Jones' } });
+    const field = new FakeElement(tag, { attrs, parent: panel, props: { value, selectedOptions: [option] } });
+    page.fire('focusin', field);
+    delete panel.attrs['data-stepcast-mask'];
+    page.fire('change', field);
+    assert.equal(page.sent.at(-1).value, '[redacted]', JSON.stringify(attrs));
+    assert.equal(page.context.__stepcastFields.isSecretValue(field), true, `${JSON.stringify(attrs)} for the replay`);
+  }
+});
+
+test('a step is not named by label text that was marked when its element got focus', () => {
+  const page = loadPage();
+  const panel = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
+  const label = new FakeElement('label', { text: 'Salary of Sam Jones', parent: panel });
+  const field = new FakeElement('input', { attrs: { name: 'f1' }, props: { value: '', labels: [label] } });
+  page.fire('focusin', field);
+  // The page takes the mark away before the change.
+  delete panel.attrs['data-stepcast-mask'];
+  field.value = '9000';
+  page.fire('input', field);
+  page.fire('change', field);
+  assert.equal(page.sent.at(-1).element.name, '');
+  // A label marked by aria-labelledby, and a select's label.
+  const marked = new FakeElement('span', { text: 'Sam Jones', attrs: { 'data-stepcast-mask': '' } });
+  const select = new FakeElement('select', { attrs: { 'aria-labelledby': 'who', name: 'pick' }, props: { value: 'a', selectedOptions: [] } });
+  select.getRootNode = () => ({ getElementById: (id) => (id === 'who' ? marked : null) });
+  page.fire('focusin', select);
+  delete marked.attrs['data-stepcast-mask'];
+  page.fire('change', select);
+  assert.equal(page.sent.at(-1).element.name, '');
+  // Label text that was not marked at focus still names.
+  const plainLabel = new FakeElement('label', { text: 'Title' });
+  const title = new FakeElement('input', { attrs: { name: 't' }, props: { value: '', labels: [plainLabel] } });
+  page.fire('focusin', title);
+  title.value = 'Plan';
+  page.fire('input', title);
+  page.fire('change', title);
+  assert.equal(page.sent.at(-1).element.name, 'Title');
+});
+
+test('content shown in a marked slot is masked, and so is a field in it', () => {
+  const page = loadPage();
+  const host = new FakeElement('x-card');
+  const root = new FakeShadowRoot(host);
+  const slot = new FakeElement('slot', { attrs: { 'data-stepcast-mask': '' }, parent: root });
+  const wrapper = new FakeElement('div', { parent: host, props: { assignedSlot: slot } });
+  const field = new FakeElement('input', { attrs: { name: 'title' }, parent: wrapper, props: { value: 'slotted' } });
+  page.fire('change', field);
+  assert.equal(page.sent.at(-1).value, '[redacted]');
+  const fields = page.context.__stepcastFields;
+  assert.equal(fields.isMasked(field), true);
+  const other = new FakeElement('slot', { attrs: { name: 'footer' }, parent: root });
+  const plain = new FakeElement('div', { parent: host, props: { assignedSlot: other } });
+  assert.equal(fields.isMasked(new FakeElement('span', { parent: plain })), false, 'an unmarked slot masks nothing');
+});
+
+/** A MutationObserver that hands over only the records a test gives it. */
+class FakeMutationObserver {
+  static all = [];
+  constructor(callback) {
+    this.callback = callback;
+    this.records = [];
+    this.targets = [];
+    FakeMutationObserver.all.push(this);
+  }
+
+  observe(target, options) {
+    this.targets.push({ target, options });
+  }
+
+  disconnect() {
+    this.targets = [];
+  }
+
+  takeRecords() {
+    const records = this.records;
+    this.records = [];
+    return records;
+  }
+}
+
+test('an editor is searched for a mark at its first keystroke and after a change of its elements, not at every keystroke', () => {
+  FakeMutationObserver.all = [];
+  const page = loadPage({ MutationObserver: FakeMutationObserver });
+  const box = editor('', { 'aria-label': 'Message' });
+  let searches = 0;
+  let chip = null;
+  box.querySelector = (selector) => {
+    if (selector === '[data-stepcast-mask]') searches += 1;
+    return selector === '[data-stepcast-mask]' ? chip : null;
+  };
+  for (const text of ['h', 'he', 'hel', 'hell', 'hello']) {
+    box.textContent = text;
+    page.fire('input', box);
+  }
+  assert.equal(searches, 1, 'typing into a text node changes no element');
+  const watcher = FakeMutationObserver.all.find((observer) => observer.targets.some(({ target }) => target === box));
+  assert.ok(watcher, 'the editor is watched while typed in');
+  assert.deepEqual([...watcher.targets[0].options.attributeFilter], ['data-stepcast-mask']);
+  // A new paragraph, handed to the callback: searched again, still plain.
+  watcher.callback([{ type: 'childList' }]);
+  box.textContent = 'hello ';
+  page.fire('input', box);
+  assert.equal(searches, 2);
+  // The page adds a marked mention chip, a record not yet handed over:
+  // the next keystroke takes it and searches again.
+  chip = new FakeElement('span', { text: 'Sam', parent: box, attrs: { 'data-stepcast-mask': '' } });
+  watcher.records.push({ type: 'childList' });
+  box.textContent = 'hello Sam!';
+  page.fire('input', box);
+  assert.equal(searches, 3);
+  page.fire('keydown', box, { key: 'Enter' });
+  page.fire('focusout', box);
+  assert.deepEqual(page.sent.map((m) => m.value), ['[redacted]']);
+  assert.deepEqual(watcher.targets, [], 'no longer watched once reported');
+});
+
+test('a field whose hints hold key, keys, seed or wallet is secret, as SSH, deploy and wallet fields are', () => {
+  const secret = [
+    { 'aria-label': 'SSH key' },
+    { name: 'deploy_key' },
+    { placeholder: 'GPG key' },
+    { 'aria-label': 'Wi-Fi key' },
+    { name: 'sessionKey' },
+    { name: 'wallet' },
+    { 'aria-label': 'Wallet name' },
+    { name: 'api_key' },
+    { 'aria-label': 'Seed phrase' },
+    { name: 'keys' },
+    { name: 'seed' },
+  ];
+  for (const attrs of secret) {
+    const page = loadPage();
+    page.fire('change', new FakeElement('input', { attrs, props: { value: 'abc' } }));
+    assert.equal(page.sent[0].value, '[redacted]', JSON.stringify(attrs));
   }
 });
 
