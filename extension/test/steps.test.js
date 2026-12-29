@@ -2414,7 +2414,7 @@ test('a field since cleared still counts, typed or written by a password manager
 
 test('the boxes of a code typed a character each stand for one value', () => {
   const { page, fields } = typedPage('');
-  const boxes = ['4', '8', '2', '1'].map((value) => el('input', { attrs: { type: 'text', maxlength: '1' }, props: { value } }));
+  const boxes = ['4', '8', '2', '1'].map((value) => el('input', { attrs: { type: 'text', maxlength: '1', inputmode: 'numeric' }, props: { value } }));
   fields.splice(0, 1, ...boxes);
   page.inject();
   assert.equal(clicked(page, () => el('button', { text: 'Code 4821' })), '|');
@@ -2517,23 +2517,35 @@ test('a value its own input step shows is not looked for: names that hold it are
   }
 });
 
-test('a name field is looked for by each of its words', () => {
-  for (const attrs of [{ type: 'text', autocomplete: 'name' }, { type: 'text', autocomplete: 'given-name' }, { type: 'text', name: 'full_name' }]) {
-    assert.equal(said('Priya Sharma', 'Hi, Priya', { attrs }), '', JSON.stringify(attrs));
-    assert.equal(said('Priya Sharma', 'Sharma, Priya', { attrs }), '');
-    assert.equal(said('Priya Sharma', 'Priyanka shoes', { attrs }), 'Priyanka shoes');
+test('a name, an email address, a phone number and bare digits are shown in their input step, so kept', () => {
+  for (const [attrs, value, text] of [
+    [{ type: 'text', autocomplete: 'name' }, 'Priya Sharma', 'Hi, Priya Sharma'],
+    [{ type: 'email' }, 'priya.s@example.com', 'Account of priya.s@example.com'],
+    [{ type: 'tel' }, '98765 43210', 'Call 98765 43210'],
+    [{ type: 'text' }, '234123412346', 'Order 234123412346'],
+    [{ type: 'text' }, 'ABCDE1234F', 'Flat ABCDE1234F'],
+  ]) {
+    assert.equal(said(value, text, { attrs }), text);
   }
 });
 
-test('an email address is looked for by its local part and its squashed form, a phone number by its digits', () => {
-  const email = { type: 'email' };
-  assert.equal(said('priya.s@example.com', 'Account of priya.s', { attrs: email }), '');
-  assert.equal(said('priyasharma@example.com', 'priyasharma-example-com', { attrs: email }), '');
-  assert.equal(said('priya@example.com', 'Email preferences', { attrs: email }), 'Email preferences');
-  // Typed in a field of another kind, it is hidden by its shape.
-  assert.equal(said('priya@example.com', 'Signed in as priya'), '');
-  assert.equal(said('98765 43210', 'Call +91 98765-43210', { attrs: { type: 'tel' } }), '');
-  assert.equal(said('98765 43210', 'Sale 2026', { attrs: { type: 'tel' } }), 'Sale 2026');
+test('what the host masks in any field is looked for, the masked part only', () => {
+  const textarea = { type: 'textarea' };
+  for (const [value, secret] of [
+    ['4111 1111 1111 1111', '4111111111111111'],
+    ['my card 4111 1111 1111 1111 thanks', 'Card ending 1111'],
+    ['use ghp_abcdefghijklmnopqrstuvwxyz012345 today', 'ghp_abcdefghij'],
+    ['password: hunter2secret', 'Copy hunter2secret'],
+    ['the password is hunter2secret', 'hunter2secret'],
+    ['otp is 482913', 'Code 482913'],
+    ['aadhaar 2341 2341 2346', '2341 2341 2346'],
+    ['PAN ABCDE1234F', 'ABCDE1234F'],
+    ['Bearer abcdefgh12345678', 'abcdefgh12345678'],
+  ]) {
+    assert.equal(said(value, secret, { attrs: textarea }), '', value);
+  }
+  assert.equal(said('use ghp_abcdefghijklmnopqrstuvwxyz012345 today', 'Today', { attrs: textarea }), 'Today');
+  assert.equal(said('password: hunter2secret', 'Password help', { attrs: textarea }), 'Password help');
 });
 
 test("a sign-in form's own words are not the password that holds them", () => {
@@ -2569,21 +2581,11 @@ test('hidden values are handed to the worker as the page goes, and taken from it
   const { page } = typedPage('violet harbor', { type: 'password' });
   page.window.dispatch('pagehide', { isTrusted: true });
   const carried = page.sent.find((message) => message.stepcast === 'typed');
-  assert.deepEqual(JSON.parse(JSON.stringify(carried.values)), [['secret', 'violet harbor']]);
+  assert.deepEqual(JSON.parse(JSON.stringify(carried.values)), ['violet harbor']);
   const next = loadPage({ performance: { timeOrigin: 1, getEntriesByType: () => [] } });
   next.runtime.reply = { recording: true, typed: carried.values };
   await tick();
   assert.equal(clicked(next, () => el('button', { text: 'Continue as violet harbor' })), '|');
-});
-
-test('a value shaped like a secret is one, wherever it is typed', () => {
-  for (const [value, text] of [
-    ['4111 1111 1111 1111', 'Card 1111'],
-    ['ghp_abcdefghijklmnopqrstuvwxyz012345', 'ghp_abcdef'],
-  ]) {
-    const { page } = typedPage(value);
-    assert.equal(clicked(page, () => el('button', { text })), '|', value);
-  }
 });
 
 test('a password, a one-time code and a card field are secret fields', () => {

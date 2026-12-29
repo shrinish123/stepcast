@@ -132,15 +132,16 @@
     return '';
   }
 
-  // A step never says what the recording hides: a password, a code, a card,
-  // a token, and an email address, phone number or person's name. A page
-  // copies what is typed into captions, attributes and previews, which no
-  // rule about where a name comes from can tell from its own words, so such a
-  // value is kept here and a step's strings are compared with it. Any other
-  // value (a search, a comment) is in its own input step for all to read,
-  // and is not looked for. Values are kept as they are typed (and as fields
-  // come into the page), for the recording's life: the next page of the tab
-  // is given them by the worker. They are never sent to the host.
+  // A step never says what its field's input step masks: the value of a field
+  // that is secret (content/fields.js), and what the host masks in any other
+  // by its shape. A page copies what is typed into captions, attributes and
+  // previews, which no rule about where a name comes from can tell from its
+  // own words, so such a value is kept here and a step's strings are compared
+  // with it. Anything an input step shows (a search, a comment, a name, an
+  // email address) is there for all to read, and is not looked for. Values
+  // are kept as they are typed (and as fields come into the page), for the
+  // recording's life: the next page of the tab is given them by the worker.
+  // They are never sent to the host.
 
   /** The shortest value looked for. */
   const MIN_TYPED = 3;
@@ -158,22 +159,26 @@
     'button', 'submit', 'reset', 'checkbox', 'radio', 'hidden', 'image', 'range', 'color', 'file',
     'date', 'time', 'datetime-local', 'month', 'week',
   ]);
-  /** Values the host redacts by their shape (src/redact/rules.rs), and ones written as a key with a secret. */
-  const SECRET_SHAPE =
-    /eyJ[\w-]{5,}\.[\w-]*\.[\w-]{5,}|(^|\W)((sk|pk|rk)[-_](live|test|proj|ant)[-_]|gh[pousr]_|github_pat_|xox[abpers]-|xapp-|glpat-|npm_|hf_|whsec_|AKIA|ASIA|AIza|SG\.)[\w-]{8,}|-----BEGIN |^\s*(bearer|basic|token|bot)\s+\S{8,}|^\s*[A-Z]{5}\d{4}[A-Z]\s*$|\b(password|passwd|pwd|secret|token|api[\s_-]?key|otp|pin)\s*([:=]|\sis\s)\s*\S{3,}/i;
-  const EMAIL = /^\s*[^\s@]+@[^\s@]+\.[^\s@]+\s*$/;
+  /**
+   * What the host masks in the value of any field (src/redact/rules.rs), each
+   * match's first group being the secret: a token by its own shape, and a
+   * value written after the word that says what it is.
+   */
+  const MASKED_SHAPES = [
+    /(eyJ[\w-]{5,}\.[\w-]*\.[\w-]{5,})/g,
+    /((?:(?:sk|pk|rk)_(?:live|test)_|sk-(?:proj-|ant-)?|gh[pousr]_|github_pat_|xox[abpers]-|xapp-|glpat-|npm_|hf_|whsec_|ya29\.|GOCSPX-|sbp_|SG\.)[\w.+/=-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[\w-]{35})/g,
+    /(?:Bearer|bearer|BEARER|Basic|Token|Bot)\s+([\w.~+/=-]{8,})/g,
+    /(-----BEGIN [A-Z ]*PRIVATE KEY[\s\S]*)/g,
+    /\b(?:password|passwd|pwd|secret|token|api[\s_-]?key|pin)\b\s*(?:[:=]|\sis\s)\s*(\S{3,})/gi,
+    /\b(?:otp|one[- ]time (?:password|passcode|code|pin)|verification code|security code|login code|auth(?:entication)? code|upi pin|m-?pin)(?:\s+(?:is|was))?\s*[:=#-]?\s*(\d{4,8})\b/gi,
+    /\b[Aa]adhaa?r(?:\s+(?:no|number|num|card|uid))?\.?\s*[:#-]?\s*(\d{4}[ -]?\d{4}[ -]?\d{4})\b/g,
+    /\b(?:PAN|Pan|pan)(?:\s+(?:no|number|card))?\.?\s*[:#-]?\s*([A-Z]{5}\d{4}[A-Z])\b/g,
+  ];
   /** Words of a sign-in form's own, which a password often holds too. */
   const UI_WORDS = /\b(password|passcode|log ?in|sign ?(in|up)|show|hide|forgot|reset|remember|continue|account|email|e-mail|username|submit|confirm|change|verify|search|phone|card|google|apple|facebook)\b/g;
-  /** A field for a person's name, by its autocomplete, name or id. */
-  const NAME_AUTOCOMPLETE = /(^|\s)(name|given-name|additional-name|family-name|nickname)(\s|$)/i;
-  const NAME_FIELD = /^(your[-_]?)?((full|first|last|middle|given|family|sur|display)[-_]?)?name$/i;
 
-  /** A card number (13 to 19 digits that pass the Luhn check) or a 12-digit id. */
-  function secretNumber(text) {
-    if (!/^[\d\s-]+$/.test(text)) return false;
-    const digits = text.replace(/\D/g, '');
-    if (digits.length === 12) return true;
-    if (digits.length < 13 || digits.length > 19) return false;
+  /** Whether `digits` pass the Luhn check, as a card number does. */
+  function luhn(digits) {
     let sum = 0;
     for (let i = 0; i < digits.length; i += 1) {
       const digit = Number(digits[digits.length - 1 - i]) * (i % 2 === 0 ? 1 : 2);
@@ -182,23 +187,15 @@
     return sum % 10 === 0;
   }
 
-  /** Why a value is hidden by what it is, or null. */
-  function shapeKind(text) {
-    if (SECRET_SHAPE.test(text) || secretNumber(text)) return 'secret';
-    if (EMAIL.test(text)) return 'email';
-    const digits = text.replace(/\D/g, '').length;
-    const phone = /^\s*\+?[\d\s().-]+$/.test(text) && !/^\s*\d{4}-\d\d-\d\d/.test(text) && digits >= 7 && digits <= 15;
-    return phone ? 'phone' : null;
-  }
-
-  /** Why the field `el` hides what is typed in it, or null when its values say. */
-  function fieldKind(el) {
-    if (inputType(el) === 'password' || attr(el, 'maxlength') === '1' || fields.isSecretField(el)) return 'secret';
-    const autocomplete = attr(el, 'autocomplete');
-    if (inputType(el) === 'email' || /\bemail\b/i.test(autocomplete)) return 'email';
-    if (inputType(el) === 'tel' || /\btel\b/i.test(autocomplete)) return 'phone';
-    if (NAME_AUTOCOMPLETE.test(autocomplete) || NAME_FIELD.test(attr(el, 'name')) || NAME_FIELD.test(attr(el, 'id'))) return 'name';
-    return null;
+  /** The parts of an ordinary field's text that its input step masks. */
+  function maskedParts(text) {
+    // A recording with redaction off masks nothing.
+    if (fields.mode?.showSecrets) return [];
+    const parts = MASKED_SHAPES.flatMap((shape) => [...text.matchAll(shape)].map((match) => match[1]));
+    for (const [number] of text.matchAll(/\b\d(?:[ -]?\d){12,18}\b/g)) {
+      if (luhn(number.replace(/\D/g, ''))) parts.push(number);
+    }
+    return parts;
   }
 
   /** Text in one case, with its spaces as one each. */
@@ -210,34 +207,34 @@
   const current = new Set();
   const past = new Map();
   const fieldState = new WeakMap();
-  const fieldKinds = new WeakMap();
+  const secretField = new WeakMap();
   /** The boxes of a code typed a character each, which stand for one value. */
   let codeBoxes = [];
   const code = {};
 
-  const compared = (text, kind) => ({ flat: flat(text), squashed: squash(text), kind });
+  const compared = (text) => ({ flat: flat(text), squashed: squash(text) });
 
-  function keepPast(value) {
-    if (!value) return;
-    const key = `${value.kind} ${value.flat}`;
-    past.delete(key);
-    past.set(key, value);
-    if (past.size > MAX_PAST_VALUES) past.delete(past.keys().next().value);
+  function keepPast(values) {
+    for (const value of values) {
+      past.delete(value.flat);
+      past.set(value.flat, value);
+      if (past.size > MAX_PAST_VALUES) past.delete(past.keys().next().value);
+    }
   }
 
-  /** Keeps `text` as what `field` holds now; `kindOfField()` says why the field hides it, if it does. */
-  function keepValue(field, text, kindOfField) {
+  /** Keeps `text` as what `field` holds now; `isSecret()` says whether the whole of it is masked. */
+  function keepValue(field, text, isSecret) {
     if (typeof text !== 'string') return;
     const raw = text.slice(0, MAX_TYPED_LENGTH);
     let state = fieldState.get(field);
     if (state && current.has(state) && raw === state.raw) return;
     if (!raw && !state) return;
     // Asked once, as it reads the field's labels.
-    if (!fieldKinds.has(field)) fieldKinds.set(field, kindOfField());
-    const kind = fieldKinds.get(field) ?? shapeKind(raw);
+    if (!secretField.has(field)) secretField.set(field, isSecret());
+    const hidden = secretField.get(field) ? [raw].filter(Boolean) : maskedParts(raw);
     if (!state) {
-      if (!kind || !raw) return;
-      state = { el: field === code ? null : new WeakRef(field), raw: '', value: null, deleting: false };
+      if (hidden.length === 0) return;
+      state = { el: field === code ? null : new WeakRef(field), raw: '', values: [], deleting: false };
       fieldState.set(field, state);
       // A page that draws its fields anew, over and over, is pruned as it goes.
       if (current.size >= MAX_CARRIED) dropGone();
@@ -246,12 +243,11 @@
     // cut back, replaced or cleared is kept too.
     if (!raw.startsWith(state.raw)) {
       const deleting = state.raw.startsWith(raw);
-      if (!(deleting && state.deleting)) keepPast(state.value);
+      if (!(deleting && state.deleting)) keepPast(state.values);
       state.deleting = deleting;
     } else state.deleting = false;
-    if (!kind) keepPast(state.value);
     state.raw = raw;
-    state.value = raw && kind ? compared(raw, kind) : null;
+    state.values = hidden.map(compared);
     current.add(state);
   }
 
@@ -260,9 +256,9 @@
     for (const state of current) {
       const el = state.el?.deref();
       if (state.el && (!el || el.isConnected === false)) {
-        keepPast(state.value);
+        keepPast(state.values);
         state.raw = '';
-        state.value = null;
+        state.values = [];
         current.delete(state);
       }
     }
@@ -272,18 +268,18 @@
   function noteValue(el) {
     const host = editingHost(el);
     if (host) {
-      keepValue(host, host.textContent ?? '', () => (isSecretEditor(host) ? 'secret' : null));
+      keepValue(host, host.textContent ?? '', () => isSecretEditor(host));
       return;
     }
     const tag = el?.tagName;
     if (tag !== 'TEXTAREA' && (tag !== 'INPUT' || NOT_TYPED.has(inputType(el)))) return;
     // A password field a button turned into text, or one the page marked since.
-    if (fields.secretOnce?.has(el)) fieldKinds.set(el, 'secret');
-    keepValue(el, el.value, () => fieldKind(el));
-    if (attr(el, 'maxlength') !== '1') return;
+    if (fields.secretOnce?.has(el)) secretField.set(el, true);
+    keepValue(el, el.value, () => fields.isSecretField(el));
+    if (attr(el, 'maxlength') !== '1' || !secretField.get(el)) return;
     codeBoxes = codeBoxes.filter((box) => box.deref()?.isConnected);
     if (!codeBoxes.some((box) => box.deref() === el)) codeBoxes.push(new WeakRef(el));
-    keepValue(code, codeBoxes.map((box) => box.deref().value).join(''), () => 'secret');
+    keepValue(code, codeBoxes.map((box) => box.deref().value).join(''), () => true);
   }
 
   /** The shadow roots searched for fields. */
@@ -333,47 +329,27 @@
     if (focused) noteValue(focused.el);
     dropGone();
     const values = [...past.values()];
-    for (const { value } of current) if (value) values.push(value);
+    for (const state of current) values.push(...state.values);
     return values.filter((value) => value.flat.length >= MIN_TYPED);
   }
 
   /** Tells the worker what the next page of the tab must not say either. */
   function carryHidden() {
     const values = hiddenValues().slice(-MAX_CARRIED);
-    if (values.length > 0) post({ stepcast: 'typed', values: values.map(({ kind, flat: value }) => [kind, value]) });
+    if (values.length > 0) post({ stepcast: 'typed', values: values.map((value) => value.flat) });
   }
 
   /** Takes what the worker carried from the pages before. */
   function takeCarried(values) {
-    if (!Array.isArray(values)) return;
-    for (const [kind, value] of values) if (typeof value === 'string') keepPast(compared(value, kind));
-  }
-
-  const isWord = (character) => /[\p{L}\p{N}]/u.test(character ?? '');
-
-  /** Whether `text` holds `word` with no letter or digit against it. */
-  function holdsWord(text, word) {
-    for (let at = text.indexOf(word); at !== -1; at = text.indexOf(word, at + 1)) {
-      if (!isWord(text[at - 1]) && !isWord(text[at + word.length])) return true;
-    }
-    return false;
+    if (Array.isArray(values)) keepPast(values.filter((value) => typeof value === 'string').map(compared));
   }
 
   /** Whether `text` holds `value`, or enough of it, however the page split or restyled it. */
   function repeats(text, value) {
-    // A name is looked for by each of its words.
-    if (value.kind === 'name') {
-      return holdsWord(text, value.flat) || value.flat.split(' ').some((word) => word.length >= MIN_TYPED && holdsWord(text, word));
-    }
-    if (value.kind === 'email') {
-      const local = value.flat.split('@')[0];
-      if (local.length >= MIN_TYPED && holdsWord(text, local)) return true;
-    }
     // A sign-in form's own words are not the password that holds them.
     const segments = text.replace(UI_WORDS, '|').split('|').map(squash);
     const uiOnly = !squash(value.flat.replace(UI_WORDS, ''));
-    const whole = !uiOnly && (text.includes(value.flat) || (value.squashed.length >= MIN_TYPED && squash(text).includes(value.squashed)));
-    if (whole) return true;
+    if (!uiOnly && (text.includes(value.flat) || (value.squashed.length >= MIN_TYPED && squash(text).includes(value.squashed)))) return true;
     for (const part of segments) {
       for (let at = 0; at + SECRET_DIGIT_RUN <= part.length; at += 1) {
         const long = part.slice(at, at + LETTER_RUN);
@@ -381,7 +357,7 @@
         const mixed = part.slice(at, at + MIXED_RUN);
         if (mixed.length === MIXED_RUN && /\d/.test(mixed) && value.squashed.includes(mixed)) return true;
         const digits = part.slice(at, at + SECRET_DIGIT_RUN);
-        if (value.kind === 'secret' && /^\d+$/.test(digits) && value.squashed.includes(digits)) return true;
+        if (/^\d+$/.test(digits) && value.squashed.includes(digits)) return true;
       }
     }
     // Cut short, by the name's length or by the page.

@@ -2227,20 +2227,19 @@ export class Recorder {
   onTyped(tabId, values) {
     const session = this.sessions.get(tabId);
     if (!session || !Array.isArray(values)) return;
-    session.typed ??= new Map();
+    session.typed ??= new Set();
     for (const value of values) {
-      if (!Array.isArray(value) || typeof value[0] !== 'string' || typeof value[1] !== 'string') continue;
-      const key = `${value[0]} ${value[1]}`;
-      session.typed.delete(key);
-      session.typed.set(key, [value[0], value[1].slice(0, MAX_TYPED_VALUE)]);
-      if (session.typed.size > MAX_TYPED_KEPT) session.typed.delete(session.typed.keys().next().value);
+      if (typeof value !== 'string') continue;
+      session.typed.delete(value);
+      session.typed.add(value.slice(0, MAX_TYPED_VALUE));
+      if (session.typed.size > MAX_TYPED_KEPT) session.typed.delete(session.typed.values().next().value);
     }
   }
 
   /** What onTyped kept for the recording of `tabId`. */
   typedOn(tabId) {
     const typed = this.sessions.get(tabId)?.typed;
-    return typed ? [...typed.values()] : [];
+    return typed ? [...typed] : [];
   }
 
   /** A document committed in a tab (chrome.webNavigation): how it came, for the page-change step of a recorded tab's page. */
