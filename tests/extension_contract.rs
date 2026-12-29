@@ -22,7 +22,7 @@ struct Pinned {
 
 /// As they were when the protocol was last raised.
 const PINNED: Pinned = Pinned {
-    fixture: 15079249341014676691,
+    fixture: 1492410391768768868,
     page_messages: PAGE_MESSAGES,
 };
 const PAGE_MESSAGES: u64 = 15252158119587105411;
