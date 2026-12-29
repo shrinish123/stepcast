@@ -320,3 +320,12 @@ test('when the debugger is back, the requests it saw start are its again: no end
   );
   assert.equal(log.listening, false);
 });
+
+test('identical requests made together take their resource timing ends in the order they were made', () => {
+  const cut = 1_000_000;
+  const adopted = ['D1', 'D2', 'D3'].map((id, i) => ({ ...seen(id, 'slow', cut - 300 + i), cutAt: cut }));
+  // Chrome lets one through at a time: two have ended, the third is still in flight.
+  assert.equal(takeEnded(adopted, { url: 'https://a.test/slow', start: cut - 301, end: cut + 1200 })?.requestId, 'D1');
+  assert.equal(takeEnded(adopted, { url: 'https://a.test/slow', start: cut - 301, end: cut + 2700 })?.requestId, 'D2');
+  assert.deepEqual(adopted.map((request) => request.requestId), ['D3']);
+});

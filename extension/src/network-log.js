@@ -66,17 +66,24 @@ const CUT_SLACK_MS = 50;
 export function takeEnded(adopted, end) {
   const url = withoutFragment(end?.url);
   if (!Number.isFinite(end?.start)) return null;
-  let best = -1;
+  const candidates = [];
   for (let i = 0; i < adopted.length; i += 1) {
     const request = adopted[i];
     if (request.url !== url || !Number.isFinite(request.t) || end.start > request.cutAt + CUT_SLACK_MS) continue;
     // In flight at the cut-off, it ended after it: an identical request
     // that ended well before (the debugger told of its end) is another.
     if (!Number.isFinite(end.end) || end.end < request.cutAt - CUT_SLACK_MS) continue;
-    if (Math.abs(request.t - end.start) > ADOPTED_START_MS) continue;
-    if (best === -1 || Math.abs(request.t - end.start) < Math.abs(adopted[best].t - end.start)) best = i;
+    const apart = Math.abs(request.t - end.start);
+    if (apart <= ADOPTED_START_MS) candidates.push({ i, apart, t: request.t });
   }
-  return best === -1 ? null : adopted.splice(best, 1)[0];
+  if (candidates.length === 0) return null;
+  // Identical requests made together end in the order they were made
+  // (Chrome's cache lets one through at a time): of those as close in time
+  // as the closest, the oldest; ends are taken oldest first too.
+  const closest = Math.min(...candidates.map((candidate) => candidate.apart));
+  const near = candidates.filter((candidate) => candidate.apart <= closest + CUT_SLACK_MS);
+  const best = near.reduce((a, b) => (b.t < a.t ? b : a));
+  return adopted.splice(best.i, 1)[0];
 }
 
 /** chrome.webRequest resource types, as the debugger names them. */

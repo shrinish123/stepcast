@@ -2219,7 +2219,8 @@ export class Recorder {
       return;
     }
     if (!Array.isArray(ends) || !this.isCurrent(session) || !session.network) return;
-    for (const end of ends) {
+    // Oldest first, as identical requests end in the order they were made (see takeEnded).
+    for (const end of ends.filter((entry) => Number.isFinite(entry?.start)).sort((a, b) => a.start - b.start)) {
       const request = list ? takeEnded(list, end) : session.network.takeEnded(end);
       if (!request) continue;
       const t = Number.isFinite(end.end) ? Math.min(end.end, Date.now()) : Date.now();
