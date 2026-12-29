@@ -1,0 +1,8 @@
+{
+  "manifest_version": 3,
+  "name": "stepcast bench overlay",
+  "version": "1.0",
+  "description": "Puts a frame of its own into every page, as a password manager or an agent's overlay does, so Chrome refuses other extensions' debugger there (bench/tabs-e2e.js --overlay).",
+  "content_scripts": [{ "matches": ["<all_urls>"], "js": ["overlay.js"], "run_at": "document_idle" }],
+  "web_accessible_resources": [{ "resources": ["frame.html"], "matches": ["<all_urls>"] }]
+}

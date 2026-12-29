@@ -5,7 +5,12 @@
 // messages and screenshots of each tab land on that tab, that nothing typed
 // in a password field is saved, and that the report has its tab filter.
 //
-//   node bench/tabs-e2e.js --host ../target/release/stepcast [--chrome path] [--out dir] [--keep]
+//   node bench/tabs-e2e.js --host ../target/release/stepcast [--chrome path] [--out dir] [--keep] [--overlay]
+//
+// --overlay loads bench/overlay-extension too, which puts a frame of its
+// own into every page, as a password manager or an agent's "working here"
+// overlay does: Chrome then refuses stepcast's debugger, and every tab is
+// recorded without it (webRequest, the page console script, captureVisibleTab).
 //
 // Exits non-zero when a check fails. Nothing is installed for your own
 // Chrome, and ~/.stepcast is not touched: the profile and STEPCAST_HOME are
@@ -33,6 +38,7 @@ const host = resolve(flag('--host', join(HERE, '../../target/release/stepcast'))
 const chrome = flag('--chrome', process.env.CHROME ?? DEFAULT_CHROME);
 const out = resolve(flag('--out', join(tmpdir(), 'stepcast-tabs-e2e')));
 const keep = args.includes('--keep');
+const overlay = args.includes('--overlay');
 
 const failures = [];
 function check(ok, what) {
@@ -114,10 +120,11 @@ async function main() {
   );
   const server = await serve();
   const extension = resolve(HERE, '..');
+  const loaded = overlay ? `${extension},${resolve(HERE, 'overlay-extension')}` : extension;
   const { cdp, child } = await launch({
     chrome,
     profile,
-    args: ['--window-size=1280,800', `--disable-extensions-except=${extension}`, `--load-extension=${extension}`],
+    args: ['--window-size=1280,800', `--disable-extensions-except=${loaded}`, `--load-extension=${loaded}`],
     env: { ...process.env, STEPCAST_HOME: home },
   });
   try {
@@ -192,6 +199,13 @@ async function main() {
     const shotAfter = (s) => records.find((r) => r.type === 'shot' && r.wait?.step === s?.t);
     check(shotAfter(step('Continue'))?.tab === 2, "the popup click's screenshot is of tab 2");
     check(shotAfter(step('Ask'))?.tab === 3, "the new tab click's screenshot is of tab 3");
+    if (overlay) {
+      // Every tab without the debugger, from its start: Chrome refused it there.
+      for (const n of [1, 2, 3]) {
+        const mode = records.find((r) => r.type === 'capture-mode' && r.tab === n);
+        check(mode?.mode === 'no-debugger', `tab ${n} was recorded without the debugger (${mode?.reason ?? 'no capture-mode'})`);
+      }
+    }
     const switches = records.filter((r) => r.type === 'step' && r.kind === 'switch').map((r) => r.tab);
     check(switches.includes(1) && switches.length >= 2, `switching tabs made switch steps: ${JSON.stringify(switches)}`);
     check(existsSync(join(dir, 'replay-tab2.jsonl')) || existsSync(join(dir, 'replay-tab3.jsonl')), 'a followed tab has a replay of its own');
