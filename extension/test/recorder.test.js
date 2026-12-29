@@ -1891,29 +1891,161 @@ test('an event from a client Chrome cut off but kept is not recorded, and asks f
   await recorder.stopAll();
 });
 
-test('with the debugger back, the page console script stays, and its messages the debugger reported too are left out', async () => {
+test('with the debugger back, the page console script stays, and adds only what was logged while the debugger was away', async () => {
   const host = fakeHost();
   const recorder = new Recorder(host, { reattachDelayMs: 60_000 });
-  fake.attachError = new Error(REFUSED);
   await recorder.start(tab());
+  const cutAt = Date.now();
+  fake.attachError = new Error(REFUSED);
+  cutOff();
+  await until(() => modes(host).length === 1);
+  await new Promise((resolve) => setTimeout(resolve, 20));
   fake.attachError = null;
   for (const listener of fake.updated) listener(7, { status: 'complete' }, { id: 7 });
   await until(() => modes(host).length === 2);
   assert.equal(recorder.sessions.get(7).consoleArmed, true);
-  const now = Date.now();
-  const args = (value) => [{ type: 'string', value }];
-  // The debugger's report of two calls; the script reports them and one more.
-  emit('Runtime.consoleAPICalled', { type: 'log', args: args('both'), timestamp: now - 20, executionContextId: 1 });
-  emit('Runtime.consoleAPICalled', { type: 'log', args: args('again'), timestamp: now - 10, executionContextId: 1 });
-  const entry = (value, t) => ({ kind: 'console', type: 'log', args: args(value), t });
-  recorder.onPageConsole(7, [entry('both', now - 30), entry('script only', now - 15), entry('again', now - 200)], 0);
-  // The debugger reports one a moment after the script's batch came.
-  recorder.onPageConsole(7, [entry('late', now - 5)], 0);
-  emit('Runtime.consoleAPICalled', { type: 'log', args: args('late'), timestamp: now - 4, executionContextId: 1 });
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const away = cutAt + 10;
+  const after = Date.now() - 5;
+  const call = (type, args, t) => ({ kind: 'console', type, args, t });
+  const exception = (t) => ({ kind: 'exception', t, details: { text: 'Uncaught', exception: { type: 'object', subtype: 'error', description: 'Error: boom\n    at x' } } });
+  const map = [{ type: 'object', subtype: 'map', className: 'Map', description: 'Map(1)' }];
+  // Logged after the return, every kind: the debugger has them all, so none is taken from the script.
+  const kinds = [call('log', map, after), exception(after), call('group', [], after), call('groupEnd', [], after), call('trace', [], after), call('assert', [], after)];
+  // Logged while it was away: taken, but for what the debugger reported just before it went.
+  emit('Runtime.exceptionThrown', { timestamp: cutAt - 20, exceptionDetails: { text: 'Uncaught', exception: { type: 'object', subtype: 'error', className: 'Error', description: 'Error: edge\n    at y' } } });
+  emit('Runtime.consoleAPICalled', { type: 'groupEnd', args: [{ type: 'string', value: 'console.groupEnd' }], timestamp: cutAt - 10, executionContextId: 1 });
+  const edge = [
+    { kind: 'exception', t: cutAt - 15, details: { text: 'Uncaught', exception: { type: 'object', subtype: 'error', description: 'Error: edge\n    at y' } } },
+    call('groupEnd', [], cutAt - 5),
+  ];
+  recorder.onPageConsole(7, [...kinds, ...edge, call('log', [{ type: 'string', value: 'away' }], away)], 0);
   await new Promise((resolve) => setTimeout(resolve, 400));
-  const logged = host.sent.filter((m) => m.method === 'Runtime.consoleAPICalled').map((m) => m.params.args[0].value);
-  // 'again' is too far apart in time to be the same call.
-  assert.deepEqual(logged.sort(), ['again', 'again', 'both', 'late', 'script only'].sort());
+  const fromScript = host.sent.filter((m) => (m.method === 'Runtime.consoleAPICalled' || m.method === 'Runtime.exceptionThrown') && m.params.executionContextId === undefined && !m.params.timestamp);
+  assert.deepEqual(fromScript.map((m) => m.params.args?.[0]?.value ?? m.method), ['away']);
+  await recorder.stopAll();
+});
+
+test('a burst of console calls while the debugger is attached adds nothing from the page console script, nor a warning', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000 });
+  await recorder.start(tab());
+  fake.attachError = new Error(REFUSED);
+  cutOff();
+  await until(() => modes(host).length === 1);
+  fake.attachError = null;
+  for (const listener of fake.updated) listener(7, { status: 'complete' }, { id: 7 });
+  await until(() => modes(host).length === 2);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const t = Date.now();
+  const entries = Array.from({ length: 1000 }, (_, i) => ({ kind: 'console', type: 'log', args: [{ type: 'string', value: i % 2 ? 'same' : `line ${i}` }], t }));
+  for (let i = 0; i < 1000; i += 1) emit('Runtime.consoleAPICalled', { type: 'log', args: entries[i].args, timestamp: t, executionContextId: 1 });
+  const before = host.sent.length;
+  recorder.onPageConsole(7, entries.slice(0, 500), 0);
+  recorder.onPageConsole(7, entries.slice(500), 1800);
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.equal(host.sent.length, before);
+  await recorder.stopAll();
+  assert.equal(host.sent.some((m) => /logged too fast/.test(JSON.stringify(m.params ?? {}))), false);
+});
+
+test('a stop sends what the page console script sent last and was held to be matched', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000 });
+  await recorder.start(tab());
+  fake.attachError = new Error(REFUSED);
+  cutOff();
+  await until(() => modes(host).length === 1);
+  const away = Date.now();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  fake.attachError = null;
+  for (const listener of fake.updated) listener(7, { status: 'complete' }, { id: 7 });
+  await until(() => modes(host).length === 2);
+  recorder.onPageConsole(7, [{ kind: 'console', type: 'log', args: [{ type: 'string', value: 'held' }], t: away }], 0);
+  await recorder.stopAll();
+  const types = host.sent.map((m) => m.params?.args?.[0]?.value ?? m.type);
+  assert.ok(types.includes('held') && types.indexOf('held') < types.indexOf('session-end'), types.join());
+});
+
+test('with the page console script in the page, a console call points at the page, not at the wrapper', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000 });
+  await recorder.start(tab());
+  fake.attachError = new Error(REFUSED);
+  cutOff();
+  await until(() => modes(host).length === 1);
+  fake.attachError = null;
+  for (const listener of fake.updated) listener(7, { status: 'complete' }, { id: 7 });
+  await until(() => modes(host).length === 2);
+  const frame = (url, functionName) => ({ url, functionName, lineNumber: 1, columnNumber: 1, scriptId: '1' });
+  emit('Runtime.consoleAPICalled', {
+    type: 'log',
+    args: [{ type: 'string', value: 'from the page' }],
+    timestamp: Date.now(),
+    executionContextId: 1,
+    stackTrace: { callFrames: [frame('stepcast-page-console.js', 'console.log'), frame('https://app.test/app.js', 'save')] },
+  });
+  const sent = host.sent.find((m) => m.params?.args?.[0]?.value === 'from the page');
+  assert.deepEqual(sent.params.stackTrace.callFrames.map((f) => f.url), ['https://app.test/app.js']);
+  await recorder.stopAll();
+});
+
+test('identical GraphQL POSTs in flight across a cut-off and the return each end once, none with another\'s status', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000, resourceTimingMs: 60_000 });
+  await recorder.start(tab());
+  const started = Date.now();
+  for (const id of ['G1', 'G2', 'G3']) {
+    emit('Network.requestWillBeSent', { requestId: id, type: 'Fetch', request: { url: 'https://app.test/graphql', method: 'POST', headers: {} } });
+  }
+  fake.attachError = new Error(REFUSED);
+  cutOff();
+  await until(() => webRequestListeners() > 0);
+  // One of them answers while the debugger is away: which one, chrome.webRequest cannot say.
+  const details = { tabId: 7, requestId: '91', frameId: 0, type: 'xmlhttprequest', method: 'POST', url: 'https://app.test/graphql' };
+  webRequest('onResponseStarted', { ...details, statusCode: 202, responseHeaders: [] });
+  webRequest('onCompleted', { ...details, statusCode: 202 });
+  assert.equal(host.sent.filter((m) => m.method === 'Network.loadingFinished').length, 0);
+  // The resource timing tells of one ended; the debugger, back, of the two still in flight.
+  fake.scriptResult = (injection) =>
+    injection.func?.name === 'resourceEnds' && injection.args?.[1] === false
+      ? [{ frameId: 0, result: [{ url: 'https://app.test/graphql', start: started, end: Date.now(), status: 202, size: 50 }] }]
+      : [];
+  fake.attachError = null;
+  for (const listener of fake.updated) listener(7, { status: 'complete' }, { id: 7 });
+  await until(() => host.sent.filter((m) => m.method === 'Network.loadingFinished').length === 1);
+  const timed = host.sent.find((m) => m.method === 'Network.loadingFinished').params.requestId;
+  for (const [id, status] of [['G1', 201], ['G2', 203], ['G3', 204]]) {
+    if (id === timed) continue;
+    emit('Network.responseReceived', { requestId: id, type: 'Fetch', response: { url: 'https://app.test/graphql', status, headers: {} } });
+    emit('Network.loadingFinished', { requestId: id, encodedDataLength: 9 });
+  }
+  for (const id of ['G1', 'G2', 'G3']) {
+    const ends = host.sent.filter((m) => m.method === 'Network.loadingFinished' && m.params.requestId === id);
+    assert.equal(ends.length, 1, id);
+  }
+  // The one the resource timing ended is not given a status it may not have had.
+  assert.equal(host.sent.some((m) => m.method === 'Network.responseReceived' && m.params.requestId === timed), false);
+  await recorder.stopAll();
+});
+
+test('a request ended while the debugger was away is not ended again by the debugger back', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000, resourceTimingMs: 60_000 });
+  await recorder.start(tab());
+  emit('Network.requestWillBeSent', { requestId: 'R-a', type: 'Fetch', request: { url: 'https://app.test/a', method: 'GET', headers: {} } });
+  fake.attachError = new Error(REFUSED);
+  cutOff();
+  await until(() => webRequestListeners() > 0);
+  webRequest('onCompleted', { tabId: 7, requestId: '81', frameId: 0, type: 'xmlhttprequest', method: 'GET', url: 'https://app.test/a', statusCode: 200 });
+  fake.attachError = null;
+  for (const listener of fake.updated) listener(7, { status: 'complete' }, { id: 7 });
+  await until(() => modes(host).length === 2);
+  // Chrome reports it again on the new session.
+  emit('Network.responseReceived', { requestId: 'R-a', type: 'Fetch', response: { url: 'https://app.test/a', status: 200, headers: {} } });
+  emit('Network.loadingFinished', { requestId: 'R-a', encodedDataLength: 10 });
+  const events = host.sent.filter((m) => m.params?.requestId === 'R-a').map((m) => m.method);
+  assert.deepEqual(events, ['Network.requestWillBeSent', 'Network.loadingFinished']);
   await recorder.stopAll();
 });
 

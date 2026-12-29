@@ -258,15 +258,37 @@ test('a request the debugger saw start ends under its ID at chrome.webRequest\'s
   assert.equal(log.adopted.length, 0);
 });
 
-test('identical requests in flight are taken oldest first, one each', () => {
+test('identical requests in flight are not guessed at from chrome.webRequest\'s events', () => {
   const { log, events } = recording();
   const t = Date.now();
-  log.adopt([seen('D1', 'same', t - 30), seen('D2', 'same', t - 20), seen('D3', 'same', t - 10)]);
-  for (const id of ['7', '8', '9']) fire('onCompleted', { requestId: id, url: 'https://a.test/same', type: 'xmlhttprequest', statusCode: 200 });
-  assert.deepEqual(events.map(([, params]) => params.requestId), ['D1', 'D2', 'D3']);
-  // A fourth, of which the log saw no start and has none waiting, is not followed.
-  fire('onCompleted', { requestId: '10', url: 'https://a.test/same', type: 'xmlhttprequest', statusCode: 200 });
-  assert.equal(events.length, 3);
+  // Three no-store POSTs to the same GraphQL endpoint, answered in another order.
+  log.adopt(['D1', 'D2', 'D3'].map((id, i) => seen(id, 'graphql', t - 30 + i, 'POST')));
+  for (const [id, status] of [['9', 203], ['7', 201], ['8', 202]]) {
+    fire('onResponseStarted', { requestId: id, url: 'https://a.test/graphql', method: 'POST', type: 'xmlhttprequest', statusCode: status, responseHeaders: [] });
+    fire('onCompleted', { requestId: id, url: 'https://a.test/graphql', method: 'POST', type: 'xmlhttprequest', statusCode: status });
+  }
+  // None taken: which webRequest request is which is not known.
+  assert.deepEqual(events, []);
+  assert.equal(log.adopted.length, 3);
+  // A request with an address of its own still is.
+  log.adopt([seen('D4', 'only', t)]);
+  fire('onCompleted', { requestId: '10', url: 'https://a.test/only', type: 'xmlhttprequest', statusCode: 200 });
+  assert.deepEqual(events.map(([, params]) => params.requestId), ['D4']);
+});
+
+test('the resource timing ends identical requests made together without a response that may be another\'s', () => {
+  const cut = 1_000_000;
+  const adopted = ['D1', 'D2', 'D3'].map((id, i) => ({ ...seen(id, 'graphql', cut - 300 + i, 'POST'), cutAt: cut }));
+  const ended = [
+    takeEnded(adopted, { url: 'https://a.test/graphql', start: cut - 301, end: cut + 400, status: 202 }),
+    takeEnded(adopted, { url: 'https://a.test/graphql', start: cut - 300, end: cut + 100, status: 201 }),
+    takeEnded(adopted, { url: 'https://a.test/graphql', start: cut - 299, end: cut + 900, status: 203 }),
+  ];
+  assert.deepEqual(ended.map((request) => [request.requestId, request.unsure === true]), [
+    ['D1', true],
+    ['D2', true],
+    ['D3', false],
+  ]);
 });
 
 test('requests waited for longer than ADOPT_MS are let go', () => {
@@ -330,14 +352,16 @@ test('identical requests made together take their resource timing ends in the or
   assert.deepEqual(adopted.map((request) => request.requestId), ['D3']);
 });
 
-test('the resource timing of a request chrome.webRequest ended already is not taken for another identical one', () => {
+test('the resource timing of a request chrome.webRequest ended already is not taken for another', () => {
   const { log } = recording();
   const t = Date.now();
-  log.adopt(['D1', 'D2', 'D3'].map((id) => seen(id, 'slow', t)));
+  log.adopt([seen('D1', 'slow', t)]);
   fire('onCompleted', { requestId: '7', url: 'https://a.test/slow', type: 'xmlhttprequest', statusCode: 200 });
+  // An identical request in flight at a later cut-off.
+  log.adopt([seen('D2', 'slow', t + 5)]);
   const left = log.stopNew();
-  assert.deepEqual(left.map((request) => request.requestId), ['D2', 'D3']);
-  // Its entry, then the next one's.
-  assert.equal(takeEnded(left, { url: 'https://a.test/slow', start: t, end: Date.now() }, log.toldEnds), null);
-  assert.equal(takeEnded(left, { url: 'https://a.test/slow', start: t, end: Date.now() + 1500 }, log.toldEnds)?.requestId, 'D2');
+  assert.deepEqual(left.map((request) => request.requestId), ['D2']);
+  // The first one's entry, then its own.
+  assert.equal(takeEnded(left, { url: 'https://a.test/slow', start: t + 5, end: Date.now() }, log.toldEnds), null);
+  assert.equal(takeEnded(left, { url: 'https://a.test/slow', start: t + 5, end: Date.now() + 1500 }, log.toldEnds)?.requestId, 'D2');
 });

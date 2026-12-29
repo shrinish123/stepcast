@@ -87,13 +87,16 @@ export function takeEnded(adopted, end, ended = []) {
     if (apart <= ADOPTED_START_MS) candidates.push({ i, apart, t: request.t });
   }
   if (candidates.length === 0) return null;
-  // Identical requests made together end in the order they were made
-  // (Chrome's cache lets one through at a time): of those as close in time
-  // as the closest, the oldest; ends are taken oldest first too.
+  // Of those as close in time as the closest, the oldest (identical
+  // requests Chrome's cache lets through one at a time end in the order
+  // they were made); ends are taken oldest first too.
   const closest = Math.min(...candidates.map((candidate) => candidate.apart));
   const near = candidates.filter((candidate) => candidate.apart <= closest + CUT_SLACK_MS);
   const best = near.reduce((a, b) => (b.t < a.t ? b : a));
-  return adopted.splice(best.i, 1)[0];
+  const [request] = adopted.splice(best.i, 1);
+  // Started together, any of them could be this one: it is ended, but
+  // with nothing of the response that may be another's (`unsure`).
+  return near.length > 1 ? { ...request, unsure: true } : request;
 }
 
 /** chrome.webRequest resource types, as the debugger names them. */
@@ -359,9 +362,12 @@ export class NetworkLog {
     const now = Date.now();
     this.adopted = this.adopted.filter((request) => request.until > now);
     const url = withoutFragment(details.url);
-    const at = this.adopted.findIndex((request) => request.url === url && request.method === details.method);
-    if (at === -1) return null;
-    return this.adopted.splice(at, 1)[0];
+    const matching = this.adopted.filter((request) => request.url === url && request.method === details.method);
+    // Identical requests in flight at once cannot be told apart by their
+    // address: none is guessed at. The resource timing ends them (see
+    // takeEnded), by when each started.
+    if (matching.length !== 1) return null;
+    return this.adopted.splice(this.adopted.indexOf(matching[0]), 1)[0];
   }
 
   /** Notes that the tab requested `url` for its top frame before this log began (the debugger saw it). */

@@ -198,11 +198,16 @@ fn stack_of(trace: &Value, max: usize) -> Vec<Frame> {
     frames
 }
 
+/// The sourceURL of stepcast's page console wrapper, which a console call's
+/// stack can start with while it is in the page.
+const WRAPPER_URL: &str = "stepcast-page-console.js";
+
 /// The frame a reader looks for first: the top one with a script URL that
 /// is the page's, past anonymous code and other extensions' scripts that
 /// wrap `fetch`, `XMLHttpRequest` or the console.
 pub fn page_frame(stack: &[Frame]) -> Option<&Frame> {
-    let named = |f: &&Frame| !f.url.is_empty();
+    // stepcast's own console wrapper (content/page-console.js names itself so).
+    let named = |f: &&Frame| !f.url.is_empty() && f.url != WRAPPER_URL;
     stack
         .iter()
         .filter(named)
@@ -319,6 +324,21 @@ fn preview(value: &Value, depth: usize) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_page_frame_is_never_stepcasts_console_wrapper() {
+        let frame = |url: &str| Frame {
+            function: "f".into(),
+            url: url.into(),
+            line: 1,
+            column: 1,
+            async_from: None,
+        };
+        let stack = [frame(WRAPPER_URL), frame("https://app.test/app.js")];
+        assert_eq!(page_frame(&stack).unwrap().url, "https://app.test/app.js");
+        // Only the wrapper: no frame to point at.
+        assert!(page_frame(&[frame(WRAPPER_URL)]).is_none());
+    }
 
     #[test]
     fn phases_follow_chromes_timing() {

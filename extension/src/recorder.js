@@ -492,18 +492,40 @@ function noteAttached(tabId, attached) {
   }
 }
 
+/** The name content/page-console.js gives itself in stack traces (its sourceURL). */
+const WRAPPER_URL = 'stepcast-page-console.js';
+
+/** `params` of a console message with the page console script's frames off the top of its stack, if it had any. */
+export function withoutWrapper(params) {
+  const frames = params?.stackTrace?.callFrames;
+  if (!Array.isArray(frames) || frames[0]?.url !== WRAPPER_URL) return params;
+  let first = 0;
+  while (first < frames.length && frames[first]?.url === WRAPPER_URL) first += 1;
+  return { ...params, stackTrace: { ...params.stackTrace, callFrames: frames.slice(first) } };
+}
+
+/** Console calls Chrome gives an argument of its own (`console.groupEnd`) when the page gives none. */
+const BARE_CONSOLE_CALLS = new Set(['group', 'groupCollapsed', 'groupEnd', 'trace', 'assert', 'clear', 'count', 'countReset', 'timeEnd']);
+
 /**
- * What a console message said, to tell the debugger's report of it from
- * the page console script's: its kind and its arguments' values (or types,
- * for objects, which the two describe differently); null for one that is
- * not a console call.
+ * What a console message or uncaught error said, to tell the debugger's
+ * report of it from the page console script's: for a call, its kind and its
+ * arguments' values (types only, for objects, which the two describe
+ * differently; nothing, for the calls Chrome may add an argument to); for
+ * an error, the first line of what was thrown. Null for anything else.
  */
 function consoleKey(method, params) {
+  if (method === 'Runtime.exceptionThrown') {
+    const details = params?.exceptionDetails;
+    const thrown = details?.exception?.description ?? details?.exception?.value ?? details?.text;
+    return `exception|${String(thrown ?? '').split('\n')[0].slice(0, 200)}`;
+  }
   if (method !== 'Runtime.consoleAPICalled' || !Array.isArray(params?.args)) return null;
+  if (BARE_CONSOLE_CALLS.has(params.type)) return params.type;
   const arg = (value) => {
     if (value?.type === 'string') return `s:${String(value.value).slice(0, 200)}`;
     if (value?.type === 'number' || value?.type === 'boolean') return `${value.type[0]}:${value.value ?? value.unserializableValue ?? value.description}`;
-    return `${value?.type}:${value?.subtype ?? ''}`;
+    return value?.type;
   };
   return `${params.type}|${params.args.slice(0, 10).map(arg).join('|')}`;
 }
@@ -621,14 +643,22 @@ const SHOT_TOO_SLOW = 'Chrome did not capture the tab in time';
 const DOCUMENT_ON_ITS_WAY = 'document-before-the-cut-off';
 /** How long after the console script was stopped what it sent is still taken. */
 const CONSOLE_DRAIN_MS = 1000;
-// A message of the page console script, kept armed with the debugger back
-// (see consoleKept), is the debugger's too when the debugger reported the
-// same words within this long of it; it waits this long for the debugger's
-// report before it is sent; and this many of the debugger's are kept to
+// The page console script, kept armed with the debugger back (see
+// consoleKept), adds only what it logged in a stretch without the debugger:
+// from CONSOLE_GAP_MS before the cut-off to CONSOLE_GAP_MS after the
+// debugger's Runtime was back; stretches closed CONSOLE_GAPS_KEPT_MS ago
+// are forgotten. Inside them, one of its messages is the debugger's too
+// when the debugger reported the same words within CONSOLE_MATCH_MS of it;
+// with the debugger attached, it waits CONSOLE_MATCH_WAIT_MS for the
+// debugger's report before it is sent. The debugger's messages of the last
+// KEPT_DEBUGGER_CONSOLE_MS (MAX_DEBUGGER_CONSOLE at most) are kept to
 // match against.
+const CONSOLE_GAP_MS = 50;
+const CONSOLE_GAPS_KEPT_MS = 10_000;
 const CONSOLE_MATCH_MS = 50;
 const CONSOLE_MATCH_WAIT_MS = 300;
-const KEPT_DEBUGGER_CONSOLE = 200;
+const KEPT_DEBUGGER_CONSOLE_MS = 2000;
+const MAX_DEBUGGER_CONSOLE = 10_000;
 const NO_SCREENCAST =
   'the tab is recorded without the debugger, and without it only tab capture, for a recording started from the popup, can film it';
 /**
@@ -694,7 +724,6 @@ async function tabShown(tabId) {
   }
 }
 
-/** Whether a script can run in the top document of `tabId`: what recording without the debugger needs. */
 /**
  * Runs in the page (its isolated world): with `watch`, starts noting the
  * resource timing of requests as they end, for RESOURCE_WATCH_MS, as a page
@@ -736,6 +765,7 @@ function resourceEnds(urls, watch, watchMs) {
   }
 }
 
+/** Whether a script can run in the top document of `tabId`: what recording without the debugger needs. */
 async function canScript(tabId, ms) {
   try {
     await withTimeout(chrome.scripting.executeScript({ target: { tabId }, func: () => true }), ms, 'the page did not answer');
@@ -898,6 +928,8 @@ class Session {
     this.network = null;
     /** The page's requests the debugger saw start and not end, by request ID: {url, method}. */
     this.inFlight = new Map();
+    /** Those of them ended while it was away, whose ends it may report again once back. */
+    this.endedAway = new Set();
     /**
      * Whether the page console script stays armed for the rest of the
      * recording, from its first time without the debugger: armed only at
@@ -906,8 +938,13 @@ class Session {
     this.consoleKept = false;
     /** Whether the banner keeper could not attach for this recording (see goWithoutDebugger). */
     this.keeperFailed = false;
-    /** The debugger's last console messages, while the script is kept: {key, at} (see noteDebuggerConsole). */
+    /** The debugger's last console messages, while the script is kept: {key, at, came} (see noteDebuggerConsole). */
     this.debuggerConsole = [];
+    /** The stretches without the debugger, by the page's clock: {from, to} (see inConsoleGap). */
+    this.consoleGaps = [];
+    /** The script's messages from inside them waiting to be matched, with when they came, and the timer that sends them. */
+    this.consoleHeld = [];
+    this.consoleHeldTimer = null;
     /** Whether the page console script is wanted in the tab (injected, or about to be). */
     this.consoleArmed = false;
     /** Disarms of the page console script under way: what they send is still taken. */
@@ -1390,6 +1427,7 @@ export class Recorder {
     if (!this.hostKnows(session)) throw new Error(HOST_GONE);
     session.debugger = 'detached';
     session.consoleKept = true;
+    this.openConsoleGap(session, true);
     session.noDebuggerReason = refusal.message;
     this.sessions.set(tabId, session);
     this.syncPosts();
@@ -1908,7 +1946,7 @@ export class Recorder {
       if (isWorkerCopy(method, params)) {
         if (this.keepsCopy(session, params.entry, now, child)) {
           this.noteDebuggerConsole(session, method, params);
-      this.postConsole(session, now, method, params, child);
+          this.postConsole(session, now, method, params, child);
           return;
         }
         // Copies of busy workers can come by the hundred a second: past
@@ -2226,6 +2264,12 @@ export class Recorder {
       const request = list ? takeEnded(list, end, session.network.toldEnds) : session.network.takeEnded(end);
       if (!request) continue;
       const t = Number.isFinite(end.end) ? Math.min(end.end, Date.now()) : Date.now();
+      this.endedAway(session, request.requestId);
+      if (request.unsure) {
+        // One of identical requests made together: ended, with nothing that may be another's.
+        this.post(session, messages.cdp(session.id, t, 'Network.loadingFinished', { requestId: request.requestId }));
+        continue;
+      }
       if (!request.responded && Number.isSafeInteger(end.status) && end.status > 0) {
         const response = { url: request.url, status: end.status, statusText: '', headers: {}, mimeType: '' };
         this.post(session, messages.cdp(session.id, t, 'Network.responseReceived', { requestId: request.requestId, type: request.type ?? 'Other', response }));
@@ -2234,6 +2278,12 @@ export class Recorder {
       if (Number.isSafeInteger(end.size) && end.size > 0) finished.encodedDataLength = end.size;
       this.post(session, messages.cdp(session.id, t, 'Network.loadingFinished', finished));
     }
+  }
+
+  /** Notes that a request the debugger saw start was ended while it was away (see onDebuggerEvent). */
+  endedAway(session, requestId) {
+    session.endedAway.add(requestId);
+    if (session.endedAway.size > MAX_IN_FLIGHT) session.endedAway.delete(session.endedAway.values().next().value);
   }
 
   /** Notes which child a request came from, and tells the Settler of it. */
@@ -2521,6 +2571,11 @@ export class Recorder {
     // An event stepcast makes up itself (see src/response-bodies.js), never Chrome's.
     if (method === 'Network.responseBody') return;
     if (method.startsWith('Network.') && this.isNoise(session, method, params)) return;
+    // A request ended while the debugger was away, which it reports again now it is back.
+    if (session.endedAway.size > 0 && method.startsWith('Network.') && session.endedAway.has(params?.requestId)) {
+      if (method === 'Network.loadingFinished' || method === 'Network.loadingFailed') session.endedAway.delete(params.requestId);
+      return;
+    }
     // Counted for the decoded size of the request's body, not recorded: one
     // per chunk of every response.
     if (method === 'Network.dataReceived') {
@@ -2600,6 +2655,9 @@ export class Recorder {
    * recording stops or too many are asked for already.
    */
   postConsole(session, t, method, params, child = null) {
+    // With the page console script's wrapper in the page, the debugger's
+    // stack starts at the wrapper: the page's call is the frame after it.
+    if (session.consoleArmed) params = withoutWrapper(params);
     const send = (sent) => {
       if (this.isCurrent(session)) this.post(session, messages.cdp(session.id, t, method, child ? tagged(sent, child) : sent));
     };
@@ -2775,7 +2833,10 @@ export class Recorder {
     const session = this.sessions.get(source.tabId);
     if (!session) return;
     // However it was attached (at the start, again, or about to be undone), it was cut off now.
-    if (reason !== 'canceled_by_user') session.cutOffAt = lastDetachAt;
+    if (reason !== 'canceled_by_user') {
+      session.cutOffAt = lastDetachAt;
+      this.openConsoleGap(session);
+    }
     this.forgetChildren(session);
     if (session.debugger === 'detached') {
       // Already without it (the command's error came first): still noted.
@@ -2907,6 +2968,10 @@ export class Recorder {
     if (!this.isCurrent(session)) return;
     // The requests feed the step screenshots' wait for the page to settle, as the debugger's do.
     session.network ??= new NetworkLog(session.target.tabId, (method, params, frame) => {
+      // A request the debugger saw start, ended here: its end from the debugger, back, is not taken.
+      if ((method === 'Network.loadingFinished' || method === 'Network.loadingFailed') && !String(params.requestId).startsWith('webrequest-')) {
+        this.endedAway(session, params.requestId);
+      }
       if (frame) this.requestForSettling(session, params, frame);
       else this.trackForSettling(session, method, params, false);
       this.post(session, messages.cdp(session.id, Date.now(), method, params));
@@ -3029,38 +3094,84 @@ export class Recorder {
     const wanted = session?.consoleDraining > 0 || session?.consoleArmed;
     if (!session?.announced || !wanted) return false;
     const events = (Array.isArray(entries) ? entries.slice(0, MAX_ENTRIES) : []).map((entry) => consoleEvent(entry)).filter(Boolean);
-    if (Number.isSafeInteger(dropped) && dropped > 0) events.push(droppedEvent(dropped));
+    const attached = session.debugger === 'attached';
+    // Its own count of what it could not keep up with: only while it records alone.
+    if (Number.isSafeInteger(dropped) && dropped > 0 && !attached) events.push(droppedEvent(dropped));
     const now = Date.now();
-    const post = ([method, params, at]) => this.post(session, messages.cdp(session.id, at ?? now, method, params));
-    // Without the debugger, the script's messages are the only ones but
-    // for those the debugger reported just before it was cut off.
-    if (session.debugger !== 'attached') {
-      for (const event of events) if (!this.reportedByDebugger(session, event) && !post(event)) break;
+    // The debugger reports every message logged outside the stretches it
+    // was away (see consoleGaps): the script's are kept only from inside
+    // them, whatever their kind. One that says no time is kept while the
+    // debugger is away.
+    const kept = events.filter(([, , at]) => (Number.isFinite(at) ? this.inConsoleGap(session, at) : !attached));
+    if (kept.length === 0) return true;
+    // At a stretch's edges both may have it: what the debugger reported is
+    // left out, once it has had a moment to (its report can come a little
+    // after the script's batch, while it is attached).
+    if (!attached) {
+      for (const event of kept) if (!this.reportedByDebugger(session, event) && !this.postPageEvent(session, event, now)) break;
       return true;
     }
-    // With it, those it reported too are left out, now or once it has had
-    // a moment to (its events can come a little after the script's batch).
-    const fresh = events.filter((event) => !this.reportedByDebugger(session, event));
-    if (fresh.length > 0) {
-      setTimeout(() => {
-        if (!this.isCurrent(session)) return;
-        for (const event of fresh) if (!this.reportedByDebugger(session, event) && !post(event)) break;
-      }, CONSOLE_MATCH_WAIT_MS);
-    }
+    session.consoleHeld.push(...kept.map((event) => [...event, now]));
+    session.consoleHeldTimer ??= setTimeout(() => {
+      session.consoleHeldTimer = null;
+      this.flushHeldConsole(session);
+    }, CONSOLE_MATCH_WAIT_MS);
     return true;
+  }
+
+  /** Sends a message of the page console script's, at when it was logged (or `now`). */
+  postPageEvent(session, [method, params, at], now) {
+    return this.post(session, messages.cdp(session.id, at ?? now, method, params));
+  }
+
+  /** Sends the page console script's messages held to be matched (see onPageConsole), but those the debugger reported. */
+  flushHeldConsole(session) {
+    clearTimeout(session.consoleHeldTimer);
+    session.consoleHeldTimer = null;
+    for (const [method, params, at, came] of session.consoleHeld.splice(0)) {
+      if (!this.reportedByDebugger(session, [method, params, at]) && !this.postPageEvent(session, [method, params, at], came)) break;
+    }
+  }
+
+  /**
+   * Whether a message logged at `at` (by the page's clock) falls in a
+   * stretch without the debugger, from CONSOLE_GAP_MS before its cut-off to
+   * CONSOLE_GAP_MS after its Runtime was back (see consoleGaps).
+   */
+  inConsoleGap(session, at) {
+    return session.consoleGaps.some((gap) => at >= gap.from && (gap.to === null || at <= gap.to));
+  }
+
+  /** A stretch without the debugger begins: a cut-off, or a refused start (`fromStart`: everything before it is the script's). */
+  openConsoleGap(session, fromStart = false) {
+    const last = session.consoleGaps.at(-1);
+    if (last && last.to === null) return;
+    const now = Date.now();
+    // Those long closed are no longer matched against.
+    session.consoleGaps = session.consoleGaps.filter((gap) => gap.to > now - CONSOLE_GAPS_KEPT_MS);
+    session.consoleGaps.push({ from: fromStart ? -Infinity : now - CONSOLE_GAP_MS, to: null });
+  }
+
+  /** The debugger's Runtime is back: the stretch without it ends. */
+  closeConsoleGap(session) {
+    const last = session.consoleGaps.at(-1);
+    if (last && last.to === null) last.to = Date.now() + CONSOLE_GAP_MS;
   }
 
   /**
    * Notes a console message the debugger reported, for a page console
-   * script kept armed alongside it (see consoleKept): the last
-   * KEPT_DEBUGGER_CONSOLE, by what they said and when.
+   * script kept armed alongside it (see consoleKept): those of the last
+   * KEPT_DEBUGGER_CONSOLE_MS, by what they said and when.
    */
   noteDebuggerConsole(session, method, params) {
     if (!session.consoleKept) return;
     const key = consoleKey(method, params);
     if (key === null) return;
-    session.debuggerConsole.push({ key, at: Number.isFinite(params?.timestamp) ? params.timestamp : Date.now() });
-    if (session.debuggerConsole.length > KEPT_DEBUGGER_CONSOLE) session.debuggerConsole.shift();
+    const now = Date.now();
+    const at = Number.isFinite(params?.timestamp) ? params.timestamp : now;
+    const seen = session.debuggerConsole;
+    while (seen.length > 0 && (seen[0].came < now - KEPT_DEBUGGER_CONSOLE_MS || seen.length >= MAX_DEBUGGER_CONSOLE)) seen.shift();
+    seen.push({ key, at, came: now });
   }
 
   /**
@@ -3223,6 +3334,7 @@ export class Recorder {
       return;
     }
     session.debugger = 'attached';
+    this.closeConsoleGap(session);
     this.backToDebugger(session);
     // A screencast video paused when the debugger went goes on, and one that waited for it starts.
     if (session.videoLater) this.startVideo(session);
@@ -3397,6 +3509,8 @@ export class Recorder {
     if (!this.isCurrent(session)) return Promise.resolve();
     const t = Date.now();
     this.flushNavigation(session);
+    // What the page console script sent last, held to be matched, is sent before the end.
+    this.flushHeldConsole(session);
     this.cancelTimers(session);
     this.sessions.delete(session.target.tabId);
     this.keeper.release(session.id);
