@@ -40,9 +40,11 @@ addEventListener('pageshow', (e) => e.persisted && at('restored'));
 </script>
 <iframe srcdoc="<script>postMessage({stepcast:'log',message:'srcdoc:parse'},'*')</script>"></iframe>
 <script>
-// An about:blank frame, written by the page.
-const blank = document.body.appendChild(document.createElement('iframe'));
-blank.contentDocument.write("<script>postMessage({stepcast:'log',message:'blank:parse'},'*')</scr" + "ipt>");
+// An about:blank frame, given its script by the page.
+const blank = document.body.appendChild(document.createElement('iframe')).contentDocument;
+const posting = blank.createElement('script');
+posting.textContent = "postMessage({stepcast:'log',message:'blank:parse'},'*')";
+blank.body.append(posting);
 </script>`;
 
 // What a page can observe of its own post: how often its getter runs, the
@@ -170,6 +172,10 @@ try {
   child.kill();
   server.close();
   await new Promise((done) => (child.exitCode === null ? child.once('exit', done) : done()));
-  rmSync(work, { recursive: true, force: true, maxRetries: 5 });
+  try {
+    rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  } catch {
+    // Chrome's helpers can still be writing; the folder is in the temp folder.
+  }
 }
 process.exit(failed ? 1 : 0);

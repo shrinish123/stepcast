@@ -15,6 +15,7 @@
      white panels framed by a 1px hairline with a faint shadow and 8px
      corners. */
   {{ self.font_faces()|safe }}
+<<<<<<< HEAD
   :root {
     color-scheme: light dark;
     --color-background: light-dark(#f9fafb, #0f0f0e);
@@ -383,6 +384,9 @@
   @media (prefers-reduced-motion: reduce) {
     *, *::before { transition: none !important; scroll-behavior: auto !important; }
   }
+=======
+  {{ self.report_style()|safe -}}
+>>>>>>> origin/main
   {{ self.panels_style()|safe }}
   {% if replay.is_some() %}{{ self.replay_style()|safe }}{% endif %}
 </style>
