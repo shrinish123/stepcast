@@ -98,8 +98,8 @@ class Replayer {
 }
 
 /** A fake <video>: its seeks are the test's to finish (seeking, seeked), as a browser's would. */
-function fakeVideo(panel) {
-  const video = element({ id: 'session-video', duration: LENGTH / 1000, readyState: 1, paused: true, ended: false, seeking: false, error: null });
+function fakeVideo(panel, duration = LENGTH / 1000) {
+  const video = element({ id: 'session-video', duration, readyState: 1, paused: true, ended: false, seeking: false, error: null });
   video.dataset.offset = '0';
   let time = 0;
   Object.defineProperty(video, 'currentTime', {
@@ -127,12 +127,25 @@ function fakeVideo(panel) {
 }
 
 /** Both scripts on a fake page with the bench's steps; resolves to their handles once the replay has started. */
-async function page() {
+async function page({ steps = STEPS, videoLength } = {}) {
   Replayer.last = null;
-  const rows = STEPS.map(([at, text]) => {
+  // The Steps pane, whose rows the report marks: .current on the row the player is at.
+  const list = element({ parentElement: element() });
+  const rows = steps.map(([at, text]) => {
     const title = element({ textContent: text });
-    return element({ dataset: { at: String(at) }, querySelector: (s) => (s === '.row-title' ? title : null) });
+    const classes = new Set(['step']);
+    return element({
+      dataset: { at: String(at) },
+      classes,
+      classList: { add: (c) => classes.add(c), remove: (...cs) => cs.forEach((c) => classes.delete(c)), toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)), contains: (c) => classes.has(c) },
+      querySelector: (s) => (s === '.row-title' ? title : null),
+      closest: (s) => (s === 'table, ol, ul' ? list : null),
+    });
   });
+  const stepsPane = element({ id: 'steps', scrollHeight: 100, clientHeight: 100, querySelectorAll: (s) => (s === '[data-at]' ? rows : []), contains: (node) => rows.includes(node) });
+  list.parentElement = element();
+  const stepsTab = element({ id: 'devtools-tab-steps', getAttribute: (name) => (name === 'aria-controls' ? 'steps' : null) });
+  const devtools = element({ id: 'devtools', closest: () => element() });
   const mediaListeners = [];
   const replay = element({ id: 'replay' });
   replay.dataset.start = String(START);
@@ -141,7 +154,7 @@ async function page() {
     for (const handler of mediaListeners) handler({ target: { closest: () => replay }, detail: event.detail });
   };
   const videoPanel = element({ id: 'video' });
-  const video = fakeVideo(videoPanel);
+  const video = fakeVideo(videoPanel, videoLength);
   const tab = (id) => element({ getAttribute: (name) => (name === 'aria-controls' ? id : null), focus() {} });
   const tabs = [tab('replay'), tab('video')];
   const switcher = element();
@@ -166,9 +179,9 @@ async function page() {
     fullscreenElement: null,
     fullscreenEnabled: true,
     readyState: 'complete',
-    getElementById: (id) => ({ media, replay, video: videoPanel, 'session-video': video, 'replay-events': packed })[id] ?? null,
+    getElementById: (id) => ({ media, replay, video: videoPanel, 'session-video': video, 'replay-events': packed, devtools, steps: stepsPane })[id] ?? null,
     querySelector: () => null,
-    querySelectorAll: (selector) => (selector.startsWith('.timeline li[data-at]') ? rows : []),
+    querySelectorAll: (selector) => (selector.startsWith('.timeline li[data-at]') ? rows : selector === '.devtools-tabs > [role="tab"]' ? [stepsTab] : []),
     createElement: () => element(),
     addEventListener(type, handler) {
       (docListeners[type] ??= []).push(handler);
@@ -186,6 +199,7 @@ async function page() {
     performance,
     ResizeObserver: class {
       observe() {}
+      disconnect() {}
     },
     requestAnimationFrame: (callback) => frames.push(callback),
     cancelAnimationFrame() {},
@@ -237,7 +251,9 @@ async function page() {
   };
   const caption = (panel = replay) => panel.querySelector('.player-caption').textContent;
   const showVideo = () => switcher.fire('click', { target: { closest: () => tabs[1] } });
-  return { stepcast: context.window.stepcast, replayer, video, videoPanel, press, playTo, drag, caption, showVideo };
+  /** The index of the row marked current in the Steps pane, or -1. */
+  const current = () => rows.findIndex((row) => row.classes.has('current'));
+  return { stepcast: context.window.stepcast, replayer, video, videoPanel, rows, press, playTo, drag, caption, showVideo, current };
 }
 
 test('a row click plays the replay from a second before its step: the caption already says it, and → and ← go from it', async () => {
@@ -295,4 +311,53 @@ test('a drag of the replay\'s bar that ends where it began still plays on', asyn
   // The bar dragged and let go on the value it started at: input, then no change event.
   p.drag(10500, { release: 'pointerup' });
   assert.equal(p.replayer.isPlaying(), true, 'playing again after the drag');
+});
+
+test('the bar let go with a change event while playing plays on', async () => {
+  const p = await page();
+  p.stepcast.seek(10000);
+  p.playTo(10500);
+  p.drag(12000, { release: 'change' });
+  assert.equal(p.replayer.isPlaying(), true);
+});
+
+// Steps that share a moment: the row chosen stays marked while the player
+// stands there, and a seek of the reader's own marks by the moment again.
+const SHARED = [[1601, 'Entered blue mug'], [2108, 'Clicked button “Search”'], [2108, 'Clicked button “Search” again'], [4124, 'Clicked button “Pay”']];
+const PAST_END = [[1601, 'Entered blue mug'], [2108, 'Clicked button “Search”'], [50000, 'Clicked button “Add to cart”'], [50000, 'Clicked button “Pay”']];
+
+test('on the video, a row chosen is kept by the report\'s seek and dropped by the reader\'s own', async () => {
+  const p = await page({ steps: SHARED });
+  p.showVideo();
+  p.video.finishSeek();
+  p.stepcast.seek(2108, { play: false, row: p.rows[1] });
+  p.video.finishSeek();
+  assert.equal(p.current(), 1, 'the first of the two rows at 2.108 s, as chosen');
+  // The reader seeks with the video's own controls, to that same moment.
+  p.video.currentTime = 2.108;
+  p.video.finishSeek();
+  assert.equal(p.current(), 2, 'by the moment now: the last row there');
+});
+
+test('on the video, a row past its end stays chosen: the report\'s seek, clamped by the video, is not taken for the reader\'s', async () => {
+  const p = await page({ steps: PAST_END });
+  p.showVideo();
+  p.video.finishSeek();
+  p.stepcast.seek(50000, { play: false, row: p.rows[2] });
+  p.video.finishSeek();
+  assert.equal(Math.round(p.video.currentTime * 1000), LENGTH, 'the video stands at its end');
+  assert.equal(p.current(), 2, 'row 3 (the one chosen), not row 4');
+});
+
+test('on the video, the seek that finds its length is not taken for the reader\'s: a row chosen meanwhile stays', async () => {
+  // A recorder's WebM has no length: the report seeks far past the end to find it.
+  const p = await page({ steps: SHARED, videoLength: Infinity });
+  p.showVideo();
+  p.stepcast.seek(2108, { play: false, row: p.rows[1] });
+  p.video.duration = LENGTH / 1000;
+  // The browser finishes the long seek, then the one to the row's moment.
+  p.video.finishSeek();
+  p.video.finishSeek();
+  assert.equal(Math.round(p.video.currentTime * 1000), 2108);
+  assert.equal(p.current(), 1, 'the row chosen, not the last row at that moment');
 });

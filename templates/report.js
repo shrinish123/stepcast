@@ -1853,6 +1853,10 @@
           known();
           return;
         }
+        // That seek has landed: the next one at the same time is the reader's.
+        if (!video.seeking) {
+          askedTime = null;
+        }
         showProgress();
         player.moved(player.now(), !video.paused && !video.ended);
       });
