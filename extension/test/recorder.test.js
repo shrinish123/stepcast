@@ -1756,7 +1756,7 @@ test('requests in flight when the debugger is cut off end as chrome.webRequest s
 
 test('requests that ended while chrome.webRequest was not yet listening end as the page\'s resource timing says', async () => {
   const host = fakeHost();
-  const recorder = new Recorder(host, { reattachDelayMs: 60_000 });
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000, resourceTimingMs: 20 });
   await recorder.start(tab());
   const started = Date.now();
   emit('Network.requestWillBeSent', { requestId: 'R-gone', type: 'Fetch', request: { url: 'https://app.test/gone', method: 'GET', headers: {} } });

@@ -379,6 +379,12 @@ const REATTACH_BANNER_GONE_MS = 2000;
 
 /** When this extension's debugger last left a tab, for whether the banner is still up (see BANNER_STAYS_MS). */
 let lastDetachAt = -Infinity;
+// How long after a cut-off the page's resource timing is read for the
+// requests in flight then (see endFromTiming): chrome.webRequest takes a
+// moment to listen, and a request that ended meanwhile is in the resource
+// timing only once its body is in (measured: not at once, but within 1.5 s
+// in Chrome for Testing 159).
+const RESOURCE_TIMING_DELAY_MS = 1000;
 /** The page's requests in flight kept for a cut-off (see noteInFlight); past this, new ones are not. */
 const MAX_IN_FLIGHT = 1000;
 /** Network requests the debugger reported that are left out (see isNoiseEvent), remembered to leave out their other events too. */
@@ -930,7 +936,8 @@ export class Recorder {
   /**
    * @param {import('./native-host.js').NativeHost} host
    * @param {{startTimeoutMs?: number, scriptTimeoutMs?: number, shotTimeoutMs?: number, settle?: object,
-   *   reattachDelayMs?: number, reattachEveryMs?: number, bannerStaysMs?: number, visibleTabIntervalMs?: number, bodyTimeoutMs?: number, bodyDrainMs?: number,
+   *   reattachDelayMs?: number, reattachEveryMs?: number, bannerStaysMs?: number, bannerGoneMs?: number,
+   *   resourceTimingMs?: number, visibleTabIntervalMs?: number, bodyTimeoutMs?: number, bodyDrainMs?: number,
    *   expandTimeoutMs?: number, childResumeTimeoutMs?: number, childSessions?: boolean}} [timeouts]
    *   for tests; `settle` is the
    *   Settler's options (src/settle.js); `childSessions` whether to record
@@ -955,6 +962,7 @@ export class Recorder {
       reattachEvery: timeouts.reattachEveryMs ?? Math.max(REATTACH_EVERY_MS, timeouts.reattachDelayMs ?? 0),
       bannerStays: timeouts.bannerStaysMs ?? BANNER_STAYS_MS,
       bannerGone: timeouts.bannerGoneMs ?? REATTACH_BANNER_GONE_MS,
+      resourceTiming: timeouts.resourceTimingMs ?? RESOURCE_TIMING_DELAY_MS,
       body: timeouts.bodyTimeoutMs ?? BODY_TIMEOUT_MS,
       bodyDrain: timeouts.bodyDrainMs ?? BODY_DRAIN_MS,
       expand: timeouts.expandTimeoutMs ?? EXPAND_TIMEOUT_MS,
@@ -2108,14 +2116,17 @@ export class Recorder {
 
   /**
    * Ends the requests in flight when the debugger was cut off that ended
-   * before chrome.webRequest was listening, from the page's resource timing
+   * before chrome.webRequest was listening (those it has not seen end by
+   * RESOURCE_TIMING_DELAY_MS after the cut-off), from the page's resource timing
    * (the top document's: a request of the page's own frames there, and its
    * fetches): its response's status, if the debugger had not seen it, and
    * when it ended. Those still in flight are left to chrome.webRequest.
    * A page that filled its resource timing buffer (250 entries unless it
    * asks for more) tells of no later ones.
    */
-  async endFromTiming(session, requests) {
+  async endFromTiming(session) {
+    if (!this.isCurrent(session) || !session.network) return;
+    const requests = session.network.adopted;
     if (requests.length === 0) return;
     let ends;
     try {
@@ -2782,7 +2793,7 @@ export class Recorder {
     const inFlight = [...session.inFlight].map(([requestId, request]) => ({ requestId, ...request }));
     session.inFlight.clear();
     session.network.adopt(inFlight);
-    this.endFromTiming(session, inFlight);
+    if (inFlight.length > 0) setTimeout(() => this.endFromTiming(session), this.timeouts.resourceTiming);
     this.keeper.hold(session.id);
     // The load the debugger saw start (often the one that brought the other
     // extension's frame) is a new page when the tab says it arrived.
