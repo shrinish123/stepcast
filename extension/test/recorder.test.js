@@ -1590,39 +1590,49 @@ test('a detach with the tab still open goes on without the debugger, tries again
   assert.equal(host.sent.at(-1).reason, 'stopped');
 });
 
-test('attaching again is tried after every new page while Chrome refuses, and stops after three it let through', async () => {
+test('attaching again is tried after every new page while Chrome refuses', async () => {
   const host = fakeHost();
-  // Every attach let through brings the banner back here (see the test of BANNER_STAYS_MS).
-  const recorder = new Recorder(host, { reattachDelayMs: 0, reattachEveryMs: 60_000, bannerStaysMs: 0 });
+  const recorder = new Recorder(host, { reattachDelayMs: 0, reattachEveryMs: 60_000 });
   fake.attachError = new Error(REFUSED);
   await recorder.start(tab());
   const attaches = () => fake.calls.filter(([call]) => call === 'attach').length;
   const loaded = () => {
     for (const listener of fake.updated) listener(7, { status: 'complete' }, { id: 7 });
   };
-  // Refused attempts show no banner and do not count: each new page tries again.
-  for (let i = 2; i <= 7; i += 1) {
+  await until(() => attaches() === 2);
+  for (let i = 3; i <= 7; i += 1) {
     loaded();
     await until(() => attaches() === i);
     await until(() => recorder.sessions.get(7).debugger === 'detached');
   }
-  assert.equal(recorder.sessions.get(7).reattaches, 0);
-  // Attaches Chrome lets through, and then cuts off (the frame came back), count.
+  // Let through and cut off again, as often as the frame comes and goes.
   fake.attachError = null;
-  for (let i = 1; i <= 3; i += 1) {
+  for (let i = 1; i <= 5; i += 1) {
     loaded();
     await until(() => recorder.isDebuggerFree(7) === false);
     cutOff();
     await until(() => recorder.isDebuggerFree(7) === true && recorder.sessions.get(7).network !== null);
   }
-  const after = attaches();
-  for (let i = 0; i < 3; i += 1) {
-    loaded();
-    for (let j = 0; j < 20; j += 1) await tick();
-  }
-  assert.equal(attaches(), after, 'no more attempts after three let through');
-  assert.equal(recorder.sessions.get(7).reattaches, 3);
   assert.equal(recorder.recording, true);
+  await recorder.stopAll();
+});
+
+test('without the keeper, once the banner has gone, the debugger is attached again only a while after the cut-off', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 0, reattachEveryMs: 10, bannerStaysMs: 0, bannerGoneMs: 300 });
+  const attaches = () => fake.calls.filter(([call]) => call === 'attach').length;
+  await recorder.start(tab());
+  assert.equal(recorder.keeper.held, false, 'this fake Chrome has no offscreen document to keep the banner with');
+  const before = attaches();
+  const cut = Date.now();
+  cutOff();
+  await until(() => modes(host).length === 1);
+  // A new page does not hurry it either.
+  for (const listener of fake.updated) listener(7, { status: 'complete' }, { id: 7 });
+  for (let i = 0; i < 20; i += 1) await tick();
+  if (Date.now() - cut < 250) assert.equal(attaches(), before);
+  await until(() => recorder.isDebuggerFree(7) === false);
+  assert.ok(Date.now() - cut >= 300, `back after ${Date.now() - cut} ms`);
   await recorder.stopAll();
 });
 
@@ -1637,7 +1647,9 @@ test('without the debugger, Chrome is asked again and again, sooner at first, un
   // No new page and no screenshot: the attempts go on by themselves.
   await until(() => attaches() >= 6);
   assert.equal(recorder.isDebuggerFree(7), true);
-  // The wait grew to REATTACH_EVERY_MS (here 40 ms), no further.
+  // The wait grows to REATTACH_EVERY_MS (here 40 ms), no further.
+  await until(() => recorder.sessions.get(7).reattachWait === 40);
+  for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setTimeout(resolve, 15));
   assert.equal(recorder.sessions.get(7).reattachWait, 40);
   // The frame goes: back at the next attempt, within the longest wait.
   const gone = Date.now();
@@ -1650,6 +1662,117 @@ test('without the debugger, Chrome is asked again and again, sooner at first, un
   const after = attaches();
   await new Promise((resolve) => setTimeout(resolve, 100));
   assert.equal(attaches(), after);
+});
+
+test('a stop while Chrome is asked again and again ends the asking', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 2, reattachEveryMs: 5 });
+  const attaches = () => fake.calls.filter(([call]) => call === 'attach').length;
+  fake.attachError = new Error(REFUSED);
+  await recorder.start(tab());
+  await until(() => attaches() >= 4);
+  await recorder.stopAll();
+  assert.equal(host.sent.at(-1).type, 'session-end');
+  const after = attaches();
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(attaches(), after);
+  assert.equal(recorder.recording, false);
+});
+
+test('a tab that closes while Chrome is asked again and again ends its recording and the asking', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 2, reattachEveryMs: 5 });
+  const attaches = () => fake.calls.filter(([call]) => call === 'attach').length;
+  await recorder.start(tab());
+  fake.attachError = new Error(REFUSED);
+  cutOff();
+  await until(() => attaches() >= 4);
+  closeTab(7);
+  await until(() => host.sent.at(-1).type === 'session-end');
+  assert.equal(host.sent.at(-1).reason, 'target_closed');
+  const after = attaches();
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(attaches(), after);
+});
+
+test('the banner is kept by a session on the offscreen document from the first cut-off until the recording ends', async () => {
+  const host = fakeHost();
+  const video = fakeVideo();
+  const holds = [];
+  video.holdDocument = async () => holds.push('hold');
+  video.releaseDocument = () => holds.push('release');
+  const offscreen = { type: 'other', id: 'OFFSCREEN', url: 'chrome-extension://stepcast/offscreen/video.html' };
+  fake.chrome.debugger.getTargets = async () => [{ type: 'page', tabId: 7, id: 'FRAME-7' }, offscreen];
+  // No page's frame keeps the debugger off the extension's own document.
+  const attach = fake.chrome.debugger.attach;
+  fake.chrome.debugger.attach = async (target) => (target.targetId === 'OFFSCREEN' ? undefined : attach(target));
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000 }, video);
+  await recorder.start(tab());
+  // A recording that keeps the debugger needs none.
+  assert.deepEqual(holds, []);
+  assert.equal(recorder.keeper.held, false);
+  fake.attachError = new Error(REFUSED);
+  cutOff();
+  await until(() => recorder.keeper.held);
+  assert.deepEqual(holds, ['hold']);
+  // While it is held, the banner is up: attaching again never moves the page, so it is always tried.
+  assert.equal(recorder.bannerUp(), true);
+  assert.equal(recorder.mayReattach(recorder.sessions.get(7)), true);
+  await recorder.stopAll();
+  assert.equal(recorder.keeper.held, false);
+  assert.deepEqual(holds, ['hold', 'release']);
+});
+
+test('requests in flight when the debugger is cut off end as chrome.webRequest sees them end, under the debugger\'s ids', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000 });
+  await recorder.start(tab());
+  const sent = (url, method = 'GET') => ({ requestId: `R-${url}`, type: 'Fetch', request: { url: `https://app.test/${url}`, method, headers: {} } });
+  emit('Network.requestWillBeSent', sent('a'));
+  emit('Network.requestWillBeSent', sent('b', 'POST'));
+  emit('Network.requestWillBeSent', sent('done'));
+  emit('Network.loadingFinished', { requestId: 'R-done' });
+  fake.attachError = new Error(REFUSED);
+  cutOff();
+  await until(() => webRequestListeners() > 0);
+  const details = (requestId, url, method = 'GET') => ({ tabId: 7, requestId, frameId: 0, type: 'xmlhttprequest', method, url: `https://app.test/${url}` });
+  webRequest('onResponseStarted', { ...details('51', 'a'), statusCode: 200, responseHeaders: [] });
+  webRequest('onCompleted', { ...details('51', 'a'), statusCode: 200 });
+  webRequest('onErrorOccurred', { ...details('52', 'b', 'POST'), error: 'net::ERR_CONNECTION_RESET' });
+  // The same address with another method is another request.
+  webRequest('onCompleted', { ...details('53', 'b'), statusCode: 200 });
+  const ends = host.sent.filter((m) => m.method === 'Network.loadingFinished' || m.method === 'Network.loadingFailed' || m.method === 'Network.responseReceived');
+  assert.deepEqual(
+    ends.map((m) => [m.method, m.params.requestId]),
+    [
+      ['Network.loadingFinished', 'R-done'],
+      ['Network.responseReceived', 'R-a'],
+      ['Network.loadingFinished', 'R-a'],
+      ['Network.loadingFailed', 'R-b'],
+    ],
+  );
+  await recorder.stopAll();
+});
+
+test('console calls the page script sends once the debugger reports them again are left out, those from before are not', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000 });
+  fake.attachError = new Error(REFUSED);
+  await recorder.start(tab());
+  const before = Date.now();
+  fake.attachError = null;
+  for (const listener of fake.updated) listener(7, { status: 'complete' }, { id: 7 });
+  await until(() => modes(host).length === 2);
+  const back = recorder.sessions.get(7).consoleBackAt;
+  assert.ok(back >= before);
+  const entry = (value, t) => ({ kind: 'console', type: 'log', args: [{ type: 'string', value }], t });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  // The script's last batch, sent as it stops.
+  recorder.sessions.get(7).consoleDraining += 1;
+  recorder.onPageConsole(7, [entry('before', back - 5), entry('twice', back + 1)], 0);
+  const logged = host.sent.filter((m) => m.method === 'Runtime.consoleAPICalled').map((m) => m.params.args[0].value);
+  assert.deepEqual(logged, ['before']);
+  await recorder.stopAll();
 });
 
 test('a start Chrome refused asks again by itself, without a new page', async () => {
@@ -1676,7 +1799,6 @@ test('attaches while the banner is still up do not count, so an overlay that com
     await until(() => recorder.isDebuggerFree(7) === false && modes(host).length === 2 * i);
   }
   assert.equal(modes(host).length, 12);
-  assert.equal(recorder.sessions.get(7).reattaches, 0);
   await recorder.stopAll();
 });
 
@@ -1918,7 +2040,8 @@ test('typing reported as its page is left gets no screenshot, and leaves the ste
 
 test('a debugger cut off again while it is attached again leaves the tab without it', async () => {
   const host = fakeHost();
-  const recorder = new Recorder(host, { reattachDelayMs: 0 });
+  // No attempt of its own meanwhile: the page's load makes the one here.
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000 });
   fake.attachError = new Error(REFUSED);
   await recorder.start(tab());
   fake.attachError = null;

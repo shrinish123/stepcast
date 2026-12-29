@@ -48,6 +48,8 @@ const EVENTS = [
 
 /** Requests followed at once; past this a new request is not recorded, so a page cannot grow the map without end. */
 export const MAX_OPEN_REQUESTS = 5000;
+/** How long a request the debugger saw start is waited for (see NetworkLog.adopt). */
+export const ADOPT_MS = 30_000;
 
 /** chrome.webRequest resource types, as the debugger names them. */
 const RESOURCE_TYPES = {
@@ -123,6 +125,8 @@ export function headerObject(list) {
 }
 
 const requestId = (details) => `webrequest-${details.requestId}`;
+/** `params` under the debugger's request ID, for a request it saw start. */
+const as = (request, params) => (request.id === null ? params : { ...params, requestId: request.id });
 
 function contentType(headers) {
   const name = Object.keys(headers).find((key) => key.toLowerCase() === 'content-type');
@@ -234,9 +238,11 @@ export function loadingFailed(details) {
  * bytes are not kept).
  */
 class Followed {
-  constructor(details) {
+  constructor(details, id = null) {
     this.announced = false;
     this.redirect = null;
+    /** The debugger's request ID, for one it saw start (see NetworkLog.adopt). */
+    this.id = id;
     this.hop(details);
   }
 
@@ -272,6 +278,34 @@ export class NetworkLog {
     this.listeners = [];
     /** The address of the last document the tab requested for its top frame, until a page change takes it. */
     this.documentUrl = null;
+    /** Requests the debugger saw start and not end, waited for by URL and method (see adopt): {requestId, url, method, until}. */
+    this.adopted = [];
+    this.adoptTimer = null;
+  }
+
+  /**
+   * Follows to their end requests the debugger saw start before it was cut
+   * off, `{requestId, url, method}` each, oldest first: chrome.webRequest's
+   * next event of a request it was not following, with the same URL and
+   * method, is taken for the first of them, and its end is sent under the
+   * debugger's request ID. Those not seen within ADOPT_MS are let go.
+   */
+  adopt(requests) {
+    const until = Date.now() + ADOPT_MS;
+    for (const { requestId, url, method } of requests) {
+      if (this.adopted.length >= MAX_OPEN_REQUESTS) break;
+      this.adopted.push({ requestId, url: withoutFragment(url), method, until });
+    }
+  }
+
+  /** The request the debugger saw start that `details` is an event of, taken off the list, or null. */
+  takeAdopted(details) {
+    const now = Date.now();
+    this.adopted = this.adopted.filter((request) => request.until > now);
+    const url = withoutFragment(details.url);
+    const at = this.adopted.findIndex((request) => request.url === url && request.method === details.method);
+    if (at === -1) return null;
+    return this.adopted.splice(at, 1)[0];
   }
 
   /** Notes that the tab requested `url` for its top frame before this log began (the debugger saw it). */
@@ -320,13 +354,25 @@ export class NetworkLog {
    */
   stopNew() {
     this.taking = false;
-    if (this.requests.size === 0) this.stop();
+    if (this.requests.size === 0 && this.adopted.length === 0) this.stop();
+    else if (this.adopted.length > 0) {
+      // Those never seen again are not waited for past their time.
+      clearTimeout(this.adoptTimer);
+      this.adoptTimer = setTimeout(() => {
+        this.adoptTimer = null;
+        this.adopted = [];
+        if (!this.taking && this.requests.size === 0) this.stop();
+      }, ADOPT_MS);
+    }
   }
 
   /** Stops listening, dropping the requests in flight. */
   stop() {
     this.taking = false;
     this.requests.clear();
+    this.adopted = [];
+    clearTimeout(this.adoptTimer);
+    this.adoptTimer = null;
     for (const [name, listener] of this.listeners.splice(0)) {
       try {
         chrome.webRequest[name].removeListener(listener);
@@ -339,7 +385,7 @@ export class NetworkLog {
   on(name, details) {
     if (details?.tabId !== this.tabId) return;
     const id = String(details.requestId);
-    const request = this.requests.get(id);
+    let request = this.requests.get(id);
     // A page Chrome prerenders (speculation rules) is not the tab's page until it is shown.
     if (details.documentLifecycle === 'prerender') return;
     if (name === 'onBeforeRequest') {
@@ -347,8 +393,8 @@ export class NetworkLog {
       if (isNoise(details.url, details.initiator)) {
         // A redirect to noise: the hop before it ends with its redirect.
         if (request) {
-          if (request.redirect) this.emit('Network.responseReceived', responseReceived(request.redirect));
-          this.emit('Network.loadingFinished', { requestId: requestId(details) });
+          if (request.redirect) this.emit('Network.responseReceived', as(request, responseReceived(request.redirect)));
+          this.emit('Network.loadingFinished', as(request, { requestId: requestId(details) }));
           this.end(id, request);
         }
         return;
@@ -362,7 +408,14 @@ export class NetworkLog {
       this.requests.set(id, new Followed(details));
       return;
     }
-    if (!request) return;
+    if (!request) {
+      const adopted = this.adopted.length > 0 ? this.takeAdopted(details) : null;
+      if (!adopted) return;
+      // Announced already, by the debugger.
+      request = new Followed(details, adopted.requestId);
+      request.announced = true;
+      this.requests.set(id, request);
+    }
     switch (name) {
       case 'onSendHeaders':
         this.announce(request, details.requestHeaders);
@@ -373,16 +426,16 @@ export class NetworkLog {
         break;
       case 'onResponseStarted':
         this.announce(request);
-        this.emit('Network.responseReceived', responseReceived(details));
+        this.emit('Network.responseReceived', as(request, responseReceived(details)));
         break;
       case 'onCompleted':
         this.announce(request);
-        this.emit('Network.loadingFinished', { requestId: requestId(details) });
+        this.emit('Network.loadingFinished', as(request, { requestId: requestId(details) }));
         this.end(id, request);
         break;
       case 'onErrorOccurred':
         this.announce(request);
-        this.emit('Network.loadingFailed', loadingFailed(details));
+        this.emit('Network.loadingFailed', as(request, loadingFailed(details)));
         this.end(id, request);
         break;
     }
@@ -393,7 +446,7 @@ export class NetworkLog {
     if (request.announced) return;
     request.announced = true;
     const { details } = request;
-    this.emit('Network.requestWillBeSent', requestWillBeSent(details, headers, request.redirect, request.body), {
+    this.emit('Network.requestWillBeSent', as(request, requestWillBeSent(details, headers, request.redirect, request.body)), {
       top: details.frameId === 0,
       document: details.frameId === 0 && details.type === 'main_frame',
       // The origin of the frame a request is for: a frame's own document is

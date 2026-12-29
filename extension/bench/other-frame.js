@@ -168,22 +168,31 @@ async function run(name, options, server) {
     if (name !== 'plain') await frame('add');
     const startedAt = Date.now();
     const started = await cli(options.host, home, ['start', '--match', `/${name}.html`, '--video']);
+    result.startCliMs = Date.now() - startedAt;
     if (!started.ok) throw new Error(`stepcast start failed: ${started.stderr}`);
     result.limited = started.stderr.split('\n').filter((line) => line.startsWith('Limited:'));
     const leaves = [];
+    // The page's height after each change: the debugging banner moves it down when it comes back.
+    const heights = [];
+    const height = async () => heights.push(await page.evaluate('innerHeight'));
     if (name === 'overlay') {
       check(result.limited.some((line) => /video starts only once Chrome lets stepcast debug the tab/.test(line)), 'the start says the video waits for the debugger');
       await sleep(2000);
+      await height();
       leaves.push(await frame('remove'));
       for (let i = 0; i < 5; i += 1) {
         await sleep(1500);
+        await height();
         await clickNext();
         await frame('add');
-        await sleep(1000);
+        // Long enough for the banner to go, were it not kept (5 s after the last detach).
+        await sleep(i === 2 ? 6000 : 1000);
+        await height();
         leaves.push(await frame('remove'));
         await clickNext();
       }
       await sleep(1500);
+      await height();
     } else {
       for (let i = 0; i < 4; i += 1) {
         await clickNext();
@@ -204,7 +213,6 @@ async function run(name, options, server) {
     result.videoStartsAtMs = video ? Math.round(video.t - start.t) : null;
     result.videoEnd = videoEnd ? { atMs: Math.round(videoEnd.t - start.t), reason: videoEnd.reason, bytes: videoEnd.bytes } : null;
     result.sessionMs = Math.round(end.t - start.t);
-    result.startCliMs = Date.now() - startedAt;
     if (name === 'overlay') {
       // Each leave is answered by the debugger coming back, soon after.
       result.reattachMs = leaves.map((left) => {
@@ -218,6 +226,8 @@ async function run(name, options, server) {
       check(videoEnd && videoEnd.reason === 'stopped' && videoEnd.bytes > 0, 'the video runs to the stop');
       check(/The video starts at [0-9.]+s: until then Chrome did not let stepcast debug the tab/.test(report), 'the report says when the video starts, and why');
       check(/Partly without the debugger/.test(report), 'the report says the recording was partly without the debugger');
+      result.heights = heights;
+      check(new Set(heights).size === 1, 'the page keeps its size throughout: the banner is kept up');
     } else if (name === 'stays') {
       check(backs.length === 0, 'the debugger never comes back');
       check(!video, 'no video starts');

@@ -109,6 +109,8 @@ const SCREENCAST_ANSWER_MS = 300;
 // sends frames of the clip's size (a 1 × 1 clip gives a 1 × 1 frame).
 const POLLED = { format: 'jpeg', quality: SCREENCAST_QUALITY };
 const STOPPED_FIRST = 'the recording stopped before the video began';
+const NO_DOCUMENT = 'Chrome did not open the page of this extension that encodes the video';
+const CUT_OFF_AT_START = 'Chrome cut off the debugger, which films the video, as the video started';
 
 /** A promise with its resolve function. */
 function deferred() {
@@ -138,8 +140,15 @@ async function hiddenTab(tabId) {
 
 /** One tab's video, from its start until the document says it ended. */
 class Recording {
-  constructor(id, target, post) {
+  constructor(id, target, post, docId = id) {
     this.id = id;
+    /**
+     * Its name in the offscreen document: the session's ID for its first
+     * start, with the attempt after it for the next ones, so what the
+     * document still does with a start given up on (its end) is not taken
+     * for the next one's.
+     */
+    this.docId = docId;
     this.target = target;
     /** Sends a message about this session to the host (Recorder.post). */
     this.post = post;
@@ -149,6 +158,10 @@ class Recording {
     this.announced = false;
     /** Whether the offscreen document was asked to start it. */
     this.toldDocument = false;
+    /** Why the debugger went while it started, until it is back (see debuggerLost). */
+    this.lost = null;
+    /** Why it was stopped, said for people. */
+    this.stopReason = null;
     /** Pieces that came before the video-start was sent. */
     this.early = [];
     this.stopping = false;
@@ -199,6 +212,10 @@ export class VideoCapture {
     this.documentQueue = Promise.resolve();
     /** Why a session's video could not start, by session ID, until takeFailure reads it. */
     this.failures = new Map();
+    /** Starts made of each session's video, by session ID (see Recording.docId). */
+    this.attempts = new Map();
+    /** What keeps the document open besides the videos (the debugging banner's keeper, src/banner-keeper.js). */
+    this.holds = 0;
   }
 
   /** Why the video of `sessionId` could not start, once, or null. For the popup (see Recorder.videoFailure). */
@@ -206,6 +223,11 @@ export class VideoCapture {
     const reason = this.failures.get(sessionId) ?? null;
     this.failures.delete(sessionId);
     return reason;
+  }
+
+  /** Forgets a session whose video waited for the debugger in vain. */
+  forget(sessionId) {
+    if (!this.recordings.has(sessionId)) this.attempts.delete(sessionId);
   }
 
   /** Whether `sessionId` has a video being recorded. */
@@ -231,17 +253,26 @@ export class VideoCapture {
    */
   async start(session, post, { noScreencast = null, later = null } = {}) {
     if (this.recordings.has(session.id)) return this.recordings.get(session.id).source;
-    const recording = new Recording(session.id, session.target, post);
+    const attempt = (this.attempts.get(session.id) ?? 0) + 1;
+    this.attempts.set(session.id, attempt);
+    const recording = new Recording(session.id, session.target, post, attempt === 1 ? session.id : `${session.id}#${attempt}`);
     this.recordings.set(session.id, recording);
     try {
-      await this.openDocument();
+      // Chrome's own errors are not said to people as they are.
+      await this.openDocument().catch(() => {
+        throw new Error(NO_DOCUMENT);
+      });
       const { streamId, size } = await this.tabCapture(session.target.tabId);
       if (!streamId && noScreencast) throw new Error(noScreencast);
       recording.source = streamId ? 'tab' : 'screencast';
       if (recording.stopping) throw new Error(STOPPED_FIRST);
       recording.toldDocument = true;
       const started = withTimeout(
-        chrome.runtime.sendMessage({ target: VIDEO_TARGET, type: 'start', session: session.id, source: recording.source, streamId, size }),
+        chrome.runtime
+          .sendMessage({ target: VIDEO_TARGET, type: 'start', session: recording.docId, source: recording.source, streamId, size })
+          .catch(() => {
+            throw new Error(NO_DOCUMENT);
+          }),
         this.timeouts.start,
         recording.source === 'tab'
           ? 'the tab capture did not start in time'
@@ -250,11 +281,17 @@ export class VideoCapture {
       started.catch(() => {});
       // The recorder starts at the first frame, so the frames start flowing now.
       if (recording.source === 'screencast') {
-        await chrome.debugger.sendCommand(session.target, 'Page.startScreencast', SCREENCAST);
-        this.pollWhileHidden(recording);
+        try {
+          await chrome.debugger.sendCommand(session.target, 'Page.startScreencast', SCREENCAST);
+          this.pollWhileHidden(recording);
+        } catch {
+          // Cut off as it started: it waits for the debugger (see
+          // debuggerBack), within the time the start has for its first frame.
+          recording.lost ??= CUT_OFF_AT_START;
+        }
       }
       const reply = await started;
-      if (!reply?.ok) throw new Error(reply?.error ?? 'the video recorder did not answer');
+      if (!reply?.ok) throw new Error(recording.lost ? CUT_OFF_AT_START : (reply?.error ?? 'the video recorder did not answer'));
       if (this.recordings.get(session.id) !== recording) {
         // Its stop gave up waiting meanwhile, and its session may have ended:
         // the host hears no more of it.
@@ -265,13 +302,14 @@ export class VideoCapture {
       post(messages.videoStart(session.id, reply.t, recording.source, reply.mime));
       for (const message of recording.early.splice(0)) post(message);
       // A stop that came while it started finds the document recording now.
-      if (recording.stopping) this.tell(recording, 'stop', { reason: 'stopped' });
+      if (recording.stopping) this.tell(recording, 'stop', { reason: recording.stopReason ?? 'stopped' });
+      // The debugger went after the first frame: it waits for it, as one that had started does.
+      else if (recording.lost) this.pause(recording, recording.lost);
       return recording.source;
     } catch (error) {
-      // Only before the document heard of it: a start it began may still
-      // end there, and could end the next one's (a limit: a debugger cut
-      // off while a screencast waits for its first frame ends the video).
-      if (!recording.toldDocument && !recording.stopping && this.recordings.get(session.id) === recording && later?.()) {
+      // The host never heard of it: it starts again once the debugger is
+      // back, as a new start in the document (see Recording.docId).
+      if (!recording.stopping && this.recordings.get(session.id) === recording && later?.()) {
         this.dropUntold(recording);
         return 'later';
       }
@@ -280,8 +318,13 @@ export class VideoCapture {
     }
   }
 
-  /** Forgets a start neither the document nor the host heard of: it starts again later. */
+  /** Forgets a start the host did not hear of, and undoes it in the document: it starts again later. */
   dropUntold(recording) {
+    if (recording.toldDocument) this.halt(recording, STOPPED_FIRST);
+    else clearTimeout(recording.pollTimer);
+    clearAcks(recording);
+    clearTimeout(recording.resumeTimer);
+    recording.early.length = 0;
     this.recordings.delete(recording.id);
     recording.done.resolve();
     if (this.recordings.size === 0) this.closeDocument();
@@ -436,6 +479,7 @@ export class VideoCapture {
     if (!recording) return Promise.resolve();
     if (!recording.stopping) {
       recording.stopping = true;
+      recording.stopReason = reason;
       clearAcks(recording);
       clearTimeout(recording.pollTimer);
       clearTimeout(recording.resumeTimer);
@@ -465,7 +509,14 @@ export class VideoCapture {
   debuggerLost(sessionId, reason) {
     const recording = this.recordings.get(sessionId);
     if (recording?.source !== 'screencast') return Promise.resolve();
-    if (!recording.announced || recording.stopping) return this.stop(sessionId, reason);
+    if (recording.stopping) return this.stop(sessionId, reason);
+    if (!recording.announced) {
+      // Still starting: it waits for the debugger, within its start's time.
+      recording.lost = reason;
+      clearTimeout(recording.pollTimer);
+      recording.pollTimer = null;
+      return Promise.resolve();
+    }
     if (!recording.paused) this.pause(recording, reason);
     return Promise.resolve();
   }
@@ -491,6 +542,18 @@ export class VideoCapture {
    */
   async debuggerBack(sessionId, reason = 'the screencast could not start again on the debugger') {
     const recording = this.recordings.get(sessionId);
+    if (recording && !recording.announced && recording.lost && !recording.stopping) {
+      // One still starting asks for its frames again; a cut-off meanwhile marks it lost again.
+      recording.lost = null;
+      try {
+        await chrome.debugger.sendCommand(recording.target, 'Page.startScreencast', SCREENCAST);
+      } catch {
+        recording.lost ??= CUT_OFF_AT_START;
+        return;
+      }
+      if (this.recordings.get(sessionId) === recording && !recording.stopping && !recording.lost) this.pollWhileHidden(recording);
+      return;
+    }
     if (!recording?.paused || recording.stopping) return;
     clearTimeout(recording.resumeTimer);
     recording.resumeTimer = null;
@@ -521,10 +584,10 @@ export class VideoCapture {
 
   /** A message from the offscreen document: a piece of video, or its end. */
   onDocumentMessage(message) {
-    const recording = this.recordings.get(message.session);
+    const recording = [...this.recordings.values()].find((known) => known.docId === message.session);
     if (!recording) {
-      // A video this worker does not know (the host is gone): stop it.
-      if (message.type === 'chunk') this.tell({ id: message.session }, 'stop', { reason: 'unknown recording' });
+      // A video this worker does not know (the host is gone, or a start given up on): stop it.
+      if (message.type === 'chunk') this.tell({ docId: message.session }, 'stop', { reason: 'unknown recording' });
       return;
     }
     if (message.type === 'chunk') {
@@ -570,6 +633,7 @@ export class VideoCapture {
   finished(recording, t, reason) {
     if (this.recordings.get(recording.id) !== recording) return;
     this.recordings.delete(recording.id);
+    this.attempts.delete(recording.id);
     clearAcks(recording);
     clearTimeout(recording.pollTimer);
     clearTimeout(recording.resumeTimer);
@@ -582,7 +646,7 @@ export class VideoCapture {
   /** Sends `type` about `recording` to the offscreen document; nobody listening is fine. */
   tell(recording, type, fields = {}) {
     try {
-      chrome.runtime.sendMessage({ target: VIDEO_TARGET, type, session: recording.id, ...fields }).catch(() => {});
+      chrome.runtime.sendMessage({ target: VIDEO_TARGET, type, session: recording.docId, ...fields }).catch(() => {});
     } catch {
       // No document.
     }
@@ -616,9 +680,20 @@ export class VideoCapture {
 
   closeDocument() {
     return this.onDocument(async () => {
-      // A video that started meanwhile keeps it open.
-      if (this.recordings.size === 0 && (await this.documentOpen())) await chrome.offscreen.closeDocument();
+      // A video that started meanwhile, or a hold, keeps it open.
+      if (this.recordings.size === 0 && this.holds === 0 && (await this.documentOpen())) await chrome.offscreen.closeDocument();
     }).catch(() => {});
+  }
+
+  /** Keeps the document open, opening it if need be, until releaseDocument. */
+  holdDocument() {
+    this.holds += 1;
+    return this.openDocument();
+  }
+
+  releaseDocument() {
+    this.holds = Math.max(0, this.holds - 1);
+    if (this.recordings.size === 0) this.closeDocument();
   }
 
   /** Closes a document a previous worker left recording; see the top of this file. */
