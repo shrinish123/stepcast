@@ -2702,12 +2702,17 @@ mod tests {
             "https://rr3.video.test/play?expire=1767000000&ip=[redacted]&id=o-AB&clientip=[redacted]&user_ip=10.0.0.1&userIp=[redacted]"
         );
 
+        // Once masked, the address is remembered: masked wherever it comes back.
         let mut v = json!({"client_ip": "49.36.17.201", "ip": "127.0.0.1", "geo": {"ipAddress": "2401:4900:1c2a:8f3e::12"}, "tip": "49.36.17.201"});
         r.redact_json(&mut v);
         assert_eq!(
             v,
-            json!({"client_ip": MASK, "ip": "127.0.0.1", "geo": {"ipAddress": MASK}, "tip": "49.36.17.201"})
+            json!({"client_ip": MASK, "ip": "127.0.0.1", "geo": {"ipAddress": MASK}, "tip": MASK})
         );
+        // Under other keys, an address not seen before is kept (a server's, a CDN's).
+        let mut v = json!({"server": "49.36.17.201", "client_ip": "10.1.2.3"});
+        Redactor::new().redact_json(&mut v);
+        assert_eq!(v, json!({"server": "49.36.17.201", "client_ip": "10.1.2.3"}));
         assert_eq!(
             r.redact_text("client_ip=49.36.17.201 ok"),
             "client_ip=[redacted] ok"

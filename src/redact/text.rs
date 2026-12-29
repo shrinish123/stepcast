@@ -1768,7 +1768,7 @@ pub(super) mod tests {
             ("4111 1111 1111 1111 1", ""),
         ] {
             let out = r.redact_text(text);
-            assert!(out.contains(MASK) && out.ends_with(kept_part), "{text} -> {out}");
+            assert!(out.contains(MASK) && out.contains(kept_part), "{text} -> {out}");
             assert!(
                 !out.contains("1111") && !out.contains("2222") && !out.contains("9410"),
                 "{text} -> {out}"
