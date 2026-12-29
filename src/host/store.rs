@@ -15,8 +15,8 @@ use super::replay::{MAX_REPLAY_BYTES, ReplayLog, ReplayMeta};
 use super::video::{self, Appended, MAX_VIDEO_BYTES, VIDEO_FILE, Video};
 use crate::image::ImageFormat;
 use crate::protocol::{
-    Connection, Element, Environment, FromExtension, Millis, Navigation, NavigationSource, Record, ShotWait,
-    Software, StepKind, VideoSource,
+    Connection, Element, Environment, FromExtension, MAX_CLASSIFY_CHARS, MAX_CLASSIFY_VALUES, Millis,
+    Navigation, NavigationSource, Record, ShotWait, Software, StepKind, VideoSource,
 };
 use crate::redact::{MASK, Redactor, Verdict};
 use anyhow::{Context, Result, bail};
@@ -77,6 +77,10 @@ pub struct SessionMeta {
     /// the screenshots without covering any field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shots_uncovered: bool,
+    /// Screenshots that could not be written to the drive as the session
+    /// was saved, and were removed: the report shows them as missing.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub shots_lost: usize,
 }
 
 impl Default for SessionMeta {
@@ -89,6 +93,7 @@ impl Default for SessionMeta {
             replay: None,
             redacted: true,
             shots_uncovered: false,
+            shots_lost: 0,
         }
     }
 }
@@ -187,13 +192,49 @@ pub(super) fn flush_if_due(
 /// empty its cache (`F_FULLFSYNC`, several milliseconds each time): the
 /// caller's next `sync_all` does that once for all of them. On Linux `fsync`
 /// is durable by itself.
-fn sync_files(dir: &Path) -> std::io::Result<()> {
+///
+/// A file the drive will not take (a write the system deferred, which then
+/// failed) is removed and returned, rather than failing the whole folder:
+/// one lost screenshot must not cost the session. A session never names a
+/// picture that may be partly written; its report shows it as missing. A
+/// file that cannot even be opened fails the folder, as nothing is known
+/// about it; one gone already has nothing to sync.
+fn sync_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut lost = Vec::new();
     for entry in fs::read_dir(dir)? {
-        let file = File::open(entry?.path())?;
-        // SAFETY: fsync only takes a descriptor, which `file` keeps open for the call.
-        if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
-            return Err(std::io::Error::last_os_error());
+        let path = entry?.path();
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        if let Err(err) = fsync(&file, &path) {
+            log::info(&format!(
+                "error: writing {}: {err}; leaving it out",
+                path.display()
+            ));
+            let _ = fs::remove_file(&path);
+            lost.push(path);
         }
+    }
+    Ok(lost)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The file name whose sync fails, for tests: no drive fails on cue.
+    static FAILING_SYNC: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn fsync(file: &File, path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAILING_SYNC.with_borrow(|name| name.as_deref() == path.file_name().and_then(|n| n.to_str())) {
+        return Err(std::io::Error::other("deferred write failed"));
+    }
+    let _ = path;
+    // SAFETY: fsync only takes a descriptor, which `file` keeps open for the call.
+    if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
@@ -455,7 +496,9 @@ impl OpenSession {
         // A session with a meta.json has every picture its events name. The
         // pictures go first: the sync of events.jsonl that follows empties
         // the drive's cache, so theirs does not have to.
-        sync_files(&self.dir.join(SHOTS_DIR)).context("writing the screenshots")?;
+        let lost = sync_files(&self.dir.join(SHOTS_DIR))
+            .context("writing the screenshots")?
+            .len();
         // Synced before meta.json is written: a session with a meta.json is complete.
         self.events.get_ref().sync_all().context("writing events.jsonl")?;
         let replay = self.replay.finish()?;
@@ -464,12 +507,13 @@ impl OpenSession {
         sync_dir(&self.dir.join(SHOTS_DIR));
         let meta = SessionMeta {
             redactions: self.redactor.count() - self.unsaved_redactions,
-            screenshots: self.screenshots,
+            screenshots: self.screenshots - lost.min(self.screenshots),
             dropped: self.dropped,
             child_events_dropped: self.child_dropped,
             replay,
             redacted: !self.redactor.is_off(),
             shots_uncovered: self.shots_uncovered,
+            shots_lost: lost,
         };
         write_atomic(&self.dir.join(META_FILE), &serde_json::to_vec_pretty(&meta)?)
             .context("writing meta.json")?;
@@ -713,9 +757,38 @@ impl SessionStore {
                 }
                 log::info("ignored the end of a session that is not being recorded");
             }
-            FromExtension::Hello { .. } | FromExtension::Error { .. } => {}
+            FromExtension::Hello { .. } | FromExtension::Error { .. } | FromExtension::Classify { .. } => {}
         }
         Ok(None)
+    }
+
+    /// Which of `values` (what a screenshot of `session` would show in its
+    /// ordinary fields) the session's redactor masks, as it masks a step's
+    /// value: a screenshot covers what the steps hide. Every value is masked
+    /// for a session that is not open, past [`MAX_CLASSIFY_VALUES`], and
+    /// over [`MAX_CLASSIFY_CHARS`]; none with redaction off. What is masked
+    /// here is not counted among the session's redactions (nothing is
+    /// saved), though a token seen here is remembered, as it would be in a
+    /// step.
+    pub fn classify(&mut self, session: &str, values: &[String]) -> Vec<bool> {
+        let Some(s) = self.open.get_mut(session) else {
+            return vec![true; values.len()];
+        };
+        if s.redactor.is_off() {
+            return vec![false; values.len()];
+        }
+        let before = s.redactor.count();
+        let masked = values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| {
+                i >= MAX_CLASSIFY_VALUES
+                    || value.chars().count() > MAX_CLASSIFY_CHARS
+                    || s.redactor.redact_text(value) != *value
+            })
+            .collect();
+        s.unsaved_redactions += s.redactor.count() - before;
+        masked
     }
 
     /// Starts a session's video. Returns why it stopped at once, when its
@@ -993,6 +1066,7 @@ fn redact_step(
         role: text(element.role),
         name: text(element.name),
         testid: text(element.testid),
+        testid_attr: text(element.testid_attr),
         id: text(element.id),
         input_type: text(element.input_type),
         placeholder: text(element.placeholder),
@@ -1012,18 +1086,78 @@ fn redact_step(
 /// is a line, a description a few paragraphs (the report keeps as much).
 pub const MAX_DETAILS_TITLE: usize = 200;
 pub const MAX_DETAILS_DESCRIPTION: usize = 4000;
+/// The most of each taken in, twice what is kept: the text is redacted
+/// before it is cut to its size, so a token that runs past the cut is masked
+/// whole, not saved in part. The extension and the CLI send no more.
+pub const MAX_DETAILS_TITLE_SENT: usize = 2 * MAX_DETAILS_TITLE;
+pub const MAX_DETAILS_DESCRIPTION_SENT: usize = 2 * MAX_DETAILS_DESCRIPTION;
 
-/// A stop's title and description, trimmed, cut to their size and
-/// redacted as free text (a token pasted into a description is masked as
-/// one typed in a page would be). The title is one line.
+/// A stop's title and description, trimmed, redacted as free text (a token
+/// pasted into a description is masked as one typed in a page would be),
+/// then cut to their size. The title is one line.
 fn redact_details(redactor: &mut Redactor, title: &str, description: &str) -> (String, String) {
-    let clip = |text: &str, max: usize| -> String { text.trim().chars().take(max).collect() };
-    let title = clip(
-        &title.split_whitespace().collect::<Vec<_>>().join(" "),
-        MAX_DETAILS_TITLE,
+    let clip = |text: &str, max: usize| -> String { text.trim_matches(is_space).chars().take(max).collect() };
+    let title = cut_between_words(
+        &title
+            .split(is_space)
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
+        MAX_DETAILS_TITLE_SENT,
     );
-    let description = clip(description, MAX_DETAILS_DESCRIPTION);
-    (redactor.redact_text(&title), redactor.redact_text(&description))
+    let description = cut_between_words(description, MAX_DETAILS_DESCRIPTION_SENT);
+    let title = clip(&redactor.redact_text(&title), MAX_DETAILS_TITLE);
+    let description = clip(&redactor.redact_text(&description), MAX_DETAILS_DESCRIPTION);
+    (title, description)
+}
+
+/// What the title, the description and their cuts take for a space: Rust's
+/// whitespace and U+FEFF, the same set as `SPACE` in
+/// extension/src/messages.js (JavaScript's `\s` and U+0085), so the
+/// extension, the CLI and the host cut and join in the same places.
+pub fn is_space(c: char) -> bool {
+    c.is_whitespace() || c == '\u{feff}'
+}
+
+/// The most characters [`cut_between_words`] gives up to cut between words
+/// rather than through one.
+const MAX_WORD_LOSS: usize = 100;
+/// A run of token characters longer than this, cut through, is cut at its
+/// start instead (when that loses at most [`MAX_WORD_LOSS`]).
+const TOKEN_RUN: usize = 16;
+
+/// `text`, trimmed, cut to at most `max` characters, so that a token cut in
+/// half is not redacted as a shorter one that no rule recognises: a cut
+/// through a word drops that word, if that loses at most 100 characters;
+/// else a cut through a run of token characters (letters, digits, `_-.~+%`)
+/// longer than 16 drops that run, under the same limit; else (Chinese or
+/// Japanese, one long address) it cuts at `max`.
+pub fn cut_between_words(text: &str, max: usize) -> String {
+    let text = text.trim_matches(is_space);
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max {
+        return text.to_string();
+    }
+    let token = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '~' | '+' | '%');
+    let end = if is_space(chars[max]) {
+        max
+    } else {
+        let word = (0..max).rev().take_while(|&i| !is_space(chars[i])).count();
+        let run_back = (0..max).rev().take_while(|&i| token(chars[i])).count();
+        let run_on = chars[max..].iter().take_while(|&&c| token(c)).count();
+        if word <= MAX_WORD_LOSS {
+            max - word
+        } else if run_back > 0 && run_on > 0 && run_back + run_on > TOKEN_RUN && run_back <= MAX_WORD_LOSS {
+            max - run_back
+        } else {
+            max
+        }
+    };
+    chars[..end]
+        .iter()
+        .collect::<String>()
+        .trim_end_matches(is_space)
+        .to_string()
 }
 
 /// The longest text kept of an environment's names and versions.
@@ -1279,6 +1413,176 @@ mod tests {
         assert!(matches!(records[records.len() - 2], Record::Details { .. }));
     }
 
+    /// The field values the reviews of the screenshot cover listed, as
+    /// secrets that showed and as plain text that was covered.
+    fn cover_values() -> Vec<String> {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/screenshot-cover-values.json")).unwrap();
+        serde_json::from_value(fixture["values"].clone()).unwrap()
+    }
+
+    fn open_store(redact: bool) -> (tempfile::TempDir, SessionStore) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        let FromExtension::SessionStart {
+            session,
+            t,
+            url,
+            title,
+            request,
+            limits,
+            ..
+        } = start("s1")
+        else {
+            unreachable!()
+        };
+        store
+            .handle(FromExtension::SessionStart {
+                session,
+                t,
+                url,
+                title,
+                request,
+                limits,
+                redact,
+            })
+            .unwrap();
+        (tmp, store)
+    }
+
+    #[test]
+    fn a_screenshot_covers_a_field_value_exactly_when_its_step_would_mask_it() {
+        let values = cover_values();
+        assert!(values.len() > 300);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path());
+        // Each value in a session of its own, so what one remembers (a
+        // token seen before) does not decide another: typed (its step) and
+        // then asked about for a screenshot of the field.
+        for (i, value) in values.iter().enumerate() {
+            let id = format!("v{i}");
+            store.handle(start(&id)).unwrap();
+            let masked = store.classify(&id, std::slice::from_ref(value));
+            store
+                .handle(FromExtension::Step {
+                    session: id.clone(),
+                    t: 2000.0,
+                    kind: StepKind::Input,
+                    element: Element {
+                        tag: "input".into(),
+                        input_type: "text".into(),
+                        ..Element::default()
+                    },
+                    url: "https://app.test/".into(),
+                    value: Some(value.clone()),
+                    navigation: None,
+                    source: None,
+                })
+                .unwrap();
+            let end = FromExtension::SessionEnd {
+                session: id,
+                t: 9000.0,
+                reason: "stopped".into(),
+            };
+            let dir = store.handle(end).unwrap().unwrap();
+            let saved = read_records(&dir)
+                .unwrap()
+                .into_iter()
+                .find_map(|r| match r {
+                    Record::Step { value, .. } => value,
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(masked, [saved != *value], "{value:?} is saved as {saved:?}");
+        }
+    }
+
+    #[test]
+    fn classifying_fails_closed_and_saves_nothing() {
+        let values = vec!["blue mug".to_string(), "password=hunter2sunshine".to_string()];
+        // A session the host does not record: everything is covered.
+        let (_tmp, mut store) = open_store(true);
+        assert_eq!(store.classify("other", &values), [true, true]);
+        assert_eq!(store.classify("s1", &values), [false, true]);
+        // Past the caps.
+        let many = vec!["blue mug".to_string(); MAX_CLASSIFY_VALUES + 1];
+        assert_eq!(store.classify("s1", &many).last(), Some(&true));
+        assert_eq!(
+            store.classify("s1", &["x".repeat(MAX_CLASSIFY_CHARS + 1)]),
+            [true]
+        );
+        // Not counted among the session's redactions.
+        let redactions = |store: &mut SessionStore| {
+            let end = FromExtension::SessionEnd {
+                session: "s1".into(),
+                t: 9000.0,
+                reason: "stopped".into(),
+            };
+            let dir = store.handle(end).unwrap().unwrap();
+            let meta: SessionMeta =
+                serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
+            meta.redactions
+        };
+        let (_other, mut untouched) = open_store(true);
+        assert_eq!(redactions(&mut store), redactions(&mut untouched));
+        // Redaction off: nothing is covered.
+        let (_tmp, mut store) = open_store(false);
+        assert_eq!(store.classify("s1", &values), [false, false]);
+    }
+
+    #[test]
+    fn a_cut_through_a_word_drops_that_word() {
+        assert_eq!(cut_between_words("  short  ", 10), "short");
+        assert_eq!(cut_between_words("one two three", 7), "one two");
+        assert_eq!(cut_between_words("one two three", 8), "one two");
+        assert_eq!(cut_between_words("one two three", 6), "one");
+        // A word cut through goes, unless that loses over 100 characters.
+        assert_eq!(cut_between_words("ghp_abcdefghij", 5), "");
+        assert_eq!(cut_between_words("日本語のテキスト", 3), "");
+        let cjk = "日".repeat(300);
+        assert_eq!(cut_between_words(&cjk, 200), "日".repeat(200));
+        // One early space, then no other: a hard cut, not nearly nothing.
+        let long = format!("a {}", "b".repeat(300));
+        assert_eq!(cut_between_words(&long, 200).chars().count(), 200);
+        // A long address: cut where the token the cut goes through starts.
+        let url = format!(
+            "https://x.test/{}/ghp_abcdefghijklmnopqrstuvwxyz0123",
+            "p".repeat(150)
+        );
+        assert_eq!(
+            cut_between_words(&url, 180),
+            format!("https://x.test/{}/", "p".repeat(150))
+        );
+        assert_eq!(cut_between_words("é é é", 3), "é é");
+        // U+0085 and U+FEFF are spaces here, as in the extension.
+        assert_eq!(cut_between_words("one\u{85}two three", 6), "one");
+        assert_eq!(cut_between_words("one\u{feff}two three", 6), "one");
+        assert_eq!(cut_between_words("\u{feff} one \u{85}", 10), "one");
+    }
+
+    #[test]
+    fn a_token_cut_where_the_host_stops_reading_is_not_saved_in_part() {
+        // Past what the host takes in: the cut goes through the token, which goes whole.
+        let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let description = format!("{}{token}", "x ".repeat((MAX_DETAILS_DESCRIPTION_SENT - 10) / 2));
+        let records = saved(true, vec![details("t", &description)]);
+        let (_, description) = &saved_details(&records)[0];
+        assert!(!description.contains("ghp_"), "{description}");
+    }
+
+    #[test]
+    fn a_token_the_size_of_a_title_or_description_cuts_is_masked_whole() {
+        let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let title = format!("{} {token}", "y".repeat(MAX_DETAILS_TITLE - 12));
+        let description = format!("{}{token}", "x ".repeat((MAX_DETAILS_DESCRIPTION - 10) / 2));
+        let records = saved(true, vec![details(&title, &description)]);
+        let (title, description) = &saved_details(&records)[0];
+        assert!(!title.contains("ghp_abc"), "{title}");
+        assert!(!description.contains("ghp_abc"), "{description}");
+        assert!(title.ends_with(MASK), "{title}");
+        assert_eq!(description.chars().count(), MAX_DETAILS_DESCRIPTION);
+    }
+
     #[test]
     fn a_stops_details_are_kept_as_given_with_redaction_off_and_left_out_when_empty() {
         let secret = "token ghp_abcdefghijklmnopqrstuvwxyz0123456789";
@@ -1287,7 +1591,7 @@ mod tests {
         let records = saved(true, vec![details("  ", "\n\t ")]);
         assert!(saved_details(&records).is_empty());
         // Cut to their size, by characters.
-        let records = saved(true, vec![details(&"é".repeat(500), &"ü".repeat(9000))]);
+        let records = saved(true, vec![details(&"éé ".repeat(500), &"üü ".repeat(9000))]);
         let (title, description) = &saved_details(&records)[0];
         assert_eq!(title.chars().count(), MAX_DETAILS_TITLE);
         assert_eq!(description.chars().count(), MAX_DETAILS_DESCRIPTION);
@@ -2426,13 +2730,47 @@ mod tests {
     }
 
     #[test]
-    fn a_session_whose_screenshots_cannot_be_synced_is_not_complete() {
+    fn a_screenshot_that_cannot_be_synced_is_left_out_of_a_complete_session() {
         let tmp = tempfile::tempdir().unwrap();
         let mut store = SessionStore::new(tmp.path().to_path_buf());
         store.handle(start("s1")).unwrap();
-        // A picture that cannot be opened to sync it, even by root.
-        let lost = tmp.path().join("s1").join(SHOTS_DIR).join("0001.webp");
-        std::os::unix::fs::symlink(tmp.path().join("missing"), lost).unwrap();
+        let shots = tmp.path().join("s1").join(SHOTS_DIR);
+        fs::write(shots.join("0001.webp"), b"lost").unwrap();
+        fs::write(shots.join("0002.webp"), b"kept").unwrap();
+        FAILING_SYNC.set(Some("0001.webp".into()));
+        let ended = store.handle(end("s1"));
+        FAILING_SYNC.set(None);
+        ended.unwrap();
+        // The session is saved without it, and says so; the others stay.
+        assert!(!shots.join("0001.webp").exists());
+        assert!(shots.join("0002.webp").exists());
+        let meta: SessionMeta =
+            serde_json::from_slice(&fs::read(tmp.path().join("s1").join(META_FILE)).unwrap()).unwrap();
+        assert_eq!(meta.shots_lost, 1);
+    }
+
+    #[test]
+    fn a_screenshot_that_cannot_be_opened_is_kept_and_fails_the_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path().to_path_buf());
+        store.handle(start("s1")).unwrap();
+        // A picture that cannot be opened, even by root: a link to itself.
+        let odd = tmp.path().join("s1").join(SHOTS_DIR).join("0001.webp");
+        std::os::unix::fs::symlink(&odd, &odd).unwrap();
+        let err = format!("{:#}", store.handle(end("s1")).unwrap_err());
+        assert!(err.contains("writing the screenshots"), "{err}");
+        assert!(odd.symlink_metadata().is_ok());
+        assert!(!tmp.path().join("s1").join(META_FILE).exists());
+    }
+
+    #[test]
+    fn a_session_whose_screenshots_folder_cannot_be_read_is_not_complete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::new(tmp.path().to_path_buf());
+        store.handle(start("s1")).unwrap();
+        let shots = tmp.path().join("s1").join(SHOTS_DIR);
+        fs::remove_dir_all(&shots).unwrap();
+        fs::write(&shots, "not a folder").unwrap();
         let err = format!("{:#}", store.handle(end("s1")).unwrap_err());
         assert!(err.contains("writing the screenshots"), "{err}");
         // meta.json is what says a session is complete.

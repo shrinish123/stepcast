@@ -559,14 +559,25 @@ fn attach_problem(items: &mut [Value], kind: &str, index: usize) {
 }
 
 /// The position in `items` (as [`steps`] lists them) of the step the report
-/// numbers `number`.
-pub fn step_item(items: &[Value], number: usize) -> Result<usize, String> {
+/// numbers `number`. `omitted` is how many steps and notes the session has
+/// past those listed (see [`crate::report::model::LISTED_STEPS`]): a step
+/// among them cannot be found, and the error says the list was cut.
+pub fn step_item(items: &[Value], number: usize, omitted: usize) -> Result<usize, String> {
     items
         .iter()
         .position(|item| item["step"].as_u64() == Some(number as u64))
         .ok_or_else(|| {
             let count = items.iter().filter(|item| item.get("step").is_some()).count();
-            format!("no step {number}: the session has {count} steps, numbered from 1 (see get_steps)")
+            if omitted == 0 {
+                format!("no step {number}: the session has {count} steps, numbered from 1 (see get_steps)")
+            } else {
+                format!(
+                    "no step {number} listed: the session lists only its first {count} steps, numbered \
+                     from 1 (see get_steps); {omitted} more steps and notes past the first {} were \
+                     counted but not kept",
+                    crate::report::model::LISTED_STEPS
+                )
+            }
         })
 }
 
@@ -586,6 +597,7 @@ fn element_json(element: &Element) -> Value {
         ("role", &element.role),
         ("name", &element.name),
         ("testid", &element.testid),
+        ("testid_attr", &element.testid_attr),
         ("id", &element.id),
         ("tag", &element.tag),
         ("placeholder", &element.placeholder),
@@ -607,6 +619,13 @@ pub fn suggest_locator(element: &Element) -> Option<String> {
     // JSON string syntax is valid JavaScript string syntax.
     let quote = |text: &str| serde_json::to_string(text.trim()).expect("strings serialize");
     if usable(&element.testid) {
+        // getByTestId reads data-testid; a page that used data-test is found by its attribute.
+        if element.testid_attr == "data-test" {
+            return Some(format!(
+                "page.locator({})",
+                quote(&report::view::css_attribute("data-test", element.testid.trim()))
+            ));
+        }
         return Some(format!("page.getByTestId({})", quote(&element.testid)));
     }
     let role_ok = !element.role.is_empty() && element.role.chars().all(|c| c.is_ascii_lowercase());
@@ -1210,7 +1229,16 @@ pub(crate) mod tests {
         assert_eq!(items[2]["value"], "ana@example.test");
         assert_eq!(items[3]["url"], "https://app.test/home");
         // Found by the report's number, which skips the note.
-        assert_eq!(step_item(&items, 2), Ok(2));
+        assert_eq!(step_item(&items, 2, 0), Ok(2));
+        let all = step_item(&items, 9, 0).unwrap_err();
+        assert!(all.starts_with("no step 9: the session has 2 steps,"), "{all}");
+        // Past the listed steps, the count is of the listed ones, and says so.
+        let cut = step_item(&items, 9, 7).unwrap_err();
+        assert!(cut.contains("lists only its first 2 steps"), "{cut}");
+        assert!(
+            cut.contains("7 more steps and notes past the first 5000"),
+            "{cut}"
+        );
         assert!(items[1].get("screenshot").is_none());
     }
 
@@ -1318,6 +1346,16 @@ pub(crate) mod tests {
         );
         assert_eq!(suggest_locator(&el("textbox", MASK, MASK, "")), None);
         assert_eq!(suggest_locator(&Element::default()), None);
+        // getByTestId reads data-testid: a page that used data-test is found by its attribute.
+        let data_test = Element {
+            testid: "pay now".into(),
+            testid_attr: "data-test".into(),
+            ..Element::default()
+        };
+        assert_eq!(
+            suggest_locator(&data_test).as_deref(),
+            Some(r#"page.locator("[data-test=\"pay now\"]")"#)
+        );
     }
 
     #[test]

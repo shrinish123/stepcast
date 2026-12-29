@@ -181,7 +181,10 @@ impl Tools {
         // and its report built, or after about 165 seconds. Its reply names
         // every session that ended while it waited: each tab is its own
         // session, with a report or in `failed` without one.
-        let stopped = record::stop(&self.socket(), &title, &description).map_err(host_error)?;
+        let mut stopped = record::stop(&self.socket(), &title, &description).map_err(host_error)?;
+        for failed in &mut stopped.failed {
+            failed.reason = for_agents(&failed.reason);
+        }
         let mut names: BTreeSet<String> = stopped.failed.iter().map(|f| f.session.clone()).collect();
         for path in &stopped.reports {
             if let Some(name) = Path::new(path)
@@ -224,7 +227,7 @@ impl Tools {
                 item
             })
             .collect();
-        Ok(Output::Json(json!({
+        let mut out = json!({
             // False when a tab did not stop in time and records on.
             "stopped": !stopped.failed.iter().any(FailedSession::is_still_recording),
             "report": stopped.reports.last(),
@@ -232,7 +235,12 @@ impl Tools {
             "failed": stopped.failed,
             "sessions": sessions,
             "next": "Call get_summary with each session name, then get_network with failed_only or get_console with level \"error\" to see what went wrong.",
-        })))
+        });
+        // As `stepcast stop` warns: an older host dropped the title and description.
+        if stopped.details_dropped {
+            out["warning"] = json!(record::DETAILS_DROPPED);
+        }
+        Ok(Output::Json(out))
     }
 
     fn list_sessions(&self, args: &Args<'_>) -> ToolResult {
@@ -338,7 +346,7 @@ impl Tools {
         let loaded = self.load(args)?;
         let items = view::steps(&loaded);
         if let Some(step) = step {
-            offset = view::step_item(&items, step)?;
+            offset = view::step_item(&items, step, loaded.recording.totals.timeline_omitted)?;
         }
         let total = items.len();
         let mut result = paged(items.into_iter().skip(offset).take(limit), total, offset);
@@ -480,7 +488,8 @@ impl Tools {
             (Some(index), None) => index,
             (None, Some(step)) => {
                 let items = view::steps(&loaded);
-                let item = &items[view::step_item(&items, step)?];
+                let omitted = loaded.recording.totals.timeline_omitted;
+                let item = &items[view::step_item(&items, step, omitted)?];
                 let shot = item["screenshot"]
                     .as_u64()
                     .ok_or_else(|| format!("no screenshot was taken after step {step}"))?;
@@ -532,15 +541,25 @@ impl Tools {
     }
 }
 
-/// A recording request's error, as the agent sees it.
+/// A recording request's error, as the agent sees it. The host words its
+/// errors for the CLI; an agent stops through `stop_recording`, which ends
+/// every recording, as `stepcast stop` does.
 fn host_error(err: anyhow::Error) -> String {
     let message = format!("{err:#}");
     if message == control::NOT_RUNNING {
         // The CLI shows it as "stepcast: not running: ...".
         format!("the stepcast host is {message}")
     } else {
-        message
+        for_agents(&message)
     }
+}
+
+/// The host's advice to run `stepcast stop`, as an agent follows it.
+fn for_agents(message: &str) -> String {
+    message.replace(
+        "run `stepcast stop`",
+        "call stop_recording (it ends every recording)",
+    )
 }
 
 /// Room left in a page for what tools add around the items: the session
@@ -805,6 +824,7 @@ pub fn definitions() -> Vec<ToolDef> {
             output_schema: output(
                 json!({
                     "stopped": {"type": "boolean", "description": "False when a tab listed in `failed` is still being recorded."},
+                    "warning": {"type": "string", "description": "Present when the title or description was not saved: the running host is older than this stepcast."},
                     "report": {"type": ["string", "null"], "description": "Path of the newest report built, null when none was."},
                     "reports": {"type": "array", "items": {"type": "string"}, "description": "Every report built, oldest first."},
                     "failed": {
@@ -1159,4 +1179,29 @@ pub fn definitions() -> Vec<ToolDef> {
             idempotent: true,
         },
     ]
+}
+
+#[cfg(test)]
+mod host_error_tests {
+    use super::*;
+
+    #[test]
+    fn host_errors_tell_an_agent_to_call_stop_recording() {
+        let late = host_error(anyhow::anyhow!(
+            "the extension did not start recording in time; if it starts late it may keep \
+             recording: run `stepcast stop`"
+        ));
+        assert!(
+            late.ends_with("call stop_recording (it ends every recording)"),
+            "{late}"
+        );
+        assert!(!late.contains("stepcast stop"), "{late}");
+        let tab = for_agents("session s1 is still recording: run `stepcast stop` again, or close the tab");
+        assert!(
+            tab.contains("call stop_recording (it ends every recording) again"),
+            "{tab}"
+        );
+        let other = host_error(anyhow::anyhow!("no tab matches"));
+        assert_eq!(other, "no tab matches");
+    }
 }

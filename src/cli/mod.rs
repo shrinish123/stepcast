@@ -13,11 +13,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Parser, Subcommand};
 use sessions::Session;
-use std::fs::File;
-use std::io::{self, IsTerminal, Read, Seek, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -162,6 +163,10 @@ enum Command {
         /// yet gets that too.
         #[arg(long)]
         no_video: bool,
+        /// Development: build again whenever a file in $STEPCAST_TEMPLATES
+        /// changes, until interrupted.
+        #[arg(long, hide = true)]
+        watch: bool,
     },
 }
 
@@ -189,7 +194,7 @@ pub fn run() -> Result<()> {
             // the work begins rather than found in the report afterwards.
             // Printable characters only, whatever the host sent.
             for limit in &limits {
-                let line: String = limit.chars().filter(|c| !c.is_control()).collect();
+                let line = printable(limit);
                 eprintln!("Limited: {line}");
             }
             Ok(())
@@ -208,6 +213,9 @@ pub fn run() -> Result<()> {
             for path in &stopped.reports {
                 println!("{path}");
             }
+            if stopped.details_dropped {
+                eprintln!("stepcast: {}", record::DETAILS_DROPPED);
+            }
             if stopped.failed.is_empty() {
                 Ok(())
             } else {
@@ -223,11 +231,25 @@ pub fn run() -> Result<()> {
             force,
             embed_video,
             no_video,
+            watch,
         } => {
+            // Development: the page's scripts and styles from a checkout.
+            let templates = std::env::var_os(report::TEMPLATES_VAR)
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from);
+            if watch && templates.is_none() {
+                bail!(
+                    "--watch needs {}: the templates folder to watch",
+                    report::TEMPLATES_VAR
+                );
+            }
             let dir = sessions::dir_to_build(&Paths::from_env()?, &session, force)?;
+            if let Some(templates) = &templates {
+                eprintln!("stepcast: reading templates from {}", templates.display());
+            }
             // The builder's errors say what failed, not where.
             let build = |video| {
-                report::build_with(&dir, video)
+                report::build_from(&dir, video, templates.as_deref())
                     .with_context(|| format!("building the report of {}", dir.display()))
             };
             // A copy to share is beside the session's report, not instead of
@@ -236,10 +258,44 @@ pub fn run() -> Result<()> {
                 let full = build(report::VideoMode::Auto)?;
                 eprintln!("Built {} too: the session had no report yet.", full.display());
             }
-            let report = build(video_mode(embed_video, no_video))?;
-            println!("{}", report.display());
-            Ok(())
+            let again = || -> Result<()> {
+                let report = build(video_mode(embed_video, no_video))?;
+                println!("{}", report.display());
+                Ok(())
+            };
+            match &templates {
+                Some(templates) if watch => watch_templates(templates, again),
+                _ => again(),
+            }
         }
+    }
+}
+
+/// Runs `build`, then again each time a template file's time or size
+/// changes, looking once a second. A build that fails (a file caught half
+/// saved) says so and waits for the next change.
+fn watch_templates(templates: &Path, build: impl Fn() -> Result<()>) -> Result<()> {
+    let stamps = || {
+        report::TEMPLATE_FILES.map(|file| {
+            let meta = std::fs::metadata(templates.join(file)).ok()?;
+            Some((meta.modified().ok()?, meta.len()))
+        })
+    };
+    eprintln!(
+        "Watching {} (Ctrl-C to stop). report.html's markup is compiled in: rebuild for that.",
+        templates.display()
+    );
+    let mut built = None;
+    loop {
+        // Read before the build, so a change made during it is seen next.
+        let now = stamps();
+        if built != Some(now) {
+            built = Some(now);
+            if let Err(err) = build() {
+                eprintln!("stepcast: {err:#}");
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 
@@ -423,41 +479,174 @@ fn open_in_browser(file: &Path) -> Result<()> {
     let mut command = Process::new(opener);
     // Its stdout goes nowhere: ours carries only the report's path.
     command.arg(file).stdin(Stdio::null()).stdout(Stdio::null());
-    // Nor may it hold a piped stderr, when left running: whoever reads ours
-    // would see no end of it until the browser closed. What it says goes to
-    // a file instead, to be passed on if it fails. With no terminal to run
-    // a text browser in, it also gets its own process group, so that a
-    // Ctrl-C meant for us does not close the browser with it.
+    // Nor may it hold a piped stderr of ours, when left running: whoever
+    // reads ours would see no end of it until the browser closed. It writes
+    // to a pipe of its own instead, read here for as long as we watch it, so
+    // that what it says can be passed on if it fails (see [`OpenerErrors`]).
+    // With no terminal to run a text browser in, it also gets its own process
+    // group, so that a Ctrl-C meant for us does not close the browser with it.
     let mut errors = None;
     if !io::stderr().is_terminal() {
         command.process_group(0);
-        // Without a file for them, the errors are only lost.
-        errors = tempfile::tempfile().ok();
-        let stderr = errors.as_ref().and_then(|file| file.try_clone().ok());
-        command.stderr(stderr.map_or_else(Stdio::null, Stdio::from));
+        // Without a pipe for them, the errors are only lost.
+        match io::pipe() {
+            Ok((reader, writer)) => {
+                command.stderr(writer);
+                errors = Some(reader);
+            }
+            Err(_) => {
+                command.stderr(Stdio::null());
+            }
+        }
     }
-    let status = command
-        .spawn()
+    let spawned = command.spawn();
+    // Our copy of the pipe's writing end went with `command`: dropped, so
+    // that the pipe ends once the opener and whatever it started close it.
+    drop(command);
+    let errors = errors.map(OpenerErrors::read);
+    let status = spawned
         .and_then(|mut child| exit_within(&mut child, OPENER_GRACE))
         .with_context(|| format!("running {opener} to open {}", file.display()))?;
-    if let Some(status) = status.filter(|status| !status.success()) {
-        let said = errors
-            .and_then(first_line)
-            .map_or_else(String::new, |line| format!(": {line}"));
+    let failed = status.filter(|status| !status.success());
+    let said = errors.and_then(|errors| errors.finish(failed.is_some()));
+    if let Some(status) = failed {
+        let said = said.map_or_else(String::new, |line| format!(": {line}"));
         bail!("{opener} could not open {} ({status}){said}", file.display());
     }
     Ok(())
 }
 
-/// The first line written to `file` that says anything.
-fn first_line(mut file: File) -> Option<String> {
-    file.rewind().ok()?;
-    let mut said = Vec::new();
-    file.take(MAX_OPENER_ERROR).read_to_end(&mut said).ok()?;
-    let said = String::from_utf8_lossy(&said);
+/// How long a failed opener's last words are waited for in its pipe.
+const OPENER_LAST_WORDS: Duration = Duration::from_millis(500);
+
+/// The opener's stderr, read in a thread of its own as it runs: the first
+/// [`MAX_OPENER_ERROR`] bytes are kept, the rest read and dropped, so a
+/// chatty browser is never held up on a full pipe nor kept in memory.
+struct OpenerErrors {
+    said: Arc<Mutex<Vec<u8>>>,
+    /// Says when the pipe has ended: everyone writing to it closed it.
+    ended: Receiver<()>,
+    /// Another descriptor for the pipe, to hand on to a drain (see [`Self::finish`]).
+    pipe: Option<io::PipeReader>,
+}
+
+impl OpenerErrors {
+    fn read(pipe: io::PipeReader) -> Self {
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let (end, ended) = mpsc::channel();
+        let spare = pipe.try_clone().ok();
+        let kept = said.clone();
+        thread::spawn(move || {
+            let mut pipe = pipe;
+            let mut chunk = [0; 4096];
+            while let Ok(read @ 1..) = pipe.read(&mut chunk) {
+                let mut said = kept.lock().unwrap_or_else(PoisonError::into_inner);
+                let room = (MAX_OPENER_ERROR as usize).saturating_sub(said.len());
+                said.extend_from_slice(&chunk[..read.min(room)]);
+            }
+            let _ = end.send(());
+        });
+        Self {
+            said,
+            ended,
+            pipe: spare,
+        }
+    }
+
+    /// The first line the opener wrote that says anything; waited for a
+    /// moment when it `failed`. A pipe something still writes to (a browser
+    /// the opener runs, or started) is handed to `cat`, which reads it to its
+    /// end once we have exited: with no reader at all, the browser's next
+    /// write would end it with SIGPIPE, and a file to write to instead would
+    /// grow for as long as the browser runs.
+    fn finish(self, failed: bool) -> Option<String> {
+        let open = match self
+            .ended
+            .recv_timeout(if failed { OPENER_LAST_WORDS } else { Duration::ZERO })
+        {
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => false,
+            Err(RecvTimeoutError::Timeout) => true,
+        };
+        if open && let Some(pipe) = self.pipe {
+            let mut drain = Process::new("cat");
+            drain
+                .stdin(pipe)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0);
+            // Not waited for: it ends with the browser, after we have.
+            let _ = drain.spawn();
+        }
+        let said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
+        first_line(&said)
+    }
+}
+
+/// The first line of `said` that says anything, printable.
+fn first_line(said: &[u8]) -> Option<String> {
+    let said = String::from_utf8_lossy(said);
     let line = said.lines().map(str::trim).find(|line| !line.is_empty())?;
     // It goes to a log or an agent: no escape sequences.
-    Some(line.chars().filter(|c| !c.is_control()).collect())
+    Some(printable(line))
+}
+
+/// `text` without terminal escape sequences (colours, titles, cursor moves)
+/// or other control characters: whole sequences go, not only their escape
+/// character, which would leave `[31m` behind.
+fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => match chars.next() {
+                // CSI: parameters and intermediates, up to a final byte.
+                Some('[') => skip_csi(&mut chars),
+                // OSC, DCS, SOS, PM, APC: a string up to BEL or ST (ESC \\).
+                Some(']' | 'P' | 'X' | '^' | '_') => skip_string(&mut chars),
+                // Intermediates, then a final byte: `ESC ( B` picks a character set.
+                Some('\u{20}'..='\u{2f}') => skip_escape(&mut chars),
+                // A two-character sequence; or a lone ESC at the end.
+                _ => {}
+            },
+            '\u{9b}' => skip_csi(&mut chars),
+            '\u{9d}' | '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}' => skip_string(&mut chars),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn skip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    for c in chars.by_ref() {
+        if ('\u{40}'..='\u{7e}').contains(&c) {
+            return;
+        }
+        // Not a parameter or intermediate byte: the sequence is broken.
+        if !('\u{20}'..='\u{3f}').contains(&c) {
+            return;
+        }
+    }
+}
+
+/// The rest of an escape sequence with intermediate bytes: more of them,
+/// then one final byte.
+fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while chars.next_if(|c| ('\u{20}'..='\u{2f}').contains(c)).is_some() {}
+    chars.next_if(|c| ('\u{30}'..='\u{7e}').contains(c));
+}
+
+fn skip_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{7}' | '\u{9c}' => return,
+            '\u{1b}' if chars.peek() == Some(&'\\') => {
+                chars.next();
+                return;
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The exit status of `child`, or `None` when it is still running after `grace`.
@@ -475,6 +664,18 @@ fn exit_within(child: &mut std::process::Child, grace: Duration) -> io::Result<O
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn printable_drops_whole_escape_sequences() {
+        assert_eq!(printable("\u{1b}[31mno handler\u{1b}[0m"), "no handler");
+        assert_eq!(printable("\u{1b}]0;title\u{7}after"), "after");
+        assert_eq!(printable("\u{1b}]8;;https://x.test\u{1b}\\link"), "link");
+        assert_eq!(printable("a\u{1b}=b\u{9b}2Kc\td"), "abcd");
+        assert_eq!(printable("ends in \u{1b}"), "ends in ");
+        assert_eq!(printable("caf\u{e9} \u{1b}[1;"), "caf\u{e9} ");
+        assert_eq!(printable("\u{1b}(Bplain\u{1b}(0x\u{1b}%Gy"), "plainxy");
+        assert_eq!(printable("\u{1b} \u{1b}("), "");
+    }
 
     #[test]
     fn cli_definition_is_valid() {

@@ -2,7 +2,7 @@
 // and the popup together. The exports are for the tests.
 
 import * as messages from './messages.js';
-import { NativeHost } from './native-host.js';
+import { HOST_NOT_ANSWERED, NativeHost } from './native-host.js';
 import { Recorder } from './recorder.js';
 import { OFFSCREEN_URL } from './video-format.js';
 
@@ -53,6 +53,17 @@ function sameProtocol(message) {
 }
 
 /**
+ * The PROTOCOL a copy of src/messages.js declares, or null. As lenient as
+ * the Rust guard in tests/extension_contract.rs, which trims the line: a
+ * stray space would otherwise pass there and skip the check here unseen.
+ * @param {string} source
+ */
+export function parseProtocol(source) {
+  const match = /^[ \t]*export const PROTOCOL = (\d+)[ \t]*;[ \t]*\r?$/m.exec(source);
+  return match ? Number(match[1]) : null;
+}
+
+/**
  * The PROTOCOL of the extension's files on disk, from src/messages.js, or
  * null when it cannot be read. A worker Chrome kept running from older
  * files (the folder was updated while the browser ran, or before it
@@ -61,8 +72,7 @@ function sameProtocol(message) {
 async function filesProtocol() {
   try {
     const response = await fetch(chrome.runtime.getURL('src/messages.js'));
-    const match = /^export const PROTOCOL = (\d+);$/m.exec(await response.text());
-    return match ? Number(match[1]) : null;
+    return parseProtocol(await response.text());
   } catch {
     // The page scripts' messages tell instead.
     return null;
@@ -87,15 +97,18 @@ async function differingFiles() {
  * the files too: with a worker that matches them, a host newer than the
  * extension means a folder older than the app (see hostMismatch).
  */
-async function whyNotRecord() {
+async function whyNotRecord(forwarded) {
   const onDisk = await differingFiles();
   if (onDisk !== null) filesDiffer(onDisk);
-  return staleWorker ?? (await host.whyIncompatible());
+  return staleWorker ?? (await host.whyIncompatible({ forwarded }));
 }
 
-/** Starts recording `tab`, unless the parts of stepcast do not match. */
-async function startRecording(tab, request, options) {
-  const mismatch = await whyNotRecord();
+/**
+ * Starts recording `tab`, unless the parts of stepcast do not match.
+ * `forwarded` says the host forwarded the start (see whyIncompatible).
+ */
+async function startRecording(tab, request, options, forwarded = false) {
+  const mismatch = await whyNotRecord(forwarded);
   if (mismatch) throw new Error(mismatch);
   await recorder.start(tab, request, options);
 }
@@ -114,7 +127,7 @@ export async function onHostMessage(raw) {
     switch (message.type) {
       case 'start':
         // Off unless the agent asked: a video is not redacted.
-        await startRecording(await findTab(message.match), request, { video: message.video, redact: message.redact });
+        await startRecording(await findTab(message.match), request, { video: message.video, redact: message.redact }, true);
         break;
       case 'stop':
         // `stepcast stop --title … --description …`: saved in every session it ends.
@@ -125,6 +138,9 @@ export async function onHostMessage(raw) {
         break;
       case 'video-stop':
         await recorder.stopVideo(message.session, message.reason);
+        break;
+      case 'classified':
+        recorder.onClassified(message);
         break;
       case 'report':
         await chrome.storage.local.remove('reportFailed');
@@ -192,7 +208,11 @@ export async function onPopupMessage(message) {
         connected: host.connected,
         error: host.lastError,
         mismatch: staleWorker ?? (onDisk !== null ? workerMismatch(onDisk) : host.mismatch),
+        // The host may still answer its hello: Start waits until it does.
+        waiting: host.waiting ? HOST_NOT_ANSWERED : null,
         recording: recorder.recording,
+        // Which recording it is: the popup keeps a title typed for it to it.
+        recordings: [...recorder.sessions.values()].map((session) => session.id).sort(),
         tabs: await recordedTabs(),
         notice: recorder.notice,
         lastReport,
@@ -226,6 +246,8 @@ async function recordedTabs() {
           title: tab.title ?? '',
           url: tab.url ?? '',
           video: recorder.hasVideo(tab.id),
+          // Why a video asked for could not start (the popup says so).
+          videoFailure: recorder.videoFailure(tab.id),
           debugger: !recorder.isDebuggerFree(tab.id),
           redact: recorder.isRedacted(tab.id),
         }),

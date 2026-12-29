@@ -114,6 +114,13 @@ export class Settler {
     /** The step waiting for its screenshot, or null. */
     this.wait = null;
     /**
+     * Steps taken, a step that is part of the one before's action (see
+     * sameAction) not counted, and when the last was: a screenshot not yet
+     * taken when one comes would show that step's page (see overtaken).
+     */
+    this.steps = 0;
+    this.lastStepAt = -Infinity;
+    /**
      * Numbers each watch of the page, so a report from an earlier one is
      * ignored. Each recording starts at a random number: the page may still
      * hold, or hear from, a watch of the one before.
@@ -144,6 +151,9 @@ export class Settler {
       return;
     }
     if (this.wait) this.finish(NEXT_STEP, { watchingOn: true });
+    // Counted after the screenshot of the step before is asked for, which this step is no later than.
+    this.steps += 1;
+    this.lastStepAt = this.clock.now();
     const now = this.clock.now();
     this.forgetOldRequests(now);
     const wait = {
@@ -172,6 +182,20 @@ export class Settler {
     wait.timers.navigationCap = this.clock.setTimeout(() => this.finish(TIMED_OUT), this.limits.navigationCapMs);
     this.watchPage(wait);
     this.update();
+  }
+
+  /**
+   * A mark for a screenshot asked for now, and whether a step has
+   * overtaken it since: a step that is no part of the same action came,
+   * more than SAME_ACTION_MS later (a click, then the submit it made, or
+   * Tab, then Enter's click, are one action, whose page the screenshot
+   * still shows).
+   * @returns {() => boolean}
+   */
+  overtaken() {
+    const steps = this.steps;
+    const at = this.clock.now();
+    return () => this.steps !== steps && this.lastStepAt - at > this.limits.sameActionMs;
   }
 
   /**

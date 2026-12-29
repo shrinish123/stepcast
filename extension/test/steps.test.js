@@ -205,7 +205,7 @@ test('a click on a button is a step named by its text', () => {
   assert.equal(page.sent[0].kind, 'click');
   // Copied out of the page's realm, whose objects have another prototype.
   assert.deepEqual({ ...page.sent[0].element }, {
-    tag: 'button', role: 'button', name: 'Create project', testid: 'create', id: '', inputType: 'submit', placeholder: '',
+    tag: 'button', role: 'button', name: 'Create project', testid: 'create', testidAttr: 'data-testid', id: '', inputType: 'submit', placeholder: '',
   });
   assert.equal(page.sent[0].url, 'https://app.test/page');
 });
@@ -413,6 +413,34 @@ test('disarming sends pending typing, then nothing more leaves the page', () => 
   page.fire('focusout', box);
   assert.equal(page.sent.length, 1);
   assert.equal(page.document.listeners.length + page.window.listeners.length, 0);
+});
+
+test('a disarm resolves once the worker has answered what the listener sent, the last typing too', async () => {
+  const page = loadPage();
+  const answers = [];
+  page.runtime.sendMessage = (message) => {
+    page.runtime.sent.push(message);
+    return new Promise((resolve) => answers.push(resolve));
+  };
+  page.fire('click', new FakeElement('button', { text: 'Save' }));
+  page.fire('input', editor('last words'));
+  let done = false;
+  const disarmed = page.context.__stepcastDisarm().then(() => {
+    done = true;
+  });
+  assert.equal(page.sent.length, 2);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(done, false, 'the worker has not taken them yet');
+  for (const answer of answers) answer({ recording: true });
+  await disarmed;
+  assert.equal(done, true);
+});
+
+test('a disarm with nothing unanswered resolves at once', async () => {
+  const page = loadPage();
+  page.fire('click', new FakeElement('button', { text: 'Save' }));
+  await new Promise((resolve) => setImmediate(resolve));
+  await page.context.__stepcastDisarm();
 });
 
 test('injecting again re-arms the listener, once', () => {
@@ -1752,5 +1780,39 @@ test('a long label is read whole for secrets: a cut for showing never hides "pas
       assert.ok(Array.from(name).length <= 80, name);
       assert.ok(name.endsWith('…'), name);
     }
+  }
+});
+
+test('a step names the test id attribute the page used, data-testid or data-test', () => {
+  const page = loadPage();
+  page.fire('click', new FakeElement('button', { text: 'Pay', attrs: { 'data-test': 'pay-now' } }));
+  page.fire('click', new FakeElement('button', { text: 'Go', attrs: { 'data-testid': 'go', 'data-test': 'other' } }));
+  page.fire('click', new FakeElement('button', { text: 'Plain' }));
+  assert.deepEqual(page.sent.map((m) => [m.element.testid, m.element.testidAttr]), [['pay-now', 'data-test'], ['go', 'data-testid'], ['', '']]);
+});
+
+test('an element in a marked area gives away no id, test id or placeholder', () => {
+  const page = loadPage();
+  const panel = new FakeElement('div', { attrs: { 'data-stepcast-mask': '' } });
+  const field = new FakeElement('input', { attrs: { id: 'sam@app.test', 'data-testid': 'email-sam@app.test', placeholder: 'sam@app.test' }, parent: panel, props: { value: 'x' } });
+  page.fire('change', field);
+  const { id, testid, testidAttr, placeholder } = page.sent[0].element;
+  assert.deepEqual({ id, testid, testidAttr, placeholder }, { id: '', testid: '', testidAttr: '', placeholder: '' });
+});
+
+test('focus a script moves (no sourceCapabilities) right after the person\'s Tab is not reached by Tab', () => {
+  for (const [name, focus, recorded] of [
+    ['the browser moved focus', { sourceCapabilities: { firesTouchEvents: false } }, true],
+    ['a script called focus()', { sourceCapabilities: null }, false],
+    ['a browser without sourceCapabilities', {}, true],
+  ]) {
+    const page = loadPage();
+    page.context.navigator = { userActivation: { isActive: true } };
+    const { form, field } = formWith(page, 'Username');
+    page.fire('keydown', new FakeElement('input', { attrs: { 'aria-label': 'Search' } }), { key: 'Tab' });
+    page.fire('focusin', field, focus);
+    fill(page, field, 'PMAFTERTAB');
+    page.fire('submit', form);
+    assert.equal(stepsSent(page).some(([kind]) => kind === 'input'), recorded, name);
   }
 });

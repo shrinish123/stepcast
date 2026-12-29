@@ -8,10 +8,29 @@ use stepcast::redact::{Redactor, Verdict};
 const RECORDED_EVENTS_JS: &str = include_str!("../extension/src/recorded-events.js");
 const FIXTURE: &str = include_str!("fixtures/extension-protocol.json");
 const MESSAGES_JS: &str = include_str!("../extension/src/messages.js");
+const MANIFEST: &str = include_str!("../extension/manifest.json");
 
-/// The protocol and the fixture as they were when the protocol was last
-/// raised; see [`a_changed_fixture_is_a_reason_to_raise_the_protocol`].
-const PINNED_FIXTURE: (u32, u64) = (8, 18323869178934533696);
+/// What a change to the messages has to be pinned with: the fixture's
+/// digest and the digest of the messages between the page scripts or
+/// offscreen document and the worker. See
+/// [`a_changed_fixture_is_a_reason_to_raise_the_protocol`].
+#[derive(Debug, PartialEq)]
+struct Pinned {
+    fixture: u64,
+    page_messages: u64,
+}
+
+/// As they were when the protocol was last raised.
+const PINNED: Pinned = Pinned {
+    fixture: 15079249341014676691,
+    page_messages: PAGE_MESSAGES,
+};
+const PAGE_MESSAGES: u64 = 15252158119587105411;
+
+/// Each protocol with the manifest version it was first released in, the
+/// latest last: a new protocol gets a row with a new version, as only a new
+/// version makes Chrome replace a stale worker without a click.
+const PROTOCOL_VERSIONS: &[(u32, &str)] = &[(8, "0.1.7"), (9, "0.1.8")];
 
 /// The names in `RECORDED_EVENTS`. Every entry must be a plain quoted string,
 /// so a list this parser cannot read fails the test instead of shrinking it.
@@ -58,6 +77,7 @@ fn from_extension_type(msg: &FromExtension) -> &'static str {
         FromExtension::Cdp { .. } => "cdp",
         FromExtension::Step { .. } => "step",
         FromExtension::Mark { .. } => "mark",
+        FromExtension::Classify { .. } => "classify",
         FromExtension::Details { .. } => "details",
         FromExtension::Shot { .. } => "shot",
         FromExtension::Replay { .. } => "replay",
@@ -70,13 +90,14 @@ fn from_extension_type(msg: &FromExtension) -> &'static str {
         FromExtension::Environment { .. } => "environment",
     }
 }
-const FROM_EXTENSION_TYPES: [&str; 16] = [
+const FROM_EXTENSION_TYPES: [&str; 17] = [
     "hello",
     "error",
     "session-start",
     "cdp",
     "step",
     "mark",
+    "classify",
     "details",
     "shot",
     "replay",
@@ -98,9 +119,10 @@ fn to_extension_type(msg: &ToExtension) -> &'static str {
         ToExtension::Report { .. } => "report",
         ToExtension::ReportFailed { .. } => "report-failed",
         ToExtension::VideoStop { .. } => "video-stop",
+        ToExtension::Classified { .. } => "classified",
     }
 }
-const TO_EXTENSION_TYPES: [&str; 7] = [
+const TO_EXTENSION_TYPES: [&str; 8] = [
     "hello",
     "start",
     "stop",
@@ -108,6 +130,7 @@ const TO_EXTENSION_TYPES: [&str; 7] = [
     "report",
     "report-failed",
     "video-stop",
+    "classified",
 ];
 
 /// The value of `export const PROTOCOL = N;` in messages.js.
@@ -149,18 +172,93 @@ fn digest(bytes: &[u8]) -> u64 {
     })
 }
 
+/// The extension's manifest version.
+fn manifest_version() -> &'static str {
+    let line = MANIFEST
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("\"version\": \""))
+        .expect("a \"version\" in extension/manifest.json");
+    line.split('"').next().unwrap()
+}
+
+/// The messages the page scripts, the offscreen document and the worker
+/// send each other, with their whitespace taken out, in the order of the
+/// files and of the file: the object literals sent to the worker
+/// (`{ stepcast: 'step', ... }`), those sent to the offscreen document
+/// (`{ target: VIDEO_TARGET, ... }`), and the worker's `tell(recording,
+/// 'frame', { ... })` calls that fill them in.
+fn page_messages() -> Vec<String> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("extension");
+    let literal = regex::Regex::new(
+        r"\{\s*stepcast:\s*'[a-z-]+'[^}]*\}|\{\s*target:\s*VIDEO_TARGET[^}]*\}|\btell\([^,()]+,\s*'[a-z-]+',\s*\{[^}]*\}\)",
+    )
+    .unwrap();
+    let mut found = Vec::new();
+    for folder in ["content", "offscreen", "src"] {
+        let mut files: Vec<_> = std::fs::read_dir(root.join(folder))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "js"))
+            .collect();
+        files.sort();
+        for path in files {
+            let code = std::fs::read_to_string(&path).unwrap();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            for message in literal.find_iter(&code) {
+                let text: String = message.as_str().split_whitespace().collect();
+                found.push(format!("{folder}/{name}: {text}"));
+            }
+        }
+    }
+    found
+}
+
 /// A reminder, as the protocol is raised by hand: the fixture pins every
-/// message, so a change to it is usually a change to a message, which an
-/// extension or a host of the old protocol would not understand.
+/// message between the extension and the host, and [`page_messages`] those
+/// between the page scripts or offscreen document and the worker, so a
+/// change to them is usually a change to a message, which an extension or a
+/// host of the old protocol would not understand. A raised protocol needs a
+/// new manifest version too.
 #[test]
 fn a_changed_fixture_is_a_reason_to_raise_the_protocol() {
-    let now = (PROTOCOL, digest(FIXTURE.as_bytes()));
+    let messages = page_messages();
+    assert!(messages.len() >= 8, "{messages:#?}");
+    let now = Pinned {
+        fixture: digest(FIXTURE.as_bytes()),
+        page_messages: digest(messages.join("\n").as_bytes()),
+    };
+    // Rows are only added: the first one this table started with stays.
     assert_eq!(
-        now, PINNED_FIXTURE,
-        "tests/fixtures/extension-protocol.json changed. If a message between the extension and \
-         the host changed, raise PROTOCOL in src/protocol.rs, extension/src/messages.js, \
-         extension/content/*.js and the fixture's hellos. Then, or if no message changed, set \
-         PINNED_FIXTURE to the new (protocol, digest)"
+        PROTOCOL_VERSIONS[0],
+        (8, "0.1.7"),
+        "PROTOCOL_VERSIONS is a history: add rows at its end, never change or drop one"
+    );
+    let &(protocol, version) = PROTOCOL_VERSIONS.last().unwrap();
+    assert_eq!(
+        (PROTOCOL, manifest_version()),
+        (protocol, version),
+        "PROTOCOL and the version in extension/manifest.json must be the last row of \
+         PROTOCOL_VERSIONS: a raised protocol gets a new row, with a new manifest version"
+    );
+    for (at, (protocol, version)) in PROTOCOL_VERSIONS.iter().enumerate() {
+        for (earlier, earlier_version) in &PROTOCOL_VERSIONS[..at] {
+            assert!(
+                earlier < protocol && earlier_version != version,
+                "PROTOCOL_VERSIONS: each protocol is higher than the one before, and has a \
+                 manifest version of its own"
+            );
+        }
+    }
+    assert_eq!(
+        now,
+        PINNED,
+        "a message changed: tests/fixtures/extension-protocol.json (between the extension and \
+         the host), or one of these, between the page scripts or offscreen document and the \
+         worker:\n{}\nIf a message changed, raise PROTOCOL in src/protocol.rs, \
+         extension/src/messages.js, extension/content/*.js and the fixture's hellos, and the \
+         version in extension/manifest.json, with a new row in PROTOCOL_VERSIONS. Then, or if \
+         no message changed, set PINNED to the new values",
+        messages.join("\n")
     );
 }
 
@@ -292,4 +390,33 @@ fn the_fixture_carries_an_unchanged_screenshot() {
         shots.iter().any(|m| m.get("unchanged").is_none()),
         "no screenshot sent whole"
     );
+}
+
+/// The extension asks about no more field values than the host answers for.
+#[test]
+fn the_classify_caps_are_the_same_on_both_sides() {
+    use stepcast::protocol::{MAX_CLASSIFY_CHARS, MAX_CLASSIFY_VALUES};
+    for (name, value) in [
+        ("MAX_CLASSIFY_VALUES", MAX_CLASSIFY_VALUES),
+        ("MAX_CLASSIFY_CHARS", MAX_CLASSIFY_CHARS),
+    ] {
+        let line = format!("export const {name} = {value};");
+        assert!(
+            MESSAGES_JS.lines().any(|l| l.trim() == line),
+            "{line} in messages.js"
+        );
+    }
+}
+
+/// The popup says what the host will cut: its kept sizes are the host's.
+#[test]
+fn the_popup_says_the_sizes_the_host_keeps() {
+    use stepcast::host::store::{MAX_DETAILS_DESCRIPTION, MAX_DETAILS_TITLE};
+    const POPUP_JS: &str = include_str!("../extension/popup/popup.js");
+    for line in [
+        format!("const KEPT_TITLE = {MAX_DETAILS_TITLE};"),
+        format!("const KEPT_DESCRIPTION = {MAX_DETAILS_DESCRIPTION};"),
+    ] {
+        assert!(POPUP_JS.lines().any(|l| l.trim() == line), "{line} in popup.js");
+    }
 }

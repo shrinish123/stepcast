@@ -18,6 +18,7 @@ const builders = {
   step: (m) =>
     messages.step(m.session, { kind: m.kind, element: m.element, url: m.url, t: m.t, value: m.value ?? undefined, navigation: m.navigation, source: m.source }),
   mark: (m) => messages.mark(m.session, m.t, m.text),
+  classify: (m) => messages.classify(m.session, m.request, m.values),
   details: (m) => messages.details(m.session, m.t, { title: m.title, description: m.description }),
   shot: (m) =>
     m.unchanged ? messages.unchangedShot(m.session, m.t, m.label, m.wait) : messages.shot(m.session, m.t, m.label, m.data, m.wait),
@@ -107,11 +108,25 @@ test('details at a stop are one line of title and a description, cut to the host
   assert.equal(messages.details('s', 1, { title: 5, description: {} }), null);
   assert.deepEqual(messages.details('s', 1, { title: '  Board\n  is empty ', description: '' }), { type: 'details', session: 's', t: 1, title: 'Board is empty' });
   assert.deepEqual(messages.details('s', 1, { description: ' Line one\nLine two ' }), { type: 'details', session: 's', t: 1, description: 'Line one\nLine two' });
-  const long = messages.details('s', 1, { title: '😀'.repeat(500), description: 'x'.repeat(5000) });
+  const long = messages.details('s', 1, { title: '😀 '.repeat(300), description: 'word '.repeat(2000) });
+  // Twice what the host keeps: it redacts before it cuts, so a token at the cut is masked whole.
+  assert.equal(messages.MAX_DETAILS_TITLE, 400);
+  assert.equal(messages.MAX_DETAILS_DESCRIPTION, 8000);
   // Cut by code points: no half of an emoji, which the host's JSON would refuse.
-  assert.equal(Array.from(long.title).length, messages.MAX_DETAILS_TITLE);
-  assert.equal(long.title, '😀'.repeat(messages.MAX_DETAILS_TITLE));
-  assert.equal(long.description.length, messages.MAX_DETAILS_DESCRIPTION);
+  assert.equal(long.title, '😀 '.repeat(200).trimEnd());
+  assert.equal(long.description, 'word '.repeat(1600).trimEnd());
+  // A word the cut goes through goes too: half a token is redacted as nothing.
+  const token = 'ghp_abcdefghijklmnopqrstuvwxyz0123456789';
+  const cut = messages.details('s', 1, { description: `${'a '.repeat(3990)}${token}` });
+  assert.equal(cut.description, 'a '.repeat(3990).trimEnd());
+  // With no space before the cut, a hard cut at the limit, not nothing.
+  const cjk = messages.details('s', 1, { title: '日'.repeat(500) });
+  assert.equal(cjk.title, '日'.repeat(messages.MAX_DETAILS_TITLE));
+  // One early space, then none: still a hard cut, not nearly nothing.
+  assert.equal(Array.from(messages.details('s', 1, { title: `a ${'b'.repeat(600)}` }).title).length, messages.MAX_DETAILS_TITLE);
+  // A long address: cut where the token the cut goes through starts.
+  const url = `https://x.test/${'p'.repeat(350)}/ghp_abcdefghijklmnopqrstuvwxyz0123456789`;
+  assert.equal(messages.details('s', 1, { title: url }).title, `https://x.test/${'p'.repeat(350)}/`);
 });
 
 test('an answer to a start echoes its request; any other message has none', () => {
@@ -135,7 +150,7 @@ test('step fields of the wrong type become strings, so the host can parse them',
   // A form's `id` property is its control named "id" when it has one.
   const clobbered = { tag: 'form', role: 'form', name: 'Sign in', id: { nodeType: 1 }, inputType: undefined, testid: null };
   const built = messages.step('s', { kind: 'submit', element: clobbered, url: 'https://app.test', t: 1 });
-  assert.deepEqual(built.element, { tag: 'form', role: 'form', name: 'Sign in', testid: '', id: '', inputType: '', placeholder: '' });
+  assert.deepEqual(built.element, { tag: 'form', role: 'form', name: 'Sign in', testid: '', testidAttr: '', id: '', inputType: '', placeholder: '' });
   assert.equal(built.value, null);
   assert.deepEqual(messages.step('s', { kind: 'submit', element: 'nope', url: 1 }).element.tag, '');
 });
@@ -215,4 +230,21 @@ test("a step screenshot's wait is sent only when it is one, with whole milliseco
   for (const bad of [null, undefined, {}, { step: 5, ms: 1, outcome: 'done' }, { step: '5', ms: 1, outcome: 'settled' }, { step: 5, ms: NaN, outcome: 'settled' }]) {
     assert.equal('wait' in messages.shot('s', 1, 'start', 'UklGR', bad), false, JSON.stringify(bad));
   }
+});
+
+test('a classify request asks about text values only, within the host\'s caps; its answer is one flag a value', () => {
+  assert.deepEqual(messages.classify('s', 1, ['a', 'b']), { type: 'classify', session: 's', request: 1, values: ['a', 'b'] });
+  assert.equal(messages.classify('s', 1, Array(messages.MAX_CLASSIFY_VALUES + 1).fill('a')), null);
+  assert.equal(messages.classify('s', 1, ['x'.repeat(messages.MAX_CLASSIFY_CHARS + 1)]), null);
+  assert.equal(messages.classify('s', 1, [5]), null);
+  assert.equal(messages.classify('s', -1, ['a']), null);
+  assert.deepEqual(messages.parseHostMessage({ type: 'classified', request: 1, masked: [true, false] }), { type: 'classified', request: 1, masked: [true, false] });
+  assert.equal(messages.parseHostMessage({ type: 'classified', request: 1, masked: [1] }), null);
+  assert.equal(messages.parseHostMessage({ type: 'classified', masked: [] }), null);
+});
+
+test('details take U+0085 and U+FEFF for spaces, as the host does', () => {
+  assert.equal(messages.details('s', 1, { title: '\ufeff Board\u0085is\ufeffempty \u0085' }).title, 'Board is empty');
+  const cut = messages.details('s', 1, { description: `${'a\u0085'.repeat(4000)}${'b'.repeat(40)}` });
+  assert.ok(!cut.description.includes('b'), 'cut where U+0085 is, between words');
 });

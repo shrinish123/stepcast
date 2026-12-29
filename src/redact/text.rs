@@ -39,14 +39,9 @@
 //!   number is masked under keys that may hold one, and token shapes are
 //!   masked under any key or none.
 
-// Written before the bump to Rust 1.88 (which rmcp needs), from which clippy
-// suggests let-chains. Remove once the stacked PRs have landed and this
-// module is updated.
-#![allow(clippy::collapsible_if)]
-
 use super::html::EscapeMap;
 use super::rules::{self, KeyContext, ProseRule};
-use super::{MASK, MAX_NESTING, Redactor, is_masked, url};
+use super::{MASK, MAX_NESTING, Reading, Redactor, is_masked, url};
 use base64::Engine;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use regex::Regex;
@@ -307,7 +302,55 @@ impl Redactor {
         if let Some(out) = self.redact_text_as_json(text) {
             return out;
         }
-        self.around_memory(text, |r, text| r.text_passes(text, kind))
+        let entry = self.mode == Reading::Entry;
+        let out = if entry {
+            self.with_additions(text, |r, t| {
+                r.memory_reading(t, &mut |r, t| r.text_passes(t, kind))
+            })
+        } else {
+            self.around_memory(text, |r, text| r.text_passes(text, kind))
+        };
+        if !entry {
+            // The entry this text is part of masks encoded secrets last.
+            return out;
+        }
+        self.encoded_paths_in_text_changed(out.as_deref().unwrap_or(text))
+            .or(out)
+    }
+
+    /// The last pass of an entry text (a text, a CSS text, a body that
+    /// reads as a form): in the paths of the URLs in it, absolute and
+    /// relative, the remembered secrets and token shapes written
+    /// percent-encoded are masked
+    /// ([`Redactor::encoded_path_secrets_changed`]). Last, so the passes
+    /// before read the text, and remember from it, as they always did.
+    pub(super) fn encoded_paths_in_text_changed(&mut self, text: &str) -> Option<String> {
+        if self.off || !text.contains('%') || !text.contains('/') {
+            return None;
+        }
+        let original = text;
+        let mut out = None;
+        if text.contains("://") {
+            let mut changes = Vec::new();
+            for caps in rules::URL_IN_TEXT.captures_iter(text) {
+                let url = caps.get(1).expect("group 1");
+                if let Some(masked) = self.encoded_url_paths_changed(url.as_str()) {
+                    changes.push((url.range(), masked));
+                }
+            }
+            out = splice(text, changes);
+        }
+        let current = out.as_deref().unwrap_or(text);
+        let mut changes = Vec::new();
+        for caps in rules::RELATIVE_URL_IN_TEXT.captures_iter(current) {
+            let found = caps.get(1).expect("group 1");
+            let range = found.start()..mask_start_cut_at(current, found.end()).unwrap_or(found.end());
+            if let Some(masked) = self.encoded_url_paths_changed(&current[range.clone()]) {
+                changes.push((range, masked));
+            }
+        }
+        let masked = splice(current, changes).or(out);
+        self.with_aws_words(original, original, masked)
     }
 
     /// The passes of the text pipeline after the remembered values.
@@ -1004,10 +1047,11 @@ impl ValueEnds {
 
     /// Where a value whose rest starts at `from` ends.
     fn end_of(&mut self, text: &str, from: usize) -> usize {
-        if let Some(measured) = &self.measured {
-            if measured.start <= from && from <= measured.end {
-                return measured.end;
-            }
+        if let Some(measured) = &self.measured
+            && measured.start <= from
+            && from <= measured.end
+        {
+            return measured.end;
         }
         let end = text[from..]
             .find(self.ends_value)
@@ -1040,10 +1084,10 @@ fn secret_span(
             span.end -= 1;
         }
     }
-    if rules::is_authorization_key(key) {
-        if let Some(credential) = credential_after_scheme(text, span.clone(), bare) {
-            span = credential;
-        }
+    if rules::is_authorization_key(key)
+        && let Some(credential) = credential_after_scheme(text, span.clone(), bare)
+    {
+        span = credential;
     }
     let secret = &text[span.clone()];
     let ordinary = secret.is_empty()

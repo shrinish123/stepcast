@@ -768,8 +768,48 @@ fn open_passes_on_what_the_opener_said() {
     let run = env.run(&["open", FINISHED]);
     run.failure(1);
     let stderr = run.stderr();
-    assert!(stderr.contains("): [31mno handler for .html\n"), "{stderr:?}");
+    // The whole colour sequence goes, not only its escape character.
+    assert!(stderr.contains("): no handler for .html\n"), "{stderr:?}");
     assert!(!stderr.contains("more"), "{stderr:?}");
+}
+
+#[test]
+fn a_browser_left_running_writes_its_errors_to_a_pipe_that_is_kept_read() {
+    let env = Env::new().with_sessions();
+    let bin = env.fake_opener();
+    env.run(&["report", FINISHED]).success();
+    let marker = env.root.join("marker");
+    // Past `open`'s wait for the opener (8 s on macOS, 2 s elsewhere).
+    let after = if cfg!(target_os = "macos") { 10 } else { 4 };
+    for name in ["open", "xdg-open"] {
+        // A browser run by the opener: still chatty once `open` has exited.
+        // Its stderr is a pipe, not a file that grows while it runs; and
+        // something still reads that pipe, or the write would end it with
+        // SIGPIPE before it notes it is alive.
+        fs::write(
+            bin.join(name),
+            format!(
+                "#!/bin/sh
+[ -p /dev/fd/2 ] && echo pipe >> '{m}'
+sleep {after}
+                 echo chatter >&2 && echo alive >> '{m}'
+",
+                m = marker.display()
+            ),
+        )
+        .unwrap();
+    }
+    env.run(&["open", FINISHED]).success();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(after + 5);
+    let mut noted = String::new();
+    while std::time::Instant::now() < deadline {
+        noted = fs::read_to_string(&marker).unwrap_or_default();
+        if noted.contains("alive") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(noted, "pipe\nalive\n");
 }
 
 #[test]

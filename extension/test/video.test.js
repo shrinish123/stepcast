@@ -208,6 +208,16 @@ test('a video that cannot start is told to the host, and the document closes', a
   assert.equal(fake.documentOpen, false);
 });
 
+test('a failure nobody read is dropped once its session stops', async () => {
+  fake.startReply = { ok: false, error: 'Permission denied' };
+  const video = new VideoCapture();
+  assert.equal(await video.start(session, fakeHost().post), null);
+  // The session ended before anyone asked why.
+  await video.stop('s1', 'stopped');
+  assert.equal(video.takeFailure('s1'), null);
+  assert.equal(video.failures.size, 0);
+});
+
 test('a document that does not answer in time is a video that could not start', async () => {
   fake.startGate = deferred();
   const video = new VideoCapture({ startTimeoutMs: 10 });
@@ -505,13 +515,113 @@ test('without the debugger tab capture still films the tab', async () => {
   assert.equal(documentTypes().includes('stop'), false);
 });
 
-test('a screencast stops when the debugger goes, with the reason', async () => {
-  const video = new VideoCapture({ stopTimeoutMs: 20 });
+test('a screencast whose debugger does not come back in time stops, with the reason', async () => {
+  const video = new VideoCapture({ stopTimeoutMs: 20, resumeWindowMs: 30 });
   const host = fakeHost();
   fake.captureRefused = true;
   assert.equal(await video.start(session, host.post), 'screencast');
   await video.debuggerLost('s1', 'Chrome cut off the debugger');
-  assert.deepEqual(fake.toDocument.at(-1), { target: 'stepcast-video', type: 'stop', session: 's1', reason: 'Chrome cut off the debugger' });
+  // Paused, not stopped: the document holds the last picture meanwhile.
+  assert.equal(video.has('s1'), true);
+  assert.equal(documentTypes().includes('stop'), false);
+  await until(() => !video.has('s1'));
+  assert.deepEqual(fake.toDocument.find((m) => m.type === 'stop'), { target: 'stepcast-video', type: 'stop', session: 's1', reason: 'Chrome cut off the debugger' });
   assert.equal(host.sent.at(-1).type, 'video-end');
-  assert.equal(video.has('s1'), false);
+});
+
+test('a screencast cut off by another extension\'s frame goes on when the debugger comes back', async () => {
+  const video = new VideoCapture({ stopTimeoutMs: 20, resumeWindowMs: 10_000 });
+  const host = fakeHost();
+  fake.captureRefused = true;
+  assert.equal(await video.start(session, host.post), 'screencast');
+  await video.debuggerLost('s1', 'Chrome cut off the debugger');
+  // Frames that still come meanwhile are not passed on.
+  const framesBefore = fake.toDocument.filter((m) => m.type === 'frame').length;
+  video.onScreencastFrame('s1', { data: '/9j/while-paused', sessionId: 1 });
+  assert.equal(fake.toDocument.filter((m) => m.type === 'frame').length, framesBefore);
+  const startsBefore = fake.commands.filter(([method]) => method === 'Page.startScreencast').length;
+  await video.debuggerBack('s1');
+  assert.equal(fake.commands.filter(([method]) => method === 'Page.startScreencast').length, startsBefore + 1);
+  video.onScreencastFrame('s1', { data: '/9j/after', sessionId: 2 });
+  assert.equal(fake.toDocument.at(-1).data, '/9j/after');
+  assert.equal(documentTypes().includes('stop'), false);
+  assert.equal(video.has('s1'), true);
+  await video.stop('s1');
+});
+
+test('a screencast that cannot start again on the debugger pauses again, and stops once the wait runs out', async () => {
+  const video = new VideoCapture({ stopTimeoutMs: 20, resumeWindowMs: 40 });
+  const host = fakeHost();
+  fake.captureRefused = true;
+  assert.equal(await video.start(session, host.post), 'screencast');
+  await video.debuggerLost('s1', 'Chrome cut off the debugger');
+  const send = fake.chrome.debugger.sendCommand;
+  fake.chrome.debugger.sendCommand = async (target, method, params) => {
+    if (method === 'Page.startScreencast') throw new Error('Debugger is not attached to the tab');
+    return send(target, method, params);
+  };
+  await video.debuggerBack('s1');
+  // Paused again, not stopped: the debugger may come back once more.
+  assert.equal(video.has('s1'), true);
+  assert.equal(documentTypes().includes('stop'), false);
+  await until(() => !video.has('s1'));
+  assert.match(fake.toDocument.find((m) => m.type === 'stop').reason, /could not start again.*not attached/);
+});
+
+test('a detach while the screencast starts again leaves it paused, and the next return starts it', async () => {
+  const video = new VideoCapture({ stopTimeoutMs: 20, resumeWindowMs: 10_000 });
+  const host = fakeHost();
+  fake.captureRefused = true;
+  assert.equal(await video.start(session, host.post), 'screencast');
+  await video.debuggerLost('s1', 'Chrome cut off the debugger');
+  const send = fake.chrome.debugger.sendCommand;
+  let refuse = true;
+  fake.chrome.debugger.sendCommand = async (target, method, params) => {
+    if (method === 'Page.startScreencast' && refuse) {
+      // Cut off again while it starts.
+      await video.debuggerLost('s1', 'Chrome cut off the debugger');
+      throw new Error('Debugger is not attached to the tab');
+    }
+    return send(target, method, params);
+  };
+  await video.debuggerBack('s1');
+  assert.equal(video.has('s1'), true);
+  refuse = false;
+  await video.debuggerBack('s1');
+  video.onScreencastFrame('s1', { data: '/9j/back', sessionId: 3 });
+  assert.equal(fake.toDocument.at(-1).data, '/9j/back');
+  assert.equal(documentTypes().includes('stop'), false);
+  await video.stop('s1');
+});
+
+test('every screencast frame is acknowledged, so both frames Chrome keeps in flight stay in flight', async () => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
+  try {
+    fake.captureRefused = true;
+    const video = new VideoCapture();
+    const host = fakeHost();
+    await video.start(session, host.post);
+    // Two frames before the first is acknowledged.
+    video.onScreencastFrame('s1', { data: '/9j/', sessionId: 1 });
+    video.onScreencastFrame('s1', { data: '/9j/', sessionId: 2 });
+    video.onScreencastFrame('s1', { data: '/9j/', sessionId: 3 });
+    const acks = () => fake.commands.filter(([method]) => method === 'Page.screencastFrameAck').map(([, params]) => params.sessionId);
+    mock.timers.tick(0);
+    assert.deepEqual(acks(), [1]);
+    // Each FRAME_INTERVAL_MS after the one before: still at most 5 a second.
+    mock.timers.tick(199);
+    assert.deepEqual(acks(), [1]);
+    mock.timers.tick(1);
+    assert.deepEqual(acks(), [1, 2]);
+    mock.timers.tick(200);
+    assert.deepEqual(acks(), [1, 2, 3]);
+    video.onScreencastFrame('s1', { data: '/9j/', sessionId: 4 });
+    const stopping = video.stop('s1');
+    mock.timers.tick(1000);
+    assert.deepEqual(acks(), [1, 2, 3], 'no acknowledgement after the stop');
+    video.onDocumentMessage(fromDocument('ended', { t: 3, reason: 'stopped' }));
+    await stopping;
+  } finally {
+    mock.timers.reset();
+  }
 });

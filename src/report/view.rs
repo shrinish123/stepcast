@@ -3,6 +3,7 @@
 //! The model has already cut long values to what the report keeps; this cuts
 //! them further where a row only has room for a line.
 
+use super::assets::Assets;
 use super::embed::{Image, Webm};
 use super::model::{self, Entry, Recording, Request};
 use super::panels;
@@ -17,8 +18,9 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-/// Characters of the page title and address shown at the top.
-const MAX_TITLE: usize = 120;
+/// Characters of the title shown at the top: as many as the popup and
+/// `stepcast stop --title` take.
+const MAX_TITLE: usize = 200;
 const MAX_HEADER_URL: usize = 300;
 const MAX_TIMELINE_TEXT: usize = 300;
 /// Characters of a typed value or a page name in a step description.
@@ -55,17 +57,20 @@ pub const EMBED_VIDEO_BYTES: u64 = 32 << 20;
 const VIDEO_END_SLACK_MS: Millis = 2000.0;
 
 /// The page's script, written into it as is.
-const SCRIPT: &str = include_str!("../../templates/report.js");
+pub(super) const SCRIPT: &str = include_str!("../../templates/report.js");
 /// Run in the page's head, before it is drawn: puts back the theme the
 /// reader chose in an earlier report, so the page does not flash the other.
-const THEME_SCRIPT: &str = include_str!("../../templates/theme.js");
+pub(super) const THEME_SCRIPT: &str = include_str!("../../templates/theme.js");
 /// The icons, subset (see `templates/vendor/fonts/README.md`), embedded so
 /// the report looks the same offline and loads nothing. Text is in the
 /// system's own sans-serif.
 const ICONS: &[u8] = include_bytes!("../../templates/vendor/fonts/icons.woff2");
 
+/// The `@font-face` rule for the embedded icon font.
+pub(super) static FONT_FACES: LazyLock<String> = LazyLock::new(|| font_face_rules(ICONS));
+
 /// The `@font-face` rule for the icon font, as a `data:` URL.
-static FONT_FACES: LazyLock<String> = LazyLock::new(|| {
+pub(super) fn font_face_rules(icons: &[u8]) -> String {
     let face = |family: &str, weight: &str, font: &[u8]| {
         format!(
             "@font-face{{font-family:\"{family}\";font-style:normal;font-weight:{weight};font-display:block;\
@@ -75,45 +80,27 @@ static FONT_FACES: LazyLock<String> = LazyLock::new(|| {
     };
     [
         "/* Material Symbols Outlined: Apache License 2.0. */".to_string(),
-        face("Material Symbols Outlined", "200", ICONS),
+        face("Material Symbols Outlined", "200", icons),
     ]
     .join("\n")
-});
+}
 /// rrweb's replayer and its styles (see `extension/scripts/vendor-rrweb.js`),
 /// and the player that drives it, in a report that has a replay.
-const RRWEB_REPLAY: &str = include_str!("../../templates/vendor/rrweb/replay.min.js");
-const RRWEB_STYLE: &str = include_str!("../../templates/vendor/rrweb/replay.min.css");
-const PLAYER_SCRIPT: &str = include_str!("../../templates/replay.js");
+pub(super) const RRWEB_REPLAY: &str = include_str!("../../templates/vendor/rrweb/replay.min.js");
+pub(super) const RRWEB_STYLE: &str = include_str!("../../templates/vendor/rrweb/replay.min.css");
+pub(super) const PLAYER_SCRIPT: &str = include_str!("../../templates/replay.js");
 /// The network and console panels' script and styles.
-const PANELS_SCRIPT: &str = include_str!("../../templates/panels.js");
-const PANELS_STYLE: &str = include_str!("../../templates/panels.css");
+pub(super) const PANELS_SCRIPT: &str = include_str!("../../templates/panels.js");
+pub(super) const PANELS_STYLE: &str = include_str!("../../templates/panels.css");
+/// The page's own styles, indented as they sit in its `<style>`.
+pub(super) const REPORT_STYLE: &str = include_str!("../../templates/report.css");
 /// "Copy for agent": puts the session's brief on the clipboard.
-const AGENT_SCRIPT: &str = include_str!("../../templates/agent.js");
+pub(super) const AGENT_SCRIPT: &str = include_str!("../../templates/agent.js");
 
 /// `'sha256-…'` for a script, as a Content-Security-Policy names it.
 fn script_hash(script: &str) -> String {
     format!("'sha256-{}'", STANDARD.encode(Sha256::digest(script.as_bytes())))
 }
-
-/// The scripts the report runs: its own, and with a replay, rrweb's
-/// replayer and the player that drives it, by their hashes for the policy.
-static SCRIPT_HASHES: LazyLock<String> = LazyLock::new(|| {
-    [THEME_SCRIPT, PANELS_SCRIPT, SCRIPT, AGENT_SCRIPT]
-        .map(script_hash)
-        .join(" ")
-});
-static SCRIPT_HASHES_WITH_REPLAY: LazyLock<String> = LazyLock::new(|| {
-    [
-        THEME_SCRIPT,
-        PANELS_SCRIPT,
-        SCRIPT,
-        AGENT_SCRIPT,
-        RRWEB_REPLAY,
-        PLAYER_SCRIPT,
-    ]
-    .map(script_hash)
-    .join(" ")
-});
 
 /// What a report does with the session's video.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -197,7 +184,7 @@ pub struct ReportPage<'a> {
     /// Requests and console messages listed.
     pub request_count: usize,
     pub console_count: usize,
-    rec: std::marker::PhantomData<&'a Recording>,
+    rec: &'a Recording,
     /// When recording started, in whole milliseconds since the Unix epoch:
     /// the replay's events are timed that way, the rows from the start.
     pub start_ms: i64,
@@ -221,8 +208,13 @@ pub struct ReportPage<'a> {
     pub stage_ratio: Option<String>,
     /// Recorded with redaction off: the footer says nothing was redacted.
     pub unredacted: bool,
-    /// The markdown "Copy for agent" copies; see [`super::brief`].
-    pub brief: String,
+    /// The session's id, once [`Self::with_session`] names it.
+    session: Option<String>,
+    /// The markdown "Copy for agent" copies, written once, when first asked
+    /// for; see [`Self::brief`].
+    brief: std::cell::OnceCell<String>,
+    /// The scripts and styles written into the page.
+    assets: Assets,
 }
 
 pub struct TimelineRow {
@@ -247,7 +239,7 @@ pub struct TimelineRow {
     pub typed: Option<String>,
     pub title_after: String,
     /// The element as a short selector, after the title: `button#go`,
-    /// `[data-testid=pay]`; empty when the element has neither.
+    /// `[data-testid="pay"]`; empty when the element has neither.
     pub selector: String,
 }
 
@@ -311,7 +303,7 @@ impl<'a> ReportPage<'a> {
             console_problems: rec.console.iter().filter(|m| m.is_problem()).count(),
             request_count: rec.requests.len(),
             console_count: rec.console.len(),
-            rec: std::marker::PhantomData,
+            rec,
             unredacted: rec.unredacted,
             start_ms: rec.started_at.round() as i64,
             end_ms: rec.ended_at.max(rec.started_at).round() as i64,
@@ -325,14 +317,23 @@ impl<'a> ReportPage<'a> {
             video: None,
             info: super::info::groups(rec),
             stage_ratio: stage_ratio(&rec.environment),
-            brief: super::brief::brief(rec, None),
+            session: None,
+            brief: std::cell::OnceCell::new(),
+            assets: Assets::default(),
         }
+    }
+
+    /// Writes `assets` into the page instead of the embedded ones.
+    pub(super) fn with_assets(mut self, assets: Assets) -> Self {
+        self.assets = assets;
+        self
     }
 
     /// Names the session the report is of, `session` as `stepcast mcp`
     /// knows it: the brief and the Info pane say how an agent reads it.
-    pub fn with_session(mut self, rec: &Recording, session: &str) -> Self {
-        self.brief = super::brief::brief(rec, Some(session));
+    pub fn with_session(mut self, session: &str) -> Self {
+        self.session = Some(session.to_string());
+        self.brief = std::cell::OnceCell::new();
         let at = self
             .info
             .iter()
@@ -438,11 +439,15 @@ impl<'a> ReportPage<'a> {
         // Base64 makes four bytes of every three.
         let base64 = |bytes: u64| bytes.div_ceil(3) * 4;
         let shots: u64 = self.shots.iter().map(|frame| base64(frame.image.size())).sum();
-        let mut data = self.network.len() + self.console.len() + FONT_FACES.len();
-        data += SCRIPT.len() + THEME_SCRIPT.len() + PANELS_SCRIPT.len() + PANELS_STYLE.len();
-        data += AGENT_SCRIPT.len() + self.brief.len();
+        // `report_style` is counted in `PAGE_OVERHEAD`, with the markup.
+        let assets = &self.assets;
+        let mut data = self.network.len() + self.console.len() + assets.font_faces.len();
+        data += assets.script.len() + assets.theme_script.len();
+        data += assets.panels_script.len() + assets.panels_style.len();
+        data += assets.agent_script.len() + self.brief().len();
         if let Some(replay) = &self.replay {
-            data += replay.embedded_len() + RRWEB_REPLAY.len() + RRWEB_STYLE.len() + PLAYER_SCRIPT.len();
+            data += replay.embedded_len() + assets.rrweb_replay.len();
+            data += assets.rrweb_style.len() + assets.player_script.len();
         }
         let without = PAGE_OVERHEAD + shots + data as u64;
         let video = match &self.video {
@@ -520,26 +525,32 @@ impl ReportPage<'_> {
         count(model::MAX_TEXT)
     }
 
-    fn script(&self) -> &'static str {
-        SCRIPT
+    fn script(&self) -> &str {
+        &self.assets.script
     }
 
-    fn panels_script(&self) -> &'static str {
-        PANELS_SCRIPT
+    fn panels_script(&self) -> &str {
+        &self.assets.panels_script
     }
 
-    fn panels_style(&self) -> &'static str {
-        PANELS_STYLE
+    fn panels_style(&self) -> &str {
+        &self.assets.panels_style
     }
 
-    fn agent_script(&self) -> &'static str {
-        AGENT_SCRIPT
+    fn agent_script(&self) -> &str {
+        &self.assets.agent_script
+    }
+
+    /// The markdown "Copy for agent" copies; see [`super::brief`].
+    pub fn brief(&self) -> &str {
+        self.brief
+            .get_or_init(|| super::brief::brief(self.rec, self.session.as_deref()))
     }
 
     /// The brief as a JSON string, safe inside a `<script>` element: no
     /// `<`, `>` or `&` in it can end the element or start a comment.
     fn brief_json(&self) -> String {
-        serde_json::to_string(&self.brief)
+        serde_json::to_string(self.brief())
             .unwrap_or_default()
             .replace('<', "\\u003c")
             .replace('>', "\\u003e")
@@ -569,12 +580,12 @@ impl ReportPage<'_> {
         }
     }
 
-    fn theme_script(&self) -> &'static str {
-        THEME_SCRIPT
+    fn theme_script(&self) -> &str {
+        &self.assets.theme_script
     }
 
-    fn font_faces(&self) -> &'static str {
-        &FONT_FACES
+    fn font_faces(&self) -> &str {
+        &self.assets.font_faces
     }
 
     /// Any notice with something to say: an empty one never draws a box.
@@ -625,12 +636,33 @@ impl ReportPage<'_> {
         }
     }
 
-    fn replay_scripts(&self) -> [&'static str; 2] {
-        [RRWEB_REPLAY, PLAYER_SCRIPT]
+    fn replay_scripts(&self) -> [&str; 2] {
+        [&self.assets.rrweb_replay, &self.assets.player_script]
     }
 
-    fn replay_style(&self) -> &'static str {
-        RRWEB_STYLE
+    /// The page's own styles; the template indents the first line itself.
+    fn report_style(&self) -> &str {
+        self.assets.report_style.trim_start()
+    }
+
+    /// The scripts the report runs: its own, and with a replay, rrweb's
+    /// replayer and the player that drives it, by their hashes for the policy.
+    fn script_hashes(&self) -> String {
+        let assets = &self.assets;
+        let mut scripts: Vec<&str> = vec![
+            &assets.theme_script,
+            &assets.panels_script,
+            &assets.script,
+            &assets.agent_script,
+        ];
+        if self.replay.is_some() {
+            scripts.extend(self.replay_scripts());
+        }
+        scripts.into_iter().map(script_hash).collect::<Vec<_>>().join(" ")
+    }
+
+    fn replay_style(&self) -> &str {
+        &self.assets.rrweb_style
     }
 
     /// The report loads nothing and runs only its own scripts, so text from a
@@ -648,11 +680,7 @@ impl ReportPage<'_> {
             Some(_) => " media-src 'self' file:;",
             None => "",
         };
-        let scripts: &str = if self.replay.is_some() {
-            &SCRIPT_HASHES_WITH_REPLAY
-        } else {
-            &SCRIPT_HASHES
-        };
+        let scripts = self.script_hashes();
         // The page's own fonts are embedded. The replay's images and fonts
         // are too, and the player shows each from a blob: URL it makes once;
         // it empties every other URL in the replay, so nothing is fetched
@@ -675,7 +703,7 @@ const NORMAL_END: &str = "stopped";
 /// Chrome's reasons for detaching the debugger, and the host's for saving
 /// the sessions still open when it stopped, said plainly. Other reasons are
 /// already sentences from stepcast and are shown as they are.
-fn end_reason(reason: &str) -> String {
+pub(crate) fn end_reason(reason: &str) -> String {
     match reason {
         "target_closed" => "the tab was closed".into(),
         "canceled_by_user" => "recording was canceled from Chrome's debugging banner".into(),
@@ -1465,23 +1493,79 @@ fn shown_value<'v>(
 const MAX_SELECTOR: usize = 60;
 
 /// The element a step acted on as a short selector, the way a developer
-/// finds it in the page's code: `[data-testid=pay]` when the page gave it a
-/// test id, `button#go` when it has an id, and nothing otherwise, since the
-/// title already names its role.
+/// finds it in the page's code: `[data-testid="pay"]` (or `[data-test=…]`,
+/// the attribute the page used) when the page gave it a test id,
+/// `button#go` when it has an id, and nothing otherwise, since the title
+/// already names its role. Values are quoted and escaped as CSS, so the
+/// selector is valid; a value longer than [`MAX_SELECTOR`] is matched by its
+/// start (`^=`). A value redaction touched gives no selector: it would
+/// match nothing.
 pub(super) fn element_selector(element: &Element) -> String {
-    let clean = |text: &str| {
-        truncate(
-            &text.split_whitespace().collect::<Vec<_>>().join(" "),
-            MAX_SELECTOR,
-        )
-    };
-    if !element.testid.trim().is_empty() {
-        format!("[data-testid={}]", clean(&element.testid))
-    } else if !element.id.trim().is_empty() {
-        format!("{}#{}", element.tag.to_ascii_lowercase(), clean(&element.id))
+    let usable = |text: &str| !text.trim().is_empty() && !text.contains(crate::redact::MASK);
+    let tag = element.tag.to_ascii_lowercase();
+    if usable(&element.testid) {
+        let name = if element.testid_attr == "data-test" {
+            "data-test"
+        } else {
+            "data-testid"
+        };
+        css_attribute(name, &element.testid)
+    } else if usable(&element.id) {
+        if element.id.chars().count() > MAX_SELECTOR {
+            format!("{}{}", css_ident(&tag), css_attribute("id", &element.id))
+        } else {
+            format!("{}#{}", css_ident(&tag), css_ident(&element.id))
+        }
     } else {
         String::new()
     }
+}
+
+/// `[name="value"]`, the value quoted as a CSS string; past
+/// [`MAX_SELECTOR`] characters, `[name^="start"]`.
+pub fn css_attribute(name: &str, value: &str) -> String {
+    use std::fmt::Write as _;
+    let start: String = value.chars().take(MAX_SELECTOR).collect();
+    let op = if start.len() < value.len() { "^=" } else { "=" };
+    let mut out = format!("[{name}{op}\"");
+    for c in start.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\0' => out.push('\u{FFFD}'),
+            c if c.is_control() => {
+                let _ = write!(out, "\\{:x} ", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push_str("\"]");
+    out
+}
+
+/// `text` as a CSS identifier, escaped as `CSS.escape()` does: `a:b` is
+/// `a\:b`, `1x` is `\31 x`.
+pub fn css_ident(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        match c {
+            '\0' => out.push('\u{FFFD}'),
+            c if c.is_control() || (c.is_ascii_digit() && (i == 0 || (i == 1 && chars[0] == '-'))) => {
+                let _ = write!(out, "\\{:x} ", c as u32);
+            }
+            '-' if i == 0 && chars.len() == 1 => out.push_str("\\-"),
+            c if !c.is_ascii() || c.is_ascii_alphanumeric() || c == '-' || c == '_' => out.push(c),
+            c => {
+                out.push('\\');
+                out.push(c);
+            }
+        }
+    }
+    out
 }
 
 /// A password's value shows only in a session recorded with redaction off
@@ -2918,7 +3002,7 @@ mod tests {
                     "in textbox “Search products”",
                     "input#q"
                 ),
-                ("Clicked button “Pay”", None, "", "[data-testid=pay]"),
+                ("Clicked button “Pay”", None, "", "[data-testid=\"pay\"]"),
                 // A password, and a value redaction masked, stay in the sentence.
                 ("Entered a password in textbox “Password”", None, "", ""),
                 ("Entered “4111 [redacted]” in textbox “Card”", None, "", ""),
@@ -2933,7 +3017,11 @@ mod tests {
             ),
             "{html}"
         );
-        assert!(html.contains(r#"Clicked button “Pay” <code class="selector">[data-testid=pay]</code>"#));
+        assert!(
+            html.contains(
+                r#"Clicked button “Pay” <code class="selector">[data-testid=&#34;pay&#34;]</code>"#
+            )
+        );
         assert!(!html.contains("hunter2"));
     }
 
@@ -2975,22 +3063,64 @@ mod tests {
         assert_eq!(element_selector(&with("BUTTON", "go", "")), "button#go");
         assert_eq!(
             element_selector(&with("button", "go", "pay")),
-            "[data-testid=pay]"
+            r#"[data-testid="pay"]"#
         );
         assert_eq!(element_selector(&with("div", "", "")), "");
-        assert_eq!(element_selector(&with("", "a\nb", "")), "#a b");
-        assert_eq!(element_selector(&with("a", "x\n y", "")), "a#x y");
+        assert_eq!(element_selector(&with("", "a\nb", "")), r"#a\a b");
+        assert_eq!(element_selector(&with("a", "x y", "")), r"a#x\ y");
         let long = "x".repeat(100);
         assert_eq!(
-            element_selector(&with("a", &long, "")).chars().count(),
-            2 + MAX_SELECTOR + 1
+            element_selector(&with("a", &long, "")),
+            format!(r#"a[id^="{}"]"#, "x".repeat(MAX_SELECTOR))
         );
+    }
+
+    #[test]
+    fn selectors_are_valid_css_for_any_value() {
+        let with = |tag: &str, id: &str, testid: &str, attr: &str| Element {
+            tag: tag.into(),
+            id: id.into(),
+            testid: testid.into(),
+            testid_attr: attr.into(),
+            ..Element::default()
+        };
+        // The attribute the page used.
+        assert_eq!(
+            element_selector(&with("button", "", "pay", "data-test")),
+            r#"[data-test="pay"]"#
+        );
+        assert_eq!(
+            element_selector(&with("button", "", "pay", "data-testid")),
+            r#"[data-testid="pay"]"#
+        );
+        // Spaces, a leading digit, ] and quotes are quoted and escaped.
+        assert_eq!(
+            element_selector(&with("button", "", "pay now", "")),
+            r#"[data-testid="pay now"]"#
+        );
+        assert_eq!(
+            element_selector(&with("button", "", r#"1]"x\"#, "")),
+            r#"[data-testid="1]\"x\\"]"#
+        );
+        // Ids are escaped as CSS.escape() does.
+        assert_eq!(element_selector(&with("div", "a:b.c", "", "")), r"div#a\:b\.c");
+        assert_eq!(element_selector(&with("div", "1x", "", "")), r"div#\31 x");
+        assert_eq!(element_selector(&with("div", "-1x", "", "")), r"div#-\31 x");
+        assert_eq!(element_selector(&with("div", "-", "", "")), r"div#\-");
+        assert_eq!(element_selector(&with("div", "café", "", "")), "div#café");
+        // A value redaction touched matches nothing: no selector, or the id instead.
+        assert_eq!(element_selector(&with("input", "", "[redacted]", "")), "");
+        assert_eq!(
+            element_selector(&with("input", "email", "user-[redacted]", "")),
+            "input#email"
+        );
+        assert_eq!(element_selector(&with("input", "[redacted]", "", "")), "");
     }
 
     #[test]
     fn a_report_of_a_session_says_how_an_agent_reads_it() {
         let rec = Recording::from_records(&[session_start(), end("stopped")], None);
-        let page = ReportPage::new(&rec, &|_| None).with_session(&rec, "2026-12-27T20-41-10-193-t1");
+        let page = ReportPage::new(&rec, &|_| None).with_session("2026-12-27T20-41-10-193-t1");
         let titles: Vec<_> = page.info.iter().map(|g| g.title).collect();
         assert_eq!(titles, ["Environment", "Page", "Recording", "Agent", "Redaction"]);
         let agent = &page.info[3];
@@ -2998,9 +3128,9 @@ mod tests {
         assert_eq!(agent.rows[1].value, "claude mcp add stepcast -- stepcast mcp");
         assert!(agent.rows.iter().all(|row| row.code));
         assert!(
-            page.brief.contains("session id `2026-12-27T20-41-10-193-t1`"),
+            page.brief().contains("session id `2026-12-27T20-41-10-193-t1`"),
             "{}",
-            page.brief
+            page.brief()
         );
         let html = page.render().unwrap();
         assert!(html.contains("<dd><code>claude mcp add stepcast -- stepcast mcp</code>"));
@@ -3023,8 +3153,12 @@ mod tests {
         let (json, _) = rest.split_once("</script>").unwrap();
         assert!(!json.contains(['<', '>', '&']), "{json}");
         let back: String = serde_json::from_str(json).unwrap();
-        assert_eq!(back, page.brief);
-        assert!(back.contains("</script><script>alert(1)</script><!-- & -->"));
+        assert_eq!(back, page.brief());
+        // Shown as typed, not as HTML, wherever the brief is pasted.
+        assert!(
+            back.contains(r"\</script>\<script>alert(1)\</script>\<!-- & -->"),
+            "{back}"
+        );
     }
 
     #[test]
