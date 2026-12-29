@@ -153,6 +153,9 @@ pub struct Redactor {
     additions_wanted: bool,
     /// Set during the reading that masks it ([`Redactor::with_additions`]).
     additions_now: bool,
+    /// Reading a WebSocket message: what it masks is remembered apart
+    /// ([`Redactor::reading_frame`]).
+    in_frame: bool,
 }
 
 /// Where a value a pass of [`Redactor::adding`] masked is remembered.
@@ -163,6 +166,9 @@ enum Kept {
     /// With the ordinary rules' values: a word the AWS pass at the end of
     /// the event remembers there.
     AwsWord,
+    /// Apart, with the other values of WebSocket messages
+    /// ([`SecretMemory::remember_from_frames`]).
+    Frames,
 }
 
 /// The flags of a [`Redactor`] its passes set and put back around what
@@ -179,6 +185,7 @@ struct Flags {
     in_text_entry: bool,
     additions_wanted: bool,
     additions_now: bool,
+    in_frame: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -291,7 +298,9 @@ impl Redactor {
         } else if self.adding {
             if !self.memory.frozen || self.additions_now {
                 self.defer_aws_words(secret);
-                let kept = if self.aws_words {
+                let kept = if self.in_frame {
+                    Kept::Frames
+                } else if self.aws_words {
                     Kept::AwsWord
                 } else {
                     Kept::Apart
@@ -324,18 +333,18 @@ impl Redactor {
                     .iter()
                     .any(|known| known.len() > piece.len() && known.contains(piece));
                 if !inside_known {
-                    self.deferred.push((piece.to_string(), recall, Kept::Apart));
+                    let kept = if self.in_frame { Kept::Frames } else { Kept::Apart };
+                    self.deferred.push((piece.to_string(), recall, kept));
                 }
             }
         } else if secret.contains(MASK) {
             // Part of the value was masked by an earlier rule (`AKIA…:[redacted]`);
             // remember the rest on its own.
             for piece in secret.split(MASK) {
-                self.memory
-                    .remember(piece.trim_matches(|c: char| !c.is_alphanumeric()), recall);
+                self.remember(piece.trim_matches(|c: char| !c.is_alphanumeric()), recall);
             }
         } else {
-            self.memory.remember(secret, recall);
+            self.remember(secret, recall);
         }
         self.count += 1;
         MASK.to_string()
@@ -351,6 +360,25 @@ impl Redactor {
     #[cfg(test)]
     fn second_reading_remembers(&self) -> bool {
         !self.second_reading_forgets
+    }
+
+    /// Remembers a value the ordinary rules masked: with the others, or
+    /// apart while a WebSocket event is read ([`Self::reading_frame`]).
+    fn remember(&mut self, value: &str, recall: Recall) {
+        if self.in_frame {
+            self.memory.remember_from_frames(value, recall);
+        } else {
+            self.memory.remember(value, recall);
+        }
+    }
+
+    /// Runs `read` on a WebSocket message: what it masks is remembered apart,
+    /// with a budget of its own ([`SecretMemory::remember_from_frames`]), so
+    /// the messages of a chatty socket never push out what the rest of the
+    /// session made remembered.
+    pub(super) fn reading_frame<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
+        let was = std::mem::replace(&mut self.in_frame, true);
+        self.restoring(read, |r| r.in_frame = was)
     }
 
     /// Runs `pass`, one that masks more than the ordinary rules do and
@@ -506,8 +534,13 @@ impl Redactor {
         for variant in [text, once.as_str(), twice.as_str()] {
             for (start, end) in aws_secret_spans(variant) {
                 let word = joined_literals(&variant[start..end]).into_owned();
+                let kept = if self.in_frame {
+                    Kept::Frames
+                } else {
+                    Kept::AwsWord
+                };
                 self.deferred
-                    .push((word, rules::recall_for("aws_secret_access_key"), Kept::AwsWord));
+                    .push((word, rules::recall_for("aws_secret_access_key"), kept));
             }
         }
     }
@@ -687,6 +720,7 @@ impl Redactor {
                 match kept {
                     Kept::AwsWord => self.memory.remember(&value, recall),
                     Kept::Apart => self.memory.remember_added(&value, recall),
+                    Kept::Frames => self.memory.remember_from_frames(&value, recall),
                 };
             }
         }
@@ -710,6 +744,7 @@ impl Redactor {
             in_text_entry: self.in_text_entry,
             additions_wanted: self.additions_wanted,
             additions_now: self.additions_now,
+            in_frame: self.in_frame,
         }
     }
 
@@ -725,6 +760,7 @@ impl Redactor {
             in_text_entry: self.in_text_entry,
             additions_wanted: self.additions_wanted,
             additions_now: self.additions_now,
+            in_frame: self.in_frame,
         } = flags;
     }
 
@@ -1224,6 +1260,9 @@ impl Redactor {
             };
         }
         self.guarded(|r| {
+            // What a socket's events make remembered is kept apart, with a
+            // budget of its own, so a chatty socket never pushes out the rest's.
+            r.in_frame = cdp::is_websocket(method);
             let aws = holds_aws_key_id(params) || cut_in_aws_key_id(method, params);
             let was = r.aws_event;
             r.aws_event = was || aws;
@@ -1240,8 +1279,41 @@ impl Redactor {
             if method == "Log.entryAdded" && verdict == Verdict::Keep {
                 cdp::worker_console_entry(r, params);
             }
+            // The values only WebSocket messages gave, over the finished
+            // event: no pass ever reads them, so every pass reads it as it
+            // would without the messages (a `password:` a message gave
+            // would hide the label the worker pass reads).
+            if verdict == Verdict::Keep {
+                r.mask_from_frames(params);
+            }
             verdict
         })
+    }
+
+    /// Masks, in every string of `value`, the values only WebSocket
+    /// messages gave ([`SecretMemory::frames_spans_in`]).
+    fn mask_from_frames(&mut self, value: &mut Value) {
+        match value {
+            Value::String(text) => {
+                let spans = self.memory.frames_spans_in(text);
+                if spans.is_empty() {
+                    return;
+                }
+                let mut out = String::with_capacity(text.len());
+                let mut at = 0;
+                for span in spans {
+                    out.push_str(&text[at..span.start]);
+                    out.push_str(MASK);
+                    at = span.end;
+                    self.count += 1;
+                }
+                out.push_str(&text[at..]);
+                *text = out;
+            }
+            Value::Array(items) => items.iter_mut().for_each(|item| self.mask_from_frames(item)),
+            Value::Object(map) => map.values_mut().for_each(|item| self.mask_from_frames(item)),
+            _ => {}
+        }
     }
 
     /// Masks the 40-character base64 words in every string of `value`.

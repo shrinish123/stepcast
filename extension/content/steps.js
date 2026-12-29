@@ -60,7 +60,7 @@
   // PROTOCOL in src/messages.js, which this classic script cannot import:
   // sent with each message, so a service worker older than this file is
   // found out. test/protocol.test.js keeps the copies equal.
-  const PROTOCOL = 10;
+  const PROTOCOL = 11;
 
   // What an element is called and whether its value is secret, shared with
   // content/replay.js so the steps and the replay mask the same fields.
@@ -90,6 +90,9 @@
     noteAdded: () => {},
   };
   const fields = globalThis.__stepcastFields ?? FAIL_CLOSED;
+  // The page's own logs and events, heard by content/custom-log.js. (A page's
+  // element of that name is no such thing: see __stepcast above.)
+  const posts = typeof globalThis.__stepcastPosts?.arm === 'function' ? globalThis.__stepcastPosts : null;
   const { attr, clip, inputType, stepName, stepContext, editingHost, isMasked, touchesMask, isSecretEditor } = fields;
 
   const MAX_VALUE = 200;
@@ -486,8 +489,20 @@
    */
   let leaving = false;
 
+  // A number for each element a step acted on, so the report folds repeats
+  // of one only: three "Delete" buttons read the same. The document's random
+  // part keeps two frames' first elements apart.
+  const documentNumber = (1 + Math.floor(Math.random() * 2 ** 20)) * 2 ** 32;
+  const ordinals = new WeakMap();
+  let lastOrdinal = 0;
+
+  function ordinalOf(el) {
+    if (!ordinals.has(el)) ordinals.set(el, documentNumber + (lastOrdinal += 1));
+    return ordinals.get(el);
+  }
+
   function stepOf(kind, el, value, t, url = location.href) {
-    const element = { ...describe(el), ...(kind === 'input' ? calledAtFocus.get(el) : undefined) };
+    const element = { ...describe(el), ...(kind === 'input' ? calledAtFocus.get(el) : undefined), ordinal: ordinalOf(el) };
     return { stepcast: 'step', kind, element, url, t, value };
   }
 
@@ -1158,6 +1173,7 @@
     listen(document, 'visibilitychange', onVisibilityChange);
     listen(window, 'pagehide', onPageHide);
     listen(window, 'pageshow', onPageShow);
+    posts?.arm();
     if (isTop && globalThis.navigation) listen(globalThis.navigation, 'currententrychange', onEntryChange);
     reportArrival();
   }
@@ -1181,11 +1197,15 @@
    */
   function disarm() {
     if (live() && controller) flushTyping();
+    // The page's posts stop with the recording, not with stop(): back from the
+    // back/forward cache they ask for themselves (content/custom-log.js).
+    const posted = posts?.disarm();
     stop();
-    if (unanswered.size === 0) return Promise.resolve();
+    const sending = posted ? [...unanswered, posted] : [...unanswered];
+    if (sending.length === 0) return Promise.resolve();
     return new Promise((resolve) => {
       const timer = setTimeout(resolve, FLUSH_WAIT_MS);
-      Promise.all(unanswered).then(() => {
+      Promise.all(sending).then(() => {
         clearTimeout(timer);
         resolve();
       });

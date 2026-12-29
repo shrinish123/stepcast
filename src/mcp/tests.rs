@@ -670,6 +670,57 @@ fn a_screenshot_that_waited_for_a_dropped_submit_belongs_to_its_click() {
     assert_eq!(info["wait"]["waited_ms"], 401, "{info}");
 }
 
+#[test]
+fn get_steps_counts_identical_steps_and_lists_the_pages_events() {
+    let (_tmp, paths, tools) = setup();
+    let event = FromExtension::Cdp {
+        session: NEWER.into(),
+        t: 1400.0,
+        method: "Runtime.consoleAPICalled".into(),
+        params: json!({"type": "log", "stepcast": {"custom": "event"}, "args": [
+            {"type": "string", "value": "checkout"}, {"type": "string", "value": "{\"items\":2}"}]}),
+    };
+    let add = |t: f64| FromExtension::Step {
+        session: NEWER.into(),
+        t,
+        kind: StepKind::Click,
+        element: Element {
+            name: "Add".into(),
+            ordinal: 7,
+            ..Element::default()
+        },
+        url: "https://app.test/".into(),
+        value: None,
+        navigation: None,
+        source: None,
+    };
+    record_newer(
+        &paths,
+        vec![add(1100.0), add(1200.0), add(1300.0), event, add(1500.0)],
+    );
+    let items = ok(&tools, "get_steps", json!({}))["items"].clone();
+    let summary: Vec<_> = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| (item["kind"].as_str().unwrap(), item["repeats"].as_u64()))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("click", Some(3)),
+            ("click", None),
+            ("click", None),
+            ("event", None),
+            ("click", None)
+        ]
+    );
+    assert_eq!(items[3]["name"], "checkout");
+    assert_eq!(items[3]["data"], "{\"items\":2}");
+    let messages = ok(&tools, "get_console", json!({}))["items"].clone();
+    assert_eq!(messages[0]["source"], "custom");
+}
+
 /// The report numbers steps only, while `index` counts notes and page
 /// changes too: "step 3" must mean the same to both.
 #[test]
@@ -1414,6 +1465,7 @@ fn record_huge_values(paths: &Paths, name: &str) {
                 id: long.clone(),
                 placeholder: long.clone(),
                 input_type: long.clone(),
+                ordinal: 0,
             },
             url: format!("https://app.test/{}", "\"".repeat(3_000)),
             value: Some(quoted.clone()),

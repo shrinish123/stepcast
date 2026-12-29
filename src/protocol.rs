@@ -51,8 +51,17 @@ pub type RequestId = u64;
 /// `title` and `description` of `stop`; 9 added `testidAttr` to a step's
 /// element, the attribute its test id came from (`data-testid` or
 /// `data-test`), and the `classify` request with its `classified` answer,
-/// which say which field values a screenshot covers.
-pub const PROTOCOL: u32 = 10;
+/// which say which field values a screenshot covers; 10 added the
+/// `custom` reports of the page's own logs and events (which the extension
+/// sends on as `Runtime.consoleAPICalled` events marked `stepcast.custom`),
+/// the `posts` question their content script asks, and `ordinal` to a
+/// step's element; 11 added `context` to
+/// it.
+pub const PROTOCOL: u32 = 11;
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
 
 /// The most values a [`FromExtension::Classify`] is answered for, and the
 /// longest value, in characters, read: past them a value is masked. The
@@ -764,6 +773,10 @@ pub struct Element {
     pub input_type: String,
     #[serde(deserialize_with = "null_as_default")]
     pub placeholder: String,
+    /// Which element of which document this was, 0 when not said: only
+    /// compared, so identical steps fold only when they acted on one element.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ordinal: u64,
 }
 
 /// One line of a session's `events.jsonl`, written after redaction.

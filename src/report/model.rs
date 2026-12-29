@@ -22,6 +22,9 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
+mod socket;
+pub use socket::{LeftOut, MAX_MESSAGES, MAX_MESSAGES_KEPT, Message, MessageKind, Socket, socket_note};
+
 /// Page changes this close together, with nothing between them, share a
 /// row: a redirect chain, a router that replaces the address it just set.
 /// Further apart, each is a page the tab showed for a while.
@@ -57,6 +60,14 @@ pub const DETAILED_PENDING: usize = 500;
 pub const LISTED_CONSOLE: usize = 2_000;
 /// Steps and notes listed in the timeline. Screenshots are always listed.
 pub const LISTED_STEPS: usize = 5_000;
+/// The page's own named events listed in the timeline; the extension keeps
+/// no more of one recording (MAX_CUSTOM in extension/src/custom-log.js).
+pub const LISTED_EVENTS: usize = 1_000;
+/// Characters shown of the name or message of a page's own entry, cut after
+/// it was redacted.
+const MAX_CUSTOM_NAME: usize = 500;
+/// Identical steps further apart than this are not folded together.
+const REPEAT_GAP_MS: f64 = 10_000.0;
 /// Rows of page changes listed in the timeline, apart from steps, so a page
 /// that changes its address all the time cannot push the steps out. Page
 /// changes in a row, with nothing between them, share one row.
@@ -399,6 +410,15 @@ pub enum Entry {
         at: Millis,
         text: String,
     },
+    /// A named event the page added itself (`stepcast:event`), also listed
+    /// in the console. `data` is its JSON, empty without one.
+    Event {
+        at: Millis,
+        name: String,
+        data: String,
+        /// The frame inside the page that sent it; `None` for the page.
+        target: Option<Target>,
+    },
     /// One page change, or several in a row with nothing between them.
     Navigation {
         /// When the first of them happened.
@@ -437,12 +457,74 @@ impl Entry {
         match self {
             Entry::Step { at, .. }
             | Entry::Note { at, .. }
+            | Entry::Event { at, .. }
             | Entry::Navigation { at, .. }
             | Entry::Screenshot { at, .. }
             | Entry::ConsoleError { at, .. }
             | Entry::FailedRequest { at, .. } => *at,
         }
     }
+}
+
+/// For each entry of `timeline`, how many identical steps in a row it starts:
+/// 0 for a step that repeats the one before it, 1 for any other entry. Steps
+/// are identical when they did the same to the same element on the same page,
+/// within [`REPEAT_GAP_MS`] of one another. A note or a page's own event ends
+/// a run; screenshots, problems and page change rows, which every act brings,
+/// do not.
+pub fn repeat_counts(timeline: &[Entry]) -> Vec<usize> {
+    let mut counts = vec![1; timeline.len()];
+    let mut head: Option<usize> = None;
+    let mut last = 0.0;
+    for (i, entry) in timeline.iter().enumerate() {
+        match entry {
+            Entry::Step { at, .. } => {
+                match head {
+                    Some(first) if *at - last <= REPEAT_GAP_MS && repeats(&timeline[first], entry) => {
+                        counts[first] += 1;
+                        counts[i] = 0;
+                    }
+                    _ => head = Some(i),
+                }
+                last = *at;
+            }
+            Entry::Note { .. } | Entry::Event { .. } => head = None,
+            _ => {}
+        }
+    }
+    counts
+}
+
+/// Whether two steps are the same act, their times apart. Only what is known
+/// to be the same is: the element must be said to be the one, a tick box or a
+/// radio button changes with each click, and a value that was masked or cut,
+/// or only counts the files picked, may stand for different ones.
+fn repeats(first: &Entry, next: &Entry) -> bool {
+    let Entry::Step {
+        kind, element, value, ..
+    } = next
+    else {
+        return false;
+    };
+    if *kind != StepKind::Navigate && element.ordinal == 0 {
+        return false;
+    }
+    let toggles = ["checkbox", "radio", "switch", "menuitemcheckbox", "menuitemradio"];
+    if toggles.contains(&element.role.as_str()) || toggles.contains(&element.input_type.as_str()) {
+        return false;
+    }
+    if *kind == StepKind::Input
+        && value
+            .as_deref()
+            .is_some_and(|v| v.contains("[redacted") || v.ends_with('…') || v.ends_with(" file(s)"))
+    {
+        return false;
+    }
+    let mut next = next.clone();
+    if let Entry::Step { at, .. } = &mut next {
+        *at = first.at();
+    }
+    next == *first
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -509,6 +591,8 @@ pub struct RequestDetail {
     pub wire_request_headers: Option<Headers>,
     /// The response headers as they came, `Set-Cookie` included.
     pub wire_response_headers: Option<Headers>,
+    /// A WebSocket's messages; `None` for other requests.
+    pub socket: Option<Box<Socket>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -619,6 +703,8 @@ pub enum ConsoleSource {
     Page,
     /// An uncaught exception.
     Exception,
+    /// The page added it for stepcast (`stepcast:log`, `stepcast:event`).
+    Custom,
     /// The browser logged it (`Log.entryAdded`): security, intervention, ...
     Browser,
     /// The browser logged a failed load. The request itself is already in
@@ -733,12 +819,17 @@ pub struct RecordingBuilder {
     /// Listed requests that kept their detail, by Chrome request ID, for a
     /// response body that comes after the request finished.
     listed_ids: HashMap<String, usize>,
-    /// Bytes of bodies kept so far; see [`MAX_BODIES`].
+    /// Bytes of bodies kept so far, WebSocket messages' included; see [`MAX_BODIES`].
     body_chars: usize,
+    /// WebSocket messages kept so far, of every socket; see [`MAX_MESSAGES_KEPT`].
+    messages_kept: usize,
     /// The response bodies kept so far, by hash: one kept again costs nothing.
     body_hashes: std::collections::HashSet<u64>,
     /// Open `console.group`s.
     group_depth: usize,
+    /// When each group opened or closed, and the depth from then on, for the
+    /// page's own entries, which arrive after.
+    group_changes: Vec<(Millis, usize)>,
     /// Wire headers that came before their request, by request ID.
     early_wire: HashMap<String, (Option<Headers>, Option<Headers>)>,
     /// The tab's top frame, once a top-frame navigation names it.
@@ -770,6 +861,7 @@ struct Listed {
     console_errors: usize,
     other_console: usize,
     steps: usize,
+    events: usize,
     navigations: usize,
 }
 
@@ -1019,6 +1111,7 @@ impl RecordingBuilder {
         }
         match method {
             "Target.notRecorded" => self.not_recorded(t, params),
+            m if m.starts_with("Network.webSocket") => self.socket_event(t, m, params),
             "Network.requestWillBeSent" => self.request_started(t, params),
             "Network.responseReceived" => {
                 if let Some(request) = self.open_request(params) {
@@ -1093,6 +1186,9 @@ impl RecordingBuilder {
                     self.settle(request);
                 }
             }
+            "Runtime.consoleAPICalled" if params["stepcast"]["custom"].is_string() => {
+                self.custom(t, params);
+            }
             "Runtime.consoleAPICalled" => {
                 let kind = params["type"].as_str().unwrap_or("log");
                 let args = params["args"].as_array().map_or(&[][..], Vec::as_slice);
@@ -1100,6 +1196,7 @@ impl RecordingBuilder {
                     // Closing a group has nothing to show, nor has a profile without a name.
                     "endGroup" => {
                         self.group_depth = self.group_depth.saturating_sub(1);
+                        self.group_changed(t);
                         return;
                     }
                     "profile" | "profileEnd" if args.is_empty() => return,
@@ -1126,6 +1223,7 @@ impl RecordingBuilder {
                 if kind == "startGroup" || kind == "startGroupCollapsed" {
                     // A flood of groups never closed nests no deeper than this.
                     self.group_depth = (self.group_depth + 1).min(32);
+                    self.group_changed(t);
                 }
             }
             "Runtime.exceptionThrown" => {
@@ -1446,7 +1544,8 @@ impl RecordingBuilder {
         let totals = &mut self.recording.totals;
         totals.requests += 1;
         let failed = request.failed();
-        let pending = !failed && request.finished_at.is_none();
+        // A socket still open is answered, not waiting.
+        let pending = !failed && request.finished_at.is_none() && !request.is_open_socket();
         totals.failed_requests += usize::from(failed);
         totals.pending_requests += usize::from(pending);
         let (kept, listed, detailed) = if failed {
@@ -1558,6 +1657,42 @@ impl RecordingBuilder {
         }
     }
 
+    /// A log or event the page added itself: the message or name, then its
+    /// data as JSON, as they were redacted. No format specifiers are read.
+    fn custom(&mut self, at: Millis, params: &Value) {
+        let text = params["args"][0]["value"].as_str().unwrap_or_default();
+        let text = &truncate(text, MAX_CUSTOM_NAME);
+        let data = params["args"][1]["value"].as_str().unwrap_or_default();
+        if params["stepcast"]["custom"] == "event" && self.listed.events < LISTED_EVENTS {
+            self.listed.events += 1;
+            self.recording.timeline.push(Entry::Event {
+                at,
+                name: text.clone(),
+                data: truncate(data, MAX_TEXT),
+                target: Target::of(params),
+            });
+        }
+        let message = [text.as_str(), data]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let extra = Extra {
+            // Shown as the row's tag in the console.
+            kind: "Custom".into(),
+            target: Target::of(params),
+            ..Extra::default()
+        };
+        self.console(at, ConsoleLevel::Log, ConsoleSource::Custom, message, extra);
+    }
+
+    fn group_changed(&mut self, at: Millis) {
+        // As many as there are messages listed; past that the depth stays.
+        if self.group_changes.len() < 2 * LISTED_CONSOLE {
+            self.group_changes.push((at, self.group_depth));
+        }
+    }
+
     fn console(
         &mut self,
         at: Millis,
@@ -1645,6 +1780,7 @@ impl RecordingBuilder {
                 });
             }
         }
+        order_custom_messages(rec, &mut self.group_changes);
         // Stable sort keeps screenshots after the step they follow when times tie.
         rec.timeline.sort_by(|a, b| a.at().total_cmp(&b.at()));
         fold_page_changes(&mut rec.timeline);
@@ -1731,6 +1867,49 @@ const PAGE_CHANGE_SLACK_MS: Millis = 1000.0;
 
 /// Addresses a page-change step keeps of the pages it passed on its way.
 pub const MAX_VIA: usize = 10;
+
+/// Puts the page's own entries among the console messages where they were
+/// posted: they are read about a second later (extension/content/custom-log.js),
+/// so they arrive after what was logged meanwhile. The other messages keep
+/// their order, and the timeline's indexes follow. Each entry is nested as deep
+/// as the groups open when it was posted (`group_changes`), also as the first
+/// or last thing in a group.
+fn order_custom_messages(rec: &mut Recording, group_changes: &mut [(Millis, usize)]) {
+    if !rec.console.iter().any(|m| m.source == ConsoleSource::Custom) {
+        return;
+    }
+    let (mut custom, others): (Vec<_>, Vec<_>) = std::mem::take(&mut rec.console)
+        .into_iter()
+        .enumerate()
+        .partition(|(_, m)| m.source == ConsoleSource::Custom);
+    custom.sort_by(|a, b| a.1.at.total_cmp(&b.1.at));
+    let mut custom = custom.into_iter().peekable();
+    let mut moved_to = vec![0; custom.len() + others.len()];
+    for (was, message) in others {
+        while let Some((custom_was, earlier)) = custom.next_if(|(_, c)| c.at < message.at) {
+            moved_to[custom_was] = rec.console.len();
+            rec.console.push(earlier);
+        }
+        moved_to[was] = rec.console.len();
+        rec.console.push(message);
+    }
+    for (was, message) in custom {
+        moved_to[was] = rec.console.len();
+        rec.console.push(message);
+    }
+    for entry in &mut rec.timeline {
+        if let Entry::ConsoleError { index, .. } = entry {
+            *index = moved_to[*index];
+        }
+    }
+    group_changes.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for message in &mut rec.console {
+        if message.source == ConsoleSource::Custom {
+            let before = group_changes.partition_point(|(at, _)| *at <= message.at);
+            message.depth = before.checked_sub(1).map_or(0, |i| group_changes[i].1);
+        }
+    }
+}
 
 /// Takes out the page-change rows a page-change step stands for, and keeps
 /// the addresses they passed on the step (`via`): the rows reported from
@@ -1871,6 +2050,7 @@ fn clip_element(element: &Element) -> Element {
         id: clip(&element.id),
         input_type: clip(&element.input_type),
         placeholder: clip(&element.placeholder),
+        ordinal: element.ordinal,
     }
 }
 
@@ -2614,6 +2794,218 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_pages_own_entries_are_custom_and_named_events_are_listed() {
+        let custom = |t: f64, custom: &str, args: Value| {
+            cdp(
+                t,
+                "Runtime.consoleAPICalled",
+                json!({"type": "log", "args": args, "stepcast": {"custom": custom}}),
+            )
+        };
+        let string = |value: &str| json!({"type": "string", "value": value});
+        let rec = build(&[
+            custom(1.0, "log", json!([string("%s loaded"), string("{\"a\":1}")])),
+            custom(2.0, "event", json!([string("checkout")])),
+        ]);
+        let messages: Vec<_> = rec
+            .console
+            .iter()
+            .map(|m| (m.source, m.kind.as_str(), m.text.as_str()))
+            .collect();
+        // No format specifiers are read.
+        assert_eq!(
+            messages,
+            [
+                (ConsoleSource::Custom, "Custom", "%s loaded {\"a\":1}"),
+                (ConsoleSource::Custom, "Custom", "checkout"),
+            ]
+        );
+        let events: Vec<_> = rec
+            .timeline
+            .iter()
+            .filter(|entry| matches!(entry, Entry::Event { .. }))
+            .collect();
+        assert_eq!(
+            events,
+            [&Entry::Event {
+                at: 2.0,
+                name: "checkout".into(),
+                data: String::new(),
+                target: None
+            }]
+        );
+    }
+
+    #[test]
+    fn identical_steps_in_a_row_are_counted_on_the_first() {
+        let on = |at: f64, kind: StepKind, ordinal: u64, input_type: &str, value: Option<&str>| Entry::Step {
+            at,
+            kind,
+            element: Element {
+                name: "Add".into(),
+                input_type: input_type.into(),
+                ordinal,
+                ..Element::default()
+            },
+            value: value.map(Into::into),
+            url: "https://a.test/".into(),
+            navigation: None,
+            source: None,
+            via: Vec::new(),
+        };
+        let click = |at| on(at, StepKind::Click, 1, "", None);
+        let note = |at| Entry::Note { at, text: "n".into() };
+        let timeline = [
+            click(1.0),
+            Entry::ConsoleError { at: 2.0, index: 0 },
+            click(3.0),
+            click(4.0),
+            note(5.0),
+            click(6.0),
+            // Too long after: a run of its own.
+            click(20_000.0),
+            click(29_000.0),
+            click(38_000.0),
+        ];
+        assert_eq!(repeat_counts(&timeline), [3, 1, 0, 0, 1, 1, 3, 0, 0]);
+        let twice = |kind, ordinal, input_type: &str, value: Option<&str>| {
+            repeat_counts(&[
+                on(1.0, kind, ordinal, input_type, value),
+                on(2.0, kind, ordinal, input_type, value),
+            ])
+        };
+        assert_eq!(twice(StepKind::Input, 1, "text", Some("mug")), [2, 0]);
+        for value in ["[redacted]", "a long note…", "1 file(s)"] {
+            assert_eq!(twice(StepKind::Input, 1, "text", Some(value)), [1, 1], "{value}");
+        }
+        assert_eq!(twice(StepKind::Click, 1, "checkbox", None), [1, 1]);
+        assert_eq!(twice(StepKind::Click, 1, "radio", None), [1, 1]);
+        // Not said which element it was.
+        assert_eq!(twice(StepKind::Click, 0, "", None), [1, 1]);
+        // Two elements that read the same.
+        let rows = [click(1.0), on(2.0, StepKind::Click, 2, "", None)];
+        assert_eq!(repeat_counts(&rows), [1, 1]);
+    }
+
+    #[test]
+    fn the_pages_entries_read_late_are_listed_where_they_were_posted() {
+        let log = |t: f64, kind: &str, text: &str| {
+            cdp(
+                t,
+                "Runtime.consoleAPICalled",
+                json!({"type": kind, "args": [{"type": "string", "value": text}]}),
+            )
+        };
+        let custom = |t: f64, text: &str| {
+            cdp(
+                t,
+                "Runtime.consoleAPICalled",
+                json!({"type": "log", "stepcast": {"custom": "log"}, "args": [{"type": "string", "value": text}]}),
+            )
+        };
+        let rec = build(&[
+            log(10.0, "log", "a"),
+            log(30.0, "error", "boom"),
+            custom(20.0, "posted between"),
+            custom(5.0, "posted first"),
+            custom(90.0, "posted last"),
+        ]);
+        let texts: Vec<_> = rec.console.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["posted first", "a", "posted between", "boom", "posted last"]
+        );
+        // The error's place in the timeline still names it.
+        assert!(
+            rec.timeline
+                .iter()
+                .any(|e| matches!(e, Entry::ConsoleError { index: 3, .. })),
+            "{:?}",
+            rec.timeline
+        );
+    }
+
+    #[test]
+    fn an_entry_read_late_stays_inside_the_console_group_it_was_posted_in() {
+        let log = |t: f64, kind: &str, text: &str| {
+            cdp(
+                t,
+                "Runtime.consoleAPICalled",
+                json!({"type": kind, "args": [{"type": "string", "value": text}]}),
+            )
+        };
+        let custom = |t: f64, text: &str| {
+            cdp(
+                t,
+                "Runtime.consoleAPICalled",
+                json!({"type": "log", "stepcast": {"custom": "log"}, "args": [{"type": "string", "value": text}]}),
+            )
+        };
+        let rec = build(&[
+            log(10.0, "startGroupCollapsed", "group"),
+            log(20.0, "log", "a"),
+            log(40.0, "log", "b"),
+            log(50.0, "endGroup", ""),
+            log(60.0, "log", "after"),
+            // Read a second after they were posted, when the group had closed.
+            custom(30.0, "inside"),
+            custom(55.0, "outside"),
+        ]);
+        let nesting: Vec<_> = rec.console.iter().map(|m| (m.text.as_str(), m.depth)).collect();
+        assert_eq!(
+            nesting,
+            [
+                ("group", 0),
+                ("a", 1),
+                ("inside", 1),
+                ("b", 1),
+                ("outside", 0),
+                ("after", 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_entry_that_is_last_or_alone_in_a_console_group_stays_inside_it() {
+        let log = |t: f64, kind: &str, text: &str| {
+            cdp(
+                t,
+                "Runtime.consoleAPICalled",
+                json!({"type": kind, "args": [{"type": "string", "value": text}]}),
+            )
+        };
+        let custom = |t: f64, text: &str| {
+            cdp(
+                t,
+                "Runtime.consoleAPICalled",
+                json!({"type": "log", "stepcast": {"custom": "log"}, "args": [{"type": "string", "value": text}]}),
+            )
+        };
+        let rec = build(&[
+            log(10.0, "startGroupCollapsed", "first"),
+            log(20.0, "log", "a"),
+            log(40.0, "endGroup", ""),
+            log(50.0, "startGroupCollapsed", "second"),
+            log(70.0, "endGroup", ""),
+            log(80.0, "log", "after"),
+            custom(30.0, "last of the first"),
+            custom(60.0, "all of the second"),
+        ]);
+        let nesting: Vec<_> = rec.console.iter().map(|m| (m.text.as_str(), m.depth)).collect();
+        assert_eq!(
+            nesting,
+            [
+                ("first", 0),
+                ("a", 1),
+                ("last of the first", 1),
+                ("second", 0),
+                ("all of the second", 1),
+                ("after", 0),
+            ]
+        );
+    }
+
+    #[test]
     fn headers_sent_twice_are_listed_twice() {
         let rec = build(&[
             sent(1.0, "1", "https://a.test/"),
@@ -3049,6 +3441,7 @@ pub(crate) mod tests {
             Entry::Navigation { .. } => "nav",
             Entry::Screenshot { .. } => "shot",
             Entry::Note { .. } => "note",
+            Entry::Event { .. } => "event",
         }
     }
 
