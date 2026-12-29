@@ -2305,8 +2305,14 @@ export class Recorder {
       return;
     }
     // While the debugger is attached again, chrome.webRequest and the page
-    // script still record, until its domains are enabled.
-    if (session.debugger === 'attaching' && session.announced) return;
+    // script still record, until its domains are enabled. Without it, they
+    // record alone: an event then comes from this extension's client of an
+    // attach Chrome cut off but kept, talking again as the other extension's
+    // frame left (see reattachNow), so the debugger is asked for at once.
+    if (session.debugger !== 'attached' && session.announced) {
+      if (session.debugger === 'detached') this.scheduleReattach(session, 0);
+      return;
+    }
     // An event stepcast makes up itself (see src/response-bodies.js), never Chrome's.
     if (method === 'Network.responseBody') return;
     if (method.startsWith('Network.') && this.isNoise(session, method, params)) return;
@@ -2798,7 +2804,7 @@ export class Recorder {
     const now = Date.now();
     // Once the debugger reports console messages again, the script's later ones are its twice.
     // (One that says no time is kept: it may be from before.)
-    const twice = (at) => session.debugger !== 'detached' && session.consoleBackAt !== null && at !== undefined && at >= session.consoleBackAt;
+    const twice = (at) => session.debugger === 'attached' && session.consoleBackAt !== null && at !== undefined && at >= session.consoleBackAt;
     for (const [method, params, at] of events) {
       if (twice(at)) continue;
       if (!this.post(session, messages.cdp(session.id, at ?? now, method, params))) break;
@@ -2934,8 +2940,6 @@ export class Recorder {
           this.timeouts.start,
           'enabling timed out',
         );
-        // The page console script, still armed, reports what the debugger does from now on.
-        if (domain === 'Runtime') session.consoleBackAt = Date.now();
         if (!stillWanted()) return;
       }
       await withTimeout(this.autoAttach(session), this.timeouts.start, 'enabling timed out');
@@ -2954,6 +2958,9 @@ export class Recorder {
       return;
     }
     session.debugger = 'attached';
+    // Its events are recorded from now on (not while it attached): what the
+    // page console script, still armed, reports from now on is theirs too.
+    session.consoleBackAt = Date.now();
     this.backToDebugger(session);
     // A screencast video paused when the debugger went goes on, and one that waited for it starts.
     if (session.videoLater) this.startVideo(session);

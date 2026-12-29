@@ -1754,6 +1754,21 @@ test('requests in flight when the debugger is cut off end as chrome.webRequest s
   await recorder.stopAll();
 });
 
+test('an event from a client Chrome cut off but kept is not recorded, and asks for the debugger at once', async () => {
+  const host = fakeHost();
+  const recorder = new Recorder(host, { reattachDelayMs: 60_000 });
+  const attaches = () => fake.calls.filter(([call]) => call === 'attach').length;
+  await recorder.start(tab());
+  fake.attachError = new Error(REFUSED);
+  cutOff();
+  await until(() => webRequestListeners() > 0);
+  const before = attaches();
+  emit('Network.requestWillBeSent', { requestId: 'Z1', type: 'Fetch', request: { url: 'https://app.test/z', method: 'GET', headers: {} } });
+  await until(() => attaches() === before + 1);
+  assert.equal(host.sent.some((m) => m.params?.requestId === 'Z1'), false);
+  await recorder.stopAll();
+});
+
 test('console calls the page script sends once the debugger reports them again are left out, those from before are not', async () => {
   const host = fakeHost();
   const recorder = new Recorder(host, { reattachDelayMs: 60_000 });
