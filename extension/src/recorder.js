@@ -424,6 +424,8 @@ function tagged(params, child) {
  * follows only its own to their end.
  */
 const EARLY_GRACE_MS = 3000;
+/** How long the requests of a tab that went before it could join are still taken: what it sent as it closed. */
+const EARLY_LAST_MS = 1000;
 /** Request ids a followed tab's debugger leaves to its early log, remembered at most. */
 const MAX_EARLY_OWNED = 2000;
 /** How long the requests of a tab a recorded tab opened are held for it to join (see onTabCreated). */
@@ -955,6 +957,7 @@ export class Recorder {
       bodyDrain: timeouts.bodyDrainMs ?? BODY_DRAIN_MS,
       expand: timeouts.expandTimeoutMs ?? EXPAND_TIMEOUT_MS,
       childResume: timeouts.childResumeTimeoutMs ?? CHILD_RESUME_TIMEOUT_MS,
+      earlyLast: timeouts.earlyLastMs ?? EARLY_LAST_MS,
     };
     this.settleOptions = timeouts.settle ?? {};
     /** The clock the sweep of the workers' lines and copies runs on (see sweepCopies): a test's, or the real one. */
@@ -1399,6 +1402,12 @@ export class Recorder {
       await this.start(tab, null, { join: { recording, opener, early } });
     } catch (error) {
       // Closed already (a sign-in that closes at once), or a page that cannot be recorded (chrome://).
+      // What it sent as it went (a keepalive POST, a beacon) still comes: taken a moment longer.
+      if (early && error?.message !== TABS_FULL && this.recordingGoesOn(recording)) {
+        await new Promise((resolve) => {
+          setTimeout(resolve, this.timeouts.earlyLast);
+        });
+      }
       if (early) this.dropEarly(tabId, early);
       if (!this.recordingGoesOn(recording)) return;
       if (error?.message === TABS_FULL) this.tabSkipped(recording, early?.url ?? '', TABS_FULL);
