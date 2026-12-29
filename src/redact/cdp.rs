@@ -399,10 +399,10 @@ fn write_as_names(piece: &str, text: &mut String) {
         let mut at = 0;
         while at < bytes.len() {
             let b = bytes[at];
-            if b.is_ascii_whitespace() {
+            if b.is_ascii_whitespace() || b == 0x0b {
                 // A run of spaces: one kept, or none before a joined word.
                 let mut end = at;
-                while end < bytes.len() && bytes[end].is_ascii_whitespace() {
+                while end < bytes.len() && (bytes[end].is_ascii_whitespace() || bytes[end] == 0x0b) {
                     end += 1;
                 }
                 if !joined(&piece[end..]) {
@@ -419,14 +419,13 @@ fn write_as_names(piece: &str, text: &mut String) {
         return;
     }
     let mut chars = piece.char_indices().peekable();
-    while let Some((at, c)) = chars.next() {
+    while let Some((_, c)) = chars.next() {
         if c.is_whitespace() {
             while chars.next_if(|(_, c)| c.is_whitespace()).is_some() {}
             let end = chars.peek().map_or(piece.len(), |&(end, _)| end);
             if !joined(&piece[end..]) {
                 text.push(' ');
             }
-            let _ = at;
         } else if !matches!(c, '-' | '_' | '.' | '[' | ']') {
             text.extend(c.to_lowercase());
         }
@@ -589,26 +588,53 @@ fn aligned_pieces(read: &str, now: &str) -> Option<Vec<(Range<usize>, Range<usiz
     if read == now {
         return Some(vec![(0..read.len(), 0..now.len())]);
     }
-    let mut pieces = Vec::new();
+    let pieces: Vec<&str> = now.split(MASK).collect();
+    let last = pieces.len() - 1;
+    // Where each piece starts in `read`, placed as far left as it goes...
+    let mut leftmost = Vec::with_capacity(pieces.len());
     let mut in_read = 0;
-    let mut in_now = 0;
-    let count = now.matches(MASK).count() + 1;
-    for (k, piece) in now.split(MASK).enumerate() {
+    for (k, piece) in pieces.iter().enumerate() {
         let at = if k == 0 {
             read.starts_with(piece).then_some(0)?
-        } else if k + 1 == count {
+        } else if k == last {
             let at = read.len().checked_sub(piece.len())?;
-            (at >= in_read && read.is_char_boundary(at) && read[at..] == *piece).then_some(at)?
+            (at >= in_read && read.is_char_boundary(at) && read[at..] == **piece).then_some(at)?
         } else {
             in_read + read[in_read..].find(piece)?
         };
-        if !piece.is_empty() {
-            pieces.push((at..at + piece.len(), in_now..in_now + piece.len()));
-        }
+        leftmost.push(at);
         in_read = at + piece.len();
+    }
+    // ...and as far right. A piece that could be in two places (its text is
+    // also inside a stretch a pass masked) is not known to be in either:
+    // the string is then masked whole, as one not lined up at all.
+    let mut limit = read.len();
+    for (k, piece) in pieces.iter().enumerate().rev() {
+        // Between two masks with nothing between them: no text to place.
+        if piece.is_empty() && k != 0 && k != last {
+            continue;
+        }
+        let at = if k == last {
+            limit - piece.len()
+        } else if k == 0 {
+            0
+        } else {
+            read[..limit].rfind(piece)?
+        };
+        if at != leftmost[k] {
+            return None;
+        }
+        limit = at;
+    }
+    let mut in_now = 0;
+    let mut aligned = Vec::with_capacity(pieces.len());
+    for (piece, at) in pieces.iter().zip(leftmost) {
+        if !piece.is_empty() {
+            aligned.push((at..at + piece.len(), in_now..in_now + piece.len()));
+        }
         in_now += piece.len() + MASK.len();
     }
-    Some(pieces)
+    Some(aligned)
 }
 
 /// Where an argument is in the text a console call is read as.
@@ -3189,6 +3215,19 @@ mod tests {
         assert!(!super::may_hold_a_shape(&[string(
             "fetch finished, rendering the dashboard for user 42"
         )]));
+    }
+
+    /// Review of #129, round 4: a piece between masks whose text is also
+    /// inside an earlier mask could be placed there, and a span after it
+    /// was lost; such a string is masked whole now.
+    #[test]
+    fn a_piece_that_could_be_in_two_places_masks_the_string_whole() {
+        let read = "b ab   bba ";
+        let now = "[redacted]b [redacted][redacted]";
+        assert!(super::aligned_pieces(read, now).is_none());
+        // Lined up only one way, it is lined up.
+        let pieces = super::aligned_pieces("token abc ok", "token [redacted] ok").unwrap();
+        assert_eq!(pieces, vec![(0..6, 0..6), (9..12, 16..19)]);
     }
 
     /// Review of #129, round 3: where a pass changed a console string since it
