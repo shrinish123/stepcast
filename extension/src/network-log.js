@@ -315,7 +315,11 @@ export class NetworkLog {
       if (request.url !== url || !Number.isFinite(request.t) || Math.abs(request.t - end.start) > ADOPTED_START_MS) continue;
       if (best === -1 || Math.abs(request.t - end.start) < Math.abs(this.adopted[best].t - end.start)) best = i;
     }
-    return best === -1 ? null : this.adopted.splice(best, 1)[0];
+    if (best === -1) return null;
+    const [request] = this.adopted.splice(best, 1);
+    // The caller sends its end now; nothing else may be left to listen for.
+    queueMicrotask(() => this.stopIfDone());
+    return request;
   }
 
   /** The request the debugger saw start that `details` is an event of, taken off the list, or null. */
@@ -478,6 +482,11 @@ export class NetworkLog {
 
   end(id, request) {
     if (this.requests.get(id) === request) this.requests.delete(id);
-    if (!this.taking && this.requests.size === 0) this.stop();
+    this.stopIfDone();
+  }
+
+  /** Stops listening once it records no new requests and follows none, nor waits for one the debugger saw start. */
+  stopIfDone() {
+    if (!this.taking && this.requests.size === 0 && this.adopted.length === 0) this.stop();
   }
 }
