@@ -12,7 +12,7 @@ use crate::image::ImageFormat;
 use crate::paths::Paths;
 use crate::protocol::{
     Busy, ControlRequest, ControlResponse, Element, FailedSession, FromExtension, Navigation,
-    STILL_RECORDING, ShotWait, StepKind, WaitOutcome,
+    STILL_RECORDING, ShotWait, StepKind, StepStyle, WaitOutcome,
 };
 use crate::report::model::LISTED_STEPS;
 use serde_json::{Map, Value, json};
@@ -93,7 +93,7 @@ fn conforms(name: &str, value: &Value) {
 #[test]
 fn tool_definitions_suit_mcp_clients() {
     let tools = tool_list();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
     let mut names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     for tool in &tools {
         let name = tool.name.as_ref();
@@ -122,6 +122,7 @@ fn tool_definitions_suit_mcp_clients() {
         "get_network",
         "get_request",
         "get_console",
+        "get_element",
     ];
     for name in reading {
         let tool = tools.iter().find(|t| t.name == name).unwrap();
@@ -137,7 +138,7 @@ fn tool_definitions_suit_mcp_clients() {
     }
     names.sort_unstable();
     names.dedup();
-    assert_eq!(names.len(), 11, "names are unique");
+    assert_eq!(names.len(), 12, "names are unique");
 }
 
 #[test]
@@ -1465,6 +1466,7 @@ fn record_huge_values(paths: &Paths, name: &str) {
                 placeholder: long.clone(),
                 input_type: long.clone(),
                 ordinal: 0,
+                ..Element::default()
             },
             url: format!("https://app.test/{}", "\"".repeat(3_000)),
             value: Some(quoted.clone()),
@@ -1808,4 +1810,112 @@ fn a_huge_offset_reads_as_the_end() {
         assert_eq!(page["returned"], 0);
         assert_eq!(page["next_offset"], Value::Null);
     }
+}
+
+/// Session [`NEWER`] with a replay of a small page, and a click on its Pay
+/// button (node 9) at 1500 that recorded its style and box.
+fn record_replay_session(paths: &Paths) {
+    let el = |id: u64, tag: &str, attrs: Value, children: Vec<Value>| json!({"type": 2, "id": id, "tagName": tag, "attributes": attrs, "childNodes": children});
+    let text = |id: u64, value: &str| json!({"type": 3, "id": id, "textContent": value});
+    let snapshot = json!({"type": 2, "timestamp": 1200, "data": {"node": {"type": 0, "id": 1, "childNodes": [
+        el(2, "html", json!({}), vec![el(3, "body", json!({}), vec![
+            el(4, "form", json!({"id": "checkout"}), vec![
+                el(5, "input", json!({"type": "password", "name": "card", "value": "4111111111111111"}), vec![]),
+                el(9, "button", json!({"type": "submit", "class": "btn primary"}), vec![text(10, "Pay")]),
+            ]),
+        ])]),
+    ]}, "initialOffset": {"top": 0, "left": 0}}});
+    // At 2000 the button is taken away.
+    let gone = json!({"type": 3, "timestamp": 2000, "data": {"source": 0, "removes": [{"parentId": 4, "id": 9}], "adds": [], "texts": [], "attributes": []}});
+    let mut style = StepStyle::default();
+    style.computed.insert("display".into(), "inline-block".into());
+    style.computed.insert("content".into(), "not kept".into());
+    style.rect = Some([24.0, 310.5, 120.0, 36.0]);
+    record_newer(
+        paths,
+        vec![
+            FromExtension::Replay {
+                session: NEWER.into(),
+                segment: "seg".into(),
+                seq: 0,
+                events: vec![
+                    json!({"type": 4, "timestamp": 1100, "data": {"href": "https://app.test/", "width": 800, "height": 600}}),
+                    snapshot,
+                    gone,
+                ],
+            },
+            FromExtension::Step {
+                session: NEWER.into(),
+                t: 1500.0,
+                kind: StepKind::Click,
+                element: Element {
+                    tag: "button".into(),
+                    role: "button".into(),
+                    name: "Pay".into(),
+                    replay_id: 9,
+                    style: Some(Box::new(style)),
+                    ..Element::default()
+                },
+                url: "https://app.test/".into(),
+                value: None,
+                navigation: None,
+                source: None,
+            },
+        ],
+    );
+}
+
+#[test]
+fn get_element_finds_an_element_of_the_replay_at_a_moment() {
+    let (_tmp, paths, tools) = setup();
+    record_replay_session(&paths);
+    let found = ok(
+        &tools,
+        "get_element",
+        json!({"selector": "form#checkout button.primary", "t_ms": 600}),
+    );
+    assert_eq!(found["tag"], "button");
+    assert_eq!(found["matches"], 1);
+    assert_eq!(found["text"], "Pay");
+    assert_eq!(found["xpath"], "/html/body/form/button");
+    assert_eq!(found["accessibility"]["role"], "button");
+    assert_eq!(found["accessibility"]["name"], "Pay");
+    assert_eq!(found["accessibility"]["focusable"], true);
+    // Close to the click: what the live page had then.
+    assert_eq!(found["recorded"]["step"], 1);
+    assert_eq!(found["recorded"]["computed"]["display"], "inline-block");
+    assert_eq!(
+        found["recorded"]["computed"].get("content"),
+        None,
+        "only the listed properties are kept"
+    );
+    assert_eq!(found["recorded"]["box"]["y"], 310.5);
+    // By its step alone: the element the step acted on.
+    let by_step = ok(&tools, "get_element", json!({"step": 1}));
+    assert_eq!(by_step["node_id"], 9);
+    assert_eq!(by_step["t_ms"], 500);
+    // After it was taken away, it is not on the page.
+    let gone = err(&tools, "get_element", json!({"selector": "button", "t_ms": 1500}));
+    assert!(gone.contains("no element matches"), "{gone}");
+    // Before the replay's first page.
+    assert!(err(&tools, "get_element", json!({"selector": "button", "t_ms": 50})).contains("no page"));
+    assert!(err(&tools, "get_element", json!({"selector": "button:hover"})).contains("not supported"));
+    assert!(err(&tools, "get_element", json!({"step": 1, "t_ms": 5})).contains("not both"));
+}
+
+#[test]
+fn get_element_keeps_masked_values_masked() {
+    let (_tmp, paths, tools) = setup();
+    record_replay_session(&paths);
+    let card = ok(
+        &tools,
+        "get_element",
+        json!({"selector": "input[name=card]", "t_ms": 600}),
+    );
+    let value = card["attributes"]["value"].as_str().unwrap();
+    assert!(
+        !value.contains("4111"),
+        "the card number was masked when recorded: {value}"
+    );
+    assert_eq!(card.get("recorded"), None, "no step acted on it");
 }

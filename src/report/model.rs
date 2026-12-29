@@ -2050,6 +2050,8 @@ fn clip_element(element: &Element) -> Element {
         input_type: clip(&element.input_type),
         placeholder: clip(&element.placeholder),
         ordinal: element.ordinal,
+        replay_id: element.replay_id,
+        style: element.style.clone(),
     }
 }
 

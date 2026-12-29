@@ -319,6 +319,33 @@ fn a_recorded_replay_plays_in_the_report_without_its_secrets() {
             events,
         },
     );
+    // A click on the body, with the style and box the page had then; a
+    // value that would end the script element, and a token, in its font.
+    let mut style = stepcast::protocol::StepStyle::default();
+    style.computed.insert(
+        "font-family".into(),
+        "</script><b>x Bearer abcdefghij0123456789".into(),
+    );
+    style.computed.insert("display".into(), "block".into());
+    style.rect = Some([0.0, 0.0, 1280.0, 720.0]);
+    session(
+        &mut store,
+        FromExtension::Step {
+            session: id.into(),
+            t: 1500.0,
+            kind: stepcast::protocol::StepKind::Click,
+            element: stepcast::protocol::Element {
+                tag: "body".into(),
+                replay_id: 3,
+                style: Some(Box::new(style)),
+                ..Default::default()
+            },
+            url: "https://app.test/".into(),
+            value: None,
+            navigation: None,
+            source: None,
+        },
+    );
     let dir = store
         .handle(FromExtension::SessionEnd {
             session: id.into(),
@@ -329,6 +356,21 @@ fn a_recorded_replay_plays_in_the_report_without_its_secrets() {
         .unwrap();
     let html = std::fs::read_to_string(report::build(&dir).unwrap()).unwrap();
     assert!(html.contains(r#"<section class="panel replay" id="replay""#));
+    // The inspector: its button under the replay, its pane, and the steps' recorded styles.
+    assert!(html.contains(r#"class="button ghost sm icon-only replay-inspect" aria-pressed="false""#));
+    assert!(html.contains(r#"<section class="panel" id="inspect" aria-labelledby="inspect-title">"#));
+    assert!(html.contains(r#"id="devtools-tab-inspect" aria-controls="inspect""#));
+    let (_, rest) = html
+        .split_once(r#"<script type="application/json" id="step-styles">"#)
+        .unwrap();
+    let (styles, _) = rest.split_once("</script>").unwrap();
+    assert!(!styles.contains('<'), "nothing in it ends the element: {styles}");
+    let styles: serde_json::Value = serde_json::from_str(styles).unwrap();
+    assert_eq!(styles[0]["step"], 1);
+    assert_eq!(styles[0]["at"], 500);
+    assert_eq!(styles[0]["replayId"], 3);
+    assert_eq!(styles[0]["style"]["display"], "block");
+    assert_eq!(styles[0]["rect"][2], 1280.0);
     let (_, rest) = html.split_once(r#"id="replay-events">"#).unwrap();
     let (packed, _) = rest.split_once("</script>").unwrap();
     use base64::Engine;

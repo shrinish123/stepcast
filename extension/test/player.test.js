@@ -57,7 +57,9 @@ function play(events, hooks = null) {
     const panel = {
       dataset: { start: '0', ...(hooks?.end ? { end: String(hooks.end) } : {}) },
       querySelector: (selector) => parts.get(selector) ?? parts.set(selector, stub()).get(selector),
-      dispatchEvent() {},
+      dispatchEvent(event) {
+        if (hooks) hooks.player = event.detail;
+      },
     };
     const packed = { textContent: gzipSync(JSON.stringify(events)).toString('base64') };
     class Replayer {
@@ -108,7 +110,11 @@ function play(events, hooks = null) {
       },
       requestAnimationFrame: () => 0,
       cancelAnimationFrame() {},
-      CustomEvent: class {},
+      CustomEvent: class {
+        constructor(type, init) {
+          this.detail = init?.detail;
+        }
+      },
       Number,
       String,
       Math,
@@ -330,4 +336,58 @@ test('the speed button steps through 1×, 2×, 4× and 8×, then back to 1×', a
     ['1', '1×', 'Playback speed 1×, click to change'],
   ]);
   assert.deepEqual(hooks.replayer.configs, [{ speed: 2 }, { speed: 4 }, { speed: 8 }, { speed: 1 }]);
+});
+
+test('the page is laid out at its recorded size and only scaled to fit: the inspector reads its own CSS pixels', async () => {
+  const meta = { type: 4, data: { href: 'https://app.test/', width: 1440, height: 900 }, timestamp: 1 };
+  const stage = { style: { aspectRatio: '1440 / 900' }, dataset: {}, clientWidth: 720, clientHeight: 450, querySelector: () => null, append() {} };
+  const hooks = { stage };
+  await play([meta], hooks);
+  await new Promise((r) => setTimeout(r, 0));
+  hooks.replayer.handlers.resize({ width: 1440, height: 900 });
+  // rrweb sizes its frame to the recorded viewport; the player only scales the wrapper.
+  assert.deepEqual(Object.keys(hooks.replayer.wrapper.style), ['transform']);
+  assert.match(hooks.replayer.wrapper.style.transform, /scale\(0\.5\)$/);
+  assert.equal(hooks.player.replayer, hooks.replayer, 'the inspector reaches the replayer');
+});
+
+test('what the replay lacks to style the page is listed: stylesheets by URL and media, web fonts by family', async () => {
+  const meta = { type: 4, data: { href: 'https://app.test/', width: 800, height: 600 }, timestamp: 1 };
+  const style = '@font-face { font-family: "Brand Sans"; src: url(https://cdn.test/brand.woff2); } @font-face { font-family: Kept; src: url(https://cdn.test/kept.woff2); } @import url("https://cdn.test/gone.css");';
+  const snapshot = {
+    type: 2,
+    timestamp: 1,
+    data: {
+      node: {
+        type: 0,
+        id: 1,
+        childNodes: [
+          element(2, 'html', {}, [
+            element(3, 'head', {}, [
+              element(4, 'link', { rel: 'stylesheet', href: 'https://cdn.test/app.css' }),
+              element(5, 'link', { rel: 'stylesheet', href: 'https://cdn.test/print.css', media: 'print' }),
+              element(6, 'link', { rel: 'stylesheet', href: 'https://app.test/here.css' }),
+              element(7, 'link', { rel: 'preconnect', href: 'https://cdn.test/' }),
+              element(8, 'style', {}, [{ type: 3, id: 9, textContent: style, isStyle: true }]),
+            ]),
+          ]),
+        ],
+      },
+    },
+  };
+  const hooks = {};
+  await play([meta, sheet('https://app.test/here.css', 'p { color: red }'), asset('https://cdn.test/kept.woff2', 'font/woff2', 'AAAA'), snapshot], hooks);
+  await new Promise((r) => setTimeout(r, 0));
+  const { missing, sheetSources } = hooks.player;
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(missing.sheets)),
+    [
+      { url: 'https://cdn.test/gone.css', media: '' },
+      { url: 'https://cdn.test/app.css', media: '' },
+      { url: 'https://cdn.test/print.css', media: 'print' },
+    ].sort((a, b) => missing.sheets.findIndex((s) => s.url === a.url) - missing.sheets.findIndex((s) => s.url === b.url)),
+  );
+  assert.equal(missing.sheets.length, 3, 'the sheet that came and the preconnect are not missing');
+  assert.deepEqual([...missing.fonts], ['Brand Sans']);
+  assert.equal(sheetSources.get(6), 'https://app.test/here.css', 'a sheet that came says where it came from');
 });

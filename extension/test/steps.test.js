@@ -2044,3 +2044,40 @@ test('focus a script moves (no sourceCapabilities) right after the person\'s Tab
     assert.equal(stepsSent(page).some(([kind]) => kind === 'input'), recorded, name);
   }
 });
+
+test('a step carries its element’s node in the replay, its key computed styles and its box, taken once', () => {
+  const page = loadPage();
+  let reads = 0;
+  const button = new FakeElement('button', { text: 'Pay', attrs: { id: 'pay' } });
+  button.style = { display: 'inline-block', color: 'rgb(255, 255, 255)', 'font-size': '14px', 'background-image': 'url(https://cdn.test/a.png?token=x)' };
+  button.getBoundingClientRect = () => {
+    reads += 1;
+    return { x: 24.123, y: 310.5, width: 120, height: 36 };
+  };
+  page.context.__stepcastReplay = { idOf: (el) => (el === button ? 57 : -1) };
+  page.fire('click', button);
+  const { element } = page.sent[0];
+  assert.equal(element.replayId, 57);
+  assert.deepEqual([...element.style.rect], [24.12, 310.5, 120, 36]);
+  assert.equal(element.style.computed.display, 'inline-block');
+  assert.equal(element.style.computed['font-size'], '14px');
+  assert.equal(element.style.computed['background-image'], undefined, 'no background images: their URLs may hold secrets');
+  assert.deepEqual(Object.keys(element.style.computed).sort(), [
+    'background-color', 'color', 'display', 'font-family', 'font-size', 'font-weight', 'height', 'line-height',
+    'margin', 'opacity', 'overflow', 'padding', 'position', 'visibility', 'width', 'z-index',
+  ]);
+  assert.equal(reads, 1, 'one box read a step');
+});
+
+test('a step in a frame or without the replay names no node and carries no style', () => {
+  const frame = loadPage({ frame: true });
+  const button = new FakeElement('button', { text: 'Pay' });
+  button.style = { display: 'block' };
+  button.getBoundingClientRect = () => ({ x: 0, y: 0, width: 1, height: 1 });
+  frame.fire('click', button);
+  assert.equal(frame.sent[0].element.replayId, undefined);
+  assert.equal(frame.sent[0].element.style, undefined);
+  const top = loadPage();
+  top.fire('click', button);
+  assert.equal(top.sent[0].element.replayId, undefined, 'the replay is not recording');
+});

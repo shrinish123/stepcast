@@ -135,6 +135,14 @@
   const prepare = (all) => {
     const assets = new Map();
     const events = [];
+    // What the replay is missing to style the page as it was: stylesheets
+    // the page loaded that did not come with it (by URL, with the media
+    // they were for), and web fonts none of whose files came (by family).
+    // The inspector says so, on an element they could have styled.
+    const missingSheets = new Map();
+    const missingFonts = new Set();
+    // The address each stylesheet built from a <link> came from, by node id.
+    const sheetSources = new Map();
     for (const event of all) {
       const payload = event?.type === 5 && event.data?.tag === ASSET_TAG ? event.data.payload : null;
       if (!payload) {
@@ -159,13 +167,24 @@
       let out = text.replace(CSS_IMPORT, (_whole, ...groups) => {
         const url = groups.slice(0, 5).find((group) => group !== undefined);
         const sheet = url === undefined ? undefined : assets.get(unescape(url))?.css;
+        if (sheet === undefined && url !== undefined && !isLocal(unescape(url))) {
+          missingSheets.set(unescape(url), missingSheets.get(unescape(url)) ?? '');
+        }
         return sheet !== undefined && depth < 4 ? css(sheet, depth + 1) : '';
       });
       // A web font with none of its files embedded goes, so the text falls
       // back to the next font, as it does when a font fails to load.
       out = out.replace(FONT_FACE, (block) => {
         const urls = Array.from(block.matchAll(CSS_URL), (m) => unescape(m[1] ?? m[2] ?? m[3])).filter((url) => !isLocal(url));
-        return urls.length > 0 && !urls.some(dataUrl) ? '' : block;
+        if (urls.length > 0 && !urls.some(dataUrl)) {
+          const family = /font-family\s*:\s*(?:"([^"]*)"|'([^']*)'|([^;}]*))/i.exec(block);
+          const name = (family?.[1] ?? family?.[2] ?? family?.[3] ?? '').trim();
+          if (name) {
+            missingFonts.add(name);
+          }
+          return '';
+        }
+        return block;
       });
       out = out.replace(CSS_URL, (whole, double, single, bare) => {
         const url = unescape(double ?? single ?? bare ?? '');
@@ -207,7 +226,7 @@
     let styleTexts = new Set();
 
     /** An element's attributes, in place: what it would load is embedded or emptied. */
-    const attributes = (tag, attrs, added) => {
+    const attributes = (tag, attrs, added, id) => {
       if (!attrs || typeof attrs !== 'object') {
         return;
       }
@@ -242,6 +261,12 @@
           if (sheet !== undefined) {
             attrs._cssText = css(sheet);
             delete attrs.rel;
+            // Where it came from, for the inspector's matched rules.
+            if (id !== undefined) {
+              sheetSources.set(id, value);
+            }
+          } else if (/(^|\s)stylesheet(\s|$)/i.test(String(attrs.rel ?? ''))) {
+            missingSheets.set(value, typeof attrs.media === 'string' ? attrs.media : '');
           }
         } else if (isLocal(value)) {
           continue;
@@ -289,7 +314,7 @@
       if (serialized.type === 2) {
         const tag = String(serialized.tagName).toLowerCase();
         tags.set(serialized.id, tag);
-        attributes(tag, serialized.attributes, true);
+        attributes(tag, serialized.attributes, true, serialized.id);
       } else if (serialized.type === 3 && serialized.isStyle) {
         styleTexts.add(serialized.id);
         serialized.textContent = css(serialized.textContent);
@@ -338,10 +363,16 @@
         (data.styles ?? []).forEach((style) => rules(style?.rules));
       }
     }
+    events.missing = {
+      sheets: Array.from(missingSheets, ([url, media]) => ({ url, media })),
+      fonts: Array.from(missingFonts),
+    };
+    events.sheetSources = sheetSources;
     return events;
   };
 
   const start = (events) => {
+    const missing = events.missing ?? { sheets: [], fonts: [] };
     const last = events.reduce((latest, event) => Math.max(latest, Number(event.timestamp) || 0), 0);
     if (recordingEnd > last && events.length > 0) {
       events.push({ type: 5, timestamp: recordingEnd, data: { tag: 'stepcast-end', payload: {} } });
@@ -410,7 +441,13 @@
     player.screen = panel;
 
     let scrubbing = false;
+    // Who wants to know each time the replay shows another moment (the
+    // inspector, while it is on): none, while nothing does.
+    const watchers = new Set();
     const show = (offset) => {
+      for (const watcher of watchers) {
+        watcher(offset, playing());
+      }
       const at = Math.min(Math.max(offset, 0), totalTime) + lead;
       if (!scrubbing) {
         seek.value = String(at);
@@ -523,6 +560,19 @@
     };
     // The keyboard's frame step: the replay has no frames, so a second.
     player.frame = 1000;
+    // For the inspector (inspect.js): the replayer and its stage, what the
+    // replay lacks to style the page, and a way to follow the moment shown.
+    player.replayer = replayer;
+    player.stage = stage;
+    player.missing = missing;
+    player.sheetSources = events.sheetSources ?? new Map();
+    player.toReplay = toReplay;
+    player.fromReplay = fromReplay;
+    /** Calls `watcher(offset, playing)` at each moment shown, until the returned function is called. */
+    player.watch = (watcher) => {
+      watchers.add(watcher);
+      return () => watchers.delete(watcher);
+    };
 
     status.textContent = '';
     controls.hidden = false;

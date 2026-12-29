@@ -89,6 +89,9 @@ pub(super) fn font_face_rules(icons: &[u8]) -> String {
 pub(super) const RRWEB_REPLAY: &str = include_str!("../../templates/vendor/rrweb/replay.min.js");
 pub(super) const RRWEB_STYLE: &str = include_str!("../../templates/vendor/rrweb/replay.min.css");
 pub(super) const PLAYER_SCRIPT: &str = include_str!("../../templates/replay.js");
+/// The element inspector of the replay, and its styles.
+pub(super) const INSPECT_SCRIPT: &str = include_str!("../../templates/inspect.js");
+pub(super) const INSPECT_STYLE: &str = include_str!("../../templates/inspect.css");
 /// The network and console panels' script and styles.
 pub(super) const PANELS_SCRIPT: &str = include_str!("../../templates/panels.js");
 pub(super) const PANELS_STYLE: &str = include_str!("../../templates/panels.css");
@@ -567,6 +570,35 @@ impl ReportPage<'_> {
             .replace('&', "\\u0026")
     }
 
+    /// What the steps recorded of their elements for the replay's
+    /// inspector, as a JSON array safe inside a `<script>` element: each
+    /// step's moment (ms after the recording started), number, node id in
+    /// the replay, computed style and box. Only steps that named their node.
+    fn step_styles_json(&self) -> String {
+        let start = self.rec.started_at;
+        let mut number = 0;
+        let mut out = Vec::new();
+        for entry in &self.rec.timeline {
+            if let Entry::Step { at, element, .. } = entry {
+                number += 1;
+                if let (Some(style), true) = (&element.style, element.replay_id > 0) {
+                    out.push(serde_json::json!({
+                        "at": (at - start).round() as i64,
+                        "step": number,
+                        "replayId": element.replay_id,
+                        "style": style.computed,
+                        "rect": style.rect,
+                    }));
+                }
+            }
+        }
+        serde_json::to_string(&out)
+            .unwrap_or_else(|_| "[]".into())
+            .replace('<', "\\u003c")
+            .replace('>', "\\u003e")
+            .replace('&', "\\u0026")
+    }
+
     /// The page's address beside its title, unless the title is the address.
     fn shows_url(&self) -> bool {
         !self.url.is_empty() && self.url != self.title
@@ -623,7 +655,7 @@ impl ReportPage<'_> {
             self.video.is_some(),
             !self.shots.is_empty(),
         ) {
-            (true, true, _) => "Replay and video",
+            (true, true, _) => "Video and replay",
             (true, false, true) => "Replay and screenshots",
             (true, false, false) => "Replay",
             (false, true, _) => "Video",
@@ -638,7 +670,7 @@ impl ReportPage<'_> {
             self.video.is_some(),
             !self.shots.is_empty(),
         ) {
-            (true, true, _) => "the replay and the video",
+            (true, true, _) => "the video and the replay",
             (true, false, true) => "the replay and the screenshot",
             (true, false, false) => "the replay",
             (false, true, _) => "the video",
@@ -646,8 +678,16 @@ impl ReportPage<'_> {
         }
     }
 
-    fn replay_scripts(&self) -> [&str; 2] {
-        [&self.assets.rrweb_replay, &self.assets.player_script]
+    fn replay_scripts(&self) -> [&str; 3] {
+        [
+            &self.assets.rrweb_replay,
+            &self.assets.player_script,
+            &self.assets.inspect_script,
+        ]
+    }
+
+    fn inspect_style(&self) -> &str {
+        &self.assets.inspect_style
     }
 
     /// The page's own styles; the template indents the first line itself.
@@ -3254,6 +3294,7 @@ mod tests {
                         r#" type="application/octet-stream" id="network-data""#,
                         r#" type="application/octet-stream" id="console-data""#,
                         r#" type="application/octet-stream" id="agent-brief""#,
+                        r#" type="application/json" id="step-styles""#,
                     ]
                     .contains(&attributes),
                     "{attributes}"
@@ -3262,8 +3303,8 @@ mod tests {
             }
         }
         assert_eq!(
-            scripts, 6,
-            "the theme's, the panels', the report's, Copy for agent's, rrweb's replayer and the player"
+            scripts, 7,
+            "the theme's, the panels', the report's, Copy for agent's, rrweb's replayer, the player and the inspector"
         );
         assert!(html.contains(r#"<section class="media" id="media" aria-label="Replay">"#));
         // The devtools panel is beside it, with a tab for each pane that has
@@ -3384,6 +3425,8 @@ mod tests {
         for (name, text, closing) in [
             ("replay.min.js", RRWEB_REPLAY, "</script"),
             ("replay.js", PLAYER_SCRIPT, "</script"),
+            ("inspect.js", INSPECT_SCRIPT, "</script"),
+            ("inspect.css", INSPECT_STYLE, "</style"),
             ("replay.min.css", RRWEB_STYLE, "</style"),
         ] {
             let lower = text.to_ascii_lowercase();

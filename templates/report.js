@@ -111,7 +111,7 @@
       return null;
     }
     const target = event.target;
-    const action = { ' ': 'toggle', ArrowLeft: 'prev', ArrowRight: 'next', ',': 'back', '.': 'forward', f: 'fullscreen', F: 'fullscreen' }[event.key] ?? null;
+    const action = { ' ': 'toggle', ArrowLeft: 'prev', ArrowRight: 'next', ',': 'back', '.': 'forward', f: 'fullscreen', F: 'fullscreen', i: 'inspect', I: 'inspect' }[event.key] ?? null;
     // On the position bar every key is the player's; its arrows go from step to step.
     if (target?.closest?.('input[type="range"]')) {
       return held(event, action);
@@ -240,6 +240,15 @@
   function readerSeek(asked, current) {
     return asked === null || Math.abs(current - asked) > 0.001;
   }
+
+  /**
+   * The player shown first, of the media panels' ids in page order: the
+   * video when there is one, as it shows the page as it was on screen; the
+   * replay is a click away. Else the first.
+   */
+  function firstMedia(ids) {
+    return ids.includes('video') ? 'video' : ids[0] ?? null;
+  }
   // </player-helpers>
 
   // The devtools panel beside the player: Steps, Console, Network and Info,
@@ -280,7 +289,7 @@
   /** The pane and the player in sight, as the query keeps them: empty for the first of each. */
   const viewParams = () => ({
     pane: shownPane === devtoolsTabs[0]?.getAttribute('aria-controls') ? '' : shownPane ?? '',
-    media: shown === mediaPanels[0]?.id ? '' : shown ?? '',
+    media: shown === firstMedia(mediaPanels.map((panel) => panel.id)) ? '' : shown ?? '',
   });
 
   /** A pane or a player the reader chose: shown, and kept in the address without its hash. */
@@ -701,7 +710,7 @@
   const mediaTabs = media ? Array.from(media.querySelectorAll('.media-tab')) : [];
   const players = new Map();
   // The media panel in sight; without the switch, every panel is.
-  let shown = mediaPanels[0]?.id ?? null;
+  let shown = firstMedia(mediaPanels.map((panel) => panel.id));
   // The moment a row asked for, for a player that comes later; first, the
   // one the address asks for (`?t=12.5`, a link to a moment).
   let wanted = linkedMoment(location.search);
@@ -1325,6 +1334,18 @@
     const player = players.get(shown);
     const action = player ? shortcut(event, forPlayer(event.target)) : null;
     if (!action) {
+      return;
+    }
+    // I inspects the replay's elements, from whichever player is in sight.
+    if (action === 'inspect') {
+      const replay = players.get('replay');
+      if (replay?.inspect && !event.repeat) {
+        if (shown !== 'replay') {
+          chooseMedia('replay');
+        }
+        replay.inspect();
+        event.preventDefault();
+      }
       return;
     }
     // A key this player has nothing for (the screenshots cannot play, go

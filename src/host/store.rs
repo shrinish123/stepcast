@@ -16,7 +16,8 @@ use super::video::{self, Appended, MAX_VIDEO_BYTES, VIDEO_FILE, Video};
 use crate::image::ImageFormat;
 use crate::protocol::{
     Connection, Element, Environment, FromExtension, MAX_CLASSIFY_CHARS, MAX_CLASSIFY_VALUES, Millis,
-    Navigation, NavigationSource, Record, ShotWait, Software, StepKind, VideoSource,
+    Navigation, NavigationSource, Record, STEP_STYLE_PROPERTIES, ShotWait, Software, StepKind, StepStyle,
+    VideoSource,
 };
 use crate::redact::{MASK, Redactor, Verdict};
 use anyhow::{Context, Result, bail};
@@ -218,6 +219,28 @@ fn sync_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
         }
     }
     Ok(lost)
+}
+
+/// A step element's style as it is kept: only the properties listed in
+/// [`STEP_STYLE_PROPERTIES`], each value cut short and through the text
+/// pass, and a box of finite numbers.
+fn step_style(style: StepStyle, redactor: &mut Redactor) -> StepStyle {
+    /// The longest computed value kept, in bytes.
+    const MAX_VALUE: usize = 200;
+    let computed = style
+        .computed
+        .into_iter()
+        .filter(|(name, _)| STEP_STYLE_PROPERTIES.contains(&name.as_str()))
+        .map(|(name, value)| {
+            let mut end = value.len().min(MAX_VALUE);
+            while !value.is_char_boundary(end) {
+                end -= 1;
+            }
+            (name, redactor.redact_text(&value[..end]))
+        })
+        .collect();
+    let rect = style.rect.filter(|rect| rect.iter().all(|n| n.is_finite()));
+    StepStyle { computed, rect }
 }
 
 #[cfg(test)]
@@ -1060,6 +1083,7 @@ fn redact_step(
             redactor.redact_text(&v)
         }
     });
+    let style = element.style.map(|style| Box::new(step_style(*style, redactor)));
     let mut text = |field: String| redactor.redact_text(&field);
     let element = Element {
         tag: text(element.tag),
@@ -1071,6 +1095,8 @@ fn redact_step(
         input_type: text(element.input_type),
         placeholder: text(element.placeholder),
         ordinal: element.ordinal,
+        replay_id: element.replay_id,
+        style,
     };
     Record::Step {
         t,

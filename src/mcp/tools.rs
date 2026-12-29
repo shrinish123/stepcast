@@ -5,6 +5,7 @@
 //! like `stepcast start`, `mark` and `stop`. Reading tools work on the saved
 //! sessions. No tool runs anything in a page.
 
+use super::element;
 use super::har;
 use super::session_view::{self as view, Loaded, MAX_RESULT_BYTES, UNTRUSTED_NOTE};
 use crate::cli::record;
@@ -12,9 +13,10 @@ use crate::host::control;
 use crate::host::store::{EVENTS_FILE, MAX_DETAILS_DESCRIPTION, MAX_DETAILS_TITLE, META_FILE};
 use crate::image::ImageFormat;
 use crate::paths::Paths;
-use crate::protocol::FailedSession;
+use crate::protocol::{FailedSession, Millis};
 use crate::report::REPORT_FILE;
 use crate::report::embed::Screenshots;
+use crate::report::model::Entry;
 use crate::report::model::{DETAILED_REQUESTS, MAX_MESSAGES, MAX_TEXT as MAX_BODY_CHARS};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, VecDeque};
@@ -35,6 +37,9 @@ const MAX_SESSION_NAME: usize = 200;
 const MAX_URL_FILTER: usize = 2_000;
 const MAX_TYPE_FILTER: usize = 100;
 const MAX_METHOD_FILTER: usize = 20;
+const MAX_SELECTOR: usize = 2_000;
+/// How close to a step's moment an element counts as that step's, for its recorded style.
+const STEP_WINDOW_MS: f64 = 2_000.0;
 /// Problems listed in `get_summary` and `stop_recording`.
 const FIRST_PROBLEMS: usize = 5;
 
@@ -127,6 +132,7 @@ impl Tools {
             "get_console" => self.get_console(args),
             "export_har" => self.export_har(args),
             "get_screenshot" => self.get_screenshot(args),
+            "get_element" => self.get_element(args),
             _ => Err(format!("tool {name} is not implemented")),
         }
     }
@@ -544,6 +550,102 @@ impl Tools {
             info["wait"] = view::wait_json(&loaded, wait);
         }
         Ok(Output::Image { info, bytes, format })
+    }
+}
+
+impl Tools {
+    fn get_element(&self, args: &Args<'_>) -> ToolResult {
+        let selector = args.text("selector", MAX_SELECTOR)?;
+        let t_ms = args.number("t_ms", usize::MAX)?;
+        let step = args.number("step", usize::MAX)?;
+        let index = args.number("index", 10_000)?.unwrap_or(0);
+        let loaded = self.load(args)?;
+        let rec = &loaded.recording;
+        let start = rec.started_at;
+        // The step asked for: its moment, and the element it acted on.
+        let steps: Vec<(usize, Millis, &crate::protocol::Element)> = rec
+            .timeline
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Step { at, element, .. } => Some((*at, element)),
+                _ => None,
+            })
+            .enumerate()
+            .map(|(i, (at, element))| (i + 1, at, element))
+            .collect();
+        let (at, chosen) = match (t_ms, step) {
+            (Some(_), Some(_)) => return Err("give t_ms or step, not both".into()),
+            (Some(t), None) => (start + t as f64, None),
+            (None, Some(n)) => {
+                let items = view::steps(&loaded);
+                view::step_item(&items, n, rec.totals.timeline_omitted)?;
+                let found = steps
+                    .iter()
+                    .find(|(number, ..)| *number == n)
+                    .ok_or_else(|| format!("no step {n}"))?;
+                (found.1, Some(*found))
+            }
+            (None, None) => (rec.ended_at, None),
+        };
+        let dom = element::Dom::at(&loaded.dir, at)?
+            .ok_or_else(|| "the replay shows no page at that moment (it starts later)".to_string())?;
+        let found: Vec<u64> = match &selector {
+            Some(text) => dom.select(&element::Selector::parse(text)?),
+            None => match chosen {
+                Some((_, _, element)) if element.replay_id > 0 && dom.contains(element.replay_id) => {
+                    vec![element.replay_id]
+                }
+                Some((n2, ..)) => {
+                    return Err(format!(
+                        "step {n2} did not name its element in the replay (an older session, or a step in a                          frame); give a selector"
+                    ));
+                }
+                None => return Err("give a selector, or a step to get its element".into()),
+            },
+        };
+        let t = (at - start).round() as i64;
+        if found.is_empty() {
+            return Err(format!(
+                "no element matches {:?} at {t} ms: it may not be on the page then (try another t_ms or step)",
+                selector.as_deref().unwrap_or_default()
+            ));
+        }
+        let id = *found
+            .get(index)
+            .ok_or_else(|| format!("index {index} is past the {} elements that match", found.len()))?;
+        let mut out = dom.describe(id);
+        out["session"] = json!(loaded.name);
+        out["t_ms"] = json!(t);
+        out["matches"] = json!(found.len());
+        out["index"] = json!(index);
+        // The style and box recorded when a step acted on this element, close to this moment.
+        let recorded = steps
+            .iter()
+            .filter(|(_, step_at, element)| element.replay_id == id && (step_at - at).abs() <= STEP_WINDOW_MS)
+            .min_by(|a, b| (a.1 - at).abs().total_cmp(&(b.1 - at).abs()))
+            .and_then(|(n, step_at, element)| element.style.as_ref().map(|style| (n, step_at, style)));
+        match recorded {
+            Some((n, step_at, style)) => {
+                out["recorded"] = json!({
+                    "step": n,
+                    "t_ms": (step_at - start).round() as i64,
+                    "computed": style.computed,
+                    "box": style.rect.map(|[x, y, width, height]| json!({"x": x, "y": y, "width": width, "height": height})),
+                });
+                out["styles_note"] = json!(
+                    "`recorded` is how the live page styled and placed this element when the step acted on it. \
+                     Other computed styles and the layout need a browser: open the report's Inspect pane."
+                );
+            }
+            None => {
+                out["styles_note"] = json!(
+                    "Computed styles and the layout need a browser: open the report at this moment and use its \
+                     Inspect pane. A step's own element (pass `step`) carries the style and box recorded live."
+                );
+            }
+        }
+        out["note"] = json!(UNTRUSTED_NOTE);
+        Ok(Output::Json(out))
     }
 }
 
@@ -1192,6 +1294,59 @@ pub fn definitions() -> Vec<ToolDef> {
                     "bytes",
                     "unchanged",
                 ],
+            ),
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+        },
+        ToolDef {
+            name: "get_element",
+            title: "Get an element of the page replay",
+            description: format!(
+                "Finds an element of the recorded page as the replay shows it at a moment, by a CSS \
+                 selector, and returns its tag, attributes, text, typed value, XPath, number of child \
+                 elements, and accessibility basics (role, accessible name, focusable, disabled, aria-*). \
+                 Choose the moment by `t_ms` (ms after the recording started) or `step` (a step's number, \
+                 as in get_steps: the page as that step acted); with neither, the end. With `step` and no \
+                 `selector`, the element the step acted on. Selectors: tags, #id, .class, attribute \
+                 selectors, :nth-child(n), :nth-of-type(n), :first-child, :last-child, combinators and \
+                 commas. `matches` counts the elements that match; `index` picks one (default 0). \
+                 `recorded` is the computed style and box (x, y, width, height in CSS pixels) the live page \
+                 had when a step acted on this element; other computed styles and layout need the report's \
+                 Inspect pane. Masked values stay masked (`masked_area` says the page marked the element \
+                 data-stepcast-mask). {UNTRUSTED_NOTE}"
+            ),
+            input_schema: object(
+                json!({
+                    "session": session_arg(),
+                    "selector": {"type": "string", "maxLength": MAX_SELECTOR, "description": "A CSS selector, such as `form#login button[type=submit]`."},
+                    "t_ms": {"type": "integer", "minimum": 0, "description": "The moment, in ms after the recording started."},
+                    "step": {"type": "integer", "minimum": 1, "description": "A step's number in the report (`step` in get_steps): the page as it acted."},
+                    "index": {"type": "integer", "minimum": 0, "description": "Which of the matching elements, from 0. Default 0."},
+                }),
+                &[],
+            ),
+            output_schema: output(
+                json!({
+                    "session": {"type": "string"},
+                    "t_ms": {"type": "integer"},
+                    "matches": {"type": "integer"},
+                    "index": {"type": "integer"},
+                    "node_id": {"type": "integer"},
+                    "tag": {"type": "string"},
+                    "attributes": {"type": "object"},
+                    "text": {"type": "string"},
+                    "value": {"type": "string"},
+                    "checked": {"type": "boolean"},
+                    "xpath": {"type": "string"},
+                    "children": {"type": "integer"},
+                    "masked_area": {"type": "boolean"},
+                    "accessibility": {"type": "object"},
+                    "recorded": {"type": "object"},
+                    "styles_note": {"type": "string"},
+                    "note": {"type": "string"},
+                }),
+                &["session", "t_ms", "matches", "tag", "attributes", "text", "xpath", "accessibility"],
             ),
             read_only: true,
             destructive: false,

@@ -562,10 +562,53 @@ new opens at 0. Dragging the position bar back still reaches 0. A
 recording always has a replay, with or without a video, except of pages Chrome
 does not let extensions script (`chrome://` pages, the Web Store).
 
-With both, the report shows one at a time beside the steps, the replay first,
-with a switch above them: a step shows its moment in both, and switching shows
-the other at the moment the first was at. The replay is redacted (below); the
-video is not. `report-no-video.html` keeps the replay.
+With both, the report shows one at a time beside the steps, the video first,
+with a switch above them: the video shows the tab as it was on screen, and the
+replay is one click away (its tab, or `?media=replay` in the address). A step
+shows its moment in both, and switching shows the other at the moment the
+first was at. Without a video the replay opens first. The replay is redacted
+(below); the video is not. `report-no-video.html` keeps the replay.
+
+### Inspect elements
+
+The replay is the page's DOM, so its elements can be inspected. Press Inspect
+under the replay, or I: the element under the pointer is outlined with its box
+model (content, padding, border and margin) and labelled with its tag, id,
+classes and size. Click to pin it: the replay pauses and the Inspect pane
+opens beside it, with:
+
+- where the element is: its ancestors, and a tree around it (its parent, its
+  siblings and its children, opened as you go); click a node to inspect it;
+- its tag and every attribute, and its text;
+- its computed styles, the main ones first (display, position, size, margin,
+  padding, font, color, background, z-index, visibility, opacity, overflow),
+  then all of them with a filter;
+- the CSS rules that match it, with the stylesheet each came from;
+- its box model, in the page's CSS pixels;
+- what assistive technology reads: role, accessible name, whether it can
+  take the focus or is disabled, and its `aria-*` attributes;
+- buttons to copy a CSS selector (short and unique on the page), an XPath, a
+  Playwright locator (`getByTestId`, `getByRole` or `getByText` when that
+  finds it alone, else the CSS selector) and its HTML.
+
+Selecting a node in the tree outlines it in the replay; Esc unpins it, and Esc
+again turns Inspect off. The pinned element follows the replay: seek, and it
+is found again at the new moment, or the pane says it is not on the page then.
+Turned off, the inspector does nothing at all, so playback costs the same.
+
+The replay lays the page out at the size it was recorded at and only scales it
+down to fit, so media queries, `vw` and percentages resolve as they did. Its
+styles come from the stylesheets recorded with it. When one did not come (see
+Limits below), the pane says which, on the elements it could have styled, and
+names a web font that did not come, with the font the text falls back to. For
+the element a step acted on, the page's own computed style and box were
+recorded with the step: at that step the pane shows them and marks any value
+where the replay differs.
+
+What was masked stays masked: attributes, text and HTML show the masked
+values as recorded, and a selector or locator is never built from a masked
+value or from inside an element marked `data-stepcast-mask` (it falls back to
+the element's tag and place).
 
 What it keeps out:
 
@@ -747,6 +790,7 @@ Tools:
 | `get_console` | Console messages, from a lowest `level` up |
 | `export_har` | Writes `session.har` (HAR 1.2) into the session folder |
 | `get_screenshot` | A screenshot as an image (WebP; JPEG in older sessions), by `index` or by `step` (the number in the report) |
+| `get_element` | One element of the page replay at a moment (`t_ms`, or a `step`), found by a CSS `selector` (tags, ids, classes, attributes, `:nth-child`, `:nth-of-type`, combinators): its tag, attributes, text, typed value, XPath and accessibility basics (role, name, focusable, disabled, `aria-*`). With `step` and no selector, the element the step acted on, with the computed style and box the live page had then. Other computed styles and layout need a browser: the report's Inspect pane has them |
 
 The reading tools take an optional `session` (a name from `list_sessions`; by
 default the most recently started session) and page long results with `limit`

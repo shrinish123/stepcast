@@ -17,7 +17,8 @@
   {{ self.font_faces()|safe }}
   {{ self.report_style()|safe -}}
   {{ self.panels_style()|safe }}
-  {% if replay.is_some() %}{{ self.replay_style()|safe }}{% endif %}
+  {% if replay.is_some() %}{{ self.replay_style()|safe }}
+  {{ self.inspect_style()|safe }}{% endif %}
 </style>
 </head>
 <body>
@@ -41,7 +42,7 @@
 {% if self.has_media() %}<div class="with-media">{% else %}<div class="workspace">{% endif %}
 {% if self.has_media() %}
 <section class="media" id="media" aria-label="{{ self.media_title() }}"{% if let Some(at) = open_at %} data-open-at="{{ at }}"{% endif %}>
-  {% if self.media_count() > 1 %}<div class="media-switch" role="tablist" aria-label="Show" hidden>{% if replay.is_some() %}<button type="button" role="tab" class="media-tab" id="media-tab-replay" aria-controls="replay" aria-selected="true">Replay</button>{% endif %}{% if video.is_some() %}<button type="button" role="tab" class="media-tab" id="media-tab-video" aria-controls="video" aria-selected="false" tabindex="-1">Video</button>{% endif %}{% if !shots.is_empty() %}<button type="button" role="tab" class="media-tab" id="media-tab-shots" aria-controls="shots" aria-selected="false" tabindex="-1">Screenshots</button>{% endif %}</div>{% endif %}
+  {% if self.media_count() > 1 %}<div class="media-switch" role="tablist" aria-label="Show" hidden>{% if video.is_some() %}<button type="button" role="tab" class="media-tab" id="media-tab-video" aria-controls="video" aria-selected="true">Video</button>{% endif %}{% if replay.is_some() %}<button type="button" role="tab" class="media-tab" id="media-tab-replay" aria-controls="replay"{% if video.is_some() %} aria-selected="false" tabindex="-1"{% else %} aria-selected="true"{% endif %}>Replay</button>{% endif %}{% if !shots.is_empty() %}<button type="button" role="tab" class="media-tab" id="media-tab-shots" aria-controls="shots" aria-selected="false" tabindex="-1">Screenshots</button>{% endif %}</div>{% endif %}
   {% if !problems.is_empty() && (replay.is_some() || video.is_some()) %}<ul class="media-problems" hidden>{% for mark in problems %}<li data-at="{{ mark.at }}" data-time="{{ mark.time }}" data-target="{{ mark.target }}">{{ mark.title }}</li>{% endfor %}</ul>{% endif %}
   {% if replay.is_some() %}
   <section class="panel replay" id="replay" aria-labelledby="replay-title" data-start="{{ start_ms }}" data-end="{{ end_ms }}"{% if let Some(stopped) = replay_stopped_ms %} data-stopped="{{ stopped }}"{% endif %}>
@@ -55,7 +56,7 @@
         <button type="button" class="button ghost sm icon-only player-next" aria-label="Next step (→)" title="Next step (→)"><span class="icon i-arrow-forward" aria-hidden="true"></span></button>
         <span class="replay-time num">0:00 / 0:00</span>
         <span class="player-caption" aria-live="off"></span>
-        <span class="player-end"><button type="button" class="button ghost sm replay-speed num" value="1" aria-label="Playback speed 1×, click to change" title="Playback speed">1×</button><button type="button" class="button ghost sm player-link" title="Copy a link that opens this report at this moment"><span class="icon i-link" aria-hidden="true"></span><span class="player-link-label">Copy link at <span class="player-link-time num">0:00</span></span></button><button type="button" class="button ghost sm icon-only player-fullscreen" aria-label="Full screen (F)" title="Full screen (F)"><span class="icon i-open-in-full" aria-hidden="true"></span></button></span>
+        <span class="player-end"><button type="button" class="button ghost sm icon-only replay-inspect" aria-pressed="false" aria-label="Inspect elements (I)" title="Inspect elements (I)"><span class="icon i-ads-click" aria-hidden="true"></span></button><button type="button" class="button ghost sm replay-speed num" value="1" aria-label="Playback speed 1×, click to change" title="Playback speed">1×</button><button type="button" class="button ghost sm player-link" title="Copy a link that opens this report at this moment"><span class="icon i-link" aria-hidden="true"></span><span class="player-link-label">Copy link at <span class="player-link-time num">0:00</span></span></button><button type="button" class="button ghost sm icon-only player-fullscreen" aria-label="Full screen (F)" title="Full screen (F)"><span class="icon i-open-in-full" aria-hidden="true"></span></button></span>
       </div>
     </div>
   </section>
@@ -91,6 +92,7 @@
       <button type="button" role="tab" id="devtools-tab-steps" aria-controls="steps" aria-selected="true" data-label="Steps">Steps</button>
       {% if console_count > 0 %}<button type="button" role="tab" id="devtools-tab-console" aria-controls="console" aria-selected="false" tabindex="-1" data-label="Console" data-problem-nouns="error errors">Console<span class="chip count bad" data-problems title="Errors"{% if console_problems == 0 %} hidden{% endif %}>{{ self.number(console_problems) }}</span></button>{% endif %}
       {% if request_count > 0 %}<button type="button" role="tab" id="devtools-tab-network" aria-controls="network" aria-selected="false" tabindex="-1" data-label="Network" data-problem-nouns="failed failed">Network<span class="chip count bad" data-problems title="Failed"{% if failed_requests == 0 %} hidden{% endif %}>{{ self.number(failed_requests) }}</span></button>{% endif %}
+      {% if replay.is_some() %}<button type="button" role="tab" id="devtools-tab-inspect" aria-controls="inspect" aria-selected="false" tabindex="-1" data-label="Inspect">Inspect</button>{% endif %}
       <button type="button" role="tab" id="devtools-tab-info" aria-controls="info" aria-selected="false" tabindex="-1" data-label="Info">Info</button>
     </div>
     {% if self.has_media() %}<button type="button" class="button ghost sm icon-only devtools-widen" aria-pressed="false" aria-label="Show the panel at full width, below the player" title="Full width"><span class="icon i-open-in-full" aria-hidden="true"></span></button>{% endif %}
@@ -127,6 +129,13 @@
 </section>
 {% endif %}
 
+{% if replay.is_some() %}
+<section class="panel" id="inspect" aria-labelledby="inspect-title">
+  <div class="panel-header"><h2 id="inspect-title">Inspect</h2></div>
+  <div class="dt-root inspect-root"><p class="empty">Turn on Inspect under the replay (I), then click an element.</p></div>
+</section>
+{% endif %}
+
 <section class="panel" id="info" aria-labelledby="info-title">
   <div class="panel-header"><h2 id="info-title">Info</h2></div>
   {% for group in info %}
@@ -150,6 +159,6 @@
 <script>{{ self.script()|safe }}</script>
 <script type="application/octet-stream" id="agent-brief">{{ self.brief_json()|safe }}</script>
 <script>{{ self.agent_script()|safe }}</script>
-{% if let Some(events) = replay %}<script type="application/octet-stream" id="replay-events">{{ events }}</script>{% for script in self.replay_scripts() %}<script>{{ script|safe }}</script>{% endfor %}{% endif %}
+{% if let Some(events) = replay %}<script type="application/octet-stream" id="replay-events">{{ events }}</script><script type="application/json" id="step-styles">{{ self.step_styles_json()|safe }}</script>{% for script in self.replay_scripts() %}<script>{{ script|safe }}</script>{% endfor %}{% endif %}
 </body>
 </html>

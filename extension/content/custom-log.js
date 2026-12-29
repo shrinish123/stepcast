@@ -33,7 +33,7 @@
   const runtime = chrome.runtime;
   const live = () => Boolean(runtime?.id);
   // PROTOCOL in src/messages.js, which this classic script cannot import.
-  const PROTOCOL = 10;
+  const PROTOCOL = 11;
 
   /** Entries sent from one document while armed: the worker keeps 1,000, and says when there were more. */
   const MAX_CUSTOM = 1001;

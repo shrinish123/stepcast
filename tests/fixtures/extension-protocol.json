@@ -1,6 +1,6 @@
 {
   "fromExtension": [
-    { "type": "hello", "version": "0.1.9", "protocol": 10, "requests": true },
+    { "type": "hello", "version": "0.1.9", "protocol": 11, "requests": true },
     { "type": "error", "error": "there is no tab to record" },
     { "type": "error", "error": "no open tab's address contains \"nowhere.test\"", "request": 7 },
     { "type": "session-start", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568600123.5, "url": "https://app.test/login", "title": "Log in" },
@@ -15,7 +15,7 @@
     },
     {
       "type": "step", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568602000.5, "kind": "click",
-      "element": { "tag": "button", "role": "button", "name": "Log in", "testid": "", "testidAttr": "", "id": "", "inputType": "submit", "placeholder": "" },
+      "element": { "tag": "button", "role": "button", "name": "Log in", "testid": "", "testidAttr": "", "id": "", "inputType": "submit", "placeholder": "", "replayId": 57, "style": { "computed": { "color": "rgb(255, 255, 255)", "display": "inline-block", "font-size": "14px" }, "rect": [24.5, 310.5, 120.25, 36.75] } },
       "url": "https://app.test/login", "value": null
     },
     {
@@ -69,7 +69,7 @@
     { "type": "session-end", "session": "2026-12-24T09-30-00-123-t42", "t": 1766568604000.5, "reason": "stopped" }
   ],
   "toExtension": [
-    { "type": "hello", "protocol": 10, "version": "0.1.9" },
+    { "type": "hello", "protocol": 11, "version": "0.1.9" },
     { "type": "start" },
     { "type": "start", "match": "app.test" },
     { "type": "start", "match": "app.test", "request": 8 },

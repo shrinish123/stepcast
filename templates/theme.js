@@ -24,7 +24,8 @@
   const panes = { request: 'network', console: 'console', info: 'info' };
   const linked = /^#(request|console|info)-/.exec(location.hash);
   root.dataset.pane = linked ? panes[linked[1]] : query.get('pane') || 'steps';
-  // Only a player the page can have; report.js falls back to the first.
+  // Only a player the page can have; without one, the first (the video
+  // when there is one, report.css), as report.js falls back to.
   const media = location.hash === '#video' ? 'video' : query.get('media');
-  root.dataset.media = ['replay', 'video', 'shots'].includes(media) ? media : 'replay';
+  root.dataset.media = ['replay', 'video', 'shots'].includes(media) ? media : 'first';
 })();
