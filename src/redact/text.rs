@@ -290,23 +290,32 @@ fn card_windows(bytes: &[u8], groups: &[DigitGroup], starts: usize, spans: &mut 
             continue;
         };
         let separator = &bytes[separator.clone()];
+        // The lengths of the groups from this one that may be a card's: as
+        // far as the same separator joins them, up to a fraction, and to a
+        // whole part at the most.
+        let mut lengths = [0usize; MAX_CARD_GROUPS];
+        let mut count = 0;
+        for next in groups[first..].iter().take(MAX_CARD_GROUPS) {
+            if next.fraction {
+                break;
+            }
+            lengths[count] = next.digits.len();
+            count += 1;
+            let joined = next
+                .separator
+                .as_ref()
+                .is_some_and(|s| &bytes[s.clone()] == separator);
+            if next.whole_part || !joined {
+                break;
+            }
+        }
+        // Every grouping has at least three groups, the second of 4 or 6.
+        if count < 3 || !matches!(lengths[1], 4 | 6) {
+            continue;
+        }
         for grouping in CARD_GROUPINGS {
-            let Some(window) = groups.get(first..first + grouping.len()) else {
-                continue;
-            };
-            let fits = window
-                .iter()
-                .zip(grouping.iter())
-                .enumerate()
-                .all(|(at, (group, &len))| {
-                    let last = at + 1 == grouping.len();
-                    group.digits.len() == len
-                        && !group.fraction
-                        && (last || !group.whole_part)
-                        // Every separator but the last group's is the first's.
-                        && (last || group.separator.as_ref().is_some_and(|s| &bytes[s.clone()] == separator))
-                });
-            if fits && passes_luhn(bytes, window) {
+            let window = &groups[first..first + grouping.len().min(count)];
+            if lengths[..count].starts_with(grouping) && passes_luhn(bytes, window) {
                 add(group.digits.start..window[window.len() - 1].digits.end);
             }
         }
