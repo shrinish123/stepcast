@@ -79,6 +79,10 @@ export class RequestPairs {
     }
     if (request.dropped) return;
     if (message.method === 'Network.requestWillBeSent') {
+      // A start while one waits (a redirect's next hop came first): the one
+      // waiting goes on before anything is paired, so a hop only this record
+      // saw is never dropped with its twin's later hops.
+      if (request.start) this.release(request);
       const start = { method: message.params.request?.method ?? '', url: message.params.request?.url ?? '', at: this.now() };
       const twin = this.twinOf(request, start);
       if (twin?.sent) {
@@ -91,8 +95,6 @@ export class RequestPairs {
         this.pair(request, message, twin.request);
         return;
       }
-      // A start while one waits (a redirect's next hop came first): the one waiting goes on.
-      if (request.start) this.release(request);
       request.start = start;
       request.held.push(message);
       request.timer = this.setTimeout(() => this.release(request), this.holdMs);

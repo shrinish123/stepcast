@@ -139,3 +139,14 @@ test('a wall clock stepped back loses nothing: no request is judged by its time 
   clock.advance(HOLD_MS * 2);
   assert.deepEqual(starts().sort(), ['d2 https://a.test/b', 'w1 https://a.test/a', 'w3 https://a.test/c']);
 });
+
+test("a hop only the early log saw, still waiting when its next hop pairs with the debugger's, is sent, never dropped with it", () => {
+  const { clock, pairs, starts } = setup();
+  pairs.add(EARLY, start('w1', 'https://a.test/c?hop=0'));
+  pairs.add(DEBUGGER, start('d1', 'https://a.test/c?hop=1', { redirect: true }));
+  pairs.add(EARLY, start('w1', 'https://a.test/c?hop=1', { redirect: true }));
+  pairs.add(DEBUGGER, start('d1', 'https://a.test/c?hop=2', { redirect: true }));
+  pairs.add(EARLY, start('w1', 'https://a.test/c?hop=2', { redirect: true }));
+  clock.advance(HOLD_MS * 2);
+  assert.deepEqual(starts(), ['w1 https://a.test/c?hop=0', 'w1 https://a.test/c?hop=1', 'w1 https://a.test/c?hop=2']);
+});
