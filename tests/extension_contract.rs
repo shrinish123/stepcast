@@ -22,7 +22,7 @@ struct Pinned {
 
 /// As they were when the protocol was last raised.
 const PINNED: Pinned = Pinned {
-    fixture: 18323869178934533696,
+    fixture: 15079249341014676691,
     page_messages: PAGE_MESSAGES,
 };
 const PAGE_MESSAGES: u64 = 15252158119587105411;
@@ -30,7 +30,7 @@ const PAGE_MESSAGES: u64 = 15252158119587105411;
 /// Each protocol with the manifest version it was first released in, the
 /// latest last: a new protocol gets a row with a new version, as only a new
 /// version makes Chrome replace a stale worker without a click.
-const PROTOCOL_VERSIONS: &[(u32, &str)] = &[(8, "0.1.7")];
+const PROTOCOL_VERSIONS: &[(u32, &str)] = &[(8, "0.1.7"), (9, "0.1.8")];
 
 /// The names in `RECORDED_EVENTS`. Every entry must be a plain quoted string,
 /// so a list this parser cannot read fails the test instead of shrinking it.
@@ -77,6 +77,7 @@ fn from_extension_type(msg: &FromExtension) -> &'static str {
         FromExtension::Cdp { .. } => "cdp",
         FromExtension::Step { .. } => "step",
         FromExtension::Mark { .. } => "mark",
+        FromExtension::Classify { .. } => "classify",
         FromExtension::Details { .. } => "details",
         FromExtension::Shot { .. } => "shot",
         FromExtension::Replay { .. } => "replay",
@@ -89,13 +90,14 @@ fn from_extension_type(msg: &FromExtension) -> &'static str {
         FromExtension::Environment { .. } => "environment",
     }
 }
-const FROM_EXTENSION_TYPES: [&str; 16] = [
+const FROM_EXTENSION_TYPES: [&str; 17] = [
     "hello",
     "error",
     "session-start",
     "cdp",
     "step",
     "mark",
+    "classify",
     "details",
     "shot",
     "replay",
@@ -117,9 +119,10 @@ fn to_extension_type(msg: &ToExtension) -> &'static str {
         ToExtension::Report { .. } => "report",
         ToExtension::ReportFailed { .. } => "report-failed",
         ToExtension::VideoStop { .. } => "video-stop",
+        ToExtension::Classified { .. } => "classified",
     }
 }
-const TO_EXTENSION_TYPES: [&str; 7] = [
+const TO_EXTENSION_TYPES: [&str; 8] = [
     "hello",
     "start",
     "stop",
@@ -127,6 +130,7 @@ const TO_EXTENSION_TYPES: [&str; 7] = [
     "report",
     "report-failed",
     "video-stop",
+    "classified",
 ];
 
 /// The value of `export const PROTOCOL = N;` in messages.js.
@@ -386,4 +390,33 @@ fn the_fixture_carries_an_unchanged_screenshot() {
         shots.iter().any(|m| m.get("unchanged").is_none()),
         "no screenshot sent whole"
     );
+}
+
+/// The extension asks about no more field values than the host answers for.
+#[test]
+fn the_classify_caps_are_the_same_on_both_sides() {
+    use stepcast::protocol::{MAX_CLASSIFY_CHARS, MAX_CLASSIFY_VALUES};
+    for (name, value) in [
+        ("MAX_CLASSIFY_VALUES", MAX_CLASSIFY_VALUES),
+        ("MAX_CLASSIFY_CHARS", MAX_CLASSIFY_CHARS),
+    ] {
+        let line = format!("export const {name} = {value};");
+        assert!(
+            MESSAGES_JS.lines().any(|l| l.trim() == line),
+            "{line} in messages.js"
+        );
+    }
+}
+
+/// The popup says what the host will cut: its kept sizes are the host's.
+#[test]
+fn the_popup_says_the_sizes_the_host_keeps() {
+    use stepcast::host::store::{MAX_DETAILS_DESCRIPTION, MAX_DETAILS_TITLE};
+    const POPUP_JS: &str = include_str!("../extension/popup/popup.js");
+    for line in [
+        format!("const KEPT_TITLE = {MAX_DETAILS_TITLE};"),
+        format!("const KEPT_DESCRIPTION = {MAX_DETAILS_DESCRIPTION};"),
+    ] {
+        assert!(POPUP_JS.lines().any(|l| l.trim() == line), "{line} in popup.js");
+    }
 }
